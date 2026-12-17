@@ -280,6 +280,13 @@ _DOTENV_AUTHORITY_SAFEST = {
     "GS_USE_CONFLUENCE": "1",
     "GS_TELEGRAM_OWNER_ID": "", "GS_TELEGRAM_CHAT_ID": "",
     "GS_TELEGRAM_ALERT_CHAT_IDS": "", "GS_MT5_LOGIN": "",
+    # Credential/identity keys (config8c): a conflicting second
+    # token/password/server/host line silently reassigned the
+    # credential or endpoint last-wins, same shape as owner id.
+    "GS_TELEGRAM_BOT_TOKEN": "", "GS_DASHBOARD_TOKEN": "",
+    "GS_MT5_PASSWORD": "", "GS_MT5_SERVER": "",
+    "GS_TELEGRAM_BOT_USERNAME": "",
+    "GS_TERMINAL_HOST": "127.0.0.1",
 }
 
 
@@ -304,6 +311,45 @@ def _load_dotenv() -> int:
     # invent/shadow a preset between check and load.
     _preset = _stored_env()
     _loaded_values: dict[str, str] = {}
+    # Diagnostic budget (config8c): a degenerate .env with tens
+    # of thousands of malformed lines printed one startup line
+    # each — a log sink before the engine even starts.  The
+    # first lines name the shapes; the rest are counted.
+    _say_state = [0, 0]  # printed, suppressed
+
+    def _say(msg: str) -> None:
+        if _say_state[0] < 20:
+            print(msg, flush=True)
+            _say_state[0] += 1
+        else:
+            _say_state[1] += 1
+
+    def _poison(key: str, why: str) -> None:
+        # A malformed/respelled duplicate line (config8c) is
+        # conflict evidence against the value an earlier line
+        # loaded: skipping it left GS_MT5_ALLOW_LIVE=1 armed
+        # under a countermand the owner typo'd.  Safest stands.
+        safest = _DOTENV_AUTHORITY_SAFEST.get(key)
+        if safest is None or key not in loaded_keys \
+                or _loaded_values.get(key) == safest:
+            return
+        _say(f"MT5 startup: .env {key} {why} after a set "
+             f"value — safest value {safest!r} stands")
+        os.environ[key] = safest
+        _authority_seen[key] = safest
+        _loaded_values[key] = safest
+
+    # Respelled presets (config8c): a fullwidth/padded/zero-
+    # width/homoglyph key carrying the owner's explicit safe
+    # flag is still that flag (autostart_lib folds the same
+    # spellings); it blocks the .env copy loosening it.  A
+    # respelled enable grants nothing — blocking is the only
+    # direction this map is ever used in.
+    _preset_canon: dict[str, list] = {}
+    for _pk, _pv in _preset.items():
+        if type(_pk) is str:
+            _preset_canon.setdefault(
+                _dotenv_canonical(_pk), []).append(_pv)
     # Capped regular-file read: a .env swapped for a FIFO after
     # the is_file check blocked startup in read_bytes forever.
     # A symlink to a regular file loads (config5a: the capped
@@ -326,22 +372,20 @@ def _load_dotenv() -> int:
         try:
             size = env_path.stat().st_size
         except OSError:
-            print(f"MT5 startup: .env at {env_path} is not a "
+            _say(f"MT5 startup: .env at {env_path} is not a "
                   "readable regular file — line skipped "
-                  "(not loaded)", flush=True)
+                  "(not loaded)")
             return 0
         if size <= 1_000_000:
-            print(f"MT5 startup: .env at {env_path} is not a "
-                  "regular file — skipped (not loaded)",
-                  flush=True)
+            _say(f"MT5 startup: .env at {env_path} is not a "
+                  "regular file — skipped (not loaded)")
             return 0
         raw_bytes = b"x" * (1_000_001)  # oversized: named below
     if len(raw_bytes) > 1_000_000:
         # A real .env is a handful of lines; a megabyte-plus
         # file is corrupt and parsing it is a startup sink.
-        print(f"MT5 startup: .env at {env_path} is "
-              f"{len(raw_bytes)} bytes (> 1MB cap) — not loaded",
-              flush=True)
+        _say(f"MT5 startup: .env at {env_path} is "
+              f"{len(raw_bytes)} bytes (> 1MB cap) — not loaded")
         return 0
     # Encoding, by BOM: utf-8-sig (Notepad UTF-8 BOM — a bare utf-8
     # read leaves "\ufeff" on the first key, failing the prefix
@@ -383,10 +427,11 @@ def _load_dotenv() -> int:
             # silently dropping it hid a mis-typed key.
             canon = _dotenv_canonical(line)
             if re.match(r"(?:GS|MT5)_[A-Z0-9_]+=", canon):
-                print("MT5 startup: .env line for "
+                _say("MT5 startup: .env line for "
                       f"{canon.split('=', 1)[0]} has a "
-                      "respelled separator — line skipped",
-                      flush=True)
+                      "respelled separator — line skipped")
+                _poison(canon.split("=", 1)[0],
+                        "has a respelled-separator duplicate")
             continue
         if re.match(r"export[ \t\u00a0]", line, re.IGNORECASE):
             line = line[len("export"):].strip()
@@ -402,35 +447,37 @@ def _load_dotenv() -> int:
         if not re.fullmatch(r"(?i)(?:GS|MT5)_[A-Z0-9_]+", key):
             canon = _dotenv_canonical(key)
             if re.fullmatch(r"(?:GS|MT5)_[A-Z0-9_]+", canon):
-                print(f"MT5 startup: .env key {canon} is "
+                _say(f"MT5 startup: .env key {canon} is "
                       "respelled (homoglyph/fullwidth/"
-                      "zero-width) — line skipped", flush=True)
+                      "zero-width) — line skipped")
+                _poison(canon, "has a respelled duplicate")
             continue
         key = key.upper()
         if key in ("GS_MT5_DETACHED", "GS_MT5_SUPERVISOR_PID"):
             # Internal fate keys, set by the supervisor spawn
             # itself: a .env copy would suppress --detach or
             # spoof the supervisor pid.  Never loadable.
-            print(f"MT5 startup: .env {key} is an internal "
-                  "supervisor key — line skipped", flush=True)
+            _say(f"MT5 startup: .env {key} is an internal "
+                  "supervisor key — line skipped")
             continue
         if "\x00" in val:
-            print(f"MT5 startup: .env {key} contains a NUL "
-                  "byte — line skipped", flush=True)
+            _say(f"MT5 startup: .env {key} contains a NUL "
+                  "byte — line skipped")
+            _poison(key, "has a NUL duplicate")
             continue
         if any(c in val for c in "\x0b\x0c\r\x85\u2028\u2029"):
             # A line-separator/control char inside the value:
             # the rest of the "value" is an injected second
             # assignment, not part of this one — skip the line
             # rather than load a mangled secret.
-            print(f"MT5 startup: .env {key} contains a line-"
-                  "separator/control character — line skipped",
-                  flush=True)
+            _say(f"MT5 startup: .env {key} contains a line-"
+                  "separator/control character — line skipped")
+            _poison(key, "has a control-char duplicate")
             continue
         if lossy and "\ufffd" in val:
-            print(f"MT5 startup: .env {key} did not decode "
-                  "cleanly — line skipped (not loaded mangled)",
-                  flush=True)
+            _say(f"MT5 startup: .env {key} did not decode "
+                  "cleanly — line skipped (not loaded mangled)")
+            _poison(key, "has an undecodable duplicate")
             continue
         # Explicit env wins — but an EMPTY export is not a value:
         # a stale $env:GS_X="" must not shadow the .env.  A key
@@ -440,6 +487,15 @@ def _load_dotenv() -> int:
         if key not in loaded_keys and (_preset_amb or (
                 type(_preset_val) is str
                 and _preset_val.strip())):
+            continue
+        if key not in loaded_keys and any(
+                type(v) is not str or v.strip()
+                for v in _preset_canon.get(key, [])):
+            # Only a respelled preset reaches here (exact/case
+            # variants continued above): explicit env still
+            # wins, .env never loosens it (config8c).
+            _say(f"MT5 startup: .env {key} blocked by a "
+                 "respelled explicit env var — line skipped")
             continue
         val = val.strip()
         if val[:1] in ("\"", "'"):
@@ -451,18 +507,21 @@ def _load_dotenv() -> int:
                 # skipped — never silently truncated to "abc".
                 rest = val[end + 1:].strip()
                 if rest and not rest.startswith("#"):
-                    print(f"MT5 startup: .env {key} has junk "
+                    _say(f"MT5 startup: .env {key} has junk "
                           "after the closing quote — line "
-                          "skipped", flush=True)
+                          "skipped")
+                    _poison(key, "has a junk-after-quote "
+                            "duplicate")
                     continue
                 val = val[1:end]
             else:
                 # Unterminated quote: the quote char itself
                 # used to ride into the value (a token with a
                 # leading ' silently never authenticates).
-                print(f"MT5 startup: .env {key} has an "
-                      "unterminated quote — line skipped",
-                      flush=True)
+                _say(f"MT5 startup: .env {key} has an "
+                      "unterminated quote — line skipped")
+                _poison(key, "has an unterminated-quote "
+                        "duplicate")
                 continue
         else:
             # Unquoted inline comment: "value # note".
@@ -470,17 +529,18 @@ def _load_dotenv() -> int:
         if any(ord(c) in _DOTENV_INVISIBLE for c in val) \
                 and not key.endswith(
                     ("PASSWORD", "TOKEN", "SECRET")):
-            print(f"MT5 startup: .env {key} contains an "
+            _say(f"MT5 startup: .env {key} contains an "
                   "invisible/zero-width character — line "
-                  "skipped", flush=True)
+                  "skipped")
+            _poison(key, "has an invisible-char duplicate")
             continue
         if not key.endswith(("PASSWORD", "TOKEN", "SECRET")) \
                 and any(c in _BIDI_CONTROLS
                         or unicodedata.category(c) == "Cc"
                         and c != "\t" for c in val):
-            print(f"MT5 startup: .env {key} contains a "
-                  "bidi/control character — line skipped",
-                  flush=True)
+            _say(f"MT5 startup: .env {key} contains a "
+                  "bidi/control character — line skipped")
+            _poison(key, "has a bidi/control duplicate")
             continue
         if not val.strip() and key in loaded_keys \
                 and _loaded_values.get(key, "").strip():
@@ -495,20 +555,21 @@ def _load_dotenv() -> int:
             # stands — blank never keeps live armed.
             _blank_safest = _DOTENV_AUTHORITY_SAFEST.get(key)
             if _blank_safest is not None:
-                print(f"MT5 startup: .env {key} blank duplicate "
+                _say(f"MT5 startup: .env {key} blank duplicate "
                       f"after a set value — safest value "
-                      f"{_blank_safest!r} stands", flush=True)
+                      f"{_blank_safest!r} stands")
                 os.environ[key] = _blank_safest
                 _authority_seen[key] = _blank_safest
                 _loaded_values[key] = _blank_safest
                 continue
-            print(f"MT5 startup: .env {key} blank duplicate "
-                  "— earlier value kept", flush=True)
+            _say(f"MT5 startup: .env {key} blank duplicate "
+                  "— earlier value kept")
             continue
         if len(val) > 8192:
-            print(f"MT5 startup: .env {key} value is "
+            _say(f"MT5 startup: .env {key} value is "
                   f"{len(val)} chars (> 8192 cap) — line "
-                  "skipped", flush=True)
+                  "skipped")
+            _poison(key, "has an oversized duplicate")
             continue
         if not key.endswith(("PASSWORD", "TOKEN", "SECRET")) \
                 and re.search(
@@ -522,9 +583,10 @@ def _load_dotenv() -> int:
             # not a value — skip it loudly instead of loading
             # the literal junk.  Secret-shaped keys are exempt:
             # a password may legitimately contain %...%.
-            print(f"MT5 startup: .env {key} looks like a "
+            _say(f"MT5 startup: .env {key} looks like a "
                   "variable expansion, which .env does not do "
-                  "— line skipped", flush=True)
+                  "— line skipped")
+            _poison(key, "has an expansion-shaped duplicate")
             continue
         # Duplicate authority key (config5c/7b): allow-live
         # =0 then =1 silently enabled real-money trading on
@@ -533,15 +595,44 @@ def _load_dotenv() -> int:
         # the mirror id reassigned command authority).
         # Conflicting duplicates keep the SAFEST value, named;
         # agreeing duplicates load normally.
+        if key == "GS_RISK_PCT" and key in loaded_keys:
+            _prev_risk = _loaded_values.get(key, "")
+            if _prev_risk.strip() and _prev_risk.strip() \
+                    != val.strip():
+                # Conflicting risk duplicates (config8c) kept
+                # the wider risk last-wins; the smaller stated
+                # risk stands, junk reads as the 0.02 default.
+                def _risk(text):
+                    if re.fullmatch(
+                            r"[0-9]+(?:\.[0-9]*)?|\.[0-9]+",
+                            text.strip()):
+                        return float(text.strip())
+                    return None
+                _risks = [r for r in (_risk(_prev_risk),
+                                      _risk(val))
+                          if r is not None]
+                _safest_risk = (f"{min(_risks):g}"
+                                if _risks else "0.02")
+                _say(f"MT5 startup: .env {key} has conflicting "
+                     f"duplicate values ({_prev_risk!r} then "
+                     f"{val.strip()!r}) — safest value "
+                     f"{_safest_risk!r} stands")
+                os.environ[key] = _safest_risk
+                _loaded_values[key] = _safest_risk
+                continue
         _safest = _DOTENV_AUTHORITY_SAFEST.get(key)
         if _safest is not None:
             _prev = _authority_seen.get(key)
             if _prev is not None and _prev.strip() \
                     and _prev.strip() != val.strip():
-                print(f"MT5 startup: .env {key} has conflicting "
-                      f"duplicate values ({_prev!r} then "
-                      f"{val.strip()!r}) — safest value "
-                      f"{_safest!r} stands", flush=True)
+                # Secret values never ride the diagnostic
+                # (config8c: credential keys joined this map).
+                _shown = ("(values redacted)" if key.endswith(
+                    ("PASSWORD", "TOKEN", "SECRET"))
+                    else f"({_prev!r} then {val.strip()!r})")
+                _say(f"MT5 startup: .env {key} has conflicting "
+                      f"duplicate values {_shown} — safest "
+                      f"value {_safest!r} stands")
                 os.environ[key] = _safest
                 _authority_seen[key] = _safest
                 _loaded_values[key] = _safest
@@ -553,8 +644,12 @@ def _load_dotenv() -> int:
         loaded_keys.add(key)
     loaded = len(loaded_keys)
     if loaded:
-        print(f"MT5 startup: loaded {loaded} var(s) from {env_path} "
-              "(explicit env wins)", flush=True)
+        _say(f"MT5 startup: loaded {loaded} var(s) from {env_path} "
+              "(explicit env wins)")
+    if _say_state[1]:
+        print(f"MT5 startup: {_say_state[1]} further .env "
+              "diagnostic(s) suppressed (degenerate .env)",
+              flush=True)
     return loaded
 
 
@@ -771,6 +866,54 @@ def _open_append_regular(path):
     return fh
 
 
+#: Env vars that inject code into a spawned interpreter
+#: (config8c): a degenerate session env carrying PYTHONPATH /
+#: LD_PRELOAD rode into the engine child, whose imports then
+#: resolved through an attacker directory ahead of stdlib.
+_CODE_INJECTION_ENV = frozenset({
+    "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP",
+    "PYTHONEXECUTABLE", "PYTHONBREAKPOINT", "PYTHONINSPECT",
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT",
+    "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH", "NODE_OPTIONS", "RUBYOPT",
+    "PERL5OPT", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS",
+})
+
+
+def _sanitize_spawn_env(env) -> dict:
+    """Spawn env from stored rows only (config8c): code-
+    injection vars never ride, respelled GS_/MT5_ keys never
+    ride (a homoglyph authority key is not authority), and
+    conflicting case/respelled duplicates of one var are
+    ambiguous — neither side is picked for the child, whose
+    Windows environ would otherwise resolve the pair itself.
+    Agreeing duplicates keep the canonical spelling."""
+    rows = _stored_env() if env is None else _stored_env(env)
+    groups: dict[str, list] = {}
+    for key, val in rows.items():
+        if type(key) is not str or type(val) is not str \
+                or not key or "=" in key or "\x00" in key \
+                or "\x00" in val:
+            continue
+        canon = _dotenv_canonical(key)
+        if canon in _CODE_INJECTION_ENV:
+            continue
+        if canon.startswith(("GS_", "MT5_")) \
+                and key.upper() != canon:
+            continue
+        groups.setdefault(canon, []).append((key, val))
+    clean = {}
+    for canon, items in groups.items():
+        if len({val for _k, val in items}) > 1:
+            continue  # conflicting duplicates: no pick
+        exact = [kv for kv in items if kv[0] == canon]
+        key, val = exact[0] if exact else items[0]
+        clean[key] = val
+    clean["PYTHONUTF8"] = "1"
+    clean["PYTHONIOENCODING"] = "utf-8:replace"
+    return clean
+
+
 def _default_spawn(argv, env=None, log_path=None):
     """Spawn a child DETACHED from this process's console and
     session (OOM + RDP-survival fix, 2026-12-10).
@@ -792,6 +935,10 @@ def _default_spawn(argv, env=None, log_path=None):
     shape, used only by tests that inject a fake spawn).
     """
     kwargs: dict = {}
+    # env=None inherits safely too (config8c): Popen's bare
+    # inherit carried the session's code-injection vars and
+    # conflicting authority duplicates into the child.
+    env = _sanitize_spawn_env(env)
     if os.name == "nt":
         kwargs["creationflags"] = (
             subprocess.DETACHED_PROCESS

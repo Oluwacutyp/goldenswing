@@ -277,7 +277,8 @@ from .mt5_commands import (mt5_back_keyboard, mt5_confirm_keyboard,
                            mt5_control_keyboard, mt5_nav_keyboard,
                            mt5_router, parse_mt5_callback)
 from .mt5_config import (ALL_PLAYBOOK_NAMES, LiveConfigStore,
-                         canonical_token, dropped_monthly_target,
+                         _kill_names, canonical_token,
+                         dropped_monthly_target,
                          unknown_disabled_names)
 from .playbook_registry import (FLOOR_AUTHORITY as _FLOOR_AUTHORITY,
                                 MANAGEMENT_HORIZONS as
@@ -707,6 +708,22 @@ def _layer_num(value) -> float | None:
         # checks refuse named on None, never size on junk.
         return None
     return out if math.isfinite(out) else None
+
+
+def _config_int_dress(value) -> int | None:
+    """Integral config value in honest dress (config8a):
+    int/float subclasses at STORED value, Decimal/Fraction
+    integral, numpy scalars — max_daily_trades=Decimal(1)
+    read junk and defaulted to 0 (unlimited), paused=
+    Decimal(1) defaulted False.  Bool/str/non-integral/
+    non-finite/astronomic stays junk (None)."""
+    if type(value).__module__ == "numpy" \
+            and type(value).__name__ == "bool_":
+        return int(value.item())
+    f = _layer_num(value)
+    if f is None or not f.is_integer() or abs(f) >= 2 ** 63:
+        return None
+    return int(f)
 
 
 def _exact_direction(value) -> int | None:
@@ -1230,43 +1247,97 @@ def _norm_env_word(raw: str) -> str:
     return text.strip().lower()
 
 
-def _env_raw(name: str):
-    """One env value, stored rows only (config6b): a lying
-    environ dict subclass whose get() invented
-    GS_MT5_ALLOW_LIVE=1 / GS_NEWS_PAUSE=0 over the stored
-    rows armed live authority and dropped the pause gate.
-    The real os._Environ reads as itself; a dict (subclass)
-    reads via dict.get; anything else swapped in as environ
-    is absent — defaults stand, fail closed.  A str
-    subclass yields its stored text, never a lying strip."""
+_ENV_KEY_LEET = {"0": "o", "1": "i", "3": "e", "4": "a",
+                 "5": "s", "7": "t", "8": "b"}
+_ENV_KEY_DROP = dict.fromkeys(
+    map(ord, "_-. \t" + "".join(
+        chr(c) for c in range(32)) + "\x7f"), None)
+_ENV_KEY_CONFUSABLES = {
+    **_KEY_CONFUSABLES, "\u0251": "a", "\u0259": "e",
+    "\u0254": "o", "\u0131": "i", "\u017f": "s",
+    "\u0561": "a", "\u0565": "e", "\u0585": "o"}
+
+
+def _fold_env_key(key) -> tuple:
+    """Respelling-insensitive env-name folds (config8a):
+    leet (GS_R1SK_PCT), homoglyph, fullwidth, zero-width/
+    control/NUL, separator (GS-RISK-PCT) and bytes/subclass
+    dress all fold to the var they respell.  ``1`` reads as
+    both i and l, so two variants.  () = not a name."""
+    if isinstance(key, (bytes, bytearray)):
+        try:
+            text = bytes(key).decode("utf-8", "strict")
+        except (UnicodeDecodeError, ValueError):
+            return ()
+    elif isinstance(key, str):
+        text = str.__str__(key)
+    else:
+        return ()
+    if not text.isascii():
+        text = unicodedata.normalize("NFKD", text).lower()
+        text = "".join(
+            _ENV_KEY_CONFUSABLES.get(c, c) for c in text
+            if unicodedata.category(c)
+            not in ("Cf", "Cc", "Cs", "Mn", "Me"))
+    folded = text.lower().translate(_ENV_KEY_DROP)
+    variants = [folded.translate(_ENV_LEET_TABLE_I)]
+    if "1" in folded:
+        variants.append(folded.translate(_ENV_LEET_TABLE_L))
+    return tuple(dict.fromkeys(variants))
+
+
+_ENV_LEET_TABLE_I = str.maketrans(_ENV_KEY_LEET)
+_ENV_LEET_TABLE_L = str.maketrans({**_ENV_KEY_LEET, "1": "l"})
+
+
+def _env_state(name: str):
+    """(value, ambiguous) for one env var, stored rows only.
+
+    Config6b: a lying environ get() inventing
+    GS_MT5_ALLOW_LIVE=1 armed live authority.  Modes8a:
+    conflicting case-variant duplicates are ambiguous.
+    Config8a: a RESPELLED twin (leet/homoglyph/separator/
+    bytes/lying-hash key) contradicting the exact var — or
+    standing alone — is ambiguous authority too: ignoring it
+    let the loosening exact value win (allow_live=1 beside
+    its homoglyph =0 armed live), and a respelled
+    GS_HOT_SCALP_LIVE=0 alone kept the sleeve live.  An
+    agreeing respelled twin beside the exact var is
+    harmless.  Ambiguous reads absent, so the caller's
+    safest default stands; sleeve/autostart callers use the
+    flag to force their safest side."""
     env = os.environ
     if isinstance(env, dict):
-        items = dict.items(env)
+        items = list(dict.items(env))
     elif type(env) is type(os.environ) or \
             type(env).__name__ == "_Environ":
         try:
-            items = env.items()
+            items = list(env.items())
         except Exception:  # noqa: BLE001 - unreadable env
-            return None
+            return None, True
     else:
-        return None
-    # Case-variant rows (modes8a, runner _env_lookup doctrine):
-    # Windows env names are case-insensitive and the .env loader
-    # normalizes case, so a lone lowercase spelling is the same
-    # var — but conflicting duplicates (GS_MT5_ALLOW_LIVE=1
-    # beside gs_mt5_allow_live=0) are ambiguous authority and
-    # read absent, so the caller's safest default stands.
-    values = []
+        return None, True
+    target = _fold_env_key(name)
+    values, respelled = [], []
     for key, val in items:
+        plain_val = str.__str__(val) \
+            if isinstance(val, str) else val
         if type(key) is str and key.upper() == name:
-            values.append(
-                str.__str__(val) if isinstance(val, str)
-                else val)
-    if not values:
-        return None
-    if any(v != values[0] for v in values[1:]):
-        return None
-    return values[0]
+            values.append(plain_val)
+        elif target and any(
+                variant in target
+                for variant in _fold_env_key(key)):
+            respelled.append(plain_val)
+    if values and any(v != values[0] for v in values[1:]):
+        return None, True
+    if respelled and (not values or any(
+            v != values[0] for v in respelled)):
+        return None, True
+    return (values[0] if values else None), False
+
+
+def _env_raw(name: str):
+    return _env_state(name)[0]
 
 
 def _autostart_opted_out() -> bool:
@@ -1276,9 +1347,11 @@ def _autostart_opted_out() -> bool:
     preflight PASSed autostart survival the owner had
     switched off.  Any false word opts out; junk/unset does
     not (self-install stays the default)."""
-    raw = _env_raw("GS_AUTOSTART_SELF_INSTALL")
-    return isinstance(raw, str) \
-        and _norm_env_word(raw) in _ENV_FALSE
+    raw, ambiguous = _env_state("GS_AUTOSTART_SELF_INSTALL")
+    # Ambiguous/respelled authority (config8a) opts out:
+    # an exact "1" beside a respelled "0" must not install.
+    return ambiguous or (isinstance(raw, str)
+                         and _norm_env_word(raw) in _ENV_FALSE)
 
 
 def _preflight_config_snapshot(cfg) -> dict:
@@ -1330,6 +1403,13 @@ def _env_float(name: str, default: float, lo: float, hi: float,
     raw = _env_raw(name)
     if not isinstance(raw, str) or not raw.strip():
         return default
+    # Oversized digit/exponent bomb (config8a): a 100k-digit
+    # spelling is degenerate config, not a number — default
+    # stands named, no startup sink.
+    if len(raw) > 128:
+        _log.warning("%s oversized (%d chars) — default %s "
+                     "stands", name, len(raw), default)
+        return default
     # ASCII decimal only (config5a+5c): float() also accepts
     # fullwidth digits (GS_RISK_PCT=<fullwidth 0.10> loosened
     # to the cap), underscores (0.0_2) and nan/inf words.
@@ -1355,7 +1435,8 @@ def _env_int(name: str, default: int, lo: int, hi: int) -> int:
     # "1_5" and "+15" spellings no operator typed (config5a;
     # config5c's ASCII rule, without its +spelling allowance).
     text = raw.strip()
-    val = int(text, 10) if _ENV_INT_RE.fullmatch(text) \
+    val = int(text, 10) if len(raw) <= 128 \
+        and _ENV_INT_RE.fullmatch(text) \
         and len(text.lstrip("-")) <= 18 else None
     if val is None or not lo <= val <= hi:
         _log.warning("%s=%r outside [%s, %s] — default %s stands",
@@ -1386,7 +1467,10 @@ def _valid_ladder_split(split) -> bool:
         # bool rungs and conversion failures refuse (config5c).
         if any(type(x) is bool for x in split):
             return False
-        vals = [_finite_float(x) for x in split]
+        # Decimal/Fraction/subclass dress at stored value
+        # (config8a): Decimal rungs read junk and the default
+        # split replaced the operator's tighter ladder.
+        vals = [_layer_num(x) for x in split]
         if any(v is None for v in vals):
             return False
     except (TypeError, ValueError, OverflowError):
@@ -1401,7 +1485,12 @@ def _valid_ladder_split(split) -> bool:
 
 def _ladder_split_from_env() -> tuple:
     raw = _env_raw("GS_LADDER_SPLIT") or ""
-    if not isinstance(raw, str) or not raw.strip():
+    if not isinstance(raw, str) or not raw.strip() \
+            or len(raw) > 1024:
+        if isinstance(raw, str) and len(raw) > 1024:
+            _log.warning("GS_LADDER_SPLIT oversized (%d chars) "
+                         "— default (0.5, 0.3, 0.2) stands",
+                         len(raw))
         return (0.5, 0.3, 0.2)
     parts = [x.strip() for x in raw.split(",") if x.strip()]
     if parts and all(re.fullmatch(
@@ -1436,6 +1525,10 @@ def _strict_env_json_object(raw, allowed_keys):
     def _constant(name):
         raise ValueError(f"non-JSON constant {name}")
 
+    if len(raw) > 16384:
+        # Oversized env JSON (config8a): degenerate, not a
+        # map — refuse whole, defaults stand named upstream.
+        raise ValueError(f"env JSON oversized ({len(raw)} chars)")
     parsed = json.loads(raw, object_pairs_hook=_pairs,
                         parse_constant=_constant)
     if duplicates:
@@ -2316,7 +2409,11 @@ class MT5RunnerConfig:
         log line; allow_live is literal-True only."""
         def _num(attr, default, lo, hi, *, lo_exclusive=False):
             val = getattr(self, attr)
-            f = _finite_float(val)  # huge int: no OverflowError
+            # Stored-value dress (config8a): Decimal/Fraction/
+            # subclass risk read junk and defaulted LOOSER
+            # (Decimal(0.001) -> 0.02).  _layer_num reads the
+            # stored number, never a lying __float__.
+            f = _layer_num(val)
             ok = (f is not None and f <= hi
                   and (f > lo if lo_exclusive else f >= lo))
             if not ok:
@@ -2328,17 +2425,16 @@ class MT5RunnerConfig:
 
         def _int(attr, default, lo, hi):
             val = getattr(self, attr)
-            # Exact int only (config5c): a lying int subclass
-            # (comparisons always True) carried max_positions=99
-            # past the owner cap; its stored value is never
-            # trusted either (config5a) — junk defaults, plain
-            # int stored back.  Numpy ints convert plain.
-            if type(val) is not int and type(val).__module__ \
-                    == "numpy" and type(val).__name__ in (
-                        "int8", "int16", "int32", "int64",
-                        "uint8", "uint16", "uint32", "uint64"):
-                val = int(val)
-            ok = type(val) is int and lo <= val <= hi
+            # Stored-value dress (config8a, superseding the
+            # config5a exact-int rule): a lying int subclass
+            # is judged by its STORED int (99 still defaults,
+            # 1 now honours instead of loosening to the cap),
+            # Decimal/Fraction/numpy integral likewise;
+            # non-integral junk defaults, plain int stored.
+            dress = _config_int_dress(val)
+            ok = dress is not None and lo <= dress <= hi
+            if ok:
+                val = dress
             if not ok:
                 _log.warning("config %s=%r invalid — default %s "
                              "stands", attr, val, default)
@@ -2360,12 +2456,15 @@ class MT5RunnerConfig:
             # paused=1 / startup_gate_enabled=0 used to read as
             # junk and default — the pause/gate the owner set
             # silently never landed.  Other ints stay junk.
-            # Exact str only: a lying subclass ("false" whose
-            # strip/lower say "true", config5a) defaults.
-            if type(val) is int and val in (0, 1):
-                setattr(self, attr, bool(val))
+            # Dress alike (config8a): Decimal(1)/numpy bool_/
+            # subclass stored 1 is the pause it spells; a str
+            # subclass is judged by its STORED word, never a
+            # lying strip/lower.
+            dress = _config_int_dress(val)
+            if dress in (0, 1):
+                setattr(self, attr, bool(dress))
                 return
-            if type(val) is str:
+            if isinstance(val, str):
                 low = _norm_env_word(val)
                 if low in _ENV_TRUE:
                     setattr(self, attr, True)
@@ -2406,20 +2505,27 @@ class MT5RunnerConfig:
                 return ()
             names = []
             for n in items:
-                if type(n) is not str:
+                if not isinstance(n, str) or len(n) > 128:
                     continue
-                text = n.strip()
+                text = str.__str__(n).strip()
                 if not text:
                     continue
                 # Respelled real name canonicalizes so the
                 # kill/scalp entry still binds (config5a:
-                # zero-width/fullwidth/homoglyph); anything
-                # else must match playbook-name shape or drop
-                # (config5c: control/oversized/UPPER junk
-                # matched nothing — kill switch never landed).
+                # zero-width/fullwidth/homoglyph; config8a:
+                # leet/separator via _kill_names, ambiguous
+                # squash kills/caps every candidate — for the
+                # execute roster only an unambiguous resolve
+                # may widen it); anything else must match
+                # playbook-name shape or drop (config5c).
                 canon = canonical_token(text)
                 if canon in ALL_PLAYBOOK_NAMES:
                     names.append(canon)
+                    continue
+                resolved = _kill_names(text)
+                if resolved and (attr != "execute_playbooks"
+                                 or len(resolved) == 1):
+                    names.extend(resolved)
                 elif re.fullmatch(r"[a-z][a-z0-9_]{0,63}", text):
                     names.append(text)
             return tuple(dict.fromkeys(names))
@@ -2634,7 +2740,7 @@ class MT5RunnerConfig:
             _token = ""
         self.dashboard_token = _token
         if self.monthly_target is not None:
-            _mt = _finite_float(self.monthly_target)
+            _mt = _layer_num(self.monthly_target)  # config8a dress
             if _mt is None or not 0 < _mt <= 1e12:
                 _log.warning("config monthly_target=%r invalid "
                              "— unset stands", self.monthly_target)
@@ -2662,7 +2768,7 @@ class MT5RunnerConfig:
         _sm_ok = bool(_sm_items)
         if _sm_ok:
             for _k, _v in _sm_items:
-                _f = _finite_float(_v)
+                _f = _layer_num(_v)  # config8a dress
                 if type(_k) is not str or _k not in \
                         DEFAULT_SESSION_MULTIPLIERS \
                         or _k in _sm_clean or _f is None \
@@ -2694,14 +2800,15 @@ class MT5RunnerConfig:
             _te_ok = bool(_te_items)
             if _te_ok:
                 for _k, _v in _te_items:
+                    _dress = _config_int_dress(_v)
                     if type(_k) is not str or not re.fullmatch(
                             r"[a-z][a-z0-9_]{0,63}", _k) \
                             or _k in _te_clean \
-                            or type(_v) is not int \
-                            or not 1 <= _v <= 10000:
+                            or _dress is None \
+                            or not 1 <= _dress <= 10000:
                         _te_ok = False
                         break
-                    _te_clean[_k] = _v
+                    _te_clean[_k] = _dress
             if not _te_ok:
                 _log.warning("config time_exit_bars=%r invalid — "
                              "defaults stand", self.time_exit_bars)
@@ -2753,7 +2860,7 @@ class MT5RunnerConfig:
             self.ladder_split = (0.5, 0.3, 0.2)
         else:
             self.ladder_split = tuple(
-                _finite_float(x) for x in _split_items)
+                _layer_num(x) for x in _split_items)
         if self.score_decay_floor is not None:
             _num("score_decay_floor", 60.0, 0.0, 100.0)
         # Core-path aliasing refuses named (config5c), optional
@@ -2809,7 +2916,14 @@ class MT5RunnerConfig:
                  "hot_scalp_multi_target_enabled"),
                 ("GS_H1_TRIGGER_HANDOFF",
                  "h1_trigger_handoff_enabled")):
-            raw = _env_raw(env_name)
+            raw, ambiguous = _env_state(env_name)
+            # Ambiguous/respelled authority (config8a)
+            # disables: a leet GS_H0T_SC4LP_L1V3=0 alone, or
+            # a respelled twin contradicting exact ON, kept
+            # the default-on sleeve live when ignored.
+            if ambiguous:
+                setattr(self, attr, False)
+                continue
             # Blank is unset (config6b, like every other env
             # parser): GS_HOT_SCALP_LIVE= in .env silently
             # disabled a default-on sleeve.  A set env can

@@ -171,7 +171,24 @@ _CONFUSABLES = str.maketrans({
     "\u0443": "y", "\u0456": "i", "\u0458": "j",
     "\u0455": "s", "\u04bb": "h", "\u03b1": "a",
     "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
-    "\u03bd": "v", "\u03ba": "k", "\u03b9": "i"})
+    "\u03bd": "v", "\u03ba": "k", "\u03b9": "i",
+    # config8a: further lookalikes (Latin alpha/schwa/open-o,
+    # dotless i, long s, Armenian) respelled a kill entry /
+    # safety key past the fold.
+    "\u0251": "a", "\u0259": "e", "\u0254": "o",
+    "\u0131": "i", "\u017f": "s", "\u0561": "a",
+    "\u0565": "e", "\u0585": "o", "\u0578": "n",
+    "\u057d": "u", "\u0442": "t", "\u043d": "h",
+    "\u043a": "k", "\u043c": "m", "\u0432": "b",
+    "\u0454": "e", "\u03b5": "e", "\u03c5": "u"})
+#: Leet digit->letter fold (config8a): ``p4us3d`` /
+#: ``k1ll_5w1tch`` / ``5w33p_r3v3r54l`` are the safety key /
+#: kill entry they respell.  Applied as an ADDITIONAL squash
+#: variant only — playbook names carry real digits (qm_m1),
+#: so the plain squash keeps its pinned meaning.
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e",
+                       "4": "a", "5": "s", "7": "t",
+                       "8": "b"})
 _INVISIBLE = dict.fromkeys(
     map(ord, "\u200b\u200c\u200d\ufeff\u00ad\u2060"), None)
 # perf17c: ASCII control chars are the only Mn/Me/Cf/Cc/Cs
@@ -305,6 +322,23 @@ def _squash(text: str) -> str:
     return _squash_canon(canonical_token(text))
 
 
+def _leet_variants(canon: str) -> tuple[str, ...]:
+    """Leet-folded squashes (config8a): digits read as the
+    letters they impersonate — ``p4us3d`` -> ``paused``,
+    ``411ow_1iv3`` -> ``allowlive``.  Computed from the
+    canon BEFORE _squash_canon strips digit affixes (a
+    leading/trailing leet digit is a letter, not an affix).
+    ``1`` impersonates both i (k1ll) and l (m4x_14y3rs), so
+    both readings are variants; matching either is the
+    fail-closed side."""
+    sep = re.sub(r"[._\- \t]+", "", canon)
+    folded = sep.translate(_LEET)
+    if "1" not in sep:
+        return (folded,)
+    return (folded, sep.translate(
+        {**_LEET, ord("1"): "l"}))
+
+
 def _edit_distance(a: str, b: str, cap: int) -> int:
     """Damerau (optimal string alignment) distance, early-out
     above ``cap``: an adjacent transposition (``pausde``) is
@@ -353,10 +387,17 @@ _FOREIGN_STATE_SQUASH = frozenset(
 _SAFE_MODE_WORDS = frozenset(
     {"demo", "paper", "test", "testing", "sandbox",
      "simulation", "simulated"})
+_SYNONYM_SQUASH = frozenset(
+    _HALT_SQUASH | _AUTHORITY_ASSERT_SQUASH
+    | _SAFE_ASSERT_SQUASH | _MODE_VALUE_SQUASH
+    | _MODE_BOOL_SQUASH | _MODE_LIVE_SQUASH
+    | {_squash("trade_mode"), _squash("halted"),
+       _squash("consecutive_losses")})
 _NEAR_BY_LEN: dict[int, list] = {}
 for _target, _cap in _NEAR_TARGETS:
     _NEAR_BY_LEN.setdefault(len(_target), []).append(
         (_target, _cap))
+_NEAR_TARGET_SET = frozenset(t for t, _c in _NEAR_TARGETS)
 
 
 def _near_miss(canon: str) -> bool:
@@ -367,7 +408,15 @@ def _near_miss(canon: str) -> bool:
     key fails closed; honest unknowns (``fixed_lots``,
     ``unknown_session``) stay inert (config6a)."""
     squashed = _squash(canon)
-    for length in range(len(squashed) - 2, len(squashed) + 3):
+    # Leet reading too (config8a): p4us3d is two edits from
+    # paused — outside the cap-1 net — but zero from its
+    # leet fold.  Exact leet match only: edit-distance over
+    # every leet variant made a 15k-key file an 88s sink.
+    if any(variant in _NEAR_TARGET_SET
+           for variant in _leet_variants(canon)):
+        return True
+    for length in range(len(squashed) - 2,
+                        len(squashed) + 3):
         for target, cap in _NEAR_BY_LEN.get(length, ()):
             if squashed == target:
                 return True
@@ -418,6 +467,15 @@ _KILL_BY_SQUASH: dict[str, tuple[str, ...]] = {}
 for _name in ALL_PLAYBOOK_NAMES:
     _KILL_BY_SQUASH[_squash(_name)] = (
         *_KILL_BY_SQUASH.get(_squash(_name), ()), _name)
+# Leet-squash kill index (config8a): a leet kill entry
+# (5w33p_r3v3r54l) kills the playbook it respells; an
+# ambiguous leet squash kills every candidate, as plain.
+_KILL_BY_LEET: dict[str, tuple[str, ...]] = {}
+for _name in ALL_PLAYBOOK_NAMES:
+    for _variant in _leet_variants(_name):
+        if _name not in _KILL_BY_LEET.get(_variant, ()):
+            _KILL_BY_LEET[_variant] = (
+                *_KILL_BY_LEET.get(_variant, ()), _name)
 
 
 def _kill_names(entry) -> tuple[str, ...]:
@@ -430,12 +488,31 @@ def _kill_names(entry) -> tuple[str, ...]:
     canon = canonical_token(entry)
     if canon in ALL_PLAYBOOK_NAMES:
         return (canon,)
-    return _KILL_BY_SQUASH.get(_squash(canon), ())
+    squashed = _squash(canon)
+    plain = _KILL_BY_SQUASH.get(squashed, ())
+    if plain:
+        return plain
+    for variant in _leet_variants(canon):
+        leet = _KILL_BY_LEET.get(variant, ())
+        if leet:
+            return leet
+    return ()
 
 
-def _safety_bad(squashed: str, value) -> bool:
+def _safety_bad(canon: str, value) -> bool:
     """Halt/authority/secret synonym with an unsafe (or
-    unreadable) value; the safe assertion stays inert."""
+    unreadable) value; the safe assertion stays inert.
+    Leet dress judged alike (config8a): k1ll_5w1tch:true
+    pauses, k1ll_5w1tch:false stays inert."""
+    squashed = _squash_canon(canon)
+    if _safety_bad_plain(squashed, value):
+        return True
+    return any(_safety_bad_plain(variant, value)
+               for variant in _leet_variants(canon)
+               if variant != squashed)
+
+
+def _safety_bad_plain(squashed: str, value) -> bool:
     if squashed in _SECRET_SQUASH or squashed in _IDENTITY_SQUASH:
         return True
     if squashed in _HALT_SQUASH \
@@ -483,7 +560,7 @@ def _bad_keys(values) -> list[str]:
         return []
     bad: list[str] = []
     seen_bad: set[str] = set()
-    near_cache: dict[str, bool] = {}
+    near_cache: dict = {}
 
     def add(name: str) -> None:
         if name not in seen_bad and len(bad) < 50:
@@ -498,18 +575,12 @@ def _bad_keys(values) -> list[str]:
         # _squash(text) is _squash_canon(canonical_token(text))
         # by definition — reuse the canon just computed.
         squashed = _squash_canon(canon)
-        if _safety_bad(squashed, value):
+        if _safety_bad(canon, value):
             return True
-        if squashed in _HALT_SQUASH \
-                or squashed in _AUTHORITY_ASSERT_SQUASH \
-                or squashed in _SAFE_ASSERT_SQUASH \
-                or squashed in _MODE_VALUE_SQUASH \
-                or squashed in _MODE_BOOL_SQUASH \
-                or squashed in _MODE_LIVE_SQUASH \
-                or squashed in (_squash("trade_mode"),
-                                _squash("halted"),
-                                _squash("consecutive_losses")):
-            return False  # exact synonym, safe assertion
+        if squashed in _SYNONYM_SQUASH or any(
+                variant in _SYNONYM_SQUASH
+                for variant in _leet_variants(canon)):
+            return False  # exact/leet synonym, safe assertion
         if type(key) is not str:
             return True  # subclass key dress (lying hash/eq)
         if nested:
@@ -524,9 +595,12 @@ def _bad_keys(values) -> list[str]:
             return True
         if canon in KNOWN_KEYS and not nested:
             return False
-        if squashed not in near_cache:
-            near_cache[squashed] = _near_miss(squashed)
-        return near_cache[squashed]
+        # Cache key carries the leet reading (config8a):
+        # squashed alone collides 411ow1iv3 with ow1iv.
+        cache_key = (squashed, _leet_variants(canon))
+        if cache_key not in near_cache:
+            near_cache[cache_key] = _near_miss(canon)
+        return near_cache[cache_key]
 
     # Iterative walk: depth/node bounded, cycle-safe.  A
     # container past the depth cap is itself a bad shape.

@@ -129,6 +129,42 @@ def _stored_env(env=None) -> dict:
     return {}
 
 
+_ENV_KEY_LEET = {"0": "o", "1": "i", "3": "e", "4": "a",
+                 "5": "s", "7": "t", "8": "b"}
+_ENV_LEET_I = str.maketrans(_ENV_KEY_LEET)
+_ENV_LEET_L = str.maketrans({**_ENV_KEY_LEET, "1": "l"})
+_ENV_KEY_DROP = dict.fromkeys(
+    map(ord, "_-. \t" + "".join(
+        chr(c) for c in range(32)) + "\x7f"), None)
+
+
+def _fold_env_key(key) -> tuple:
+    """Respelling-insensitive env-name folds (config8a):
+    leet/homoglyph/fullwidth/zero-width/control/separator/
+    bytes/subclass dress folds to the var it respells;
+    ``1`` reads as both i and l.  () = not a name."""
+    if isinstance(key, (bytes, bytearray)):
+        try:
+            text = bytes(key).decode("utf-8", "strict")
+        except (UnicodeDecodeError, ValueError):
+            return ()
+    elif isinstance(key, str):
+        text = str.__str__(key)
+    else:
+        return ()
+    if not text.isascii():
+        text = unicodedata.normalize("NFKD", text).lower()
+        text = "".join(
+            _CONFUSABLES.get(c, c) for c in text
+            if unicodedata.category(c)
+            not in ("Cf", "Cc", "Cs", "Mn", "Me"))
+    folded = text.lower().translate(_ENV_KEY_DROP)
+    variants = [folded.translate(_ENV_LEET_I)]
+    if "1" in folded:
+        variants.append(folded.translate(_ENV_LEET_L))
+    return tuple(dict.fromkeys(variants))
+
+
 def _env_lookup(snapshot: dict, name: str):
     """(value, ambiguous) for name in a stored snapshot.
 
@@ -136,16 +172,27 @@ def _env_lookup(snapshot: dict, name: str):
     gs_hierarchy_required is the same var, not an absent gate.
     Case-variant duplicates with DIFFERENT values are ambiguous
     authority — the caller keeps its safest side, never a
-    silent pick of whichever spelling sorted first."""
-    values = []
+    silent pick of whichever spelling sorted first.
+    Config8a: a RESPELLED twin (leet/homoglyph/separator/
+    bytes/lying-hash key) contradicting the exact var, or
+    standing alone, is ambiguous alike — ignoring it let
+    GS_AUTO_EXECUTE=1 win over its homoglyph =0 twin.  An
+    agreeing respelled twin is harmless."""
+    target = _fold_env_key(name)
+    values, respelled = [], []
     for key, val in snapshot.items():
         if type(key) is str and key.upper() == name:
             values.append(val)
-    if not values:
-        return None, False
-    if any(v != values[0] for v in values[1:]):
+        elif target and any(
+                variant in target
+                for variant in _fold_env_key(key)):
+            respelled.append(val)
+    if values and any(v != values[0] for v in values[1:]):
         return None, True
-    return values[0], False
+    if respelled and (not values or any(
+            v != values[0] for v in respelled)):
+        return None, True
+    return (values[0] if values else None), False
 
 
 def _env_bool_value(raw, default: bool) -> bool:
@@ -724,9 +771,15 @@ class RunnerConfig:
             if type(_val) is bool:
                 continue
             # Int-spelled bools mean themselves (config5c):
-            # hierarchy_required=1 left the gate OFF.
-            if type(_val) is int and _val in (0, 1):
-                setattr(self, _attr, bool(_val))
+            # hierarchy_required=1 left the gate OFF.  Dress
+            # alike (config8a): Decimal(1)/Fraction/numpy
+            # bool_ gate-ON read junk and stayed OFF.
+            if isinstance(_val, np.bool_):
+                setattr(self, _attr, bool(_val.item()))
+                continue
+            _dress = _finite_float(_val)
+            if _dress in (0.0, 1.0):
+                setattr(self, _attr, bool(_dress))
                 continue
             _low = _norm_word(_val)
             if _low in ("1", "true", "yes", "on"):
@@ -909,6 +962,18 @@ class RunnerConfig:
             if type(raw) is str and raw.strip() \
                     and _norm_word(raw.strip()) not in \
                     _ENV_TRUE_WORDS + _ENV_FALSE_WORDS:
+                # Leet bool spelling (config8a): "tru3" for
+                # the hierarchy gate read junk and the gate
+                # stayed OFF; honouring leet would arm
+                # auto-execute by respelling.  Safest side.
+                _leet = _norm_word(raw.strip()).translate(
+                    _ENV_LEET_I)
+                if _leet in _ENV_TRUE_WORDS + _ENV_FALSE_WORDS:
+                    print(f"RunnerConfig: {name}={raw!r} is a "
+                          f"respelled boolean — safest "
+                          f"{default if safest is None else safest} "
+                          f"stands", flush=True)
+                    return default if safest is None else safest
                 print(f"RunnerConfig: {name}={raw!r} is not a "
                       f"boolean — default {default} stands",
                       flush=True)
@@ -917,7 +982,9 @@ class RunnerConfig:
         def _env_float(name, default):
             raw, ambiguous = _env_lookup(snapshot, name)
             if ambiguous or type(raw) is not str \
-                    or not raw.strip():
+                    or not raw.strip() or len(raw) > 128:
+                # Oversized digit bomb (config8a): degenerate,
+                # default stands, no startup sink.
                 return default
             # ASCII decimal only (config5c underscore/unicode/
             # nan spellings); validate() names the fallback.

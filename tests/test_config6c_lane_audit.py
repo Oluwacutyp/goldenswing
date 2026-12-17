@@ -326,6 +326,7 @@ def test_email_user_read_once_from_lying_environ(monkeypatch,
     monkeypatch.setattr(os, "environ", Flip({
         "GS_SMTP_HOST": "smtp.example.com",
         "GS_ALERT_EMAIL_TO": "o@example.com",
+        "GS_SMTP_USER": "user",
         "GS_ALERT_OUTBOX": str(tmp_path)}))
     assert EmailSender().user == "user"
 

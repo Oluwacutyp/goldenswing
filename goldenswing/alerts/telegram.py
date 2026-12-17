@@ -1330,8 +1330,18 @@ class TelegramSender:
         # Only None means "from env".  An explicit junk/blank
         # token is an explicit unconfigure — it once silently
         # fell back to the env token and sent live anyway.
+        # config8b: env authority reads stored rows once (see
+        # outbox._stored_env) — a lying environ get() armed
+        # this sender LIVE to an attacker token/chat, and
+        # case-variant duplicates silently picked a side.
+        _env = outbox._stored_env()
         if bot_token is None:
-            _raw_token = os.environ.get("GS_TELEGRAM_BOT_TOKEN")
+            _raw_token, _amb, _present = outbox._env_authority(
+                "GS_TELEGRAM_BOT_TOKEN", _env)
+            if _amb:
+                # Ambiguous authority is configured-but-invalid:
+                # no token, and no skill-transport reroute.
+                _raw_token = object()
             self.bot_token = _valid_token(_raw_token)
         else:
             # Explicit junk (including path-injection shapes) is
@@ -1347,8 +1357,13 @@ class TelegramSender:
         self._token_blocked = self.bot_token is None and (
             _raw_text is None and _raw_token is not None
             or bool(_raw_text and _raw_text.strip()))
-        _chat = chat_id if chat_id is not None else os.environ.get(
-            "GS_TELEGRAM_CHAT_ID")
+        if chat_id is not None:
+            _chat = chat_id
+        else:
+            _chat, _amb, _present = outbox._env_authority(
+                "GS_TELEGRAM_CHAT_ID", _env)
+            if _amb:
+                _chat = None
         # A junk chat id ("None", True, 111.0) is unconfigured —
         # sends fall to outbox instead of addressing a fake chat.
         from .commands import _valid_tg_id
@@ -1357,8 +1372,12 @@ class TelegramSender:
         # they receive every alert and signal; command authority
         # stays owner-gated (alerts/commands.py untouched), and
         # their copies carry no Execute/Paper/Skip keyboard.
-        _extra = os.environ.get("GS_TELEGRAM_ALERT_CHAT_IDS",
-                                "8858363750")
+        _extra, _amb, _present = outbox._env_authority(
+            "GS_TELEGRAM_ALERT_CHAT_IDS", _env)
+        if _amb:
+            _extra = ""        # ambiguous: no extra recipients
+        elif not _present:
+            _extra = "8858363750"
         from .commands import _parse_recipient_ids
         # Deduped, order preserved, comma/semicolon/space
         # separators, negative group ids refused (see

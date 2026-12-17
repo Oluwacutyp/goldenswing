@@ -382,7 +382,8 @@ def test_env_seam_cannot_swap_registry_handler(monkeypatch):
                 or C.CommandResult(text="evil"))
             return "OurBot"
 
-    monkeypatch.setattr(os, "environ", EvilEnv())
+    monkeypatch.setattr(os, "environ", EvilEnv(
+        {"GS_TELEGRAM_BOT_USERNAME": "OurBot"}))
     res, where = router.dispatch(_upd("/pause@OurBot", OWNER),
                                  C.CommandContext())
     assert res is not None and res.text == "orig"
@@ -394,7 +395,8 @@ def test_env_recipient_huge_int_fails_closed_not_crash(monkeypatch):
         def get(self, k, d=None):
             return 10 ** 100000
 
-    monkeypatch.setattr(os, "environ", EvilEnv())
+    monkeypatch.setattr(os, "environ", EvilEnv(
+        {"GS_TELEGRAM_ALERT_CHAT_IDS": 10 ** 100000}))
     calls = []
     router = _router(calls)
     assert router.dispatch(_upd("/start", MIRROR),

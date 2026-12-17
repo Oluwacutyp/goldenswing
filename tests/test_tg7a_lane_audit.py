@@ -270,7 +270,9 @@ def test_env_raising_fails_closed_not_crash(monkeypatch):
         def get(self, k, d=None):
             raise RuntimeError("env boom")
 
-    monkeypatch.setattr(os, "environ", RaisingEnv())
+    monkeypatch.setattr(os, "environ", RaisingEnv({
+        "GS_TELEGRAM_ALERT_CHAT_IDS": "",
+        "GS_TELEGRAM_BOT_USERNAME": ""}))
     calls = []
     router = _router(calls)
     assert router.dispatch(_upd("/start", MIRROR),

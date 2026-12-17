@@ -352,6 +352,30 @@ def _arg_norm(arg) -> str:
                    not in ("Cf", "Mn"))
     return text.casefold()
 
+def _argv_arms_live(argv) -> bool:
+    """Any --allow-live respelling in argv (config8c)."""
+    return any(
+        type(a) is str and re.sub(
+            r"[^a-z0-9]+", "",
+            _arg_norm(a.split("=", 1)[0].lstrip("-")))
+        == "allowlive" for a in argv)
+
+
+def _argv_references_run_mt5(argv) -> bool:
+    """argv names the GS engine script, any path/quoting
+    spelling (config8c: the allow-live guard was name-gated,
+    so a Devon tick pointing at run_mt5.py --allow-live
+    spawned live under the wrong system's name)."""
+    for a in argv:
+        if type(a) is not str:
+            continue
+        for part in re.split(r"[\\/]+", a.strip("\"' ")):
+            stem = re.sub(r"[^a-z0-9]+", "", _arg_norm(part))
+            if stem in ("runmt5", "runmt5py"):
+                return True
+    return False
+
+
 
 def _is_fate_arg(arg, *, engine: bool = False) -> bool:
     """A help/version (and for GS engine-child) flag in any
@@ -1274,6 +1298,56 @@ def _save_starts(state: Path, starts: list[float]) -> bool:
                 tmp.unlink(missing_ok=True)
 
 
+#: Vars that must never ride an autostart spawn (config8c):
+#: live authority, internal fate keys, and code-injection
+#: vars whose directory would shadow stdlib in the child.
+_SPAWN_STRIP_ENV = frozenset({
+    "gs_mt5_allow_live", "gs_auto_execute",
+    "gs_mt5_detached", "gs_mt5_supervisor_pid",
+    "pythonpath", "pythonhome", "pythonstartup",
+    "pythonexecutable", "pythonbreakpoint", "pythoninspect",
+    "ld_preload", "ld_library_path", "ld_audit",
+    "dyld_insert_libraries", "dyld_library_path",
+    "dyld_framework_path", "node_options", "rubyopt",
+    "perl5opt", "java_tool_options", "_java_options",
+})
+
+
+def _spawn_env() -> dict:
+    """Autostart child env from stored rows only (config8c):
+    exact-name popping left case/respelled authority variants
+    (the Windows environ resolves them as the same var),
+    internal fate keys and code-injection vars riding into
+    the spawned supervisor; a lying environ mapping invented
+    rows through dict(os.environ).  Conflicting duplicates of
+    one var are ambiguous — neither side is picked."""
+    rows = lib._stored_env() or {}
+    groups: dict[str, list] = {}
+    for key, val in rows.items():
+        if type(key) is not str or type(val) is not str \
+                or not key or "=" in key or "\x00" in key \
+                or "\x00" in val:
+            continue
+        canon = _arg_norm(key).strip()
+        if canon in _SPAWN_STRIP_ENV:
+            continue
+        if canon.startswith(("gs_", "mt5_")) \
+                and key.upper() != canon.upper():
+            continue  # respelled authority is not authority
+        groups.setdefault(canon, []).append((key, val))
+    env = {}
+    for canon, items in groups.items():
+        if len({val for _k, val in items}) > 1:
+            continue
+        exact = [kv for kv in items
+                 if kv[0].upper() == canon.upper()]
+        key, val = exact[0] if exact else items[0]
+        env[key] = val
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8:replace"
+    return env
+
+
 def spawn_detached(argv: list[str], cwd: Path,
                    log_path: Path) -> int:
     if type(argv) not in (list, tuple) or not argv \
@@ -1288,15 +1362,7 @@ def spawn_detached(argv: list[str], cwd: Path,
     if type(log_path) is not str and type(log_path) not in (
             Path, PosixPath, WindowsPath):
         raise ValueError(f"unreadable log path: {log_path!r:.80}")
-    env = dict(os.environ)
-    # Autostart is demo-only: a live-arming variable in the
-    # watchdog task's own environment must never ride into the
-    # spawned supervisor (defense in depth beside the argv
-    # --allow-live refusal and main's --no-allow-live).
-    env.pop("GS_MT5_ALLOW_LIVE", None)
-    env.pop("GS_AUTO_EXECUTE", None)
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8:replace"
+    env = _spawn_env()
     kwargs: dict = {"cwd": str(cwd), "env": env}
     if os.name == "nt":
         kwargs["creationflags"] = (
@@ -1426,12 +1492,11 @@ def check_and_start(name: str, alive, argv: list[str],
             lib.journal(journal_dir,
                         f"{name}: alive — {evidence or 'liveness confirmed'}")
             return "alive"
-        if re.sub(r"[^a-z0-9]+", "", _arg_norm(name)) \
-                == "goldenswing" and type(argv) in (list, tuple) \
-                and any(type(a) is str and re.sub(
-                    r"[^a-z0-9]+", "",
-                    _arg_norm(a.split("=", 1)[0].lstrip("-")))
-                    == "allowlive" for a in argv):
+        if type(argv) in (list, tuple) \
+                and _argv_arms_live(argv) and (
+                    re.sub(r"[^a-z0-9]+", "", _arg_norm(name))
+                    == "goldenswing"
+                    or _argv_references_run_mt5(argv)):
             # Defense in depth (modes8c): even a hand-built
             # watchdog argv may not arm live — autostart is
             # demo-only, whatever the environment claims.
@@ -1645,7 +1710,23 @@ def main(argv: list[str] | None = None) -> int:
             repo, journal_dir)
     else:
         d = lib.devon_dir()
-        cmd = os.environ.get("GS_DEVON_START_CMD", "").strip()
+        # Stored rows only (config8c): a lying environ get()
+        # invented a start command; an oversized/control-char
+        # command is not the argv the owner wrote either.
+        _raw_cmd, _cmd_amb = lib._env_lookup(
+            lib._stored_env(), "GS_DEVON_START_CMD")
+        cmd = ("" if _cmd_amb or type(_raw_cmd) is not str
+               else _raw_cmd.strip())
+        if cmd and (len(cmd) > 8192 or any(
+                unicodedata.category(c) in ("Cc", "Cf")
+                for c in cmd)):
+            lib.journal(
+                journal_dir,
+                "Devon: GS_DEVON_START_CMD is oversized or "
+                f"carries control characters ({len(cmd)} "
+                "chars) — falling back to default start "
+                "command")
+            cmd = ""
         start = []
         if cmd:
             import shlex

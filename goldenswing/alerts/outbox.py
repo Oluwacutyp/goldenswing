@@ -22,6 +22,7 @@ import numbers
 import os
 import tempfile
 import threading
+import unicodedata
 from pathlib import Path, PosixPath, WindowsPath
 
 from .model import (
@@ -60,16 +61,97 @@ def _safe(obj, name, default=None):
         return default
 
 
+#: The real environ type, captured before any seam can swap
+#: ``os.environ`` for a mapping whose get() invents authority.
+_ENVIRON_TYPE = type(os.environ)
+_MAX_ENV_ROWS = 16384
+
+
+def _stored_env() -> dict | None:
+    """One snapshot of the STORED environ rows (config8b),
+    or None when the environ shape is unreadable.
+
+    The alerts surface read its authority config (bot token,
+    owner chat, SMTP host/recipient/password, outbox, bot
+    username, alert recipients) through raw ``os.environ.get``
+    long after config6b/7b moved the runner to stored rows: a
+    lying/flipping get() armed Telegram LIVE to an attacker
+    token/chat and email LIVE to an attacker host, and a
+    raising get() crashed construction.  Stored rows are the
+    truth; the get() seam is never invoked.  The real
+    os.environ reads through items(); any other mapping shape
+    is unreadable (None — callers fail closed, which is not
+    the same as an honestly absent var), never a crash."""
+    env = os.environ
+    try:
+        if isinstance(env, dict):
+            if dict.__len__(env) > _MAX_ENV_ROWS:
+                return None
+            return dict(dict.items(env))
+        if type(env) is _ENVIRON_TYPE:
+            rows = dict(env.items())
+            return rows if len(rows) <= _MAX_ENV_ROWS else None
+    except Exception:  # noqa: BLE001 — unreadable env
+        return None
+    return None
+
+
+def _same_env_value(a, b) -> bool:
+    """Duplicate values agree, judged on stored text/scalars —
+    never an evil ``__eq__`` claiming two authorities are one."""
+    if isinstance(a, str) and isinstance(b, str):
+        return exact_str(a) == exact_str(b)
+    if type(a) in (int, float, bool, bytes, type(None)) \
+            and type(a) is type(b):
+        return a == b
+    return a is b
+
+
+_SNAPSHOT_UNSET = object()
+
+
+def _env_authority(name: str, snapshot=_SNAPSHOT_UNSET):
+    """``(value, ambiguous, present)`` for an authority var.
+
+    Windows env names are case-insensitive (config7b): a lone
+    lowercase spelling is the same var, and case-variant
+    duplicates with DIFFERENT values are ambiguous authority —
+    the caller fails closed, never a silent pick of the
+    exact-case side.  Keys must be exact ASCII str: a
+    homoglyph / zero-width / padded key names nobody, and a
+    dotless-ı key whose upper() folds to the var name is a
+    respelling, not the var."""
+    rows = _stored_env() if snapshot is _SNAPSHOT_UNSET \
+        else snapshot
+    if rows is None:
+        return None, True, False   # unreadable: fail closed
+    values = [val for key, val in rows.items()
+              if type(key) is str and len(key) == len(name)
+              and key.isascii() and key.upper() == name]
+    if not values:
+        return None, False, False
+    if any(not _same_env_value(values[0], v) for v in values[1:]):
+        return None, True, True
+    return values[0], False, True
+
+
 def _usable_path(value) -> Path | None:
     # Exact Path only (tg6a): a Path subclass whose __str__/
     # __fspath__ claim a clean directory while its stored parts
     # join elsewhere is not a path this writer can confine.
+    # config8b: control/bidi/format chars name a ghost
+    # directory (``/tmp/<RLO>evil``) — refused, not created.
     if type(value) in (Path, PosixPath, WindowsPath):
         text = str(value)
-        return value if text.strip() and "\x00" not in text else None
-    text = exact_str(value)
-    if text is not None and text.strip() and "\x00" not in text:
-        return Path(text.strip())
+    else:
+        text = exact_str(value)
+        if text is not None:
+            text = text.strip()
+    if text and text.strip() and not any(
+            unicodedata.category(c) in ("Cc", "Cf") for c in text):
+        return Path(text.strip()) \
+            if type(value) not in (Path, PosixPath, WindowsPath) \
+            else value
     return None
 
 
@@ -77,11 +159,13 @@ def resolve_outbox(explicit: str | Path | None = None) -> Path:
     """Explicit path, else ``GS_ALERT_OUTBOX``, else the default.
     Junk (non-path types, blank, NUL) falls back down the chain —
     a blank env var is not a path either (``Path("   ")`` once wrote
-    alerts into a directory literally named spaces)."""
+    alerts into a directory literally named spaces).  Ambiguous
+    case-variant duplicates fail closed to the default."""
     usable = _usable_path(explicit)
     if usable is not None:
         return usable
-    usable = _usable_path(os.environ.get("GS_ALERT_OUTBOX"))
+    value, ambiguous, _present = _env_authority("GS_ALERT_OUTBOX")
+    usable = None if ambiguous else _usable_path(value)
     return usable if usable is not None else DEFAULT_OUTBOX
 
 

@@ -15,10 +15,10 @@ from __future__ import annotations
 
 import base64
 import ipaddress
-import os
 import re
 import smtplib
 import ssl
+import unicodedata
 import urllib.parse
 from email.message import EmailMessage
 from pathlib import Path
@@ -160,10 +160,59 @@ def _valid_user(value) -> str | None:
 
 def _clean_password(value) -> str | None:
     password = exact_str(value)
-    if not password or not password.strip() or any(
-            ord(c) < 32 or ord(c) == 127 for c in password):
+    # config8b: a huge or bidi/format-carrying password is
+    # junk config, not a credential — it rode the login whole
+    # and made every redaction scan carry it.
+    if not password or not password.strip() \
+            or len(password) > 1024 or any(
+                unicodedata.category(c) in ("Cc", "Cf")
+                for c in password):
         return None
     return password
+
+
+_ROT13 = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+    "NOPQRSTUVWXYZABCDEFGHIJKLMnopqrstuvwxyzabcdefghijklm")
+
+
+def _redact_password(text: str, password: str) -> str:
+    """Password redacted in every respelling a reader can
+    decode (config8b): literal, reversed, rot13, base64
+    std/urlsafe padded+unpadded, base32/85, ascii85, hex,
+    percent-every-char, HTML entities, fullwidth, and
+    punctuation-threaded — an auth exception / alert body
+    echoing any of these leaked the credential past the
+    literal-only redaction."""
+    if not password:
+        return text
+    raw = password.encode("utf-8", "replace")
+    variants = {password, password[::-1],
+                password.translate(_ROT13), raw.hex(),
+                raw.hex().upper(),
+                "".join(f"%{ord(c):02X}" for c in password),
+                "".join(f"%{ord(c):02x}" for c in password),
+                "".join(f"&#{ord(c)};" for c in password),
+                "".join(f"&#x{ord(c):x};" for c in password),
+                "".join(chr(ord(c) + 0xFEE0)
+                        if 33 <= ord(c) <= 126 else c
+                        for c in password)}
+    for blob in (base64.b64encode(raw),
+                 base64.urlsafe_b64encode(raw),
+                 base64.b32encode(raw), base64.b85encode(raw),
+                 base64.a85encode(raw)):
+        encoded = blob.decode("ascii")
+        variants.add(encoded)
+        variants.add(encoded.rstrip("="))
+    out = text
+    for variant in variants:
+        if len(variant) >= 4:
+            out = out.replace(variant, "<redacted>")
+    if 4 <= len(password) <= 256:
+        sep = r"[\s.\-_/\\|·•]{0,3}"
+        out = re.sub(sep.join(re.escape(c) for c in password),
+                     "<redacted>", out)
+    return out
 
 
 _SECRET_SHAPE_RE = re.compile(
@@ -188,14 +237,25 @@ class EmailSender:
                  recipient: str | None = None,
                  outbox_dir: str | Path | None = None,
                  timeout: float = 30.0):
+        # config8b: env authority reads stored rows once (see
+        # outbox._stored_env) — a lying environ get() armed
+        # this sender LIVE to an attacker host/recipient with
+        # the stored password riding along; ambiguous
+        # case-variant duplicates fail closed per var.
+        _env = outbox._stored_env()
+
+        def _from_env(name):
+            value, ambiguous, _present = outbox._env_authority(
+                name, _env)
+            return None if ambiguous else value
+
         self.host = _valid_host(
-            host if host is not None
-            else os.environ.get("GS_SMTP_HOST"))
+            host if host is not None else _from_env("GS_SMTP_HOST"))
         # Config lane: a bad GS_SMTP_PORT falls back to 587,
         # never crashes sender construction.  Bool is not
         # port 1 and 587.9 is not a port.
-        _raw_port = port if port is not None else os.environ.get(
-            "GS_SMTP_PORT", "587")
+        _raw_port = port if port is not None else _from_env(
+            "GS_SMTP_PORT")
         # config6c: canonical ASCII digits only — int() also
         # reads "+465", "4_65" and Arabic-Indic digits, so a
         # junk spelling silently chose the implicit-SSL port.
@@ -207,18 +267,18 @@ class EmailSender:
         else:
             _port = exact_int(_raw_port) or 0
         self.port = _port if 1 <= _port <= 65535 else 587
-        _raw_user = user if user is not None else os.environ.get(
+        _raw_user = user if user is not None else _from_env(
             "GS_SMTP_USER")
         # A login name may be a bare username or an address;
         # either way it is one canonical token, never a
         # header/routing shape (config7c, _valid_user).
         self.user = _valid_user(_raw_user)
         _raw_password = password if password is not None else \
-            os.environ.get("GS_SMTP_PASSWORD")
+            _from_env("GS_SMTP_PASSWORD")
         self.password = _clean_password(_raw_password)
         self.recipient = _valid_address(
             recipient if recipient is not None
-            else os.environ.get("GS_ALERT_EMAIL_TO"))
+            else _from_env("GS_ALERT_EMAIL_TO"))
         self.outbox_dir = outbox.resolve_outbox(outbox_dir)
         _timeout = finite_number(timeout)
         self.timeout = _timeout if _timeout is not None \
@@ -267,7 +327,7 @@ class EmailSender:
             if _password is not None else \
             exact_str(_safe(self, "password"))
         if password:
-            out = out.replace(password, "<redacted>")
+            out = _redact_password(out, password)
             # config6c: an SMTP auth exception echoing the
             # AUTH PLAIN/LOGIN blob leaked the password
             # base64'd past the literal redaction.
@@ -386,9 +446,8 @@ class EmailSender:
         # password was emailed verbatim).
         _password = config["password"]
         if _password:
-            instrument = instrument.replace(
-                _password, "<redacted>")
-            mode = mode.replace(_password, "<redacted>")
+            instrument = _redact_password(instrument, _password)
+            mode = _redact_password(mode, _password)
         instrument = _redact_secret_shapes(instrument)
         mode = _redact_secret_shapes(mode)
         text = exact_str(_safe(alert, "text"))
@@ -403,7 +462,7 @@ class EmailSender:
         msg["To"] = config["recipient"] or ""
         _body = clean_multiline_text(text)
         if _password:
-            _body = _body.replace(_password, "<redacted>")
+            _body = _redact_password(_body, _password)
         msg.set_content(_redact_secret_shapes(_body))
         chart = _safe(alert, "chart_png", b"")
         if chart:

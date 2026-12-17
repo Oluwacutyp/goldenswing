@@ -960,14 +960,19 @@ def effective_owner_gate(owner_chat_id: str | int | None = None,
 
 def _alert_recipient_ids() -> set[str]:
     """Extra alert/signal recipient ids (same source as the
-    sender: GS_TELEGRAM_ALERT_CHAT_IDS, default 8858363750)."""
-    try:
-        raw = os.environ.get(
-            "GS_TELEGRAM_ALERT_CHAT_IDS", "8858363750")
-    except BaseException:  # noqa: BLE001 — env read is a seam
-        # (tg7a): a raising environ crashed the /start branch;
-        # unreadable config welcomes nobody, fail closed.
+    sender: GS_TELEGRAM_ALERT_CHAT_IDS, default 8858363750).
+
+    config8b: stored rows only (see outbox._stored_env) — a
+    lying environ get() forged recipients and a raising one
+    crashed the /start branch (tg7a); ambiguous case-variant
+    duplicates / unreadable environ welcome nobody."""
+    from .outbox import _env_authority
+    raw, ambiguous, present = _env_authority(
+        "GS_TELEGRAM_ALERT_CHAT_IDS")
+    if ambiguous:
         return set()
+    if not present:
+        raw = "8858363750"
     return set(_parse_recipient_ids(raw))
 
 
@@ -1448,10 +1453,14 @@ class CommandRouter:
             if bot_username is not None:
                 configured_raw = bot_username
             else:
-                try:
-                    configured_raw = os.environ.get(
-                        "GS_TELEGRAM_BOT_USERNAME")
-                except BaseException:  # noqa: BLE001 — env seam
+                # config8b: stored rows only — a lying environ
+                # get() named another bot and its suffixed
+                # commands executed here; ambiguous duplicates
+                # name nobody.
+                from .outbox import _env_authority
+                configured_raw, _amb, _present = _env_authority(
+                    "GS_TELEGRAM_BOT_USERNAME")
+                if _amb:
                     configured_raw = None
             configured = _norm_bot_username(configured_raw)
             if configured is None \
