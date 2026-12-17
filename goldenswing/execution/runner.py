@@ -1736,8 +1736,19 @@ class LiveRunner:
             buffered = None if cold else store.load_bars()
             meta = {} if cold else store.load_meta()
             if store.load_error:
-                self.journal.log_note(f"paper --once: {store.load_error}")
-                buffered, meta = None, {}
+                # Corrupt persisted state refuses the tick
+                # (modes8c): cold-starting here silently reset
+                # the paper book and the save below overwrote
+                # the corrupt evidence.  GS_COLD_START=1 is the
+                # explicit wipe; corruption is not consent.
+                self.journal.log_note(
+                    f"paper --once: {store.load_error} — refusing "
+                    "resume (book not reset; GS_COLD_START=1 "
+                    "wipes explicitly)")
+                raise RuntimeError(
+                    "paper --once: corrupt/unreadable persisted "
+                    f"state ({store.load_error}) — refusing "
+                    "resume, book not reset")
             if buffered is not None and not isinstance(
                     buffered, pd.DataFrame):
                 self.journal.log_note(
@@ -1746,6 +1757,26 @@ class LiveRunner:
                 buffered = None
             if not isinstance(meta, dict):
                 meta = {}
+            # Mode/instrument identity (modes8c): a store
+            # written by another mode (swing vs exness12) or
+            # instrument imported its bars/positions into this
+            # book silently — meta carried instrument but
+            # nothing ever checked it, and mode was not even
+            # stamped.  Mismatch refuses, preserving both
+            # books; a legacy meta without mode is checked on
+            # instrument only and stamped on the next save.
+            for _field, _want in (("mode", self.cfg.mode),
+                                  ("instrument",
+                                   self.cfg.instrument)):
+                if _field in meta and meta[_field] != _want:
+                    self.journal.log_note(
+                        f"paper --once: store {_field} "
+                        f"{meta[_field]!r} != runner {_want!r} — "
+                        "refusing resume")
+                    raise RuntimeError(
+                        f"paper --once: persisted {_field} "
+                        f"{meta[_field]!r} does not match runner "
+                        f"{_field} {_want!r} — refusing resume")
 
             last_sig_bar: dict[str, int] = {}
             if buffered is None or len(buffered) == 0:
@@ -1769,9 +1800,26 @@ class LiveRunner:
                 last_time = df.index[-1]
             else:
                 # Warm resume: only what is new since the buffer end.
+                # A corrupt playbook/paper file refuses the tick
+                # (modes8c): load_* returned {} + load_error,
+                # import_state({}) reset the book, and the save
+                # below overwrote the corrupt evidence — a
+                # latched position vanished without a trace.
                 for pb in playbooks:
+                    store.load_error = None
                     pb.import_state(store.load_playbook(pb.name))
+                    if store.load_error:
+                        raise RuntimeError(
+                            "paper --once: corrupt/unreadable "
+                            f"playbook state ({store.load_error}) "
+                            "— refusing resume, book not reset")
+                store.load_error = None
                 self.paper.import_state(store.load_paper())
+                if store.load_error:
+                    raise RuntimeError(
+                        "paper --once: corrupt/unreadable paper "
+                        f"state ({store.load_error}) — refusing "
+                        "resume, book not reset")
                 buf_end = buffered.index[-1]
                 if multitf:
                     # Restore the stack (forward-compatible: a
@@ -1779,7 +1827,17 @@ class LiveRunner:
                     # empty cursors at the buffer end and let the
                     # fetches fill the gap; the forward-only append
                     # self-heals bars the first fetch misses).
+                    store.load_error = None
                     saved = store.load_stack()
+                    if store.load_error:
+                        # Present-but-corrupt stack is not a
+                        # pre-MTF store (modes8c): rebuilding
+                        # over it silently discarded the stack
+                        # the cursors in meta still claim.
+                        raise RuntimeError(
+                            "paper --once: corrupt/unreadable "
+                            f"MTF stack ({store.load_error}) — "
+                            "refusing resume, book not reset")
                     if saved is not None:
                         cursors = {}
                         for tf, iso in (meta.get("stack_cursors")
@@ -1896,6 +1954,7 @@ class LiveRunner:
                 "last_bar_time": last_time,
                 "last_sig_bar": last_sig_bar,
                 "instrument": self.cfg.instrument,
+                "mode": self.cfg.mode,
             }
             if stack is not None:
                 store.save_stack(stack.frames)
@@ -3185,17 +3244,67 @@ class _LiveManager:
 
 def main(argv: list[str] | None = None) -> None:
     import argparse
+    import sys
 
-    ap = argparse.ArgumentParser(description="GoldenSwing live runner")
+    # allow_abbrev=False + argv guard (modes8a, the paper-script
+    # shape): --liv/--l abbreviated into live MT5 mode, --au
+    # into auto-execute, duplicate flags last-won and --help
+    # swallowed a following --live.  Abbreviated/duplicate/
+    # lying argv rejects at the console, never promotes mode.
+    ap = argparse.ArgumentParser(
+        description="GoldenSwing live runner",
+        allow_abbrev=False)
+
+    def _strict_int(text):
+        if type(text) is not str or not re.fullmatch(
+                r"[+-]?[0-9]{1,18}", text):
+            raise argparse.ArgumentTypeError(
+                f"not a plain integer: {text!r}")
+        return int(text)
+
+    def _strict_float(text):
+        if type(text) is not str or not re.fullmatch(
+                r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
+                r"(?:[eE][+-]?[0-9]{1,3})?", text):
+            raise argparse.ArgumentTypeError(
+                f"not a plain number: {text!r}")
+        value = float(text)
+        if not math.isfinite(value):
+            raise argparse.ArgumentTypeError(
+                f"not a finite number: {text!r}")
+        return value
+
     ap.add_argument("--live", action="store_true",
                     help="run against MT5 (Windows host, active terminal)")
     ap.add_argument("--auto", action="store_true",
                     help="auto-execute golden signals (GS_AUTO_EXECUTE)")
-    ap.add_argument("--max-bars", type=int, default=None)
+    ap.add_argument("--max-bars", type=_strict_int, default=None)
     ap.add_argument("--symbol", type=str, default=None)
-    ap.add_argument("--balance", type=float, default=None)
-    ap.add_argument("--min-score", type=float, default=None)
-    args = ap.parse_args(argv)
+    ap.add_argument("--balance", type=_strict_float, default=None)
+    ap.add_argument("--min-score", type=_strict_float,
+                    default=None)
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    seen = set()
+    for tok in tokens:
+        if tok == "--":
+            break
+        if type(tok) is not str:
+            ap.error("argv must be plain strings")
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen:
+                ap.error(f"duplicate flag --{name}")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                ap.error(f"unknown flag {tok}")
+            if "h" in seen:
+                ap.error("duplicate flag -h")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        ap.error("--help takes no other arguments")
+    args = ap.parse_args(tokens)
 
     overrides = {}
     if args.symbol:

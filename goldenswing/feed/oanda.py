@@ -688,10 +688,28 @@ def normalize_oanda_candles(payload: dict,
                    for i in range(list.__len__(candles))]
     else:
         candles = []
+    _expected_inst = payload.get("instrument") if payload \
+        else None
+    if not isinstance(_expected_inst, str) \
+            or not str.__str__(_expected_inst):
+        _expected_inst = _PINNED_INSTRUMENT
+    else:
+        _expected_inst = str.__str__(_expected_inst)
     for c in candles:
         c = _exact_dict(c)
         if c is None or _respelled_keys(
-                c, {"time", "complete", "mid", "volume"}):
+                c, {"time", "complete", "mid", "volume",
+                    "instrument", "symbol", "tradeable"}):
+            continue
+        # Candle-level identity (modes8b): a candle naming a
+        # foreign instrument, or a halted one, served as a
+        # gold bar — payload identity alone never judged it.
+        if any(k in c and (not isinstance(c[k], str)
+                           or str.__str__(c[k])
+                           != _expected_inst)
+               for k in ("instrument", "symbol")):
+            continue
+        if "tradeable" in c and c.get("tradeable") is not True:
             continue
         # Exactly True: a truthy "false" string must never admit
         # the forming bar (lookahead).  Only an explicit False

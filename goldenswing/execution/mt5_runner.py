@@ -575,12 +575,26 @@ def _is_proven_demo(acct) -> bool:
     # re-check already refused {"trade_mode": 0,
     # "Trade_Mode": 2}, but the STARTUP gate read the exact
     # row alone and started on an ambiguous account.
-    if _respelled_acct_keys(acct, ("trade_mode",)):
+    if _respelled_acct_keys(
+            acct, ("trade_mode", "login", "connected")):
         return False
     # dict.get unbound (config5c): a dict subclass overriding
     # get() reported trade_mode=0 over a stored real account.
     mode = dict.get(acct, "trade_mode")
-    return type(mode) is int and mode == TRADE_MODE_DEMO
+    if type(mode) is not int or mode != TRADE_MODE_DEMO:
+        return False
+    # Present-but-junk identity (modes8a): the empty/disconnected
+    # account struct carries trade_mode 0 with login 0/missing
+    # or connected false — the isolated path demotes it to
+    # unknown, but the direct feed dict read proven demo here.
+    # Absent identity stays the pinned legacy seam.
+    if dict.__contains__(acct, "login"):
+        login = dict.get(acct, "login")
+        if type(login) is not int \
+                or not 0 < login < 2 ** 63:
+            return False
+    return not (dict.__contains__(acct, "connected")
+                and dict.get(acct, "connected") is not True)
 
 
 def _account_snapshot(acct) -> dict | None:
@@ -1193,13 +1207,32 @@ def _env_raw(name: str):
     subclass yields its stored text, never a lying strip."""
     env = os.environ
     if isinstance(env, dict):
-        raw = dict.get(env, name)
+        items = dict.items(env)
     elif type(env) is type(os.environ) or \
             type(env).__name__ == "_Environ":
-        raw = env.get(name)
+        try:
+            items = env.items()
+        except Exception:  # noqa: BLE001 - unreadable env
+            return None
     else:
         return None
-    return str.__str__(raw) if isinstance(raw, str) else raw
+    # Case-variant rows (modes8a, runner _env_lookup doctrine):
+    # Windows env names are case-insensitive and the .env loader
+    # normalizes case, so a lone lowercase spelling is the same
+    # var — but conflicting duplicates (GS_MT5_ALLOW_LIVE=1
+    # beside gs_mt5_allow_live=0) are ambiguous authority and
+    # read absent, so the caller's safest default stands.
+    values = []
+    for key, val in items:
+        if type(key) is str and key.upper() == name:
+            values.append(
+                str.__str__(val) if isinstance(val, str)
+                else val)
+    if not values:
+        return None
+    if any(v != values[0] for v in values[1:]):
+        return None
+    return values[0]
 
 
 def _autostart_opted_out() -> bool:
@@ -2170,8 +2203,11 @@ class MT5RunnerConfig:
             # quarter-Kelly top; GS_RISK_PCT=2 meaning "2%" would
             # be 200% risk — rejected to the default, loudly.)
             risk_pct=_env_float("GS_RISK_PCT", 0.02, 0.0, 0.10),
-            # Real-money authority: ONLY the exact value "1".
-            allow_live=_env_str("GS_MT5_ALLOW_LIVE", "") == "1",
+            # Real-money authority: ONLY the exact value "1"
+            # (modes8a: no strip — " 1"/NBSP-affixed spellings
+            # armed live; the .env loader already strips its
+            # values before they reach the environ).
+            allow_live=_env_raw("GS_MT5_ALLOW_LIVE") == "1",
             poll_commands=_env_bool("GS_MT5_POLL_COMMANDS", True),
             terminal_host=_env_str("GS_TERMINAL_HOST", "127.0.0.1"),
             terminal_port=_env_int("GS_TERMINAL_PORT", 8899, 1, 65535),
@@ -30071,15 +30107,43 @@ class MT5Runner:
                 _modes = []
                 _demo_unknown = False
 
+                def _identity_unknown(login, connected):
+                    # Present-but-junk identity (modes8a): the
+                    # empty/disconnected struct wears trade_mode
+                    # 0 with login 0/None or connected false.
+                    # Absent identity is the pinned legacy seam.
+                    _absent = _identity_unknown.absent
+                    return bool(
+                        (login is not _absent and (
+                            type(login) is not int
+                            or not 0 < login < 2 ** 63))
+                        or (connected is not _absent
+                            and connected is not True))
+                _identity_unknown.absent = object()
+
                 def _read_mode(state, *, dict_contract):
                     nonlocal _demo_unknown
+                    _absent = _identity_unknown.absent
                     if isinstance(state, dict):
                         if _respelled_acct_keys(
-                                state, ("trade_mode",)):
+                                state, ("trade_mode", "login",
+                                        "connected")):
                             _demo_unknown = True
                         elif dict.__contains__(state, "trade_mode"):
                             _modes.append(
                                 dict.get(state, "trade_mode"))
+                            if _identity_unknown(
+                                    dict.get(state, "login", _absent)
+                                    if dict.__contains__(
+                                        state, "login")
+                                    else _absent,
+                                    dict.get(
+                                        state, "connected",
+                                        _absent)
+                                    if dict.__contains__(
+                                        state, "connected")
+                                    else _absent):
+                                _demo_unknown = True
                         else:
                             # Exec8c: a mode-less account read is
                             # UNKNOWN, not "no report" — it placed.
@@ -30091,9 +30155,8 @@ class MT5Runner:
                                               float, bool)):
                         _demo_unknown = True
                         return
-                    _sentinel = object()
-                    _mode = getattr(state, "trade_mode", _sentinel)
-                    if _mode is _sentinel:
+                    _mode = getattr(state, "trade_mode", _absent)
+                    if _mode is _absent:
                         # Exec8c: an account object with no
                         # trade_mode at all proves nothing.
                         _demo_unknown = True
@@ -30101,6 +30164,11 @@ class MT5Runner:
                         # Present-but-None/junk is an unreadable
                         # account, not "no report" (risk7b).
                         _modes.append(_mode)
+                        if _identity_unknown(
+                                getattr(state, "login", _absent),
+                                getattr(
+                                    state, "connected", _absent)):
+                            _demo_unknown = True
 
                 # Exec8c: a present-but-non-callable
                 # account_state, and NO account read at all,
@@ -40056,8 +40124,12 @@ class MT5Runner:
             return
         try:
             mode = acct.get("trade_mode")
-            mode_txt = ("demo" if mode == 0 else
-                        "live" if mode == 2 else f"mode={mode}")
+            # Exact int only (modes8a): False/0.0/"0" rendered
+            # "(demo)" on an unproven account.
+            mode_txt = ("demo" if type(mode) is int
+                        and mode == 0 else
+                        "live" if type(mode) is int
+                        and mode == 2 else f"mode={mode}")
             # PRODUCTION FIX (gs-clock pass): execute_playbooks
             # defaults to None (= every evaluated playbook, see
             # _executes) — iterating it directly raised TypeError

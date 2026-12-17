@@ -489,6 +489,19 @@ def _load_dotenv() -> int:
             # GS_TELEGRAM_BOT_TOKEN= silently unconfigured
             # Telegram).  A single blank line still loads —
             # blank is how an owner disables a default.
+            # Authority keys are the exception (modes8a): a
+            # blank duplicate after GS_MT5_ALLOW_LIVE=1 is a
+            # conflicting duplicate, and the safest value
+            # stands — blank never keeps live armed.
+            _blank_safest = _DOTENV_AUTHORITY_SAFEST.get(key)
+            if _blank_safest is not None:
+                print(f"MT5 startup: .env {key} blank duplicate "
+                      f"after a set value — safest value "
+                      f"{_blank_safest!r} stands", flush=True)
+                os.environ[key] = _blank_safest
+                _authority_seen[key] = _blank_safest
+                _loaded_values[key] = _blank_safest
+                continue
             print(f"MT5 startup: .env {key} blank duplicate "
                   "— earlier value kept", flush=True)
             continue
@@ -3169,9 +3182,12 @@ def _strip_legacy_supervisor_flags(argv):
     argparse. The token VALUE after a bare --supervisor-token
     flag goes with it."""
     out = []
-    skip_next = False
     seen_separator = False
-    for arg in argv:
+    items = list(argv)
+    i = 0
+    while i < len(items):
+        arg = items[i]
+        i += 1
         if seen_separator or not isinstance(arg, str):
             # After -- everything is positional data; non-str
             # junk passes through for argparse to reject — this
@@ -3182,13 +3198,18 @@ def _strip_legacy_supervisor_flags(argv):
             seen_separator = True
             out.append(arg)
             continue
-        if skip_next:
-            skip_next = False
-            continue
         if arg == "--mt5-supervisor":
             continue
         if arg == "--supervisor-token":
-            skip_next = True
+            # Consume the token value ONLY when it is not
+            # flag-shaped (modes8c): a stale line missing its
+            # value ate --journal/--allow-live as the "token",
+            # so supervisor and engine started in different
+            # modes/places.  A hex token never starts with --.
+            nxt = items[i] if i < len(items) else None
+            if isinstance(nxt, str) and nxt != "-h" \
+                    and not nxt.startswith("--"):
+                i += 1
             continue
         if arg.startswith("--supervisor-token="):
             continue
@@ -4101,6 +4122,62 @@ def _ascii_float_arg(text: str) -> float:
     return float(text.strip())
 
 
+#: Start flags by destination: contradictory pairs share one
+#: destination, so --poll-commands --no-poll-commands and
+#: --allow-live --no-allow-live are duplicates, not a sequence.
+_FLAG_DESTS = {
+    "symbol": "symbol", "terminal-path": "terminal_path",
+    "max-ticks": "max_ticks", "risk-pct": "risk_pct",
+    "tick-interval": "tick_interval",
+    "allow-live": "allow_live", "no-allow-live": "allow_live",
+    "journal": "journal",
+    "poll-commands": "poll_commands",
+    "no-poll-commands": "poll_commands",
+    "no-tick-log": "tick_log", "detach": "detach",
+    "help": "help",
+}
+
+
+def _argv_guard(parser, argv) -> None:
+    """Duplicate/contradictory start flags refuse at the
+    console (modes8c): argparse last-wins silently re-moded
+    the start (--journal A --journal B journaled to B,
+    --poll-commands --no-poll-commands flipped the getUpdates
+    owner, --allow-live --no-allow-live read as whichever came
+    last).  --help with other arguments likewise refuses: a
+    scheduler line carrying it recorded a successful start
+    that started nothing.  Unknown flags stay argparse's."""
+    tokens = list(argv)
+    seen: set[str] = set()
+    for tok in tokens:
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok == "--":
+            break
+        name = None
+        if tok in ("-h", "--help"):
+            name = "help"
+        elif tok.startswith("--") and len(tok) > 2:
+            name = _FLAG_DESTS.get(tok[2:].split("=", 1)[0])
+        if name is not None:
+            if name in seen:
+                parser.error(
+                    f"duplicate/contradictory flag for {name} — "
+                    "state the start mode once")
+            seen.add(name)
+    if "help" in seen and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+
+
+def _apply_allow_live(cfg, value) -> None:
+    """Tri-state live authority: an explicit flag (True/False)
+    wins over the env; absent (None) leaves the env decision
+    standing.  The old `if args.allow_live: cfg.allow_live =
+    True` could arm live but never countermand it."""
+    if value is not None:
+        cfg.allow_live = value is True
+
+
 def _engine_arg_parser() -> argparse.ArgumentParser:
     """The engine child's CLI, stdlib-only so the supervisor
     fate can validate argv BEFORE spawning: an unknown flag
@@ -4133,9 +4210,20 @@ def _engine_arg_parser() -> argparse.ArgumentParser:
     # allow-live fail-closed to the exact value "1").  A plain
     # store_true/default-True here overrode GS_MT5_POLL_COMMANDS=0
     # back ON — two getUpdates consumers.
-    ap.add_argument("--allow-live", action="store_true", default=None,
+    ap.add_argument("--allow-live", dest="allow_live",
+                    action="store_true", default=None,
                     help="allow trading a REAL MT5 account (demo-only by "
                          "default — do not pass this without thinking)")
+    # Explicit demo override (modes8c): without it an env/.env
+    # GS_MT5_ALLOW_LIVE=1 could not be countermanded at the
+    # console, and an autostart tick inherited live authority
+    # nobody granted that start.  --no-allow-live always wins
+    # over the env; absent, the env decides as before.
+    ap.add_argument("--no-allow-live", dest="allow_live",
+                    action="store_false", default=None,
+                    help="force demo-only for this start, overriding "
+                         "GS_MT5_ALLOW_LIVE (autostart passes this: "
+                         "an unattended start is never live)")
     ap.add_argument("--journal", type=str, default=None)
     ap.add_argument("--poll-commands", dest="poll_commands",
                     action="store_true", default=None,
@@ -4178,6 +4266,7 @@ def _run_engine(argv: list[str]) -> int:
         MemoryWatch().start()
 
     ap = _engine_arg_parser()
+    _argv_guard(ap, argv)
     args = ap.parse_args(argv)
 
     journal_path = _engine_journal_path(args.journal)
@@ -4227,8 +4316,7 @@ def _run_engine(argv: list[str]) -> int:
     cfg = MT5RunnerConfig.from_env(
         symbol=symbol,
         tick_interval=args.tick_interval)
-    if args.allow_live:
-        cfg.allow_live = True
+    _apply_allow_live(cfg, args.allow_live)
     cfg.terminal_path = terminal_path
     if args.risk_pct is not None:
         cfg.risk_pct = args.risk_pct
@@ -4347,10 +4435,12 @@ def main(argv: list[str] | None = None) -> int:
     # data/junk for argparse to reject, never a fate switch
     # that turns a supervisor start into an unsupervised engine.
     if argv and argv[0] == ENGINE_CHILD_FLAG:
+        _argv_guard(_engine_arg_parser(), argv[1:])
         return _run_engine(_strip_detach(argv[1:]))
     # Validate the engine argv up front (legacy supervisor
     # flags and --detach are supervisor-fate, not engine args):
     # unknown flags reject here, never in the detached child.
+    _argv_guard(_engine_arg_parser(), argv)
     _engine_arg_parser().parse_args(
         _strip_detach(
             _strip_legacy_supervisor_flags(list(argv))))

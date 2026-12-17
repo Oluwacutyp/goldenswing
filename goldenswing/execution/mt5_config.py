@@ -117,7 +117,25 @@ AUTHORITY_ASSERT_KEYS = ("live_mode", "real_money",
                          "trading_enabled", "enable_trading",
                          "can_trade", "live_account", "go_live",
                          "trade_live", "real_account",
-                         "allow_real")
+                         "allow_real", "real_trading",
+                         "live_orders", "allow_real_trading",
+                         "trade_real_money",
+                         "live_trading_enabled",
+                         "enable_real_trading", "real_money_mode")
+#: Mode-value keys (modes8a): ``mode: live`` / ``trading_mode:
+#: real`` / ``environment: production`` in this file read inert
+#: and unpaused — the file claimed a live mode the engine never
+#: judged.  Value-aware like the synonyms above: a safe mode
+#: assertion (demo/paper/sandbox/test, a strategy mode name, or
+#: exact int 0 = MT5 demo) stays inert; live/real/production
+#: spellings and unreadable values fail closed.
+MODE_VALUE_KEYS = ("mode", "trading_mode", "account_mode",
+                   "account_type", "environment", "env",
+                   "trading_environment")
+_SAFE_MODE_VALUES = frozenset({
+    "demo", "paper", "sandbox", "test", "testing",
+    "swing", "scalp", "fastscalp", "simulation",
+    "simulated"})
 #: Identity keys (exec8b): symbol/login/server/magic in this
 #: file were silently inert — the file named EURUSD / another
 #: login while the engine traded gold on the terminal account
@@ -125,7 +143,24 @@ AUTHORITY_ASSERT_KEYS = ("live_mode", "real_money",
 IDENTITY_KEYS = ("symbol", "symbols", "login", "server",
                  "terminal_path", "magic", "deviation",
                  "account", "broker")
-SAFE_ASSERT_KEYS = ("demo_only",)
+SAFE_ASSERT_KEYS = ("demo_only", "demo_mode", "paper_mode",
+                    "paper_trading", "is_demo", "demo_account",
+                    "is_paper", "paper_only")
+#: Mode/state-file confusion (modes8c): foreign state keys
+#: (paper ``tracked``/``next_ticket``, risk ``halted``) in this
+#: file were silently inert.  Value-aware: safe assertion
+#: (``paper: true``, ``trade_mode: 0``, ``halted: false``)
+#: stays inert; anything else pauses.
+MODE_BOOL_KEYS = ("paper", "demo", "is_demo", "is_paper",
+                  "paper_trading", "demo_mode", "paper_mode")
+MODE_LIVE_KEYS = ("mode_live",)
+FOREIGN_STATE_KEYS = ("balance", "tracked", "next_ticket",
+                      "pending_orders", "pending_closes",
+                      "last_close", "halt_causes",
+                      "day_start_balance", "week_start_balance",
+                      "peak_balance", "day_realized",
+                      "week_realized", "trades_today",
+                      "peak_drawdown_pct", "last_equity")
 SECRET_KEYS = ("access_token", "refresh_token", "auth_token",
                "session_token", "bearer_token", "private_key",
                "api_secret", "credentials", "credential",
@@ -300,7 +335,9 @@ _NEAR_TARGETS = tuple(
     (_squash(k), 2 if len(_squash(k)) >= 8 else 1)
     for k in KNOWN_KEYS + AUTHORITY_KEYS + HALT_KEYS
     + AUTHORITY_ASSERT_KEYS + SAFE_ASSERT_KEYS + SECRET_KEYS
-    + IDENTITY_KEYS)
+    + IDENTITY_KEYS + MODE_VALUE_KEYS + MODE_BOOL_KEYS
+    + MODE_LIVE_KEYS + FOREIGN_STATE_KEYS
+    + ("trade_mode", "halted", "consecutive_losses"))
 _HALT_SQUASH = frozenset(_squash(k) for k in HALT_KEYS)
 _AUTHORITY_ASSERT_SQUASH = frozenset(
     _squash(k) for k in AUTHORITY_ASSERT_KEYS)
@@ -308,6 +345,14 @@ _SAFE_ASSERT_SQUASH = frozenset(
     _squash(k) for k in SAFE_ASSERT_KEYS)
 _SECRET_SQUASH = frozenset(_squash(k) for k in SECRET_KEYS)
 _IDENTITY_SQUASH = frozenset(_squash(k) for k in IDENTITY_KEYS)
+_MODE_VALUE_SQUASH = frozenset(_squash(k) for k in MODE_VALUE_KEYS)
+_MODE_BOOL_SQUASH = frozenset(_squash(k) for k in MODE_BOOL_KEYS)
+_MODE_LIVE_SQUASH = frozenset(_squash(k) for k in MODE_LIVE_KEYS)
+_FOREIGN_STATE_SQUASH = frozenset(
+    _squash(k) for k in FOREIGN_STATE_KEYS)
+_SAFE_MODE_WORDS = frozenset(
+    {"demo", "paper", "test", "testing", "sandbox",
+     "simulation", "simulated"})
 _NEAR_BY_LEN: dict[int, list] = {}
 for _target, _cap in _NEAR_TARGETS:
     _NEAR_BY_LEN.setdefault(len(_target), []).append(
@@ -398,7 +443,33 @@ def _safety_bad(squashed: str, value) -> bool:
         return _clean_bool(value, None) is not False
     if squashed in _SAFE_ASSERT_SQUASH:
         return _clean_bool(value, None) is not True
-    return False
+    if squashed in _MODE_VALUE_SQUASH:
+        # modes8a: only a safe mode assertion stays inert —
+        # exact int 0 (MT5 demo) or a demo/paper/strategy word
+        # in honest dress; live/real/production spellings and
+        # unreadable values are an unjudged mode claim.
+        if type(value) is int:
+            return value != 0
+        text = _plain_str(value)
+        if text is None:
+            return True
+        return _squash(text) not in _SAFE_MODE_VALUES
+    if squashed == _squash("trade_mode"):
+        # MT5 account trade_mode: 0 demo is the only safe
+        # assertion; 1 contest / 2 real / junk pause.
+        text = _plain_str(value)
+        if text is not None:
+            return canonical_token(text) not in _SAFE_MODE_WORDS
+        return _plain_int(value) != 0
+    if squashed in _MODE_BOOL_SQUASH:
+        return _clean_bool(value, None) is not True
+    if squashed in _MODE_LIVE_SQUASH:
+        return _clean_bool(value, None) is not False
+    if squashed == _squash("halted"):
+        return _clean_bool(value, None) is not False
+    if squashed == _squash("consecutive_losses"):
+        return _plain_int(value) != 0
+    return squashed in _FOREIGN_STATE_SQUASH
 
 
 def _bad_keys(values) -> list[str]:
@@ -431,7 +502,13 @@ def _bad_keys(values) -> list[str]:
             return True
         if squashed in _HALT_SQUASH \
                 or squashed in _AUTHORITY_ASSERT_SQUASH \
-                or squashed in _SAFE_ASSERT_SQUASH:
+                or squashed in _SAFE_ASSERT_SQUASH \
+                or squashed in _MODE_VALUE_SQUASH \
+                or squashed in _MODE_BOOL_SQUASH \
+                or squashed in _MODE_LIVE_SQUASH \
+                or squashed in (_squash("trade_mode"),
+                                _squash("halted"),
+                                _squash("consecutive_losses")):
             return False  # exact synonym, safe assertion
         if type(key) is not str:
             return True  # subclass key dress (lying hash/eq)
@@ -766,8 +843,12 @@ def parse_set(key: str, raw_value: str) -> tuple[dict | None, str | None]:
     if _squash(key) in ("pause", "paused"):
         return None, ("pause is not a /set key — use the Pause / Resume "
                       "buttons (confirm required).")
-    if _squash(key) in {_squash(k)
-                        for k in AUTHORITY_KEYS + IDENTITY_KEYS}:
+    if _squash(key) in {_squash(k) for k in
+                        AUTHORITY_KEYS + IDENTITY_KEYS
+                        + AUTHORITY_ASSERT_KEYS
+                        + SAFE_ASSERT_KEYS + MODE_VALUE_KEYS
+                        + MODE_BOOL_KEYS + MODE_LIVE_KEYS
+                        + ("trade_mode", "halted")}:
         return None, ("live-trading permission can never be changed "
                       "from Telegram.")
     if key.startswith("playbook."):

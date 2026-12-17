@@ -1749,6 +1749,17 @@ class MT5Executor(Executor):
                 message="account trade_allowed/trade_expert is "
                         "false — refused pre-send",
                 reason_code="order.trade_disabled")
+        # Unknown account refuses even under allow_live
+        # (modes8a): no proven login = no proven account,
+        # whatever mode it claims.
+        _login = getattr(acct, "login", None)
+        if type(_login) is not int \
+                or not 0 < _login < 2 ** 63:
+            return OrderResult(
+                False,
+                message=f"account login {_login!r} is not a "
+                        f"proven account — refused pre-send",
+                reason_code="order.not_demo")
         mode = getattr(acct, "trade_mode", None)
         if getattr(self, "allow_live", None) is not True \
                 and not (type(mode) is int and mode == 0):
@@ -2019,14 +2030,22 @@ class MT5Executor(Executor):
         # SKIPS a None executor mode, so trade_mode="0" bypassed
         # that leg entirely.  -1 is provably not demo (0).
         mode = _exact_int(getattr(info, "trade_mode", None))
+        _login = _ticket_of(getattr(info, "login", None))
+        _connected = getattr(term, "connected", False) is True \
+            if term else False
         return AccountState(
             balance=balance, equity=equity,
             free_margin=free_margin, currency=currency,
-            connected=getattr(term, "connected", False) is True
-            if term else False,
-            login=_ticket_of(getattr(info, "login", None)),
+            connected=_connected,
+            login=_login,
             leverage=leverage,
-            trade_mode=mode if mode in (0, 1, 2) else -1,
+            # Demo needs connected + a proven login (modes8a,
+            # mirroring the isolated exec8b demotion): the
+            # empty struct's trade_mode 0 read proven demo on
+            # the direct path.  Real modes stand.
+            trade_mode=(mode if mode in (1, 2) else
+                        0 if mode == 0 and _connected
+                        and _login is not None else -1),
             trade_allowed=getattr(info, "trade_allowed", None),
             trade_expert=getattr(info, "trade_expert", None))
 

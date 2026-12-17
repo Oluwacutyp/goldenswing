@@ -126,6 +126,26 @@ def simulate_scalp(df: pd.DataFrame, sig: GoldenSignal, horizon: int = 8,
     open_, high, low, close, valid = arrs
     if not valid[t] or not valid[t + 1]:
         return None  # corrupt signal/entry bar: no signal, no fill
+    # Present-but-corrupt volume in the examined walk
+    # (modes8b: NaN/negative/fractional) is a corrupt bar;
+    # the OHLC-only contract (no volume column) stays honest,
+    # and corrupt volume past the horizon decides nothing.
+    _labels = [str.__str__(c) if isinstance(c, str) else c
+               for c in df.columns]
+    if "volume" in _labels:
+        if _labels.count("volume") != 1:
+            return None
+        _vol = df["volume"]
+        if pd.api.types.is_bool_dtype(_vol.dtype) \
+                or pd.api.types.is_complex_dtype(_vol.dtype) \
+                or not pd.api.types.is_numeric_dtype(_vol.dtype):
+            return None
+        _walk_end = min(t + hz, n - 1)
+        _vols = _vol.to_numpy(dtype=float)[t:_walk_end + 1]
+        if not all(math.isfinite(float(v)) and 0.0 <= float(v)
+                   <= 1e15 and float(v) == int(float(v))
+                   for v in _vols):
+            return None
     entry = float(open_[t + 1])
     invalidation = _pos(getattr(sig, "invalidation", None))
     if invalidation is None:

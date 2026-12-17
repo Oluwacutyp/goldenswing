@@ -430,6 +430,11 @@ class ExnessPaperExecutor(PaperExecutor):
         # absent, pending work consumed before callbacks, fills
         # re-validated and fill-through-stop closed immediately.
         valid = _valid_bar(bar)
+        if valid is not None and self._is_replay(valid[0], bar):
+            # Redelivered/regressing bar (modes8b): protective
+            # only, exactly like a corrupt bar — pending work
+            # survives, nothing re-banks or re-times.
+            valid = None
         if valid is None:
             # Stop-out leg of the protective pass: a corrupt
             # favourable leg never vetoes liquidation either.
@@ -459,7 +464,8 @@ class ExnessPaperExecutor(PaperExecutor):
                             self._balance = 0.0
             return events + self._protective_advance(bar)
         idx, o, h, l, c = valid
-        self._last_close[self._spec.name] = c
+        self._note_bar(idx, bar)
+        self._last_close[self._book_symbol()] = c
         events: list[dict] = []
         pending_closes, self._pending_closes = self._pending_closes, []
         pending_orders, self._pending_orders = self._pending_orders, []
@@ -547,20 +553,21 @@ class ExnessPaperExecutor(PaperExecutor):
         return events
 
     def _stop_out_price(self, pos) -> float | None:
-        """Raw stop-out price for an open position.
+        """Raw ACCOUNT stop-out price (modes8b).
 
-        Closing the remaining volume at this raw price takes the
-        account to exactly $0: the fill already paid half the spread
-        (entry price embeds it), so only the exit half remains —
-        ``raw = entry - d*(balance - half_spread*oz)/oz``. Uses the
-        CURRENT balance (banked partials included) and remaining
-        volume, so a position that banked profit stops out later.
+        Stop-out is an equity event, not a per-position one:
+        pricing each position against the FULL balance left
+        two 0.01 longs live at -$8.20 equity on a $12 book,
+        and liquidated a hedged long+short book (equity
+        ~$11.80 at every price) to $0 on one wide bar.
+        Equity(price) is linear in price over the whole
+        book — balance + sum of leg P&L at the exit half
+        spread — so the $0 crossing is one price for every
+        leg; closing a leg there preserves the crossing for
+        the rest.  A net-flat book has constant equity: it
+        stops out only if that constant is already <= $0.
         """
         vol = _pos_fin(getattr(pos, "volume", None))
-        _orig = _pos_fin(getattr(pos, "orig_volume", None))
-        if vol is not None:
-            vol = min(vol, _orig if _orig is not None else 100.0,
-                      100.0)
         entry = _pos_fin(getattr(pos, "entry_price", None))
         d = _direction(getattr(pos, "direction", None))
         balance = _fin(self._balance)
@@ -569,9 +576,40 @@ class ExnessPaperExecutor(PaperExecutor):
                 or d is None or balance is None \
                 or abs(balance) > 1e12 or half is None or half < 0:
             return None
-        oz = vol * OZ_PER_LOT
-        raw = float(entry - d * (balance - half * oz) / oz)
-        # Exec6c: a balance already <= 0 puts the raw level
-        # beyond entry — clamp to entry, never fabricate a
-        # profit stop-out price.
-        return min(raw, entry) if d == 1 else max(raw, entry)
+        legs = []
+        tracked = list(dict.values(self._tracked)) \
+            if isinstance(self._tracked, dict) else []
+        for leg in tracked:
+            _d = _direction(getattr(leg, "direction", None))
+            _entry = _pos_fin(getattr(leg, "entry_price", None))
+            _vol = _pos_fin(getattr(leg, "volume", None))
+            _orig = _pos_fin(getattr(leg, "orig_volume", None))
+            if _d is None or _entry is None or _entry > 1e7 \
+                    or _vol is None:
+                continue    # junk leg: unmeasurable, never a veto
+            _vol = min(_vol, _orig if _orig is not None
+                       else 100.0, 100.0)
+            legs.append((_d, _entry, _vol * OZ_PER_LOT))
+        if not legs:
+            _orig = _pos_fin(getattr(pos, "orig_volume", None))
+            _vol = min(vol, _orig if _orig is not None
+                       else 100.0, 100.0)
+            legs = [(d, entry, _vol * OZ_PER_LOT)]
+        net_oz = sum(_d * _oz for _d, _e, _oz in legs)
+        # equity(p) = const + net_oz * p
+        const = balance - sum(_d * _e * _oz
+                              for _d, _e, _oz in legs) \
+            - half * sum(_oz for _d, _e, _oz in legs)
+        if abs(net_oz) < 1e-12:
+            # Hedged flat: equity does not move with price.
+            return entry if const <= 0 else None
+        raw = float(-const / net_oz)
+        if not math.isfinite(raw):
+            return None
+        # A balance already at/below the exit spread puts the
+        # crossing beyond the weighted entry — clamp there,
+        # never fabricate a profit stop-out price (exec6c).
+        weighted = sum(_d * _e * _oz
+                       for _d, _e, _oz in legs) / net_oz
+        return min(raw, weighted) if net_oz > 0 \
+            else max(raw, weighted)

@@ -788,6 +788,13 @@ class AccountState:
         if _mode is not None and not (
                 type(_mode) is int and _mode in (0, 1, 2)):
             self.trade_mode = -1
+        # Explicit demo needs a proven identity (modes8a, the
+        # isolated-path exec8b rule at the shared shape): the
+        # empty/disconnected struct wears trade_mode 0 with no
+        # login / connected false.  Real modes stand.
+        if self.trade_mode == 0 and (
+                self.login is None or self.connected is not True):
+            self.trade_mode = -1
         for _name in ("trade_allowed", "trade_expert"):
             _v = getattr(self, _name)
             setattr(self, _name,

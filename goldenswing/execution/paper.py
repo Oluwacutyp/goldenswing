@@ -17,9 +17,12 @@ as one everywhere it surfaces.
 from __future__ import annotations
 
 import math
+import re
+import time as _time
 import unicodedata
 from dataclasses import dataclass
 from dataclasses import fields as _dc_fields
+from datetime import datetime
 
 from ..backtest.harness import COST_PER_OZ, ExitConfig
 from .executor import (
@@ -112,6 +115,88 @@ def _alert_identity(value) -> str:
             part = part[:-2]
         parts.append(part)
     return "-".join(parts)
+
+
+_GOLD_SYMBOL_RE = re.compile(
+    r"XAUUSD([A-Za-z]|[._-][A-Za-z0-9]{1,3})?")
+
+
+def _is_gold_symbol(value) -> bool:
+    """Broker gold spelling (modes8b): XAUUSD / XAUUSDm /
+    XAUUSD.r are one asset; xauusd / XAU_USD / XAUUSDXYZ are
+    respellings, never the traded instrument."""
+    return isinstance(value, str) and bool(
+        _GOLD_SYMBOL_RE.fullmatch(str.__str__(value)))
+
+
+def _is_book_symbol(spec_name, value) -> bool:
+    """This paper book trades exactly its spec instrument
+    (modes8b): a foreign symbol filled at the gold bar and
+    journaled foreign P&L, while the gold broker suffix
+    XAUUSDm filled but never marked equity (last_close is
+    keyed by the spec name).  Gold spellings are one book;
+    any other spec trades its exact name only."""
+    if _is_gold_symbol(spec_name):
+        return _is_gold_symbol(value)
+    return isinstance(spec_name, str) and isinstance(value, str) \
+        and str.__str__(value) == str.__str__(spec_name)
+
+
+def _open_time(value):
+    """Plain bounded open-time label (modes8b): a junk bar
+    time object rode into Position/export verbatim."""
+    if isinstance(value, str):
+        plain = str.__str__(value)
+        return plain if len(plain) <= 64 and all(
+            c.isprintable() for c in plain) else None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        plain = int.__int__(value)
+        return plain if abs(plain) <= 2 ** 63 else None
+    if isinstance(value, float):
+        plain = float.__float__(value)
+        return plain if math.isfinite(plain) else None
+    iso = getattr(value, "isoformat", None)
+    if callable(iso):
+        try:
+            text = iso()
+        except Exception:  # noqa: BLE001 - junk label absent
+            return None
+        return _open_time(text) if isinstance(text, str) else None
+    return None
+
+
+def _bar_time_key(value) -> float | None:
+    """Comparable bar-time key (modes8b): the live loops
+    advance the paper book at a CONSTANT positional index
+    (t = len(closed)-1 on a trimmed buffer) with increasing
+    bar timestamps — index alone cannot tell the next bar
+    from a replay there.  Junk/future labels carry no key."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        key = _fin(value)
+    elif isinstance(value, datetime):
+        try:
+            key = float(value.timestamp())
+        except (OverflowError, OSError, ValueError):
+            return None
+    elif isinstance(value, str):
+        text = str.__str__(value).strip()
+        if not text or len(text) > 64:
+            return None
+        try:
+            key = float(datetime.fromisoformat(
+                text.replace("Z", "+00:00")).timestamp())
+        except (OverflowError, OSError, ValueError):
+            return None
+    else:
+        return None
+    if key is None or not math.isfinite(key) \
+            or key > _time.time() + 2 * 86400.0:
+        return None     # future stamp never poisons the cursor
+    return key
 
 
 def _on_spec_grid(spec, volume) -> bool:
@@ -212,6 +297,15 @@ def _valid_bar(bar) -> tuple[int, float, float, float, float] | None:
             or not l <= o <= h or not l <= c <= h \
             or max(o, h, l, c) > 1e7 or min(o, h, l, c) < 1e-4:
         return None
+    if "volume" in bar:
+        # A present-but-corrupt volume (modes8b: NaN/-1/1.5/
+        # "10") is a corrupt bar, absent for fills/banks and
+        # protective-only for stops, like a corrupt price.
+        # Zero volume is a real quiet bar.
+        vol = _fin(dict.get(bar, "volume"))
+        if vol is None or not 0.0 <= vol <= 1e15 \
+                or vol != int(vol):
+            return None
     return idx, o, h, l, c
 
 
@@ -260,6 +354,35 @@ class PaperExecutor(Executor):
         self._last_close: dict[str, float] = {}
         self.closed: list[CloseRecord] = []
         self._callback_errors: list[Exception] = []
+        # Last bar index actually pumped (modes8b): a
+        # redelivered/regressing bar is protective-only.
+        self._last_bar_index: int | None = None
+        self._last_bar_time_key: float | None = None
+
+    def _book_symbol(self) -> str:
+        name = getattr(self._spec, "name", None)
+        return str.__str__(name) if isinstance(name, str) \
+            and name else "XAUUSD"
+
+    def _is_replay(self, idx: int, bar=None) -> bool:
+        # Time identity wins when both bars carry it: a newer
+        # timestamp at the same/regressed positional index is
+        # the next bar (trimmed-buffer live loop), the same
+        # or an older timestamp is a replay/revision.
+        key = _bar_time_key(dict.get(bar, "time")) \
+            if isinstance(bar, dict) else None
+        last_key = _fin(getattr(self, "_last_bar_time_key", None))
+        if key is not None and last_key is not None:
+            return key <= last_key
+        last = _integral(getattr(self, "_last_bar_index", None))
+        return last is not None and idx <= last
+
+    def _note_bar(self, idx: int, bar=None) -> None:
+        self._last_bar_index = idx
+        key = _bar_time_key(dict.get(bar, "time")) \
+            if isinstance(bar, dict) else None
+        if key is not None:
+            self._last_bar_time_key = key
 
     # ------------------------------------------------------------ helpers
     def _money(self, distance: float, volume: float) -> float:
@@ -321,7 +444,9 @@ class PaperExecutor(Executor):
             volume = min(volume, _orig if _orig is not None
                          else 100.0, 100.0)
             _sym = getattr(pos, "symbol", "")
-            last = _pos_fin(dict.get(self._last_close, _sym, entry)
+            _key = self._book_symbol() if _is_book_symbol(
+                self._book_symbol(), _sym) else _sym
+            last = _pos_fin(dict.get(self._last_close, _key, entry)
                             if isinstance(self._last_close, dict)
                             else entry) or entry
             # Exec6c: a mutated/imported last_close at 1e12
@@ -338,9 +463,10 @@ class PaperExecutor(Executor):
                             free_margin=equity)
 
     def symbol_spec(self, symbol: str) -> SymbolSpec:
-        if symbol != self._spec.name:
-            raise KeyError(f"paper executor trades {self._spec.name}, "
-                           f"not {symbol}")
+        if not _is_book_symbol(self._book_symbol(), symbol):
+            raise KeyError(
+                f"paper executor trades {self._book_symbol()}, "
+                f"not {symbol}")
         return self._spec
 
     def positions(self, symbol: str | None = None) -> list[Position]:
@@ -359,7 +485,10 @@ class PaperExecutor(Executor):
             _pos_sym = getattr(pos, "symbol", None)
             if isinstance(_pos_sym, str):
                 _pos_sym = str.__str__(_pos_sym)
-            if symbol is not None and _pos_sym != symbol:
+            if symbol is not None and _pos_sym != symbol and not (
+                    _is_book_symbol(self._book_symbol(), symbol)
+                    and _is_book_symbol(
+                        self._book_symbol(), _pos_sym)):
                 continue
             meta = dict.get(self._meta, ticket) \
                 if isinstance(self._meta, dict) else None
@@ -390,6 +519,17 @@ class PaperExecutor(Executor):
         refusal = validate_order_request(request)
         if refusal is not None:
             return refusal
+        if not _is_book_symbol(self._book_symbol(),
+                               request.symbol):
+            return OrderResult(
+                False, message=f"paper executor trades "
+                               f"{self._book_symbol()}, not "
+                               f"{request.symbol!r} — no foreign "
+                               f"fill at the gold bar",
+                reason_code="order.symbol_unavailable")
+        # One book identity (modes8b): XAUUSDm books as the
+        # spec name so positions/equity/journal agree.
+        request.symbol = self._book_symbol()
         # Blown book: a finite balance <= 0 (or an unmeasurable
         # one) takes no new risk — the Exness subclass refuses
         # the same state with its margin checks; the base paper
@@ -534,9 +674,14 @@ class PaperExecutor(Executor):
                 reason_code="order.invalid_stops")
         # Wrong side of the market: a long stop at/above the last
         # close (entry when no close is known) is not protection.
-        ref = _pos_fin(dict.get(self._last_close, pos.symbol)
-                       if isinstance(self._last_close, dict)
-                       else None) or entry
+        ref = _pos_fin(dict.get(
+            self._last_close,
+            self._book_symbol() if _is_book_symbol(
+                self._book_symbol(),
+                getattr(pos, "symbol", None))
+            else getattr(pos, "symbol", None))
+            if isinstance(self._last_close, dict)
+            else None) or entry
         if (d == 1 and new_sl >= ref) or (d == -1 and new_sl <= ref):
             return OrderResult(
                 False, ticket=tkt,
@@ -626,7 +771,16 @@ class PaperExecutor(Executor):
             # stop level (the open is unreadable).
             return self._protective_advance(bar)
         idx, o, _h, _l, c = valid
-        self._last_close[self._spec.name] = c
+        if self._is_replay(idx, bar):
+            # Redelivered/regressing bar (modes8b): absent for
+            # fills, manual closes, partials, trail and the
+            # time stop — replaying one flat bar manufactured
+            # a timeout, replaying the partial bar closed on
+            # its own trail.  Pending work survives; a revised
+            # adverse extreme still protects, stop-only.
+            return self._protective_advance(bar)
+        self._note_bar(idx, bar)
+        self._last_close[self._book_symbol()] = c
         events: list[dict] = []
 
         # Consume pending work BEFORE any callback can raise, so
@@ -672,6 +826,42 @@ class PaperExecutor(Executor):
         if not isinstance(bar, dict):
             return events
         idx = _integral(dict.get(bar, "index"))
+        if idx is not None and self._is_replay(idx, bar):
+            # Replay/revision (modes8b): structural stop only,
+            # judged directly — the stepper would close on a
+            # trail earned on this very bar (active next bar
+            # only) and mutate bars_held/best_r on a bar that
+            # already counted once.
+            for ticket in list(dict.keys(self._tracked)) \
+                    if isinstance(self._tracked, dict) else []:
+                pos = self._tracked.get(ticket)
+                if pos is None:
+                    continue
+                d = _direction(getattr(pos, "direction", None))
+                stop0 = _pos_fin(getattr(pos, "stop0", None))
+                entry = _pos_fin(getattr(pos, "entry_price", None))
+                adverse = _pos_fin(dict.get(
+                    bar, "low" if d == 1 else "high")) \
+                    if d is not None else None
+                if d is None or stop0 is None or entry is None \
+                        or adverse is None \
+                        or (entry - stop0) * d <= 0:
+                    continue
+                if (d == 1 and adverse <= stop0) or \
+                        (d == -1 and adverse >= stop0):
+                    inv = _pos_fin(
+                        getattr(pos, "invalidation", None))
+                    self._close_volume(
+                        pos, None, self._exit_price(stop0, d),
+                        "stop", idx, events,
+                        wicked=inv is not None and (
+                            (d == 1 and adverse < inv)
+                            or (d == -1 and adverse > inv)))
+            if self._callback_errors:
+                errors, self._callback_errors = \
+                    self._callback_errors, []
+                raise errors[0]
+            return events
         for ticket in list(dict.keys(self._tracked)) \
                 if isinstance(self._tracked, dict) else []:
             pos = self._tracked.get(ticket)
@@ -712,6 +902,14 @@ class PaperExecutor(Executor):
                 or not _on_spec_grid(self._spec, req.volume) \
                 or ticket in self._tracked:
             return
+        if not _is_book_symbol(self._book_symbol(), req.symbol):
+            # Imported/mutated foreign pending (modes8b) never
+            # fills at the gold bar.
+            events.append({"kind": "fill_refused",
+                           "ticket": ticket, "price": o,
+                           "reason": "foreign symbol"})
+            return
+        req.symbol = self._book_symbol()
         # Exec7c: a pending fill on a blown/NaN book booked
         # new risk the place-order gate would have refused
         # (imported queue, balance since blown).
@@ -774,7 +972,7 @@ class PaperExecutor(Executor):
         self._tracked[ticket] = pos
         self._meta[ticket] = _Meta(
             alert_id=req.alert_id, magic=req.magic,
-            open_time=dict.get(bar, "time")
+            open_time=_open_time(dict.get(bar, "time"))
             if isinstance(bar, dict) else None,
             initial_risk_money=self._money(pos.risk_price, pos.volume))
         filled = [p for p in self.positions() if p.ticket == ticket]
@@ -934,6 +1132,10 @@ class PaperExecutor(Executor):
         return {
             "balance": self._balance,
             "next_ticket": self._next_ticket,
+            "last_bar_index": _integral(
+                getattr(self, "_last_bar_index", None)),
+            "last_bar_time": _fin(
+                getattr(self, "_last_bar_time_key", None)),
             "tracked": {str(t): {k: _clean(v)
                                  for k, v in asdict(pos).items()}
                         for t, pos in self._tracked.items()},
@@ -1006,6 +1208,18 @@ class PaperExecutor(Executor):
             _seen_alerts = {
                 _alert_identity(m.alert_id)
                 for m in meta.values() if _alert_identity(m.alert_id)}
+            # Empty-alert shape identity (modes8b): place_order
+            # dedups the identical shape as ONE exposure, but
+            # import filled it twice — and again against an
+            # already-open empty-alert position.
+            _seen_shapes: set = set()
+            _open_shapes = {
+                (_direction(_p.direction),
+                 _pos_fin(_p.orig_volume),
+                 _integral(_p.signal_bar))
+                for _t, _p in tracked.items()
+                if not _alert_identity(
+                    getattr(meta.get(_t), "alert_id", ""))}
             for item in _items[:256]:
                 parsed = _sanitize_pending_order(item)
                 if parsed is None:
@@ -1014,6 +1228,10 @@ class PaperExecutor(Executor):
                 if tkt in tracked or any(t == tkt
                                          for t, _ in pending_orders):
                     continue
+                if not _is_book_symbol(self._book_symbol(),
+                                       request.symbol):
+                    continue
+                request.symbol = self._book_symbol()
                 # Exec7c: imported duplicate/respelled alert
                 # ids filled twice past the place-order guard.
                 _aid = _alert_identity(request.alert_id)
@@ -1021,6 +1239,21 @@ class PaperExecutor(Executor):
                     continue
                 if _aid:
                     _seen_alerts.add(_aid)
+                else:
+                    _shape = (
+                        _direction(request.direction),
+                        _pos_fin(request.volume),
+                        _pos_fin(request.stop_loss),
+                        _pos_fin(request.entry_ref),
+                        _integral(request.bar_index))
+                    _open_shape = (
+                        _direction(request.direction),
+                        _pos_fin(request.volume),
+                        _integral(request.bar_index))
+                    if _shape in _seen_shapes \
+                            or _open_shape in _open_shapes:
+                        continue
+                    _seen_shapes.add(_shape)
                 pending_orders.append((tkt, request))
 
         pending_closes: list[tuple[int, float | None]] = []
@@ -1073,11 +1306,38 @@ class PaperExecutor(Executor):
                 # Respelled symbol keys canonicalize to the
                 # traded instrument only (exec7c).
                 if isinstance(symbol, str) and px is not None \
-                        and px <= 1e7 and _alert_identity(symbol) \
-                        == _alert_identity(self._spec.name):
-                    last_close[self._spec.name] = px
+                        and px <= 1e7 and _is_book_symbol(
+                            self._book_symbol(), symbol):
+                    last_close[self._book_symbol()] = px
         if "last_close" in state:
             self._last_close = last_close
+        # Replay cursor (modes8b): restored, derived from the
+        # book for pre-cursor states, and capped — a forged
+        # 1e9 cursor must not halt the book forever, and a
+        # cursor behind the book cannot rewind it.
+        _derived = [
+            v for v in (
+                [_integral(_p.entry_bar) for _p
+                 in self._tracked.values()]
+                + [_integral(_p.signal_bar) for _p
+                   in self._tracked.values()]
+                + [_integral(_r.bar_index) for _t, _r
+                   in self._pending_orders])
+            if v is not None and 0 <= v <= 1_000_000]
+        _cursor = _integral(state.get("last_bar_index"))
+        if _cursor is None or not 0 <= _cursor <= 1_000_000:
+            _cursor = None
+        _candidates = _derived + (
+            [_cursor] if _cursor is not None else [])
+        if _candidates:
+            self._last_bar_index = max(_candidates)
+        elif "last_bar_index" in state:
+            self._last_bar_index = None
+        _time_key = _bar_time_key(state.get("last_bar_time"))
+        if _time_key is not None:
+            self._last_bar_time_key = _time_key
+        elif "last_bar_time" in state:
+            self._last_bar_time_key = None
         existing = list(self._tracked) + [t for t, _ in self._pending_orders]
         next_ticket = _ticket(state.get("next_ticket")) or 1
         if existing:
@@ -1110,10 +1370,11 @@ class PaperExecutor(Executor):
         if _pos_fin(risk) is None:
             return None
         symbol = raw.get("symbol")
-        if not isinstance(symbol, str) \
-                or _alert_identity(symbol) \
-                != _alert_identity(self._spec.name):
-            symbol = self._spec.name
+        if not _is_book_symbol(self._book_symbol(), symbol):
+            # Foreign/absent identity (modes8b) is absent,
+            # never relabelled as this book's instrument.
+            return None
+        symbol = self._book_symbol()
         # Exec6c: wrong-side targets are not targets; a
         # partial price that is not one of the declared pools
         # (101 against a 110 target) banked early on import;
@@ -1202,6 +1463,9 @@ class PaperExecutor(Executor):
         shift = _integral(delta)
         if not shift or abs(shift) > 10_000_000:
             return
+        _last = _integral(getattr(self, "_last_bar_index", None))
+        if _last is not None:
+            self._last_bar_index = _last + shift
         for pos in self._tracked.values():
             for name in ("signal_bar", "entry_bar"):
                 current = _integral(getattr(pos, name, None))
@@ -1238,8 +1502,7 @@ def _sanitize_meta(raw: dict) -> _Meta:
     return _Meta(
         alert_id=alert_id if isinstance(alert_id, str) else "",
         magic=magic if magic is not None and magic >= 0 else 0,
-        open_time=open_time if isinstance(open_time, (str, int, float))
-        and not isinstance(open_time, bool) else None,
+        open_time=_open_time(open_time),
         banked_pnl=banked if banked is not None else 0.0,
         initial_risk_money=initial if initial is not None
         and initial > 0 else 0.0,
@@ -1257,6 +1520,15 @@ def _sanitize_pending_order(item) -> tuple[int, OrderRequest] | None:
     known = {f.name for f in _dc_fields(OrderRequest)}
     kwargs = {k: v for k, v in list(dict.items(raw))
               if k in known}
+    # Copied targets (modes8b): the imported request aliased
+    # the caller's list — mutating it after import re-planned
+    # the partial bank past every validation.
+    if isinstance(kwargs.get("targets"), list):
+        kwargs["targets"] = list(
+            list.__iter__(kwargs["targets"]))[:64]
+    elif isinstance(kwargs.get("targets"), tuple):
+        kwargs["targets"] = list(
+            tuple.__iter__(kwargs["targets"]))[:64]
     if not {"symbol", "direction", "volume", "stop_loss"} <= set(kwargs):
         return None
     try:

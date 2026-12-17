@@ -1339,6 +1339,19 @@ def check_and_start(name: str, alive, argv: list[str],
                         f"{name}: alive — {evidence or 'liveness confirmed'}")
             return "alive"
         if re.sub(r"[^a-z0-9]+", "", _arg_norm(name)) \
+                == "goldenswing" and type(argv) in (list, tuple) \
+                and any(type(a) is str and re.sub(
+                    r"[^a-z0-9]+", "",
+                    _arg_norm(a.split("=", 1)[0].lstrip("-")))
+                    == "allowlive" for a in argv):
+            # Defense in depth (modes8c): even a hand-built
+            # watchdog argv may not arm live — autostart is
+            # demo-only, whatever the environment claims.
+            lib.journal(journal_dir,
+                        f"{name}: spawn argv carries --allow-live "
+                        "— autostart is never live, not starting")
+            return "stopped"
+        if re.sub(r"[^a-z0-9]+", "", _arg_norm(name)) \
                 == "goldenswing" and os.path.lexists(
                 Path(journal_dir) / "mt5_KILL"):
             # lexists, not exists: a dangling-symlink kill
@@ -1526,8 +1539,13 @@ def main(argv: list[str] | None = None) -> int:
             "GoldenSwing",
             lambda: gs_verdict(scan_processes(),
                                gs_pid_record(journal_dir)),
+            # --no-allow-live (modes8c): an unattended autostart
+            # tick must never arm live authority from a stray
+            # GS_MT5_ALLOW_LIVE in the task/.env environment —
+            # the safest mode is the autostart mode, always.
             [str(lib.venv_python(repo)),
-             str(repo / "scripts" / "run_mt5.py"), "--detach"],
+             str(repo / "scripts" / "run_mt5.py"), "--detach",
+             "--no-allow-live"],
             repo, journal_dir)
     else:
         d = lib.devon_dir()
