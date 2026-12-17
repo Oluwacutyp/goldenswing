@@ -1998,7 +1998,8 @@ class RiskGuards:
         self._save()
         return cleared
 
-    def _book_pnl(self, pnl_money: float | None) -> None:
+    def _book_pnl(self, pnl_money: float | None,
+                  count_unknown: bool = True) -> None:
         """Book realised P&L into day/week totals, overflow-checked.
 
         Two record_outcome(1e308) accumulated day_realized to inf,
@@ -2014,7 +2015,9 @@ class RiskGuards:
                 ("day_realized", "day_pnl_unknown"),
                 ("week_realized", "week_pnl_unknown")):
             if pnl_money is None:
-                st[unknown_key] = int(st.get(unknown_key, 0)) + 1
+                if count_unknown:
+                    st[unknown_key] = \
+                        int(st.get(unknown_key, 0)) + 1
                 continue
             new_total = st[total_key] + pnl_money
             if math.isfinite(new_total):
@@ -2084,14 +2087,19 @@ class RiskGuards:
     @_snapshotted
     def record_outcome(self, pnl_money: float | None,
                        balance: float,
-                       equity: float | None = None) -> None:
+                       equity: float | None = None,
+                       count_unknown: bool = True) -> None:
         """Book one closed trade's realised P/L.  Trips (and latches)
         the halt when the daily drawdown or the consecutive-loss
         limit is breached.  ``pnl_money=None`` is UNKNOWN money:
         the trade still counts, day/week exclude it (counted in
         the unknown counters, never booked $0), and the loss
         streak is untouched — unknown sign moves no streak.  The
-        balance-based drawdown check still runs."""
+        balance-based drawdown check still runs.
+        ``count_unknown=False`` is for a close whose unknown leg
+        was ALREADY counted when it banked (record_partial at
+        partial time): the trade counts and the streak stays
+        put, but the same unknown leg is never counted twice."""
         self.note_balance(balance)
         st = self._state
         if pnl_money is not None and not _finite_num(pnl_money):
@@ -2102,7 +2110,7 @@ class RiskGuards:
             pnl_money = None
         if pnl_money is not None:
             pnl_money = _plain_num(pnl_money)
-        self._book_pnl(pnl_money)
+        self._book_pnl(pnl_money, count_unknown=count_unknown)
         st["trades_today"] += 1
         if pnl_money is not None and pnl_money < 0:
             st["consecutive_losses"] += 1

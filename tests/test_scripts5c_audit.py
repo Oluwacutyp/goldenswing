@@ -304,8 +304,10 @@ def test_measure_evidence_degenerate_args_and_zero_samples(
                 ["--spread", "nan"], ["--spread", "inf"],
                 ["--spread", "-1"], ["--spread", "100000"]):
         assert mod.main(base + bad) == 2, bad
-    # empty frames: zero samples is INCONCLUSIVE, never exit 0
-    assert mod.main(base) == 3
+    # Header-only frames are refused at load (8a: empty is
+    # corrupt evidence, rc2 — never exit 0; zero RESOLVED
+    # samples on real bars is the rc3 INCONCLUSIVE path).
+    assert mod.main(base) == 2
 
 
 def test_measure_evidence_out_symlink_refused_before_write(

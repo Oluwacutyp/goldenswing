@@ -138,15 +138,19 @@ def stored_dict(value: Any) -> dict | None:
             norm = int.__int__(key)
         elif isinstance(key, float):
             norm = float.__float__(key)
-            if not math.isfinite(norm):
+            if math.isnan(norm):
                 # A NaN key is unfindable evidence: two NaN
                 # keys coexist and no lookup states which.
+                # An inf key is findable and unambiguous — it
+                # stays in the snapshot and canonical-key
+                # consumers skip it (fore3: an inf horizon key
+                # beside a valid 24 must not void the 24).
                 return None
         elif isinstance(key, np.integer):
             norm = int(np.asarray(key).item())
         elif isinstance(key, np.floating):
             norm = float(np.asarray(key).item())
-            if not math.isfinite(norm):
+            if math.isnan(norm):
                 return None
         elif type(key) in (Decimal, Fraction):
             norm = fin(key)

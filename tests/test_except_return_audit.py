@@ -339,9 +339,34 @@ def test_except_return_census():
     # multi (112), bare-raise (8), raise-ending (20) and
     # break (0) unchanged.  Reason/surface assertions below
     # verify every handler.
-    assert len(ending) == 231
-    assert not [n for n in ending
-                if isinstance(n.body[-1], ast.Break)]
+    # 245 on a4667d4 (battery50, census red on pristine):
+    # +14 net ending handlers since b60b86d, handler-by-
+    # handler diff (+20/-6 gross; five are renames/moves
+    # with identical bodies: _check_risk_guards x2 pb.name
+    # -> _pb_name(pb), _try_layer -> _try_layer_locked x3).
+    # Net by class: single 99 -> 103 (new fail-closed
+    # _guard_money unpriceable-spec None, _pb_name unread-
+    # able-identity fallback, _protect_constraints no-
+    # constraints (0,0), _refusal/_refusal_inner named
+    # path.risk_check refusals; _sane_cap single removed),
+    # multi 112 -> 119 (new surfacing: _place_live_order_
+    # inner signal_ctx-targets gate_geometry refusal,
+    # _pool_book_layer authorize/layer_ids/book_filled
+    # swallow-note + drain x3, _refusal_inner broker-book
+    # unreadable -> _broker_unknown full-cap refusal,
+    # _release_pool_layer swallow-note, _trim_top_layer_
+    # locked apply swallow-note), raise-ending 20 -> 22
+    # (order8a BaseException book-taken-unknown-then-
+    # reraise, market + pending), break 0 -> 1 (the
+    # _live_positions_map StopIteration stream exhaustion
+    # — normal end of the broker row iterator, asserted
+    # exactly below), bare-raise (8) unchanged.  Reason/
+    # surface assertions below verify every handler.
+    assert len(ending) == 245
+    breaks = [n for n in ending
+              if isinstance(n.body[-1], ast.Break)]
+    assert len(breaks) == 1
+    assert ast.unparse(breaks[0].type) == "StopIteration"
     bare_raise = [n for n in ending if len(n.body) == 1
                   and isinstance(n.body[0], ast.Raise)
                   and n.body[0].exc is None]
@@ -400,7 +425,10 @@ def test_except_return_census():
     # 99 on b60b86d (battery49): +1 net single, enumerated
     # in the census note above, reasoned in place (asserted
     # below).
-    assert len(single) == 99
+    # 103 on a4667d4 (battery50): +4 net singles enumerated
+    # in the census note above, reasoned in place (asserted
+    # below).
+    assert len(single) == 103
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (
@@ -442,7 +470,10 @@ def test_except_return_census():
     # 112 on e06eb77 (battery47): +1 net surfacing multi
     # (order7a pending-tracking, enumerated above),
     # token-asserted below.
-    assert len(multi) == 112
+    # 119 on a4667d4 (battery50): +7 net surfacing multis
+    # enumerated in the census note above, token-asserted
+    # below.
+    assert len(multi) == 119
     # Every multi-statement handler surfaces somehow: journal/log/
     # swallow-note, an UNKNOWN/error/veto value, or an emit/record.
     # "unstopped" (battery8): unreadable foreign exposure books
@@ -451,11 +482,15 @@ def test_except_return_census():
     # "_unbooked" (battery37): the layer-fill helper journals
     # the failure AND tracks it in _unbooked_layer_fills for
     # reconcile — surfacing, same class as _layer_skip.
+    # "_broker_unknown" (battery50): an unreadable broker
+    # book at send books slots=999 (full) and the named
+    # cap refusal surfaces it — same class as "unstopped".
     tokens = ("log_note", "_log.", "_swallow_note", "append(",
               "_emit", "_record_blocked", "_chain", "error",
               "veto", "detail", "_note_tick_error", "_send",
               "print(", "unstopped", "_layer_skip", "_unbooked",
-              "_adopt_note")  # battery46: adoption journal note
+              "_adopt_note",  # battery46: adoption journal note
+              "_broker_unknown")
     for node in multi:
         body = ast.unparse(node)
         assert any(t in body for t in tokens), (

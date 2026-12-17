@@ -133,7 +133,10 @@ def test_time_exit_bars_reject_degenerate(monkeypatch):
 
 # ---------------------------------------------------------- demo gate
 class _Acct:
-    balance = equity = margin = margin_free = 100.0
+    # Coherent account (feed7a identity equity - free == margin):
+    # flat account, no used margin.
+    balance = equity = margin_free = 100.0
+    margin = 0.0
     currency = "USD"
     login = 1
     leverage = 100

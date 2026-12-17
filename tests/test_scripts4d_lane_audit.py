@@ -300,6 +300,7 @@ def test_confluence_canary_mismatch_rc1_not_assert(tmp_path,
         rcb, "ConfluenceEngine",
         lambda *a, **k: NS(run=lambda ctx: rep))
     j = tmp_path / "data" / "j.jsonl"
+    j.parent.mkdir()  # missing parent is a usage refusal (rc2)
     assert rcb.main(["--journal", str(j)]) == 1
 
 

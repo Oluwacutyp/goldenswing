@@ -58,8 +58,15 @@ def test_malformed_and_bool_reads_no_evidence():
                      ("htf_bias", True, "y")])["decision"] == "abstain"
     assert _verdict([("displacement", 1)])["decision"] == "abstain"
     assert _verdict("junk")["decision"] == "abstain"
+    # A read stated in BOTH directions contradicts itself and
+    # votes neither way (judge8a): displacement drops out,
+    # leaving htf_bias alone — no reaction, below the
+    # 2-read floor, abstain (first-voice-wins took this).
     assert _verdict([("displacement", 1, "x"),
                      ("displacement", -1, "y"),
+                     ("htf_bias", 1, "z")])["decision"] == "abstain"
+    # Distinct agreeing reads still take.
+    assert _verdict([("displacement", 1, "x"),
                      ("htf_bias", 1, "z")])["decision"] == "take"
 
 
@@ -101,7 +108,15 @@ def test_anchor_confidence_share_only():
 def test_snapshot_confluence_duplicate_pair_counts_once():
     rel = {"htf": "D1", "ltf": "H4", "kind": "aligned",
            "evidence": {"bias_h": 1, "bias_l": 1}}
-    sit = {"per_tf": {}, "relationships": [rel, dict(rel)]}
+    # A directional kind needs measured TF states behind it
+    # (judge8c: aligned with no states is unchecked evidence
+    # and drops) — give D1/H4 bias-1 states closed by as_of.
+    sit = {"per_tf": {
+               "D1": {"bias": 1,
+                      "last_close": "2026-09-15T00:00:00+00:00"},
+               "H4": {"bias": 1,
+                      "last_close": "2026-09-16T04:00:00+00:00"}},
+           "relationships": [rel, dict(rel)]}
     snap = build_market_context_snapshot(
         sit, as_of="2026-09-16T08:15:00+00:00", direction=1)
     assert len(snap["relationships"]) == 1

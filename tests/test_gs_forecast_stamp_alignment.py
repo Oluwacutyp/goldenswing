@@ -88,7 +88,11 @@ def test_no_row_reads_a_bar_closing_after_its_decision():
     frames = _open_frames()
     X_before = build_mtf_frame(frames)
     poisoned = {tf: df.copy() for tf, df in frames.items()}
-    poisoned["D1"].iloc[-1, :] = [9000.0, 9100.0, 8900.0, 9050.0]
+    # Poison INSIDE gold scale (round7/8: a D1 tail beyond
+    # 2x the H1 median is a foreign-scale splice and the
+    # frame refuses) — still ~3000 away from every real bar,
+    # so any leaked read moves the row loudly.
+    poisoned["D1"].iloc[-1, :] = [6900.0, 7000.0, 6800.0, 6950.0]
     X_after = build_mtf_frame(poisoned)
     d1_close = frames["D1"].index[-1] + pd.Timedelta(days=1)
     before = X_before[X_before.index < d1_close]

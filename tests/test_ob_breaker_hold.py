@@ -37,24 +37,29 @@ def _bars(rows):
 
 
 def test_zone_hold_target_before_stop():
-    # Bullish zone 99-100, validated bar 0, depart, return, rally.
+    # Bullish zone 97-100, validated bar 0, depart, return, rally.
+    # Zone wide enough that risk clears the friction cap
+    # (spread/risk <= 0.10, scripts8b): risk 3.5, ratio 0.069.
     rows = [(100, 100.5, 99.5, 100.2),      # valid_from
             (101, 102, 100.8, 101.5),       # depart (>100+1)
             (101, 101.2, 99.9, 100.8),      # return touch 100
-            (100.8, 104, 100.5, 103.5)]     # target
+            (100.8, 106, 100.5, 105.5)]     # target 105.25
     o, h, l, c, atr = _bars(rows)
-    r = zone_test(o, h, l, c, atr, Zone(1, 100.0, 99.0, 0, "ob", 0))
+    r = zone_test(o, h, l, c, atr, Zone(1, 100.0, 97.0, 0, "ob", 0))
     assert r["tested"] and r["outcome"] == "target"
-    # risk = 100 - (99 - 0.5) = 1.5; net = 1.5 - 0.24/1.5
-    assert abs(r["r_net"] - (1.5 - 0.16)) < 1e-9
+    # risk = 100 - (97 - 0.5) = 3.5; net = 1.5 - 0.24/3.5
+    assert abs(r["r_net"] - (1.5 - 0.24 / 3.5)) < 1e-9
 
 
 def test_zone_stop_first_same_bar():
     rows = [(100, 100.5, 99.5, 100.2),
             (101, 102, 100.8, 101.5),
-            (101, 104, 98.0, 103.0)]        # both hit: stop wins
+            (101, 106, 96.0, 103.0),        # both hit: stop wins
+            (103, 103.5, 102.5, 103.2)]     # bar after the test
     o, h, l, c, atr = _bars(rows)
-    r = zone_test(o, h, l, c, atr, Zone(1, 100.0, 99.0, 0, "ob", 0))
+    # Same 97-100 zone as above (friction cap, scripts8b):
+    # stop 96.5 and target 105.25 both inside bar 2's range.
+    r = zone_test(o, h, l, c, atr, Zone(1, 100.0, 97.0, 0, "ob", 0))
     assert r["tested"] and r["outcome"] == "stop"
     assert r["r_net"] < -1.0
 

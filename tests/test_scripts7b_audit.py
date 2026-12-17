@@ -673,7 +673,7 @@ def test_install_lying_results_and_secret_stderr(monkeypatch, capsys):
     assert mod.install() == 1
     # status(): PS stderr must not echo secrets to the console/log.
     monkeypatch.setattr(mod, "_specs",
-                        lambda: [NS(name="GoldenSwing")])
+                        lambda *a, **k: [NS(name="GoldenSwing")])
     monkeypatch.setattr(mod.lib, "run_ps", lambda script: NS(
         returncode=1, stdout="", stderr="token=SECRET123 failed"))
     monkeypatch.setattr(mod.lib, "_result_rc", lambda res: 1)

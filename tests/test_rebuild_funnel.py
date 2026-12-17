@@ -360,12 +360,16 @@ def test_pending_places_while_holding(tmp_path):
     _hold(runner, n=1)
     sig = _sig()
     # Configured symbol/magic exactly (order6a send identity:
-    # magic=0 is refused at the broker seam before placement).
+    # magic=0 is refused at the broker seam before placement),
+    # with a named alert identity (order identity at broker
+    # send: an unnamed alert is refused, never placed).
     req = OrderRequest(symbol=runner.cfg.symbol, direction=1,
                        volume=0.01, stop_loss=1991.85,
                        entry_ref=2001.8, take_profit=2021.7,
                        atr=1.47, targets=[2021.7],
-                       magic=runner.cfg.magic)
+                       magic=runner.cfg.magic,
+                       alert_id="MT5-stub-pending-while-holding",
+                       order_kind="stop", order_price=2001.8)
     ok = runner._place_pending_order(
         _StubPlaybook(), sig, _verdict(), "stop", 2001.8, req, req,
         {}, entry_bar=29)

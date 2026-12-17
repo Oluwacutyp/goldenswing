@@ -262,12 +262,12 @@ def test_cost_gate_sanitizes_mutated_cfg_and_junk_targets():
     # a target too close; and a good signal still passes defaults.
     assert cost_gate_ok(_sig(), 100.0, cfg)[0]
     assert not cost_gate_ok(_sig(targets=[100.2]), 100.0, cfg)[0]
-    assert not cost_gate_ok(_sig(targets=["110"]), 100.0,
-                            ConfluenceConfig())[0] or True
-    # str target is absent -> pine fallback, never a crash/coercion
-    ok, _ = cost_gate_ok(_sig(targets=["110"]), 100.0,
-                         ConfluenceConfig())
-    assert ok  # fallback 1.5R clears; the "110" was not read as 110
+    # Str target is unreadable declared geometry: gate fails
+    # closed, never coerced to 110 and never dropped to the
+    # pine fallback (judge8c — fallback passed a failing TP1).
+    ok, reason = cost_gate_ok(_sig(targets=["110"]), 100.0,
+                              ConfluenceConfig())
+    assert not ok and "corrupt-targets" in reason
     cfg2 = ConfluenceConfig(bonus_aoc=1e308, magnet_tol_atr=INF)
     assert cfg2.bonus_aoc == 4.0 and cfg2.magnet_tol_atr == 0.5
     cfg2.bonus_divergence = NAN

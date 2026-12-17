@@ -13064,7 +13064,11 @@ class MT5Runner:
             bsl_raw = getattr(broker, "sl", None)
             bsl = _strict_price(bsl_raw)
             tracked_stop = self.tick_manager.effective_stop(ticket)
-            if bsl_raw is None or (type(bsl_raw) in (int, float)
+            if getattr(broker, "sl_unreadable", False) is True:
+                facts.append(
+                    "broker SL unreadable — tracked "
+                    "stop kept, nothing synced")
+            elif bsl_raw is None or (type(bsl_raw) in (int, float)
                                    and _finite_float(bsl_raw) == 0.0):
                 bsl = None
                 if tracked_stop is not None:
@@ -13088,10 +13092,12 @@ class MT5Runner:
             _targets_raw = getattr(pos, "targets", None)
             targets = list(_targets_raw) if type(_targets_raw) in (
                 list, tuple) else []
-            if btp_raw is not None and not (
-                    type(btp_raw) in (int, float)
-                    and _finite_float(btp_raw) == 0.0) and btp is None:
-                facts.append(f"broker TP {btp_raw!r} unreadable")
+            if getattr(broker, "tp_unreadable", False) is True \
+                    or (btp_raw is not None and not (
+                        type(btp_raw) in (int, float)
+                        and _finite_float(btp_raw) == 0.0)
+                        and btp is None):
+                facts.append("broker TP unreadable")
             elif btp and targets \
                     and _strict_price(targets[0]) is not None \
                     and abs(btp - float(targets[0])) > _PRICE_EPS:
@@ -13112,7 +13118,11 @@ class MT5Runner:
             if not facts:
                 noted.pop(ticket, None)
                 continue
-            sig = (repr(bsl_raw), repr(btp_raw), bvol)
+            sig = (repr(bsl_raw),
+                   getattr(broker, "sl_unreadable", False) is True,
+                   repr(btp_raw),
+                   getattr(broker, "tp_unreadable", False) is True,
+                   bvol)
             if noted.get(ticket) == sig:
                 continue
             noted[ticket] = sig
@@ -14170,8 +14180,12 @@ class MT5Runner:
                     and _banked_f is None:
                 self.guards.record_partial(
                     remainder_pnl, _bal, equity=_eq)
+                # The unknown banked leg was already counted
+                # when it banked (record_partial at partial
+                # time) — count the trade, never the same
+                # unknown leg twice.
                 self.guards.record_outcome(
-                    None, _bal, equity=_eq)
+                    None, _bal, equity=_eq, count_unknown=False)
             else:
                 self.guards.record_outcome(
                     remainder_pnl, _bal, equity=_eq)
@@ -35379,11 +35393,26 @@ class MT5Runner:
         magic = magic_raw if type(magic_raw) is int \
             else self._adopt_int(magic_raw)
 
-        def _leg(raw):
-            if raw is None or self._adopt_number(raw) == 0.0:
-                return None
-            return self._valid_level(raw)
+        def _leg(raw, prior_unreadable=False):
+            # (level, unreadable): a present-but-junk leg
+            # (lying subclass, string, NaN) is NOT a missing
+            # leg — collapsing both to None made reconcile
+            # drift read an evil SL as MISSING and clear the
+            # tracked stop record (exec7b b4).  Re-snapshotting
+            # a clean copy keeps the flag (idempotent).
+            if raw is None:
+                return None, prior_unreadable is True
+            if self._adopt_number(raw) == 0.0:
+                return None, False
+            level = self._valid_level(raw)
+            return level, level is None
 
+        _sl, _sl_unreadable = _leg(
+            getattr(pos, "sl", None),
+            getattr(pos, "sl_unreadable", False))
+        _tp, _tp_unreadable = _leg(
+            getattr(pos, "tp", None),
+            getattr(pos, "tp_unreadable", False))
         _symbol_text = _stored_str(symbol_raw)
         return SimpleNamespace(
             ticket=ticket,
@@ -35391,8 +35420,8 @@ class MT5Runner:
             else symbol_raw,
             direction=direction, volume=volume,
             entry_price=entry,
-            sl=_leg(getattr(pos, "sl", None)),
-            tp=_leg(getattr(pos, "tp", None)),
+            sl=_sl, sl_unreadable=_sl_unreadable,
+            tp=_tp, tp_unreadable=_tp_unreadable,
             magic=magic,
             alert_id=_stored_str(
                 getattr(pos, "alert_id", None)) or "")

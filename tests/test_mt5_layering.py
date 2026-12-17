@@ -41,6 +41,17 @@ class NettingFakeExecutor:
                             "direction": request.direction,
                             "volume": request.volume,
                             "sl": request.stop_loss})
+        if getattr(request, "order_kind", "market") != "market":
+            # A pending LIMIT/STOP rests at the broker under
+            # its OWN ticket (10008 PLACED) — it does not fill
+            # or net into the held position on placement
+            # (order8a: acceptance naming the tracked position
+            # ticket is a collision, booked taken-unknown).
+            price = request.order_price or request.entry_ref
+            return OrderResult(True, ticket=self._ticket,
+                               price=price,
+                               volume=request.volume,
+                               retcode=10008)
         for p in self._positions:
             if p.symbol == request.symbol \
                     and p.direction == request.direction:

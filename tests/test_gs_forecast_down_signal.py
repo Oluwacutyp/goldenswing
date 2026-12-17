@@ -164,11 +164,13 @@ def test_structure_score_reads_range_position():
 
 def test_structure_score_neutral_on_nan():
     """A row with no structural read scores 0.5 — neutral, never
-    a confident claim."""
+    a confident claim.  A PARTIAL row (2 of 3 swing cols) is
+    not the 3-scale read the member names either (round8):
+    neutral too, never the mean of the surviving cols."""
     dn = StructureScore("dn", [0, 1, 2])
     X = np.array([[np.nan, np.nan, np.nan], [0.9, np.nan, 0.7]])
     p = dn.predict_proba(X)
-    np.testing.assert_allclose(p[:, 1], [0.5, 0.8])
+    np.testing.assert_allclose(p[:, 1], [0.5, 0.5])
 
 
 def test_fit_on_rows_includes_structure_member():

@@ -373,7 +373,16 @@ def test_slot_counting_exact_bool_and_max_sanitized(tmp_path):
         2: SimpleNamespace(is_layer="false"),
         3: SimpleNamespace(is_layer=1),
         4: SimpleNamespace(is_layer=False)}
-    assert r._open_slot_count() == 3
+    # Exact True only is a layer; "false"/1/False count slots.
+    # The one true layer is an ORPHAN (no parent held), so it
+    # counts a slot too (Size8c) — 4, never a free ride.
+    assert r._open_slot_count() == 4
+    # With a parent held, that layer rides free: held 1 +
+    # the 3 non-layer pendings = still 4.
+    _hold(r)
+    assert r._open_slot_count() == 4
+    r.tick_manager.remove(101)  # parent gone: back to orphan
+    assert r._open_slot_count() == 4
     for junk in ("3", NAN, 0, True):
         r.guards.cfg.max_positions = junk
         r._pending_orders = {}

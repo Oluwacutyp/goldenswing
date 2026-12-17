@@ -57,11 +57,16 @@ class LowMarginFake(FakeMT5):
         self._equity = equity
 
     def account_info(self):
-        return SimpleNamespace(balance=10000.0, equity=self._equity,
-                               margin=0.0, margin_free=self._free_margin,
-                               currency="USD", login=123456,
-                               leverage=self.leverage,
-                               trade_mode=self.trade_mode)
+        # Coherent terminal shape: equity - free == used
+        # margin (feed coherence guard); margin=0 beside a
+        # drained free margin is corrupt account state.
+        return SimpleNamespace(
+            balance=10000.0, equity=self._equity,
+            margin=self._equity - self._free_margin,
+            margin_free=self._free_margin,
+            currency="USD", login=123456,
+            leverage=self.leverage,
+            trade_mode=self.trade_mode)
 
 
 def _runner(tmp_path, *, feed=None, executor=None, **cfg_kw):

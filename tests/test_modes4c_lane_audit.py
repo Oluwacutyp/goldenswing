@@ -187,8 +187,13 @@ def test_watchdog_main_nonzero_on_unknown_and_spawn_failed(
 
 
 def test_install_status_nonzero_on_query_fail_and_missing(
-        monkeypatch):
+        tmp_path, monkeypatch):
     monkeypatch.setattr(install.sys, "platform", "win32")
+    # Devon dir present on this box: a conforming Devon task
+    # whose working_dir is gone is a ghost spec (config7b),
+    # never status 0 — point it at a real dir so the
+    # conforming case below judges the task strings only.
+    monkeypatch.setenv("GS_DEVON_DIR", str(tmp_path))
     monkeypatch.setattr(lib, "run_ps",
                         lambda s: _res("", 1, "cim down"))
     assert install.status() != 0

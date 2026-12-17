@@ -384,12 +384,21 @@ def _is_fate_arg(arg, *, engine: bool = False) -> bool:
     every respelled ghost as a live supervisor forever."""
     if type(arg) is not str:
         return False
-    raw = arg.split("=", 1)[0]
-    if raw in ("-h", "-V", "--h", "--v"):
+    # Normalize BEFORE the dash test: a fullwidth/unicode
+    # dash (－－help) failed the literal startswith("-")
+    # and the exited ghost read as a live supervisor.
+    _dashes = str.maketrans({c: "-" for c in
+                             "‐‑‒–—―−﹘﹣"})
+    # -V is version, -v is not: casefold must not merge them.
+    if unicodedata.normalize("NFKD", arg).split(
+            "=", 1)[0].translate(_dashes) == "-V":
+        return True
+    raw = _arg_norm(arg).split("=", 1)[0].translate(_dashes)
+    if raw in ("-h", "--h", "--v"):
         return True
     if not raw.startswith("-"):
         return False
-    stem = re.sub(r"[^a-z0-9]+", "", _arg_norm(raw))
+    stem = re.sub(r"[^a-z0-9]+", "", raw)
     fates = ("help", "version", "enginechild") if engine \
         else ("help", "version")
     return len(stem) >= 2 and any(

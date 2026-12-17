@@ -239,7 +239,17 @@ def test_except_pass_census_is_the_benign_set_only():
     # pass drops only a failure OF the surfacing itself so
     # protection still runs.  All 50 re-read: observation/
     # render/evidence/best-effort only, reasoned below.
-    assert len(sites) == 51
+    # 54 on a4667d4 (battery50): +3 since b60b86d (51),
+    # handler-by-handler diff vs b60b86d (+3/-0 gross):
+    # _place_live_order_inner frozen-signal snapshot guard
+    # (booking snapshot is best-effort; the judged request
+    # itself is untouched) and the two order8a re-raise-wins
+    # guards nested in the BaseException send handlers
+    # (market + pending: _book_unknown_send already booked
+    # taken-unknown; the pass drops only a failure OF that
+    # booking so the original BaseException propagates).
+    # Every site reason-carrying, asserted below.
+    assert len(sites) == 54
     for node in sites:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (

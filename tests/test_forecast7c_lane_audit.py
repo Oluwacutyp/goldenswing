@@ -428,7 +428,11 @@ def test_scripts_frame_spread_and_respelled_columns():
                 mod._check_frame(bad, "bad.csv")
         good = pd.DataFrame({**base, "spread": [24.0] * 3},
                             index=idx)
-        assert mod._check_frame(good, "ok.csv") is good
+        # Copy contract (8a CoW): checked frame equals the
+        # caller's, never aliases/mutates it.
+        checked = mod._check_frame(good, "ok.csv")
+        assert checked is not good
+        pd.testing.assert_frame_equal(checked, good)
 
 
 def test_pipe_load_frames_respelled_csv_header(tmp_path):

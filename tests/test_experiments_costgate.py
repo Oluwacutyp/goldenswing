@@ -76,11 +76,17 @@ class TestCostGate:
         assert not ok and reason.startswith("net-tp1-r-too-low")
 
     def test_nearest_target_ahead_only(self):
-        # targets behind entry are ignored; nearest ahead wins
-        sig = _sig(invalidation=2990.0, targets=[2995.0, 3005.0, 3020.0])
+        # Nearest ahead wins as TP1.
+        sig = _sig(invalidation=2990.0, targets=[3005.0, 3020.0])
         ok, reason = cost_gate_ok(sig, 3000.0, ConfluenceConfig())
         # tp1_r = 0.5 -> net 0.38 < 0.6 -> fail, naming nearest-target
         assert not ok and "nearest-target" in reason
+        # A declared target behind entry is corrupt, never
+        # silently ignored so a far rung poses as TP1 (judge8c).
+        sig = _sig(invalidation=2990.0,
+                   targets=[2995.0, 3005.0, 3020.0])
+        ok, reason = cost_gate_ok(sig, 3000.0, ConfluenceConfig())
+        assert not ok and "corrupt-targets" in reason
 
     def test_short_direction(self):
         sig = _sig(direction=-1, invalidation=3010.0, targets=[2990.0])

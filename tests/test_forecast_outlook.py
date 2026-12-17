@@ -277,6 +277,11 @@ def test_state_roundtrip_carries_samples(tmp_path):
     path = tmp_path / "forecast_calibration_state.json"
     state = fresh_state()
     state["samples"] = _band_samples(n=3)
+    # One forecast resolves once: same bar+horizon with
+    # contradictory outcomes drops both statements (round8),
+    # so a round-trip fixture carries distinct bars.
+    for i, sample in enumerate(state["samples"]):
+        sample["bar_time"] = f"2026-10-{20 + i} 00:00:00"
     save_state(path, state)
     loaded, quarantined = load_state(path)
     assert not quarantined

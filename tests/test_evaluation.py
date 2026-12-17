@@ -230,9 +230,13 @@ def test_duplicates_never_double_grade():
     row = _route(ev.evaluate_records(doubled))
     assert row["evaluated"] == 3
     assert row["take"]["paired"] == 3
-    # A DISTINCT verdict under the same (ts, playbook) key:
-    # the pairing machinery keys on it, so the first counts
-    # and the second is a counted duplicate, never graded.
+    # A DISTINCT verdict under the same (ts, playbook) key,
+    # with a DIFFERING reconciliation beside the first: the
+    # second verdict is a counted duplicate, and the
+    # contradictory outcome pair makes the key ambiguous
+    # (judge8b) — it grades NOTHING, never first-voice-wins
+    # (a forged +0.5R must not stand beside its -0.5R
+    # contradiction), and the exclusion is counted.
     ts = _ts(50)
     extra = [_judgment(ts, "range_qm", "take"),
              _recon(ts, "range_qm", realized_r=0.5),
@@ -241,8 +245,9 @@ def test_duplicates_never_double_grade():
                     realized_r=-0.5, hit=False)]
     row = _route(ev.evaluate_records(records + extra))
     assert row["duplicate_key_records"] == 1
-    assert row["take"]["paired"] == 4
+    assert row["take"]["paired"] == 3
     assert row["abstain"]["paired"] == 0
+    assert row["excluded_degenerate_r"] == 1
 
 
 def test_only_the_4h_horizon_grades():
