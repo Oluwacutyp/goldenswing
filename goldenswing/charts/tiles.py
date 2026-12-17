@@ -157,7 +157,10 @@ def drawdown_bar(ax, *, x0: float, x1: float, y: float, h: float,
         x0, x1, y, h = 0.0, 1.0, _coord(y), 0.05
     else:
         x0, x1, y, h = span
-    if dd is None or dd < 0 or lim is None or lim <= 0:
+    # limit is a fraction: a percent-dressed 15 for 15% made
+    # a breached halt draw as having room (chart8a)
+    if dd is None or dd < 0 or lim is None or lim <= 0 \
+            or lim > 1.0:
         ax.text((x0 + x1) / 2, y + h / 2,
                 "— drawdown unavailable", fontsize=10.5,
                 color=MUTED, ha="center", va="center")

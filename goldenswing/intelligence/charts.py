@@ -118,6 +118,8 @@ def _symbol_ok(v) -> str | None:
     if text != text.strip():
         return None  # padded symbol is a respelled identity
     clean = _ud.normalize("NFKC", text)
+    if _claim_symbol(clean):
+        return None  # TAKE/L1VE is not an instrument (chart8c)
     return clean if re.fullmatch(
         r"[A-Za-z0-9][A-Za-z0-9._#+\-]{0,31}", clean) else None
 
@@ -125,6 +127,184 @@ def _symbol_ok(v) -> str | None:
 def _price_ok(v) -> float | None:
     f = finite_number(v)
     return f if f is not None and 0 < f <= MAX_PRICE else None
+
+# Respelled secret/claim scrub (chart8c): leet (t0ken=, T4KE),
+# homoglyph/fullwidth, zero-width-threaded, percent-encoded and
+# hex/base64 claim words rode free-text labels into page JSON
+# while the exact spellings were redacted.  Fold every token
+# before judging it; honest identifiers (live_scalp, hot_scalp)
+# compact to a longer word and stay.
+_HOMOGLYPHS = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i",
+    "\u0458": "j", "\u0455": "s", "\u04bb": "h", "\u043a": "k",
+    "\u043c": "m", "\u043d": "h", "\u0442": "t", "\u0432": "b",
+    "\u03bf": "o", "\u03b1": "a", "\u03b5": "e", "\u03b9": "i",
+    "\u03ba": "k", "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
+    "\u03c7": "x"})
+_CLAIM_WORDS = frozenset(
+    {"take", "live", "executed", "guaranteed"})
+_SECRET_WORDS = frozenset({
+    "token", "password", "passwd", "pwd", "secret", "bearer",
+    "apikey", "privatekey", "auth", "credential", "credentials",
+    "cookie", "authorization"})
+_LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
+         "@": "a", "$": "s"}
+
+
+def _fold_variants(tok: str) -> set:
+    import unicodedata as _ud
+    base = _ud.normalize("NFKC", tok).casefold().translate(
+        _HOMOGLYPHS)
+    compact = re.sub(r"[^a-z0-9@$]", "", base)
+    out = set()
+    for one in ("i", "l"):
+        out.add(compact.translate(str.maketrans(
+            {**_LEET, "1": one})))
+    return out
+
+
+def _encoded_claim(tok: str) -> bool:
+    """Hex/base64 token decoding to a claim/secret word."""
+    import base64 as _b64
+    core = tok.strip(",;()[]{}<>\"'")
+    decoded = []
+    if len(core) >= 8 and len(core) % 2 == 0 and re.fullmatch(
+            r"[0-9a-fA-F]+", core):
+        try:
+            decoded.append(bytes.fromhex(core).decode(
+                "ascii", "ignore"))
+        except ValueError:
+            decoded.append("")
+    if len(core) >= 8 and re.fullmatch(
+            r"[A-Za-z0-9+/]+={0,2}", core):
+        try:
+            decoded.append(_b64.b64decode(
+                core + "=" * (-len(core) % 4),
+                validate=False).decode("ascii", "ignore"))
+        except Exception:  # noqa: BLE001 — not encoded text
+            decoded.append("")
+    return any(d.strip().casefold() in
+               _CLAIM_WORDS | _SECRET_WORDS for d in decoded)
+
+
+def _scrub_claims(clean: str) -> str:
+    import unicodedata as _ud
+    from urllib.parse import unquote as _unquote
+    clean = _ud.normalize("NFKC", clean).translate(_HOMOGLYPHS)
+    clean = "".join(c for c in clean
+                    if _ud.category(c) != "Cf")
+    # Angle brackets are markup, not label text: a script tag
+    # in a label is injection at every HTML seam downstream.
+    clean = clean.replace("<", "").replace(">", "")
+    toks = clean.split(" ")
+    out = []
+    i = 0
+    while i < len(toks):
+        tok = toks[i]
+        if not tok:
+            i += 1
+            continue
+        # Split-letter claim: "t a k e" / "l i v e".
+        if len(tok) == 1 and tok.isalpha():
+            j = i
+            letters = []
+            while j < len(toks) and len(toks[j]) == 1 \
+                    and toks[j].isalpha():
+                letters.append(toks[j].casefold())
+                j += 1
+            if "".join(letters) in _CLAIM_WORDS:
+                i = j
+                continue
+        core = _unquote(tok) if "%" in tok else tok
+        core = core.strip(",;()[]{}<>\"'")
+        folds = _fold_variants(core)
+        if folds & _CLAIM_WORDS or _encoded_claim(core):
+            i += 1
+            continue
+        # Adjacent halves: "ta ke", "pass word" (+ its value).
+        if i + 1 < len(toks) and toks[i + 1]:
+            pair = {a + b for a in folds
+                    for b in _fold_variants(toks[i + 1])}
+            if pair & _CLAIM_WORDS:
+                i += 2
+                continue
+            if pair & _SECRET_WORDS:
+                out.append("[redacted]")
+                i += 3 if i + 2 < len(toks) else 2
+                continue
+        if "=" in core or ":" in core:
+            key = re.split(r"[:=]", core, maxsplit=1)[0]
+            key_folds = _fold_variants(key)
+            parts = {p for part in re.split(r"[_-]", key)
+                     for p in _fold_variants(part)}
+            if (key_folds | parts) & _SECRET_WORDS:
+                out.append("[redacted]")
+                i += 1
+                continue
+        if folds & _SECRET_WORDS:
+            # "token <value>" / respelled bearer: the value is
+            # disclosure, whatever spelling the key wore.
+            out.append(tok)
+            if i + 1 < len(toks) and toks[i + 1]:
+                out.append("[redacted]")
+                i += 2
+            else:
+                i += 1
+            continue
+        # Glued bearer/secret prefix ("Bearer<value>" after a
+        # zero-width joiner is stripped above).
+        if any(f.startswith("bearer") and len(f) > 6
+               for f in folds) or any(
+                f.startswith(("token", "password", "secret"))
+                and len(f) > len(w) + 3
+                and any(c.isdigit() for c in f)
+                for f in folds
+                for w in ("token", "password", "secret")
+                if f.startswith(w)):
+            out.append("[redacted]")
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return " ".join(out)
+
+
+def _claim_symbol(clean: str) -> bool:
+    """A claim/secret word dressed as the instrument."""
+    return bool(_fold_variants(clean) & (
+        _CLAIM_WORDS | _SECRET_WORDS | {"hold", "owner"}))
+
+
+
+
+_MAJOR_FX = ("EURUSD", "GBPUSD", "AUDUSD", "NZDUSD",
+             "USDCAD", "USDCHF")
+
+
+def _scale_ok(symbol, median) -> bool:
+    """Median close at the named instrument's scale (chart8c):
+    gold candles under EURUSD.m (or FX under XAUUSD) are
+    another series, never dressed as this one."""
+    if not isinstance(symbol, str) or median is None:
+        return True
+    up = symbol.upper()
+    if up.startswith(("XAU", "GOLD", "GC")):
+        return 50.0 <= median <= 100000.0
+    if up.startswith(_MAJOR_FX):
+        return 0.1 <= median <= 10.0
+    if up.startswith("USDJPY"):
+        return 10.0 <= median <= 1000.0
+    if up.startswith("XAG"):
+        return 5.0 <= median <= 1000.0
+    return True
+
+
+def _scrub_lines(text):
+    if text is None:
+        return None
+    return "\n".join(_scrub_claims(line)
+                      for line in text.split("\n"))
 
 
 def library_path() -> Path:
@@ -401,9 +581,9 @@ class Overlay:
         self.price = price
         label = clean_text(self.label, MAX_LABEL_CHARS)
         source = clean_text(self.source, MAX_LABEL_CHARS)
-        self.label = redact_secret_text(label) \
+        self.label = redact_secret_text(_scrub_claims(label)) \
             if label is not None else None
-        self.source = redact_secret_text(source) \
+        self.source = redact_secret_text(_scrub_claims(source)) \
             if source is not None else None
         if self.label is None or self.source is None:
             raise ValueError(
@@ -494,6 +674,8 @@ class ChartSpec:
                     f"{self.timeframe} (median gap "
                     f"{median_gap:.0f}s)")
         self.candles = normalized
+        _closes = sorted(c["close"] for c in normalized)
+        _anchor = _closes[len(_closes) // 2] if _closes else None
         cleaned = []
         seen_ov = set()
         singleton_kinds = set()
@@ -501,6 +683,15 @@ class ChartSpec:
             clean = _clean_overlay(o, self.as_of)
             if clean is None:
                 raise ValueError("spec overlay invalid/forged")
+            if _anchor is not None and not (
+                    _anchor / 2 <= clean.price <= _anchor * 2
+                    and (clean.price_end is None or _anchor / 2
+                         <= clean.price_end <= _anchor * 2)):
+                # A far-scale overlay (1.08 entry on gold
+                # candles) stretches the axis / forges the
+                # geometry beside real bars (chart8c).
+                raise ValueError(
+                    "spec overlay far from candle scale")
             key = (clean.kind, clean.timestamp, clean.price,
                    clean.price_end)
             if key in seen_ov:
@@ -555,9 +746,10 @@ class ChartSpec:
         provenance = clean_text(
             self.provenance, MAX_PROVENANCE_CHARS,
             allow_empty=True, multiline=True)
-        self.title = redact_secret_text(title) \
+        self.title = redact_secret_text(_scrub_claims(title)) \
             if title is not None else None
-        self.provenance = redact_secret_text(provenance) \
+        self.provenance = redact_secret_text(
+            _scrub_lines(provenance)) \
             if provenance is not None else None
         if self.title is None or self.provenance is None:
             raise ValueError(
@@ -638,6 +830,21 @@ def build_chart_spec(symbol: str, timeframe: str, as_of: pd.Timestamp,
         # compressed subset dressed as the timeframe.
         frame = frame.iloc[0:0]
     view = frame.tail(n)
+    try:
+        _closes0 = sorted(
+            v for v in (finite_number(float(c)) for c in
+                        view["close"].iloc[-5000:])
+            if v is not None)
+    except Exception:  # noqa: BLE001 — junk frame, no scale
+        _closes0 = []
+    if _closes0 and not _scale_ok(
+            symbol, _closes0[len(_closes0) // 2]):
+        # Foreign-scale frame under this symbol: no honest
+        # candles to draw, overlays dropped with them, spec
+        # stale-flagged below (chart8c).
+        frame = frame.iloc[0:0]
+        view = frame
+        overlays = []
     candles = []
     for idx, r in view.iterrows():
         # An off-grid or magnitude-corrupt bar is absent, never
@@ -661,9 +868,17 @@ def build_chart_spec(symbol: str, timeframe: str, as_of: pd.Timestamp,
     seen_ov: set = set()
     singleton_kinds: set = set()
 
+    _closes1 = sorted(c["close"] for c in candles)
+    _anchor1 = _closes1[len(_closes1) // 2] if _closes1 else None
+
     def _add(clean) -> bool:
         if clean is None or len(ovs) >= MAX_OVERLAYS:
             return False
+        if _anchor1 is not None and not (
+                _anchor1 / 2 <= clean.price <= _anchor1 * 2
+                and (clean.price_end is None or _anchor1 / 2
+                     <= clean.price_end <= _anchor1 * 2)):
+            return False  # far-scale overlay: absent (chart8c)
         key = (clean.kind, clean.timestamp, clean.price,
                clean.price_end)
         if key in seen_ov:
@@ -790,7 +1005,8 @@ def _esc(v) -> str:
     if v is None:
         text = ""
     elif isinstance(v, str):
-        text = redact_secret_text(str.__str__(v)[:2000])
+        text = redact_secret_text(
+            _scrub_claims(str.__str__(v)[:2000]))
     elif isinstance(v, bool) or not isinstance(v, (int, float)):
         text = ""
     elif isinstance(v, int):
@@ -1024,6 +1240,11 @@ def _chart_data(spec: ChartSpec, symbol: str) -> dict:
     if symbol is None:
         raise ValueError("symbol must be a canonical instrument")
     spec = spec._revalidated()
+    _closes = sorted(c["close"] for c in spec.candles)
+    if _closes and not _scale_ok(
+            symbol, _closes[len(_closes) // 2]):
+        raise ValueError(
+            "chart candles are not at the symbol's scale")
     has_volume = any(c["volume"] not in (None, 0.0)
                      for c in spec.candles)
     title = spec.title

@@ -260,7 +260,8 @@ def _fmt_r(value: float) -> str:
     sub-threshold +0.4999R as the +0.50R the verdict rule
     needs: digits show until the rounding stops lying."""
     dec = 2
-    while dec < 10 and round(value, dec) in (0.0, 0.5, -0.5) \
+    while dec < 10 and round(value, dec) in (
+            0.0, 0.5, -0.5, 1.0, -1.0, 1.5, -1.5) \
             and round(value, dec) != value:
         dec += 2
     return f"{value:+.{dec}f}R"
@@ -269,7 +270,8 @@ def _fmt_r(value: float) -> str:
 def _fmt_pf(value: float) -> str:
     """PF that never dresses 1.4999 as the 1.50 rule line."""
     dec = 2
-    while dec < 8 and round(value, dec) == 1.5 and value != 1.5:
+    while dec < 8 and round(value, dec) in (1.0, 1.5) \
+            and value != round(value, dec):
         dec += 2
     return f"{value:.{dec}f}"
 
@@ -331,7 +333,8 @@ _SMALL_CAPS = str.maketrans({
     "\u1d1b": "t", "\u1d1c": "u", "\u1d20": "v",
     "\u1d21": "w", "\u028f": "y", "\u1d22": "z"})
 _FORGED_WORDS = frozenset({
-    "take", "live", "executed", "guaranteed", "owner",
+    "take", "live", "signal", "verdict", "executed",
+    "guaranteed", "owner",
     "token", "secret", "password", "passwd", "pwd", "bearer",
     "credential", "credentials", "cookie", "authorization",
     "auth", "apikey", "privatekey"})
@@ -446,6 +449,19 @@ def _safe_text(value, cap=512):
     is a verdict the book never earned (web7b)."""
     text = _text(value, cap)
     if text is None or _SECRET_TEXT.search(text):
+        return None
+    # Provider/owner-id and dressed SIGNAL/VERDICT spellings
+    # (chart8b): plain analysis words ride, leet/encoded and
+    # identity-shaped text is disclosure/forgery.
+    if re.search(
+            r"(?i)(?:\b(?:sk-(?:proj-|live-)?|ghp_|gho_"
+            r"|github_pat_|glpat-|xox[baprs]-)"
+            r"[A-Za-z0-9_-]{3,}|\bAKIA[0-9A-Z]{12,}"
+            r"|\b(?:owner|mirror|chat)[ _-]?id\b"
+            r"[^0-9-]{0,4}-?\d{5,}"
+            r"|\bmirror\b[^0-9-]{0,4}-?\d{7,}"
+            r"|\bs[1i]gnal\b|\bv3rd[1i]ct\b"
+            r"|(?:%[0-9a-fA-F]{2}){3,})", text):
         return None
     for leet_one in ("i", "l"):
         folded = _fold_text(text, leet_one)

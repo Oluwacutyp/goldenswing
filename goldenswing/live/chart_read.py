@@ -247,13 +247,21 @@ def _clean_pairs(value, cap: int = 200) -> list:
     if not isinstance(value, (list, tuple)):
         return []
     by_index = {}
+    poisoned = set()
     for item in _seq(value, 100000)[-10000:]:
         item = _seq(item, 2)
         if len(item) != 2:
             continue
         i = _exact_count(item[0], 0, 10**7)
         price = _price(item[1])
-        if i is None or price is None:
+        if i is None or price is None or i in poisoned:
+            continue
+        if i in by_index and by_index[i] != price:
+            # Conflicting duplicates at one index: neither
+            # read is the swing (chart8c; last-wins drew the
+            # forged twin).
+            poisoned.add(i)
+            del by_index[i]
             continue
         by_index[i] = price
     return [(i, by_index[i]) for i in sorted(by_index)][-cap:]
@@ -322,9 +330,174 @@ def _clean_zones(value) -> list:
             continue
         out.append({"kind": _plain(_get(z, "kind")), "level": level, "top": top,
                     "bottom": bottom, "index": index})
-        if len(out) >= 10:
-            break
+    # One level claimed as both support and resistance (or
+    # with two geometries) is no zone at all (chart8c).
+    _by_level = {}
+    for z in out:
+        _by_level.setdefault(z["level"], []).append(z)
+    out = [z for z in out if len({
+        (x["kind"], x["top"], x["bottom"])
+        for x in _by_level[z["level"]]}) == 1]
+    # Identical duplicates collapse to one zone.
+    _seen = set()
+    deduped = []
+    for z in out:
+        _key = (z["kind"], z["level"], z["top"], z["bottom"],
+                z["index"])
+        if _key not in _seen:
+            _seen.add(_key)
+            deduped.append(z)
+    return deduped[:10]
+
+
+
+# Respelled secret/claim scrub (chart8c): leet (t0ken=, T4KE),
+# homoglyph/fullwidth, zero-width-threaded, percent-encoded and
+# hex/base64 claim words rode free-text labels into page JSON
+# while the exact spellings were redacted.  Fold every token
+# before judging it; honest identifiers (live_scalp, hot_scalp)
+# compact to a longer word and stay.
+_HOMOGLYPHS = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i",
+    "\u0458": "j", "\u0455": "s", "\u04bb": "h", "\u043a": "k",
+    "\u043c": "m", "\u043d": "h", "\u0442": "t", "\u0432": "b",
+    "\u03bf": "o", "\u03b1": "a", "\u03b5": "e", "\u03b9": "i",
+    "\u03ba": "k", "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
+    "\u03c7": "x"})
+_CLAIM_WORDS = frozenset(
+    {"take", "live", "executed", "guaranteed"})
+_SECRET_WORDS = frozenset({
+    "token", "password", "passwd", "pwd", "secret", "bearer",
+    "apikey", "privatekey", "auth", "credential", "credentials",
+    "cookie", "authorization"})
+_LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
+         "@": "a", "$": "s"}
+
+
+def _fold_variants(tok: str) -> set:
+    import unicodedata as _ud
+    base = _ud.normalize("NFKC", tok).casefold().translate(
+        _HOMOGLYPHS)
+    compact = re.sub(r"[^a-z0-9@$]", "", base)
+    out = set()
+    for one in ("i", "l"):
+        out.add(compact.translate(str.maketrans(
+            {**_LEET, "1": one})))
     return out
+
+
+def _encoded_claim(tok: str) -> bool:
+    """Hex/base64 token decoding to a claim/secret word."""
+    import base64 as _b64
+    core = tok.strip(",;()[]{}<>\"'")
+    decoded = []
+    if len(core) >= 8 and len(core) % 2 == 0 and re.fullmatch(
+            r"[0-9a-fA-F]+", core):
+        try:
+            decoded.append(bytes.fromhex(core).decode(
+                "ascii", "ignore"))
+        except ValueError:
+            decoded.append("")
+    if len(core) >= 8 and re.fullmatch(
+            r"[A-Za-z0-9+/]+={0,2}", core):
+        try:
+            decoded.append(_b64.b64decode(
+                core + "=" * (-len(core) % 4),
+                validate=False).decode("ascii", "ignore"))
+        except Exception:  # noqa: BLE001 — not encoded text
+            decoded.append("")
+    return any(d.strip().casefold() in
+               _CLAIM_WORDS | _SECRET_WORDS for d in decoded)
+
+
+def _scrub_claims(clean: str) -> str:
+    import unicodedata as _ud
+    from urllib.parse import unquote as _unquote
+    clean = _ud.normalize("NFKC", clean).translate(_HOMOGLYPHS)
+    clean = "".join(c for c in clean
+                    if _ud.category(c) != "Cf")
+    # Angle brackets are markup, not label text: a script tag
+    # in a label is injection at every HTML seam downstream.
+    clean = clean.replace("<", "").replace(">", "")
+    toks = clean.split(" ")
+    out = []
+    i = 0
+    while i < len(toks):
+        tok = toks[i]
+        if not tok:
+            i += 1
+            continue
+        # Split-letter claim: "t a k e" / "l i v e".
+        if len(tok) == 1 and tok.isalpha():
+            j = i
+            letters = []
+            while j < len(toks) and len(toks[j]) == 1 \
+                    and toks[j].isalpha():
+                letters.append(toks[j].casefold())
+                j += 1
+            if "".join(letters) in _CLAIM_WORDS:
+                i = j
+                continue
+        core = _unquote(tok) if "%" in tok else tok
+        core = core.strip(",;()[]{}<>\"'")
+        folds = _fold_variants(core)
+        if folds & _CLAIM_WORDS or _encoded_claim(core):
+            i += 1
+            continue
+        # Adjacent halves: "ta ke", "pass word" (+ its value).
+        if i + 1 < len(toks) and toks[i + 1]:
+            pair = {a + b for a in folds
+                    for b in _fold_variants(toks[i + 1])}
+            if pair & _CLAIM_WORDS:
+                i += 2
+                continue
+            if pair & _SECRET_WORDS:
+                out.append("[redacted]")
+                i += 3 if i + 2 < len(toks) else 2
+                continue
+        if "=" in core or ":" in core:
+            key = re.split(r"[:=]", core, maxsplit=1)[0]
+            key_folds = _fold_variants(key)
+            parts = {p for part in re.split(r"[_-]", key)
+                     for p in _fold_variants(part)}
+            if (key_folds | parts) & _SECRET_WORDS:
+                out.append("[redacted]")
+                i += 1
+                continue
+        if folds & _SECRET_WORDS:
+            # "token <value>" / respelled bearer: the value is
+            # disclosure, whatever spelling the key wore.
+            out.append(tok)
+            if i + 1 < len(toks) and toks[i + 1]:
+                out.append("[redacted]")
+                i += 2
+            else:
+                i += 1
+            continue
+        # Glued bearer/secret prefix ("Bearer<value>" after a
+        # zero-width joiner is stripped above).
+        if any(f.startswith("bearer") and len(f) > 6
+               for f in folds) or any(
+                f.startswith(("token", "password", "secret"))
+                and len(f) > len(w) + 3
+                and any(c.isdigit() for c in f)
+                for f in folds
+                for w in ("token", "password", "secret")
+                if f.startswith(w)):
+            out.append("[redacted]")
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return " ".join(out)
+
+
+def _claim_symbol(clean: str) -> bool:
+    """A claim/secret word dressed as the instrument."""
+    return bool(_fold_variants(clean) & (
+        _CLAIM_WORDS | _SECRET_WORDS | {"hold", "owner"}))
+
 
 
 def _clean_text(value, cap: int, default: str = "") -> str:
@@ -337,7 +510,7 @@ def _clean_text(value, cap: int, default: str = "") -> str:
         and ord(c) not in (0x202A, 0x202B, 0x202C, 0x202D,
                            0x202E, 0x2066, 0x2067, 0x2068,
                            0x2069, 0xFEFF))
-    return redact_secret_text(cleaned) or default
+    return redact_secret_text(_scrub_claims(cleaned)) or default
 
 
 def _clean_enum(value, allowed, default: str) -> str:
@@ -372,13 +545,17 @@ def _clean_clock(value) -> str | None:
         return None
     if pd.isna(ts) or not 2000 <= ts.year <= 2100:
         return None
-    # A far-future clock is corrupt timing, not freshness.
+    # A future aware clock is corrupt timing, not freshness:
+    # +47h dressed a stale read as the live edge; every other
+    # seam allows 120s of skew (chart8c).  A naive stamp has
+    # no offset to judge against and keeps the wide bound.
     import time as _time
     try:
         epoch = ts.timestamp()
     except Exception:  # noqa: BLE001
         return None
-    if epoch > _time.time() + 2 * 86400:
+    if epoch > _time.time() + (
+            120 if ts.tzinfo is not None else 2 * 86400):
         return None
     if ts.tzinfo is None:
         return ts.isoformat()
@@ -533,6 +710,52 @@ class ChartRead:
                 and self.val is not None and not (
                     self.val <= self.poc <= self.vah):
             self.poc = None
+        # Swing highs at/below swing lows (or trendlines
+        # crossed) are incoherent structure: every price field
+        # measured beside them is untrusted, however mutually
+        # consistent at a foreign scale (chart8c).
+        _incoherent = bool(
+            self.swings_high and self.swings_low and max(
+                p for _, p in self.swings_high) <= min(
+                p for _, p in self.swings_low))
+        if self.trendline_high and self.trendline_low and max(
+                p for _, p in self.trendline_high) <= min(
+                p for _, p in self.trendline_low):
+            _incoherent = True
+        if _incoherent:
+            self.swings_high = []
+            self.swings_low = []
+            self.trendline_high = None
+            self.trendline_low = None
+            self.fib_levels = []
+            self.fib_range = None
+            self.ote_band = None
+            self.poc = self.vah = self.val = None
+            self.zones = []
+        else:
+            _refs = sorted(
+                [p for _, p in self.swings_high]
+                + [p for _, p in self.swings_low]
+                + list(self.fib_range or ()))
+            if _refs:
+                _anchor = _refs[len(_refs) // 2]
+
+                def _in_scale(v):
+                    return v is not None and \
+                        _anchor / 2 <= v <= _anchor * 2
+                if not _in_scale(self.poc):
+                    self.poc = None
+                if not (_in_scale(self.vah)
+                        and _in_scale(self.val)):
+                    self.vah = self.val = None
+                if self.ote_band is not None and not all(
+                        _in_scale(v) for v in self.ote_band):
+                    self.ote_band = None
+                self.fib_levels = [
+                    (f, p) for f, p in self.fib_levels
+                    if _in_scale(p)]
+                self.zones = [z for z in self.zones
+                              if _in_scale(z["level"])]
         if self.displacement == "absent":
             self.displacement_direction = 0
             self.displacement_atr = None
@@ -654,6 +877,16 @@ def read_chart(frame, *, tf: str, direction: int = 0,
     frame = _snapshot_frame(frame)
     if frame is None or len(frame) < MIN_BARS:
         return None
+    if isinstance(frame.index, pd.DatetimeIndex) \
+            and frame.index.tz is not None:
+        # Future aware bars are lookahead, not a live read
+        # (chart8c).  Spacing-vs-TF is judged at the page
+        # seams; the reader's per-TF frames are provenance
+        # from the stack, and a structure read on a resampled
+        # frame is still that frame's structure.
+        import time as _time
+        if frame.index[-1].timestamp() > _time.time() + 120:
+            return None
     direction = _direction(direction)
     level, stop = _price(level), _price(stop)
     # Junk geometry (stop on the wrong side of the level, or an

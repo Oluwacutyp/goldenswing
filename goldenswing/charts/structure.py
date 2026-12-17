@@ -25,6 +25,7 @@ a missing overlay is stated, never faked.
 from __future__ import annotations
 
 import math
+import time
 import unicodedata
 from dataclasses import asdict, dataclass
 from decimal import Decimal
@@ -272,6 +273,12 @@ def _frame(frame) -> pd.DataFrame:
         # a year-2200/1800 frame measured as the live
         # workspace is fabricated provenance (chart7a)
         raise ValueError("frame clock is outside 1970..2100")
+    _stamps = frame.index[~frame.index.isna()]
+    if len(_stamps) and _stamps.max().timestamp() \
+            > time.time() + 2 * 86400:
+        # bars dated years ahead measured as the live
+        # workspace (chart8a; 2d broker-clock tolerance)
+        raise ValueError("frame clock is in the future")
     # Positions the caller frame already carries (measure_
     # workspace re-frames its own cleaned frame per overlay):
     # re-deriving them as arange made the neighbours of a
@@ -472,7 +479,7 @@ def label_swings(points) -> list[dict]:
             ts = pd.Timestamp(raw_ts)
         except (TypeError, ValueError, OverflowError):
             continue
-        if pd.isna(ts):
+        if pd.isna(ts) or not 1970 <= ts.year <= 2100:
             continue
         _seen.add((index, kind))
         clean.append(SwingPoint(index, ts, price, kind))
@@ -489,12 +496,16 @@ def label_swings(points) -> list[dict]:
             lab = "H" if kind == "high" else "L"
         elif kind == "high":
             price = _fin(p.price)
-            lab = "HH" if price > prev[kind] else \
-                "EH" if price == prev[kind] else "LH"
+            # an epsilon higher high is an equal high, not a
+            # higher-high trend claim (chart8a)
+            tol = max(1e-9, abs(prev[kind]) * 1e-12)
+            lab = "HH" if price > prev[kind] + tol else \
+                "EH" if price >= prev[kind] - tol else "LH"
         else:
             price = _fin(p.price)
-            lab = "HL" if price > prev[kind] else \
-                "EL" if price == prev[kind] else "LL"
+            tol = max(1e-9, abs(prev[kind]) * 1e-12)
+            lab = "HL" if price > prev[kind] + tol else \
+                "EL" if price >= prev[kind] - tol else "LL"
         out.append({"bar": int(p.index), "ts": _iso(p.ts),
                     "price": _fin(p.price), "kind": kind,
                     "label": lab})
@@ -638,7 +649,8 @@ def detect_fvgs(frame) -> list[dict]:
             continue  # not three consecutive traded bars
         if len(gaps) > 60:
             gaps = gaps[-30:]  # only recent gaps are ever read
-        if low[i] > high[i - 2]:
+        if low[i] > high[i - 2] + max(
+                1e-9, abs(high[i - 2]) * 1e-12):
             gaps.append({"direction": 1,
                          "top": float(low[i]),
                          "bottom": float(high[i - 2]),
@@ -647,7 +659,8 @@ def detect_fvgs(frame) -> list[dict]:
                          "mitigated_bar": None,
                          "mitigated_ts": None,
                          "status": "open"})
-        elif high[i] < low[i - 2]:
+        elif high[i] < low[i - 2] - max(
+                1e-9, abs(low[i - 2]) * 1e-12):
             gaps.append({"direction": -1,
                          "top": float(low[i - 2]),
                          "bottom": float(high[i]),
@@ -706,6 +719,29 @@ def _day_groups(frame) -> list[tuple[object, int, int]]:
     return days
 
 
+def _completed_days(df, days):
+    """Completed day groups, partial first session excluded.
+
+    A frame starting mid-session presented its stub first day
+    as a completed session's high/low (chart8a): the first
+    group is partial when it starts at a different time of
+    day than the next session (beyond a DST hour) and holds
+    fewer bars."""
+    completed = days[:-1] if len(days) > 1 else []
+    if len(days) > 1 and completed:
+        _date, first, last = days[0]
+        _ndate, nfirst, nlast = days[1]
+        start_tod = df.index[first].hour * 3600 \
+            + df.index[first].minute * 60
+        next_tod = df.index[nfirst].hour * 3600 \
+            + df.index[nfirst].minute * 60
+        diff = abs(start_tod - next_tod)
+        diff = min(diff, 86400 - diff)
+        if diff > 3600 and (last - first) < (nlast - nfirst):
+            completed = completed[1:]
+    return completed
+
+
 def session_levels(frame, *, count: int = 2) -> list[dict]:
     """Named levels of the last ``count`` COMPLETED sessions.
 
@@ -719,7 +755,7 @@ def session_levels(frame, *, count: int = 2) -> list[dict]:
     high = df["high"].to_numpy(dtype=float)
     low = df["low"].to_numpy(dtype=float)
     days = _day_groups(df)
-    completed = days[:-1] if len(days) > 1 else []
+    completed = _completed_days(df, days)
     out: list[dict] = []
     for date, first, last in (completed[-count:] if count else []):
         hi_bar = first + int(np.argmax(high[first:last + 1]))
@@ -752,8 +788,9 @@ def session_range_band(frame) -> dict:
     if not days:
         return {"prior": None, "current": None}
     prior = None
-    if len(days) > 1:
-        date, first, last = days[-2]
+    completed = _completed_days(df, days)
+    if completed:
+        date, first, last = completed[-1]
         prior = {"top": float(high[first:last + 1].max()),
                  "bottom": float(low[first:last + 1].min()),
                  "label": f"{date.strftime('%A')} range",
@@ -819,7 +856,7 @@ def volatility_regime(frame, *, period: int = 14, window: int = 50,
 
     _eps = max(1e-12, abs(float(close[-1])) * 1e-12) \
         if len(close) else 1e-12
-    if len(df) < 2 or not np.isfinite(atr[-1]) \
+    if len(df) <= period or not np.isfinite(atr[-1]) \
             or atr[-1] <= _eps \
             or not np.isfinite(med[-1]) or med[-1] <= _eps:
         # One bar (or a flat frame) has no regime: ratio 1.0
@@ -1003,10 +1040,21 @@ def mtf_state(frame, *, tf: str) -> dict:
     except ValueError as exc:
         return {"tf": tf, "available": False,
                 "reason": str(exc)}
-    _tf_seconds = {"M1": 60, "M5": 300, "M15": 900,
-                   "M30": 1800, "H1": 3600, "H4": 14400,
-                   "D1": 86400, "W1": 604800}
-    if tf in _tf_seconds and len(df) > 1:
+    _tf_seconds = {"M1": 60, "M2": 120, "M3": 180, "M5": 300,
+                   "M10": 600, "M15": 900, "M30": 1800,
+                   "H1": 3600, "H2": 7200, "H3": 10800,
+                   "H4": 14400, "H6": 21600, "H8": 28800,
+                   "H12": 43200, "D1": 86400, "W1": 604800,
+                   "MN1": 2592000}
+    if tf not in _tf_seconds:
+        # an unknown clock label measured as available state
+        # is a forged timeframe identity (chart8a)
+        return {"tf": tf, "available": False,
+                "reason": f"unknown timeframe {tf}"}
+    if len(df) < 2:
+        return {"tf": tf, "available": False,
+                "reason": "frame has fewer than 2 bars"}
+    if len(df) > 1:
         _deltas = np.diff(df.index.asi8) / 1e9
         _deltas = _deltas[_deltas > 0]
         _median = float(np.median(_deltas)) if len(_deltas) \
@@ -1023,10 +1071,15 @@ def mtf_state(frame, *, tf: str) -> dict:
     highs = [s for s in swings if s["kind"] == "high"]
     lows = [s for s in swings if s["kind"] == "low"]
     if len(highs) >= 2 and len(lows) >= 2:
-        up = (highs[-1]["price"] > highs[-2]["price"]
-              and lows[-1]["price"] > lows[-2]["price"])
-        down = (highs[-1]["price"] < highs[-2]["price"]
-                and lows[-1]["price"] < lows[-2]["price"])
+        _tol = lambda v: max(1e-9, abs(v) * 1e-12)
+        up = (highs[-1]["price"]
+              > highs[-2]["price"] + _tol(highs[-2]["price"])
+              and lows[-1]["price"]
+              > lows[-2]["price"] + _tol(lows[-2]["price"]))
+        down = (highs[-1]["price"]
+                < highs[-2]["price"] - _tol(highs[-2]["price"])
+                and lows[-1]["price"]
+                < lows[-2]["price"] - _tol(lows[-2]["price"]))
         trend = "up" if up else "down" if down else "mixed"
     else:
         # Fewer than two highs and two lows is no trend read at

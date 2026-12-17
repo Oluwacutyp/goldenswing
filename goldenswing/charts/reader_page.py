@@ -37,6 +37,7 @@ from pathlib import Path
 
 from ..features.divergence import rsi_wilder
 from .safe_json import clean_bar_dicts, dumps_for_html, exact_number, redact_secret_text
+from .tv_page import _claim_symbol, _scale_ok, _scrub_claims, _spacing_ok
 
 _ASSETS = Path(__file__).resolve().parent / "assets"
 _LWC_BUNDLE = _ASSETS / "lightweight-charts.standalone.production.js"
@@ -66,8 +67,11 @@ def _text(value, cap=256):
     objects) are absent, never str()-rendered as fact."""
     if not isinstance(value, str):
         return ""
+    # Bounded before scrubbing (a megabyte label is not
+    # scanned whole); scrub before the cap so a respelled
+    # secret cannot straddle the boundary (chart8c).
     clean = "".join(c if c.isprintable() else " "
-                    for c in str.__str__(value))
+                    for c in str.__str__(value)[:8192])
     # Compound keys (web8c): client_secret=/refresh_token=
     # slipped the shared redactor's word boundary.
     clean = re.sub(
@@ -75,7 +79,7 @@ def _text(value, cap=256):
         r"secret|token|api[-_]?key|private[-_]?key)"
         r"(?:[_-][A-Za-z0-9]+)*\s*[:=]\s*\S+",
         "[redacted]", " ".join(clean.split()))
-    return redact_secret_text(clean)[:cap]
+    return redact_secret_text(_scrub_claims(clean))[:cap]
 
 
 def _symbol(value) -> str:
@@ -87,6 +91,8 @@ def _symbol(value) -> str:
         return ""
     clean = unicodedata.normalize(
         "NFKC", str.__str__(value)).strip()
+    if _claim_symbol(clean):
+        return ""  # TAKE/L1VE is not an instrument (chart8c)
     return clean if re.fullmatch(
         r"[A-Za-z0-9][A-Za-z0-9._#+\-]{0,31}", clean) else ""
 
@@ -300,11 +306,28 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
     # Wrong-symbol-scale bars under this entry (web8c):
     # EURUSD 1.08 candles beneath a 4300 gold plan drew as
     # the gold chart.  Median close must sit at entry scale.
-    if bars and entry is not None:
+    # With no entry the symbol itself is the anchor, and the
+    # bar spacing must be the labelled clock: EURUSD bars as
+    # XAUUSD, or hourly bars aliased as M1, drew as the gold
+    # entry clock with their plan levels beside them (chart8c).
+    _forged_frame = False
+    if bars:
         _closes = sorted(b["close"] for b in bars)
         _med = _closes[len(_closes) // 2]
-        if not entry / 2 <= _med <= entry * 2:
-            bars = []
+        if (entry is not None
+                and not entry / 2 <= _med <= entry * 2) \
+                or not _scale_ok(_symbol(symbol), _med) \
+                or not _spacing_ok(
+                    [b["time"] for b in bars],
+                    _tf(entry_clock)):
+            _forged_frame = True
+    if _forged_frame:
+        bars = []
+        entry = stop = None
+        targets = []
+        direction = 0
+        zone = None
+        reads = {}
     times = [b["time"] for b in bars]
     _anchor = entry
     if _anchor is None and bars:
@@ -546,6 +569,15 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
         b.get("time"), int) or b["time"] <= _now + 120]
     _bar_times = [b["time"] for b in _bars
                   if isinstance(b.get("time"), int)]
+    _closes0 = sorted(b["close"] for b in _bars
+                      if _price(b.get("close")) is not None)
+    _forged = bool(_closes0) and (
+        not _scale_ok(_symbol(_get(model, "symbol")),
+                      _closes0[len(_closes0) // 2])
+        or not _spacing_ok(_bar_times, _tf(_get(model, "tf"))))
+    if _forged:
+        _bars = []
+        _bar_times = []
     _closes = sorted(b["close"] for b in _bars
                      if _price(b.get("close")) is not None)
     _anchor = _closes[len(_closes) // 2] if _closes else None
@@ -691,12 +723,12 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
         "title": _text(_get(model, "title"), 512),
         "note": _text(_get(model, "note"), 1024),
         "bars": _bars,
-        "fib": _fib,
+        "fib": [] if _forged else _fib,
         "reader": _clean_reader(_get(model, "reader")),
-        "trendlines": _trend,
-        "levels": _levels,
-        "rsi": _rsi,
-        "markers": _markers,
+        "trendlines": [] if _forged else _trend,
+        "levels": [] if _forged else _levels,
+        "rsi": [] if _forged else _rsi,
+        "markers": [] if _forged else _markers,
     }
     try:
         import hashlib as _hashlib

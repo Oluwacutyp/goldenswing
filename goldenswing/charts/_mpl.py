@@ -8,6 +8,7 @@ pyplot import, exactly as the old top-level imports did.
 from __future__ import annotations
 
 import math
+import re
 import sys
 import threading
 from decimal import Decimal
@@ -46,14 +47,14 @@ def _finite_dim(x) -> float:
         if mod != "numpy" or type(x).__name__ in (
                 "bool_", "object_", "str_", "bytes_",
                 "datetime64", "timedelta64", "void"):
-            raise ValueError(f"patch dimension is not a number: {x!r}")
+            raise ValueError("patch dimension is not a number")
     try:
         v = float(x)
     except (TypeError, ValueError, OverflowError):
         raise ValueError(
-            f"patch dimension is not a number: {x!r}") from None
+            "patch dimension is not a number") from None
     if not math.isfinite(v) or abs(v) >= 1e15:
-        raise ValueError(f"patch dimension is not finite: {x!r}")
+        raise ValueError("patch dimension is not finite")
     return v
 
 
@@ -70,11 +71,13 @@ def _check_patch_args(args, *, fancy=False):
         raise ValueError("patch needs (xy, width, height)")
     xy = args[0]
     if type(xy) not in (list, tuple) or len(xy) != 2:
-        raise ValueError(f"patch xy is not a pair: {xy!r}")
+        raise ValueError("patch xy is not a pair")
     clean_xy = (_finite_dim(xy[0]), _finite_dim(xy[1]))
     width, height = _finite_dim(args[1]), _finite_dim(args[2])
-    if width < 0 or height < 0:
-        raise ValueError("patch width/height must be non-negative")
+    if width <= 0 or height <= 0:
+        # a zero-size patch is an invisible zone the chart
+        # claims was drawn (chart8a)
+        raise ValueError("patch width/height must be positive")
     extra = list(args[3:])
     if fancy:
         # (boxstyle, bbox_trans, mutation_scale, mutation_aspect)
@@ -97,15 +100,45 @@ def _check_patch_args(args, *, fancy=False):
     return (clean_xy, width, height) + tuple(extra)
 
 
+_PATCH_KWARGS = frozenset({
+    "alpha", "linewidth", "zorder", "mutation_scale", "angle",
+    "mutation_aspect", "facecolor", "edgecolor", "color",
+    "linestyle", "dashes", "boxstyle", "capstyle", "joinstyle",
+    "snap", "clip_on", "antialiased", "fill"})
+
+
 def _check_patch_kwargs(kwargs):
     """Numeric patch kwargs must be finite and in range: a NaN
     alpha / inf linewidth is an invisible or axis-poisoning
-    patch the chart still claims."""
+    patch the chart still claims. Unknown kwargs (visible=
+    False, transform=, hatch=<secret>) are refused whole: a
+    patch the caller hid or reprojected is not the geometry
+    the chart claims (chart8a)."""
+    unknown = set(kwargs) - _PATCH_KWARGS
+    if unknown:
+        raise ValueError("patch kwarg is not allowed")
+    if kwargs.get("fill") is False:
+        raise ValueError("patch fill=False is invisible")
+    for key in ("snap", "clip_on", "antialiased", "fill"):
+        if key in kwargs and type(kwargs[key]) is not bool:
+            raise ValueError(f"patch {key} is not a bool")
+    if "capstyle" in kwargs and kwargs["capstyle"] not in (
+            "butt", "round", "projecting"):
+        raise ValueError("patch capstyle is not known")
+    if "joinstyle" in kwargs and kwargs["joinstyle"] not in (
+            "miter", "round", "bevel"):
+        raise ValueError("patch joinstyle is not known")
+    if "boxstyle" in kwargs:
+        box = kwargs["boxstyle"]
+        if type(box) is not str or not re.fullmatch(
+                r"(round|square|round4|sawtooth|roundtooth)"
+                r"(,[a-z_]+=[0-9.]+)*", box):
+            raise ValueError("patch boxstyle is not known")
     for key in ("alpha", "linewidth", "zorder", "mutation_scale",
                 "angle", "mutation_aspect"):
         if key in kwargs and kwargs[key] is not None:
             v = _finite_dim(kwargs[key])
-            if key == "alpha" and not 0.0 <= v <= 1.0:
+            if key == "alpha" and not 0.0 < v <= 1.0:
                 raise ValueError("patch alpha outside 0-1")
             if key in ("linewidth", "mutation_scale",
                        "mutation_aspect") and v < 0:
@@ -137,6 +170,23 @@ def _check_patch_kwargs(kwargs):
                 _finite_dim(c) for c in v.tolist())
             if any(not 0.0 <= c <= 1.0 for c in kwargs[key]):
                 raise ValueError(f"patch {key} channel outside 0-1")
+    for key in ("facecolor", "edgecolor", "color"):
+        v = kwargs.get(key)
+        if isinstance(v, tuple) and len(v) == 4 and v[3] == 0:
+            raise ValueError(f"patch {key} is transparent")
+        if type(v) is str:
+            if v in ("none", "transparent"):
+                if key != "edgecolor":
+                    edge = kwargs.get("edgecolor")
+                    if edge is None or edge in (
+                            "none", "transparent"):
+                        raise ValueError(
+                            "patch is invisible")
+            elif not re.fullmatch(
+                    r"#[0-9a-fA-F]{3,8}|[a-zA-Z]{1,30}", v):
+                raise ValueError(f"patch {key} is not a colour")
+        elif v is not None and not isinstance(v, tuple):
+            raise ValueError(f"patch {key} is not a colour")
     for key in ("linestyle", "dashes"):
         if key in kwargs and kwargs[key] is not None:
             kwargs[key] = _check_dashes(kwargs[key],
@@ -148,7 +198,12 @@ def _check_dashes(v, *, pair):
     """A dash pattern with finite non-negative geometry: a NaN
     dash drew an invisible edge the chart claimed (chart7a)."""
     if pair and isinstance(v, str):
-        return str.__str__(v)
+        plain = str.__str__(v)
+        if plain not in ("-", "--", "-.", ":", "solid",
+                         "dashed", "dashdot", "dotted",
+                         "none", "", " "):
+            raise ValueError("patch linestyle is not known")
+        return plain
     if not isinstance(v, (list, tuple)):
         raise TypeError("patch linestyle is not a dash pattern")
     raw = (list.__getitem__(v, slice(None))

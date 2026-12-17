@@ -12,7 +12,7 @@ never a re-computation on the wrong clock.
 
 from __future__ import annotations
 
-import re
+import time
 import unicodedata
 
 import numpy as np
@@ -46,6 +46,20 @@ def _mult(x, default):
     return v if v is not None and 0 < v <= 100.0 else default
 
 
+def _numeric_dtype(series) -> bool:
+    """Genuinely numeric column: string/boolean/category/
+    complex/datetime dtypes are type-dressed prices, however
+    eagerly to_numeric coerces them (chart8a: a string-dtype
+    close computed an EMA at the parsed numbers)."""
+    try:
+        return bool(pd.api.types.is_numeric_dtype(series.dtype)
+                    and not pd.api.types.is_bool_dtype(series.dtype)
+                    and not pd.api.types.is_complex_dtype(
+                        series.dtype))
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
 def _clean_series(frame, col):
     """Numeric series with corrupt bars absent (NaN): non-finite,
     non-positive, string/bool prices and duplicate columns never
@@ -53,7 +67,7 @@ def _clean_series(frame, col):
     if list(frame.columns).count(col) != 1:
         return None
     series = frame[col]
-    if series.dtype == object or str(series.dtype) == "bool":
+    if not _numeric_dtype(series):
         return pd.Series(np.nan, index=frame.index, dtype=float)
     v = pd.to_numeric(series, errors="coerce").astype(float)
     return v.where(np.isfinite(v) & (v > 0) & (v < 1e15))
@@ -165,6 +179,8 @@ def _study_series_impl(frame, kind: str, params: dict | None = None
         return None
     if kind == "bollinger":
         period = _period(_get(params, "period", 20), 20)
+        if period < 2:
+            return None  # one bar has no band width to draw
         mult = _mult(_get(params, "mult", 2.0), 2.0)
         mid = _sma(close, period)
         # Slice S3 (VOL audit §1/§2 (j)): the detector measures
@@ -208,8 +224,7 @@ def _study_series_impl(frame, kind: str, params: dict | None = None
             return None
         if sound is not None:
             high, low = high.where(sound), low.where(sound)
-        if frame[vol_col].dtype == object \
-                or str(frame[vol_col].dtype) == "bool":
+        if not _numeric_dtype(frame[vol_col]):
             vol = pd.Series(np.nan, index=frame.index, dtype=float)
         else:
             vol = pd.to_numeric(frame[vol_col], errors="coerce") \
@@ -268,11 +283,14 @@ def _study_series_impl(frame, kind: str, params: dict | None = None
             label = unicodedata.normalize(
                 "NFKC", str.__str__(name)).strip()
             folded = label.casefold()
-            if not re.fullmatch(
-                    r"[A-Za-z][A-Za-z0-9 _\-]{0,63}", label) \
-                    or any(w in folded for w in (
-                        "bearer", "token", "secret", "password",
-                        "credential")) or folded in _seen:
+            # The trend family's own level names only: a
+            # verdict/secret label drawn as a level name is a
+            # claim the study never measured (chart8a).
+            if folded not in (
+                    "origin", "extreme", "impulse origin",
+                    "impulse extreme", "defended swing",
+                    "turn swing", "broken swing") \
+                    or folded in _seen:
                 continue
             _seen.add(folded)
             out[label] = np.full(len(frame), p)
@@ -345,6 +363,9 @@ def study_series(frame, kind: str, params: dict | None = None
                              or idx.has_duplicates
                              or bool(idx.isna().any())):
             return None
+        if isinstance(idx, pd.DatetimeIndex) and len(idx) \
+                and idx[-1].timestamp() > time.time() + 2 * 86400:
+            return None  # future bars are not a live study
     except Exception:  # noqa: BLE001
         return None
     out = _study_series_impl(frame, kind, params)

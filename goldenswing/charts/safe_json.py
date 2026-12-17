@@ -77,6 +77,30 @@ _HOMOGLYPHS = str.maketrans({
 _LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a",
                        "5": "s", "7": "t", "@": "a", "$": "s"})
 
+# Letters NFKD does not decompose to ASCII (chart8a: a diacritic
+# or small-cap respelling -- token with an umlaut o, small-cap
+# t -- folded to a different word and rode whole).
+_EXTRA_FOLD = str.maketrans({
+    "\u00f8": "o", "\u0111": "d", "\u0142": "l",
+    "\u0131": "i", "\u00e6": "ae", "\u0153": "oe",
+    "\u00fe": "th", "\u00f0": "d",
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+    "\u1d05": "d", "\u1d07": "e", "\u0493": "f",
+    "\u0262": "g", "\u029c": "h", "\u026a": "i",
+    "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+    "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o",
+    "\u1d18": "p", "\u0280": "r", "\u0455": "s",
+    "\u1d1b": "t", "\u1d1c": "u", "\u1d20": "v",
+    "\u1d21": "w", "\u028f": "y", "\u1d22": "z"})
+
+
+def _strip_marks(text: str) -> str:
+    """NFKD with combining marks dropped: an accented or
+    combining-mark respelling is the same word."""
+    return "".join(
+        ch for ch in unicodedata.normalize("NFKD", text)
+        if unicodedata.category(ch) != "Mn")
+
 
 def _fold_key(key) -> str:
     """One spelling for a key: NFKC, homoglyphs, leetspeak and
@@ -97,9 +121,10 @@ def _fold_key_str(key: str) -> str:
     if key.isascii():
         folded = key.lower().translate(_LEET)
     else:
-        folded = unicodedata.normalize(
+        folded = _strip_marks(unicodedata.normalize(
             "NFKC", key).casefold().translate(
-                _HOMOGLYPHS).translate(_LEET)
+                _HOMOGLYPHS).translate(_EXTRA_FOLD)).translate(
+                    _LEET)
     return "".join(ch for ch in folded if ch.isalnum())
 
 
@@ -123,13 +148,14 @@ _SECRET_SUBSTR_RE = re.compile(
 _MEASURE_SECRET_RE = re.compile(
     "token|secret|password|credential|apikey")
 # Every _SECRET_VALUE_RE alternative needs one of these
-# triggers (case-insensitively) or a colon; absent all, the
-# substitution is provably the identity.
+# triggers in the FOLDED text (chart8a: leet/diacritic/
+# homoglyph respellings fold to the plain trigger first).
 _REDACT_TRIGGERS = (
     "bearer", "authorization", "token", "secret", "password",
     "passwd", "credential", "passcode", "passphrase",
     "privkey", "private", "session", "api", "auth", "begin",
-    "eyj", ":")
+    "eyj", "cookie", "otp", "mnemonic", "seed", "akia",
+    "ghp_", "gho_", "sk-", "xox", "aiza", ":")
 
 
 def is_secret_key(key) -> bool:
@@ -164,33 +190,86 @@ def _is_secret_folded(folded: str) -> bool:
             "key", "token", "value", "id", "hash", "code"))
 
 
-#: Credential-shaped text inside a VALUE (a label carrying
-#: "Bearer <tok>" / "token=<tok>") is redacted at this seam:
-#: whitelists clean keys, but free-text labels ride whole.
+#: Credential-shaped text inside a VALUE, matched on a FOLDED
+#: copy (chart8a): homoglyph/leet/diacritic respellings, an
+#: underscored prefix (client_secret= / my_token= -- the old
+#: word-boundary anchor missed every prefixed assignment), a
+#: bare Authorization/Cookie value, and URL/HTML-encoded
+#: separators (token%3D / token&#61; / Bearer%20) all rode the
+#: page whole. A count OF tokens (token_count=42) and a session
+#: NAME (session=london) are measurements, not secrets.
+# (separators in FOLDED spelling: leet folds 3->e, 0->o,
+# 1->i, 5->s, so %3D arrives as %ed, &#61; as &#6i;)
+_SEP = r"(?:\s*[:=]\s*|%e[da]|&#o*6i;|&#o*s8;|&#xo*e[da];)"
+_SECRET_WORD = (
+    r"(?:api[ _.-]?key|access[ _-]?token|refresh[ _-]?token|"
+    r"auth[ _-]?token|session[ _-]?(?:id|key|token)|"
+    r"private[ _-]?key|seed[ _-]?phrase|token|secret|"
+    r"password|passwd|credential|passcode|passphrase|"
+    r"privkey|mnemonic|cookie|otp|auth)")
 _SECRET_VALUE_RE = re.compile(
-    r"(?i)\b(bearer(?:\s*[:=]\s*|\s+))[A-Za-z0-9._~+/=-]{4,}"
-    r"|\b(authorization\s*[:=]\s*(?:basic|bearer|token)\s+)\S+"
-    r"|\b((?:api[ _-]?key|access[ _-]?token|refresh[ _-]?token|"
-    r"auth[ _-]?token|token|secret|password|passwd|credential|"
-    r"passcode|passphrase|privkey|private[ _-]?key|"
-    r"session[ _-]?key)\s*[:=]\s*)\S+"
-    r"|(-----BEGIN [A-Z ]*PRIVATE KEY-----\s*)\S+"
-    r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}"
-    r"\.[A-Za-z0-9_-]{4,}\b"
-    r"|\b\d{6,}:[A-Za-z0-9_-]{30,}\b")
+    r"\b(bearer(?:\s*[:=]\s*|\s+|%2o|\+))\S{4,}"
+    r"|\b(authorization" + _SEP
+    + r"(?:(?:basic|bearer|token)\s+)?)\S+"
+    r"|\b((?:set-)?cookie" + _SEP + r")\S+"
+    r"|\b((?:[a-z0-9]+[_-])*" + _SECRET_WORD
+    + r"\d*s?(?![_-]?(?:count|total|usage|limit|used|"
+    r"remaining|budget)\b)" + _SEP + r")\S+"
+    r"|(-----begin [a-z ]*private key-----\s*)\S+"
+    r"|\beyj[a-z0-9_-]{8,}\.[a-z0-9_-]{4,}\.[a-z0-9_-]{4,}\b"
+    # telegram bot id in folded spelling (digits leet-fold)
+    r"|\b[0-9ieasto]{6,}:[a-z0-9_-]{30,}\b"
+    r"|\bakia[a-z0-9]{16,}\b"
+    r"|\bgh[pousr]_[a-z0-9]{20,}\b"
+    r"|\bsk-(?:ant-|proj-)?[a-z0-9_-]{16,}\b"
+    r"|\bxox[baprs]-[a-z0-9-]{10,}\b"
+    r"|\baiza[a-z0-9_-]{20,}\b")
+
+
+def _fold_for_redact(text: str):
+    """(folded, index_map): each original char folded to its
+    plain spelling (NFKC, casefold, homoglyphs, diacritic
+    strip, leet), remembering which original index each folded
+    char came from so a match redacts the ORIGINAL span and
+    honest text around it is byte-identical."""
+    folded_chars = []
+    index_map = []
+    for i, ch in enumerate(text):
+        piece = _strip_marks(unicodedata.normalize(
+            "NFKC", ch).casefold().translate(
+                _HOMOGLYPHS).translate(_EXTRA_FOLD)).translate(
+                    _LEET)
+        for folded_ch in piece:
+            folded_chars.append(folded_ch)
+            index_map.append(i)
+    return "".join(folded_chars), index_map
 
 
 def redact_secret_text(text: str) -> str:
-    lowered = str.lower(text)
-    if not any(trigger in lowered
+    folded, index_map = _fold_for_redact(text)
+    if not any(trigger in folded
                for trigger in _REDACT_TRIGGERS):
         return text
-
-    def _sub(m):
+    out = []
+    pos = 0
+    for m in _SECRET_VALUE_RE.finditer(folded):
         prefix = next((g for g in m.groups() if g), "")
-        return prefix + "[redacted]"
-
-    return _SECRET_VALUE_RE.sub(_sub, text)
+        keep_end = m.start() + len(prefix)
+        start = index_map[m.start()] if m.start() < len(
+            index_map) else len(text)
+        keep = index_map[keep_end] if keep_end < len(
+            index_map) else len(text)
+        end = index_map[m.end() - 1] + 1 if m.end() > m.start() \
+            else keep
+        if start < pos:
+            continue
+        out.append(text[pos:keep])
+        out.append("[redacted]")
+        pos = end
+    if not out:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
 
 
 def _plain_items(obj, cap):

@@ -170,7 +170,18 @@ def _label(value):
     if _threaded_secret(label) or any(
             _encoded_word(tok) for tok in label.split()):
         return None
-    _vocab = {"take", "live", "hold", "executed",
+    # Provider/owner-id shapes are not split names (chart8b).
+    if re.search(
+            r"(?i)(?:\b(?:sk-(?:proj-|live-)?|ghp_|gho_"
+            r"|github_pat_|glpat-|xox[baprs]-)"
+            r"[A-Za-z0-9_-]{3,}|\bAKIA[0-9A-Z]{12,}"
+            r"|\b(?:owner|mirror|chat)[ _-]?id\b"
+            r"[^0-9-]{0,4}-?\d{5,}"
+            r"|\bmirror\b[^0-9-]{0,4}-?\d{7,}"
+            r"|(?:%[0-9a-fA-F]{2}){3,})", label):
+        return None
+    _vocab = {"take", "live", "signal", "verdict", "hold",
+              "executed",
               "guaranteed", "owner", "token", "secret",
               "password", "passwd", "pwd", "bearer",
               "credential", "credentials", "cookie",
@@ -194,7 +205,8 @@ def _label(value):
         "NFKC", label).casefold().translate(_HOMOGLYPHS))
     if label.upper() in ("TAKE", "LIVE", "HOLD", "EXECUTED",
                          "GUARANTEED") or compact in (
-            "take", "live", "hold", "executed", "guaranteed",
+            "take", "live", "signal", "verdict", "hold",
+            "executed", "guaranteed",
             "token", "password", "secret") or (
             len(words) > 1 and set(words) & {
                 "take", "live", "executed", "guaranteed"}):
@@ -217,7 +229,8 @@ _HOMOGLYPHS = str.maketrans({
 _LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
          "@": "a", "$": "s"}
 _FORGED_WORDS = frozenset({
-    "take", "live", "executed", "guaranteed", "owner",
+    "take", "live", "signal", "verdict", "executed",
+    "guaranteed", "owner",
     "token", "secret", "password", "passwd", "pwd", "bearer",
     "credential", "credentials", "cookie", "authorization",
     "auth", "apikey", "privatekey"})
@@ -306,7 +319,9 @@ def _cls(v: float) -> str:
 
 def _fmt_exp(v: float) -> str:
     dec = 3
-    while dec < 12 and v != 0 and round(v, dec) == 0:
+    while dec < 12 and v != 0 and round(v, dec) in (
+            0.0, 0.5, -0.5, 1.0, -1.0) \
+            and round(v, dec) != v:
         dec += 2
     return f"{v:+.{dec}f}R"
 
@@ -343,7 +358,7 @@ def _split_table(title: str, split) -> str:
         win = _rate(v.get("win_rate"))
         _closed = _count_or_none(v.get("closed"))
         if win is not None and _closed and abs(
-                win * _closed - round(win * _closed)) > 0.02 + _closed * 0.0005:
+                win * _closed - round(win * _closed)) > 0.001 + _closed * 0.00005:
             win = None  # 50% of 3 is 1.5 wins: impossible
         if exp is not None and win is not None and _closed \
                 and ((round(win * _closed) == 0 and exp > 0)
@@ -412,8 +427,15 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
     for _sk in ("by_risk_class", "by_playbook"):
         _split = dict.get(stats, _sk)
         _rows = {}
+        _seen_rows = set()
         if isinstance(_split, dict):
             for _k, _v in islice(dict.items(_split), 5000):
+                # One aliased row object is one split row,
+                # never many playbooks (chart8b).
+                if isinstance(_v, dict) and id(_v) in _seen_rows:
+                    continue
+                if isinstance(_v, dict):
+                    _seen_rows.add(id(_v))
                 if isinstance(_k, str) and _k not in _rows \
                         and isinstance(_v, dict):
                     _rows[_k] = {f: dict.get(_v, f) for f in (
@@ -482,7 +504,7 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
             "win rate with no closed trades")
         win_rate = None
     if win_rate is not None and closed and abs(
-            win_rate * closed - round(win_rate * closed)) > 0.02 + closed * 0.0005:
+            win_rate * closed - round(win_rate * closed)) > 0.001 + closed * 0.00005:
         contradictions.append(
             "win rate is not reachable from the closed count")
         win_rate = None
@@ -676,7 +698,7 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
                 # rate are fabricated, never payload fact.
                 _e = _w = None
             if _w is not None and _c and abs(
-                    _w * _c - round(_w * _c)) > 0.02 + _c * 0.0005:
+                    _w * _c - round(_w * _c)) > 0.001 + _c * 0.00005:
                 _w = None
             if _e is not None and _w is not None and _c and (
                     (round(_w * _c) == 0 and _e > 0)

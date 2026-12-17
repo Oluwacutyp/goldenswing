@@ -49,6 +49,8 @@ from __future__ import annotations
 import copy
 import io
 import math
+import re
+import time
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -212,7 +214,59 @@ def _ts_text(value, fmt="%Y-%m-%d %H:%M UTC"):
             # time is a fabricated provenance (chart7a)
             return ""
         return ts.strftime(fmt)
-    return _text(value, 64)
+    ts = _parse_iso_clock(value)
+    return ts.strftime(fmt) if ts is not None else ""
+
+
+_ISO_CLOCK_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}"
+    r"(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?"
+    r"(?:Z|[+-]\d{2}:?\d{2})?)?$")
+
+
+def _parse_iso_clock(value):
+    """A real ISO clock or None: free text ("now" / "today" /
+    "LIVE") parsed by pd.Timestamp into a fabricated live
+    provenance (chart8a)."""
+    if type(value) is not str or not _ISO_CLOCK_RE.match(
+            value.strip()):
+        return None
+    try:
+        ts = pd.Timestamp(value.strip())
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if pd.isna(ts) or not 1970 <= ts.year <= 2100:
+        return None
+    return ts
+
+
+_TIMEFRAMES = frozenset({
+    "M1", "M2", "M3", "M5", "M10", "M15", "M30",
+    "H1", "H2", "H3", "H4", "H6", "H8", "H12",
+    "D1", "W1", "MN1"})
+
+
+def _timeframe(x, default="H1"):
+    """A known timeframe label, else UNKNOWN: a free-text
+    clock ("LIVE") drawn in the title is a forged panel
+    identity (chart8a). Empty keeps the caller's default."""
+    text = _text(x, 32).upper()
+    if not text:
+        return default
+    return text if text in _TIMEFRAMES else "UNKNOWN"
+
+
+def _instrument(x, default="XAUUSD"):
+    """A symbol-shaped instrument, else UNKNOWN: free text
+    ("TAKEUSD") in the header is a verdict wearing a symbol's
+    place (chart8a)."""
+    text = _text(x, 32).upper()
+    if not text:
+        return default
+    return text if re.fullmatch(
+        r"[A-Z0-9]{2,15}(?:[._/-][A-Z0-9]{1,10})?", text) \
+        and not any(w in text for w in (
+            "TAKE", "LIVE", "PASS", "BUY", "SELL")) else "UNKNOWN"
 
 
 def _numeric_dtype(series) -> bool:
@@ -280,7 +334,10 @@ def _frame_usable(frame) -> bool:
             idx.isna().any() or not idx.is_monotonic_increasing
             or idx.has_duplicates
             or not 1970 <= idx[0].year <= 2100
-            or not 1970 <= idx[-1].year <= 2100):
+            or not 1970 <= idx[-1].year <= 2100
+            or idx[-1].timestamp() > time.time() + 2 * 86400):
+        # a bar dated years ahead drawn as the live edge is a
+        # fabricated future (chart8a; 2d broker-clock tolerance)
         return False
     arrs = _ohlc(frame)
     return arrs is not None and bool(np.isfinite(arrs[3]).any())
@@ -346,11 +403,19 @@ class ForecastNote:
             parts.append(_text(self.text, 512))
         prob = _fin(self.prob_direction)
         if prob is not None and 0.0 <= prob <= 1.0:
-            parts.append(f"P(move) {prob:.2f}")
+            # boundary dressing: 0.999 is not certainty 1.00
+            # and 0.004 is not impossibility 0.00 (chart8a)
+            shown = (f"{prob:.2f}" if prob in (0.0, 1.0)
+                     or 0.005 <= prob <= 0.995
+                     else ">0.99" if prob > 0.995 else "<0.01")
+            parts.append(f"P(move) {shown}")
         rank = _fin(self.rank_pct)
         if rank is not None and 0.0 <= rank <= 100.0:
-            top = max(1.0, 100.0 - rank)
-            parts.append(f"rank: top {top:.0f}% of bars")
+            top = 100.0 - rank
+            shown_top = ("<0.1" if top < 0.05
+                         else f"{top:.1f}" if top < 1.0
+                         or top > 99.0 else f"{top:.0f}")
+            parts.append(f"rank: top {shown_top}% of bars")
         if not parts:
             return None
         return "Forecaster: " + " · ".join(parts)
@@ -450,6 +515,40 @@ def _signal_snapshot(signal):
         is_golden=getattr(signal, "is_golden", None))
 
 
+def _state_snapshot(state):
+    """One-read snapshot of the state fields a render claims.
+
+    A flipping ``timestamp`` property gave the annotation one
+    bar time and the title another; a trendline callback
+    mutating the state mid-render rewrote the thesis after the
+    candles were drawn (chart8a). Sequences are copied; the
+    objects in them are read once each by their draw blocks.
+    """
+    from types import SimpleNamespace as _NS
+
+    def _copy_seq(v):
+        return list(v[:2000]) if type(v) in (list, tuple) else v
+
+    return _NS(
+        index=getattr(state, "index", None),
+        timestamp=getattr(state, "timestamp", None),
+        range_high=getattr(state, "range_high", None),
+        range_low=getattr(state, "range_low", None),
+        close=getattr(state, "close", None),
+        active_fvgs=_copy_seq(getattr(state, "active_fvgs", None)),
+        active_obs=_copy_seq(getattr(state, "active_obs", None)),
+        pools_above=_copy_seq(getattr(state, "pools_above", None)),
+        pools_below=_copy_seq(getattr(state, "pools_below", None)),
+        recent_swing_highs=_copy_seq(
+            getattr(state, "recent_swing_highs", None)),
+        recent_swing_lows=_copy_seq(
+            getattr(state, "recent_swing_lows", None)),
+        features=getattr(state, "features", None),
+        trend=getattr(state, "trend", ""),
+        vol_regime=getattr(state, "vol_regime", ""),
+        session=getattr(state, "session", ""))
+
+
 @_close_new_figs_on_error
 def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
            window: int = 120, margin: int = 12, features=None,
@@ -465,20 +564,27 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
     point-in-time FeatureSet only carries the current bar's values).
     """
     if type(style) is not str or style not in STYLES:
-        raise ValueError(f"unknown style {style!r}; expected one of {STYLES}")
+        raise ValueError(
+            f"unknown style; expected one of {STYLES}")
     if signal is not None:
         signal = _signal_snapshot(signal)
+    state = _state_snapshot(state)
     if style == "signal":
         return _render_signal(df, state, signal, window=window,
                              margin=margin, instrument=instrument,
                              timeframe=timeframe, mode=mode)
-    theme = _THEMES[style]
+    # Snapshot the machinery a callback could mutate mid-render
+    # (chart8a): theme/caps are copies, the frame is copied
+    # below once validated.
+    theme = dict(_THEMES[style])
+    zone_caps = (_ZONE_CAP_FVG, _ZONE_CAP_OB)
     window = _window(window, 120)
     margin = _window(margin, 12, lo=0, hi=100)
-    instrument = _text(instrument, 32) or "XAUUSD"
-    timeframe = _text(timeframe, 32) or "H1"
+    instrument = _instrument(instrument)
+    timeframe = _timeframe(timeframe)
     if not _frame_usable(df):
         raise ValueError("chart frame has no usable bars")
+    df = df.copy(deep=True)
     sig_i = _exact_int(getattr(state, "index", None))
     if sig_i is None or not 0 <= sig_i < len(df):
         raise ValueError("state index is outside the frame")
@@ -586,19 +692,21 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
     # A study shows the zones NEAR the decision price: at most
     # _ZONE_CAP_FVG / _ZONE_CAP_OB, nearest first. The state
     # itself is untouched — this is a drawing rule, not a read.
+    close_v = _price(getattr(state, "close", None))
+
     def _zones(attr):
         items = _seq(getattr(state, attr, None), 2000)
         out = []
         seen = set()
-        close_v = _price(getattr(state, "close", None))
         for z in items:
             top = _price(getattr(z, "top", None))
             bottom = _price(getattr(z, "bottom", None))
             created = _exact_int(getattr(z, "created_at", None))
+            zdirection = _direction(getattr(z, "direction", None))
             mid_raw = getattr(z, "midpoint", None)
             mid = _price(mid_raw) if mid_raw is not None else None
             if top is None or bottom is None or top <= bottom \
-                    or not _direction(getattr(z, "direction", None)) \
+                    or not zdirection \
                     or created is None \
                     or not 0 <= created <= sig_i \
                     or (mid_raw is not None
@@ -613,13 +721,12 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
                 mid = 0.5 * (top + bottom)
             out.append((abs(mid - close_v)
                         if close_v is not None else 0.0,
-                        _direction(getattr(z, "direction", None)),
-                        top, bottom, mid, created))
+                        zdirection, top, bottom, mid, created))
         out.sort(key=lambda x: x[0])
         return out
 
     for _dist, _zd, top, bottom, mid, created in \
-            _zones("active_fvgs")[:_ZONE_CAP_FVG]:
+            _zones("active_fvgs")[:zone_caps[0]]:
         col = theme["up"] if _zd == 1 else theme["down"]
         ax.add_patch(_rect(
             (max(created, start) - 0.5, bottom),
@@ -629,7 +736,7 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
         ax.text(x_hi - 0.3, mid, "FVG ", ha="right", va="center",
                 fontsize=7.5, color=col)
     for _dist, _zd, top, bottom, mid, created in \
-            _zones("active_obs")[:_ZONE_CAP_OB]:
+            _zones("active_obs")[:zone_caps[1]]:
         col = theme["up"] if _zd == 1 else theme["down"]
         ax.add_patch(_rect(
             (max(created, start) - 0.5, bottom),
@@ -703,7 +810,7 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
                         zorder=5)
 
     # ---------- liquidity pools ----------------------------------------
-    _close_v = _price(getattr(state, "close", None))
+    _close_v = close_v
     for attr, col, tag, va in (
             ("pools_above", "#e08a00", "BSL", "bottom"),
             ("pools_below", "#00838f", "SSL", "top")):
@@ -887,15 +994,17 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
 def _render_signal(df: pd.DataFrame, state, signal=None, *, window: int = 64,
                    margin: int = 12, instrument: str = "XAUUSD",
                    timeframe: str = "H1", mode: str | None = None) -> bytes:
-    theme = _THEMES["signal"]
+    theme = dict(_THEMES["signal"])
     if signal is not None:
         signal = _signal_snapshot(signal)
+    state = _state_snapshot(state)
     window = _window(window, 64)
     margin = _window(margin, 12, lo=0, hi=100)
-    instrument = _text(instrument, 32) or "XAUUSD"
-    timeframe = _text(timeframe, 32) or "H1"
+    instrument = _instrument(instrument)
+    timeframe = _timeframe(timeframe)
     if not _frame_usable(df):
         raise ValueError("chart frame has no usable bars")
+    df = df.copy(deep=True)
     sig_i = _exact_int(getattr(state, "index", None))
     if sig_i is None or not 0 <= sig_i < len(df):
         raise ValueError("state index is outside the frame")
@@ -1094,12 +1203,24 @@ def _render_signal(df: pd.DataFrame, state, signal=None, *, window: int = 64,
 
 def _annotation_lines(state, signal, forecast, instrument, mode) -> list[str]:
     ts_txt = _ts_text(getattr(state, "timestamp", ""))
-    instrument = _text(instrument, 32) or "XAUUSD"
+    instrument = _instrument(instrument)
     if signal is None:
+        # enum fields, not free text: a verdict respelled into
+        # trend/vol/session is not a market read (chart8a)
+        trend = _text(getattr(state, "trend", ""), 64).lower()
+        trend = trend if trend in (
+            "up", "down", "flat", "mixed", "unknown",
+            "bullish", "bearish") else "unknown"
+        vol = _text(getattr(state, "vol_regime", ""), 64).lower()
+        vol = vol if vol in (
+            "normal", "expansion", "contraction", "high", "low",
+            "unknown") else "unknown"
+        session = _text(getattr(state, "session", ""), 64).lower()
+        session = session if session in (
+            "asia", "london", "new_york", "new york", "ny",
+            "overlap", "closed", "unknown") else "unknown"
         return [f"{instrument} — market read @ {ts_txt}",
-                (f"trend {_text(getattr(state, 'trend', ''), 64)} · "
-                 f"{_text(getattr(state, 'vol_regime', ''), 64)} vol · "
-                 f"{_text(getattr(state, 'session', ''), 64)}")]
+                f"trend {trend} · {vol} vol · {session}"]
     signal = _signal_snapshot(signal)
     d = _direction(getattr(signal, "direction", None))
     arrow = "LONG ▲" if d == 1 else "SHORT ▼" if d == -1 \
@@ -1160,11 +1281,11 @@ def _annotation_lines(state, signal, forecast, instrument, mode) -> list[str]:
         lines.append(f" • {f}")
     if len(factors) > 8:
         lines.append(f" • … +{len(factors) - 8} more")
-    if forecast is not None and hasattr(forecast, "line"):
-        try:
-            fl = forecast.line()
-        except Exception:
-            fl = None
+    # Only the real ForecastNote: a duck-typed line() callback
+    # returned a forged verdict and could mutate the render
+    # machinery while doing it (chart8a).
+    if type(forecast) is ForecastNote:
+        fl = forecast.line()
         if type(fl) is str and _text(fl, 512):
             lines.append(_text(fl, 512))
     return lines
@@ -1197,7 +1318,8 @@ def render(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
     """
     global _LAST_RENDER_RUNG
     if type(style) is not str or style not in STYLES:
-        raise ValueError(f"unknown style {style!r}; expected one of {STYLES}")
+        raise ValueError(
+            f"unknown style; expected one of {STYLES}")
     from . import study_page
     try:
         model = study_page.build_render_model(
@@ -1245,7 +1367,7 @@ def render_to_file(path, df, state, signal=None, **kwargs) -> str:
         raw = None
     if type(raw) is not str or not raw or "\x00" in raw \
             or len(raw) > 4096:
-        raise ValueError(f"chart path is not usable: {path!r}")
+        raise ValueError("chart path is not usable")
     target = Path(raw)
     data = render(df, state, signal, **kwargs)
     if type(data) is not bytes:
@@ -1500,14 +1622,8 @@ def _swing_ts_text(value) -> str:
             return ""
         return "" if pd.isna(ts) or not 1970 <= ts.year <= 2100 \
             else ts.isoformat()
-    if type(value) is str and value:
-        try:
-            ts = pd.Timestamp(value[:64])
-        except (TypeError, ValueError, OverflowError):
-            return ""
-        return "" if pd.isna(ts) or not 1970 <= ts.year <= 2100 \
-            else ts.isoformat()
-    return ""
+    ts = _parse_iso_clock(value)
+    return ts.isoformat() if ts is not None else ""
 
 
 def zones_to_study_dicts(zones, entry: float, signal_zone, cap: int = 8) -> list[dict]:
@@ -1523,8 +1639,10 @@ def zones_to_study_dicts(zones, entry: float, signal_zone, cap: int = 8) -> list
     if type(signal_zone) is dict:
         lo_v, hi_v = _price(signal_zone.get("bottom")), \
             _price(signal_zone.get("top"))
-        if lo_v is not None and hi_v is not None and lo_v != hi_v:
-            sig_lo, sig_hi = min(lo_v, hi_v), max(lo_v, hi_v)
+        # an inverted band is absent, never silently swapped
+        # into a coherent zone (chart8a)
+        if lo_v is not None and hi_v is not None and lo_v < hi_v:
+            sig_lo, sig_hi = lo_v, hi_v
     out = []
     seen_z = set()
     for z in _seq(zones, 2000):
@@ -1535,12 +1653,15 @@ def zones_to_study_dicts(zones, entry: float, signal_zone, cap: int = 8) -> list
             continue
         _swing_ts = getattr(z, "swing_ts", None)
         _side = _text(getattr(z, "side", ""), 32)
-        _tf = _text(getattr(z, "tf", ""), 32)
+        _tf = _text(getattr(z, "tf", ""), 32).upper()
+        _tf = _tf if _tf in _TIMEFRAMES else ""
         if (lvl, _side, _tf) in seen_z:
             continue
         seen_z.add((lvl, _side, _tf))
+        _tier = _text(getattr(z, "tier", ""), 32).upper()
         out.append({"level": lvl,
-                    "tier": _text(getattr(z, "tier", ""), 32),
+                    "tier": _tier if _tier in ("MAJOR", "MINOR")
+                    else "",
                     "side": _side if _side in
                     ("support", "resistance") else "",
                     # Source timeframe + formation time ride along
@@ -1577,10 +1698,8 @@ def _mt5_premium_discount(ax, x_lo, x_hi, range_low, range_high, theme) -> None:
     """Dealing-range premium/discount shading + equilibrium line."""
     range_low, range_high = _price(range_low), _price(range_high)
     if range_low is None or range_high is None \
-            or range_low == range_high:
-        return
-    range_low, range_high = min(range_low, range_high), \
-        max(range_low, range_high)
+            or range_high <= range_low:
+        return  # inverted range: absent, never swapped
     eq = 0.5 * (range_low + range_high)
     ax.axhspan(eq, range_high, color="#ef5350", alpha=0.045, zorder=0)
     ax.axhspan(range_low, eq, color="#26a69a", alpha=0.045, zorder=0)
@@ -1615,7 +1734,8 @@ def _mt5_nearby_lines(ax, x_hi, nearby_zones, theme) -> list[dict]:
                 or lvl in seen_n:
             continue  # unknown side is not a zone read
         seen_n.add(lvl)
-        tier = _text(z.get("tier", ""), 32)
+        tier = _text(z.get("tier", ""), 32).upper()
+        tier = tier if tier in ("MAJOR", "MINOR") else ""
         col = (theme["up"] if side == "support"
                else theme["down"] if side == "resistance"
                else theme["text"])
@@ -1623,7 +1743,8 @@ def _mt5_nearby_lines(ax, x_hi, nearby_zones, theme) -> list[dict]:
         ax.axhline(lvl, color=col, linewidth=1.0 if major else 0.6,
                    linestyle="-" if major else (0, (6, 3)),
                    alpha=0.8, zorder=2)
-        _tf = _text(z.get("tf", ""), 32)
+        _tf = _text(z.get("tf", ""), 32).upper()
+        _tf = _tf if _tf in _TIMEFRAMES else ""
         specs.append({"value": lvl,
                       "text": f" {_tf + ' ' if _tf else ''}{tier} "
                               f"{lvl:.1f} ",
@@ -1658,8 +1779,7 @@ def _mt5_fib(ax, x_hi, fib_levels, ote_band, theme) -> list[dict]:
                       "color": "#8d6e00", "bold": False, "size": 7.5})
     if type(ote_band) in (list, tuple) and len(ote_band) >= 2:
         lo, hi = _price(ote_band[0]), _price(ote_band[1])
-        if lo is not None and hi is not None and lo != hi:
-            lo, hi = min(lo, hi), max(lo, hi)
+        if lo is not None and hi is not None and lo < hi:
             ax.axhspan(lo, hi, color="#8d6e00", alpha=0.10, zorder=1)
             specs.append({"value": float(hi), "text": " OTE ",
                           "color": "#8d6e00", "bold": True, "size": 7.5})
@@ -1744,18 +1864,26 @@ def _mt5_session_levels(ax, x_hi, levels, theme) -> list[dict]:
                 or (hi, lo) in seen_s:
             continue
         seen_s.add((hi, lo))
+        # weekday session labels only: free text here is a
+        # verdict wearing a session level's name (chart8a)
+        _days = ("Monday", "Tuesday", "Wednesday", "Thursday",
+                 "Friday", "Saturday", "Sunday")
+        _lh = _text(lvl.get("label_high"), 64)
+        _lh = _lh if _lh in tuple(f"{d} H" for d in _days) \
+            else "SESSION H"
+        _ll = _text(lvl.get("label_low"), 64)
+        _ll = _ll if _ll in tuple(f"{d} L" for d in _days) \
+            else "SESSION L"
         ax.axhline(hi, color=_SESSION_HIGH_COLOR, linewidth=0.9,
                    linestyle=(0, (6, 3)), alpha=0.85, zorder=2)
         specs.append({"value": hi,
-                      "text": f" {_text(lvl.get('label_high'), 64)} "
-                              f"{_fmt(hi)} ",
+                      "text": f" {_lh} {_fmt(hi)} ",
                       "color": _SESSION_HIGH_COLOR, "bold": True,
                       "size": 7.5})
         ax.axhline(lo, color=_SESSION_LOW_COLOR, linewidth=0.9,
                    linestyle=(0, (6, 3)), alpha=0.85, zorder=2)
         specs.append({"value": lo,
-                      "text": f" {_text(lvl.get('label_low'), 64)} "
-                              f"{_fmt(lo)} ",
+                      "text": f" {_ll} {_fmt(lo)} ",
                       "color": _SESSION_LOW_COLOR, "bold": False,
                       "size": 7.5})
     return specs
@@ -1787,9 +1915,15 @@ def _mt5_session_range(ax, view_len, offset, band, theme
         (x0, bottom), x1 - x0, top - bottom,
         facecolor=_SESSION_BAND, alpha=0.18, edgecolor="none",
         zorder=1))
+    _days = ("Monday", "Tuesday", "Wednesday", "Thursday",
+             "Friday", "Saturday", "Sunday")
+    _lab = _text(band.get("label"), 64)
+    _lab = _lab if _lab in tuple(
+        f"{d} range" for d in _days) + tuple(
+        f"{d} range (forming)" for d in _days) \
+        else "SESSION RANGE"
     specs.append({"value": top,
-                  "text": f" {_text(band.get('label'), 64)} "
-                          f"{_fmt(top)} ",
+                  "text": f" {_lab} {_fmt(top)} ",
                   "color": _SESSION_HIGH_COLOR, "bold": True,
                   "size": 7.5})
     return specs
@@ -1855,11 +1989,32 @@ def _mt5_expected_path(ax, view_len, offset, path, theme
     ax.text(xs[-1] + 0.3, ys[-1], r"\$", fontsize=11,
             color="#2e7d32", fontweight="bold", ha="left",
             va="center", zorder=6)
+    _days = ("Monday", "Tuesday", "Wednesday", "Thursday",
+             "Friday", "Saturday", "Sunday")
+    _tlab = _text(path.get("target_label"), 64)
+    _tlab = _tlab if _tlab in tuple(
+        f"{d} {s}" for d in _days for s in ("H", "L")) \
+        else "TARGET"
     specs.append({"value": target_price,
-                  "text": f" {_text(path.get('target_label'), 64)} "
-                          f"{_fmt(target_price)} $ ",
+                  "text": f" {_tlab} {_fmt(target_price)} $ ",
                   "color": "#111111", "bold": True, "size": 8.0})
     return specs
+
+def _clocks_snapshot(clocks):
+    """One-read clocks copy: a flipping entry_tf gave the
+    provenance stamp one clock and the panel another."""
+    if clocks is None:
+        return None
+    from types import SimpleNamespace as _NS
+
+    return _NS(
+        management_tf=getattr(clocks, "management_tf", ""),
+        context_tf=getattr(clocks, "context_tf", ""),
+        entry_tf=getattr(clocks, "entry_tf", ""),
+        formation_tf=getattr(clocks, "formation_tf", ""),
+        source=getattr(clocks, "source", ""),
+        context_hold=getattr(clocks, "context_hold", None))
+
 
 @_close_new_figs_on_error
 def _render_mt5_signal_mpl(h1: pd.DataFrame, *, zone: dict | None,
@@ -1922,9 +2077,9 @@ def _render_mt5_signal_mpl(h1: pd.DataFrame, *, zone: dict | None,
     """
     if type(style) is not str or style not in _MT5_STYLES:
         raise ValueError(
-            f"unknown MT5 chart style {style!r}; expected one of "
+            f"unknown MT5 chart style; expected one of "
             f"{_MT5_STYLES}")
-    theme = _THEMES[style]
+    theme = dict(_THEMES[style])
     if clocks is None and not _frame_usable(h1):
         raise ValueError("render_mt5_signal needs a non-empty H1 frame")
     window = _window(window, 120)
@@ -1934,7 +2089,7 @@ def _render_mt5_signal_mpl(h1: pd.DataFrame, *, zone: dict | None,
     broker_stop, fill_price = _price(broker_stop), _price(fill_price)
     direction = _direction(direction)
     playbook = _text(playbook, 128)
-    instrument = _text(instrument, 32) or "XAUUSD"
+    instrument = _instrument(instrument)
     verdict = verdict if type(verdict) is dict else {}
     targets = [t for t in (_price(x) for x in
                            (targets[:1000]
@@ -1948,9 +2103,11 @@ def _render_mt5_signal_mpl(h1: pd.DataFrame, *, zone: dict | None,
     shown_score = score_text(decision_score, fallback=score)
     _clock = entry_clock if isinstance(entry_clock, str) \
         and entry_clock else verdict.get("entry_clock")
-    clock = _text(_clock, 32) or "M15"
+    clock = _timeframe(_clock, default="M15")
+    clocks = _clocks_snapshot(clocks)
     if clocks is not None:
-        clock = _text(getattr(clocks, "entry_tf", ""), 32) or clock
+        clock = _timeframe(
+            getattr(clocks, "entry_tf", ""), default=clock)
     bias_d1 = _direction(verdict.get("bias_d1", 0))
     bias_h4 = _direction(verdict.get("bias_h4", 0))
     trigger = _text(verdict.get("trigger"), 128) or "?"
@@ -1966,10 +2123,12 @@ def _render_mt5_signal_mpl(h1: pd.DataFrame, *, zone: dict | None,
         all_frames = dict(frames) if type(frames) is dict else {}
         if all_frames.get("H1") is None and h1 is not None:
             all_frames["H1"] = h1
-        mgmt_tf = _text(getattr(clocks, "management_tf", ""), 32) \
-            or "H1"
-        ctx_tf = _text(getattr(clocks, "context_tf", ""), 32) or "H4"
-        entry_tf = _text(getattr(clocks, "entry_tf", ""), 32) or clock
+        mgmt_tf = _timeframe(
+            getattr(clocks, "management_tf", ""), default="H1")
+        ctx_tf = _timeframe(
+            getattr(clocks, "context_tf", ""), default="H4")
+        entry_tf = _timeframe(
+            getattr(clocks, "entry_tf", ""), default=clock)
         role_frames = [all_frames.get(mgmt_tf),
                        all_frames.get(ctx_tf),
                        all_frames.get(entry_tf)]
@@ -2067,8 +2226,7 @@ def _render_mt5_signal_mpl(h1: pd.DataFrame, *, zone: dict | None,
         _mt5_sessions(ax, view, theme)
         if show_zone and type(zone) is dict:
             ztop, zbot = _price(zone.get("top")), _price(zone.get("bottom"))
-            if ztop is not None and zbot is not None and ztop != zbot:
-                ztop, zbot = max(ztop, zbot), min(ztop, zbot)
+            if ztop is not None and zbot is not None and ztop > zbot:
                 ax.axhspan(zbot, ztop, color="#f7b924", alpha=0.25,
                            zorder=1)
                 ax.axhline(ztop, color="#b8860b", linewidth=0.9,
@@ -2181,7 +2339,7 @@ def render_mt5_signal(h1: pd.DataFrame, **kwargs) -> list[bytes]:
     style = kwargs.get("style", "classic")
     if type(style) is not str or style not in _MT5_STYLES:
         raise ValueError(
-            f"unknown MT5 chart style {style!r}; expected one of "
+            f"unknown MT5 chart style; expected one of "
             f"{_MT5_STYLES}")
     clocks = kwargs.get("clocks")
     if clocks is None and not _frame_usable(h1):
@@ -2376,11 +2534,16 @@ def _draw_studies_mpl(ax, *, panel_frame, view, studies,
     colors = {"bollinger": "#2962ff", "atr_band": "#00838f",
               "vwap": "#8e24aa"}
     for spec in _seq(studies, 64):
-        if _text(getattr(spec, "kind", None), 64) in ("ema_pair", "qm"):
+        # one read per field: a flipping kind computed one
+        # study and legend-labelled another (chart8a)
+        kind = _text(getattr(spec, "kind", None), 64)
+        if kind in ("ema_pair", "qm"):
             continue  # dedicated paths in the role renderers
-        src_tf = _text(getattr(spec, "clock_tf", ""), 32)
-        label = _text(getattr(spec, "label", ""), 128) \
-            or _text(getattr(spec, "kind", ""), 64)
+        src_tf = _text(getattr(spec, "clock_tf", ""), 32).upper()
+        src_tf = src_tf if src_tf in _TIMEFRAMES else ""
+        label = _text(getattr(spec, "label", ""), 128) or kind
+        pane = getattr(spec, "pane", "")
+        params = getattr(spec, "params", None)
         src = None
         if type(study_frames) is dict and src_tf:
             src = study_frames.get(src_tf)
@@ -2390,10 +2553,10 @@ def _draw_studies_mpl(ax, *, panel_frame, view, studies,
             legend.append(f"{label} · {src_tf} — frame "
                           f"unavailable, study not drawn")
             continue
-        if getattr(spec, "pane", "") == "sub":
+        if pane == "sub":
             sub_specs.append((spec, src))
             continue
-        if _text(getattr(spec, "kind", None), 64) == "volume_profile":
+        if kind == "volume_profile":
             levels = study_levels(src, "volume_profile")
             if not levels:
                 legend.append(f"{label} · {src_tf} — no "
@@ -2417,14 +2580,12 @@ def _draw_studies_mpl(ax, *, panel_frame, view, studies,
             else:
                 legend.append(f"{label} · {src_tf}")
             continue
-        comps = study_series(
-            src, _text(getattr(spec, "kind", None), 64),
-            getattr(spec, "params", None))
+        comps = study_series(src, kind, params)
         if not comps:
             legend.append(f"{label} · {src_tf} — not "
                           f"computable on this frame")
             continue
-        color = colors.get(_text(getattr(spec, 'kind', None), 64), "#5a6472")
+        color = colors.get(kind, "#5a6472")
         last_seen = None
         for comp_values in comps.values():
             aligned = asof_align(src.index, comp_values,
@@ -2718,7 +2879,8 @@ def build_entry_study(*, sig, verdict, qm_pattern=None,
 
 def _hdr(instrument: str, playbook: str, score_line: str) -> str:
     return " · ".join(
-        x for x in (_text(instrument, 32), _text(playbook, 128),
+        x for x in (_instrument(instrument, default=""),
+                    _text(playbook, 128),
                     _text(score_line, 128)) if x)
 
 
@@ -2774,6 +2936,37 @@ def _clean_lc(lc):
         return tuple(sorted(out, key=lambda e: e.ts))
 
     zone = _zone_pair(getattr(lc, "entry_zone", None))
+    # One read: a flipping state property passed the whitelist
+    # on its first story and printed its second (chart8a).
+    claimed_state = _text(getattr(lc, "state", ""), 32)
+    state = claimed_state if claimed_state in (
+        "planned", "open", "closed") else "planned"
+    fill_price = _price(getattr(lc, "fill_price", None))
+    fill_ts = _epoch(getattr(lc, "fill_ts", None))
+    exit_price = _price(getattr(lc, "exit_price", None))
+    exit_ts = _epoch(getattr(lc, "exit_ts", None))
+    if exit_ts is not None and fill_ts is not None \
+            and exit_ts < fill_ts:
+        exit_price = exit_ts = None  # exit before fill: absent
+    # Claimed state never beats proven state: an explicit
+    # "planned" with a proven fill/exit is open/closed. A
+    # junk claimed state keeps the round-6 planned default.
+    if claimed_state == "planned" and (
+            exit_price is not None or exit_ts is not None):
+        state = "closed"
+    elif claimed_state == "planned" and (
+            fill_price is not None or fill_ts is not None):
+        state = "open"
+    stop_events = _events(getattr(lc, "stop_events", None))
+    partials = _events(getattr(lc, "partials", None), "price")
+    if fill_ts is not None:
+        stop_events = tuple(
+            e for e in stop_events if e.ts >= fill_ts)
+        partials = tuple(e for e in partials if e.ts >= fill_ts)
+    if exit_ts is not None:
+        stop_events = tuple(
+            e for e in stop_events if e.ts <= exit_ts)
+        partials = tuple(e for e in partials if e.ts <= exit_ts)
     return _NS(
         direction=_direction(getattr(lc, "direction", None)),
         entry_ref=_price(getattr(lc, "entry_ref", None)),
@@ -2784,21 +2977,19 @@ def _clean_lc(lc):
                 getattr(lc, "targets", None), 1000))
             if v is not None),
         entry_zone=zone,
-        state=(_text(getattr(lc, "state", ""), 32)
-               if _text(getattr(lc, "state", ""), 32)
-               in ("planned", "open", "closed") else "planned"),
+        state=state,
         ticket=_exact_int(getattr(lc, "ticket", None)),
         volume=_clean_volume(getattr(lc, "volume", None)),
-        fill_price=_price(getattr(lc, "fill_price", None)),
-        fill_ts=_epoch(getattr(lc, "fill_ts", None)),
+        fill_price=fill_price,
+        fill_ts=fill_ts,
         initial_broker_stop=_price(
             getattr(lc, "initial_broker_stop", None)),
         current_broker_stop=_price(
             getattr(lc, "current_broker_stop", None)),
-        stop_events=_events(getattr(lc, "stop_events", None)),
-        partials=_events(getattr(lc, "partials", None), "price"),
-        exit_price=_price(getattr(lc, "exit_price", None)),
-        exit_ts=_epoch(getattr(lc, "exit_ts", None)),
+        stop_events=stop_events,
+        partials=partials,
+        exit_price=exit_price,
+        exit_ts=exit_ts,
         exit_reason=_text(getattr(lc, "exit_reason", ""), 128))
 
 
@@ -2840,6 +3031,16 @@ def _render_role_trade(frame, lc, *, instrument: str, tf_label: str,
                           edgecolor="none", alpha=0.75))
 
     specs = trade_label_specs(lc, fmt=_fmt)
+    # An event no bar contains (future / pre-frame) is not a
+    # level this panel may label: the marker was already
+    # gated, the FILL/EXIT lines and ledger were not (chart8a).
+    exit_pos = _ts_to_pos(frame.index, lc.exit_ts)
+    specs = [s for s in specs
+             if not s["text"].startswith(" PARTIAL")
+             and not (s["text"].startswith(" FILL")
+                      and fill_pos is None)
+             and not (s["text"].startswith(" EXIT")
+                      and exit_pos is None)]
     fill_x = (fill_pos - offset) if lc.fill_price is not None \
         and fill_pos is not None else None
     first_ev_x = None
@@ -2917,7 +3118,7 @@ def _render_role_trade(frame, lc, *, instrument: str, tf_label: str,
     # its time — the chart's audit trail, in the chart.
     arrow = "▲ LONG" if lc.direction == 1 else \
         "▼ SHORT" if lc.direction == -1 else "FLAT"
-    lines = [(f"{arrow} {_text(instrument, 32)} · "
+    lines = [(f"{arrow} {_instrument(instrument, default='')} · "
               f"{_text(playbook, 128)} · "
               f"{_text(score_line, 128)}")]
     if lc.state == "planned":
@@ -2932,15 +3133,22 @@ def _render_role_trade(frame, lc, *, instrument: str, tf_label: str,
         if _vol is not None and 0 < _vol < 1e6:
             state_line += f" · {_vol:g} lots"
         lines.append(state_line)
-    if lc.fill_price is not None and lc.fill_ts:
+    if lc.fill_price is not None and lc.fill_ts \
+            and fill_pos is not None:
         lines.append(f"{_hhmm(lc.fill_ts)} fill @ "
                      f"{_fmt(lc.fill_price)}")
     for ev in list(lc.stop_events)[:64]:
+        if _ts_to_pos(frame.index, getattr(ev, "ts", None)) \
+                is None:
+            continue
         _reason = _text(getattr(ev, "reason", ""), 128)
         lines.append(f"{_hhmm(getattr(ev, 'ts', None))} SL → "
                      f"{_fmt(getattr(ev, 'level', None))}"
                      + (f" ({_reason})" if _reason else ""))
     for p in list(lc.partials)[:64]:
+        if _ts_to_pos(frame.index, getattr(p, "ts", None)) \
+                is None:
+            continue
         _pv = _fin(getattr(p, "volume", None))
         lines.append(
             f"{_hhmm(p.ts) if getattr(p, 'ts', None) else '--:--'} "
@@ -2948,7 +3156,7 @@ def _render_role_trade(frame, lc, *, instrument: str, tf_label: str,
             if _pv is not None and 0 < _pv < 1e6 else
             f"{_hhmm(p.ts) if getattr(p, 'ts', None) else '--:--'} "
             f"partial @ {_fmt(getattr(p, 'price', None))}")
-    if lc.exit_price is not None:
+    if lc.exit_price is not None and exit_pos is not None:
         lines.append(f"{_hhmm(lc.exit_ts) if lc.exit_ts else '--:--'} "
                      f"exit {_fmt(lc.exit_price)}"
                      + (f" — {_text(lc.exit_reason, 128)}"
@@ -3014,12 +3222,12 @@ def _render_role_context(h1, ctx, lc, *, instrument: str,
     resolved context clock (SPEC §8.1/§8.2)."""
     header = _hdr(instrument, playbook, score_line)
     title = f"B · {_text(tf_label, 32)} — context"
+    ctx_trigger = _text(getattr(ctx, "trigger", ""), 128) \
+        if ctx is not None else ""
     if ctx is not None:
         title += (f" · D1 {_direction(getattr(ctx, 'bias_d1', 0)):+d} "
                   f"/ H4 {_direction(getattr(ctx, 'bias_h4', 0)):+d}"
-                  + (f" / {_text(ctx.trigger, 128)}"
-                     if _text(getattr(ctx, "trigger", ""), 128)
-                     else ""))
+                  + (f" / {ctx_trigger}" if ctx_trigger else ""))
     else:
         title += " · structure read unavailable"
     if _text(fresh, 128):
@@ -3190,7 +3398,7 @@ def _render_role_context(h1, ctx, lc, *, instrument: str,
                     specs.append(label_spec(
                         level, f" {kind} {_fmt(level)} ",
                         "#37474f", size=8.0))
-        _trigger = _text(getattr(ctx, "trigger", ""), 128)
+        _trigger = ctx_trigger
         if _trigger:
             last = len(view) - 1
             ax.axvspan(last - 0.5, last + 0.5, color="#7e57c2",
@@ -3504,7 +3712,7 @@ def _render_role_entry(frame, es, lc, *, instrument: str,
         specs.append(label_spec(t, f" T{rank} {_fmt(t)} (planned)",
                                 "#2e7d32"))
     _fill = _price(getattr(lc, "fill_price", None))
-    if _fill is not None:
+    if _fill is not None and fill_pos is not None:
         ax.axhline(_fill, color="#7e57c2", linewidth=1.5,
                    linestyle=(0, (8, 3)), zorder=4)
         specs.append(label_spec(_fill,
@@ -3544,17 +3752,28 @@ def _render_role_entry(frame, es, lc, *, instrument: str,
 
 
 def _fresh_str(tf: str, freshness) -> str:
-    """The §8.4 freshness stamp for one role (mpl titles)."""
+    """The §8.4 freshness stamp for one role (mpl titles).
+
+    Only the runner's shapes ride (mirroring tv_page): a real
+    non-future last-bar stamp and a known health word — free
+    text forged freshness on the mpl rung (chart8a)."""
     if type(freshness) is not dict:
         return ""
     row = freshness.get(tf)
     if type(row) is not dict:
         return ""
     bits = []
-    if _text(row.get("last_bar"), 64):
-        bits.append(f"last bar {_text(row['last_bar'], 64)}")
-    if _text(row.get("quality"), 64):
-        bits.append(f"data {_text(row['quality'], 64)}")
+    last = row.get("last_bar")
+    parsed = _parse_iso_clock(last)
+    if parsed is not None:
+        if parsed.tzinfo is None:
+            parsed = parsed.tz_localize("UTC")
+        if parsed.timestamp() <= time.time() + 120:
+            bits.append(f"last bar {_text(last, 64)}")
+    quality = _text(row.get("quality"), 64)
+    if quality in ("healthy", "degraded", "halt", "ok",
+                   "stale", "missing", "unknown", "closed"):
+        bits.append(f"data {quality}")
     return " · ".join(bits)
 
 
@@ -3594,11 +3813,14 @@ def _render_mt5_roles_mpl(*, frames: dict, lifecycle, context=None,
     runner always passes resolved clocks.
     """
     from .signal_model import ChartClocks, EntryStudy
-    eff = clocks or ChartClocks(
-        management_tf=_text(entry_clock, 32) or "M15",
+    eff = _clocks_snapshot(clocks) or ChartClocks(
+        management_tf=_timeframe(entry_clock, default="M15"),
         context_tf="H1",
-        entry_tf=_text(entry_clock, 32) or "M15",
+        entry_tf=_timeframe(entry_clock, default="M15"),
         source="legacy_entry_clock")
+    # One lifecycle read for the trio: a flipping lifecycle
+    # gave each panel a different position (chart8a).
+    lifecycle = _clean_lc(lifecycle)
     if type(frames) is not dict:
         frames = {}
     roles = _clean_roles(roles)
@@ -3606,7 +3828,7 @@ def _render_mt5_roles_mpl(*, frames: dict, lifecycle, context=None,
     out: list[bytes] = []
     for role in roles[:16]:
         if role == ROLE_TRADE:
-            tf = _text(getattr(eff, "management_tf", ""), 32)
+            tf = _timeframe(getattr(eff, "management_tf", ""), default="")
             frame = frames.get(tf)
             if not _frame_usable(frame):
                 out.append(_role_unavailable(
@@ -3619,7 +3841,7 @@ def _render_mt5_roles_mpl(*, frames: dict, lifecycle, context=None,
                     score_line=score_line,
                     fresh=_fresh_str(tf, freshness)))
         elif role == ROLE_CONTEXT:
-            tf = _text(getattr(eff, "context_tf", ""), 32)
+            tf = _timeframe(getattr(eff, "context_tf", ""), default="")
             frame = frames.get(tf)
             if not _frame_usable(frame):
                 out.append(_role_unavailable(
@@ -3633,7 +3855,7 @@ def _render_mt5_roles_mpl(*, frames: dict, lifecycle, context=None,
                     fresh=_fresh_str(tf, freshness),
                     workspace=workspace))
         elif role == ROLE_ENTRY:
-            tf = _text(getattr(eff, "entry_tf", ""), 32)
+            tf = _timeframe(getattr(eff, "entry_tf", ""), default="")
             frame = frames.get(tf)
             if not _frame_usable(frame):
                 out.append(_role_unavailable(
@@ -3723,7 +3945,8 @@ def _provenance_stamps(prov: dict) -> dict:
     studies_line = ",".join(
         f"{_text(s.get('kind'), 64)}@"
         f"{_text(s.get('clock_tf'), 32) or 'panel'}"
-        for s in studies if type(s) is dict)
+        for s in studies[:64] if type(s) is dict) \
+        if type(studies) in (list, tuple) else ""
     return {"Chart-Clocks": clocks_line,
             "Chart-Studies": studies_line or "none"}
 
@@ -3757,9 +3980,11 @@ def render_mt5_roles(*, frames: dict, lifecycle, context=None,
     roles = _clean_roles(roles)
     from . import screenshot, tv_page
     from .signal_model import ChartClocks
-    eff = clocks or ChartClocks(
-        management_tf=entry_clock, context_tf="H1",
-        entry_tf=entry_clock, source="legacy_entry_clock")
+    eff = _clocks_snapshot(clocks) or ChartClocks(
+        management_tf=_timeframe(entry_clock, default="M15"),
+        context_tf="H1",
+        entry_tf=_timeframe(entry_clock, default="M15"),
+        source="legacy_entry_clock")
     prov = _chart_provenance(eff, context, entry_study,
                              style="roles")
     _LAST_CHART_PROVENANCE = prov
@@ -3792,7 +4017,8 @@ def render_mt5_roles(*, frames: dict, lifecycle, context=None,
         _LAST_TV_ERROR = None
         return pngs
     except Exception as exc:  # the fallback rung is the contract
-        _LAST_TV_ERROR = f"{type(exc).__name__}: {exc}"
+        _LAST_TV_ERROR = _text(
+            f"{type(exc).__name__}: {exc}", 512)
         _LAST_ROLE_RUNGS = ["matplotlib"] * len(roles)
         return [screenshot.stamp_png_text(png, {
                     "Renderer": "matplotlib-fallback",

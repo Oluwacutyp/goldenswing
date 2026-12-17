@@ -125,6 +125,215 @@ def _redact_compound(clean: str) -> str:
         r"(?:[_-][A-Za-z0-9]+)*\s*[:=]\s*\S+",
         "[redacted]", clean)
 
+# Respelled secret/claim scrub (chart8c): leet (t0ken=, T4KE),
+# homoglyph/fullwidth, zero-width-threaded, percent-encoded and
+# hex/base64 claim words rode free-text labels into page JSON
+# while the exact spellings were redacted.  Fold every token
+# before judging it; honest identifiers (live_scalp, hot_scalp)
+# compact to a longer word and stay.
+_HOMOGLYPHS = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i",
+    "\u0458": "j", "\u0455": "s", "\u04bb": "h", "\u043a": "k",
+    "\u043c": "m", "\u043d": "h", "\u0442": "t", "\u0432": "b",
+    "\u03bf": "o", "\u03b1": "a", "\u03b5": "e", "\u03b9": "i",
+    "\u03ba": "k", "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
+    "\u03c7": "x"})
+_CLAIM_WORDS = frozenset(
+    {"take", "live", "executed", "guaranteed"})
+_SECRET_WORDS = frozenset({
+    "token", "password", "passwd", "pwd", "secret", "bearer",
+    "apikey", "privatekey", "auth", "credential", "credentials",
+    "cookie", "authorization"})
+_LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
+         "@": "a", "$": "s"}
+
+
+def _fold_variants(tok: str) -> set:
+    import unicodedata as _ud
+    base = _ud.normalize("NFKC", tok).casefold().translate(
+        _HOMOGLYPHS)
+    compact = re.sub(r"[^a-z0-9@$]", "", base)
+    out = set()
+    for one in ("i", "l"):
+        out.add(compact.translate(str.maketrans(
+            {**_LEET, "1": one})))
+    return out
+
+
+def _encoded_claim(tok: str) -> bool:
+    """Hex/base64 token decoding to a claim/secret word."""
+    import base64 as _b64
+    core = tok.strip(",;()[]{}<>\"'")
+    decoded = []
+    if len(core) >= 8 and len(core) % 2 == 0 and re.fullmatch(
+            r"[0-9a-fA-F]+", core):
+        try:
+            decoded.append(bytes.fromhex(core).decode(
+                "ascii", "ignore"))
+        except ValueError:
+            decoded.append("")
+    if len(core) >= 8 and re.fullmatch(
+            r"[A-Za-z0-9+/]+={0,2}", core):
+        try:
+            decoded.append(_b64.b64decode(
+                core + "=" * (-len(core) % 4),
+                validate=False).decode("ascii", "ignore"))
+        except Exception:  # noqa: BLE001 — not encoded text
+            decoded.append("")
+    return any(d.strip().casefold() in
+               _CLAIM_WORDS | _SECRET_WORDS for d in decoded)
+
+
+def _scrub_claims(clean: str) -> str:
+    import unicodedata as _ud
+    from urllib.parse import unquote as _unquote
+    clean = _ud.normalize("NFKC", clean).translate(_HOMOGLYPHS)
+    clean = "".join(c for c in clean
+                    if _ud.category(c) != "Cf")
+    # Angle brackets are markup, not label text: a script tag
+    # in a label is injection at every HTML seam downstream.
+    clean = clean.replace("<", "").replace(">", "")
+    toks = clean.split(" ")
+    out = []
+    i = 0
+    while i < len(toks):
+        tok = toks[i]
+        if not tok:
+            i += 1
+            continue
+        # Split-letter claim: "t a k e" / "l i v e".
+        if len(tok) == 1 and tok.isalpha():
+            j = i
+            letters = []
+            while j < len(toks) and len(toks[j]) == 1 \
+                    and toks[j].isalpha():
+                letters.append(toks[j].casefold())
+                j += 1
+            if "".join(letters) in _CLAIM_WORDS:
+                i = j
+                continue
+        core = _unquote(tok) if "%" in tok else tok
+        core = core.strip(",;()[]{}<>\"'")
+        folds = _fold_variants(core)
+        if folds & _CLAIM_WORDS or _encoded_claim(core):
+            i += 1
+            continue
+        # Adjacent halves: "ta ke", "pass word" (+ its value).
+        if i + 1 < len(toks) and toks[i + 1]:
+            pair = {a + b for a in folds
+                    for b in _fold_variants(toks[i + 1])}
+            if pair & _CLAIM_WORDS:
+                i += 2
+                continue
+            if pair & _SECRET_WORDS:
+                out.append("[redacted]")
+                i += 3 if i + 2 < len(toks) else 2
+                continue
+        if "=" in core or ":" in core:
+            key = re.split(r"[:=]", core, maxsplit=1)[0]
+            key_folds = _fold_variants(key)
+            parts = {p for part in re.split(r"[_-]", key)
+                     for p in _fold_variants(part)}
+            if (key_folds | parts) & _SECRET_WORDS:
+                out.append("[redacted]")
+                i += 1
+                continue
+        if folds & _SECRET_WORDS:
+            # "token <value>" / respelled bearer: the value is
+            # disclosure, whatever spelling the key wore.
+            out.append(tok)
+            if i + 1 < len(toks) and toks[i + 1]:
+                out.append("[redacted]")
+                i += 2
+            else:
+                i += 1
+            continue
+        # Glued bearer/secret prefix ("Bearer<value>" after a
+        # zero-width joiner is stripped above).
+        if any(f.startswith("bearer") and len(f) > 6
+               for f in folds) or any(
+                f.startswith(("token", "password", "secret"))
+                and len(f) > len(w) + 3
+                and any(c.isdigit() for c in f)
+                for f in folds
+                for w in ("token", "password", "secret")
+                if f.startswith(w)):
+            out.append("[redacted]")
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return " ".join(out)
+
+
+def _claim_symbol(clean: str) -> bool:
+    """A claim/secret word dressed as the instrument."""
+    return bool(_fold_variants(clean) & (
+        _CLAIM_WORDS | _SECRET_WORDS | {"hold", "owner"}))
+
+
+_TF_MINUTES_C = {"D1": 1440, "H4": 240, "H2": 120, "H1": 60,
+                 "M30": 30, "M15": 15, "M5": 5, "M3": 3, "M1": 1}
+_MAJOR_FX = ("EURUSD", "GBPUSD", "AUDUSD", "NZDUSD",
+             "USDCAD", "USDCHF")
+
+
+def _scale_ok(symbol, median) -> bool:
+    """Median close at the named instrument's scale: EURUSD
+    bars under XAUUSD (or gold under EURUSD.m) are another
+    series, never dressed as this one (chart8c)."""
+    if not isinstance(symbol, str) or median is None:
+        return True
+    up = symbol.upper()
+    if up.startswith(("XAU", "GOLD", "GC")):
+        return 50.0 <= median <= 100000.0
+    if up.startswith(_MAJOR_FX):
+        return 0.1 <= median <= 10.0
+    if up.startswith("USDJPY"):
+        return 10.0 <= median <= 1000.0
+    if up.startswith("XAG"):
+        return 5.0 <= median <= 1000.0
+    return True
+
+
+def _spacing_ok(times, tf) -> bool:
+    """Median bar spacing is the labelled clock: one frame
+    aliased as many TFs (hourly bars as M1) is not that TF.
+    Median, so weekend/session gaps (the tail) never refuse
+    an honest frame; too few bars is no evidence either way."""
+    minutes = _TF_MINUTES_C.get(tf) if isinstance(tf, str) \
+        else None
+    if minutes is None:
+        return True
+    uniq = sorted({t for t in times
+                   if isinstance(t, (int, float))
+                   and not isinstance(t, bool)})
+    if len(uniq) < 10:
+        return True
+    gaps = sorted(uniq[i + 1] - uniq[i]
+                  for i in range(len(uniq) - 1))
+    return gaps[len(gaps) // 2] == minutes * 60
+
+
+def _actual_tf(times):
+    """The clock the bar spacing proves, or None: a panel
+    whose frame is hourly is an H1 panel whatever label the
+    caller claimed — relabel to the proven clock, never
+    dress it as the claimed one (chart8c)."""
+    uniq = sorted({t for t in times
+                   if isinstance(t, (int, float))
+                   and not isinstance(t, bool)})
+    if len(uniq) < 10:
+        return None
+    gaps = sorted(uniq[i + 1] - uniq[i]
+                  for i in range(len(uniq) - 1))
+    median = gaps[len(gaps) // 2]
+    for name, minutes in _TF_MINUTES_C.items():
+        if median == minutes * 60:
+            return name
+    return None
+
 
 def _symbol(value) -> str:
     # Canonical instrument (web8c): a Cyrillic-homoglyph
@@ -134,6 +343,8 @@ def _symbol(value) -> str:
     if plain is None:
         return "unknown"
     clean = unicodedata.normalize("NFKC", plain).strip()
+    if _claim_symbol(clean):
+        return "unknown"  # TAKE/L1VE is not an instrument
     return clean if re.fullmatch(
         r"[A-Za-z0-9][A-Za-z0-9._#+\-]{0,31}", clean) \
         else "unknown"
@@ -1475,8 +1686,8 @@ body{width:1242px;height:1500px;overflow:hidden;display:flex;
 
 
 def _clean_ledger(lines) -> list:
-    return [redact_secret_text(_redact_compound(
-                str.__str__(x)[:500]))
+    return [redact_secret_text(_scrub_claims(_redact_compound(
+                str.__str__(x)[:8192])))[:500]
             for x in _seq(lines, 50) if isinstance(x, str)]
 
 
@@ -1503,10 +1714,12 @@ def _text_cap(value, cap=200):
     plain = _plain(value)
     if plain is None:
         return ""
-    return redact_secret_text(_redact_compound("".join(
-        c if c.isprintable()
-        and not 0xD800 <= ord(c) <= 0xDFFF else " "
-        for c in plain[:cap])))
+    # Scrub before the cap: truncating first left a respelled
+    # secret straddling the boundary half-redacted (chart8c).
+    return redact_secret_text(_scrub_claims(_redact_compound(
+        "".join(c if c.isprintable()
+                and not 0xD800 <= ord(c) <= 0xDFFF else " "
+                for c in plain[:8192]))))[:cap]
 
 
 def _epoch_ok(value):
@@ -1839,9 +2052,9 @@ def _html_escape(text) -> str:
     # huge int / NaN dressed as a label.
     if not isinstance(text, str):
         return ""
-    clean = redact_secret_text(_redact_compound("".join(
-        c if c.isprintable() else " "
-        for c in str.__str__(text))))
+    clean = redact_secret_text(_scrub_claims(_redact_compound(
+        "".join(c if c.isprintable() else " "
+                for c in str.__str__(text)[:8192]))))
     return (clean[:512].replace("&", "&amp;").replace("<", "&lt;")
             .replace(">", "&gt;").replace('"', "&quot;")
             .replace("'", "&#39;"))
@@ -1958,20 +2171,26 @@ def build_role_pages(*, frames: dict, lifecycle, context=None,
         # another series — unavailable, never dressed.
         if frame is not None and not _frame_empty(frame):
             try:
+                # Tail-bounded median (a huge frame is not a
+                # licence to scan it whole) of exact closes.
                 _closes = sorted(
-                    float(c) for c in frame["close"]
-                    if _exact(c) is not None)
+                    v for v in (_exact(c) for c in
+                                frame["close"].iloc[-5000:])
+                    if v is not None)
                 _med = _closes[len(_closes) // 2] \
                     if _closes else None
+                _times = [_epoch(ts) for ts in
+                          frame.index[-5000:]]
             except Exception:  # noqa: BLE001
-                _med = None
-            _up = instrument.upper()
-            if _med is not None and (
-                    (_up.startswith(("XAU", "GOLD", "GC"))
-                     and not 50.0 <= _med <= 100000.0)
-                    or (_up in ("EURUSD", "GBPUSD", "AUDUSD",
-                                "NZDUSD", "USDCAD", "USDCHF")
-                        and _med > 10.0)):
+                _med, _times = None, []
+            # Suffixed majors (EURUSD.m) escaped the exact-match
+            # list (chart8c); one frame aliased as another
+            # clock is not that clock either.
+            if (_med is not None
+                    and not _scale_ok(instrument, _med)) \
+                    or not _spacing_ok(
+                        [x for x in _times if x is not None],
+                        tf if isinstance(tf, str) else ""):
                 frame = None
         if frame is not None and not _frame_empty(frame):
             try:

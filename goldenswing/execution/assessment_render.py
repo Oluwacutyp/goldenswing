@@ -33,6 +33,7 @@ Honesty contract (test-pinned):
 """
 from __future__ import annotations
 
+import base64 as _base64
 import math as _math
 import re as _re
 import time as _time
@@ -141,7 +142,84 @@ _SECRET_SHAPE = _re.compile(
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b)")
 
 
+
+_DRESSED_FORGED = frozenset({
+    "take", "live", "signal", "verdict", "executed",
+    "guaranteed", "token", "secret", "password", "passwd",
+    "apikey", "bearer", "credential", "credentials",
+    "privatekey", "auth"})
+_DRESSED_SHAPE = _re.compile(
+    r"(?i)(?:\b(?:sk-(?:proj-|live-)?|ghp_|gho_"
+    r"|github_pat_|glpat-|xox[baprs]-)[A-Za-z0-9_-]{3,}"
+    r"|\bAKIA[0-9A-Z]{12,}"
+    r"|\b(?:owner|mirror|chat)[ _-]?id\b[^0-9-]{0,4}"
+    r"-?\d{5,}|\bmirror\b[^0-9-]{0,4}-?\d{7,})")
+
+
+def _dressed_forged(text: str) -> bool:
+    """Leet/encoded/dotted TAKE/LIVE/SIGNAL/secret, provider
+    token, or owner/mirror/chat id text (chart8b): plain
+    analysis words ride, the dressed spelling is a forged
+    claim or disclosure riding a free-text seam."""
+    if _DRESSED_SHAPE.search(text):
+        return True
+    for run in _re.findall(r"(?:%[0-9a-fA-F]{2}){3,}", text):
+        try:
+            decoded = bytes(
+                int(run[i + 1:i + 3], 16)
+                for i in range(0, len(run), 3)).decode(
+                    "ascii").casefold()
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if any(w in decoded for w in _DRESSED_FORGED):
+            return True
+    singles = []
+    for tok in text.split():
+        clean = tok.strip(",;()[]{}<>\"'")
+        compact = _re.sub(r"[^a-z0-9]", "", clean.casefold())
+        if len(compact) == 1 and compact.isalpha():
+            singles.append(compact)
+            continue
+        if "".join(singles) in _DRESSED_FORGED:
+            return True
+        singles = []
+        if compact and any(c.isdigit() or c in "@$._-"
+                           for c in clean):
+            for one in ("i", "l"):
+                folded = compact.translate(str.maketrans({
+                    "0": "o", "1": one, "3": "e", "4": "a",
+                    "5": "s", "7": "t", "@": "a", "$": "s"}))
+                if folded in _DRESSED_FORGED:
+                    return True
+        decoded = []
+        if len(clean) >= 8 and len(clean) % 2 == 0 \
+                and _re.fullmatch(r"[0-9a-fA-F]+", clean):
+            try:
+                decoded.append(bytes.fromhex(clean))
+            except ValueError:
+                pass
+        if len(clean) >= 8 and _re.fullmatch(
+                r"[A-Za-z0-9+/]+={0,2}", clean) and (
+                clean.endswith("=") or len(clean) % 4 == 0):
+            try:
+                decoded.append(_base64.b64decode(
+                    clean + "=" * (-len(clean) % 4),
+                    validate=True))
+            except Exception:  # noqa: BLE001, S110
+                pass
+        for raw in decoded:
+            try:
+                word = raw.decode("ascii").casefold()
+            except UnicodeDecodeError:
+                continue
+            if word.isprintable() and any(
+                    w in word for w in _DRESSED_FORGED):
+                return True
+    return "".join(singles) in _DRESSED_FORGED
+
 def _is_secret_text(text: str) -> bool:
+    if _dressed_forged(text):
+        return True
     compact = _re.sub(r"[^a-z0-9]", "", _fold(text))
     if any(word in compact for word in _SECRET_WORDS):
         return True
@@ -431,7 +509,11 @@ def _fmt_num(v) -> str:
         return "not recorded"
     if f == int(f) and abs(f) < 1e15:
         return f"{f:,.2f}" if abs(f) >= 100 else f"{f:g}"
-    return f"{f:,.4f}".rstrip("0").rstrip(".")
+    dec = 4
+    while dec < 8 and round(f, dec) in (0.0, 1.0, -1.0) \
+            and round(f, dec) != f:
+        dec += 2
+    return f"{f:,.{dec}f}".rstrip("0").rstrip(".")
 
 
 def _fmt_price(v) -> str:
@@ -1018,6 +1100,29 @@ def render_assessment(record: dict, *,
         verdict = "no-setup"
     else:
         verdict = "unknown"
+    _geometry_note = ""
+    if verdict == "signal" and isinstance(cand, dict) and cand:
+        # A green SIGNAL over incoherent geometry (stop or
+        # target on the wrong side, epsilon risk, no valid
+        # target) is a take claim the plan cannot support
+        # (chart8b): it reads as a watch, named.
+        _dir = _strict_direction(cand.get("direction"))
+        _entry = _strict_price(cand.get("entry"))
+        _stop = _strict_price(cand.get("stop"))
+        if _canon_word(instrument).startswith(("xau", "gold")):
+            if _entry is not None and not \
+                    50.0 <= _entry <= 100000.0:
+                _entry = _stop = None
+            if _stop is not None and not \
+                    50.0 <= _stop <= 100000.0:
+                _stop = None
+        if _dir is None or _entry is None or _stop is None \
+                or (_entry - _stop) * _dir <= 0.05 \
+                or not _shown_targets(cand, _dir, _entry):
+            verdict = "watch"
+            _geometry_note = (
+                "candidate geometry incoherent or unproven "
+                "— not a takeable plan")
     if shadow and verdict == "signal":
         # Belt and braces: a judgment record's derived verdict
         # is "watch" by construction; if a future record shape
@@ -1026,6 +1131,8 @@ def render_assessment(record: dict, *,
         verdict = "watch"
     emoji = _VERDICT_EMOJI.get(verdict, "•")
     lines.append(f"{emoji} VERDICT: {verdict.upper()}")
+    if _geometry_note:
+        lines.append(f"⚠️ {_geometry_note}")
     reason_text = _clean_text(
         assessment.get("reason_text") or rec.get("reason_text")
         or dec.get("reason") or rec.get("reason"),

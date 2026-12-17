@@ -172,10 +172,28 @@ def ticker_line(ticker: dict) -> str:
                             for c in _cand) \
                     and sum(c.isalpha() for c in _cand) >= 2 \
                     and not (set(_parts) & {
+                        "TAKE", "SIGNAL", "VERDICT", "EXECUTED",
+                        "GUARANTEED",
                         "LIVE", "OPEN", "CLOSED", "STALE",
                         "FRESH", "PASSWORD", "PASSWD", "TOKEN",
                         "SECRET", "BEARER", "CREDENTIAL",
                         "HOME", "ETC", "ROOT", "OWNER"}) \
+                    and not any(
+                        p.translate(str.maketrans({
+                            "0": "O", "1": "I", "3": "E",
+                            "4": "A", "5": "S", "7": "T"}))
+                        in {"TAKE", "LIVE", "SIGNAL", "VERDICT",
+                            "TOKEN", "SECRET", "PASSWORD",
+                            "PASSWD", "BEARER", "CREDENTIAL",
+                            "OWNER"}
+                        or p.translate(str.maketrans({
+                            "0": "O", "1": "L", "3": "E",
+                            "4": "A", "5": "S", "7": "T"}))
+                        in {"TAKE", "LIVE", "SIGNAL", "VERDICT",
+                            "TOKEN", "SECRET", "PASSWORD",
+                            "PASSWD", "BEARER", "CREDENTIAL",
+                            "OWNER"}
+                        for p in _parts) \
                     and not any(p.startswith((
                         "PASSWORD", "TOKEN", "SECRET",
                         "APIKEY", "BEARER", "CREDENTIAL"))

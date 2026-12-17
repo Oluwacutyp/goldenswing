@@ -157,6 +157,7 @@ def stamp_png_text(png: bytes, fields: dict) -> bytes:
     tail = bytes(png[insert_at:])
     kept = bytearray()
     pos = 0
+    reached_iend = False
     while pos + 12 <= len(tail):
         length = struct.unpack(">I", tail[pos:pos + 4])[0]
         ctype = bytes(tail[pos + 4:pos + 8])
@@ -176,15 +177,25 @@ def stamp_png_text(png: bytes, fields: dict) -> bytes:
                 # zTXt/iTXt carry the same keyword before the
                 # NUL: a forged compressed/international stamp
                 # under our key survived beside the real tEXt,
-                # and a case-variant key is the same provenance
-                # claim to case-folding readers (chart7a)
-                drop = old_key.casefold() in stamped_keys
+                # and a case/space-variant key is the same
+                # provenance claim to folding readers; a
+                # secret-bearing chunk is never provenance
+                # either (chart7a/8a)
+                drop = old_key.strip().casefold() in stamped_keys \
+                    or is_secret_key(old_key.strip())
         if not drop:
             kept += chunk
         pos += 12 + length
         if ctype == b"IEND":
+            reached_iend = True
             break
-    kept += tail[pos:]
+    if not reached_iend:
+        # Malformed chunk walk: stamping would publish our
+        # provenance beside whatever forged text hides past
+        # the malformation -- refuse the stamp (chart8a).
+        return bytes(png)
+    # Anything past IEND is dropped: a forged tEXt appended
+    # after the terminator rode the stamped file whole.
     return bytes(png[:insert_at]) + chunks + bytes(kept)
 
 
@@ -197,6 +208,7 @@ def read_png_text(png: bytes) -> dict:
     are never copied out of the file, and only printable-ASCII
     keys with control-free values are provenance."""
     out: dict = {}
+    seen_keys: set = set()
     if type(png) not in (bytes, bytearray) \
             or len(png) > 64_000_000 or not _complete_png(png):
         return out
@@ -218,11 +230,18 @@ def read_png_text(png: bytes) -> dict:
                         and all(32 <= b < 127 for b in key) \
                         and all(b >= 32 and b != 127
                                 for b in value):
-                    # First stamp wins: a later forged tEXt
-                    # appended to the file must not override
-                    # provenance.
-                    out.setdefault(key.decode("latin-1"),
-                                   value.decode("latin-1"))
+                    # First stamp wins, by folded key: a
+                    # case/space-variant forged tEXt is the
+                    # same provenance claim, and a secret-
+                    # bearing chunk is never provenance.
+                    folded = key.decode(
+                        "latin-1").strip().casefold()
+                    if folded not in seen_keys \
+                            and not is_secret_key(
+                                key.decode("latin-1").strip()):
+                        seen_keys.add(folded)
+                        out[key.decode("latin-1")] = \
+                            value.decode("latin-1")
         pos += 12 + length
         if ctype == b"IEND":
             break

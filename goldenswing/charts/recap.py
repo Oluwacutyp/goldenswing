@@ -68,7 +68,12 @@ def _sanitize_recap_stats(stats):
             name = str.__str__(key) if isinstance(key, str) else key
             if name in plain:
                 dup = True
-            plain[name] = value
+            # Bounded retention (chart8b): known keys always,
+            # unknown keys only a bounded sample for the
+            # respell/contradiction checks — a junk-key flood
+            # is not retained state or quadratic work.
+            if name in _RECAP_KEYS or len(plain) < 600:
+                plain[name] = value
     respelled = _respelled_keys(plain, _RECAP_KEYS)
     # Leet-dressed halt keys (jrnl8b: "h4lted"=True /
     # "need5_review" beside halted=False wore green).
@@ -90,7 +95,11 @@ def _sanitize_recap_stats(stats):
         respelled = list(respelled) + ["leet-respelled"]
     contra = [k for k in _contradiction_fields(plain)
               if k != "halted"]
-    clean = dict(plain)
+    # Unknown keys never ride clean stats (chart8b): an
+    # owner/mirror/token key attached by a stats bug is
+    # disclosure retained whole, not a recap fact.
+    clean = {k: v for k, v in plain.items()
+             if k in _RECAP_KEYS}
     reason = plain.get("halt_reason")
     reason_text = str.__str__(reason).strip() \
         if isinstance(reason, str) else ""

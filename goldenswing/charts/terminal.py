@@ -527,8 +527,18 @@ def build_terminal_page(*, instrument: str = "XAUUSD") -> str:
     # a bare credential word printed in the title as the
     # instrument. Fullwidth canonicalizes; anything else is
     # the default, never the claimed text.
+    # A claim/secret word (or leet respelling) is not an
+    # instrument: "TAKE"/"L1VE"/"SECRET" printed as the title
+    # symbol minted the verdict (chart8c).
+    _fold = re.sub(r"[^a-z0-9]", "", clean.casefold()).translate(
+        str.maketrans({"0": "o", "3": "e", "4": "a", "5": "s",
+                       "7": "t", "1": "i"}))
+    _fold_l = _fold.replace("i", "l", 1) if "1" in clean else _fold
     if not re.fullmatch(
-            r"[A-Za-z0-9][A-Za-z0-9._#+\-]{0,31}", clean):
+            r"[A-Za-z0-9][A-Za-z0-9._#+\-]{0,31}", clean) \
+            or _fold in ("take", "live", "hold", "secret",
+                         "token", "password", "executed",
+                         "guaranteed") or _fold_l == "live":
         clean = "XAUUSD"
     return TERMINAL_PAGE.replace(
         "__INSTRUMENT__", html.escape(clean))

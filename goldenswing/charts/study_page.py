@@ -141,9 +141,9 @@ def _text(x, cap=128) -> str:
     if not isinstance(x, str):
         return ""
     clean = "".join(c if c.isprintable() else " "
-                    for c in str.__str__(x))
-    return redact_secret_text(
-        _redact_compound(" ".join(clean.split())))[:cap]
+                    for c in str.__str__(x)[:8192])
+    return redact_secret_text(tv_page._scrub_claims(
+        _redact_compound(" ".join(clean.split()))))[:cap]
 
 
 _TF_VOCAB = ("D1", "H4", "H2", "H1", "M30", "M15", "M5",
@@ -156,6 +156,8 @@ def _symbol(x) -> str:
     if not isinstance(x, str):
         return ""
     clean = _ud.normalize("NFKC", str.__str__(x)).strip()
+    if tv_page._claim_symbol(clean):
+        return ""  # TAKE/L1VE is not an instrument (chart8c)
     return clean if _re.fullmatch(
         r"[A-Za-z0-9][A-Za-z0-9._#+\-]{0,31}", clean) else ""
 
@@ -479,6 +481,25 @@ def build_render_model(df, state, signal=None, *, style="classic",
         cfg["_crop_mult"] = 1.2
     candidates: list[float] = []
     times = [_epoch(t) for t in view.index]
+    _closes = sorted(
+        v for v in (_price(b.get("close"))
+                    for b in cfg["bars"]
+                    if isinstance(b, dict)) if v is not None)
+    if _closes and not tv_page._scale_ok(
+            instrument, _closes[len(_closes) // 2]):
+        # Foreign-scale bars under this instrument: no series,
+        # no plan lines beside them (chart8c).
+        cfg["bars"] = []
+        cfg["volume"] = None
+        cfg["timeBands"] = []
+        return _finish_cfg(cfg, candidates)
+    _actual = tv_page._actual_tf(
+        [x for x in times if x is not None])
+    if _actual is not None and timeframe \
+            and _actual != timeframe:
+        # Aliased clock: the proven spacing names the panel.
+        cfg["header"]["timeframe"] = _actual
+        timeframe = _actual
 
     if style != "signal":
         cfg["timeBands"] = _killzone_bands(view)
@@ -716,7 +737,7 @@ def build_render_model(df, state, signal=None, *, style="classic",
             cfg["lines"].append(_line(
                 entry_ref, "#c99700", f"ENTRY {_fmt(entry_ref)}",
                 width=3))
-        if invalidation is not None and invalidation > 0:
+        if invalidation is not None and invalidation > 0 and d:
             cfg["lines"].append(_line(
                 invalidation, "#d32f2f",
                 f"STOP {_fmt(invalidation)}", width=3))
@@ -736,7 +757,7 @@ def build_render_model(df, state, signal=None, *, style="classic",
                 if (t - _prev) * d > 0:
                     _ladder.append(t)
             targets = _ladder
-        for j, t in enumerate(targets):
+        for j, t in enumerate(targets if d else []):
             cfg["lines"].append(_line(t, "#2e7d32",
                                       f"T{j + 1} {_fmt(t)}",
                                       width=2, style=_DASHED))
@@ -764,7 +785,14 @@ def build_render_model(df, state, signal=None, *, style="classic",
                     getattr(signal, "score", None))) is not None
                 and 0 <= _sv <= 100 else None),
             "kind": _text(kind, 128),
-            "is_golden": getattr(signal, "is_golden", False) is True,
+            # GOLDEN is earned by score+direction, never claimed
+            # beside a flat/low-score signal (chart8c).
+            "is_golden": (
+                getattr(signal, "is_golden", False) is True
+                and d != 0
+                and (_sv := _exact(getattr(
+                    signal, "score", None))) is not None
+                and 60 <= _sv <= 100),
             "entry": entry_ref,
             "zone": [zlo, zhi],
             "stop": invalidation,
@@ -850,17 +878,29 @@ def mt5_verdict_lines(*, direction, instrument, playbook, shown_score,
                 return 0
             plain = int.__int__(v)
             return plain if -10 <= plain <= 10 else 0
-        trig = _text(trigger, 64)
+        def _vocab(v):
+            # AMD/QM/trigger are snake_case identifiers from
+            # the hierarchy; free text there ("TAKE NOW",
+            # a respelled secret) minted a verdict (chart8c).
+            import re as _re_vocab
+            word = _text(v, 64)
+            if not _re_vocab.fullmatch(r"[a-z][a-z0-9_]{0,63}",
+                                      word):
+                return ""
+            if set(word.split("_")) & tv_page._CLAIM_WORDS:
+                return ""
+            return word
+        trig = _vocab(trigger)
         lines.append(_text(
             f"D1 {_bias(bias_d1):+d} / H4 {_bias(bias_h4):+d}"
             + (f" / {trig}" if trig and trig != "?" else "")
             + f" / {_tf(clock)}", 512))
         parts = []
-        amd = _text(_get(verdict, "amd_phase"), 64)
+        amd = _vocab(_get(verdict, "amd_phase"))
         if amd and amd != "?":
             parts.append(f"AMD: {amd}")
         qm = _get(verdict, "qm")
-        qm_status = _text(_get(qm, "status"), 64) \
+        qm_status = _vocab(_get(qm, "status")) \
             if isinstance(qm, dict) else ""
         if qm_status and qm_status != "?":
             parts.append(f"QM: {qm_status}")
@@ -874,10 +914,12 @@ def mt5_verdict_lines(*, direction, instrument, playbook, shown_score,
     entry_p, stop_p = _price(entry), _price(stop)
     broker_p, fill_p = _price(broker_stop), _price(fill_price)
     stop_line = (f"Entry {_fmt(entry_p)} · Stop {_fmt(stop_p)} "
-                 f"(structural)")
-    stop_line += (f" · Broker SL {_fmt(broker_p)}"
-                  if broker_p is not None
-                  else " · Broker SL pending at placement")
+                 f"(structural)") if direction else \
+        f"Entry {_fmt(entry_p)} (no direction — no plan)"
+    if direction:
+        stop_line += (f" · Broker SL {_fmt(broker_p)}"
+                      if broker_p is not None
+                      else " · Broker SL pending at placement")
     if fill_p is not None:
         stop_line += f" · Fill {_fmt(fill_p)}"
     lines.append(_text(stop_line, 512))
@@ -1036,6 +1078,36 @@ def build_mt5_study_models(h1, *, zone, entry, stop, targets=None,
                 or not hasattr(frame, "iloc")
         except Exception:  # noqa: BLE001
             frame_empty = True
+        if not frame_empty:
+            try:
+                _view0 = frame.iloc[-win:]
+                _closes0 = sorted(
+                    v for v in (_price(c) for c in
+                                _view0["close"].iloc[-5000:])
+                    if v is not None)
+                _times0 = [_epoch(x) for x in _view0.index]
+                if _closes0 and not tv_page._scale_ok(
+                        instrument,
+                        _closes0[len(_closes0) // 2]):
+                    # Foreign-scale panel is unavailable,
+                    # never dressed (chart8c).
+                    frame_empty = True
+                else:
+                    _actual = tv_page._actual_tf(
+                        [x for x in _times0 if x is not None])
+                    if _actual is not None \
+                            and _actual != panel_tfs[pi]:
+                        # Aliased clock: relabel the panel to
+                        # the proven spacing (chart8c).
+                        title = title.replace(
+                            panel_tfs[pi], _actual, 1)
+                        panel_tfs[pi] = _actual
+                        cfg["header"]["tf"] = _actual
+                        cfg["header"]["title"] = title
+                        if _actual != "H1":
+                            is_h1 = False
+            except Exception:  # noqa: BLE001 — junk frame
+                frame_empty = True
         if frame_empty:
             cfg["unavailable"] = (
                 f"{title.split(' —')[0]} frame unavailable — "
@@ -1171,14 +1243,15 @@ def build_mt5_study_models(h1, *, zone, entry, stop, targets=None,
         # Wrong-side stop/target lines are not drawn (web7c):
         # the verdict ledger flags the inconsistency, the chart
         # must not still draw it as the plan.
-        _stop_ok = stop is not None and not (
+        _stop_ok = direction != 0 and stop is not None and not (
             direction and entry is not None
             and (stop - entry) * direction >= 0)
-        _broker_ok = broker_stop is not None and not (
+        _broker_ok = direction != 0 and broker_stop is not None and not (
             direction and entry is not None
             and fill_price is None
             and (broker_stop - entry) * direction >= 0)
-        _targets_ok = [t for t in targets if not (
+        _targets_ok = [t for t in (targets if direction else [])
+                       if not (
             direction and entry is not None
             and (t - entry) * direction <= 0)]
         cfg["lines"].append(_line(entry, "#c99700",
@@ -1260,11 +1333,12 @@ def _esc(text) -> str:
     if not isinstance(text, str):
         return ""
     clean = "".join(c if c.isprintable() else " "
-                    for c in str.__str__(text))
+                    for c in str.__str__(text)[:8192])
     # Escaping is not redaction (web7c): a secret-shaped
     # instrument/title/ledger line printed verbatim, escaped.
     return _html.escape(
-        redact_secret_text(_redact_compound(clean))[:1024],
+        redact_secret_text(tv_page._scrub_claims(
+            _redact_compound(clean)))[:1024],
         quote=True)
 
 
@@ -1310,12 +1384,17 @@ def build_chart_page(cfg: dict) -> str:
             else theme["muted"]
         arrow = "▲ LONG" if d == 1 else "▼ SHORT" if d == -1 \
             else "FLAT"
-        golden = "  ★ GOLDEN" if _get(header, "is_golden") is True else ""
+        _score0 = _exact(_get(header, "score_value"))
+        golden = "  ★ GOLDEN" if (
+            _get(header, "is_golden") is True and d != 0
+            and _score0 is not None
+            and 60 <= _score0 <= 100) else ""
         entry, stop = _exact(_get(header, "entry")), \
             _exact(_get(header, "stop"))
         risk = abs(entry - stop) if entry is not None \
             and stop is not None else 0.0
-        risk_txt = f"STOP&nbsp;&nbsp;{_fmt(stop)}"
+        risk_txt = f"STOP&nbsp;&nbsp;{_fmt(stop)}" if d else \
+            "no direction — no plan"
         atr = _exact(_get(header, "atr"))
         if atr is not None and atr > 0 and risk > 0:
             risk_txt += (f"&nbsp;&nbsp;&nbsp;risk {risk:.1f} "
@@ -1325,7 +1404,8 @@ def build_chart_page(cfg: dict) -> str:
             f"T{j + 1} {_fmt(t)}"
             for j, t in enumerate(_seq(raw_targets, 10))
             if _exact(t) is not None) \
-            if isinstance(raw_targets, (list, tuple)) else ""
+            if d and isinstance(raw_targets,
+                                (list, tuple)) else ""
         zone = _get(header, "zone")
         zone_txt = ""
         if isinstance(zone, (list, tuple)) and len(zone) >= 2 \
@@ -1336,7 +1416,7 @@ def build_chart_page(cfg: dict) -> str:
                         f'{_fmt(zone[0])}–{_fmt(zone[1])}</span>')
         score = _exact(_get(header, "score_value"))
         score_txt = f"score {score:.0f}" if score is not None \
-            else "score —"
+            and 0 <= score <= 100 else "score —"
         header_html = (
             f'<div class="signal-hdr" style="background:{tint}">'
             f'<span class="score">{score_txt}</span>'

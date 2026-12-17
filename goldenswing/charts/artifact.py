@@ -222,11 +222,37 @@ def _epoch(x):
     return v if v is not None and 0 <= v <= 4102444800 else None
 
 
+_TIMEFRAMES = frozenset({
+    "M1", "M2", "M3", "M5", "M10", "M15", "M30",
+    "H1", "H2", "H3", "H4", "H6", "H8", "H12",
+    "D1", "W1", "MN1"})
+_ISO_CLOCK_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}"
+    r"(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?"
+    r"(?:Z|[+-]\d{2}:?\d{2})?)?$")
+
+
+def _parse_iso_clock(value):
+    """A real ISO clock or None: "now"/"today"/free text
+    parsed by pd.Timestamp minted fabricated provenance
+    (chart8a)."""
+    if type(value) is not str or not _ISO_CLOCK_RE.match(
+            value.strip()):
+        return None
+    try:
+        ts = pd.Timestamp(value.strip())
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if pd.isna(ts) or not 1970 <= ts.year <= 2100:
+        return None
+    return ts
+
+
 # ------------------------------------------------------- source IDs
 def bar_obs_id(tf: str, ts) -> str:
     """``bar:{tf}:{iso_ts}`` for one bar of one owned frame."""
-    tf = _text(tf, 32)
-    if not tf or ":" in tf or " " in tf:
+    tf = _text(tf, 32).upper()
+    if tf not in _TIMEFRAMES:
         return ""
     if isinstance(ts, (pd.Timestamp, datetime)):
         try:
@@ -234,9 +260,8 @@ def bar_obs_id(tf: str, ts) -> str:
         except (TypeError, ValueError, OverflowError):
             return ""
     elif type(ts) is str and ts:
-        try:
-            ts = pd.Timestamp(ts[:64])
-        except (TypeError, ValueError, OverflowError):
+        ts = _parse_iso_clock(ts[:64])
+        if ts is None:
             return ""
     else:
         return ""  # a bare number is not a bar timestamp
@@ -249,7 +274,8 @@ def bar_obs_id(tf: str, ts) -> str:
 
 def signal_obs_id(alert_id: str, as_of: str) -> str:
     """``signal:{alert_id}:{as_of_iso}`` — the signal itself."""
-    if not _text(alert_id, 256) or not _text(as_of, 64):
+    if not _text(alert_id, 256) \
+            or _parse_iso_clock(as_of) is None:
         return ""
     # Live alert ids embed a timestamp (colons) — sanitize the
     # separator instead of voiding the source id, which made
@@ -280,14 +306,10 @@ def _parse_bar_obs(obs_id: str):
         return None
     rest = obs_id[4:]
     tf, _, iso = rest.partition(":")
-    if not tf or not iso or tf != _text(tf, 32) or " " in tf:
+    if tf not in _TIMEFRAMES or not iso:
         return None
-    try:
-        ts = pd.Timestamp(iso)
-    except (ValueError, TypeError, OverflowError):
-        return None
-    return (tf, ts) if not pd.isna(ts) \
-        and 1970 <= ts.year <= 2100 else None
+    ts = _parse_iso_clock(iso)
+    return (tf, ts) if ts is not None else None
 
 
 def _ts_within_ms(ts_iso, epoch) -> bool:
@@ -295,11 +317,8 @@ def _ts_within_ms(ts_iso, epoch) -> bool:
     microseconds — same event iff within the rounding window."""
     if type(ts_iso) is not str or len(ts_iso) > 64:
         return False
-    try:
-        ts = pd.Timestamp(ts_iso)
-    except (TypeError, ValueError, OverflowError):
-        return False
-    if pd.isna(ts):
+    ts = _parse_iso_clock(ts_iso)
+    if ts is None:
         return False
     if ts.tzinfo is None:
         ts = ts.tz_localize("UTC")
@@ -584,7 +603,10 @@ def _nearby_by_level(studies) -> dict:
             continue
         lvl = _price(z.get("level"))
         if lvl is not None:
-            out[(lvl, _text(z.get("tf", ""), 32))] = z
+            # first read wins: a conflicting duplicate zone
+            # silently replaced tier/side (chart8a)
+            out.setdefault(
+                (lvl, _text(z.get("tf", ""), 32).upper()), z)
     return out
 
 
@@ -893,7 +915,7 @@ def collect_chart_objects(*, lifecycle, context=None,
                        "nearby zone level is not a usable price")
                 continue
             swing_ts = _text(z.get("swing_ts", ""), 64)
-            tf = _text(z.get("tf", ""), 32) or ctx_tf
+            tf = _text(z.get("tf", ""), 32).upper() or ctx_tf
             _src_frame = frames.get(tf)
             _bar_ok = bool(swing_ts and bar_obs_id(tf, swing_ts))
             if _bar_ok and _src_frame is not None:
@@ -908,8 +930,10 @@ def collect_chart_objects(*, lifecycle, context=None,
                        "the source bar cannot be named (drawn on "
                        "all three panels)")
                 continue
+            _tier = _text(z.get("tier", ""), 32).upper()
+            _tier = _tier if _tier in ("MAJOR", "MINOR") else ""
             label = (f" {tf + ' ' if tf else ''}"
-                     f"{_text(z.get('tier', ''), 32)} {price:.1f} ")
+                     f"{_tier} {price:.1f} ")
             for panel, ptf in zip(panel_roles, panel_tfs):
                 objects.append(ChartObject(
                     kind="zone-level", role=role, panel=panel,
@@ -1082,8 +1106,9 @@ def collect_chart_objects(*, lifecycle, context=None,
             price = _price(price)
             if price is None:
                 continue
-            tf = _text(tf, 32) or ctx_tf
-            tier = _text(tier, 32)
+            tf = _text(tf, 32).upper() or ctx_tf
+            tier = _text(tier, 32).upper()
+            tier = tier if tier in ("MAJOR", "MINOR") else ""
             match = None
             for (lvl, mtf), z in nearby.items():
                 if mtf == tf and abs(lvl - price) < 1e-9:
@@ -1794,6 +1819,8 @@ def review_chart(record: dict, *, frames, signal) -> dict:
             if not _text(record.get(_f), 512) \
                     or record.get(_f) != _text(record.get(_f), 512):
                 raise ValueError(f"record {_f} is corrupt")
+        if _parse_iso_clock(record.get("as_of")) is None:
+            raise ValueError("record as_of is not a real clock")
         if type(record.get("provenance")) is not dict:
             raise ValueError("record provenance is corrupt")
         if record["provenance"] != _bounded_json(
@@ -1812,8 +1839,10 @@ def review_chart(record: dict, *, frames, signal) -> dict:
         if type(panel_list) is not list or not panel_list \
                 or len(panel_list) > 16:
             raise ValueError("record carries no panels")
-        if type(frames) is not dict:
-            frames = {}
+        # canonical TF map, first key wins -- the collector's
+        # own reading; a respelled duplicate frame must not
+        # replace the owned one at review time (chart8a)
+        frames = _frames_map(frames)
         _sha = record.get("record_sha")
         if type(_sha) is not str or _sha != record_sha(record):
             # A missing hash is tampering too: deleting the
@@ -1845,11 +1874,18 @@ def review_chart(record: dict, *, frames, signal) -> dict:
                        f"panel {panel['role']} is described twice")
                 continue
             ylim = panel.get("ylim")
-            try:
-                lo, hi = _fin(ylim[0]), _fin(ylim[1])
-            except (TypeError, IndexError, KeyError):
-                lo = hi = None
-            height = _fin(panel.get("height_px"))
+            # builder geometry is plain floats: a Decimal /
+            # Fraction ylim is not the builder's record
+            lo = ylim[0] if type(ylim[0]) is float else None
+            hi = ylim[1] if type(ylim[1]) is float else None
+            if lo is not None and not math.isfinite(lo):
+                lo = None
+            if hi is not None and not math.isfinite(hi):
+                hi = None
+            height = panel.get("height_px") \
+                if type(panel.get("height_px")) is float else None
+            if height is not None and not math.isfinite(height):
+                height = None
             if lo is None or hi is None or hi <= lo or hi <= 0 \
                     or lo < -0.5 * hi or hi > 1e12 \
                     or height is None or not 0 < height <= 2500:
@@ -1860,20 +1896,14 @@ def review_chart(record: dict, *, frames, signal) -> dict:
                     f"panel {panel.get('role')} geometry is corrupt")
             _fs, _fe = panel["frame_start"], panel["frame_end"]
             if _fs or _fe:
-                try:
-                    _fst = pd.Timestamp(_fs) if _fs else None
-                    _fet = pd.Timestamp(_fe) if _fe else None
-                    if (_fst is not None and (pd.isna(_fst)
-                            or not 1970 <= _fst.year <= 2100)) \
-                            or (_fet is not None and (pd.isna(_fet)
-                            or not 1970 <= _fet.year <= 2100)) \
-                            or (_fst is not None and _fet is not None
-                                and _fst > _fet):
-                        raise ValueError("frame span inverted")
-                except (TypeError, ValueError, OverflowError):
+                _fst = _parse_iso_clock(_fs) if _fs else None
+                _fet = _parse_iso_clock(_fe) if _fe else None
+                if (_fs and _fst is None) or (_fe and _fet is None) \
+                        or (_fst is not None and _fet is not None
+                            and _fst > _fet):
                     raise ValueError(
                         f"panel {panel.get('role')} frame span "
-                        "is corrupt") from None
+                        "is corrupt")
             panels[panel["role"]] = panel
         _known_kinds = {
             "trade-level", "entry-zone", "zone-band", "zone-level",
@@ -2002,6 +2032,12 @@ def review_chart(record: dict, *, frames, signal) -> dict:
                        f"tf/ts/label/edge_label fields",
                        _text(o.get("source_obs_id"), 256))
             price = o.get("price")
+            if price is not None and type(price) is not float:
+                defect("corrupt-price",
+                       f"object {role!r} price is not the "
+                       f"builder's plain float",
+                       _text(o.get("source_obs_id"), 256))
+                price = None
             if price is None:
                 if kind != "marker":
                     defect("corrupt-price",
@@ -2099,12 +2135,20 @@ def review_chart(record: dict, *, frames, signal) -> dict:
                     defect("label-price",
                            "zone-band label names no range",
                            _text(o.get("source_obs_id"), 256))
+            # A verdict word in a label is a claim no collector
+            # label makes (chart8a).
+            if re.search(r"\b(TAKE|LIVE|PASS)\b",
+                         _text(o.get("label"), 512).upper()):
+                defect("label-price",
+                       f"object {role!r} label carries a "
+                       f"verdict word the collector never emits",
+                       _text(o.get("source_obs_id"), 256))
             # No lookahead: an object timestamped after the
             # record's as_of was drawn from the future.
             try:
-                _asof_ts = pd.Timestamp(record.get("as_of"))
-                _obj_ts = pd.Timestamp(o.get("ts"))
-                if pd.isna(_asof_ts) or pd.isna(_obj_ts):
+                _asof_ts = _parse_iso_clock(record.get("as_of"))
+                _obj_ts = _parse_iso_clock(o.get("ts"))
+                if _asof_ts is None or _obj_ts is None:
                     raise ValueError("na ts")
                 if _asof_ts.tzinfo is None:
                     _asof_ts = _asof_ts.tz_localize("UTC")
@@ -2241,7 +2285,9 @@ def review_chart(record: dict, *, frames, signal) -> dict:
                 else:
                     tf, ts = parsed
                     try:
-                        _ots = pd.Timestamp(o.get("ts"))
+                        _ots = _parse_iso_clock(o.get("ts"))
+                        if _ots is None:
+                            raise ValueError("na ts")
                         if _ots.tzinfo is None:
                             _ots = _ots.tz_localize("UTC")
                         _sts = ts if ts.tzinfo is not None \
@@ -2517,7 +2563,6 @@ def review_chart(record: dict, *, frames, signal) -> dict:
 
             if entry is not None:
                 e = by_role.get("entry")
-                f = by_role.get("fill")
                 if e is not None:
                     if _price(e.get("price")) is None or abs(
                             _price(e["price"]) - entry) > tol:
@@ -2525,10 +2570,12 @@ def review_chart(record: dict, *, frames, signal) -> dict:
                                f"entry: chart shows "
                                f"{e.get('price')!r}, signal "
                                f"says {entry:.2f}")
-                elif f is None:
+                else:
+                    # a fill line does not substitute for the
+                    # entry level the signal claims (chart8a)
                     defect("signal-mismatch",
-                           "entry: chart shows no entry and no "
-                           "fill, signal says "
+                           "entry: chart shows no entry level, "
+                           "signal says "
                            f"{entry:.2f}")
             if stop is not None:
                 _check("stop", stop, "stop")
@@ -2645,7 +2692,8 @@ def review_chart(record: dict, *, frames, signal) -> dict:
         # cannot be checked is REJECTED, never an exception into
         # the chart path
         defects.append({"kind": "unverifiable-record",
-                        "detail": f"review failed: {exc}"})
+                        "detail": _text(
+                            f"review failed: {exc}", 512)})
     if defects:
         return {"verdict": "REJECT", "defects": defects}
     return {"verdict": "PASS", "defects": []}
@@ -2663,17 +2711,22 @@ def stamp_chart_png(png: bytes, record: dict) -> bytes:
     if type(prov) is not dict:
         prov = {}
     _sha = record.get("record_sha")
-    def _stamp_id(v):
-        # provenance ids only: a path / secret-shaped value in
-        # commit/run_id must not ride into PNG metadata that
-        # leaves with every forwarded chart
+    def _stamp_id(v, pattern):
+        # provenance ids only, in the shapes the runner mints
+        # (commit hex, run uuid-hex): an arbitrary token-shaped
+        # string in commit/run_id is a secret riding PNG
+        # metadata that leaves with every forwarded chart
         t = _text(v, 128)
-        return t if re.fullmatch(r"[A-Za-z0-9._-]{1,128}", t) else ""
+        return t if re.fullmatch(pattern, t) else ""
     stamps = {
         "Chart-Record": _sha if type(_sha) is str
         and re.fullmatch(r"[0-9a-f]{64}", _sha) else "",
-        "Chart-Commit": _stamp_id(prov.get("commit")),
-        "Chart-Run": _stamp_id(prov.get("run_id")),
+        "Chart-Commit": _stamp_id(
+            prov.get("commit"), r"[0-9a-f]{7,64}"),
+        "Chart-Run": _stamp_id(
+            prov.get("run_id"),
+            r"[0-9a-f]{8,64}|[0-9a-f]{8}-[0-9a-f]{4}-"
+            r"[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"),
     }
     return stamp_png_text(png, stamps)
 
@@ -2706,7 +2759,7 @@ def png_pixel_diff(a: bytes, b: bytes) -> dict:
             raise ValueError("not a readable PNG: bad signature")
         _w = int.from_bytes(_png[16:20], "big")
         _h = int.from_bytes(_png[20:24], "big")
-        if _w == 0 or _h == 0 or _w * _h > 40_000_000:
+        if _w == 0 or _h == 0 or _w * _h > 12_000_000:
             raise ValueError(
                 f"PNG dimensions are not usable: {_w}x{_h}")
     try:
@@ -2722,13 +2775,27 @@ def png_pixel_diff(a: bytes, b: bytes) -> dict:
         raise ValueError(f"PNG shape is not usable: {arr_a.shape}")
     # alpha is a channel: a fully transparent forgery with the
     # same RGB is not the same chart
-    diff = np.abs(arr_a.astype(np.float64)
-                  - arr_b.astype(np.float64)) * 255.0
-    per_pixel = diff.max(axis=2) if diff.ndim == 3 else diff
+    # chunked float32: a whole-frame float64 diff of a
+    # 12M-pixel forgery allocated gigabytes (chart8a)
+    flat_a = arr_a.reshape(-1, arr_a.shape[2]) \
+        if arr_a.ndim == 3 else arr_a.reshape(-1, 1)
+    flat_b = arr_b.reshape(-1, arr_b.shape[2]) \
+        if arr_b.ndim == 3 else arr_b.reshape(-1, 1)
+    total = 0.0
+    peak = 0.0
+    changed = 0
+    for start in range(0, len(flat_a), 262144):
+        diff = np.abs(
+            flat_a[start:start + 262144].astype(np.float32)
+            - flat_b[start:start + 262144].astype(
+                np.float32)) * 255.0
+        total += float(diff.sum(dtype=np.float64))
+        peak = max(peak, float(diff.max()))
+        changed += int((diff.max(axis=1) > 10).sum())
     return {
-        "mean_abs": float(diff.mean()),
-        "max_abs": float(diff.max()),
-        "changed_frac": float((per_pixel > 10).mean()),
+        "mean_abs": total / flat_a.size,
+        "max_abs": peak,
+        "changed_frac": changed / len(flat_a),
         "shape": list(arr_a.shape),
     }
 

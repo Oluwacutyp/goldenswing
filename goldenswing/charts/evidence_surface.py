@@ -39,6 +39,7 @@ nothing is re-measured or invented here.
 """
 from __future__ import annotations
 
+import base64
 import html
 import re
 import unicodedata
@@ -233,6 +234,81 @@ def _skeleton(text: str) -> str:
     return text.translate(_CONFUSABLES)
 
 
+
+_DRESSED_FORGED = frozenset({
+    "take", "live", "signal", "verdict", "executed",
+    "guaranteed", "token", "secret", "password", "passwd",
+    "apikey", "bearer", "credential", "credentials",
+    "privatekey", "auth"})
+_DRESSED_SHAPE = re.compile(
+    r"(?i)(?:\b(?:sk-(?:proj-|live-)?|ghp_|gho_"
+    r"|github_pat_|glpat-|xox[baprs]-)[A-Za-z0-9_-]{3,}"
+    r"|\bAKIA[0-9A-Z]{12,}"
+    r"|\b(?:owner|mirror|chat)[ _-]?id\b[^0-9-]{0,4}"
+    r"-?\d{5,}|\bmirror\b[^0-9-]{0,4}-?\d{7,})")
+
+
+def _dressed_forged(text: str) -> bool:
+    """Leet/encoded/dotted TAKE/LIVE/SIGNAL/secret, provider
+    token, or owner/mirror/chat id text (chart8b): plain
+    analysis words ride, the dressed spelling is a forged
+    claim or disclosure riding a free-text seam."""
+    if _DRESSED_SHAPE.search(text):
+        return True
+    for run in re.findall(r"(?:%[0-9a-fA-F]{2}){3,}", text):
+        try:
+            decoded = bytes(
+                int(run[i + 1:i + 3], 16)
+                for i in range(0, len(run), 3)).decode(
+                    "ascii").casefold()
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if any(w in decoded for w in _DRESSED_FORGED):
+            return True
+    singles = []
+    for tok in text.split():
+        clean = tok.strip(",;()[]{}<>\"'")
+        compact = re.sub(r"[^a-z0-9]", "", clean.casefold())
+        if len(compact) == 1 and compact.isalpha():
+            singles.append(compact)
+            continue
+        if "".join(singles) in _DRESSED_FORGED:
+            return True
+        singles = []
+        if compact and any(c.isdigit() or c in "@$._-"
+                           for c in clean):
+            for one in ("i", "l"):
+                folded = compact.translate(str.maketrans({
+                    "0": "o", "1": one, "3": "e", "4": "a",
+                    "5": "s", "7": "t", "@": "a", "$": "s"}))
+                if folded in _DRESSED_FORGED:
+                    return True
+        decoded = []
+        if len(clean) >= 8 and len(clean) % 2 == 0 \
+                and re.fullmatch(r"[0-9a-fA-F]+", clean):
+            try:
+                decoded.append(bytes.fromhex(clean))
+            except ValueError:
+                pass
+        if len(clean) >= 8 and re.fullmatch(
+                r"[A-Za-z0-9+/]+={0,2}", clean) and (
+                clean.endswith("=") or len(clean) % 4 == 0):
+            try:
+                decoded.append(base64.b64decode(
+                    clean + "=" * (-len(clean) % 4),
+                    validate=True))
+            except Exception:  # noqa: BLE001, S110
+                pass
+        for raw in decoded:
+            try:
+                word = raw.decode("ascii").casefold()
+            except UnicodeDecodeError:
+                continue
+            if word.isprintable() and any(
+                    w in word for w in _DRESSED_FORGED):
+                return True
+    return "".join(singles) in _DRESSED_FORGED
+
 def _text(value) -> str:
     # Only real text renders: numbers/bool/objects stringified
     # ("nan", "inf", a 5000-digit int crash) are absent data.
@@ -253,7 +329,8 @@ def _text(value) -> str:
     folded = re.sub(r"\b(?:\w )+(\w)\b",
                     lambda m: m.group(0).replace(" ", ""),
                     folded)
-    if _SECRET_TEXT.search(clean) \
+    if _dressed_forged(clean) \
+            or _SECRET_TEXT.search(clean) \
             or _SECRET_TEXT.search(folded) \
             or any(len(tok) >= 32 and all(
                        c.isalnum() or c in "_-."
