@@ -522,6 +522,63 @@ def _latest_close(frames: dict, tf: str) -> datetime | None:
     return ts
 
 
+def _frame_corruption(frames: dict, now: datetime) -> str | None:
+    """Why a PRESENT frame is corrupt preflight, or None.
+
+    Exec8c: junk frame values ("junk", 12345), future-dated
+    bars, a RangeIndex clock and a negative H1 close all read
+    as a recoverable feed gap and opened entries — the gate's
+    own caller-shape comment says junk frames block.  An
+    absent/empty clock stays the pinned gap (it recovers on
+    first close; blocking would brick the whole session),
+    and honest stale history stays a gap.  Present-but-
+    unreadable is corruption, never freshness."""
+    for key in dict.keys(frames):
+        if _norm_token(key) in ("h1", "h4", "d1") \
+                and key not in ("H1", "H4", "D1"):
+            return f"frames carry respelled clock key {key!r}"
+    for tf in ("H4", "D1", "H1"):
+        frame = dict.get(frames, tf)
+        if frame is None:
+            continue
+        try:
+            rows = len(frame)
+        except Exception:  # noqa: BLE001 - unreadable frame
+            return f"{tf} frame unreadable ({type(frame).__name__})"
+        if rows == 0:
+            continue  # empty clock: recoverable gap, pinned
+        try:
+            columns = list(frame.columns)[:64]
+        except Exception:  # noqa: BLE001 - no column truth
+            return f"{tf} frame carries no readable columns"
+        if "close" not in columns:
+            return f"{tf} frame carries no close column"
+        try:
+            close = frame["close"].iloc[-1]
+        except Exception:  # noqa: BLE001 - unreadable close
+            return f"{tf} frame close unreadable"
+        if isinstance(close, bool) or not (
+                type(close) in (int, float)
+                or type(close).__module__ == "numpy"):
+            return f"{tf} frame close is not a price: {close!r}"
+        try:
+            close_f = float(close)
+        except (TypeError, ValueError, OverflowError):
+            return f"{tf} frame close is not a price: {close!r}"
+        if not math.isfinite(close_f) or close_f <= 0:
+            return f"{tf} frame close is not a price: {close!r}"
+        if tf in _TF_MINUTES:
+            latest = _latest_close(frames, tf)
+            if latest is None:
+                return (f"{tf} frame present but its bar clock "
+                        "is unreadable")
+            if latest > now + timedelta(
+                    minutes=_TF_MINUTES[tf] + 5):
+                return (f"{tf} frame last bar closes in the "
+                        f"future ({latest.isoformat()})")
+    return None
+
+
 def _parse_gap_stamp(value, now: datetime) -> datetime | None:
     if type(value) is not str or not value.strip():
         return None
@@ -579,6 +636,9 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
             # Exact dict (risk6b): a subclass whose get() lies
             # fabricated feed freshness / hid the H1 price.
             raise TypeError("frames unreadable: not a TF mapping")
+        _corrupt = _frame_corruption(frames, now)
+        if _corrupt is not None:
+            raise TypeError(f"frames corrupt: {_corrupt}")
         gate_dir = journal_path.parent / "startup_gate"
         gate_journal = gate_dir / "gate_journal.jsonl"
         gate_dir.mkdir(parents=True, exist_ok=True)
@@ -609,8 +669,16 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
             try:
                 frame = dict.get(frames, "H1")
                 if frame is not None and len(frame):
-                    value = float(frame["close"].iloc[-1])
-                    return value if math.isfinite(value) else 0.0
+                    raw = frame["close"].iloc[-1]
+                    if isinstance(raw, bool) or not (
+                            type(raw) in (int, float)
+                            or type(raw).__module__ == "numpy"):
+                        return 0.0
+                    value = float(raw)
+                    # Exec8c: a negative close priced recovery
+                    # as a real last price.
+                    return value if math.isfinite(value) \
+                        and value > 0 else 0.0
             except (TypeError, ValueError, KeyError, IndexError,
                     AttributeError):
                 pass  # absent price, honestly 0.0

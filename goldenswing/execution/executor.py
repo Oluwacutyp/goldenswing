@@ -464,6 +464,12 @@ class OrderResult:
     # assessment needs both sides to show WHY it was refused).
 
     def __post_init__(self):
+        # Raw contradiction claims, captured BEFORE sanitizing
+        # (exec8a): ok=True riding retcode="10006"/Decimal(10006)
+        # or a junk/overlong reason_code had the reject claim
+        # sanitized to None and booked a clean TAKE.
+        _raw_retcode = self.retcode
+        _raw_reason = self.reason_code
         # Exec5 forged result: ok="false"/1 read truthy-success
         # at every `if not res.ok` consumer.  ok is True only;
         # ticket positive-or-None; price/volume finite-or-0.
@@ -510,13 +516,18 @@ class OrderResult:
         # kept for reconcile, never a clean TAKE.  DONE
         # retcodes (10008 placed / 10009 / 10010 partial) and
         # the legacy absent/0 retcode stay ok.
-        if self.ok and (self.reason_code is not None
-                        or self.retcode not in
-                        (None, 0, 10008, 10009, 10010)):
+        _reason_claim = _raw_reason is not None \
+            and _stored_str(_raw_reason) != ""
+        _rc = None if isinstance(_raw_retcode, (bool, float)) \
+            else _integral(_raw_retcode)
+        _retcode_claim = _raw_retcode is not None \
+            and _rc not in (0, 10008, 10009, 10010)
+        if self.ok and (_reason_claim or _retcode_claim):
             self.ok = False
             self.message = (
                 f"contradictory result: ok with retcode "
-                f"{self.retcode} / reason {self.reason_code} "
+                f"{_raw_retcode!r:.80} / reason "
+                f"{_raw_reason!r:.80} "
                 f"— outcome unknown, reconcile "
                 f"({self.message})")[:10_000]
             self.reason_code = "order.unknown_broker"
@@ -608,8 +619,8 @@ def normalize_order_result(res) -> OrderResult:
         price = _num(getattr(res, "price", 0.0))
         volume = _num(getattr(res, "volume", 0.0))
         message = _stored_str(getattr(res, "message", ""))
-        retcode = _integral(getattr(res, "retcode", None))
-        reason = _stored_str(getattr(res, "reason_code", None))
+        _retcode_raw = getattr(res, "retcode", None)
+        _reason_raw = getattr(res, "reason_code", None)
         bid = _num(getattr(res, "bid", None))
         ask = _num(getattr(res, "ask", None))
     except Exception:  # noqa: BLE001 - unreadable result shape
@@ -625,10 +636,11 @@ def normalize_order_result(res) -> OrderResult:
         volume=volume if volume is not None
         and 0 <= volume <= 10_000 else 0.0,
         message=(message or "")[:10_000],
-        retcode=retcode if retcode is not None
-        and 0 <= retcode < 2 ** 31 else None,
-        reason_code=reason if reason is not None
-        and 1 <= len(reason) <= 64 else None,
+        # Raw claims (exec8a): sanitizing a junk reject retcode
+        # / reason to None here laundered ok=True past the
+        # OrderResult contradiction check.
+        retcode=_retcode_raw,
+        reason_code=_reason_raw,
         bid=bid if bid is not None and 0 < bid <= _PRICE_MAX
         else None,
         ask=ask if ask is not None and 0 < ask <= _PRICE_MAX
@@ -734,6 +746,12 @@ class AccountState:
     # Exec5: executor-side trade_mode for the order-boundary
     # demo re-check (feed/executor terminals can differ).
     trade_mode: int | None = None
+    # Exec8a: account trade_allowed / trade_expert as reported
+    # (None = not reported by this executor; present junk reads
+    # False — not proven allowed).  The order-boundary gate
+    # refuses opens when either is False.
+    trade_allowed: bool | None = None
+    trade_expert: bool | None = None
 
     def __post_init__(self):
         # Forged/corrupt account money (size6b): NaN balance,
@@ -766,10 +784,15 @@ class AccountState:
             and 0 < leverage <= 1_000_000 else None
         # Absent (paper) stays absent; a present junk mode is
         # the UNKNOWN sentinel -1, provably not demo.
-        if self.trade_mode is not None and not (
-                type(self.trade_mode) is int
-                and self.trade_mode in (0, 1, 2)):
+        _mode = self.trade_mode
+        if _mode is not None and not (
+                type(_mode) is int and _mode in (0, 1, 2)):
             self.trade_mode = -1
+        for _name in ("trade_allowed", "trade_expert"):
+            _v = getattr(self, _name)
+            setattr(self, _name,
+                    _v if _v is True or _v is False
+                    or _v is None else False)
 
 
 class Executor(ABC):

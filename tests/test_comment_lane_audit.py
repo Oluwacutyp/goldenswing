@@ -26,7 +26,7 @@ class FakeMT5(_SharedFakeMT5):
     def account_info(self):
         return SimpleNamespace(balance=10_000.0, equity=10_050.0,
                                margin_free=9_900.0, currency="USD",
-                               login=555001)
+                               login=555001, trade_mode=0)
 
     def symbol_info_tick(self, symbol):
         return SimpleNamespace(ask=3681.87, bid=3681.63,

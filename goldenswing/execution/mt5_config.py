@@ -115,7 +115,16 @@ AUTHORITY_ASSERT_KEYS = ("live_mode", "real_money",
                          "allow_real_money", "enable_live",
                          "live_enabled", "is_live", "allow_trading",
                          "trading_enabled", "enable_trading",
-                         "can_trade", "live_account")
+                         "can_trade", "live_account", "go_live",
+                         "trade_live", "real_account",
+                         "allow_real")
+#: Identity keys (exec8b): symbol/login/server/magic in this
+#: file were silently inert — the file named EURUSD / another
+#: login while the engine traded gold on the terminal account
+#: unpaused.  Schema confusion fails closed like authority.
+IDENTITY_KEYS = ("symbol", "symbols", "login", "server",
+                 "terminal_path", "magic", "deviation",
+                 "account", "broker")
 SAFE_ASSERT_KEYS = ("demo_only",)
 SECRET_KEYS = ("access_token", "refresh_token", "auth_token",
                "session_token", "bearer_token", "private_key",
@@ -290,13 +299,15 @@ def _edit_distance(a: str, b: str, cap: int) -> int:
 _NEAR_TARGETS = tuple(
     (_squash(k), 2 if len(_squash(k)) >= 8 else 1)
     for k in KNOWN_KEYS + AUTHORITY_KEYS + HALT_KEYS
-    + AUTHORITY_ASSERT_KEYS + SAFE_ASSERT_KEYS + SECRET_KEYS)
+    + AUTHORITY_ASSERT_KEYS + SAFE_ASSERT_KEYS + SECRET_KEYS
+    + IDENTITY_KEYS)
 _HALT_SQUASH = frozenset(_squash(k) for k in HALT_KEYS)
 _AUTHORITY_ASSERT_SQUASH = frozenset(
     _squash(k) for k in AUTHORITY_ASSERT_KEYS)
 _SAFE_ASSERT_SQUASH = frozenset(
     _squash(k) for k in SAFE_ASSERT_KEYS)
 _SECRET_SQUASH = frozenset(_squash(k) for k in SECRET_KEYS)
+_IDENTITY_SQUASH = frozenset(_squash(k) for k in IDENTITY_KEYS)
 _NEAR_BY_LEN: dict[int, list] = {}
 for _target, _cap in _NEAR_TARGETS:
     _NEAR_BY_LEN.setdefault(len(_target), []).append(
@@ -380,7 +391,7 @@ def _kill_names(entry) -> tuple[str, ...]:
 def _safety_bad(squashed: str, value) -> bool:
     """Halt/authority/secret synonym with an unsafe (or
     unreadable) value; the safe assertion stays inert."""
-    if squashed in _SECRET_SQUASH:
+    if squashed in _SECRET_SQUASH or squashed in _IDENTITY_SQUASH:
         return True
     if squashed in _HALT_SQUASH \
             or squashed in _AUTHORITY_ASSERT_SQUASH:
@@ -755,7 +766,8 @@ def parse_set(key: str, raw_value: str) -> tuple[dict | None, str | None]:
     if _squash(key) in ("pause", "paused"):
         return None, ("pause is not a /set key — use the Pause / Resume "
                       "buttons (confirm required).")
-    if _squash(key) in {_squash(k) for k in AUTHORITY_KEYS}:
+    if _squash(key) in {_squash(k)
+                        for k in AUTHORITY_KEYS + IDENTITY_KEYS}:
         return None, ("live-trading permission can never be changed "
                       "from Telegram.")
     if key.startswith("playbook."):

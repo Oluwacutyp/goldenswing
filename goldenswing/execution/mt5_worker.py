@@ -67,12 +67,16 @@ _FEED_TUPLE_FIELDS = ("granularities", "auxiliary_tfs", "macro_tfs")
 _MAX_LINE = 64 * 1024 * 1024
 
 
-def _json_safe(value):
+def _json_safe(value, _depth=0):
     """Any worker result -> JSON-safe (never raises on known shapes).
     Exec6a: huge ints rode verbatim, an arbitrary object's
     __str__ could raise AFTER an order executed (turning a fill
     into a worker-error reply), and unbounded strings bloated
     the pipe."""
+    # Cycle/deep nesting (exec8b) RecursionError'd the reply
+    # after an order executed; bounded depth reads None.
+    if _depth > 64:
+        return None
     if value is None or isinstance(value, bool):
         return value
     if isinstance(value, int):
@@ -91,15 +95,17 @@ def _json_safe(value):
     if isinstance(value, np.bool_):
         return bool(value)
     if isinstance(value, np.ndarray):
-        return [_json_safe(v) for v in value.tolist()]
+        return [_json_safe(v, _depth + 1)
+                for v in value.tolist()]
     if isinstance(value, pd.DataFrame):
         if len(value) > 200_000 or len(value.columns) > 64:
             return None
         return {
             "__dataframe__": True,
             "columns": [str(c)[:64] for c in value.columns],
-            "index": [_json_safe(v) for v in value.index],
-            "rows": [[_json_safe(v) for v in row]
+            "index": [_json_safe(v, _depth + 1)
+                      for v in value.index],
+            "rows": [[_json_safe(v, _depth + 1) for v in row]
                      for row in value.itertuples(index=False,
                                                  name=None)],
         }
@@ -122,7 +128,7 @@ def _json_safe(value):
                 else str(key)[:200]
             if key_s in out:
                 return None     # duplicate wire key: ambiguous
-            out[key_s] = _json_safe(item)
+            out[key_s] = _json_safe(item, _depth + 1)
         return out
     if isinstance(value, (list, tuple)):
         items = list(list.__iter__(value)) \
@@ -130,9 +136,9 @@ def _json_safe(value):
             else list(tuple.__iter__(value))
         if len(items) > 1_000_000:
             return None
-        return [_json_safe(v) for v in items]
+        return [_json_safe(v, _depth + 1) for v in items]
     if is_dataclass(value):
-        return _json_safe(asdict(value))
+        return _json_safe(asdict(value), _depth + 1)
     try:
         return str(value)[:10_000]
     except Exception:  # noqa: BLE001 — unreadable object
@@ -164,7 +170,36 @@ def _feed_cfg(data) -> MT5FeedConfig:
             if not isinstance(d[f], (list, tuple)) or any(
                     not isinstance(v, str) for v in d[f]):
                 raise ValueError(f"feed cfg {f} is not a TF list")
+            # Respelled/duplicate/empty TF roster (exec8b):
+            # ["m1", "M1"] made the traded TF a coin flip and
+            # [] silently resurrected the default stack.
+            import re as _re
+            if any(not _re.fullmatch(r"[A-Z][A-Z0-9]{0,7}", v)
+                   for v in d[f]) \
+                    or len(set(d[f])) != len(d[f]) \
+                    or (f == "granularities" and not d[f]):
+                raise ValueError(f"feed cfg {f} is degenerate")
             d[f] = tuple(d[f])
+    # Symbol identity exact (exec8b): "XAUUSD\u200b" / junk
+    # shapes passed cfg floors (only whitespace/control were
+    # refused) and flipped the traded instrument.
+    symbol = d.get("symbol", "XAUUSD")
+    if not isinstance(symbol, str) or not 1 <= len(symbol) <= 32 \
+            or not (symbol[0].isascii() and symbol[0].isalnum()) \
+            or not (symbol[-1].isascii() and symbol[-1].isalnum()) \
+            or any(not (c.isascii()
+                        and (c.isalnum() or c in "._-"))
+                   for c in symbol):
+        raise ValueError(f"feed cfg symbol {symbol!r} is junk")
+    warm = d.get("warm_bars")
+    if warm is not None:
+        import re as _re
+        if not isinstance(warm, dict) or any(
+                not isinstance(k, str)
+                or not _re.fullmatch(r"[A-Z][A-Z0-9]{0,7}", k)
+                or type(v) is not int or not 0 < v <= 200_000
+                for k, v in warm.items()):
+            raise ValueError("feed cfg warm_bars is degenerate")
     return MT5FeedConfig(**d)
 
 
@@ -195,15 +230,33 @@ class _Worker:
         self.feed: MT5Feed | None = None
         self.executor: MT5Executor | None = None
         self._die_next = False
+        self._hello_done = False
 
     # ------------------------------------------------------------ hello
     def hello(self, args: dict) -> dict:
         if not isinstance(args, dict):
             raise TypeError("hello args are not an object")
-        feed_cfg = _feed_cfg(args.get("feed") or {})
-        mt5 = _load_mt5_module(args.get("mt5_module"),
-                               args.get("mt5_kwargs") or {})
-        self.feed = MT5Feed(feed_cfg, mt5_module=mt5)
+        # One hello per worker (exec8b): a second hello
+        # rebuilt feed+executor on a different account
+        # mid-session, flipping login/trade_mode between
+        # reads.  Respawn is a fresh process, fresh hello.
+        if self._hello_done:
+            raise RuntimeError("worker hello already done")
+        # Envelope exact + falsy junk loud (exec8b):
+        # feed=[]/0/"" silently connected the DEFAULT
+        # terminal, mt5_kwargs=[] was ignored, and extra/
+        # respelled keys (allow_live, Feed) rode unjudged.
+        # All validation lands BEFORE anything connects.
+        if any(key not in ("feed", "executor", "mt5_module",
+                           "mt5_kwargs") for key in args):
+            raise TypeError("hello args corrupt")
+        feed_arg = args.get("feed")
+        if feed_arg is not None and not isinstance(feed_arg, dict):
+            raise TypeError("hello feed args are not an object")
+        kwargs_arg = args.get("mt5_kwargs")
+        if kwargs_arg is not None \
+                and not isinstance(kwargs_arg, dict):
+            raise TypeError("hello mt5_kwargs is not an object")
         ex_kw = args.get("executor")
         if ex_kw is None:
             ex_kw = {}
@@ -211,6 +264,18 @@ class _Worker:
                 key not in ("deviation", "magic", "connect")
                 for key in ex_kw):
             raise TypeError("hello executor args corrupt")
+        conn = ex_kw.get("connect")
+        if conn is None:
+            conn = {}
+        if not isinstance(conn, dict) or any(
+                key not in ("path", "login", "password",
+                            "server")
+                for key in conn):
+            raise TypeError("hello connect args corrupt")
+        feed_cfg = _feed_cfg(feed_arg or {})
+        mt5 = _load_mt5_module(args.get("mt5_module"),
+                               kwargs_arg or {})
+        self.feed = MT5Feed(feed_cfg, mt5_module=mt5)
         # Same sanitizers as the parent proxy (order4 audit):
         # int() raised on junk hello values (dead hello, no
         # executor) and coerced "30"/True to values the parent
@@ -227,14 +292,6 @@ class _Worker:
         # feed cfg's (terminal pin + credentials) unless hello
         # carried explicit ones.
         feed_ok, feed_msg = self.feed.connect()
-        conn = ex_kw.get("connect")
-        if conn is None:
-            conn = {}
-        if not isinstance(conn, dict) or any(
-                key not in ("path", "login", "password",
-                            "server")
-                for key in conn):
-            raise TypeError("hello connect args corrupt")
         if not conn:
             conn = {"path": feed_cfg.terminal_path,
                     "login": feed_cfg.login,
@@ -243,13 +300,27 @@ class _Worker:
         exec_ok, exec_msg = self.executor.connect(
             path=conn.get("path"), login=conn.get("login"),
             password=conn.get("password"), server=conn.get("server"))
+        self._hello_done = True
         return {"feed_connect": [feed_ok, feed_msg],
                 "executor_connect": [exec_ok, exec_msg],
                 "symbol": self.feed.cfg.symbol}
 
     # ---------------------------------------------------------- dispatch
-    def _apply_feed_cfg(self, cfg_data) -> None:
-        if self.feed is not None and cfg_data:
+    def _apply_feed_cfg(self, cfg_data, method=None) -> None:
+        # Smuggled cfg (exec8b): feed_cfg rode ANY non-hello
+        # call — ping / executor.place_order flipped the
+        # worker symbol/login before the order — and falsy
+        # junk / {} was silently ignored or reset defaults.
+        # Only feed.* calls carry cfg, as a non-empty object.
+        if cfg_data is None:
+            return
+        if not isinstance(method, str) \
+                or not method.startswith("feed."):
+            raise TypeError(
+                "feed_cfg rides feed.* calls only")
+        if not isinstance(cfg_data, dict) or not cfg_data:
+            raise TypeError("feed_cfg is not a non-empty object")
+        if self.feed is not None:
             self.feed.cfg = _feed_cfg(cfg_data)
 
     def _coerce_args(self, method: str, args: dict) -> dict:
@@ -396,9 +467,13 @@ def main() -> int:
             if not isinstance(args, dict):
                 raise TypeError("request args are not an object")
             if method == "hello":
+                if req.get("feed_cfg") is not None:
+                    raise TypeError(
+                        "feed_cfg does not ride hello")
                 result = worker.hello(args)
             else:
-                worker._apply_feed_cfg(req.get("feed_cfg"))
+                worker._apply_feed_cfg(req.get("feed_cfg"),
+                                       method)
                 result = worker.dispatch(method, args)
             symbol = worker.feed.cfg.symbol \
                 if worker.feed is not None else None

@@ -571,10 +571,55 @@ def _is_proven_demo(acct) -> bool:
     without allow_live."""
     if not isinstance(acct, dict):
         return False
+    # Respelled twin beside the exact row (exec8c): the send
+    # re-check already refused {"trade_mode": 0,
+    # "Trade_Mode": 2}, but the STARTUP gate read the exact
+    # row alone and started on an ambiguous account.
+    if _respelled_acct_keys(acct, ("trade_mode",)):
+        return False
     # dict.get unbound (config5c): a dict subclass overriding
     # get() reported trade_mode=0 over a stored real account.
     mode = dict.get(acct, "trade_mode")
     return type(mode) is int and mode == TRADE_MODE_DEMO
+
+
+def _account_snapshot(acct) -> dict | None:
+    """Plain-dict snapshot of the STORED account rows, or None.
+
+    Exec8c: run() judged the demo gate on stored rows, then
+    read login/equity/trade_mode through acct.get() for the
+    journal, manifest, preflight and ping — a lying get() or
+    a dict mutated after the gate rewrote the account those
+    surfaces reported, and a non-dict account under
+    allow_live crashed unnamed at the first .get().  One
+    snapshot, judged and reported alike."""
+    if not isinstance(acct, dict):
+        return None
+    return dict(dict.items(acct))
+
+
+def _snapshot_staged_arg(arg):
+    """Plain deep copy of a staged-confirm arg (exec8c).
+
+    Stored rows only: a dict/list subclass snapshot is the
+    rows it holds, and later caller mutation cannot rewrite
+    the staged change.  Non-container leaves ride as-is —
+    set_live_config re-validates every field at apply."""
+    if isinstance(arg, dict):
+        return {k: _snapshot_staged_arg(v)
+                for k, v in dict.items(arg)}
+    if isinstance(arg, list):
+        return [_snapshot_staged_arg(v)
+                for v in list.__iter__(arg)]
+    if isinstance(arg, tuple):
+        return tuple(_snapshot_staged_arg(v)
+                     for v in tuple.__iter__(arg))
+    if isinstance(arg, (set, frozenset)):
+        return type(arg)(_snapshot_staged_arg(v)
+                         for v in set.__iter__(arg))
+    if isinstance(arg, str):
+        return str.__str__(arg)
+    return arg
 
 
 def _finite_float(value) -> float | None:
@@ -10932,7 +10977,18 @@ class MT5Runner:
                     f"{getattr(_feed_cfg, 'symbol', None)!r} "
                     "is not a broker token — keeping "
                     f"{self.cfg.symbol}")
-            acct = feed.account_state()
+            # One stored-row snapshot (exec8c): the gate, the
+            # journal, the manifest, preflight and the ping all
+            # read THIS account — never a lying get(), never a
+            # dict mutated after the gate judged it.  A
+            # non-dict account refuses named even under
+            # allow_live (it crashed unnamed at acct.get()).
+            acct = _account_snapshot(feed.account_state())
+            if acct is None:
+                raise RuntimeError(
+                    "MT5 runner: refusing to trade on an "
+                    "unreadable MT5 account (account_state is "
+                    "not a mapping) — demo only.")
             # Demo gate fails CLOSED (config lane): only a proven
             # demo account (trade_mode=0) trades without explicit
             # allow_live — real (2), contest (1) and unknown /
@@ -28648,10 +28704,19 @@ class MT5Runner:
         dedupe is type-strict — ``False``/``0`` and
         ``{"a": True}``/``{"a": 1}`` are different stagings,
         not one token reused for the other."""
-        if action not in ("pause", "resume", "trim",
-                          "cancel_pending", "set"):
+        # Exact action text (exec8c): a str subclass whose
+        # __eq__ claimed every action staged "junk" and the
+        # Confirm tap executed pause.  Stored text governs.
+        if type(action) is not str or action not in (
+                "pause", "resume", "trim", "cancel_pending",
+                "set"):
             raise ValueError(
                 f"unknown confirm action: {str(action)[:32]!r}")
+        # Snapshot the arg (exec8c TOCTOU): the staged dict
+        # was the caller's shared dict — mutating it after
+        # staging executed the mutated config on Confirm,
+        # never the change the owner was shown.
+        arg = _snapshot_staged_arg(arg)
 
         def _strict_eq(left, right) -> bool:
             if type(left) is not type(right):
@@ -28713,7 +28778,10 @@ class MT5Runner:
                 return False, ("confirmation expired — nothing "
                                "acted. Send the command again.")
             if not isinstance(staged, dict) \
-                    or not isinstance(staged.get("action"), str):
+                    or type(staged.get("action")) is not str \
+                    or staged.get("action") not in (
+                        "pause", "resume", "trim",
+                        "cancel_pending", "set"):
                 self._confirm_tokens.pop(token, None)
                 return False, ("unknown staged action — not "
                                "acted. Send the command again.")
@@ -28726,7 +28794,8 @@ class MT5Runner:
             # first let a duplicate staging tap mid-trim mint a
             # second token and trim a second layer.
             staged["_executing"] = True
-        action, arg = staged["action"], staged.get("arg")
+        action = staged["action"]
+        arg = _snapshot_staged_arg(staged.get("arg"))
         try:
             return self._execute_staged(action, arg)
         finally:
@@ -28802,11 +28871,24 @@ class MT5Runner:
         fn = getattr(self.feed, "market_open", None)
         if fn is None:
             return True, ""
+        if not callable(fn):
+            return False, ("market_open check failed: "
+                           "market_open is not callable")
         try:
-            ok, reason = fn()
+            reply = fn()
         except Exception as exc:
             # benign: fail closed: market reads shut, WITH the check reason
             return False, f"market_open check failed: {exc}"
+        # Exact reply shape (exec8c): "ok" unpacked to
+        # ('o', 'k') and (1, "") / ("false", "") read truthy —
+        # a junk reply opened the market.  Only an exact
+        # (bool, str) tuple is a market verdict.
+        if type(reply) is not tuple or len(reply) != 2 \
+                or type(reply[0]) is not bool \
+                or type(reply[1]) is not str:
+            return False, ("market_open check failed: unreadable "
+                           f"reply {reply!r:.80}")
+        ok, reason = reply
         if ok:
             try:
                 # CLOCK: the evaluation (tick) clock, like the
@@ -29998,6 +30080,10 @@ class MT5Runner:
                         elif dict.__contains__(state, "trade_mode"):
                             _modes.append(
                                 dict.get(state, "trade_mode"))
+                        else:
+                            # Exec8c: a mode-less account read is
+                            # UNKNOWN, not "no report" — it placed.
+                            _demo_unknown = True
                         return
                     if dict_contract or state is None or \
                             isinstance(state, (list, tuple, set,
@@ -30007,27 +30093,44 @@ class MT5Runner:
                         return
                     _sentinel = object()
                     _mode = getattr(state, "trade_mode", _sentinel)
-                    if _mode is not _sentinel:
+                    if _mode is _sentinel:
+                        # Exec8c: an account object with no
+                        # trade_mode at all proves nothing.
+                        _demo_unknown = True
+                    else:
                         # Present-but-None/junk is an unreadable
                         # account, not "no report" (risk7b).
                         _modes.append(_mode)
 
+                # Exec8c: a present-but-non-callable
+                # account_state, and NO account read at all,
+                # both placed on stale startup authority.  At
+                # least one read must PROVE demo at send; a
+                # half with no account_state attribute at all
+                # stays a legacy seam only beside a proven read.
                 _feed = getattr(self, "feed", None)
-                if _feed is not None and callable(
-                        getattr(_feed, "account_state", None)):
-                    try:
-                        _read_mode(_feed.account_state(),
-                                   dict_contract=True)
-                    except Exception:  # noqa: BLE001 unreadable
+                _feed_fn = getattr(_feed, "account_state", None) \
+                    if _feed is not None else None
+                if _feed_fn is not None:
+                    if not callable(_feed_fn):
                         _demo_unknown = True
-                if callable(getattr(executor, "account_state",
-                                    None)):
-                    try:
-                        _read_mode(executor.account_state(),
-                                   dict_contract=False)
-                    except Exception:  # noqa: BLE001
+                    else:
+                        try:
+                            _read_mode(_feed_fn(),
+                                       dict_contract=True)
+                        except Exception:  # noqa: BLE001
+                            _demo_unknown = True
+                _exec_fn = getattr(executor, "account_state", None)
+                if _exec_fn is not None:
+                    if not callable(_exec_fn):
                         _demo_unknown = True
-                if _demo_unknown or any(
+                    else:
+                        try:
+                            _read_mode(_exec_fn(),
+                                       dict_contract=False)
+                        except Exception:  # noqa: BLE001
+                            _demo_unknown = True
+                if _demo_unknown or not _modes or any(
                         not _mode_proven_demo(m) for m in _modes):
                     return OrderResult(
                         False,

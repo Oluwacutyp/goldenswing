@@ -187,14 +187,30 @@ class _WorkerClient:
                  on_native_kill=None, marker_path=None) -> None:
         # Linux test seam (env): the worker imports this module
         # (e.g. "mt5_fakes:FakeMT5") instead of real MetaTrader5.
-        self._mt5_module = worker_mt5_module or os.environ.get(
-            "GS_MT5_WORKER_MT5_MODULE")
+        # Explicit junk never falls through to the env seam
+        # (exec8b: worker_mt5_module="" silently became the env
+        # fake; a non-string rode to hello).  None = env.
+        if worker_mt5_module is not None and (
+                not isinstance(worker_mt5_module, str)
+                or not worker_mt5_module.strip()):
+            raise ValueError(
+                "worker_mt5_module must be a non-empty string "
+                f"or None, got {worker_mt5_module!r}")
+        env_module = os.environ.get("GS_MT5_WORKER_MT5_MODULE")
+        if worker_mt5_module is None and env_module is not None \
+                and not env_module.strip():
+            raise ValueError(
+                "GS_MT5_WORKER_MT5_MODULE is set but empty")
+        self._mt5_module = worker_mt5_module or env_module
         kw = worker_mt5_kwargs
         if kw is None:
             raw = os.environ.get("GS_MT5_WORKER_MT5_KWARGS")
             if raw and raw.strip():
                 try:
-                    kw = json.loads(raw)
+                    # Duplicate keys last-won (exec8b): a
+                    # second login in env kwargs flipped the
+                    # fake account nobody named.
+                    kw = _strict_json_loads(raw)
                 except ValueError as exc:
                     raise ValueError(
                         "GS_MT5_WORKER_MT5_KWARGS is not valid "
@@ -205,6 +221,13 @@ class _WorkerClient:
                 f"must be a JSON object, got "
                 f"{type(kw).__name__}")
         self._mt5_kwargs = kw
+        if executor_kwargs is not None and (
+                not isinstance(executor_kwargs, dict) or any(
+                    key not in ("deviation", "magic", "connect")
+                    for key in executor_kwargs)):
+            raise ValueError(
+                "executor_kwargs must be an object with only "
+                "deviation/magic/connect keys")
         self._executor_kwargs = dict(executor_kwargs or {})
         self.on_native_kill = on_native_kill
         self.marker_path = marker_path
@@ -389,12 +412,30 @@ class _WorkerClient:
                     or type(reply.get("id")) is not int \
                     or reply.get("id") != req_id:
                 continue
-            symbol = reply.get("symbol")
-            if isinstance(symbol, str) and 1 <= len(symbol) <= 32:
+            # Envelope exact (exec8b): a missing-result reply
+            # booked as a legit None success, extra/respelled
+            # keys (Ok/allow_live) rode unjudged, and any
+            # 1-32 char symbol flipped the parent cfg symbol
+            # to junk/non-gold via _sync_symbol.
+            if any(key not in ("id", "ok", "result", "error",
+                               "symbol") for key in reply):
+                raise RuntimeError(
+                    f"worker reply corrupt in {method}: "
+                    f"envelope keys {sorted(reply)!r}")
+            symbol = _wire_symbol(reply.get("symbol"))
+            if symbol is not None:
                 self._last_symbol = symbol
             if reply.get("ok") is True:
+                if "result" not in reply:
+                    raise RuntimeError(
+                        f"worker reply corrupt in {method}: "
+                        "ok without result")
                 return reply.get("result")
             if reply.get("ok") is False:
+                if not isinstance(reply.get("error"), str):
+                    raise RuntimeError(
+                        f"worker reply corrupt in {method}: "
+                        "error without a message")
                 raise RuntimeError(
                     f"worker error in {method}: "
                     f"{reply.get('error')}")
@@ -529,6 +570,25 @@ class _WorkerClient:
 
 
 # ------------------------------------------------------------ wire types
+#: Exact wire frame columns (exec8b): respelled Open/Close or
+#: Bid/Ask bypassed every OHLC/bid-ask coherence check below,
+#: and unknown columns (allow_live) rode into indicators.
+_FRAME_COLUMNS = frozenset((
+    "time", "open", "high", "low", "close", "volume",
+    "tick_volume", "real_volume", "spread", "bid", "ask",
+    "flags"))
+
+
+def _frame_future(idx) -> bool:
+    """Latest bar more than 2 days ahead of now (exec8b):
+    future bars rode in as market history."""
+    from datetime import timezone as _tz
+    latest = idx[-1]
+    now = pd.Timestamp.now(tz=_tz.utc) if latest.tzinfo \
+        else pd.Timestamp.now()
+    return bool(latest > now + pd.Timedelta(days=2))
+
+
 def _frame_from_wire(data) -> pd.DataFrame:
     data = _plain_dict(data)
     if data is not None and data.get("__dataframe__") is True:
@@ -545,7 +605,8 @@ def _frame_from_wire(data) -> pd.DataFrame:
                 or any(not isinstance(c, str) or not c
                        or len(c) > 64 for c in columns) \
                 or len({_key_norm(c) for c in columns}) \
-                != len(columns):
+                != len(columns) \
+                or any(c not in _FRAME_COLUMNS for c in columns):
             raise RuntimeError(
                 "worker dataframe reply corrupt — bars unknown, "
                 "never fabricated")
@@ -561,7 +622,8 @@ def _frame_from_wire(data) -> pd.DataFrame:
         # stamps, NaN/negative/incoherent OHLC and negative
         # volume rode into indicators as market history.
         if idx.hasnans or not idx.is_monotonic_increasing \
-                or idx.has_duplicates:
+                or idx.has_duplicates \
+                or (len(idx) and _frame_future(idx)):
             raise RuntimeError(
                 "worker dataframe index incoherent — bars "
                 "unknown, never fabricated")
@@ -632,7 +694,7 @@ def _frames_from_wire(data) -> dict:
     return out
 
 
-def _tick_from_wire(data):
+def _tick_from_wire(data, symbol=None):
     # Junk tick (exec6a): bid="x"/ask=None/time="not-a-date"
     # raised or rode into pricing.  No sane tick is None.
     plain = _plain_dict(data)
@@ -644,10 +706,21 @@ def _tick_from_wire(data):
     # Spread/age bounds mirror the direct executor (exec7a):
     # a 5% spread or a 2020 tick priced management here while
     # the direct path refused both.
-    if bid is None or ask is None or bid < 1e-4 or ask < bid \
+    # Locked quote (exec8b): ask == bid is zero friction no
+    # fill can honour (direct feed refuses it); foreign
+    # symbol print relabelled gold; extra keys rode verbatim.
+    if bid is None or ask is None or bid < 1e-4 or ask <= bid \
             or ask > 1e7 or ask - bid > 0.02 * bid:
         return None
-    tick = dict(plain, bid=bid, ask=ask)
+    tick_symbol = plain.get("symbol")
+    if tick_symbol is not None and (
+            _wire_symbol(tick_symbol) is None
+            or (symbol is not None and tick_symbol != symbol)):
+        return None
+    tick = {k: plain[k] for k in
+            ("bid", "ask", "time", "tick_volume",
+             "real_volume", "symbol") if k in plain}
+    tick.update(bid=bid, ask=ask)
     for vol_key in ("tick_volume", "real_volume"):
         if vol_key in tick:
             vol = _num(tick[vol_key])
@@ -873,7 +946,14 @@ class IsolatedMT5Feed:
             return {"ok": False,
                     "reason": "worker feed status unreadable "
                               f"({type(result).__name__})"}
-        status = dict(result)
+        # Respelled/extra keys (exec8b): {"ok": true,
+        # "Ok": false, "allow_live": true} read healthy with
+        # authority riding; only ok/reason are status facts.
+        if _respelled_keys(result, ("ok", "reason")):
+            return {"ok": False,
+                    "reason": "worker feed status respelled keys"}
+        status = {k: result[k] for k in ("ok", "reason")
+                  if k in result}
         if status.get("ok") is not True:
             status["ok"] = False
             if not isinstance(status.get("reason"), str) \
@@ -884,7 +964,8 @@ class IsolatedMT5Feed:
         return status
 
     def tick(self) -> dict | None:
-        return _tick_from_wire(self._call("feed.tick"))
+        return _tick_from_wire(self._call("feed.tick"),
+                               symbol=self.cfg.symbol)
 
     def ticks_range(self, start, end) -> pd.DataFrame:
         return _frame_from_wire(self._call(
@@ -945,7 +1026,13 @@ class IsolatedMT5Feed:
         # verbatim into sizing.  Corrupt money is explicit
         # None — every consumer's honest-number read refuses
         # on it — never a coerced or fabricated figure.
-        acct = dict(result) if type(result) is dict else {}
+        raw_acct = dict(result) if type(result) is dict else {}
+        # Extra keys (exec8b: allow_live/connected) rode
+        # verbatim to consumers; only account facts stand.
+        acct = {k: raw_acct[k] for k in
+                ("balance", "equity", "margin", "free_margin",
+                 "currency", "login", "leverage", "trade_mode")
+                if k in raw_acct}
         known = ("balance", "equity", "margin", "free_margin",
                  "currency", "login", "leverage", "trade_mode")
         money = {k: _num(acct.get(k)) for k in
@@ -953,7 +1040,7 @@ class IsolatedMT5Feed:
         tol = max(0.02, abs(money["equity"]) * 1e-9) \
             if money["equity"] is not None else 0.02
         coherent = (
-            not _respelled_keys(acct, known)
+            not _respelled_keys(raw_acct, known)
             and money["balance"] is not None
             and money["equity"] is not None
             and money["free_margin"] is not None
@@ -987,6 +1074,11 @@ class IsolatedMT5Feed:
         # (exec6a), never "0"/absent at the demo gate.
         if type(acct.get("trade_mode")) is not int \
                 or acct.get("trade_mode") not in (0, 1, 2):
+            acct["trade_mode"] = -1
+        # Demo needs a proven login (exec8b): an empty account
+        # (login 0/missing) with trade_mode 0 passed the demo
+        # gate.  Real modes stand as reported.
+        if acct["trade_mode"] == 0 and not acct["login"]:
             acct["trade_mode"] = -1
         return acct
 
@@ -1296,6 +1388,7 @@ class IsolatedMT5Executor:
                                 for c in currency)):
             raise TypeError(
                 f"worker account_state reply corrupt ({result!r})")
+        connected = result.get("connected") is True
         leverage = _num(result.get("leverage"))
         if leverage is None or not 0 < leverage <= 1_000_000:
             leverage = None
@@ -1304,13 +1397,19 @@ class IsolatedMT5Executor:
         return AccountState(
             balance=balance, equity=equity, free_margin=free,
             currency=currency,
-            connected=result.get("connected") is True,
+            connected=connected,
             login=login if login is not None
             and 0 < login < 2 ** 63 else None,
             leverage=leverage,
             # Junk mode = UNKNOWN sentinel, never absent/demo.
-            trade_mode=mode if type(mode) is int
-            and mode in (0, 1, 2) else -1)
+            # Demo additionally needs connected + a proven
+            # login (exec8b): disconnected/empty trade_mode 0
+            # passed the demo gate.  Real modes stand.
+            trade_mode=(mode if type(mode) is int
+                        and mode in (1, 2) else
+                        0 if type(mode) is int and mode == 0
+                        and connected and login is not None
+                        and 0 < login < 2 ** 63 else -1))
 
     @staticmethod
     def _wire_position(d: dict, symbol) -> Position:
