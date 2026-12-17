@@ -15,12 +15,14 @@ OHLCV columns, UTC DatetimeIndex, sorted, deduplicated.
 """
 from __future__ import annotations
 
+import html
 import logging
 import math
 import numbers
 import re
 import time
 import unicodedata
+import urllib.parse
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from fractions import Fraction
@@ -28,6 +30,25 @@ from fractions import Fraction
 import pandas as pd
 
 _log = logging.getLogger(__name__)
+
+_SECRET_TEXT = re.compile(
+    r"(?i)(password|passwd|token|secret|api[_-]?key|bearer)"
+    r"(\s*[:=]\s*|\s+)[^\s,;]+"
+    r"|eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|://[^/\s:@]+:[^/\s:@]+@"
+    r"|(^|[\s\"'])(/home/|/Users/)[^\s\"']*")
+
+
+def _redact(text) -> str:
+    """Error text safe for poll_status/logs (data9b): a fetch
+    exception carrying a token/URL-credential/home path
+    flowed verbatim into status output."""
+    try:
+        plain = str(text)
+    except Exception:  # noqa: BLE001
+        return "unreadable error"
+    return _SECRET_TEXT.sub("[redacted]", plain)[:300]
 
 
 # Magnitude floors: a finite 1e308 "price"/volume is corrupt
@@ -49,21 +70,46 @@ _HOMOGLYPHS = str.maketrans({
     "\u043d": "h", "\u0442": "t", "\u043a": "k", "\u0432": "b",
     "\u03bf": "o", "\u03b1": "a", "\u03b5": "e", "\u03c1": "p",
     "\u03c4": "t", "\u03bd": "v", "\u03ba": "k", "\u03c7": "x",
+    "\u0131": "i", "\u017f": "s", "\u2113": "l", "\u0585": "o",
+    "\u03b9": "i", "\u03c5": "u",
+})
+
+
+_LEET = str.maketrans({
+    "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+    "7": "t", "8": "b", "@": "a", "$": "s", "!": "i",
+    "|": "i", "+": "t", "l": "i",
 })
 
 
 def _norm_name(name) -> str:
-    """Respelled-name key (data8b, fx_ingest parity):
-    fullwidth/homoglyph/zero-width/separator/case variants of
-    one name collide."""
+    """Respelled-name key (data9b: leet/encoded vocabulary
+    too): fullwidth/homoglyph/zero-width/combining/separator/
+    case variants, leet spellings (``0pen``, ``b1d``,
+    ``t0ken``) and encoded spellings (``%6fpen``,
+    ``op&#101;n``, ``op\\u0065n``) of one name collide —
+    a second claim about one field, never an ignorable
+    extra beside the honest name."""
     plain = str.__str__(name) if isinstance(name, str) else str(name)
-    s = unicodedata.normalize("NFKC", plain)
+    s = plain
+    for _ in range(3):
+        decoded = html.unescape(urllib.parse.unquote(s))
+        decoded = re.sub(
+            r"\\u([0-9a-fA-F]{4})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = re.sub(
+            r"\\x([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        if decoded == s:
+            break
+        s = decoded
+    s = unicodedata.normalize("NFKC", s)
     s = "".join(c for c in s
                 if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
     s = unicodedata.normalize("NFKD", s)
     s = "".join(c for c in s if not unicodedata.combining(c))
-    s = s.translate(_HOMOGLYPHS).casefold()
-    return re.sub(r"[\s_\-./]+", "", s)
+    s = s.translate(_HOMOGLYPHS).casefold().translate(_LEET)
+    return re.sub(r"[\s_\-./]+", "", s).replace("rn", "m")
 
 
 def _stored_labels(columns) -> list:
@@ -106,10 +152,26 @@ def _snapshot_frame(df):
         # Dying-container contract: a subclass whose copy
         # raises is absent.  The probe result is IGNORED —
         # the snapshot above is the record, so a flipping
-        # copy still cannot forge prices.
+        # copy still cannot forge prices.  A probe callback
+        # that MUTATES the caller's stored frame (data9b)
+        # is likewise absent, and the caller is restored
+        # byte-identical from the snapshot.
         try:
             df.copy(deep=True)
         except Exception:  # noqa: BLE001
+            return None
+        try:
+            recheck = pd.DataFrame(
+                vars(df)["_mgr"].copy(deep=True))
+            unchanged = out.equals(recheck)
+        except Exception:  # noqa: BLE001
+            unchanged = False
+        if not unchanged:
+            try:
+                vars(df)["_mgr"] = vars(out)["_mgr"].copy(
+                    deep=True)
+            except Exception:  # noqa: BLE001,S110
+                pass
             return None
     out.index = _plain_index(out.index)
     return out
@@ -271,9 +333,8 @@ class FeedConfig:
             ok = (num is not None and num <= hi
                   and (num > lo if lo_exclusive else num >= lo))
             if not ok:
-                _log.warning("FeedConfig %s=%r invalid — "
-                             "default %r stands",
-                             attr, val, default)
+                _log.warning("FeedConfig %s invalid — "
+                             "default stands", attr)
                 setattr(self, attr, default)
             else:
                 setattr(self, attr, num)
@@ -283,8 +344,8 @@ class FeedConfig:
         _sym = str.__str__(self.symbol).strip() \
             if isinstance(self.symbol, str) else ""
         if _sym != "GC=F":
-            _log.warning("FeedConfig symbol=%r invalid — "
-                         "'GC=F' stands", self.symbol)
+            _log.warning("FeedConfig symbol invalid — "
+                         "'GC=F' stands")
         self.symbol = "GC=F"
         # PollingFeed is the H1 feed (data5b audit): a 5m/junk
         # interval silently served a different clock under
@@ -294,8 +355,8 @@ class FeedConfig:
         if _int == "60m":
             _int = "1h"
         if _int != "1h":
-            _log.warning("FeedConfig interval=%r invalid — "
-                         "'1h' stands", self.interval)
+            _log.warning("FeedConfig interval invalid — "
+                         "'1h' stands")
             _int = "1h"
         self.interval = _int
         # Denormal/epsilon poll (feed8b audit): 5e-324 passed
@@ -304,8 +365,8 @@ class FeedConfig:
         if isinstance(self.recent_days, bool) \
                 or not isinstance(self.recent_days, int) \
                 or not 1 <= int.__int__(self.recent_days) <= 3650:
-            _log.warning("FeedConfig recent_days=%r invalid "
-                         "— default 5 stands", self.recent_days)
+            _log.warning("FeedConfig recent_days invalid "
+                         "— default 5 stands")
             self.recent_days = 5
         else:
             self.recent_days = int.__int__(self.recent_days)
@@ -315,8 +376,8 @@ class FeedConfig:
              lo_exclusive=True)
         _grace, _known = _clean_bool(self.weekend_grace, True)
         if not _known:
-            _log.warning("FeedConfig weekend_grace=%r invalid "
-                         "— default True stands", self.weekend_grace)
+            _log.warning("FeedConfig weekend_grace invalid "
+                         "— default True stands")
         self.weekend_grace = _grace
         _num("max_backoff_seconds", 900.0, 1.0, 86400.0)
 
@@ -358,6 +419,13 @@ def _since_or_none(since):
     if isinstance(since, bool) or not isinstance(
             since, (datetime, str)):
         return None
+    if isinstance(since, str):
+        # Stored spelling only, and a year is required
+        # (data9b): a time-only cursor ("00:01") parsed as
+        # today and minted a fresh cursor from a fragment.
+        since = str.__str__(since)
+        if not re.search(r"\d{4}", since):
+            return None
     try:
         ts = pd.Timestamp(since)
     except Exception:  # noqa: BLE001
@@ -380,7 +448,20 @@ def _cursor_or_none(since):
     return ts
 
 
-def normalize_bars(raw: pd.DataFrame) -> pd.DataFrame:
+def _level_plain_values(columns, level) -> set:
+    """Stored plain labels of one MultiIndex level (data9b):
+    a lying str subclass in the ticker level claimed GC=F
+    over a stored foreign ticker."""
+    try:
+        vals = _stored_labels(columns.get_level_values(level))
+    except Exception:  # noqa: BLE001
+        return set()
+    return {str.__str__(v) if isinstance(v, str) else v
+            for v in vals}
+
+
+def normalize_bars(raw: pd.DataFrame,
+                   _continuity: bool = True) -> pd.DataFrame:
     """yfinance -> load_gold_h1 conventions (shared by warm start and
     every poll so the two can never disagree on format).
 
@@ -404,9 +485,9 @@ def normalize_bars(raw: pd.DataFrame) -> pd.DataFrame:
         _price_names = {"open", "high", "low", "close",
                         "volume", "adj close"}
         for _lvl in range(df.columns.nlevels):
-            _vals = {str(v) for v in
-                     df.columns.get_level_values(_lvl)}
-            if _vals and not ({v.lower() for v in _vals}
+            _vals = _level_plain_values(df.columns, _lvl)
+            if _vals and not ({v.lower() for v in _vals
+                               if isinstance(v, str)}
                               & _price_names) \
                     and _vals != {"GC=F"}:
                 return empty
@@ -433,7 +514,7 @@ def normalize_bars(raw: pd.DataFrame) -> pd.DataFrame:
             _by_norm.setdefault(_norm_name(_c), []).append(_i)
     for _key, _pos in _by_norm.items():
         if len(_pos) < 2 or _key not in (
-                "open", "high", "low", "close", "volume"):
+                "open", "high", "iow", "ciose", "voiume"):
             continue
         _cols = [_numeric_series(df.iloc[:, _i]).to_numpy(
             copy=True) for _i in _pos]
@@ -442,7 +523,7 @@ def normalize_bars(raw: pd.DataFrame) -> pd.DataFrame:
                      for _a, _b in zip(_cols[0], _other)
                      if not math.isnan(float(_a))
                      and not math.isnan(float(_b))]
-            _floor = 100.0 if _key == "volume" else max(
+            _floor = 100.0 if _key == "voiume" else max(
                 _DIVERGENT_FLOOR,
                 _DIVERGENT_FRACTION * max(
                     (abs(float(_v)) for _v in _cols[0]
@@ -514,7 +595,7 @@ def normalize_bars(raw: pd.DataFrame) -> pd.DataFrame:
     df = df[~df.index.duplicated(keep="last")]
     # Continuity (feed5b): a single-print 10x jump / first-bar
     # poison was served as an H1 bar and read healthy.
-    if len(df):
+    if len(df) and _continuity:
         keep = _continuity_keep(
             [float(v) for v in df["close"]])
         df = df[keep]
@@ -530,7 +611,7 @@ def fetch_recent(symbol: str, days: int = 5,
     """
     if isinstance(days, bool) or not isinstance(days, int) \
             or not 1 <= int.__int__(days) <= 3650:
-        raise ValueError(f"invalid fetch days {days!r}")
+        raise ValueError("invalid fetch days")
     days = int.__int__(days)  # lying int subclass __str__
     if not isinstance(symbol, str) \
             or not isinstance(interval, str):
@@ -555,17 +636,18 @@ def fetch_recent(symbol: str, days: int = 5,
         _price_names = {"open", "high", "low", "close",
                         "volume", "adj close"}
         for _lvl in range(raw.columns.nlevels):
-            _vals = {str(v) for v in
-                     raw.columns.get_level_values(_lvl)}
-            if _vals and not ({v.lower() for v in _vals}
+            _vals = _level_plain_values(raw.columns, _lvl)
+            if _vals and not ({v.lower() for v in _vals
+                               if isinstance(v, str)}
                               & _price_names) \
                     and _vals != {symbol}:
                 raise ValueError(
-                    f"yfinance ticker mismatch: requested "
-                    f"{symbol}, payload {sorted(_vals)}")
+                    "yfinance ticker mismatch: payload is "
+                    "not the requested symbol")
+    _raw_index = _plain_index(raw.index) \
+        if isinstance(raw, pd.DataFrame) else None
     if interval.lower() in ("1h", "60m") \
-            and isinstance(raw, pd.DataFrame) \
-            and isinstance(raw.index, pd.DatetimeIndex) \
+            and isinstance(_raw_index, pd.DatetimeIndex) \
             and len(raw) >= 3:
         # Raw spacing/grid identity (feed6b audit): judging
         # only the normalized frame let an hourly subset of
@@ -579,7 +661,7 @@ def fetch_recent(symbol: str, days: int = 5,
             raise ValueError(
                 "yfinance bar opens off the 1h grid "
                 "— wrong series")
-        _raw_diffs = raw.index.to_series().diff() \
+        _raw_diffs = _raw_index.to_series().diff() \
             .dt.total_seconds().dropna()
         if len(_raw_diffs) and (
                 bool((_raw_diffs < 3599.0).any())
@@ -615,18 +697,16 @@ def drop_forming_bar(df: pd.DataFrame) -> pd.DataFrame:
     is picked up as closed on the next poll.  Slightly late beats
     trading an incomplete bar.
     """
-    if not isinstance(df, pd.DataFrame) or len(df) == 0 \
-            or not isinstance(df.index, pd.DatetimeIndex):
-        # RangeIndex/str index TypeError'd the comparison.
+    if not isinstance(df, pd.DataFrame) or len(df) == 0:
         return _empty_bars()
-    df = _snapshot_frame(df)
-    if df is None or not isinstance(df.index, pd.DatetimeIndex):
+    # The same gate as every poll (data9b): divergent
+    # duplicate stamps keep-last served the poison print
+    # and extra/secret columns rode along verbatim.
+    # Continuity stays the poll gate's job: this seam only
+    # removes the forming bar from a judged frame.
+    df = normalize_bars(df, _continuity=False)
+    if len(df) == 0:
         return _empty_bars()
-    if df.index.tz is None:
-        df.index = df.index.tz_localize("UTC")
-    # Unsorted/duplicate input dropped an arbitrary row and
-    # returned unsorted bars (data4b audit).
-    df = df[~df.index.duplicated(keep="last")].sort_index()
     # Time-based closed filter: "all but last" delivered
     # future-stamped bars as closed under clock skew.  H1
     # interval of this feed: open + 1h <= now.
@@ -757,7 +837,8 @@ class PollingFeed:
                 self._warm_error = None
                 self._note_success(df)
         except Exception as exc:      # network down: history alone
-            self._warm_error = f"warm fetch failed: {exc}"
+            self._warm_error = \
+                f"warm fetch failed: {_redact(exc)}"
             self._note_failure(str(exc))
             df = history
         return df
@@ -765,7 +846,7 @@ class PollingFeed:
     def fetch_new(self, since: pd.Timestamp) -> pd.DataFrame:
         cursor = _cursor_or_none(since)
         if cursor is None:
-            self._note_failure(f"unreadable/future cursor {since!r}")
+            self._note_failure("unreadable/future cursor")
             return _empty_bars()
         try:
             recent = drop_forming_bar(normalize_bars(
@@ -879,7 +960,7 @@ class PollingFeed:
                           if isinstance(failures, int)
                           and not isinstance(failures, bool)
                           and 0 <= failures < 10 ** 6 else 1)
-        self._last_error = str(error)
+        self._last_error = _redact(error)
 
 
 # ---------------------------------------------------------- replay feed
@@ -919,9 +1000,67 @@ class ReplayFeed:
     def exhausted(self) -> bool:
         return self._cursor >= len(self._df)
 
+    @staticmethod
+    def _frame_ok(df) -> bool:
+        """Structural integrity of the stored replay frame
+        (data9b): a mutated _df of future/foreign/junk bars
+        served as healthy rehearsal tape.  Canonical shape,
+        sorted unique UTC clock not in the future, finite
+        geometric OHLCV — the normalize_bars contract."""
+        try:
+            if not isinstance(df, pd.DataFrame):
+                return False
+            labels = [str.__str__(c) if isinstance(c, str) else c
+                      for c in _stored_labels(df.columns)]
+            if labels != _EMPTY_BARS:
+                return False
+            idx = _plain_index(df.index)
+            if not isinstance(idx, pd.DatetimeIndex) \
+                    or idx.tz is None \
+                    or not idx.is_monotonic_increasing \
+                    or idx.has_duplicates or idx.isna().any():
+                return False
+            if len(idx) and (idx.min() < _EPOCH_FLOOR or idx.max()
+                             > pd.Timestamp.now(tz="UTC")
+                             + _FUTURE_SKEW):
+                return False
+            import numpy as _np
+
+            vals = {}
+            for c in _EMPTY_BARS:
+                series = df[c]
+                if getattr(series.dtype, "kind", "O") not in "fiu":
+                    return False
+                vals[c] = series.to_numpy(dtype=float)
+                if not _np.isfinite(vals[c]).all():
+                    return False
+            ohlc = [vals[c] for c in ("open", "high", "low",
+                                      "close")]
+            if any((v < _MIN_PRICE).any() or (v > _MAX_PRICE).any()
+                   for v in ohlc):
+                return False
+            return not (
+                (vals["high"] < _np.maximum(
+                    vals["open"], vals["close"])).any()
+                or (vals["low"] > _np.minimum(
+                    vals["open"], vals["close"])).any()
+                or (vals["volume"] < 0).any()
+                or (vals["volume"] > _MAX_VOLUME).any())
+        except Exception:  # noqa: BLE001 — junk stored frame
+            return False
+
     def _stored_ok(self) -> bool:
         # Stored-vs-claimed (feed8b audit): a mutated
         # _warm_bars beyond the frame read healthy whole.
+        if not self._frame_ok(getattr(self, "_df", None)):
+            return False
+        last_out = getattr(self, "_last_out", None)
+        if last_out is not None and not self._frame_ok(last_out):
+            return False
+        last_since = getattr(self, "_last_since", None)
+        if last_since is not None \
+                and _since_or_none(last_since) is None:
+            return False
         return (isinstance(self._warm_bars, int)
                 and not isinstance(self._warm_bars, bool)
                 and 0 <= self._warm_bars <= len(self._df)
@@ -951,7 +1090,7 @@ class ReplayFeed:
         if cursor is None:
             # A junk/future cursor consumed the whole frame
             # forever while status read ok; name it instead.
-            self._cursor_error = f"unreadable/future cursor {since!r}"
+            self._cursor_error = "unreadable/future cursor"
             return self._df.iloc[0:0].copy()
         self._cursor_error = None
         if self._last_out is not None \

@@ -380,9 +380,51 @@ def _gap_bars(value) -> int:
 
 _SECRET_RE = re.compile(
     r"(?i)([\"']?(?:api[._\- ]?key|private[._\- ]?key|"
-    r"pass[._\- ]?word|access[._\- ]?token|auth[._\- ]?token|"
-    r"token|secret|password|passwd|authorization|bearer|"
-    r"credential)[\"']?\s*[:=]\s*|\bbearer\s+)\S+")
+    r"signing[._\- ]?key|access[._\- ]?key|ssh[._\- ]?key|"
+    r"master[._\- ]?key|pass[._\- ]?word|passphrase|"
+    r"access[._\- ]?token|auth[._\- ]?token|seed[._\- ]?phrase|"
+    r"token|secret|password|passwd|pwd|otp|jwt|mnemonic|"
+    r"authorization|bearer|credential)[\"']?"
+    r"(?:\s*[:=]\s*|\s+is\s+)|\bbearer\s+)\S+")
+_SECRET_SPACE_RE = re.compile(
+    r"(?i)\b(token|secret|password|passwd|passphrase|pwd|otp)"
+    r"\s+(\S+)")
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a",
+                       "5": "s", "7": "t", "@": "a", "$": "s",
+                       "!": "i"})
+_SECRET_WORDS = {"token", "secret", "password", "passwd",
+                 "passphrase", "credential", "authorization",
+                 "bearer", "key", "pwd", "otp", "jwt", "mnemonic"}
+_SECRET_SHAPE_RE = re.compile(
+    r"(?i:-----BEGIN [A-Z ]*PRIVATE KEY-----)\s*\S+"
+    r"|\b(?:sk-|gh[pousr]_)[A-Za-z0-9_-]{8,}"
+    r"|\bgithub_pat_[A-Za-z0-9_]{8,}"
+    r"|\bAKIA[0-9A-Z]{12,}"
+    r"|\bxox[baprs]-[A-Za-z0-9-]{8,}"
+    r"|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+    r"|\b[0-9]{6,}:[A-Za-z0-9_-]{25,}\b")
+
+
+def _decode_encoded(text: str) -> str:
+    """Percent/entity-encoded spellings are the same text:
+    %74oken / &#116;oken / token%3D... (data9c)."""
+    text = re.sub(r"%([0-9a-fA-F]{2})",
+                  lambda m: chr(int(m.group(1), 16)), text)
+    text = re.sub(r"&#x([0-9a-fA-F]+);",
+                  lambda m: chr(int(m.group(1), 16)), text)
+    return re.sub(r"&#([0-9]+);",
+                  lambda m: chr(int(m.group(1))), text)
+
+
+def _fold_leet_tokens(text: str) -> str:
+    """Leet/diacritic secret words fold to their plain name
+    (t0ken/p@ssword/tökën); honest numbers/words untouched."""
+    def _sub(m):
+        token = m.group(0)
+        folded = token.translate(_LEET).casefold()
+        return folded if folded in _SECRET_WORDS else token
+    return re.sub(r"[A-Za-z0-9@$!]+", _sub, text)
+
 
 
 def _clean_reason(value) -> str:
@@ -398,10 +440,21 @@ def _clean_reason(value) -> str:
     # bearing or huge — than the record holds (data8c).
     text = str.__str__(value) if isinstance(value, str) \
         and value else "health unknown"
-    text = unicodedata.normalize("NFKC", text[:10000])
-    text = "".join(c for c in text
-                   if unicodedata.category(c) not in ("Cf", "Cs"))
-    text = text.translate(_HOMOGLYPHS)
+    text = unicodedata.normalize(
+        "NFKD", _decode_encoded(text[:10000]))
+    text = "".join(
+        c for c in text
+        if unicodedata.category(c) not in ("Cf", "Cs")
+        and not unicodedata.category(c).startswith("M"))
+    text = _fold_leet_tokens(text.translate(_HOMOGLYPHS))
+    text = _SECRET_SHAPE_RE.sub("<redacted>", text)
+    text = _SECRET_SPACE_RE.sub(
+        lambda m: f"{m.group(1)}=<redacted>"
+        if len(m.group(2)) >= 8 and (
+            any(c.isdigit() for c in m.group(2))
+            or (any(c.islower() for c in m.group(2))
+                and any(c.isupper() for c in m.group(2))))
+        else m.group(0), text)
     text = _SECRET_RE.sub(
         lambda m: "Bearer <redacted>"
         if "=" not in m.group(0) and ":" not in m.group(0)
@@ -439,13 +492,18 @@ _HOMOGLYPHS = str.maketrans({
 
 
 def _canon_key(key: str) -> str:
-    folded = unicodedata.normalize("NFKD", str.__str__(key))
+    # Compact identity: opengap / 0pen_gap / open-gap are one
+    # respelled key, never a second state beside the first
+    # or a silently dropped gap (data9c).
+    folded = unicodedata.normalize(
+        "NFKD", _decode_encoded(str.__str__(key)))
     folded = "".join(
         ch for ch in folded
         if not unicodedata.category(ch).startswith("M")
         and unicodedata.category(ch) != "Cf")
-    return re.sub(r"[\s\-.]+", "_",
-                  folded.translate(_HOMOGLYPHS).casefold())
+    folded = folded.translate(_HOMOGLYPHS).casefold()
+    folded = folded.translate(_LEET)
+    return re.sub(r"[^a-z0-9]", "", folded)
 
 
 def _respelled(section: dict, known) -> bool:
@@ -523,6 +581,14 @@ class GapTracker:
             # planted link points (data8c).
             self.disabled = True
             self.state_error = "state_dir is a symlink"
+        if not self.disabled:
+            _abs = Path(self.state_dir)
+            if not _abs.is_absolute():
+                _abs = Path.cwd() / _abs
+            if any(p.is_symlink() for p in _abs.parents):
+                self.disabled = True
+                self.state_error = \
+                    "state_dir ancestor is a symlink"
         if not self.disabled:
             try:
                 os.makedirs(self.state_dir, exist_ok=True)
@@ -720,7 +786,10 @@ class GapTracker:
                 open_gap["started_at"])), earliest), now)
             duration = max(timedelta(0), now - started)
             event = GapEvent(
-                kind="ended", started_at=open_gap["started_at"],
+                kind="ended",
+                # A corrupt future/ancient start never rides
+                # the recovery record as fact (data9c).
+                started_at=started.isoformat(),
                 ended_at=now_iso, duration=duration,
                 h4_gap_bars=open_gap["h4_gap_bars"],
                 heat_at_start_pct=open_gap["heat_at_start_pct"],

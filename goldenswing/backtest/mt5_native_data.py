@@ -43,10 +43,12 @@ way — the provenance never hides which TFs were tick-built.
 from __future__ import annotations
 
 import datetime as _dt
+import html
 import math
 import os
 import re
 import unicodedata
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -122,22 +124,46 @@ _HOMOGLYPHS = str.maketrans({
     "\u043d": "h", "\u0442": "t", "\u043a": "k", "\u0432": "b",
     "\u03bf": "o", "\u03b1": "a", "\u03b5": "e", "\u03c1": "p",
     "\u03c4": "t", "\u03bd": "v", "\u03ba": "k", "\u03c7": "x",
+    "\u0131": "i", "\u017f": "s", "\u2113": "l", "\u0585": "o",
+    "\u03b9": "i", "\u03c5": "u",
+})
+
+
+_LEET = str.maketrans({
+    "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+    "7": "t", "8": "b", "@": "a", "$": "s", "!": "i",
+    "|": "i", "+": "t", "l": "i",
 })
 
 
 def _norm_name(name) -> str:
-    """Respelled-name key: fullwidth/homoglyph/zero-width/
-    combining/separator/case variants of one name collide.
-    ``open`` vs ``open\u200b`` vs ``ｏｐｅｎ`` is one ambiguous
-    column, never two prints where the first silently wins."""
+    """Respelled-name key (data9b: leet/encoded vocabulary
+    too): fullwidth/homoglyph/zero-width/combining/separator/
+    case variants, leet spellings (``0pen``, ``b1d``,
+    ``t0ken``) and encoded spellings (``%6fpen``,
+    ``op&#101;n``, ``op\\u0065n``) of one name collide —
+    a second claim about one field, never an ignorable
+    extra beside the honest name."""
     plain = str.__str__(name) if isinstance(name, str) else str(name)
-    s = unicodedata.normalize("NFKC", plain)
+    s = plain
+    for _ in range(3):
+        decoded = html.unescape(urllib.parse.unquote(s))
+        decoded = re.sub(
+            r"\\u([0-9a-fA-F]{4})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = re.sub(
+            r"\\x([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        if decoded == s:
+            break
+        s = decoded
+    s = unicodedata.normalize("NFKC", s)
     s = "".join(c for c in s
                 if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
     s = unicodedata.normalize("NFKD", s)
     s = "".join(c for c in s if not unicodedata.combining(c))
-    s = s.translate(_HOMOGLYPHS).casefold()
-    return re.sub(r"[\s_\-./]+", "", s)
+    s = s.translate(_HOMOGLYPHS).casefold().translate(_LEET)
+    return re.sub(r"[\s_\-./]+", "", s).replace("rn", "m")
 
 
 def _respelled_dup(columns) -> bool:
@@ -206,10 +232,26 @@ def _snapshot_frame(df):
         # Dying-container contract: a subclass whose copy
         # raises is absent.  The probe result is IGNORED —
         # the snapshot above is the record, so a flipping
-        # copy still cannot forge prices.
+        # copy still cannot forge prices.  A probe callback
+        # that MUTATES the caller's stored frame (data9b)
+        # is likewise absent, and the caller is restored
+        # byte-identical from the snapshot.
         try:
             df.copy(deep=True)
         except Exception:  # noqa: BLE001
+            return None
+        try:
+            recheck = pd.DataFrame(
+                vars(df)["_mgr"].copy(deep=True))
+            unchanged = out.equals(recheck)
+        except Exception:  # noqa: BLE001
+            unchanged = False
+        if not unchanged:
+            try:
+                vars(df)["_mgr"] = vars(out)["_mgr"].copy(
+                    deep=True)
+            except Exception:  # noqa: BLE001,S110
+                pass
             return None
     out.index = _plain_index(out.index)
     return out
@@ -339,6 +381,10 @@ def _parse_times(values) -> pd.Series:
         # characters minting a stamp are corrupt (data8b).
         if type(v) in (pd.Timestamp, _dt.datetime, _dt.date) or (
                 type(v) is str and v.isascii()
+                # Time-only/year-less stamps parse as TODAY
+                # (data9b): a partial stamp mints a fresh
+                # bar; a real stamp carries its year.
+                and re.search(r"\d{4}", v)
                 and (":" in v or re.fullmatch(
                     r"\d{4}-\d{2}-\d{2}", v.strip()))
                 and not any(ord(c) < 32 or ord(c) == 127
@@ -399,13 +445,19 @@ def dedupe_ticks(ticks_df: pd.DataFrame) -> pd.DataFrame:
             f"{type(ticks_df).__name__}")
     if len(ticks_df) > _MAX_FRAME_ROWS:
         raise ValueError("ticks: frame exceeds row bound")
-    if len(ticks_df) == 0:
-        # Snapshot, never the source alias (data8b): mutating
-        # the caller's empty frame mutated the booked one.
-        return _plain_columns(ticks_df)
-    if _respelled_dup(ticks_df.columns):
-        raise ValueError("ticks: duplicate/respelled columns")
+    # Judge the STORED frame (data9b), snapshot never alias.
     df = _dedupe_columns(_plain_columns(ticks_df))
+    if _respelled_dup(df.columns):
+        raise ValueError("ticks: duplicate/respelled columns")
+    # Extra columns never ride along (data9b): an object
+    # column aliased the source into the booked tick frame
+    # and a secret-named column rode into the fetch cache.
+    _known = ("time", "bid", "ask", "last", "volume",
+              "real_volume", "tick_volume", "volume_real",
+              "spread", "flags", "mid", "symbol")
+    df = df.loc[:, [c for c in df.columns if c in _known]]
+    if len(df) == 0:
+        return df
     if "time" in df.columns:
         parsed = _parse_times(df["time"])
         df = df[parsed.notna() & (parsed >= _EPOCH_FLOOR)
@@ -424,7 +476,12 @@ def dedupe_ticks(ticks_df: pd.DataFrame) -> pd.DataFrame:
                 & ask.map(lambda v: pd.notna(v)
                           and math.isfinite(v)
                           and _MIN_PRICE <= v <= _MAX_PRICE)
-                & (ask >= bid) & (ask <= 2 * bid)]
+                # Locked/epsilon spread is degenerate
+                # (data9b, tick-log parity): a zero-width
+                # quote booked as a proven tick fakes free
+                # friction in every later bar/spread read.
+                & ((ask - bid) >= _MIN_PRICE)
+                & (ask <= 2 * bid)]
     # Exact-duplicate on the tick fields only: a junk extra
     # column of unhashable cells must not crash the dedupe,
     # and must not make two identical ticks distinct.
@@ -481,9 +538,9 @@ def build_bars_from_ticks(ticks_df: pd.DataFrame, tf: str,
                          "within a day")
     if len(ticks_df) > _MAX_FRAME_ROWS:
         raise ValueError("ticks: frame exceeds row bound")
-    if _respelled_dup(ticks_df.columns):
-        raise ValueError("ticks: duplicate/respelled columns")
     df = _dedupe_columns(_plain_columns(ticks_df))
+    if _respelled_dup(df.columns):
+        raise ValueError("ticks: duplicate/respelled columns")
     if "time" not in df.columns:
         raise ValueError("build_bars_from_ticks needs a time column")
     df["time"] = _parse_times(df["time"])
@@ -513,6 +570,17 @@ def build_bars_from_ticks(ticks_df: pd.DataFrame, tf: str,
     df["volume"] = df["volume"].where(
         df["volume"].map(lambda v: pd.notna(v) and math.isfinite(v)
                          and 0 <= v <= _MAX_VOLUME), 0.0)
+    if "real_volume" in df.columns:
+        _rv = _clean_numeric(df["real_volume"])
+        df["real_volume"] = _rv.where(
+            _rv.map(lambda v: pd.notna(v) and math.isfinite(v)
+                    and 0 <= v <= _MAX_VOLUME), 0.0)
+    # Exact re-sends count once (data9b): a chunk-boundary
+    # duplicate tick doubled summed bar volume.  Distinct
+    # same-second prints are real ticks, kept.
+    _subset = [c for c in ("time", "bid", "ask", "volume",
+                           "real_volume") if c in df.columns]
+    df = df.drop_duplicates(subset=_subset)
     df["spread_tick"] = (df["ask"] - df["bid"]).where(
         df["ask"].map(lambda v: pd.notna(v) and math.isfinite(v)
                       and _MIN_PRICE <= v <= _MAX_PRICE)
@@ -649,16 +717,15 @@ def _normalize_bars(df: pd.DataFrame, source: str) -> pd.DataFrame:
     duplicate timestamps (keeps first), sorts, validates OHLC sanity.
     """
     if not isinstance(df, pd.DataFrame):
-        raise TypeError(f"{source}: not a frame")
+        raise TypeError("native bars: not a frame")
     df = _plain_columns(df)
     if _respelled_dup(df.columns):
-        raise ValueError(f"{source}: duplicate/respelled columns")
+        raise ValueError("native bars: duplicate/respelled columns")
     df = _dedupe_columns(df)
     ts_col = "ts" if "ts" in df.columns else (
         "time" if "time" in df.columns else "Datetime")
     if ts_col not in df.columns:
-        raise ValueError(f"{source}: no timestamp column "
-                         f"(have {list(df.columns)})")
+        raise ValueError("native bars: no timestamp column")
     out = df.rename(columns={ts_col: "timestamp"}).copy()
     # Junk/epoch-int stamps are absent, never 1970 bars and
     # never a DateParseError escaping to the caller.
@@ -669,11 +736,11 @@ def _normalize_bars(df: pd.DataFrame, source: str) -> pd.DataFrame:
               & (out["timestamp"]
                  <= pd.Timestamp.now(tz="UTC"))]
     if len(df) and not len(out):
-        raise ValueError(f"{source}: no sound timestamps")
+        raise ValueError("native bars: no sound timestamps")
     out = out.set_index("timestamp").sort_index()
     for col in ("open", "high", "low", "close"):
         if col not in out.columns:
-            raise ValueError(f"{source}: missing {col} column")
+            raise ValueError(f"native bars: missing {col} column")
         out[col] = _clean_numeric(out[col])
     if out.index.duplicated().any():
         # Identical duplicate prints dedupe; a stamp with two
@@ -694,7 +761,7 @@ def _normalize_bars(df: pd.DataFrame, source: str) -> pd.DataFrame:
             if len({tuple("nan" if math.isnan(v) else v for v in r)
                     for r in rows}) > 1:
                 raise ValueError(
-                    f"{source}: divergent duplicate bars at {ts}")
+                    f"native bars: divergent duplicate bars at {ts}")
         # Prefer a sound print over a corrupt one at its stamp.
         out = out.assign(_finite=finite).sort_values(
             "_finite", kind="stable")
@@ -709,7 +776,7 @@ def _normalize_bars(df: pd.DataFrame, source: str) -> pd.DataFrame:
         | (out["high"] < out[["open", "close"]].max(axis=1) - 1e-9)
         | (out["low"] > out[["open", "close"]].min(axis=1) + 1e-9))
     if bool(bad.any()):
-        raise ValueError(f"{source}: {int(bad.sum())} OHLC-violating rows")
+        raise ValueError(f"native bars: {int(bad.sum())} OHLC-violating rows")
     # Unknown stays unknown: a missing/all-NaN spread is NaN,
     # never a fabricated 0.20; missing/invalid volume likewise
     # NaN, never a fabricated 0. A measured 0 volume/real_volume
@@ -874,7 +941,7 @@ def coverage_report(data_dir: Path | None = None,
                     if len(set(header)) != len(header) \
                             or _respelled_dup(header):
                         raise ValueError(
-                            f"{p.name}: duplicate columns {header}")
+                            "native bars: duplicate columns")
                     frames.append(_normalize_bars(
                         pd.read_csv(_io.BytesIO(raw)), p.name))
             except (ValueError, OSError, KeyError, TypeError) as exc:
@@ -890,12 +957,20 @@ def coverage_report(data_dir: Path | None = None,
                 # Same stamp, different sound prints across
                 # files: corrupt tape, this candidate does not
                 # serve (next candidate may).
-                ohlc = frame[["open", "high", "low", "close"]] \
-                    .to_numpy(dtype=float)
+                # Volume/spread divergence counts too
+                # (data9b): identical OHLC with a poison
+                # volume across files keep-first served it.
+                _cols = [c for c in ("open", "high", "low",
+                                     "close", "volume",
+                                     "real_volume", "spread")
+                         if c in frame.columns]
+                ohlc = frame[_cols].to_numpy(dtype=float)
                 for ts in frame.index[
                         frame.index.duplicated(keep=False)].unique():
                     rows = ohlc[frame.index == ts]
-                    if len({tuple(r) for r in rows}) > 1:
+                    if len({tuple("nan" if math.isnan(v) else v
+                                  for v in r)
+                            for r in rows}) > 1:
                         divergent_ts = ts
                         break
             if divergent_ts is not None:
@@ -1259,14 +1334,13 @@ def load_native_ticks(data_dir: Path | None = None,
             header = next(_csv.reader(_io.StringIO(first)), [])
             dup = sorted({c for c in header if header.count(c) > 1})
             if dup or _respelled_dup(header):
-                raise ValueError(
-                    f"{q.name}: duplicate columns {dup}")
+                raise ValueError("native ticks: duplicate columns")
             missing = [c for c in ("time", "bid", "ask")
                        if c not in header]
             if missing:
                 raise ValueError(
-                    f"{q.name}: tick file missing columns {missing} "
-                    f"(have {header})")
+                    f"native ticks: tick file missing columns "
+                    f"{missing}")
             frames.append(pd.read_csv(_io.BytesIO(raw)))
         df = pd.concat(frames, ignore_index=True)
         df["time"] = _parse_times(df["time"])
@@ -1296,7 +1370,9 @@ def load_native_ticks(data_dir: Path | None = None,
                     or d["time"] > pd.Timestamp.now(tz="UTC") \
                     or not (
                         math.isfinite(bid) and math.isfinite(ask)
-                        and _MIN_PRICE <= bid <= ask <= _MAX_PRICE
+                        and _MIN_PRICE <= bid <= _MAX_PRICE
+                        and (ask - bid) >= _MIN_PRICE
+                        and ask <= _MAX_PRICE
                         and ask <= 2 * bid):
                 continue  # corrupt tick = absent
             if not math.isfinite(vol) or vol < 0 \
@@ -1322,13 +1398,22 @@ def ticks_from_m1(m1: pd.DataFrame) -> list[dict]:
     these MUST carry ``ticks: m1_proxy`` — never "MT5 ticks".
     """
     ticks: list[dict] = []
-    if not isinstance(m1, pd.DataFrame) \
-            or not isinstance(m1.index, pd.DatetimeIndex) \
+    if not isinstance(m1, pd.DataFrame):
+        return ticks
+    m1 = _dedupe_columns(_plain_columns(m1))
+    if not isinstance(m1.index, pd.DatetimeIndex) \
             or m1.index.tz is None:
         return ticks  # naive clock is absent, never guessed UTC
     if _respelled_dup(m1.columns):
         return ticks
-    m1 = _dedupe_columns(_plain_columns(m1))
+    if any(c not in m1.columns
+           for c in ("open", "high", "low", "close")):
+        return ticks
+    # Cleaned stored numerics only (data9b): float() on an
+    # evil Fraction/float subclass minted proxy ticks at
+    # its claimed price, never the stored print.
+    for c in ("open", "high", "low", "close"):
+        m1[c] = _clean_numeric(m1[c])
     floor = _EPOCH_FLOOR
     ceil = min(_TIME_CEIL, pd.Timestamp.now(tz="UTC"))
     # Proxy ticks are a tape: sorted, one bar per stamp (keep
@@ -1373,15 +1458,8 @@ def ticks_from_m1(m1: pd.DataFrame) -> list[dict]:
             # and its +45s proxy tick is future-stamped for
             # most of the minute — mints nothing.
             continue
-        raw = [row.get(c) for c in ("open", "high", "low", "close")]
-        if any(isinstance(v, (bool, np.bool_, str, bytes,
-                              bytearray, complex,
-                              np.complexfloating)) for v in raw):
-            continue  # bool/string bar mints no proxy ticks
-        try:
-            prices = [float(v) for v in raw]
-        except (TypeError, ValueError, OverflowError):
-            continue
+        prices = [float(row.get(c))
+                  for c in ("open", "high", "low", "close")]
         o, h, lo, cl = prices
         if not all(math.isfinite(v) and 0.10 < v <= _MAX_PRICE
                    for v in prices) \

@@ -13,12 +13,15 @@ instant as the gold bar it aligns to.
 """
 from __future__ import annotations
 
+import html as _html
 import os
 import re
+import stat
 import tempfile
 import unicodedata
 from datetime import timedelta
 from pathlib import Path
+from urllib.parse import unquote as _unquote
 
 import pandas as pd
 
@@ -110,7 +113,12 @@ def _drop_forming(df: pd.DataFrame, interval: str) -> pd.DataFrame:
             or not plain_tz(df.index.tz):
         return df.iloc[0:0]
     unit = {"m": "minutes", "h": "hours", "d": "days"}[m.group(2)]
-    step = timedelta(**{unit: int(m.group(1))})
+    count = int(m.group(1))
+    if count > 31 * 24 * 60:
+        # Absurd interval: no honest forming boundary, and
+        # timedelta overflow crashed unnamed (data9a).
+        return df.iloc[0:0]
+    step = timedelta(**{unit: count})
     if step <= timedelta(0):
         return df.iloc[0:0]
     now = pd.Timestamp.now(tz="UTC")
@@ -157,13 +165,31 @@ _CONFUSABLES = str.maketrans({
 })
 
 
+_LEET = str.maketrans({
+    "0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t",
+    "@": "a", "$": "s", "!": "i"})
+
+
 def _fold_header(name) -> str:
-    plain = str.__str__(name) if isinstance(name, str) else ""
+    if isinstance(name, bytes):
+        plain = name.decode("utf-8", "replace")
+    elif isinstance(name, tuple) and len(name) == 1:
+        return _fold_header(name[0])
+    elif isinstance(name, str):
+        plain = str.__str__(name)
+    else:
+        plain = ""
+    for _ in range(3):
+        nxt = _unquote(_html.unescape(plain))
+        if nxt == plain:
+            break
+        plain = nxt
     folded = unicodedata.normalize("NFKC", plain)
     folded = "".join(c for c in folded
                      if unicodedata.category(c)
-                     not in ("Cf", "Cs", "Mn", "Me"))
-    return folded.strip().casefold().translate(_CONFUSABLES)
+                     not in ("Cf", "Cc", "Cs", "Mn", "Me"))
+    return folded.strip().casefold().translate(
+        _CONFUSABLES).translate(_LEET).replace("i", "l")
 
 
 def _numeric_ohlcv(df: pd.DataFrame) -> bool:
@@ -213,7 +239,7 @@ def _spacing_proves_interval(df: pd.DataFrame,
         return False
     minutes = int(m.group(1)) * {"m": 1, "h": 60, "d": 1440}[
         m.group(2)]
-    if minutes <= 0:
+    if minutes <= 0 or minutes > 31 * 24 * 60:
         return False
     if minutes <= 60:
         epoch_s = df.index.asi8 // 1_000_000_000
@@ -250,9 +276,16 @@ def fetch_intraday(symbol: str, interval: str, period: str,
         if raw is None or type(raw) is not pd.DataFrame \
                 or len(raw) == 0:
             return None
-        if isinstance(raw.columns, pd.MultiIndex):
-            raw.columns = raw.columns.get_level_values(0)
-        raw = raw.rename(columns=str.lower)
+        if type(raw.columns) is pd.MultiIndex:
+            labels = list(raw.columns.get_level_values(0))
+        elif type(raw.columns) is pd.Index:
+            labels = list(raw.columns)
+        else:
+            return None  # subclass columns claim their labels
+        if not all(isinstance(c, str) for c in labels):
+            return None
+        raw = raw.copy(deep=True)
+        raw.columns = [str.__str__(c).lower() for c in labels]
         if not _numeric_ohlcv(raw) or not _has_tz_clock(raw.index):
             return None
         df = _drop_forming(_no_future(clean_bars(raw)), interval)
@@ -272,9 +305,22 @@ def fetch_intraday(symbol: str, interval: str, period: str,
                                    prefix=cache_path.name + ".",
                                    suffix=".tmp")
         try:
-            os.close(fd)
-            df.to_csv(tmp)
-            if _has_symlink_ancestor(cache_path):
+            # Write through the mkstemp fd, never by reopening
+            # the temp name: a symlink swapped onto it between
+            # close and to_csv(path) redirected the write onto
+            # a victim file and left the cache itself a symlink
+            # (data9a; backtest.data fixed this shape in bt8a).
+            with os.fdopen(fd, "w", encoding="utf-8",
+                           newline="") as fh:
+                df.copy(deep=True).to_csv(fh)
+                fh.flush()
+                written = os.fstat(fh.fileno())
+            tmp_stat = os.lstat(tmp)
+            if not stat.S_ISREG(tmp_stat.st_mode) \
+                    or tmp_stat.st_nlink != 1 \
+                    or (tmp_stat.st_dev, tmp_stat.st_ino) != \
+                    (written.st_dev, written.st_ino) \
+                    or _has_symlink_ancestor(cache_path):
                 os.unlink(tmp)
                 return None
             os.replace(tmp, cache_path)

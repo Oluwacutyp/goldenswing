@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import csv
 import functools
+import html
 import io
 import logging
 import math
@@ -50,6 +51,7 @@ import re
 import stat
 import threading
 import unicodedata
+import urllib.parse
 from datetime import date, datetime, timedelta, timezone
 from fractions import Fraction
 from pathlib import Path
@@ -151,22 +153,46 @@ _HOMOGLYPHS = str.maketrans({
     "\u043d": "h", "\u0442": "t", "\u043a": "k", "\u0432": "b",
     "\u03bf": "o", "\u03b1": "a", "\u03b5": "e", "\u03c1": "p",
     "\u03c4": "t", "\u03bd": "v", "\u03ba": "k", "\u03c7": "x",
+    "\u0131": "i", "\u017f": "s", "\u2113": "l", "\u0585": "o",
+    "\u03b9": "i", "\u03c5": "u",
+})
+
+
+_LEET = str.maketrans({
+    "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+    "7": "t", "8": "b", "@": "a", "$": "s", "!": "i",
+    "|": "i", "+": "t", "l": "i",
 })
 
 
 def _norm_name(name) -> str:
-    """Respelled-name key (data8b, fx_ingest parity):
-    fullwidth/homoglyph/zero-width/separator/case variants of
-    one tick field collide — ``bid\\u200b`` beside ``bid`` is a
-    second price claim, never an ignorable extra."""
+    """Respelled-name key (data9b: leet/encoded vocabulary
+    too): fullwidth/homoglyph/zero-width/combining/separator/
+    case variants, leet spellings (``0pen``, ``b1d``,
+    ``t0ken``) and encoded spellings (``%6fpen``,
+    ``op&#101;n``, ``op\\u0065n``) of one name collide —
+    a second claim about one field, never an ignorable
+    extra beside the honest name."""
     plain = str.__str__(name) if isinstance(name, str) else str(name)
-    s = unicodedata.normalize("NFKC", plain)
+    s = plain
+    for _ in range(3):
+        decoded = html.unescape(urllib.parse.unquote(s))
+        decoded = re.sub(
+            r"\\u([0-9a-fA-F]{4})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = re.sub(
+            r"\\x([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        if decoded == s:
+            break
+        s = decoded
+    s = unicodedata.normalize("NFKC", s)
     s = "".join(c for c in s
                 if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
     s = unicodedata.normalize("NFKD", s)
     s = "".join(c for c in s if not unicodedata.combining(c))
-    s = s.translate(_HOMOGLYPHS).casefold()
-    return re.sub(r"[\s_\-./]+", "", s)
+    s = s.translate(_HOMOGLYPHS).casefold().translate(_LEET)
+    return re.sub(r"[\s_\-./]+", "", s).replace("rn", "m")
 
 
 _KNOWN_TICK_NORM = frozenset(_norm_name(k) for k in _KNOWN_TICK_KEYS)
@@ -1612,6 +1638,39 @@ def _tick_times(series):
     return pd.to_datetime(parsed, utc=True, errors="coerce")
 
 
+def _snapshot_frame(df):
+    """Plain deep snapshot of the STORED frame (data8b/9b):
+    a subclass whose copy flips prices exported forged
+    ticks; a copy callback mutating the caller's stored
+    frame is absent and the caller is restored."""
+    import pandas as pd
+
+    try:
+        mgr = vars(df)["_mgr"]
+        out = pd.DataFrame(mgr.copy(deep=True))
+    except Exception:  # noqa: BLE001 — dying container absent
+        return None
+    if type(df) is not pd.DataFrame:
+        try:
+            df.copy(deep=True)
+        except Exception:  # noqa: BLE001
+            return None
+        try:
+            recheck = pd.DataFrame(
+                vars(df)["_mgr"].copy(deep=True))
+            unchanged = out.equals(recheck)
+        except Exception:  # noqa: BLE001
+            unchanged = False
+        if not unchanged:
+            try:
+                vars(df)["_mgr"] = vars(out)["_mgr"].copy(
+                    deep=True)
+            except Exception:  # noqa: BLE001,S110
+                pass
+            return None
+    return out
+
+
 def normalize_tick_frame(df, symbol: str = ""):
     """Terminal tick frame -> the canonical CSV columns.
 
@@ -1635,14 +1694,12 @@ def normalize_tick_frame(df, symbol: str = ""):
     if not isinstance(df, pd.DataFrame) or len(df) == 0 \
             or len(df) > _MAX_NORMALIZE_ROWS:
         return empty
-    # Stored-frame snapshot (data8b): a subclass whose copy /
-    # __getitem__ flips prices exported forged ticks.
+    # Stored-frame snapshot (data8b/9b).
+    _snap = _snapshot_frame(df)
+    if _snap is None:
+        return empty
+    df = _snap
     try:
-        mgr = vars(df)["_mgr"]
-        _snap = pd.DataFrame(mgr.copy(deep=True))
-        if type(df) is not pd.DataFrame:
-            df.copy(deep=True)  # dying container = absent
-        df = _snap
         df.columns = [str.__str__(c) if isinstance(c, str) else c
                       for c in list(vars(df.columns).get(
                           "_data", df.columns))]
@@ -1656,8 +1713,8 @@ def normalize_tick_frame(df, symbol: str = ""):
         # Explicit label injection: empty, never relabeled to
         # the frame's own series or written out (feed5c audit).
         _log.warning(
-            "normalize_tick_frame: corrupt symbol label %r — "
-            "empty export", symbol)
+            "normalize_tick_frame: corrupt symbol label — "
+            "empty export")
         return empty
     # Respelled known columns (feed7c): a Symbol=EURUSD column
     # is a foreign claim that was relabeled under the caller's
@@ -1671,16 +1728,16 @@ def normalize_tick_frame(df, symbol: str = ""):
                 _decoded = ""
             if _norm_name(_decoded) in _KNOWN_TICK_NORM:
                 _log.warning(
-                    "normalize_tick_frame: bytes column %r "
-                    "— empty export", col_name)
+                    "normalize_tick_frame: bytes column "
+                    "— empty export")
                 return empty
         if isinstance(col_name, str):
             plain = _plain_str(col_name)
             if plain not in _KNOWN_TICK_KEYS and \
                     _norm_name(plain) in _KNOWN_TICK_NORM:
                 _log.warning(
-                    "normalize_tick_frame: respelled column %r "
-                    "— empty export", col_name)
+                    "normalize_tick_frame: respelled column "
+                    "— empty export")
                 return empty
     work = pd.DataFrame(index=df.index)
     # 5dp warehouse resolution, as the logger stores it:
@@ -1751,7 +1808,7 @@ def normalize_tick_frame(df, symbol: str = ""):
     if not bool(ok.any()):
         _log.warning(
             "normalize_tick_frame: all %d rows corrupt/foreign "
-            "(symbol %r) — empty export", len(df), label)
+            "— empty export", len(df))
         return empty
     work = work[ok]
     times = times[ok]

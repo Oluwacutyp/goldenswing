@@ -41,7 +41,8 @@ _GRANULARITIES = {"M1", "M5", "M15", "M30", "H1", "H2", "H3", "H4",
 # Canonical OANDA instrument only: a respelled lowercase
 # "xau_usd" passed to the API under an XAU_USD cache name is
 # a symbol-identity lie, refused rather than normalized.
-_INSTRUMENT_OK = re.compile(r"^[A-Z0-9]+_[A-Z0-9]+(_[A-Z0-9]+)?$")
+_INSTRUMENT_OK = re.compile(
+    r"^[A-Z0-9]{1,16}_[A-Z0-9]{1,16}(_[A-Z0-9]{1,16})?\Z")
 _EPOCH_FLOOR = pd.Timestamp("1980-01-01", tz="UTC")
 _TIME_CEIL = pd.Timestamp("2100-12-31", tz="UTC")
 _GRAN_MINUTES = {"S5": 5 / 60, "S10": 10 / 60, "S15": 0.25,
@@ -101,6 +102,25 @@ def _strict_ts(value, what: str) -> pd.Timestamp:
         # Exact types only: a lying str/datetime subclass whose
         # isoformat/parse claims another instant is absent.
         raise ValueError(f"unusable {what}")
+    if type(value) is str:
+        # Full date or full instant only: "now"/"today" read
+        # the wall clock, "12:00" fabricated today, a trailing
+        # newline and "+14:01"/"+00:60" offsets name no real
+        # bound (data9a).  Date-only stays the honest bound.
+        m = re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+            r"(?:[T ][0-9]{2}:[0-9]{2}"
+            r"(?::[0-9]{2}(?:\.[0-9]{1,9})?)?"
+            r"\s*(?:Z|(?P<off>[+-][0-9]{2}:?[0-9]{2}))?)?",
+            value)
+        if not m:
+            raise ValueError(f"unusable {what}")
+        off = m.group("off")
+        if off:
+            digits = off[1:].replace(":", "")
+            oh, om = int(digits[:2]), int(digits[2:])
+            if om > 59 or oh * 60 + om > 14 * 60:
+                raise ValueError(f"unusable {what}")
     try:
         ts = pd.Timestamp(value)
     except Exception as e:
@@ -202,6 +222,13 @@ def fetch_oanda_range(instrument: str = INSTRUMENT,
         return pd.DataFrame(
             columns=["open", "high", "low", "close", "volume"])
     out = clean_bars(pd.concat(frames))
+    # Closed bars only, end bound or not: the still-forming
+    # bar's close/high/low are not final prints — serving it
+    # as history is intrabar lookahead (data9a; the H1 loader
+    # already dropped it, this path trusted the payload).
+    out = out[out.index + pd.Timedelta(
+        minutes=_GRAN_MINUTES[granularity])
+        <= pd.Timestamp.now(tz="UTC")]
     if end_ts is not None:
         out = out[out.index + pd.Timedelta(
             minutes=_GRAN_MINUTES[granularity]) <= end_ts]
@@ -227,11 +254,12 @@ def _cache_path(granularity: str, start: str, end: str) -> Path:
         # window's cache and serve its bars as this window's.
         if ts == ts.normalize():
             return ts.strftime("%Y%m%d")
-        if ts.microsecond:
+        if ts.microsecond or ts.nanosecond:
             # Sub-second bounds must not collide with the whole-
-            # second window's cache and serve its bars as theirs.
+            # second window's cache and serve its bars as theirs
+            # (nanosecond residue included, data9a).
             return ts.strftime("%Y%m%dT%H%M%S") \
-                + f"{ts.microsecond:06d}"
+                + f"{ts.microsecond:06d}{ts.nanosecond:03d}"
         return ts.strftime("%Y%m%dT%H%M%S")
 
     s = _stamp(start, "start")

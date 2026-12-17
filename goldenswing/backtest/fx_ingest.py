@@ -26,10 +26,12 @@ Each loader states its conversion; nothing guesses.
 from __future__ import annotations
 
 import datetime as _dt
+import html
 import math
 import os
 import re
 import unicodedata
+import urllib.parse
 from pathlib import Path
 
 import numpy as np
@@ -74,22 +76,46 @@ _HOMOGLYPHS = str.maketrans({
     "\u043d": "h", "\u0442": "t", "\u043a": "k", "\u0432": "b",
     "\u03bf": "o", "\u03b1": "a", "\u03b5": "e", "\u03c1": "p",
     "\u03c4": "t", "\u03bd": "v", "\u03ba": "k", "\u03c7": "x",
+    "\u0131": "i", "\u017f": "s", "\u2113": "l", "\u0585": "o",
+    "\u03b9": "i", "\u03c5": "u",
+})
+
+
+_LEET = str.maketrans({
+    "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+    "7": "t", "8": "b", "@": "a", "$": "s", "!": "i",
+    "|": "i", "+": "t", "l": "i",
 })
 
 
 def _norm_name(name) -> str:
-    """Respelled-name key: fullwidth/homoglyph/zero-width/
-    combining/separator/case variants of one name collide.
-    ``open`` vs ``open\u200b`` vs ``ｏｐｅｎ`` is one ambiguous
-    column, never two prints where the first silently wins."""
+    """Respelled-name key (data9b: leet/encoded vocabulary
+    too): fullwidth/homoglyph/zero-width/combining/separator/
+    case variants, leet spellings (``0pen``, ``b1d``,
+    ``t0ken``) and encoded spellings (``%6fpen``,
+    ``op&#101;n``, ``op\\u0065n``) of one name collide —
+    a second claim about one field, never an ignorable
+    extra beside the honest name."""
     plain = str.__str__(name) if isinstance(name, str) else str(name)
-    s = unicodedata.normalize("NFKC", plain)
+    s = plain
+    for _ in range(3):
+        decoded = html.unescape(urllib.parse.unquote(s))
+        decoded = re.sub(
+            r"\\u([0-9a-fA-F]{4})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = re.sub(
+            r"\\x([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        if decoded == s:
+            break
+        s = decoded
+    s = unicodedata.normalize("NFKC", s)
     s = "".join(c for c in s
                 if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
     s = unicodedata.normalize("NFKD", s)
     s = "".join(c for c in s if not unicodedata.combining(c))
-    s = s.translate(_HOMOGLYPHS).casefold()
-    return re.sub(r"[\s_\-./]+", "", s)
+    s = s.translate(_HOMOGLYPHS).casefold().translate(_LEET)
+    return re.sub(r"[\s_\-./]+", "", s).replace("rn", "m")
 
 
 def _respelled_dup(columns) -> bool:
@@ -158,10 +184,26 @@ def _snapshot_frame(df):
         # Dying-container contract: a subclass whose copy
         # raises is absent.  The probe result is IGNORED —
         # the snapshot above is the record, so a flipping
-        # copy still cannot forge prices.
+        # copy still cannot forge prices.  A probe callback
+        # that MUTATES the caller's stored frame (data9b)
+        # is likewise absent, and the caller is restored
+        # byte-identical from the snapshot.
         try:
             df.copy(deep=True)
         except Exception:  # noqa: BLE001
+            return None
+        try:
+            recheck = pd.DataFrame(
+                vars(df)["_mgr"].copy(deep=True))
+            unchanged = out.equals(recheck)
+        except Exception:  # noqa: BLE001
+            unchanged = False
+        if not unchanged:
+            try:
+                vars(df)["_mgr"] = vars(out)["_mgr"].copy(
+                    deep=True)
+            except Exception:  # noqa: BLE001,S110
+                pass
             return None
     out.index = _plain_index(out.index)
     return out
@@ -255,6 +297,11 @@ def _parse_times(values) -> pd.DatetimeIndex:
         # never a stamp separator.
         if type(v) in (pd.Timestamp, _dt.datetime) or (
                 type(v) is str and v.isascii() and ":" in v
+                # A time-only / year-less stamp ("00:01:00",
+                # "Jan 2 00:00") parses as TODAY (data9b) —
+                # a partial stamp mints a fresh bar dated
+                # now; a real stamp carries its year.
+                and re.search(r"\d{4}", v)
                 and not any(ord(c) < 32 or ord(c) == 127
                             for c in v)
                 and not _NUMERIC_STR.match(v.strip())):
@@ -434,7 +481,7 @@ def _refuse_duplicate_header(raw: bytes, what: str) -> None:
         if raw.splitlines() else ""
     header = next(_csv.reader(_io.StringIO(text)), [])
     if len(set(header)) != len(header) or _respelled_dup(header):
-        raise ValueError(f"{what}: duplicate columns {header}")
+        raise ValueError(f"{what}: duplicate columns")
 
 
 def load_mt5_export_csv(path, *,
@@ -463,8 +510,7 @@ def load_mt5_export_csv(path, *,
     missing = [c for c in need if c not in raw.columns]
     if missing:
         raise ValueError(
-            f"MT5 export CSV missing columns {missing} "
-            f"(have {list(raw.columns)})")
+            f"MT5 export CSV missing columns {missing}")
     # Numeric/epoch-int time is absent, never a 1970 bar.
     df = raw.set_index(_parse_times(raw["time"]))
     out = pd.DataFrame({
@@ -540,18 +586,22 @@ def bars_from_ticks(ticks: pd.DataFrame, tf: str) -> pd.DataFrame:
     rule = _RESAMPLE_RULE.get(tf, "1min")
     if isinstance(ticks, pd.DataFrame) and not len(ticks):
         return _canonical(ticks)
-    if not isinstance(ticks, pd.DataFrame) \
-            or not isinstance(ticks.index, pd.DatetimeIndex) \
-            or "bid" not in ticks.columns or "ask" not in ticks.columns:
+    if not isinstance(ticks, pd.DataFrame):
+        raise ValueError(  # noqa: TRY004
+            "ticks need a DatetimeIndex and bid/ask columns")
+    # Judge the STORED frame (data9b): column/index claims on
+    # the caller's subclass never decide identity or clock.
+    t = _dedupe_columns(_plain_columns(ticks))
+    if not isinstance(t.index, pd.DatetimeIndex) \
+            or "bid" not in t.columns or "ask" not in t.columns:
         raise ValueError("ticks need a DatetimeIndex and bid/ask columns")
-    if ticks.index.tz is None:
+    if t.index.tz is None:
         # Docstring contract is a UTC index: a naive clock is
         # absent, never localized by guess (modes doctrine).
         raise ValueError(
             "ticks need a tz-aware UTC clock, not a naive index")
-    if _respelled_dup(ticks.columns):
+    if _respelled_dup(t.columns):
         raise ValueError("ticks: duplicate/respelled columns")
-    t = _dedupe_columns(_plain_columns(ticks))
     # Bucket on the UTC clock: a non-UTC aware index resampled
     # as-is aligns H4/D1 to local midnight, not the canonical
     # UTC day start.
@@ -566,6 +616,17 @@ def bars_from_ticks(ticks: pd.DataFrame, tf: str) -> pd.DataFrame:
                        and _MIN_PRICE <= v <= _MAX_PRICE)]
     if not len(t):
         return _canonical(t)
+    # Exact re-sends count once (data9b): a chunk-boundary
+    # duplicate tick doubled the bar's tick-count volume.
+    # Distinct same-stamp prints are real ticks, kept.
+    _seen: set = set()
+    _keep = []
+    for _ts, _bid, _ask in zip(t.index.asi8, t["bid"], t["ask"]):
+        _key = (int(_ts), float(_bid),
+                None if pd.isna(_ask) else float(_ask))
+        _keep.append(_key not in _seen)
+        _seen.add(_key)
+    t = t[_keep]
     spread = (t["ask"] - t["bid"]).where(
         t["ask"].map(lambda v: pd.notna(v) and math.isfinite(v)
                      and v >= _MIN_PRICE)
@@ -713,7 +774,7 @@ def compose_method_frames(m1_or_m5: pd.DataFrame,
     if source_tf == "M1":
         frames["M5"] = resample_bars(m1_or_m5, "M5")
     else:
-        canon = _canonical(m1_or_m5.copy())
+        canon = _canonical(m1_or_m5)  # snapshot inside (data9b)
         # Forming M5 bar trimmed (bt8c): resample drops forming
         # composed buckets, the native M5 frame must not keep
         # its still-moving close either.
@@ -762,9 +823,7 @@ def validate_frame(df: pd.DataFrame, tf: str) -> dict:
     if _respelled_dup(df.columns):
         reasons.append("duplicate/respelled columns")
     if df.columns.duplicated().any():
-        dup = sorted({str(c) for c in
-                      df.columns[df.columns.duplicated()]})
-        reasons.append(f"duplicate columns {dup}")
+        reasons.append("duplicate columns")
         df = _dedupe_columns(df)
     idx = df.index
     if not isinstance(idx, pd.DatetimeIndex) or idx.isna().any() \
@@ -1058,7 +1117,7 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
             dup = sorted({n for n in names if names.count(n) > 1})
             if dup:
                 raise ValueError(
-                    f"export_fx {path}: duplicate zip members {dup}")
+                    f"export_fx {path}: duplicate zip members")
             if zf.getinfo("manifest.json").file_size \
                     > _MANIFEST_CAP:
                 raise ValueError(
@@ -1092,11 +1151,12 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
         if isinstance(obj, dict):
             for k, v in obj.items():
                 norm = _norm_name(k)
-                if norm != "author" and any(word in norm for word in (
-                        "token", "secret", "password", "passwd",
-                        "apikey", "credential", "login", "auth",
-                        "bearer", "session", "cookie", "private",
-                        "accesskey")):
+                if norm != "author" and any(
+                        _norm_name(word) in norm for word in (
+                            "token", "secret", "password",
+                            "passwd", "apikey", "credential",
+                            "login", "auth", "bearer", "session",
+                            "cookie", "private", "accesskey")):
                     return True
                 if _secret_keys(v):
                     return True
@@ -1106,6 +1166,17 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
             return bool(re.search(
                 r"(password|passwd|token|secret|api[_-]?key|bearer)"
                 r"\s*[:=]", obj, re.IGNORECASE)
+                # Shaped secrets under innocent keys (data9b):
+                # a bearer credential, a JWT, an AWS-style key
+                # id, a private-key block, URL credentials.
+                or re.search(r"bearer\s+[A-Za-z0-9._\-]{8,}",
+                             obj, re.IGNORECASE)
+                or re.search(
+                    r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}"
+                    r"\.[A-Za-z0-9_\-]{4,}", obj)
+                or re.search(r"AKIA[0-9A-Z]{16}", obj)
+                or "PRIVATE KEY-----" in obj
+                or re.search(r"://[^/\s:@]+:[^/\s:@]+@", obj)
                 or re.search(
                     r"(^|[\s\"'])(/home/|/Users/|[A-Za-z]:\\Users\\)",
                     obj))
@@ -1125,11 +1196,11 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
     for canonical, entry in manifest["symbols"].items():
         if not isinstance(canonical, str) or not canonical \
                 or not isinstance(entry, dict):
-            raise _bad(f"symbol {canonical!r}: entry must be an object")
+            raise _bad("symbol: entry must be an object")
         broker = entry.get("broker_symbol")
         if not isinstance(broker, str) or not broker \
                 or "/" in broker or "\\" in broker or ".." in broker:
-            raise _bad(f"{canonical}: bad broker_symbol")
+            raise _bad("symbol: bad broker_symbol")
         # Symbol identity: the manifest key must BE the canonical
         # form of the broker symbol whose bars are in the member
         # files. EURUSD keyed over GBPUSD members would serve
@@ -1139,43 +1210,42 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
             key_canonical, _ = normalize_symbol(canonical)
         except (TypeError, ValueError):
             raise _bad(
-                f"{canonical}: unusable symbol/broker")
+                "symbol: unusable symbol/broker")
         if key_canonical != canonical \
                 or broker_canonical != canonical:
             raise _bad(
-                f"{canonical}: broker_symbol is "
-                f"{broker_canonical}, not {canonical}")
+                f"symbol: broker_symbol is "
+                f"{broker_canonical}, not symbol")
         point = entry.get("point")
         if point is not None and (type(point) not in (int, float)
                                    or not 1e-7 <= point <= 1.0
                                    or not math.isfinite(point)):
-            raise _bad(f"{canonical}: bad point")
+            raise _bad("symbol: bad point")
         digits = entry.get("digits")
         if digits is not None:
             if isinstance(digits, bool) \
                     or not isinstance(digits, int) \
                     or not 0 <= digits <= 12:
-                raise _bad(f"{canonical}: bad digits")
+                raise _bad("symbol: bad digits")
             if point is not None and not math.isclose(
                     point, 10.0 ** -digits, rel_tol=1e-9):
                 # point/digits are two records of one measured
                 # increment; disagreement means one is corrupt
                 # and spread conversion would be fabricated.
                 raise _bad(
-                    f"{canonical}: point disagrees "
-                    "with digits")
+                    "symbol: point disagrees with digits")
         bars_info = entry.get("bars")
         if not isinstance(bars_info, dict):
-            raise _bad(f"{canonical}: 'bars' must be an object")
+            raise _bad("symbol: 'bars' must be an object")
         per_tf = {}
         for tf, info in bars_info.items():
             if tf not in TF_MINUTES:
-                raise _bad(f"{canonical}: unknown timeframe")
+                raise _bad("symbol: unknown timeframe")
             if not isinstance(info, dict) \
                     or isinstance(info.get("count"), bool) \
                     or not isinstance(info.get("count"), int) \
                     or not 0 <= info["count"] <= 10_000_000:
-                raise _bad(f"{canonical} {tf}: bad count")
+                raise _bad(f"symbol {tf}: bad count")
             prefix = f"mt5-{broker}-{tf}-"
             matches = [n for n in names
                        if n.startswith(prefix) and n.endswith(".csv")]
@@ -1185,22 +1255,22 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
                     # file is present: the manifest and the
                     # archive disagree — neither is evidence.
                     raise _bad(
-                        f"{canonical} {tf}: manifest count 0 but "
-                        f"member {matches} present")
+                        f"symbol {tf}: manifest count 0 but "
+                        f"member present")
                 continue
             if not matches:
                 raise _bad(
-                    f"{canonical} {tf}: manifest count "
+                    f"symbol {tf}: manifest count "
                     f"{info['count']} but no member {prefix}*.csv")
             if len(matches) > 1:
                 raise _bad(
-                    f"{canonical} {tf}: duplicate members {matches}")
+                    f"symbol {tf}: duplicate members")
             name = matches[0]
             if info.get("file") is not None \
                     and info.get("file") != name:
                 raise _bad(
-                    f"{canonical} {tf}: manifest file "
-                    f"disagrees with member {name}")
+                    f"symbol {tf}: manifest file "
+                    f"disagrees with member")
             consumed.add(name)
             # Member size is bounded by the manifest count
             # before any bytes are read: a decompression bomb
@@ -1213,15 +1283,15 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
                 if member.is_symlink() or not member.is_file() \
                         or _hardlinked(member):
                     raise _bad(
-                        f"{canonical} {tf}: member {name} is a "
+                        f"symbol {tf}: member is a "
                         f"symlink or not a regular file")
                 if member.stat().st_size > size_cap:
                     raise _bad(
-                        f"{canonical} {tf}: member {name} size "
+                        f"symbol {tf}: member size "
                         f"exceeds manifest count bound")
             elif zf.getinfo(name).file_size > size_cap:
                 raise _bad(
-                    f"{canonical} {tf}: member {name} size "
+                    f"symbol {tf}: member size "
                     f"exceeds manifest count bound")
             try:
                 raw = (path / name).read_bytes() if zf is None \
@@ -1230,7 +1300,7 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
                     io.BytesIO(raw), point=point)
             except Exception as exc:
                 raise _bad(
-                    f"{canonical} {tf} member {name}: {exc}") from exc
+                    f"symbol {tf} member: {exc}") from exc
             # Manifest depth is evidence: count is the rows the
             # export wrote. A member whose raw row count disagrees
             # (truncated, swapped, inflated depth claim) or that
@@ -1245,9 +1315,30 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
                 # manifest claims, and those bars must not
                 # reach replay wearing the manifest's label.
                 raise _bad(
-                    f"{canonical} {tf}: manifest count "
-                    f"{info['count']} but member {name} has "
+                    f"symbol {tf}: manifest count "
+                    f"{info['count']} but member has "
                     f"{raw_rows} rows / {len(per_tf[tf])} sound bars")
+            if info["count"] >= 3:
+                # TF identity (data9b): hourly bars in an M5
+                # member served as M5 — the tape must prove
+                # the manifest's granularity (median step +
+                # grid), like the native loader.
+                _diffs = per_tf[tf].index.to_series().diff() \
+                    .dropna().dt.total_seconds() / 60.0
+                _mins = TF_MINUTES[tf]
+                if not 0.9 * _mins < float(_diffs.median()) \
+                        < 1.1 * _mins or (
+                        _mins <= 60 and (
+                            per_tf[tf].index.asi8
+                            % int(_mins * 60 * 1_000_000_000)
+                            != 0).any()) or (
+                        _mins == 240 and (
+                            (per_tf[tf].index.minute != 0).any()
+                            or (per_tf[tf].index.second != 0)
+                            .any())):
+                    raise _bad(
+                        f"symbol {tf}: bar spacing does not "
+                        f"prove {tf} granularity")
             for key, stamp in (("first", per_tf[tf].index[0]),
                                ("last", per_tf[tf].index[-1])):
                 claimed = info.get(key)
@@ -1260,7 +1351,7 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
                 if pd.isna(claimed_ts) or claimed_ts.tzinfo is None \
                         or claimed_ts.tz_convert("UTC") != stamp:
                     raise _bad(
-                        f"{canonical} {tf}: manifest {key} "
+                        f"symbol {tf}: manifest {key} "
                         f"!= member {key} bar {stamp}")
         for tf, frame in per_tf.items():
             info = bars_info[tf]
@@ -1269,7 +1360,7 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
                     .total_seconds() / 60.0
                 if span_min < (info["count"] - 1) * TF_MINUTES[tf]:
                     raise _bad(
-                        f"{canonical} {tf}: count/span arithmetic "
+                        f"symbol {tf}: count/span arithmetic "
                         f"impossible for {tf}")
         if per_tf:
             frames[canonical] = per_tf
@@ -1281,7 +1372,7 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
                 and n.endswith(".csv")
                 and n not in consumed]
     if unlisted:
-        raise _bad(f"unlisted member(s) {unlisted} not in manifest")
+        raise _bad("unlisted member(s) not in manifest")
     return frames, manifest
 
 

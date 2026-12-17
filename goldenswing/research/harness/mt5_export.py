@@ -48,16 +48,78 @@ _HOMOGLYPHS = str.maketrans({
 })
 _SECRET_TEXT_RE = re.compile(
     r"(?i)([\"']?(?:api[._\- ]?key|private[._\- ]?key|"
-    r"pass[._\- ]?word|access[._\- ]?token|auth[._\- ]?token|"
-    r"token|secret|password|passwd|authorization|bearer|"
-    r"credential)[\"']?\s*[:=]\s*|\bbearer\s+)\S+")
+    r"signing[._\- ]?key|access[._\- ]?key|ssh[._\- ]?key|"
+    r"master[._\- ]?key|pass[._\- ]?word|passphrase|"
+    r"access[._\- ]?token|auth[._\- ]?token|seed[._\- ]?phrase|"
+    r"token|secret|password|passwd|pwd|otp|jwt|mnemonic|"
+    r"authorization|bearer|credential)[\"']?"
+    r"(?:\s*[:=]\s*|\s+is\s+)|\bbearer\s+)\S+")
+_SECRET_SPACE_RE = re.compile(
+    r"(?i)\b(token|secret|password|passwd|passphrase|pwd|otp)"
+    r"\s+(\S+)")
+_TF_MINUTES = {"M1": 1, "M2": 2, "M3": 3, "M4": 4, "M5": 5,
+               "M6": 6, "M10": 10, "M12": 12, "M15": 15,
+               "M20": 20, "M30": 30, "H1": 60, "H2": 120,
+               "H3": 180, "H4": 240, "H6": 360, "H8": 480,
+               "H12": 720, "D1": 1440, "W1": 10080,
+               "MN1": 43200}
+# Gold-scale band: EURUSD-scale (1.08) and BTC-scale (65000)
+# prices are foreign instruments relabelled gold (data9c);
+# synthetic honest fixtures price gold at 100.
+_GOLD_PRICE_MIN, _GOLD_PRICE_MAX = 10.0, 20000.0
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a",
+                       "5": "s", "7": "t", "@": "a", "$": "s",
+                       "!": "i"})
+_SECRET_WORDS = {"token", "secret", "password", "passwd",
+                 "passphrase", "credential", "authorization",
+                 "bearer", "key", "pwd", "otp", "jwt", "mnemonic"}
+_SECRET_SHAPE_RE = re.compile(
+    r"(?i:-----BEGIN [A-Z ]*PRIVATE KEY-----)\s*\S+"
+    r"|\b(?:sk-|gh[pousr]_)[A-Za-z0-9_-]{8,}"
+    r"|\bgithub_pat_[A-Za-z0-9_]{8,}"
+    r"|\bAKIA[0-9A-Z]{12,}"
+    r"|\bxox[baprs]-[A-Za-z0-9-]{8,}"
+    r"|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+    r"|\b[0-9]{6,}:[A-Za-z0-9_-]{25,}\b")
+
+
+def _decode_encoded(text: str) -> str:
+    """Percent/entity-encoded spellings are the same text:
+    %74oken / &#116;oken / token%3D... (data9c)."""
+    text = re.sub(r"%([0-9a-fA-F]{2})",
+                  lambda m: chr(int(m.group(1), 16)), text)
+    text = re.sub(r"&#x([0-9a-fA-F]+);",
+                  lambda m: chr(int(m.group(1), 16)), text)
+    return re.sub(r"&#([0-9]+);",
+                  lambda m: chr(int(m.group(1))), text)
+
+
+def _fold_leet_tokens(text: str) -> str:
+    """Leet/diacritic secret words fold to their plain name
+    (t0ken/p@ssword/tökën); honest numbers/words untouched."""
+    def _sub(m):
+        token = m.group(0)
+        folded = token.translate(_LEET).casefold()
+        return folded if folded in _SECRET_WORDS else token
+    return re.sub(r"[A-Za-z0-9@$!]+", _sub, text)
+
 
 
 def _redact_secrets(text: str) -> str:
-    folded = unicodedata.normalize("NFKC", text)
+    folded = unicodedata.normalize("NFKD", _decode_encoded(text))
     folded = "".join(
         ch for ch in folded
-        if unicodedata.category(ch) not in ("Cf", "Cs"))
+        if unicodedata.category(ch) not in ("Cf", "Cs")
+        and not unicodedata.category(ch).startswith("M"))
+    folded = _fold_leet_tokens(folded.translate(_HOMOGLYPHS))
+    folded = _SECRET_SHAPE_RE.sub("<redacted>", folded)
+    folded = _SECRET_SPACE_RE.sub(
+        lambda m: f"{m.group(1)}=<redacted>"
+        if len(m.group(2)) >= 8 and (
+            any(c.isdigit() for c in m.group(2))
+            or (any(c.islower() for c in m.group(2))
+                and any(c.isupper() for c in m.group(2))))
+        else m.group(0), folded)
     return _SECRET_TEXT_RE.sub(
         lambda m: "Bearer <redacted>"
         if "=" not in m.group(0) and ":" not in m.group(0)
@@ -120,7 +182,8 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
     timestamps, negative/inf spread, and corrupt prices raise
     instead of entering the harness as measured data."""
     if not isinstance(timeframe, str) \
-            or not _TIMEFRAME_RE.match(timeframe):
+            or not _TIMEFRAME_RE.match(timeframe) \
+            or str.__str__(timeframe) not in _TF_MINUTES:
         raise ValueError(f"timeframe must be an exact token, got "
                          f"{timeframe!r}")
     if not isinstance(export_dir, (str, Path)):
@@ -215,7 +278,9 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
             os.close(fd)
     finally:
         os.close(dir_fd)
-    df = pd.read_csv(path, dtype={"time": str})
+    # The fd-pinned frame above is the only read: re-reading
+    # by path let a swapped member load foreign bars after
+    # validation (data9c TOCTOU).
     if df.empty:
         raise ValueError(f"{path.name}: no bars")
     # Full date+time instants only: a date-only stamp guessed
@@ -238,6 +303,18 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
         raise ValueError(f"{path.name}: duplicate timestamps")
     if not index.is_monotonic_increasing:
         raise ValueError(f"{path.name}: timestamps not increasing")
+    # Bars sit on the claimed timeframe grid: off-grid
+    # seconds and dense M1 bars in an H4 file are not the
+    # measured history the filename claims (data9c).
+    if (index.second != 0).any() \
+            or (index.microsecond != 0).any():
+        raise ValueError(f"{path.name}: bars off the time grid")
+    if len(index) > 1:
+        steps = np.diff(index.asi8) / 60_000_000_000
+        tf_minutes = _TF_MINUTES[timeframe]
+        if np.any(steps % tf_minutes != 0):
+            raise ValueError(
+                f"{path.name}: bar spacing is not {timeframe}")
     for col in ("open", "high", "low", "close", "volume",
                 "real_volume", "spread"):
         series = df[col]
@@ -248,9 +325,9 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
         if not np.all(np.isfinite(values)):
             raise ValueError(f"{path.name}: {col} not finite")
         if col in ("open", "high", "low", "close") \
-                and (np.any(values < 1e-4)
-                     or np.any(values > 1e7)):
-            # An epsilon price (1e-300) is not a gold quote.
+                and (np.any(values < _GOLD_PRICE_MIN)
+                     or np.any(values > _GOLD_PRICE_MAX)):
+            # Epsilon / foreign-scale prices are not gold.
             raise ValueError(f"{path.name}: {col} out of band")
         if col in ("volume", "real_volume", "spread") \
                 and np.any(values != np.round(values)):
@@ -352,9 +429,11 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
                     or not (0 <= entry_i <= exit_i < len(bars)) \
                     or direction not in (1, -1) \
                     or entry_ref is None \
-                    or not 1e-4 <= entry_ref <= 1e7 \
+                    or not _GOLD_PRICE_MIN <= entry_ref \
+                    <= _GOLD_PRICE_MAX \
                     or invalidation is None \
-                    or not 1e-4 <= invalidation <= 1e7 \
+                    or not _GOLD_PRICE_MIN <= invalidation \
+                    <= _GOLD_PRICE_MAX \
                     or r_gross is None or abs(r_gross) > 1e6 \
                     or (r_gross != 0 and abs(r_gross) < 1e-12) \
                     or not isinstance(playbook, str) \
@@ -402,7 +481,7 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
             # Read once: a flipping property must not validate
             # one reason and export another (data8c).
             exit_reason_raw = outcome.exit_reason
-            sample_id = f"{_canon_label(playbook)}-{entry_i}"
+            sample_id = f"{re.sub(r'[^a-z0-9]', '', _canon_label(playbook))}-{entry_i}"
             if sample_id in seen_ids:
                 skipped += 1
                 continue

@@ -23,6 +23,7 @@ forward-filled).
 from __future__ import annotations
 
 import datetime as _dt
+import html as _html
 import io
 import math
 import os
@@ -30,6 +31,7 @@ import re
 import stat
 import unicodedata
 from pathlib import Path
+from urllib.parse import unquote as _unquote
 
 import numpy as np
 import pandas as pd
@@ -175,7 +177,7 @@ _FLEX_LETTERS = {
 
 
 def _flex_key(key: str) -> str:
-    return r"[\s_-]*".join(
+    return r"(?:[\s_-]|%5f|%2d|%20)*".join(
         "".join(f"[{_FLEX_LETTERS.get(c, c)}]" for c in word)
         for word in key.split())
 
@@ -187,13 +189,15 @@ _SECRET_KEYS = (
     "credential", "passphrase", "passcode", "password", "passwd",
     "secret", "token", "cookie", "session", "bearer", "jwt",
     "auth")
-_SECRET_SEP = r"(?:\s*[:=]\s*|%3[da]|&#(?:61|58);|&equals;)"
+_SECRET_SEP = (r"(?:\s*[:=]\s*|%3[da]|%253[da]"
+               r"|&#(?:61|58);|&equals;)")
 _SECRET_TEXT_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_])"
     r"([\"']?(?:"
     + "|".join(_flex_key(k) for k in _SECRET_KEYS)
     + r")[\"']?" + _SECRET_SEP
-    + r"(?:basic|bearer|token)?\s*[\"']?)[^\s\"',}]+"
+    + r"(?:basic|bearer|token)?\s*)"
+    + r"(?:\"[^\"]*\"|'[^']*'|[\"']?[^\s\"',}]+)"
     r"|(?<![A-Za-z0-9_])(" + _flex_key("bearer")
     + r"(?:\s*[:=]\s*|\s+))[A-Za-z0-9._~+/=-]{4,}"
     r"|(-----BEGIN [A-Z ]*PRIVATE KEY-----\s*)\S+"
@@ -239,16 +243,29 @@ def safe_text(v, cap: int, *, allow_empty: bool = False,
     return redact_secrets(plain)
 
 
+def _decoded_name(plain: str) -> str:
+    """Percent/entity-decoded name (bounded rounds): "%6fpen",
+    "%256fpen" and "&#111;pen" are the column "open" wearing
+    an encoding, one identity with it (data9a)."""
+    for _ in range(3):
+        nxt = _unquote(_html.unescape(plain))
+        if nxt == plain:
+            break
+        plain = nxt
+    return plain
+
+
 def fold_key(name) -> str:
     """A record key's respelling fold: case/space/underscore/
     hyphen/confusable variants are ONE identity, so a shadow
     ``" confidence"`` beside ``confidence`` is a duplicate,
     never a second fact (intel8b)."""
     plain = plain_str(name) if isinstance(name, str) else ""
-    folded = unicodedata.normalize("NFKC", plain or "")
+    folded = unicodedata.normalize(
+        "NFKC", _decoded_name(plain or ""))
     folded = "".join(c for c in folded
                      if unicodedata.category(c)
-                     not in ("Cf", "Cs", "Mn", "Me"))
+                     not in ("Cf", "Cc", "Cs", "Mn", "Me"))
     folded = folded.strip().casefold().translate(_CONFUSABLES)
     # Leet respellings are one identity too: "c0nfidence" /
     # "conf1dence" beside "confidence" is a shadow duplicate,
@@ -646,6 +663,14 @@ def sound_bars(frame) -> pd.DataFrame:
             or len(set(plain_cols)) != len(plain_cols) \
             or any(c not in plain_cols for c in cols):
         return pd.DataFrame(columns=cols + ["volume"])
+    # Respelled twin beside a real column ("0pen", "%6fpen",
+    # "OPEN", Cyrillic-"оpen" at 9999): which print is the
+    # price is ambiguous — the whole read is absent, never
+    # first-wins (data9a; clean_bars already refused these,
+    # the shared gate did not).
+    folded = [fold_key(c).replace("i", "l") for c in plain_cols]
+    if len(set(folded)) != len(folded):
+        return pd.DataFrame(columns=cols + ["volume"])
     # Bool/str/object/complex OHLCV is corrupt, not a price:
     # to_numeric coerced True->1.0 and "5"->5.0, fabricating bars,
     # and math.isfinite(complex) crashed.  Only a plain numeric
@@ -853,12 +878,13 @@ _LEET = str.maketrans({
 
 def _fold_header(name) -> str:
     plain = plain_str(name) if isinstance(name, str) else ""
-    folded = unicodedata.normalize("NFKC", plain or "")
+    folded = unicodedata.normalize(
+        "NFKC", _decoded_name(plain or ""))
     folded = "".join(c for c in folded
                      if unicodedata.category(c)
-                     not in ("Cf", "Cs", "Mn", "Me"))
+                     not in ("Cf", "Cc", "Cs", "Mn", "Me"))
     return folded.strip().casefold().translate(
-        _CONFUSABLES).translate(_LEET)
+        _CONFUSABLES).translate(_LEET).replace("i", "l")
 
 
 def _check_csv_headers(df, need, path) -> None:

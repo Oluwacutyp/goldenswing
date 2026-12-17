@@ -43,29 +43,75 @@ _HOMOGLYPHS = str.maketrans({
     "ρ": "p", "τ": "t", "χ": "x",
 })
 _SECRET_COMPACT_RE = re.compile(
-    r"token|secret|password|passwd|apikey|privatekey|"
-    r"credential|authorization|bearer|session|cookie")
+    r"token|secret|password|passwd|passphrase|apikey|privatekey|"
+    r"credential|authorization|bearer|session|cookie|signingkey|"
+    r"accesskey|sshkey|masterkey|encryptionkey|seedphrase|"
+    r"mnemonic")
 _SECRET_TEXT_RE = re.compile(
     r"(?i)([\"']?(?:api[._\- ]?key|private[._\- ]?key|"
-    r"pass[._\- ]?word|access[._\- ]?token|auth[._\- ]?token|"
-    r"token|secret|password|passwd|authorization|bearer|"
-    r"credential)[\"']?\s*[:=]\s*|\bbearer\s+)"
+    r"signing[._\- ]?key|access[._\- ]?key|ssh[._\- ]?key|"
+    r"master[._\- ]?key|pass[._\- ]?word|passphrase|"
+    r"access[._\- ]?token|auth[._\- ]?token|seed[._\- ]?phrase|"
+    r"token|secret|password|passwd|pwd|otp|jwt|mnemonic|"
+    r"authorization|bearer|credential)[\"']?"
+    r"(?:\s*[:=]\s*|\s+is\s+)|\bbearer\s+)"
     r"\S+")
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a",
+                       "5": "s", "7": "t", "@": "a", "$": "s",
+                       "!": "i"})
+_SECRET_WORDS = {"token", "secret", "password", "passwd",
+                 "passphrase", "credential", "authorization",
+                 "bearer", "key", "pwd", "otp", "jwt", "mnemonic"}
+_SECRET_SHAPE_RE = re.compile(
+    r"(?i:-----BEGIN [A-Z ]*PRIVATE KEY-----)\s*\S+"
+    r"|\b(?:sk-|gh[pousr]_)[A-Za-z0-9_-]{8,}"
+    r"|\bgithub_pat_[A-Za-z0-9_]{8,}"
+    r"|\bAKIA[0-9A-Z]{12,}"
+    r"|\bxox[baprs]-[A-Za-z0-9-]{8,}"
+    r"|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+    r"|\b[0-9]{6,}:[A-Za-z0-9_-]{25,}\b")
+
+
+def _decode_encoded(text: str) -> str:
+    """Percent/entity-encoded spellings are the same text:
+    %74oken / &#116;oken / token%3D... (data9c)."""
+    text = re.sub(r"%([0-9a-fA-F]{2})",
+                  lambda m: chr(int(m.group(1), 16)), text)
+    text = re.sub(r"&#x([0-9a-fA-F]+);",
+                  lambda m: chr(int(m.group(1), 16)), text)
+    return re.sub(r"&#([0-9]+);",
+                  lambda m: chr(int(m.group(1))), text)
+
+
+def _fold_leet_tokens(text: str) -> str:
+    """Leet/diacritic secret words fold to their plain name
+    (t0ken/p@ssword/tökën); honest numbers/words untouched."""
+    def _sub(m):
+        token = m.group(0)
+        folded = token.translate(_LEET).casefold()
+        return folded if folded in _SECRET_WORDS else token
+    return re.sub(r"[A-Za-z0-9@$!]+", _sub, text)
+
 
 
 def _fold_secret_text(text: str) -> str:
-    folded = unicodedata.normalize("NFKC", text)
+    folded = unicodedata.normalize(
+        "NFKD", _decode_encoded(text))
     folded = "".join(
         ch for ch in folded
-        if unicodedata.category(ch) not in ("Cf", "Cs"))
-    return folded.translate(_HOMOGLYPHS)
+        if unicodedata.category(ch) not in ("Cf", "Cs")
+        and not unicodedata.category(ch).startswith("M"))
+    return _fold_leet_tokens(folded.translate(_HOMOGLYPHS))
 
 
 _SECRET_SPACE_RE = re.compile(
-    r"(?i)\b(token|secret|password|passwd)\s+(\S+)")
+    r"(?i)\b(token|secret|password|passwd|passphrase|pwd|otp)"
+    r"\s+(\S+)")
 
 
 def _redact_secrets(text: str) -> str:
+    text = _SECRET_SHAPE_RE.sub("<redacted>",
+                                _fold_secret_text(text))
     text = _SECRET_SPACE_RE.sub(
         lambda m: f"{m.group(1)}=<redacted>"
         if len(m.group(2)) >= 8 and (
@@ -81,9 +127,11 @@ def _redact_secrets(text: str) -> str:
 
 
 def _is_secret_key(canon: str) -> bool:
-    compact = re.sub(r"[^a-z0-9]", "", _fold_secret_text(canon)
-                     .casefold())
-    return bool(_SECRET_COMPACT_RE.search(compact))
+    folded = _fold_secret_text(canon).casefold()
+    compact = re.sub(r"[^a-z0-9]", "", folded)
+    parts = set(re.split(r"[^a-z0-9]+", folded))
+    return bool(_SECRET_COMPACT_RE.search(compact)) \
+        or bool(parts & {"pwd", "otp", "totp", "jwt"})
 _GOLD_SYMBOLS = {"XAUUSD", "XAUUSDM", "GOLD", "GC=F", "XAU"}
 _EPSILON = 1e-12
 
@@ -232,12 +280,18 @@ def _plain_int(v) -> int:
     return plain
 
 
-_SYMBOL_KEYS = {"symbol", "instrument", "ticker", "pair"}
+_SYMBOL_KEYS = {"symbol", "instrument", "ticker", "pair",
+                "asset", "symbol_name", "underlying",
+                "instrument_id", "ticker_symbol", "contract",
+                "market_symbol", "sym"}
 _DATE_KEYS = {"closed_ts", "opened_ts", "ts", "exit_ts",
               "close_time", "exit_time", "entry_time",
               "open_time", "timestamp", "date", "time",
               "closed_at", "opened_at", "entry_ts",
-              "close_ts", "open_ts"}
+              "close_ts", "open_ts", "exit_date", "entry_date",
+              "trade_date", "datetime", "close_dt", "open_dt",
+              "bar_time", "candle_time", "epoch", "unix_time",
+              "closed", "opened"}
 
 
 def _check_row_truth(row: dict) -> None:
@@ -271,15 +325,32 @@ def _check_row_truth(row: dict) -> None:
             ts = None
             if isinstance(raw, str) and raw.strip():
                 text = raw.strip()
-                try:
-                    ts = datetime.fromisoformat(
-                        text.replace("Z", "+00:00"))
-                except ValueError:
-                    if re.match(r"^[0-9]{4}[-/]", text):
-                        raise ValueError(
-                            f"trade row {key} {raw!r} is not "
-                            "a real instant") from None
-                    continue
+                if re.fullmatch(r"[0-9]{9,13}", text):
+                    # Epoch seconds/millis as a string is
+                    # still an instant claim (data9c).
+                    epoch = float(text)
+                    if epoch > 1e11:
+                        epoch /= 1000.0
+                    ts = datetime.fromtimestamp(
+                        epoch, tz=timezone.utc)
+                else:
+                    try:
+                        ts = datetime.fromisoformat(
+                            text.replace("Z", "+00:00"))
+                    except ValueError:
+                        years = [int(y) for y in re.findall(
+                            r"(?<![0-9])(?:19|20)[0-9]{2}"
+                            r"(?![0-9])", text)]
+                        if years and (max(years) > horizon.year
+                                      or min(years) < 1980):
+                            raise ValueError(
+                                f"trade row {key} {raw!r} is "
+                                "not history") from None
+                        if re.match(r"^[0-9]{4}[-/]", text):
+                            raise ValueError(
+                                f"trade row {key} {raw!r} is not "
+                                "a real instant") from None
+                        continue
             elif isinstance(raw, (int, float)) \
                     and not isinstance(raw, bool):
                 epoch = float(raw)
@@ -310,17 +381,38 @@ def _rows(trades) -> list[dict]:
         raise ValueError("too many trade rows to export")
     rows = []
     seen_ids: set = set()
+    seen_objects: set = set()
+    id_kinds = {"alert_id", "trade_id", "ticket", "order_id",
+                "position_id", "deal_id"}
     for t in items:
         if not isinstance(t, dict):
             raise ValueError(f"trade row must be a dict, got {t!r}")  # noqa: TRY004
+        if id(t) in seen_objects:
+            # One aliased row object counted twice is one
+            # trade forged into two (data9c).
+            raise ValueError("duplicate trade row object in export")
+        seen_objects.add(id(t))
         row = _plain_snapshot(t)
         _check_row_truth(row)
-        aid = row.get("alert_id")
-        if aid is not None:
+        direction = row.get("direction")
+        if direction is not None and not (
+                (isinstance(direction, int)
+                 and not isinstance(direction, bool)
+                 and direction in (1, -1))
+                or (isinstance(direction, str)
+                    and _canon_key(direction) in (
+                        "long", "short", "buy", "sell"))):
+            raise ValueError(
+                f"trade direction {direction!r} is not a side")
+        for raw_key, aid in row.items():
+            kind = _canon_key(raw_key).replace(" ", "_") \
+                .replace("-", "_")
+            if kind not in id_kinds or aid is None:
+                continue
             if isinstance(aid, bool) \
                     or not isinstance(aid, (str, int, float)):
-                raise ValueError(
-                    f"trade alert_id {aid!r} is not a scalar id")
+                raise ValueError(  # noqa: TRY004
+                    f"trade {kind} {aid!r} is not a scalar id")
             key = _canon_key(str(aid))
             try:
                 num = float(key)
@@ -328,10 +420,10 @@ def _rows(trades) -> list[dict]:
                     key = str(int(num))
             except ValueError:
                 pass
-            if key in seen_ids:
+            if (kind, key) in seen_ids:
                 raise ValueError(
-                    f"duplicate trade alert_id {aid!r} in export")
-            seen_ids.add(key)
+                    f"duplicate trade {kind} {aid!r} in export")
+            seen_ids.add((kind, key))
         rows.append(row)
     return rows
 
@@ -369,6 +461,10 @@ def summarize(trades: list[dict], *, period: str = "",
     rs = [_finite(t.get("r_net"), "r_net") for t in rows]
     pnls = [None if t.get("pnl") is None
             else _finite(t["pnl"], "pnl") for t in rows]
+    for r, pnl in zip(rs, pnls):
+        if pnl is not None and r * pnl < 0:
+            raise ValueError(
+                "trade r_net and pnl signs contradict")
     wins = [r for r in rs if r > 0]
     gross_win = sum(wins)
     gross_loss = abs(sum(r for r in rs if r <= 0))
@@ -517,11 +613,19 @@ def format_summary(summary: dict) -> str:
                              "total R > 0, zero drawdown")
         if pf == 0 and n_wins != 0:
             raise ValueError("PF 0 summary cannot have wins")
-        if pf != float("inf") and values["max_drawdown_r"] == 0:
+        if pf != float("inf") and values["max_drawdown_r"] == 0 \
+                and not (pf == 0 and total_r == 0):
             # A finite PF means a losing trade existed; the
             # equity curve necessarily drew down from its peak.
+            # PF 0 / total 0 / drawdown 0 is honest breakeven.
             raise ValueError(
                 "finite-PF summary cannot have zero drawdown")
+        if pnl_unknown == trades and values["total_pnl"] != 0:
+            raise ValueError(
+                "summary total_pnl claimed with every PnL unknown")
+        if pnl_unknown == 0 and total_r * values["total_pnl"] < 0:
+            raise ValueError(
+                "summary total_pnl sign contradicts total_r")
         # Drawdown cannot exceed gross loss, which PF + total
         # determine: GL = total/(PF-1) for PF != 1.
         if pf != float("inf") and pf != 1:
@@ -574,7 +678,11 @@ def write_report(trades: list[dict], path: str | Path, *,
     path = Path(str.__str__(path)) if isinstance(path, str) \
         else Path(path)
     if _is_secret_key(path.name) and (
-            "=" in path.name or ":" in path.name):
+            "=" in path.name or ":" in path.name
+            or re.search(
+                r"(?i)(token|secret|password|api[._-]?key)"
+                r"[-_.][A-Za-z0-9]{8,}",
+                _fold_secret_text(path.name))):
         raise ValueError("report filename carries a secret")
     _refuse_symlinked_ancestors(path)
     if path.is_symlink() or path.is_dir() or (
@@ -585,7 +693,12 @@ def write_report(trades: list[dict], path: str | Path, *,
             "regular file")
     summary = summarize(rows, period=period, d1_bars=d1_bars,
                         d1_stale=d1_stale)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ValueError(
+            f"report parent {path.parent} unusable: {exc}"
+        ) from exc
     _refuse_symlinked_ancestors(path)
     if path.is_symlink() or (path.exists() and (
             not path.is_file() or path.stat().st_nlink > 1)):

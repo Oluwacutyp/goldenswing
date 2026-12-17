@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import csv as _csv
 import datetime as _dt
+import html as _html
 import io
 import logging
 import os
@@ -23,6 +24,7 @@ import stat
 import tempfile
 import unicodedata
 from pathlib import Path
+from urllib.parse import unquote as _unquote
 
 import numpy as np
 import pandas as pd
@@ -59,6 +61,28 @@ _MAX_VOLUME = 1e15
 _EPOCH_FLOOR = pd.Timestamp("1980-01-01", tz="UTC")
 _TIME_CEIL = pd.Timestamp("2100-12-31", tz="UTC")
 _NUMERIC_STR = re.compile(r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$")
+# Full ASCII instant only: "now"/"today" read the wall clock,
+# "12:00" fabricated today, "2026-01-05" guessed midnight and
+# "+00:60" normalized to another offset (data9a).
+_INSTANT_STR = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}"
+    r"(:[0-9]{2}(\.[0-9]{1,9})?)?"
+    r"\s*(Z|(?P<off>[+-][0-9]{2}:?[0-9]{2}))?$")
+
+
+def _instant_text(v) -> bool:
+    if type(v) is not str or not v.isascii():
+        return False
+    m = _INSTANT_STR.match(v.strip())
+    if not m:
+        return False
+    off = m.group("off")
+    if off:
+        digits = off[1:].replace(":", "")
+        oh, om = int(digits[:2]), int(digits[2:])
+        if om > 59 or oh * 60 + om > 14 * 60:
+            return False
+    return True
 
 _HOMOGLYPHS = str.maketrans({
     "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
@@ -70,23 +94,44 @@ _HOMOGLYPHS = str.maketrans({
 })
 
 
+_LEET = str.maketrans({
+    "0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t",
+    "@": "a", "$": "s", "!": "i"})
+
+
 def _norm_name(name) -> str:
     """Respelled-name key: fullwidth/homoglyph/zero-width/
-    combining/separator/case variants of one name collide.
-    ``open`` vs ``open\u200b`` vs ``ｏｐｅｎ`` is one ambiguous
-    column, never two prints where the first silently wins."""
-    plain = str.__str__(name) if isinstance(name, str) else str(name)
+    combining/separator/case/leet/percent/entity variants of
+    one name collide, as do bytes/tuple dress of it.  ``open``
+    vs ``0pen`` vs ``%6fpen`` vs ``b"open"`` is one ambiguous
+    column, never two prints where the first silently wins
+    (data9a)."""
+    if isinstance(name, bytes):
+        plain = name.decode("utf-8", "replace")
+    elif isinstance(name, tuple) and len(name) == 1:
+        return _norm_name(name[0])
+    elif isinstance(name, str):
+        plain = str.__str__(name)
+    else:
+        plain = str(name)
+    for _ in range(3):
+        nxt = _unquote(_html.unescape(plain))
+        if nxt == plain:
+            break
+        plain = nxt
     s = unicodedata.normalize("NFKC", plain)
     s = "".join(c for c in s
-                if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
+                if unicodedata.category(c) not in ("Cf", "Cc", "Mn", "Me"))
     s = unicodedata.normalize("NFKD", s)
     s = "".join(c for c in s if not unicodedata.combining(c))
-    s = s.translate(_HOMOGLYPHS).casefold()
+    s = s.translate(_HOMOGLYPHS).casefold().translate(_LEET)
+    s = s.replace("i", "l")  # leet 1 is both i and l
     return re.sub(r"[\s_\-./]+", "", s)
 
 
 def _respelled_dup(columns) -> bool:
-    keys = [_norm_name(c) for c in columns if isinstance(c, str)]
+    keys = [_norm_name(c) for c in columns
+            if isinstance(c, (str, bytes, tuple))]
     return len(set(keys)) != len(keys)
 
 
@@ -176,10 +221,10 @@ def _strict_times(index) -> pd.DatetimeIndex:
             if type(v) in (pd.Timestamp, _dt.datetime) else None
         if tz is not None and not plain_tz(tz):
             masked.append(None)
-        elif type(v) in (pd.Timestamp, _dt.datetime, _dt.date) or (
-                type(v) is str and len(v) <= 64 and v.isascii()
-                and v.strip()
-                and not _NUMERIC_STR.match(v.strip())):
+        elif type(v) in (pd.Timestamp, _dt.datetime) \
+                or _instant_text(v):
+            # A bare date guessed midnight; a relative/partial
+            # string guessed the wall clock — both absent.
             masked.append(v)
         else:
             masked.append(None)
@@ -296,6 +341,16 @@ def _write_cache(df: pd.DataFrame, cache_path: Path) -> None:
         logger.warning("refusing to cache unproven frame %s",
                        cache_path)
         return
+    # Only the cleaned OHLCV snapshot lands on disk: a frame
+    # carrying a secret-shaped extra column, duplicate labels,
+    # huge/future/unsorted bars was written verbatim — leaking
+    # the extra column and poisoning the cache with tape the
+    # reader then refuses (data9a).  Uncleanable = no write.
+    df = clean_bars(df)
+    if not len(df):
+        logger.warning("refusing to cache unproven frame %s",
+                       cache_path)
+        return
     if cache_path.is_symlink() or _symlink_ancestor(cache_path) \
             or (cache_path.exists()
                 and not cache_path.is_file()):
@@ -394,8 +449,9 @@ def _read_cache_csv(cache_path: Path) -> pd.DataFrame:
     if len(header) > MAX_CSV_COLUMNS:
         raise ValueError(f"cache {cache_path}: too many columns")
     if _respelled_dup(header):
-        raise ValueError(
-            f"cache {cache_path}: duplicate columns {header}")
+        # Header names are untrusted bytes: a secret-shaped
+        # duplicated header must not ride the error into logs.
+        raise ValueError(f"cache {cache_path}: duplicate columns")
     return pd.read_csv(io.BytesIO(raw), index_col=0)
 
 
@@ -458,7 +514,7 @@ def clean_bars(df) -> pd.DataFrame:
     out = _drop_divergent_dupes(out)
     vol = out["volume"]
     out["volume"] = vol.where(vol.map(
-        lambda v: pd.notna(v) and abs(v) != float("inf") and v >= 0), 0.0)
+        lambda v: pd.notna(v) and 0 <= v <= _MAX_VOLUME), 0.0)
     return sound_bars(out)[OHLCV].copy(deep=True) \
         if len(out) else empty
 
@@ -641,10 +697,12 @@ def fetch_series_h1(symbol: str, cache_path: Path) -> pd.DataFrame | None:
     """Fetch one symbol's 2y hourly series; None on any failure (the RS
     feature degrades gracefully — a missing peer is data, not an
     error)."""
-    if type(symbol) is not str or not re.fullmatch(
-            r"[A-Za-z0-9][A-Za-z0-9=.\-^]*", symbol.strip()):
-        return None  # junk/traversal symbol is no peer
-    symbol = symbol.strip()
+    if type(symbol) is not str or len(symbol) > 32 \
+            or not re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9=.\-^]*", symbol):
+        # Padded/respelled symbol names a different fetch than
+        # the cache claims; junk/traversal is no peer (data9a).
+        return None
     try:
         import yfinance as yf
 
