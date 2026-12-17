@@ -172,7 +172,12 @@ def _bar_snapshot(o, h, l, c):
 
 
 def _valid_bar(o, h, l, c) -> bool:
-    return _bar_snapshot(o, h, l, c) is not None
+    vals = _bar_snapshot(o, h, l, c)
+    if vals is None:
+        return False
+    # Epsilon-range bar is not a candle (geo8c: a 4e-9-range
+    # bar confirmed a rejection on ratio arithmetic alone).
+    return vals[1] - vals[2] > max(vals) * 1e-6
 
 
 def _level_atr_snapshot(level, atr):
@@ -313,8 +318,12 @@ def choose_entry_type(setup_kind: str, validation: CandleValidation) -> EntryTyp
         compact = canon.replace("_", "")
         known_compact = {k.replace("_", "")
                          for k in patient_kinds | aggressive_kinds}
+        # Suffixed/prefixed known kinds are that kind
+        # attempted (geo8c: "sr_flip1"/"x_sr_flip" rested a
+        # limit through the strong-validation default).
         if canon in (patient_kinds | aggressive_kinds) \
                 or compact in known_compact \
+                or any(k in compact for k in known_compact) \
                 or not setup_kind.isascii():
             return EntryType.MARKET_ON_CONFIRM
     # default: strong validation -> limit, weak -> market.  Only a
@@ -472,6 +481,23 @@ SWING_N = 3
 ATR_N = 14
 #: FVG staleness cap (FVGTracker max_age_bars).
 FVG_MAX_AGE_BARS = 100
+# Frozen private copies (geo8c: mutated module constants
+# minted volume_spike/displacement confirmations).
+_DISPLACEMENT_BODY_ATR = DISPLACEMENT_BODY_ATR
+_VOLUME_SPIKE_MULT = VOLUME_SPIKE_MULT
+_VOLUME_LOOKBACK = VOLUME_LOOKBACK
+_VOLUME_MIN_PRIOR = VOLUME_MIN_PRIOR
+_SWEEP_RECLAIM_WINDOW = SWEEP_RECLAIM_WINDOW
+_SWING_N = SWING_N
+_FVG_MAX_AGE_BARS = FVG_MAX_AGE_BARS
+
+
+def _sound_bar_label(v) -> bool:
+    """Journalable bar label (geo8c: list/bool labels
+    confirmed and crashed label consumers downstream)."""
+    return type(v) in (int, str) or (
+        type(v) is float and math.isfinite(v)) or \
+        type(v).__name__ in ("Timestamp", "datetime", "date")
 
 
 @dataclass
@@ -507,17 +533,13 @@ class POIConfirmation:
         stored_idx = {}
         if isinstance(self.bar_indices, dict):
             for k, v in dict.items(self.bar_indices):
-                if type(k) is str and k in _SHAPE_PRIORITY and (
-                        type(v) in (int, str)
-                        or (type(v) is float
-                            and math.isfinite(v))
-                        or type(v).__name__ in
-                        ("Timestamp", "datetime", "date")):
+                if type(k) is str and k in _SHAPE_PRIORITY \
+                        and _sound_bar_label(v):
                     stored_idx[k] = v
         if self.confirmed is True \
                 and type(self.shape) is str \
                 and self.shape in _SHAPE_PRIORITY \
-                and self.bar_index is not None \
+                and _sound_bar_label(self.bar_index) \
                 and stored_shapes == []:
             # Bare construction (shape + label, no shapes list)
             # is the same assertion: record it consistently.
@@ -527,7 +549,9 @@ class POIConfirmation:
                 or type(self.shape) is not str \
                 or self.shape not in _SHAPE_PRIORITY \
                 or self.shape not in seen \
-                or self.bar_index is None:
+                or not _sound_bar_label(self.bar_index) \
+                or any(shape not in stored_idx
+                       for shape in seen):
             self.confirmed = False
             self.shape = "none"
             self.bar_index = None
@@ -833,13 +857,13 @@ def _lookback_hits(o, h, l, c, v, labels, frame_positions,
             else c[p] < poi_bottom
 
     # --- BOS / CHoCH via confirmed fractal swings ----------------
-    highs_sw, lows_sw = _confirmed_swings(h, l, up_to=n - 1, n=SWING_N)
+    highs_sw, lows_sw = _confirmed_swings(h, l, up_to=n - 1, n=_SWING_N)
     for j in sorted(frame_set):
         if not valid[j]:
             continue
         # Reference = latest swing confirmed strictly before bar j.
-        ref_h = [s for s in highs_sw if s[0] + SWING_N <= j - 1]
-        ref_l = [s for s in lows_sw if s[0] + SWING_N <= j - 1]
+        ref_h = [s for s in highs_sw if s[0] + _SWING_N <= j - 1]
+        ref_l = [s for s in lows_sw if s[0] + _SWING_N <= j - 1]
         if direction > 0:
             if ref_h and c[j] > ref_h[-1][1]:
                 downtrend = (len(ref_h) >= 2 and len(ref_l) >= 2
@@ -895,7 +919,7 @@ def _lookback_hits(o, h, l, c, v, labels, frame_positions,
                 if not lb_before or not lb_after:
                     continue
                 if lb_after[0][1] > lb_before[-1][1]:
-                    confirm_pos = lb_after[0][0] + SWING_N
+                    confirm_pos = lb_after[0][0] + _SWING_N
                     if confirm_pos in frame_set:
                         _record("hh_hl", confirm_pos)
                     break
@@ -909,7 +933,7 @@ def _lookback_hits(o, h, l, c, v, labels, frame_positions,
                 if not hb_before or not hb_after:
                     continue
                 if hb_after[0][1] < hb_before[-1][1]:
-                    confirm_pos = hb_after[0][0] + SWING_N
+                    confirm_pos = hb_after[0][0] + _SWING_N
                     if confirm_pos in frame_set:
                         _record("ll_lh", confirm_pos)
                     break
@@ -926,7 +950,7 @@ def _lookback_hits(o, h, l, c, v, labels, frame_positions,
                 continue
         atr_v = _atr14(h, l, c, j)
         if atr_v > 0 and abs(c[j] - o[j]) >= \
-                DISPLACEMENT_BODY_ATR * atr_v:
+                _DISPLACEMENT_BODY_ATR * atr_v:
             _record("displacement", j)
 
     # --- volume spike on a bar at the POI -------------------------
@@ -936,21 +960,26 @@ def _lookback_hits(o, h, l, c, v, labels, frame_positions,
                 continue
             if not np.isfinite(v[j]) or v[j] < 0:
                 continue
-            prior = np.asarray(v[max(0, j - VOLUME_LOOKBACK):j],
-                               dtype=float)
+            # Prior mean from possible bars only (geo8c:
+            # impossible bars with tiny volume minted a
+            # spike against honest volume).
+            prior = np.asarray(
+                [v[p] for p in range(
+                    max(0, j - _VOLUME_LOOKBACK), j)
+                 if valid[p]], dtype=float)
             prior = prior[np.isfinite(prior) & (prior >= 0)]
-            if len(prior) < VOLUME_MIN_PRIOR:
+            if len(prior) < _VOLUME_MIN_PRIOR:
                 continue
             mean = float(prior.mean())
             if math.isfinite(mean) and mean > 1e-9 \
-                    and v[j] >= VOLUME_SPIKE_MULT * mean:
+                    and v[j] >= _VOLUME_SPIKE_MULT * mean:
                 _record("volume_spike", j)
 
     # --- sweep of the POI edge + reclaim --------------------------
     for j in sorted(frame_set):
         if not valid[j]:
             continue
-        for i in range(max(0, j - SWEEP_RECLAIM_WINDOW), j):
+        for i in range(max(0, j - _SWEEP_RECLAIM_WINDOW), j):
             if not valid[i]:
                 continue
             if direction > 0:
@@ -979,7 +1008,7 @@ def _lookback_hits(o, h, l, c, v, labels, frame_positions,
         if not (z_top >= poi_bottom and z_bottom <= poi_top):
             continue  # gap must overlap the POI
         for j in sorted(frame_set):
-            if j <= k + 1 or j - (k + 1) > FVG_MAX_AGE_BARS:
+            if j <= k + 1 or j - (k + 1) > _FVG_MAX_AGE_BARS:
                 continue
             if not valid[j] or not overlap[j]:
                 continue
@@ -1012,8 +1041,17 @@ def _extract_arrays(df):
         # canonical columns are ambiguous (geo7c).
         actual: dict = {}
         for col in list(cols):
-            if isinstance(col, str):
-                canon = _canonical_kind(col)
+            text = col
+            if isinstance(col, (bytes, bytearray)):
+                try:
+                    text = bytes(col).decode("ascii")
+                except (ValueError, UnicodeDecodeError):
+                    text = None
+            if isinstance(text, str):
+                canon = _canonical_kind(text)
+                canon = {"o": "open", "h": "high", "l": "low",
+                         "c": "close", "vol": "volume",
+                         "v": "volume"}.get(canon, canon)
                 if canon in ("open", "high", "low", "close",
                              "volume"):
                     if canon in actual:
@@ -1073,9 +1111,11 @@ def confirm_at_poi(frame, direction: int, poi_bottom: float,
     if poi_bottom > poi_top:
         raise ValueError(
             f"inverted POI band: bottom {poi_bottom} > top {poi_top}")
-    if poi_top - poi_bottom <= max(1e-9, poi_bottom * 1e-6):
-        # Zero/epsilon-width band is not a zone (geo7c: a
-        # point band confirmed a rejection).
+    if poi_top - poi_bottom <= max(1e-9, poi_bottom * 1e-6) \
+            or poi_top > poi_bottom * 2.0:
+        # Zero/epsilon-width band is not a zone (geo7c), and
+        # neither is a band wider than the price itself
+        # (geo8c: 100-1e7 confirmed on trivial overlap).
         return POIConfirmation(False, "none", None,
                                "degenerate POI band",
                                shapes=[], bar_indices={})

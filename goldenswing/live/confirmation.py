@@ -140,9 +140,10 @@ def _strict_num(value) -> float | None:
         elif isinstance(value, Fraction):
             # geo7b: __float__ reads numerator/denominator
             # property claims; judge the stored pair.
-            out = float(Fraction(
-                object.__getattribute__(value, "_numerator"),
-                object.__getattribute__(value, "_denominator")))
+            pair = _fraction_pair(value)
+            if pair is None:
+                return None
+            out = float(Fraction(pair[0], pair[1]))
         else:
             return None
     except Exception:  # noqa: BLE001 - unreadable stored value
@@ -163,6 +164,51 @@ def _exact_direction(value) -> int | None:
     else:
         return None
     return stored if stored in (1, -1) else None
+
+def _fraction_pair(value):
+    """Stored Fraction pair, exact ints only (geo8b): a
+    mutated _numerator holding Fraction(3700)/True/Decimal
+    was judged as the CLAIM by the pair constructor — the
+    stored 3800 market-filled at 3700.  Type dress in the
+    private pair is corrupt, never a value."""
+    num = object.__getattribute__(value, "_numerator")
+    den = object.__getattribute__(value, "_denominator")
+    if isinstance(num, bool) or isinstance(den, bool) \
+            or not isinstance(num, int) \
+            or not isinstance(den, int):
+        return None
+    num, den = int.__int__(num), int.__int__(den)
+    return (num, den) if den > 0 else None
+
+
+def _decimal_exact(sign, digits, exponent):
+    """Exact Decimal rational, bounded (geo8b): a compact
+    Decimal('1e100000') amplified into a 332k-bit integer
+    in the chase path.  Magnitude beyond 1e30 (far outside
+    every price envelope) clamps to a sentinel preserving
+    sign/order vs envelope values; in-envelope dress —
+    however many digits — stays exact."""
+    if not digits or all(d == 0 for d in digits):
+        return Fraction(0)
+    adjusted = exponent + len(digits) - 1
+    if adjusted > 30:
+        return Fraction(-(10 ** 31) if sign else 10 ** 31)
+    if adjusted < -30:
+        return Fraction(-1, 10 ** 31) if sign \
+            else Fraction(1, 10 ** 31)
+    num = 0
+    for i in range(0, len(digits), 9):
+        chunk = digits[i:i + 9]
+        part = 0
+        for digit in chunk:
+            part = part * 10 + digit
+        num = num * 10 ** len(chunk) + part
+    if sign:
+        num = -num
+    if exponent >= 0:
+        return Fraction(num * 10 ** exponent)
+    return Fraction(num, 10 ** (-exponent))
+
 
 def _exact_frac(value) -> Fraction | None:
     """Exact stored rational (geo7b): Decimal/Fraction/
@@ -190,18 +236,11 @@ def _exact_frac(value) -> Fraction | None:
             sign, digits, exponent = Decimal.as_tuple(value)
             if not isinstance(exponent, int):
                 return None
-            num = 0
-            for digit in digits:
-                num = num * 10 + digit
-            if sign:
-                num = -num
-            if exponent >= 0:
-                return Fraction(num * 10 ** exponent)
-            return Fraction(num, 10 ** (-exponent))
+            return _decimal_exact(sign, digits, exponent)
         if isinstance(value, Fraction):
-            return Fraction(
-                object.__getattribute__(value, "_numerator"),
-                object.__getattribute__(value, "_denominator"))
+            pair = _fraction_pair(value)
+            return Fraction(pair[0], pair[1]) \
+                if pair is not None else None
     except Exception:  # noqa: BLE001 - unreadable stored value
         return None
     return None
@@ -345,9 +384,12 @@ def confirmation_gate_action(confirm_decision, *, direction: int,
     if cand_dir is not None and verdict_dir is not None \
             and cand_dir != verdict_dir:
         return "proceed", ""
-    if decision in CONFIRM_DEAD_DECISIONS:
+    # Canonical verdicts from the code (geo8b): rebound/
+    # emptied module sets dropped the do-not-chase gate.
+    if decision in ("stale", "mitigated", "missed", "invalid"):
         return "dead", "path.confirmation_dead"
-    if decision in CONFIRM_WAIT_DECISIONS:
+    if decision in ("wait_retracement", "wait_structure",
+                    "wait_fvg", "complex_pullback"):
         return "wait", "path.confirmation_wait"
     return "proceed", ""
 

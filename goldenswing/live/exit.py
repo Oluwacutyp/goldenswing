@@ -52,7 +52,27 @@ _ALIASES = {
     "tp": "tp3",
     "take_profit": "tp3",
     "invalid": "invalidation",
+    # Synonyms are the same exit (geo8c: "stop-loss" /
+    # "tp_hit" / "breakeven_stop" split the vocabulary, the
+    # last into "unknown" via the composite rule).
+    "stop_loss": "sl",
+    "stoploss": "sl",
+    "sl_hit": "sl",
+    "tp_hit": "tp3",
+    "target_hit": "tp3",
+    "takeprofit": "tp3",
+    "breakeven_stop": "sl_breakeven",
+    "stop_breakeven": "sl_breakeven",
+    "manual_close": "manual",
+    "owner_close": "manual",
+    "timeout_exit": "time_stop",
+    "time_exit": "time_stop",
+    "invalidation_hit": "invalidation",
 }
+# Frozen private copies (geo8c: mutating _ALIASES relabelled
+# a stop as a take-profit in the journal).
+_EXIT_REASONS = tuple(EXIT_REASONS)
+_ALIASES_FROZEN = dict(_ALIASES)
 
 
 #: Cyrillic/Greek lookalikes that imitate Latin reason text.
@@ -154,14 +174,14 @@ def normalize_exit_reason(reason: str) -> str:
     r = _canonical_reason(reason)
     if not r:
         return "unknown"
-    if r in EXIT_REASONS:
+    if r in _EXIT_REASONS:
         return r
-    if r in _ALIASES:
-        return _ALIASES[r]
+    if r in _ALIASES_FROZEN:
+        return _ALIASES_FROZEN[r]
     # Composite of known reasons ("sl/tp1", "sl sl") is
     # ambiguous, never a fresh journal vocabulary word.
     parts = r.split("_")
-    known = set(EXIT_REASONS) | set(_ALIASES)
+    known = set(_EXIT_REASONS) | set(_ALIASES_FROZEN)
     if len(parts) > 1 and sum(
             part in known for part in parts) >= 2:
         return "unknown"
@@ -213,6 +233,13 @@ def realized_r(partials, final_r: float) -> float:
     if partials is None:
         items = []
     else:
+        # Never truncate (geo8c: partial 10001 carrying the
+        # over-banking was silently dropped).
+        if isinstance(partials, (list, tuple)) and (
+                list.__len__(partials)
+                if isinstance(partials, list)
+                else tuple.__len__(partials)) > 10000:
+            raise ValueError("too many partials")
         items = _stored_seq(partials)
         if items is None:
             raise TypeError(f"partials is not a list: {partials!r}")
@@ -247,6 +274,24 @@ def realized_r(partials, final_r: float) -> float:
     out = total + max(0.0, 1.0 - total_frac) * final_r
     if not math.isfinite(out):
         raise ValueError("realized R not finite")
+    return out
+
+
+def _clean_narrative(narrative) -> list:
+    """Narrative items bounded/cleaned (geo8c: a 10000-char
+    string and 1e308 journaled verbatim)."""
+    from ..finite import _clean_str
+    out = []
+    for x in narrative[:200]:
+        if x is None or type(x) is bool:
+            out.append(x)
+        elif isinstance(x, str):
+            out.append(_clean_str(str.__str__(x)[:500]))
+        elif isinstance(x, (int, float)) \
+                or type(x) is Fraction:
+            num = _num(x)
+            if num is not None and abs(num) <= 1e12:
+                out.append(num)
     return out
 
 
@@ -288,16 +333,53 @@ def build_journal_entry(state_payload: dict, *, reason: str,
             and not 1e-4 <= exit_snap <= 1e7:
         exit_snap = None
     partials_snap = []
-    for part in (_stored_seq(partials)
-                 if partials is not None else []) or []:
-        if isinstance(part, dict):
-            partials_snap.append(dict(_stored_items(part)))
+    partials_corrupt = False
+    if partials is not None:
+        if isinstance(partials, (list, tuple)) and (
+                list.__len__(partials)
+                if isinstance(partials, list)
+                else tuple.__len__(partials)) > 10000:
+            partials_corrupt = True
+        stored_parts = _stored_seq(partials)
+        if stored_parts is None:
+            partials_corrupt = True
+            stored_parts = []
+        for part in stored_parts:
+            if isinstance(part, dict):
+                partials_snap.append(dict(_stored_items(part)))
+            else:
+                partials_corrupt = True
     if hasattr(state_payload, "payload"):
         raw_payload = state_payload.payload()
     else:
         raw_payload = state_payload
-    payload = dict(_stored_items(raw_payload)) \
-        if isinstance(raw_payload, dict) else {}
+    # Canonical payload keys (geo8c: a respelled "entry" key
+    # hid incoherent geometry; a respelled duplicate entry
+    # outvoted the coherent one).  Duplicate canonical known
+    # keys with differing values are a corrupt record.
+    _known_keys = {
+        "direction", "regime", "entry", "zone", "sweep",
+        "displacement", "confirm", "management", "opposing",
+        "entry_tier", "tp_adjustment", "atr_regime",
+        "atr_ratio", "late_confirm", "high_vol",
+        "complex_pullback", "narrative"}
+    payload: dict = {}
+    payload_corrupt = False
+    if isinstance(raw_payload, dict):
+        for k, v in _stored_items(raw_payload):
+            canon = _canonical_reason(k) \
+                if isinstance(k, str) else None
+            key = canon if canon in _known_keys else k
+            if key in payload:
+                try:
+                    same = payload[key] is v \
+                        or payload[key] == v
+                except Exception:  # noqa: BLE001
+                    same = False
+                if not same and canon in _known_keys:
+                    payload_corrupt = True
+                continue
+            payload[key] = v
 
     def _clean_value(v, depth=0):
         # Stored scalars only: sanitize_finite would journal a
@@ -314,9 +396,13 @@ def build_journal_entry(state_payload: dict, *, reason: str,
             return out if out is not None \
                 and abs(out) <= 1e12 else None
         if isinstance(v, dict):
-            return {str.__str__(k): _clean_value(val, depth + 1)
-                    for k, val in _stored_items(v, 64)
-                    if isinstance(k, str)}
+            out = {}
+            for k, val in _stored_items(v, 64):
+                if isinstance(k, str):
+                    out.setdefault(
+                        _canonical_reason(k) or str.__str__(k),
+                        _clean_value(val, depth + 1))
+            return out
         seq = _stored_seq(v, 200)
         if seq is not None:
             return [_clean_value(x, depth + 1) for x in seq]
@@ -338,13 +424,29 @@ def build_journal_entry(state_payload: dict, *, reason: str,
 
     clean_partials = []
     for fields in partials_snap:
-        if True:
-            frac, r = _num(fields.get("fraction")), \
-                _num(fields.get("r"))
-            if frac is not None and r is not None \
-                    and 0.0 <= frac <= 1.0 and abs(r) <= 1e6:
-                clean_partials.append(
-                    {"fraction": frac, "r": r})
+        canon_fields: dict = {}
+        for k, v in fields.items():
+            canon = _canonical_reason(k) \
+                if isinstance(k, str) else None
+            if canon in ("fraction", "r"):
+                if canon in canon_fields:
+                    partials_corrupt = True
+                canon_fields[canon] = v
+        frac = _num(canon_fields.get("fraction"))
+        r = _num(canon_fields.get("r"))
+        if frac is None or r is None \
+                or not 0.0 <= frac <= 1.0 or abs(r) > 1e6:
+            partials_corrupt = True
+        else:
+            clean_partials.append({"fraction": frac, "r": r})
+    if sum(part["fraction"] for part in clean_partials) \
+            > 1.0 + 1e-9:
+        partials_corrupt = True  # over-banked journal
+    if partials_corrupt:
+        clean_partials = []
+        realized_snap = None
+    if payload_corrupt:
+        realized_snap = None
     narrative = _stored_seq(payload.get("narrative")) or []
     atr_ratio = _num(payload["atr_ratio"]) \
         if "atr_ratio" in payload else 0.0
@@ -356,26 +458,61 @@ def build_journal_entry(state_payload: dict, *, reason: str,
     # win (geo7c: stop/target on the wrong side of entry
     # with realized +2.5R).
     entry_section = _section("entry")
-    if direction is not None and isinstance(
-            entry_section, dict):
-        def _field(*names):
-            for name in names:
-                v = entry_section.get(name)
-                if isinstance(v, (int, float)):
-                    return v
-            return None
-        entry_px = _field("price", "entry_price", "entry")
-        stop_px = _field("stop", "stop_loss", "sl",
-                         "invalidation")
-        target_px = _field("target", "tp", "tp1",
-                           "take_profit")
-        if entry_px is not None and (
-                (stop_px is not None
-                 and (entry_px - stop_px) * direction <= 0)
-                or (target_px is not None
-                    and (target_px - entry_px)
-                    * direction <= 0)):
+    raw_entry = payload.get("entry")
+    if isinstance(raw_entry, dict):
+        # Canonical entry fields (geo8c: respelled "stop"
+        # hid wrong-side geometry; string price / float
+        # direction skipped the check entirely).
+        _field_aliases = {
+            "price": "price", "entry_price": "price",
+            "entry": "price", "stop": "stop",
+            "stop_loss": "stop", "sl": "stop",
+            "invalidation": "stop", "target": "target",
+            "tp": "target", "tp1": "target",
+            "take_profit": "target"}
+        fields: dict = {}
+        geometry_corrupt = False
+        for k, v in _stored_items(raw_entry):
+            canon = _field_aliases.get(
+                _canonical_reason(k)
+                if isinstance(k, str) else "")
+            if canon is None:
+                continue
+            if canon in fields and fields[canon] is not v:
+                try:
+                    if fields[canon] != v:
+                        geometry_corrupt = True
+                except Exception:  # noqa: BLE001
+                    geometry_corrupt = True
+                continue
+            fields[canon] = v
+        entry_px = _num(fields.get("price"))
+        stop_px = _num(fields.get("stop"))
+        target_px = _num(fields.get("target"))
+        if any(name in fields and _num(fields[name]) is None
+               for name in fields):
+            geometry_corrupt = True
+        if "direction" in payload and direction is None:
+            geometry_corrupt = True
+        if geometry_corrupt:
             realized_snap = None
+        elif direction is not None and entry_px is not None:
+            if (stop_px is not None
+                    and (entry_px - stop_px) * direction <= 0) \
+                    or (target_px is not None
+                        and (target_px - entry_px)
+                        * direction <= 0):
+                realized_snap = None
+            elif not clean_partials \
+                    and exit_snap is not None \
+                    and realized_snap is not None:
+                # Exit-move sign vs claimed R (geo8c: exit
+                # below a long entry journaled +2.5R; banked
+                # partials exempt — they can carry the total).
+                move = (exit_snap - entry_px) * direction
+                if (move > 0 and realized_snap < 0) or \
+                        (move < 0 and realized_snap > 0):
+                    realized_snap = None
     return sanitize_finite({
         "kind": "narrative_exit",
         "exit_reason": reason_snap,
@@ -399,7 +536,5 @@ def build_journal_entry(state_payload: dict, *, reason: str,
         "late_confirm": _flag("late_confirm"),
         "high_vol": _flag("high_vol"),
         "complex_pullback": _flag("complex_pullback"),
-        "narrative": [x for x in narrative
-                      if type(x) in (str, int, float, bool)
-                      or x is None],
+        "narrative": _clean_narrative(narrative),
     })

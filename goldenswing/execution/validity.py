@@ -143,7 +143,16 @@ _MAX_DETAIL = 500
 _AGE_NAMES = frozenset({
     "age", "age_bars", "age_bar", "ages", "aging", "ttl",
     "expiry", "expire", "expires", "time_in_force",
-    "bars_resting", "resting_bars", "resting_age"})
+    "bars_resting", "resting_bars", "resting_age",
+    "holding_time", "wait_time", "duration", "lifetime"})
+# Clock tokens (geo8c): any producer name carrying one as a
+# whole token is the clock voice ("setup_age", "elapsed_bars",
+# "age1" argued with force as fresh producers); a name merely
+# containing the letters ("leverage") is not.
+_AGE_TOKENS = frozenset({
+    "age", "ages", "aged", "aging", "elapsed", "stale",
+    "staleness", "ttl", "expiry", "expire", "expires",
+    "lifetime", "timeout", "waited", "waiting"})
 
 
 def _fin(v):
@@ -167,9 +176,42 @@ def _fin(v):
             f = float.__float__(v)
         elif isinstance(v, int):
             f = float(int.__int__(v))  # 10**400 overflows
+        elif tv.__module__ == "numpy" and tv.__name__ in (
+                "int8", "int16", "int32", "int64",
+                "uint8", "uint16", "uint32", "uint64",
+                "float16", "float32"):
+            # Honest numpy scalars (geo8c: np.int64 direction
+            # abstained every producer and masked a breach).
+            f = float(v.item())
         else:
             return None
     except (OverflowError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _dress_num(v):
+    """Numeric dress (str/Decimal/Fraction) as a float, for
+    CONSERVATIVE restore reads only (geo8c): a dead/muted
+    record in dress ("-3" log-odds, "0.05" prior/weight) was
+    ignored and restored alive/full-voice.  Callers honor it
+    only in the dead/muted direction; dress arguing alive
+    stays junk (pinned: {"log_odds": "3"} restores 0.6)."""
+    f = _fin(v)
+    if f is not None:
+        return f
+    try:
+        if type(v) in (Decimal, Fraction):
+            f = float(v)
+        elif isinstance(v, str):
+            text = str.__str__(v).strip()
+            if text.endswith("%"):
+                f = float(text[:-1]) / 100.0
+            else:
+                f = float(text)
+        else:
+            return None
+    except (ValueError, OverflowError):
         return None
     return f if math.isfinite(f) else None
 
@@ -337,6 +379,9 @@ def _canonical_name(v) -> str:
     # producers; time never argues however it is named.
     if name in _AGE_NAMES:
         return "age"
+    tokens = [t.rstrip("0123456789") for t in name.split("_")]
+    if any(t in _AGE_TOKENS for t in tokens):
+        return "age"
     return name
 
 
@@ -389,10 +434,23 @@ def _dir(v):
 
 
 def _count(v):
-    """Exact non-negative count or None (1.9/True/"3" refuse)."""
-    if isinstance(v, bool) or not isinstance(v, int):
+    """Exact non-negative count or None (1.9/True/"3" refuse).
+
+    Integral floats and numpy integers are honest counts
+    (geo8c: touches=4.0 / bars_in_zone=5.0 abstained the
+    evidence arguing against the setup)."""
+    if isinstance(v, bool):
         return None
-    v = int.__int__(v)  # stored, never a lying __int__/__le__
+    if isinstance(v, int):
+        v = int.__int__(v)  # stored, never a lying __int__
+    elif type(v) is float and v.is_integer():
+        v = int(v)
+    elif type(v).__module__ == "numpy" and type(v).__name__ in (
+            "int8", "int16", "int32", "int64",
+            "uint8", "uint16", "uint32", "uint64"):
+        v = int(v.item())
+    else:
+        return None
     return v if 0 <= v <= 10 ** 9 else None
 
 
@@ -572,6 +630,10 @@ class EvidenceWeights:
                 # smaller (geo7c: first-wins let a claimed
                 # 4.0 outvote a stored 0.05); corrupt = plain.
                 fv = _fin(v)
+                if fv is None:
+                    dress = _dress_num(v)
+                    fv = dress if dress is not None \
+                        and dress <= 1.0 else None
                 cand = (0.0 if name == "age" else
                         max(_WEIGHT_MIN, min(_WEIGHT_MAX, fv))
                         if fv is not None else 1.0)
@@ -601,6 +663,10 @@ class EvidenceWeights:
         for k, v in _stored_items(stored):
             if _weight_key(k) == name:
                 fv = _fin(v)
+                if fv is None:
+                    dress = _dress_num(v)
+                    fv = dress if dress is not None \
+                        and dress <= 1.0 else None
                 cands.append(
                     max(_WEIGHT_MIN, min(_WEIGHT_MAX, fv))
                     if fv is not None else 1.0)
@@ -732,6 +798,10 @@ class EvidenceWeights:
                 if name is None:
                     continue
                 fv = _fin(v)
+                if fv is None:
+                    dress = _dress_num(v)
+                    fv = dress if dress is not None and dress <= \
+                        _DEFAULT_WEIGHTS.get(name, 1.0) else None
                 # Corrupt voice = its default candidate: it
                 # cannot be outvoted by a duplicate 4.0.
                 cand = (0.0 if name == "age" else
@@ -875,8 +945,15 @@ class ValidityState:
             return cls(prior=0.05, log_odds=-_LOG_ODDS_MAX)
         if record is None:
             return cls()
-        priors = [_prior(v) for v in
-                  _canonical_values(record, "prior")]
+        priors = []
+        for v in _canonical_values(record, "prior"):
+            dress = _dress_num(v)
+            if _fin(v) is not None:
+                priors.append(_prior(v))
+            elif dress is not None and dress < 0.6:
+                # Dead-side dress prior honored (geo8c);
+                # alive-side dress stays the plain prior.
+                priors.append(_prior(dress))
         # Huge exact ints saturate at the cap (geo7c:
         # -10**400 overflowed _fin to None and the dead
         # record restored at the alive prior).
@@ -887,6 +964,10 @@ class ValidityState:
                     and not isinstance(v, bool):
                 fv = (_LOG_ODDS_MAX if int.__int__(v) > 0
                       else -_LOG_ODDS_MAX)
+            if fv is None:
+                dress = _dress_num(v)
+                if dress is not None and dress < 0:
+                    fv = dress  # dead-side dress only (geo8c)
             if fv is not None:
                 log_odds.append(fv)
         bars = [_count(v) for v in
@@ -910,27 +991,30 @@ class ValidityState:
             if type(v) in (int, float) and v == 0:
                 return True
             if isinstance(v, str) and _canonical_name(v) in (
-                    "false", "no", "dead"):
+                    "false", "no", "dead", "off", "killed",
+                    "inactive", "closed", "0"):
+                return True
+            dress = _dress_num(v)
+            if dress is not None and dress == 0 \
+                    and _fin(v) is None:
                 return True
             return type(v).__module__ == "numpy" \
-                and type(v).__name__ == "bool_" and not v
+                and ((type(v).__name__ == "bool_" and not v)
+                     or (type(v).__name__ in (
+                         "int8", "int16", "int32", "int64")
+                         and v.item() == 0))
         if any(_dead_marker(v) for v in
                _canonical_values(record, "alive")):
             caps.append(_logit(_KILL_CONVICTION) - 0.01)
         for raw in _canonical_values(record, "conviction"):
-            conv = _fin(raw)
-            if conv is None and type(raw) in (Decimal, Fraction):
-                try:
-                    conv = float(raw)
-                except Exception:  # noqa: BLE001
-                    conv = None
-            if conv is None and isinstance(raw, str):
-                try:
-                    conv = float(str.__str__(raw).strip())
-                except ValueError:
-                    conv = None
-            if conv is not None and math.isfinite(conv) \
-                    and 0.0 <= conv <= 1.0:
+            conv = _dress_num(raw)
+            if conv is not None and not 0.0 <= conv <= 1.0:
+                # Out-of-contract conviction (5, -0.5, "5%"
+                # already scaled) is a corrupt/dead record,
+                # never the alive prior (geo8c).
+                caps.append(_logit(_KILL_CONVICTION) - 0.01)
+                conv = None
+            if conv is not None:
                 # Exact recorded conviction caps (geo7c:
                 # the +0.001 tolerance resurrected a
                 # recorded 0.349 below the kill floor;
@@ -975,8 +1059,13 @@ def _sound_movers(movers) -> list:
         if contrib is None or value is None:
             continue
         weight = _fin(m.get("weight"))
+        name = _canonical_name(m.get("name"))
+        if name == "age":
+            # Clock mover journals no argument (geo8c: a
+            # forged age mover at -44 was the kill detail).
+            value, weight, contrib = 0.0, 0.0, 0.0
         out.append({
-            "name": _canonical_name(m.get("name")),
+            "name": name,
             "value": max(-1.0, min(1.0, value)),
             "weight": (max(0.0, min(4.0, weight))
                        if weight is not None else 0.0),
@@ -1295,8 +1384,25 @@ def _ctx_snapshot(ctx: dict) -> dict:
             for k, v in _stored_items(ctx, 10000)}
 
 
+def _registry() -> tuple:
+    """Shipped producers always gather (geo8c: clearing the
+    public registry removed the breach producer and a
+    breached setup argued support); registered extras join
+    them, identity-deduped.  Removing an extra from
+    ``_PRODUCERS`` still unregisters it."""
+    out = list(_SHIPPED_PRODUCERS)
+    try:
+        extras = list(_PRODUCERS)
+    except Exception:  # noqa: BLE001 — forged registry
+        extras = []
+    for fn in extras:
+        if callable(fn) and not any(fn is k for k in out):
+            out.append(fn)
+    return tuple(out)
+
+
 def producers() -> list:
-    return list(_PRODUCERS)
+    return list(_registry())
 
 
 _CTX_KEYS = frozenset({
@@ -1307,6 +1413,47 @@ _CTX_KEYS = frozenset({
     "hour_utc", "atr_ratio", "recent_move_atr"})
 _FRAME_COLS = frozenset(
     {"open", "high", "low", "close", "volume", "hour"})
+
+
+_CLOCK_ALIASES = {
+    "1H": "H1", "60M": "H1", "4H": "H4", "240M": "H4",
+    "1D": "D1", "D": "D1", "1440M": "D1", "15M": "M15",
+    "5M": "M5", "1M": "M1", "30M": "M30"}
+_COL_ALIASES = {
+    "o": "open", "h": "high", "l": "low", "c": "close",
+    "vol": "volume", "v": "volume",
+    "closing_price": "close", "opening_price": "open"}
+
+
+def _key_text(k):
+    """Key as text: bytes keys spell the key they carry
+    (geo8c: b"price" breached while producers abstained)."""
+    if isinstance(k, str):
+        return k
+    if isinstance(k, (bytes, bytearray)):
+        try:
+            return bytes(k).decode("ascii")
+        except (ValueError, UnicodeDecodeError):
+            return None
+    return None
+
+
+def _clock_name(k):
+    """Canonical clock: "1h"/"H 1"/"60m" are H1 (geo8c: the
+    breach close sat on an aliased clock and read absent)."""
+    text = _key_text(k)
+    if text is None:
+        return None
+    name = _canonical_name(text).upper().replace("_", "")
+    return _CLOCK_ALIASES.get(name, name)
+
+
+def _col_name(k):
+    text = _key_text(k)
+    if text is None:
+        return None
+    name = _canonical_name(text)
+    return _COL_ALIASES.get(name, name)
 
 
 def _canonical_ctx(ctx):
@@ -1331,9 +1478,10 @@ def _canonical_ctx(ctx):
         store[key] = value
 
     for k, v in _stored_items(ctx, 10000):
-        if isinstance(k, str) \
-                and _canonical_name(k) in _CTX_KEYS:
-            _put(out, _canonical_name(k), v)
+        text = _key_text(k)
+        if text is not None \
+                and _canonical_name(text) in _CTX_KEYS:
+            _put(out, _canonical_name(text), v)
         else:
             _put(out, k, v)
     frames = out.get("frames")
@@ -1341,15 +1489,15 @@ def _canonical_ctx(ctx):
         canon_frames: dict = {}
         ambiguous_clocks = set()
         for k, v in _stored_items(frames, 64):
-            if not isinstance(k, str):
+            clock = _clock_name(k)
+            if clock is None:
                 continue
-            clock = _canonical_name(k).upper()
             if isinstance(v, dict):
                 frame: dict = {}
                 for fk, fv in _stored_items(v, 64):
-                    if isinstance(fk, str) and \
-                            _canonical_name(fk) in _FRAME_COLS:
-                        _put(frame, _canonical_name(fk), fv)
+                    col = _col_name(fk)
+                    if col in _FRAME_COLS:
+                        _put(frame, col, fv)
                     else:
                         _put(frame, fk, fv)
                 v = frame
@@ -1371,28 +1519,70 @@ def _geometry_kill(ctx):
     producers outvote (geo7c: invalidation on the profit
     side + target on the loss side argued support)."""
     d = _dir(ctx.get("direction"))
-    level = _pos(ctx.get("level"))
-    if d is None or level is None:
+    if d is None:
         return None
+    level = _pos(ctx.get("level"))
     inv = _pos(ctx.get("invalidation"))
-    if inv is not None and (level - inv) * d <= 0:
-        return "invalidation not on the loss side of level"
     target = _pos(ctx.get("target"))
-    if target is not None and (target - level) * d <= 0:
+    if level is None:
+        # Invalidation beyond target is incoherent with or
+        # without a level (geo8c: no level abstained it).
+        if inv is not None and target is not None \
+                and (target - inv) * d <= 0:
+            return "invalidation beyond target"
+        return None
+    # Epsilon distances are degenerate geometry (geo8c: an
+    # invalidation a hair under level / target a hair over
+    # it argued support through rescore).
+    eps = level * 1e-6
+    if inv is not None and (level - inv) * d <= eps:
+        return "invalidation not on the loss side of level"
+    if target is not None and (target - level) * d <= eps:
         return "target not on the profit side of level"
+    if _zone_corrupt(ctx.get("zone")):
+        return "zone bounds duplicate or ambiguous"
     bottom, top = _zone_bounds(ctx.get("zone"))
     if bottom is not None and top is not None \
-            and bottom >= top:
+            and top - bottom <= bottom * 1e-6:
         return "zone inverted or zero-width"
     return None
 
 
+def _zone_corrupt(zone) -> bool:
+    """Duplicate canonical zone bounds with differing values
+    (geo8c: a respelled second bottom masked the far edge)."""
+    if not isinstance(zone, dict):
+        return False
+    seen: dict = {}
+    for k, v in _stored_items(zone, 16):
+        text = _key_text(k)
+        if text is None:
+            continue
+        name = {"low": "bottom", "high": "top"}.get(
+            _canonical_name(text), _canonical_name(text))
+        if name in ("bottom", "top"):
+            if name in seen and seen[name] is not v:
+                try:
+                    if seen[name] != v:
+                        return True
+                except Exception:  # noqa: BLE001
+                    return True
+            seen[name] = v
+    return False
+
+
 def _zone_bounds(zone):
     if isinstance(zone, dict):
+        if _zone_corrupt(zone):
+            return None, None
         vals = {}
         for k, v in _stored_items(zone, 16):
-            if isinstance(k, str):
-                vals[_canonical_name(k)] = v
+            text = _key_text(k)
+            if text is not None:
+                name = {"low": "bottom", "high": "top"}.get(
+                    _canonical_name(text),
+                    _canonical_name(text))
+                vals[name] = v
         return _pos(vals.get("bottom")), _pos(vals.get("top"))
     stored = _stored_seq(zone, 4)
     if stored is not None and len(stored) == 2:
@@ -1437,10 +1627,7 @@ def gather_evidence(ctx: dict) -> list:
                       for e in _evidence_items(ctx.get("extra"))
                       if isinstance(e, Evidence)]
     out: list = []
-    try:
-        registry = tuple(_PRODUCERS)
-    except Exception:  # noqa: BLE001 — forged registry
-        registry = ()
+    registry = _registry()
     for fn in registry:
         try:
             ev = fn(_ctx_snapshot(ctx))
@@ -1510,9 +1697,8 @@ def _frame_arrays(frame):
         return None
     canon: dict = {}
     for k, v in _stored_items(frame, 64):
-        if isinstance(k, str) \
-                and _canonical_name(k) in _FRAME_COLS:
-            name = _canonical_name(k)
+        name = _col_name(k)
+        if name in _FRAME_COLS:
             if name in canon and canon[name] is not v:
                 return None  # duplicate column: ambiguous
             canon[name] = v
@@ -1557,9 +1743,9 @@ def _frames(ctx: dict) -> dict:
     out: dict = {}
     ambiguous = set()
     for k, v in _stored_items(f, 64):
-        if not isinstance(k, str):
+        name = _clock_name(k)
+        if name is None:
             continue
-        name = _canonical_name(k).upper()
         if name in out:
             ambiguous.add(name)
         out[name] = v
@@ -1571,7 +1757,7 @@ def _frames(ctx: dict) -> dict:
 def _entry_tf(ctx: dict) -> str:
     tf = ctx.get("entry_tf")
     if type(tf) is str and tf.strip():
-        return _canonical_name(tf).upper()
+        return _clock_name(tf) or "H1"
     return "H1"
 
 
@@ -1602,8 +1788,7 @@ def _entry_last_close(ctx: dict):
         return None
     raw = None
     for k, v in _stored_items(frame, 64):
-        if isinstance(k, str) \
-                and _canonical_name(k) == "close":
+        if _col_name(k) == "close":
             if raw is not None and raw is not v:
                 return None
             raw = v
@@ -2127,3 +2312,7 @@ def _age(ctx: dict):
         return None
     return Evidence("age", 0.0,
                     f"{age} bars resting (evidence only)")
+
+
+#: Shipped producers, frozen at import (geo8c registry).
+_SHIPPED_PRODUCERS = tuple(_PRODUCERS)

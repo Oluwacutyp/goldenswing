@@ -683,9 +683,10 @@ def _chase_num(value) -> float | None:
             # claiming numerator 3700 market-filled at the
             # claim.  The stored _numerator/_denominator are
             # the value; judge those.
-            out = float(Fraction(
-                object.__getattribute__(value, "_numerator"),
-                object.__getattribute__(value, "_denominator")))
+            pair = _fraction_pair(value)
+            if pair is None:
+                return None
+            out = float(Fraction(pair[0], pair[1]))
         else:
             import numpy as np
 
@@ -699,6 +700,51 @@ def _chase_num(value) -> float | None:
     except Exception:  # noqa: BLE001 - unreadable stored value
         return None
     return out if math.isfinite(out) else None
+
+
+def _fraction_pair(value):
+    """Stored Fraction pair, exact ints only (geo8b): a
+    mutated _numerator holding Fraction(3700)/True/Decimal
+    was judged as the CLAIM by the pair constructor — the
+    stored 3800 market-filled at 3700.  Type dress in the
+    private pair is corrupt, never a value."""
+    num = object.__getattribute__(value, "_numerator")
+    den = object.__getattribute__(value, "_denominator")
+    if isinstance(num, bool) or isinstance(den, bool) \
+            or not isinstance(num, int) \
+            or not isinstance(den, int):
+        return None
+    num, den = int.__int__(num), int.__int__(den)
+    return (num, den) if den > 0 else None
+
+
+def _decimal_exact(sign, digits, exponent):
+    """Exact Decimal rational, bounded (geo8b): a compact
+    Decimal('1e100000') amplified into a 332k-bit integer
+    in the chase path.  Magnitude beyond 1e30 (far outside
+    every price envelope) clamps to a sentinel preserving
+    sign/order vs envelope values; in-envelope dress —
+    however many digits — stays exact."""
+    if not digits or all(d == 0 for d in digits):
+        return Fraction(0)
+    adjusted = exponent + len(digits) - 1
+    if adjusted > 30:
+        return Fraction(-(10 ** 31) if sign else 10 ** 31)
+    if adjusted < -30:
+        return Fraction(-1, 10 ** 31) if sign \
+            else Fraction(1, 10 ** 31)
+    num = 0
+    for i in range(0, len(digits), 9):
+        chunk = digits[i:i + 9]
+        part = 0
+        for digit in chunk:
+            part = part * 10 + digit
+        num = num * 10 ** len(chunk) + part
+    if sign:
+        num = -num
+    if exponent >= 0:
+        return Fraction(num * 10 ** exponent)
+    return Fraction(num, 10 ** (-exponent))
 
 
 def _chase_exact(value) -> Fraction | None:
@@ -718,19 +764,12 @@ def _chase_exact(value) -> Fraction | None:
         if isinstance(value, Decimal):
             sign, digits, exponent = Decimal.as_tuple(value)
             if not isinstance(exponent, int):
-                return None  # NaN / inf dress
-            num = 0
-            for digit in digits:
-                num = num * 10 + digit
-            if sign:
-                num = -num
-            if exponent >= 0:
-                return Fraction(num * 10 ** exponent)
-            return Fraction(num, 10 ** (-exponent))
+                return None
+            return _decimal_exact(sign, digits, exponent)
         if isinstance(value, Fraction):
-            return Fraction(
-                object.__getattribute__(value, "_numerator"),
-                object.__getattribute__(value, "_denominator"))
+            pair = _fraction_pair(value)
+            return Fraction(pair[0], pair[1]) \
+                if pair is not None else None
         import numpy as np
 
         if isinstance(value, np.floating):
@@ -1087,28 +1126,65 @@ def select_order_type(*, direction: int, price: float,
             # stored 50 claiming 90, bypassed the downgrade
             # and marketed at the thick level.
             urgency_v = _chase_num(urgency)
+            urgency_e = _chase_exact(urgency)
             profile_s = _stored_dict(profile)
-            poc_v = _chase_num(profile_s.get("poc")) \
+            poc_raw = profile_s.get("poc") \
                 if profile_s is not None else None
-            if intent_family != "market" \
-                    and urgency_v is not None \
-                    and 0.0 < urgency_v < 70.0 \
-                    and poc_v is not None and poc_v > 0:
-                tol_px = tol
-                from ..live.volume_profile import near_level
-
+            # Exact urgency (geo8b): a hair under 70 in dress
+            # rounded onto 70 in float and skipped the
+            # downgrade; ==70 honest market stands.
+            urgency_low = urgency_v is not None and (
+                0 < urgency_e < 70 if urgency_e is not None
+                else 0.0 < urgency_v < 70.0)
+            if intent_family != "market" and urgency_low \
+                    and profile_s is not None:
+                # Container dress (geo8b): near nodes in a
+                # generator/set/array, or a container dying
+                # mid-iteration, vanished the downgrade.
+                # Bounded consumption; corrupt/truncated
+                # evidence cannot prove not-thick -> limit.
                 raw_nodes = profile_s.get("high_vol_nodes")
-                if isinstance(raw_nodes, list):
-                    raw_nodes = list(list.__iter__(raw_nodes))
+                nodes_raw: list = []
+                nodes_corrupt = False
+                if raw_nodes is None:
+                    nodes_raw = []
+                elif isinstance(raw_nodes, list):
+                    nodes_raw = list(list.__iter__(raw_nodes))
                 elif isinstance(raw_nodes, tuple):
-                    raw_nodes = list(tuple.__iter__(raw_nodes))
+                    nodes_raw = list(tuple.__iter__(raw_nodes))
+                elif isinstance(raw_nodes, (str, bytes, dict)):
+                    nodes_corrupt = True
                 else:
-                    raw_nodes = []
-                nodes = [n for n in (_chase_num(v)
-                                     for v in raw_nodes)
-                         if n is not None and n > 0]
-                if near_level(price, [poc_v] + nodes,
-                              tolerance=tol_px):
+                    try:
+                        import itertools
+
+                        nodes_raw = list(itertools.islice(
+                            iter(raw_nodes), 10001))
+                        nodes_corrupt = len(nodes_raw) > 10000
+                    except Exception:  # noqa: BLE001 - dying
+                        nodes_corrupt = True
+                levels_raw = ([poc_raw] if poc_raw is not None
+                              else []) + nodes_raw[:10000]
+                # A present-but-corrupt POC/node is unproven
+                # thickness; a missing POC invents nothing
+                # (geo7 pin).
+                corrupt_level = nodes_corrupt or any(
+                    _chase_num(v) is None or _chase_num(v) <= 0
+                    for v in levels_raw)
+                # Exact thickness (geo8b): POC/node a hair
+                # beyond tol is not thick; ==tol is.
+                thick = corrupt_level
+                if not thick:
+                    for v in levels_raw:
+                        v_e, v_v = _chase_exact(v), _chase_num(v)
+                        if v_e is not None \
+                                and price_e is not None:
+                            thick = abs(price_e - v_e) <= tol_e
+                        else:
+                            thick = abs(price - v_v) <= tol
+                        if thick:
+                            break
+                if thick:
                     return ("limit", float(entry_ref),
                             f"thick level: price {price:.2f} near POC / "
                             f"high-volume node, urgency {urgency_v:.0f} "

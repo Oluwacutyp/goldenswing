@@ -52,6 +52,11 @@ from collections import deque
 from dataclasses import dataclass, field
 from fractions import Fraction
 
+# Geo8: the constants below are exported for readers, but
+# judgment reads the invariant LITERALS, never these mutable
+# globals — a generator/dict-get callback fired by validation
+# rebound R_FLOOR mid-read and declared a 0.5R TP1.  Same
+# shape in geometry_floor / friction_gate.
 #: The R floor, in net risk multiples on the actual fill.
 #: Conservative fallback — the hot-scalp planner standard
 #: (``live/hot_scalp.py`` ``min_planned_net_rr``).  Paul's /
@@ -151,7 +156,7 @@ def _stored_str(value) -> str | None:
 def _price(value) -> float | None:
     out = _num(value)
     return out if out is not None \
-        and _PRICE_MIN <= out <= _PRICE_MAX else None
+        and 1e-4 <= out <= 1e7 else None
 
 
 def _direction(value) -> int:
@@ -191,7 +196,7 @@ def _stored_iter(values):
     return None
 
 
-def _bounded_seq(values, cap=_MAX_LEVELS):
+def _bounded_seq(values, cap=64):
     """At most ``cap + 1`` items of an iterable, or None when
     the container is corrupt / hostile / over the cap.  A
     scalar is one item; None is [].  Never drains unbounded."""
@@ -280,7 +285,7 @@ def _snapshot_value(value, registry=None):
                 items = list(dict.items(v))
             except Exception:  # noqa: BLE001 - hostile dict
                 return _JUNK
-            if len(items) > _MAX_LEVELS or any(
+            if len(items) > 64 or any(
                     type(k) is not str for k, _ in items):
                 return _JUNK
             out = {}
@@ -292,8 +297,8 @@ def _snapshot_value(value, registry=None):
             return out
         it = _stored_iter(v)
         if it is not None:
-            seq = list(itertools.islice(it, _MAX_LEVELS + 1))
-            if len(seq) > _MAX_LEVELS:
+            seq = list(itertools.islice(it, 64 + 1))
+            if len(seq) > 64:
                 return _JUNK
             out = [None] * len(seq)
             for i, item in enumerate(seq):
@@ -344,6 +349,39 @@ def _snapshot_values(values, registry=None):
 def _resolve_roots(roots):
     return [root[0] if root[0] is not None else copied
             for root, copied in roots]
+
+
+def _machinery_snapshot():
+    """Identity snapshot of the judging machinery (geo8).
+
+    A callback fired by validation (generator ``__next__``,
+    hostile dict ``get``) that replaces a helper function or
+    the result class mid-judgment must not mint the verdict:
+    gates snapshot machinery identity at entry and fail
+    closed when it changed under them.  The checker closure
+    captures the snapshot and the module dict, so replacing
+    this function itself mid-judgment changes nothing."""
+    names = (
+        "_num", "_stored_str", "_price", "_direction",
+        "_stored_iter", "_bounded_seq", "_bounded_seqs",
+        "_prices_from_seq", "_price_list", "_snapshot_value",
+        "_run_snapshot_checks", "_snapshot_values",
+        "_resolve_roots", "_machinery_snapshot", "_net_r",
+        "_dict_stored", "_dict_get_agrees", "_dict_snapshot",
+        "_dict_snapshots", "_canonical_key",
+        "_prepare_extensions", "_extension_levels",
+        "assess_r_floor", "assess_tp1_qualification",
+        "_valid_legs", "LadderDeclaration", "declare_ladder",
+        "_ladder_legs", "_banked_roles", "ladder_progress",
+    )
+    module_globals = globals()
+    snapshot = tuple(module_globals.get(name) for name in names)
+
+    def unchanged() -> bool:
+        return tuple(module_globals.get(name)
+                     for name in names) == snapshot
+
+    return unchanged
 
 
 # ------------------------------------------------------- 1. R floor
@@ -449,7 +487,14 @@ def _canonical_key(key: str) -> str:
     underscores/spaces/hyphens — "tp_1", "TP1", "tp1\\u200b"
     and "ｔｐ１" all canonicalize to "tp1"."""
     folded = unicodedata.normalize("NFKC", key) \
-        .translate(_HOMOGLYPHS).casefold()
+        .translate(str.maketrans({
+            "а": "a", "е": "e", "о": "o", "р": "p",
+            "с": "c", "у": "y", "х": "x", "А": "A",
+            "В": "B", "Е": "E", "К": "K", "М": "M",
+            "Н": "H", "О": "O", "Р": "P", "С": "C",
+            "Т": "T", "Х": "X", "ο": "o", "ρ": "p",
+            "τ": "t", "ν": "v", "ι": "i", "κ": "k",
+        })).casefold()
     return "".join(ch for ch in folded
                    if ch not in "_- .\u200b\u200c\u200d\ufeff")
 
@@ -492,6 +537,7 @@ def _extension_levels(values=None, prepared=_JUNK
     NaN — none is a real level, and an invented extension
     would trade geometry nobody measured.  A level without a
     named source is dropped too: provenance is the point."""
+    unchanged = _machinery_snapshot()
     if prepared is _JUNK:
         prepared = _prepare_extensions(values)
     if prepared is None:
@@ -555,12 +601,14 @@ def _extension_levels(values=None, prepared=_JUNK
                             "opposing structural zone")):
             continue
         out.append((price, source.strip()))
-    return out
+    # Geo8: machinery replaced by a callback during prepare /
+    # get-agreement checks judged nothing.
+    return out if unchanged() else []
 
 
 def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
                    targets, spread: float = 0.0,
-                   floor: float = R_FLOOR,
+                   floor: float = 1.50,
                    extension_levels=()) -> dict:
     """The shared R-floor gate, on the ACTUAL fill.
 
@@ -600,6 +648,7 @@ def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
       proceeds — the family slices close this by declaring
       targets; the gate refuses only what it can measure).
     """
+    unchanged = _machinery_snapshot()
     fill = _price(entry_fill)
     stop_f = _price(stop)
     spread_f = 0.0 if spread is None else _num(spread)
@@ -613,8 +662,8 @@ def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
                 "reason": "r_floor: entry/stop/direction unreadable "
                           "— cannot measure the floor"}
     if spread_f is None or spread_f < 0 \
-            or spread_f > _PRICE_MAX or spread_f > fill \
-            or 0 < spread_f < _PRICE_MIN:
+            or spread_f > 1e7 or spread_f > fill \
+            or 0 < spread_f < 1e-4:
         # A denormal/epsilon spread (geo6) is corrupt quote
         # precision, not a measured cost: it shaved the net R
         # invisibly below the floor while the float reading
@@ -623,7 +672,7 @@ def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
                 "reason": "r_floor: spread is not a finite "
                           "non-negative price distance — cannot "
                           "measure the floor"}
-    if floor_f is None or floor_f < R_FLOOR or floor_f > _R_MAX:
+    if floor_f is None or floor_f < 1.50 or floor_f > 100.0:
         # A sub-1.50 floor arg traded a 0.001R target (geo5):
         # the floor may only rise above the owner invariant,
         # never lower it.
@@ -638,15 +687,15 @@ def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
     attainable = fill + d * spread_f / 2.0
     risk = (attainable - stop_f) * d
     if not math.isfinite(attainable) or attainable <= 0 \
-            or attainable > _PRICE_MAX \
+            or attainable > 1e7 \
             or not math.isfinite(risk) or risk <= 0 \
-            or risk <= fill * _RISK_REL_MIN:
+            or risk <= fill * 1e-5:
         return {**refuse,
                 "reason": "r_floor: no measurable risk distance "
                           "— the fill sits on the stop (or "
                           "inside quote precision)"}
     raw_risk = (fill - stop_f) * d
-    if raw_risk > fill * _DIST_MAX_REL or spread_f > raw_risk:
+    if raw_risk > fill * 0.5 or spread_f > raw_risk:
         # Spread wider than the risk itself (cost/risk > 1,
         # the harness bound) or a stop half the entry away:
         # ratio arithmetic on corrupt geometry (geo5).
@@ -661,6 +710,10 @@ def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
     prepared_ext = _prepare_extensions(extension_levels) \
         if _stored_iter(extension_levels) is not None else _JUNK
     declared = _price_list(targets)
+    if not unchanged():
+        return {**refuse,
+                "reason": "r_floor: judging machinery replaced "
+                          "mid-read — fail closed, no trade"}
     if declared is None:
         return {**refuse,
                 "reason": "r_floor: a declared target is not a "
@@ -673,10 +726,10 @@ def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
                           "geometry, no trade"}
     ahead = list(declared)
     ahead.sort(key=lambda t: (t - attainable) * d)
-    if any((t - fill) * d > fill * _DIST_MAX_REL
+    if any((t - fill) * d > fill * 0.5
            or _net_r(attainable=attainable, stop=stop_f,
                      target=t, direction=d,
-                     spread=spread_f) > _R_MAX
+                     spread=spread_f) > 100.0
            for t in ahead):
         return {**refuse,
                 "reason": "r_floor: a declared target is beyond "
@@ -699,7 +752,7 @@ def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
                 "planned_net_r": first_r,
                 "reason": f"r_floor: first target {first:.2f} pays "
                           f"{first_r:.2f}R net >= {floor_f:.2f}R "
-                          f"({R_FLOOR_NOTE})"}
+                          f"(1.50R is the conservative fallback (the hot-scalp planner standard, owner order 2026-12-07, ticket 646323819) — NOT Paul's/Nina's number: no record settles one.)"}
     for t in ahead[1:]:
         net_r = _net_r(attainable=attainable, stop=stop_f,
                        target=t, direction=d, spread=spread_f)
@@ -725,11 +778,16 @@ def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
          if (p - first) * d > 0),
         key=lambda ps: (ps[0] - attainable) * d) \
         if first_r >= floor_f - 0.25 else []
+    if not unchanged():
+        return {**refuse, "first_target": first,
+                "first_net_r": first_r,
+                "reason": "r_floor: judging machinery replaced "
+                          "mid-read — fail closed, no trade"}
     for price, source in extensions:
         net_r = _net_r(attainable=attainable, stop=stop_f,
                        target=price, direction=d, spread=spread_f)
-        if (price - fill) * d > fill * _DIST_MAX_REL \
-                or net_r > _R_MAX:
+        if (price - fill) * d > fill * 0.5 \
+                or net_r > 100.0:
             continue  # absurd level: dropped, never planned to
         if net_r >= floor_f:
             return {"decision": "plan_further",
@@ -750,7 +808,7 @@ def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
                       f"{first_r:.2f}R net < {floor_f:.2f}R "
                       f"and no further target or real extension "
                       f"level clears the floor — "
-                      f"no trade at this target ({R_FLOOR_NOTE})"}
+                      f"no trade at this target (1.50R is the conservative fallback (the hot-scalp planner standard, owner order 2026-12-07, ticket 646323819) — NOT Paul's/Nina's number: no record settles one.)"}
 
 
 def assess_tp1_qualification(*, entry: float, stop: float,
@@ -783,6 +841,7 @@ def assess_tp1_qualification(*, entry: float, stop: float,
     refuse = {"decision": "refuse", "first_target": None,
               "first_net_r": 0.0, "planned_target": None,
               "planned_net_r": 0.0}
+    unchanged = _machinery_snapshot()
     fill = _price(entry)
     stop_f = _price(stop)
     floor_f = _num(floor)
@@ -792,20 +851,24 @@ def assess_tp1_qualification(*, entry: float, stop: float,
                 "reason": "tp1_qualification: entry/stop/"
                           "direction unreadable — cannot "
                           "measure the qualification"}
-    if floor_f is None or floor_f <= 0 or floor_f > R_FLOOR:
+    if floor_f is None or floor_f <= 0 or floor_f > 1.50:
         return {**refuse,
                 "reason": "tp1_qualification: floor is not a "
                           "finite R multiple in (0, 1.50R] — "
                           "a corrupt floor never qualifies"}
     risk = (fill - stop_f) * d
     if not math.isfinite(risk) or risk <= 0 \
-            or risk <= fill * _RISK_REL_MIN \
-            or risk > fill * _DIST_MAX_REL:
+            or risk <= fill * 1e-5 \
+            or risk > fill * 0.5:
         return {**refuse,
                 "reason": "tp1_qualification: no measurable "
                           "risk distance inside the sane "
                           "envelope — corrupt geometry"}
     declared = _price_list(targets)
+    if not unchanged():
+        return {**refuse,
+                "reason": "tp1_qualification: judging machinery "
+                          "replaced mid-read — fail closed"}
     if declared is None or not declared:
         return {**refuse,
                 "reason": "tp1_qualification: no declared "
@@ -816,9 +879,9 @@ def assess_tp1_qualification(*, entry: float, stop: float,
                           "target does not pay in the trade "
                           "direction — corrupt geometry"}
     ahead = sorted(declared, key=lambda t: (t - fill) * d)
-    if any((t - fill) * d > fill * _DIST_MAX_REL
+    if any((t - fill) * d > fill * 0.5
            or _net_r(attainable=fill, stop=stop_f, target=t,
-                     direction=d, spread=0.0) > _R_MAX
+                     direction=d, spread=0.0) > 100.0
            for t in ahead):
         return {**refuse,
                 "reason": "tp1_qualification: a declared "
@@ -862,6 +925,7 @@ def _valid_legs(raw, direction: int = 0) -> list | None:
     proportional to the R gaps (one implied risk, one implied
     entry inside the sane envelope).  Anything else is no
     ladder — bank nothing, journal nothing."""
+    unchanged = _machinery_snapshot()
     if isinstance(raw, (str, bytes, bytearray, dict,
                              memoryview)):
         return None
@@ -874,7 +938,7 @@ def _valid_legs(raw, direction: int = 0) -> list | None:
     # not rewrite the ladder being validated.
     snaps = _dict_snapshots(seq)
     for snap, role, frac in zip(snaps, ("tp1", "tp2", "runner"),
-                                LADDER_FRACTIONS):
+                                (0.50, 0.25, 0.25)):
         # Stored items, exact declared keys (geo6): a lying
         # dict subclass, an extra/respelled key ("price\\u200b"
         # beside "price"), a str subclass claiming the role/
@@ -898,9 +962,9 @@ def _valid_legs(raw, direction: int = 0) -> list | None:
     mults = [leg["r_multiple"] for leg in legs]
     # Tolerance is float-division noise only (geo6): the old
     # 1e-9 window banked a 1.50R-minus-5e-10 TP1.
-    if mults[0] < R_FLOOR - 1e-12 or mults[2] > _R_MAX \
-            or mults[1] - mults[0] < LADDER_MIN_STEP_R - 1e-12 \
-            or mults[2] - mults[1] < LADDER_MIN_STEP_R - 1e-12:
+    if mults[0] < 1.50 - 1e-12 or mults[2] > 100.0 \
+            or mults[1] - mults[0] < 1.0 - 1e-12 \
+            or mults[2] - mults[1] < 1.0 - 1e-12:
         return None
     gaps = [legs[1]["price"] - legs[0]["price"],
             legs[2]["price"] - legs[1]["price"]]
@@ -914,11 +978,11 @@ def _valid_legs(raw, direction: int = 0) -> list | None:
         return None  # price/R gaps disagree: forged geometry
     risk = risks[0]
     entry = legs[0]["price"] - d * mults[0] * risk
-    if _price(entry) is None or risk <= entry * _RISK_REL_MIN \
-            or risk > entry * _DIST_MAX_REL \
-            or mults[2] * risk > entry * _DIST_MAX_REL:
+    if _price(entry) is None or risk <= entry * 1e-5 \
+            or risk > entry * 0.5 \
+            or mults[2] * risk > entry * 0.5:
         return None
-    return legs
+    return legs if unchanged() else None
 
 
 @dataclass
@@ -940,17 +1004,21 @@ class LadderDeclaration:
         # float (junk -> None), and legs are copied out of the
         # caller's containers, so mutating the input list/dicts
         # after declaration cannot rewrite the ladder.
-        if type(self) is not LadderDeclaration:
+        # Geo8: exact type via __bases__, not the module
+        # global — the global may be rebound mid-judgment
+        # (checkpoint construction must still validate).
+        if type(self).__bases__ != (object,):
             raise TypeError(
                 "LadderDeclaration is exact-type: a subclass "
                 "declaration is not a declared ladder")
+        unchanged = _machinery_snapshot()
         stored = object.__getattribute__(self, "__dict__")
         for name in ("tp1", "tp2", "runner"):
             dict.__setitem__(
                 stored, name, _num(dict.get(stored, name)))
         raw_legs = dict.get(stored, "legs")
         if isinstance(raw_legs, (list, tuple)):
-            seq = _bounded_seq(raw_legs, cap=_MAX_LEVELS) or []
+            seq = _bounded_seq(raw_legs, cap=64) or []
             # Batch snapshot (geo7): no leg's get callback
             # fires until every leg's stored content is copied.
             snaps = _dict_snapshots(seq)
@@ -962,6 +1030,12 @@ class LadderDeclaration:
                 snap if snap is not None
                 else {} if isinstance(leg, dict) else leg
                 for snap, leg in zip(snaps, seq)])
+        if not unchanged():
+            # Geo8: a leg callback replaced the machinery
+            # mid-declaration — declare no ladder.
+            for name in ("tp1", "tp2", "runner"):
+                dict.__setitem__(stored, name, None)
+            dict.__setitem__(stored, "legs", [])
 
     def __getattribute__(self, name):
         # Fields read as stored (geo6): a mutated/forged
@@ -984,7 +1058,8 @@ class LadderDeclaration:
         lone tp1 leg, NaN/string/bool prices — journals as no
         ladder, never as geometry management could bank."""
         empty = {"tp1": None, "tp2": None, "runner": None,
-                 "legs": [], "fractions": list(LADDER_FRACTIONS)}
+                 "legs": [], "fractions": [0.50, 0.25, 0.25]}
+        unchanged = _machinery_snapshot()
         if type(self) is not LadderDeclaration:
             return empty
         stored = object.__getattribute__(self, "__dict__")
@@ -998,9 +1073,11 @@ class LadderDeclaration:
         if any(f is None or f != leg["price"]
                for f, leg in zip(fields, legs)):
             return empty
+        if not unchanged():
+            return empty
         return {"tp1": fields[0], "tp2": fields[1],
                 "runner": fields[2], "legs": legs,
-                "fractions": list(LADDER_FRACTIONS)}
+                "fractions": [0.50, 0.25, 0.25]}
 
 def declare_ladder(*, entry: float, stop: float, direction: int,
                    targets=(), structural_levels=(),
@@ -1024,50 +1101,55 @@ def declare_ladder(*, entry: float, stop: float, direction: int,
     floor-ladder rule, generalized).  Proposal-time callers
     with no measured spread pass the default 0.0; the order
     path re-declares on executed geometry.  A corrupt spread
-    declares no ladder.  Rungs sit at least ``LADDER_MIN_STEP_R`` (1.0R, hot_scalp's
+    declares no ladder.  Rungs sit at least ``1.0`` (1.0R, hot_scalp's
     ladder step) apart — a rung closer than one R to the
     previous planned target is the same level re-priced, not a
     new structural target.  Fractions are the desk's standing
     50/25/25 (TP1 banks half, TP2 a quarter, the runner rides
     the last quarter while its thesis holds).
     """
+    unchanged = _machinery_snapshot()
+    _Decl = LadderDeclaration
     entry_f = _price(entry)
     stop_f = _price(stop)
     spread_f = _num(spread)
     d = _direction(direction)
     if entry_f is None or stop_f is None or d == 0 \
             or spread_f is None or spread_f < 0 \
-            or spread_f > _PRICE_MAX \
-            or 0 < spread_f < _PRICE_MIN:
+            or spread_f > 1e7 \
+            or 0 < spread_f < 1e-4:
         # Epsilon spread: corrupt quote precision (geo6,
         # assess_r_floor shape) declares no ladder.
-        return LadderDeclaration(None, None, None, [])
+        return _Decl(None, None, None, [])
     risk = (entry_f - stop_f) * d
     if risk <= 0 or not math.isfinite(risk) \
-            or risk <= entry_f * _RISK_REL_MIN \
-            or risk > entry_f * _DIST_MAX_REL \
+            or risk <= entry_f * 1e-5 \
+            or risk > entry_f * 0.5 \
             or spread_f > risk:
-        return LadderDeclaration(None, None, None, [])
+        return _Decl(None, None, None, [])
     ahead: list[float] = []
     declared_any = False
     # Stored containers snapshotted before any generator is
     # consumed (geo7): a targets generator must not forge a
     # structural level by appending to that list mid-read.
-    for seq in _bounded_seqs([targets, structural_levels]):
+    seqs = _bounded_seqs([targets, structural_levels])
+    if not unchanged():
+        return _Decl(None, None, None, [])
+    for seq in seqs:
         prices = _prices_from_seq(seq)
         if prices is None:
-            return LadderDeclaration(None, None, None, [])
+            return _Decl(None, None, None, [])
         if prices:
             declared_any = True
         # A declared rung at/behind entry is corrupt geometry:
         # a far rung must not mask it (geo4).
         if any((t - entry_f) * d <= 0
-               or (t - entry_f) * d > entry_f * _DIST_MAX_REL
+               or (t - entry_f) * d > entry_f * 0.5
                for t in prices):
-            return LadderDeclaration(None, None, None, [])
+            return _Decl(None, None, None, [])
         ahead.extend(prices)
     ahead = sorted(set(ahead), key=lambda t: (t - entry_f) * d)
-    step = LADDER_MIN_STEP_R * risk
+    step = 1.0 * risk
 
     def _next_beyond(price: float, min_gap: float
                      ) -> tuple[float | None, str]:
@@ -1082,41 +1164,41 @@ def declare_ladder(*, entry: float, stop: float, direction: int,
     # invented.  With no declared target at all the plain
     # R-rung ladder stands, floored at 1.50R.
     tp1, tp1_src = _next_beyond(
-        entry_f, R_FLOOR * risk + spread_f)
+        entry_f, 1.50 * risk + spread_f)
     if tp1 is None:
         if declared_any:
-            return LadderDeclaration(None, None, None, [])
-        tp1 = entry_f + d * (R_FLOOR * risk + spread_f)
+            return _Decl(None, None, None, [])
+        tp1 = entry_f + d * (1.50 * risk + spread_f)
         tp1_src = "r_rung"
     tp1_r = (tp1 - entry_f) * d / risk
     tp2, tp2_src = _next_beyond(tp1, step)
     if tp2 is None:
-        tp2 = entry_f + d * (tp1_r + LADDER_MIN_STEP_R) * risk
+        tp2 = entry_f + d * (tp1_r + 1.0) * risk
         tp2_src = "r_rung"
     tp2_r = (tp2 - entry_f) * d / risk
     runner_p, runner_src = _next_beyond(tp2, step)
     if runner_p is None:
-        runner_p = entry_f + d * (tp2_r + LADDER_MIN_STEP_R) * risk
+        runner_p = entry_f + d * (tp2_r + 1.0) * risk
         runner_src = "r_rung"
     runner_r = (runner_p - entry_f) * d / risk
-    if (runner_p - entry_f) * d > entry_f * _DIST_MAX_REL \
+    if (runner_p - entry_f) * d > entry_f * 0.5 \
             or not all(_price(v) is not None
                        for v in (tp1, tp2, runner_p)) \
-            or not all(math.isfinite(v) and 0 < v <= _R_MAX
+            or not all(math.isfinite(v) and 0 < v <= 100.0
                        for v in (tp1_r, tp2_r, runner_r)):
-        return LadderDeclaration(None, None, None, [])
+        return _Decl(None, None, None, [])
     legs = [
         {"role": "tp1", "price": float(tp1),
-         "fraction": LADDER_FRACTIONS[0], "r_multiple": tp1_r,
+         "fraction": (0.50, 0.25, 0.25)[0], "r_multiple": tp1_r,
          "source": tp1_src},
         {"role": "tp2", "price": float(tp2),
-         "fraction": LADDER_FRACTIONS[1], "r_multiple": tp2_r,
+         "fraction": (0.50, 0.25, 0.25)[1], "r_multiple": tp2_r,
          "source": tp2_src},
         {"role": "runner", "price": float(runner_p),
-         "fraction": LADDER_FRACTIONS[2], "r_multiple": runner_r,
+         "fraction": (0.50, 0.25, 0.25)[2], "r_multiple": runner_r,
          "source": runner_src},
     ]
-    return LadderDeclaration(tp1=float(tp1), tp2=float(tp2),
+    return _Decl(tp1=float(tp1), tp2=float(tp2),
                              runner=float(runner_p), legs=legs)
 
 
@@ -1124,6 +1206,7 @@ _JOURNAL_KEYS = ("tp1", "tp2", "runner", "legs", "fractions")
 
 
 def _ladder_legs(ladder, direction: int = 0) -> list | None:
+    unchanged = _machinery_snapshot()
     if type(ladder) is LadderDeclaration:
         stored = object.__getattribute__(ladder, "__dict__")
         legs = _valid_legs(dict.get(stored, "legs"), direction)
@@ -1134,7 +1217,7 @@ def _ladder_legs(ladder, direction: int = 0) -> list | None:
         if any(f is None or f != leg["price"]
                for f, leg in zip(fields, legs)):
             return None
-        return legs
+        return legs if unchanged() else None
     if isinstance(ladder, dict):
         # Journal dict, stored items read once (geo6): a lying
         # dict subclass, a respelled duplicate key ("tp_1",
@@ -1144,9 +1227,12 @@ def _ladder_legs(ladder, direction: int = 0) -> list | None:
         snap = _dict_snapshot(ladder)
         if snap is None or "legs" not in snap:
             return None
-        known = {_canonical_key(k) for k in _JOURNAL_KEYS}
+        known = {_canonical_key(k) for k in (
+            "tp1", "tp2", "runner", "legs", "fractions")}
         if any(_canonical_key(k) in known
-               and k not in _JOURNAL_KEYS for k in snap):
+               and k not in ("tp1", "tp2", "runner",
+                             "legs", "fractions")
+               for k in snap):
             return None
         legs = _valid_legs(snap["legs"], direction)
         if legs is None:
@@ -1157,9 +1243,9 @@ def _ladder_legs(ladder, direction: int = 0) -> list | None:
         if "fractions" in snap:
             fracs = _bounded_seq(snap["fractions"], cap=3)
             if fracs is None or [_num(f) for f in fracs] \
-                    != list(LADDER_FRACTIONS):
+                    != [0.50, 0.25, 0.25]:
                 return None
-        return legs
+        return legs if unchanged() else None
     return None
 
 
@@ -1206,10 +1292,13 @@ def ladder_progress(*, ladder, direction: int, price: float,
     a forged/partial ladder, corrupt banked state, or an
     unreadable price/direction banks nothing and the runner
     does not live (geo5)."""
+    unchanged = _machinery_snapshot()
     done = _banked_roles(banked)
     d = _direction(direction)
     price_f = _price(price)
     legs = _ladder_legs(ladder, d) if d else None
+    if not unchanged():
+        legs = None
     if done is None or d == 0 or price_f is None or legs is None:
         return {"bank": [],
                 "banked_roles": sorted(done) if done else [],

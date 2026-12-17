@@ -79,6 +79,10 @@ from collections import deque
 from dataclasses import dataclass
 from fractions import Fraction
 
+# Geo8: constants exported for readers; judgment reads the
+# invariant literals, never these mutable globals — a target
+# generator rebound MIN_TARGET_ATR mid-read and passed a
+# target inside noise.
 # Declared-measurement floor 2026-12-12 (see module docstring).
 MIN_INVALIDATION_ATR = 0.30
 # The target must be at least one full normal bar's range away.
@@ -133,7 +137,10 @@ class GeometryAssessment:
         # Exact type only (geo6): a subclass with a flipping
         # refused property validated as a refusal and read as
         # a pass.  Fields normalize from the stored dict.
-        if type(self) is not GeometryAssessment:
+        # Geo8: exact type via __bases__, not the module
+        # global — the global may be rebound mid-judgment
+        # (checkpoint construction must still validate).
+        if type(self).__bases__ != (object,):
             raise TypeError(
                 "GeometryAssessment is exact-type: a subclass "
                 "verdict is not a floor reading")
@@ -181,7 +188,7 @@ class GeometryAssessment:
 
     @property
     def reason_code(self) -> str | None:
-        return GEOMETRY_REASON_CODE if self.refused is True else None
+        return "risk.geometry" if self.refused is True else None
 
 
 def _pass_consistent(stored: dict) -> bool:
@@ -198,28 +205,28 @@ def _pass_consistent(stored: dict) -> bool:
     rng_d = _finite(dict.get(stored, "range_distance"))
     rng_x = _finite(dict.get(stored, "range_x"))
     if dict.get(stored, "refused") is not False or atr is None \
-            or not _PASS_MIN < atr <= _PRICE_MAX \
+            or not 0.037 < atr <= 1e7 \
             or inv_d is None or inv_x is None \
-            or inv_x < MIN_INVALIDATION_ATR \
-            or inv_d < MIN_INVALIDATION_ATR * atr * (1 - 1e-12) \
-            or not _PASS_MIN < inv_d <= _PRICE_MAX \
-            or inv_x > _X_MAX \
+            or inv_x < 0.30 \
+            or inv_d < 0.30 * atr * (1 - 1e-12) \
+            or not 0.037 < inv_d <= 1e7 \
+            or inv_x > 100.0 \
             or abs(inv_x - inv_d / atr) > 1e-12 * max(1.0, inv_x):
         return False
     if tgt_d is None and tgt_x is None:
         # No declared target: range is the invalidation leg.
         return rng_d is not None and rng_x is not None \
-            and rng_x <= _X_MAX \
+            and rng_x <= 100.0 \
             and abs(rng_d - inv_d) <= 1e-12 * max(1.0, inv_d) \
             and abs(rng_x - inv_x) <= 1e-12 * max(1.0, inv_x)
     return tgt_d is not None and tgt_x is not None \
-        and tgt_x >= MIN_TARGET_ATR \
-        and tgt_d >= MIN_TARGET_ATR * atr * (1 - 1e-12) \
-        and _PASS_MIN < tgt_d <= _PRICE_MAX \
-        and tgt_x <= _X_MAX \
+        and tgt_x >= 1.00 \
+        and tgt_d >= 1.00 * atr * (1 - 1e-12) \
+        and 0.037 < tgt_d <= 1e7 \
+        and tgt_x <= 100.0 \
         and abs(tgt_x - tgt_d / atr) <= 1e-12 * max(1.0, tgt_x) \
         and rng_d is not None and rng_x is not None \
-        and rng_x <= 2 * _X_MAX \
+        and rng_x <= 2 * 100.0 \
         and abs(rng_d - (inv_d + tgt_d)) \
         <= 1e-12 * max(1.0, rng_d) \
         and abs(rng_x - (inv_x + tgt_x)) \
@@ -263,7 +270,7 @@ def _finite(value) -> float | None:
 def _price(value) -> float | None:
     out = _finite(value)
     return out if out is not None \
-        and _PRICE_MIN <= out <= _PRICE_MAX else None
+        and 1e-4 <= out <= 1e7 else None
 
 
 def _safe_repr(value) -> str:
@@ -334,12 +341,12 @@ def _nearest_target(targets, entry: float, direction: int):
         it = _stored_iter(targets)
         if it is None:
             it = iter(targets)
-        seq = list(itertools.islice(it, _MAX_TARGETS + 1))
+        seq = list(itertools.islice(it, 64 + 1))
     except TypeError:
         seq = [targets]
     except Exception:  # noqa: BLE001 - hostile iterable
         return None, "corrupt"
-    if len(seq) > _MAX_TARGETS:
+    if len(seq) > 64:
         return None, "corrupt"
     if not seq:
         return None, "none"
@@ -348,10 +355,34 @@ def _nearest_target(targets, entry: float, direction: int):
         return None, "corrupt"
     if any((v - entry) * direction <= 0 for v in vals):
         return None, "wrong_side"
-    if any((v - entry) * direction > entry * _DIST_MAX_REL
+    if any((v - entry) * direction > entry * 0.5
            for v in vals):
         return None, "envelope"
     return min(vals, key=lambda v: (v - entry) * direction), "ok"
+
+
+def _machinery_snapshot():
+    """Identity snapshot of the judging machinery (geo8,
+    shared_mechanisms shape): a target-generator callback
+    replacing a helper or the result class mid-judgment
+    fails closed.  The checker closure captures the
+    snapshot, so replacing this function changes nothing."""
+    names = (
+        "_finite", "_price", "_safe_repr", "_direction",
+        "_stored_iter", "_nearest_target", "_clean",
+        "_x_text", "_revalidated", "_pass_consistent",
+        "_machinery_snapshot", "GeometryAssessment",
+        "assess_geometry", "floor_verdict_line",
+        "floor_verdict_block",
+    )
+    module_globals = globals()
+    snapshot = tuple(module_globals.get(name) for name in names)
+
+    def unchanged() -> bool:
+        return tuple(module_globals.get(name)
+                     for name in names) == snapshot
+
+    return unchanged
 
 
 def assess_geometry(*, entry, invalidation, targets=None,
@@ -368,13 +399,15 @@ def assess_geometry(*, entry, invalidation, targets=None,
     Never raises: any input defect is a refusal with the defect
     named in ``detail`` (fail closed).
     """
+    unchanged = _machinery_snapshot()
+    _Geo = GeometryAssessment
     entry_f = _price(entry)
     inv_f = _price(invalidation)
     atr_f = _finite(atr)
     d = _direction(direction)
     if entry_f is None or inv_f is None or atr_f is None or d == 0 \
-            or atr_f > _PRICE_MAX:
-        return GeometryAssessment(
+            or atr_f > 1e7:
+        return _Geo(
             refused=True, atr=atr_f,
             detail="geometry floor: entry/invalidation/atr/direction "
                    f"not measurable (entry={_safe_repr(entry)}, "
@@ -383,43 +416,43 @@ def assess_geometry(*, entry, invalidation, targets=None,
                    f"direction={_safe_repr(direction)}) — fail "
                    "closed, no order")
     if atr_f <= 0:
-        return GeometryAssessment(
+        return _Geo(
             refused=True, atr=atr_f,
             detail=f"geometry floor: ATR not positive ({atr_f}) — "
                    "no volatility unit to measure geometry "
                    "against, no order")
-    if atr_f > entry_f * _DIST_MAX_REL:
-        return GeometryAssessment(
+    if atr_f > entry_f * 0.5:
+        return _Geo(
             refused=True, atr=atr_f,
             detail=f"geometry floor: ATR {atr_f:g} beyond half "
                    f"the entry price {entry_f:g} — corrupt "
                    "volatility unit, no order")
-    if atr_f <= _PASS_MIN or atr_f <= entry_f * 1e-5:
+    if atr_f <= 0.037 or atr_f <= entry_f * 1e-5:
         # Epsilon ATR (order4a, friction shape): atr=1e-12
         # against a 10-point stop minted inv_x=1e13 and
         # passed — the volatility unit itself inside quote
         # precision measures nothing.  Relative floor like
         # the friction gate (1e-5 of entry = 0.037 on gold).
-        return GeometryAssessment(
+        return _Geo(
             refused=True, atr=atr_f,
             detail=f"geometry floor: epsilon ATR ({atr_f:g} vs "
                    f"entry {entry_f:g}) — no measurable "
                    "volatility unit, no order")
     inv_signed = (entry_f - inv_f) * d
     if not math.isfinite(inv_signed):
-        return GeometryAssessment(
+        return _Geo(
             refused=True, atr=atr_f,
             detail="geometry floor: invalidation distance is not "
                    "finite — unmeasurable geometry, no order")
     if inv_signed <= 0:
-        return GeometryAssessment(
+        return _Geo(
             refused=True, atr=atr_f, inv_distance=inv_signed,
             detail="geometry floor: invalidation is on the wrong "
                    f"side (entry {entry_f}, invalidation {inv_f}, "
                    f"direction {d:+d}) — the thesis is already "
                    "dead, no order")
-    if inv_signed > entry_f * _DIST_MAX_REL:
-        return GeometryAssessment(
+    if inv_signed > entry_f * 0.5:
+        return _Geo(
             refused=True, atr=atr_f, inv_distance=inv_signed,
             detail="geometry floor: invalidation distance "
                    f"{inv_signed:.2f} beyond half the entry "
@@ -427,6 +460,11 @@ def assess_geometry(*, entry, invalidation, targets=None,
                    "no order")
     inv_x = inv_signed / atr_f
     tgt_f, declared = _nearest_target(targets, entry_f, d)
+    if not unchanged():
+        return _Geo(
+            refused=True, atr=atr_f,
+            detail="geometry floor: judging machinery "
+                   "replaced mid-read — fail closed, no order")
     tgt_signed = ((tgt_f - entry_f) * d
                   if tgt_f is not None else None)
     tgt_x = (tgt_signed / atr_f
@@ -437,7 +475,7 @@ def assess_geometry(*, entry, invalidation, targets=None,
     if not all(math.isfinite(v) for v in
                (inv_x, tgt_x, range_distance, range_x)
                if v is not None):
-        return GeometryAssessment(
+        return _Geo(
             refused=True, atr=atr_f,
             detail="geometry floor: measured distances are not "
                    "finite — unmeasurable geometry, no order")
@@ -446,72 +484,72 @@ def assess_geometry(*, entry, invalidation, targets=None,
                 "tgt_x": tgt_x, "range_distance": range_distance,
                 "range_x": range_x}
     if declared == "envelope":
-        return GeometryAssessment(
+        return _Geo(
             refused=True, atr=atr_f, inv_distance=inv_signed,
             inv_x=inv_x,
             detail="geometry floor: a declared target is beyond "
                    "half the entry price — corrupt target "
                    "geometry, no order")
-    if inv_x > _X_MAX or (tgt_x is not None and tgt_x > _X_MAX):
-        return GeometryAssessment(
+    if inv_x > 100.0 or (tgt_x is not None and tgt_x > 100.0):
+        return _Geo(
             refused=True, **measured,
             detail="geometry floor: a geometry leg beyond "
-                   f"{_X_MAX:.0f}x ATR (invalidation {inv_x:.2f}x, "
+                   f"{100.0:.0f}x ATR (invalidation {inv_x:.2f}x, "
                    f"target {tgt_x}) — corrupt geometry, no order")
     if declared == "corrupt":
-        return GeometryAssessment(
+        return _Geo(
             refused=True, atr=atr_f, inv_distance=inv_signed,
             inv_x=inv_x,
             detail="geometry floor: a declared target is not a "
                    "positive finite price — corrupt target "
                    "geometry, no order")
-    if inv_signed <= _PASS_MIN or (
+    if inv_signed <= 0.037 or (
             tgt_signed is not None
-            and 0 < tgt_signed <= _PASS_MIN):
-        return GeometryAssessment(
+            and 0 < tgt_signed <= 0.037):
+        return _Geo(
             refused=True, **measured,
             detail="geometry floor: epsilon stop/target distance "
                    f"(invalidation {inv_signed:g}, target "
                    f"{tgt_signed}) — inside quote precision, "
                    "no order")
-    if inv_x < MIN_INVALIDATION_ATR:
+    if inv_x < 0.30:
         # The refusal record carries BOTH measured legs, not
         # only the leg that tripped first.
-        return GeometryAssessment(
+        return _Geo(
             refused=True, **measured,
             detail=f"geometry floor: invalidation distance "
                    f"{inv_signed:.2f} = {inv_x:.2f}x ATR < "
-                   f"{MIN_INVALIDATION_ATR:.2f}x ATR — the stop "
+                   f"{0.30:.2f}x ATR — the stop "
                    "fits inside noise, no order")
     if declared == "none":
-        return GeometryAssessment(
+        return _Geo(
             refused=False, atr=atr_f, inv_distance=inv_signed,
             inv_x=inv_x, range_distance=inv_signed,
             range_x=inv_x,
             detail=f"geometry ok: invalidation {inv_signed:.2f} "
                    f"= {inv_x:.2f}x ATR >= "
-                   f"{MIN_INVALIDATION_ATR:.2f}x ATR; no declared "
+                   f"{0.30:.2f}x ATR; no declared "
                    "target (target check skipped)")
     if declared == "wrong_side":
-        return GeometryAssessment(
+        return _Geo(
             refused=True, atr=atr_f, inv_distance=inv_signed,
             inv_x=inv_x,
             detail="geometry floor: target does not pay in the "
                    f"trade direction (entry {entry_f}, direction "
                    f"{d:+d}) — no order")
-    if tgt_x < MIN_TARGET_ATR:
-        return GeometryAssessment(
+    if tgt_x < 1.00:
+        return _Geo(
             refused=True, **measured,
             detail=f"geometry floor: target distance "
                    f"{tgt_signed:.2f} = {tgt_x:.2f}x ATR < "
-                   f"{MIN_TARGET_ATR:.2f}x ATR — the target fits "
+                   f"{1.00:.2f}x ATR — the target fits "
                    "inside noise, no order")
-    return GeometryAssessment(
+    return _Geo(
         refused=False, **measured,
         detail=f"geometry ok: invalidation {inv_signed:.2f} = "
-               f"{inv_x:.2f}x ATR >= {MIN_INVALIDATION_ATR:.2f}x "
+               f"{inv_x:.2f}x ATR >= {0.30:.2f}x "
                f"ATR; target {tgt_signed:.2f} = {tgt_x:.2f}x ATR "
-               f">= {MIN_TARGET_ATR:.2f}x ATR; range "
+               f">= {1.00:.2f}x ATR; range "
                f"{range_x:.2f}x ATR")
 
 
@@ -568,14 +606,14 @@ def floor_verdict_line(geo: GeometryAssessment) -> str:
     geo = _revalidated(geo)
     legs = (
         f"invalidation {_x_text(geo.inv_x)} "
-        f"(floor {MIN_INVALIDATION_ATR:.2f}x ATR), "
+        f"(floor {0.30:.2f}x ATR), "
         f"target {_x_text(geo.tgt_x)} "
-        f"(floor {MIN_TARGET_ATR:.2f}x ATR)")
+        f"(floor {1.00:.2f}x ATR)")
     if geo.refused is not False:
         detail = geo.detail if isinstance(geo.detail, str) else ""
         return (f"Refused — geometry floor: {legs}; the "
                 f"stop/target fits inside normal bar noise, "
-                f"no order ({GEOMETRY_REASON_CODE}). "
+                f"no order (risk.geometry). "
                 f"{detail}")
     return f"Geometry floor passed: {legs}."
 
@@ -601,6 +639,6 @@ def floor_verdict_block(geo: GeometryAssessment) -> dict:
         "invalidation_atr": _clean(geo.inv_x),
         "target_atr": _clean(geo.tgt_x),
         "range_atr": _clean(geo.range_x),
-        "floors": {"invalidation_atr": MIN_INVALIDATION_ATR,
-                   "target_atr": MIN_TARGET_ATR},
+        "floors": {"invalidation_atr": 0.30,
+                   "target_atr": 1.00},
     }

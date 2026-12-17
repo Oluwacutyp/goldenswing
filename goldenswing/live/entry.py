@@ -161,6 +161,26 @@ def evaluate_smt(direction: int, *, dxy_frame=None,
     """
     out = {"status": "neutral", "score_adj": 0.0, "flags": [],
            "detail": [], "dxy": "neutral", "silver": "neutral"}
+    direction = _exact_direction(direction)
+    if direction is None:
+        return out
+    # Stored bars only (geo8b): fabricated/reversed SMT
+    # column claims flipped a DXY fail to pass and sized
+    # the entry full (geo7 residual, now closed).
+    def _smt_snapshot(frame):
+        stored = _stored_frame(frame)
+        if stored is None:
+            return None
+        index, arrays = stored
+        if not all(np.all(np.isfinite(a)) and np.all(a > 0)
+                   for a in arrays.values()):
+            return None
+        return pd.DataFrame(arrays, index=index)
+
+    dxy_frame = _smt_snapshot(dxy_frame) \
+        if dxy_frame is not None else None
+    silver_frame = _smt_snapshot(silver_frame) \
+        if silver_frame is not None else None
     # --- DXY ---
     if dxy_frame is not None and len(dxy_frame) >= 2 * SWING_N + 5:
         try:
@@ -203,9 +223,9 @@ def evaluate_smt(direction: int, *, dxy_frame=None,
     fails = 0
     for asset in ("dxy", "silver"):
         if out[asset] == "pass":
-            adj += SMT_ADJ
+            adj += _cap_ceiling(SMT_ADJ, 10.0)
         elif out[asset] == "fail":
-            adj -= SMT_ADJ
+            adj -= _cap_ceiling(SMT_ADJ, 10.0)
             fails += 1
     out["score_adj"] = adj
     if fails:
@@ -358,14 +378,60 @@ def _strict_num(x) -> float | None:
         elif isinstance(x, Decimal):
             v = Decimal.__float__(x)
         elif isinstance(x, Fraction):
-            v = float(Fraction(
-                object.__getattribute__(x, "_numerator"),
-                object.__getattribute__(x, "_denominator")))
+            pair = _fraction_pair(x)
+            if pair is None:
+                return None
+            v = float(Fraction(pair[0], pair[1]))
         else:
             return None
     except Exception:  # noqa: BLE001 - unreadable stored value
         return None
     return v if math.isfinite(v) else None
+
+def _fraction_pair(value):
+    """Stored Fraction pair, exact ints only (geo8b): a
+    mutated _numerator holding Fraction(3700)/True/Decimal
+    was judged as the CLAIM by the pair constructor — the
+    stored 3800 market-filled at 3700.  Type dress in the
+    private pair is corrupt, never a value."""
+    num = object.__getattribute__(value, "_numerator")
+    den = object.__getattribute__(value, "_denominator")
+    if isinstance(num, bool) or isinstance(den, bool) \
+            or not isinstance(num, int) \
+            or not isinstance(den, int):
+        return None
+    num, den = int.__int__(num), int.__int__(den)
+    return (num, den) if den > 0 else None
+
+
+def _decimal_exact(sign, digits, exponent):
+    """Exact Decimal rational, bounded (geo8b): a compact
+    Decimal('1e100000') amplified into a 332k-bit integer
+    in the chase path.  Magnitude beyond 1e30 (far outside
+    every price envelope) clamps to a sentinel preserving
+    sign/order vs envelope values; in-envelope dress —
+    however many digits — stays exact."""
+    if not digits or all(d == 0 for d in digits):
+        return Fraction(0)
+    adjusted = exponent + len(digits) - 1
+    if adjusted > 30:
+        return Fraction(-(10 ** 31) if sign else 10 ** 31)
+    if adjusted < -30:
+        return Fraction(-1, 10 ** 31) if sign \
+            else Fraction(1, 10 ** 31)
+    num = 0
+    for i in range(0, len(digits), 9):
+        chunk = digits[i:i + 9]
+        part = 0
+        for digit in chunk:
+            part = part * 10 + digit
+        num = num * 10 ** len(chunk) + part
+    if sign:
+        num = -num
+    if exponent >= 0:
+        return Fraction(num * 10 ** exponent)
+    return Fraction(num, 10 ** (-exponent))
+
 
 def _exact_frac(value) -> Fraction | None:
     """Exact stored rational (geo7b): Decimal/Fraction/
@@ -393,18 +459,11 @@ def _exact_frac(value) -> Fraction | None:
             sign, digits, exponent = Decimal.as_tuple(value)
             if not isinstance(exponent, int):
                 return None
-            num = 0
-            for digit in digits:
-                num = num * 10 + digit
-            if sign:
-                num = -num
-            if exponent >= 0:
-                return Fraction(num * 10 ** exponent)
-            return Fraction(num, 10 ** (-exponent))
+            return _decimal_exact(sign, digits, exponent)
         if isinstance(value, Fraction):
-            return Fraction(
-                object.__getattribute__(value, "_numerator"),
-                object.__getattribute__(value, "_denominator"))
+            pair = _fraction_pair(value)
+            return Fraction(pair[0], pair[1]) \
+                if pair is not None else None
     except Exception:  # noqa: BLE001 - unreadable stored value
         return None
     return None
@@ -529,6 +588,40 @@ def _stored_items(value) -> list | None:
     return None
 
 
+def _exact_bool(value) -> bool:
+    """Stored True only, numpy dress included (geo8b):
+    retraced=np.True_ read False under `is True` and minted
+    the market confirm-close a retracement should rest."""
+    if value is True:
+        return True
+    return isinstance(value, np.bool_) \
+        and bool(np.bool_.__bool__(value))
+
+
+def _stored_attr(obj, name, default=None):
+    """Object field from its STORED __dict__ (geo8b): a
+    property claiming wait_retracement/MAJOR over a stored
+    missed/MINOR in __dict__ minted a full-size market plan
+    from a do-not-chase verdict.  Stored evidence wins;
+    absent fields read the attribute as before."""
+    try:
+        stored = object.__getattribute__(obj, "__dict__")
+    except Exception:  # noqa: BLE001 - no stored fields
+        stored = None
+    if isinstance(stored, dict):
+        snap = _stored_dict(stored)
+        if snap is not None and name in snap:
+            return snap[name]
+    return getattr(obj, name, default)
+
+
+def _is_dress(value) -> bool:
+    """Exact-dress scalar (Decimal/Fraction/longdouble):
+    boundaries judge it exactly; honest float/int geometry
+    keeps its float verdicts byte-identical."""
+    return isinstance(value, (Decimal, Fraction, np.longdouble))
+
+
 def _cap_floor(value, canonical: float, hi: float) -> float:
     out = _strict_num(value)
     return out if out is not None and canonical <= out <= hi \
@@ -580,6 +673,8 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     tier); tiering never gates.
     """
     plan = EntryPlan()
+    _atr_dress = _is_dress(atr)
+    _breakout_dress = _is_dress(breakout_edge)
     atr_e = _exact_frac(atr)
     atr_v = _strict_num(atr)
     dir_v = _exact_direction(direction)
@@ -618,36 +713,51 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
         fvg, choch_extreme, flags_raw = {}, None, None
         bars_since_raw, retraced_raw = 0, False
     else:
-        conf_decision_raw = getattr(confirmation, "decision",
-                                    "wait_structure")
-        conf_kind_raw = getattr(confirmation, "kind", "none")
-        fvg = _stored_dict(getattr(confirmation, "fvg", None)) \
-            or {}
-        choch_extreme = getattr(confirmation, "choch_extreme",
-                                None)
-        flags_raw = getattr(confirmation, "flags", None)
-        bars_since_raw = getattr(confirmation,
-                                 "bars_since_choch", 0)
-        retraced_raw = getattr(confirmation, "retraced", False)
+        conf_decision_raw = _stored_attr(
+            confirmation, "decision", "wait_structure")
+        conf_kind_raw = _stored_attr(confirmation, "kind", "none")
+        fvg = _stored_dict(_stored_attr(confirmation, "fvg")) or {}
+        choch_extreme = _stored_attr(confirmation, "choch_extreme")
+        flags_raw = _stored_attr(confirmation, "flags")
+        bars_since_raw = _stored_attr(
+            confirmation, "bars_since_choch", 0)
+        retraced_raw = _stored_attr(confirmation, "retraced", False)
     conf_decision = _canonical_decision(conf_decision_raw)
     conf_kind = str.__str__(conf_kind_raw) \
         if isinstance(conf_kind_raw, str) else "none"
     flags_items = _stored_items(flags_raw)
+    flags_truncated = False
+    if flags_items is not None and len(flags_items) > 10000:
+        flags_items = flags_items[:10000]
+        flags_truncated = True
     if flags_items is None and flags_raw is not None:
-        # geo7b: generator/other iterable flags — consume
-        # bounded; a container dying mid-iteration sizes
-        # DOWN (complex), never up at full size.
+        # geo7b/geo8b: generator/other iterable flags —
+        # consume bounded; a container dying mid-iteration
+        # or truncating past the bound sizes DOWN (complex),
+        # never up at full size.  Dict/str dress hides the
+        # flag in values/text — read those too.
         try:
             import itertools
 
-            flags_items = list(itertools.islice(
-                iter(flags_raw), 10000))
+            if isinstance(flags_raw, str):
+                flags_items = [flags_raw]
+            elif isinstance(flags_raw, dict):
+                snap = _stored_dict(flags_raw) or {}
+                flags_items = list(snap.keys()) \
+                    + list(snap.values())
+            else:
+                flags_items = list(itertools.islice(
+                    iter(flags_raw), 10001))
+                flags_truncated = len(flags_items) > 10000
+                flags_items = flags_items[:10000]
         except Exception:  # noqa: BLE001 - dying container
             flags_items = ["complex_pullback"]
-    complex_pullback = flags_items is not None and any(
-        isinstance(f, str)
-        and str.__str__(f) == "complex_pullback"
-        for f in flags_items)
+    # Respelled flag (geo8b): "complex_pullback\u200b" /
+    # case / hyphen spellings fold to the flag they spell.
+    complex_pullback = flags_truncated or (
+        flags_items is not None and any(
+            _fold_vocab(f) == "complex_pullback"
+            for f in flags_items))
     if conf_decision == "missed":
         plan.invalid_reason = "missed, price ran >1 ATR, no chase"
         plan.log = ("STATE 5: missed, price ran >1 ATR from FVG "
@@ -732,7 +842,7 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     bars_since = int(bars_since_v)
     # Exact True only: "false"/1 read truthy, suppressing the
     # market confirm and bypassing the no-chase retraced leg.
-    retraced = retraced_raw is True
+    retraced = _exact_bool(retraced_raw)
 
     # --- Entry type. ---
     if breakout_edge is not None:
@@ -893,6 +1003,49 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
             "STATE 5: SL sits ahead of entry — invalid, no entry")
     risk = signed_risk
     plan.risk_atr = risk / atr
+    # Exact SL boundaries (geo8b): dress sweep/CHoCH/FVG a
+    # hair inside 0.5/3.0 ATR rounded onto the floor/ceiling
+    # in float.  Dress inputs judge exact; honest float
+    # geometry keeps its float verdict.
+    _dress = _atr_dress or _breakout_dress or any(
+        _is_dress(v) for v in (
+            sweep_wick, choch_extreme, breakout_edge,
+            fvg.get("top") if fvg else None,
+            fvg.get("bottom") if fvg else None))
+    _risk_e = None
+    if _dress and atr_e is not None and atr_e > 0 \
+            and plan.stop is not None:
+        _cand_e = []
+        for _raw in (sweep_wick,
+                     fvg.get("bottom") if direction > 0
+                     else fvg.get("top") if fvg else None,
+                     choch_extreme, breakout_edge):
+            _e = _exact_frac(_raw) if _raw is not None else None
+            if _e is not None:
+                _cand_e.append(_e)
+        if _cand_e and not plan.nested:
+            _stop_e = (min(_cand_e) if direction > 0
+                       else max(_cand_e)) \
+                - direction * Fraction(sl_buffer) * atr_e
+            _risk_e = (Fraction(entry) - _stop_e) * direction
+            if _risk_e < Fraction(
+                    _cap_floor(SL_MIN_ATR, 0.5, 5.0)) * atr_e:
+                plan.risk_atr = float(_risk_e / atr_e)
+                plan.invalid_reason = \
+                    "SL too tight, <0.5 ATR, invalid"
+                plan.log = (
+                    f"STATE 5: SL too tight ({plan.risk_atr:.2f} "
+                    "ATR < 0.5) — will get swept again, invalid")
+                return plan
+            if _risk_e > Fraction(
+                    _cap_ceiling(SL_MAX_ATR, 3.0)) * atr_e:
+                plan.risk_atr = float(_risk_e / atr_e)
+                plan.invalid_reason = \
+                    "SL too wide, >3 ATR, invalid, skip"
+                plan.log = (
+                    f"STATE 5: SL too wide ({plan.risk_atr:.2f} "
+                    "ATR > 3.0) — R:R broken, invalid, skip")
+                return plan
     if plan.risk_atr < _cap_floor(SL_MIN_ATR, 0.5, 5.0):
         plan.invalid_reason = "SL too tight, <0.5 ATR, invalid"
         plan.log = (f"STATE 5: SL too tight ({plan.risk_atr:.2f} "
@@ -907,9 +1060,22 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     # +3R or opposite zone. ---
     opp = None
     opp_items = _stored_items(opposite_levels)
+    if opp_items is not None and len(opp_items) > 10000:
+        # Truncated evidence (geo8b): a near level past the
+        # bound was silently dropped into a minted R:R.
+        return _invalidate(
+            plan, "corrupt opposite levels container",
+            "STATE 5: opposite levels unreadable — no entry")
     if opp_items is None and opposite_levels is not None:
         try:
-            opp_items = list(opposite_levels)[:10000]
+            if isinstance(opposite_levels, (str, bytes, dict)):
+                raise TypeError("container dress")
+            import itertools
+
+            opp_items = list(itertools.islice(
+                iter(opposite_levels), 10001))
+            if len(opp_items) > 10000:
+                raise ValueError("truncated container")
         except Exception:  # noqa: BLE001 - corrupt container
             # geo7b: a container dying mid-iteration after
             # yielding a near level discarded it and minted
@@ -917,6 +1083,7 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
             return _invalidate(
                 plan, "corrupt opposite levels container",
                 "STATE 5: opposite levels unreadable — no entry")
+    opp_raw = None
     for lv in (opp_items or []):
         lv_v = _strict_num(lv)
         if lv_v is None or lv_v <= 0:
@@ -924,6 +1091,7 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
         if (lv_v - entry) * direction > 0:
             if opp is None or abs(lv_v - entry) < abs(opp - entry):
                 opp = lv_v
+                opp_raw = lv
     tp1 = entry + direction * risk
     two_r = entry + direction * 2 * risk
     three_r = entry + direction * 3 * risk
@@ -937,6 +1105,19 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
         tp2, tp3 = opp, three_r
     plan.tp1, plan.tp2, plan.tp3 = tp1, tp2, tp3
     plan.rr_tp2 = abs(tp2 - entry) / risk if risk > 0 else 0.0
+    # Exact R:R (geo8b): dress opposite level a hair under
+    # 2R rounded onto 2.0 in float and planned.
+    if opp is not None and tp2 == opp and _is_dress(opp_raw):
+        _opp_e = _exact_frac(opp_raw)
+        _risk_for_rr = _risk_e if _risk_e is not None \
+            else Fraction(risk)
+        if _opp_e is not None and _risk_for_rr > 0:
+            _rr_e = abs(_opp_e - Fraction(entry)) / _risk_for_rr
+            if _rr_e < 2:
+                plan.rr_tp2 = float(_rr_e)
+                return _invalidate(
+                    plan, "R:R <2, skip",
+                    f"STATE 5: R:R {float(_rr_e):.2f} < 2 — skip")
     if not ((tp1 - entry) * direction > 0
             and (tp2 - tp1) * direction > 0
             and (tp3 - tp2) * direction > 0) \
@@ -949,10 +1130,11 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
         rr = plan.rr_tp2
         return _invalidate(
             plan,
-            "late confirm, R:R <2, skip" if late_confirm is True
-            else "R:R <2, skip",
+            "late confirm, R:R <2, skip"
+            if _exact_bool(late_confirm) else "R:R <2, skip",
             f"STATE 5: R:R {rr:.2f} < 2 — skip"
-            + (" (late confirm)" if late_confirm is True else ""))
+            + (" (late confirm)"
+               if _exact_bool(late_confirm) else ""))
     # --- Sizing multipliers (margin shield is runner-owned). ---
     mult = 1.0
     zone_s = _stored_dict(zone)
@@ -961,9 +1143,9 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
         zone_tf_raw = zone_s.get("tf", "?")
         zone_level_raw = zone_s.get("level", 0.0)
     elif zone is not None:
-        tier_raw = getattr(zone, "tier", "MAJOR")
-        zone_tf_raw = getattr(zone, "tf", "?")
-        zone_level_raw = getattr(zone, "level", 0.0)
+        tier_raw = _stored_attr(zone, "tier", "MAJOR")
+        zone_tf_raw = _stored_attr(zone, "tf", "?")
+        zone_level_raw = _stored_attr(zone, "level", 0.0)
     else:
         tier_raw, zone_tf_raw, zone_level_raw = "MAJOR", "?", 0.0
     tier = _fold_vocab(tier_raw).upper() or "MAJOR"
@@ -973,7 +1155,7 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     if complex_pullback:
         mult *= _cap_ceiling(COMPLEX_SIZE_MULT, 0.9)
         plan.flags.append("complex_pullback_minus_10pct")
-    if late_confirm is True:
+    if _exact_bool(late_confirm):
         mult *= _cap_ceiling(LATE_CONFIRM_SIZE_MULT, 0.5)
         plan.flags.append("late_confirm_half_size")
     risk_tier_s = _fold_vocab(risk_tier).upper() or None
@@ -994,7 +1176,10 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     equity_v = _strict_num(equity)
     if risk_amount_v is not None and risk_amount_v > 0 \
             and risk > 0:
-        lots = risk_amount_v / (risk * XAUUSD_OZ_PER_LOT) * mult
+        _oz = _strict_num(XAUUSD_OZ_PER_LOT)
+        lots = risk_amount_v / (
+            risk * (_oz if _oz is not None and _oz >= 100.0
+                    else 100.0)) * mult
         if lots < 0.01:
             lots = 0.01
             plan.flags.append("lots_floored_0.01")
@@ -1068,7 +1253,8 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
         f"R:R {plan.rr_tp2:.1f} -> score_adj "
         f"{float(smt.get('score_adj', 0.0)):+.0f} SMT "
         f"{smt['status']} -> size_mult {mult:.2f} "
-        + ("late confirm, 0.5x size" if late_confirm is True else "")
+        + ("late confirm, 0.5x size"
+           if _exact_bool(late_confirm) else "")
         + (f"lots {plan.lots}" if plan.lots is not None else "")
         + (f" -> {nested_txt}" if nested_txt else ""))
     return plan

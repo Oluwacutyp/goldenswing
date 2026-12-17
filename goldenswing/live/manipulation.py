@@ -83,14 +83,60 @@ def _strict_num(value) -> float | None:
         elif isinstance(value, Fraction):
             # geo7b: __float__ reads numerator/denominator
             # property claims; judge the stored pair.
-            out = float(Fraction(
-                object.__getattribute__(value, "_numerator"),
-                object.__getattribute__(value, "_denominator")))
+            pair = _fraction_pair(value)
+            if pair is None:
+                return None
+            out = float(Fraction(pair[0], pair[1]))
         else:
             return None
     except Exception:  # noqa: BLE001 - unreadable stored value
         return None
     return out if math.isfinite(out) else None
+
+def _fraction_pair(value):
+    """Stored Fraction pair, exact ints only (geo8b): a
+    mutated _numerator holding Fraction(3700)/True/Decimal
+    was judged as the CLAIM by the pair constructor — the
+    stored 3800 market-filled at 3700.  Type dress in the
+    private pair is corrupt, never a value."""
+    num = object.__getattribute__(value, "_numerator")
+    den = object.__getattribute__(value, "_denominator")
+    if isinstance(num, bool) or isinstance(den, bool) \
+            or not isinstance(num, int) \
+            or not isinstance(den, int):
+        return None
+    num, den = int.__int__(num), int.__int__(den)
+    return (num, den) if den > 0 else None
+
+
+def _decimal_exact(sign, digits, exponent):
+    """Exact Decimal rational, bounded (geo8b): a compact
+    Decimal('1e100000') amplified into a 332k-bit integer
+    in the chase path.  Magnitude beyond 1e30 (far outside
+    every price envelope) clamps to a sentinel preserving
+    sign/order vs envelope values; in-envelope dress —
+    however many digits — stays exact."""
+    if not digits or all(d == 0 for d in digits):
+        return Fraction(0)
+    adjusted = exponent + len(digits) - 1
+    if adjusted > 30:
+        return Fraction(-(10 ** 31) if sign else 10 ** 31)
+    if adjusted < -30:
+        return Fraction(-1, 10 ** 31) if sign \
+            else Fraction(1, 10 ** 31)
+    num = 0
+    for i in range(0, len(digits), 9):
+        chunk = digits[i:i + 9]
+        part = 0
+        for digit in chunk:
+            part = part * 10 + digit
+        num = num * 10 ** len(chunk) + part
+    if sign:
+        num = -num
+    if exponent >= 0:
+        return Fraction(num * 10 ** exponent)
+    return Fraction(num, 10 ** (-exponent))
+
 
 def _exact_frac(value) -> Fraction | None:
     """Exact stored rational (geo7b): Decimal/Fraction/
@@ -118,18 +164,11 @@ def _exact_frac(value) -> Fraction | None:
             sign, digits, exponent = Decimal.as_tuple(value)
             if not isinstance(exponent, int):
                 return None
-            num = 0
-            for digit in digits:
-                num = num * 10 + digit
-            if sign:
-                num = -num
-            if exponent >= 0:
-                return Fraction(num * 10 ** exponent)
-            return Fraction(num, 10 ** (-exponent))
+            return _decimal_exact(sign, digits, exponent)
         if isinstance(value, Fraction):
-            return Fraction(
-                object.__getattribute__(value, "_numerator"),
-                object.__getattribute__(value, "_denominator"))
+            pair = _fraction_pair(value)
+            return Fraction(pair[0], pair[1]) \
+                if pair is not None else None
     except Exception:  # noqa: BLE001 - unreadable stored value
         return None
     return None
@@ -310,7 +349,24 @@ def _lookback_bars(tf: str) -> int:
         tf = "".join(ch for ch in folded.upper() if ch.isalnum())
     else:
         tf = ""
-    raw_minutes = TF_MINUTES.get(tf, 60.0)
+    # Generic/reversed clocks (geo8b): "5m"/"M05"/"5min"/
+    # "M2" read unknown and shrank the lookback to the H1
+    # default, ageing out the failed test.  Any spelled
+    # duration measures its own minutes; junk stays H1.
+    import re
+
+    match = re.fullmatch(
+        r"(?:(MN|M|H|D|W)(\d+)|(\d+)(MN|MIN|M|HR|H|D|W))", tf)
+    if match is not None:
+        unit = match.group(1) or match.group(4)
+        count = int(match.group(2) or match.group(3))
+        per = {"M": 1.0, "MIN": 1.0, "H": 60.0, "HR": 60.0,
+               "D": 1440.0, "W": 10080.0, "MN": 43200.0}[unit]
+        raw_minutes = count * per if count > 0 else 60.0
+    elif tf == "MN":
+        raw_minutes = 43200.0
+    else:
+        raw_minutes = TF_MINUTES.get(tf, 60.0)
     minutes = _strict_num(raw_minutes)
     if minutes is None or not 1.0 <= minutes <= 43200.0:
         minutes = 60.0

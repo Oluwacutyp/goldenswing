@@ -43,6 +43,10 @@ import numbers
 from dataclasses import dataclass
 from fractions import Fraction
 
+# Geo8: constants exported for readers; judgment reads the
+# invariant literals, never these mutable globals — a
+# producer "configuring" FRICTION_RATIO_LIMIT must not move
+# the owner's bound.
 # The owner's bound: refusal is STRICTLY above 0.10 — a ratio of
 # exactly 0.10 passes.
 FRICTION_RATIO_LIMIT = 0.10
@@ -89,7 +93,10 @@ class FrictionAssessment:
         # refused property validated as a refusal and read as
         # a pass.  Fields normalize from the stored dict —
         # stored values, never claimed ones.
-        if type(self) is not FrictionAssessment:
+        # Geo8: exact type via __bases__, not the module
+        # global — the global may be rebound mid-judgment
+        # (checkpoint construction must still validate).
+        if type(self).__bases__ != (object,):
             raise TypeError(
                 "FrictionAssessment is exact-type: a subclass "
                 "verdict is not a gate reading")
@@ -134,7 +141,7 @@ class FrictionAssessment:
 
     @property
     def reason_code(self) -> str | None:
-        return FRICTION_REASON_CODE if self.refused else None
+        return "risk.friction" if self.refused else None
 
 
 def _pass_consistent(stored: dict) -> bool:
@@ -150,11 +157,11 @@ def _pass_consistent(stored: dict) -> bool:
     return dict.get(stored, "refused") is False \
         and spread is not None and stop is not None \
         and ratio is not None \
-        and spread > _PASS_SPREAD_FLOOR \
-        and stop > _PASS_FLOOR \
+        and spread > 0.01 \
+        and stop > 0.037 \
         and spread <= 5e6 and stop <= 5e6 \
-        and spread <= stop * FRICTION_RATIO_LIMIT * (1 + 1e-12) \
-        and 0 < ratio <= FRICTION_RATIO_LIMIT \
+        and spread <= stop * 0.10 * (1 + 1e-12) \
+        and 0 < ratio <= 0.10 \
         and abs(ratio - spread / stop) <= 1e-12 * max(1.0, ratio)
 
 
@@ -220,16 +227,17 @@ def assess_entry_friction(*, entry, stop, spread_price=None,
     Never raises: any input defect is a refusal with the defect
     named in ``detail`` (fail closed).
     """
+    _Fric = FrictionAssessment
     entry_f = _finite(entry)
     stop_f = _finite(stop)
     if entry_f is None or stop_f is None \
-            or entry_f < _EPSILON_FLOOR \
-            or stop_f < _EPSILON_FLOOR \
+            or entry_f < 1e-4 \
+            or stop_f < 1e-4 \
             or entry_f > 1e7 or stop_f > 1e7:
         # Magnitude too (size4c): entry=1e308/stop=9e307 with a
         # 1.0 spread passed at ratio ~0 — corrupt prices are not
         # a measurable entry (same 1e7 bound as the executor).
-        return FrictionAssessment(
+        return _Fric(
             refused=True,
             detail="friction gate: entry/stop not measurable "
                    f"(entry={_safe_repr(entry)}, "
@@ -237,13 +245,13 @@ def assess_entry_friction(*, entry, stop, spread_price=None,
                    "closed, no order")
     stop_distance = abs(entry_f - stop_f)
     if stop_distance <= 0:
-        return FrictionAssessment(
+        return _Fric(
             refused=True, stop_distance=stop_distance,
             detail="friction gate: stop distance is zero "
                    f"(entry {entry_f}, stop {stop_f}) — no risk "
                    "distance to measure friction against, no order")
-    if stop_distance > entry_f * _DIST_MAX_REL:
-        return FrictionAssessment(
+    if stop_distance > entry_f * 0.5:
+        return _Fric(
             refused=True, stop_distance=stop_distance,
             detail="friction gate: stop distance "
                    f"{stop_distance:.2f} beyond half the entry "
@@ -257,7 +265,7 @@ def assess_entry_friction(*, entry, stop, spread_price=None,
         spread = _finite(spread_price)
         spread_src = "price"
         if spread is None:
-            return FrictionAssessment(
+            return _Fric(
                 refused=True, stop_distance=stop_distance,
                 detail="friction gate: supplied spread_price not "
                        f"measurable ({_safe_repr(spread_price)}) — fail "
@@ -272,20 +280,20 @@ def assess_entry_friction(*, entry, stop, spread_price=None,
         # fiction (point=1.0 on a 100 entry minted the spread).
         if pts is not None and pt is not None \
                 and 0 <= pts <= 1e7 and 1e-8 <= pt <= 1.0 \
-                and pt <= max(entry_f * 0.001, _EPSILON_FLOOR):
+                and pt <= max(entry_f * 0.001, 1e-4):
             spread = pts * pt
             spread_src = f"points {pts:g} x point {pt:g}"
             if not math.isfinite(spread):
                 # points x point overflowed (1e308 x 1e308): the
                 # assessment fields are journaled — finite or
                 # absent, never inf (exec3).
-                return FrictionAssessment(
+                return _Fric(
                     refused=True, stop_distance=stop_distance,
                     detail="friction gate: spread overflow "
                            f"(points {pts:g} x point {pt:g}) — "
                            "fail closed, no order")
         else:
-            return FrictionAssessment(
+            return _Fric(
                 refused=True, stop_distance=stop_distance,
                 detail="friction gate: spread not measurable "
                        f"(spread_price={_safe_repr(spread_price)}, "
@@ -297,24 +305,24 @@ def assess_entry_friction(*, entry, stop, spread_price=None,
         # locked quote (or a points column that never filled);
         # reading it as ratio 0.0 passed every entry free
         # (risk/sizing lane 2026-12-13).
-        return FrictionAssessment(
+        return _Fric(
             refused=True, stop_distance=stop_distance,
             spread_price=spread,
             detail=f"friction gate: non-positive spread ({spread}) "
                    "— crossed/invalid/unmeasured quote, no order")
-    if spread > entry_f * _DIST_MAX_REL:
-        return FrictionAssessment(
+    if spread > entry_f * 0.5:
+        return _Fric(
             refused=True, stop_distance=stop_distance,
             spread_price=spread,
             detail=f"friction gate: spread {spread:.2f} beyond "
                    f"half the entry price {entry_f:.2f} — "
                    "corrupt quote, no order")
     ratio = spread / stop_distance
-    if not math.isfinite(ratio) or ratio > FRICTION_RATIO_LIMIT:
+    if not math.isfinite(ratio) or ratio > 0.10:
         # Ratio overflow (huge spread, denormal stop distance):
         # refused, with ratio absent — journaled fields are
         # finite or None, never inf (exec3).
-        return FrictionAssessment(
+        return _Fric(
             refused=True, spread_price=spread,
             stop_distance=stop_distance,
             ratio=ratio if math.isfinite(ratio) else None,
@@ -322,7 +330,7 @@ def assess_entry_friction(*, entry, stop, spread_price=None,
                    f"({spread_src}) / stop distance "
                    f"{stop_distance:.2f} = "
                    f"{ratio:.3f} > "
-                   f"{FRICTION_RATIO_LIMIT:.2f} — entry refused, "
+                   f"{0.10:.2f} — entry refused, "
                    "setup stays alive for reevaluation")
     # Epsilon floors (size4c): ratio alone admits an epsilon
     # stop against an epsilon spread (stop 1e-7 / spread 1e-10
@@ -331,11 +339,11 @@ def assess_entry_friction(*, entry, stop, spread_price=None,
     # against a 0.02 stop.  1e-5 of entry is 0.037 on gold:
     # below the real ~0.20+ spread and any real stop, above
     # quote-precision junk, and it scales by instrument price.
-    _floor = max(entry_f * 1e-5, _EPSILON_FLOOR)
+    _floor = max(entry_f * 1e-5, 1e-4)
     if stop_distance < _floor or spread < _floor \
-            or stop_distance <= max(entry_f * 1e-5, _PASS_FLOOR) \
-            or spread <= _PASS_SPREAD_FLOOR:
-        return FrictionAssessment(
+            or stop_distance <= max(entry_f * 1e-5, 0.037) \
+            or spread <= 0.01:
+        return _Fric(
             refused=True, spread_price=spread,
             stop_distance=stop_distance, ratio=ratio,
             detail=f"friction gate: epsilon geometry (spread "
@@ -343,9 +351,9 @@ def assess_entry_friction(*, entry, stop, spread_price=None,
                    f"{stop_distance:g}, floor {_floor:g} = max(1e-5 "
                    "of entry, 1e-4)) — unmeasurable cost/risk, "
                    "no order")
-    return FrictionAssessment(
+    return _Fric(
         refused=False, spread_price=spread,
         stop_distance=stop_distance, ratio=ratio,
         detail=f"friction ok: spread {spread:.2f} ({spread_src}) "
                f"/ stop {stop_distance:.2f} = {ratio:.3f} <= "
-               f"{FRICTION_RATIO_LIMIT:.2f}")
+               f"{0.10:.2f}")

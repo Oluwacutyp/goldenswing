@@ -88,9 +88,10 @@ def _num(value) -> float | None:
         elif isinstance(value, Decimal):
             out = Decimal.__float__(value)
         elif isinstance(value, Fraction):
-            out = float(Fraction(
-                object.__getattribute__(value, "_numerator"),
-                object.__getattribute__(value, "_denominator")))
+            pair = _fraction_pair(value)
+            if pair is None:
+                return None
+            out = float(Fraction(pair[0], pair[1]))
         # geo7b: no numbers.Real branch — a virtual-Real
         # dress stored far claiming near via __float__
         # planned at the claim.  Honest producers are the
@@ -100,6 +101,51 @@ def _num(value) -> float | None:
     except Exception:  # noqa: BLE001 - unreadable stored value
         return None
     return out if math.isfinite(out) else None
+
+def _fraction_pair(value):
+    """Stored Fraction pair, exact ints only (geo8b): a
+    mutated _numerator holding Fraction(3700)/True/Decimal
+    was judged as the CLAIM by the pair constructor — the
+    stored 3800 market-filled at 3700.  Type dress in the
+    private pair is corrupt, never a value."""
+    num = object.__getattribute__(value, "_numerator")
+    den = object.__getattribute__(value, "_denominator")
+    if isinstance(num, bool) or isinstance(den, bool) \
+            or not isinstance(num, int) \
+            or not isinstance(den, int):
+        return None
+    num, den = int.__int__(num), int.__int__(den)
+    return (num, den) if den > 0 else None
+
+
+def _decimal_exact(sign, digits, exponent):
+    """Exact Decimal rational, bounded (geo8b): a compact
+    Decimal('1e100000') amplified into a 332k-bit integer
+    in the chase path.  Magnitude beyond 1e30 (far outside
+    every price envelope) clamps to a sentinel preserving
+    sign/order vs envelope values; in-envelope dress —
+    however many digits — stays exact."""
+    if not digits or all(d == 0 for d in digits):
+        return Fraction(0)
+    adjusted = exponent + len(digits) - 1
+    if adjusted > 30:
+        return Fraction(-(10 ** 31) if sign else 10 ** 31)
+    if adjusted < -30:
+        return Fraction(-1, 10 ** 31) if sign \
+            else Fraction(1, 10 ** 31)
+    num = 0
+    for i in range(0, len(digits), 9):
+        chunk = digits[i:i + 9]
+        part = 0
+        for digit in chunk:
+            part = part * 10 + digit
+        num = num * 10 ** len(chunk) + part
+    if sign:
+        num = -num
+    if exponent >= 0:
+        return Fraction(num * 10 ** exponent)
+    return Fraction(num, 10 ** (-exponent))
+
 
 def _exact_frac(value) -> Fraction | None:
     """Exact stored rational (geo7b) for the planned-floor
@@ -125,18 +171,11 @@ def _exact_frac(value) -> Fraction | None:
             sign, digits, exponent = Decimal.as_tuple(value)
             if not isinstance(exponent, int):
                 return None
-            num = 0
-            for digit in digits:
-                num = num * 10 + digit
-            if sign:
-                num = -num
-            if exponent >= 0:
-                return Fraction(num * 10 ** exponent)
-            return Fraction(num, 10 ** (-exponent))
+            return _decimal_exact(sign, digits, exponent)
         if isinstance(value, Fraction):
-            return Fraction(
-                object.__getattribute__(value, "_numerator"),
-                object.__getattribute__(value, "_denominator"))
+            pair = _fraction_pair(value)
+            return Fraction(pair[0], pair[1]) \
+                if pair is not None else None
     except Exception:  # noqa: BLE001 - unreadable stored value
         return None
     return None
@@ -184,7 +223,26 @@ def _stored_items(value) -> list | None:
     return None
 
 
-def _snapshot_frame(frame):
+def _cfg_field(cfg, name, default=None):
+    """Config field from stored __dict__ (geo8b): a property
+    claiming a 0.1 floor over the stored 1.50 selected
+    sub-floor legs.  Stored evidence wins."""
+    try:
+        stored = object.__getattribute__(cfg, "__dict__")
+    except Exception:  # noqa: BLE001 - no stored fields
+        stored = None
+    if isinstance(stored, dict) and stored:
+        snap = _stored_dict(stored)
+        if snap is not None and name in snap:
+            return snap[name]
+        # Field absent from stored evidence (setter dress
+        # stored it elsewhere): the property claim is
+        # unproven — canonical default, never the claim.
+        return default
+    return getattr(cfg, name, default)
+
+
+def _snapshot_frame(frame, keep_extra=False):
     """Plain frame copied from validated OHLC arrays, read
     once (geo6b), or None: a lying/masked frame cannot
     shift bars between swing detection and the fallback
@@ -205,6 +263,11 @@ def _snapshot_frame(frame):
             frame, pd.DataFrame)
         index = pd.Index.to_list(stored_index)
         arrays = {}
+        extra_cols = []
+        if keep_extra:
+            extra_cols = [c for c in col_names
+                          if c not in ("open", "high", "low",
+                                       "close")]
         for col in ("open", "high", "low", "close"):
             if col not in col_names:
                 return None
@@ -227,6 +290,23 @@ def _snapshot_frame(frame):
                 or not np.all(arrays["low"] <= np.minimum(
                     arrays["open"], arrays["close"])):
             return None
+        for col in extra_cols:
+            # Extra stored numeric columns (volume) ride the
+            # snapshot; corrupt extras drop, never claim.
+            try:
+                series = pd.DataFrame.__getitem__(frame, col)
+                if not isinstance(series, pd.Series):
+                    continue
+                dtype = pd.Series.__dict__["dtype"].fget(series)
+                if getattr(dtype, "kind", "") not in "fiu" \
+                        or pd.Series.__len__(series) != n:
+                    continue
+                arr = np.array(pd.Series.to_numpy(
+                    series, dtype=float), dtype=float, copy=True)
+                if np.all(np.isfinite(arr)):
+                    arrays[col] = arr
+            except Exception:  # noqa: BLE001,S112 - drop extra
+                continue
         return pd.DataFrame(arrays, index=index)
     except Exception:  # noqa: BLE001 - corrupt frame shape
         return None
@@ -394,10 +474,13 @@ def _fresh_h1_frame(frames: dict[str, pd.DataFrame], now: pd.Timestamp,
     """The H1 frame for the HTF objective, or None when it is absent
     or stale.  A stale H1 contributes no levels rather than stale
     ones; the caller falls back to M15-only HTF structure."""
-    h1 = (frames or {}).get("H1")
+    frames_s = _stored_dict(frames) or {}
+    h1 = _snapshot_frame(frames_s.get("H1"), keep_extra=True)
     if h1 is None or not len(h1):
         return None
-    ok, _ = _fresh(h1, "H1", now, cfg.fresh_h1_seconds)
+    ok, _ = _fresh(h1, "H1", now,
+                   _num(_cfg_field(cfg, "fresh_h1_seconds"))
+                   or 4800.0)
     return h1 if ok else None
 
 
@@ -432,7 +515,7 @@ def _setup_payload(*, symbol: str, strategy: str, direction: int,
     zlo, zhi = float(min(zone_low, zone_high)), float(
         max(zone_low, zone_high))
     expires = (formed + pd.Timedelta(
-        minutes=cfg.max_setup_age_minutes)).isoformat()
+        minutes=_num(_cfg_field(cfg, "max_setup_age_minutes")) or 45.0)).isoformat()
     return {
         "setup_id": setup_id,
         "parent_setup_id": _stable_parent_id(symbol, strategy, direction, structure_ts),
@@ -518,19 +601,31 @@ def build_hot_scalp_setups(symbol: str, frames: dict[str, pd.DataFrame],
     Actual candidate creation only occurs on a new live tick in the engine.
     """
     cfg = cfg or HotScalpConfig()
-    if not cfg.enabled:
+    if _cfg_field(cfg, "enabled", True) is not True:
         return []
     now_ts = _utc(now)
-    m5 = frames.get("M5")
-    m15 = frames.get("M15")
-    m1 = frames.get("M1")
-    if (m1 is None or len(m1) < cfg.min_m1_bars
-            or m5 is None or len(m5) < cfg.min_m5_bars
-            or m15 is None or len(m15) < cfg.min_m15_bars):
+    # Stored frames/bars only (geo8b): fabricated/reversed
+    # column claims armed setups from claimed bars; a dict
+    # .get claim or property cfg cannot substitute frames.
+    frames_s = _stored_dict(frames) or {}
+    m5 = _snapshot_frame(frames_s.get("M5"), keep_extra=True)
+    m15 = _snapshot_frame(frames_s.get("M15"), keep_extra=True)
+    m1 = _snapshot_frame(frames_s.get("M1"), keep_extra=True)
+    frames = dict(frames_s, M1=m1, M5=m5, M15=m15)
+    def _cfg_num(name, default):
+        v = _num(_cfg_field(cfg, name, default))
+        return v if v is not None else default
+    if (m1 is None or len(m1) < _cfg_num("min_m1_bars", 20)
+            or m5 is None or len(m5) < _cfg_num("min_m5_bars", 35)
+            or m15 is None
+            or len(m15) < _cfg_num("min_m15_bars", 35)):
         return []
-    fresh_m1, _ = _fresh(m1, "M1", now_ts, cfg.fresh_m1_seconds)
-    fresh_m5, _ = _fresh(m5, "M5", now_ts, cfg.fresh_m5_seconds)
-    fresh_m15, _ = _fresh(m15, "M15", now_ts, cfg.fresh_m15_seconds)
+    fresh_m1, _ = _fresh(m1, "M1", now_ts,
+                         _cfg_num("fresh_m1_seconds", 120.0))
+    fresh_m5, _ = _fresh(m5, "M5", now_ts,
+                         _cfg_num("fresh_m5_seconds", 600.0))
+    fresh_m15, _ = _fresh(m15, "M15", now_ts,
+                          _cfg_num("fresh_m15_seconds", 1200.0))
     if not (fresh_m1 and fresh_m5 and fresh_m15):
         return []
     atr = float(atr14(m5) or 0.0)
@@ -583,8 +678,8 @@ def build_hot_scalp_setups(symbol: str, frames: dict[str, pd.DataFrame],
                 (fvg_ts - e["event_ts"]).total_seconds()))
             bottom, top = float(fvg["bottom"]), float(fvg["top"])
             level = float(fvg.get("ce", (top + bottom) / 2.0))
-            stop = bottom - cfg.stop_buffer_atr * atr if context_dir > 0 \
-                else top + cfg.stop_buffer_atr * atr
+            stop = bottom - _cfg_num("stop_buffer_atr", 0.15) * atr if context_dir > 0 \
+                else top + _cfg_num("stop_buffer_atr", 0.15) * atr
             arm_detail = (f"M5 {overturn_kind} reversal overrides M15 "
                           f"{context.get('base_detail', context['detail'])}"
                           if overturn
@@ -642,9 +737,9 @@ def build_hot_scalp_setups(symbol: str, frames: dict[str, pd.DataFrame],
             continue
         ev = confirms[-1]
         wick = float(sweep.get("invalidation") or sweep.get("wick") or level)
-        stop = wick - cfg.stop_buffer_atr * atr if direction > 0 \
-            else wick + cfg.stop_buffer_atr * atr
-        band = cfg.trigger_band_atr * atr
+        stop = wick - _cfg_num("stop_buffer_atr", 0.15) * atr if direction > 0 \
+            else wick + _cfg_num("stop_buffer_atr", 0.15) * atr
+        band = _cfg_num("trigger_band_atr", 0.08) * atr
         setups.append(_setup_payload(
             symbol=symbol, strategy="sweep_reclaim", direction=direction,
             formation_ts=sweep_ts, now=now_ts, level=level,
@@ -674,10 +769,10 @@ def build_hot_scalp_setups(symbol: str, frames: dict[str, pd.DataFrame],
                 continue
             level = float(ev["ref_high"] if context_dir > 0
                           else ev["ref_low"])
-            band = cfg.trigger_band_atr * atr
-            stop = float(ev["invalidation"]) - cfg.stop_buffer_atr * atr \
+            band = _cfg_num("trigger_band_atr", 0.08) * atr
+            stop = float(ev["invalidation"]) - _cfg_num("stop_buffer_atr", 0.15) * atr \
                 if context_dir > 0 else \
-                float(ev["invalidation"]) + cfg.stop_buffer_atr * atr
+                float(ev["invalidation"]) + _cfg_num("stop_buffer_atr", 0.15) * atr
             desc = (f"M5 {ev['kind']} of {level:.5f}; "
                     "waiting for a live retest and reclaim")
             if overturn_kind:
@@ -708,9 +803,9 @@ def build_hot_scalp_setups(symbol: str, frames: dict[str, pd.DataFrame],
     _ranked = sorted(unique.values(), key=lambda x: (
         abs(float(x["level"]) - _last_close), x["formation_ts"],
         x["setup_id"]))
-    final = _BuiltSetups(_ranked[:cfg.max_active_setups])
-    final.dropped = _ranked[cfg.max_active_setups:]
-    if cfg.multi_target_planning_enabled:
+    final = _BuiltSetups(_ranked[:int(_cfg_num("max_active_setups", 40))])
+    final.dropped = _ranked[int(_cfg_num("max_active_setups", 40)):]
+    if _cfg_field(cfg, "multi_target_planning_enabled", True) is True:
         # Continuation-target planning (owner approval 2026-11-04):
         # the FULL structural objective hierarchy is fixed HERE, at
         # creation, from the structure that created the setup.  The
@@ -720,7 +815,7 @@ def build_hot_scalp_setups(symbol: str, frames: dict[str, pd.DataFrame],
             setup["target_hierarchy"] = _target_hierarchy(
                 m5, int(setup["direction"]), float(setup["zone_low"]),
                 float(setup["zone_high"]), atr=atr,
-                min_separation_atr=cfg.min_objective_separation_atr,
+                min_separation_atr=_cfg_num("min_objective_separation_atr", 1.0),
                 # The HTF objective rides the creation frames: M15
                 # is already freshness-gated for the whole scan; H1
                 # only when its last close is fresh (a stale H1
@@ -1065,11 +1160,11 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
     # cfg fields read exactly once (geo6b): a flipping
     # property cannot validate at the 1.50R floor and plan
     # at a claimed lower one.
-    _floor_raw = getattr(cfg, "min_planned_net_rr", None)
+    _floor_raw = _cfg_field(cfg, "min_planned_net_rr", 1.50)
     floor = _num(_floor_raw)
     floor_e = _exact_frac(_floor_raw)
-    step_r = _num(getattr(cfg, "min_ladder_step_r", None))
-    min_net_rr = _num(getattr(cfg, "min_net_reward_risk", None))
+    step_r = _num(_cfg_field(cfg, "min_ladder_step_r", 1.0))
+    min_net_rr = _num(_cfg_field(cfg, "min_net_reward_risk", 1.20))
     cfg_ok = isinstance(cfg, HotScalpConfig) \
         and floor is not None and 0 < floor <= 100 \
         and step_r is not None and 0 < step_r <= 100
@@ -1142,10 +1237,12 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
             kinds = kinds_s
         else:
             corrupt = True
-    elif leg_kinds is not None \
-            and not isinstance(leg_kinds, (list, tuple)):
+    elif leg_kinds is not None:
+        # Truncated/overlong kinds (geo8b): lost anchor
+        # evidence is corrupt, never an M5-only licence for
+        # the near leg to select over the HTF objective.
         corrupt = True
-    pairs = list(zip(prices, kinds))
+    pairs = list(zip(prices, kinds, raw_prices))
     mid_e, stop_e, spread_e = (_exact_frac(entry_mid),
                                _exact_frac(stop),
                                _exact_frac(spread))
@@ -1155,16 +1252,14 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
     risk_e = ((entry_e - stop_e) * d
               if entry_e is not None and stop_e is not None
               and d != 0 else None)
-    exact_by_price = {}
-    for _raw, _px in zip(raw_prices, prices):
-        if _px is not None:
-            exact_by_price.setdefault(_px, _exact_frac(_raw))
+    # Exact per leg (geo8b): duplicate float prices with
+    # different dress each judge their own exact value.
     if not corrupt:
         # Nearest-first, kinds riding their prices: an
         # unsorted hierarchy must not skip the nearer
         # clearing leg for a farther one.
         pairs.sort(key=lambda pk: (pk[0] - mid) * d)
-    anchor_idx = next((i for i, (_, k) in enumerate(pairs)
+    anchor_idx = next((i for i, (_, k, _r) in enumerate(pairs)
                        if k == "htf_anchor"), None)
     anchor = None
     if anchor_idx is not None:
@@ -1196,7 +1291,7 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
                       "swing_ts": swing_ts}
     legs: list[dict] = []
     planned_rank: int | None = None
-    for rank, (price, kind) in enumerate(pairs, start=1):
+    for rank, (price, kind, raw_price) in enumerate(pairs, start=1):
         if corrupt or price is None:
             gross = net_reward = net_rr = 0.0
             verdict = "rejected"
@@ -1227,14 +1322,14 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
                 reason = ("no net reward remains at the "
                           "attainable entry — the spread eats "
                           "the gross reward")
-            elif (exact_by_price.get(price) is not None
+            elif (_exact_frac(raw_price) is not None
                     and entry_e is not None
                     and spread_e is not None
                     and risk_e is not None and risk_e > 0
                     and floor_e is not None
-                    and (exact_by_price[price] - entry_e) * d
+                    and (_exact_frac(raw_price) - entry_e) * d
                     - spread_e / 2 < floor_e * risk_e) or (
-                    exact_by_price.get(price) is None
+                    _exact_frac(raw_price) is None
                     and net_rr < floor):
                 verdict = "rejected"
                 reason = (f"pays net reward {net_rr:.2f}R but "
