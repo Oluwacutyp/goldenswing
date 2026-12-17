@@ -264,9 +264,11 @@ def test_planted_hardlink_and_swapped_journal_never_written(tmp_path):
     victim.write_text("precious\n")
     p = str(tmp_path / "planted.jsonl")
     with journal_transaction(p):
-        os.link(victim, p)
-        with pytest.raises(OSError):
-            append_journal_record(p, {"x": 1})
+        # win8c: transaction pins/creates the journal inode at entry, so a
+        # hardlink can no longer be planted at the absent path mid-hold.
+        with pytest.raises(FileExistsError):
+            os.link(victim, p)
+        assert append_journal_record(p, {"x": 1}) == 1
     assert victim.read_text() == "precious\n"
 
     p2 = str(tmp_path / "swap.jsonl")

@@ -1172,6 +1172,7 @@ def _describe_returncode(rc) -> str:
         # A junk code from a broken proc handle must name the
         # death, never crash the supervisor loop after it.
         return f"exit unknown (unreadable code {rc!r:.60})"
+    rc = int.__int__(rc)  # stored value, never a lying subclass
     if rc == 0:
         return "exit 0 (clean — but no deliberate-stop marker)"
     # Windows Popen reports NTSTATUS exit codes UNSIGNED
@@ -1564,8 +1565,8 @@ _ENGINE_SCRIPT = "run_mt5.py"
 _PS_LIST = [
     "powershell", "-NoProfile", "-NonInteractive", "-Command",
     ("Get-CimInstance Win32_Process -Filter "
-     "\"Name LIKE 'python%.exe' OR Name='py.exe' "
-     "OR Name='pyw.exe' OR Name='py_d.exe' "
+     "\"Name LIKE 'python%.exe' OR Name LIKE 'pypy%.exe' "
+     "OR Name='py.exe' OR Name='pyw.exe' OR Name='py_d.exe' "
      "OR Name='pyw_d.exe'\" | "
      "Select-Object ProcessId, CreationDate, CommandLine, "
      "SessionId, ParentProcessId | "
@@ -1573,8 +1574,8 @@ _PS_LIST = [
 ]
 _WMIC_LIST = [
     "wmic", "process", "where",
-    ("name like 'python%.exe' or name='py.exe' "
-     "or name='pyw.exe' or name='py_d.exe' "
+    ("name like 'python%.exe' or name like 'pypy%.exe' "
+     "or name='py.exe' or name='pyw.exe' or name='py_d.exe' "
      "or name='pyw_d.exe'"),
     "get", ("ProcessId,CreationDate,CommandLine,SessionId,"
            "ParentProcessId"), "/FORMAT:CSV",
@@ -1661,8 +1662,7 @@ class _KillAttempt:
                 return base + " — reported success but still in the table"
             first = _first_line(self.stderr)
             return base + (f" — {first}" if first else "")
-        if isinstance(self.returncode, int) \
-                and not isinstance(self.returncode, bool) \
+        if type(self.returncode) is int \
                 and self.returncode == 0:
             if self.present_after:
                 return f"{self.method}: rc=0 but still in the table"
@@ -1714,11 +1714,13 @@ def _is_access_denied(attempt: _KillAttempt) -> bool:
     """The attempt's reason is an access wall: taskkill's own words,
     or WMI ReturnValue 2/3. The reason that calls for the
     privileged kill."""
-    if attempt.method == "WMI terminate" and attempt.returncode in (2, 3):
+    rc = attempt.returncode
+    if attempt.method == "WMI terminate" \
+            and type(rc) is int and rc in (2, 3):
         return True
     stderr = attempt.stderr
     return isinstance(stderr, str) \
-        and "access is denied" in stderr.lower()
+        and "access is denied" in str.__str__(stderr).lower()
 
 
 def _run_kill_command(run, template, pid):
@@ -1737,6 +1739,8 @@ def _run_kill_command(run, template, pid):
         rc = getattr(res, "returncode", 1)
         if isinstance(rc, bool) or not isinstance(rc, int):
             rc = 1  # junk code is a failure, never rc=0 success
+        else:
+            rc = int.__int__(rc)
         def _text(value):
             if isinstance(value, bytes):
                 return value.decode("utf-8", errors="replace")
@@ -1933,9 +1937,13 @@ def _valid_pid(value) -> int | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
+        # Stored value only: an int subclass lying in __str__/
+        # comparisons interpolated a different pid into the
+        # kill template (win8c).
+        value = int.__int__(value)
         return value if 0 < value < 2 ** 31 else None
     if isinstance(value, str):
-        text = value.strip()
+        text = str.__str__(value).strip()
         if 0 < len(text) <= 10 and text.isascii() \
                 and text.isdigit():
             pid = int(text)
@@ -1950,9 +1958,10 @@ def _int_or_none(value) -> int | None:
     if isinstance(value, (bool, float)):
         return None
     if isinstance(value, int):
+        value = int.__int__(value)
         return value if 0 <= value < 2 ** 31 else None
     if isinstance(value, str):
-        text = value.strip()
+        text = str.__str__(value).strip()
         # ASCII digits only, length-capped: '²' crashed int(),
         # Arabic-Indic digits silently converted, a huge digit
         # string raised on int()'s digit limit.
@@ -1979,9 +1988,17 @@ def _csv_int(row: list[str], idx: int | None) -> int | None:
     return _int_or_none(row[idx])
 
 
-def _parse_cim_json_rows(text: str) -> list[_ProcRow]:
+_CIM_IDENTITY_KEYS = ("ProcessId", "CommandLine", "CreationDate",
+                      "SessionId", "ParentProcessId")
+
+
+def _parse_cim_json_rows(text: str) -> list[_ProcRow] | None:
     """Parse ConvertTo-Json output: one object, a list, or nothing.
-    A junk-pid row is skipped, never the whole table."""
+    A junk-pid row is skipped, never the whole table.  A row with
+    RESPELLED identity keys (processid/commandline) is an
+    ambiguous source — None (unknown table), never a silently
+    invisible twin beside a clean-looking table (win8c, the
+    watchdog's respelled-key rule)."""
     try:
         data = _loads_no_dup(
             (text or "").lstrip("\ufeff")
@@ -1996,6 +2013,11 @@ def _parse_cim_json_rows(text: str) -> list[_ProcRow]:
     for row in data:
         if not isinstance(row, dict):
             continue
+        if any(type(k) is str and k not in _CIM_IDENTITY_KEYS
+               and k.casefold() in {
+                   key.casefold() for key in _CIM_IDENTITY_KEYS}
+               for k in row):
+            return None
         pid = _valid_pid(row.get("ProcessId"))
         if pid is None:
             continue
@@ -2015,7 +2037,7 @@ def _parse_cim_json_rows(text: str) -> list[_ProcRow]:
     return out
 
 
-def _parse_wmic_csv_rows(text: str) -> list[_ProcRow]:
+def _parse_wmic_csv_rows(text: str) -> list[_ProcRow] | None:
     """Parse wmic /FORMAT:CSV output (header Node,CommandLine,
     CreationDate,ProcessId[,SessionId,ParentProcessId]; CommandLine
     may itself contain commas). SessionId/ParentProcessId are
@@ -2037,6 +2059,11 @@ def _parse_wmic_csv_rows(text: str) -> list[_ProcRow]:
     if not rows:
         return []
     header = [h.strip() for h in rows[0]]
+    if any(h not in _CIM_IDENTITY_KEYS and h != "Node"
+           and h.casefold() in {
+               key.casefold() for key in _CIM_IDENTITY_KEYS}
+           for h in header):
+        return None  # respelled identity header: unknown table
     try:
         i_pid = header.index("ProcessId")
         i_cmd = header.index("CommandLine")
@@ -2130,10 +2157,13 @@ def _fill_row(primary: _ProcRow, secondary: _ProcRow) -> _ProcRow:
         secondary.command_line, str) else ""
     if p_cmd.strip() and s_cmd.strip() and p_cmd != s_cmd:
         # Sources disagree on what this pid IS (pid reuse between
-        # the two enumerations): never date one incarnation's
-        # cmdline with the other's CreationDate into a killable
-        # identity.  Primary stands alone.
-        return primary
+        # the two enumerations): the pid is UNKNOWN — blank and
+        # dateless, never identified, never killable.  Primary-
+        # wins kept a dated own-copy identity while the other
+        # source said the pid was a stranger (win8c).
+        return _ProcRow(pid=primary.pid, command_line="",
+                        created=None, session_id=None,
+                        parent_pid=None)
     if p_cmd.strip() and s_cmd.strip() \
             and primary.created is not None \
             and secondary.created is not None \
@@ -2202,6 +2232,9 @@ def _list_wmic_processes(run):
     try:
         res = run(_WMIC_LIST)
         procs = _parse_wmic_csv_rows(getattr(res, "stdout", "") or "")
+        if procs is None:
+            return [], ("wmic enumeration degraded "
+                        "(respelled identity header)")
         rc = getattr(res, "returncode", 1)
         if type(rc) is int and rc == 0:
             return procs, ""
@@ -2240,6 +2273,13 @@ def _list_python_processes(run=None) -> tuple[list[_ProcRow], str]:
     try:
         res = run(_PS_LIST)
         cim = _parse_cim_json_rows(getattr(res, "stdout", "") or "")
+        if cim is None:
+            # Ambiguous identity keys: the CIM table is UNKNOWN,
+            # never clean — wmic rows still count, absence of a
+            # row in CIM proves nothing (win8c).
+            errors.append("powershell enumeration degraded "
+                          "(respelled identity keys)")
+            cim = []
         rows = cim
         # rc!=0 WITH rows: degraded/partial.  rc!=0 with no
         # rows: answered unavailable, like wmic — single-source
@@ -2611,14 +2651,61 @@ def _terminate_pids(pids, run, expected_rows=None,
 
 
 def _cmdline_tokens(cmdline) -> list[str]:
-    """Cmdline tokens, quoted spans whole (a checkout under a
-    path with spaces split into fragments and read as a foreign
-    copy — never cleared, a duplicate trader)."""
+    """CommandLineToArgvW tokens — the SAME grammar the
+    autostart watchdog tokenizes with, so both classify one
+    cmdline one way: double-quoted spans keep a path with
+    spaces whole and CONCATENATE with adjacent unquoted text
+    ("script"--detach is ONE unopenable token), backslash runs
+    escape a following quote, and single quotes are literal
+    characters (python cannot open 'C:\\...').  The old regex
+    stripped single quotes and split quoted spans from their
+    neighbours, reading both ghosts as a live twin (win8c)."""
     if not isinstance(cmdline, str):
         return []
-    return [next(g for g in m.groups() if g is not None)
-            for m in re.finditer(r'"([^"]*)"|\'([^\']*)\'|(\S+)',
-                                 cmdline)]
+    tokens = []
+    cur: list[str] = []
+    in_quotes = False
+    started = False
+    i = 0
+    text = str.__str__(cmdline)
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\":
+            j = i
+            while j < len(text) and text[j] == "\\":
+                j += 1
+            run = j - i
+            if j < len(text) and text[j] == '"':
+                cur.append("\\" * (run // 2))
+                if run % 2:
+                    cur.append('"')
+                else:
+                    in_quotes = not in_quotes
+                started = True
+                i = j + 1
+            else:
+                cur.append("\\" * run)
+                started = True
+                i = j
+            continue
+        if ch == '"':
+            in_quotes = not in_quotes
+            started = True
+            i += 1
+            continue
+        if ch in " \t" and not in_quotes:
+            if started:
+                tokens.append("".join(cur))
+                cur = []
+                started = False
+            i += 1
+            continue
+        cur.append(ch)
+        started = True
+        i += 1
+    if started:
+        tokens.append("".join(cur))
+    return tokens
 
 
 def _basename(token: str) -> str:
@@ -2626,6 +2713,28 @@ def _basename(token: str) -> str:
     # run_mt5.py. and "run_mt5.py " ARE run_mt5.py to the loader.
     return token.replace("\\", "/").rsplit("/", 1)[-1] \
         .split(":", 1)[0].rstrip(". ").lower()
+
+
+def _script_token_plausible(token: str) -> bool:
+    """A script token a loader could open (win8c): a colon in
+    a non-final component that is not a drive letter is a
+    concatenated ghost (python.exe"C:\\... tokenizes to
+    python.exeC:\\... whose basename is run_mt5.py), and a
+    quote can never ride a Windows filename."""
+    if '"' in token:
+        return False
+    parts = token.replace("\\", "/").split("/")
+    for idx, part in enumerate(parts[:-1]):
+        if ":" not in part \
+                or re.fullmatch(r"[A-Za-z]:", part) \
+                or re.fullmatch(r"\[[0-9A-Fa-f:.]+\]", part):
+            continue
+        # Drive-relative C:gs\... is a real (relative) start
+        # shape; python.exeC:\... is the concatenated ghost.
+        if idx == 0 and re.fullmatch(r"[A-Za-z]:[^:]*", part):
+            continue
+        return False
+    return True
 
 
 def _executed_script(cmdline) -> tuple[str, int] | None:
@@ -2640,12 +2749,14 @@ def _executed_script(cmdline) -> tuple[str, int] | None:
     tokens = _cmdline_tokens(cmdline)
     if not tokens:
         return None
-    if _basename(tokens[0]) == _ENGINE_SCRIPT:
+    if _basename(tokens[0]) == _ENGINE_SCRIPT \
+            and _script_token_plausible(tokens[0]):
         return tokens[0], 0
     exe = _basename(tokens[0])
     if not re.fullmatch(
-            r"(?:pythonw?|pyw?)"
-            r"(?:\d+(?:\.\d+)?(?:t|_d)?|_d)?(?:\.exe)?", exe):
+            r"(?:pythonw?|pyw?|pypyw?)"
+            r"(?:\d+(?:\.\d+)?(?:td|t|_d|d)?|_d)?(?:\.exe)?",
+            exe):
         return None
     i = 1
     while i < len(tokens):
@@ -2658,7 +2769,7 @@ def _executed_script(cmdline) -> tuple[str, int] | None:
         if exe in ("py", "py.exe", "pyw", "pyw.exe", "py_d",
                    "py_d.exe", "pyw_d", "pyw_d.exe") \
                 and re.fullmatch(
-                r"-\d+(?:\.\d+)?(?:-\d+)?|-(?:32|64)|-V:.+",
+                r"-[1-9]\d*(?:\.\d+)?(?:-\d+)?|-(?:32|64)|-V:.+",
                 token):
             # py launcher version selector: py -3 / -3.12 /
             # -3.12-64 script — the selector is not the script.
@@ -2687,7 +2798,8 @@ def _executed_script(cmdline) -> tuple[str, int] | None:
         i += 2 if consumed_next else 1
     if i >= len(tokens):
         return None
-    if _basename(tokens[i]) != _ENGINE_SCRIPT:
+    if _basename(tokens[i]) != _ENGINE_SCRIPT \
+            or not _script_token_plausible(tokens[i]):
         return None
     return tokens[i], i
 
@@ -2726,11 +2838,23 @@ def _canonical_script_path(value) -> str:
                 break
     # Admin-share spelling of a local drive (\\localhost\C$\gs)
     # is this checkout, not a foreign copy.
-    m = re.match(r"^//(?:localhost|127\.0\.0\.1|127\.1|"
-                 r"0\.0\.0\.0|\[::1\])/([A-Za-z])\$"
-                 r"(/.*)?$", text, flags=re.IGNORECASE)
-    if m:
-        text = m.group(1) + ":" + (m.group(2) or "")
+    # Whole 127/8 is loopback, as are the IPv4-mapped and
+    # expanded IPv6 spellings and localhost.localdomain — the
+    # watchdog's grammar (win8c): each read as a foreign copy
+    # here while the watchdog read the same twin as ours, so
+    # the manual clear never cleared it.  An invalid octet
+    # (127.999...) is a DNS name and stays foreign.
+    m = re.match(
+        r"^//(localhost(?:\.localdomain)?|ip6-localhost|"
+        r"127(?:\.\d{1,3}){3}|127\.1|0\.0\.0\.0|"
+        r"\[::1\]|\[::ffff:127(?:\.\d{1,3}){3}\]|"
+        r"\[0(?::0){6}:1\])/([A-Za-z])\$(/.*)?$",
+        text, flags=re.IGNORECASE)
+    if m and all(int(o) <= 255 for o in
+                 re.findall(r"127\.(\d{1,3})\.(\d{1,3})"
+                            r"\.(\d{1,3})", m.group(1))
+                 for o in o):
+        text = m.group(2) + ":" + (m.group(3) or "")
     unc = text.startswith("//")
     raw_parts = text.split("/")
     parts: list[str] = []
@@ -2845,18 +2969,61 @@ def _row_is_own_copy(row: _ProcRow, own_script) -> bool:
     return token is not None and _same_script_path(token, own_script)
 
 
+_ARG_HOMOGLYPHS = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
+    "х": "x", "у": "y", "і": "i", "ј": "j", "һ": "h",
+    "α": "a", "ο": "o", "ρ": "p", "ε": "e", "ѕ": "s",
+})
+
+
+def _arg_norm(arg) -> str:
+    """Argument spelling normalized for fate vocabulary — the
+    watchdog's rule: fullwidth dashes/letters and homoglyphs
+    respell --help / --engine-child past a literal match."""
+    text = unicodedata.normalize("NFKC", str(arg))
+    text = text.translate(_ARG_HOMOGLYPHS)
+    text = "".join(ch for ch in text
+                   if unicodedata.category(ch) != "Cf")
+    return text.casefold()
+
+
 def _row_fate(row: _ProcRow) -> str | None:
     """'supervisor' / 'engine' / None by executed script + fate
     flag position: --engine-child counts ONLY as the first
     token after the script (the spawn shape) — as a later
-    argument, a flag value, or after -- it is data, not fate."""
+    argument, a flag value, or after -- it is data, not fate.
+    Ghost shapes are None (win8c, watchdog grammar): --help/-h
+    and its abbreviations exit in argparse, an abbreviated or
+    =-valued --engine-child is rejected there too — reading
+    them supervisor made the clear chase a process that was
+    already gone and banner a LIVE TWIN.  A --supervisor-token
+    VALUE is data, never a fate flag."""
     executed = _executed_script(getattr(row, "command_line", ""))
     if executed is None:
         return None
     tokens = _cmdline_tokens(row.command_line)
-    nxt = tokens[executed[1] + 1] if executed[1] + 1 < len(tokens) \
-        else None
-    return "engine" if nxt == ENGINE_CHILD_FLAG else "supervisor"
+    args = tokens[executed[1] + 1:]
+    fate = "engine" if args and args[0] == ENGINE_CHILD_FLAG \
+        else "supervisor"
+    skip_value = False
+    for arg in args:
+        if skip_value:
+            skip_value = False
+            continue
+        if arg == "--supervisor-token":
+            skip_value = True
+            continue
+        low = _arg_norm(arg)
+        stem = low.split("=", 1)[0]
+        if low in ("--help", "-h") \
+                or (len(stem) >= 4 and stem.startswith("--he")
+                    and "--help".startswith(stem)):
+            return None
+        if arg != ENGINE_CHILD_FLAG \
+                and stem.startswith("--engine") \
+                and "--engine-child".startswith(stem):
+            return None
+    return fate
 
 
 def _is_supervisor_row(row: _ProcRow) -> bool:
@@ -3507,28 +3674,30 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
                     "start time unknown — age unprovable, "
                     "not cleared")
                 continue
+            if row.created > datetime.now(timezone.utc) \
+                    + timedelta(seconds=60):
+                # Future-dated twin, EITHER fate (win8c: a
+                # future ENGINE fell into "parent is not a
+                # younger supervisor" and was killed on a junk
+                # date): not a younger start that wins, not a
+                # target — a live twin beside this one, named
+                # LOUD (LIVE TWIN + alert below).
+                skipped.append(row)
+                future_twin_pids.add(row.pid)
+                last_rows[row.pid] = row
+                skipped_reasons[row.pid] = (
+                    "future-dated start time — junk date, "
+                    "not a younger start; LIVE TWIN, "
+                    "not cleared")
+                continue
             if _is_supervisor_row(row):
                 if _is_older(row):
                     others.append(row)
                     continue
                 skipped.append(row)
-                if row.created > datetime.now(timezone.utc) \
-                        + timedelta(seconds=60):
-                    # Future-dated twin: a junk CreationDate is
-                    # NOT a younger start that wins — it is a
-                    # live twin beside this one, named LOUD
-                    # (LIVE TWIN + alert below), never silently
-                    # skipped as 'younger'.
-                    future_twin_pids.add(row.pid)
-                    last_rows[row.pid] = row
-                    skipped_reasons[row.pid] = (
-                        "future-dated start time — junk date, "
-                        "not a younger start; LIVE TWIN, "
-                        "not cleared")
-                else:
-                    skipped_reasons[row.pid] = (
-                        "a younger start — not cleared; the "
-                        "younger start wins")
+                skipped_reasons[row.pid] = (
+                    "a younger start — not cleared; the "
+                    "younger start wins")
             elif (_is_older(row)
                   or row.parent_pid not in younger_sup_pids):
                 others.append(row)
@@ -4427,7 +4596,11 @@ def main(argv: list[str] | None = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
     if not isinstance(argv, (list, tuple)) or not all(
-            isinstance(a, str) for a in argv):
+            type(a) is str for a in argv):
+        # Exact str only (win8c, as _supervise already required):
+        # a str subclass lying in __eq__ claimed --engine-child
+        # for a stored "--journal" and dispatched an
+        # unsupervised engine.
         raise SystemExit(2)
     argv = list(argv)
     # Fate flag ONLY as the first argv token (the spawn shape):

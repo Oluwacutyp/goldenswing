@@ -125,6 +125,38 @@ def _read_regular_capped(path, cap: int = 65536) -> str | None:
     return data.decode("utf-8-sig", errors="replace")
 
 
+def _read_regular_capped_stat(path, cap: int = 65536):
+    """(text, mtime) from one open, or None: the heartbeat
+    watcher cross-checks content stamp against file mtime, so
+    both evidences must come from the same inode snapshot."""
+    import stat as _stat
+
+    try:
+        if type(cap) is not int or not 0 < cap <= 10_000_000:
+            return None
+        if _under_symlinked_ancestor(path):
+            return None
+        if not _stat.S_ISREG(os.lstat(path).st_mode):
+            return None
+        fd = os.open(path, os.O_RDONLY
+                     | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0))
+        try:
+            info = os.fstat(fd)
+            if not _stat.S_ISREG(info.st_mode) \
+                    or info.st_nlink > 1:
+                return None
+            data = os.read(fd, cap + 1)
+            mtime = info.st_mtime
+        finally:
+            os.close(fd)
+    except (OSError, TypeError, ValueError):
+        return None
+    if len(data) > cap:
+        return None
+    return data.decode("utf-8-sig", errors="replace"), mtime
+
+
 def _append_regular(path, text: str) -> bool:
     """Append to a REGULAR file only, never through a symlink
     and never into a FIFO/device (opening one blocks forever).
@@ -355,7 +387,18 @@ class FeedWatchdog:
             return True  # no baseline yet
         last = _coerce_dt(self.last_bar_time)
         if last is None:
-            return not self.stale_halted
+            # A baseline existed and is now unreadable (junk
+            # mutation/corruption): reading it as "no baseline
+            # yet" allowed entries on a dead feed forever.
+            if not self.stale_halted:
+                self.stale_halted = True
+                self.stale_trips = self.stale_trips + 1 \
+                    if type(self.stale_trips) is int else 1
+                self._alert(
+                    "FEED STALE: bar baseline unreadable "
+                    f"({type(self.last_bar_time).__name__}) — "
+                    "new entries HALTED")
+            return False
         age_s = (now - last).total_seconds()
         limit_s = self.cfg.staleness_limit_s
         # A last bar far in the future is clock poison, not
@@ -421,23 +464,32 @@ class FeedWatchdog:
         p = _path_or_none(path)
         if p is None:
             return None
-        text = _read_regular_capped(p)
-        if text is None:
+        got = _read_regular_capped_stat(p)
+        if got is None:
             return None
+        text, mtime = got
         try:
             ts = _coerce_dt(datetime.fromisoformat(text.strip()))
         except Exception:
             return None
         if ts is None:
             return None
-        age = (datetime.now(timezone.utc) - ts).total_seconds()
+        now = datetime.now(timezone.utc)
+        age = (now - ts).total_seconds()
         # A heartbeat stamped far in the future would read
         # fresh for that whole offset even if the loop is dead:
         # clock poison is unknown, never fresh.  Small skew
         # clamps to zero.
         if age < -60:
             return None
-        return max(age, 0.0)
+        # beat() writes content and mtime together: fresh
+        # content over an old mtime is a copied/forged stamp
+        # over a dead loop.  Age is the OLDER evidence; a
+        # future mtime is clock poison, unknown.
+        mtime_age = now.timestamp() - mtime
+        if mtime_age < -60:
+            return None
+        return max(age, mtime_age, 0.0)
 
     # ------------------------------------------------------------ dead-man
     def arm_deadman(self) -> None:

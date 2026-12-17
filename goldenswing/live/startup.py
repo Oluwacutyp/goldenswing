@@ -157,6 +157,29 @@ def _safe_str(value) -> str:
         return ""
 
 
+def _plain_now(value) -> datetime:
+    """A plain datetime at the STORED value (win8c): a datetime
+    subclass lying in __gt__/year walked a forged year-2100
+    clock past the startup gate and poisoned every gap
+    sidecar comparison.  Non-datetime is wall-clock now;
+    naive is UTC, as before."""
+    if not isinstance(value, datetime):
+        return datetime.now(timezone.utc)
+    if type(value) is not datetime:
+        value = datetime(
+            datetime.year.__get__(value),
+            datetime.month.__get__(value),
+            datetime.day.__get__(value),
+            datetime.hour.__get__(value),
+            datetime.minute.__get__(value),
+            datetime.second.__get__(value),
+            datetime.microsecond.__get__(value),
+            tzinfo=datetime.tzinfo.__get__(value))
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value
+
+
 def _raw_open_gap(gap_tracker):
     state = getattr(gap_tracker, "_state", None)
     # Exact dict only: a dict subclass can answer .get with a
@@ -193,16 +216,16 @@ def align_gap_sidecars(gap_tracker: GapTracker,
         return None
     if started.tzinfo is None:
         started = started.replace(tzinfo=timezone.utc)
-    if not isinstance(now, datetime):
-        now = datetime.now(timezone.utc)
-    elif now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
+    now = _plain_now(now)
     if started > now + timedelta(seconds=300):
         return None
-    if started.year < 2025:
+    if started.astimezone(timezone.utc) < datetime(
+            2025, 1, 1, tzinfo=timezone.utc):
         # Ancient stamp (2020) is a torn/forged sidecar, not
         # a gap: trusting it backdated escalation/recovery
-        # windows years into nonsense (modes6c).
+        # windows years into nonsense (modes6c).  Judged in
+        # UTC (win8c): 2025-01-01+14:00 is 2024 UTC and the
+        # local-year check waved it through.
         return None
     return open_gap
 
@@ -215,17 +238,51 @@ def _backdated_gap_start(health, now: datetime) -> datetime:
     safe direction for the 24h/48h escalation thresholds.
     """
     raw = getattr(health, "h4_gap_bars", 0)
-    if isinstance(raw, bool) or not isinstance(raw, int):
-        bars = 1
-    else:
+    bars = _bar_count(raw)
+    return now - timedelta(seconds=H4_SECONDS * bars)
+
+
+def _bar_count(raw) -> int:
+    """Missing-bar count at its stored value, dress included
+    (win8c): Decimal/numpy counts read as 1 bar, backdating
+    the gap ~4h instead of days and delaying every escalation
+    threshold.  Fractional counts round UP (conservative
+    overstatement, as the docstring promises); junk is 1."""
+    import decimal
+    import math
+
+    value = None
+    if isinstance(raw, bool):
+        value = None
+    elif isinstance(raw, int):
         # Stored value only: an int subclass lying in its
         # comparisons read 100000 missing bars as 1 (modes6c).
-        raw = int.__int__(raw)
-        # Clamp to a year of H4 bars: a corrupt count must not
-        # overflow the date arithmetic or backdate the gap
-        # into a previous era.
-        bars = max(1, min(raw, 366 * 6))
-    return now - timedelta(seconds=H4_SECONDS * bars)
+        value = int.__int__(raw)
+    elif isinstance(raw, float):
+        stored = float.__float__(raw)
+        if math.isfinite(stored):
+            value = math.ceil(stored)
+    elif isinstance(raw, decimal.Decimal):
+        try:
+            stored = float(decimal.Decimal.__str__(raw))
+        except (ValueError, OverflowError):
+            stored = math.nan
+        if math.isfinite(stored):
+            value = math.ceil(stored)
+    elif type(raw).__module__ == "numpy":
+        try:
+            item = raw.item()
+        except Exception:  # noqa: BLE001 — degenerate scalar
+            item = None
+        if type(item) in (int, float) \
+                and not isinstance(item, bool):
+            return _bar_count(item)
+    if value is None:
+        return 1
+    # Clamp to a year of H4 bars: a corrupt count must not
+    # overflow the date arithmetic or backdate the gap
+    # into a previous era.
+    return max(1, min(value, 366 * 6))
 
 
 @contextmanager
@@ -277,10 +334,7 @@ def initialize_engine(*, journal_path: str,
     a raise aborts init fail-closed (ready=False), never a silent
     pass. Divergence records it writes are still judged by Phase 4.
     """
-    if not isinstance(now, datetime):
-        now = datetime.now(timezone.utc)
-    elif now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
+    now = _plain_now(now)
     report = InitReport()
     # Junk collaborators/clock report not-ready, never raise
     # raw and never ready (modes5c: recovery=None raised

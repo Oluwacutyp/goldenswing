@@ -55,21 +55,25 @@ def _argv_guard(parser, argv):
     (help swallows the rest) silently changed the run; refuse.
     Abbreviation is off at the parser (allow_abbrev=False)."""
     tokens = list(sys.argv[1:] if argv is None else argv)
+    if len(tokens) > 8:
+        parser.error("too many arguments")
     seen = set()
     for tok in tokens:
         if tok == "--":
             break
-        if type(tok) is not str:
-            parser.error("argv must be plain strings")
+        if type(tok) is not str or len(tok) > 64:
+            parser.error("argv must be plain short strings")
         if tok.startswith("--") and len(tok) > 2:
             name = tok[2:].split("=", 1)[0]
+            if name not in ("status", "uninstall", "help"):
+                parser.error(f"unknown flag --{name[:40]}")
             if name in seen:
                 parser.error(f"duplicate flag --{name}")
             seen.add(name)
         elif tok.startswith("-") and tok != "-" \
                 and not tok[1].isdigit():
             if tok != "-h":
-                parser.error(f"unknown flag {tok}")
+                parser.error(f"unknown flag {tok[:40]}")
             if "h" in seen:
                 parser.error("duplicate flag -h")
             seen.add("h")
@@ -79,13 +83,14 @@ def _argv_guard(parser, argv):
 
 
 
-def _specs() -> list[lib.TaskSpec]:
-    return [lib.gs_spec(), lib.devon_spec()]
+def _specs(devon_path=None) -> list[lib.TaskSpec]:
+    return [lib.gs_spec(),
+            lib.devon_spec(devon_path=devon_path)]
 
 
 def install() -> int:
     journal_dir = lib.repo_root() / "data"
-    if sys.platform != "win32":
+    if not lib.is_windows_platform():
         print("Not Windows — nothing registered. PowerShell "
               "that would run on the box:")
         for spec in _specs():
@@ -101,8 +106,9 @@ def install() -> int:
     # ({"GoldenSwing": "present"}, banana states, or
     # skipped-nonwindows on Windows) read as a healthy
     # install while a system was never provisioned.
-    if type(results) is not dict or set(results) != {
-            "GoldenSwing", "Devon"} or any(
+    if type(results) is not dict or any(
+            type(k) is not str for k in results) \
+            or set(results) != {"GoldenSwing", "Devon"} or any(
             type(state) is not str or state not in (
                 "present", "installed", "repaired",
                 "skipped-absent", "failed")
@@ -116,7 +122,7 @@ def install() -> int:
 
 
 def uninstall() -> int:
-    if sys.platform != "win32":
+    if not lib.is_windows_platform():
         print("Not Windows — nothing uninstalled, task state "
               "unverified", file=sys.stderr)
         return 1
@@ -159,7 +165,7 @@ def status() -> int:
     # healthy while no task existed.  Devon absent is healthy
     # (not every box runs Devon) when GoldenSwing conforms;
     # Devon present-but-drifted is not.
-    if sys.platform != "win32":
+    if not lib.is_windows_platform():
         print("Not Windows — autostart state unverified",
               file=sys.stderr)
         return 1
@@ -167,7 +173,7 @@ def status() -> int:
     # One devon_dir read (config7b): env flipping between the
     # exists/is_symlink checks judged two different dirs.
     _devon_dir = lib.devon_dir()
-    for spec in _specs():
+    for spec in _specs(devon_path=_devon_dir):
         res = lib.run_ps(lib.query_ps(spec))
         rc = lib._result_rc(res)
         if rc != 0:
@@ -175,7 +181,21 @@ def status() -> int:
             bad = True
             continue
         current = lib._clean_line(lib._result_text(res, "stdout"))
-        if lib._normalize_action_line(current, spec) == \
+        ghost = lib._ghost_reason(spec)
+        if ghost is not None and not (
+                spec.name == "Devon" and current == "MISSING"
+                and not _devon_dir.exists()
+                and not _devon_dir.is_symlink()):
+            # A conforming string whose python/script/wd is
+            # gone is a ghost task that can never run; status
+            # blessing it hid a dead autostart.  Devon absent
+            # + missing stays healthy (handled below).
+            print(f"{spec.name}: ghost spec ({ghost})")
+            bad = True
+        elif len(current) > 8192:
+            print(f"{spec.name}: drifted/missing")
+            bad = True
+        elif lib._normalize_action_line(current, spec) == \
                 lib._normalize_action_line(
                     lib.expected_action_line(spec), spec):
             print(f"{spec.name}: present, conforming")

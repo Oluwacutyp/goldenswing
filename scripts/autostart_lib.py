@@ -75,28 +75,56 @@ _BIDI_CONTROLS = frozenset(
     "\u2066\u2067\u2068\u2069")
 
 
-def _stored_env() -> dict:
+_ENVIRON_TYPE = type(os.environ)
+
+
+def _stored_env() -> dict | None:
     """Stored environ rows once (config7b): a lying dict
     subclass get() invented USERNAME/COMPUTERNAME/GS_DEVON_DIR
-    authority; the real os.environ reads through items()."""
+    authority; the real os.environ reads through items().
+    win8a: the type check compared type(env) to
+    type(os.environ) — the same object, always true — so a
+    replaced custom mapping's items() invented authority.
+    Only an exact dict's stored rows or the real environ type
+    captured at import are readable; anything else is None
+    (unreadable, fail closed at every consumer)."""
     env = os.environ
     try:
         if isinstance(env, dict):
             return dict(dict.items(env))
-        if type(env) is type(os.environ):
+        if type(env) is _ENVIRON_TYPE:
             return dict(env.items())
     except Exception:  # noqa: BLE001 - unreadable env
-        return {}
-    return {}
+        return None
+    return None
 
 
-def _env_lookup(snapshot: dict, name: str):
+def _norm_env_key(key) -> str | None:
+    """Env name respelling folded: NFKC, padding, format
+    chars, case (win8a: padded/fullwidth USERNAME and
+    GS_DEVON_DIR keys were read as absent while the opt-out
+    key already folded them)."""
+    if type(key) is not str:
+        return None
+    return "".join(
+        ch for ch in unicodedata.normalize(
+            "NFKC", key).strip().casefold()
+        if unicodedata.category(ch) != "Cf")
+
+
+def _env_lookup(snapshot, name: str):
     """(value, ambiguous): Windows case-insensitive name;
-    conflicting case variants are ambiguous, never a pick."""
+    conflicting respellings are ambiguous, never a pick, and
+    a non-str value is ambiguous, never eq-compared (a lying
+    __eq__ raised through the lookup)."""
+    if type(snapshot) is not dict:
+        return None, True
     values = [v for k, v in snapshot.items()
-              if type(k) is str and k.upper() == name]
+              if _norm_env_key(k) == name.casefold()]
     if not values:
         return None, False
+    if any(type(v) is not str for v in values):
+        return None, True
     if any(v != values[0] for v in values[1:]):
         return None, True
     return values[0], False
@@ -110,7 +138,9 @@ def venv_python(repo: Path) -> Path:
     # venv, placeholder) registered as the task action would
     # never run and never repair.
     if type(repo) not in (Path, PosixPath, WindowsPath):
-        return Path(sys.executable)
+        exe = sys.executable
+        return Path(exe) if type(exe) is str and exe.strip() \
+            else Path("python.exe")
     repo = Path(repo)
     for cand in (repo / ".venv" / "Scripts" / "python.exe",
                  repo / ".venv" / "bin" / "python"):
@@ -121,7 +151,12 @@ def venv_python(repo: Path) -> Path:
                 return cand
         except (OSError, ValueError):
             continue  # null-byte repo etc: absent, not a crash
-    return Path(sys.executable)
+    exe = sys.executable
+    if type(exe) is str and exe.strip():
+        return Path(exe)
+    # Empty/lying sys.executable (embedded host) is absent:
+    # Path("") is "." and registered a ghost working dir.
+    return Path("python.exe")
 
 
 _USER_BAD = set('"/[]:;|=,+*?<>@')
@@ -137,9 +172,9 @@ def _valid_task_user(value) -> str | None:
         # substituted the principal that got registered.
         return None
     user = value.strip()
-    if not user or user in (".", ".."):
+    if not user or len(user) > 256 or user in (".", ".."):
         return None
-    if any(ord(c) < 32 or ord(c) == 127 or c.isspace()
+    if any(ord(c) < 32 or 127 <= ord(c) <= 159 or c.isspace()
            or unicodedata.category(c) == "Cf"
            or c in _USER_BAD or c in "／＼" for c in user):
         # Zero-width/bidi/fullwidth-separator respellings
@@ -170,9 +205,9 @@ def _task_user(user: str | None) -> str:
     # removed, so a lying environ cannot invent the principal
     # through the fallback either.
     _real_env = os.environ
-    _clean = {k: v for k, v in _stored_env().items()
-              if not (type(k) is str and k.upper() in
-                      ("LOGNAME", "USER", "LNAME", "USERNAME"))}
+    _clean = {k: v for k, v in (_stored_env() or {}).items()
+              if _norm_env_key(k) not in
+              ("logname", "user", "lname", "username")}
     try:
         os.environ = _clean  # noqa: B003 - restored below
         valid = _valid_task_user(getpass.getuser())
@@ -192,7 +227,7 @@ def _expand_env(text: str) -> str:
     # or case-variant-conflicting vars stay literal (ghost
     # checks then refuse, fail-closed).  A leading ~/ expands
     # from the stored HOME/USERPROFILE only.
-    snapshot = _stored_env()
+    snapshot = _stored_env() or {}
     if text == "~" or text.startswith(("~/", "~\\")):
         home, amb = _env_lookup(snapshot, "HOME")
         if amb or type(home) is not str or not home.strip():
@@ -203,7 +238,9 @@ def _expand_env(text: str) -> str:
     def sub(m):
         name = m.group(1) or m.group(2) or m.group(3)
         val, amb = _env_lookup(snapshot, name.upper())
-        if amb or type(val) is not str:
+        if amb or type(val) is not str or len(val) > 4096:
+            # A huge value repeated per %VAR% expanded into
+            # hundreds of MB before any path check ran.
             return m.group(0)
         return val
 
@@ -223,10 +260,15 @@ def _clean_path_text(value) -> str:
         # ghost check and the registration.
         return ""
     text = str(value).strip()
+    if len(text) > 8192:
+        return ""
     while len(text) >= 2 and text[0] == text[-1] \
             and text[0] in "\"'":
         text = text[1:-1].strip()
-    return _expand_env(text).strip() if text else ""
+    if not text:
+        return ""
+    expanded = _expand_env(text).strip()
+    return expanded if len(expanded) <= 8192 else ""
 
 
 def _is_windows_abs(text: str) -> bool:
@@ -244,7 +286,10 @@ _DOT_PATHS = {".", "..", "./", "../", ".\\", "..\\"}
 _RESERVED_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL"}
     | {f"COM{i}" for i in range(10)}
-    | {f"LPT{i}" for i in range(10)})
+    | {f"LPT{i}" for i in range(10)}
+    # Win32 also reserves the superscript spellings.
+    | {f"COM{c}" for c in "\u00b9\u00b2\u00b3"}
+    | {f"LPT{c}" for c in "\u00b9\u00b2\u00b3"})
 
 
 def _path_junk(text: str) -> bool:
@@ -335,8 +380,18 @@ def devon_dir() -> Path:
     return Path(os.path.abspath(text))
 
 
-def devon_spec(user: str | None = None) -> TaskSpec:
-    d = devon_dir()
+def devon_spec(user: str | None = None,
+               devon_path=None) -> TaskSpec:
+    # devon_path: a snapshot taken once by the caller, so an
+    # env flip mid-install cannot re-point the spec at a
+    # different directory than the one that was checked.
+    if devon_path is None:
+        d = devon_dir()
+    else:
+        text = _clean_path_text(devon_path)
+        d = Path(text) if text and text not in _DOT_PATHS \
+            and _is_abs_text(text) and not _path_junk(text) \
+            else devon_dir()
     return TaskSpec(
         name="Devon",
         python=venv_python(d),
@@ -350,6 +405,11 @@ def devon_spec(user: str | None = None) -> TaskSpec:
 
 
 def _ps_quote(value: str) -> str:
+    if type(value) is not str or "\x00" in value:
+        # A str subclass whose replace() lies breaks out of
+        # the single-quoted PowerShell string (injection via
+        # a spec field); exact strings only, quote-doubled.
+        raise ValueError("unquotable PowerShell value")
     return "'" + value.replace("'", "''") + "'"
 
 
@@ -514,20 +574,32 @@ def run_ps(script: str) -> subprocess.CompletedProcess:
              "-Command", script],
             capture_output=True, check=False,
             timeout=PS_TIMEOUT_S)
+        rc = getattr(res, "returncode", None)
+        out = getattr(res, "stdout", None)
+        err = getattr(res, "stderr", None)
+        if type(rc) is not int or not -2**31 <= rc <= 2**32 \
+                or type(out) not in (bytes, type(None)) \
+                or type(err) not in (bytes, type(None)):
+            # A lying result object (str stdout, Decimal rc)
+            # crashed .decode()/comparisons out of run_ps;
+            # unreadable is a failed call, never a traceback.
+            return subprocess.CompletedProcess(
+                ["powershell"], 127, stdout="",
+                stderr="powershell result unreadable")
         return subprocess.CompletedProcess(
-            res.args, res.returncode,
+            ["powershell"], rc,
             # utf-8-sig: PS 5.1 with a UTF-8 console can prefix
             # a BOM; left in, every drift comparison mismatched
             # and a conforming task re-registered every start.
-            stdout=(res.stdout or b"").decode(
+            stdout=(out or b"").decode(
                 "utf-8-sig", errors="replace"),
-            stderr=(res.stderr or b"").decode(
+            stderr=(err or b"").decode(
                 "utf-8-sig", errors="replace"))
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(
             ["powershell"], 124, stdout="",
             stderr=f"powershell timed out after {PS_TIMEOUT_S}s")
-    except (OSError, ValueError) as exc:
+    except Exception as exc:  # noqa: BLE001 - failed call
         # powershell missing from PATH / not executable: a
         # failed call (rc 127), never a traceback out of the
         # supervisor start or the install/status surface.
@@ -544,7 +616,7 @@ def append_regular(path: Path, text: str) -> bool:
     Returns False instead of raising."""
     import stat as _stat
 
-    if type(text) is not str:
+    if type(text) is not str or len(text) > 4_000_000:
         return False
     try:
         if type(path) is not str and type(path) not in (
@@ -574,11 +646,25 @@ def append_regular(path: Path, text: str) -> bool:
                 # A hardlinked log is its victim's other name:
                 # appending writes through into that file.
                 return False
+            # Recheck before writing (win8a): a final component
+            # or ancestor swapped for a symlink between the
+            # lstat check and the open (no O_NOFOLLOW on
+            # Windows) must not write through into the target.
+            if any(a.is_symlink() for a in absolute.parents):
+                return False
+            now = os.lstat(path)
+            if not _stat.S_ISREG(now.st_mode) \
+                    or (now.st_dev, now.st_ino) != \
+                    (info.st_dev, info.st_ino):
+                return False
             data = memoryview(text.encode("utf-8", "replace"))
             while data:
-                # Partial write tore the journal record.
+                # Partial write tore the journal record; a
+                # lying write count (bool/Decimal/over-long)
+                # must not read as a complete append.
                 written = os.write(fd, data)
-                if written <= 0:
+                if type(written) is not int \
+                        or not 0 < written <= len(data):
                     return False
                 data = data[written:]
         finally:
@@ -605,15 +691,15 @@ def journal(journal_dir: Path, text: str) -> None:
         # (cmdlines, stderr) must not forge journal entries;
         # ANSI/bidi format chars must not forge them visually.
         if type(text) is not str:
-            try:
-                text = str(text)
-            except Exception:  # noqa: BLE001 - junk journal text
-                text = ""
+            # str(evil) forged journal entries through a lying
+            # __str__; non-exact text journals as empty.
+            text = ""
         line = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "",
                       text[:4000])
         line = re.sub(r"\x1b.", "", line)
         line = "".join(
-            ch if unicodedata.category(ch) != "Cf" else " "
+            ch if unicodedata.category(ch) not in
+            ("Cf", "Cc", "Zl", "Zp") else " "
             for ch in line)
         line = " ".join(line.splitlines())[:2000]
         line = line.replace("\r", " ").replace("\n", " ")
@@ -632,7 +718,11 @@ def _result_rc(res) -> int | None:
         rc = getattr(res, "returncode", None)
     except Exception:  # noqa: BLE001 - unreadable result
         return None
-    return rc if type(rc) is int else None
+    if type(rc) is not int or not -2**31 <= rc <= 2**32:
+        # A 5000-digit rc crashed the journal f-string's
+        # int->str conversion; out-of-range is unreadable.
+        return None
+    return rc
 
 
 def _result_text(res, attr: str) -> str:
@@ -883,11 +973,13 @@ def _ghost_reason(spec) -> str | None:
                                               WindowsPath):
         return "unreadable spec field types"
     if not isinstance(spec.name, str) or not spec.name.strip() \
+            or len(spec.name) > 255 \
             or spec.name != spec.name.strip() \
             or spec.name != spec.name.rstrip(". ") \
             or any(c in spec.name for c in '\\/:*?"<>|') \
-            or any(ord(c) < 32 or ord(c) == 127
-                   or unicodedata.category(c) == "Cf"
+            or any(ord(c) < 32 or 127 <= ord(c) <= 159
+                   or unicodedata.category(c) in
+                   ("Cf", "Zl", "Zp")
                    for c in spec.name) \
             or spec.name.split(".", 1)[0].upper() \
             in _RESERVED_NAMES:
@@ -903,8 +995,11 @@ def _ghost_reason(spec) -> str | None:
         return f"unreadable principal {spec.user!r:.80}"
     if not isinstance(spec.arguments, str) \
             or not isinstance(spec.description, str) \
-            or any(ord(c) < 32 or ord(c) == 127
-                   or unicodedata.category(c) == "Cf"
+            or len(spec.arguments) > 8192 \
+            or len(spec.description) > 4096 \
+            or any(ord(c) < 32 or 127 <= ord(c) <= 159
+                   or unicodedata.category(c) in
+                   ("Cf", "Zl", "Zp")
                    for c in spec.description):
         return "unreadable arguments/description"
     if spec.arguments != spec.arguments.strip() \
@@ -916,6 +1011,16 @@ def _ghost_reason(spec) -> str | None:
     except (TypeError, ValueError):
         return "unreadable python/working_dir"
     args = spec.arguments.strip()
+    if not re.fullmatch(
+            r'"[^"]+" --(?:gs|devon)|[^\s"\']+ --(?:gs|devon)',
+            args):
+        # Exactly "<script> --gs" with one ASCII space
+        # (win8a): Python split() treats NBSP/NEL/U+2028/tab
+        # as separators, CommandLineToArgvW only space/tab
+        # and a glued unicode separator makes python open
+        # "script<sep>--gs" — a string-perfect ghost.  Tab
+        # is refused too: one canonical spelling only.
+        return f"unreadable arguments {spec.arguments!r:.80}"
     if args.startswith("'"):
         # Task Scheduler arguments are not PowerShell: single
         # quotes are literal to python, which then cannot open
@@ -968,8 +1073,14 @@ def _ghost_reason(spec) -> str | None:
         # process's cwd now and the task's cwd at boot: a
         # relative python/working/script that exists here is a
         # ghost there.
-        if not _is_abs_text(str(path)) or _path_junk(str(path)):
+        if len(str(path)) > 4096 \
+                or not _is_abs_text(str(path)) \
+                or _path_junk(str(path)):
             return f"{label} {path} is not a clean absolute path"
+        if label == "watchdog script" and path.is_symlink():
+            # Registering a linked script runs whatever the
+            # target becomes, not the file that was checked.
+            return f"{label} {path} is a symlink"
         try:
             ok = path.is_dir() if want_dir else \
                 path.is_file() and path.stat().st_size > 0
@@ -992,6 +1103,13 @@ def _ghost_reason(spec) -> str | None:
     return None
 
 
+def is_windows_platform(platform: str | None = None) -> bool:
+    """Exact win32 only: a str subclass whose __eq__ claims
+    to be win32, or numeric dress, is not Windows."""
+    value = sys.platform if platform is None else platform
+    return type(value) is str and value == "win32"
+
+
 def ensure_installed(spec: TaskSpec, journal_dir: Path, *,
                      runner=run_ps,
                      platform: str | None = None) -> str:
@@ -1000,7 +1118,7 @@ def ensure_installed(spec: TaskSpec, journal_dir: Path, *,
     'failed'.  Idempotent: a conforming task is left untouched.
     Never raises — autostart provisioning must not kill a start.
     """
-    if (platform or sys.platform) != "win32":
+    if not is_windows_platform(platform):
         return "skipped-nonwindows"
     if type(spec) is TaskSpec:
         # Snapshot once: a spec mutated between the ghost
@@ -1103,10 +1221,16 @@ OPT_IN_VALUES = ("", "1", "true", "yes", "on", "enable",
 
 def _value_opted_out(value) -> bool:
     if type(value) is bytes:
+        if len(value) > 4096:
+            return True
         value = value.decode("utf-8", errors="replace")
     if type(value) is bool:
         return not value
-    if type(value) not in (str, int):
+    if type(value) is int:
+        # Never str() a huge int (int->str digit limit
+        # crashed opted_out); only exact 1 enables.
+        return value != 1
+    if type(value) is not str or len(value) > 4096:
         # None/NaN/junk and lying str subclasses (strip/lower
         # flipping "0" to "1") are not an enable spelling.
         return True
@@ -1127,8 +1251,11 @@ def opted_out(env: dict | None = None) -> bool:
     if env is None:
         # Stored rows only (scripts8c): a replaced/lying
         # environ mapping whose get() invents an opt-in is
-        # not authority for installing.
+        # not authority for installing.  Unreadable env
+        # (win8a custom mapping) fails closed, never ON.
         env = _stored_env()
+        if env is None:
+            return True
     elif type(env) is dict:
         env = dict(dict.items(env))
     else:
@@ -1186,9 +1313,14 @@ def self_install(journal_dir: Path, *, runner=run_ps,
     """
     if force is not True and opted_out(env):
         return {"GoldenSwing": "opted-out", "Devon": "opted-out"}
-    results = {"GoldenSwing": ensure_installed(
-        gs_spec(), journal_dir, runner=runner, platform=platform)}
+    # Snapshot principal + Devon dir once (win8a): an env
+    # flip during the GS ensure re-pointed the Devon spec
+    # (and its principal) at values never checked together.
+    user = _task_user(None)
     d = devon_dir()
+    results = {"GoldenSwing": ensure_installed(
+        gs_spec(user=user), journal_dir, runner=runner,
+        platform=platform)}
     if (d.exists() or d.is_symlink()) and not d.is_dir():
         # A FILE at the Devon path is a misconfiguration, not a
         # Devon install: registering a task whose working
@@ -1197,12 +1329,12 @@ def self_install(journal_dir: Path, *, runner=run_ps,
                 f"Devon: refused, {d} exists but is not a "
                 f"directory")
         results["Devon"] = "skipped-absent"
-    elif d.is_dir() or (platform or sys.platform) != "win32":
+    elif d.is_dir() or not is_windows_platform(platform):
         results["Devon"] = ensure_installed(
-            devon_spec(), journal_dir, runner=runner,
-            platform=platform)
+            devon_spec(user=user, devon_path=d), journal_dir,
+            runner=runner, platform=platform)
     else:
         journal(journal_dir,
-                f"Devon: skipped, {devon_dir()} not on this box")
+                f"Devon: skipped, {d} not on this box")
         results["Devon"] = "skipped-absent"
     return results

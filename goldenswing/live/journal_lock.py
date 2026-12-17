@@ -125,6 +125,28 @@ def _key(lock_path: str) -> tuple[str, int]:
     return (lock_path, threading.get_ident())
 
 
+def _find_hold(lock_path: str, journal_path: str):
+    """This thread's hold for a journal: by lock-path key, or
+    (win8c alias) by journal inode identity — an append via a
+    hardlink alias inside the outer transaction must find the
+    pinned identity, not read the journal as foreign."""
+    with _state_lock:
+        hold = _holds.get(_key(lock_path))
+        if hold is not None and hold[2] == os.getpid():
+            return hold
+        try:
+            st = os.stat(journal_path)
+            identity = (st.st_dev, st.st_ino)
+        except OSError:
+            return None
+        for (path, ident), other in _holds.items():
+            if ident == threading.get_ident() \
+                    and other[2] == os.getpid() \
+                    and other[4] == identity:
+                return other
+    return None
+
+
 def _open_nofollow(path: str, flags: int):
     """os.open that never follows a swapped-in symlink.
 
@@ -260,6 +282,22 @@ def journal_transaction(journal_path: str, blocking: bool = True):
     key = _key(lock_path)
 
     pid = os.getpid()
+    # Alias re-entrancy (win8c): the same journal inode under a
+    # hardlink alias (or the same lock inode under a case/8.3
+    # spelling) is the SAME transaction — keying only on the
+    # lock path made the nested call flock against itself:
+    # blocking=False read contested, blocking=True deadlocked
+    # on its own lock.  Match a same-thread hold by journal or
+    # lock inode identity and re-enter that hold.
+    def _identity_of(path):
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino)
+
+    cand_journal = _identity_of(journal_path)
+    cand_lock = _identity_of(lock_path)
     with _state_lock:
         hold = _holds.get(key)
         if hold is not None and hold[2] != pid:
@@ -270,6 +308,24 @@ def journal_transaction(journal_path: str, blocking: bool = True):
             # release the parent's flock.
             _holds.pop(key, None)
             hold = None
+        if hold is None:
+            for other_key, other in list(_holds.items()):
+                if other_key[1] != threading.get_ident() \
+                        or other[2] != pid:
+                    continue
+                lock_id = None
+                try:
+                    lst = os.fstat(other[0].fileno())
+                    lock_id = (lst.st_dev, lst.st_ino)
+                except (OSError, ValueError):
+                    lock_id = None
+                if (cand_journal is not None
+                        and other[4] == cand_journal) \
+                        or (cand_lock is not None
+                            and lock_id == cand_lock):
+                    key = other_key
+                    hold = other
+                    break
         if hold is not None:
             hold[1] += 1
             reentrant = True
@@ -282,12 +338,8 @@ def journal_transaction(journal_path: str, blocking: bool = True):
         # file as the journal.
         with _state_lock:
             identity = _holds[key][4]
-        try:
-            now_st = os.stat(journal_path)
-            now_identity = (now_st.st_dev, now_st.st_ino)
-        except OSError:
-            now_identity = None
-        if now_identity != identity:
+        now_identity = _identity_of(journal_path)
+        if identity is not None and now_identity != identity:
             with _state_lock:
                 h = _holds.get(key)
                 if h is not None and h[2] == pid:
@@ -382,21 +434,42 @@ def journal_transaction(journal_path: str, blocking: bool = True):
         # flock on another fd self-contends forever.
         lock_is_journal = journal_identity is not None and (
             lock_st.st_dev, lock_st.st_ino) == journal_identity
-        if fcntl is not None and journal_identity is not None \
-                and not lock_is_journal:
+        if not lock_is_journal:
+            # Pin the journal inode from entry, CREATING it when
+            # absent (win8c): with no journal inode to flock, a
+            # lock file unlinked/recreated while held let a
+            # competitor enter the transaction concurrently
+            # (stale-lock stealing).  An empty journal is zero
+            # records, which every reader already handles.  On
+            # Windows the held-open journal also cannot be
+            # unlinked/replaced under us (share mode), and the
+            # sibling byte lock stands as before.
             for _attempt in range(100):
-                try:
-                    jfd = _open_nofollow(journal_path, os.O_RDWR)
-                except PermissionError:
-                    jfd = _open_nofollow(
-                        journal_path, os.O_RDONLY)
+                if journal_identity is None:
+                    try:
+                        jfd = _open_nofollow(
+                            journal_path,
+                            os.O_RDWR | os.O_CREAT | os.O_EXCL)
+                    except FileExistsError:
+                        j_st = os.stat(journal_path)
+                        journal_identity = (j_st.st_dev,
+                                            j_st.st_ino)
+                        continue
+                else:
+                    try:
+                        jfd = _open_nofollow(
+                            journal_path, os.O_RDWR)
+                    except PermissionError:
+                        jfd = _open_nofollow(
+                            journal_path, os.O_RDONLY)
                 journal_f = os.fdopen(jfd, "rb+")
                 if not stat.S_ISREG(
                         os.fstat(journal_f.fileno()).st_mode):
                     raise OSError(
                         "journal path is not a regular file: "
                         f"{journal_path}")
-                if not _lock_exclusive(journal_f, blocking):
+                if fcntl is not None and not _lock_exclusive(
+                        journal_f, blocking):
                     journal_f.close()
                     journal_f = None
                     _unlock(f)
@@ -413,9 +486,11 @@ def journal_transaction(journal_path: str, blocking: bool = True):
                         held.st_dev, held.st_ino):
                     journal_identity = (held.st_dev, held.st_ino)
                     break
-                _unlock(journal_f)
+                if fcntl is not None:
+                    _unlock(journal_f)
                 journal_f.close()
                 journal_f = None
+                journal_identity = None
             if journal_f is None:
                 raise OSError(
                     "journal file keeps being replaced: "
@@ -444,7 +519,11 @@ def journal_transaction(journal_path: str, blocking: bool = True):
             if held_f is None:
                 continue
             try:
-                _unlock(held_f)
+                # The journal inode is flocked only on POSIX;
+                # on Windows it is held open (identity pin),
+                # never byte-locked.
+                if held_f is f or fcntl is not None:
+                    _unlock(held_f)
             except OSError:
                 # Closing the fd releases the OS lock regardless;
                 # an unlock failure must not mask the body's
@@ -462,6 +541,62 @@ def journal_transaction(journal_path: str, blocking: bool = True):
 # the cycle). A hung network call must never hold the lock forever, so every
 # such call goes through call_with_timeout().
 # ---------------------------------------------------------------------------
+
+def _dress_number(value):
+    """A finite number at its stored value, dress included
+    (win8c): Decimal/numpy timeouts and delays raised
+    ValueError where the same float worked.  Bool/str/junk
+    is None — the caller keeps its documented refusal."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return float(int.__int__(value)) \
+            if abs(int.__int__(value)) < 10 ** 15 else None
+    if isinstance(value, float):
+        stored = float.__float__(value)
+        return stored if math.isfinite(stored) else None
+    if isinstance(value, decimal.Decimal):
+        try:
+            stored = float(decimal.Decimal.__str__(value))
+        except (ValueError, OverflowError):
+            return None
+        return stored if math.isfinite(stored) else None
+    if type(value).__module__ == "numpy":
+        try:
+            item = value.item()
+        except Exception:  # noqa: BLE001 — degenerate scalar
+            return None
+        if type(item) in (int, float):
+            return _dress_number(item)
+    return None
+
+
+def _dress_int(value):
+    """An exact int at its stored value, dress included:
+    Decimal integral / numpy integer counts; fractional,
+    bool and junk are None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return int.__int__(value)
+    if isinstance(value, decimal.Decimal):
+        try:
+            stored = float(decimal.Decimal.__str__(value))
+        except (ValueError, OverflowError):
+            return None
+        if math.isfinite(stored) and stored == int(stored) \
+                and abs(stored) < 10 ** 15:
+            return int(stored)
+        return None
+    if type(value).__module__ == "numpy":
+        try:
+            item = value.item()
+        except Exception:  # noqa: BLE001 — degenerate scalar
+            return None
+        if type(item) is int:
+            return item
+    return None
+
 
 class _CallOutcome:
     """One-shot box carrying a worker thread's result across the join.
@@ -509,18 +644,13 @@ def call_with_timeout(fn, timeout_s, *, label="call"):
         # The label rides the thread name and the TimeoutError
         # text: control/formatting chars forged log lines.
         raise ValueError("label must be short plain text")
-    if type(timeout_s) not in (int, float):
+    dressed = _dress_number(timeout_s)
+    if dressed is None:
         # ValueError is this API's documented contract.
         raise ValueError(
             f"timeout_s must be positive, got {timeout_s!r}")
-    try:
-        timeout_s = float(timeout_s)
-    except OverflowError:
-        # float(10**400) crashed untyped (journal4a).
-        raise ValueError(
-            f"timeout_s must be positive, got {timeout_s!r}") from None
-    if not math.isfinite(timeout_s) or timeout_s <= 0 \
-            or timeout_s > 7 * 86400:
+    timeout_s = dressed
+    if timeout_s <= 0 or timeout_s > 7 * 86400:
         # 1e308 passed finite then join() OverflowError untyped
         # (journal7a); a week is past every journal watchdog.
         raise ValueError(f"timeout_s must be positive, got {timeout_s!r}")
@@ -756,10 +886,8 @@ def append_journal_record(journal_path: str, record: dict) -> int:
         # entry appended into the victim; a swapped journal
         # minted seq from a foreign file.
         lock_path = _sibling_path(journal_path, ".lock")
-        with _state_lock:
-            hold = _holds.get(_key(lock_path))
-            identity = hold[4] if hold is not None \
-                and hold[2] == os.getpid() else None
+        hold = _find_hold(lock_path, journal_path)
+        identity = hold[4] if hold is not None else None
         if identity is not None:
             fd = _open_nofollow(journal_path, os.O_RDWR)
         else:
@@ -783,20 +911,17 @@ def append_journal_record(journal_path: str, record: dict) -> int:
                     "journal file replaced during transaction: "
                     f"{journal_path}")
             if identity is None:
-                with _state_lock:
-                    hold = _holds.get(_key(lock_path))
-                    if hold is not None \
-                            and hold[2] == os.getpid():
-                        hold[4] = (held_stat.st_dev,
-                                   held_stat.st_ino)
+                hold = _find_hold(lock_path, journal_path)
+                if hold is not None:
+                    hold[4] = (held_stat.st_dev,
+                               held_stat.st_ino)
             # Flock the journal inode unless this thread's
             # transaction already holds it (journal absent at
             # transaction entry, created here / via an alias, or
             # the lock file IS the journal inode).
-            with _state_lock:
-                hold = _holds.get(_key(lock_path))
-                already = (
-                    hold is not None and hold[2] == os.getpid()
+            hold = _find_hold(lock_path, journal_path)
+            already = (
+                    hold is not None
                     and ((hold[3] is not None and (
                         os.fstat(hold[3].fileno()).st_dev,
                         os.fstat(hold[3].fileno()).st_ino)
@@ -973,18 +1098,20 @@ def run_tick_guarded(journal_path: str, tick_fn, *,
         raise TypeError("tick_fn must be callable")
     if on_alert is not None and not callable(on_alert):
         raise TypeError("on_alert must be callable or None")
-    if type(retry_attempts) is not int \
+    retry_attempts = _dress_int(retry_attempts)
+    if retry_attempts is None \
             or not 1 <= retry_attempts <= 1000:
         raise ValueError(
             f"retry_attempts must be an exact int >= 1, "
             f"got {retry_attempts!r}")
-    if type(retry_delay_s) not in (int, float) \
-            or not math.isfinite(retry_delay_s) \
+    retry_delay_s = _dress_number(retry_delay_s)
+    if retry_delay_s is None \
             or not 0 <= retry_delay_s <= 3600:
         raise ValueError(
             f"retry_delay_s must be finite >= 0, "
             f"got {retry_delay_s!r}")
-    if type(contention_alert_after) is not int \
+    contention_alert_after = _dress_int(contention_alert_after)
+    if contention_alert_after is None \
             or not 1 <= contention_alert_after <= 10 ** 6:
         raise ValueError(
             f"contention_alert_after must be an exact int >= 1, "

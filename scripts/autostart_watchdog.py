@@ -57,6 +57,8 @@ import subprocess
 import sys
 import time
 import unicodedata
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path, PosixPath, WindowsPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -205,6 +207,15 @@ def gs_pid_record(journal_dir: Path) -> dict | None:
         if text is None:
             return None
         rec = _loads_no_dup(text)
+        if type(rec) is dict and any(
+                type(k) is str and k not in (
+                    "pid", "started_at", "run_id")
+                and k.casefold() in (
+                    "pid", "started_at", "run_id") for k in rec):
+            # Case-respelled duplicate identity keys: which
+            # pid is the supervisor is ambiguous, never the
+            # first spelling's word for it.
+            return None
         pid = rec.get("pid") if type(rec) is dict else None
     except (OSError, ValueError, TypeError, AttributeError):
         return None
@@ -332,11 +343,33 @@ def _arg_norm(arg) -> str:
     --engine-child past a literal match, and the respelled
     process (which exits / is the child) read as a live
     supervisor forever."""
-    text = unicodedata.normalize("NFKC", str(arg))
+    # NFKD + drop combining marks: "Golden\u0301Swing" and
+    # "--h\u00e9lp" respell past a composed-form match.
+    text = unicodedata.normalize("NFKD", str(arg))
     text = text.translate(_HOMOGLYPHS)
     text = "".join(ch for ch in text
-                   if unicodedata.category(ch) != "Cf")
+                   if unicodedata.category(ch)
+                   not in ("Cf", "Mn"))
     return text.casefold()
+
+
+def _is_fate_arg(arg, *, engine: bool = False) -> bool:
+    """A help/version (and for GS engine-child) flag in any
+    respelling argparse exits on: --help=x, --hel, -h=x,
+    -engine-child, --version.  The exact-token match counted
+    every respelled ghost as a live supervisor forever."""
+    if type(arg) is not str:
+        return False
+    raw = arg.split("=", 1)[0]
+    if raw in ("-h", "-V", "--h", "--v"):
+        return True
+    if not raw.startswith("-"):
+        return False
+    stem = re.sub(r"[^a-z0-9]+", "", _arg_norm(raw))
+    fates = ("help", "version", "enginechild") if engine \
+        else ("help", "version")
+    return len(stem) >= 2 and any(
+        fate.startswith(stem) for fate in fates)
 
 
 def _gs_executed(cmdline) -> tuple[str, list[str]] | None:
@@ -362,17 +395,7 @@ def _gs_executed(cmdline) -> tuple[str, list[str]] | None:
         if arg == "--supervisor-token":
             skip_value = True
             continue
-        low = _arg_norm(arg)
-        stem = low.split("=", 1)[0]
-        if low in ("--help", "-h") or low == "--engine-child" \
-                or low.startswith("--engine-child=") \
-                or (len(stem) >= 4 and stem.startswith("--he")
-                    and "--help".startswith(stem)) \
-                or (stem.startswith("--engine")
-                    and "--engine-child".startswith(stem)):
-            # Abbreviated fate flags (--hel, --engine-chil)
-            # exit in argparse / are the child shape, never a
-            # live supervisor blocking restart forever.
+        if _is_fate_arg(arg, engine=True):
             return None
     return script, args
 
@@ -474,8 +497,7 @@ def is_devon_cmdline(cmdline: str) -> bool:
     tokens = _cmdline_tokens(cmdline)
     if not tokens:
         return False
-    if any(_arg_norm(t) in ("--help", "-h")
-           for t in tokens[1:]):
+    if any(_is_fate_arg(t) for t in tokens[1:]):
         return False
     if _base(tokens[0]) == "nomorals.exe":
         return True
@@ -573,9 +595,6 @@ def scan_processes(runner=lib.run_ps,
                 # the supervisor is ambiguous — unknown, never
                 # a blank row reading as dead.
                 return None
-            pid = r.get("ProcessId")
-            if not _valid_pid(pid):
-                continue
             cmdline = r.get("CommandLine")
             if type(cmdline) is str and len(cmdline) > 32767:
                 # Beyond the Windows command-line limit: junk
@@ -585,6 +604,9 @@ def scan_processes(runner=lib.run_ps,
                 # Unreadable identity in the table: unknown,
                 # never a blank row reading as dead.
                 return None
+            pid = r.get("ProcessId")
+            if not _valid_pid(pid):
+                continue
             created = r.get("CreationDate")
             procs.append({
                 "pid": pid,
@@ -762,9 +784,6 @@ def _clean_procs(procs) -> list[dict] | None:
                 and k.casefold() in ("pid", "cmdline", "created")
                 for k in row):
             return None  # respelled identity keys: ambiguous
-        pid = row.get("pid")
-        if not _valid_pid(pid):
-            continue
         cmdline = row.get("cmdline")
         if type(cmdline) is str and len(cmdline) > 32767:
             return None  # beyond Windows cmdline limit: junk
@@ -773,6 +792,9 @@ def _clean_procs(procs) -> list[dict] | None:
             # the whole scan is unknown, never blank-and-dead
             # (a duplicate start beside the live supervisor).
             return None
+        pid = row.get("pid")
+        if not _valid_pid(pid):
+            continue
         created = row.get("created")
         entry = {
             "pid": pid,
@@ -783,18 +805,24 @@ def _clean_procs(procs) -> list[dict] | None:
         if prior is None:
             seen[pid] = entry
             clean.append(entry)
-        elif prior["cmdline"] != entry["cmdline"]:
-            # Two rows, one pid, different identities: unknown,
-            # never alive evidence from whichever came first
-            # (and never double-counted in the verdict).
-            prior["cmdline"] = ""
-            prior["created"] = None
+        elif prior["cmdline"] != entry["cmdline"] \
+                or prior["created"] != entry["created"]:
+            # Two rows, one pid, conflicting identity or
+            # incarnation: the whole scan is unknown.  Blanking
+            # the row read DEAD and spawned a duplicate beside
+            # whichever identity was real.
+            return None
     return clean
 
 
 def _clean_pid_file(pid_file) -> dict | None:
     if type(pid_file) is not dict:
         return None
+    if any(type(k) is str and k not in (
+            "pid", "started_at", "run_id")
+            and k.casefold() in ("pid", "started_at", "run_id")
+            for k in pid_file):
+        return None  # respelled identity keys: ambiguous
     pid = pid_file.get("pid")
     if not _valid_pid(pid):
         return None
@@ -1075,16 +1103,47 @@ def backoff_wait_s(starts: list[float], now: float) -> float:
     # clock-poisoned state file) must never block a restart
     # forever: inf made the wait inf, a far-future start made it
     # decades.  Only finite starts not ahead of now count.
-    if type(now) not in (int, float) \
-            or not -1e11 < now < 1e11 or not math.isfinite(now):
+    def _epoch(value):
+        # Decimal/Fraction dress is a real timestamp, not junk
+        # to filter: filtering it reset crash-loop backoff.
+        if type(value) not in (int, float, Decimal, Fraction):
+            return None
+        try:
+            # Bound before float(): a huge int/Fraction from a
+            # poisoned record raised OverflowError per tick.
+            if type(value) in (int, float) \
+                    and not -1e11 < value < 1e11:
+                return None
+            stamp = float(value)
+        except (OverflowError, ValueError):
+            return None
+        if not -1e11 < stamp < 1e11 or not math.isfinite(stamp):
+            return None
+        return stamp
+
+    now = _epoch(now)
+    if now is None:
         return 0.0
-    if type(starts) not in (list, tuple):
-        starts = []
-    # Bound before isfinite/float: a huge int from a poisoned
-    # state file raised OverflowError and killed every tick.
-    recent = [t for t in starts
-              if type(t) in (int, float)
-              and -1e11 < t < 1e11 and math.isfinite(t)
+    if type(starts) in (list, tuple, set, frozenset):
+        items = list(starts)
+    elif starts is None:
+        items = []
+    elif type(starts) in (str, bytes, dict):
+        return 3600.0  # unreadable record: fail closed
+    else:
+        # A generator of starts read as [] and bypassed the
+        # crash-loop guard entirely; consume it bounded, and
+        # a lying iterable fails closed at the cap.
+        items = []
+        try:
+            for item in starts:
+                items.append(item)
+                if len(items) > 10000:
+                    return 3600.0
+        except Exception:  # noqa: BLE001 - lying iterable
+            return 3600.0
+    recent = [t for t in (_epoch(t) for t in items)
+              if t is not None
               and t <= now and now - t < CRASH_WINDOW_S]
     extra = len(recent) - CRASH_FREE_STARTS
     if extra <= 0:
@@ -1118,6 +1177,29 @@ def _load_starts(state: Path) -> list[float]:
                       and 0 < t < 1e11 and math.isfinite(t))
     except (OSError, ValueError, TypeError, RecursionError):
         return []
+
+
+def _starts_state_unreadable(state: Path) -> bool:
+    """A regular starts file whose content is not a JSON list
+    (garbage, dict, truncated, padded past the read cap): the
+    crash-loop record is unreadable, and reading it as []
+    reset backoff exactly while the loop was crashing.  A
+    missing file is a fresh record; a directory/symlink/FIFO
+    keeps its existing save-path verdict."""
+    import stat as _stat
+
+    try:
+        if not _stat.S_ISREG(os.lstat(state).st_mode):
+            return False
+    except (OSError, TypeError, ValueError):
+        return False
+    text = _read_regular_capped(state)
+    if text is None:
+        return True
+    try:
+        return type(_loads_no_dup(text)) is not list
+    except ValueError:
+        return True
 
 
 def _save_starts(state: Path, starts: list[float]) -> bool:
@@ -1207,6 +1289,12 @@ def spawn_detached(argv: list[str], cwd: Path,
             Path, PosixPath, WindowsPath):
         raise ValueError(f"unreadable log path: {log_path!r:.80}")
     env = dict(os.environ)
+    # Autostart is demo-only: a live-arming variable in the
+    # watchdog task's own environment must never ride into the
+    # spawned supervisor (defense in depth beside the argv
+    # --allow-live refusal and main's --no-allow-live).
+    env.pop("GS_MT5_ALLOW_LIVE", None)
+    env.pop("GS_AUTO_EXECUTE", None)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8:replace"
     kwargs: dict = {"cwd": str(cwd), "env": env}
@@ -1375,6 +1463,14 @@ def check_and_start(name: str, alive, argv: list[str],
             now = time.time()
         safe = _safe_tick_name(name)
         state = journal_dir / f"autostart_{safe}_starts.json"
+        if _starts_state_unreadable(state):
+            lib.journal(journal_dir,
+                        f"{name}: crash-loop record unreadable "
+                        f"({state}) — refusing to start "
+                        f"(fail-closed; reading it as empty "
+                        f"would reset backoff) "
+                        f"[evidence: {evidence}]")
+            return "unknown"
         loaded = _load_starts(state)
         plausible = [t for t in loaded
                      if t <= time.time() + 300]
