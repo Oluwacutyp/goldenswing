@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import copy
 import math
+import re
 import unicodedata
 from dataclasses import dataclass
 
@@ -272,12 +273,17 @@ def _s1_view(scenario: dict) -> dict | None:
     if not s1:
         return None
     confidence = _exact_f(s1.get("confidence"))
-    if confidence is not None \
-            and not 0.0 <= confidence <= 1.0:
+    if confidence is not None and (
+            not 0.0 <= confidence <= 1.0
+            or (confidence != 0.0 and confidence < 1e-9)):
         confidence = None
     expected = _exact_f(s1.get("expected_r"))
-    if expected is not None and abs(expected) > 20.0:
-        expected = None  # beyond the geometry cap: forged
+    if expected is not None and (
+            abs(expected) > 20.0
+            or (expected != 0.0 and abs(expected) < 1e-9)):
+        # Beyond the geometry cap: forged.  Denormal-epsilon
+        # expected_r is no evidence a bar can clear (journal7c).
+        expected = None
     decision = _exact_str(s1.get("decision"))
     reason = _exact_str(s1.get("reason"))
     return {
@@ -286,8 +292,24 @@ def _s1_view(scenario: dict) -> dict | None:
         # Underlying text only: a lying str whose __eq__
         # claims "take" while storing "abstain" never takes.
         "decision": decision,
-        "reason": reason[:512] if reason is not None else None,
+        "reason": _redact(reason[:512])
+        if reason is not None else None,
     }
+
+
+_SECRET_TEXT = re.compile(
+    r"(?i)\b(token|secret|password|passwd|pwd|api[_-]?key|"
+    r"authorization|bearer)\s*[:=]?\s+\S+"
+    r"|\b(token|secret|password|passwd|pwd|api[_-]?key|"
+    r"authorization|bearer)\s*[:=]\s*\S+")
+
+
+def _redact(text):
+    if text is None:
+        return None
+    return _SECRET_TEXT.sub(
+        lambda m: (m.group(1) or m.group(2) or "secret")
+        + "=<redacted>", text)
 
 
 def _text_or_none(value, cap=128):
@@ -300,7 +322,12 @@ def _stamp_or_none(value):
     number, else None — an object() ts made the record
     unjournalable."""
     if isinstance(value, str):
-        return str.__str__(value)[:128]
+        text = str.__str__(value)[:128]
+        # A far-future ISO stamp is corrupt, not a cycle time.
+        if len(text) >= 5 and text[:4].isascii() \
+                and text[:4].isdigit() and int(text[:4]) > 2100:
+            return None
+        return _redact(text)
     if isinstance(value, int) and not isinstance(value, bool):
         value = int.__int__(value)
         return value if abs(value) <= 10 ** 18 else None
@@ -344,6 +371,9 @@ def _side_of(scenario: dict) -> str:
 def _groups_of(scenario) -> list:
     """Evidence groups: a list/tuple of names only — a bare
     string is not its characters, unhashables are dropped."""
+    if isinstance(scenario, dict) and _canon_dup(
+            scenario, {"evidence_groups"}):
+        return []
     raw = _dict(scenario).get("evidence_groups") \
         if isinstance(scenario, dict) else None
     rows = _seq(raw, 10000)
@@ -749,6 +779,9 @@ def configurations_of(situation: dict) -> list[dict]:
     read; ``independent`` is the absence of a relationship —
     there is nothing to propose INTO it)."""
     out: list[dict] = []
+    if isinstance(situation, dict) and _canon_dup(
+            situation, {"per_tf", "relationships"}):
+        return []
     situation = _dict(situation)
     per_tf = _dict(situation.get("per_tf"))
     # Respelled TF keys ("h1") are the same clock; the first
@@ -759,6 +792,10 @@ def configurations_of(situation: dict) -> list[dict]:
         if canon_tf is not None:
             per_tf_canon.setdefault(canon_tf, raw_state)
     for tf in _TF_ORDER:
+        if isinstance(per_tf_canon.get(tf), dict) and _canon_dup(
+                per_tf_canon.get(tf),
+                {"readiness", "bias", "structure_phase"}):
+            continue
         state = _dict(per_tf_canon.get(tf))
         if not state \
                 or _canon_word(state.get("readiness")) != "ready":
@@ -784,6 +821,9 @@ def configurations_of(situation: dict) -> list[dict]:
     seen_pairs = set()
     rels = _seq(situation.get("relationships"), 10000) or []
     for raw_rel in rels:
+        if isinstance(raw_rel, dict) and _canon_dup(
+                raw_rel, {"kind", "htf", "ltf", "source"}):
+            continue
         rel = _dict(raw_rel)
         if not rel:
             continue
@@ -842,6 +882,11 @@ def configuration_covered(config: dict, live: list[dict]
         if _exact_f(scenario.get("direction")) \
                 not in (1.0, -1.0):
             continue  # no direction, no proposal (judge7b)
+        if isinstance(scenario.get("clocks"), dict) \
+                and _canon_dup(scenario.get("clocks"),
+                               {"formation_tf", "trigger_tf",
+                                "entry_tf"}):
+            continue
         clocks = _dict(scenario.get("clocks"))
         if kind == "tf":
             if _canon_tf(config.get("tf")) is None or \
@@ -901,7 +946,11 @@ def _cycle_identity(value):
         parsed = datetime.fromisoformat(stamp)
     except ValueError:
         parsed = None
-    if parsed is not None and ":" in text:
+    # A bare date is that day's midnight instant: replaying
+    # "2026-01-01" as "2026-01-01T00:00:00Z" is one cycle,
+    # not persistence (journal7c).
+    if parsed is not None and (":" in text
+                               or len(text) == 10):
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=timezone.utc)
         return ("instant",
@@ -918,6 +967,48 @@ def _cycle_identity(value):
     except ValueError:
         return ("word", canon)
     return ("num", num) if math.isfinite(num) else ("word", canon)
+
+
+def _clean_coverage_entry(raw_entry):
+    """A tracker entry as trusted state, or None: mutated
+    state (config missing its clocks, count 10**9, label with
+    forged lines) crashed _strength or journaled a forged gap
+    (journal7c)."""
+    entry = _dict(raw_entry)
+    config = _dict(entry.get("config"))
+    count = entry.get("count")
+    if not entry or not config:
+        return None
+    if isinstance(count, bool) or not isinstance(count, int):
+        return None
+    count = int.__int__(count)
+    if not 0 <= count <= 10000:
+        return None
+    kind = _exact_str(config.get("kind"))
+    key = _exact_str(config.get("key"))
+    label = _exact_str(config.get("label"))
+    if kind not in ("tf", "relationship") or not key \
+            or not label or len(key) > 256 or len(label) > 256:
+        return None
+    if kind == "tf" and _canon_tf(config.get("tf")) is None:
+        return None
+    if kind == "relationship" and (
+            _canon_tf(config.get("htf")) is None
+            or _canon_tf(config.get("ltf")) is None):
+        return None
+    label = " ".join(
+        "".join(ch if ch >= " " and ch != "\x7f"
+                and unicodedata.category(ch) != "Cf" else " "
+                for ch in _redact(label)).split())
+    if not label:
+        return None
+    config = {**config, "kind": kind, "key": key,
+              "label": label}
+    return {**entry, "config": config, "count": count,
+            "fired": entry.get("fired") is True,
+            "first_ts": _stamp_or_none(entry.get("first_ts")),
+            "first_situation_id": _stamp_or_none(
+                entry.get("first_situation_id"))}
 
 
 class CoverageTracker:
@@ -949,22 +1040,9 @@ class CoverageTracker:
             window = 3
         entries = []
         for raw_entry in dict.values(state):
-            entry = _dict(raw_entry)
-            config = _dict(entry.get("config"))
-            count = entry.get("count")
-            if isinstance(count, int) \
-                    and not isinstance(count, bool):
-                count = int.__int__(count)
-            else:
-                continue
-            if not config or _exact_str(config.get("kind")) \
-                    not in ("tf", "relationship") \
-                    or _exact_str(config.get("key")) is None \
-                    or _exact_str(config.get("label")) is None:
-                continue
-            entry["config"] = config
-            entry["count"] = count
-            entries.append(entry)
+            entry = _clean_coverage_entry(raw_entry)
+            if entry is not None:
+                entries.append(entry)
         active = [(_strength(e["config"], e["count"]), e)
                   for e in entries
                   if e["count"] >= window
@@ -994,17 +1072,10 @@ class CoverageTracker:
         clean_state = {}
         for raw_key, raw_entry in dict.items(raw_state):
             key = _exact_str(raw_key)
-            entry = _dict(raw_entry)
-            config = _dict(entry.get("config"))
-            count = entry.get("count")
-            if key is None or not entry or not config \
-                    or _exact_str(config.get("key")) != key \
-                    or isinstance(count, bool) \
-                    or not isinstance(count, int):
+            entry = _clean_coverage_entry(raw_entry)
+            if key is None or entry is None \
+                    or entry["config"]["key"] != key:
                 continue
-            entry["count"] = int.__int__(count)
-            entry["config"] = config
-            entry["fired"] = entry.get("fired") is True
             clean_state[key] = entry
         self._state = clean_state
         # Re-feeding the same cycle (same ts + situation id)
@@ -1240,8 +1311,36 @@ def evaluate_book(book, *, ts, situation_id=None,
         except Exception:  # noqa: BLE001 - junk tracker
             gap_records, strongest = [], None
         if isinstance(gap_records, (list, tuple)):
-            records += [r for r in gap_records
-                        if isinstance(r, dict)]
+            # Only coverage_gap records may ride out of the
+            # tracker: a forged book_judgment take injected
+            # here would journal as the book's own verdict
+            # (journal7c).
+            records += [
+                copy.deepcopy(_dict(r)) for r in gap_records
+                if isinstance(r, dict)
+                and _dict(r).get("type") == "coverage_gap"]
         if isinstance(strongest, dict) and strongest:
-            extras["coverage_gap"] = strongest
+            clean_strongest = _dict(strongest)
+            if _exact_str(clean_strongest.get("config_key")) \
+                    and _exact_str(clean_strongest.get("label")):
+                extras["coverage_gap"] = {
+                    "config_key": _exact_str(
+                        clean_strongest.get("config_key"))[:256],
+                    "label": _redact(" ".join(
+                        _exact_str(clean_strongest.get(
+                            "label"))[:256].split())),
+                    "first_seen_ts": _stamp_or_none(
+                        clean_strongest.get("first_seen_ts")),
+                    "first_situation_id": _stamp_or_none(
+                        clean_strongest.get(
+                            "first_situation_id")),
+                    "cycles": (int.__int__(
+                        clean_strongest.get("cycles"))
+                        if isinstance(
+                            clean_strongest.get("cycles"), int)
+                        and not isinstance(
+                            clean_strongest.get("cycles"), bool)
+                        and 0 <= int.__int__(
+                            clean_strongest.get("cycles"))
+                        <= 10000 else 0)}
     return records, extras

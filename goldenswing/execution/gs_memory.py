@@ -33,6 +33,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 
 try:
     import resource
@@ -68,7 +69,11 @@ def _parse_kb_line(line: str) -> int | None:
     """'VmRSS:\t 1234 kB' -> bytes, else None.  Negative,
     unit-mismatched or absurd values are corrupt, not data."""
     parts = line.split()
-    if len(parts) < 2 or not parts[1].isdigit():
+    # ASCII digits only, bounded: isdigit() accepts superscript
+    # and other-script digits int() then crashes on, and a
+    # 5000-digit field hits the int digit limit (journal7c).
+    if len(parts) < 2 or len(parts[1]) > 20 \
+            or not re.fullmatch(r"[0-9]+", parts[1]):
         return None
     if len(parts) > 2 and parts[2] != "kB":
         return None
@@ -240,8 +245,18 @@ def _line_from(rss, peak, total, avail, tag: str = "") -> str:
             f"system {_mb(total)} MB total / {_mb(avail)} MB free")
     # Single-line tag only: a newline in the tag forged a
     # second "MT5 memory: TIGHT" log line (journal5c).
-    clean_tag = " ".join(str(tag).split())[:64] \
-        if tag is not None else ""
+    # ANSI/bidi/format bytes in a tag forged the log line as
+    # surely as a newline (journal7c); cap before splitting so
+    # a huge tag is not materialized whole.
+    raw_tag = str(tag)[:256] if tag is not None else ""
+    raw_tag = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", raw_tag)
+    raw_tag = "".join(
+        ch if ch >= " " and ch != "\x7f" else " "
+        for ch in raw_tag)
+    raw_tag = "".join(
+        ch for ch in raw_tag
+        if unicodedata.category(ch) != "Cf")
+    clean_tag = " ".join(raw_tag.split())[:64]
     if clean_tag:
         line += f" [{clean_tag}]"
     return line
@@ -275,7 +290,7 @@ def _clean_interval(value) -> float:
     instantly and the watch busy-looped (journal5c)."""
     if type(value) is str:
         text = value.strip()
-        if not re.fullmatch(r"\d+(\.\d+)?", text):
+        if not re.fullmatch(r"[0-9]+(\.[0-9]+)?", text):
             return 300.0
         value = float(text)
     if type(value) not in (int, float):
@@ -311,6 +326,11 @@ class MemoryWatch:
         # win5b: serialised — a restart's check_once ran the log
         # callback simultaneously with the old thread's final
         # check (interleaved/duplicated lines).
+        # A log_fn mutated to a non-callable after construction
+        # is a dead watch that still looks started (journal7c):
+        # revalidate, fall back to printing.
+        if not callable(getattr(self, "_log", None)):
+            self._log = lambda line: print(line, flush=True)
         with self._check_lock, contextlib.suppress(Exception):
             rss, peak, total, avail = _snapshot()
             self._log(_line_from(rss, peak, total, avail))

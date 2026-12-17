@@ -343,7 +343,11 @@ def test_compact_nested_type_and_non_utf8(tmp_path):
     src.write_bytes(keep + drop)
     assert compact.main([str(src), str(dst),
                          "--cutoff", "2026-01-01"]) == 0
-    assert dst.read_bytes() == keep
+    # Round7: pads unconditional (seq derives from line count), so the
+    # dropped seq-less bulky line leaves keep + in-position pad.
+    lines = dst.read_bytes().splitlines(keepends=True)
+    assert lines[0] == keep
+    assert len(lines) == 2 and b'"compaction_pad"' in lines[1]
 
     # Non-UTF8 line beside a valid record: kept verbatim, no
     # crash.  (A garbage-ONLY source now refuses fail-closed —

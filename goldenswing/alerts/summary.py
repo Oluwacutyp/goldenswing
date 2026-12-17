@@ -13,7 +13,7 @@ import re
 from datetime import date, datetime, timezone
 
 from ..live.market_hours import trading_day
-from ..live.preflight import _canon, _respelled_keys
+from ..live.preflight import _canon, _contradiction_fields, _redact, _respelled_keys
 from .model import (
     MAX_MONEY,
     MAX_R,
@@ -177,8 +177,9 @@ def build_daily_summary(*, day: str | None = None,
                 records_known = False
     if records_known and any(
             _respelled_keys(r, ("type", "ts", "timestamp",
-                                "alert_id", "pnl_money",
-                                "r_net", "needs_review"))
+                                "alert_id", "ticket",
+                                "pnl_money", "r_net",
+                                "needs_review", "status"))
             for r in record_list if type(r) is dict):
         # A respelled duplicate field ("tуpe"="open" beside
         # type="close", risk6c) is a second read of the row;
@@ -209,14 +210,33 @@ def build_daily_summary(*, day: str | None = None,
                 aid = int(aid)
             else:
                 aid = None
+            keys = []
             if aid is not None and str(aid):
                 # Day-scoped (tg7c): yesterday's same-id close
                 # claimed the key and today's loss vanished.
-                key = (_day_of(r), exact_str(r.get("type")),
-                       str(aid))
-                if key in seen_ids:
-                    continue
-                seen_ids.add(key)
+                keys.append((_day_of(r), exact_str(r.get("type")),
+                             "alert", str(aid)))
+            ticket = r.get("ticket")
+            if isinstance(ticket, str) \
+                    and ticket.strip().isdigit() \
+                    and len(ticket.strip()) <= 19:
+                ticket = int(ticket.strip())
+            elif type(ticket) is float \
+                    and math.isfinite(ticket) \
+                    and ticket.is_integer() \
+                    and abs(ticket) <= 10 ** 18:
+                ticket = int(ticket)
+            ticket = exact_int(ticket) \
+                if isinstance(ticket, int) \
+                and not isinstance(ticket, bool) else None
+            if ticket is not None and ticket > 0:
+                # Same broker ticket closed twice under two
+                # alert ids double-booked the day (jrnl7b).
+                keys.append((_day_of(r), exact_str(r.get("type")),
+                             "ticket", str(ticket)))
+            if keys and any(k in seen_ids for k in keys):
+                continue
+            seen_ids.update(keys)
         deduped.append(r)
     todays = [r for r in deduped if _day_of(r) == day]
     # A trade record that cannot be dated, or whose type is a
@@ -247,9 +267,13 @@ def build_daily_summary(*, day: str | None = None,
     # made the counts unknown above.
     needs_review = sum(
         1 for r in deduped if type(r) is dict
-        and r.get("needs_review") is not None
-        and r.get("needs_review") is not False
-        and r.get("needs_review") != 0
+        and ((r.get("needs_review") is not None
+              and r.get("needs_review") is not False
+              and r.get("needs_review") != 0)
+             # status="halted" beside a green net + win rate
+             # (jrnl7b): halt evidence under another name is
+             # unresolved divergence, same as needs_review.
+             or _contradiction_fields(r))
         and (_day_of(r) == day or _day_of(r) is None))
     opens = [r for r in todays if r.get("type") == "open"]
     closes = [r for r in todays if r.get("type") == "close"]
@@ -344,8 +368,10 @@ def build_daily_summary(*, day: str | None = None,
                      else "Drawdown today: unknown")
     halt_unknown = halted is not True and halted is not False
     if halted is True:
-        reason = single_line_text(halt_reason, "", 200) \
-            or "no reason given"
+        reason = single_line_text(
+            _redact(halt_reason)
+            if type(halt_reason) is str else halt_reason,
+            "", 200) or "no reason given"
         lines.append("")
         lines.append(f"⛔ RISK HALT ACTIVE — {reason}")
         lines.append("new risk denied until a human resets the halt")

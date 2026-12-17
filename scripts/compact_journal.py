@@ -120,6 +120,50 @@ def _label(raw: bytes) -> str:
     return " ".join(text.split())[:80] or "?"
 
 
+_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i",
+    "\u0458": "j", "\u0455": "s", "\u04bb": "h", "\u043a": "k",
+    "\u043c": "m", "\u0442": "t", "\u0432": "b", "\u043d": "h",
+    "\u0410": "a", "\u0412": "b", "\u0415": "e", "\u041a": "k",
+    "\u041c": "m", "\u041d": "h", "\u041e": "o", "\u0420": "p",
+    "\u0421": "c", "\u0422": "t", "\u0425": "x",
+    "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03b5": "e"})
+_LOAD_BEARING = {"seq", "type", "ts"}
+
+
+def _canon_key(key) -> str:
+    if not isinstance(key, str):
+        return ""
+    text = unicodedata.normalize("NFKC", key)
+    text = "".join(ch for ch in text
+                   if unicodedata.category(ch) != "Cf")
+    return text.translate(_CONFUSABLES).strip().casefold()
+
+
+def _respelled_load_bearing(rec: dict) -> bool:
+    """A respelled or duplicated load-bearing key
+    ({"type": bulky, "Type": "open"}, {"Seq": 5}) is ambiguous
+    evidence (journal7c): the record is damaged — kept verbatim
+    and reported, never dropped on one spelling and never
+    laundered into a clean record."""
+    seen = {}
+    for key in rec:
+        canon = _canon_key(key)
+        if canon in _LOAD_BEARING:
+            if canon in seen:
+                return True
+            # A single respelled seq is simply not a seq
+            # downstream recognizes: the record stands on its
+            # exact type/ts, and the pad preserves the line
+            # count.  A respelled type/ts makes the drop
+            # decision itself ambiguous.
+            if key != canon and canon != "seq":
+                return True
+            seen[canon] = key
+    return False
+
+
 def _keep_days_arg(value: str) -> int:
     # int() accepts unicode digits, underscores and signs
     # ("\u0663", "1_0", "+3"): a respelled keep window is not
@@ -278,17 +322,25 @@ def _open_source(src: Path) -> int:
     return fd
 
 
-def _create_dst(dst: Path) -> tuple[int, int]:
-    """Create DST exclusively, never through a symlinked
-    ancestor.  POSIX walks ancestors with O_NOFOLLOW dir fds,
-    so an ancestor swapped after the pre-check cannot redirect
-    the write.  Returns (fd, parent_dir_fd or -1)."""
+def _create_dst(dst: Path) -> tuple[int, int, str]:
+    """Create the compact output as a TEMP file beside DST,
+    never through a symlinked ancestor, and return
+    (fd, parent_dir_fd or -1, temp_name).  DST itself is linked
+    into place only after the temp is complete and fsynced
+    (journal7c): a crash mid-write left a truncated file
+    standing at DST, indistinguishable from a finished
+    compaction and renameable over the journal.  POSIX walks
+    ancestors with O_NOFOLLOW dir fds, so an ancestor swapped
+    after the pre-check cannot redirect the write."""
+    tmp_name = (f".{dst.name}.compact-tmp-{os.getpid()}-"
+                + hashlib.sha256(os.urandom(16)).hexdigest()[:16])
     if os.name != "posix" or not hasattr(os, "O_NOFOLLOW"):
         # 0o600 from creation: a compacted journal carries the
         # same account facts as the original; umask-default
         # 0o644 would widen who can read it.
-        return os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                       0o600), -1
+        return os.open(dst.parent / tmp_name,
+                       os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                       0o600), -1, tmp_name
     parts = dst.parts
     if dst.is_absolute():
         dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
@@ -302,34 +354,35 @@ def _create_dst(dst: Path) -> tuple[int, int]:
                 dir_fd=dir_fd)
             os.close(dir_fd)
             dir_fd = next_fd
-        fd = os.open(parts[-1],
+        fd = os.open(tmp_name,
                      os.O_WRONLY | os.O_CREAT | os.O_EXCL
                      | os.O_NOFOLLOW,
                      0o600, dir_fd=dir_fd)
     except BaseException:
         os.close(dir_fd)
         raise
-    return fd, dir_fd
+    return fd, dir_fd, tmp_name
 
 
-def _unlink_dst(dst: Path, fd: int, dir_fd: int) -> None:
-    """Remove the DST we created — verified by inode, through
+def _unlink_name(dst: Path, name: str, fd: int, dir_fd: int) -> None:
+    """Remove a name we created — verified by inode, through
     the parent fd we created it in, so a swapped ancestor or a
     replaced name cannot make cleanup delete someone else's
     file."""
     try:
         mine = os.fstat(fd)
         if dir_fd >= 0:
-            there = os.stat(dst.name, dir_fd=dir_fd,
+            there = os.stat(name, dir_fd=dir_fd,
                             follow_symlinks=False)
             if (there.st_dev, there.st_ino) == \
                     (mine.st_dev, mine.st_ino):
-                os.unlink(dst.name, dir_fd=dir_fd)
+                os.unlink(name, dir_fd=dir_fd)
         else:
-            there = os.lstat(dst)
+            path = dst.parent / name
+            there = os.lstat(path)
             if (there.st_dev, there.st_ino) == \
                     (mine.st_dev, mine.st_ino):
-                os.unlink(dst)
+                os.unlink(path)
     except OSError:
         pass
 
@@ -360,9 +413,13 @@ def _scan(src: Path, cutoff: str, total: int) -> dict:
                 return None
             seq = rec["seq"]
             if type(seq) is not int or not 1 <= seq <= 10 ** 15:
+                # Never echo the value: a planted string seq
+                # is journal content (possibly a secret) and
+                # the refusal goes to operator logs (journal7c).
                 raise _Refuse(
-                    f"tampered journal: seq {seq!r} at line "
-                    f"{lineno} is not a valid sequence number")
+                    f"tampered journal: seq at line {lineno} "
+                    f"is not a valid sequence number "
+                    f"(got {type(seq).__name__})")
             if seq <= last_seq:
                 raise _Refuse(
                     f"tampered journal: seq {seq} at line "
@@ -403,7 +460,14 @@ def _scan(src: Path, cutoff: str, total: int) -> dict:
                         except (ValueError, UnicodeDecodeError,
                                 RecursionError):
                             rec = None
-                    if isinstance(rec, dict):
+                    if isinstance(rec, dict) and \
+                            _respelled_load_bearing(rec):
+                        note_seq(rec, lineno)
+                        decisions.append(_DAMAGED)
+                        damaged_n += 1
+                        label = _label(str(rec.get("type", "?"))
+                                       .encode("utf-8", "replace"))
+                    elif isinstance(rec, dict):
                         note_seq(rec, lineno)
                         decisions.append(_KEEP)
                         valid_kept += 1
@@ -437,6 +501,16 @@ def _scan(src: Path, cutoff: str, total: int) -> dict:
                         += len(line)
                     continue
                 seq = note_seq(rec, lineno)
+                if _respelled_load_bearing(rec):
+                    decisions.append(_DAMAGED)
+                    damaged_n += 1
+                    kept_n += 1
+                    typ0 = rec.get("type")
+                    keep_by_type[_label(
+                        typ0.encode("utf-8", "replace")
+                        if isinstance(typ0, str) else b"?")] \
+                        += len(line)
+                    continue
                 typ = rec.get("type")
                 label = _label(typ.encode("utf-8", "replace")
                                if isinstance(typ, str) else b"?")
@@ -482,7 +556,7 @@ def _write(src: Path, dst: Path, scan: dict) -> tuple[int, int]:
     """Pass 2: create DST, apply pass-1 decisions verbatim,
     re-hash the source.  Any divergence removes DST."""
     decisions = scan["decisions"]
-    fd, dir_fd = _create_dst(dst)
+    fd, dir_fd, tmp_name = _create_dst(dst)
     pads = 0
     written = 0
     last_byte = b""
@@ -524,19 +598,23 @@ def _write(src: Path, dst: Path, scan: dict) -> tuple[int, int]:
                     digest.update(line)
                     read += len(line)
                     if decision == _DROP:
-                        if scan["seq_seen"]:
-                            seq, typ = scan["drop_info"][idx - 1]
+                        # Always pad (journal7c): seq derives
+                        # from the non-blank line count, so a
+                        # dropped slot without a pad shrinks
+                        # the seq space even when no record
+                        # carries a seq field.
+                        seq, typ = scan["drop_info"][idx - 1]
+                        pad = {"type": "compaction_pad",
+                               "dropped_type": typ}
+                        if seq is not None:
                             pad = {"type": "compaction_pad",
+                                   "seq": seq,
                                    "dropped_type": typ}
-                            if seq is not None:
-                                pad = {"type": "compaction_pad",
-                                       "seq": seq,
-                                       "dropped_type": typ}
-                            blob = (json.dumps(pad) + "\n").encode()
-                            fout.write(blob)
-                            written += len(blob)
-                            last_byte = b"\n"
-                            pads += 1
+                        blob = (json.dumps(pad) + "\n").encode()
+                        fout.write(blob)
+                        written += len(blob)
+                        last_byte = b"\n"
+                        pads += 1
                     else:
                         fout.write(line)
                         written += len(line)
@@ -557,6 +635,15 @@ def _write(src: Path, dst: Path, scan: dict) -> tuple[int, int]:
                 os.fsync(fout.fileno())
         finally:
             os.close(src_fd)
+        # Link DST into place only now that the temp is
+        # complete and durable; os.link refuses to replace a
+        # DST that appeared during the write.
+        if dir_fd >= 0:
+            os.link(tmp_name, dst.name, src_dir_fd=dir_fd,
+                    dst_dir_fd=dir_fd)
+        else:
+            os.link(dst.parent / tmp_name, dst)
+        _unlink_name(dst, tmp_name, fd, dir_fd)
         # The result name itself must survive a crash.
         if dir_fd >= 0:
             try:
@@ -566,8 +653,10 @@ def _write(src: Path, dst: Path, scan: dict) -> tuple[int, int]:
         return written, pads
     except BaseException:
         # A partial compact file must not stand as the result
-        # (and block every rerun as "already exists").
-        _unlink_dst(dst, fd, dir_fd)
+        # (and block every rerun as "already exists"): remove
+        # the temp, and DST too if the link already landed.
+        _unlink_name(dst, tmp_name, fd, dir_fd)
+        _unlink_name(dst, dst.name, fd, dir_fd)
         raise
     finally:
         os.close(fd)
@@ -619,6 +708,15 @@ def main(argv: list[str] | None = None) -> int:
         # lexists, not exists: a DANGLING symlink dst used to be
         # written through, creating its target.
         print(f"refusing to overwrite existing {dst}")
+        return 2
+    src_absolute = src if src.is_absolute() else Path.cwd() / src
+    if dst_absolute.parent == src_absolute.parent and \
+            dst_absolute.name.casefold() == \
+            src_absolute.name.casefold():
+        # A case-variant spelling is the source itself on a
+        # case-insensitive filesystem (journal7c); refuse on
+        # every platform, like the reserved-name spellings.
+        print(f"destination is a case-variant of the source: {dst}")
         return 2
     if src.stat().st_size == 0:
         print(f"source is empty: {src}")

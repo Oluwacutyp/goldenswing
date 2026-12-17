@@ -69,38 +69,110 @@ from __future__ import annotations
 
 import copy
 import math
-from datetime import datetime, timezone
+import re
+import unicodedata
+from datetime import datetime, timedelta, timezone
 
 
 def _exact_sign(value) -> int:
-    """Exactly +-1 (bool/string/fraction is no direction)."""
-    if isinstance(value, bool):
-        return 0
-    if value in (1, -1) and isinstance(value, (int, float)):
+    """Exactly +-1 (bool/string/fraction is no direction).
+    Exact types only: an evil __eq__ claiming 1 is no
+    direction (journal7c)."""
+    if type(value) in (int, float) and value in (1, -1):
         return int(value)
     return 0
+
+
+def _canon_word(value) -> str:
+    """Vocabulary word with respellings folded: case, padding,
+    invisible formats, fullwidth and homoglyph spellings are
+    the same word — an "Invalidated" close is invalidated,
+    never survival (journal7c)."""
+    if type(value) is not str:
+        return ""
+    if value.isascii() and value == value.lower() \
+            and value == value.strip():
+        return value
+    text = unicodedata.normalize("NFKC", value)
+    text = "".join(ch for ch in text
+                   if unicodedata.category(ch) != "Cf")
+    text = text.translate(_CONFUSABLES)
+    return " ".join(text.split()).casefold()
+
+
+_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i",
+    "\u0458": "j", "\u0455": "s", "\u04bb": "h", "\u043a": "k",
+    "\u043c": "m", "\u0442": "t", "\u0432": "b", "\u043d": "h",
+    "\u0410": "a", "\u0412": "b", "\u0415": "e", "\u041a": "k",
+    "\u041c": "m", "\u041d": "h", "\u041e": "o", "\u0420": "p",
+    "\u0421": "c", "\u0422": "t", "\u0425": "x",
+    "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03b5": "e"})
+
+
+def _plain(value) -> dict:
+    if not isinstance(value, dict):
+        return {}
+    try:
+        return dict(dict.items(value))
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _id_key(value) -> str | None:
+    """One identity across respellings: 1 / "1" / "01" / 1.0 /
+    " 1 " / zero-width spellings are one scenario, never a
+    second graded episode (journal7c).  Huge ids are no
+    identity, never a crash."""
+    if type(value) is int:
+        return str(value) if abs(value) <= 10 ** 18 else None
+    if type(value) is float:
+        if math.isfinite(value) and value == int(value) \
+                and abs(value) <= 10 ** 18:
+            return str(int(value))
+        return None
+    if type(value) is str:
+        text = _canon_word(value)
+        if not text or len(text) > 512:
+            return None
+        digits = text[1:] if text[:1] in ("+", "-") else text
+        if digits.isascii() and digits.isdigit():
+            stripped = digits.lstrip("0") or "0"
+            return ("-" if text[:1] == "-"
+                    and stripped != "0" else "") + stripped
+        return text
+    return None
+
+
+def _clean_label(value, cap=128) -> str:
+    if type(value) is not str:
+        value = str(value) if isinstance(value, (int, float)) \
+            and not isinstance(value, bool) else "?"
+    text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", value[:512])
+    text = "".join(
+        ch if ch >= " " and ch != "\x7f"
+        and unicodedata.category(ch) != "Cf" else " "
+        for ch in text)
+    return " ".join(text.split())[:cap] or "?"
 
 
 def _count(value) -> int:
     """A non-negative exact count; junk reads 0.  String
     counts ("5") coerced through int() — a corrupt state
     file could inflate a grade."""
-    if isinstance(value, bool):
-        return 0
-    if isinstance(value, int):
+    if type(value) is int:
         return min(max(0, value), 10 ** 12)
-    if isinstance(value, float) and math.isfinite(value) \
+    if type(value) is float and math.isfinite(value) \
             and value.is_integer() and value >= 0:
         return min(int(value), 10 ** 12)
     return 0
 
 
 def _valid_id(value) -> bool:
-    """0 is an identity, not absence (journal4c); bool and
-    empty string are no identity."""
-    return (isinstance(value, int)
-            and not isinstance(value, bool)) or (
-            isinstance(value, str) and bool(value))
+    """0 is an identity, not absence (journal4c); bool, empty
+    and whitespace-only strings are no identity."""
+    return _id_key(value) is not None
 
 
 def _damaged(value) -> bool:
@@ -109,7 +181,13 @@ def _damaged(value) -> bool:
     # "false" string is junk type, never parsed into a
     # boolean — corrupt is absent, not coerced (battery34:
     # "false" graded a window the sibling cycle degraded).
-    return value not in (None, False, 0, 0.0, "")
+    if value is None or value is False:
+        return False
+    if type(value) in (int, float):
+        return value != 0
+    if type(value) is str:
+        return value != ""
+    return True
 
 #: Journal record type for one grading snapshot.
 RECORD_TYPE = "book_grading"
@@ -142,6 +220,34 @@ _PAIRING_BASIS = (
     "counted; scenarios whose snapshot was never folded "
     "are unpaired — counted, graded into family totals, "
     "into no cell")
+
+
+_SECRET_KEY = re.compile(
+    r"token|secret|password|passwd|pwd|api[_-]?key|"
+    r"private[_-]?key|credential|authorization|bearer",
+    re.IGNORECASE)
+
+
+def _clean_window(value):
+    if not isinstance(value, dict):
+        return None
+
+    def clean(node, depth=0):
+        if depth > 4:
+            return None
+        if isinstance(node, dict):
+            return {str(k)[:64]: clean(v, depth + 1)
+                    for k, v in list(_plain(node).items())[:32]
+                    if not _SECRET_KEY.search(str(k))}
+        if isinstance(node, (list, tuple)):
+            return [clean(v, depth + 1) for v in list(node)[:32]]
+        if type(node) is str:
+            return node[:256]
+        if type(node) in (int, float, bool) or node is None:
+            return node
+        return None
+
+    return clean(value)
 
 
 # ------------------------------------------------------------ state
@@ -225,56 +331,69 @@ def _fold_situations(state: dict, records: list[dict]
     situations: dict = state["situations"]
     if not isinstance(records, (list, tuple)):
         records = []
-    for row in records:
-        if not isinstance(row, dict):
+    seen_objects: set = set()
+    for raw_row in records:
+        if not isinstance(raw_row, dict) \
+                or id(raw_row) in seen_objects:
             continue
-        if row.get("type") != "situation" \
-                or row.get("kind") != "situation_snapshot":
+        seen_objects.add(id(raw_row))
+        row = _plain(raw_row)
+        if _canon_word(row.get("type")) != "situation" \
+                or _canon_word(row.get("kind")) != \
+                "situation_snapshot":
             continue
-        situation = row.get("situation")
-        if not isinstance(situation, dict):
+        situation = _plain(row.get("situation"))
+        if not situation:
             continue
         sid = row.get("situation_id")
         if sid is None:
             sid = situation.get("situation_id")
-        if not _valid_id(sid):
+        sid_key = _id_key(sid)
+        if sid_key is None:
             continue
-        if str(sid) in situations:
+        if sid_key in situations:
             # A snapshot is immutable history: a duplicate id
             # rewriting bias/phase re-paired every scenario
             # formed under the original.  First wins.
             continue
         per_tf = {}
         raw_per_tf = situation.get("per_tf")
-        for tf, tf_state in (raw_per_tf.items()
-                             if isinstance(raw_per_tf, dict)
-                             else []):
-            if not isinstance(tf, str) \
-                    or not isinstance(tf_state, dict) \
-                    or len(per_tf) >= 32:
+        for tf, raw_tf_state in (_plain(raw_per_tf).items()):
+            tf_state = _plain(raw_tf_state)
+            # Respelled clock keys are the same clock; first
+            # spelling wins (journal7c).
+            canon_tf = _canon_word(tf).upper()
+            if not canon_tf or canon_tf in per_tf \
+                    or not tf_state or len(per_tf) >= 32:
                 continue
             bias = tf_state.get("bias")
             phase = tf_state.get("structure_phase")
-            per_tf[tf] = {
-                "bias": bias if _exact_sign(bias) or bias in (0, 0.0)
-                and not isinstance(bias, bool) else None,
-                "structure_phase": phase[:64]
-                if isinstance(phase, str) else None}
+            per_tf[canon_tf] = {
+                "bias": bias if _exact_sign(bias)
+                or (type(bias) in (int, float) and bias == 0)
+                else None,
+                "structure_phase": _clean_label(phase, 64)
+                if type(phase) is str and phase.strip()
+                else None}
         rels = []
         raw_rels = situation.get("relationships")
-        for rel in raw_rels if isinstance(
+        for raw_rel in raw_rels if isinstance(
                 raw_rels, (list, tuple)) else []:
-            if isinstance(rel, dict) and len(rels) < 128:
+            rel = _plain(raw_rel)
+            if rel and len(rels) < 128:
                 rels.append({
-                    field: (rel.get(field)[:64]
-                            if isinstance(rel.get(field), str)
-                            else None)
-                    for field in ("htf", "ltf", "kind",
-                                  "source")})
+                    "htf": _canon_word(rel.get("htf")).upper()
+                    or None,
+                    "ltf": _canon_word(rel.get("ltf")).upper()
+                    or None,
+                    "kind": _canon_word(rel.get("kind"))[:64]
+                    or None,
+                    "source": _canon_word(rel.get("source"))
+                    or None})
         snap_ts = row.get("ts")
-        situations[str(sid)] = {
+        situations[sid_key] = {
             "per_tf": per_tf, "relationships": rels,
-            "ts": snap_ts[:64] if isinstance(snap_ts, str)
+            "ts": snap_ts[:64] if type(snap_ts) is str
             and snap_ts else None}
     overflow = len(situations) - _SITUATION_CAP
     if overflow > 0:
@@ -288,15 +407,19 @@ def _cell_of(scenario: dict, snap: dict) -> str | None:
     None when the snapshot carries no state for the
     scenario's formation timeframe (the cell is then
     unmeasurable, stated as such)."""
-    clocks = scenario.get("clocks")
-    if not isinstance(clocks, dict):
-        clocks = {}
-    ftf = clocks.get("formation_tf")
-    ttf = clocks.get("trigger_tf")
-    if not isinstance(ftf, str) or not ftf:
+    scenario = _plain(scenario)
+    clocks = _plain(scenario.get("clocks"))
+    ftf = _canon_word(clocks.get("formation_tf")).upper()
+    ttf = _canon_word(clocks.get("trigger_tf")).upper()
+    if not ftf:
         return None
-    per_tf = snap.get("per_tf") if isinstance(snap, dict) else None
-    tf_state = per_tf.get(ftf) if isinstance(per_tf, dict) else None
+    snap = _plain(snap)
+    per_tf = _plain(snap.get("per_tf"))
+    tf_state = None
+    for key, value in per_tf.items():
+        if _canon_word(key).upper() == ftf:
+            tf_state = _plain(value)
+            break
     if not isinstance(tf_state, dict):
         return None
     direction = _exact_sign(scenario.get("direction"))
@@ -304,8 +427,8 @@ def _cell_of(scenario: dict, snap: dict) -> str | None:
     bias = _exact_sign(raw_bias)
     if direction == 0:
         alignment = "neutral"
-    elif raw_bias is None or isinstance(raw_bias, bool) or (
-            bias == 0 and raw_bias not in (0, 0.0)):
+    elif raw_bias is None or type(raw_bias) not in (int, float) \
+            or (bias == 0 and raw_bias != 0):
         alignment = "unknown"
     elif bias == 0:
         alignment = "flat"
@@ -315,18 +438,18 @@ def _cell_of(scenario: dict, snap: dict) -> str | None:
         alignment = "against"
     rel_kind = "none"
     rels = snap.get("relationships")
-    for rel in rels if isinstance(rels, (list, tuple)) else []:
-        if not isinstance(rel, dict):
+    for raw_rel in rels if isinstance(rels, (list, tuple)) else []:
+        rel = _plain(raw_rel)
+        if _canon_word(rel.get("source")) not in ("", "engine"):
             continue
-        if rel.get("source") not in (None, "engine"):
-            continue
-        if rel.get("htf") == ftf and rel.get("ltf") == ttf \
-                and rel.get("kind"):
-            rel_kind = str(rel["kind"])
+        if _canon_word(rel.get("htf")).upper() == ftf \
+                and _canon_word(rel.get("ltf")).upper() == ttf \
+                and _canon_word(rel.get("kind")):
+            rel_kind = _canon_word(rel.get("kind"))[:64]
             break
     phase = tf_state.get("structure_phase")
-    phase = phase[:64] if isinstance(phase, str) and phase \
-        else "unknown"
+    phase = _clean_label(phase, 64) \
+        if type(phase) is str and phase.strip() else "unknown"
     return f"{ftf}:{phase}:{alignment}:rel={rel_kind}"
 
 
@@ -334,12 +457,12 @@ def _is_degenerate(scenario: dict) -> bool:
     """Geometry with no measurable risk cannot be graded:
     a survival read needs an invalidation price distinct
     from the entry and at least one target."""
-    geometry = scenario.get("geometry")
-    if not isinstance(geometry, dict):
+    scenario = _plain(scenario)
+    geometry = _plain(scenario.get("geometry"))
+    if not geometry:
         return True
     def _price(value):
-        if isinstance(value, bool) \
-                or not isinstance(value, (int, float)):
+        if type(value) not in (int, float):
             return None
         try:
             number = float(value)
@@ -368,7 +491,12 @@ def _is_degenerate(scenario: dict) -> bool:
 
 
 def _instant(value):
-    if not isinstance(value, str) or "T" not in value:
+    if isinstance(value, datetime):
+        ts = value
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        return ts if 1980 <= ts.year <= 2100 else None
+    if type(value) is not str or "T" not in value:
         return None
     try:
         ts = datetime.fromisoformat(
@@ -393,11 +521,15 @@ def _after(snap_ts, closed_ts) -> bool:
 
 
 def _grade_one(state: dict, scenario: dict) -> None:
+    scenario = _plain(scenario)
     raw_family = scenario.get("family")
-    family = (raw_family[:256] if isinstance(raw_family, str)
-              and raw_family else
-              str(raw_family) if isinstance(raw_family, int)
-              and not isinstance(raw_family, bool) else "?")
+    # Respelled families pool into one cell of evidence,
+    # never thin disguised families (journal7c).
+    family = (_canon_word(raw_family)[:256]
+              if type(raw_family) is str
+              and _canon_word(raw_family) else
+              str(raw_family) if type(raw_family) is int
+              else "?")
     slot = _family_slot(state, family)
     totals = state["totals"]
     totals["closed_seen"] = _count(totals.get("closed_seen")) + 1
@@ -412,16 +544,15 @@ def _grade_one(state: dict, scenario: dict) -> None:
         slot["degenerate_excluded"] = _count(
             slot.get("degenerate_excluded")) + 1
         return
-    reason = str(scenario.get("close_reason") or "")
+    reason = _canon_word(scenario.get("close_reason"))
     outcome = reason if reason in KNOWN_OUTCOMES else "other"
     slot["graded"] += 1
     slot["outcomes"][outcome] += 1
     totals["graded"] = _count(totals.get("graded")) + 1
     # S1 cross-tab: what the per-candidate core said about
     # this scenario, graded by what the book recorded.
-    s1 = scenario.get("s1")
-    decision = (s1 or {}).get("decision") \
-        if isinstance(s1, dict) else None
+    s1 = _plain(scenario.get("s1"))
+    decision = _canon_word(s1.get("decision")) or None
     if decision in ("take", "abstain"):
         arm = slot["s1"][decision]
         arm["graded"] += 1
@@ -430,9 +561,15 @@ def _grade_one(state: dict, scenario: dict) -> None:
     else:
         slot["s1"]["none"] = _count(slot["s1"].get("none")) + 1
     # The situation pairing.
-    sid = scenario.get("formed_situation_id")
-    snap = state["situations"].get(str(sid)) \
-        if _valid_id(sid) else None
+    sid_key = _id_key(scenario.get("formed_situation_id"))
+    snap = state["situations"].get(sid_key) \
+        if sid_key is not None else None
+    if snap is None and sid_key is not None:
+        # Situations persisted under a respelled key still pair.
+        for key, value in state["situations"].items():
+            if _id_key(key) == sid_key:
+                snap = value
+                break
     if isinstance(snap, dict) and _after(
             snap.get("ts"), scenario.get("closed_ts")):
         # A snapshot timestamped after the scenario closed
@@ -516,7 +653,9 @@ def _s1_snapshot(slot) -> dict:
 def _totals_snapshot(totals_in) -> dict:
     if not isinstance(totals_in, dict):
         return {}
-    totals = {k: _count(v) for k, v in totals_in.items()}
+    totals = {k: _count(totals_in.get(k)) for k in (
+        "closed_seen", "graded", "degenerate_excluded",
+        "unpaired", "cell_unknown")}
     closed = totals.get("closed_seen", 0)
     graded = totals.get("graded", 0)
     degenerate = totals.get("degenerate_excluded", 0)
@@ -553,20 +692,20 @@ def snapshot(state: dict) -> dict:
                 if isinstance(slot, dict) else 0),
             "s1": _s1_snapshot(slot),
         })
-        families.setdefault(str(family), row)
+        families.setdefault(_clean_label(family), row)
     cells_in = state.get("cells")
     cells: dict[str, dict] = {}
     for key, slot in sorted(
             (cells_in.items()
              if isinstance(cells_in, dict) else []),
             key=lambda kv: str(kv[0])):
-        cells.setdefault(str(key), _row(slot))
+        cells.setdefault(_clean_label(key), _row(slot))
     window_start = state.get("window_start")
     return {
         "floors": {"min_graded": MIN_GRADED},
         "pairing_basis": _PAIRING_BASIS,
-        "window_start": window_start
-        if isinstance(window_start, str) else None,
+        "window_start": _clean_label(window_start)
+        if type(window_start) is str and window_start else None,
         "totals": _totals_snapshot(state.get("totals")),
         "families": families,
         "cells": cells,
@@ -606,6 +745,7 @@ def cycle(*, state: dict, records: list[dict],
             state.get("damaged_cycles")) + 1
         return None
     _fold_situations(state, records)
+    now_instant = _instant(now)
     folded_in = state.get("folded")
     # Insertion order is the dedupe memory (journal4c): the
     # old sorted() cap evicted by spelling, so a just-graded
@@ -615,34 +755,51 @@ def cycle(*, state: dict, records: list[dict],
     folded: set = set()
     for item in folded_in if isinstance(
             folded_in, (list, tuple)) else []:
-        if _valid_id(item) and str(item) not in folded:
-            folded.add(str(item))
-            folded_list.append(str(item))
+        key = _id_key(item)
+        if key is not None and key not in folded:
+            folded.add(key)
+            folded_list.append(key)
     scenarios = closed_scenarios if isinstance(
         closed_scenarios, (list, tuple)) else []
-    for scenario in scenarios:
-        if not isinstance(scenario, dict):
+    for raw_scenario in scenarios:
+        if not isinstance(raw_scenario, dict):
             continue
-        sid = scenario.get("scenario_id")
-        if not _valid_id(sid) or str(sid) in folded:
+        scenario = _plain(raw_scenario)
+        sid_key = _id_key(scenario.get("scenario_id"))
+        if sid_key is None or sid_key in folded:
             continue
-        folded.add(str(sid))
-        folded_list.append(str(sid))
+        # Open-as-closed / future close (journal7c): a scenario
+        # still in a live state, or closed after the cycle's
+        # now, is not graded yet — and not folded, so its real
+        # close still grades when it lands.
+        state_word = _canon_word(scenario.get("state"))
+        if state_word and state_word != "closed":
+            continue
+        closed_instant = _instant(scenario.get("closed_ts"))
+        if now_instant is not None \
+                and closed_instant is not None \
+                and closed_instant > now_instant + timedelta(
+                    days=1):
+            continue
+        folded.add(sid_key)
+        folded_list.append(sid_key)
         _grade_one(state, scenario)
     state["folded"] = folded_list[-_FOLDED_CAP:]
     snap = snapshot(state)
     state["last_snapshot"] = copy.deepcopy(snap)
-    state["last_cycle_bar"] = bar if isinstance(bar, str) else None
+    state["last_cycle_bar"] = _clean_label(bar) \
+        if type(bar) is str and bar.strip() else None
     if snap == state.get("last_journaled"):
         return None
     state["cycles"] = _count(state.get("cycles")) + 1
     state["last_journaled"] = copy.deepcopy(snap)
     return {
         "type": RECORD_TYPE,
-        "bar": bar if isinstance(bar, str) else None,
-        "run_id": run_id if isinstance(run_id, str) else None,
-        "window": copy.deepcopy(window)
-        if isinstance(window, dict) else None,
+        "bar": _clean_label(bar)
+        if type(bar) is str and bar.strip() else None,
+        "run_id": _clean_label(run_id)
+        if type(run_id) is str and run_id.strip() else None,
+        "window": _clean_window(window),
         **copy.deepcopy(snap),
         "note": (
             "Book-vs-S1 paired grading: every closed "
@@ -671,12 +828,9 @@ def evaluate_closed(records: list[dict],
 # ------------------------------------------------------------ rendering
 
 def _pct(value) -> str:
-    if isinstance(value, bool):
+    if type(value) not in (int, float):
         return "—"
-    try:
-        v = float(value)
-    except (TypeError, ValueError):
-        return "—"
+    v = float(value)
     return f"{v:.0%}" if math.isfinite(v) and 0.0 <= v <= 1.0 \
         else "—"
 
@@ -733,22 +887,22 @@ def render_lines(state: dict) -> list[str]:
         measured = (
             row.get("status") == "measured"
             and row.get("graded", 0) >= MIN_GRADED
-            and isinstance(rate, (int, float))
-            and not isinstance(rate, bool)
+            and type(rate) in (int, float)
             and math.isfinite(float(rate))
             and 0.0 <= float(rate) <= 1.0
             and sum(_count(outcomes_all.get(name))
                     for name in KNOWN_OUTCOMES + ("other",))
             == row.get("graded", 0))
         if measured:
-            head = (f"  {family}: survival "
+            head = (f"  {_clean_label(family)}: survival "
                     f"{_pct(row.get('survival_rate'))} over "
                     f"{row.get('graded')} graded "
                     f"(invalidated {outcomes.get('invalidated', 0)}, "
                     f"filled {outcomes.get('filled', 0)}, "
                     f"expired {outcomes.get('expired', 0)})")
         else:
-            head = (f"  {family}: not enough data yet — "
+            head = (f"  {_clean_label(family)}: not enough "
+                    f"data yet — "
                     f"{row.get('graded', 0)}/{MIN_GRADED} "
                     f"graded closes (invalidated "
                     f"{outcomes.get('invalidated', 0)}, filled "
@@ -767,19 +921,28 @@ def render_lines(state: dict) -> list[str]:
         lines.append(head)
     cells = snap.get("cells")
     cells = cells if isinstance(cells, dict) else {}
-    measured_cells = [
-        key for key, row in cells.items()
-        if isinstance(row, dict)
-        and row.get("status") == "measured"
-        and _count(row.get("graded")) >= MIN_GRADED
-        and isinstance(row.get("survival_rate"), (int, float))
-        and not isinstance(row.get("survival_rate"), bool)
-        and 0.0 <= float(row["survival_rate"]) <= 1.0]
+    def _cell_measured(row) -> bool:
+        if not isinstance(row, dict):
+            return False
+        outcomes = _plain(row.get("outcomes"))
+        return (
+            row.get("status") == "measured"
+            and _count(row.get("graded")) >= MIN_GRADED
+            and type(row.get("survival_rate")) in (int, float)
+            and math.isfinite(float(row["survival_rate"]))
+            and 0.0 <= float(row["survival_rate"]) <= 1.0
+            # Distribution must sum to graded, as families
+            # already required (journal7c).
+            and sum(_count(outcomes.get(name))
+                    for name in KNOWN_OUTCOMES + ("other",))
+            == _count(row.get("graded")))
+
+    measured_cells = [key for key, row in cells.items()
+                      if _cell_measured(row)]
 
     def _rate(row):
         value = row.get("survival_rate")
-        return float(value) if isinstance(value, (int, float)) \
-            and not isinstance(value, bool) \
+        return float(value) if type(value) in (int, float) \
             and math.isfinite(float(value)) else 0.0
 
     thin_cells = len(cells) - len(measured_cells)
@@ -789,7 +952,8 @@ def render_lines(state: dict) -> list[str]:
         row = {**cells[best],
                "graded": _count(cells[best].get("graded"))}
         lines.append(
-            f"  most durable cell: {best} — survival "
+            f"  most durable cell: {_clean_label(best)} "
+            f"— survival "
             f"{_pct(row.get('survival_rate'))} over "
             f"{row.get('graded')} graded")
     if thin_cells:

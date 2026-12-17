@@ -111,9 +111,17 @@ def _measurable_ts(value) -> bool:
             value, datetime.datetime):
         return False
     if isinstance(value, str):
-        return re.search(
+        text = _clean_text(value, 128)
+        # Date AND time (journal7a): a time-only stamp ("12:00")
+        # parsed as today and read 0.0s fresh; a date-only stamp
+        # parsed as midnight (journal6b).  Neither measures age.
+        has_date = re.search(
+            r"\d{4}-\d{1,2}-\d{1,2}|\d{1,2}/\d{1,2}/\d{2,4}",
+            text) is not None
+        has_time = re.search(
             r"\d{1,2}:\d{2}|T\d{2}(?::|Z|[+-]|$)",
-            _clean_text(value, 128)) is not None
+            text) is not None
+        return has_date and has_time
     return True
 
 

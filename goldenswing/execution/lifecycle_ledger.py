@@ -56,7 +56,10 @@ error, never a silent gap.
 from __future__ import annotations
 
 import math
+import re
+import unicodedata
 
+from ..live.preflight import _canon, _redact, _respelled_keys
 from . import funnel as _funnel
 from .journal_audit import (
     LIVE_DECISION_SOURCES,
@@ -104,6 +107,14 @@ def source_class(record: dict) -> str:
     if src in LIVE_DECISION_SOURCES:
         return "live"
     if src in ANALYTICAL_SOURCES:
+        return "analytical"
+    # A respelled analytical source ("Warmup_Scan") that
+    # reached the broker hid the isolation violation behind
+    # "unknown" (jrnl7b): analytical respellings classify
+    # analytical; a respelled LIVE source stays unknown,
+    # never minted live.
+    canon = _canon(src).strip().replace("-", "_").replace(" ", "_")
+    if canon in ANALYTICAL_SOURCES:
         return "analytical"
     return "unknown"
 
@@ -155,17 +166,32 @@ def _identity(value):
     normalized to str.  Bool/float/list identities collided
     with real ones under str() ("True", "1.0")."""
     if isinstance(value, str) and value:
-        return value
+        # " a1<zw>" is the same alert respelled, not a second
+        # identity that orphans the close (jrnl7b).
+        text = unicodedata.normalize("NFKC", str.__str__(value))
+        text = "".join(ch for ch in text
+                       if ch not in "\u200b\u200c\u200d\ufeff\u00ad")
+        text = text.strip()
+        if text.isdigit() and len(text) <= 19:
+            return str(int(text))
+        return text or None
     if isinstance(value, int) and not isinstance(value, bool):
-        return str(value)
+        return str(int.__int__(value))
     return None
 
 
 def _ticket(value):
-    """A broker ticket identity: positive exact int only."""
+    """A broker ticket identity: positive exact int, or its
+    digit-string respelling ("1" closed ticket 1 unattributed
+    and hid the loss from the route, jrnl7b)."""
     if isinstance(value, int) and not isinstance(value, bool) \
             and value > 0:
-        return value
+        return int.__int__(value)
+    if isinstance(value, str):
+        text = str.__str__(value).strip()
+        if text.isascii() and text.isdigit() and len(text) <= 19:
+            number = int(text)
+            return number if number > 0 else None
     return None
 
 
@@ -182,8 +208,50 @@ def _label(value, cap=128) -> str:
     if not isinstance(value, str) or not value.strip():
         return "?"
     text = "".join(ch if ch.isprintable() else " "
-                   for ch in value)
-    return " ".join(text.split())[:cap] or "?"
+                   for ch in str.__str__(value))
+    return _redact_label(" ".join(text.split()))[:cap] or "?"
+
+
+_SECRET_SPACE_RE = re.compile(
+    r"(?i)\b(api[ _-]?key|access[ _-]?token|bot[ _-]?token|"
+    r"token|secret|password|passwd)\s+\S+")
+
+
+def _redact_label(text: str) -> str:
+    return _SECRET_SPACE_RE.sub(r"\1=<redacted>", _redact(text))
+
+
+def _plain_snapshot(value, depth=0):
+    """Stored-items snapshot: a dict subclass whose get lies
+    (stored open, get claims close +5R) folds as stored;
+    str/int/float subclasses read as their stored value."""
+    if isinstance(value, dict):
+        if depth > 4:
+            return {}
+        return {(str.__str__(k) if isinstance(k, str) else k):
+                _plain_snapshot(v, depth + 1)
+                for k, v in dict.items(value)}
+    if isinstance(value, (list, tuple)):
+        return [_plain_snapshot(v, depth + 1)
+                for v in list(value)[:1000]] if depth <= 4 else []
+    if isinstance(value, str):
+        return str.__str__(value)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return int.__int__(value)
+    if isinstance(value, float):
+        return float.__float__(value)
+    return value
+
+
+_KNOWN_FIELDS = (
+    "type", "playbook", "alert_id", "ticket", "trade_id",
+    "r_net", "r_multiple", "reason", "outcome", "kind",
+    "evaluation_source", "source", "decision", "reason_code",
+    "stall", "validity_expired", "structure_break", "preserve")
+_KNOWN_TYPES = ("evaluation", "open", "management_verdict",
+                "close", "trade")
 
 
 def _fingerprint(rec: dict):
@@ -247,6 +315,7 @@ class LedgerFold:
         self._seen_close_keys: set = set()
         self._seen_identityless: set = set()
         self._seen_management: set = set()
+        self._corrupt_records = 0
 
     # -- journal-index subscriber interface --
     def index_record(self, rec: dict) -> None:
@@ -265,9 +334,25 @@ class LedgerFold:
     def add_record(self, rec: dict) -> None:
         """Fold one journal record, in journal order."""
         if not isinstance(rec, dict):
+            self._corrupt_records += 1
             return
         self._records_seen += 1
+        rec = _plain_snapshot(rec)
+        if _respelled_keys(rec, _KNOWN_FIELDS):
+            # A respelled twin field ("r_n\u0435t"=-5 beside
+            # r_net=+2) is a second read of the row: corrupt,
+            # named in reconciliation, never graded on the
+            # exact spelling alone (jrnl7b).
+            self._corrupt_records += 1
+            return
         rtype = rec.get("type")
+        if isinstance(rtype, str) and rtype not in _KNOWN_TYPES \
+                and _canon(rtype).strip().replace("-", "_") \
+                .replace(" ", "_") in _KNOWN_TYPES:
+            # Respelled type ("Close") hid the loss entirely
+            # behind reconciles=yes (jrnl7b).
+            self._corrupt_records += 1
+            return
         if rtype == "evaluation":
             self._add_evaluation(rec)
         elif rtype == "open":
@@ -314,6 +399,11 @@ class LedgerFold:
         cls = source_class(rec)
         row[f"evaluated_{cls}"] += 1
         if rec.get("outcome") != "candidate_emitted":
+            outcome = rec.get("outcome")
+            if isinstance(outcome, str) and _canon(outcome).strip() \
+                    .replace("-", "_").replace(" ", "_") \
+                    == "candidate_emitted":
+                self._corrupt_records += 1
             return
         row[f"candidates_{cls}"] += 1
         dec = _funnel.terminal_decision(rec.get("decision")) or {}
@@ -568,6 +658,11 @@ class LedgerFold:
                 gaps.append(
                     f"{name}: submitted {row['submitted']} > "
                     f"accepted {row['accepted']}")
+        if self._corrupt_records:
+            gaps.append(
+                f"{self._corrupt_records} corrupt/respelled "
+                f"record(s) refused — totals are partial, "
+                f"never a clean reconciliation")
         if self._isolation_violations:
             gaps.append(
                 f"{len(self._isolation_violations)} isolation "
@@ -588,6 +683,7 @@ class LedgerFold:
             "filled_without_submission_in_window":
                 filled_without_submission,
             "closed_without_fill_in_window": closed_without_fill,
+            "corrupt_records": self._corrupt_records,
             "reconciles": not gaps,
             "reconciliation_gaps": gaps,
             "totals": totals,
@@ -664,6 +760,9 @@ def render_lines(ledger: dict) -> list[str]:
     """
     if not isinstance(ledger, dict):
         ledger = {}
+    # Stored items win: an evil ledger whose get claims
+    # reconciles=True over stored gaps wore the green verdict.
+    ledger = _plain_snapshot(ledger)
     totals_in = ledger.get("totals")
     totals_in = totals_in if isinstance(totals_in, dict) else {}
     totals = {k: _count(totals_in.get(k)) for k in
@@ -713,10 +812,26 @@ def render_lines(ledger: dict) -> list[str]:
                   ledger.get("closed_without_fill_in_window")),
               "frame_mismatches": _count(
                   ledger.get("frame_mismatches")),
+              "corrupt_records": _count(
+                  ledger.get("corrupt_records")),
               "reconciles": ledger.get("reconciles") is True
-              and not gaps}
+              and not gaps
+              and not _count(ledger.get("corrupt_records"))}
+    _route_labels = [_canon(str(k)) for k, v in by_route.items()
+                     if isinstance(v, dict)]
+    _row_sums = {stage: sum(
+        _count(v.get(stage)) for v in by_route.values()
+        if isinstance(v, dict)) for stage in STAGES}
     inconsistent = (
-        totals["evaluated_live"] + totals["evaluated_analytical"]
+        # Forged +999R over zero graded trades, duplicate
+        # respelled routes, and totals disagreeing with the
+        # route rows are withheld, never reconciled (jrnl7b).
+        len(_route_labels) != len(set(_route_labels))
+        or abs(totals["total_r"]) > 1000.0 * totals["fully_graded"]
+        or (bool(by_route) and any(
+            _row_sums[stage] != totals[stage]
+            for stage in STAGES))
+        or totals["evaluated_live"] + totals["evaluated_analytical"]
         > totals["evaluated"]
         or totals["candidates_live"]
         + totals["candidates_analytical"] > totals["candidate"]
@@ -821,7 +936,11 @@ def render_lines(ledger: dict) -> list[str]:
         lines.append(
             f"  frame mismatches: {ledger['frame_mismatches']} "
             f"evaluation(s) fed the wrong timeframe's bars")
-    if ledger["reconciles"]:
+    if ledger["corrupt_records"]:
+        lines.append(
+            f"  corrupt/respelled records refused: "
+            f"{ledger['corrupt_records']} — totals partial")
+    if ledger["reconciles"] and not inconsistent:
         lines.append("  reconciles: yes — every route's evaluated "
                      "== sum(outcomes) and candidate == "
                      "sum(terminal), submitted <= accepted, no "

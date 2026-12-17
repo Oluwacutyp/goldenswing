@@ -41,9 +41,11 @@ replacement for the live counters).
 """
 from __future__ import annotations
 
-import copy
 import math
+import re
+import unicodedata
 
+from ..live.preflight import _canon, _redact, _respelled_keys
 
 #: Decisions a raw signal record can carry.  "management" (P3)
 #: covers position-management events journaled against an open
@@ -73,6 +75,48 @@ def _exact_num(value):
     return number if math.isfinite(number) else None
 
 
+_SECRET_SPACE_RE = re.compile(
+    r"(?i)\b(api[ _-]?key|access[ _-]?token|bot[ _-]?token|"
+    r"token|secret|password|passwd)\s+\S+")
+
+
+def _redact_text(text: str) -> str:
+    return _SECRET_SPACE_RE.sub(r"\1=<redacted>", _redact(text))
+
+
+def _canon_id(value) -> str:
+    text = unicodedata.normalize(
+        "NFKC", str.__str__(value) if isinstance(value, str)
+        else str(value))
+    text = "".join(ch for ch in text
+                   if ch not in "\u200b\u200c\u200d\ufeff\u00ad")
+    return " ".join(text.split()).casefold()
+
+
+def _plain(value, depth=0):
+    """Stored-items snapshot + secret redaction for journaled
+    blocks: deepcopy preserved a lying dict subclass and
+    secret strings verbatim (jrnl7b)."""
+    if isinstance(value, dict):
+        if depth > 5:
+            return {}
+        return {(str.__str__(k) if isinstance(k, str) else k):
+                _plain(v, depth + 1)
+                for k, v in dict.items(value)}
+    if isinstance(value, (list, tuple)):
+        return [_plain(v, depth + 1)
+                for v in list(value)[:500]] if depth <= 5 else []
+    if isinstance(value, str):
+        return _redact_text(str.__str__(value))
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return int.__int__(value)
+    if isinstance(value, float):
+        return float.__float__(value)
+    return value
+
+
 def _label(value, cap=128) -> str:
     """One-line label; junk identity reads "?", never str(None)
     aliasing every missing id into one (size5b)."""
@@ -80,13 +124,16 @@ def _label(value, cap=128) -> str:
         value = str(value)
     if not isinstance(value, str) or not value.strip():
         return "?"
+    text = unicodedata.normalize("NFKC", str.__str__(value))
+    text = "".join(ch for ch in text
+                   if ch not in "\u200b\u200c\u200d\ufeff\u00ad")
     text = "".join(ch if ch.isprintable() else " "
-                   for ch in value)
-    return " ".join(text.split())[:cap] or "?"
+                   for ch in text)
+    return _redact_text(" ".join(text.split()))[:cap] or "?"
 
 
 def _copied(value):
-    return copy.deepcopy(value) if isinstance(
+    return _plain(value) if isinstance(
         value, (dict, list, tuple)) else value
 
 
@@ -124,22 +171,26 @@ def log_signal(journal, *, signal_id: str, playbook: str,
     clean passes and other refusals: those records are
     byte-identical to before."""
     try:
-        if decision not in DECISIONS:
+        if type(decision) is not str or decision not in DECISIONS:
             # Name the ORIGINAL decision: the coercion note
             # used to read "was: 'gated'" (the value after
             # reassignment), losing why it was coerced.
+            _was = _label(decision, 64) \
+                if isinstance(decision, str) else "?"
             reason = (f"unknown decision recorded as gated; "
-                      f"was: {decision!r}"
+                      f"was: {_was!r}"
                       + (f"; {reason}" if reason else ""))
             decision = "gated"
         if not isinstance(floor_verdict, dict):
             floor_verdict = None
         else:
-            floor_verdict = copy.deepcopy(floor_verdict)
+            floor_verdict = _plain(floor_verdict)
         if not isinstance(reason, str):
             reason = ""
+        reason = _redact_text(str.__str__(reason))
         if floor_verdict and not reason:
-            reason = str(floor_verdict.get("line") or "")
+            reason = _redact_text(
+                str(floor_verdict.get("line") or ""))
         if reason_code is None and floor_verdict:
             reason_code = floor_verdict.get("reason_code")
         clean_direction = (direction if isinstance(direction, int)
@@ -164,18 +215,21 @@ def log_signal(journal, *, signal_id: str, playbook: str,
                         _exact_num(x) for x in targets)
                         if n is not None]
                        if isinstance(targets, (list, tuple)) else [],
-            "factors": copy.deepcopy(list(factors))
+            "factors": _plain(list(factors))
                        if isinstance(factors, (list, tuple)) else [],
             "dxy_corr": _exact_num(dxy_corr),
             "urgency": _exact_num(urgency),
             "hierarchy": _copied(hierarchy),
             # Dynamic reasoning + study package (accepted signals):
             # the why + the key levels/data behind it, on the record.
-            "reasoning": reasoning if isinstance(reasoning, str) else None,
+            "reasoning": _redact_text(str.__str__(reasoning))
+                         if isinstance(reasoning, str) else None,
             "study": _copied(study),
             # Rework §6 fields (None on legacy-path records).
             "score_breakdown": _copied(score_breakdown),
-            "trigger_source": trigger_source if isinstance(trigger_source, str) else None,
+            "trigger_source": _label(trigger_source, 64)
+                              if isinstance(trigger_source, str)
+                              and trigger_source.strip() else None,
             "pool": _copied(pool),
             # P3 scenario context (spec v3 §12 J): regime label +
             # posture, day type, ADR state, session posture, SMT,
@@ -188,7 +242,7 @@ def log_signal(journal, *, signal_id: str, playbook: str,
             "reader": _copied(reader),
         }
         if isinstance(reason_code, str) and reason_code:
-            record["reason_code"] = reason_code[:128]
+            record["reason_code"] = _label(reason_code, 128)
         if floor_verdict:
             record["floor_verdict"] = floor_verdict
         # The common evidence ledger is deliberately a shadow-only addition.
@@ -219,8 +273,21 @@ def signal_records(records: list[dict]) -> list[dict]:
     if isinstance(records, (str, bytes, dict)) or records is None \
             or not hasattr(records, "__iter__"):
         return []
-    return [r for r in records
-            if isinstance(r, dict) and r.get("type") == "signal"]
+    out = []
+    for r in records:
+        if not isinstance(r, dict):
+            continue
+        plain = _plain(r)
+        rtype = plain.get("type")
+        if rtype == "signal":
+            out.append(plain)
+        elif isinstance(rtype, str) \
+                and _canon(rtype).strip() == "signal":
+            # Respelled type hid a gated record entirely;
+            # named unknown, never dropped (jrnl7b).
+            out.append({"type": "signal", "playbook": "?",
+                        "decision": "?", "_respelled": True})
+    return out
 
 
 def summarize_signals(records: list[dict]) -> dict:
@@ -235,6 +302,13 @@ def summarize_signals(records: list[dict]) -> dict:
     by_reason_code: dict[str, int] = {}
     seen = set()
     for r in signal_records(records):
+        if _respelled_keys(r, ("type", "playbook", "decision",
+                               "signal_id", "reason", "bar_ts",
+                               "reason_code", "floor_verdict")):
+            slot = by_playbook.setdefault("?", {})
+            slot["?"] = slot.get("?", 0) + 1
+            slot["total"] = slot.get("total", 0) + 1
+            continue
         pb = _label(r.get("playbook"))
         dec = r.get("decision")
         # Unknown/forged decisions (incl. "total", which would
@@ -244,7 +318,7 @@ def summarize_signals(records: list[dict]) -> dict:
         sid = r.get("signal_id")
         if isinstance(sid, (str, int)) \
                 and not isinstance(sid, bool) and str(sid):
-            key = (str(sid), pb, dec,
+            key = (_canon_id(sid), _canon_id(pb), dec,
                    r.get("reason") if isinstance(
                        r.get("reason"), str) else "",
                    str(r.get("bar_ts") or ""))

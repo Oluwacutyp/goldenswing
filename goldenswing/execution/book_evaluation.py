@@ -32,6 +32,9 @@ from __future__ import annotations
 
 import copy
 import math
+import re
+import unicodedata
+from datetime import datetime, timedelta, timezone
 
 from . import evaluation as _eval
 from .playbook_registry import (
@@ -143,12 +146,13 @@ def new_state() -> dict:
 
 def _count(value) -> int:
     """Exact non-negative count; string/bool/NaN/fraction
-    junk reads 0 (int() coerced "5" and crashed on NaN)."""
-    if isinstance(value, bool):
-        return 0
-    if isinstance(value, int):
+    junk reads 0 (int() coerced "5" and crashed on NaN).
+    Exact types only: a lying int/float subclass whose
+    __int__/__float__ returns another number is not a count
+    a journal wrote (journal7c)."""
+    if type(value) is int:
         return min(max(0, value), 10 ** 12)
-    if isinstance(value, float) and math.isfinite(value) \
+    if type(value) is float and math.isfinite(value) \
             and value.is_integer() and value >= 0:
         return min(int(value), 10 ** 12)
     return 0
@@ -158,22 +162,107 @@ def _finite_rs(values) -> list:
     out = []
     if isinstance(values, (list, tuple)):
         for value in values:
-            if isinstance(value, bool) \
-                    or not isinstance(value, (int, float)):
+            if type(value) not in (int, float):
                 continue
             try:
                 number = float(value)
             except OverflowError:
                 continue
-            if math.isfinite(number) and abs(number) <= 1000.0:
+            # Denormal-epsilon R is no outcome (journal7c).
+            if math.isfinite(number) and abs(number) <= 1000.0 \
+                    and (number == 0.0 or abs(number) >= 1e-12):
                 out.append(number)
     return out
 
 
 def _damaged(value) -> bool:
     """Fail closed: anything but an exact zero/empty reads
-    as a damaged window."""
-    return value not in (None, False, 0, 0.0, "")
+    as a damaged window.  Exact types only — an object whose
+    __eq__ claims equality with 0, or Decimal(0), is junk
+    type, never an undamaged window (journal7c)."""
+    if value is None or value is False:
+        return False
+    if type(value) in (int, float):
+        return value != 0
+    if type(value) is str:
+        return value != ""
+    return True
+
+
+def _canon_word(value) -> str:
+    if type(value) is not str:
+        return ""
+    text = unicodedata.normalize("NFKC", value)
+    text = "".join(ch for ch in text
+                   if unicodedata.category(ch) != "Cf")
+    return " ".join(text.split()).casefold()
+
+
+def _plain(value) -> dict:
+    if not isinstance(value, dict):
+        return {}
+    try:
+        return dict(dict.items(value))
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+_SECRET_KEY = re.compile(
+    r"token|secret|password|passwd|pwd|api[_-]?key|"
+    r"private[_-]?key|credential|authorization|bearer",
+    re.IGNORECASE)
+
+
+def _clean_stamp(value):
+    """A bar/run_id for the journal record: exact string,
+    single-line, format/ANSI-free, bounded — a newline or
+    escape in a stamp forged record lines (journal7c)."""
+    if type(value) is not str:
+        return None
+    text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", value[:256])
+    text = "".join(
+        ch if ch >= " " and ch != "\x7f"
+        and unicodedata.category(ch) != "Cf" else " "
+        for ch in text)
+    return " ".join(text.split())[:128] or None
+
+
+def _clean_window(value):
+    """Window bookkeeping for the record: deep-copied (never
+    aliased to caller state), secret-named keys dropped,
+    strings bounded (journal7c)."""
+    if not isinstance(value, dict):
+        return None
+
+    def clean(node, depth=0):
+        if depth > 4:
+            return None
+        if isinstance(node, dict):
+            return {str(k)[:64]: clean(v, depth + 1)
+                    for k, v in list(_plain(node).items())[:32]
+                    if not _SECRET_KEY.search(str(k))}
+        if isinstance(node, (list, tuple)):
+            return [clean(v, depth + 1) for v in list(node)[:32]]
+        if type(node) is str:
+            return node[:256]
+        if type(node) in (int, float, bool) or node is None:
+            return node
+        return None
+
+    return clean(value)
+
+
+def _dedupe_alias(records):
+    """The same record object aliased xN folds once
+    (journal7c); distinct identical dicts are journal facts."""
+    seen = set()
+    out = []
+    for rec in records:
+        if id(rec) in seen:
+            continue
+        seen.add(id(rec))
+        out.append(rec)
+    return out
 
 
 # ------------------------------------------------------------ pooling
@@ -191,12 +280,22 @@ def _pooled_slot(route_slots: dict) -> dict:
         return slot
     seen_ids: set = set()
     seen_r_lists: set = set()
-    for sub in route_slots.values():
-        if not isinstance(sub, dict) or id(sub) in seen_ids:
+    seen_route_keys: set = set()
+    for route_key, raw_sub in _plain(route_slots).items():
+        # A respelled route key ("Route_A" beside "route_a")
+        # is the same route's history, never a second pool
+        # share (journal7c).
+        canon = _canon_word(route_key)
+        if canon and canon in seen_route_keys:
+            continue
+        if canon:
+            seen_route_keys.add(canon)
+        sub = _plain(raw_sub)
+        if not sub or id(raw_sub) in seen_ids:
             # Same slot object under two routes is aliasing,
             # not two routes' history.
             continue
-        seen_ids.add(id(sub))
+        seen_ids.add(id(raw_sub))
         slot["evaluated"] += _count(sub.get("evaluated"))
         for arm in ("take", "abstain"):
             values = sub.get(f"{arm}_r")
@@ -287,8 +386,7 @@ def _group(key: str, label: str, posture: str, snap: dict,
         "key": key,
         "label": label,
         "authority_posture": posture,
-        "window_start": snap.get("window_start")
-        if isinstance(snap.get("window_start"), str) else None,
+        "window_start": _clean_stamp(snap.get("window_start")),
         "routes": rows,
         "route_verdicts": _verdict_counts(rows),
         "pooled": pooled,
@@ -315,6 +413,13 @@ def comparison(*, family_states: dict | None,
     if not isinstance(governing_state, dict):
         governing_state = new_state()
     seen_sub_ids: set = {id(governing_state)}
+    seen_pool_ids: set = set()
+
+    def _fresh_pool(pool):
+        if not isinstance(pool, dict) or id(pool) in seen_pool_ids:
+            return {}
+        seen_pool_ids.add(id(pool))
+        return pool
 
     def _fresh_sub(sub):
         if not isinstance(sub, dict) or id(sub) in seen_sub_ids:
@@ -331,8 +436,7 @@ def comparison(*, family_states: dict | None,
             snap = _eval.snapshot(
                 sub, routes_map=routes_map, playbooks=playbooks,
                 family=label)
-            pool = sub.get("routes")
-            pool = pool if isinstance(pool, dict) else {}
+            pool = _fresh_pool(sub.get("routes"))
         else:
             snap = _eval.snapshot(
                 _eval.new_state(), routes_map=routes_map,
@@ -348,10 +452,8 @@ def comparison(*, family_states: dict | None,
             connected_sub, routes_map=connected_map,
             playbooks=connected_playbooks,
             family="connected routes")
-        connected_pool = connected_sub.get("routes")
-        connected_pool = (connected_pool
-                          if isinstance(connected_pool, dict)
-                          else {})
+        connected_pool = _fresh_pool(
+            connected_sub.get("routes"))
     else:
         connected_snap = _eval.snapshot(
             _eval.new_state(), routes_map=connected_map,
@@ -370,9 +472,7 @@ def comparison(*, family_states: dict | None,
     groups.append(_group(
         "governing", "governing routes (measured)",
         "live", governing_snap,
-        governing_state.get("routes")
-        if isinstance(governing_state.get("routes"), dict)
-        else {}))
+        _fresh_pool(governing_state.get("routes"))))
     return {
         "horizon_h": _eval.HORIZON_H,
         "floors": {"min_paired_per_arm":
@@ -408,6 +508,7 @@ def cycle(*, state: dict, records: list[dict],
         return None
     if not isinstance(records, (list, tuple)):
         records = []
+    records = _dedupe_alias(records)
     _eval.accumulate(
         state, records, now=now,
         routes_map=GOVERNING_JUDGMENT_ROUTES,
@@ -440,16 +541,16 @@ def cycle(*, state: dict, records: list[dict],
     table = comparison(family_states=family_states,
                        governing_state=state)
     state["last_comparison"] = copy.deepcopy(table)
-    state["last_cycle_bar"] = bar if isinstance(bar, str) else None
+    state["last_cycle_bar"] = _clean_stamp(bar)
     if table == state.get("last_journaled_comparison"):
         return None
     state["cycles"] = _count(state.get("cycles")) + 1
     state["last_journaled_comparison"] = copy.deepcopy(table)
     return {
         "type": RECORD_TYPE,
-        "bar": bar if isinstance(bar, str) else None,
-        "run_id": run_id if isinstance(run_id, str) else None,
-        "window": window if isinstance(window, dict) else None,
+        "bar": _clean_stamp(bar),
+        "run_id": _clean_stamp(run_id),
+        "window": _clean_window(window),
         **copy.deepcopy(table),
         "note": (
             "Whole-book self-evaluation: every family's and "
@@ -470,12 +571,34 @@ def evaluate_records(records: list[dict], *, now=None) -> dict:
     performs."""
     if not isinstance(records, (list, tuple)):
         records = []
-    records = [r for r in records if isinstance(r, dict)]
+    records = _dedupe_alias(
+        [r for r in records if isinstance(r, dict)])
     if now is None:
-        stamps = [r["ts"] for r in records
-                  if r.get("type") in _eval.JUDGMENT_RECORD_TYPES
-                  and isinstance(r.get("ts"), str)]
-        now = max(stamps) if stamps else None
+        # Derive "now" from real instants, never lexical max:
+        # a 9999 stamp matured every outcome at once, and
+        # offset spellings sorted wrong (journal7c).
+        ceiling = datetime.now(timezone.utc) + timedelta(days=1)
+        instants = []
+        for r in records:
+            plain = _plain(r)
+            if plain.get("type") not in \
+                    _eval.JUDGMENT_RECORD_TYPES:
+                continue
+            stamp = plain.get("ts")
+            if type(stamp) is not str:
+                continue
+            text = stamp.strip()
+            if text[-1:] in ("Z", "z"):
+                text = text[:-1] + "+00:00"
+            try:
+                parsed = datetime.fromisoformat(text)
+            except ValueError:
+                continue
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            if 1980 <= parsed.year <= 2100 and parsed <= ceiling:
+                instants.append(parsed)
+        now = max(instants) if instants else None
     family_states: dict[str, dict] = {}
     for key, label, specs in FAMILY_GROUPS:
         sub = _eval.new_state()
@@ -526,8 +649,7 @@ def _rate_or_none(value):
 
 
 def _finite_or_none(value):
-    if isinstance(value, bool) \
-            or not isinstance(value, (int, float)):
+    if type(value) not in (int, float):
         return None
     try:
         number = float(value)

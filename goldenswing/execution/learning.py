@@ -97,7 +97,6 @@ _CONFUSABLES = str.maketrans({
     "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-",
     "\u2014": "-", "\u2212": "-",
 })
-_INT_SPELLING = re.compile(r"[+-]?\d+")
 
 
 def _canonical_text(value: str) -> str:
@@ -119,7 +118,14 @@ def _identity_key(value) -> str | None:
     (journal5c).  Container ids and lying subclasses are no
     identity: their repr is not a name a journal ever issued."""
     if type(value) is int:
-        return str(value)
+        if abs(value) <= 10 ** 18:
+            return str(value)
+        # A huge int's decimal spelling can exceed Python's
+        # int<->str digit limit and crash the fold; digest its
+        # bytes instead — distinct ids stay distinct (journal7c).
+        raw = value.to_bytes((value.bit_length() + 8) // 8,
+                             "little", signed=True)
+        return "bigint:" + hashlib.sha256(raw).hexdigest()
     if type(value) is float:
         if not math.isfinite(value):
             return None
@@ -129,8 +135,20 @@ def _identity_key(value) -> str | None:
         text = _canonical_text(value)
         if not text:
             return None
-        if _INT_SPELLING.fullmatch(text):
-            return str(int(text))
+        # Decimal digits in any script pool with ASCII
+        # (Arabic-Indic "123" is 123), normalized digit by
+        # digit — int() on a 5000-digit spelling crashed the
+        # fold on the digit limit (journal7c).
+        digits = text
+        sign = ""
+        if digits[:1] in ("+", "-"):
+            sign, digits = digits[0], digits[1:]
+        if digits and all(ch.isdecimal() for ch in digits):
+            ascii_digits = "".join(
+                str(unicodedata.decimal(ch)) for ch in digits)
+            stripped = ascii_digits.lstrip("0") or "0"
+            return ("-" if sign == "-" and stripped != "0"
+                    else "") + stripped
         return text
     return None
 
@@ -152,7 +170,19 @@ def _parse_ts(value) -> datetime | None:
         return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
+    # Ancient/far-future stamps are corrupt, not instants a
+    # journal wrote (journal7c): a 9999 close sorted latest
+    # forever and matured every outcome.
+    if not 1980 <= parsed.year <= 2100:
+        return None
     return parsed
+
+
+def _is_far_future(parsed) -> bool:
+    """More than a week ahead of the wall clock: corrupt, not
+    clock skew (journal7c)."""
+    from datetime import timedelta
+    return parsed > datetime.now(timezone.utc) + timedelta(days=7)
 
 
 def _check_str_keys(value, _seen=None) -> None:
@@ -186,6 +216,55 @@ def _loads_record(raw: bytes):
     line could carry two r_net values and every reader picked
     the second (journal4a/win6c)."""
     return loads_state_json(raw)
+
+def _plain(value) -> dict:
+    """Stored entries of a dict, as a plain dict: a lying
+    subclass whose get() flips type/r_net between the fold's
+    read and the row build grades its stored facts, never the
+    flip (journal7c).  Non-dict reads empty."""
+    if not isinstance(value, dict):
+        return {}
+    try:
+        return dict(dict.items(value))
+    except Exception:  # noqa: BLE001 - unreadable storage
+        return {}
+
+
+def _canon_key(key) -> str:
+    if type(key) is not str:
+        return ""
+    # Fast path: an already-canonical ASCII key (the journal's
+    # own spelling) needs no normalization pass — this runs
+    # per record on multi-GB replays.
+    if key.isascii() and key == key.lower() \
+            and key == key.strip():
+        return key
+    return _canonical_text(key).casefold()
+
+
+def _field(rec: dict, name: str):
+    """(value, ambiguous): a respelled duplicate of a
+    load-bearing key ({"r_net": 5, "R_Net": -1}) is ambiguous
+    evidence — the caller reads it unknown, never picks the
+    flattering spelling (journal7c).  A single respelled key
+    is the same field (a "Close" loss still grades)."""
+    found = []
+    for key, value in rec.items():
+        if _canon_key(key) == name:
+            found.append(value)
+    if len(found) > 1:
+        return None, True
+    return (found[0] if found else None), False
+
+
+def _type_word(rec: dict) -> str | None:
+    value, ambiguous = _field(rec, "type")
+    if ambiguous or type(value) is not str:
+        return None
+    if value in ("open", "close", "skip", "note"):
+        return value
+    return _canonical_text(value).casefold() or None
+
 
 class TradeBookFold:
     """THE open/close identity fold — one seam for every trade
@@ -221,14 +300,26 @@ class TradeBookFold:
         self.duplicate_opens = 0
         self.duplicate_closes = 0
         self.time_inverted_closes = 0
+        self.ambiguous_records = 0
+        # (id(rec), fingerprint) of closes already graded: the
+        # SAME row object aliased xN is one trade, not sample
+        # size (journal7c).  Distinct identical journal lines
+        # are distinct objects and still each grade.
+        self._seen_close_objects: dict = {}
 
     def add(self, rec: dict) -> dict | None:
         """Fold one record.  Returns the open record a grading
         close joined against (``{}`` when it had no open), or
         None when nothing graded."""
-        rtype = rec.get("type")
+        object_id = id(rec)
+        rec = _plain(rec)
+        rtype = _type_word(rec)
+        aid_raw, aid_ambiguous = _field(rec, "alert_id")
+        if aid_ambiguous and rtype in ("open", "close"):
+            self.ambiguous_records += 1
+            return None
         if rtype == "open":
-            aid = _identity_key(rec.get("alert_id"))
+            aid = _identity_key(aid_raw)
             if aid is None:
                 return None  # no identity: never joinable
             if aid in self.opens:
@@ -244,18 +335,32 @@ class TradeBookFold:
             return None
         if rtype != "close":
             return None
-        aid = _identity_key(rec.get("alert_id"))
+        aid = _identity_key(aid_raw)
         if aid is not None and aid in self.closed_ids:
             self.duplicate_closes += 1
             return None
+        fingerprint = (
+            repr(aid_raw)[:128],
+            repr(_field(rec, "r_net")[0])[:64],
+            repr(_field(rec, "pnl_money")[0])[:64],
+            repr(_field(rec, "ts")[0])[:64])
+        seen_for_object = self._seen_close_objects.setdefault(
+            object_id, set())
+        if fingerprint in seen_for_object:
+            self.duplicate_closes += 1
+            return None
+        seen_for_object.add(fingerprint)
+        if len(self._seen_close_objects) > 10000:
+            self._seen_close_objects.pop(
+                next(iter(self._seen_close_objects)))
         if aid is not None and aid in self.opens:
             # A close timestamped BEFORE its open (both stamps
             # parseable, offsets honoured) cannot be that
             # trade's outcome — grading it would learn from a
             # future entry (journal5c).  Refuse it named, keep
             # the open for its real close, do not mark closed.
-            opened_ts = _parse_ts(self.opens[aid].get("ts"))
-            closed_ts = _parse_ts(rec.get("ts"))
+            opened_ts = _parse_ts(_field(self.opens[aid], "ts")[0])
+            closed_ts = _parse_ts(_field(rec, "ts")[0])
             if opened_ts is not None and closed_ts is not None \
                     and closed_ts < opened_ts:
                 self.time_inverted_closes += 1
@@ -279,8 +384,13 @@ def pnl_or_none(value) -> float | None:
     to a lying $0.  Aggregates exclude it and count it.
     Exact numerics only: bool is not $1 and a string is not
     money a journal ever wrote."""
-    # 1e308 money is corrupt, not a measurement (render bound).
-    return _exact_float(value)
+    # 1e308 money is corrupt, not a measurement (render bound);
+    # $1e12 on a demo gold account is equally forged, and a
+    # denormal epsilon is no money at all (journal7c).
+    v = _exact_float(value)
+    if v is None or abs(v) > 1e9 or (v != 0.0 and abs(v) < 1e-12):
+        return None
+    return v
 
 
 def r_or_none(value) -> float | None:
@@ -288,8 +398,14 @@ def r_or_none(value) -> float | None:
     :func:`pnl_or_none`: unknown R is NEVER coerced to a
     fabricated 0R (which read as a breakeven loss in stats,
     diluted Kelly's population, and labelled training rows
-    as losers).  Exact numerics only."""
-    return _exact_float(value)
+    as losers).  Exact numerics only.  Beyond the book's
+    1000R cap (book_evaluation's bound) or denormal-epsilon,
+    R is corrupt/unknown, never expectancy (journal7c)."""
+    v = _exact_float(value)
+    if v is None or abs(v) > 1000.0 \
+            or (v != 0.0 and abs(v) < 1e-12):
+        return None
+    return v
 
 
 def known_pnl(rows, key="pnl_money") -> tuple[float, int]:
@@ -299,7 +415,8 @@ def known_pnl(rows, key="pnl_money") -> tuple[float, int]:
     treating unknown as zero."""
     total, unknown = 0.0, 0
     for r in rows:
-        v = pnl_or_none(r.get(key)) if isinstance(r, dict) else None
+        v = pnl_or_none(_field(_plain(r), key)[0]) \
+            if isinstance(r, dict) else None
         if v is None:
             unknown += 1
         else:
@@ -361,11 +478,12 @@ def _join_open_close(o: dict, r: dict) -> dict:
     journal's incremental index can join without importing
     reporting — reporting imports this module, so the reverse
     import would be a cycle.  Reporting re-exports it."""
+    o, r = _plain(o), _plain(r)
     ticket = _ticket_or_none(r.get("ticket"))
     if ticket is None:
         ticket = _ticket_or_none(o.get("ticket"))
     return {
-        "alert_id": _scalar_id(r.get("alert_id")),
+        "alert_id": _scalar_id(_field(r, "alert_id")[0]),
         "ticket": ticket,
         "playbook": _label(o.get("playbook"), "?"),
         "direction": (o.get("direction")
@@ -378,11 +496,11 @@ def _join_open_close(o: dict, r: dict) -> dict:
         "risk_money": _to_float(o.get("risk_money")),
         "exit": _to_float(r.get("exit")),
         "reason": _label(r.get("reason"), "?"),
-        "pnl_money": pnl_or_none(r.get("pnl_money")),
+        "pnl_money": pnl_or_none(_field(r, "pnl_money")[0]),
         # Unknown R stays None (r_or_none), never a fabricated
         # 0.0 breakeven: missing/NaN/inf/bool/string r_net is
         # absent data, and aggregates exclude + count it.
-        "r_net": r_or_none(r.get("r_net")),
+        "r_net": r_or_none(_field(r, "r_net")[0]),
         "hold_bars": _to_int(r.get("hold_bars")),
         "opened_ts": o.get("ts"),
         "closed_ts": r.get("ts"),
@@ -538,6 +656,28 @@ class TradeJournal:
                 f"journal record must be a dict, "
                 f"got {type(record).__name__}")
         _check_str_keys(record)
+        # A respelled duplicate of a load-bearing key
+        # ({"type": "close", "Type": "open"}) would persist
+        # ambiguous evidence every reader resolves differently
+        # (journal7c): refuse the write, named.
+        plain = _plain(record)
+        for name in ("type", "ts", "ch", "alert_id", "r_net",
+                     "pnl_money"):
+            if _field(plain, name)[1]:
+                raise ValueError(
+                    f"journal record carries ambiguous "
+                    f"respelled {name!r} keys")
+        # A caller ts that is unparseable or far-future is not
+        # the record's instant (journal7c): restamp to now
+        # rather than journaling a 9999 fact that sorts latest
+        # forever.  Honest past bar stamps are kept.
+        caller_ts = plain.get("ts")
+        if caller_ts is not None:
+            parsed_ts = _parse_ts(caller_ts)
+            from datetime import timedelta
+            if parsed_ts is None or parsed_ts > \
+                    datetime.now(timezone.utc) + timedelta(days=1):
+                record = {**plain, "ts": _now_iso()}
         # The returned record is the persisted record:
         # non-finite values are null in both, never NaN in
         # memory beside null on disk.
@@ -1048,6 +1188,8 @@ class TradeJournal:
             # unparseable ts sorts as absent, never as newest.
             cur = into["last_open"]
             ts = _parse_ts(rec.get("ts"))
+            if ts is not None and _is_far_future(ts):
+                ts = None  # future open is not the last open
             cur_ts = _parse_ts(cur.get("ts")) \
                 if cur is not None else None
             if cur is None or (ts is not None and (
@@ -1064,6 +1206,18 @@ class TradeJournal:
                 # Canonical key pools respelled playbooks.
                 cur = into["latest_eval"].get(name)
                 ts = _parse_ts(rec.get("ts"))
+                if ts is not None and _is_far_future(ts):
+                    # A future-dated evaluation is not the
+                    # latest evidence (journal7c); it must not
+                    # displace the current one forever.
+                    for sub in list(self._index_subscribers):
+                        fn = getattr(sub, "index_record", None)
+                        if callable(fn):
+                            try:
+                                fn(copy.deepcopy(rec))
+                            except Exception:  # noqa: BLE001, S110
+                                pass
+                    return
                 cur_ts = _parse_ts(cur.get("ts")) \
                     if cur is not None else None
                 if cur is None or (ts is None and cur_ts is None) \
@@ -1318,7 +1472,7 @@ def _stats(rows: list[dict]) -> dict:
     # Unknown R excluded and counted (reporting._stats shape):
     # win rate / avg R / pf over KNOWN R only, undefined (None)
     # when nothing is known — never fabricated 0% / pf=inf.
-    rs = [v for v in (r_or_none(r.get("r_net"))
+    rs = [v for v in (r_or_none(_field(_plain(r), "r_net")[0])
                       if isinstance(r, dict) else None
                       for r in rows) if v is not None]
     wins = [r for r in rs if r > 0]
@@ -1367,17 +1521,26 @@ class PerformanceBook:
         fold = TradeBookFold()
         self.rows: list[dict] = []
         self.skips: list[dict] = []
-        for r in records:
-            if not isinstance(r, dict):
+        seen_skip_objects: set = set()
+        for raw in records:
+            if not isinstance(raw, dict):
                 continue
-            if r.get("type") == "skip":
+            r = _plain(raw)
+            if _type_word(r) == "skip":
+                # One aliased skip object xN is one skip.
+                fingerprint = (id(raw),
+                               repr(_field(r, "alert_id")[0])[:128],
+                               repr(_field(r, "ts")[0])[:64])
+                if fingerprint in seen_skip_objects:
+                    continue
+                seen_skip_objects.add(fingerprint)
                 self.skips.append(copy.deepcopy(r))
                 continue
-            o = fold.add(r)
+            o = fold.add(raw)
             if o is None:
                 continue
             self.rows.append({
-                "alert_id": _scalar_id(r.get("alert_id")),
+                "alert_id": _scalar_id(_field(r, "alert_id")[0]),
                 # Labels are words or honestly unknown: a
                 # list/dict label rode into rows and aggregate
                 # keys as its repr (journal4c).
@@ -1390,14 +1553,15 @@ class PerformanceBook:
                               and o.get("direction") in (1, -1)
                               else 0),
                 "score": _to_float(o.get("score")),
-                "r_net": r_or_none(r.get("r_net")),
-                "pnl_money": pnl_or_none(r.get("pnl_money")),
+                "r_net": r_or_none(_field(r, "r_net")[0]),
+                "pnl_money": pnl_or_none(_field(r, "pnl_money")[0]),
                 "reason": _label(r.get("reason"), ""),
                 "hold_bars": _to_int(r.get("hold_bars")),
             })
         self.duplicate_opens = fold.duplicate_opens
         self.duplicate_closes = fold.duplicate_closes
         self.time_inverted_closes = fold.time_inverted_closes
+        self.ambiguous_records = fold.ambiguous_records
 
     def aggregate(self) -> dict:
         groups: dict[str, list[dict]] = {}
@@ -1419,6 +1583,7 @@ class PerformanceBook:
             "duplicate_opens": self.duplicate_opens,
             "duplicate_closes": self.duplicate_closes,
             "time_inverted_closes": self.time_inverted_closes,
+            "ambiguous_records": self.ambiguous_records,
         }
 
 
@@ -1452,10 +1617,15 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
             f"training export path {path} is under a symlink/"
             "hardlink or not a regular file")
     _secret_key = re.compile(
-        r"token|secret|password|passwd|api_?key|private_?key|"
-        r"credential|authorization", re.IGNORECASE)
+        r"token|secret|password|passwd|pwd|api[_-]?key|"
+        r"private[_-]?key|credential|authorization|bearer|"
+        r"session[_-]?key|access[_-]?key", re.IGNORECASE)
+    # "Bearer <value>" and "token <value>" space forms carry
+    # the secret just as surely as "token=<value>" (journal7c).
     _secret_text = re.compile(
-        r"(?i)\b(token|secret|password|passwd|api[_-]?key|"
+        r"(?i)\b(token|secret|password|passwd|pwd|api[_-]?key|"
+        r"authorization|bearer)\s*[:=]?\s+\S+"
+        r"|\b(token|secret|password|passwd|pwd|api[_-]?key|"
         r"authorization|bearer)\s*[:=]\s*\S+")
     _gold = {"XAUUSD", "XAUUSDM", "GOLD", "GC=F", "XAU"}
     _now = datetime.now(timezone.utc)
@@ -1484,13 +1654,21 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
                         or _canonical_text(_sym).upper()
                         .replace(" ", "") not in _gold):
                     _bad_row = True
-            _ts = _parse_ts(_src.get("ts"))
+            _raw_ts = _field(_src, "ts")[0]
+            _ts = _parse_ts(_raw_ts)
+            if _raw_ts is not None and _ts is None:
+                # A stated-but-unreadable stamp (garbage,
+                # 9999, a number) is not a dateless row
+                # (journal7c): its place in history is
+                # unproven, so it never trains.
+                _bad_row = True
             if _ts is not None and (
-                    (_ts - _now).days > 1 or _ts.year < 1980):
+                    (_ts - _now).total_seconds() > 86400
+                    or _ts.year < 1980):
                 _bad_row = True
         if _bad_row:
             continue
-        r_net = r_or_none(r.get("r_net"))
+        r_net = r_or_none(_field(r, "r_net")[0])
         if r_net is None or (r_net != 0.0 and abs(r_net) < 1e-12):
             # Unknown outcome: no label exists.  Exporting it
             # as label 0 / r 0.0 fabricates a losing example
@@ -1519,7 +1697,8 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
                     continue  # secret features never export
                 if type(v) is str:
                     features[key] = _secret_text.sub(
-                        r"\1=<redacted>",
+                        lambda m: (m.group(1) or m.group(2)
+                                   or "secret") + "=<redacted>",
                         _canonical_text(v))[:256]
                 elif type(v) is bool or v is None:
                     features[key] = v
@@ -1545,7 +1724,7 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
             "features": features,
             "label": 1 if r_net > 0 else 0,
             "r_net": r_net,
-            "pnl_money": pnl_or_none(r.get("pnl_money")),
+            "pnl_money": pnl_or_none(_field(r, "pnl_money")[0]),
         }), allow_nan=False, sort_keys=True, default=str)
         if row_key in seen_rows:
             continue
@@ -1554,7 +1733,7 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
             "alert_id": aid, "features": features,
             "label": 1 if r_net > 0 else 0,
             "r_net": r_net,
-            "pnl_money": pnl_or_none(r.get("pnl_money")),
+            "pnl_money": pnl_or_none(_field(r, "pnl_money")[0]),
         }), allow_nan=False, default=str))
     if not lines:
         # Empty export is not success and must not truncate a

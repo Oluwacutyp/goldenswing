@@ -30,7 +30,10 @@ Contract:
 """
 from __future__ import annotations
 
+import datetime
+import decimal
 import errno
+import fractions
 import hashlib
 import json
 import logging
@@ -96,12 +99,26 @@ def _unlock(f) -> None:
     msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
 
 _state_lock = threading.Lock()
-# (lock_path, thread_ident) -> [fileobj, hold_count, pid, journal_fileobj]
+# (lock_path, thread_ident) -> [fileobj, hold_count, pid,
+# journal_fileobj, journal_identity (dev, ino) | None]
 # Thread-local: re-entrancy applies only within the SAME thread. A different
 # thread is a genuinely different contender — it must go through flock
 # (which serializes across file descriptions even in one process), so
 # blocking=False correctly reports contention instead of barging in.
 _holds: dict[tuple[str, int], list] = {}
+
+
+def _reset_holds_after_fork() -> None:
+    # A state lock held by another thread at fork is locked
+    # forever in the child (journal7a); holds are the parent's.
+    global _state_lock, _skip_state_lock
+    _holds.clear()
+    _state_lock = threading.Lock()
+    _skip_state_lock = threading.RLock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_holds_after_fork)
 
 
 def _key(lock_path: str) -> tuple[str, int]:
@@ -147,8 +164,19 @@ def _sibling_path(journal_path: str, suffix: str) -> str:
     return os.path.join(directory, f"{stem}-{digest}{suffix}")
 
 
-def _repair_torn_tail(journal_path: str) -> None:
-    """Truncate a partial final line left by a crashed writer."""
+def _repair_torn_tail(journal_path: str, identity=None,
+                      expect_absent: bool = False) -> None:
+    """Truncate a partial final line left by a crashed writer.
+
+    Identity-pinned (journal7a): a journal planted/swapped after
+    transaction entry (hardlink to a victim) must never be the
+    file repair truncates."""
+    if expect_absent:
+        if os.path.lexists(journal_path):
+            raise OSError(
+                "journal appeared during transaction: "
+                f"{journal_path}")
+        return
     if not os.path.lexists(journal_path):
         return
     # O_RDWR on a FIFO does not block; fstat then refuses it.
@@ -161,9 +189,15 @@ def _repair_torn_tail(journal_path: str) -> None:
         # instead of the transaction dying at open (journal6b).
         fd = _open_nofollow(journal_path, os.O_RDONLY)
     with os.fdopen(fd, "rb+") as f:
-        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+        held = os.fstat(f.fileno())
+        if not stat.S_ISREG(held.st_mode):
             raise OSError(
                 "journal path is not a regular file: "
+                f"{journal_path}")
+        if identity is not None and (held.st_dev, held.st_ino) \
+                != identity:
+            raise OSError(
+                "journal file replaced during transaction: "
                 f"{journal_path}")
         f.seek(0, os.SEEK_END)
         size = f.tell()
@@ -242,6 +276,25 @@ def journal_transaction(journal_path: str, blocking: bool = True):
         else:
             reentrant = False
     if reentrant:
+        # The journal identity pinned at entry must still be the
+        # file at the path (journal7a): a swap inside the outer
+        # transaction must not let the nested one bless a foreign
+        # file as the journal.
+        with _state_lock:
+            identity = _holds[key][4]
+        try:
+            now_st = os.stat(journal_path)
+            now_identity = (now_st.st_dev, now_st.st_ino)
+        except OSError:
+            now_identity = None
+        if now_identity != identity:
+            with _state_lock:
+                h = _holds.get(key)
+                if h is not None and h[2] == pid:
+                    h[1] -= 1
+            raise OSError(
+                "journal file replaced during transaction: "
+                f"{journal_path}")
         try:
             yield True
         finally:
@@ -318,8 +371,19 @@ def journal_transaction(journal_path: str, blocking: bool = True):
     # entered concurrently and derived duplicate seqs.  The
     # journal inode is the one identity every spelling shares.
     journal_f = None
+    journal_identity = None
     try:
-        if fcntl is not None and os.path.lexists(journal_path):
+        if os.path.lexists(journal_path):
+            j_st = os.stat(journal_path)
+            journal_identity = (j_st.st_dev, j_st.st_ino)
+        lock_st = os.fstat(f.fileno())
+        # Lock file hardlinked TO the journal (journal7a): the
+        # sibling flock already holds the journal inode; a second
+        # flock on another fd self-contends forever.
+        lock_is_journal = journal_identity is not None and (
+            lock_st.st_dev, lock_st.st_ino) == journal_identity
+        if fcntl is not None and journal_identity is not None \
+                and not lock_is_journal:
             for _attempt in range(100):
                 try:
                     jfd = _open_nofollow(journal_path, os.O_RDWR)
@@ -347,6 +411,7 @@ def journal_transaction(journal_path: str, blocking: bool = True):
                 if on_disk is not None and (
                         on_disk.st_dev, on_disk.st_ino) == (
                         held.st_dev, held.st_ino):
+                    journal_identity = (held.st_dev, held.st_ino)
                     break
                 _unlock(journal_f)
                 journal_f.close()
@@ -366,9 +431,11 @@ def journal_transaction(journal_path: str, blocking: bool = True):
         raise
 
     with _state_lock:
-        _holds[key] = [f, 1, pid, journal_f]
+        _holds[key] = [f, 1, pid, journal_f, journal_identity]
     try:
-        _repair_torn_tail(journal_path)
+        _repair_torn_tail(
+            journal_path, identity=journal_identity,
+            expect_absent=journal_identity is None)
         yield True
     finally:
         with _state_lock:
@@ -452,7 +519,10 @@ def call_with_timeout(fn, timeout_s, *, label="call"):
         # float(10**400) crashed untyped (journal4a).
         raise ValueError(
             f"timeout_s must be positive, got {timeout_s!r}") from None
-    if not math.isfinite(timeout_s) or timeout_s <= 0:
+    if not math.isfinite(timeout_s) or timeout_s <= 0 \
+            or timeout_s > 7 * 86400:
+        # 1e308 passed finite then join() OverflowError untyped
+        # (journal7a); a week is past every journal watchdog.
         raise ValueError(f"timeout_s must be positive, got {timeout_s!r}")
     outcome = _CallOutcome()
 
@@ -568,7 +638,8 @@ def append_journal_record(journal_path: str, record: dict) -> int:
             if id(value) in path:
                 return None  # cycle: absent, as sanitize did
             out = {}
-            for key, sub in dict.items(value):
+            folded = set()
+            for key, sub in list(dict.items(value)):
                 if type(key) is not str or any(
                         ord(c) < 32 or ord(c) == 127
                         or 0xD800 <= ord(c) <= 0xDFFF
@@ -577,10 +648,21 @@ def append_journal_record(journal_path: str, record: dict) -> int:
                     raise TypeError(
                         "journal record keys must be exact "
                         f"plain str, got {key!r}")
-                if depth == 0 and key != "seq" and \
-                        key.strip().casefold() == "seq":
+                fold = unicodedata.normalize("NFKC", key)
+                if fold in folded:
                     raise TypeError(
-                        f"respelled seq key refused: {key!r}")
+                        f"duplicate record key after folding: {key!r}")
+                folded.add(fold)
+                if depth == 0 and key != "seq":
+                    # Respelled seq (journal7a): fullwidth,
+                    # separators and case all fold to the stamped
+                    # key a downstream reader would collapse.
+                    squashed = "".join(
+                        c for c in fold.strip().casefold()
+                        if c not in "._- ")
+                    if squashed == "seq":
+                        raise TypeError(
+                            f"respelled seq key refused: {key!r}")
                 out[key] = plain(sub, depth + 1,
                                  path | {id(value)})
             return out
@@ -608,7 +690,44 @@ def append_journal_record(journal_path: str, record: dict) -> int:
             return str.encode(
                 value, "utf-8", "surrogatepass").decode(
                 "utf-8", "surrogatepass")
-        return value
+        # No unknown object reaches sanitize_finite (journal7a):
+        # its float()/item()/isoformat() dispatch ran caller
+        # callbacks DURING in-transaction serialize, and a
+        # reentrant append minted a duplicate seq.  Known dress
+        # converts here at stored value; anything else is absent
+        # (None), sanitize's own verdict, without the callback.
+        if isinstance(value, decimal.Decimal):
+            try:
+                exact = float(decimal.Decimal.__str__(value))
+            except (ValueError, OverflowError):
+                return None
+            return exact if math.isfinite(exact) else None
+        if type(value) is fractions.Fraction:
+            try:
+                exact = value.numerator / value.denominator
+            except OverflowError:
+                return None
+            return exact if math.isfinite(exact) else None
+        if isinstance(value, (datetime.datetime, datetime.date,
+                              datetime.time)):
+            kind = (datetime.datetime if isinstance(
+                value, datetime.datetime) else datetime.date
+                if isinstance(value, datetime.date)
+                else datetime.time)
+            try:
+                return kind.isoformat(value)
+            except Exception:  # noqa: BLE001 — degenerate tzinfo
+                return None
+        if type(value).__module__ == "numpy":
+            try:
+                item = value.item()
+            except Exception:  # noqa: BLE001 — degenerate scalar
+                return None
+            if type(item) in (int, float, str, bool) \
+                    or item is None:
+                return plain(item, depth + 1, path)
+            return None
+        return None
 
     snapshot = plain(record, 0, frozenset())
     from goldenswing.finite import sanitize_finite
@@ -631,26 +750,62 @@ def append_journal_record(journal_path: str, record: dict) -> int:
     os.makedirs(os.path.dirname(os.path.abspath(journal_path)),
                 exist_ok=True)
     with journal_transaction(journal_path):
-        fd = _open_nofollow(
-            journal_path, os.O_RDWR | os.O_CREAT)
+        # Identity-pinned open (journal7a): the file appended is
+        # the inode the transaction pinned at entry, or a file
+        # this append creates O_EXCL.  A hardlink planted after
+        # entry appended into the victim; a swapped journal
+        # minted seq from a foreign file.
+        lock_path = _sibling_path(journal_path, ".lock")
+        with _state_lock:
+            hold = _holds.get(_key(lock_path))
+            identity = hold[4] if hold is not None \
+                and hold[2] == os.getpid() else None
+        if identity is not None:
+            fd = _open_nofollow(journal_path, os.O_RDWR)
+        else:
+            try:
+                fd = _open_nofollow(
+                    journal_path,
+                    os.O_RDWR | os.O_CREAT | os.O_EXCL)
+            except FileExistsError as exc:
+                raise OSError(
+                    "journal appeared during transaction: "
+                    f"{journal_path}") from exc
         with os.fdopen(fd, "r+b") as f:
             held_stat = os.fstat(f.fileno())
             if not stat.S_ISREG(held_stat.st_mode):
                 raise OSError(
                     "journal path is not a regular file: "
                     f"{journal_path}")
+            if identity is not None and (
+                    held_stat.st_dev, held_stat.st_ino) != identity:
+                raise OSError(
+                    "journal file replaced during transaction: "
+                    f"{journal_path}")
+            if identity is None:
+                with _state_lock:
+                    hold = _holds.get(_key(lock_path))
+                    if hold is not None \
+                            and hold[2] == os.getpid():
+                        hold[4] = (held_stat.st_dev,
+                                   held_stat.st_ino)
             # Flock the journal inode unless this thread's
             # transaction already holds it (journal absent at
-            # transaction entry, created here / via an alias).
-            lock_path = _sibling_path(journal_path, ".lock")
+            # transaction entry, created here / via an alias, or
+            # the lock file IS the journal inode).
             with _state_lock:
                 hold = _holds.get(_key(lock_path))
                 already = (
                     hold is not None and hold[2] == os.getpid()
-                    and hold[3] is not None
-                    and (os.fstat(hold[3].fileno()).st_dev,
-                         os.fstat(hold[3].fileno()).st_ino)
-                    == (held_stat.st_dev, held_stat.st_ino))
+                    and ((hold[3] is not None and (
+                        os.fstat(hold[3].fileno()).st_dev,
+                        os.fstat(hold[3].fileno()).st_ino)
+                        == (held_stat.st_dev, held_stat.st_ino))
+                        or (hold[3] is None and (
+                            os.fstat(hold[0].fileno()).st_dev,
+                            os.fstat(hold[0].fileno()).st_ino)
+                            == (held_stat.st_dev,
+                                held_stat.st_ino))))
             flocked = False
             try:
                 if fcntl is not None and not already:

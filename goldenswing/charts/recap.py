@@ -85,9 +85,35 @@ def _sanitize_recap_stats(stats):
     dd_over = type(dd) in (int, float) \
         and type(limit) in (int, float) and limit > 0 \
         and dd >= limit and plain.get("halted") is not True
+    # Jointly-impossible numbers (wins>trades, PnL/R sign
+    # split, money over zero trades, Decimal/NaN dress) wore
+    # a healthy card with a fabricated win rate (jrnl7b).
+    def _exact(v):
+        return type(v) in (int, float) and abs(v) <= 1e15
+
+    _trades, _wins = plain.get("trades"), plain.get("wins")
+    _losses, _pnl = plain.get("losses"), plain.get("pnl")
+    _rnet, _wr = plain.get("r_net"), plain.get("win_rate")
+    _nums_bad = any(
+        v is not None and not _exact(v)
+        for v in (_trades, _wins, _losses, _pnl, _rnet, _wr))
+    _joint_bad = bool(
+        (_exact(_trades) and _exact(_wins)
+         and (_wins > _trades or _wins < 0))
+        or (_exact(_trades) and _exact(_losses)
+            and (_losses > _trades or _losses < 0))
+        or (_exact(_trades) and _exact(_wins)
+            and _exact(_losses)
+            and _wins + _losses > _trades)
+        or (_exact(_trades) and _trades == 0
+            and _exact(_pnl) and _pnl != 0)
+        or (_exact(_pnl) and _exact(_rnet) and _pnl != 0
+            and _rnet != 0 and (_pnl > 0) != (_rnet > 0))
+        or (_exact(_wr) and not 0 <= _wr <= 100))
     if plain.get("halted") is not True and (
             dup or respelled or contra or junk_halt
-            or needs_flag or dd_over or reason_text):
+            or needs_flag or dd_over or reason_text
+            or _nums_bad or _joint_bad):
         clean["halted"] = True
         clean["halt_reason"] = (
             "halt state unproven — recap stats contradict "

@@ -16,7 +16,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from ..live.preflight import _contradiction_fields, _respelled_keys
+from ..live.preflight import _contradiction_fields, _redact, _respelled_keys
 from .learning import TradeBookFold, TradeJournal, _join_open_close, known_pnl
 
 #: Where /report writes its document (overwritten each run).
@@ -26,6 +26,12 @@ REPORTS_DIRNAME = "reports"
 _SECRET_TEXT_RE = re.compile(
     r"(?i)\b(token|secret|password|passwd|api[_-]?key|"
     r"authorization|bearer)\s*[:=]\s*\S+")
+# Space-separated spellings ("api key X", "token X") and the
+# bot-token shape rode recaps verbatim (jrnl7b); _redact
+# covers bearer/bot-token/token= after homoglyph folding.
+_SECRET_SPACE_RE = re.compile(
+    r"(?i)\b(api[ _-]?key|access[ _-]?token|bot[ _-]?token|"
+    r"token|secret|password|passwd)\s+\S+")
 _SECRET_KEY_RE = re.compile(
     r"token|secret|password|passwd|api_?key|private_?key|"
     r"credential|authorization", re.IGNORECASE)
@@ -81,7 +87,9 @@ def _one_line(value, cap=200) -> str:
     forged report line or floods the message."""
     raw = str.__str__(value) if isinstance(value, str) \
         else str(value)
-    raw = _SECRET_TEXT_RE.sub(r"\1=<redacted>", raw)
+    raw = _SECRET_SPACE_RE.sub(
+        r"\1=<redacted>", _redact(
+            _SECRET_TEXT_RE.sub(r"\1=<redacted>", raw)))
     text = "".join(
         ch if ch.isprintable() and ch not in "\u2028\u2029"
         else " " for ch in raw)
@@ -171,7 +179,8 @@ def _md(value) -> str:
     text = (text.replace("\\", "\\\\").replace("|", "\\|")
             .replace("[", "\\[").replace("]", "\\]")
             .replace("`", "'").replace("<", "‹")
-            .replace(">", "›").replace("*", "\\*"))
+            .replace(">", "›").replace("*", "\\*")
+            .replace("_", "\\_").replace("~", "\\~"))
     # A label opening =/+/-/@ is a spreadsheet formula when
     # the rendered table is pasted into a sheet, never a name.
     return "'" + text if text[:1] in ("=", "+", "-", "@") else text
@@ -313,10 +322,10 @@ def _trade_key(t: dict):
             else ("s", _one_line(ticket, 64)))
     direction = t.get("direction")
     return (
-        str(aid), ticket_key,
+        _canon_label(aid), ticket_key,
         _canon_ts(t.get("closed_ts")),
         _canon_ts(t.get("opened_ts")),
-        _one_line(t.get("playbook") or "?"),
+        _canon_label(t.get("playbook") or "?"),
         direction if type(direction) is int
         else ("junk", type(direction).__name__,
               _one_line(direction, 32)),
@@ -462,9 +471,28 @@ def _pf(gross_win: float, gross_loss: float,
     return float("inf") if gross_win > 0 and all_wins else None
 
 
+_OPEN_STATE_VALUES = frozenset({
+    "open", "opened", "pending", "active", "live", "working",
+    "unclosed", "in progress", "in_progress"})
+
+
+def _open_state_row(row: dict) -> bool:
+    """A row declaring itself open/pending is not a closed
+    trade, however it is spelled (jrnl7b: status="open" wore
+    a +2R win in the recap)."""
+    for key in ("status", "state", "kind", "type"):
+        value = row.get(key)
+        if isinstance(value, str) and _canon_label(value) \
+                in _OPEN_STATE_VALUES:
+            return True
+    return False
+
+
 def _is_history_row(row: dict) -> bool:
     """Future-dated or foreign-symbol rows are not gold
     history and never enter an exported total."""
+    if _open_state_row(row):
+        return False
     for key in ("symbol", "instrument"):
         sym = row.get(key)
         if sym is not None and (
@@ -472,9 +500,15 @@ def _is_history_row(row: dict) -> bool:
                 or _canon_label(sym).upper().replace(" ", "")
                 not in _GOLD_SYMBOLS):
             return False
-    ts = _parse_ts(row.get("closed_ts"))
-    return ts is None or ts <= datetime.now(timezone.utc) \
-        + timedelta(days=1)
+    raw_ts = row.get("closed_ts")
+    ts = _parse_ts(raw_ts)
+    if ts is None:
+        # Absent stamp: legacy row, still history.  A PRESENT
+        # but ancient/junk/far-future stamp (1970/9999) is a
+        # fabrication artifact, never a graded close (jrnl7b:
+        # _parse_ts refused it and the row counted anyway).
+        return raw_ts is None
+    return ts <= datetime.now(timezone.utc) + timedelta(days=1)
 
 
 def _stats(rows: list[dict]) -> dict:
@@ -999,12 +1033,23 @@ def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
                 or (_pf_v > 1 and total_r < -0.011)
                 or (_pf_v == 0 and total_r > 0.011)):
             pf_txt = "n/a"
+        status_txt = _md(row.get("status", "?"))
+        _status_canon = _canon_label(row.get("status") or "")
+        _ret_v = _bounded(row.get("oos_return_pct"))
+        if _status_canon in ("pass", "passed", "promoted",
+                             "green", "ok") and (
+                (total_r is not None and total_r < 0)
+                or (_pf_v is not None and _pf_v < 1)
+                or (_ret_v is not None and _ret_v < 0)):
+            # PASS beside losing numbers is a contradiction,
+            # never a verdict (jrnl7b).
+            status_txt = "status unproven (contradicts numbers)"
         lines.append(
             f"- **{_md(row.get('playbook', '?'))}** "
             f"({_md(row.get('variant', '?'))}): "
             f"{oos_n if oos_n is not None else '?'} OOS trades, "
             f"{ret_txt}, PF {pf_txt} — "
-            f"{_md(row.get('status', '?'))} "
+            f"{status_txt} "
             f"[{_md(row.get('source', '?'))}]")
     if not shown_measured:
         lines.append("(no measured-OOS records found)")
@@ -1102,14 +1147,20 @@ def render_recap_markdown(trades: list[dict], *, title: str,
     Losses are listed with the wins, in the same table, with the
     same detail — a recap that hides losers is a lie by omission.
     """
-    trades = [t for t in _dedupe_trades(_dict_rows(trades))
-              if _is_history_row(t)]
+    deduped = _dedupe_trades(_dict_rows(trades))
+    open_rows = sum(1 for t in deduped if _open_state_row(t))
+    trades = [t for t in deduped if _is_history_row(t)]
     lines = [
         f"# GoldenSwing recap — {_md(title)}",
         "",
         f"Window: {_md(window_label)}",
         "",
     ]
+    if open_rows:
+        lines.append(
+            f"⚠️ {open_rows} open-state row(s) excluded — "
+            "not closed trades, never counted in totals")
+        lines.append("")
     stats = _stats(trades)
     if stats["trades"] == 0:
         lines.append("(no closed trades in this window)")
@@ -1208,8 +1259,9 @@ def monthly_target_progress(journal: TradeJournal, day, *,
         tgt = None
     pct = (100.0 * pnl / tgt
            if pnl is not None and tgt else None)
-    if pct is not None and not math.isfinite(pct):
-        pct = None
+    if pct is not None and (not math.isfinite(pct)
+                            or abs(pct) > 1e6):
+        pct = None   # epsilon target: pct undefined, not 1e300%
     return {
         "monthly_target": tgt,
         "month_pnl": pnl,
@@ -1337,7 +1389,7 @@ def daily_recap_image_stats(journal: TradeJournal, day, *,
         _resp = _respelled_keys(plain, (
             "ok", "equity", "balance", "currency",
             "drawdown_pct", "limit_pct", "halted",
-            "halt_reason"))
+            "halt_reason", "needs_review", "status"))
         _contra = [k for k in _contradiction_fields(plain)
                    if k != "halted"]
         _halt_evidence = plain.get("halted") is True \
