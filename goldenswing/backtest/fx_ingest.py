@@ -778,6 +778,21 @@ def validate_frame(df: pd.DataFrame, tf: str) -> dict:
         reasons.append("unsorted index")
     report["spread_coverage_pct"] = round(
         100.0 * float(known.mean()), 1)
+    if float(known.mean()) < 0.5:
+        # A median spread measured on a sliver of bars is not
+        # the pair's spread — charging it to every trade fakes
+        # the cost model.  Thin coverage is not ok.
+        reasons.append(
+            f"spread coverage {report['spread_coverage_pct']}% "
+            "below 50% (median spread unmeasured)")
+    if len(idx) > 1:
+        max_gap_days = float(
+            (idx[1:] - idx[:-1]).max().total_seconds() / 86400.0)
+        report["max_gap_days"] = round(max_gap_days, 1)
+        if max_gap_days > 14.0:
+            reasons.append(
+                f"interior hole {max_gap_days:.1f}d exceeds 14d "
+                "(not calendar)")
     report["median_spread_price"] = (
         float(spread[known].median())
         if known.any() else None)
@@ -870,6 +885,8 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
                 mpath.read_text(encoding="utf-8-sig"),
                 object_pairs_hook=_no_dup_keys)
             names = [q.name for q in path.iterdir()]
+            names += [f"{q.parent.name}/{q.name}"
+                      for q in path.glob("*/*")]
         else:
             if path.is_symlink() or not path.is_file() \
                     or _hardlinked(path):
@@ -900,8 +917,30 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
 
     if not isinstance(manifest, dict) \
             or not isinstance(manifest.get("symbols"), dict) \
+            or not manifest["symbols"] \
             or len(manifest["symbols"]) > 128:
-        raise _bad("manifest must be an object with a 'symbols' object")
+        raise _bad("manifest must be an object with a non-empty "
+                   "'symbols' object")
+
+    def _secret_keys(obj):
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                norm = _norm_name(k)
+                if any(word in norm for word in (
+                        "token", "secret", "password", "passwd",
+                        "apikey", "credential", "login")):
+                    return True
+                if _secret_keys(v):
+                    return True
+        elif isinstance(obj, list):
+            return any(_secret_keys(v) for v in obj)
+        return False
+
+    if _secret_keys(manifest):
+        # A manifest is evidence that flows into reports: a
+        # secret-named field riding in it must never be served
+        # back out as part of the measurement record.
+        raise _bad("manifest carries secret-named fields")
     if manifest.get("kind") is not None \
             and manifest.get("kind") != "export_fx":
         raise _bad("manifest kind is not export_fx")
@@ -1063,7 +1102,8 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
     # pair/TF riding in the archive) means archive and
     # manifest disagree — neither is evidence.
     unlisted = [n for n in names
-                if n.startswith("mt5-") and n.endswith(".csv")
+                if n.rsplit("/", 1)[-1].startswith("mt5-")
+                and n.endswith(".csv")
                 and n not in consumed]
     if unlisted:
         raise _bad(f"unlisted member(s) {unlisted} not in manifest")

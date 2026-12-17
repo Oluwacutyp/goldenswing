@@ -277,6 +277,9 @@ def detect_sweep(trig_win: pd.DataFrame, pools: list[float],
     clean_pools = [_pos(x) for x in items]
     if any(p is None for p in clean_pools):
         return None  # corrupt pool voids the map, never dropped
+    # epsilon ATR: buffer dust made a 1e-10 dip a "sweep" (bt7b)
+    if clean_pools and not _risk_ok(atr_f, max(clean_pools)):
+        return None
     best = None
     for k in range(start, n):
         if not valid[k]:
@@ -363,8 +366,17 @@ def limit_fill_scan(opens, highs, lows, valid, *, start, last,
     limit_f, top_f, bot_f = _pos(limit), _pos(poi_top), _pos(poi_bottom)
 
     def _arr(x):
+        # masked arrays filled through their hidden values and
+        # ndarray subclasses lie on read (bt7b): plain lists /
+        # tuples / exact ndarrays only
+        if np.ma.isMaskedArray(x):
+            raise ValueError("masked array")
         items = _plain_items(x)
-        return np.asarray(items if items is not None else x)
+        if items is not None:
+            return np.asarray(items)
+        if type(x) is np.ndarray:
+            return x
+        raise ValueError("not a plain array")
 
     try:
         o, h, l, v = _arr(opens), _arr(highs), _arr(lows), _arr(valid)
@@ -372,7 +384,8 @@ def limit_fill_scan(opens, highs, lows, valid, *, start, last,
         return None, True
     if start_i is None or last_i is None or not _dir_ok(direction) \
             or limit_f is None or top_f is None or bot_f is None \
-            or not bot_f < top_f or not bot_f <= limit_f <= top_f \
+            or top_f - bot_f <= max(1e-7, top_f * 1e-10) \
+            or not bot_f <= limit_f <= top_f \
             or o.ndim != 1 or h.ndim != 1 or l.ndim != 1 or v.ndim != 1 \
             or not (len(o) == len(h) == len(l) == len(v)) \
             or o.dtype.kind not in "fiu" or h.dtype.kind not in "fiu" \
@@ -463,12 +476,25 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
         raise ValueError(  # noqa: TRY004 - named refusal contract
             "df_by_tf must be a dict and enable_veto "
             "a bool (\"false\" used to enable the veto)")
-    swing_n = _int_ok(getattr(preset, "swing_n", None))
+    # Snapshot the preset ONCE (bt7b TOCTOU): a flipping
+    # property validated as H4 then reported/traded as M1.
+    _snap = {k: getattr(preset, k, None) for k in
+             ("bias_tf", "zone_tf", "trigger_tf", "swing_n",
+              "veto_tf", "veto_tf2")}
+    preset = TimeframeConfig(
+        _snap["bias_tf"], _snap["zone_tf"], _snap["trigger_tf"],
+        swing_n=_snap["swing_n"], veto_tf=_snap["veto_tf"],
+        veto_tf2=_snap["veto_tf2"])
+    swing_n = _int_ok(preset.swing_n)
     if swing_n is None or swing_n < 1:
         raise ValueError("preset swing_n must be a positive int")
     for _tf in (preset.bias_tf, preset.zone_tf, preset.trigger_tf):
         if type(_tf) is not str or _tf not in TF_MINUTES:
             raise ValueError(f"unknown preset timeframe {_tf!r}")
+    for _vtf in (preset.veto_tf, preset.veto_tf2):
+        if _vtf is not None and (type(_vtf) is not str
+                                 or _vtf not in TF_MINUTES):
+            raise ValueError(f"unknown veto timeframe {_vtf!r}")
     missing = [tf for tf in (preset.bias_tf, preset.zone_tf,
                              preset.trigger_tf) if tf not in df_by_tf]
     if missing:
@@ -509,6 +535,9 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
             "start_balance/risk_pct must be positive (risk_pct <= 1) "
             "and costs finite non-negative")
     risk_money = bal * rp
+    if not math.isfinite(risk_money) or risk_money <= 0 \
+            or risk_money > 1e12:
+        raise ValueError("risk_money must be finite and bounded")
     pools_by_date = daily_pools(trigger)
     asia_high_causal, asia_low_causal = causal_asia_arrays(trigger)
     arrs = _frame_arrays(trigger)
@@ -966,6 +995,44 @@ def _report_slice(s) -> dict:
         out[k] = f
     if out["total_trades"] < 0 or out["total_trades"] % 1:
         raise ValueError("report total_trades must be a count")
+    # Impossible arithmetic is a forged report, not a summary
+    # (bt7b): win% 999 / non-granular win%, avgR != totalR/n,
+    # PF and $ signs disagreeing with total R, negative
+    # drawdown, and non-zero totals over zero trades all
+    # rendered as glowing markdown on base.
+    n = out["total_trades"]
+    total = out["total_R"]
+    if not 0.0 <= out["win_rate"] <= 100.0 \
+            or out["max_drawdown_R"] < 0 \
+            or out["profit_factor"] < 0:
+        raise ValueError("report slice ranges are impossible")
+    wins = out["win_rate"] * n / 100.0
+    if abs(wins - round(wins)) > 1e-6:
+        raise ValueError("report win_rate granularity impossible")
+    if "wins" in s:
+        w = dict.get(s, "wins")
+        if _int_ok(w) is None or _int_ok(w) != round(wins):
+            raise ValueError("report wins disagree with win_rate")
+    if n == 0:
+        if any(out[k] != 0 for k in
+               ("win_rate", "total_R", "avg_R", "max_drawdown_R",
+                "profit_factor", "dollar_pnl")):
+            raise ValueError("zero-trade slice must be all zero")
+    else:
+        if abs(out["avg_R"] - total / n) \
+                > 1e-9 * max(1.0, abs(total)):
+            raise ValueError("report avg_R != total_R / trades")
+        pf = out["profit_factor"]
+        if total > 1e-12 and not pf > 1.0:
+            raise ValueError("report PF disagrees with total_R")
+        if total < -1e-12 and not pf < 1.0:
+            raise ValueError("report PF disagrees with total_R")
+        if abs(total) <= 1e-12 and not (
+                abs(pf) <= 1e-12 or abs(pf - 1.0) <= 1e-9):
+            raise ValueError("report PF disagrees with total_R")
+        if out["dollar_pnl"] * total < 0 or (
+                total == 0 and out["dollar_pnl"] != 0):
+            raise ValueError("report $ sign disagrees with total_R")
     return out
 
 
@@ -980,7 +1047,7 @@ def format_report(result: dict) -> str:
         raise ValueError(  # noqa: TRY004 - named refusal
             "report preset must be a dict")
     for _k in ("bias_tf", "zone_tf", "trigger_tf"):
-        if _plain_str(dict.get(preset, _k)) is None:
+        if _plain_str(dict.get(preset, _k)) not in TF_MINUTES:
             raise ValueError("report preset TFs must be plain names")
     if _int_ok(dict.get(preset, "swing_n")) is None:
         raise ValueError("report preset swing_n must be an int")
@@ -998,12 +1065,88 @@ def format_report(result: dict) -> str:
                 (_plain_str(k) or k): _report_slice(v)
                 for k, v in dict.items(grp)}
     for _k in ("n_trigger_bars", "evaluated_bars", "veto_blocked"):
-        if _k in result and _int_ok(result[_k]) is None:
-            raise ValueError(f"report {_k} must be an int")
+        if _k in result and (_int_ok(result[_k]) is None
+                             or _int_ok(result[_k]) < 0):
+            raise ValueError(f"report {_k} must be a count")
     for _k in ("start_balance", "risk_pct", "risk_money",
                "cost_per_oz", "slippage_per_oz"):
         if _k in result and _fin(result[_k]) is None:
             raise ValueError(f"report {_k} must be finite")
+    for _k in ("summary", "feasible_1unit", "by_direction",
+               "by_killzone", "by_session", "by_regime", "by_amd",
+               "rejects", "n_trigger_bars", "evaluated_bars",
+               "start_balance", "risk_pct", "risk_money",
+               "cost_per_oz", "slippage_per_oz"):
+        if _k not in result:
+            raise ValueError(f"report missing {_k}")
+    engine = result.get("engine", "real_trader_v1")
+    if not isinstance(engine, str) or not all(
+            ch.isalnum() or ch in "_.-" for ch in engine) \
+            or not engine or len(engine) > 64:
+        raise ValueError("report engine must be a plain name")
+    result["engine"] = engine
+    if not isinstance(result.get("veto_enabled", True), bool):
+        raise ValueError(  # noqa: TRY004 - named refusal
+            "report veto_enabled must be a bool")
+    if result["evaluated_bars"] > result["n_trigger_bars"]:
+        raise ValueError("evaluated bars exceed trigger bars")
+    if result["start_balance"] <= 0 \
+            or not 0 < result["risk_pct"] <= 1 \
+            or result["cost_per_oz"] < 0 \
+            or result["slippage_per_oz"] < 0 \
+            or abs(result["risk_money"]
+                   - result["start_balance"]
+                   * result["risk_pct"]) \
+            > 1e-9 * max(1.0, abs(result["risk_money"])):
+        raise ValueError("report balance/risk arithmetic impossible")
+    rejects = result["rejects"]
+    if not isinstance(rejects, dict) or any(
+            not _plain_str(k) or not all(
+                ch.isalnum() or ch in "_.-" for ch in k)
+            or _int_ok(v) is None or _int_ok(v) < 0
+            for k, v in dict.items(rejects)):
+        raise ValueError("report rejects must be plain counts")
+    veto_dir = result.get("veto_blocked_by_direction", {})
+    if not isinstance(veto_dir, dict) or any(
+            k not in ("long", "short")
+            or _int_ok(v) is None or _int_ok(v) < 0
+            for k, v in dict.items(veto_dir)):
+        raise ValueError("report veto directions must be counts")
+    # cross-slice coherence: direction/killzone/session/regime/
+    # AMD slices partition ALL; feasible is a subset; $ = R*risk
+    summary = result["summary"]
+    for _group in ("by_direction", "by_killzone", "by_session",
+                   "by_regime", "by_amd"):
+        grp = result[_group]
+        if sum(v["total_trades"] for v in grp.values()) \
+                != summary["total_trades"] or abs(
+                sum(v["total_R"] for v in grp.values())
+                - summary["total_R"]) \
+                > 1e-6 * max(1.0, abs(summary["total_R"])):
+            raise ValueError(
+                f"report {_group} does not partition ALL")
+    if result["feasible_1unit"]["total_trades"] \
+            > summary["total_trades"]:
+        raise ValueError("feasible slice exceeds ALL")
+    if "blocked_summary" in result \
+            and "blocked_by_direction" in result:
+        blocked = result["blocked_summary"]
+        grp = result["blocked_by_direction"]
+        if sum(v["total_trades"] for v in grp.values()) \
+                != blocked["total_trades"]:
+            raise ValueError("blocked slices do not partition")
+    _all_slices = [summary, result["feasible_1unit"]] + [
+        v for _group in ("by_direction", "by_killzone",
+                         "by_session", "by_regime", "by_amd",
+                         "blocked_by_direction")
+        for v in (result.get(_group) or {}).values()]
+    if "blocked_summary" in result:
+        _all_slices.append(result["blocked_summary"])
+    for _slice in _all_slices:
+        if abs(_slice["dollar_pnl"]
+               - _slice["total_R"] * result["risk_money"]) \
+                > 1e-6 * max(1.0, abs(_slice["dollar_pnl"])):
+            raise ValueError("report $ != total_R * risk_money")
     p = result["preset"]
     lines = [
         "# GoldenSwing — Real-Trader $12 Backtest",

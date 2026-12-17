@@ -1187,6 +1187,8 @@ def ticks_from_m1(m1: pd.DataFrame) -> list[dict]:
         if divergent:
             m1 = m1[~m1.index.isin(divergent)]
     m1 = m1[~m1.index.duplicated(keep="last")]
+    if len(m1) < 2:
+        return ticks    # one bar cannot prove it is M1
     if len(m1) >= 2:
         # H1 bars labelled M1 mint a sparse invented tape:
         # spacing must prove M1 before any proxy tick exists.

@@ -30,7 +30,13 @@ import pandas as pd
 from ..features import FAMILIES, FeatureEngine
 from ..golden.detector import DetectorConfig, GoldenSwingDetector
 from ..reader.reader import MarketReader
-from .data import DEFAULT_CACHE, REPO_ROOT, load_gold_h1, load_peers
+from .data import (
+    DEFAULT_CACHE,
+    REPO_ROOT,
+    _respelled_dup,
+    load_gold_h1,
+    load_peers,
+)
 from .harness import (
     _check_run_frame,
     _fin,
@@ -57,14 +63,26 @@ def window_key(df) -> tuple:
     only results carrying the same key."""
     if not isinstance(df, pd.DataFrame) or not len(df) \
             or not isinstance(df.index, pd.DatetimeIndex) \
+            or df.index.isna().any() \
+            or df.columns.duplicated().any() \
+            or _respelled_dup(df.columns) \
             or any(c not in df.columns
                    for c in ("open", "high", "low", "close")):
         raise ValueError("window_key needs an OHLC frame on a clock")
     h = hashlib.sha256()
     h.update(df.index.asi8.tobytes())
     for c in ("open", "high", "low", "close"):
-        h.update(pd.to_numeric(df[c], errors="coerce")
-                 .to_numpy(dtype=float).tobytes())
+        try:
+            vals = pd.to_numeric(df[c], errors="coerce") \
+                .to_numpy(dtype=float)
+        except (TypeError, ValueError) as exc:
+            # Masked/NA prices have no digest: absent, never a
+            # crash leaking out of the identity check.
+            raise ValueError(
+                "window_key needs finite OHLC prices") from exc
+        if not (np.isfinite(vals).all() and (vals > 0).all()):
+            raise ValueError("window_key needs finite OHLC prices")
+        h.update(vals.tobytes())
     return (str(df.index[0]), str(df.index[-1]), len(df),
             h.hexdigest())
 
@@ -82,14 +100,47 @@ def window_ok(window) -> bool:
             and type(window[3]) is str
             and re.fullmatch(r"[0-9a-f]{64}", window[3])):
         return False
+    if ":" not in window[0] or ":" not in window[1]:
+        return False        # date-only stamps name no bar clock
     try:
         start, end = pd.Timestamp(window[0]), pd.Timestamp(window[1])
     except (ValueError, TypeError, OverflowError):
         return False
-    return not (pd.isna(start) or pd.isna(end)) and start < end
+    if pd.isna(start) or pd.isna(end) or start >= end:
+        return False
+    if start.tzinfo is None or end.tzinfo is None:
+        return False        # naive clock: zone unknown, unmeasured
+    # Coverage arithmetic: even M1 bars need a minute each — a
+    # window claiming more bars than its span can hold at the
+    # finest TF is forged, however well-formed the digest looks.
+    span_minutes = (end - start).total_seconds() / 60.0
+    return window[2] - 1 <= span_minutes
 
 
 PEER_NAMES = ("silver", "dollar")
+
+
+def _same_tape(a, b) -> bool:
+    """The same frame (object, or identical clock+closes) supplied
+    as both peers."""
+    if a is None or b is None:
+        return False
+    if a is b:
+        return True
+    try:
+        return bool(isinstance(a, pd.DataFrame)
+                    and isinstance(b, pd.DataFrame)
+                    and len(a) == len(b) and len(a) > 0
+                    and a.index.equals(b.index)
+                    and "close" in a.columns and "close" in b.columns
+                    and np.array_equal(
+                        pd.to_numeric(a["close"], errors="coerce")
+                        .to_numpy(dtype=float),
+                        pd.to_numeric(b["close"], errors="coerce")
+                        .to_numpy(dtype=float),
+                        equal_nan=True))
+    except Exception:  # noqa: BLE001 - unreadable tape: not same
+        return False
 
 
 def _peer_frame_ok(frame) -> bool:
@@ -104,8 +155,12 @@ def _peer_frame_ok(frame) -> bool:
             or not frame.index.is_monotonic_increasing \
             or frame.index.has_duplicates \
             or "close" not in frame.columns \
-            or frame.columns.duplicated().any():
+            or frame.columns.duplicated().any() \
+            or _respelled_dup(frame.columns):
         return False
+    if frame.index.tz is not None and len(frame) and \
+            frame.index.max() > pd.Timestamp.now(tz="UTC"):
+        return False        # future peer bars are lookahead
     from .harness import _frame_arrays
     if all(c in frame.columns
            for c in ("open", "high", "low", "close")):
@@ -127,7 +182,8 @@ def _peer_usable(frame, df) -> bool:
     if frame is None or not _peer_frame_ok(frame) or len(frame) <= 100:
         return False
     diffs = frame.index.to_series().diff().dropna()
-    if len(diffs) and diffs.median() > pd.Timedelta(days=2):
+    if len(diffs) and (diffs.median() > pd.Timedelta(days=2)
+                       or diffs.min() < pd.Timedelta(minutes=30)):
         return False            # not an intraday/daily peer tape
     if df is None or not isinstance(df, pd.DataFrame) or not len(df) \
             or not isinstance(df.index, pd.DatetimeIndex):
@@ -147,6 +203,10 @@ def peers_available(peers, df=None) -> dict:
     dict subclass whose get() invents frames crashed / forged
     availability."""
     peers = dict(peers) if isinstance(peers, dict) else {}
+    if _same_tape(peers.get("silver"), peers.get("dollar")):
+        # One tape wearing both peer labels fakes two independent
+        # RS legs agreeing — neither leg is measured.
+        return {name: False for name in PEER_NAMES}
     return {name: bool(_peer_usable(peers.get(name), df))
             for name in PEER_NAMES}
 
@@ -203,6 +263,8 @@ def check_peers(peers) -> None:
                             # change the mapping mid-check
     if any(k not in PEER_NAMES for k in peers):
         raise ValueError("peers must map silver/dollar to frames")
+    if _same_tape(peers.get("silver"), peers.get("dollar")):
+        raise ValueError("silver and dollar peers are the same tape")
     for name, frame in peers.items():
         if frame is not None and not _peer_frame_ok(frame):
             raise ValueError(f"peer {name!r} is not a sound frame")
@@ -256,7 +318,10 @@ def count_measured(book, key: str) -> bool:
     above the verdict floor.  Absent counts are unmeasured — the
     legacy pass let a 1-signal result with no trades/n/window
     verdict ADDS against a measured book."""
-    if not isinstance(book, dict) or key not in book:
+    if not isinstance(book, dict):
+        return False
+    book = dict(book)       # plain snapshot, no flipping get()
+    if key not in book:
         return False
     n = _int_ok(book.get(key))
     return n is not None and n >= MIN_VERDICT_TRADES
@@ -274,6 +339,7 @@ def book_consistent(book, count_key: str = "trades") -> bool:
     measured.)"""
     if not isinstance(book, dict):
         return False
+    book = dict(book)       # plain snapshot, no flipping get()
     count = _int_ok(book.get(count_key))
     if count is not None and count < 0:
         return False
@@ -304,6 +370,17 @@ def book_consistent(book, count_key: str = "trades") -> bool:
     hold = _fin(book.get("avg_hold")) if "avg_hold" in book else None
     if "avg_hold" in book and (hold is None or hold < 0):
         return False
+    if count == 0:
+        # An empty book is honest zeros, not a pf<1/avg=0
+        # contradiction: every present field must read zero.
+        return all(v in (None, 0, 0.0) for v in
+                   (pf, win, avg, ret, dd, sharpe, hold)) \
+            and not pf_inf
+    if (avg is not None and abs(avg) > 1e6) \
+            or (sharpe is not None and abs(sharpe) > 1e6) \
+            or (pf is not None and pf > 1e15) \
+            or (ret is not None and ret > 1e15):
+        return False        # magnitude-forged book, not a result
     if sharpe is not None and avg is not None and (
             (avg > 0 and sharpe < 0) or (avg < 0 and sharpe > 0)
             or (avg == 0 and sharpe != 0)):
@@ -354,6 +431,8 @@ def result_counts_ok(res) -> bool:
                       (getattr(res, "book50", None), "trades"),
                       (getattr(res, "shadow", None), "n"),
                       (getattr(res, "shadow60", None), "n")):
+        if isinstance(book, dict):
+            book = dict(book)
         if isinstance(book, dict) and key in book:
             c = _int_ok(book.get(key))
             if c is None or c < 0 or c > n:
@@ -381,6 +460,8 @@ def _run_config(df: pd.DataFrame, states, years: float,
     # parameter stays for call-site compatibility and is ignored.
     years = _check_run_frame(df, 60.0)
     families = check_families(families)
+    if isinstance(states, (list, tuple)):
+        states = list(states)   # one plain pass: no flipping list
     check_states(df, states, families=families)
     detector = GoldenSwingDetector(DetectorConfig(
         emit_floor=35.0, golden_threshold=60.0,
@@ -455,12 +536,19 @@ def verdict_for(base: ConfigResult, res: ConfigResult) -> str:
     cannot coexist, or ran on different data than the other side.
     Forged containers read UNMEASURED, never a crash."""
     try:
-        books = [getattr(res, "book60", None),
-                 getattr(base, "book60", None),
-                 getattr(res, "shadow60", None),
-                 getattr(base, "shadow60", None)]
-        if any(not isinstance(b, dict) for b in books):
+        raw_books = [getattr(res, "book60", None),
+                     getattr(base, "book60", None),
+                     getattr(res, "shadow60", None),
+                     getattr(base, "shadow60", None)]
+        if any(not isinstance(b, dict) for b in raw_books):
             return "UNMEASURED"
+        if base is not res and (raw_books[0] is raw_books[1]
+                                or raw_books[2] is raw_books[3]):
+            return "UNMEASURED"  # one book respelled as both sides
+        # Plain snapshots: a dict subclass whose get() flips its
+        # story between the consistency check and the delta read
+        # must not verdict on two different books.
+        books = [dict(b) for b in raw_books]
         wa, wb = getattr(base, "window", None), \
             getattr(res, "window", None)
         if not window_ok(wa) or not window_ok(wb) or wa != wb:
@@ -471,6 +559,9 @@ def verdict_for(base: ConfigResult, res: ConfigResult) -> str:
                 and count_measured(books[3], "n")):
             return "UNMEASURED"
         if not (result_counts_ok(base) and result_counts_ok(res)):
+            return "UNMEASURED"
+        if _int_ok(getattr(base, "n_signals", None)) is None \
+                or _int_ok(getattr(res, "n_signals", None)) is None:
             return "UNMEASURED"
         if max(base.n_signals, res.n_signals) > wa[2]:
             return "UNMEASURED"  # more signals than bars in window
@@ -535,6 +626,7 @@ def check_report_row(res) -> None:
     books = [getattr(res, "book60", None),
              getattr(res, "book50", None),
              getattr(res, "shadow60", None)]
+    books = [dict(b) if isinstance(b, dict) else b for b in books]
     if any(not isinstance(b, dict) for b in books) \
             or _int_ok(getattr(res, "n_signals", None)) is None \
             or not result_counts_ok(res):
@@ -594,6 +686,9 @@ def build_features_report(r: AblationResult) -> str:
                          "+ all-features results")
     check_peers_available(r.peers_available)
     rows = [base, r.all_features, *r.families.values()]
+    if len({id(getattr(x, "book60", None)) for x in rows}) != len(rows):
+        raise ValueError("ablation rows share one book dict "
+                         "respelled as every config")
     if len({id(x) for x in rows}) != len(rows):
         raise ValueError("ablation rows are the same result object "
                          "respelled as every config")
@@ -678,7 +773,8 @@ def build_features_report(r: AblationResult) -> str:
 
 
 def main3(argv: list[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(description="GoldenSwing Phase-3 ablation")
+    ap = argparse.ArgumentParser(description="GoldenSwing Phase-3 ablation",
+                                 allow_abbrev=False)
     ap.add_argument("--refresh-data", action="store_true")
     ap.add_argument("--cache", type=str, default=str(DEFAULT_CACHE))
     args = ap.parse_args(argv)

@@ -115,6 +115,12 @@ def run_config(df: pd.DataFrame, states, families, name: str) -> ValResult:
     on a negative span and report it as a measurement."""
     years = _check_run_frame(df, 60.0)
     families = check_families(families)
+    if type(name) is not str or not name.strip() or any(
+            c in name for c in "|\n\r") or any(
+            ord(c) < 32 for c in name):
+        raise ValueError("config name would forge report rows")
+    if isinstance(states, (list, tuple)):
+        states = list(states)   # one plain pass: no flipping list
     check_states(df, states, families=families)
     detector = GoldenSwingDetector(DetectorConfig(
         emit_floor=35.0, golden_threshold=60.0,
@@ -172,6 +178,8 @@ def _measured(r: ValResult):
     or tiny/forged trade counts are unmeasured and cannot win."""
     try:
         book = getattr(r, "book60", None)
+        if isinstance(book, dict):
+            book = dict(book)   # plain snapshot, no flipping get()
         if not isinstance(book, dict) \
                 or not count_measured(book, "trades") \
                 or not window_ok(getattr(r, "window", None)) \
@@ -231,8 +239,9 @@ def _usable_h1(df) -> bool:
         return False
     median_min = diffs.median().total_seconds() / 60.0
     min_min = diffs.min().total_seconds() / 60.0
-    # Regular 54/90-minute bars are not H1 however complete.
-    if not (54.0 < median_min < 66.0 and min_min >= 54.0):
+    # Regular 54/55/66-minute bars are not H1 however complete:
+    # an honest H1 tape's median step is one hour (2% band).
+    if not (58.8 <= median_min <= 61.2 and min_min >= 58.8):
         return False
     arrs = _frame_arrays(df)
     return arrs is not None and bool(arrs[4].all())
@@ -270,15 +279,100 @@ def _fmt(v, spec: str) -> str:
     return "inf" if v == float("inf") else "—"
 
 
-def _suite_tables(s: SuiteResult) -> list[str]:
+_BOOK_KEYS = {"trades", "win_rate", "pf", "return_pct",
+              "max_dd_pct", "sharpe", "avg_r", "avg_hold"}
+_SLICE_KEYS = {"n", "win_rate", "avg_r", "pf"}
+_BAND_KEYS = {"lo", "hi", "n", "win_rate", "avg_r", "pf"}
+
+
+def _plain_text(value) -> bool:
+    return type(value) is str and "|" not in value and all(
+        ord(c) >= 32 for c in value)
+
+
+def _check_suite(s: SuiteResult) -> dict:
+    """A suite that can be printed/exported honestly: plain-text
+    header (no forged sections/rows), bars/years/start/end that
+    agree arithmetically, exactly the declared configs as
+    distinct results on the suite's own window, complete books
+    with no extra (secret-bearing) keys, and score bands that
+    partition the declared BANDS.  Anything else is a named
+    refusal in tables and JSON alike."""
     if not isinstance(s, SuiteResult) \
             or not isinstance(s.results, dict) \
-            or _int_ok(s.bars) is None or s.bars < 0 \
-            or not all(isinstance(x, str) for x in
+            or _int_ok(s.bars) is None or s.bars < 60 \
+            or not all(_plain_text(x) for x in
                        (s.label, s.instrument, s.start, s.end,
-                        s.peers_note)):
+                        s.peers_note)) \
+            or not s.label.strip() or not s.instrument.strip():
         raise ValueError("suite result is not a measured suite")
     peers_avail = check_peers_available(s.peers_available)
+    if set(s.results) != {name for name, _ in CONFIGS}:
+        raise ValueError(
+            f"suite {s.label!r} results must carry exactly the "
+            f"declared configs {[n for n, _ in CONFIGS]}, got "
+            f"{sorted(s.results)}")
+    try:
+        start, end = pd.Timestamp(s.start), pd.Timestamp(s.end)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise ValueError("suite window is not a clock") from exc
+    if pd.isna(start) or pd.isna(end) or start >= end \
+            or ":" not in s.start or ":" not in s.end \
+            or (start.tzinfo is None) != (end.tzinfo is None):
+        raise ValueError("suite window is not a clock")
+    span_years = (end - start).total_seconds() / (365.25 * 86400)
+    if _fin(s.years) is None or s.years <= 0 or abs(
+            s.years - span_years) > max(0.01, 0.01 * span_years):
+        raise ValueError("suite years do not match its window")
+    if s.bars - 1 > (end - start).total_seconds() / 60.0:
+        raise ValueError("suite bars exceed its window span")
+    results = [s.results[name] for name, _ in CONFIGS]
+    if len({id(r) for r in results}) != len(results) or len(
+            {id(getattr(r, "book60", None)) for r in results}) \
+            != len(results):
+        raise ValueError("suite rows are the same result/book "
+                         "respelled as every config")
+    for name, _ in CONFIGS:
+        r = s.results[name]
+        if not isinstance(r, ValResult) \
+                or _int_ok(r.n_signals) is None \
+                or not 0 <= r.n_signals <= s.bars \
+                or not window_ok(r.window) \
+                or r.window[0] != s.start or r.window[1] != s.end \
+                or r.window[2] != s.bars \
+                or not result_counts_ok(r):
+            raise ValueError(f"suite config {name!r} is forged")
+        for book, keys in ((r.book60, _BOOK_KEYS),
+                           (r.book50, _BOOK_KEYS),
+                           (r.shadow60, _SLICE_KEYS)):
+            if not isinstance(book, dict) or set(book) != keys:
+                raise ValueError(f"suite config {name!r} is forged")
+        if not book_consistent(dict(r.book60)) \
+                or not book_consistent(dict(r.book50)) \
+                or not book_consistent(dict(r.shadow60), "n"):
+            raise ValueError(f"suite config {name!r} is forged")
+        if not isinstance(r.bands, (list, tuple)) \
+                or len(r.bands) != len(BANDS):
+            raise ValueError(f"suite config {name!r} bands forged")
+        band_n = 0
+        for band, (lo_b, hi_b) in zip(r.bands, BANDS):
+            if not isinstance(band, dict) \
+                    or set(band) != _BAND_KEYS \
+                    or _fin(band.get("lo")) != lo_b \
+                    or _fin(band.get("hi")) != hi_b \
+                    or _int_ok(band.get("n")) is None \
+                    or band["n"] < 0 \
+                    or not book_consistent(dict(band), "n"):
+                raise ValueError(
+                    f"suite config {name!r} bands forged")
+            band_n += band["n"]
+        if band_n > r.n_signals:
+            raise ValueError(f"suite config {name!r} bands forged")
+    return peers_avail
+
+
+def _suite_tables(s: SuiteResult) -> list[str]:
+    peers_avail = _check_suite(s)
     lines = [
         f"### {s.label}",
         "",
@@ -291,54 +385,28 @@ def _suite_tables(s: SuiteResult) -> list[str]:
         "Sharpe | Book avg R | Shadow @≥60 avg R | Book@50 return |",
         "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
-    # The config set is exact (bt6b): a missing config is
-    # subset omission and an extra config is a result the
-    # report silently drops — both refuse, in tables and JSON.
-    if set(s.results) != {name for name, _ in CONFIGS}:
-        raise ValueError(
-            f"suite {s.label!r} results must carry exactly the "
-            f"declared configs {[n for n, _ in CONFIGS]}, got "
-            f"{sorted(s.results)}")
     for name, _ in CONFIGS:
         r = s.results[name]
-        b = r.book60
-        if not isinstance(b, dict) or not isinstance(
-                getattr(r, "book50", None), dict) or not isinstance(
-                getattr(r, "shadow60", None), dict) \
-                or _int_ok(getattr(r, "n_signals", None)) is None \
-                or _int_ok(b.get("trades")) is None \
-                or not result_counts_ok(r) or any(
-                    k not in b for k in ("win_rate", "pf",
-                                         "return_pct", "max_dd_pct",
-                                         "sharpe", "avg_r")) \
-                or "avg_r" not in r.shadow60 or "n" not in r.shadow60 \
-                or "return_pct" not in r.book50:
-            raise ValueError(f"suite config {name!r} is forged")
+        b = dict(r.book60)
+        shadow60, book50 = dict(r.shadow60), dict(r.book50)
         lines.append(
             f"| {name} | {r.n_signals} | {b['trades']} | "
             f"{_fmt(b['win_rate'], '.1f')} | {_fmt(b['pf'], '.2f')} | "
             f"{_fmt(b['return_pct'], '+.2f')}% | "
             f"{_fmt(b['max_dd_pct'], '.2f')}% | "
             f"{_fmt(b['sharpe'], '.2f')} | {_fmt(b['avg_r'], '+.3f')} | "
-            f"{_fmt(r.shadow60['avg_r'], '+.3f')} "
-            f"(n={r.shadow60['n']}) | "
-            f"{_fmt(r.book50['return_pct'], '+.2f')}% |")
+            f"{_fmt(shadow60['avg_r'], '+.3f')} "
+            f"(n={shadow60['n']}) | "
+            f"{_fmt(book50['return_pct'], '+.2f')}% |")
     lines += ["", "Score-band discrimination (shadow book — every "
               "signal standalone; backing must rank: higher band, "
               "better avg R):", ""]
     for name, _ in CONFIGS:
         r = s.results[name]
-        if not isinstance(r.bands, (list, tuple)) or any(
-                not isinstance(bd, dict)
-                or _fin(bd.get("lo")) is None
-                or _fin(bd.get("hi")) is None
-                or "avg_r" not in bd or "n" not in bd
-                for bd in r.bands):
-            raise ValueError(f"suite config {name!r} bands forged")
         cells = " · ".join(
             f"{bd['lo']:.0f}–{bd['hi']:.0f}: "
             f"{_fmt(bd['avg_r'], '+.3f')}R "
-            f"(n={bd['n']})" for bd in r.bands)
+            f"(n={bd['n']})" for bd in [dict(x) for x in r.bands])
         lines.append(f"- **{name}:** {cells}")
     lines.append("")
     return lines
@@ -358,31 +426,26 @@ def _jsonable(v):
 
 
 def suite_to_json(s: SuiteResult) -> dict:
-    if not isinstance(s, SuiteResult) \
-            or not isinstance(s.results, dict) or any(
-                not isinstance(r, ValResult)
-                for r in s.results.values()) \
-            or set(s.results) != {name for name, _ in CONFIGS}:
-        # Exact config set (bt6b): JSON that omits a combo (or
-        # carries an undeclared extra) is subset omission
-        # dressed as a measured suite.
-        raise ValueError("suite result is not a measured suite")
+    peers_avail = _check_suite(s)
     return _jsonable({
         "label": s.label, "instrument": s.instrument, "bars": s.bars,
         "start": s.start, "end": s.end, "years": s.years,
-        "peers_available": check_peers_available(s.peers_available),
+        "peers_available": peers_avail,
         "results": {
             name: {
-                "n_signals": r.n_signals, "book60": r.book60,
-                "book50": r.book50, "shadow60": r.shadow60,
-                "bands": r.bands,
+                "n_signals": r.n_signals, "book60": dict(r.book60),
+                "book50": dict(r.book50),
+                "shadow60": dict(r.shadow60),
+                "bands": [dict(bd) for bd in r.bands],
             } for name, r in s.results.items()
         },
     })
 
 
 def main35(argv: list[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(description="GoldenSwing Phase-3.5 validation")
+    ap = argparse.ArgumentParser(
+        description="GoldenSwing Phase-3.5 validation",
+        allow_abbrev=False)
     ap.add_argument("--refresh-data", action="store_true")
     args = ap.parse_args(argv)
 

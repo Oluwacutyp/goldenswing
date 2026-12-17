@@ -55,7 +55,13 @@ from pathlib import Path
 
 import pandas as pd
 
-from .data import clean_bars
+from .data import (
+    _hardlinked,
+    _plain_path,
+    _respelled_dup,
+    _symlink_ancestor,
+    clean_bars,
+)
 from ..live.multitf import (PAPER_START_BALANCE_12, PRESETS,
                             TimeframeConfig, evaluate, get_preset)
 from .harness import _dir_ok, _fin, _frame_arrays, _pos
@@ -341,6 +347,28 @@ def resample_bars(df: pd.DataFrame, tf: str) -> pd.DataFrame:
     return out
 
 
+def _check_preset_order(preset) -> None:
+    """Bias >= zone > trigger, veto coarser than trigger: the
+    same TF wearing every leg fakes multi-timeframe agreement
+    from one tape (scalp_m1's M5 bias = M5 zone is the one
+    honest equality)."""
+    needed = [getattr(preset, a, None)
+              for a in ("bias_tf", "zone_tf", "trigger_tf")]
+    veto_tfs = [getattr(preset, a, None)
+                for a in ("veto_tf", "veto_tf2")]
+    if any(tf not in TF_MINUTES for tf in needed) \
+            or any(tf is not None and tf not in TF_MINUTES
+                   for tf in veto_tfs):
+        raise ValueError("preset names an unknown timeframe")
+    bias, zone, trigger = (TF_MINUTES[tf] for tf in needed)
+    if not bias >= zone > trigger or any(
+            tf is not None and TF_MINUTES[tf] <= trigger
+            for tf in veto_tfs):
+        raise ValueError(
+            "preset timeframes must order bias >= zone > trigger "
+            "(veto coarser than trigger)")
+
+
 def build_tf_frames(frames: dict[str, pd.DataFrame],
                     preset: TimeframeConfig) -> dict[str, pd.DataFrame]:
     """Ensure a frame exists for every TF the preset needs.
@@ -357,14 +385,11 @@ def build_tf_frames(frames: dict[str, pd.DataFrame],
     if not isinstance(frames, dict) or not frames:
         raise ValueError(  # noqa: TRY004 - named refusal
             "frames must be a dict of TF frames")
+    _check_preset_order(preset)
     needed = [getattr(preset, a, None)
               for a in ("bias_tf", "zone_tf", "trigger_tf")]
     veto_tfs = [getattr(preset, a, None)
                 for a in ("veto_tf", "veto_tf2")]
-    if any(tf not in TF_MINUTES for tf in needed) \
-            or any(tf is not None and tf not in TF_MINUTES
-                   for tf in veto_tfs):
-        raise ValueError("preset names an unknown timeframe")
     have = {}
     for tf, frame in dict(frames).items():
         if tf not in TF_MINUTES:
@@ -415,6 +440,7 @@ def _summarize(trades: list[dict], risk_money: float) -> dict:
         if not isinstance(t, dict) or id(t) in seen_ids:
             continue           # same trade object listed twice
         seen_ids.add(id(t))
+        t = dict(t)            # plain snapshot, no flipping get()
         from .harness import _int_ok
         sig_i, ent_i = (_int_ok(t.get("signal_index")),
                         _int_ok(t.get("entry_index")))
@@ -422,6 +448,14 @@ def _summarize(trades: list[dict], risk_money: float) -> dict:
             if (sig_i, ent_i) in seen_keys:
                 continue       # respelled duplicate of one trade
             seen_keys.add((sig_i, ent_i))
+        else:
+            # No identity: an exact-content copy is the same
+            # trade respelled, not a second sample.
+            exact = tuple(sorted(
+                (str(k), repr(v)) for k, v in t.items()))
+            if exact in seen_keys:
+                continue
+            seen_keys.add(exact)
         r = _fin(t.get("r_net"))
         if r is not None and abs(r) <= MAX_R:
             rs.append(r)       # beyond MAX_R: forged, sums overflow
@@ -481,14 +515,17 @@ def run_mtf12_backtest(df_by_tf: dict[str, pd.DataFrame],
         raise ValueError(  # noqa: TRY004 - named refusal
             "frames must be a dict of TF frames")
     df_by_tf = dict(df_by_tf)   # plain snapshot of the mapping
+    _check_preset_order(preset)
     needed = [getattr(preset, a, None)
               for a in ("bias_tf", "zone_tf", "trigger_tf")]
     veto_tfs = [getattr(preset, a, None)
                 for a in ("veto_tf", "veto_tf2")]
-    if any(tf not in TF_MINUTES for tf in needed) \
-            or any(tf is not None and tf not in TF_MINUTES
-                   for tf in veto_tfs):
-        raise ValueError("preset names an unknown timeframe")
+    unknown = [tf for tf in df_by_tf if tf not in TF_MINUTES]
+    if unknown:
+        # A respelled TF key riding beside the real frames is a
+        # second tape the report never names — refuse, never
+        # silently drop it.
+        raise ValueError(f"unknown timeframe frame {unknown[0]!r}")
     from .harness import _int_ok as _iok
     if _iok(getattr(preset, "swing_n", None)) is None \
             or preset.swing_n < 1:
@@ -776,6 +813,15 @@ def _check_summary(s) -> None:
             raise ValueError("report summary wins forged")
         if math.isinf(pf) and wins != n:
             raise ValueError("report summary pf inf with losses")
+    if n and _fin(pf) is not None and (
+            (pf < 1.0 and s["total_R"] >= 0)
+            or (pf > 1.0 and s["total_R"] <= 0)
+            or (pf == 1.0 and s["total_R"] != 0)):
+        raise ValueError("report summary pf/total inconsistent")
+    if wins is not None and n and (
+            (wins == 0 and s["total_R"] > 0)
+            or (wins == n and s["total_R"] <= 0)):
+        raise ValueError("report summary wins/total inconsistent")
     if (s["total_R"] > 0 and s["dollar_pnl"] < 0) \
             or (s["total_R"] < 0 and s["dollar_pnl"] > 0) \
             or (s["total_R"] == 0 and s["dollar_pnl"] != 0):
@@ -833,8 +879,7 @@ def format_report(result: dict) -> str:
                                         "NY")),
                         ("by_regime", ("trend", "range"))):
         sub = result.get(group)
-        if not isinstance(sub, dict) or any(k not in sub
-                                            for k in keys):
+        if not isinstance(sub, dict) or set(sub) != set(keys):
             raise ValueError(f"mtf12 report missing {group}")
         for k in keys:
             _check_summary(sub[k])
@@ -924,8 +969,9 @@ def format_report(result: dict) -> str:
 def load_ohlc_csv(path: str | Path) -> pd.DataFrame:
     """Load an OANDA-style CSV (``ts,open,high,low,close,volume``) with
     a UTC DatetimeIndex."""
-    path = Path(path)
-    if path.is_symlink() or not path.is_file():
+    path = _plain_path(path)
+    if path.is_symlink() or _symlink_ancestor(path) \
+            or not path.is_file() or _hardlinked(path):
         raise ValueError(f"{path}: not a regular file")
     import csv as _csv
 
@@ -933,7 +979,7 @@ def load_ohlc_csv(path: str | Path) -> pd.DataFrame:
                    errors="replace") as fh:
         header = next(_csv.reader(fh), [])
     lowered = [str(c).lower() for c in header]
-    if len(set(lowered)) != len(lowered):
+    if len(set(lowered)) != len(lowered) or _respelled_dup(header):
         raise ValueError(f"{path}: duplicate columns {header}")
     df = pd.read_csv(path)
     if "ts" not in df.columns:
@@ -959,7 +1005,7 @@ def infer_tf(df: pd.DataFrame) -> str:
         raise ValueError("cannot infer TF: no positive bar interval")
     minutes = step.total_seconds() / 60.0
     best = min(TF_MINUTES, key=lambda t: abs(TF_MINUTES[t] - minutes))
-    if abs(TF_MINUTES[best] - minutes) > 1.0:
+    if abs(TF_MINUTES[best] - minutes) > 0.01 * TF_MINUTES[best]:
         raise ValueError(
             f"cannot infer TF: median bar is {minutes:.1f} minutes")
     return best
@@ -967,7 +1013,8 @@ def infer_tf(df: pd.DataFrame) -> str:
 
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(
-        description="GoldenSwing multi-TF $12 backtest")
+        description="GoldenSwing multi-TF $12 backtest",
+        allow_abbrev=False)
     ap.add_argument("--csv", required=True,
                     help="base OHLC CSV (ts,open,high,low,close,volume)")
     ap.add_argument("--preset", default="swing",

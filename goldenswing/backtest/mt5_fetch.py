@@ -57,8 +57,16 @@ from pathlib import Path
 import pandas as pd
 
 from .mt5_native_data import (
-    TF_MINUTES, _holes, _validate_symbol, build_bars_from_ticks,
-    dedupe_ticks)
+    TF_MINUTES,
+    _hardlinked,
+    _holes,
+    _plain_path,
+    _respelled_dup,
+    _symlink_ancestor,
+    _validate_symbol,
+    build_bars_from_ticks,
+    dedupe_ticks,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CACHE_DIR = REPO_ROOT / "data" / "mt5_native"
@@ -432,8 +440,11 @@ def _sound_cache_span(path: Path, kind: str, tf: str | None = None):
     Endpoints alone are also a lie: unsorted/duplicate bar stamps
     or an interior hole (two bars spanning two years) is not
     cover, and a symlinked cache file is never served."""
-    if path.is_symlink():
-        return None
+    path = _plain_path(path)
+    if path.is_symlink() or _symlink_ancestor(path) \
+            or not path.is_file() or _hardlinked(path):
+        return None     # FIFO/device/hardlink: never a blocking
+                        # or aliased cache read
     need = ("time", "open", "high", "low", "close") if kind == "bars" \
         else ("time", "bid", "ask")
     try:
@@ -441,6 +452,7 @@ def _sound_cache_span(path: Path, kind: str, tf: str | None = None):
     except Exception:
         return None
     if not len(df) or df.columns.duplicated().any() \
+            or _respelled_dup(df.columns) \
             or any(c not in df.columns for c in need):
         return None
     if getattr(df["time"].dtype, "kind", "O") in "fiu":
@@ -451,8 +463,9 @@ def _sound_cache_span(path: Path, kind: str, tf: str | None = None):
         return None  # epoch-unit stamps in string clothing
     ts = pd.to_datetime(df["time"], utc=True, errors="coerce")
     if ts.isna().any() or ts.min() < _EPOCH_FLOOR \
-            or ts.max() > _TIME_CEIL:
-        return None
+            or ts.max() > _TIME_CEIL \
+            or ts.max() > pd.Timestamp.now(tz="UTC"):
+        return None     # future cache bars are lookahead
     if not ts.is_monotonic_increasing:
         return None  # unsorted tape is not cover
     if kind == "bars" and ts.duplicated().any():
@@ -470,9 +483,9 @@ def _sound_cache_span(path: Path, kind: str, tf: str | None = None):
         if getattr(df[c].dtype, "kind", "O") not in "fiu":
             return None
         v = df[c].to_numpy(dtype=float)
-        if not (_np.isfinite(v) & (v > 0)
+        if not (_np.isfinite(v) & (v >= 1e-7)
                 & (v <= _MAX_PRICE)).all():
-            return None
+            return None     # epsilon/denormal price is fabrication
     if kind == "bars":
         o, h, lo, cl = (df[c].to_numpy(dtype=float)
                         for c in ("open", "high", "low", "close"))
@@ -491,6 +504,18 @@ def _sound_cache_span(path: Path, kind: str, tf: str | None = None):
             if not (_np.isfinite(v[present]) & (v[present] >= 0)
                     & (v[present] <= _MAX_VOLUME)).all():
                 return None
+    # Participation arithmetic: endpoints + a 14d hole bound
+    # still let a handful of bars "cover" years.  Honest tape
+    # (weekends/holidays included) carries well over a quarter
+    # of the naive bar count; ticks print many times a day.
+    span_seconds = (ts.max() - ts.min()).total_seconds()
+    if kind == "bars" and tf in TF_MINUTES and span_seconds > 0:
+        expected = span_seconds / (TF_MINUTES[tf] * 60.0) + 1
+        if len(df) < 0.25 * expected:
+            return None
+    if kind != "bars" and span_seconds > 86400 \
+            and len(df) < span_seconds / 86400.0:
+        return None
     return ts.min(), ts.max()
 
 
@@ -636,16 +661,28 @@ def _fetch_with_module(mt5, symbol: str, start: pd.Timestamp,
             raise MT5Unavailable(
                 f"MT5 symbol_select({symbol}) failed — check the "
                 f"symbol on this terminal, then rerun.")
+        cache_dir = _plain_path(cache_dir)
+        if cache_dir.is_symlink() or _symlink_ancestor(cache_dir):
+            raise MT5Unavailable(
+                f"cache dir {cache_dir} is or sits under a "
+                "symlink — refusing to write through it")
         cache_dir.mkdir(parents=True, exist_ok=True)
-        # A planted symlink at any cache target would redirect
-        # the fetch write onto an unrelated file. Refuse loud
+        if cache_dir.is_symlink() or _symlink_ancestor(cache_dir):
+            raise MT5Unavailable(
+                f"cache dir {cache_dir} is or sits under a "
+                "symlink — refusing to write through it")
+        # A planted symlink/hardlink/FIFO at any cache target
+        # would redirect or block the fetch write. Refuse loud
         # before any write, never write through it.
         targets = [_ticks_filename(symbol), "manifest.json"] + [
             _rates_filename(tf, symbol) for tf in REQUIRED_TFS] + [
             _from_ticks_filename(tf, symbol)
             for tf in REQUIRED_TFS]
         linked = [t for t in targets
-                  if (cache_dir / t).is_symlink()]
+                  if (cache_dir / t).is_symlink()
+                  or _hardlinked(cache_dir / t)
+                  or ((cache_dir / t).exists()
+                      and not (cache_dir / t).is_file())]
         if linked:
             raise MT5Unavailable(
                 f"cache target(s) {linked} in {cache_dir} are "
@@ -869,6 +906,8 @@ def ensure_mt5_native(symbol: str, start: pd.Timestamp,
     ticks, so the run proceeds on the tick window instead of
     re-fetching forever), ``mt5_terminal_live_fetch`` on a fetch.
     """
+    if type(force) is not bool:
+        raise ValueError("force must be bool")
     start, end = _validate_fetch_args(symbol, start, end,
                                       tick_chunk_days)
     cache = Path(cache_dir) if cache_dir is not None \

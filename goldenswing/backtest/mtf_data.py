@@ -91,11 +91,11 @@ def _strict_ts(value, what: str) -> pd.Timestamp:
     """A range bound from a datetime / datetime string only.
     Numeric values are epoch fabrications (pd.Timestamp(int) is
     ns-since-1970), bools/None/NaT are absent — all loud."""
-    if isinstance(value, bool) or value is None or not isinstance(
-            value, (str, _dt.datetime, _dt.date, pd.Timestamp)) \
-            or (isinstance(value, str)
-                and (type(value) is not str
-                     or not value.isascii())):
+    if type(value) not in (str, _dt.datetime, _dt.date,
+                           pd.Timestamp) \
+            or (type(value) is str and not value.isascii()):
+        # Exact types only: a lying str/datetime subclass whose
+        # isoformat/parse claims another instant is absent.
         raise ValueError(f"unusable {what}")
     try:
         ts = pd.Timestamp(value)
@@ -136,8 +136,7 @@ def fetch_oanda_range(instrument: str = INSTRUMENT,
     cursor = (start_ts.isoformat().replace("+00:00", "Z")
               if start_ts is not None else None)
     if start_ts is not None and end_ts is not None and end_ts <= start_ts:
-        return pd.DataFrame(
-            columns=["open", "high", "low", "close", "volume"])
+        raise ValueError("unusable range: end <= start")
     last_seen = None
     pages = 0
     while True:
@@ -191,8 +190,18 @@ def _cache_path(granularity: str, start: str, end: str) -> Path:
     # Granularity lands in a filename: whitelist it, never let a
     # "../" granularity write outside DATA_DIR.
     _strict_granularity(granularity)
-    s = _strict_ts(start, "start").strftime("%Y%m%d")
-    e = _strict_ts(end, "end").strftime("%Y%m%d")
+
+    def _stamp(value, what):
+        ts = _strict_ts(value, what)
+        # Date-only/midnight windows keep the historic filename;
+        # an intraday bound must not collide with the midnight
+        # window's cache and serve its bars as this window's.
+        if ts == ts.normalize():
+            return ts.strftime("%Y%m%d")
+        return ts.strftime("%Y%m%dT%H%M%S")
+
+    s = _stamp(start, "start")
+    e = _stamp(end, "end")
     return DATA_DIR / f"OANDA_XAU_USD_{granularity}_{s}_{e}.csv"
 
 

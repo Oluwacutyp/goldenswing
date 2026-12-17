@@ -62,6 +62,8 @@ def _gate_hits(df: pd.DataFrame, states, families,
         raise ValueError("gate needle must be a non-empty string")
     _check_run_frame(df, 60.0)
     families = check_families(families)
+    if isinstance(states, (list, tuple)):
+        states = list(states)   # one plain pass: no flipping list
     check_states(df, states, families=families)
     detector = GoldenSwingDetector(DetectorConfig(
         emit_floor=35.0, golden_threshold=60.0,
@@ -137,7 +139,9 @@ def build_aoc_report(bundle: dict, df: pd.DataFrame) -> str:
     if set(results) != {k for k, _ in CONFIGS} or any(
             results[k] is None for k, _ in CONFIGS):
         raise ValueError("aoc report is missing config results")
-    if len({id(results[k]) for k, _ in CONFIGS}) != len(CONFIGS):
+    if len({id(results[k]) for k, _ in CONFIGS}) != len(CONFIGS) \
+            or len({id(getattr(results[k], "book60", None))
+                    for k, _ in CONFIGS}) != len(CONFIGS):
         raise ValueError("aoc rows are the same result object "
                          "respelled as every config")
     if any(getattr(results[k], "window", None) != window_key(df)
@@ -271,7 +275,8 @@ def build_aoc_report(bundle: dict, df: pd.DataFrame) -> str:
 
 def main_aoc(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description="GoldenSwing Phase-4.5 "
-                                             "AOC ablation")
+                                             "AOC ablation",
+                                 allow_abbrev=False)
     ap.add_argument("--refresh-data", action="store_true")
     ap.add_argument("--cache", type=str, default=str(DEFAULT_CACHE))
     args = ap.parse_args(argv)

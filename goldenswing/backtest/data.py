@@ -203,14 +203,16 @@ def _h1_spacing(df: pd.DataFrame) -> bool:
             or (df.index.nanosecond != 0).any():
         return False
     diffs = df.index.to_series().diff().dropna().dt.total_seconds()
-    if (diffs < 0.9 * 3600).any():
+    if (diffs < 0.98 * 3600).any():
         return False
     if len(df) < 10:
         # Too few bars for a median: at least one adjacent
         # pair must sit at the H1 step (a uniformly coarser
         # tape proves a different granularity, not H1).
-        return bool(diffs.min() <= 1.1 * 3600)
-    return bool(0.9 * 3600 < diffs.median() < 1.1 * 3600)
+        return bool(diffs.min() <= 1.02 * 3600)
+    # Regular 55-minute bars are not H1 however complete: an
+    # honest H1 tape's median step is one hour (2% band).
+    return bool(0.98 * 3600 <= diffs.median() <= 1.02 * 3600)
 
 
 def _h1_bars(df: pd.DataFrame) -> pd.DataFrame:
@@ -467,8 +469,10 @@ def fetch_series_h1(symbol: str, cache_path: Path) -> pd.DataFrame | None:
     """Fetch one symbol's 2y hourly series; None on any failure (the RS
     feature degrades gracefully — a missing peer is data, not an
     error)."""
-    if type(symbol) is not str or not symbol.strip():
-        return None  # junk/lying-subclass symbol is no peer
+    if type(symbol) is not str or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9=.\-^]*", symbol.strip()):
+        return None  # junk/traversal symbol is no peer
+    symbol = symbol.strip()
     try:
         import yfinance as yf
 

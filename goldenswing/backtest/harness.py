@@ -19,6 +19,11 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
+import re
+import stat
+import sys
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -82,7 +87,87 @@ def _plain_items(x):
     return None
 
 
-def _plain_context(x, _seen=frozenset()):
+def _vocab_key(x: str) -> str:
+    """Canonical vocabulary key: fullwidth/homoglyph-adjacent,
+    zero-width, combining-mark and case respellings of a name
+    collapse to one key, so a respelled duplicate beside the
+    honest name is visible as a duplicate (bt7a)."""
+    decomposed = unicodedata.normalize("NFKD", x)
+    return "".join(
+        ch for ch in decomposed
+        if unicodedata.category(ch) not in ("Cf", "Mn")).casefold().strip()
+
+
+def _plain_outcomes(outcomes) -> list:
+    """Underlying items of a list/tuple container (a lying
+    __iter__ yields trades it does not store); other iterables
+    are consumed once as supplied."""
+    if outcomes is None:
+        return []
+    items = _plain_items(outcomes)
+    if items is not None:
+        return items
+    try:
+        return list(outcomes)
+    except TypeError:
+        return []
+
+
+_ASCII_FLOAT_RE = re.compile(
+    r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
+_ASCII_INT_RE = re.compile(r"^[+-]?[0-9]+$")
+
+
+def _ascii_float(text):
+    """CLI float, ASCII spelling only: float() happily reads
+    fullwidth/Arabic digits and underscores (bt7a)."""
+    if type(text) is not str or not _ASCII_FLOAT_RE.match(text):
+        raise argparse.ArgumentTypeError(f"invalid number {text!r}")
+    value = float(text)
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError(f"invalid number {text!r}")
+    return value
+
+
+def _ascii_int(text):
+    if type(text) is not str or not _ASCII_INT_RE.match(text):
+        raise argparse.ArgumentTypeError(f"invalid integer {text!r}")
+    return int(text)
+
+
+class _NoDupAction(argparse.Action):
+    """Refuse a repeated flag instead of silently taking the
+    last spelling (bt7a)."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        seen = f"_{self.dest}_seen"
+        if getattr(namespace, seen, False):
+            parser.error(f"duplicate argument {option_string}")
+        setattr(namespace, seen, True)
+        setattr(namespace, self.dest,
+                self.const if self.nargs == 0 else values)
+
+
+def _write_report_file(path: Path, text: str) -> None:
+    """Write a report without following a planted symlink,
+    hardlink twin or FIFO at the output path (bt7a): the
+    report path is fixed, so a link there is write-through
+    to a victim file, never an honest report target."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        st = None
+    if st is not None and (stat.S_ISLNK(st.st_mode)
+                           or not stat.S_ISREG(st.st_mode)
+                           or st.st_nlink > 1):
+        raise ValueError(f"refusing to write report through {path}")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                 | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+def _plain_context(x, _seen=frozenset(), _depth=0):
     """Plain unaliased copy of a signal's declared live_context.
 
     The coil/impulse facts the ladder TP geometry was measured
@@ -93,6 +178,8 @@ def _plain_context(x, _seen=frozenset()):
     str keys, lists/tuples, plain str/int, finite floats,
     bool/None.  Junk values and cycles read absent, never as
     evidence."""
+    if _depth > 32:
+        return _CONTEXT_DROP  # deep nesting: absent, never a crash
     if isinstance(x, dict):
         if id(x) in _seen:
             return {}
@@ -102,7 +189,7 @@ def _plain_context(x, _seen=frozenset()):
             key = _plain_str(k)
             if key is None:
                 continue
-            val = _plain_context(dict.__getitem__(x, k), seen)
+            val = _plain_context(dict.__getitem__(x, k), seen, _depth + 1)
             if val is not _CONTEXT_DROP:
                 out[key] = val
         return out
@@ -111,7 +198,7 @@ def _plain_context(x, _seen=frozenset()):
         if id(x) in _seen:
             return [] if isinstance(x, list) else ()
         seen = _seen | {id(x)}
-        vals = [_plain_context(v, seen) for v in items]
+        vals = [_plain_context(v, seen, _depth + 1) for v in items]
         vals = [v for v in vals if v is not _CONTEXT_DROP]
         return vals if isinstance(x, list) else tuple(vals)
     if isinstance(x, str):
@@ -200,8 +287,12 @@ def _frame_arrays(df):
     # Exact frame type: a DataFrame subclass overriding __getitem__
     # fabricated a high column (bt6a) — its stored bars are not
     # what the simulator would read, so it reads absent.
-    if type(df) is not pd.DataFrame or not len(df):
+    if type(df) is not pd.DataFrame or not len(df) \
+            or type(df.columns) is not pd.Index:
         return None
+    if isinstance(df.index, pd.DatetimeIndex) \
+            and type(df.index) is not pd.DatetimeIndex:
+        return None  # index subclass hid an unsorted/duplicate clock
     # A datetime clock that is unsorted, duplicated or NaT makes
     # positional order a lie (future bars read as past): absent.
     # Non-datetime indexes (positional fixtures) carry no clock claim.
@@ -212,8 +303,13 @@ def _frame_arrays(df):
         return None
     cols = ("open", "high", "low", "close")
     plain_cols = [_plain_str(c) for c in df.columns]
+    vocab = [_vocab_key(c) if c is not None else None
+             for c in plain_cols]
     if any(c is None for c in plain_cols) \
             or len(set(plain_cols)) != len(plain_cols) \
+            or len(set(vocab)) != len(vocab) \
+            or any(k in cols and c != k
+                   for c, k in zip(plain_cols, vocab)) \
             or any(c not in plain_cols for c in cols):
         return None
     arrs = []
@@ -227,8 +323,12 @@ def _frame_arrays(df):
             return None  # complex prices: the imaginary part is not
             # discarded into a fill
         try:
-            arrs.append(pd.to_numeric(
-                series, errors="coerce").to_numpy(dtype=float))
+            # Copied arrays: a property getter on the signal or
+            # config mutating the frame mid-simulation must not
+            # fabricate fills the stored bars never printed.
+            arrs.append(np.array(pd.to_numeric(
+                series, errors="coerce").to_numpy(dtype=float),
+                copy=True))
         except (TypeError, ValueError):
             return None
     o, h, l, cl = arrs
@@ -239,19 +339,20 @@ def _frame_arrays(df):
     return o, h, l, cl, valid
 
 
-def _signal_head(df, sig, horizon):
+def _signal_head(df, sig, horizon, arrs=None):
     """Shared simulator head: (arrays, t, d, entry, invalidation,
     last) or None when the signal/frame/horizon cannot form a trade.
     Entry is the NEXT bar's open; a signal on the last bar (or a
     negative/wrapped index) has no entry bar and is refused."""
-    arrs = _frame_arrays(df)
+    if arrs is None:
+        arrs = _frame_arrays(df)
     if arrs is None or sig is None:
         return None
     t = _int_ok(getattr(sig, "index", None))
     hz = _int_ok(horizon)
     d = getattr(sig, "direction", None)
     inv = _pos(getattr(sig, "invalidation", None))
-    n = len(df)
+    n = len(arrs[0])
     if t is None or hz is None or hz < 1 or not _dir_ok(d) \
             or inv is None or not (0 <= t < n - 1):
         return None
@@ -337,6 +438,7 @@ def _snapshot_signal(sig, t, d, inv, targets):
     stamp = getattr(sig, "timestamp", None)
     if isinstance(stamp, str):
         stamp = _plain_str(stamp)
+    ctx = getattr(sig, "live_context", None)
     return GoldenSignal(
         index=t, timestamp=stamp, direction=d,
         score=score if score is not None else 0.0, kind=kind,
@@ -352,10 +454,8 @@ def _snapshot_signal(sig, t, d, inv, targets):
         # them left outcome.signal without the impulse geometry
         # its consumers index, and trend management stamping
         # into a missing attribute.
-        live_context=_plain_context(
-            getattr(sig, "live_context", None))
-        if isinstance(getattr(sig, "live_context", None), dict)
-        else {})
+        live_context=_plain_context(ctx)
+        if isinstance(ctx, dict) else {})
 
 
 # --------------------------------------------------------------- simulation
@@ -379,10 +479,14 @@ class Outcome:
 def simulate_signal(df: pd.DataFrame, sig: GoldenSignal,
                     horizon: int = HORIZON, cost: float = COST_PER_OZ
                     ) -> Outcome | None:
-    head = _signal_head(df, sig, horizon)
+    arrs = _frame_arrays(df)
     cost_f = _fin(cost)
+    hz = _int_ok(horizon)
+    head = _signal_head(df, sig, hz, arrs) \
+        if arrs is not None and hz is not None else None
     if head is None or cost_f is None or cost_f < 0:
         return None
+    horizon = hz
     (open_, high, low, close, valid), t, d, entry, stop, last = head
     risk = (entry - stop) * d
     if not _risk_ok(risk, entry) or not _friction_ok(cost_f, risk):
@@ -527,8 +631,42 @@ class ExitConfig:
                 and isinstance(self.nina_ladder, bool))
 
 
+def _exits_plain(exits) -> ExitConfig | None:
+    """Plain snapshot of an ExitConfig, each field read ONCE.
+
+    A subclass property flipping cost/partial_frac between the
+    usable() check and the exit walk banked at forged values
+    (bt7a); the simulator only ever sees this plain copy.
+    Out-of-range fields refuse, never clamp."""
+    if exits is None:
+        return ExitConfig()
+    if not isinstance(exits, ExitConfig):
+        return None
+    hz = _int_ok(getattr(exits, "horizon", None))
+    cost = _fin(getattr(exits, "cost", None))
+    buf = _fin(getattr(exits, "stop_buffer_atr", None))
+    frac = _fin(getattr(exits, "partial_frac", None))
+    pmr = _fin(getattr(exits, "partial_min_r", None))
+    trig = _fin(getattr(exits, "trail_trigger_r", None))
+    dist = _fin(getattr(exits, "trail_dist_r", None))
+    ladder = getattr(exits, "nina_ladder", None)
+    if hz is None or hz < 1 or cost is None or cost < 0 \
+            or buf is None or buf < 0 \
+            or frac is None or not 0.0 <= frac <= 1.0 \
+            or pmr is None or pmr < 0 \
+            or trig is None or trig < 0 \
+            or dist is None or dist < 0 \
+            or not isinstance(ladder, bool):
+        return None
+    return ExitConfig(horizon=hz, cost=cost, stop_buffer_atr=buf,
+                      partial_frac=frac, partial_min_r=pmr,
+                      trail_trigger_r=trig, trail_dist_r=dist,
+                      nina_ladder=ladder)
+
+
 def _simulate_signal_v2_ladder(df: pd.DataFrame, sig: GoldenSignal,
-                               exits: ExitConfig) -> Outcome | None:
+                               exits: ExitConfig,
+                               arrs=None) -> Outcome | None:
     """``simulate_signal_v2`` with the shared S1 Nina ladder (opt-in).
 
     Same entry (next bar's open — the actual fill), same buffered stop,
@@ -549,9 +687,12 @@ def _simulate_signal_v2_ladder(df: pd.DataFrame, sig: GoldenSignal,
     TP2/runner +1.0R steps).  Refusals are visible as ``None``
     outcomes, so a re-validation can count them.
     """
-    if not isinstance(exits, ExitConfig) or not ExitConfig.usable(exits):
+    if arrs is None:
+        arrs = _frame_arrays(df)
+    exits = _exits_plain(exits)
+    if exits is None or arrs is None:
         return None
-    head = _signal_head(df, sig, exits.horizon)
+    head = _signal_head(df, sig, exits.horizon, arrs)
     if head is None:
         return None
     (open_, high, low, close, valid), t, d, entry, inv, last = head
@@ -692,13 +833,13 @@ def _simulate_signal_v2_ladder(df: pd.DataFrame, sig: GoldenSignal,
 
 def simulate_signal_v2(df: pd.DataFrame, sig: GoldenSignal,
                        exits: ExitConfig | None = None) -> Outcome | None:
-    if exits is None:
-        exits = ExitConfig()
-    if not isinstance(exits, ExitConfig) or not ExitConfig.usable(exits):
+    arrs = _frame_arrays(df)
+    exits = _exits_plain(exits)
+    if exits is None or arrs is None:
         return None
     if exits.nina_ladder:
-        return _simulate_signal_v2_ladder(df, sig, exits)
-    head = _signal_head(df, sig, exits.horizon)
+        return _simulate_signal_v2_ladder(df, sig, exits, arrs)
+    head = _signal_head(df, sig, exits.horizon, arrs)
     if head is None:
         return None
     (open_, high, low, close, valid), t, d, entry, inv, last = head
@@ -798,35 +939,110 @@ def simulate_signal_v2(df: pd.DataFrame, sig: GoldenSignal,
 
 
 # ----------------------------------------------------------------- metrics
-def _geometry_ok(o) -> bool:
-    """Signal/entry/exit ordering, when the outcome carries it:
-    0 <= signal < entry <= exit (entry ON the signal bar is
-    lookahead geometry).  Bare R rows (no indices) stay measurable
-    for slice callers that only carry r_net."""
+_MISSING = object()
+
+
+def _outcome_plain(o) -> dict:
+    """Every outcome/signal field read ONCE into plain values.
+
+    A flipping r_net/score property was read for the dedupe key
+    and again for the metrics, minting the second value (bt7a);
+    all geometry/metric decisions use this snapshot."""
     sig = getattr(o, "signal", None)
-    idx = _int_ok(getattr(sig, "index", None)) if sig is not None else None
-    entry = _int_ok(getattr(o, "entry_index", None))
-    exit_idx = _int_ok(getattr(o, "exit_index", None))
-    reason = _plain_str(getattr(o, "exit_reason", None))
-    if hasattr(o, "exit_reason") and reason not in (
-            "target", "stop", "timeout", "trail", "partial"):
-        return False  # forged exit vocabulary is not a trade
+    direction = getattr(sig, "direction", _MISSING) \
+        if sig is not None else _MISSING
+    score = getattr(sig, "score", _MISSING) \
+        if sig is not None else _MISSING
+    kind = getattr(sig, "kind", _MISSING) \
+        if sig is not None else _MISSING
+    reason = getattr(o, "exit_reason", _MISSING)
+    entry = getattr(o, "entry_index", _MISSING)
+    exit_idx = getattr(o, "exit_index", _MISSING)
+    flags = {}
     for flag in ("partial_taken", "wicked_inv", "ladder",
                  "tp1_taken", "tp2_taken"):
-        if hasattr(o, flag) and not isinstance(
-                getattr(o, flag), bool):
+        flags[flag] = getattr(o, flag, _MISSING)
+    return {
+        "has_sig": sig is not None,
+        "idx": _int_ok(getattr(sig, "index", None))
+        if sig is not None else None,
+        "direction": _int_ok(direction)
+        if direction is not _MISSING else None,
+        "has_direction": direction is not _MISSING,
+        "score": _fin(score) if score is not _MISSING else None,
+        "has_score": score is not _MISSING,
+        "kind": _plain_str(kind) if kind is not _MISSING else None,
+        "has_kind": kind is not _MISSING,
+        "entry": _int_ok(entry) if entry is not _MISSING else None,
+        "has_entry": entry is not _MISSING,
+        "exit": _int_ok(exit_idx)
+        if exit_idx is not _MISSING else None,
+        "has_exit": exit_idx is not _MISSING,
+        "reason": _plain_str(reason)
+        if reason is not _MISSING else None,
+        "has_reason": reason is not _MISSING,
+        "r": _fin(getattr(o, "r_net", None)),
+        "hold": _fin(getattr(o, "hold_bars", None)),
+        "flags": flags,
+        "tp1_price": getattr(o, "tp1_price", None),
+        "tp2_price": getattr(o, "tp2_price", None),
+    }
+
+
+def _plain_geometry(p: dict) -> bool:
+    """Signal/entry/exit ordering and declared vocabulary, on
+    the plain snapshot: 0 <= signal < entry <= exit (entry ON
+    the signal bar is lookahead geometry), direction exactly
+    +/-1, score in the detector's 0-100 domain, hold within
+    the measurable bound, TP flags coherent with the ladder.
+    Bare R rows (no indices) stay measurable for slice callers
+    that only carry r_net."""
+    if p["has_reason"] and p["reason"] not in (
+            "target", "stop", "timeout", "trail", "partial"):
+        return False  # forged/respelled exit vocabulary
+    for value in p["flags"].values():
+        if value is not _MISSING and not isinstance(value, bool):
             return False
-    return not (
-        (sig is not None and idx is None)
-        or (hasattr(o, "entry_index") and entry is None)
-        or (hasattr(o, "exit_index") and exit_idx is None)
-        or (idx is not None and idx < 0)
-        or (entry is not None and entry < 0)
-        or (idx is not None and entry is not None and entry <= idx)
-        or (entry is not None and exit_idx is not None
-            and exit_idx < entry)
-        or (idx is not None and exit_idx is not None
-            and exit_idx < idx))
+    if p["has_direction"] and p["direction"] not in (1, -1):
+        return False
+    if p["has_score"] and (p["score"] is None
+                           or not 0.0 <= p["score"] <= 100.0):
+        return False
+    if p["has_kind"] and p["kind"] is None:
+        return False
+    idx, entry, exit_idx = p["idx"], p["entry"], p["exit"]
+    if (p["has_sig"] and idx is None) \
+            or (p["has_entry"] and entry is None) \
+            or (p["has_exit"] and exit_idx is None) \
+            or (idx is not None and idx < 0) \
+            or (entry is not None and entry < 0) \
+            or (idx is not None and entry is not None
+                and entry <= idx) \
+            or (entry is not None and exit_idx is not None
+                and exit_idx < entry) \
+            or (idx is not None and exit_idx is not None
+                and (exit_idx < idx
+                     or exit_idx - idx > MAX_HOLD_BARS)):
+        return False
+    ladder = p["flags"]["ladder"] is True
+    tp1 = p["flags"]["tp1_taken"] is True
+    tp2 = p["flags"]["tp2_taken"] is True
+    if (tp2 and not tp1) or ((tp1 or tp2) and not ladder):
+        return False
+    if ladder:
+        if _pos(p["tp1_price"]) is None \
+                or _pos(p["tp2_price"]) is None:
+            return False
+        partial = p["flags"]["partial_taken"]
+        if partial is not _MISSING and partial is not tp1:
+            return False
+    elif p["tp1_price"] is not None or p["tp2_price"] is not None:
+        return False  # TP prices without the ladder that declared them
+    return True
+
+
+def _geometry_ok(o) -> bool:
+    return _plain_geometry(_outcome_plain(o))
 
 
 # A single trade's R is bounded by its geometry (target/stop
@@ -836,16 +1052,15 @@ MAX_ABS_R = 1e6
 MAX_HOLD_BARS = 1e6
 
 
-def _outcome_key(o):
+def _plain_key(p: dict):
     """Identity of a trade for dedupe: signal bar, entry, exit, R,
     score.  An equal copy (deepcopy) is the same trade listed
     twice; a different R on the same bars is a different outcome."""
-    sig = getattr(o, "signal", None)
-    return (_int_ok(getattr(sig, "index", None)),
-            _int_ok(getattr(o, "entry_index", None)),
-            _int_ok(getattr(o, "exit_index", None)),
-            _fin(getattr(o, "r_net", None)),
-            _fin(getattr(sig, "score", None)))
+    return (p["idx"], p["entry"], p["exit"], p["r"], p["score"])
+
+
+def _outcome_key(o):
+    return _plain_key(_outcome_plain(o))
 
 
 def _measurable(outcomes) -> list[tuple[float, float | None]]:
@@ -858,24 +1073,22 @@ def _measurable(outcomes) -> list[tuple[float, float | None]]:
     drawdown follows trade order, not list order."""
     out = []
     seen: set = set()
-    for o in outcomes or []:
-        key = _outcome_key(o)
+    for o in _plain_outcomes(outcomes):
+        p = _outcome_plain(o)
+        key = _plain_key(p)
         if key in seen or id(o) in seen:
             continue
         seen.add(key)
         seen.add(id(o))
-        r = _fin(getattr(o, "r_net", None))
-        if r is None or abs(r) > MAX_ABS_R or not _geometry_ok(o):
+        r = p["r"]
+        if r is None or abs(r) > MAX_ABS_R or not _plain_geometry(p):
             continue
-        sig = getattr(o, "signal", None)
-        idx = _int_ok(getattr(sig, "index", None)) \
-            if sig is not None else None
-        exit_idx = _int_ok(getattr(o, "exit_index", None))
+        idx, exit_idx = p["idx"], p["exit"]
         if idx is not None and exit_idx is not None:
             hold = float(exit_idx - idx)
             order = (exit_idx, idx)
         else:
-            declared = _fin(getattr(o, "hold_bars", None))
+            declared = p["hold"]
             hold = declared if declared is not None \
                 and 0 <= declared <= MAX_HOLD_BARS else None
             order = (float("inf"), len(out))
@@ -948,21 +1161,19 @@ def build_book(outcomes: list[Outcome], threshold: float) -> list[Outcome]:
         return []
     usable = []
     seen: set = set()
-    for o in outcomes or []:
-        key = _outcome_key(o)
+    for o in _plain_outcomes(outcomes):
+        p = _outcome_plain(o)
+        key = _plain_key(p)
         if key in seen or id(o) in seen:
             continue  # aliased/equal-copy outcome is one trade
         seen.add(key)
         seen.add(id(o))
-        sig = getattr(o, "signal", None)
-        idx = _int_ok(getattr(sig, "index", None))
-        score = _fin(getattr(sig, "score", None))
-        exit_idx = _int_ok(getattr(o, "exit_index", None))
-        r_net = _fin(getattr(o, "r_net", None))
+        idx, score = p["idx"], p["score"]
+        exit_idx, r_net = p["exit"], p["r"]
         if idx is None or idx < 0 or score is None \
                 or exit_idx is None or exit_idx <= idx \
                 or r_net is None or abs(r_net) > MAX_ABS_R \
-                or not _geometry_ok(o):
+                or not _plain_geometry(p):
             continue
         usable.append((idx, score, exit_idx, o))
     book: list[Outcome] = []
@@ -987,12 +1198,16 @@ def _check_run_frame(df, primary_threshold, thresholds=()):
         raise ValueError(
             "backtest frame needs >=2 bars on a sorted, deduplicated "
             "DatetimeIndex")
-    if not isinstance(thresholds, (tuple, list)) \
-            or _fin(primary_threshold) is None or any(
-            _fin(t) is None for t in thresholds):
+    plain_thresholds = _plain_items(thresholds)
+    primary = _fin(primary_threshold)
+    if plain_thresholds is None or primary is None or any(
+            _fin(t) is None for t in plain_thresholds):
         raise ValueError("backtest thresholds must be finite numbers")
+    # Plain, deduplicated thresholds: a lying container/threshold
+    # read once, and 60 beside 60.0 is one book, not two.
+    deduped = tuple(dict.fromkeys(_fin(t) for t in plain_thresholds))
     span_days = (df.index[-1] - df.index[0]).total_seconds() / 86400.0
-    return span_days / 365.25
+    return span_days / 365.25, primary, deduped
 
 
 @dataclass
@@ -1013,7 +1228,8 @@ BANDS = [(35.0, 50.0), (50.0, 60.0), (60.0, 75.0), (75.0, 101.0)]
 def run_backtest(df: pd.DataFrame, primary_threshold: float = 60.0,
                  thresholds: tuple[float, ...] = (50.0, 60.0, 70.0)
                  ) -> BacktestResult:
-    years = _check_run_frame(df, primary_threshold, thresholds)
+    years, primary_threshold, thresholds = _check_run_frame(
+        df, primary_threshold, thresholds)
     reader = MarketReader()
     states = reader.read(df)
     detector = GoldenSwingDetector(
@@ -1035,9 +1251,11 @@ def run_backtest(df: pd.DataFrame, primary_threshold: float = 60.0,
 
     bands: list[dict] = []
     for lo_b, hi_b in BANDS:
-        sub = [o for o in outcomes
-               if _fin(o.signal.score) is not None
-               and lo_b <= o.signal.score < hi_b]
+        sub = []
+        for o in outcomes:
+            score = _fin(o.signal.score)
+            if score is not None and lo_b <= score < hi_b:
+                sub.append(o)
         bands.append({"lo": lo_b, "hi": hi_b, **slice_stats(sub)})
 
     return BacktestResult(
@@ -1048,7 +1266,147 @@ def run_backtest(df: pd.DataFrame, primary_threshold: float = 60.0,
 
 
 # ------------------------------------------------------------------ report
+
+# ------------------------------------------------------ report validation
+# A report is a claim about a measured book: impossible metrics
+# (win% > 100, PF sign disagreeing with avg R, subsets larger
+# than the evaluated signals, injected start/end strings) are
+# forged, never printed (bt7a).  Fields are read once into a
+# plain result copy; rendering only ever sees that copy.
+
+def _plain_dict(x) -> dict | None:
+    if not isinstance(x, dict):
+        return None
+    out = {}
+    for k in dict.__iter__(x):
+        key = _plain_str(k)
+        if key is None:
+            return None
+        out[key] = dict.__getitem__(x, k)
+    return out
+
+
+def _pf_coherent(n: int, win_rate: float, avg_r: float, pf) -> bool:
+    if pf == float("inf"):
+        # All-win, or wins beside exactly-zero-R trades.
+        return n > 0 and win_rate > 0.0 and avg_r > 0
+    pf_f = _fin(pf)
+    if pf_f is None or pf_f < 0:
+        return False
+    if n == 0:
+        return pf_f == 0.0 and win_rate == 0.0 and avg_r == 0.0
+    wins = win_rate * n / 100.0
+    if abs(wins - round(wins)) > 1e-6:
+        return False
+    if win_rate == 100.0:
+        return False  # all-win PF is inf, never finite
+    if win_rate == 0.0:
+        return pf_f == 0.0 and avg_r <= 0
+    # PF above/below 1 is exactly the sign of total R.
+    tol = 1e-9 * max(1.0, abs(avg_r))
+    return ((pf_f > 1.0 and avg_r > tol)
+            or (pf_f < 1.0 and avg_r < -tol)
+            or (pf_f == 1.0 and abs(avg_r) <= tol))
+
+
+def _check_book_dict(b, cap: int, hold_cap: float = MAX_HOLD_BARS) -> dict:
+    plain = _plain_dict(b)
+    keys = {"trades", "win_rate", "pf", "return_pct", "max_dd_pct",
+            "sharpe", "avg_r", "avg_hold"}
+    if plain is None or set(plain) != keys:
+        raise ValueError("backtest report book forged")
+    trades = _int_ok(plain["trades"])
+    vals = {k: _fin(plain[k]) for k in keys - {"trades", "pf"}}
+    if trades is None or not 0 <= trades <= cap \
+            or any(v is None for v in vals.values()) \
+            or not 0.0 <= vals["win_rate"] <= 100.0 \
+            or not -100.0 <= vals["return_pct"] <= 1e15 \
+            or not 0.0 <= vals["max_dd_pct"] <= 100.0 \
+            or abs(vals["avg_r"]) > MAX_ABS_R \
+            or not 0.0 <= vals["avg_hold"] <= hold_cap \
+            or not _pf_coherent(trades, vals["win_rate"],
+                                vals["avg_r"], plain["pf"]):
+        raise ValueError("backtest report book forged")
+    if trades == 0 and any(v != 0.0 for v in vals.values()):
+        raise ValueError("backtest report book forged")
+    if vals["win_rate"] == 100.0 and trades > 0 and (
+            vals["return_pct"] <= 0 or vals["max_dd_pct"] != 0.0):
+        raise ValueError("backtest report book forged")
+    pf = float("inf") if plain["pf"] == float("inf") \
+        else _fin(plain["pf"])
+    return {"trades": trades, **vals, "pf": pf}
+
+
+def _check_slice_dict(sl, cap: int) -> dict:
+    plain = _plain_dict(sl)
+    if plain is None or set(plain) != {"n", "win_rate", "avg_r", "pf"}:
+        raise ValueError("backtest report slice forged")
+    n = _int_ok(plain["n"])
+    win, avg = _fin(plain["win_rate"]), _fin(plain["avg_r"])
+    if n is None or not 0 <= n <= cap or win is None \
+            or not 0.0 <= win <= 100.0 or avg is None \
+            or abs(avg) > MAX_ABS_R \
+            or not _pf_coherent(n, win, avg, plain["pf"]):
+        raise ValueError("backtest report slice forged")
+    pf = float("inf") if plain["pf"] == float("inf") \
+        else _fin(plain["pf"])
+    return {"n": n, "win_rate": win, "avg_r": avg, "pf": pf}
+
+
+def _check_bands(bands, n_signals: int) -> list[dict]:
+    items = _plain_items(bands)
+    if items is None or len(items) != len(BANDS):
+        raise ValueError("backtest report bands forged")
+    out, total = [], 0
+    for band, (lo_b, hi_b) in zip(items, BANDS):
+        plain = _plain_dict(band)
+        if plain is None or set(plain) != {
+                "lo", "hi", "n", "win_rate", "avg_r", "pf"} \
+                or _fin(plain["lo"]) != lo_b \
+                or _fin(plain["hi"]) != hi_b:
+            raise ValueError("backtest report bands forged")
+        checked = _check_slice_dict(
+            {k: plain[k] for k in ("n", "win_rate", "avg_r", "pf")},
+            n_signals)
+        total += checked["n"]
+        out.append({"lo": lo_b, "hi": hi_b, **checked})
+    if total > n_signals:
+        raise ValueError("backtest report bands forged")
+    return out
+
+
+def _check_result_common(r) -> dict:
+    bars = _int_ok(getattr(r, "bars", None))
+    start = _plain_str(getattr(r, "start", None))
+    end = _plain_str(getattr(r, "end", None))
+    years = _fin(getattr(r, "years", None))
+    n_signals = _int_ok(getattr(r, "n_signals", None))
+    primary = _fin(getattr(r, "primary_threshold", None))
+    books_raw = getattr(r, "books", None)
+    if bars is None or bars < 2 or n_signals is None \
+            or not 0 <= n_signals <= bars or years is None \
+            or not 0.0 < years <= 10000.0 or primary is None \
+            or not start or not end \
+            or any(ord(ch) < 32 or ch == "|" for ch in start + end) \
+            or not isinstance(books_raw, dict):
+        raise ValueError("backtest report result forged")
+    books = {}
+    for k in dict.__iter__(books_raw):
+        th = _fin(k)
+        if th is None or th in books:
+            raise ValueError("backtest report result forged")
+        books[th] = _check_book_dict(
+            dict.__getitem__(books_raw, k), n_signals, bars)
+    if primary not in books:
+        raise ValueError("backtest report result forged")
+    return {"bars": bars, "start": start, "end": end, "years": years,
+            "n_signals": n_signals, "books": books,
+            "bands": _check_bands(getattr(r, "bands", None), n_signals),
+            "primary_threshold": primary}
+
+
 def build_report(r: BacktestResult) -> str:
+    r = BacktestResult(**_check_result_common(r))
     p = r.books[r.primary_threshold]
     lines = [
         "# GoldenSwing — Backtest Report (Phase 1)",
@@ -1116,17 +1474,25 @@ def build_report(r: BacktestResult) -> str:
 
 
 def main(argv: list[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(description="GoldenSwing backtest")
-    ap.add_argument("--threshold", type=float, default=60.0)
-    ap.add_argument("--refresh-data", action="store_true")
-    ap.add_argument("--cache", type=str, default=str(DEFAULT_CACHE))
+    ap = argparse.ArgumentParser(description="GoldenSwing backtest",
+                                 allow_abbrev=False)
+    ap.add_argument("--threshold", type=_ascii_float, default=60.0,
+                    action=_NoDupAction)
+    ap.add_argument("--refresh-data", action=_NoDupAction,
+                    nargs=0, const=True, default=False)
+    ap.add_argument("--cache", type=str, default=str(DEFAULT_CACHE),
+                    action=_NoDupAction)
     args = ap.parse_args(argv)
 
     df = load_gold_h1(Path(args.cache), refresh=args.refresh_data)
-    result = run_backtest(df, primary_threshold=args.threshold)
+    try:
+        result = run_backtest(df, primary_threshold=args.threshold)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(2) from exc
     report = build_report(result)
     out = REPO_ROOT / "BACKTEST.md"
-    out.write_text(report, encoding="utf-8")
+    _write_report_file(out, report)
     print(report)
     print(f"\n[written to {out}]")
 
@@ -1165,16 +1531,18 @@ def run_backtest2(df: pd.DataFrame, primary_threshold: float = 60.0,
                   thresholds: tuple[float, ...] = (50.0, 60.0, 70.0),
                   confirm_window: int = 8,
                   exits: ExitConfig | None = None) -> BacktestResult2:
-    years = _check_run_frame(df, primary_threshold, thresholds)
+    years, primary_threshold, thresholds = _check_run_frame(
+        df, primary_threshold, thresholds)
     cw = _int_ok(confirm_window)
     if cw is None or cw < 0:
         raise ValueError("confirm_window must be a non-negative int")
     confirm_window = cw
-    if exits is not None and (not isinstance(exits, ExitConfig)
-                              or not ExitConfig.usable(exits)):
-        raise ValueError(
-            "exits must be a usable ExitConfig (junk exits used to "
-            "silently run zero signals)")
+    if exits is not None:
+        exits = _exits_plain(exits)
+        if exits is None:
+            raise ValueError(
+                "exits must be a usable ExitConfig (junk exits used to "
+                "silently run zero signals)")
     reader = MarketReader()
     states = reader.read(df)
     detector = GoldenSwingDetector(DetectorConfig(
@@ -1198,9 +1566,11 @@ def run_backtest2(df: pd.DataFrame, primary_threshold: float = 60.0,
 
     bands: list[dict] = []
     for lo_b, hi_b in BANDS:
-        sub = [o for o in outcomes
-               if _fin(o.signal.score) is not None
-               and lo_b <= o.signal.score < hi_b]
+        sub = []
+        for o in outcomes:
+            score = _fin(o.signal.score)
+            if score is not None and lo_b <= score < hi_b:
+                sub.append(o)
         st = slice_stats(sub)
         bands.append({"lo": lo_b, "hi": hi_b, **st})
 
@@ -1288,7 +1658,91 @@ def _fmt_slice(name: str, st: dict, p1: dict | None = None) -> str:
     return base
 
 
+def _check_result2(r) -> BacktestResult2:
+    common = _check_result_common(r)
+    n_signals = common["n_signals"]
+    primary_trades = common["books"][
+        common["primary_threshold"]]["trades"]
+    confirm = _int_ok(getattr(r, "confirm_window", None))
+    shadow_raw = _plain_dict(getattr(r, "shadow_slices", None))
+    book_raw = _plain_dict(getattr(r, "book_slices", None))
+    shadow_keys = {"all", "sweep_reversal", "continuation", "long",
+                   "short", "long_sweep", "short_sweep", "long_cont",
+                   "short_cont", "sweep_gte60", "cont_gte60"}
+    if confirm is None or confirm < 0 or shadow_raw is None \
+            or set(shadow_raw) != shadow_keys or book_raw is None \
+            or set(book_raw) != {"sweep_reversal", "continuation",
+                                 "long", "short"}:
+        raise ValueError("backtest report2 result forged")
+    shadow = {k: _check_slice_dict(v, n_signals)
+              for k, v in shadow_raw.items()}
+    book_slices = {k: _check_slice_dict(v, primary_trades)
+                   for k, v in book_raw.items()}
+    if shadow["all"]["n"] != n_signals \
+            or shadow["long"]["n"] + shadow["short"]["n"] \
+            != n_signals \
+            or shadow["sweep_reversal"]["n"] \
+            + shadow["continuation"]["n"] != n_signals \
+            or book_slices["long"]["n"] + book_slices["short"]["n"] \
+            != primary_trades \
+            or book_slices["sweep_reversal"]["n"] \
+            + book_slices["continuation"]["n"] != primary_trades:
+        raise ValueError("backtest report2 slices do not sum")
+    mix_raw = _plain_dict(getattr(r, "exit_mix", None))
+    partial = _fin(getattr(r, "partial_rate", None))
+    wicked = _int_ok(getattr(r, "wicked_survivors", None))
+    if mix_raw is None or not set(mix_raw) <= {
+            "stop", "trail", "timeout", "target"} \
+            or partial is None or not 0.0 <= partial <= 100.0 \
+            or wicked is None or not 0 <= wicked <= primary_trades:
+        raise ValueError("backtest report2 exit behaviour forged")
+    exit_mix = {}
+    for k, v in mix_raw.items():
+        value = _fin(v)
+        if value is None or not 0.0 <= value <= 100.0:
+            raise ValueError("backtest report2 exit behaviour forged")
+        exit_mix[k] = value
+    if sum(exit_mix.values()) > 100.0 + 1e-6 \
+            or (primary_trades == 0
+                and (any(exit_mix.values()) or partial != 0.0)):
+        raise ValueError("backtest report2 exit behaviour forged")
+    lc_raw = _plain_dict(getattr(r, "long_cont", None))
+    if lc_raw is None or set(lc_raw) != {
+            "shadow_all", "shadow_h1", "shadow_h2", "book60_all",
+            "book60_h1", "book60_h2", "book35_all"}:
+        raise ValueError("backtest report2 long_cont forged")
+    long_cont = {
+        "shadow_all": _check_slice_dict(lc_raw["shadow_all"],
+                                        n_signals),
+        "shadow_h1": _check_slice_dict(lc_raw["shadow_h1"], n_signals),
+        "shadow_h2": _check_slice_dict(lc_raw["shadow_h2"], n_signals),
+        "book60_all": _check_book_dict(lc_raw["book60_all"],
+                                       n_signals, common["bars"]),
+        "book60_h1": _check_book_dict(lc_raw["book60_h1"], n_signals,
+                                       common["bars"]),
+        "book60_h2": _check_book_dict(lc_raw["book60_h2"], n_signals,
+                                       common["bars"]),
+        "book35_all": _check_book_dict(lc_raw["book35_all"],
+                                       n_signals, common["bars"]),
+    }
+    if long_cont["shadow_h1"]["n"] + long_cont["shadow_h2"]["n"] \
+            != long_cont["shadow_all"]["n"] \
+            or long_cont["book60_all"]["trades"] \
+            > long_cont["shadow_all"]["n"] \
+            or long_cont["book60_h1"]["trades"] \
+            > long_cont["shadow_h1"]["n"] \
+            or long_cont["book60_h2"]["trades"] \
+            > long_cont["shadow_h2"]["n"]:
+        raise ValueError("backtest report2 long_cont forged")
+    return BacktestResult2(
+        **common, confirm_window=confirm, shadow_slices=shadow,
+        book_slices=book_slices, exit_mix=exit_mix,
+        partial_rate=partial, wicked_survivors=wicked,
+        long_cont=long_cont)
+
+
 def build_report2(r: BacktestResult2) -> str:
+    r = _check_result2(r)
     p = r.books[r.primary_threshold]
     q = P1_BOOK60
     lines = [
@@ -1443,19 +1897,28 @@ def build_report2(r: BacktestResult2) -> str:
 
 
 def main2(argv: list[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(description="GoldenSwing Phase-2 backtest")
-    ap.add_argument("--threshold", type=float, default=60.0)
-    ap.add_argument("--confirm-window", type=int, default=8)
-    ap.add_argument("--refresh-data", action="store_true")
-    ap.add_argument("--cache", type=str, default=str(DEFAULT_CACHE))
+    ap = argparse.ArgumentParser(
+        description="GoldenSwing Phase-2 backtest", allow_abbrev=False)
+    ap.add_argument("--threshold", type=_ascii_float, default=60.0,
+                    action=_NoDupAction)
+    ap.add_argument("--confirm-window", type=_ascii_int, default=8,
+                    action=_NoDupAction)
+    ap.add_argument("--refresh-data", action=_NoDupAction,
+                    nargs=0, const=True, default=False)
+    ap.add_argument("--cache", type=str, default=str(DEFAULT_CACHE),
+                    action=_NoDupAction)
     args = ap.parse_args(argv)
 
     df = load_gold_h1(Path(args.cache), refresh=args.refresh_data)
-    result = run_backtest2(df, primary_threshold=args.threshold,
-                           confirm_window=args.confirm_window)
+    try:
+        result = run_backtest2(df, primary_threshold=args.threshold,
+                               confirm_window=args.confirm_window)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(2) from exc
     report = build_report2(result)
     out = REPO_ROOT / "BACKTEST2.md"
-    out.write_text(report, encoding="utf-8")
+    _write_report_file(out, report)
     print(report)
     print(f"\n[written to {out}]")
 

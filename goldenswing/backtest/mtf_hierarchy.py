@@ -315,6 +315,9 @@ def run_hierarchy_backtest(frames: dict[str, pd.DataFrame], *,
     if not isinstance(frames, dict):
         raise ValueError("frames must be a dict of TF frames")  # noqa: TRY004
     frames = dict(frames)       # plain snapshot of the mapping
+    unknown = [tf for tf in frames if tf not in STACK_TFS]
+    if unknown:
+        raise ValueError(f"unknown timeframe frame {unknown[0]!r}")
     missing = [tf for tf in STACK_TFS if tf not in frames]
     if missing:
         raise ValueError(f"missing frames for TFs {missing}; call "
@@ -339,10 +342,13 @@ def run_hierarchy_backtest(frames: dict[str, pd.DataFrame], *,
     if max_bars is not None and (_int_ok(max_bars) is None
                                  or _int_ok(max_bars) < 1):
         raise ValueError("max_bars must be a positive integer or None")
-    if stamps is not None and (not isinstance(stamps, dict) or any(
-            k not in STACK_TFS or v not in ("open", "close")
-            for k, v in stamps.items())):
-        raise ValueError("stamps must map stack TFs to open/close")
+    if stamps is not None:
+        if not isinstance(stamps, dict):
+            raise ValueError("stamps must map stack TFs to open/close")
+        stamps = dict(stamps)   # plain snapshot, no flipping items
+        if any(k not in STACK_TFS or v not in ("open", "close")
+               for k, v in stamps.items()):
+            raise ValueError("stamps must map stack TFs to open/close")
     for tf in STACK_TFS:
         _check_ohlc(tf, frames[tf])
         if tf != "M5" and not len(frames[tf]):
@@ -641,6 +647,10 @@ def format_report(result: dict) -> str:
              "gate_block_rate", "by_entry_clock", "by_direction")):
         raise ValueError("hierarchy report needs a measured result")
     result = dict(result)
+    if type(result["hierarchy"]) is not str or any(
+            c in result["hierarchy"] for c in "|\n\r") or any(
+            ord(c) < 32 for c in result["hierarchy"]):
+        raise ValueError("hierarchy label would forge report rows")
     counts = result["gate_counts"]
     rates = result["gate_block_rate"]
     if not isinstance(counts, dict) or not isinstance(rates, dict) \
@@ -670,7 +680,10 @@ def format_report(result: dict) -> str:
         # never enables it), NaN economics: forged, not measured.
         raise ValueError("hierarchy report needs a measured result")
     evaluated = result["evaluated_bars"]
-    if any(type(k) is not str or _int_ok(v) is None or v < 0
+    if any(type(k) is not str or not k or any(
+               c in k for c in "|\n\r")
+           or any(ord(c) < 32 for c in k)
+           or _int_ok(v) is None or v < 0
            for k, v in counts.items()) \
             or sum(counts.values()) != evaluated \
             or set(rates) != set(counts) \
@@ -683,6 +696,16 @@ def format_report(result: dict) -> str:
         _check_summary(result[key])
     if "candle_confirmed" in result:
         _check_summary(result["candle_confirmed"])
+    for count_key, summary_key in (
+            ("qm_confirmed_trades", "qm_confirmed"),
+            ("candle_confirmed_trades", "candle_confirmed")):
+        if count_key in result and (
+                _int_ok(result[count_key]) is None
+                or summary_key not in result
+                or result[count_key]
+                != result[summary_key]["total_trades"]):
+            raise ValueError(
+                "hierarchy subset count disagrees with its summary")
     total = result["summary"]["total_trades"]
     if total > evaluated \
             or result["feasible_1unit"]["total_trades"] > total \
@@ -762,7 +785,8 @@ def format_report(result: dict) -> str:
 # --------------------------------------------------------------------- CLI
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(
-        description="GoldenSwing all-timeframe hierarchy backtest")
+        description="GoldenSwing all-timeframe hierarchy backtest",
+        allow_abbrev=False)
     ap.add_argument("--h1", default="data/OANDA_XAU_USD_H1_20241001_20261012.csv",
                     help="H1 CSV (ts,open,high,low,close,volume)")
     ap.add_argument("--m15", default="data/OANDA_XAU_USD_M15_20241001_20261012.csv",

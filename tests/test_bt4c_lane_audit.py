@@ -151,15 +151,33 @@ def test_runners_refuse_mismatched_states_and_families():
 
 
 def test_suite_json_is_strict_json_and_tables_named_refusal():
-    book = {"trades": 3, "win_rate": 100.0, "pf": INF,
-            "return_pct": 5.0, "max_dd_pct": 0.0, "sharpe": NAN,
-            "avg_r": 1.0}
-    vr = ValResult(name="x", n_signals=3, book60=book, book50=dict(book),
-                   shadow60={"avg_r": 1.0, "n": 3},
-                   bands=[{"lo": 35.0, "hi": 50.0, "avg_r": NAN, "n": 0}])
-    suite = SuiteResult(label="l", instrument="i", bars=10, start="a",
-                        end="b", years=NAN, peers_note="",
-                        results={n: vr for n, _ in validation.CONFIGS})
+    # Honest suite (bt7c: forged suites are named refusals in tables
+    # and JSON alike); pf=inf on an all-win book must still export
+    # as strict JSON with no Infinity/NaN tokens.
+    df = _df()
+
+    def book():
+        return {"trades": 3, "win_rate": 100.0, "pf": INF,
+                "return_pct": 5.0, "max_dd_pct": 0.0, "sharpe": 1.0,
+                "avg_r": 1.0, "avg_hold": 5.0}
+
+    def vr(name):
+        return ValResult(
+            name=name, n_signals=20, book60=book(), book50=book(),
+            shadow60={"n": 20, "avg_r": 0.1, "win_rate": 50.0,
+                      "pf": 1.5},
+            bands=[{"lo": lo, "hi": hi, "n": 5, "avg_r": 0.1,
+                    "win_rate": 60.0, "pf": 1.5}
+                   for lo, hi in ((35.0, 50.0), (50.0, 60.0),
+                                  (60.0, 75.0), (75.0, 101.0))],
+            window=_WIN)
+
+    suite = SuiteResult(
+        label="l", instrument="i", bars=len(df),
+        start=str(df.index[0]), end=str(df.index[-1]),
+        years=(df.index[-1] - df.index[0]).total_seconds()
+        / (365.25 * 86400),
+        peers_note="", results={n: vr(n) for n, _ in validation.CONFIGS})
     payload = json.dumps(suite_to_json(suite), allow_nan=False)
     assert "Infinity" not in payload and "NaN" not in payload
     lines = validation._suite_tables(suite)

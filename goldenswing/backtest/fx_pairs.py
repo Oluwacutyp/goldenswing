@@ -77,6 +77,14 @@ def measure_symbol(symbol: str, per_tf: dict) -> dict:
     if type(per_tf) is not dict:
         return {"symbol": symbol,
                 "refused": "per_tf is not a plain dict of frames"}
+    unknown = [tf for tf in per_tf if tf not in METHOD_TFS]
+    if unknown:
+        return {"symbol": symbol, "refused":
+                f"unknown timeframe frame {unknown[0]!r}"}
+    supplied = [per_tf[tf] for tf in METHOD_TFS if tf in per_tf]
+    if len({id(f) for f in supplied}) != len(supplied):
+        return {"symbol": symbol, "refused":
+                "same frame object supplied for multiple TFs"}
     snapshot = {}
     for tf in METHOD_TFS:
         if tf in per_tf:

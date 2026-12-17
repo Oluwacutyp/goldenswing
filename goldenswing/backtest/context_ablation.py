@@ -136,7 +136,9 @@ def build_context_report(results: dict, df: pd.DataFrame,
             results[k] is None for k in need):
         raise ValueError("context report needs phase2/combo_a/"
                          "additions/full_stack results")
-    if len({id(results[k]) for k in need}) != len(need):
+    if len({id(results[k]) for k in need}) != len(need) \
+            or len({id(getattr(results[k], "book60", None))
+                    for k in need}) != len(need):
         raise ValueError("context rows are the same result object "
                          "respelled as every config")
     if any(getattr(results[k], "window", None) != window_key(df)
@@ -224,7 +226,8 @@ def build_context_report(results: dict, df: pd.DataFrame,
 
 
 def main4(argv: list[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(description="GoldenSwing Phase-4 ablation")
+    ap = argparse.ArgumentParser(description="GoldenSwing Phase-4 ablation",
+                                 allow_abbrev=False)
     ap.add_argument("--refresh-data", action="store_true")
     ap.add_argument("--cache", type=str, default=str(DEFAULT_CACHE))
     args = ap.parse_args(argv)

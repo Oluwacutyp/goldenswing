@@ -32,6 +32,32 @@ MIN_RISK_REL = 1e-5
 #: R multiples beyond this are forged rows, never aggregates.
 MAX_R = 1e6
 
+_HOMOGLYPHS = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i",
+    "\u0458": "j", "\u0455": "s", "\u04bb": "h", "\u043c": "m",
+    "\u043d": "h", "\u0442": "t", "\u043a": "k", "\u0432": "b",
+    "\u03bf": "o", "\u03b1": "a", "\u03b5": "e", "\u03c1": "p",
+    "\u03c4": "t", "\u03bd": "v", "\u03ba": "k", "\u03c7": "x",
+})
+
+
+def _norm_playbook(name: str) -> str:
+    """Respelled-identity key: fullwidth/homoglyph/zero-width/
+    combining/case variants of one playbook are one family —
+    ``X`` vs ``Ｘ`` vs ``X\\u200b`` listed twice is one trade,
+    never two samples inflating the family."""
+    import re
+    import unicodedata
+    plain = str.__str__(name)
+    s = unicodedata.normalize("NFKC", plain)
+    s = "".join(c for c in s
+                if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    s = s.translate(_HOMOGLYPHS).casefold()
+    return re.sub(r"[\s_\-./]+", "", s)
+
 
 def _harness_risk(*, fill: float, invalidation: float,
                   direction: int, atr: float) -> float | None:
@@ -239,6 +265,7 @@ def summarize_family(rows) -> dict:
         if not isinstance(r, dict) or id(r) in seen_ids:
             continue
         seen_ids.add(id(r))
+        r = dict(r)         # plain snapshot, no flipping get()
         # Identity is required, exact and consistent: a row with
         # no playbook/signal/entry identity (or a respelled
         # "1" signal, entry not signal+1, exit before entry,
@@ -257,7 +284,7 @@ def summarize_family(rows) -> dict:
                     "target", "stop", "trail", "timeout", "partial") \
                 or risk is None or risk < MIN_RISK_ABS:
             continue
-        key = (playbook.strip().casefold(), sig_idx, entry_idx)
+        key = (_norm_playbook(playbook), sig_idx, entry_idx)
         if key in seen_keys:
             continue
         seen_keys.add(key)

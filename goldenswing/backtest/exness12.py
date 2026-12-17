@@ -77,6 +77,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -85,7 +86,9 @@ import pandas as pd
 
 from ..live.multitf import PRESETS, TimeframeConfig, atr14, check_hard_veto, evaluate_bias, find_swings, get_preset
 from ..live.revival import (VARIANTS as REVIVAL_VARIANTS, body_stop_level, find_breaker, godce_allow, has_bodybreak, has_engulfing, marco_entry, ote_zone, retest_edge_limit)
-from .harness import _dir_ok, _fin, _frame_arrays, _int_ok, _pos
+from .harness import (_NoDupAction, _ascii_float, _dir_ok, _fin,
+                      _frame_arrays, _int_ok, _plain_dict,
+                      _plain_items, _plain_str, _pos, _vocab_key)
 from .mtf12 import TF_MINUTES, _check_tf_frame, _check_tz, _closed_pos, _frame_duration, build_tf_frames, infer_tf, load_ohlc_csv, session_of
 from .real_trader import EMERGENCY_BARS, PATIENCE_BARS, causal_asia_arrays, daily_pools, detect_displacement, detect_sweep, killzone_of, limit_fill_scan
 
@@ -142,13 +145,22 @@ def stop_out_price(entry: float, direction: int, balance_before: float, spread: 
             "stop_out_price needs positive entry/lot, direction +/-1, "
             "non-negative balance and spread")
     room = bal - spread_f * lot_f
-    return float(entry_f - _int_ok(direction) * room / lot_f)
+    out = entry_f - _int_ok(direction) * room / lot_f
+    if not math.isfinite(out):
+        # Denormal lot divided the room into an infinite price.
+        raise ValueError("stop-out price overflow")
+    return float(out)
+
+
+_LEVERAGE_RE = re.compile(
+    r"^[0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?$|^\.[0-9]+$")
 
 
 def parse_leverage(value: str | float) -> float:
     """Parse CLI leverage: 'unlimited' / 'inf' -> inf, else a finite
-    positive float.  Zero/negative/NaN leverage is refused, never
-    passed through to margin math."""
+    float >= 1 in plain ASCII spelling.  Unicode digits,
+    underscores, denormals and sub-1 "leverage" are refused,
+    never passed through to margin math (bt7a)."""
     if isinstance(value, bool):
         raise ValueError(f"unusable leverage {value!r}")
     if isinstance(value, (int, float)):
@@ -174,11 +186,13 @@ def parse_leverage(value: str | float) -> float:
             if len(parts) != 2 or parts[0] != "1":
                 raise ValueError(f"unusable leverage {value!r}")
             text = parts[1]
-        lev = float(text)  # ValueError on junk, as before
+        if not _LEVERAGE_RE.match(text):
+            raise ValueError(f"unusable leverage {value!r}")
+        lev = float(text)
     # "-inf" read as unlimited (margin $0) and "1e400" overflowed
     # to inf: only the named unlimited spellings are unlimited.
-    if not math.isfinite(lev) or lev <= 0:
-        raise ValueError(f"leverage must be positive, got {value!r}")
+    if not math.isfinite(lev) or lev < 1.0:
+        raise ValueError(f"leverage must be >= 1, got {value!r}")
     return lev
 
 
@@ -188,34 +202,56 @@ def leverage_label(leverage: float) -> str:
             and float.__float__(leverage) > 0:
         return "1:Unlimited"
     lev = _pos(leverage)
-    return f"1:{lev:.0f}" if lev is not None else "1:unknown"
+    if lev is None:
+        return "1:unknown"
+    # Truthful label: 0.5 is not 1:0 and 1999.6 is not 1:2000.
+    return f"1:{lev:.0f}" if lev == int(lev) else f"1:{lev:g}"
+
+
+def _trade_plain(t) -> dict | None:
+    """Stored trade fields, read underlying once: a dict subclass
+    whose get() flips signal_index double-counted one trade,
+    and a lying trades list yielded rows it does not store."""
+    plain = _plain_dict(t)
+    return plain
 
 
 def _summarize_dollar(trades: list[dict]) -> dict:
-    if not trades:
-        return {"total_trades": 0, "wins": 0, "win_rate": 0.0, "total_pnl": 0.0,
-                "avg_pnl": 0.0, "avg_win": 0.0, "avg_loss": 0.0,
-                "profit_factor": 0.0, "max_drawdown_dollar": 0.0, "moves_caught": 0}
+    empty = {"total_trades": 0, "wins": 0, "win_rate": 0.0,
+             "total_pnl": 0.0, "avg_pnl": 0.0, "avg_win": 0.0,
+             "avg_loss": 0.0, "profit_factor": 0.0,
+             "max_drawdown_dollar": 0.0, "moves_caught": 0}
+    items = _plain_items(trades)
+    if items is None:
+        try:
+            items = list(trades) if trades is not None else []
+        except TypeError:
+            items = []
+    if not items:
+        return dict(empty)
     # Forged rows are unmeasured: |pnl| beyond any $12-book
     # reality overflowed sums to inf, and the same trade listed
     # twice (object or signal identity) counted twice.
     rows, seen_ids, seen_keys = [], set(), set()
-    for t in trades:
+    for t in items:
         if not isinstance(t, dict) or id(t) in seen_ids:
             continue
         seen_ids.add(id(t))
-        sig_i, ent_i = (_int_ok(t.get("signal_index")),
-                        _int_ok(t.get("entry_index")))
+        plain = _trade_plain(t)
+        if plain is None:
+            continue
+        sig_i, ent_i = (_int_ok(plain.get("signal_index")),
+                        _int_ok(plain.get("entry_index")))
         if sig_i is not None and ent_i is not None:
             if (sig_i, ent_i) in seen_keys:
                 continue
             seen_keys.add((sig_i, ent_i))
-        v = _fin(t.get("pnl_net"))
+        v = _fin(plain.get("pnl_net"))
         if v is not None and abs(v) <= 1e12:
-            rows.append(t)
-    pnls = [_fin(t["pnl_net"]) for t in rows]
+            rows.append((plain, v))
+    pnls = [v for _plain, v in rows]
     if not pnls:
-        return _summarize_dollar([])
+        return dict(empty)
     wins = [p for p in pnls if p > 0]
     losses = [p for p in pnls if p <= 0]
     if losses and math.fsum(losses) != 0:
@@ -238,7 +274,8 @@ def _summarize_dollar(trades: list[dict]) -> dict:
             "avg_loss": float(math.fsum(losses) / len(losses)) if losses else 0.0,
             "profit_factor": float(pf), "max_drawdown_dollar": float(max_dd),
             "moves_caught": int(sum(
-                1 for t in rows if t.get("exit_reason") == "target"))}
+                1 for plain, _v in rows
+                if _plain_str(plain.get("exit_reason")) == "target"))}
 
 
 def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConfig, *,
@@ -275,16 +312,29 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
             raise ValueError(f"{label} must be a bool")  # noqa: TRY004
     if not isinstance(df_by_tf, dict):
         raise ValueError("frames must be a dict of TF frames")  # noqa: TRY004
-    df_by_tf = dict(df_by_tf)   # plain snapshot of the mapping
-    needed = [getattr(preset, a, None)
-              for a in ("bias_tf", "zone_tf", "trigger_tf")]
-    veto_tfs = [getattr(preset, a, None)
+    # Plain underlying snapshot: a lying mapping, or a respelled
+    # duplicate TF key beside the honest one, is forged input.
+    plain_frames = _plain_dict(df_by_tf)
+    if plain_frames is None or any(
+            _vocab_key(k).upper() in TF_MINUTES and k not in TF_MINUTES
+            for k in plain_frames):
+        raise ValueError("frames must be keyed by exact timeframe names")
+    df_by_tf = plain_frames
+    # Preset fields read ONCE: a flipping trigger_tf property
+    # relabelled the bias frame as the trigger tape (bt7a).
+    bias_tf = _plain_str(getattr(preset, "bias_tf", None))
+    zone_tf = _plain_str(getattr(preset, "zone_tf", None))
+    trigger_tf = _plain_str(getattr(preset, "trigger_tf", None))
+    veto_raw = [getattr(preset, a, None)
                 for a in ("veto_tf", "veto_tf2")]
+    veto_tfs = [_plain_str(v) if v is not None else None
+                for v in veto_raw]
+    swing_n = _int_ok(getattr(preset, "swing_n", None))
+    needed = [bias_tf, zone_tf, trigger_tf]
     if any(tf not in TF_MINUTES for tf in needed) \
             or any(tf is not None and tf not in TF_MINUTES
                    for tf in veto_tfs) \
-            or _int_ok(getattr(preset, "swing_n", None)) is None \
-            or preset.swing_n < 1:
+            or swing_n is None or swing_n < 1:
         raise ValueError("preset names an unknown timeframe/swing_n")
     missing = [tf for tf in needed if tf not in df_by_tf]
     if missing:
@@ -294,18 +344,18 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
     # bar, traded as HTF context — future/mislabelled clocks.
     for tf in dict.fromkeys(needed):
         _check_tf_frame(tf, df_by_tf[tf])
-    trigger = df_by_tf[preset.trigger_tf].sort_index()
-    zone = df_by_tf[preset.zone_tf].sort_index()
-    bias_df = df_by_tf[preset.bias_tf].sort_index()
+    trigger = df_by_tf[trigger_tf].sort_index()
+    zone = df_by_tf[zone_tf].sort_index()
+    bias_df = df_by_tf[bias_tf].sort_index()
     veto_dfs: dict[str, pd.DataFrame] = {}
     for vtf in veto_tfs:
         if vtf and vtf in df_by_tf:
             _check_tf_frame(vtf, df_by_tf[vtf])
             veto_dfs[vtf] = df_by_tf[vtf].sort_index()
-    _check_tz({preset.trigger_tf: trigger, preset.zone_tf: zone,
-               preset.bias_tf: bias_df, **veto_dfs})
+    _check_tz({trigger_tf: trigger, zone_tf: zone,
+               bias_tf: bias_df, **veto_dfs})
     # Veto without a (judgeable) frame is OFF, never labelled ON.
-    veto_min = max(15, 2 * preset.swing_n + 5)
+    veto_min = max(15, 2 * swing_n + 5)
     veto_available = any(tf is not None for tf in veto_tfs) and all(
         tf is None or (tf in veto_dfs
                        and len(veto_dfs[tf]) >= veto_min)
@@ -322,16 +372,24 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
     if leverage is None:
         leverage = float("inf")   # documented unlimited; the
         # result/trade float(leverage) used to crash on None
-    lev_ok = (isinstance(leverage, float)
-              and math.isinf(leverage) and leverage > 0) \
-        or _pos(leverage) is not None
+    elif isinstance(leverage, float) \
+            and math.isinf(float.__float__(leverage)) \
+            and float.__float__(leverage) > 0:
+        leverage = float("inf")
+    else:
+        leverage = _pos(leverage)
     if bal is None or spread_f is None or spread_f < 0 \
             or comm_f is None or comm_f < 0 or slip_f is None \
-            or slip_f < 0 or lot_f is None or not lev_ok \
+            or slip_f < 0 or lot_f is None or leverage is None \
             or not isinstance(trigger.index, pd.DatetimeIndex):
         raise ValueError(
             "start_balance/lot_oz positive, costs finite non-negative, "
             "leverage positive or unlimited, trigger on a datetime clock")
+    # Plain numeric locals from here on: the original arguments
+    # are never re-read inside the walk.
+    start_balance = bal
+    spread_per_oz, commission_per_trade = spread_f, comm_f
+    slippage_per_oz, lot_oz = slip_f, lot_f
     pools_by_date = daily_pools(trigger)
     # CAUSAL Asia pools: daily_pools() computes Asia high/low from the FULL
     # day, including bars after t (lookahead). For Exness we must use only
@@ -344,7 +402,7 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
     times = trigger.index
     asia_high_causal, asia_low_causal = causal_asia_arrays(trigger)
     trig_dur = _frame_duration(trigger) or pd.Timedelta(
-        minutes=TF_MINUTES.get(preset.trigger_tf, 60.0))
+        minutes=TF_MINUTES.get(trigger_tf, 60.0))
     zone_dur, bias_dur = _frame_duration(zone), _frame_duration(bias_df)
     veto_durs = {vtf: _frame_duration(vdf)
                  for vtf, vdf in veto_dfs.items()}
@@ -361,7 +419,7 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
     evaluated = 0
     blowups = 0
     cannot_open = False
-    emergency = EMERGENCY_BARS.get(preset.trigger_tf, 120)
+    emergency = EMERGENCY_BARS.get(trigger_tf, 120)
     i = 30
     while i <= n - 2:
         t = times[i]
@@ -378,7 +436,7 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
         # logic) into blocked_trades.  It never touches balance,
         # equity_curve, or blowups, and the main loop advances i+1.
         shadow_blocked = False
-        bias = evaluate_bias(bias_win, swing_n=preset.swing_n)
+        bias = evaluate_bias(bias_win, swing_n=swing_n)
         if bias == 0:
             rejects["bias_flat"] += 1
             i += 1
@@ -393,7 +451,7 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
                 vpos = _closed_pos(vdf, decision, veto_durs.get(vtf))
                 vwin = vdf.iloc[max(0, vpos - WINDOW):vpos]
                 if check_hard_veto(vwin, bias,
-                                   swing_n=preset.swing_n)["vetoed"]:
+                                   swing_n=swing_n)["vetoed"]:
                     vetoed = True
                     break
             if vetoed:
@@ -407,7 +465,7 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
             rejects["no_atr"] += 1
             i += 1
             continue
-        th, tl = find_swings(trig_win["high"].to_numpy(), trig_win["low"].to_numpy(), preset.swing_n)
+        th, tl = find_swings(trig_win["high"].to_numpy(), trig_win["low"].to_numpy(), swing_n)
         pool_vals: list[float] = []
         if direction == 1:
             pool_vals += [p for _, p in tl[-3:]]
@@ -566,7 +624,7 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
                         _vwin = _vdf.iloc[max(0, _vpos - WINDOW):_vpos]
                         if check_hard_veto(
                                 _vwin, int(brk["direction"]),
-                                swing_n=preset.swing_n)["vetoed"]:
+                                swing_n=swing_n)["vetoed"]:
                             _brk_vetoed = True
                             break
                     if _brk_vetoed:
@@ -701,14 +759,14 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
                 cands.append(dp["pdh"])
             if asia_high_causal[i] is not None:
                 cands.append(asia_high_causal[i])
-            zh, _ = find_swings(zone_win["high"].to_numpy(), zone_win["low"].to_numpy(), preset.swing_n)
+            zh, _ = find_swings(zone_win["high"].to_numpy(), zone_win["low"].to_numpy(), swing_n)
             cands += [p for _, p in zh if p > entry]
         else:
             if dp.get("pdl") is not None:
                 cands.append(dp["pdl"])
             if asia_low_causal[i] is not None:
                 cands.append(asia_low_causal[i])
-            _, zl = find_swings(zone_win["high"].to_numpy(), zone_win["low"].to_numpy(), preset.swing_n)
+            _, zl = find_swings(zone_win["high"].to_numpy(), zone_win["low"].to_numpy(), swing_n)
             cands += [p for _, p in zl if p < entry]
         target = None
         target_pool = None
@@ -908,7 +966,7 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
         "short": _summarize_dollar([t for t in blocked_trades if t["direction"] == -1]),
     }
     return {
-        "preset": {"bias_tf": preset.bias_tf, "zone_tf": preset.zone_tf, "trigger_tf": preset.trigger_tf, "swing_n": preset.swing_n},
+        "preset": {"bias_tf": bias_tf, "zone_tf": zone_tf, "trigger_tf": trigger_tf, "swing_n": swing_n},
         "engine": "exness12_timing_v1",
         "variant": variant,
         "godce_filter": bool(godce_filter),
@@ -941,46 +999,174 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
     }
 
 
-def _check_dollar_summary(s) -> None:
-    """A dollar summary slice that can be printed honestly."""
-    if not isinstance(s, dict):
-        raise ValueError("exness report summary forged")  # noqa: TRY004
-    n = _int_ok(s.get("total_trades"))
-    wins = _int_ok(s.get("wins"))
-    if n is None or n < 0 or wins is None or not 0 <= wins <= n \
-            or any(_fin(s.get(k)) is None for k in
-                   ("win_rate", "total_pnl", "avg_pnl", "avg_win",
-                    "avg_loss", "max_drawdown_dollar")) \
-            or _int_ok(s.get("moves_caught")) is None \
-            or not 0 <= s["moves_caught"] <= n \
-            or not 0.0 <= s["win_rate"] <= 100.0 \
-            or s["max_drawdown_dollar"] < 0 \
-            or (n and (abs(s["avg_pnl"] - s["total_pnl"] / n) > 1e-6
-                       or abs(s["win_rate"]
-                              - 100.0 * wins / n) > 1e-6)) \
-            or (not n and s["total_pnl"] != 0):
+def _check_dollar_summary(s) -> dict:
+    """A dollar summary slice that can be printed honestly,
+    returned as a plain dict read once from stored values.
+    PF sign must agree with total PnL, avg_win/avg_loss signs
+    with the win/loss counts, and the averages must recompose
+    the total (bt7a)."""
+    plain = _plain_dict(s)
+    keys = {"total_trades", "wins", "win_rate", "total_pnl",
+            "avg_pnl", "avg_win", "avg_loss", "profit_factor",
+            "max_drawdown_dollar", "moves_caught"}
+    if plain is None or set(plain) != keys:
         raise ValueError("exness report summary forged")
-    pf = s.get("profit_factor")
-    if (_fin(pf) is None and pf != float("inf")) \
-            or (_fin(pf) is not None and pf < 0) \
-            or (pf == float("inf") and wins != n):
-        raise ValueError("exness report summary pf forged")
+    n = _int_ok(plain["total_trades"])
+    wins = _int_ok(plain["wins"])
+    moves = _int_ok(plain["moves_caught"])
+    vals = {k: _fin(plain[k]) for k in keys
+            - {"total_trades", "wins", "moves_caught",
+               "profit_factor"}}
+    pf_raw = plain["profit_factor"]
+    pf = float("inf") if pf_raw == float("inf") else _fin(pf_raw)
+    if n is None or n < 0 or wins is None or not 0 <= wins <= n \
+            or moves is None or not 0 <= moves <= n \
+            or any(v is None for v in vals.values()) \
+            or pf is None or pf < 0 \
+            or not 0.0 <= vals["win_rate"] <= 100.0 \
+            or vals["max_drawdown_dollar"] < 0:
+        raise ValueError("exness report summary forged")
+    losses = n - wins
+    tol = 1e-6 * max(1.0, abs(vals["total_pnl"]))
+    if n == 0:
+        if wins or moves or pf != 0.0 \
+                or any(v != 0.0 for v in vals.values()):
+            raise ValueError("exness report summary forged")
+    else:
+        if abs(vals["avg_pnl"] - vals["total_pnl"] / n) > tol \
+                or abs(vals["win_rate"]
+                       - 100.0 * wins / n) > 1e-6 \
+                or abs(wins * vals["avg_win"]
+                       + losses * vals["avg_loss"]
+                       - vals["total_pnl"]) > tol \
+                or (wins > 0 and vals["avg_win"] <= 0) \
+                or (wins == 0 and vals["avg_win"] != 0.0) \
+                or (losses > 0 and vals["avg_loss"] > 0) \
+                or (losses == 0 and vals["avg_loss"] != 0.0):
+            raise ValueError("exness report summary forged")
+        # PF above/below 1 is exactly the sign of total PnL;
+        # inf is all-win (or wins beside zero-PnL trades).
+        total = vals["total_pnl"]
+        if pf == float("inf"):
+            coherent = wins > 0 and total > 0
+        elif wins == 0:
+            coherent = pf == 0.0 and total <= 0
+        elif losses and vals["avg_loss"] < 0:
+            expect = (wins * vals["avg_win"]
+                      / abs(losses * vals["avg_loss"]))
+            coherent = abs(pf - expect) <= 1e-6 * max(1.0, expect)
+        else:
+            coherent = False
+        if not coherent:
+            raise ValueError("exness report summary pf forged")
+    return {"total_trades": n, "wins": wins, "moves_caught": moves,
+            **vals, "profit_factor": pf}
 
 
 def _row_dollar(label: str, s: dict) -> str:
     if type(label) is not str or "|" in label or "\n" in label:
         raise ValueError("exness report row would forge rows")
-    _check_dollar_summary(s)
+    s = _check_dollar_summary(s)
     pf = "inf" if math.isinf(s["profit_factor"]) else f"{s['profit_factor']:.2f}"
     return (f"| {label} | {s['total_trades']} | {s['win_rate']:.1f} | "
             f"${s['total_pnl']:+.2f} | ${s['avg_pnl']:+.2f} | "
             f"${s['max_drawdown_dollar']:.2f} | {pf} | {s['moves_caught']} |")
 
 
+
+def _check_trade_rows(rows_raw, result: dict) -> list[dict]:
+    """Trade rows whose PnL/balance geometry recomposes: a
+    summary without trades, or PnL that exit geometry never
+    printed, is a forged book (bt7a)."""
+    items = _plain_items(rows_raw)
+    if items is None:
+        raise ValueError("exness report trades forged")
+    lot = _fin(result["lot_oz"])
+    spread = _fin(result["spread_per_oz"])
+    comm = _fin(result["commission_per_trade"])
+    slip = _fin(result["slippage_per_oz"])
+    rows = []
+    for raw in items:
+        t = _plain_dict(raw)
+        if t is None:
+            raise ValueError("exness report trades forged")
+        sig_i = _int_ok(t.get("signal_index"))
+        ent_i = _int_ok(t.get("entry_index"))
+        exit_i = _int_ok(t.get("exit_index"))
+        direction = _int_ok(t.get("direction"))
+        entry, stop, target = (_pos(t.get("entry")),
+                               _pos(t.get("stop")),
+                               _pos(t.get("target")))
+        exit_price = _fin(t.get("exit_price"))
+        pnl = _fin(t.get("pnl_net"))
+        bal_before = _fin(t.get("balance_before"))
+        bal_after = _fin(t.get("balance_after"))
+        reason = _plain_str(t.get("exit_reason"))
+        if sig_i is None or ent_i is None or exit_i is None \
+                or not 0 <= sig_i < ent_i <= exit_i \
+                or direction not in (1, -1) \
+                or entry is None or stop is None or target is None \
+                or exit_price is None or pnl is None \
+                or abs(pnl) > 1e12 or bal_before is None \
+                or bal_after is None or bal_before < 0 \
+                or bal_after < 0 or reason not in (
+                    "stop_out_blowup", "stop", "target",
+                    "structure_break", "timeout") \
+                or _plain_str(t.get("killzone")) not in (
+                    "Asia", "London KZ", "NY KZ", "Off-KZ") \
+                or _plain_str(t.get("session")) not in (
+                    "Asia", "London", "Overlap", "NY") \
+                or not isinstance(t.get("is_blowup"), bool) \
+                or (direction == 1 and not stop < entry < target) \
+                or (direction == -1
+                    and not target < entry < stop):
+            raise ValueError("exness report trades forged")
+        tol = 1e-6 * max(1.0, abs(pnl), abs(bal_before))
+        if t["is_blowup"]:
+            if reason != "stop_out_blowup" or bal_after != 0.0 \
+                    or abs(pnl + bal_before) > tol:
+                raise ValueError("exness report trades forged")
+        else:
+            expect = (direction * (exit_price - entry) * lot
+                      - spread * lot - comm - slip * lot)
+            if abs(pnl - expect) > tol \
+                    or abs(bal_after - (bal_before + pnl)) > tol:
+                raise ValueError("exness report trades forged")
+        rows.append({**t, "signal_index": sig_i,
+                     "entry_index": ent_i, "exit_index": exit_i,
+                     "direction": direction, "entry": entry,
+                     "stop": stop, "target": target,
+                     "exit_price": exit_price, "pnl_net": pnl,
+                     "balance_before": bal_before,
+                     "balance_after": bal_after,
+                     "exit_reason": reason,
+                     "killzone": _plain_str(t.get("killzone")),
+                     "session": _plain_str(t.get("session"))})
+    return rows
+
+
+def _summary_matches(summary: dict, rows: list[dict]) -> bool:
+    recomputed = _summarize_dollar(rows)
+    if (summary["total_trades"] != recomputed["total_trades"]
+            or summary["wins"] != recomputed["wins"]
+            or summary["moves_caught"]
+            != recomputed["moves_caught"]):
+        return False
+    for k in ("win_rate", "total_pnl", "avg_pnl", "avg_win",
+              "avg_loss", "max_drawdown_dollar"):
+        if abs(summary[k] - recomputed[k]) > 1e-6 * max(
+                1.0, abs(recomputed[k])):
+            return False
+    pf, expect = summary["profit_factor"], recomputed["profit_factor"]
+    return (pf == expect if math.isinf(expect)
+            else abs(pf - expect) <= 1e-6 * max(1.0, expect))
+
+
 def format_report(result: dict) -> str:
-    if not isinstance(result, dict):
-        raise ValueError("exness report needs a measured result")  # noqa: TRY004
-    result = dict(result)
+    plain_result = _plain_dict(result)
+    if plain_result is None:
+        raise ValueError("exness report needs a measured result")
+    result = plain_result
     need = ("preset", "engine", "variant", "godce_filter",
             "start_balance", "final_balance", "growth_multiple",
             "peak_balance", "max_drawdown_dollar", "leverage",
@@ -990,14 +1176,22 @@ def format_report(result: dict) -> str:
             "veto_available", "blocked_summary",
             "blocked_by_direction", "blocked_blowups", "summary",
             "blowups", "cannot_open", "by_killzone", "by_session",
-            "by_direction")
+            "by_direction", "trades", "blocked_trades",
+            "equity_curve", "veto_blocked_by_direction")
+    preset_plain = _plain_dict(result.get("preset"))
+    rejects_plain = _plain_dict(result.get("rejects"))
+    if preset_plain is not None:
+        result["preset"] = preset_plain
+    if rejects_plain is not None:
+        result["rejects"] = rejects_plain
     if any(k not in result for k in need) \
-            or not isinstance(result["preset"], dict) \
-            or any(result["preset"].get(k) not in TF_MINUTES
+            or preset_plain is None or rejects_plain is None \
+            or any(_plain_str(result["preset"].get(k))
+                   not in TF_MINUTES
                    for k in ("bias_tf", "zone_tf", "trigger_tf")) \
             or _int_ok(result["preset"].get("swing_n")) is None \
             or result["preset"]["swing_n"] < 1 \
-            or result["variant"] not in REVIVAL_VARIANTS \
+            or _plain_str(result["variant"]) not in REVIVAL_VARIANTS \
             or not isinstance(result["godce_filter"], bool) \
             or not isinstance(result["veto_enabled"], bool) \
             or not isinstance(result["veto_available"], bool) \
@@ -1026,29 +1220,35 @@ def format_report(result: dict) -> str:
                        1.0, result["growth_multiple"]) \
             or (result["veto_enabled"]
                 and not result["veto_available"]) \
-            or not isinstance(result["rejects"], dict) \
-            or any(type(k) is not str or _int_ok(v) is None or v < 0
-                   for k, v in result["rejects"].items()):
+            or any(_int_ok(v) is None or v < 0
+                   for v in result["rejects"].values()):
         # evaluated==0 as a result, absent veto read as ON, NaN
         # balance / forged growth: unmeasured, never printed.
         raise ValueError("exness report needs a measured result")
+    engine = _plain_str(result.get("engine"))
+    if not engine or any(ord(ch) < 32 or ch == "|" for ch in engine):
+        raise ValueError("exness report engine forged")
+    result["engine"] = engine
     lev0 = result["leverage"]
-    if not ((isinstance(lev0, float) and math.isinf(lev0)
-             and lev0 > 0) or _pos(lev0) is not None):
+    if not ((isinstance(lev0, float)
+             and math.isinf(float.__float__(lev0))
+             and float.__float__(lev0) > 0)
+            or _pos(lev0) is not None):
         raise ValueError("exness report leverage forged")
-    _check_dollar_summary(result["summary"])
-    _check_dollar_summary(result["blocked_summary"])
+    result["summary"] = _check_dollar_summary(result["summary"])
+    result["blocked_summary"] = _check_dollar_summary(
+        result["blocked_summary"])
     for group, keys in (("by_direction", ("long", "short")),
                         ("by_killzone", ("Asia", "London KZ",
                                          "NY KZ", "Off-KZ")),
                         ("by_session", ("Asia", "London",
                                         "Overlap", "NY")),
                         ("blocked_by_direction", ("long", "short"))):
-        sub = result[group]
-        if not isinstance(sub, dict) or set(sub) != set(keys):
+        sub = _plain_dict(result[group])
+        if sub is None or set(sub) != set(keys):
             raise ValueError(f"exness report missing {group}")
-        for k in keys:
-            _check_dollar_summary(sub[k])
+        result[group] = {k: _check_dollar_summary(sub[k])
+                         for k in keys}
     total = result["summary"]["total_trades"]
     if total > result["evaluated_bars"] \
             or sum(result["by_direction"][k]["total_trades"]
@@ -1060,6 +1260,99 @@ def format_report(result: dict) -> str:
                    for k in ("Asia", "London", "Overlap",
                              "NY")) != total:
         raise ValueError("exness report slices do not sum to the book")
+
+    # The book must recompose from its trades: summaries, slices,
+    # blocked counterfactuals, balance chain and equity curve.
+    result["variant"] = _plain_str(result["variant"])
+    for k in ("start_balance", "final_balance", "growth_multiple",
+              "peak_balance", "max_drawdown_dollar", "lot_oz",
+              "spread_per_oz", "commission_per_trade",
+              "slippage_per_oz"):
+        result[k] = _fin(result[k])
+    for k in ("n_trigger_bars", "evaluated_bars", "veto_blocked",
+              "blocked_blowups", "blowups"):
+        result[k] = _int_ok(result[k])
+    result["leverage"] = float("inf") if (
+        isinstance(lev0, float)
+        and math.isinf(float.__float__(lev0))) else _pos(lev0)
+    result["rejects"] = {k: _int_ok(v)
+                         for k, v in result["rejects"].items()}
+    for k in ("bias_tf", "zone_tf", "trigger_tf"):
+        result["preset"][k] = _plain_str(result["preset"][k])
+    result["preset"]["swing_n"] = _int_ok(
+        result["preset"]["swing_n"])
+    trades = _check_trade_rows(result["trades"], result)
+    blocked = _check_trade_rows(result["blocked_trades"], result)
+    result["trades"], result["blocked_trades"] = trades, blocked
+    blocked_total = result["blocked_summary"]["total_trades"]
+    veto_by_dir = _plain_dict(result["veto_blocked_by_direction"])
+    equity_items = _plain_items(result["equity_curve"])
+    equity = [_fin(v) for v in equity_items] \
+        if equity_items is not None else None
+    if not _summary_matches(result["summary"], trades) \
+            or not _summary_matches(result["blocked_summary"],
+                                    blocked) \
+            or blocked_total > result["veto_blocked"] \
+            or sum(result["blocked_by_direction"][k]["total_trades"]
+                   for k in ("long", "short")) != blocked_total \
+            or result["blocked_blowups"] != sum(
+                1 for t in blocked if t["is_blowup"]) \
+            or result["blowups"] != sum(
+                1 for t in trades if t["is_blowup"]) \
+            or veto_by_dir is None \
+            or not set(veto_by_dir) <= {"long", "short"} \
+            or any(_int_ok(v) is None or v < 0
+                   for v in veto_by_dir.values()) \
+            or sum(veto_by_dir.values()) != result["veto_blocked"] \
+            or equity is None or len(equity) != len(trades) + 1 \
+            or any(v is None or v < 0 for v in equity):
+        raise ValueError("exness report book does not recompose")
+    result["veto_blocked_by_direction"] = {
+        k: _int_ok(v) for k, v in veto_by_dir.items()}
+    result["equity_curve"] = equity
+    for group, field, keys in (
+            ("by_direction", "direction", (1, -1)),
+            ("by_killzone", "killzone",
+             ("Asia", "London KZ", "NY KZ", "Off-KZ")),
+            ("by_session", "session",
+             ("Asia", "London", "Overlap", "NY"))):
+        names = ("long", "short") if field == "direction" else keys
+        for name, key in zip(names, keys):
+            if not _summary_matches(
+                    result[group][name],
+                    [t for t in trades if t[field] == key]):
+                raise ValueError(
+                    "exness report book does not recompose")
+    for name, key in (("long", 1), ("short", -1)):
+        if not _summary_matches(
+                result["blocked_by_direction"][name],
+                [t for t in blocked if t["direction"] == key]):
+            raise ValueError("exness report book does not recompose")
+    tol = 1e-6 * max(1.0, result["start_balance"],
+                     result["peak_balance"])
+    if abs(equity[0] - result["start_balance"]) > tol \
+            or abs(equity[-1] - result["final_balance"]) > tol \
+            or abs(max(equity) - result["peak_balance"]) > tol:
+        raise ValueError("exness report equity forged")
+    peak_c, dd_c = equity[0], 0.0
+    for value in equity:
+        peak_c = max(peak_c, value)
+        dd_c = max(dd_c, peak_c - value)
+    if abs(dd_c - result["max_drawdown_dollar"]) > tol:
+        raise ValueError("exness report equity forged")
+    for i, trade in enumerate(trades):
+        expect_before = result["start_balance"] if i == 0 else (
+            trades[i - 1]["balance_after"]
+            if not trades[i - 1]["is_blowup"]
+            else result["start_balance"])
+        expect_equity = trade["balance_after"] \
+            if not trade["is_blowup"] else equity[i + 1]
+        if abs(trade["balance_before"] - expect_before) > tol \
+                or (trade["is_blowup"]
+                    and equity[i + 1] not in (
+                        0.0, result["start_balance"])) \
+                or abs(equity[i + 1] - expect_equity) > tol:
+            raise ValueError("exness report balance chain forged")
     p = result["preset"]
     lev = result["leverage"]
     lev_label = leverage_label(lev) if not (isinstance(lev, float) and math.isinf(lev)) else "1:Unlimited"
@@ -1142,20 +1435,41 @@ def format_report(result: dict) -> str:
 
 
 def main(argv: list[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(description="GoldenSwing Exness $12 timing backtest")
-    ap.add_argument("--csv", required=True, help="base OHLC CSV (ts,open,high,low,close,volume)")
-    ap.add_argument("--preset", default="swing", choices=sorted(PRESETS))
-    ap.add_argument("--balance", type=float, default=START_BALANCE_12)
-    ap.add_argument("--leverage", default="2000", help="e.g. 2000, 1:2000, 2, unlimited")
-    ap.add_argument("--lot-oz", type=float, default=LOT_OZ, help="1.0 = 0.01 lot, 2.0 = 0.02 lot, 5.0 = 0.05 lot")
-    ap.add_argument("--spread", type=float, default=SPREAD_PER_OZ)
-    ap.add_argument("--slippage", type=float, default=0.0)
-    ap.add_argument("--reset-on-blowup", action="store_true", help="reset to $12 after blow-up to estimate blow-up rate")
-    ap.add_argument("--no-veto", action="store_true", help="disable the hard veto (before/after comparison)")
-    ap.add_argument("--variant", default="base", choices=list(REVIVAL_VARIANTS), help="revived strategy variant (default base)")
-    ap.add_argument("--godce-filter", action="store_true", help="enable GODCE regime filter (filter only, never an entry)")
+    ap = argparse.ArgumentParser(
+        description="GoldenSwing Exness $12 timing backtest",
+        allow_abbrev=False)
+    ap.add_argument("--csv", required=True, action=_NoDupAction,
+                    help="base OHLC CSV (ts,open,high,low,close,volume)")
+    ap.add_argument("--preset", default="swing",
+                    choices=sorted(PRESETS), action=_NoDupAction)
+    ap.add_argument("--balance", type=_ascii_float,
+                    default=START_BALANCE_12, action=_NoDupAction)
+    ap.add_argument("--leverage", default="2000",
+                    action=_NoDupAction,
+                    help="e.g. 2000, 1:2000, 2, unlimited")
+    ap.add_argument("--lot-oz", type=_ascii_float, default=LOT_OZ,
+                    action=_NoDupAction,
+                    help="1.0 = 0.01 lot, 2.0 = 0.02 lot, 5.0 = 0.05 lot")
+    ap.add_argument("--spread", type=_ascii_float,
+                    default=SPREAD_PER_OZ, action=_NoDupAction)
+    ap.add_argument("--slippage", type=_ascii_float, default=0.0,
+                    action=_NoDupAction)
+    ap.add_argument("--reset-on-blowup", action=_NoDupAction, nargs=0,
+                    const=True, default=False,
+                    help="reset to $12 after blow-up to estimate blow-up rate")
+    ap.add_argument("--no-veto", action=_NoDupAction, nargs=0,
+                    const=True, default=False,
+                    help="disable the hard veto (before/after comparison)")
+    ap.add_argument("--variant", default="base",
+                    choices=list(REVIVAL_VARIANTS),
+                    action=_NoDupAction,
+                    help="revived strategy variant (default base)")
+    ap.add_argument("--godce-filter", action=_NoDupAction, nargs=0,
+                    const=True, default=False,
+                    help="enable GODCE regime filter (filter only, never an entry)")
     for tf in ("d1", "h4", "m15", "m5", "m1"):
-        ap.add_argument(f"--{tf}", default=None)
+        ap.add_argument(f"--{tf}", default=None,
+                        action=_NoDupAction)
     args = ap.parse_args(argv)
     leverage = parse_leverage(args.leverage)
     preset = get_preset(args.preset)
