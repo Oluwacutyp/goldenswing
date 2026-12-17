@@ -142,6 +142,20 @@ def _norm(df):
         if "time" in df.columns:
             if list(df.columns).count("time") != 1:
                 return None
+            if pd.api.types.is_datetime64_any_dtype(df["time"]) \
+                    and type(df.index) is pd.RangeIndex \
+                    and df.index.start == 0 and df.index.step == 1 \
+                    and len(df.index) == len(df):
+                # perf16: already-normalized frame (the live
+                # threaded shape) — copy only, no DatetimeIndex
+                # rebuild / __setitem__ / reset_index round-trip.
+                # Clock validation below is identical (asi8).
+                asi8 = df["time"].array.asi8
+                if len(asi8) and (
+                        (asi8 == np.iinfo(np.int64).min).any()
+                        or (np.diff(asi8) <= 0).any()):
+                    return None
+                return df.copy()
             times = pd.DatetimeIndex(
                 pd.to_datetime(df["time"], utc=True)) \
                 if not pd.api.types.is_datetime64_any_dtype(
@@ -1202,8 +1216,7 @@ class _HierarchyBase(Playbook):
             return []
         # Mixed naive/aware clocks cannot be ordered against
         # each other honestly: refuse, never guess an offset.
-        aware = {getattr(pd.DatetimeIndex(df["time"]), "tz",
-                         None) is not None
+        aware = {getattr(df["time"].dtype, "tz", None) is not None
                  for df in need.values() if df is not None}
         if len(aware) > 1:
             self.last_error = "mixed naive/aware frame clocks"

@@ -164,6 +164,8 @@ _ABS_PRICE_MIN = 1e-12
 def _price_fin(v):
     """Finite price inside the absolute guard, else None — a
     1e308 pool/range/level is unit corruption, not a level."""
+    if type(v) is float:  # perf16 inline of _fin's fast path
+        return v if _ABS_PRICE_MIN <= v <= _ABS_PRICE_MAX else None
     fv = _fin(v)
     if fv is None or not _ABS_PRICE_MIN <= fv <= _ABS_PRICE_MAX:
         return None
@@ -218,6 +220,47 @@ def _latest_active(items, n, t=None, kind=None):
     n = min(n, 1000)
     out = []
     for it in reversed(_items(items)):
+        # perf16 exact-plain fast path: the read path's own
+        # objects, validated inline with the identical bounds;
+        # any non-exact field falls through to the full
+        # canonicalization below (junk verdicts unchanged).
+        if type(it) is FairValueGap or type(it) is OrderBlock:
+            top, bottom = it.top, it.bottom
+            direction, created = it.direction, it.created_at
+            if type(top) is float and type(bottom) is float \
+                    and type(direction) is int \
+                    and type(created) is int:
+                if it.mitigated_at is not None \
+                        or direction not in (1, -1) \
+                        or not _ABS_PRICE_MIN <= top <= _ABS_PRICE_MAX \
+                        or not _ABS_PRICE_MIN <= bottom \
+                        <= _ABS_PRICE_MAX \
+                        or created < 0 \
+                        or (t is not None and created > t):
+                    continue
+                if kind == "ob":
+                    if type(it) is not OrderBlock:
+                        pass  # fall through: no candle_index, absent
+                    elif type(it.candle_index) is not int:
+                        pass  # fall through to canonicalization
+                    elif top < bottom or not 0 <= it.candle_index \
+                            <= created:
+                        continue
+                    else:
+                        out.append(OrderBlock(
+                            top, bottom, direction, created,
+                            it.candle_index))
+                        if len(out) == n:
+                            break
+                        continue
+                else:
+                    if top <= bottom:
+                        continue
+                    out.append(FairValueGap(
+                        top, bottom, direction, created))
+                    if len(out) == n:
+                        break
+                    continue
         try:
             if it.mitigated_at is not None:
                 continue
@@ -1205,6 +1248,35 @@ class MarketReader:
         bear_disp_fvg_age = _age(bear_disp_fvg_age)
 
         def _sound_event(ev, kinds):
+            # perf16 exact-plain fast path (identical bounds);
+            # anything else takes the canonicalization below.
+            if kinds is not None and type(ev) is StructureEvent \
+                    and type(ev.index) is int \
+                    and type(ev.direction) is int \
+                    and type(ev.level) is float \
+                    and type(ev.kind) is str:
+                if ev.direction not in (1, -1) \
+                        or not 0 <= ev.index <= t \
+                        or not _ABS_PRICE_MIN <= ev.level \
+                        <= _ABS_PRICE_MAX \
+                        or ev.kind not in kinds:
+                    return None
+                return StructureEvent(ev.index, ev.kind,
+                                      ev.direction, ev.level)
+            if kinds is None and type(ev) is SweepEvent \
+                    and type(ev.index) is int \
+                    and type(ev.direction) is int \
+                    and type(ev.level) is float \
+                    and type(ev.extreme) is float:
+                if ev.direction not in (1, -1) \
+                        or not 0 <= ev.index <= t \
+                        or not _ABS_PRICE_MIN <= ev.level \
+                        <= _ABS_PRICE_MAX \
+                        or not _ABS_PRICE_MIN <= ev.extreme \
+                        <= _ABS_PRICE_MAX:
+                    return None
+                return SweepEvent(ev.index, ev.level,
+                                  ev.extreme, ev.direction)
             try:
                 idx, direction, level = ev.index, ev.direction, ev.level
                 kind = getattr(ev, "kind", None)
@@ -1245,6 +1317,19 @@ class MarketReader:
         def _sound_swings(items, kind):
             out = []
             for s in _items(items):
+                # perf16 exact-plain fast path (identical bounds)
+                if type(s) is SwingPoint \
+                        and type(s.price) is float \
+                        and type(s.index) is int \
+                        and type(s.confirmed_at) is int \
+                        and type(s.kind) is str:
+                    if s.kind == kind \
+                            and _ABS_PRICE_MIN <= s.price \
+                            <= _ABS_PRICE_MAX \
+                            and 0 <= s.index <= s.confirmed_at <= t:
+                        out.append(SwingPoint(
+                            s.price, s.index, s.confirmed_at, kind))
+                    continue
                 try:
                     price, idx, conf, k = (s.price, s.index,
                                            s.confirmed_at, s.kind)
@@ -1273,6 +1358,25 @@ class MarketReader:
         _below_c: list = []
         if math.isfinite(close):
             for p in pools:
+                # perf16 exact-plain fast path (identical bounds)
+                if type(p) is LiquidityPool \
+                        and type(p.price) is float \
+                        and type(p.side) is str \
+                        and type(p.strength) is int \
+                        and type(p.created_at) is int:
+                    if p.swept_at is None and p.cleared_at is None \
+                            and p.side in ("bsl", "ssl") \
+                            and _ABS_PRICE_MIN <= p.price \
+                            <= _ABS_PRICE_MAX \
+                            and 1 <= p.strength <= 1_000_000 \
+                            and 0 <= p.created_at <= t:
+                        pool = LiquidityPool(
+                            p.price, p.side, p.strength, p.created_at)
+                        if p.price > close:
+                            _above_c.append(pool)
+                        elif p.price < close:
+                            _below_c.append(pool)
+                    continue
                 try:
                     if p.swept_at is not None \
                             or p.cleared_at is not None:
@@ -1343,6 +1447,22 @@ class MarketReader:
         def _sound_flips(items):
             out = []
             for fl in _items(items):
+                # perf16 exact-plain fast path (identical bounds)
+                if type(fl) is FlipLevel \
+                        and type(fl.price) is float \
+                        and type(fl.direction) is int \
+                        and type(fl.broken_at) is int \
+                        and type(fl.swing_index) is int:
+                    if fl.active is True \
+                            and _ABS_PRICE_MIN <= fl.price \
+                            <= _ABS_PRICE_MAX \
+                            and fl.direction in (1, -1) \
+                            and 0 <= fl.swing_index \
+                            <= fl.broken_at <= t:
+                        out.append(FlipLevel(
+                            fl.price, fl.broken_at, fl.direction,
+                            fl.swing_index, True))
+                    continue
                 try:
                     if fl.active is not True:
                         continue

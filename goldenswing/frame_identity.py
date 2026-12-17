@@ -31,22 +31,62 @@ import numpy as np
 import pandas as pd
 
 
-def _update(h, label: str, data: bytes) -> None:
+def _update(h, label: str, data) -> None:
+    # perf16: data may be a memoryview over a numpy array —
+    # hashlib reads the buffer in place, so the digest is
+    # byte-identical to the old .tobytes() construction while
+    # skipping a full copy of every column per hash.
     h.update(label.encode("utf-8"))
-    h.update(len(data).to_bytes(8, "little"))
+    size = data.nbytes if isinstance(data, memoryview) else len(data)
+    h.update(size.to_bytes(8, "little"))
     h.update(data)
 
 
-def _series_bytes(series: pd.Series) -> bytes:
+def _buf(arr):
+    arr = np.asarray(arr)
+    if not arr.flags["C_CONTIGUOUS"]:
+        arr = np.ascontiguousarray(arr)
+    return memoryview(arr)
+
+
+def _series_bytes(series: pd.Series):
     dtype = series.dtype
     if isinstance(dtype, pd.DatetimeTZDtype) or \
             pd.api.types.is_datetime64_any_dtype(dtype):
-        return pd.DatetimeIndex(series).as_unit("ns").asi8.tobytes()
+        return _buf(pd.DatetimeIndex(series).as_unit("ns").asi8)
     if pd.api.types.is_numeric_dtype(dtype) or \
             pd.api.types.is_bool_dtype(dtype):
-        return np.asarray(series.to_numpy()).tobytes()
-    return pd.util.hash_pandas_object(
-        series, index=False).to_numpy().tobytes()
+        return _buf(series.to_numpy())
+    return _buf(pd.util.hash_pandas_object(
+        series, index=False).to_numpy())
+
+
+# perf16: a RangeIndex's hash_pandas_object bytes are a pure
+# function of (start, stop, step) — normed live frames all carry
+# one, and re-hashing 10k range values per earner per close was
+# pure repeat.  Cache the exact bytes (digest unchanged),
+# bounded so memory stays flat.
+_RANGE_HASH_CACHE: dict = {}
+_RANGE_HASH_CACHE_MAX = 8
+_RANGE_HASH_MAX_LEN = 100_000
+
+
+def _index_bytes(index):
+    if isinstance(index, pd.DatetimeIndex):
+        return _buf(index.as_unit("ns").asi8)
+    if type(index) is pd.RangeIndex \
+            and len(index) <= _RANGE_HASH_MAX_LEN:
+        key = (index.start, index.stop, index.step)
+        hit = _RANGE_HASH_CACHE.get(key)
+        if hit is None:
+            hit = pd.util.hash_pandas_object(
+                index).to_numpy().tobytes()
+            if len(_RANGE_HASH_CACHE) >= _RANGE_HASH_CACHE_MAX:
+                _RANGE_HASH_CACHE.pop(
+                    next(iter(_RANGE_HASH_CACHE)))
+            _RANGE_HASH_CACHE[key] = hit
+        return hit
+    return _buf(pd.util.hash_pandas_object(index).to_numpy())
 
 
 def frame_content_key(frame, columns=None) -> str | None:
@@ -66,12 +106,7 @@ def frame_content_key(frame, columns=None) -> str | None:
         # Resolution: asi8 is in resolution units — a 2023
         # second-resolution frame collided with a 1970 ns one.
         _update(h, "index-dtype", str(index.dtype).encode("utf-8"))
-        if isinstance(index, pd.DatetimeIndex):
-            _update(h, "index",
-                    index.as_unit("ns").asi8.tobytes())
-        else:
-            _update(h, "index", pd.util.hash_pandas_object(
-                index).to_numpy().tobytes())
+        _update(h, "index", _index_bytes(index))
         seen = set()
         for pos, col in enumerate(frame.columns):
             if wanted is not None and col not in wanted:
@@ -120,7 +155,7 @@ def arrays_content_key(*arrays) -> str | None:
                 return None  # float() silently dropped imag
             a = np.asarray(arr, dtype=float)
             _update(h, f"arr{i}:{a.shape}:{raw.dtype}",
-                    a.tobytes())
+                    _buf(a))
         return h.hexdigest()
     except Exception:  # noqa: BLE001 — unhashable: no cache
         return None

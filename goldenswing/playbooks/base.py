@@ -34,6 +34,7 @@ _EXACT_NUMBERS = (int, float, np.float16, np.float32, np.float64,
                   np.uint8, np.uint16, np.uint32, np.uint64)
 _EXACT_INTS = (int, np.int8, np.int16, np.int32, np.int64,
                np.uint8, np.uint16, np.uint32, np.uint64)
+_INAT = np.iinfo(np.int64).min  # NaT in asi8 units
 
 
 def _plain_copy(value, _seen=frozenset()):
@@ -180,7 +181,11 @@ def sound_ohlc_frame(df) -> bool:
         # prices belong to — lookahead/stale by construction.
         raw_time = df["time"]
         if pd.api.types.is_datetime64_any_dtype(raw_time):
-            times = pd.DatetimeIndex(raw_time)
+            # perf16: asi8 checks, no DatetimeIndex rebuild —
+            # identical verdicts (NaT is iNaT, duplicates stay
+            # readable, aware asi8 is already UTC-based).
+            asi8 = raw_time.array.asi8
+            tz = getattr(raw_time.dtype, "tz", None)
         elif pd.api.types.is_numeric_dtype(raw_time) \
                 or pd.api.types.is_bool_dtype(raw_time):
             return False
@@ -190,19 +195,18 @@ def sound_ohlc_frame(df) -> bool:
                     raw_time, utc=True, errors="raise"))
             except (TypeError, ValueError, OverflowError):
                 return False
-        if times.hasnans or not times.is_monotonic_increasing:
+            asi8, tz = times.asi8, times.tz
+        if len(asi8) and ((asi8 == _INAT).any()
+                          or (asi8[1:] < asi8[:-1]).any()):
             return False
+        # Same tz-awareness: the two clocks must name the
+        # same bars.  Mixed awareness keeps the monotonic
+        # check only (wall-clock vs UTC frames are a
+        # producer convention, not a disagreement proof).
         if isinstance(df.index, pd.DatetimeIndex) and len(df) \
-                and (times.tz is None) == (df.index.tz is None):
-            # Same tz-awareness: the two clocks must name the
-            # same bars.  Mixed awareness keeps the monotonic
-            # check only (wall-clock vs UTC frames are a
-            # producer convention, not a disagreement proof).
-            left = times.tz_convert("UTC") if times.tz else times
-            right = df.index.tz_convert("UTC") \
-                if df.index.tz else df.index
-            if not (left.asi8 == right.asi8).all():
-                return False
+                and (tz is None) == (df.index.tz is None) \
+                and not (asi8 == df.index.asi8).all():
+            return False
     if len(df) == 0:
         return True
     try:

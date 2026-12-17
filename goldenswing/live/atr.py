@@ -99,12 +99,17 @@ def _wilder_from_tr(tr: np.ndarray, n: int = ATR_N) -> np.ndarray:
         return out
     seed_idx = int(np.flatnonzero(finite)[n - 1])
     seed = float(tr[finite][:n].mean())
-    out[seed_idx] = seed
-    prev = seed
-    for i in range(seed_idx + 1, len(tr)):
-        if finite[i]:
-            prev = (prev * (n - 1) + float(tr[i])) / n
-        out[i] = prev
+    # perf16: the EWM form the docstring always claimed.  The
+    # seed element is the first EWM value (held fixed), alpha
+    # 1/n adjust=False is exactly Wilder's recursion, and
+    # ignore_na=True carries the last honest ATR over a corrupt
+    # (non-finite -> NaN) bar without updating it.  Values match
+    # the textbook loop to float noise (~1e-14 on the export).
+    x = np.where(finite[seed_idx:], tr[seed_idx:], np.nan)
+    x = x.astype(float, copy=True)
+    x[0] = seed
+    out[seed_idx:] = pd.Series(x).ewm(
+        alpha=1.0 / n, adjust=False, ignore_na=True).mean().to_numpy()
     return out
 
 
