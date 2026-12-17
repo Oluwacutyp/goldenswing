@@ -53,6 +53,7 @@ only — they gate no trade decision.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import os
@@ -152,21 +153,56 @@ def _endpoint_ok(url: str) -> bool:
     host = parsed.hostname
     if _port == 0:
         return False
-    if ":" not in host:
-        labels = host.rstrip(".").split(".")
-        if host.endswith("..") or any(
+    # config7c: the authority must be spelled canonically —
+    # a trailing-dot host (api.groq.com.) and a leading-zero
+    # port (:0443) read as one authority and route as the
+    # canonical one, the respelling class config6c closed
+    # for the host labels themselves.
+    if host.endswith("."):
+        return False
+    _netloc = parsed.netloc
+    _port_text = _netloc.rpartition("]")[2] \
+        if _netloc.startswith("[") else \
+        (":" + _netloc.rpartition(":")[2]
+         if ":" in _netloc else "")
+    if _port_text and not re.fullmatch(
+            r":[1-9][0-9]{0,4}", _port_text):
+        return False
+    if ":" in host:
+        # config7c: an IPv6 literal must be its canonical
+        # compressed spelling — expanded (0:...:1), v4-mapped
+        # (::ffff:127.0.0.1 / ::ffff:7f00:1), 6to4/Teredo and
+        # zone-id ([::1%25eth0]) forms name a loopback or
+        # link-local authority the written host does not
+        # read as, with the API key riding as Bearer.
+        try:
+            _ip = ipaddress.IPv6Address(host)
+        except ValueError:
+            return False
+        if "%" in host or str(_ip) != host.lower() \
+                or _ip.ipv4_mapped is not None \
+                or _ip.sixtofour is not None \
+                or _ip.teredo is not None:
+            return False
+    else:
+        labels = host.split(".")
+        if any(
                 not re.fullmatch(
                     r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label)
                 for label in labels):
             return False
-        if all(label.isdigit() for label in labels):
-            if len(labels) != 4 or any(
+        # config7c: a hex label anywhere (0x7f.0.0.1,
+        # 127.0.0.0x1, 0x7f.1) is inet_aton loopback, not a
+        # DNS name — config6c only refused the single-label
+        # hex form.
+        if any(re.fullmatch(r"0x[0-9a-f]+", label)
+               for label in labels):
+            return False
+        if all(label.isdigit() for label in labels) and (
+                len(labels) != 4 or any(
                     int(label) > 255
                     or (len(label) > 1 and label.startswith("0"))
-                    for label in labels):
-                return False
-        elif len(labels) == 1 and re.fullmatch(
-                r"0x[0-9a-f]+", labels[0]):
+                    for label in labels)):
             return False
     if parsed.scheme == "https":
         return True

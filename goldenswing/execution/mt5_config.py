@@ -42,6 +42,8 @@ import os
 import re
 import stat
 import unicodedata
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 
 from ..state_io import atomic_write_json
@@ -96,6 +98,29 @@ AUTHORITY_KEYS = ("allow_live", "live", "live_trading",
                   "trading", "risk_pct", "max_positions",
                   "max_drawdown", "max_drawdown_pct", "token",
                   "password", "secret", "api_key")
+#: Safety/authority/secret synonyms (config7a): a halt-shaped
+#: key (``kill_switch: true``, ``paused_until: <date>``), an
+#: authority claim (``live_mode: true``, ``demo_only: false``)
+#: or a secret-shaped key in this file is schema confusion,
+#: not a harmless unknown — silently dropping it started the
+#: engine unpaused / read as inert.  Value-aware: the safe
+#: assertion (``kill_switch: false``, ``demo_only: true``)
+#: stays inert; anything else fails closed, value never echoed.
+HALT_KEYS = ("halt_trading", "stop_trading", "emergency_stop",
+             "kill_switch", "flatten_all", "close_all_positions",
+             "pause_trading", "trading_paused", "paused_until",
+             "pause_until", "disable_trading", "trading_disabled",
+             "no_new_trades", "block_trading")
+AUTHORITY_ASSERT_KEYS = ("live_mode", "real_money",
+                         "allow_real_money", "enable_live",
+                         "live_enabled", "is_live", "allow_trading",
+                         "trading_enabled", "enable_trading",
+                         "can_trade", "live_account")
+SAFE_ASSERT_KEYS = ("demo_only",)
+SECRET_KEYS = ("access_token", "refresh_token", "auth_token",
+               "session_token", "bearer_token", "private_key",
+               "api_secret", "credentials", "credential",
+               "mt5_password", "investor_password")
 _CONFUSABLES = str.maketrans({
     "\u0430": "a", "\u0435": "e", "\u043e": "o",
     "\u0440": "p", "\u0441": "c", "\u0445": "x",
@@ -114,9 +139,25 @@ def _plain_str(value):
 
 
 def _plain_int(value):
-    if isinstance(value, bool) or not isinstance(value, int):
+    if isinstance(value, bool):
         return None
-    return int.__int__(value)
+    if isinstance(value, int):
+        return int.__int__(value)
+    # Decimal/Fraction dress (config7a): an exact integral
+    # value is the number it spells; non-integral, non-finite
+    # or astronomic (int(Decimal('1e999999')) is a memory
+    # sink) stays junk.
+    if isinstance(value, Fraction):
+        if value.denominator != 1 \
+                or value.numerator.bit_length() > 64:
+            return None
+        return value.numerator
+    if isinstance(value, Decimal):
+        if not value.is_finite() or value != value.to_integral_value() \
+                or value.adjusted() > 18:
+            return None
+        return int(value)
+    return None
 
 
 def _plain_float(value):
@@ -124,6 +165,15 @@ def _plain_float(value):
         return None
     if isinstance(value, float):
         return float.__float__(value)
+    if isinstance(value, Decimal):
+        if not value.is_finite() or value.adjusted() > 308:
+            return None
+        return float(value)
+    if isinstance(value, Fraction):
+        try:
+            return float(value)
+        except OverflowError:
+            return None
     plain = _plain_int(value)
     if plain is None:
         return None
@@ -135,10 +185,26 @@ def _plain_float(value):
 
 def _plain_dict(values):
     """Actual stored mapping of a dict (subclass), ignoring
-    lying get/__contains__/items overrides; None if not dict."""
+    lying get/__contains__/items overrides; None if not dict.
+
+    Keys are rebuilt as plain str (config7a): a str subclass
+    with lying __hash__/__eq__ stored as ``paused`` was
+    invisible to ``values.get("paused")`` and fooled the
+    bad-key equality check, so the pause silently vanished.
+    A plain-key collision keeps the first entry; _bad_keys
+    names the collision and _clean pauses on it."""
     if not isinstance(values, dict):
         return None
-    return dict(dict.items(values))
+    out = {}
+    for key, val in dict.items(values):
+        plain_key = str.__str__(key) \
+            if isinstance(key, str) else key
+        try:
+            if plain_key not in out:
+                out[plain_key] = val
+        except Exception:  # noqa: BLE001 - lying __hash__ seam
+            out[("__junk_key__", len(out))] = val
+    return out
 
 
 def _plain_seq(value):
@@ -146,6 +212,8 @@ def _plain_seq(value):
         return list.copy(value)
     if isinstance(value, tuple):
         return list(tuple.__getitem__(value, slice(None)))
+    if isinstance(value, (set, frozenset)):
+        return list(value)
     return None
 
 
@@ -163,8 +231,13 @@ def canonical_token(value) -> str:
     # acute into a single letter (ĺ) no mark-drop could undo.
     text = unicodedata.normalize("NFKD", text).lower()
     text = text.translate(_INVISIBLE).translate(_CONFUSABLES)
+    # All format/control/surrogate chars drop (config7a):
+    # bidi overrides, LRM/RLM, Arabic letter mark, tag chars
+    # and NUL respelling a kill entry were dropped entries
+    # (playbook re-enabled), unlike the zero-width set.
     text = "".join(ch for ch in text
-                   if unicodedata.category(ch) not in ("Mn", "Me"))
+                   if unicodedata.category(ch) not in
+                   ("Mn", "Me", "Cf", "Cc", "Cs"))
     return text.strip()
 
 
@@ -177,19 +250,45 @@ def _squash(text: str) -> str:
 
 
 def _edit_distance(a: str, b: str, cap: int) -> int:
-    """Levenshtein distance, early-out above ``cap``."""
+    """Damerau (optimal string alignment) distance, early-out
+    above ``cap``: an adjacent transposition (``pausde``) is
+    one typo, not two edits (config7a)."""
     if abs(len(a) - len(b)) > cap:
         return cap + 1
-    row = list(range(len(b) + 1))
+    prev_row = list(range(len(b) + 1))
+    row = prev_row
     for i, ca in enumerate(a, 1):
-        prev, row[0] = row[0], i
+        prev, row = row, [i] + [0] * len(b)
         for j, cb in enumerate(b, 1):
-            cur = min(row[j] + 1, row[j - 1] + 1,
-                      prev + (ca != cb))
-            prev, row[j] = row[j], cur
+            cur = min(row[j - 1] + 1, prev[j] + 1,
+                      prev[j - 1] + (ca != cb))
+            if i > 1 and j > 1 and ca == b[j - 2] \
+                    and a[i - 2] == cb:
+                cur = min(cur, prev_row[j - 2] + 1)
+            row[j] = cur
+        prev_row = prev
         if min(row) > cap:
             return cap + 1
     return row[-1]
+
+
+#: Near-miss targets precomputed once (config7a): recomputing
+#: _squash(known) per key made a 15k-key file a ~15s startup
+#: sink.  Squash sets for the synonym classes likewise.
+_NEAR_TARGETS = tuple(
+    (_squash(k), 2 if len(_squash(k)) >= 8 else 1)
+    for k in KNOWN_KEYS + AUTHORITY_KEYS + HALT_KEYS
+    + AUTHORITY_ASSERT_KEYS + SAFE_ASSERT_KEYS + SECRET_KEYS)
+_HALT_SQUASH = frozenset(_squash(k) for k in HALT_KEYS)
+_AUTHORITY_ASSERT_SQUASH = frozenset(
+    _squash(k) for k in AUTHORITY_ASSERT_KEYS)
+_SAFE_ASSERT_SQUASH = frozenset(
+    _squash(k) for k in SAFE_ASSERT_KEYS)
+_SECRET_SQUASH = frozenset(_squash(k) for k in SECRET_KEYS)
+_NEAR_BY_LEN: dict[int, list] = {}
+for _target, _cap in _NEAR_TARGETS:
+    _NEAR_BY_LEN.setdefault(len(_target), []).append(
+        (_target, _cap))
 
 
 def _near_miss(canon: str) -> bool:
@@ -200,13 +299,12 @@ def _near_miss(canon: str) -> bool:
     key fails closed; honest unknowns (``fixed_lots``,
     ``unknown_session``) stay inert (config6a)."""
     squashed = _squash(canon)
-    for known in KNOWN_KEYS + AUTHORITY_KEYS:
-        target = _squash(known)
-        if squashed == target:
-            return True
-        cap = 2 if len(target) >= 8 else 1
-        if _edit_distance(squashed, target, cap) <= cap:
-            return True
+    for length in range(len(squashed) - 2, len(squashed) + 3):
+        for target, cap in _NEAR_BY_LEN.get(length, ()):
+            if squashed == target:
+                return True
+            if _edit_distance(squashed, target, cap) <= cap:
+                return True
     return False
 
 
@@ -218,9 +316,28 @@ def _safe_repr(value, limit: int = 80) -> str:
         text = repr(value)
     except Exception:  # noqa: BLE001 - junk seam
         return f"<{type(value).__name__}>"
+    # Format/control/surrogate chars escape (config7a): a
+    # bidi override or lone surrogate in an echoed key/entry
+    # must not reach the journal raw (unencodable / spoofed).
+    text = "".join(
+        ch if unicodedata.category(ch) not in ("Cf", "Cc", "Cs")
+        else f"\\u{ord(ch):04x}" for ch in text)
     if len(text) > limit:
         text = text[:limit] + f"…<{len(text)} chars>"
     return text
+
+
+def _echo_key(key) -> str:
+    """Bounded, encodable echo of a config key (config7a):
+    the plain-text key was journaled unbounded and raw."""
+    text = _plain_str(key)
+    if text is None:
+        return _safe_repr(key)
+    text = "".join(
+        ch if unicodedata.category(ch) not in ("Cf", "Cc", "Cs")
+        else f"\\u{ord(ch):04x}" for ch in text)
+    return text[:80] + (f"…<{len(text)} chars>"
+                        if len(text) > 80 else "")
 
 
 _KILL_BY_SQUASH: dict[str, tuple[str, ...]] = {}
@@ -242,17 +359,113 @@ def _kill_names(entry) -> tuple[str, ...]:
     return _KILL_BY_SQUASH.get(_squash(canon), ())
 
 
-def _bad_keys(values: dict) -> list[str]:
-    """Near-miss known keys + any authority key, named."""
-    bad = []
-    for key in values:
-        canon = canonical_token(key)
-        if canon in AUTHORITY_KEYS or (
-                canon in KNOWN_KEYS and key != canon) or (
-                canon not in KNOWN_KEYS and _near_miss(canon)) or (
-                _plain_str(key) is None or not re.fullmatch(
-                    r"[A-Za-z0-9_.-]+", _plain_str(key))):
-            bad.append(_plain_str(key) or _safe_repr(key))
+def _safety_bad(squashed: str, value) -> bool:
+    """Halt/authority/secret synonym with an unsafe (or
+    unreadable) value; the safe assertion stays inert."""
+    if squashed in _SECRET_SQUASH:
+        return True
+    if squashed in _HALT_SQUASH \
+            or squashed in _AUTHORITY_ASSERT_SQUASH:
+        return _clean_bool(value, None) is not False
+    if squashed in _SAFE_ASSERT_SQUASH:
+        return _clean_bool(value, None) is not True
+    return False
+
+
+def _bad_keys(values) -> list[str]:
+    """Near-miss known keys + any authority/safety/secret
+    key, named — at the top level AND nested (config7a: a
+    section-shaped ``{"settings": {"paused": true}}`` was
+    silently inert).  Iterates the ORIGINAL mapping so a
+    lying hash/eq key cannot hide, detects plain-key
+    collisions, and bounds the echo list."""
+    if not isinstance(values, dict):
+        return []
+    bad: list[str] = []
+    seen_bad: set[str] = set()
+    near_cache: dict[str, bool] = {}
+
+    def add(name: str) -> None:
+        if name not in seen_bad and len(bad) < 50:
+            seen_bad.add(name)
+            bad.append(name)
+
+    def key_bad(key, value, nested: bool) -> bool:
+        text = _plain_str(key)
+        if text is None:
+            return True
+        canon = canonical_token(text)
+        squashed = _squash(text)
+        if _safety_bad(squashed, value):
+            return True
+        if squashed in _HALT_SQUASH \
+                or squashed in _AUTHORITY_ASSERT_SQUASH \
+                or squashed in _SAFE_ASSERT_SQUASH:
+            return False  # exact synonym, safe assertion
+        if type(key) is not str:
+            return True  # subclass key dress (lying hash/eq)
+        if nested:
+            # A known/authority key one level down is schema
+            # confusion wherever it sits; honest nested
+            # metadata (version/note) stays inert.
+            if canon in KNOWN_KEYS or canon in AUTHORITY_KEYS:
+                return True
+        elif canon in AUTHORITY_KEYS or (
+                canon in KNOWN_KEYS and text != canon) or (
+                not re.fullmatch(r"[A-Za-z0-9_.-]+", text)):
+            return True
+        if canon in KNOWN_KEYS and not nested:
+            return False
+        if squashed not in near_cache:
+            near_cache[squashed] = _near_miss(squashed)
+        return near_cache[squashed]
+
+    # Iterative walk: depth/node bounded, cycle-safe.  A
+    # container past the depth cap is itself a bad shape.
+    stack = [(values, "", 0)]
+    seen_containers: set[int] = set()
+    nodes = 0
+    while stack:
+        node, path, depth = stack.pop()
+        if id(node) in seen_containers:
+            add(path or "<cycle>")
+            continue
+        seen_containers.add(id(node))
+        if isinstance(node, dict):
+            seen_plain: set[str] = set()
+            for key, value in dict.items(node):
+                nodes += 1
+                if nodes > 1_000_000:
+                    add("<too many config entries>")
+                    return sorted(bad)
+                text = _plain_str(key)
+                name = _echo_key(key)
+                full = f"{path}.{name}" if path else name
+                if text is not None:
+                    if text in seen_plain:
+                        add(full)
+                    seen_plain.add(text)
+                if key_bad(key, value, nested=depth > 0):
+                    add(full)
+                if isinstance(value, (dict, list, tuple,
+                                      set, frozenset)):
+                    if depth >= 16:
+                        add(full)
+                    else:
+                        stack.append((value, full, depth + 1))
+        else:
+            seq = _plain_seq(node)
+            for entry in seq or ():
+                nodes += 1
+                if nodes > 1_000_000:
+                    add("<too many config entries>")
+                    return sorted(bad)
+                if isinstance(entry, (dict, list, tuple,
+                                      set, frozenset)):
+                    if depth >= 16:
+                        add(path or "<nested>")
+                    else:
+                        stack.append((entry, path, depth + 1))
     return sorted(bad)
 
 
@@ -328,6 +541,7 @@ def config_problems(values) -> list[str]:
     journaled at startup, never silent (config lane): a broken
     kill-switch shape or an unparseable pause must not read as
     'all enabled, unpaused'."""
+    raw_values = values
     values = _plain_dict(values)
     if values is None:
         return ["persisted config is not a JSON object"]
@@ -335,7 +549,7 @@ def config_problems(values) -> list[str]:
         f"config key {_safe_repr(key)} is a respelled/"
         "authority key — "
         "engine starts PAUSED (fail closed)"
-        for key in _bad_keys(values)]
+        for key in _bad_keys(raw_values)]
     if "paused" in values and not isinstance(values["paused"], bool) \
             and _clean_bool(values["paused"], None) is None:
         problems.append(
@@ -344,9 +558,17 @@ def config_problems(values) -> list[str]:
             "starts PAUSED (fail closed)")
     if "disabled_playbooks" in values and not isinstance(
             values["disabled_playbooks"], list):
+        # Bare-string/tuple/set dress is honoured but loud
+        # (pinned); an unreadable container also pauses.
+        readable = isinstance(
+            values["disabled_playbooks"],
+            (tuple, set, frozenset, str))
         problems.append(
             "disabled_playbooks is not a list — kill-switch "
-            "entries could not be read")
+            + ("entries read from the shape given"
+               if readable else
+               "entries could not be read, engine starts "
+               "PAUSED (fail closed)"))
     # Unhonoured scalar shapes are journaled too: a junk
     # max_layers silently reading as the default 3 LOOSENS the
     # layer cap the file tried to set, and a junk filter value
@@ -373,6 +595,7 @@ def config_problems(values) -> list[str]:
 def _clean(values: dict) -> dict:
     """Merge stored values over defaults, dropping unknown keys."""
     out = defaults()
+    raw_values = values
     values = _plain_dict(values)
     if values is None:
         # A non-object config cannot prove the engine was not
@@ -399,7 +622,15 @@ def _clean(values: dict) -> dict:
     out["disabled_playbooks"] = sorted(
         {name for n in _disabled_entries(values)
          for name in _kill_names(n)})
-    if _bad_keys(values):
+    if "disabled_playbooks" in values and not isinstance(
+            values["disabled_playbooks"],
+            (list, tuple, set, frozenset, str)):
+        # Unreadable kill-switch container (config7a): a dict/
+        # number/bool shape journaled but still read as "all
+        # enabled, unpaused".  It cannot prove nothing was
+        # killed — pause.
+        out["paused"] = True
+    if _bad_keys(raw_values):
         out["paused"] = True
     return out
 
@@ -446,10 +677,17 @@ def unknown_disabled_names(values) -> list[str]:
         # they are not "unknown" here either.
         if _kill_names(n):
             continue
-        text = _plain_str(n)
-        unknown.append(text[:80] if text is not None
+        # Bounded, encodable echo (config7a): a lone
+        # surrogate entry crashed utf-8 journaling, and a
+        # 30k-entry flood journaled unbounded.
+        unknown.append(_echo_key(n)
+                       if _plain_str(n) is not None
                        else _safe_repr(n))
-    return sorted(set(unknown))
+    unique = sorted(set(unknown))
+    if len(unique) > 50:
+        unique = unique[:50] + [
+            f"…+{len(unique) - 50} more unknown entries"]
+    return unique
 
 
 def dropped_monthly_target(values) -> bool:
@@ -573,8 +811,7 @@ def describe_change(change: dict) -> str:
     if change is None:
         return "change = <not a dict>"
     if _plain_str(change.get("field")) == "playbook":
-        _n = _plain_str(change.get("name"))
-        return (f"playbook.{_n[:80] if _n else _n} = "
+        return (f"playbook.{_echo_key(change.get('name'))} = "
                 f"{'on' if _clean_bool(change.get('value'), False) else 'off'}")
     if _plain_str(change.get("field")) == "monthly_target":
         if change.get("value") is None:
@@ -583,15 +820,15 @@ def describe_change(change: dict) -> str:
         if val is None:
             return "monthly_target = ? (unparseable)"
         return f"monthly_target = {val:,.2f}"
-    field = _plain_str(change.get("field"))
-    return (f"{field[:80] if field else field} = "
+    return (f"{_echo_key(change.get('field'))} = "
             f"{_safe_repr(change.get('value'))}")
 
 
 class LiveConfigStore:
     """Atomic JSON store for the MT5 live config."""
 
-    def __init__(self, path: str | Path):
+    @staticmethod
+    def _validate_path(path) -> Path:
         # Junk path refused named at the seam: an int/None/
         # empty/NUL/oversized path used to crash Path() with a
         # bare TypeError (or read "." as the config).
@@ -613,7 +850,10 @@ class LiveConfigStore:
             raise ValueError(
                 f"config path must be str/Path, got "
                 f"{type(path).__name__}")
-        self.path = Path(raw)
+        return Path(raw)
+
+    def __init__(self, path: str | Path):
+        self.path = self._validate_path(path)
         #: Why the last load could not honour the file (None =
         #: clean or absent).  The runner journals it — a corrupt
         #: config must never silently unpause / re-enable.
@@ -628,15 +868,32 @@ class LiveConfigStore:
         self.load_error = None
         self.problems = []
         self.values = {}
-        if not os.path.lexists(self.path):
+        try:
+            # Re-validate (config7a): self.path mutated after
+            # construction raised a bare TypeError out of
+            # load(); an inaccessible parent (a file, EACCES,
+            # a symlink loop) read via lexists as "absent" and
+            # started unpaused.  Only ENOENT is absent.
+            path = self._validate_path(self.path)
+            os.lstat(path)
+        except FileNotFoundError:
             return defaults()
+        except (OSError, ValueError) as exc:
+            self.load_error = (
+                "persisted config unreadable "
+                f"({type(exc).__name__}: {str(exc)[:160]}) — "
+                "engine starts PAUSED with defaults "
+                "(fail closed)")
+            out = defaults()
+            out["paused"] = True
+            return out
         try:
             # lexists, not exists: a DANGLING config symlink
             # read as absent and started unpaused on defaults;
             # a FIFO blocked read_bytes forever.  Open
             # non-blocking, fstat-regular, capped (config5a).
             # A symlink to a regular file still loads.
-            fd = os.open(self.path, os.O_RDONLY
+            fd = os.open(path, os.O_RDONLY
                          | getattr(os, "O_NONBLOCK", 0))
             try:
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -709,7 +966,8 @@ class LiveConfigStore:
                 # closed on paused defaults, journaled.
                 raise ValueError(
                     "duplicate config key(s): "
-                    + ", ".join(sorted(set(duplicates))))
+                    + ", ".join(_echo_key(k) for k in
+                                sorted(set(duplicates))[:10]))
         except (OSError, ValueError, RecursionError) as exc:
             # ValueError covers JSONDecodeError AND the int
             # digit-limit crash on a 5000-digit number (a plain
@@ -727,9 +985,38 @@ class LiveConfigStore:
         return _clean(values)
 
     def save(self, values: dict) -> None:
+        # Re-validate + alias refusal (config7a): atomic
+        # replace over a symlink/hardlink silently broke the
+        # alias — the target kept the old paused state while
+        # the store wrote a divergent file.  Refuse named;
+        # load still honours a symlink to a regular file.
+        path = self._validate_path(self.path)
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            info = None
+        if info is not None:
+            if stat.S_ISLNK(info.st_mode):
+                raise ValueError(
+                    "config path is a symlink — refusing to "
+                    "save through/break it; point the store at "
+                    "the real file")
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(
+                    "config path is not a regular file — "
+                    "refusing to save over it")
+            if info.st_nlink > 1:
+                raise ValueError(
+                    "config path is hard-linked — refusing to "
+                    "save and silently break the alias")
         clean = _clean(values)
-        atomic_write_json(self.path, clean, indent=2,
+        atomic_write_json(path, clean, indent=2,
                           sort_keys=True)
+        # Store state describes the file just written, not
+        # the previous load (stale values/problems journaled).
+        self.values = dict(clean)
+        self.problems = []
+        self.load_error = None
 
     # ---------------------------------------------------------- runner glue
     def apply_to(self, cfg) -> None:
@@ -746,6 +1033,11 @@ class LiveConfigStore:
             cfg.monthly_target = values["monthly_target"]
             cfg.disabled_playbooks = tuple(
                 values["disabled_playbooks"])
+            if values["paused"]:
+                # Re-assert (config7a): a later setter's side
+                # effect unpaused the engine after paused was
+                # applied first.
+                cfg.paused = True
         except Exception:
             try:
                 cfg.paused = True

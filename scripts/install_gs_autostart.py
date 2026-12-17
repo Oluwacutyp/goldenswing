@@ -164,6 +164,9 @@ def status() -> int:
               file=sys.stderr)
         return 1
     bad = False
+    # One devon_dir read (config7b): env flipping between the
+    # exists/is_symlink checks judged two different dirs.
+    _devon_dir = lib.devon_dir()
     for spec in _specs():
         res = lib.run_ps(lib.query_ps(spec))
         rc = lib._result_rc(res)
@@ -177,8 +180,8 @@ def status() -> int:
                     lib.expected_action_line(spec), spec):
             print(f"{spec.name}: present, conforming")
         elif spec.name == "Devon" and current == "MISSING" \
-                and not lib.devon_dir().exists() \
-                and not lib.devon_dir().is_symlink():
+                and not _devon_dir.exists() \
+                and not _devon_dir.is_symlink():
             # Absent is healthy; a FILE (or dangling link) at
             # the Devon path is a misconfiguration that
             # self_install refuses — never "ok".

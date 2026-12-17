@@ -70,6 +70,37 @@ class TaskSpec:
     description: str
 
 
+_BIDI_CONTROLS = frozenset(
+    "\u061c\u202a\u202b\u202c\u202d\u202e"
+    "\u2066\u2067\u2068\u2069")
+
+
+def _stored_env() -> dict:
+    """Stored environ rows once (config7b): a lying dict
+    subclass get() invented USERNAME/COMPUTERNAME/GS_DEVON_DIR
+    authority; the real os.environ reads through items()."""
+    env = os.environ
+    try:
+        if isinstance(env, dict):
+            return dict(dict.items(env))
+        if type(env) is type(os.environ):
+            return dict(env.items())
+    except Exception:  # noqa: BLE001 - unreadable env
+        return {}
+    return {}
+
+
+def _env_lookup(snapshot: dict, name: str):
+    """(value, ambiguous): Windows case-insensitive name;
+    conflicting case variants are ambiguous, never a pick."""
+    values = [v for k, v in snapshot.items()
+              if type(k) is str and k.upper() == name]
+    if not values:
+        return None, False
+    if any(v != values[0] for v in values[1:]):
+        return None, True
+    return values[0], False
+
 def repo_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
@@ -130,34 +161,56 @@ def _task_user(user: str | None) -> str:
     # USERNAME is the Windows authority; getpass.getuser()
     # checks LOGNAME/USER first, so a stale exported LOGNAME
     # registered the task for the wrong principal.
-    valid = _valid_task_user(os.environ.get("USERNAME"))
+    _uname, _uamb = _env_lookup(_stored_env(), "USERNAME")
+    valid = None if _uamb else _valid_task_user(_uname)
     if valid:
         return valid
-    saved = {k: os.environ.pop(k, None)
-             for k in ("LOGNAME", "USER", "LNAME")}
+    # getpass reads os.environ.get itself (config7b): run it
+    # against the stored rows with the stale-export keys
+    # removed, so a lying environ cannot invent the principal
+    # through the fallback either.
+    _real_env = os.environ
+    _clean = {k: v for k, v in _stored_env().items()
+              if not (type(k) is str and k.upper() in
+                      ("LOGNAME", "USER", "LNAME", "USERNAME"))}
     try:
+        os.environ = _clean  # noqa: B003 - restored below
         valid = _valid_task_user(getpass.getuser())
     except Exception:  # noqa: BLE001 - no passwd entry either
         valid = None
     finally:
-        for key, val in saved.items():
-            if val is not None:
-                os.environ[key] = val
+        os.environ = _real_env  # noqa: B003 - restore
     return valid or "SYSTEM"
 
 
 def _expand_env(text: str) -> str:
-    # %VAR% (Windows spelling) expands on any platform, case-
-    # insensitively; $VAR/~ via expandvars/expanduser.  Unknown
-    # vars stay literal (ghost checks then refuse, fail-closed).
+    # Single-pass expansion (config7b): %VAR% (Windows
+    # spelling, case-insensitive) and $VAR/${VAR} expand from
+    # one stored snapshot, and an expanded value is never
+    # re-expanded — %CHAIN% holding "$HOME/evil" used to chain
+    # through expandvars into a different directory.  Unknown
+    # or case-variant-conflicting vars stay literal (ghost
+    # checks then refuse, fail-closed).  A leading ~/ expands
+    # from the stored HOME/USERPROFILE only.
+    snapshot = _stored_env()
+    if text == "~" or text.startswith(("~/", "~\\")):
+        home, amb = _env_lookup(snapshot, "HOME")
+        if amb or type(home) is not str or not home.strip():
+            home, amb = _env_lookup(snapshot, "USERPROFILE")
+        if not amb and type(home) is str and home.strip():
+            text = home.rstrip("/\\") + text[1:]
+
     def sub(m):
-        name = m.group(1)
-        for key, val in os.environ.items():
-            if key.upper() == name.upper():
-                return val
-        return m.group(0)
-    return os.path.expanduser(
-        os.path.expandvars(re.sub(r"%([^%]+)%", sub, text)))
+        name = m.group(1) or m.group(2) or m.group(3)
+        val, amb = _env_lookup(snapshot, name.upper())
+        if amb or type(val) is not str:
+            return m.group(0)
+        return val
+
+    return re.sub(
+        r"%([A-Za-z_][A-Za-z0-9_]*)%"
+        r"|\$\{([A-Za-z_][A-Za-z0-9_]*)\}"
+        r"|\$([A-Za-z_][A-Za-z0-9_]*)", sub, text)
 
 
 def _clean_path_text(value) -> str:
@@ -201,7 +254,12 @@ def _path_junk(text: str) -> bool:
     or root-relative \\foo (cwd/drive dependent).  Such a path
     registered in a task is a ghost: it verifies string-perfect
     and runs somewhere else, or nowhere."""
-    if not text or any(ord(c) < 32 or ord(c) == 127 for c in text):
+    if not text or any(
+            ord(c) < 32 or 127 <= ord(c) <= 159
+            or unicodedata.category(c) == "Cf"
+            or c in "\u2028\u2029" for c in text):
+        # Bidi/zero-width components (config7b) register a
+        # ghost dir Windows resolves differently.
         return True
     # Extended-length / device prefixes (\\?\C:\..., \\.\C:\...,
     # \\?\UNC\host\share\...) name the same file: strip the
@@ -219,6 +277,9 @@ def _path_junk(text: str) -> bool:
             if lowered.startswith(prefix):
                 text = text[len(prefix):]
                 break
+    if re.search(r"%[A-Za-z_][A-Za-z0-9_]*%"
+                 r"|\$\{[^}]+\}|\$[A-Za-z_]", text):
+        return True  # unexpanded/chained expansion leftover
     if re.match(r"^[A-Za-z]:(?![\\/])", text):
         return True
     if text.startswith("\\") and not text.startswith("\\\\"):
@@ -265,7 +326,8 @@ def devon_dir() -> Path:
     # task whose working directory is wherever the supervisor
     # happened to start.  A relative override resolves absolute
     # NOW, for the same reason.
-    text = _clean_path_text(os.environ.get("GS_DEVON_DIR", ""))
+    _raw, _amb = _env_lookup(_stored_env(), "GS_DEVON_DIR")
+    text = "" if _amb else _clean_path_text(_raw or "")
     if not text or text in _DOT_PATHS or _path_junk(text):
         return Path(r"C:\devon\nomorals-2.0")
     if _is_abs_text(text):
@@ -734,7 +796,12 @@ def _normalize_action_line(line: str, spec=None) -> str:
     # Principal stored computer-qualified for THIS box is the
     # same principal; another qualifier stays drift.
     _user0 = getattr(spec, "user", None)
-    _computer = os.environ.get("COMPUTERNAME", "")
+    _computer, _camb = _env_lookup(
+        _stored_env(), "COMPUTERNAME")
+    _computer = _computer.strip() if not _camb and type(
+        _computer) is str and re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}",
+            _computer.strip()) else ""
     if type(_user0) is str and _user0 and _computer:
         line = re.sub(
             r"\|user=" + re.escape(_computer) + r"\\"
@@ -772,7 +839,12 @@ def _normalize_action_line(line: str, spec=None) -> str:
         # -AtLogOn may store the registering user or empty (any
         # user): both fire for the owner; another user is drift.
         _qual = ""
-        _computer = os.environ.get("COMPUTERNAME", "")
+        _computer, _camb = _env_lookup(
+            _stored_env(), "COMPUTERNAME")
+        _computer = _computer.strip() if not _camb and type(
+            _computer) is str and re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}",
+                _computer.strip()) else ""
         if _computer:
             _qual = "(?:" + re.escape(_computer) + r"\\)?"
         line = re.sub(
@@ -1041,6 +1113,9 @@ def _value_opted_out(value) -> bool:
     # Only a recognized enable spelling installs: an owner who
     # wrote "none"/"never"/"stop" (or any junk) meant off, and
     # reading unknown values as ON installed against that stop.
+    if type(value) is str and any(
+            c in _BIDI_CONTROLS for c in value):
+        return True  # "on"+bidi is not an enable spelling
     norm = "".join(
         ch for ch in unicodedata.normalize(
             "NFKC", str(value)).strip().lower()

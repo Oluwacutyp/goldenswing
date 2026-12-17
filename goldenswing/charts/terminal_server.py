@@ -588,6 +588,30 @@ def compute_status(*, server_time: str, market_open: bool,
             "tfs": tfs}
 
 
+def _canonical_port_text(text) -> bool:
+    """A port spelled canonically (config7c): ASCII digits,
+    no leading zero, 1-65535.  ":0", ":08899" and Arabic-Indic
+    digit ports read as one authority and route as another."""
+    return isinstance(text, str) \
+        and re.fullmatch(r"[1-9][0-9]{0,4}", text) is not None \
+        and int(text) <= 65535
+
+
+def _canonical_ipv6(host) -> bool:
+    """Canonical compressed IPv6, never v4-mapped/6to4/Teredo
+    (config7c): expanded 0:...:0 bound EVERY interface while
+    reading as junk, and ::ffff:127.0.0.1 is loopback in a
+    spelling the Host guard never matches."""
+    try:
+        ip = ipaddress.IPv6Address(host)
+    except (ValueError, TypeError):
+        return False
+    return "%" not in host and str(ip) == host.lower() \
+        and ip.ipv4_mapped is None \
+        and ip.sixtofour is None \
+        and ip.teredo is None
+
+
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _WILDCARD_HOSTS = {"0.0.0.0", "::", "*"}
 _SECURITY_HEADERS = (
@@ -636,17 +660,15 @@ def _host_allowed(host_header, bound_host: str) -> bool:
             return False
         rest = host[close + 1:]
         if rest and not (rest.startswith(":")
-                         and rest[1:].isdigit()
-                         and len(rest[1:]) <= 5
-                         and int(rest[1:]) <= 65535):
+                         and _canonical_port_text(rest[1:])):
             return False
         host = host[1:close]
     elif host.count(":") == 1:
         host, _, port = host.partition(":")
-        # Length before int(): a 5000-digit port crashed the
-        # guard on int()'s digit limit instead of refusing.
-        if not port.isdigit() or len(port) > 5 \
-                or int(port) > 65535:
+        # Canonical port text only (config7c): the regex
+        # bounds length before int(), so a 5000-digit port
+        # refuses instead of crashing on int()'s digit limit.
+        if not _canonical_port_text(port):
             return False
     elif host.count(":") > 1 and host != "::1":
         return False
@@ -820,15 +842,29 @@ def _origin_allowed(origin, bound_host: str) -> bool:
     except ValueError:
         return False
     if parsed.scheme.lower() not in ("http", "https") \
+            or "@" in parsed.netloc \
             or parsed.username or parsed.password \
             or parsed.path not in ("", "/") \
             or parsed.query or parsed.fragment \
             or not parsed.hostname:
         return False
-    if port is not None and not 0 < port <= 65535:
-        return False
+    if port is not None:
+        _port_text = parsed.netloc.rpartition("]")[2] \
+            if parsed.netloc.startswith("[") else \
+            ":" + parsed.netloc.rpartition(":")[2]
+        if not _canonical_port_text(_port_text[1:]):
+            return False
     host = parsed.hostname.lower()
     bound = (_stored_str(bound_host, 255) or "").lower()
+    # config7c: a respelled IP authority (hex octet,
+    # trailing dot, mapped/expanded IPv6) is not the origin
+    # it reads as, on any bind.
+    if host.endswith(".") or any(
+            re.fullmatch(r"0x[0-9a-f]+", label)
+            for label in host.split(".")):
+        return False
+    if ":" in host and not _canonical_ipv6(host):
+        return False
     if host in _LOOPBACK_HOSTS or host == bound:
         return True
     if bound in _WILDCARD_HOSTS:
@@ -867,7 +903,11 @@ def _auth_shape_ok(auth) -> bool:
     # One ASCII space, one token: tab/multiple-space shapes are
     # parser differentials against the hook, and a unicode/
     # control respelling is never a dashboard token.
-    if not isinstance(auth, str):
+    # Stored text only (config7c): a str subclass whose
+    # split() claims ["Bearer", "good"] over stored junk
+    # passed the shape gate and rode to the hook.
+    auth = _stored_str(auth, 8192)
+    if auth is None:
         return False
     parts = auth.split(" ")
     return len(parts) == 2 and parts[0].lower() == "bearer" \
@@ -1793,24 +1833,34 @@ class TerminalServer:
         # name the Host guard never matches.  Canonical
         # dotted quad, DNS labels, "*" or an IPv6 literal only.
         _host = host.strip()
-        if _host != "*" and ":" not in _host:
-            _labels = _host.rstrip(".").lower().split(".")
-            if _host.endswith("..") or any(
+        # config7c: an IPv6 bind must be canonical — expanded
+        # 0:...:0 bound EVERY interface under a junk spelling
+        # the Host guard never read as wildcard, and mapped
+        # forms bound loopback under a foreign name.  A hex
+        # label anywhere (0x7f.0.0.1) and a trailing dot are
+        # the same respelled-authority class.
+        if _host != "*" and ":" in _host:
+            if not _canonical_ipv6(_host):
+                raise ValueError(
+                    "terminal host must be a canonical host")
+        elif _host != "*":
+            _labels = _host.lower().split(".")
+            if _host.endswith(".") or any(
                     not re.fullmatch(
                         r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label)
                     for label in _labels):
                 raise ValueError(
                     "terminal host must be a canonical host")
-            if all(label.isdigit() for label in _labels):
-                if len(_labels) != 4 or any(
+            if any(re.fullmatch(r"0x[0-9a-f]+", label)
+                   for label in _labels):
+                raise ValueError(
+                    "terminal host must be a canonical host")
+            if all(label.isdigit() for label in _labels) and (
+                    len(_labels) != 4 or any(
                         int(label) > 255
                         or (len(label) > 1
                             and label.startswith("0"))
-                        for label in _labels):
-                    raise ValueError(
-                        "terminal host must be a canonical host")
-            elif len(_labels) == 1 and re.fullmatch(
-                    r"0x[0-9a-f]+", _labels[0]):
+                        for label in _labels)):
                 raise ValueError(
                     "terminal host must be a canonical host")
         port = _stored_int(port)

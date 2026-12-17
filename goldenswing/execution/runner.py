@@ -103,6 +103,89 @@ def _norm_word(raw) -> str:
     return _canon_word(raw)
 
 
+_BIDI_CONTROLS = frozenset(
+    "\u061c\u202a\u202b\u202c\u202d\u202e"
+    "\u2066\u2067\u2068\u2069")
+
+
+def _stored_env(env=None) -> dict:
+    """One snapshot of the STORED environ rows (config7b).
+
+    A dict subclass whose get() invents GS_AUTO_EXECUTE=1 /
+    loosens GS_RISK_PCT, or flips GS_FIXED_LOTS between the
+    presence check and the parse, must not arm execution: read
+    the stored rows once, bypassing overridden get/items.
+    The real os.environ (os._Environ) reads through items();
+    any other mapping shape is unreadable = empty (defaults
+    stand), never a crash."""
+    env = os.environ if env is None else env
+    try:
+        if isinstance(env, dict):
+            return dict(dict.items(env))
+        if type(env) is type(os.environ):
+            return dict(env.items())
+    except Exception:  # noqa: BLE001 - unreadable env
+        return {}
+    return {}
+
+
+def _env_lookup(snapshot: dict, name: str):
+    """(value, ambiguous) for name in a stored snapshot.
+
+    Windows env names are case-insensitive: a lone lowercase
+    gs_hierarchy_required is the same var, not an absent gate.
+    Case-variant duplicates with DIFFERENT values are ambiguous
+    authority — the caller keeps its safest side, never a
+    silent pick of whichever spelling sorted first."""
+    values = []
+    for key, val in snapshot.items():
+        if type(key) is str and key.upper() == name:
+            values.append(val)
+    if not values:
+        return None, False
+    if any(v != values[0] for v in values[1:]):
+        return None, True
+    return values[0], False
+
+
+def _env_bool_value(raw, default: bool) -> bool:
+    """Env bool word, affix-free (config7b): internal
+    whitespace joining letters ("y e s"), a bidi control, a
+    combining mark or a control char is not a spelling the
+    owner typed — junk, default stands.  Respelled letters
+    (fullwidth/homoglyph/zero-width) keep the config5c
+    tolerance via _norm_word."""
+    if type(raw) is not str or not raw.strip():
+        return default
+    text = raw.strip()
+    if any(c.isspace() or c in _BIDI_CONTROLS
+           or unicodedata.category(c) in ("Cc", "Mn", "Me")
+           for c in text):
+        return default
+    low = _norm_word(text)
+    if low in _ENV_TRUE_WORDS:
+        return True
+    if low in _ENV_FALSE_WORDS:
+        return False
+    return default
+
+
+def _env_text(name: str, snapshot: dict | None = None,
+              *, strip: bool = True):
+    """A clean env text value or None: exact str, no control/
+    bidi chars, stripped; ambiguous case variants = None."""
+    raw, ambiguous = _env_lookup(
+        _stored_env() if snapshot is None else snapshot, name)
+    if ambiguous or type(raw) is not str:
+        return None
+    text = raw.strip() if strip else raw
+    if not text.strip() or any(
+            c in _BIDI_CONTROLS
+            or unicodedata.category(c) in ("Cc", "Cf")
+            for c in text):
+        return None
+    return text
+
 def _paths_alias(a, b) -> bool:
     """Same-file config paths (config5c): identical,
     casefold-equal (Windows box), resolved-equal, hardlinked."""
@@ -141,15 +224,10 @@ def _env_flag(name: str, default: bool) -> bool:
     """Word-aware env bool (config lane 3): GS_TELEGRAM_POLL=false
     used to keep polling and GS_COLD_START=true was ignored,
     because sites compared only "0"/"1". Junk = default."""
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
+    raw, ambiguous = _env_lookup(_stored_env(), name)
+    if ambiguous:
         return default
-    low = _norm_word(raw)
-    if low in _ENV_TRUE_WORDS:
-        return True
-    if low in _ENV_FALSE_WORDS:
-        return False
-    return default
+    return _env_bool_value(raw, default)
 
 
 def _exact_int(value) -> int | None:
@@ -814,27 +892,32 @@ class RunnerConfig:
 
     @classmethod
     def from_env(cls, **overrides) -> "RunnerConfig":
-        def _env_bool(name, default):
-            # True/false WORDS, not only "1": GS_USE_CONFLUENCE
-            # =true used to DISABLE confluence and
-            # GS_HIERARCHY_REQUIRED=true left the gate off,
-            # because only the exact "1" read as on.
-            raw = os.environ.get(name)
-            if raw is None or not raw.strip():
-                return default
-            low = _norm_word(raw)
-            if low in ("1", "true", "yes", "on"):
-                return True
-            if low in ("0", "false", "no", "off"):
-                return False
-            print(f"RunnerConfig: {name}={raw!r} is not a "
-                  f"boolean — default {default} stands",
-                  flush=True)
-            return default
+        # One stored-row snapshot for every read (config7b): a
+        # lying/flipping environ get() armed auto-execute and
+        # loosened risk; case-variant duplicates are ambiguous
+        # and keep the safest side per field.
+        snapshot = _stored_env()
+
+        def _env_bool(name, default, safest=None):
+            raw, ambiguous = _env_lookup(snapshot, name)
+            if ambiguous:
+                print(f"RunnerConfig: {name} has conflicting "
+                      f"case-variant values — safest "
+                      f"{default if safest is None else safest} "
+                      f"stands", flush=True)
+                return default if safest is None else safest
+            if type(raw) is str and raw.strip() \
+                    and _norm_word(raw.strip()) not in \
+                    _ENV_TRUE_WORDS + _ENV_FALSE_WORDS:
+                print(f"RunnerConfig: {name}={raw!r} is not a "
+                      f"boolean — default {default} stands",
+                      flush=True)
+            return _env_bool_value(raw, default)
 
         def _env_float(name, default):
-            raw = os.environ.get(name)
-            if raw is None or not raw.strip():
+            raw, ambiguous = _env_lookup(snapshot, name)
+            if ambiguous or type(raw) is not str \
+                    or not raw.strip():
                 return default
             # ASCII decimal only (config5c underscore/unicode/
             # nan spellings); validate() names the fallback.
@@ -843,20 +926,31 @@ class RunnerConfig:
                     r"(?:[eE][+-]?[0-9]+)?", raw.strip()):
                 return float("nan")
             return float(raw.strip())
+
+        _symbol, _sym_amb = _env_lookup(snapshot, "GS_SYMBOL")
+        _mode, _mode_amb = _env_lookup(snapshot, "GS_MODE")
+        _bundle, _bundle_amb = _env_lookup(
+            snapshot, "GS_FORECAST_BUNDLE")
+        _lots, _lots_amb = _env_lookup(snapshot, "GS_FIXED_LOTS")
         cfg = cls(
-            instrument=os.environ.get("GS_SYMBOL", "XAUUSD"),
-            mode=os.environ.get("GS_MODE", "swing"),
+            instrument="XAUUSD" if _sym_amb else (
+                _symbol if _symbol is not None else "XAUUSD"),
+            mode="swing" if _mode_amb else (
+                _mode if _mode is not None else "swing"),
             auto_execute=_env_bool("GS_AUTO_EXECUTE", False),
             risk_pct=_env_float("GS_RISK_PCT", 0.01),
             paper_balance=_env_float("GS_PAPER_BALANCE", 10000.0),
-            forecast_bundle_path=Path(os.environ["GS_FORECAST_BUNDLE"])
-            if os.environ.get("GS_FORECAST_BUNDLE")
-            else DATA_DIR / "forecast_models.joblib",
-            use_confluence=_env_bool("GS_USE_CONFLUENCE", True),
-            fixed_lots=_env_float("GS_FIXED_LOTS", float("nan"))
-            if os.environ.get("GS_FIXED_LOTS") else None,
+            forecast_bundle_path=(
+                Path(_bundle) if type(_bundle) is str
+                and _bundle.strip() and not _bundle_amb
+                else DATA_DIR / "forecast_models.joblib"),
+            use_confluence=_env_bool(
+                "GS_USE_CONFLUENCE", True, safest=True),
+            fixed_lots=(_env_float("GS_FIXED_LOTS", float("nan"))
+                        if type(_lots) is str and _lots.strip()
+                        and not _lots_amb else None),
             hierarchy_required=_env_bool(
-                "GS_HIERARCHY_REQUIRED", False),
+                "GS_HIERARCHY_REQUIRED", False, safest=True),
         )
         for key, value in overrides.items():
             if type(key) is not str or key not in cls.__dataclass_fields__:
@@ -2065,10 +2159,10 @@ class LiveRunner:
         self.cfg.validate()
         mt5 = MT5Executor(mt5_module=self.cfg.mt5_module)
         msg = _connect_msg(mt5.connect(
-            path=os.environ.get("GS_MT5_PATH"),
+            path=_env_text("GS_MT5_PATH"),
             login=mt5_login_from_env(),
-            password=os.environ.get("GS_MT5_PASSWORD"),
-            server=os.environ.get("GS_MT5_SERVER")))
+            password=_env_text("GS_MT5_PASSWORD", strip=False),
+            server=_env_text("GS_MT5_SERVER")))
         self.journal.log_note(f"live runner connected: {msg}")
         self._build_handler(mt5)
 
@@ -2339,10 +2433,10 @@ class LiveRunner:
         self.cfg.validate()
         mt5 = MT5Executor(mt5_module=self.cfg.mt5_module)
         msg = _connect_msg(mt5.connect(
-            path=os.environ.get("GS_MT5_PATH"),
+            path=_env_text("GS_MT5_PATH"),
             login=mt5_login_from_env(),
-            password=os.environ.get("GS_MT5_PASSWORD"),
-            server=os.environ.get("GS_MT5_SERVER")))
+            password=_env_text("GS_MT5_PASSWORD", strip=False),
+            server=_env_text("GS_MT5_SERVER")))
         self.journal.log_note(f"live runner connected: {msg}")
         self._build_handler(mt5)
         manager = _LiveManager(self, mt5)
@@ -2426,8 +2520,8 @@ class LiveRunner:
         if self._command_router is None:
             from ..alerts.commands import CommandRouter, effective_owner_gate
             _chat, _user, _source = effective_owner_gate(
-                os.environ.get("GS_TELEGRAM_CHAT_ID"),
-                os.environ.get("GS_TELEGRAM_OWNER_ID"))
+                _env_text("GS_TELEGRAM_CHAT_ID"),
+                _env_text("GS_TELEGRAM_OWNER_ID"))
             self._command_router = CommandRouter(
                 owner_chat_id=_chat,
                 owner_user_id=_user,
@@ -2575,7 +2669,7 @@ class LiveRunner:
         if not _env_flag("GS_TELEGRAM_POLL", True):
             return  # cutover: the MT5 engine owns getUpdates now
         from ..alerts.telegram import _valid_token
-        token = _valid_token(os.environ.get("GS_TELEGRAM_BOT_TOKEN"))
+        token = _valid_token(_env_text("GS_TELEGRAM_BOT_TOKEN"))
         tg_call = os.path.expanduser(
             "~/workspace/skills/telegram/bin/tg-call")
         use_skill = not token and os.path.isfile(tg_call)
@@ -3122,9 +3216,13 @@ def main(argv: list[str] | None = None) -> None:
         return
     # Dry mode is offline BY DESIGN (same posture as Phase 7's demo):
     # strip live-send credentials so alerts land in the outbox.
-    for var in ("GS_TELEGRAM_BOT_TOKEN", "GS_TELEGRAM_CHAT_ID",
-                "GS_SMTP_HOST", "GS_ALERT_EMAIL_TO"):
-        os.environ.pop(var, None)
+    _strip = {"GS_TELEGRAM_BOT_TOKEN", "GS_TELEGRAM_CHAT_ID",
+              "GS_TELEGRAM_OWNER_ID", "GS_TELEGRAM_ALERT_CHAT_IDS",
+              "GS_SMTP_HOST", "GS_SMTP_PASSWORD",
+              "GS_ALERT_EMAIL_TO", "GS_MT5_PASSWORD"}
+    for var in list(_stored_env()):
+        if type(var) is str and var.upper() in _strip:
+            os.environ.pop(var, None)
     runner = LiveRunner(cfg)
     summary = runner.run_bars(max_bars=args.max_bars)
     for key, value in summary.items():

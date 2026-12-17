@@ -33,6 +33,7 @@ Resilience contract (Phase 11, mined from the v18 bot's notifier):
 """
 from __future__ import annotations
 
+import base64
 import contextlib
 import html as _html
 import inspect
@@ -212,6 +213,20 @@ def _redact(text, token=None) -> str:
             f"(?:{re.escape(ch)}|%{ord(ch):02X}|%{ord(ch):02x})"
             for ch in exact_token)
         out = re.sub(pct, "<redacted>", out)
+        # Encoded respellings (config7c): base64 (padded,
+        # unpadded, urlsafe), hex either case and fully
+        # percent-quoted are the token to any reader.
+        _raw = exact_token.encode("utf-8", "replace")
+        for _blob in (base64.b64encode(_raw),
+                      base64.urlsafe_b64encode(_raw)):
+            _text = _blob.decode("ascii")
+            out = out.replace(_text, "<redacted>")
+            out = out.replace(_text.rstrip("="), "<redacted>")
+        out = out.replace(_raw.hex(), "<redacted>")
+        out = out.replace(_raw.hex().upper(), "<redacted>")
+        out = out.replace(
+            urllib.parse.quote(exact_token, safe=""),
+            "<redacted>")
     return out
 
 
@@ -1101,7 +1116,7 @@ _FAIL_CLOSED_SNAPSHOT = MappingProxyType({
     "mode": "outbox", "recipients": (), "session": None,
     "post": None, "sleeper": None, "timeout": 30.0,
     "retries": 0, "backoff": 1.0, "outbox_dir": None,
-    "tg_call": ""})
+    "tg_call": "", "token_blocked": True})
 
 
 class TelegramSender:
@@ -1115,12 +1130,22 @@ class TelegramSender:
         # token is an explicit unconfigure — it once silently
         # fell back to the env token and sent live anyway.
         if bot_token is None:
-            self.bot_token = _valid_token(os.environ.get(
-                "GS_TELEGRAM_BOT_TOKEN"))
+            _raw_token = os.environ.get("GS_TELEGRAM_BOT_TOKEN")
+            self.bot_token = _valid_token(_raw_token)
         else:
             # Explicit junk (including path-injection shapes) is
             # an explicit unconfigure, never an env fallback.
+            _raw_token = bot_token
             self.bot_token = _valid_token(bot_token)
+        # config7c: a configured-but-invalid (non-blank) token
+        # must not silently reroute through the skill
+        # transport — a different credential (vault surrogate)
+        # sending as a different bot.  No token at all is the
+        # honest skill shape; junk token is outbox.
+        _raw_text = _exact_text(_raw_token)
+        self._token_blocked = self.bot_token is None and (
+            _raw_text is None and _raw_token is not None
+            or bool(_raw_text and _raw_text.strip()))
         _chat = chat_id if chat_id is not None else os.environ.get(
             "GS_TELEGRAM_CHAT_ID")
         # A junk chat id ("None", True, 111.0) is unconfigured —
@@ -1205,6 +1230,10 @@ class TelegramSender:
             return _FAIL_CLOSED_SNAPSHOT
         if snap.get("mode") not in ("live", "skill", "outbox"):
             return _FAIL_CLOSED_SNAPSHOT
+        if type(snap.get("token_blocked")) is not bool \
+                or (snap.get("token_blocked")
+                    and snap.get("mode") == "skill"):
+            return _FAIL_CLOSED_SNAPSHOT
         if type(recipients) is not tuple \
                 or len(recipients) > _MAX_RECIPIENTS \
                 or len(set(recipients)) != len(recipients) \
@@ -1241,7 +1270,8 @@ class TelegramSender:
         owner = _owner_id(_safe_attr(self, "chat_id"))
         if token and owner:
             mode = "live"
-        elif owner and _skill_available():
+        elif owner and _skill_available() \
+                and not self._token_blocked_now():
             mode = "skill"
         else:
             mode = "outbox"
@@ -1258,6 +1288,7 @@ class TelegramSender:
         snapshot = MappingProxyType({
             "_marker": _FREEZE_MARKER,
             "token": token, "owner": owner, "mode": mode,
+            "token_blocked": self._token_blocked_now(),
             "recipients": tuple(self._recipients(_owner=owner)),
             "session": session, "post": post,
             "sleeper": _safe_attr(self, "_sleeper"),
@@ -1277,6 +1308,19 @@ class TelegramSender:
         finally:
             _FREEZE_DEPTH.depth = depth
             local.snapshot = None
+
+    def _token_blocked_now(self) -> bool:
+        """Junk-token block revalidated at use (config7c): a
+        bot_token mutated to junk after construction rerouted
+        sends through the skill credential the same way a
+        junk configured token did."""
+        if _safe_attr(self, "_token_blocked") is True:
+            return True
+        raw = _safe_attr(self, "bot_token")
+        if raw is None or _valid_token(raw) is not None:
+            return False
+        text = _exact_text(raw)
+        return text is None or bool(text.strip())
 
     def _owner_chat(self):
         """Owner chat id revalidated at use: a chat_id mutated
@@ -1330,7 +1374,8 @@ class TelegramSender:
             return frozen["mode"]
         if self._token() and self._owner_chat():
             return "live"
-        if self._owner_chat() and _skill_available():
+        if self._owner_chat() and _skill_available() \
+                and not self._token_blocked_now():
             return "skill"
         return "outbox"
 
@@ -1539,6 +1584,13 @@ class TelegramSender:
         import subprocess
         import tempfile
 
+        # config7c: a junk configured token never reaches the
+        # skill credential, even via a direct attempt call.
+        _frozen = self._frozen() or {}
+        if _frozen.get("token_blocked") is True:
+            return False, _AttemptError(
+                "invalid bot token configured — skill transport "
+                "refused, nothing sent", retryable=False)
         exact_url = _exact_text(url) or ""
         method = exact_url.rstrip("/").rsplit("/", 1)[-1]
         if method not in _SEND_METHODS:

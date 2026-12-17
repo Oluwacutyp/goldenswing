@@ -116,6 +116,56 @@ def _unquote_env_value(text: str) -> str:
     return text
 
 
+_BIDI_CONTROLS = frozenset(
+    "\u061c\u202a\u202b\u202c\u202d\u202e"
+    "\u2066\u2067\u2068\u2069")
+
+
+def _stored_env(env=None) -> dict:
+    """Stored environ rows once (config7b): a lying dict
+    subclass get() invented telegram-configured / detached /
+    username authority and flipped values between check and
+    use.  The real os.environ reads through items(); any
+    other mapping shape is unreadable = empty."""
+    env = os.environ if env is None else env
+    try:
+        if isinstance(env, dict):
+            return dict(dict.items(env))
+        if type(env) is type(os.environ):
+            return dict(env.items())
+    except Exception:  # noqa: BLE001 - unreadable env
+        return {}
+    return {}
+
+
+def _env_lookup(snapshot: dict, name: str):
+    """(value, ambiguous): Windows case-insensitive name;
+    conflicting case variants are ambiguous, never a pick."""
+    values = [v for k, v in snapshot.items()
+              if type(k) is str and k.upper() == name]
+    if not values:
+        return None, False
+    if any(v != values[0] for v in values[1:]):
+        return None, True
+    return values[0], False
+
+
+def _env_text(name: str, snapshot: dict | None = None,
+              *, strip: bool = True):
+    """Clean env text or None: exact str, no control/bidi/
+    format chars; ambiguous case variants = None."""
+    raw, ambiguous = _env_lookup(
+        _stored_env() if snapshot is None else snapshot, name)
+    if ambiguous or type(raw) is not str:
+        return None
+    text = raw.strip() if strip else raw
+    if not text.strip() or any(
+            c in _BIDI_CONTROLS
+            or unicodedata.category(c) in ("Cc", "Cf")
+            for c in text):
+        return None
+    return text
+
 def _resolve_symbol(args_symbol: str | None, environ) -> tuple[str, bool]:
     """CLI/env -> (symbol, explicit).
 
@@ -132,7 +182,9 @@ def _resolve_symbol(args_symbol: str | None, environ) -> tuple[str, bool]:
     # suffix shapes (XAUUSDm, XAUUSD.r, XAUUSD#) stay explicit.
     cli = (_unquote_env_value(args_symbol)
            if isinstance(args_symbol, str) else "")
-    env_raw = environ.get("GS_SYMBOL") if hasattr(environ, "get") else None
+    env_raw, _amb = _env_lookup(_stored_env(environ), "GS_SYMBOL")
+    if _amb:
+        env_raw = None
     env = (_unquote_env_value(env_raw)
            if isinstance(env_raw, str) else "")
     for candidate in (cli, env):
@@ -217,6 +269,22 @@ def _dotenv_canonical(text: str) -> str:
             _DOTENV_CONFUSABLES).strip().upper()
 
 
+#: .env keys whose conflicting duplicates must never last-win
+#: (config7b) -> the safest value that stands instead.  Blank
+#: = no authority (owner/chat/login unset, named in the log).
+_DOTENV_AUTHORITY_SAFEST = {
+    "GS_MT5_ALLOW_LIVE": "0", "GS_AUTO_EXECUTE": "0",
+    "GS_AUTOSTART_SELF_INSTALL": "0", "GS_COLD_START": "0",
+    "GS_TELEGRAM_POLL": "0", "GS_MT5_POLL_COMMANDS": "0",
+    "GS_HOT_SCALP_LIVE": "0", "GS_HOT_SCALP_ENABLED": "0",
+    "GS_NEWS_PAUSE": "1", "GS_ENTRY_GATES": "1",
+    "GS_STARTUP_GATE": "1", "GS_HIERARCHY_REQUIRED": "1",
+    "GS_USE_CONFLUENCE": "1",
+    "GS_TELEGRAM_OWNER_ID": "", "GS_TELEGRAM_CHAT_ID": "",
+    "GS_TELEGRAM_ALERT_CHAT_IDS": "", "GS_MT5_LOGIN": "",
+}
+
+
 def _load_dotenv() -> int:
     """Load GoldenSwing env vars from a repo-root .env (if present).
 
@@ -232,6 +300,12 @@ def _load_dotenv() -> int:
         return 0
     loaded_keys: set[str] = set()
     _authority_seen: dict[str, str] = {}
+    # Explicit env as stored at entry (config7b): a case-variant
+    # preset (gs_telegram_owner_id) is the same Windows var and
+    # blocks the .env copy beside it; a lying get() cannot
+    # invent/shadow a preset between check and load.
+    _preset = _stored_env()
+    _loaded_values: dict[str, str] = {}
     # Capped regular-file read: a .env swapped for a FIFO after
     # the is_file check blocked startup in read_bytes forever.
     # A symlink to a regular file loads (config5a: the capped
@@ -316,7 +390,7 @@ def _load_dotenv() -> int:
                       "respelled separator — line skipped",
                       flush=True)
             continue
-        if re.match(r"export[ \t]", line, re.IGNORECASE):
+        if re.match(r"export[ \t\u00a0]", line, re.IGNORECASE):
             line = line[len("export"):].strip()
         key, _, val = line.partition("=")
         key = key.strip()
@@ -364,8 +438,10 @@ def _load_dotenv() -> int:
         # a stale $env:GS_X="" must not shadow the .env.  A key
         # this load already set may be overwritten by a later
         # duplicate line (last wins, the usual dotenv rule).
-        if (os.environ.get(key) or "").strip() \
-                and key not in loaded_keys:
+        _preset_val, _preset_amb = _env_lookup(_preset, key)
+        if key not in loaded_keys and (_preset_amb or (
+                type(_preset_val) is str
+                and _preset_val.strip())):
             continue
         val = val.strip()
         if val[:1] in ("\"", "'"):
@@ -400,8 +476,16 @@ def _load_dotenv() -> int:
                   "invisible/zero-width character — line "
                   "skipped", flush=True)
             continue
+        if not key.endswith(("PASSWORD", "TOKEN", "SECRET")) \
+                and any(c in _BIDI_CONTROLS
+                        or unicodedata.category(c) == "Cc"
+                        and c != "\t" for c in val):
+            print(f"MT5 startup: .env {key} contains a "
+                  "bidi/control character — line skipped",
+                  flush=True)
+            continue
         if not val.strip() and key in loaded_keys \
-                and (os.environ.get(key) or "").strip():
+                and _loaded_values.get(key, "").strip():
             # A later blank duplicate must not wipe the value
             # an earlier line loaded (a trailing
             # GS_TELEGRAM_BOT_TOKEN= silently unconfigured
@@ -416,9 +500,10 @@ def _load_dotenv() -> int:
                   "skipped", flush=True)
             continue
         if not key.endswith(("PASSWORD", "TOKEN", "SECRET")) \
-                and re.fullmatch(
-                    r"%[A-Za-z0-9_]+%|\$\{[A-Za-z0-9_]+\}"
-                    r"|\$[A-Za-z_][A-Za-z0-9_]*", val.strip()):
+                and re.search(
+                    r"%[A-Za-z_][A-Za-z0-9_]*%"
+                    r"|\$\{[A-Za-z_][A-Za-z0-9_]*\}"
+                    r"|\$[A-Za-z_][A-Za-z0-9_]*", val):
             # %VAR%/${VAR} is never expanded here (expansion
             # would let one line smuggle another var's secret
             # into a chat id / login / symbol); a bare
@@ -430,23 +515,30 @@ def _load_dotenv() -> int:
                   "variable expansion, which .env does not do "
                   "— line skipped", flush=True)
             continue
-        # Duplicate authority key (config5c): GS_MT5_ALLOW_LIVE
+        # Duplicate authority key (config5c/7b): allow-live
         # =0 then =1 silently enabled real-money trading on
-        # last-wins.  Conflicting duplicates keep the SAFEST
-        # value (0), named; agreeing duplicates load normally.
-        if key == "GS_MT5_ALLOW_LIVE":
+        # last-wins, and owner/chat/login/autostart/gate keys
+        # last-won the same way (a second owner line naming
+        # the mirror id reassigned command authority).
+        # Conflicting duplicates keep the SAFEST value, named;
+        # agreeing duplicates load normally.
+        _safest = _DOTENV_AUTHORITY_SAFEST.get(key)
+        if _safest is not None:
             _prev = _authority_seen.get(key)
-            if _prev is not None and _prev.strip() != val.strip():
+            if _prev is not None and _prev.strip() \
+                    and _prev.strip() != val.strip():
                 print(f"MT5 startup: .env {key} has conflicting "
                       f"duplicate values ({_prev!r} then "
-                      f"{val.strip()!r}) — safest value 0 stands",
-                      flush=True)
-                os.environ[key] = "0"
-                _authority_seen[key] = "0"
+                      f"{val.strip()!r}) — safest value "
+                      f"{_safest!r} stands", flush=True)
+                os.environ[key] = _safest
+                _authority_seen[key] = _safest
+                _loaded_values[key] = _safest
                 loaded_keys.add(key)
                 continue
             _authority_seen[key] = val
         os.environ[key] = val
+        _loaded_values[key] = val
         loaded_keys.add(key)
     loaded = len(loaded_keys)
     if loaded:
@@ -457,11 +549,18 @@ def _load_dotenv() -> int:
 
 def _missing_telegram_vars(environ=None) -> list[str]:
     """Which Telegram vars are absent from the process environment."""
-    env = os.environ if environ is None else environ
-    # Whitespace-only is missing: it built a sender that could
-    # never authenticate while this check said "configured".
-    return [v for v in ("GS_TELEGRAM_BOT_TOKEN", "GS_TELEGRAM_CHAT_ID")
-            if not str(env.get(v) or "").strip()]
+    snapshot = _stored_env(environ)
+    # Whitespace/non-str/bidi is missing (config7b): a lying
+    # get() or an int chat id read "configured" while no sender
+    # could ever authenticate.  Chat id is a signed integer.
+    token = _env_text("GS_TELEGRAM_BOT_TOKEN", snapshot)
+    chat = _env_text("GS_TELEGRAM_CHAT_ID", snapshot)
+    missing = []
+    if not token or any(c.isspace() for c in token):
+        missing.append("GS_TELEGRAM_BOT_TOKEN")
+    if not chat or not re.fullmatch(r"-?[0-9]{1,20}", chat):
+        missing.append("GS_TELEGRAM_CHAT_ID")
+    return missing
 
 
 def _telegram_not_configured_text(*, dotenv_path: Path,
@@ -814,13 +913,27 @@ def _validated_journal_value(value) -> str | None:
         return None
     # %VAR% is Windows spelling: expand it explicitly (POSIX
     # expandvars only knows $VAR), then $VAR via expandvars.
+    # Single-pass from stored rows (config7b): an expanded
+    # value is never re-expanded (%CHAIN% holding "$HOME/x"
+    # chained into another dir), and case-variant-conflicting
+    # vars stay literal = junk below.
+    _snapshot = _stored_env()
+
+    def _sub(m):
+        name = m.group(1) or m.group(2) or m.group(3)
+        val, amb = _env_lookup(_snapshot, name.upper())
+        return val if not amb and type(val) is str else m.group(0)
+
     text = re.sub(
-        r"%([A-Za-z_][A-Za-z0-9_]*)%",
-        lambda m: os.environ.get(m.group(1), m.group(0)), text)
-    text = os.path.expandvars(text)
-    if re.search(r"%[^%\s]+%", text):
-        return None  # undefined %VAR%: expandvars left it literal
-    if not text.strip() or "\x00" in text:
+        r"%([A-Za-z_][A-Za-z0-9_]*)%"
+        r"|\$\{([A-Za-z_][A-Za-z0-9_]*)\}"
+        r"|\$([A-Za-z_][A-Za-z0-9_]*)", _sub, text)
+    if re.search(r"%[^%\s]+%|\$\{[^}]+\}|\$[A-Za-z_]", text):
+        return None  # undefined var left literal: junk, not a dir
+    if not text.strip() or any(
+            c in _BIDI_CONTROLS
+            or unicodedata.category(c) in ("Cc", "Cf")
+            for c in text):
         return None
     # Drive-relative C:foo (colon not followed by a separator).
     if re.match(r"^[A-Za-z]:(?![\\/])", text):
@@ -1305,9 +1418,12 @@ def _send_supervisor_alert(text: str) -> None:
     Best-effort: no token/chat configured = silent no-op;
     any failure is swallowed — the alert must never kill the
     supervisor."""
-    token = os.environ.get("GS_TELEGRAM_BOT_TOKEN")
-    chat_id = os.environ.get("GS_TELEGRAM_CHAT_ID")
-    if not token or not chat_id:
+    _snapshot = _stored_env()
+    token = _env_text("GS_TELEGRAM_BOT_TOKEN", _snapshot)
+    chat_id = _env_text("GS_TELEGRAM_CHAT_ID", _snapshot)
+    if not token or any(c.isspace() or c in "/?#" for c in token) \
+            or not chat_id or not re.fullmatch(
+                r"-?[0-9]{1,20}", chat_id):
         return
     try:
         import urllib.parse
@@ -3595,7 +3711,7 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
                             None)
             own_session = (self_row.session_id if self_row is not None
                            else None)
-            own_user = os.environ.get("USERNAME", "")
+            own_user = _env_text("USERNAME") or ""
             causes = "; ".join(
                 _twin_cause_text(
                     p, last_rows.get(p), last_outcomes.get(p),
@@ -3783,7 +3899,7 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
             child_argv = [sys.executable,
                           str(Path(__file__).resolve()),
                           ENGINE_CHILD_FLAG, *argv]
-            env = {**os.environ,
+            env = {**_stored_env(),
                    _SUPERVISOR_PID_ENV: str(os.getpid()),
                    # Force, not setdefault: a preset cp1252
                    # PYTHONIOENCODING in the session must not
@@ -4070,10 +4186,14 @@ def _run_engine(argv: list[str]) -> int:
     dotenv_path = _dotenv_path()
     dotenv_existed = dotenv_path.is_file()
     dotenv_loaded = _load_dotenv()
+    # One stored-row snapshot for every env read below
+    # (config7b): non-str/control/bidi values are unset, never
+    # a crash or a path/server/chat the terminal reinterprets.
+    _env_snapshot = _stored_env()
     # Config lane: a non-numeric GS_MT5_LOGIN must not crash the
     # engine child into a restart loop — attach to the logged-in
     # terminal (login=None) and say so.
-    _login_raw = (os.environ.get("GS_MT5_LOGIN") or "").strip()
+    _login_raw = _env_text("GS_MT5_LOGIN", _env_snapshot) or ""
     login = _parse_mt5_login(_login_raw)
     if _login_raw and login is None:
         print(f"MT5 startup: GS_MT5_LOGIN={_login_raw!r} is not a "
@@ -4081,14 +4201,15 @@ def _run_engine(argv: list[str]) -> int:
               "logged-in account instead", flush=True)
     # Explicit symbol = passed on the command line OR set via GS_SYMBOL.
     # Only a non-explicit (default) symbol gets auto-detect fallback.
-    symbol, symbol_explicit = _resolve_symbol(args.symbol, os.environ)
+    symbol, symbol_explicit = _resolve_symbol(
+        args.symbol, _env_snapshot)
     # Blank/whitespace env is unset, never a path/server/
     # password made of spaces (initialize(path="   ") fails
     # where bare initialize() would attach).  A non-blank
     # password is passed EXACTLY — its spaces may be real.
     terminal_path = ((args.terminal_path or "").strip()
-                     or (os.environ.get("MT5_TERMINAL_PATH")
-                         or "").strip() or None)
+                     or _env_text("MT5_TERMINAL_PATH",
+                                  _env_snapshot))
     _password = os.environ.get("GS_MT5_PASSWORD")
     feed_cfg = MT5FeedConfig(
         symbol=symbol,
@@ -4096,8 +4217,7 @@ def _run_engine(argv: list[str]) -> int:
         login=login,
         password=(_password if _password and _password.strip()
                   else None),
-        server=((os.environ.get("GS_MT5_SERVER") or "").strip()
-                or None),
+        server=_env_text("GS_MT5_SERVER", _env_snapshot),
         terminal_path=terminal_path,
         tick_interval=args.tick_interval)
     cfg = MT5RunnerConfig.from_env(
@@ -4119,7 +4239,7 @@ def _run_engine(argv: list[str]) -> int:
     feed_cfg.tick_interval = cfg.tick_interval
 
     senders = []
-    if (os.environ.get("GS_TELEGRAM_CHAT_ID") or "").strip():
+    if _env_text("GS_TELEGRAM_CHAT_ID", _env_snapshot):
         from goldenswing.alerts.telegram import TelegramSender
         senders = [TelegramSender.from_env()]
     if not senders:
@@ -4231,7 +4351,7 @@ def main(argv: list[str] | None = None) -> int:
         _strip_detach(
             _strip_legacy_supervisor_flags(list(argv))))
     if (_has_detach(argv)
-            and os.environ.get("GS_MT5_DETACHED") != "1"):
+            and _env_text("GS_MT5_DETACHED") != "1"):
         argv = _strip_detach(argv)
         journal_dir = _journal_dir_from_argv(argv)
         # The console log's directory may not exist yet (fresh
@@ -4245,7 +4365,7 @@ def main(argv: list[str] | None = None) -> int:
                   flush=True)
             return 1
         console_log = journal_dir / "mt5_supervisor_console.log"
-        env = {**os.environ, "GS_MT5_DETACHED": "1",
+        env = {**_stored_env(), "GS_MT5_DETACHED": "1",
                "PYTHONUTF8": "1",
                "PYTHONIOENCODING": "utf-8:replace"}
         try:

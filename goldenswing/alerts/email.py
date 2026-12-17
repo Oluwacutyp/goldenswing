@@ -14,10 +14,12 @@ Live only when host AND recipient are set; otherwise outbox mode.
 from __future__ import annotations
 
 import base64
+import ipaddress
 import os
 import re
 import smtplib
 import ssl
+import urllib.parse
 from email.message import EmailMessage
 from pathlib import Path
 
@@ -68,11 +70,32 @@ def _valid_host(value) -> str | None:
     if not host or len(host) > 253:
         return None
     if host.startswith("[") and host.endswith("]"):
+        # config7c: a bracketed literal must be a canonical
+        # IPv6 address — [999.1.1.1], [127.0.0.1],
+        # [1:2:...:9], expanded and v4-mapped forms were
+        # live hosts the SMTP password rode toward.
         inner = host[1:-1]
-        return host if inner and all(
-            c in "0123456789abcdefABCDEF:." for c in inner) else None
-    labels = host.rstrip(".").split(".")
+        try:
+            _ip = ipaddress.IPv6Address(inner)
+        except ValueError:
+            return None
+        if "%" in inner or str(_ip) != inner.lower() \
+                or _ip.ipv4_mapped is not None \
+                or _ip.sixtofour is not None \
+                or _ip.teredo is not None:
+            return None
+        return host
+    # config7c: a trailing dot is a respelled authority
+    # (smtp.example.com. routes as smtp.example.com).
+    if host.endswith("."):
+        return None
+    labels = host.split(".")
     if any(not _LABEL_RE.match(label) for label in labels):
+        return None
+    # config7c: a hex label anywhere (0x7f.0.0.1) is
+    # inet_aton loopback, not a DNS name.
+    if any(re.fullmatch(r"0[xX][0-9a-fA-F]+", label)
+           for label in labels):
         return None
     # config6c: inet_aton respellings name a different host
     # than written — 0x7f000001 / 2130706433 / 127.1 are
@@ -115,6 +138,25 @@ def _valid_address(value) -> str | None:
     return addr
 
 
+_BARE_USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+\-]*$")
+
+
+def _valid_user(value) -> str | None:
+    """One SMTP login / From identity: a valid mailbox or a
+    bare ASCII username token.  config7c: a@b@c, quoted
+    display shapes, %-routing and homoglyph users rode the
+    From header and the login — header/routing shapes, not
+    config (the recipient side refused them in config6c)."""
+    addr = _valid_address(value)
+    if addr is not None:
+        return addr
+    text = exact_str(value)
+    if text is None:
+        return None
+    text = text.strip()
+    return text if _BARE_USER_RE.match(text) else None
+
+
 def _clean_password(value) -> str | None:
     password = exact_str(value)
     if not password or not password.strip() or any(
@@ -129,25 +171,6 @@ class EmailSender:
                  recipient: str | None = None,
                  outbox_dir: str | Path | None = None,
                  timeout: float = 30.0):
-        def _text(raw):
-            # config6c: the value is read ONCE by the caller —
-            # re-reading the environ here let a flipping
-            # environ validate one login user and send another.
-            # A blank host/recipient is unconfigured (outbox),
-            # never a live sender addressed at spaces.  Header
-            # junk (CRLF/controls/surrogates) is unconfigured too —
-            # refused cleanly here, never a header-injection crash
-            # at build/send time.
-            raw = exact_str(raw)
-            if raw is None or not raw.strip():
-                return None
-            cleaned = raw.strip()
-            if any(not ch.isprintable() for ch in cleaned):
-                return None
-            if any(ch.isspace() for ch in cleaned):
-                return None
-            return cleaned
-
         self.host = _valid_host(
             host if host is not None
             else os.environ.get("GS_SMTP_HOST"))
@@ -170,15 +193,9 @@ class EmailSender:
         _raw_user = user if user is not None else os.environ.get(
             "GS_SMTP_USER")
         # A login name may be a bare username or an address;
-        # either way it is one printable token, never a list.
-        self.user = _valid_address(_raw_user) or (
-            _text(_raw_user)
-            if exact_str(_raw_user) is not None
-            and "," not in exact_str(_raw_user)
-            and ";" not in exact_str(_raw_user)
-            and "<" not in exact_str(_raw_user)
-            and ">" not in exact_str(_raw_user)
-            else None)
+        # either way it is one canonical token, never a
+        # header/routing shape (config7c, _valid_user).
+        self.user = _valid_user(_raw_user)
         _raw_password = password if password is not None else \
             os.environ.get("GS_SMTP_PASSWORD")
         self.password = _clean_password(_raw_password)
@@ -201,16 +218,7 @@ class EmailSender:
         return _valid_address(_safe(self, "recipient"))
 
     def _user(self):
-        user = exact_str(_safe(self, "user"))
-        if user is None:
-            return None
-        if _valid_address(user):
-            return user.strip()
-        if user.strip() and all(
-                ch.isprintable() and not ch.isspace()
-                and ch not in ",;<>" for ch in user.strip()):
-            return user.strip()
-        return None
+        return _valid_user(_safe(self, "user"))
 
     def _port(self) -> int:
         port = exact_int(_safe(self, "port"))
@@ -223,7 +231,7 @@ class EmailSender:
         return value if value is not None \
             and 0 < value <= 600 else 30.0
 
-    def _detail(self, text: str) -> str:
+    def _detail(self, text: str, _password=None) -> str:
         """Detail with the SMTP password redacted and capped —
         an auth exception echoing the password once rode the
         result into journals."""
@@ -231,9 +239,15 @@ class EmailSender:
         # claiming clean over a stored password must redact the
         # stored text, and the result is an exact str a journal
         # can dump without leaking the stored secret.
+        # config7c: send() passes the snapshot password that
+        # actually rode the login — re-reading the attribute
+        # here let a mid-send flip redact the wrong secret
+        # and leak the real one in the exception detail.
         text = exact_str(text) or ""
         out = text[:4000]
-        password = exact_str(_safe(self, "password"))
+        password = exact_str(_password) \
+            if _password is not None else \
+            exact_str(_safe(self, "password"))
         if password:
             out = out.replace(password, "<redacted>")
             # config6c: an SMTP auth exception echoing the
@@ -248,12 +262,21 @@ class EmailSender:
                         b"\x00" + user.encode(
                             "utf-8", "replace") + b"\x00"
                         + password.encode("utf-8", "replace")):
-                    out = out.replace(
-                        base64.b64encode(blob).decode("ascii"),
-                        "<redacted>")
+                    # config7c: padded, unpadded and urlsafe
+                    # base64 are the same secret to a reader.
+                    for encoded in (
+                            base64.b64encode(blob),
+                            base64.urlsafe_b64encode(blob)):
+                        text_blob = encoded.decode("ascii")
+                        out = out.replace(text_blob, "<redacted>")
+                        out = out.replace(
+                            text_blob.rstrip("="), "<redacted>")
+                _hex = password.encode("utf-8", "replace").hex()
+                out = out.replace(_hex, "<redacted>")
+                out = out.replace(_hex.upper(), "<redacted>")
                 out = out.replace(
-                    password.encode(
-                        "utf-8", "replace").hex(), "<redacted>")
+                    urllib.parse.quote(password, safe=""),
+                    "<redacted>")
         out = re.sub(r"/bot[^/\s\"']+", "/bot<redacted>", out)
         out = re.sub(r"\bbot\d+:[A-Za-z0-9_\-]+", "bot<redacted>", out)
         return out[:_DETAIL_CAP]
@@ -339,7 +362,8 @@ class EmailSender:
                     "email", False, "outbox",
                     self._detail(
                         f"outbox write failed: "
-                        f"{type(exc).__name__}: {exc}"))
+                        f"{type(exc).__name__}: {exc}",
+                        config["password"]))
             detail = ("wrote " + ", ".join(p.name for p in paths)) \
                 if paths else "already in outbox (identical)"
             return SendResult(
@@ -377,7 +401,8 @@ class EmailSender:
                 return SendResult(
                     "email", False, "live",
                     self._detail(
-                        f"recipient refused: {names}"))
+                        f"recipient refused: {names}",
+                        config["password"]))
             return SendResult(
                 "email", True, "live",
                 f"sent to {config['recipient']} via {host}")
@@ -385,4 +410,5 @@ class EmailSender:
             return SendResult(
                 "email", False, "live",
                 self._detail(
-                    f"send failed: {type(exc).__name__}: {exc}"))
+                    f"send failed: {type(exc).__name__}: {exc}",
+                    config["password"]))

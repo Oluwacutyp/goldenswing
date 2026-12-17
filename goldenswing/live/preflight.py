@@ -1233,19 +1233,41 @@ def _config_checks(snap: dict) -> list[Check]:
         return [Check("config", FAIL,
                       "config snapshot unreadable — authority "
                       "state cannot be proven")]
-    secret_keys = [k for k in cfg if type(k) is str
+    def _key_label(k):
+        # A forged key name must not forge a render line.
+        label = "".join(
+            c if c.isascii() and (c.isalnum() or c in "_.-")
+            else "?" for c in str.__str__(k))
+        return label.strip()[:48] or "unprintable"
+
+    secret_keys = [_key_label(k) for k in cfg if type(k) is str
                    and (_canon(k.strip()) in _CONFIG_SECRET_KEYS
                         or re.search(
                             r"token|secret|password|passwd|"
                             r"api[_-]?key|private[_-]?key|"
                             r"credential|authorization",
                             _canon(k.strip())))]
+    # Bytes/non-str keys are unreadable authority rows too
+    # (config7b): {b"token": ...} rode past the str-only scan.
+    secret_keys += ["non-text key" for k in cfg
+                    if type(k) is not str]
     if secret_keys:
         # Name the key, never the value.
         return [Check("config", FAIL,
                       "secret key(s) in config snapshot: "
                       f"{', '.join(secret_keys)} — secrets never "
                       "ride preflight/journal/Telegram")]
+    # Unknown keys are unjudged authority (config7b):
+    # max_drawdown_pct=0.99 / demo=False / owner_id beside the
+    # honest fields read PASS because only known fields were
+    # read.  The snapshot shape is exact.
+    unknown = [_key_label(k) for k in cfg
+               if k not in _CONFIG_FIELDS]
+    if unknown:
+        return [Check("config", FAIL,
+                      "unknown key(s) in config snapshot: "
+                      f"{', '.join(unknown)} — authority state "
+                      "cannot be proven")]
     respelled = _respelled_keys(cfg, _CONFIG_FIELDS)
     missing = [k for k in _CONFIG_FIELDS if k not in cfg]
     if respelled or missing:
@@ -1273,7 +1295,8 @@ def _config_checks(snap: dict) -> list[Check]:
         if val is None or type(cfg[key]) is not int \
                 or not lo <= val <= hi:
             junk.append(key)
-    if cfg["friday_close_action"] not in ("hold", "close"):
+    if type(cfg["friday_close_action"]) is not str \
+            or cfg["friday_close_action"] not in ("hold", "close"):
         junk.append("friday_close_action")
     for key in ("margin_shield_pct", "margin_buffer_pct"):
         val = _finite(cfg[key])
@@ -1292,6 +1315,8 @@ def _config_checks(snap: dict) -> list[Check]:
                      "armed; demo-only rests on the account")
     if cfg["paused"]:
         warns.append("paused — engine takes nothing")
+    if not cfg["hot_scalp_live_enabled"]:
+        warns.append("hot_scalp_live OFF — sleeve takes nothing")
     for key, label in (("news_pause_enabled", "news_pause"),
                        ("entry_gates_enabled", "entry_gates"),
                        ("startup_gate_enabled", "startup_gate"),
