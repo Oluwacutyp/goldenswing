@@ -151,17 +151,20 @@ def test_notable_picks_strongest_gating_rank():
 
 def test_forecaster_alerts_on_crossing_only(bundle_and_summary):
     bundle_path, _ = bundle_and_summary
-    fc = MT5Forecaster(bundle_path=bundle_path, threshold=0.0)
+    # Threshold zero is invalid since round7 (alerted on
+    # everything); 0.5 percentile points crosses on any rank
+    # above the training floor.
+    fc = MT5Forecaster(bundle_path=bundle_path, threshold=0.5)
     frames = _frames()
     text, _ = fc.maybe_alert(frames)
-    assert text is not None  # threshold 0: first scoring crosses
+    assert text is not None  # first scoring crosses
     text2, _ = fc.maybe_alert(frames)
     assert text2 is None  # persisting above threshold stays quiet
     fc._above = {}  # dropping below re-arms: simulate via high threshold
     fc.threshold = 101.0
     text3, _ = fc.maybe_alert(frames)
     assert text3 is None
-    fc.threshold = 0.0
+    fc.threshold = 0.5
     text4, _ = fc.maybe_alert(frames)
     assert text4 is not None  # re-armed crossing fires again
 

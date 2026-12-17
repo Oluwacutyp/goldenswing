@@ -460,13 +460,51 @@ def frame_arrays(df, cols=("open", "high", "low", "close")):
     return arrays, mask
 
 
+def _sklearn_available_if(attr, name: str) -> bool:
+    """sklearn's own ``available_if`` descriptor, honestly
+    shaped: ``Pipeline.predict_proba``/``predict`` are not
+    plain functions — sklearn wraps them in
+    ``_AvailableIfDescriptor`` (the method exists only when
+    the final estimator has it), so the round7 descriptor
+    refusal read the trainer's OWN logreg/extratrees
+    pipelines as forged claims and every trained bundle
+    failed validation ("bundle lacks up/dn models").
+    The honest shape is narrow: the exact sklearn
+    descriptor type, wrapping a plain function defined in
+    sklearn under the same attribute name.  The wrapped
+    function is fixed at class definition — unlike a
+    flipping property it cannot state one callable to the
+    guard and another to the caller; the availability
+    check can only withhold it (AttributeError), which
+    every caller already reads as absent.  A descriptor
+    wrapping anything else stays a claim."""
+    import types as _types
+    if type(attr).__module__ != "sklearn.utils._available_if" \
+            or type(attr).__name__ != "_AvailableIfDescriptor":
+        return False
+    stored = getattr(attr, "__dict__", None)
+    if not isinstance(stored, dict):
+        return False
+    fn = stored.get("fn")
+    return type(fn) is _types.FunctionType \
+        and stored.get("attribute_name") == name \
+        and fn.__name__ == name \
+        and fn.__module__.split(".")[0] == "sklearn"
+
+
 def descriptor_claim(obj, name: str) -> bool:
     """True when ``name`` is supplied by a property/custom
     descriptor on the type rather than stored state or a
     plain method (round7 TOCTOU): a flipping property
     stated a callable/classes_/timestamp to the guard and
-    a different one to the caller.  Stored instance state
-    and plain functions are the honest shapes."""
+    a different one to the caller.  Stored instance state,
+    plain class data (a class-level ``classes_`` list/tuple
+    is stored state, not a claim — battery47: it read as
+    forged and every honest calibrator stated NaN) and
+    plain functions are the honest shapes; only an object
+    implementing the descriptor protocol can flip — and
+    sklearn's ``available_if`` wrapper around its own plain
+    method is honest too (see ``_sklearn_available_if``)."""
     inst = getattr(obj, "__dict__", None)
     if isinstance(inst, dict) and name in inst:
         return False
@@ -474,10 +512,13 @@ def descriptor_claim(obj, name: str) -> bool:
     for klass in type(obj).__mro__:
         if name in klass.__dict__:
             attr = klass.__dict__[name]
-            return not isinstance(attr, (
-                _types.FunctionType,
-                _types.BuiltinFunctionType,
-                classmethod, staticmethod))
+            if isinstance(attr, (
+                    _types.FunctionType,
+                    _types.BuiltinFunctionType,
+                    classmethod, staticmethod)):
+                return False
+            return (hasattr(type(attr), "__get__")
+                    and not _sklearn_available_if(attr, name))
     return False
 
 
@@ -488,7 +529,10 @@ def model_ok(obj, method: str = "predict_proba") -> bool:
     a crash (or a silent no-score) at scoring time."""
     if descriptor_claim(obj, method):
         return False
-    return callable(getattr(obj, method, None))
+    try:
+        return callable(getattr(obj, method, None))
+    except Exception:  # noqa: BLE001 — a raising descriptor
+        return False   # states no method; absent, never a crash
 
 
 def stamps_sane(trained_through, trained_at) -> str | None:

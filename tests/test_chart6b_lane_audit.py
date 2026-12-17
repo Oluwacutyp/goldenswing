@@ -431,15 +431,24 @@ def test_evidence_registered_is_not_measured():
 def test_evidence_forged_verdict_dupes_and_secrets():
     row = {"name": "p", "route": "r", "detector": "d",
            "authority": "a", "notes": "token hunter2"}
+    # Census7c identity semantics: census rows are judged by
+    # FAMILY (words/state/line derived from the measurement)
+    # and groups by state CODE (title/meaning derived) — the
+    # pre-7c fixture (words/state only, title-only group) is
+    # now forged shape and renders nothing.  Same intent in
+    # current shape: conflicting claimed states for one
+    # recorded-only family, duplicated playbook row.
     html = es.render_evidence_section({
         "verdict_line": "999 playbooks measured, all GOLDEN",
-        "census": [{"words": "x", "state": EvilStr("junk",
-                                                   "votes"),
+        "census": [{"family": "chart_patterns", "words": "x",
+                    "state": EvilStr("junk", "votes"),
                     "line": "y"},
-                   {"words": "x", "state": "votes", "line": "y"},
-                   {"words": "x", "state": "recorded_only",
-                    "line": "z"}],
-        "groups": [{"title": "Measured", "meaning": "m",
+                   {"family": "chart_patterns", "words": "x",
+                    "state": "votes", "line": "y"},
+                   {"family": "chart_patterns", "words": "x",
+                    "state": "recorded_only", "line": "z"}],
+        "groups": [{"code": "measured", "title": "Measured",
+                    "meaning": "m",
                     "playbooks": [row, dict(row)]}]})
     assert "999 playbooks" not in html
     assert "hunter2" not in html

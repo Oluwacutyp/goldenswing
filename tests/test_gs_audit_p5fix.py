@@ -152,19 +152,31 @@ def test_lookahead_guard_still_refuses_leaked_frame():
     """After the revert the guard must still work: a frame with
     a bar after the decision instant is refused with ValueError.
     """
-    idx = pd.date_range("2026-09-01", periods=200, freq="h", tz="UTC")
-    df = pd.DataFrame({
-        "open": np.linspace(4000, 4100, 200),
-        "high": np.linspace(4001, 4101, 200),
-        "low": np.linspace(3999, 4099, 200),
-        "close": np.linspace(4000, 4100, 200),
-    }, index=idx)
-    frames = {"H1": df, "D1": df, "H4": df, "M15": df}
+    # Each TF on its own clock (round7 spacing guard: one
+    # hourly frame aliased as M15/H4/D1 faked multi-timeframe
+    # agreement and is refused).  Counts clear every TF's
+    # feature warmup (D1 needs >62 bars for its ATR-percentile
+    # window) and all frames end at the same open stamp.
+    def _frame(freq, n):
+        idx = pd.date_range(end="2026-09-20", periods=n,
+                            freq=freq, tz="UTC")
+        close = np.linspace(4000, 4100, n)
+        return pd.DataFrame({
+            "open": close, "high": close + 1,
+            "low": close - 1, "close": close,
+        }, index=idx)
+
+    frames = {"M15": _frame("15min", 1600),
+              "H1": _frame("h", 400),
+              "H4": _frame("4h", 200),
+              "D1": _frame("D", 120)}
     with pytest.raises(ValueError, match="look-ahead"):
         build_mtf_frame(frames,
-                        as_of=pd.Timestamp("2026-09-05 12:00", tz="UTC"))
-    # And the same frame builds fine once every bar has closed:
+                        as_of=pd.Timestamp("2026-09-15 12:00", tz="UTC"))
+    # And the same frames build fine once every bar has closed:
     # frames are open-stamped, so the decision instant is the
-    # last bar's close (D1 frame here closes a day after open).
-    ok = build_mtf_frame(frames, as_of=idx[-1] + pd.Timedelta(days=1))
+    # last bar's close (the D1 bar opened 2026-09-20 closes a
+    # day later).
+    ok = build_mtf_frame(
+        frames, as_of=pd.Timestamp("2026-09-21 01:00", tz="UTC"))
     assert len(ok) > 0

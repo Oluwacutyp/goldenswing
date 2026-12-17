@@ -231,12 +231,24 @@ def test_load_state_caps_samples_and_dedupes_pending(tmp_path):
     path.write_text(json.dumps({
         "pending": [entry, dict(entry),
                     {"bar_time": "2026-01-02 00:00:00"}],
-        "samples": [{"ret_pct": 1.0}] * (C.SAMPLE_RING_CAP + 5),
+        # Distinct samples: exact duplicates are ONE sample
+        # since round7 (forged copies flooded the pool), so
+        # the cap is exercised with distinct statements.
+        "samples": [{"ret_pct": i / 1000.0}
+                    for i in range(C.SAMPLE_RING_CAP + 5)],
     }), encoding="utf-8")
     state, quarantined = C.load_state(path)
     assert quarantined is False
     assert len(state["pending"]) == 1
     assert len(state["samples"]) == C.SAMPLE_RING_CAP
+    # …and the duplicate collapse itself is pinned: the same
+    # sample stated CAP+5 times loads as the one sample it is.
+    path.write_text(json.dumps({
+        "samples": [{"ret_pct": 1.0}] * (C.SAMPLE_RING_CAP + 5),
+    }), encoding="utf-8")
+    state, quarantined = C.load_state(path)
+    assert quarantined is False
+    assert len(state["samples"]) == 1
 
 
 # ── evaluate aliasing / junk ────────────────────────────────

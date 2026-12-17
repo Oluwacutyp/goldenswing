@@ -328,8 +328,15 @@ class MT5Forecaster:
         if not valid:
             return None, "bundle invalid"
         with self._train_lock:
-            if self._bundle_mtime is None \
-                    or key[2] >= self._bundle_mtime[2]:
+            # A cache key of any other shape (a legacy float
+            # mtime, junk poked into the slot) is no cache
+            # at all: subscripting it crashed scoring with
+            # "'float' object is not subscriptable" instead
+            # of reloading the bundle it could not vouch for.
+            cached = self._bundle_mtime
+            if not (type(cached) is tuple and len(cached) == 3
+                    and all(type(v) is int for v in cached)) \
+                    or key[2] >= cached[2]:
                 self._bundle, self._bundle_mtime = bundle, key
             else:
                 return self._bundle, "bundle cached"

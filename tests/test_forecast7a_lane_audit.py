@@ -176,6 +176,16 @@ def test_model_ok_refuses_flipping_property():
 
     assert G.model_ok(Honest()) is True
 
+    # The trainer's OWN ensemble members are honest models:
+    # sklearn wraps Pipeline.predict_proba in its
+    # available_if descriptor, and refusing that shape made
+    # every trained bundle fail validation ("bundle lacks
+    # up/dn models") — writer/validator incoherence, not a
+    # forgery.  Every member make_models ships must pass.
+    from goldenswing.forecast.walkforward import make_models
+    for name, model in make_models(0).items():
+        assert G.model_ok(model) is True, name
+
 
 # ------------------------------------------------------- governance
 

@@ -136,7 +136,9 @@ def test_failed_retrain_keeps_previous_valid_model(tmp_path, bundle_path):
     finally:
         mt5_module.train_from_frames = real_train
     ok, note = fc._train_result
-    assert not ok and "simulated training failure" in note
+    # The recorded note names the failure type only — the
+    # exception message (paths, tokens) never journals.
+    assert not ok and note == "training failed: RuntimeError"
     after = joblib.load(target)
     assert _validate_bundle(after)[0]
     assert after["trained_through"] == "2020-01-01"  # old bundle intact
@@ -144,7 +146,10 @@ def test_failed_retrain_keeps_previous_valid_model(tmp_path, bundle_path):
 
 def test_no_duplicate_alerts_for_unchanged_state(bundle_path):
     """Acceptance 7: a persistently notable rank alerts once."""
-    fc = MT5Forecaster(bundle_path=bundle_path, threshold=0.0)
+    # Threshold zero is an invalid alert threshold (round7:
+    # it alerted on everything); a half-point percentile
+    # threshold crosses on any rank above the training floor.
+    fc = MT5Forecaster(bundle_path=bundle_path, threshold=0.5)
     frames = _frames()
     first, _ = fc.maybe_alert(frames)
     assert first is not None

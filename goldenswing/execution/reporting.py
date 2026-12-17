@@ -427,8 +427,23 @@ def trade_book_scan(journal: TradeJournal, today: str
         ok_b, bad_raw = _index_call(journal, "index_bad_lines")
         if ok_c and ok_o and isinstance(closed_rows, (list, tuple)) \
                 and isinstance(open_rows, (list, tuple)):
-            todays = [t for t in _dedupe_trades(
-                _dict_rows(closed_rows))
+            # Filter to today BEFORE the respelled-key check +
+            # dedupe canonicalisation (battery47 latency):
+            # /status paid both over every closed trade in the
+            # 5000-row index window to keep today's handful.
+            # Exactness: a dedupe key carries the canonical
+            # closed_ts, so duplicates share one trading day —
+            # both copies pass or fail this filter together;
+            # a respelled-twin row still drops in the re-filter
+            # below (its needs_review stand-in has no
+            # closed_ts), exactly as it dropped before.  The
+            # stored closed_ts is read via dict.get so a dict
+            # subclass's lying get cannot move a row's day.
+            todays = [t for t in _dedupe_trades(_dict_rows([
+                r for r in closed_rows
+                if isinstance(r, dict) and today
+                and _trading_day_of_ts(
+                    dict.get(r, "closed_ts")) == today]))
                 if today and _trading_day_of_ts(
                     t.get("closed_ts")) == today]
             todays.sort(key=_ts_key)

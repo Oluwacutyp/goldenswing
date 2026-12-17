@@ -3,8 +3,6 @@ composition shapes live in the registry and on desk-native
 routes; MACD stays unregistered (measured -0.046R); killzone
 session extension on; structure downside-filter evidence in
 census recorded-only."""
-from types import SimpleNamespace
-
 from goldenswing.execution.census_reads import RECORDED_ONLY_REASONS
 from goldenswing.execution.evidence_map import CENSUS_EVIDENCE_ONLY, PLAYBOOK_EVIDENCE
 from goldenswing.execution.playbook_registry import (
@@ -165,7 +163,11 @@ def test_earners_live_and_fail_closed_without_frames():
 
 def test_check_live_signal_rejects_unmeasured_shapes():
     ctx = EngineContext(df=None, states=[], years=0.0)
-    sig = SimpleNamespace(live_context=None)
+    # Facts-only contract is signal=None (census7a): a PRESENT
+    # blank signal is refused as direction-disagreeing before
+    # the evidence checks below are ever reached, so the
+    # unmeasured-shape verdicts are judged on the setup facts.
+    sig = None
     # B grade never produced: strict A+-only is the shape.
     pb = SweepReclaimAPlaybook()
     ok, why = pb.check_live_signal(sig, ctx, {

@@ -230,7 +230,7 @@ def test_battery_summary_winner_rule():
         {f"{H}|{METHOD_F1}": _cell("within_band", True),
          f"{H}|{METHOD_F2}": _cell("within_band", True)},
         {str(H): {"leader": METHOD_F2, "contested": True}})
-    s = battery_summary(both, generated_at="t0",
+    s = battery_summary(both, generated_at="2026-01-01 00:00:00",
                         trigger="f2_retrain")
     assert s["horizons"][str(H)]["winner"] == "trained"
     assert s["horizons"][str(H)]["contested"] is True
@@ -263,10 +263,10 @@ def test_battery_block_only_on_firm_outside_band():
         METHOD_F1, METHOD_F2)
     firm = battery_summary(_result(
         {f"{H}|{METHOD_F2}": _cell("outside_band", True)},
-        {}), generated_at="t1")
+        {}), generated_at="2026-01-02 00:00:00")
     block = battery_block_for(firm, H)
     assert block is not None and block["firm"] is True
-    assert block["generated_at"] == "t1"
+    assert block["generated_at"] == "2026-01-02 00:00:00"
     assert battery_block_for(firm, 12) is None
 
     provisional = battery_summary(_result(
@@ -286,7 +286,7 @@ def test_battery_on_real_records_names_winners():
     # F1 measured and passing (provisional — pooled segment),
     # F2 never answered: the winner is the baseline, honestly.
     records = _journal_records(70, F1_METHOD)
-    s = battery_summary(validate(records), generated_at="t",
+    s = battery_summary(validate(records), generated_at="2026-01-03 00:00:00",
                         trigger="test")
     entry = s["horizons"][str(H)]
     assert entry["f1"]["state"] == "within_band"
@@ -307,7 +307,7 @@ def test_battery_firm_outside_band_for_trained():
     # is verdict-grade → a FIRM outside_band, and the block
     # engages.
     records = _journal_records(210, TRAINED_METHOD, wrong=True)
-    s = battery_summary(validate(records), generated_at="t")
+    s = battery_summary(validate(records), generated_at="2026-01-03 00:00:00")
     entry = s["horizons"][str(H)]
     assert entry["f2"]["state"] == "outside_band"
     assert entry["f2"]["firm"] is True
@@ -401,7 +401,7 @@ def _firm_block_summary() -> dict:
         {f"{H}|{METHOD_F1}": _cell("within_band", True),
          f"{H}|{METHOD_F2}": _cell("outside_band", True)},
         {str(H): {"leader": METHOD_F1, "contested": True}}),
-        generated_at="t-block", trigger="f2_retrain")
+        generated_at="2026-01-04 00:00:00", trigger="f2_retrain")
 
 
 def test_graduation_holds_under_firm_battery_block(tmp_path):
@@ -448,8 +448,10 @@ def test_trained_param_and_outlook_carry_the_evidence(
     assert entry["graduated"] is True
     assert entry["graduation"]["n"] >= GRAD_MIN_N
 
+    # Same close the param priced from, as the runner passes
+    # one close to both (round7 foreign-close refusal).
     outlook = build_outlook(
-        ranks=ranks, close=2000.0, atr=8.0, samples=[], h1=f1_h1,
+        ranks=ranks, close=close, atr=8.0, samples=[], h1=f1_h1,
         model_probs=model_probs, trained=param)
     ho = outlook["horizons"][str(H)]
     assert ho["method"] == TRAINED_METHOD
@@ -464,7 +466,7 @@ def test_trained_param_and_outlook_carry_the_evidence(
     assert entry["graduated"] is False
     assert entry["battery"]["state"] == "outside_band"
     outlook = build_outlook(
-        ranks=ranks, close=2000.0, atr=8.0, samples=[], h1=f1_h1,
+        ranks=ranks, close=close, atr=8.0, samples=[], h1=f1_h1,
         model_probs=model_probs, trained=param)
     ho = outlook["horizons"][str(H)]
     assert ho["method"] != TRAINED_METHOD  # F1 answered, not F2

@@ -164,6 +164,29 @@ def _key_canon(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", _canon(folded))
 
 
+#: Memoised known-field canon sets, keyed by the exact known
+#: tuple.  _dict_rows checks every journal trade row against
+#: the same 18 fields; recomputing their canon per row made
+#: /status canonicalise ~19 strings x every closed trade in
+#: the index window before it could filter to today
+#: (battery47 latency).  The canon of a fixed tuple never
+#: changes, so the memo is exact, not an approximation.
+_KNOWN_CANON_CACHE: dict = {}
+
+
+def _known_canon(known) -> set:
+    if type(known) is tuple and all(type(k) is str
+                                     for k in known):
+        cached = _KNOWN_CANON_CACHE.get(known)
+        if cached is None:
+            if len(_KNOWN_CANON_CACHE) >= 512:
+                _KNOWN_CANON_CACHE.clear()
+            cached = frozenset(_key_canon(k) for k in known)
+            _KNOWN_CANON_CACHE[known] = cached
+        return cached
+    return {_key_canon(k) for k in known}
+
+
 def _respelled_keys(section, known) -> list:
     """Keys that canon-collide with a known field but are not
     spelled exactly ("hаlted"=True beside halted=False, risk6c):
@@ -171,7 +194,7 @@ def _respelled_keys(section, known) -> list:
     read alone never sees.  Shared by the halt-truth seams."""
     if type(section) is not dict:
         return []
-    known_canon = {_key_canon(k) for k in known}
+    known_canon = _known_canon(known)
     out = []
     for k in section:
         if not isinstance(k, str):

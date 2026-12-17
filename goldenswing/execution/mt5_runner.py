@@ -715,6 +715,9 @@ def _norm_acct_key(value) -> str:
         try:
             value = bytes(value).decode("utf-8", "strict")
         except (UnicodeDecodeError, ValueError):
+            # Undecodable bytes key: no normalized name, so it
+            # can never respell a known account field — absent,
+            # never a crash in the respelling scan (battery47).
             return ""
     if not isinstance(value, str):
         return ""
@@ -30103,6 +30106,9 @@ class MT5Runner:
                 return normalize_order_result(
                     executor.place_order(_snap))
             except NativeCallKilled as exc:
+                # Worker killed mid-send: named refusal, never
+                # a retry — the order may or may not be live
+                # and reconcile owns the truth (battery47).
                 return OrderResult(
                     False,
                     message=f"native call killed the worker: {exc}",

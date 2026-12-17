@@ -1089,16 +1089,21 @@ class MT5Feed:
         minute — brokers sit on whole-minute offsets).
         """
         _cfg_off = _fin(_cfg_attr(self.cfg, "utc_offset_hours"))
-        if _cfg_off is not None and -12.0 <= _cfg_off <= 14.0 \
-                and abs(_cfg_off * 2 - round(_cfg_off * 2)) \
-                <= 1e-9:
+        _cfg_offset = _cfg_off is not None \
+            and -12.0 <= _cfg_off <= 14.0 \
+            and abs(_cfg_off * 2 - round(_cfg_off * 2)) <= 1e-9
+        if _cfg_offset:
             self._utc_offset_seconds = _cfg_off * 3600.0
             self._offset_calibrated = True
             self._offset_source = "config"
             self._offset_proven = True
-            return
-        self._offset_calibrated = False
-        self._offset_source = None
+            # No early return (battery47): the tick read below
+            # also seeds the scale reference; a configured
+            # offset left it unset and wrong-scale bars warmed
+            # healthy until the first tick() poll.
+        else:
+            self._offset_calibrated = False
+            self._offset_source = None
         try:
             mt5 = self._lib()
             _symbol = self._feed_symbol()
@@ -1118,6 +1123,19 @@ class MT5Feed:
                     and not _spread_degenerate(bid, ask) \
                     and (_cal_symbol is None
                          or _cal_symbol == _symbol):
+                # Scale reference stands even when the tick is
+                # too stale to calibrate the offset (battery47:
+                # a 217s-old tick at connect left _last_tick_mid
+                # unset, scale abstained, and EURUSD-priced bars
+                # warmed healthy against a 4000 gold tick; a
+                # weekend tick's price is still a >10x scale
+                # witness, and a corrupt reference fail-closes
+                # in _scale_error either way).
+                self._last_tick_mid = bid + (ask - bid) / 2.0
+                self._mid_jump_anchor = None
+                self._mid_jump_stamps = set()
+                if _cfg_offset:
+                    return
                 raw = raw_time - time.time()
                 # A stale tick (weekend / dead feed) makes raw =
                 # offset - tick_age: calibrating from it shifts
@@ -1149,9 +1167,6 @@ class MT5Feed:
                     self._offset_calibrated = True
                     self._offset_source = "tick"
                     self._offset_proven = False
-                    self._last_tick_mid = bid + (ask - bid) / 2.0
-                    self._mid_jump_anchor = None
-                    self._mid_jump_stamps = set()
                     return
                 _log.warning(
                     "MT5 UTC-offset tick calibration rejected: raw "
@@ -1160,6 +1175,8 @@ class MT5Feed:
         except Exception:  # noqa: BLE001 — persisted path below
             _log.debug("tick offset calibration failed",
                        exc_info=True)
+        if _cfg_offset:
+            return
         # Weekend restart (2026-12-13 startup sim): the last
         # tick is Friday's, so tick calibration MUST reject —
         # and the old offset-0 fallback then stamped every

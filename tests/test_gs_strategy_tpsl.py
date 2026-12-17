@@ -85,11 +85,17 @@ def test_ticket_646323819_dense_372_leg_ladder_collapses():
     plan = _plan_targets(hierarchy_prices=hierarchy, direction=-1,
                          entry_mid=3783.5, spread=0.20, stop=3786.0,
                          cfg=HotScalpConfig())
-    # First leg clearing 1.50R net is 3779.4 (net 3.9 / risk 2.6 = 1.50R
-    # in floating point: 1.5000000000000524 — it clears, so it selects).
-    assert plan["planned_objective"] == pytest.approx(3779.4)
+    # The 3779.4 leg is nominally exactly 1.50R net (3.9 / 2.6),
+    # but its stored float sits a hair under the floor
+    # (exact net 3.899999999999909 < 3.9): the geo7b exact-
+    # boundary rule refuses a hair-under leg instead of letting
+    # float rounding (1.5000000000000524) dress it onto the
+    # floor.  The first leg that truly clears is 3778.9.
+    assert plan["legs"][3]["price"] == pytest.approx(3779.4)
+    assert plan["legs"][3]["verdict"] == "rejected"
+    assert plan["planned_objective"] == pytest.approx(3778.9)
     targets = plan["planned_targets"]
-    assert targets[0] == pytest.approx(3779.4)
+    assert targets[0] == pytest.approx(3778.9)
     # Every kept rung is >= 1.0R (2.6 points) from the previous one.
     assert all(abs(b - a) >= 2.599
                for a, b in itertools.pairwise(targets))

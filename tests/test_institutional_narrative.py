@@ -543,7 +543,11 @@ def _conf(*, decision="confirm", kind="choch", fvg_top=4228.0,
 
 
 def _entry_frame(last_close=4221.5):
-    return _bars([(4220, 4225, 4218, last_close)])
+    # Coherent bar (geo7b OHLC check): the close sits inside
+    # [low, high] — a 4230 close under a 4225 high is a corrupt
+    # bar the entry gate rightly refuses as unreadable.
+    return _bars([(4220, max(4225, last_close),
+                   min(4218, last_close), last_close)])
 
 
 class TestState5Entry:

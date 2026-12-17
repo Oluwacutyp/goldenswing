@@ -321,7 +321,20 @@ def test_except_return_census():
     # raise 8 and break 0 unchanged, raise-ending 19 -> 20
     # (report-then-raise propagation).  Reason/surface
     # assertions below verify every one.
-    assert len(ending) == 228
+    # 230 on e06eb77 (battery47, census red on pristine): +2
+    # net ending handlers since 63fcd08 (round7 order/risk
+    # lanes) = single 97 -> 98 + multi 111 -> 112; bare-raise
+    # (8), raise-ending (20) and break (0) unchanged.  New
+    # shapes read in context: _norm_acct_key undecodable-
+    # bytes single (absent name, never respells a field) and
+    # _place_order_gated NativeCallKilled single (named
+    # refusal, no retry) — both reasonless, both gained
+    # reason comments this lane; order7a pending-tracking
+    # multi (post-accept tracking/journal failure surfaces
+    # via _swallow_note, alert when untracked, returns taken
+    # so no second pending is placed).  Reason/surface
+    # assertions below verify every handler.
+    assert len(ending) == 230
     assert not [n for n in ending
                 if isinstance(n.body[-1], ast.Break)]
     bare_raise = [n for n in ending if len(n.body) == 1
@@ -377,7 +390,9 @@ def test_except_return_census():
     # 97 on 63fcd08 (battery46): +12 net singles enumerated
     # above, each fail-closed/absent and reasoned in place
     # (asserted below).
-    assert len(single) == 97
+    # 98 on e06eb77 (battery47): +1 net single, enumerated
+    # above, reasoned in place (asserted below).
+    assert len(single) == 98
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (
@@ -416,7 +431,10 @@ def test_except_return_census():
     # refusal / error field), token-asserted below.
     # 111 on 63fcd08 (battery46): +9 net surfacing multis
     # enumerated above, token-asserted below.
-    assert len(multi) == 111
+    # 112 on e06eb77 (battery47): +1 net surfacing multi
+    # (order7a pending-tracking, enumerated above),
+    # token-asserted below.
+    assert len(multi) == 112
     # Every multi-statement handler surfaces somehow: journal/log/
     # swallow-note, an UNKNOWN/error/veto value, or an emit/record.
     # "unstopped" (battery8): unreadable foreign exposure books

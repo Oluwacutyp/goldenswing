@@ -194,14 +194,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--preset", default="swing", choices=sorted(PRESETS))
     ap.add_argument("--balance", type=_strict_float, default=PAPER_START_BALANCE_12)
     ap.add_argument("--journal", default="data/mtf12_shadow_journal.jsonl")
-    try:
-        args = ap.parse_args(_argv_guard(ap, argv))
-    except SystemExit as exc:
-        # Degenerate values return 2 here (neighbour contract,
-        # cf. measure_evidence); --help still exits 0.
-        if exc.code == 2:
-            return 2
-        raise
+    # Argparse refusal raises SystemExit(2) (scripts7b neighbour
+    # contract, cf. paper_live): a returned 2 from a library
+    # call read as a handled refusal the CLI never stated.
+    args = ap.parse_args(_argv_guard(ap, argv))
     try:
         summary = run_shadow(csv_path=args.csv, preset=args.preset,
                              balance=args.balance,

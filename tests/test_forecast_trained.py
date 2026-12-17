@@ -284,9 +284,12 @@ def test_outlook_shadow_until_graduated_then_substitutes(trained):
     assert 24 in preds
     h1, ranks = _f1_inputs()
     model_probs = {24: {"up": [0.7, 0.9], "dn": [0.2, 0.4]}}
+    # The outlook close is the close the trained fields were
+    # priced from (the runner passes one close to both);
+    # a foreign close is refused whole since round7.
 
     shadow_block = build_outlook(
-        ranks=ranks, close=2000.0, atr=8.0, samples=[], h1=h1,
+        ranks=ranks, close=close, atr=8.0, samples=[], h1=h1,
         model_probs=model_probs,
         trained=_trained_param(preds, graduated=False))
     ho = shadow_block["horizons"]["24"]
@@ -297,7 +300,7 @@ def test_outlook_shadow_until_graduated_then_substitutes(trained):
     assert shadow_block["trained"]["graduated_horizons"] == []
 
     grad_block = build_outlook(
-        ranks=ranks, close=2000.0, atr=8.0, samples=[], h1=h1,
+        ranks=ranks, close=close, atr=8.0, samples=[], h1=h1,
         model_probs=model_probs,
         trained=_trained_param(preds, graduated=True))
     ho = grad_block["horizons"]["24"]

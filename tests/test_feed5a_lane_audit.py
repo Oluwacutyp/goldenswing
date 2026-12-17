@@ -192,6 +192,15 @@ def test_ticks_range_locked_and_fractional_absent():
 # ------------------------------------------------- 4 wrong-scale / seam
 def test_wrong_scale_warm_and_fetch_fail_closed():
     fake = FakeMT5()
+    # Battery47: the tick was 217s old by the time the long
+    # battery reached this test — too stale to calibrate the
+    # offset, and the scale reference was never seeded, so
+    # EURUSD bars warmed healthy.  A stale tick's price is
+    # still the scale witness; pin that shape explicitly.
+    fake.tick = NS(bid=4000.0, ask=4000.3,
+                   time=int(time.time()) - 3817,
+                   time_msc=(int(time.time()) - 3817) * 1000,
+                   volume=1, volume_real=0)
     fake.rates = _eur_rates(100)
     feed = _feed(fake, warm_bars={"H1": 100})
     ok, _ = feed.connect()

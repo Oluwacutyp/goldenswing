@@ -629,34 +629,11 @@ def _ascii_int(value):
     return int(value)
 
 
-def _duplicate_flag(argv, flags) -> bool:
-    """Duplicate value flags return 2 (not an argparse
-    SystemExit): last-wins silently overwrote the first
-    stated destination."""
-    argv = list(sys.argv[1:] if argv is None else argv)
-    if not argv or any(t in ("-h", "--help") for t in argv):
-        return False
-    seen = set()
-    for tok in argv:
-        if tok == "--":
-            break
-        name = tok.split("=", 1)[0]
-        if name in flags:
-            if name in seen:
-                return True
-            seen.add(name)
-    return False
-
-
 def main(argv: list[str] | None = None) -> int:
     if _duplicate_flag(argv, ('--out',)):
         print('duplicate flag — refusing', file=sys.stderr)
         return 2
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    if _duplicate_flag(argv, ('--out',)):
-        print('duplicate flag — refusing',
-              file=sys.stderr)
-        return 2
     ap.add_argument("--out", action=_OnceAction, type=Path, default=None)
     args = ap.parse_args(argv)
     if _out_overwrites_input(args.out):
