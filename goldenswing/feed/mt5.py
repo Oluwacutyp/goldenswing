@@ -1413,6 +1413,7 @@ class MT5Feed:
                     f"MT5 rates all foreign-symbol rows "
                     f"(requested {expected_symbol})")
             df = df[_mine]
+        df = df.copy()  # column adds below; never caller/slice
         if "tick_volume" in df.columns:
             df = df.drop(columns=["volume"], errors="ignore") \
                 .rename(columns={"tick_volume": "volume"})

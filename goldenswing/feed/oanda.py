@@ -976,7 +976,7 @@ def sanity_gate(df: pd.DataFrame, ref: pd.DataFrame | None,
                     | (df.index < _EPOCH_FLOOR)
                     | (df.index > now + _FUTURE_SKEW),
                     index=df.index)
-    ).to_numpy()
+    ).to_numpy(copy=True)  # bad[i]=True below; CoW read-only
     if "volume" in df.columns:
         vol = _numeric_series(df["volume"])
         df["volume"] = vol.to_numpy()

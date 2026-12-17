@@ -68,11 +68,11 @@ def coerce_price_array(col: pd.Series) -> np.ndarray:
             return np.full(n, np.nan)
     try:
         return pd.to_numeric(col, errors="coerce") \
-            .to_numpy(dtype=float, na_value=np.nan)
+            .to_numpy(dtype=float, na_value=np.nan, copy=True)
     except Exception:  # noqa: BLE001
         try:
             return pd.to_numeric(col, errors="coerce") \
-                .to_numpy(dtype=float)
+                .to_numpy(dtype=float, copy=True)
         except Exception:  # noqa: BLE001
             return np.full(n, np.nan)
 
@@ -128,7 +128,10 @@ def _float_array(values) -> np.ndarray:
     if arr.dtype.kind == "S":
         return np.full(len(arr), np.nan)
     try:
-        return arr if arr.dtype == np.float64 else arr.astype(float)
+        # Copy: returning the caller's float64 buffer let
+        # downstream masking mutate it / crash read-only.
+        return arr.copy() if arr.dtype == np.float64 \
+            else arr.astype(float)
     except (TypeError, ValueError, OverflowError):
         return np.full(len(arr), np.nan)
 

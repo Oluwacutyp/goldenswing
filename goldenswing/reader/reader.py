@@ -1060,9 +1060,13 @@ class MarketReader:
             open=("open", "first"), high=("high", "max"),
             low=("low", "min"), close=("close", _last_valid))
         days = list(daily.index)
-        d_high = daily["high"].to_numpy(dtype=float)
-        d_low = daily["low"].to_numpy(dtype=float)
-        d_close = daily["close"].to_numpy(dtype=float)
+        # copy=True: under pandas Copy-on-Write / pandas 3
+        # to_numpy() is READ-ONLY and the in-place masking
+        # below crashed engine startup (owner live
+        # 2026-12-17); pre-CoW it mutated the daily frame.
+        d_high = daily["high"].to_numpy(dtype=float, copy=True)
+        d_low = daily["low"].to_numpy(dtype=float, copy=True)
+        d_close = daily["close"].to_numpy(dtype=float, copy=True)
         # Direct-caller seam (read() passes sound/NaN bars): an
         # inf/non-positive/inverted daily bar is absent — an inf
         # close broke every swing and flipped the daily trend.
