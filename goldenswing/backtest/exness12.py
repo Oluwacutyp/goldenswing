@@ -692,7 +692,8 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
                 continue
             cannot_open = True
             break
-        if balance <= spread_per_oz * lot_oz:
+        if balance <= (spread_per_oz * lot_oz + commission_per_trade
+                       + slippage_per_oz * lot_oz):
             rejects["insufficient_for_spread"] += 1
             if shadow_blocked:
                 i += 1
@@ -780,6 +781,33 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
             i = i + 1 if shadow_blocked else filled_idx + 1
             continue
         target_move = direction * (target - entry)
+        # Clock/spent geometry between signal and fill (bt8c,
+        # real_trader bt6a parity): a >4d hole read as adjacent
+        # bars, or price already crossing target/stop before the
+        # limit filled, spends the setup — booking it later
+        # fabricates the trade outcome.
+        spent = False
+        for k in range(i + 1, filled_idx):
+            if not valid[k] or (times[k] - times[k - 1]) \
+                    > pd.Timedelta(days=4):
+                spent = True
+                break
+            if direction == 1 and (highs[k] >= target
+                                   or lows[k] <= stop):
+                spent = True
+                break
+            if direction == -1 and (lows[k] <= target
+                                    or highs[k] >= stop):
+                spent = True
+                break
+        if filled_idx > i and (times[filled_idx]
+                               - times[filled_idx - 1]) \
+                > pd.Timedelta(days=4):
+            spent = True
+        if spent:
+            rejects["spent_before_fill"] += 1
+            i = i + 1 if shadow_blocked else filled_idx + 1
+            continue
         balance_before = float(balance)
         spread_total = float(spread_per_oz * lot_oz)
         so_price = stop_out_price(entry, direction, balance_before, spread=spread_per_oz, lot_oz=lot_oz)
@@ -798,7 +826,9 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
         _exit_start = filled_idx + 1 if filled_idx + 1 <= last else filled_idx
         corrupt_walk = False
         for k in range(_exit_start, last + 1):
-            if not valid[k]:
+            if not valid[k] or (k > filled_idx and (times[k]
+                                - times[k - 1])
+                                > pd.Timedelta(days=4)):
                 corrupt_walk = True  # outcome unmeasured, never booked
                 break
             # track min equity / max adverse for this trade

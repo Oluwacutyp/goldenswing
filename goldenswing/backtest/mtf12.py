@@ -110,9 +110,12 @@ def _spacing_ok(frame, tf: str) -> bool:
     # Tight: regular 54/66-minute bars passed as H1 under the old
     # 0.9-1.1 band — a mislabelled clock whose causal slices and
     # holds all lie.  Real TF tapes (weekend gaps included) have
-    # an exact median step.
-    return 0.98 * label <= median_min <= 1.02 * label \
-        and min_min >= 0.98 * label
+    # an exact median step.  Sub-label spacing (59-minute "H1"
+    # bars) overlaps the labelled period: the bar is still
+    # forming when the next opens, so no tolerance below the
+    # label is causal (bt8b).
+    return label - 1e-9 <= median_min <= 1.02 * label \
+        and min_min >= label - 1e-9
 
 
 def _geometry_ok(frame) -> bool:
@@ -284,6 +287,15 @@ def resample_bars(df: pd.DataFrame, tf: str) -> pd.DataFrame:
             or not isinstance(df.index, pd.DatetimeIndex):
         return df.iloc[0:0].copy() if isinstance(df, pd.DataFrame) \
             else pd.DataFrame(columns=["open", "high", "low", "close"])
+    stamp = df.attrs.get("stamp")
+    if stamp not in (None, "open"):
+        # Re-resampling a close-stamped frame as if open-stamped
+        # shifts composition a full source period (the D1 close
+        # read the H4 bar that closed 4h before period end).
+        # Provenance is explicit: only open-stamped bars compose.
+        raise ValueError(
+            f"cannot resample {stamp!r}-stamped source bars: "
+            "close-stamped frames are already aggregated")
     # Step from the raw clock (sorted/deduped, corrupt bars still
     # stamped): cleaning first could widen gaps and fake a coarser
     # step.  An unsorted clock sorted here never shifts bars
@@ -391,7 +403,12 @@ def build_tf_frames(frames: dict[str, pd.DataFrame],
     veto_tfs = [getattr(preset, a, None)
                 for a in ("veto_tf", "veto_tf2")]
     have = {}
+    seen_ids: set[int] = set()
     for tf, frame in dict(frames).items():
+        if id(frame) in seen_ids:
+            raise ValueError(
+                "same frame object aliased under two timeframes")
+        seen_ids.add(id(frame))
         if tf not in TF_MINUTES:
             raise ValueError(f"unknown timeframe frame {tf!r}")
         _check_tf_frame(tf, frame)
@@ -520,6 +537,9 @@ def run_mtf12_backtest(df_by_tf: dict[str, pd.DataFrame],
               for a in ("bias_tf", "zone_tf", "trigger_tf")]
     veto_tfs = [getattr(preset, a, None)
                 for a in ("veto_tf", "veto_tf2")]
+    if len({id(f) for f in df_by_tf.values()}) != len(df_by_tf):
+        raise ValueError(
+            "same frame object aliased under two timeframes")
     unknown = [tf for tf in df_by_tf if tf not in TF_MINUTES]
     if unknown:
         # A respelled TF key riding beside the real frames is a
@@ -582,11 +602,15 @@ def run_mtf12_backtest(df_by_tf: dict[str, pd.DataFrame],
         raise ValueError("trigger frame lacks usable OHLC columns")
     opens, highs, lows, closes, valid = arrs
     times = trigger.index
-    trig_dur = _frame_duration(trigger) or pd.Timedelta(
-        minutes=TF_MINUTES.get(preset.trigger_tf, 60.0))
-    zone_dur, bias_dur = _frame_duration(zone), _frame_duration(bias_df)
-    veto_durs = {vtf: _frame_duration(vdf)
-                 for vtf, vdf in veto_dfs.items()}
+    # Durations are the TF labels, never the median spacing: a
+    # median below the label admitted the still-forming HTF bar,
+    # and a median above it (gap-inflated) read closed bars stale.
+    # The label IS the bar period the causal slice proves.
+    trig_dur = pd.Timedelta(minutes=TF_MINUTES[preset.trigger_tf])
+    zone_dur = pd.Timedelta(minutes=TF_MINUTES[preset.zone_tf])
+    bias_dur = pd.Timedelta(minutes=TF_MINUTES[preset.bias_tf])
+    veto_durs = {vtf: pd.Timedelta(minutes=TF_MINUTES[vtf])
+                 for vtf in veto_dfs}
 
     trades: list[dict] = []
     skipped_gap = 0
@@ -599,14 +623,17 @@ def run_mtf12_backtest(df_by_tf: dict[str, pd.DataFrame],
         decision = t + trig_dur  # signal known at trigger bar close
         zpos = _closed_pos(zone, decision, zone_dur)
         bpos = _closed_pos(bias_df, decision, bias_dur)
-        trig_win = trigger.iloc[max(0, i - WINDOW + 1):i + 1]
-        zone_win = zone.iloc[max(0, zpos - WINDOW):zpos]
-        bias_win = bias_df.iloc[max(0, bpos - WINDOW):bpos]
+        # Copies, not views: a mutation through the evaluated
+        # window must not rewrite snapshot bars later bars read.
+        trig_win = trigger.iloc[max(0, i - WINDOW + 1):i + 1].copy()
+        zone_win = zone.iloc[max(0, zpos - WINDOW):zpos].copy()
+        bias_win = bias_df.iloc[max(0, bpos - WINDOW):bpos].copy()
         eval_frames = {preset.bias_tf: bias_win, preset.zone_tf: zone_win,
                        preset.trigger_tf: trig_win}
         for vtf, vdf in veto_dfs.items():
             vpos = _closed_pos(vdf, decision, veto_durs.get(vtf))
-            eval_frames[vtf] = vdf.iloc[max(0, vpos - WINDOW):vpos]
+            eval_frames[vtf] = vdf.iloc[
+                max(0, vpos - WINDOW):vpos].copy()
         res = evaluate(eval_frames, preset, enable_veto=veto_on)
         evaluated += 1
         if not isinstance(res, dict) \
@@ -779,7 +806,7 @@ def run_mtf12_backtest(df_by_tf: dict[str, pd.DataFrame],
 
 
 # ------------------------------------------------------------------ report
-def _check_summary(s) -> None:
+def _check_summary(s, risk_money=None) -> None:
     """A summary slice that can be printed honestly: typed counts,
     finite R (PF inf is the one honest infinity), win_rate in
     [0, 100], avg = total/trades.  NaN/inf slices used to print
@@ -804,7 +831,26 @@ def _check_summary(s) -> None:
             or (n and abs(s["avg_R"] - s["total_R"] / n) > 1e-6) \
             or (not n and (s["total_R"] != 0 or s["avg_R"] != 0)):
         raise ValueError("report summary numbers inconsistent")
+    if abs(s["total_R"]) > n * MAX_R or abs(s["avg_R"]) > MAX_R \
+            or s["max_drawdown_R"] > n * MAX_R:
+        raise ValueError("report summary R beyond per-trade bound")
+    if risk_money is not None:
+        risk_f = _fin(risk_money)
+        if risk_f is None or risk_f < 0 or abs(
+                s["dollar_pnl"] - s["total_R"] * risk_f) > 1e-6 * max(
+                    1.0, abs(s["dollar_pnl"])):
+            raise ValueError(
+                "report summary dollar_pnl is not total_R x risk_money")
+    if math.isinf(pf) and (s["win_rate"] != 100.0
+                           or s["total_R"] <= 0):
+        raise ValueError("report summary pf inf with losses")
+    if s["win_rate"] == 100.0 and n and not math.isinf(pf):
+        raise ValueError("report summary no losses but finite pf")
+    if s["win_rate"] == 0.0 and n and pf != 0.0:
+        raise ValueError("report summary no wins but nonzero pf")
     wins = s.get("wins")
+    if "wins" in s and wins is None:
+        raise ValueError("report summary wins forged")
     if wins is not None:
         from .harness import _int_ok
         if _int_ok(wins) is None or not 0 <= wins <= n \
@@ -813,6 +859,10 @@ def _check_summary(s) -> None:
             raise ValueError("report summary wins forged")
         if math.isinf(pf) and wins != n:
             raise ValueError("report summary pf inf with losses")
+        if n and wins == n and not math.isinf(pf):
+            raise ValueError("report summary no losses but finite pf")
+        if n and wins == 0 and pf != 0.0:
+            raise ValueError("report summary no wins but nonzero pf")
     if n and _fin(pf) is not None and (
             (pf < 1.0 and s["total_R"] >= 0)
             or (pf > 1.0 and s["total_R"] <= 0)
@@ -872,7 +922,7 @@ def format_report(result: dict) -> str:
         # that is not balance x pct are forged results.
         raise ValueError("mtf12 report needs a measured result")
     for key in ("summary", "feasible_1unit"):
-        _check_summary(result.get(key))
+        _check_summary(result.get(key), result["risk_money"])
     for group, keys in (("by_direction", ("long", "short")),
                         ("by_half", ("first", "second")),
                         ("by_session", ("Asia", "London", "Overlap",
@@ -882,7 +932,7 @@ def format_report(result: dict) -> str:
         if not isinstance(sub, dict) or set(sub) != set(keys):
             raise ValueError(f"mtf12 report missing {group}")
         for k in keys:
-            _check_summary(sub[k])
+            _check_summary(sub[k], result["risk_money"])
     total = result["summary"]["total_trades"]
     if total > result["evaluated_bars"] \
             or result["feasible_1unit"]["total_trades"] > total \

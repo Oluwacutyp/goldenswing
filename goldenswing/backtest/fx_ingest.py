@@ -714,6 +714,13 @@ def compose_method_frames(m1_or_m5: pd.DataFrame,
         frames["M5"] = resample_bars(m1_or_m5, "M5")
     else:
         canon = _canonical(m1_or_m5.copy())
+        # Forming M5 bar trimmed (bt8c): resample drops forming
+        # composed buckets, the native M5 frame must not keep
+        # its still-moving close either.
+        canon = canon[canon.index + pd.Timedelta(minutes=5)
+                      <= pd.Timestamp.now(tz="UTC")]
+        if not len(canon):
+            raise ValueError("source_tf='M5' frame has no closed bars")
         if len(canon) >= 2:
             step = canon.index.to_series().diff().median() \
                 .total_seconds() / 60.0
@@ -967,7 +974,16 @@ def digits_from_price_strings(prices: list[str]) -> int:
                 digits.append(n)
     if not digits:
         raise ValueError("no decimal price strings to measure")
-    return max(digits)
+    # A lone outlier print (one 12-decimal string among twenty
+    # 5-decimal quotes) is corrupt tape, not a re-measurement of
+    # the point (bt8c): the measured digits need support.
+    from collections import Counter
+    counts = Counter(digits)
+    supported = [d for d, c in counts.items()
+                 if c >= 2 or len(digits) < 3]
+    if not supported:
+        raise ValueError("no supported decimal price strings")
+    return max(supported)
 
 
 # ------------------------------------------------------------ /export_fx
@@ -1068,17 +1084,31 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
                    "'symbols' object")
 
     def _secret_keys(obj):
+        # Secret-named fields AND secret/path-shaped values
+        # (bt8c): auth/bearer/session/private-key spellings and
+        # a credential assignment or home path riding under an
+        # innocent key ("note", "source_path") flow into reports
+        # exactly like a token field would.
         if isinstance(obj, dict):
             for k, v in obj.items():
                 norm = _norm_name(k)
-                if any(word in norm for word in (
+                if norm != "author" and any(word in norm for word in (
                         "token", "secret", "password", "passwd",
-                        "apikey", "credential", "login")):
+                        "apikey", "credential", "login", "auth",
+                        "bearer", "session", "cookie", "private",
+                        "accesskey")):
                     return True
                 if _secret_keys(v):
                     return True
         elif isinstance(obj, list):
             return any(_secret_keys(v) for v in obj)
+        elif isinstance(obj, str):
+            return bool(re.search(
+                r"(password|passwd|token|secret|api[_-]?key|bearer)"
+                r"\s*[:=]", obj, re.IGNORECASE)
+                or re.search(
+                    r"(^|[\s\"'])(/home/|/Users/|[A-Za-z]:\\Users\\)",
+                    obj))
         return False
 
     if _secret_keys(manifest):

@@ -604,7 +604,11 @@ def _sound_terminal_frame(raw, kind: str) -> pd.DataFrame:
             return pd.DataFrame()
         df[c] = df[c].astype(float)
     lo_s = _EPOCH_FLOOR.timestamp()
-    hi_s = _TIME_CEIL.timestamp()
+    # Future-dated terminal rows are lookahead (bt8c): written
+    # into the cache they poison every later run and the span
+    # check then refuses the cache forever.
+    hi_s = min(_TIME_CEIL.timestamp(),
+               pd.Timestamp.now(tz="UTC").timestamp())
     ok = _np.isfinite(df["time"]) & (df["time"] >= lo_s) \
         & (df["time"] <= hi_s)
     for c in need[1:]:

@@ -52,11 +52,13 @@ from ..live.multitf import (
     get_preset,
 )
 from .harness import (
+    _ascii_float,
     _dir_ok,
     _fin,
     _frame_arrays,
     _friction_ok,
     _int_ok,
+    _NoDupAction,
     _plain_items,
     _plain_str,
     _pos,
@@ -1133,8 +1135,37 @@ def format_report(result: dict) -> str:
         blocked = result["blocked_summary"]
         grp = result["blocked_by_direction"]
         if sum(v["total_trades"] for v in grp.values()) \
-                != blocked["total_trades"]:
+                != blocked["total_trades"] or abs(
+                sum(v["total_R"] for v in grp.values())
+                - blocked["total_R"]) \
+                > 1e-6 * max(1.0, abs(blocked["total_R"])):
             raise ValueError("blocked slices do not partition")
+    # Veto/count coherence (bt8c): a report claiming 999 vetoed
+    # setups beside empty rejects, blocked trades beyond the
+    # veto count, or more trades than evaluated bars is forged,
+    # however consistent each slice looks alone.
+    veto_blocked = _int_ok(result.get("veto_blocked", 0))
+    if veto_blocked is None or veto_blocked < 0 \
+            or veto_blocked != rejects.get("hard_veto", 0) \
+            or sum(veto_dir.values()) != veto_blocked \
+            or summary["total_trades"] > result["evaluated_bars"] \
+            or ("blocked_summary" in result and result[
+                "blocked_summary"]["total_trades"] > veto_blocked):
+        raise ValueError("report veto/count arithmetic impossible")
+    if "by_half" in result:
+        grp = result["by_half"]
+        if not isinstance(grp, dict) or set(grp) != {
+                "first", "second"}:
+            raise ValueError("report by_half must partition ALL")
+        halves = {k: _report_slice(v)
+                  for k, v in dict.items(grp)}
+        if sum(v["total_trades"] for v in halves.values()) \
+                != summary["total_trades"] or abs(
+                sum(v["total_R"] for v in halves.values())
+                - summary["total_R"]) \
+                > 1e-6 * max(1.0, abs(summary["total_R"])):
+            raise ValueError("report by_half does not partition ALL")
+        result["by_half"] = halves
     _all_slices = [summary, result["feasible_1unit"]] + [
         v for _group in ("by_direction", "by_killzone",
                          "by_session", "by_regime", "by_amd",
@@ -1254,20 +1285,27 @@ def format_report(result: dict) -> str:
 
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(
-        description="GoldenSwing real-trader $12 backtest")
-    ap.add_argument("--csv", required=True,
+        description="GoldenSwing real-trader $12 backtest",
+        allow_abbrev=False)
+    ap.add_argument("--csv", required=True, action=_NoDupAction,
                     help="base OHLC CSV (ts,open,high,low,close,volume)")
     ap.add_argument("--preset", default="swing",
-                    choices=sorted(PRESETS))
-    ap.add_argument("--balance", type=float,
-                    default=PAPER_START_BALANCE_12)
-    ap.add_argument("--risk-pct", type=float, default=0.01)
-    ap.add_argument("--cost-per-oz", type=float, default=0.45)
-    ap.add_argument("--slippage-per-oz", type=float, default=0.0)
-    ap.add_argument("--no-veto", action="store_true",
+                    choices=sorted(PRESETS), action=_NoDupAction)
+    ap.add_argument("--balance", type=_ascii_float,
+                    default=PAPER_START_BALANCE_12,
+                    action=_NoDupAction)
+    ap.add_argument("--risk-pct", type=_ascii_float, default=0.01,
+                    action=_NoDupAction)
+    ap.add_argument("--cost-per-oz", type=_ascii_float, default=0.45,
+                    action=_NoDupAction)
+    ap.add_argument("--slippage-per-oz", type=_ascii_float,
+                    default=0.0, action=_NoDupAction)
+    ap.add_argument("--no-veto", action=_NoDupAction, nargs=0,
+                    const=True, default=False,
                     help="disable the hard veto (before/after comparison)")
     for tf in ("d1", "h4", "m15", "m5", "m1"):
-        ap.add_argument(f"--{tf}", default=None)
+        ap.add_argument(f"--{tf}", default=None,
+                        action=_NoDupAction)
     args = ap.parse_args(argv)
     preset = get_preset(args.preset)
     base = load_ohlc_csv(args.csv)

@@ -15,8 +15,11 @@ has.  Nothing here registers a playbook; measurement first.
 from __future__ import annotations
 
 import numpy as np
+import pandas as pd
 
 from goldenswing.backtest.fx_ingest import (
+    _clean_numeric,
+    _plain_columns,
     load_export_fx,
     normalize_symbol,
     to_replay_frame,
@@ -89,8 +92,13 @@ def measure_symbol(symbol: str, per_tf: dict) -> dict:
     for tf in METHOD_TFS:
         if tf in per_tf:
             frame = per_tf[tf]
-            snapshot[tf] = frame.copy(deep=True) \
-                if hasattr(frame, "copy") else frame
+            if not isinstance(frame, pd.DataFrame):
+                return {"symbol": symbol, "refused":
+                        "per_tf frames must be DataFrames"}
+            # Stored-record snapshot (bt8c): a subclass copy()
+            # flipping spread/prices must not forge the tape
+            # validation and replay then agree on.
+            snapshot[tf] = _plain_columns(frame)
     missing = [tf for tf in METHOD_TFS if tf not in snapshot]
     if missing:
         return {"symbol": symbol, "refused":
@@ -122,6 +130,15 @@ def measure_symbol(symbol: str, per_tf: dict) -> dict:
 
     frames = {tf: to_replay_frame(per_tf[tf]) for tf in METHOD_TFS}
     m15, m5, h1, h4 = (frames[tf] for tf in ("M15", "M5", "H1", "H4"))
+    # Sub-point dust spread (bt8c): a median spread six orders
+    # below price is not a measured cost, it is a fake near-free
+    # trade (EURUSD point alone is ~1e-5 of price).
+    _closes = _clean_numeric(m15["close"])
+    _closes = _closes[np.isfinite(_closes) & (_closes > 0)]
+    if len(_closes) and float(spread) <= float(_closes.median()) * 1e-6:
+        return {"symbol": symbol, "refused":
+                "spread unknown (median spread is sub-point dust); "
+                "never assumed", "validation": validation}
     trig, bos_by_m15 = gen_triggers(m15, m5)
     d_h4 = asof_dir(h4, direction_series(h4), "H4", m15["time"])
     d_h1 = asof_dir(h1, direction_series(h1), "H1", m15["time"])

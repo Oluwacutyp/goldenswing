@@ -1171,7 +1171,35 @@ def hot_scalp_leg(ep: dict, workdir: Path) -> tuple[list[dict], dict]:
         try:
             for _k in ("formation_ts", "armed_ts", "expires_at"):
                 _ts(_setup.get(_k))
-        except ValueError:
+            # Causal exhibit tape (bt8b): the creation bars price
+            # the target hierarchy at arming, so the last creation
+            # bar must have CLOSED by armed_ts; the touch frames'
+            # last bars must have OPENED by the first tick (a
+            # forming M1 bar is live tape, a future-open bar is
+            # hindsight); and no tick may predate arming.
+            armed_ts = _ts(_setup.get("armed_ts"))
+            if _ts(ex.get("creation_end")) \
+                    + pd.Timedelta(minutes=5) > armed_ts:
+                continue
+            tick_times = []
+            for _t0 in (_plain_items(ex.get("ticks")) or [])[:10000]:
+                _t = _plain_dict(_t0)
+                if _t is None:
+                    continue
+                try:
+                    tick_times.append(_ts(_t.get("time")))
+                except ValueError:
+                    continue
+            if tick_times:
+                first_tick = min(tick_times)
+                frame_ends = [
+                    _ts(_plain_dict(_frames.get("M1")).get("end")),
+                    _ts(_frames.get("M5_end")),
+                    _ts(_plain_dict(_frames.get("M15")).get("end"))]
+                if first_tick < armed_ts or any(
+                        end > first_tick for end in frame_ends):
+                    continue
+        except (ValueError, AttributeError):
             continue
         try:
             setup = _deep_plain(ex["setup"])

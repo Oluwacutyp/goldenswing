@@ -197,8 +197,13 @@ def _drop_divergent_dupes(out: pd.DataFrame) -> pd.DataFrame:
     simply absent; the sound print stands."""
     if not out.index.duplicated().any():
         return out
-    ohlc = out[OHLCV].to_numpy(dtype=float)
-    finite = np.isfinite(ohlc).all(axis=1)
+    # Volume may be absent (_clean_ohlcv on an OHLC-only frame):
+    # duplicate stamps dedupe on the columns actually present,
+    # never crash on the missing volume column (bt8a).
+    present = [c for c in OHLCV if c in out.columns]
+    ohlc = out[present].to_numpy(dtype=float)
+    finite = np.isfinite(
+        out[OHLCV[:4]].to_numpy(dtype=float)).all(axis=1)
     divergent = set()
     for ts in out.index[out.index.duplicated(keep=False)].unique():
         rows = ohlc[(out.index == ts)]
@@ -255,9 +260,14 @@ def _h1_bars(df: pd.DataFrame) -> pd.DataFrame:
     if type(df.index) is not pd.DatetimeIndex \
             or not plain_tz(df.index.tz):
         return df.iloc[0:0]
+    # Closed bars only: the still-open current hour's close/high/
+    # low are not final prints — serving it as H1 history is
+    # intrabar lookahead (bt8a).
+    closed = df.index + pd.Timedelta(hours=1) \
+        <= pd.Timestamp.now(tz="UTC")
     return df[(df.index.minute == 0) & (df.index.second == 0)
               & (df.index.microsecond == 0)
-              & (df.index.nanosecond == 0)]
+              & (df.index.nanosecond == 0) & closed]
 
 
 def _write_cache(df: pd.DataFrame, cache_path: Path) -> None:
@@ -308,12 +318,22 @@ def _write_cache(df: pd.DataFrame, cache_path: Path) -> None:
         logger.warning("cache write degraded (%s)", exc)
         return
     try:
-        os.close(fd)
-        # Snapshot copy: the caller's frame mutating mid-write
-        # (or sharing read-only backing under CoW) must not
-        # change what lands on disk.
-        df.copy(deep=True).to_csv(tmp)
-        if cache_path.is_symlink() \
+        # Write through the mkstemp fd itself, never by reopening
+        # the temp path by name: a symlink swapped onto the temp
+        # name between close and to_csv(path) redirected the
+        # write onto a victim file (bt8a).  Snapshot copy: the
+        # caller's frame mutating mid-write (or sharing read-only
+        # backing under CoW) must not change what lands on disk.
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            df.copy(deep=True).to_csv(fh)
+            fh.flush()
+            written = os.fstat(fh.fileno())
+        tmp_stat = os.lstat(tmp)
+        if not stat.S_ISREG(tmp_stat.st_mode) \
+                or tmp_stat.st_nlink != 1 \
+                or (tmp_stat.st_dev, tmp_stat.st_ino) \
+                != (written.st_dev, written.st_ino) \
+                or cache_path.is_symlink() \
                 or _symlink_ancestor(cache_path) \
                 or (cache_path.exists()
                     and not cache_path.is_file()):
@@ -398,8 +418,19 @@ def clean_bars(df) -> pd.DataFrame:
             or type(df.columns) is not pd.Index \
             or type(df.index) not in (pd.Index, pd.DatetimeIndex,
                                        pd.RangeIndex) \
-            or len(df.columns) > MAX_FRAME_COLUMNS \
-            or df.columns.duplicated().any():
+            or len(df.columns) > MAX_FRAME_COLUMNS:
+        return empty
+    # Plain labels first, duplicate check on the plain list:
+    # duplicated() hashes the stored labels, and a lying str
+    # subclass whose __hash__ raises crashed the loader instead
+    # of reading as its stored value (bt8a).
+    plain_cols = [str.__str__(c) if isinstance(c, str) else c
+                  for c in df.columns]
+    try:
+        dup_cols = len(set(plain_cols)) != len(plain_cols)
+    except TypeError:
+        return empty
+    if dup_cols:
         return empty
     df = _plain_columns(df)
     if _respelled_dup(df.columns):
@@ -447,8 +478,16 @@ def _clean_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
             or type(df.columns) is not pd.Index \
             or type(df.index) not in (pd.Index, pd.DatetimeIndex,
                                        pd.RangeIndex) \
-            or len(df.columns) > MAX_FRAME_COLUMNS \
-            or df.columns.duplicated().any():
+            or len(df.columns) > MAX_FRAME_COLUMNS:
+        raise ValueError("frame lacks usable OHLC columns")
+    plain_cols = [str.__str__(c) if isinstance(c, str) else c
+                  for c in df.columns]
+    try:
+        dup_cols = len(set(plain_cols)) != len(plain_cols)
+    except TypeError:
+        raise ValueError(
+            "frame lacks usable OHLC columns") from None
+    if dup_cols:
         raise ValueError("frame lacks usable OHLC columns")
     df = _plain_columns(df)
     if _respelled_dup(df.columns) \
@@ -485,17 +524,46 @@ def _clean_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
 def _load_oanda_h1() -> pd.DataFrame:
     """The vendored OANDA spot H1 feed, in the loader's shape:
     lowercase OHLC + volume, UTC DatetimeIndex, sorted."""
-    df = pd.read_csv(VENDORED_OANDA_H1)
-    df.index = pd.to_datetime(df["ts"], utc=True)
-    df = df.drop(columns=["ts"])
-    df.columns = [str(c).lower() for c in df.columns]
-    df = _h1_bars(clean_bars(df))
+    # Same fd-based read as every cache: a symlinked/hardlinked/
+    # FIFO vendored path, a respelled-duplicate header (pandas
+    # mangling open.1 and the first print silently winning), NUL
+    # bytes or a junk-column flood are corrupt tape, never a
+    # plain read_csv through whatever sits at the path (bt8a).
+    # The ts column becomes the index; clean_bars parses the
+    # stamp strings on its strict clock.
+    df = _h1_bars(clean_bars(_read_cache_csv(VENDORED_OANDA_H1)))
     if not _h1_spacing(df):
         raise RuntimeError(
             "vendored OANDA feed is not H1-spaced — refusing to "
             "serve a granularity mismatch as H1")
     df.attrs["feed"] = "oanda_vendored"
     return df
+
+
+def _clean_fetch(raw) -> pd.DataFrame:
+    """yfinance frame -> closed H1 bars, or an empty frame.
+
+    Exact frame/columns types and plain str labels only, read
+    before any rename: a non-str or lying label crashed
+    ``rename(columns=str.lower)`` with a bare TypeError, and a
+    MultiIndex subclass's level getter claimed columns the
+    stored frame does not carry (bt8a).  The caller's frame is
+    copied before its columns are touched (CoW-shared backing
+    is never written through)."""
+    empty = pd.DataFrame(columns=OHLCV)
+    if type(raw) is not pd.DataFrame or not len(raw):
+        return empty
+    if type(raw.columns) is pd.MultiIndex:
+        labels = list(raw.columns.get_level_values(0))
+    elif type(raw.columns) is pd.Index:
+        labels = list(raw.columns)
+    else:
+        return empty
+    if not all(isinstance(c, str) for c in labels):
+        return empty
+    frame = raw.copy(deep=True)
+    frame.columns = [str.__str__(c).lower() for c in labels]
+    return _h1_bars(clean_bars(frame))
 
 
 def fetch_gold_h1(cache_path: Path = DEFAULT_CACHE) -> pd.DataFrame:
@@ -505,13 +573,10 @@ def fetch_gold_h1(cache_path: Path = DEFAULT_CACHE) -> pd.DataFrame:
         "GC=F", period="2y", interval="1h",
         auto_adjust=False, progress=False, threads=False,
     )
-    if type(raw) is not pd.DataFrame or len(raw) == 0:
-        # Evil subclass getters are claimed bars, absent —
-        # checked before touching columns/index (data8a).
-        raise RuntimeError("yfinance returned no GC=F data")
-    if isinstance(raw.columns, pd.MultiIndex):
-        raw.columns = raw.columns.get_level_values(0)
-    df = _h1_bars(clean_bars(raw.rename(columns=str.lower)))
+    # Evil subclass getters are claimed bars, absent — checked
+    # before touching columns/index (data8a); non-str/lying
+    # labels are a named refusal, never a rename crash (bt8a).
+    df = _clean_fetch(raw)
     if not len(df) or not _h1_spacing(df):
         raise RuntimeError(
             "yfinance returned no sound H1-spaced GC=F bars")
@@ -585,11 +650,7 @@ def fetch_series_h1(symbol: str, cache_path: Path) -> pd.DataFrame | None:
 
         raw = yf.download(symbol, period="2y", interval="1h",
                           auto_adjust=False, progress=False, threads=False)
-        if type(raw) is not pd.DataFrame or len(raw) == 0:
-            return None
-        if isinstance(raw.columns, pd.MultiIndex):
-            raw.columns = raw.columns.get_level_values(0)
-        df = _h1_bars(clean_bars(raw.rename(columns=str.lower)))
+        df = _clean_fetch(raw)
         if len(df) == 0 or not _h1_spacing(df):
             return None
         _write_cache(df, Path(cache_path))

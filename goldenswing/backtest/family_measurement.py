@@ -115,6 +115,10 @@ def measure_outcome(df, cand) -> dict | None:
             or realized is None or not _dir_ok(sig.direction):
         return None
     d = int(sig.direction)
+    hold = getattr(oc, "hold_bars", None)
+    if hasattr(oc, "hold_bars") and (
+            _int_ok(hold) is None or _int_ok(hold) != exit_idx - sig_idx):
+        return None  # forged hold disagrees with the measured window
     if sig_idx < 0 or entry_idx != sig_idx + 1 \
             or exit_idx < entry_idx \
             or entry_idx >= len(df) or exit_idx >= len(df):
@@ -280,6 +284,7 @@ def summarize_family(rows) -> dict:
                 or sig_idx is None or sig_idx < 0 \
                 or entry_idx != sig_idx + 1 \
                 or exit_idx is None or exit_idx < entry_idx \
+                or exit_idx - entry_idx > 100_000 \
                 or r.get("exit_reason") not in (
                     "target", "stop", "trail", "timeout", "partial") \
                 or risk is None or risk < MIN_RISK_ABS:

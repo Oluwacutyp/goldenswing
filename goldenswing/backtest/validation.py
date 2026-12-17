@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -40,6 +41,7 @@ import pandas as pd
 
 from ..features import FeatureEngine
 from ..golden.detector import DetectorConfig, GoldenSwingDetector
+from ..intelligence.data import plain_numeric_dtype, plain_tz
 from ..reader.reader import MarketReader
 from .ablation import (
     P2_FLAGS,
@@ -57,7 +59,10 @@ from .ablation import (
 )
 from .data import (
     REPO_ROOT,
+    _h1_bars,
     _read_cache_csv,
+    _strict_times,
+    clean_bars,
     fetch_series_h1,
     load_gold_h1,
     load_peer_h1,
@@ -69,6 +74,9 @@ from .harness import (
     _fin,
     _frame_arrays,
     _int_ok,
+    _NoDupAction,
+    _plain_items,
+    _write_report_file,
     book_metrics,
     build_book,
     simulate_signal_v2,
@@ -118,13 +126,15 @@ def run_config(df: pd.DataFrame, states, families, name: str) -> ValResult:
     # SuiteResult/AblationResult.years failed the suite's own
     # window check and poisoned book_metrics (battery45 C).
     years, _primary, _thresholds = _check_run_frame(df, 60.0)
+    df = df.copy(deep=True)  # checked-frame snapshot (bt8a)
     families = check_families(families)
-    if type(name) is not str or not name.strip() or any(
-            c in name for c in "|\n\r") or any(
-            ord(c) < 32 for c in name):
+    if not _plain_text(name) or not name.strip():
         raise ValueError("config name would forge report rows")
-    if isinstance(states, (list, tuple)):
-        states = list(states)   # one plain pass: no flipping list
+    plain_states = _plain_items(states)
+    if plain_states is not None:
+        # Underlying storage only: a lying list iterated honest
+        # states over stored junk (bt8a).
+        states = plain_states
     check_states(df, states, families=families)
     detector = GoldenSwingDetector(DetectorConfig(
         emit_floor=35.0, golden_threshold=60.0,
@@ -160,9 +170,16 @@ def run_suite(df: pd.DataFrame, peers: dict | None, label: str,
     years, _primary, _thresholds = _check_run_frame(df, 60.0)
     if len(df) < 60:
         raise ValueError("suite frame too short to measure")
-    if not all(isinstance(x, str)
-               for x in (label, instrument, peers_note)):
+    if not all(_plain_text(x)
+               for x in (label, instrument, peers_note)) \
+            or not label.strip() or not instrument.strip():
         raise ValueError("suite label/instrument/peers_note are text")
+    df = df.copy(deep=True)  # checked-frame snapshot (bt8a)
+    if isinstance(peers, dict):
+        # Plain snapshot: a flipping peers dict checked honest
+        # and attached forged frames (bt8a).
+        peers = {k: dict.__getitem__(peers, k)
+                 for k in dict.__iter__(peers)}
     check_peers(peers)
     plain_states = MarketReader().read(df)
     featured_states = MarketReader().read(df)
@@ -178,19 +195,33 @@ def run_suite(df: pd.DataFrame, peers: dict | None, label: str,
         peers_available=peers_available(peers))
 
 
-def _measured(r: ValResult):
+def _plain_mapping(x):
+    """Underlying dict storage as a plain dict, or None: a dict
+    subclass whose keys()/get() flip between check and render
+    is read as stored (bt8a)."""
+    if not isinstance(x, dict):
+        return None
+    out = {}
+    for k in dict.__iter__(x):
+        if type(k) is not str:
+            return None
+        out[k] = dict.__getitem__(x, k)
+    return out
+
+
+def _measured(r: ValResult, window=None):
     """(return_pct, max_dd_pct) when ``r`` is a measured book, else
     None: absent window/counts, n_signals below its own trades,
     non-finite numbers, an impossible return (<-100%) or
     drawdown (outside [0, 100]), pf/win/avg that cannot coexist,
     or tiny/forged trade counts are unmeasured and cannot win."""
     try:
-        book = getattr(r, "book60", None)
-        if isinstance(book, dict):
-            book = dict(book)   # plain snapshot, no flipping get()
-        if not isinstance(book, dict) \
+        book = _plain_mapping(getattr(r, "book60", None))
+        if window is None:
+            window = getattr(r, "window", None)
+        if book is None \
                 or not count_measured(book, "trades") \
-                or not window_ok(getattr(r, "window", None)) \
+                or not window_ok(window) \
                 or not result_counts_ok(r) \
                 or not book_consistent(book):
             return None
@@ -214,7 +245,10 @@ def pick_winner(a: ValResult, b: ValResult) -> ValResult:
     wa, wb = getattr(a, "window", None), getattr(b, "window", None)
     if not window_ok(wa) or not window_ok(wb) or wa != wb:
         return a
-    ma, mb = _measured(a), _measured(b)
+    # Windows judged are the windows measured: re-reading them
+    # inside _measured let a flipping window compare on one
+    # window and measure on another (bt8a).
+    ma, mb = _measured(a, wa), _measured(b, wb)
     if ma is None:
         return b if mb is not None else a
     if mb is None:
@@ -230,17 +264,29 @@ def _usable_h1(df) -> bool:
     at hourly spacing on a sorted, deduplicated, NaT-free,
     tz-aware DatetimeIndex.  Daily/1-minute/30-day spacing, inf
     or geometrically impossible bars, and missing OHLC all read
-    unusable — they used to pass on bar count alone."""
-    if not (isinstance(df, pd.DataFrame) and len(df) > 1000
-            and isinstance(df.index, pd.DatetimeIndex)
-            and df.index.tz is not None
+    unusable — they used to pass on bar count alone.  Exact
+    frame/clock types, a proven tz, micro/nanosecond-shifted
+    stamps, the still-open current hour, junk columns and
+    inf/huge volume likewise (bt8a)."""
+    if not (type(df) is pd.DataFrame and len(df) > 1000
+            and type(df.index) is pd.DatetimeIndex
+            and plain_tz(df.index.tz)
             and not df.index.isna().any()
             and df.index.is_monotonic_increasing
             and not df.index.has_duplicates):
         return False
-    if df.index.max() > pd.Timestamp.now(tz="UTC"):
-        return False  # future bars are not history
-    if (df.index.minute != 0).any() or (df.index.second != 0).any():
+    plain_cols = [c if type(c) is str else None for c in df.columns]
+    if any(c is None for c in plain_cols) \
+            or not set(plain_cols) <= {"open", "high", "low",
+                                       "close", "volume"} \
+            or len(set(plain_cols)) != len(plain_cols):
+        return False
+    if df.index.max() + pd.Timedelta(hours=1) \
+            > pd.Timestamp.now(tz="UTC"):
+        return False  # future / still-open bars are not history
+    if (df.index.minute != 0).any() or (df.index.second != 0).any() \
+            or (df.index.microsecond != 0).any() \
+            or (df.index.nanosecond != 0).any():
         return False  # shifted clock, not H1 opens
     diffs = df.index.to_series().diff().dropna()
     if not len(diffs):
@@ -251,6 +297,13 @@ def _usable_h1(df) -> bool:
     # an honest H1 tape's median step is one hour (2% band).
     if not (58.8 <= median_min <= 61.2 and min_min >= 58.8):
         return False
+    if "volume" in plain_cols:
+        vol = df.iloc[:, plain_cols.index("volume")]
+        if not plain_numeric_dtype(vol.dtype):
+            return False
+        vals = vol.to_numpy(dtype=float, na_value=float("nan"))
+        if not ((vals >= 0) & (vals <= 1e15)).all():
+            return False
     arrs = _frame_arrays(df)
     return arrs is not None and bool(arrs[4].all())
 
@@ -263,9 +316,15 @@ def load_btc_h1(refresh: bool = False) -> pd.DataFrame:
     if cache_path.is_file() and not cache_path.is_symlink() \
             and not refresh:
         try:
-            df = _read_cache_csv(cache_path)
-            df.index = pd.to_datetime(df.index, utc=True,
-                                      errors="coerce")
+            # The loader gate, never raw cache bytes (bt8a): an
+            # epoch-ns index fabricated a clock under to_datetime,
+            # and junk columns / inf volume rode through verbatim.
+            raw = _read_cache_csv(cache_path)
+            clock = _strict_times(raw.index)
+            if clock.isna().any() or clock.has_duplicates \
+                    or not clock.is_monotonic_increasing:
+                raise ValueError("BTC cache clock is corrupt")
+            df = _h1_bars(clean_bars(raw))
             if _usable_h1(df):
                 return df
         except Exception:
@@ -294,93 +353,133 @@ _BAND_KEYS = {"lo", "hi", "n", "win_rate", "avg_r", "pf"}
 
 
 def _plain_text(value) -> bool:
+    # No pipe/control/format/bidi/line-separator characters: a
+    # label carrying U+202E or U+2028 renders as a different
+    # report row than the one that was checked (bt8a).
     return type(value) is str and "|" not in value and all(
-        ord(c) >= 32 for c in value)
+        ord(c) >= 32
+        and unicodedata.category(c) not in ("Cf", "Cc", "Cs",
+                                            "Zl", "Zp")
+        for c in value)
 
 
-def _check_suite(s: SuiteResult) -> dict:
+def _check_suite(s: SuiteResult):
     """A suite that can be printed/exported honestly: plain-text
     header (no forged sections/rows), bars/years/start/end that
     agree arithmetically, exactly the declared configs as
     distinct results on the suite's own window, complete books
     with no extra (secret-bearing) keys, and score bands that
     partition the declared BANDS.  Anything else is a named
-    refusal in tables and JSON alike."""
-    if not isinstance(s, SuiteResult) \
-            or not isinstance(s.results, dict) \
-            or _int_ok(s.bars) is None or s.bars < 60 \
+    refusal in tables and JSON alike.
+
+    Returns (plain SuiteResult snapshot, peers_available): every
+    field is read ONCE into plain copies and rendering only ever
+    sees the snapshot — a flipping label/book/bands property
+    checked honest and rendered forged rows (bt8a)."""
+    if not isinstance(s, SuiteResult):
+        raise ValueError(  # noqa: TRY004 - named refusal
+            "suite result is not a measured suite")
+    label = getattr(s, "label", None)
+    instrument = getattr(s, "instrument", None)
+    bars = _int_ok(getattr(s, "bars", None))
+    start_s = getattr(s, "start", None)
+    end_s = getattr(s, "end", None)
+    years = _fin(getattr(s, "years", None))
+    peers_note = getattr(s, "peers_note", None)
+    results_raw = _plain_mapping(getattr(s, "results", None))
+    peers_raw = _plain_mapping(getattr(s, "peers_available", None))
+    if results_raw is None or bars is None or bars < 60 \
             or not all(_plain_text(x) for x in
-                       (s.label, s.instrument, s.start, s.end,
-                        s.peers_note)) \
-            or not s.label.strip() or not s.instrument.strip():
+                       (label, instrument, start_s, end_s,
+                        peers_note)) \
+            or not label.strip() or not instrument.strip():
         raise ValueError("suite result is not a measured suite")
-    peers_avail = check_peers_available(s.peers_available)
-    if set(s.results) != {name for name, _ in CONFIGS}:
+    peers_avail = check_peers_available(peers_raw)
+    if set(results_raw) != {name for name, _ in CONFIGS}:
         raise ValueError(
-            f"suite {s.label!r} results must carry exactly the "
+            f"suite {label!r} results must carry exactly the "
             f"declared configs {[n for n, _ in CONFIGS]}, got "
-            f"{sorted(s.results)}")
+            f"{sorted(results_raw)}")
     try:
-        start, end = pd.Timestamp(s.start), pd.Timestamp(s.end)
+        start, end = pd.Timestamp(start_s), pd.Timestamp(end_s)
     except (ValueError, TypeError, OverflowError) as exc:
         raise ValueError("suite window is not a clock") from exc
     if pd.isna(start) or pd.isna(end) or start >= end \
-            or ":" not in s.start or ":" not in s.end \
+            or ":" not in start_s or ":" not in end_s \
             or (start.tzinfo is None) != (end.tzinfo is None):
         raise ValueError("suite window is not a clock")
     span_years = (end - start).total_seconds() / (365.25 * 86400)
-    if _fin(s.years) is None or s.years <= 0 or abs(
-            s.years - span_years) > max(0.01, 0.01 * span_years):
+    if years is None or years <= 0 or abs(
+            years - span_years) > max(0.01, 0.01 * span_years):
         raise ValueError("suite years do not match its window")
-    if s.bars - 1 > (end - start).total_seconds() / 60.0:
+    if bars - 1 > (end - start).total_seconds() / 60.0:
         raise ValueError("suite bars exceed its window span")
-    results = [s.results[name] for name, _ in CONFIGS]
-    if len({id(r) for r in results}) != len(results) or len(
-            {id(getattr(r, "book60", None)) for r in results}) \
-            != len(results):
+    raw_results = [results_raw[name] for name, _ in CONFIGS]
+    if len({id(r) for r in raw_results}) != len(raw_results) or len(
+            {id(getattr(r, "book60", None)) for r in raw_results}) \
+            != len(raw_results):
         raise ValueError("suite rows are the same result/book "
                          "respelled as every config")
+    plain_results = {}
     for name, _ in CONFIGS:
-        r = s.results[name]
-        if not isinstance(r, ValResult) \
-                or _int_ok(r.n_signals) is None \
-                or not 0 <= r.n_signals <= s.bars \
-                or not window_ok(r.window) \
-                or r.window[0] != s.start or r.window[1] != s.end \
-                or r.window[2] != s.bars \
-                or not result_counts_ok(r):
-            raise ValueError(f"suite config {name!r} is forged")
-        for book, keys in ((r.book60, _BOOK_KEYS),
-                           (r.book50, _BOOK_KEYS),
-                           (r.shadow60, _SLICE_KEYS)):
-            if not isinstance(book, dict) or set(book) != keys:
+        r = results_raw[name]
+        if not isinstance(r, ValResult):
+            raise ValueError(  # noqa: TRY004 - named refusal
+                f"suite config {name!r} is forged")
+        n_signals = _int_ok(getattr(r, "n_signals", None))
+        window = getattr(r, "window", None)
+        if isinstance(window, tuple):
+            window = tuple(tuple.__iter__(window))
+        books = {}
+        for attr, keys in (("book60", _BOOK_KEYS),
+                           ("book50", _BOOK_KEYS),
+                           ("shadow60", _SLICE_KEYS)):
+            book = _plain_mapping(getattr(r, attr, None))
+            if book is None or set(book) != keys:
                 raise ValueError(f"suite config {name!r} is forged")
-        if not book_consistent(dict(r.book60)) \
-                or not book_consistent(dict(r.book50)) \
-                or not book_consistent(dict(r.shadow60), "n"):
-            raise ValueError(f"suite config {name!r} is forged")
-        if not isinstance(r.bands, (list, tuple)) \
-                or len(r.bands) != len(BANDS):
+            books[attr] = book
+        bands_raw = _plain_items(getattr(r, "bands", None))
+        if bands_raw is None or len(bands_raw) != len(BANDS):
             raise ValueError(f"suite config {name!r} bands forged")
+        bands = []
         band_n = 0
-        for band, (lo_b, hi_b) in zip(r.bands, BANDS):
-            if not isinstance(band, dict) \
-                    or set(band) != _BAND_KEYS \
+        for band_raw, (lo_b, hi_b) in zip(bands_raw, BANDS):
+            band = _plain_mapping(band_raw)
+            if band is None or set(band) != _BAND_KEYS \
                     or _fin(band.get("lo")) != lo_b \
                     or _fin(band.get("hi")) != hi_b \
                     or _int_ok(band.get("n")) is None \
                     or band["n"] < 0 \
-                    or not book_consistent(dict(band), "n"):
+                    or not book_consistent(band, "n"):
                 raise ValueError(
                     f"suite config {name!r} bands forged")
+            bands.append(band)
             band_n += band["n"]
-        if band_n > r.n_signals:
-            raise ValueError(f"suite config {name!r} bands forged")
-    return peers_avail
+        plain_r = ValResult(
+            name=name, n_signals=n_signals if n_signals is not None
+            else -1, book60=books["book60"], book50=books["book50"],
+            shadow60=books["shadow60"], bands=bands, window=window)
+        if n_signals is None or not 0 <= n_signals <= bars \
+                or not window_ok(window) \
+                or window[0] != start_s or window[1] != end_s \
+                or window[2] != bars \
+                or not result_counts_ok(plain_r) \
+                or not book_consistent(books["book60"]) \
+                or not book_consistent(books["book50"]) \
+                or not book_consistent(books["shadow60"], "n") \
+                or band_n > n_signals:
+            raise ValueError(f"suite config {name!r} is forged")
+        plain_results[name] = plain_r
+    plain = SuiteResult(
+        label=label, instrument=instrument, bars=bars,
+        start=start_s, end=end_s, years=years,
+        peers_note=peers_note, results=plain_results,
+        peers_available=peers_avail)
+    return plain, peers_avail
 
 
 def _suite_tables(s: SuiteResult) -> list[str]:
-    peers_avail = _check_suite(s)
+    s, peers_avail = _check_suite(s)
     lines = [
         f"### {s.label}",
         "",
@@ -434,7 +533,7 @@ def _jsonable(v):
 
 
 def suite_to_json(s: SuiteResult) -> dict:
-    peers_avail = _check_suite(s)
+    s, peers_avail = _check_suite(s)
     return _jsonable({
         "label": s.label, "instrument": s.instrument, "bars": s.bars,
         "start": s.start, "end": s.end, "years": s.years,
@@ -454,7 +553,8 @@ def main35(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(
         description="GoldenSwing Phase-3.5 validation",
         allow_abbrev=False)
-    ap.add_argument("--refresh-data", action="store_true")
+    ap.add_argument("--refresh-data", action=_NoDupAction,
+                    nargs=0, const=True, default=False)
     args = ap.parse_args(argv)
 
     peers = load_peers(refresh=args.refresh_data)
@@ -494,8 +594,11 @@ def main35(argv: list[str] | None = None) -> None:
     suites = [in_sample, oos_silver, oos_btc]
     payload = {"winner": winner_name,
                "suites": [suite_to_json(s) for s in suites]}
-    (REPO_ROOT / "data" / "validation_results.json").write_text(
-        json.dumps(payload, indent=2, default=str), encoding="utf-8")
+    # Report files are fixed paths: a planted symlink/hardlink
+    # there is write-through to a victim, never a report (bt8a).
+    _write_report_file(
+        REPO_ROOT / "data" / "validation_results.json",
+        json.dumps(payload, indent=2, default=str))
 
     lines = [
         "# GoldenSwing — Validation (Phase 3.5)",
@@ -534,7 +637,7 @@ def main35(argv: list[str] | None = None) -> None:
         "",
     ]
     out = REPO_ROOT / "VALIDATION.md"
-    out.write_text("\n".join(lines), encoding="utf-8")
+    _write_report_file(out, "\n".join(lines))
     print("\n".join(lines))
     print(f"\n[written to {out}]")
 

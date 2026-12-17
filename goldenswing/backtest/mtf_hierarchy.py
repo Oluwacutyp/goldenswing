@@ -131,6 +131,10 @@ def build_hierarchy_frames(h1: pd.DataFrame, m15: pd.DataFrame,
     resampled frames (H4/D1/M30) are CLOSE-stamped — see
     ``PRODUCTION_STAMPS`` and ``hierarchy.evaluate_hierarchy``.
     """
+    supplied = [f for f in (h1, m15, m5) if f is not None]
+    if len({id(f) for f in supplied}) != len(supplied):
+        raise ValueError(
+            "same frame object aliased under two timeframes")
     for name, frame in (("H1", h1), ("M15", m15), ("M5", m5)):
         if frame is not None:
             if not isinstance(frame, pd.DataFrame) or not len(frame):
@@ -146,6 +150,12 @@ def build_hierarchy_frames(h1: pd.DataFrame, m15: pd.DataFrame,
                 f"{name} frame spacing does not match its label")
     h1 = h1[~h1.index.duplicated(keep="last")].sort_index()
     m15 = m15[~m15.index.duplicated(keep="last")].sort_index()
+    # Provenance reset BEFORE resampling: supplied frames are
+    # CSV-native/open-stamped whatever attrs claim — a forged
+    # "close" stamp must neither enter the stack nor block the
+    # honest aggregation of the native bars (bt8b).
+    h1.attrs["stamp"] = "open"
+    m15.attrs["stamp"] = "open"
     frames: dict[str, pd.DataFrame] = {"H1": h1}
     frames["H4"] = _resample_bars(h1, "H4")
     frames["D1"] = _resample_bars(h1, "D1")
@@ -315,6 +325,9 @@ def run_hierarchy_backtest(frames: dict[str, pd.DataFrame], *,
     if not isinstance(frames, dict):
         raise ValueError("frames must be a dict of TF frames")  # noqa: TRY004
     frames = dict(frames)       # plain snapshot of the mapping
+    if len({id(f) for f in frames.values()}) != len(frames):
+        raise ValueError(
+            "same frame object aliased under two timeframes")
     unknown = [tf for tf in frames if tf not in STACK_TFS]
     if unknown:
         raise ValueError(f"unknown timeframe frame {unknown[0]!r}")
@@ -509,9 +522,15 @@ def run_hierarchy_backtest(frames: dict[str, pd.DataFrame], *,
             else:
                 composing = eframe[(eframe.index >= asof)
                                    & (eframe.index < h1_close)]
-            # Causal context: entry-TF bars up to the signal H1
-            # close only — structure shapes must not see the future.
-            ctx = eframe[eframe.index <= h1_close]
+            # Causal context: entry-TF bars CLOSED by the signal
+            # H1 close only — structure shapes must not see the
+            # future.  Open-stamped, the bar opening AT h1_close
+            # is the next H1 bar's first entry bar (forming at
+            # decision time); close-stamped, stamp == close.
+            if stamps.get(clock, "open") == "close":
+                ctx = eframe[eframe.index <= h1_close]
+            else:
+                ctx = eframe[eframe.index < h1_close]
             ann = confirm_at_poi(composing, d, bottom, top,
                                  context=ctx)
             candle_confirmed = bool(ann.confirmed)
@@ -693,9 +712,13 @@ def format_report(result: dict) -> str:
         raise ValueError("hierarchy gate counts do not sum to "
                          "the evaluated bars")
     for key in ("summary", "feasible_1unit", "qm_confirmed"):
-        _check_summary(result[key])
+        _check_summary(result[key], result["risk_money"])
     if "candle_confirmed" in result:
-        _check_summary(result["candle_confirmed"])
+        _check_summary(result["candle_confirmed"],
+                       result["risk_money"])
+    for group in ("by_entry_clock", "by_direction"):
+        for sub in result[group].values():
+            _check_summary(sub, result["risk_money"])
     for count_key, summary_key in (
             ("qm_confirmed_trades", "qm_confirmed"),
             ("candle_confirmed_trades", "candle_confirmed")):

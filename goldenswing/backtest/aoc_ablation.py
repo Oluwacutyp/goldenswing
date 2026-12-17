@@ -39,7 +39,13 @@ from .ablation import (
     window_key,
 )
 from .data import DEFAULT_CACHE, REPO_ROOT, load_gold_h1, load_peers
-from .harness import _check_run_frame, _fin, _int_ok
+from .harness import (
+    _check_run_frame,
+    _fin,
+    _int_ok,
+    _NoDupAction,
+    _write_report_file,
+)
 from .validation import COMBO_A, ValResult, _fmt, run_config
 
 CONFIGS: list[tuple[str, frozenset | None]] = [
@@ -134,8 +140,12 @@ def build_aoc_report(bundle: dict, df: pd.DataFrame) -> str:
             or not isinstance(bundle.get("results"), dict) \
             or not isinstance(bundle.get("diag"), dict):
         raise ValueError("aoc report needs a results+diag bundle")  # noqa: TRY004
-    results = dict(bundle["results"])
-    diag = dict(bundle["diag"])
+    bundle = {k: v for k, v in dict.items(bundle)}
+    if not isinstance(bundle.get("results"), dict) \
+            or not isinstance(bundle.get("diag"), dict):
+        raise ValueError("aoc report needs a results+diag bundle")  # noqa: TRY004
+    results = {k: v for k, v in dict.items(bundle["results"])}
+    diag = {k: v for k, v in dict.items(bundle["diag"])}
     if set(results) != {k for k, _ in CONFIGS} or any(
             results[k] is None for k, _ in CONFIGS):
         raise ValueError("aoc report is missing config results")
@@ -277,8 +287,10 @@ def main_aoc(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description="GoldenSwing Phase-4.5 "
                                              "AOC ablation",
                                  allow_abbrev=False)
-    ap.add_argument("--refresh-data", action="store_true")
-    ap.add_argument("--cache", type=str, default=str(DEFAULT_CACHE))
+    ap.add_argument("--refresh-data", action=_NoDupAction, nargs=0,
+                    const=True, default=False)
+    ap.add_argument("--cache", type=str, default=str(DEFAULT_CACHE),
+                    action=_NoDupAction)
     args = ap.parse_args(argv)
 
     df = load_gold_h1(Path(args.cache), refresh=args.refresh_data)
@@ -286,7 +298,7 @@ def main_aoc(argv: list[str] | None = None) -> None:
     bundle = run_aoc(df, peers)
     report = build_aoc_report(bundle, df)
     out = REPO_ROOT / "AOC.md"
-    out.write_text(report, encoding="utf-8")
+    _write_report_file(out, report)
     print(report)
     print(f"\n[written to {out}]")
 

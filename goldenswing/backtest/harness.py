@@ -23,7 +23,6 @@ import os
 import re
 import stat
 import sys
-import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -31,9 +30,14 @@ import numpy as np
 import pandas as pd
 
 from ..golden.detector import DetectorConfig, GoldenSignal, GoldenSwingDetector
+from ..intelligence.data import (
+    MAX_FRAME_COLUMNS,
+    plain_numeric_dtype,
+    plain_tz,
+)
 from ..live.shared_mechanisms import R_FLOOR, assess_r_floor, declare_ladder
 from ..reader.reader import MarketReader
-from .data import DEFAULT_CACHE, REPO_ROOT, load_gold_h1
+from .data import DEFAULT_CACHE, REPO_ROOT, _norm_name, load_gold_h1
 
 HORIZON = 72          # bars (~3 days of H1)
 COST_PER_OZ = 0.45    # round trip, dollars per ounce
@@ -92,10 +96,10 @@ def _vocab_key(x: str) -> str:
     zero-width, combining-mark and case respellings of a name
     collapse to one key, so a respelled duplicate beside the
     honest name is visible as a duplicate (bt7a)."""
-    decomposed = unicodedata.normalize("NFKD", x)
-    return "".join(
-        ch for ch in decomposed
-        if unicodedata.category(ch) not in ("Cf", "Mn")).casefold().strip()
+    # The loader's respelling key (bt8a): homoglyph (Cyrillic
+    # "оpen") and separator ("o_pen"/"o pen") variants beside the
+    # honest column are one ambiguous vocabulary, not two.
+    return _norm_name(x)
 
 
 def _plain_outcomes(outcomes) -> list:
@@ -161,10 +165,26 @@ def _write_report_file(path: Path, text: str) -> None:
                            or not stat.S_ISREG(st.st_mode)
                            or st.st_nlink > 1):
         raise ValueError(f"refusing to write report through {path}")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    # Open WITHOUT O_TRUNC and verify the fd first: a hardlink
+    # swapped onto the path between lstat and open was truncated
+    # through to its victim before any check could run (bt8a).
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT
                  | getattr(os, "O_NOFOLLOW", 0), 0o644)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(text)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1 or (
+                st is not None
+                and (info.st_dev, info.st_ino)
+                != (st.st_dev, st.st_ino)):
+            raise ValueError(
+                f"refusing to write report through {path}")
+        os.ftruncate(fd, 0)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(text)
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def _plain_context(x, _seen=frozenset(), _depth=0):
@@ -270,37 +290,71 @@ def _atr_buffer(sig, coeff: float) -> float | None:
     inside the invalidation and inflates every R.  Zero buffer
     is honest only when the ATR measured 0 or the config
     coefficient is 0 (buffer disabled by declaration)."""
+    buffer, _atr = _atr_measured(sig, coeff)
+    return buffer
+
+
+def _atr_measured(sig, coeff: float):
+    """(buffer, atr-read-once): the snapshot carries the ATR the
+    buffer was measured on, never a second flipping read."""
     if coeff == 0:
-        return 0.0
+        return 0.0, None  # buffer disabled: ATR never read
     atr = _fin(getattr(sig, "atr", None))
     if atr is None or atr < 0:
+        return None, atr
+    return coeff * atr, atr
+
+
+def _frame_snapshot(df):
+    """(arrays, index-copy) or None: the bars AND the clock as
+    stored, captured together before any signal/config getter
+    can swap either (bt8a clock-swap TOCTOU)."""
+    arrs = _frame_arrays(df)
+    if arrs is None:
         return None
-    return coeff * atr
+    return arrs, df.index.copy(deep=True)
 
 
 def _frame_arrays(df):
     """(open, high, low, close, valid) float arrays, or None when the
     frame lacks usable OHLC columns.  ``valid`` marks geometrically
-    possible bars (finite positive OHLC, body inside [low, high]);
+    possible bars (finite OHLC inside the measured magnitude band,
+    body inside [low, high], on a clock that has already happened);
     a corrupt bar inside a trade's walk voids the outcome — unknown
     is not a hold, and it is not a fill either."""
     # Exact frame type: a DataFrame subclass overriding __getitem__
     # fabricated a high column (bt6a) — its stored bars are not
-    # what the simulator would read, so it reads absent.
+    # what the simulator would read, so it reads absent.  A junk-
+    # column flood is likewise absent, never scanned (bt8a).
     if type(df) is not pd.DataFrame or not len(df) \
-            or type(df.columns) is not pd.Index:
+            or type(df.columns) is not pd.Index \
+            or len(df.columns) > MAX_FRAME_COLUMNS:
         return None
     if isinstance(df.index, pd.DatetimeIndex) \
             and type(df.index) is not pd.DatetimeIndex:
         return None  # index subclass hid an unsorted/duplicate clock
     # A datetime clock that is unsorted, duplicated or NaT makes
     # positional order a lie (future bars read as past): absent.
-    # Non-datetime indexes (positional fixtures) carry no clock claim.
-    if type(df.index) is pd.DatetimeIndex and (
-            df.index.isna().any()
-            or not df.index.is_monotonic_increasing
-            or df.index.has_duplicates):
-        return None
+    # An unproven tzinfo claiming UTC while shifting is a forged
+    # clock (bt8a).  Non-datetime indexes (positional fixtures)
+    # carry no clock claim — unless they smuggle one: an object
+    # index of datetimes or a reversed RangeIndex is a claimed
+    # order the positional walk would read backwards.
+    if type(df.index) is pd.DatetimeIndex:
+        if df.index.isna().any() \
+                or not df.index.is_monotonic_increasing \
+                or df.index.has_duplicates \
+                or (df.index.tz is not None
+                    and not plain_tz(df.index.tz)):
+            return None
+    elif type(df.index) is pd.RangeIndex:
+        if df.index.step <= 0:
+            return None
+    elif type(df.index) is pd.Index and df.index.dtype == object:
+        import datetime as _dt
+        if any(type(v) in (pd.Timestamp, _dt.datetime, _dt.date)
+               for v in df.index):
+            return None
     cols = ("open", "high", "low", "close")
     plain_cols = [_plain_str(c) for c in df.columns]
     vocab = [_vocab_key(c) if c is not None else None
@@ -315,38 +369,62 @@ def _frame_arrays(df):
     arrs = []
     for c in cols:
         series = df.iloc[:, plain_cols.index(c)]
-        # String/bool/object prices are not prices: pd.to_numeric
-        # would happily coerce "100" and True into fills.
-        if not pd.api.types.is_numeric_dtype(series) \
-                or pd.api.types.is_bool_dtype(series) \
-                or pd.api.types.is_complex_dtype(series):
-            return None  # complex prices: the imaginary part is not
-            # discarded into a fill
+        # Plain numeric dtype only (bt8a, the data8a doctrine):
+        # kind alone let sparse/float16/longdouble/custom-
+        # extension dress claim values over stored junk, and
+        # string/bool/object prices are not prices.
+        if not plain_numeric_dtype(series.dtype):
+            return None
         try:
-            # Copied arrays: a property getter on the signal or
-            # config mutating the frame mid-simulation must not
-            # fabricate fills the stored bars never printed.
-            arrs.append(np.array(pd.to_numeric(
-                series, errors="coerce").to_numpy(dtype=float),
+            # Copied arrays, read off the stored values directly
+            # (never via the series name: an evil-str label's
+            # __hash__ crashed to_numeric): a property getter on
+            # the signal or config mutating the frame mid-
+            # simulation, or CoW-shared read-only backing, must
+            # not fabricate fills the stored bars never printed.
+            arrs.append(np.array(
+                series.to_numpy(dtype=float, na_value=np.nan),
                 copy=True))
         except (TypeError, ValueError):
             return None
     o, h, l, cl = arrs
     valid = (np.isfinite(o) & np.isfinite(h) & np.isfinite(l)
-             & np.isfinite(cl) & (o > 0) & (h > 0) & (l > 0)
-             & (cl > 0) & (h >= np.maximum(o, cl))
+             & np.isfinite(cl)
+             & (o >= 1e-7) & (h >= 1e-7) & (l >= 1e-7)
+             & (cl >= 1e-7)
+             & (o <= 1e7) & (h <= 1e7) & (l <= 1e7)
+             & (cl <= 1e7)
+             & (h >= np.maximum(o, cl))
              & (l <= np.minimum(o, cl)))
+    if type(df.index) is pd.DatetimeIndex and len(df):
+        # Future bars are not history (bt8a): a bar whose open is
+        # still ahead cannot fill, stop or time out a trade.
+        idx = df.index
+        now = pd.Timestamp.now(tz="UTC")
+        if idx.tz is None:
+            now = now.tz_localize(None)
+        valid = valid & np.asarray(idx <= now)
+        valid = valid & np.asarray(
+            idx >= pd.Timestamp("1980-01-01", tz=idx.tz))
     return o, h, l, cl, valid
 
 
-def _signal_head(df, sig, horizon, arrs=None):
+def _signal_head(df, sig, horizon, arrs=None, index=None):
     """Shared simulator head: (arrays, t, d, entry, invalidation,
     last) or None when the signal/frame/horizon cannot form a trade.
     Entry is the NEXT bar's open; a signal on the last bar (or a
-    negative/wrapped index) has no entry bar and is refused."""
+    negative/wrapped index) has no entry bar and is refused.  The
+    clock judged is the index snapshot captured with the arrays,
+    before any signal getter could swap the frame's index to the
+    stamp's clock (bt8a)."""
     if arrs is None:
-        arrs = _frame_arrays(df)
-    if arrs is None or sig is None:
+        snap = _frame_snapshot(df)
+        if snap is None:
+            return None
+        arrs, index = snap
+    elif index is None:
+        index = df.index.copy(deep=True)
+    if sig is None:
         return None
     t = _int_ok(getattr(sig, "index", None))
     hz = _int_ok(horizon)
@@ -361,7 +439,7 @@ def _signal_head(df, sig, horizon, arrs=None):
         return None  # corrupt signal/entry bar: no signal, no fill
     entry = float(open_[t + 1])
     last = min(t + hz, n - 1)
-    if not _clock_ok(df, sig, t, last):
+    if not _clock_ok(index, sig, t, last):
         return None
     return arrs, t, _int_ok(d), entry, inv, last
 
@@ -383,7 +461,7 @@ def _friction_ok(cost: float, risk: float) -> bool:
     return cost <= MAX_COST_R * risk
 
 
-def _clock_ok(df, sig, t: int, last: int) -> bool:
+def _clock_ok(idx, sig, t: int, last: int) -> bool:
     """Signal stamp + bar spacing against the frame clock.
 
     Only when the frame carries a DatetimeIndex: a signal timestamp
@@ -394,10 +472,15 @@ def _clock_ok(df, sig, t: int, last: int) -> bool:
     weekends included) — a 6-week hole read as adjacent bars
     fabricated next-bar entry and hold time.  Positional frames
     and unstamped signals carry no clock claim."""
-    if type(df.index) is not pd.DatetimeIndex:
-        return True
-    idx = df.index
     stamp = getattr(sig, "timestamp", None)
+    if stamp is not None:
+        # An unproven tzinfo claiming UTC while shifting is a
+        # forged stamp on any frame, positional included (bt8a).
+        tz = getattr(stamp, "tzinfo", None)
+        if tz is not None and not plain_tz(tz):
+            return False
+    if type(idx) is not pd.DatetimeIndex:
+        return True
     if stamp is not None:
         if isinstance(stamp, str):
             stamp = _plain_str(stamp)
@@ -421,7 +504,7 @@ def _clock_ok(df, sig, t: int, last: int) -> bool:
     return True
 
 
-def _snapshot_signal(sig, t, d, inv, targets):
+def _snapshot_signal(sig, t, d, inv, targets, atr=None):
     """Plain copy of the signal facts the trade was measured on.
 
     The outcome must not alias the caller's signal: mutating
@@ -429,7 +512,11 @@ def _snapshot_signal(sig, t, d, inv, targets):
     (bt6a).  Fields are the plain values actually read."""
     score = _fin(getattr(sig, "score", None))
     kind = _plain_str(getattr(sig, "kind", None)) or ""
-    atr = _fin(getattr(sig, "atr", None))
+    # The ATR the stop buffer was measured on, when the caller
+    # already read it: a flipping atr property must not rewrite
+    # the outcome's declared geometry after the walk (bt8a).
+    atr = _fin(atr) if atr is not None \
+        else _fin(getattr(sig, "atr", None))
     entry_ref = _fin(getattr(sig, "entry_ref", None))
     broker = _fin(getattr(sig, "broker_stop", None))
     factors = _plain_items(getattr(sig, "factors", None)) or []
@@ -438,6 +525,19 @@ def _snapshot_signal(sig, t, d, inv, targets):
     stamp = getattr(sig, "timestamp", None)
     if isinstance(stamp, str):
         stamp = _plain_str(stamp)
+    elif stamp is not None:
+        # Plain stamp only: an evil-tz object must not ride the
+        # outcome into the book as its clock (bt8a).
+        tz = getattr(stamp, "tzinfo", None)
+        if tz is not None and not plain_tz(tz):
+            stamp = None
+        else:
+            try:
+                stamp = pd.Timestamp(stamp)
+            except (ValueError, TypeError, OverflowError):
+                stamp = None
+            if stamp is not None and pd.isna(stamp):
+                stamp = None
     ctx = getattr(sig, "live_context", None)
     return GoldenSignal(
         index=t, timestamp=stamp, direction=d,
@@ -479,11 +579,11 @@ class Outcome:
 def simulate_signal(df: pd.DataFrame, sig: GoldenSignal,
                     horizon: int = HORIZON, cost: float = COST_PER_OZ
                     ) -> Outcome | None:
-    arrs = _frame_arrays(df)
+    snap = _frame_snapshot(df)
     cost_f = _fin(cost)
     hz = _int_ok(horizon)
-    head = _signal_head(df, sig, hz, arrs) \
-        if arrs is not None and hz is not None else None
+    head = _signal_head(df, sig, hz, snap[0], snap[1]) \
+        if snap is not None and hz is not None else None
     if head is None or cost_f is None or cost_f < 0:
         return None
     horizon = hz
@@ -666,7 +766,7 @@ def _exits_plain(exits) -> ExitConfig | None:
 
 def _simulate_signal_v2_ladder(df: pd.DataFrame, sig: GoldenSignal,
                                exits: ExitConfig,
-                               arrs=None) -> Outcome | None:
+                               arrs=None, index=None) -> Outcome | None:
     """``simulate_signal_v2`` with the shared S1 Nina ladder (opt-in).
 
     Same entry (next bar's open — the actual fill), same buffered stop,
@@ -688,15 +788,18 @@ def _simulate_signal_v2_ladder(df: pd.DataFrame, sig: GoldenSignal,
     outcomes, so a re-validation can count them.
     """
     if arrs is None:
-        arrs = _frame_arrays(df)
+        snap = _frame_snapshot(df)
+        if snap is None:
+            return None
+        arrs, index = snap
     exits = _exits_plain(exits)
-    if exits is None or arrs is None:
+    if exits is None:
         return None
-    head = _signal_head(df, sig, exits.horizon, arrs)
+    head = _signal_head(df, sig, exits.horizon, arrs, index)
     if head is None:
         return None
     (open_, high, low, close, valid), t, d, entry, inv, last = head
-    buffer = _atr_buffer(sig, exits.stop_buffer_atr)
+    buffer, atr = _atr_measured(sig, exits.stop_buffer_atr)
     if buffer is None:
         return None  # corrupt ATR: no silent zero buffer
     stop0 = inv - d * buffer
@@ -822,7 +925,8 @@ def _simulate_signal_v2_ladder(df: pd.DataFrame, sig: GoldenSignal,
         - exits.cost * (1.0 + 0.5 * banked_frac) / risk
     if not math.isfinite(r_net):
         return None
-    return Outcome(signal=_snapshot_signal(sig, t, d, inv, targets),
+    return Outcome(
+        signal=_snapshot_signal(sig, t, d, inv, targets, atr=atr),
                    entry_index=t + 1, exit_index=exit_idx,
                    exit_reason=reason, r_net=float(r_net),
                    hold_bars=exit_idx - t, partial_taken=tp1_done,
@@ -833,17 +937,18 @@ def _simulate_signal_v2_ladder(df: pd.DataFrame, sig: GoldenSignal,
 
 def simulate_signal_v2(df: pd.DataFrame, sig: GoldenSignal,
                        exits: ExitConfig | None = None) -> Outcome | None:
-    arrs = _frame_arrays(df)
+    snap = _frame_snapshot(df)
     exits = _exits_plain(exits)
-    if exits is None or arrs is None:
+    if exits is None or snap is None:
         return None
+    arrs, index = snap
     if exits.nina_ladder:
-        return _simulate_signal_v2_ladder(df, sig, exits, arrs)
-    head = _signal_head(df, sig, exits.horizon, arrs)
+        return _simulate_signal_v2_ladder(df, sig, exits, arrs, index)
+    head = _signal_head(df, sig, exits.horizon, arrs, index)
     if head is None:
         return None
     (open_, high, low, close, valid), t, d, entry, inv, last = head
-    buffer = _atr_buffer(sig, exits.stop_buffer_atr)
+    buffer, atr = _atr_measured(sig, exits.stop_buffer_atr)
     if buffer is None:
         return None  # corrupt ATR: no silent zero buffer
     stop0 = inv - d * buffer
@@ -931,7 +1036,8 @@ def simulate_signal_v2(df: pd.DataFrame, sig: GoldenSignal,
         - exits.cost * (1.0 + 0.5 * banked_frac) / risk
     if not math.isfinite(r_net):
         return None
-    return Outcome(signal=_snapshot_signal(sig, t, d, inv, targets),
+    return Outcome(
+        signal=_snapshot_signal(sig, t, d, inv, targets, atr=atr),
                    entry_index=t + 1, exit_index=exit_idx,
                    exit_reason=reason, r_net=float(r_net),
                    hold_bars=exit_idx - t, partial_taken=partial_done,
@@ -1149,6 +1255,41 @@ def book_metrics(outcomes: list[Outcome], years: float) -> dict:
     }
 
 
+def _plain_outcome_copy(o, p: dict) -> Outcome:
+    """Plain Outcome frozen at the values admission judged.
+
+    build_book returned the caller's objects, so a flipping
+    r_net/score property admitted at 1.0R/70 minted 999R in the
+    book_metrics call that followed (bt8a).  The copy carries
+    the plain snapshot geometry plus the signal facts read once
+    through _snapshot_signal, with score/kind/direction/index
+    pinned to the judged plain values."""
+    sig = getattr(o, "signal", None)
+    inv = _pos(getattr(sig, "invalidation", None)) if sig else None
+    targets = _targets(sig) if sig is not None else []
+    snap = _snapshot_signal(
+        sig, p["idx"], p["direction"], inv or 0.0,
+        targets or [])
+    snap.score = p["score"]
+    snap.kind = p["kind"] or ""
+    flags = p["flags"]
+    return Outcome(
+        signal=snap, entry_index=p["entry"], exit_index=p["exit"],
+        exit_reason=p["reason"], r_net=p["r"],
+        # Declared hold preserved (metrics re-derive it from
+        # geometry when present); absent reads signal->exit.
+        hold_bars=int(p["hold"]) if p["hold"] is not None
+        and 0 <= p["hold"] <= MAX_HOLD_BARS
+        else p["exit"] - p["idx"],
+        partial_taken=flags["partial_taken"] is True,
+        wicked_inv=flags["wicked_inv"] is True,
+        ladder=flags["ladder"] is True,
+        tp1_taken=flags["tp1_taken"] is True,
+        tp2_taken=flags["tp2_taken"] is True,
+        tp1_price=_pos(p["tp1_price"]),
+        tp2_price=_pos(p["tp2_price"]))
+
+
 def build_book(outcomes: list[Outcome], threshold: float) -> list[Outcome]:
     """Greedy sequential book: one position at a time.
 
@@ -1175,7 +1316,8 @@ def build_book(outcomes: list[Outcome], threshold: float) -> list[Outcome]:
                 or r_net is None or abs(r_net) > MAX_ABS_R \
                 or not _plain_geometry(p):
             continue
-        usable.append((idx, score, exit_idx, o))
+        usable.append((idx, score, exit_idx,
+                       _plain_outcome_copy(o, p)))
     book: list[Outcome] = []
     free_from = -1
     for idx, score, exit_idx, o in sorted(usable, key=lambda x: x[0]):
@@ -1194,10 +1336,26 @@ def _check_run_frame(df, primary_threshold, thresholds=()):
             or type(df.index) is not pd.DatetimeIndex \
             or df.index.isna().any() \
             or not df.index.is_monotonic_increasing \
-            or df.index.has_duplicates:
+            or df.index.has_duplicates \
+            or (df.index.tz is not None
+                and not plain_tz(df.index.tz)):
         raise ValueError(
             "backtest frame needs >=2 bars on a sorted, deduplicated "
             "DatetimeIndex")
+    # A frame with no usable OHLC (missing/respelled columns,
+    # dtype dress, all-NaN/inf/epsilon bars) or only future bars
+    # is not a zero-signal measurement — it is no measurement,
+    # and reporting it as one dressed junk as a result (bt8a).
+    arrs = _frame_arrays(df)
+    if arrs is None or not arrs[4].any():
+        raise ValueError(
+            "backtest frame carries no usable OHLC bars")
+    now = pd.Timestamp.now(tz="UTC")
+    if df.index.tz is None:
+        now = now.tz_localize(None)
+    if df.index[-1] > now:
+        raise ValueError(
+            "backtest frame carries future bars — not history")
     plain_thresholds = _plain_items(thresholds)
     primary = _fin(primary_threshold)
     if plain_thresholds is None or primary is None or any(
@@ -1230,6 +1388,10 @@ def run_backtest(df: pd.DataFrame, primary_threshold: float = 60.0,
                  ) -> BacktestResult:
     years, primary_threshold, thresholds = _check_run_frame(
         df, primary_threshold, thresholds)
+    # Snapshot: caller mutation between the frame check and the
+    # simulate walk must not re-price the measurement (bt8a);
+    # under CoW the copy keeps the checked values.
+    df = df.copy(deep=True)
     reader = MarketReader()
     states = reader.read(df)
     detector = GoldenSwingDetector(
@@ -1533,6 +1695,7 @@ def run_backtest2(df: pd.DataFrame, primary_threshold: float = 60.0,
                   exits: ExitConfig | None = None) -> BacktestResult2:
     years, primary_threshold, thresholds = _check_run_frame(
         df, primary_threshold, thresholds)
+    df = df.copy(deep=True)  # checked-frame snapshot (bt8a)
     cw = _int_ok(confirm_window)
     if cw is None or cw < 0:
         raise ValueError("confirm_window must be a non-negative int")

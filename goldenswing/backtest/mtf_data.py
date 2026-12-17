@@ -183,7 +183,11 @@ def fetch_oanda_range(instrument: str = INSTRUMENT,
         if len(df) == 0:
             break
         if end_ts is not None:
-            df = df[df.index < end_ts]
+            # Closed by the window end only: a bar opening before
+            # end but closing after it carries post-window
+            # information into the window dataset (bt8b).
+            df = df[df.index + pd.Timedelta(
+                minutes=_GRAN_MINUTES[granularity]) <= end_ts]
         frames.append(df)
         if len(df) < MAX_PER_REQUEST:
             break
@@ -199,7 +203,8 @@ def fetch_oanda_range(instrument: str = INSTRUMENT,
             columns=["open", "high", "low", "close", "volume"])
     out = clean_bars(pd.concat(frames))
     if end_ts is not None:
-        out = out[out.index < end_ts]
+        out = out[out.index + pd.Timedelta(
+            minutes=_GRAN_MINUTES[granularity]) <= end_ts]
     if start_ts is not None:
         out = out[out.index >= start_ts]
     if not _spacing_proves(out, granularity):
@@ -222,6 +227,11 @@ def _cache_path(granularity: str, start: str, end: str) -> Path:
         # window's cache and serve its bars as this window's.
         if ts == ts.normalize():
             return ts.strftime("%Y%m%d")
+        if ts.microsecond:
+            # Sub-second bounds must not collide with the whole-
+            # second window's cache and serve its bars as theirs.
+            return ts.strftime("%Y%m%dT%H%M%S") \
+                + f"{ts.microsecond:06d}"
         return ts.strftime("%Y%m%dT%H%M%S")
 
     s = _stamp(start, "start")
@@ -251,7 +261,9 @@ def load_oanda(granularity: str, start: str, end: str,
         # swapped, corrupt) is not served — clip to the window
         # and require coverage of both ends within a calendar
         # gap (weekend/holiday), else refetch.
-        df = df[(df.index >= start_ts) & (df.index < end_ts)]
+        df = df[(df.index >= start_ts) & (
+            df.index + pd.Timedelta(
+                minutes=_GRAN_MINUTES[granularity]) <= end_ts)]
         tol = pd.Timedelta(days=4)
         # Endpoints alone are a coverage lie: a cache clustered
         # at both ends with a multi-year interior hole, or

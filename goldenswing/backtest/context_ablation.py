@@ -39,7 +39,12 @@ from .ablation import (
     window_key,
 )
 from .data import DEFAULT_CACHE, REPO_ROOT, load_gold_h1, load_peers
-from .harness import _check_run_frame, _fin
+from .harness import (
+    _check_run_frame,
+    _fin,
+    _NoDupAction,
+    _write_report_file,
+)
 from .validation import COMBO_A, _fmt, run_config
 
 GATED = ("fib_ctx", "zones_ctx", "ichimoku_ctx", "patterns_ctx",
@@ -131,7 +136,7 @@ def build_context_report(results: dict, df: pd.DataFrame,
     if not isinstance(results, dict):
         raise ValueError("context report needs phase2/combo_a/"  # noqa: TRY004
                          "additions/full_stack results")
-    results = dict(results)
+    results = {k: v for k, v in dict.items(results)}
     if set(results) != set(need) or any(
             results[k] is None for k in need):
         raise ValueError("context report needs phase2/combo_a/"
@@ -228,8 +233,10 @@ def build_context_report(results: dict, df: pd.DataFrame,
 def main4(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description="GoldenSwing Phase-4 ablation",
                                  allow_abbrev=False)
-    ap.add_argument("--refresh-data", action="store_true")
-    ap.add_argument("--cache", type=str, default=str(DEFAULT_CACHE))
+    ap.add_argument("--refresh-data", action=_NoDupAction, nargs=0,
+                    const=True, default=False)
+    ap.add_argument("--cache", type=str, default=str(DEFAULT_CACHE),
+                    action=_NoDupAction)
     args = ap.parse_args(argv)
 
     df = load_gold_h1(Path(args.cache), refresh=args.refresh_data)
@@ -238,7 +245,7 @@ def main4(argv: list[str] | None = None) -> None:
     peers_avail = peers_available(peers, df)
     report = build_context_report(results, df, peers_avail)
     out = REPO_ROOT / "CONTEXT.md"
-    out.write_text(report, encoding="utf-8")
+    _write_report_file(out, report)
     print(report)
     print(f"\n[written to {out}]")
 

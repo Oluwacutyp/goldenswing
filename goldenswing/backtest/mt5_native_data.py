@@ -412,6 +412,19 @@ def dedupe_ticks(ticks_df: pd.DataFrame) -> pd.DataFrame:
                 & (parsed <= _TIME_CEIL)
                 & (parsed <= pd.Timestamp.now(tz="UTC"))]
         df = df.assign(time=parsed.loc[df.index]).sort_values("time")
+    if "bid" in df.columns and "ask" in df.columns:
+        # Crossed/corrupt ticks are absent (bt8c): dedupe is the
+        # gate the fetch cache write passes through, and a
+        # crossed tick written there fails the cache span check
+        # on every later run.
+        bid = _clean_numeric(df["bid"])
+        ask = _clean_numeric(df["ask"])
+        df = df[bid.map(lambda v: pd.notna(v) and math.isfinite(v)
+                        and _MIN_PRICE <= v <= _MAX_PRICE)
+                & ask.map(lambda v: pd.notna(v)
+                          and math.isfinite(v)
+                          and _MIN_PRICE <= v <= _MAX_PRICE)
+                & (ask >= bid) & (ask <= 2 * bid)]
     # Exact-duplicate on the tick fields only: a junk extra
     # column of unhashable cells must not crash the dedupe,
     # and must not make two identical ticks distinct.
@@ -487,7 +500,7 @@ def build_bars_from_ticks(ticks_df: pd.DataFrame, tf: str,
     if "ask" not in df.columns:
         df["ask"] = df["bid"]
     if "volume" not in df.columns:
-        df["volume"] = 1.0
+        df["volume"] = 0.0   # absent volume, never fabricated 1.0
     for c in ("bid", "ask", "volume"):
         df[c] = _clean_numeric(df[c])
     # Corrupt tick = absent; a sound bid with a corrupt/crossed ask
@@ -896,6 +909,17 @@ def coverage_report(data_dir: Path | None = None,
                 # are a granularity mismatch, TF missing.
                 cov.error = (f"{pattern}: bar spacing does not "
                              f"prove {tf} granularity")
+                continue
+            # Still-forming last bar trimmed (bt8c): copy_rates
+            # returns the current bar, whose close is not
+            # history yet — serving it as a closed native bar
+            # is lookahead dressed as coverage.
+            frame = frame[frame.index + pd.Timedelta(
+                minutes=TF_MINUTES[tf])
+                <= pd.Timestamp.now(tz="UTC")]
+            if len(frame) < 2 or not _spacing_proves_tf(
+                    frame.index, tf):
+                cov.error = (f"{pattern}: no closed {tf} bars")
                 continue
             cov.source = ", ".join(p.name for p in matches)
             cov.built_from_ticks = "_from_ticks" in pattern

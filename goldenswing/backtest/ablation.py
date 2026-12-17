@@ -41,6 +41,8 @@ from .harness import (
     _check_run_frame,
     _fin,
     _int_ok,
+    _NoDupAction,
+    _write_report_file,
     book_metrics,
     build_book,
     simulate_signal_v2,
@@ -61,6 +63,11 @@ def window_key(df) -> tuple:
     different data — the old (start, end, bars) key collided them
     and verdicts compared across instruments.  Verdicts compare
     only results carrying the same key."""
+    if isinstance(df, pd.DataFrame):
+        # Stored-record snapshot (bt8c): an index subclass whose
+        # asi8 lies must not forge the window identity digest.
+        from .fx_ingest import _plain_columns
+        df = _plain_columns(df)
     if not isinstance(df, pd.DataFrame) or not len(df) \
             or not isinstance(df.index, pd.DatetimeIndex) \
             or df.index.isna().any() \
@@ -158,9 +165,12 @@ def _peer_frame_ok(frame) -> bool:
             or frame.columns.duplicated().any() \
             or _respelled_dup(frame.columns):
         return False
-    if frame.index.tz is not None and len(frame) and \
-            frame.index.max() > pd.Timestamp.now(tz="UTC"):
-        return False        # future peer bars are lookahead
+    if len(frame):
+        _now = pd.Timestamp.now(tz="UTC")
+        _ceil = _now if frame.index.tz is not None \
+            else _now.tz_localize(None)
+        if frame.index.max() > _ceil:
+            return False    # future peer bars are lookahead
     from .harness import _frame_arrays
     if all(c in frame.columns
            for c in ("open", "high", "low", "close")):
@@ -214,12 +224,17 @@ def peers_available(peers, df=None) -> dict:
 def check_peers_available(peers_avail) -> dict:
     """Validate a peers_available mapping for a report; missing
     peers read unavailable, junk values are a named refusal."""
-    if not isinstance(peers_avail, dict) or any(
-            k not in PEER_NAMES or not isinstance(v, bool)
-            for k, v in peers_avail.items()):
+    if not isinstance(peers_avail, dict):
+        raise ValueError("peers_available must map silver/dollar "  # noqa: TRY004
+                         "to bools")
+    # Plain underlying snapshot (bt8c): a flipping get() read
+    # junk as "available" for both peers.
+    plain = {k: v for k, v in dict.items(peers_avail)}
+    if any(k not in PEER_NAMES or not isinstance(v, bool)
+           for k, v in plain.items()):
         raise ValueError("peers_available must map silver/dollar "
                          "to bools")
-    return {name: peers_avail.get(name, False) for name in PEER_NAMES}
+    return {name: plain.get(name, False) for name in PEER_NAMES}
 
 
 def peers_line(peers_avail) -> str:
@@ -783,8 +798,10 @@ def build_features_report(r: AblationResult) -> str:
 def main3(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description="GoldenSwing Phase-3 ablation",
                                  allow_abbrev=False)
-    ap.add_argument("--refresh-data", action="store_true")
-    ap.add_argument("--cache", type=str, default=str(DEFAULT_CACHE))
+    ap.add_argument("--refresh-data", action=_NoDupAction, nargs=0,
+                    const=True, default=False)
+    ap.add_argument("--cache", type=str, default=str(DEFAULT_CACHE),
+                    action=_NoDupAction)
     args = ap.parse_args(argv)
 
     df = load_gold_h1(Path(args.cache), refresh=args.refresh_data)
@@ -792,7 +809,7 @@ def main3(argv: list[str] | None = None) -> None:
     result = run_ablation(df, peers)
     report = build_features_report(result)
     out = REPO_ROOT / "FEATURES.md"
-    out.write_text(report, encoding="utf-8")
+    _write_report_file(out, report)
     print(report)
     print(f"\n[written to {out}]")
 
