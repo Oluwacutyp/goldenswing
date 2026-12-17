@@ -57,6 +57,7 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
+from datetime import datetime, timedelta, timezone
 
 # Census6b: every identity/verdict read below goes through the
 # STORED value of a subclass (str.__str__ / dict.items /
@@ -71,6 +72,34 @@ _CODE_RE = re.compile(
 def _plain(v):
     """The stored text of a string, or None for non-strings."""
     return str.__str__(v) if isinstance(v, str) else None
+
+
+#: Cyrillic/Greek lookalikes that render as Latin letters.
+_HOMOGLYPHS = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
+    "у": "y", "х": "x", "і": "i", "ј": "j", "ѕ": "s",
+    "һ": "h", "ԁ": "d", "А": "a", "В": "b", "Е": "e",
+    "К": "k", "М": "m", "Н": "h", "О": "o", "Р": "p",
+    "С": "c", "Т": "t", "Х": "x", "α": "a", "ο": "o",
+    "ρ": "p", "τ": "t", "ν": "v", "κ": "k"})
+
+
+def _fold_label(v):
+    """A label folded past respelling (census8b): NFKC
+    (fullwidth), homoglyphs, format/combining dress
+    (zero-width, word joiner, soft hyphen, accents) and case
+    all collapse — a respelled refusal/code/open still names
+    the thing it spells.  Used for REFUSAL-side recognition
+    and contradiction checks, never to mint a fill."""
+    p = _plain(v)
+    if p is None:
+        return None
+    p = unicodedata.normalize("NFKD", p).translate(_HOMOGLYPHS)
+    p = "".join(
+        ch for ch in p
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me")
+        and ch not in "\u034f\u115f\u1160\uffa0")
+    return p.strip().casefold()
 
 
 #: A key stored twice with different values (an evil str
@@ -389,14 +418,10 @@ ORDERED_RESULTS = ("filled", "placed_pending", "layer_filled",
 
 
 def _norm_label(v):
-    """A label respelled only by case/whitespace/zero-width,
-    for REFUSAL-side recognition: a respelled refusal still
-    refuses, but a respelled fill never orders (census6b)."""
-    p = _plain(v)
-    if p is None:
-        return None
-    return p.replace("\u200b", "").replace("\ufeff", "") \
-        .strip().lower()
+    """A label folded past respelling, for REFUSAL-side
+    recognition: a respelled refusal still refuses, but a
+    respelled fill never orders (census6b/8b)."""
+    return _fold_label(v)
 
 
 def terminal_decision(decision: dict | None) -> dict | None:
@@ -440,7 +465,7 @@ def terminal_decision(decision: dict | None) -> dict | None:
         return out
     ores = _norm_label(dec.get("order_result"))
     result = _plain(dec.get("result"))
-    if ores in TERMINAL_ORDER_REFUSALS:
+    if ores in TERMINAL_ORDER_REFUSALS or ores == "refused":
         out["order_result"] = ores
         if result != "refused":
             out["analytical_result"] = result
@@ -476,7 +501,7 @@ def decision_bucket(decision: dict | None) -> str:
             "execution_eligible")):
         if _norm_label(dec.get("result")) == "refused" \
                 or _norm_label(dec.get("order_result")) \
-                in TERMINAL_ORDER_REFUSALS:
+                in TERMINAL_ORDER_REFUSALS + ("refused",):
             return "refused"
         return "unresolved"
     result = _plain(dec.get("result"))
@@ -486,14 +511,26 @@ def decision_bucket(decision: dict | None) -> str:
     # ordered, refusal erased.  Refusal is terminal.
     if _norm_label(dec.get("result")) == "refused" \
             or _norm_label(dec.get("order_result")) \
-            in TERMINAL_ORDER_REFUSALS:
+            in TERMINAL_ORDER_REFUSALS + ("refused",):
         return "refused"
     if ores in ORDERED_RESULTS:
+        # A respelled refusal code beside a fill minted
+        # ordered (census8b): the code's folded identity is
+        # a contradiction, as is any present noncanonical
+        # code or junk eligibility dress ("false" is not
+        # eligible=False, but it is not eligibility either).
+        raw_code = dec.get("reason_code")
         if result not in (None, "accepted", "ordered") \
                 or dec.get("execution_eligible") is False \
-                or _norm_label(dec.get("reason_code")) in (
+                or (dec.get("execution_eligible") is not None
+                    and not isinstance(
+                        dec.get("execution_eligible"), bool)) \
+                or _norm_label(raw_code) in (
                     "path.setup_registered",
                     "path.pullback_watch") \
+                or _norm_label(raw_code) in _CODE_TO_CATEGORY \
+                or (raw_code not in (None, "")
+                    and code is None) \
                 or (code is not None
                     and _CODE_TO_CATEGORY.get(code)
                     not in (None, CATEGORY_ACCEPTED)):
@@ -671,22 +708,41 @@ def _is_roster(v) -> bool:
         hasattr(v, "__next__") and hasattr(v, "__iter__"))
 
 
-def _marker_stamp_ok(census) -> bool:
-    """The snapshot's own identity: a real bar stamp and a
-    known frame label.  A recorded claim on a junk stamp is
-    forged evidence, however sound its sections look."""
+_TF_SECONDS = {"M1": 60, "M5": 300, "M15": 900, "M30": 1800,
+               "H1": 3600, "H4": 14400, "D1": 86400,
+               "W1": 604800, "MN1": 2678400}
+
+
+def _marker_stamp(census):
+    """(UTC-naive bar stamp, was-aware) or None: a real bar
+    stamp, a known frame label, and no future bar (census8b:
+    a 2099 stamp recorded a census that has not happened;
+    +2d covers broker server-clock lead)."""
     if _plain(census.get("frame")) not in _MARKER_TFS:
-        return False
+        return None
     stamp = _plain(census.get("bar_ts"))
-    if stamp is None or len(stamp) > 64 or ":" not in stamp:
-        return False
-    from datetime import datetime as _dt
+    if stamp is None or len(stamp) > 64 or ":" not in stamp \
+            or not stamp.isascii():
+        return None
     try:
-        parsed = _dt.fromisoformat(
+        parsed = datetime.fromisoformat(
             stamp.replace("Z", "+00:00"))
     except ValueError:
-        return False
-    return 2000 <= parsed.year <= 2100
+        return None
+    if parsed.year < 2000:
+        return None
+    aware = parsed.tzinfo is not None
+    if aware:
+        parsed = parsed.astimezone(timezone.utc) \
+            .replace(tzinfo=None)
+    if parsed > datetime.now(timezone.utc).replace(
+            tzinfo=None) + timedelta(days=2):
+        return None
+    return parsed, aware
+
+
+def _marker_stamp_ok(census) -> bool:
+    return _marker_stamp(census) is not None
 
 
 def _census_markers(census: dict) -> dict:
@@ -709,8 +765,9 @@ def _census_markers(census: dict) -> dict:
     keys = ("named_candlestick_taxonomy", "premium_discount",
             "legacy_smc_block", "chart_patterns",
             "relative_strength", "engulfing")
+    bar = _marker_stamp(census)
     if _plain(census.get("status")) != "recorded" \
-            or not _marker_stamp_ok(census):
+            or bar is None:
         reason = _clean_text(census.get("reason"), 200) \
             or "census unavailable"
         return {k: f"not_recorded — {reason}" for k in keys}
@@ -733,6 +790,25 @@ def _census_markers(census: dict) -> dict:
                         hit.get("direction"), -1, 1):
                 sound = False
                 break
+            # Row stamp identity (census8b): a bars_ago claim
+            # whose stamp is ancient/future against the
+            # census bar is forged freshness.
+            row_stamp = hit.get("bar_ts")
+            if row_stamp is not None:
+                parsed = _marker_stamp(
+                    {"frame": census.get("frame"),
+                     "bar_ts": row_stamp})
+                tf_s = _TF_SECONDS.get(
+                    _plain(census.get("frame")))
+                if parsed is None or parsed[1] != bar[1] \
+                        or parsed[0] > bar[0] \
+                        or (age == 0) != (parsed[0] == bar[0]) \
+                        or (tf_s is not None and (
+                            bar[0] - parsed[0]).total_seconds()
+                            > max(30 * tf_s + 172800,
+                                  400 * 86400)):
+                    sound = False
+                    break
             if (name, age) in seen:
                 continue
             seen.add((name, age))
@@ -771,6 +847,8 @@ def _census_markers(census: dict) -> dict:
     if pd_read is not None and eq is not None \
             and hi is not None and lo is not None \
             and 0 < lo <= eq <= hi <= 10.0 * lo \
+            and abs(eq - (hi + lo) / 2.0) \
+            <= max(0.02 * (hi - lo), 1e-9) \
             and (zone, allowed) in (("premium", -1),
                                     ("discount", 1)):
         out["premium_discount"] = (
@@ -794,6 +872,7 @@ def _census_markers(census: dict) -> dict:
             count = None
         else:
             kinds = _MARKER_BLOCKS[key]
+            identities = set()
             for row in rows:
                 row = _snap(row)
                 kind = _plain(row.get("kind"))
@@ -804,16 +883,22 @@ def _census_markers(census: dict) -> dict:
                 level = row.get("level")
                 level = _num(level) if level is not None \
                     else None
+                # Duplicate freshest rows inflate the count
+                # claim's evidence (census8b).
+                identity = (kind, top, bottom,
+                            _plain(row.get("bar_ts")))
                 if kind not in kinds or direction not in (-1, 1) \
                         or kinds[kind] not in (None, direction) \
                         or top is None or bottom is None \
                         or bottom <= 0 or top < bottom \
                         or top > 10.0 * bottom \
+                        or identity in identities \
                         or (row.get("level") is not None
                             and (level is None
                                  or level < bottom or level > top)):
                     count = None
                     break
+                identities.add(identity)
         counts[key] = count
     if counts["breaker_blocks"] is None \
             or counts["mitigation_blocks"] is None:
@@ -913,16 +998,19 @@ def _scenario_rows(value):
     """Validated competing-scenario rows, or None for junk."""
     if not isinstance(value, (list, tuple)):
         return None
-    out = []
+    out, seen = [], set()
     for row in _rows(value)[:20]:
         row = _snap(row)
         scenario = _clean_text(row.get("scenario"), 500)
         if scenario is None:
             continue
-        out.append({
-            "scenario": scenario,
-            "status": _clean_text(row.get("status"), 500)
-            or "status not recorded"})
+        status = _clean_text(row.get("status"), 500) \
+            or "status not recorded"
+        identity = (_fold_label(scenario), _fold_label(status))
+        if identity in seen:  # one scenario, counted once
+            continue
+        seen.add(identity)
+        out.append({"scenario": scenario, "status": status})
     return out
 
 
@@ -1029,57 +1117,92 @@ def assessment_block(*, outcome: str,
             "status": "absent",
             "note": "this route records no HTF context snapshot"}
     # --- detected evidence, itemized ---------------------------
+    # Breadth is derived from items actually present
+    # (census8b): a group naming absent texts minted
+    # independent groups, a respelled twin counted twice,
+    # and one item in both stances voted both ways —
+    # dissent wins and the item counts once.
+    def _texts(value):
+        out, seen = [], set()
+        for text in _rows(value):
+            text = _clean_text(text, 1000)
+            if text is None or _fold_label(text) in seen:
+                continue
+            seen.add(_fold_label(text))
+            out.append(text)
+            if len(out) >= 100:
+                break
+        return out
+
+    contradictory = _texts(ev.get("contradictory"))
+    contra_folds = {_fold_label(t) for t in contradictory}
+    supporting = [t for t in _texts(ev.get("supporting"))
+                  if _fold_label(t) not in contra_folds]
+    present = {_fold_label(t)
+               for t in supporting + contradictory}
     group_of: dict[str, str] = {}
     for gname, items in _snap(ev.get("evidence_groups")).items():
         if _token(gname) is None:
             continue
         for text in _rows(items):
             text = _clean_text(text, 1000)
-            if text is not None:
-                group_of.setdefault(text, gname)
-
-    def _texts(value):
-        out, seen = [], set()
-        for text in _rows(value):
-            text = _clean_text(text, 1000)
-            if text is None or text in seen:
-                continue
-            seen.add(text)
-            out.append(text)
-            if len(out) >= 100:
-                break
-        return out
-
-    supporting = _texts(ev.get("supporting"))
-    contradictory = _texts(ev.get("contradictory"))
+            if text is not None \
+                    and _fold_label(text) in present:
+                group_of.setdefault(_fold_label(text), gname)
     prov = _snap(ev.get("provenance"))
 
     def _ts_text(v):
+        # A source stamp must parse as a real, non-future bar
+        # time (census8b): "filled PASS" / 2099 text rode the
+        # record as a source_bar_ts.
         text = _clean_text(v, 100)
         if text is not None:
+            if not text.isascii() or ":" not in text:
+                return None
+            try:
+                parsed = datetime.fromisoformat(
+                    text.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+            probe = parsed
+            if probe.tzinfo is not None:
+                probe = probe.astimezone(timezone.utc) \
+                    .replace(tzinfo=None)
+            if probe.year < 2000 or probe > datetime.now(
+                    timezone.utc).replace(tzinfo=None) \
+                    + timedelta(days=2):
+                return None
             return text
         # A real timestamp object (datetime / pandas Timestamp):
         # read its stored calendar fields, never a claimed str.
-        from datetime import datetime as _dt
-        from datetime import timezone as _tz
-        if isinstance(v, _dt):
-            tz = _dt.tzinfo.__get__(v)
-            if tz is not None and type(tz) is not _tz:
+        if isinstance(v, datetime):
+            tz = datetime.tzinfo.__get__(v)
+            if tz is not None and type(tz) is not timezone:
                 try:
                     from zoneinfo import ZoneInfo
                     if type(tz) is not ZoneInfo:
                         return None
                 except Exception:  # noqa: BLE001
                     return None
+            plain = datetime(
+                datetime.year.__get__(v),
+                datetime.month.__get__(v),
+                datetime.day.__get__(v),
+                datetime.hour.__get__(v),
+                datetime.minute.__get__(v),
+                datetime.second.__get__(v),
+                datetime.microsecond.__get__(v), tzinfo=tz)
+            probe = plain
+            if probe.tzinfo is not None:
+                probe = probe.astimezone(timezone.utc) \
+                    .replace(tzinfo=None)
+            if probe.year < 2000 or probe > datetime.now(
+                    timezone.utc).replace(tzinfo=None) \
+                    + timedelta(days=2):
+                return None
             # The offset is part of the stamp's identity
             # (census7b): 15:00+05:00 is not a bare 15:00.
-            return _dt(
-                _dt.year.__get__(v), _dt.month.__get__(v),
-                _dt.day.__get__(v), _dt.hour.__get__(v),
-                _dt.minute.__get__(v),
-                _dt.second.__get__(v),
-                _dt.microsecond.__get__(v),
-                tzinfo=tz).isoformat()
+            return plain.isoformat()
         return None
 
     src_ts = _ts_text(prov.get("evaluated_bar_ts")) \
@@ -1092,7 +1215,7 @@ def assessment_block(*, outcome: str,
         return [{"item": t, "stance": stance,
                  "detector": detector,
                  "source_bar_ts": src_ts,
-                 "evidence_group": group_of.get(t)}
+                 "evidence_group": group_of.get(_fold_label(t))}
                 for t in texts]
 
     evidence_items = (_items(supporting, "supporting")
@@ -1128,14 +1251,39 @@ def assessment_block(*, outcome: str,
         markers["data_freshness"] = (
             f"stale — freshness {freshness}s was refused "
             "as gate.data")
-    floor_verdict = dec.get("floor_verdict") \
-        or cand.get("floor_verdict")
+    # Floor verdict rebuilt from the producer's shape
+    # (geometry_floor.floor_verdict_block, census8b): a
+    # forged {"line": "PASS filled"} block, or a refused
+    # floor beside an ordered bucket, never rides.
+    fv = _snap(dec.get("floor_verdict")
+               or cand.get("floor_verdict"))
+    floor_verdict = None
+    if _plain(fv.get("verdict")) in ("refused", "passed") \
+            and _clean_text(fv.get("line"), 500) \
+            and not (_plain(fv.get("verdict")) == "refused"
+                     and bucket == "ordered") \
+            and not (_plain(fv.get("verdict")) == "passed"
+                     and _code(fv.get("reason_code"))
+                     == "risk.geometry"):
+        floors = _snap(fv.get("floors"))
+        floor_verdict = {
+            "reason_code": _code(fv.get("reason_code")),
+            "verdict": _plain(fv.get("verdict")),
+            "line": _clean_text(fv.get("line"), 500),
+            "detail": _clean_text(fv.get("detail"), 500) or "",
+            **{k: _num(fv.get(k)) for k in (
+                "atr", "invalidation_distance",
+                "target_distance", "range_distance",
+                "invalidation_atr", "target_atr",
+                "range_atr")},
+            "floors": {
+                k: _num(floors.get(k))
+                for k in ("invalidation_atr", "target_atr")}}
     block = {
         "verdict": verdict,
         "reason_text": reason_text,
-        **({"floor_verdict": _safe_copy(floor_verdict)}
-           if isinstance(floor_verdict, dict)
-           and dict.__len__(floor_verdict) else {}),
+        **({"floor_verdict": floor_verdict}
+           if floor_verdict else {}),
         "structure_read": structure_read,
         "htf_context": htf_context,
         "evidence_items": evidence_items,
@@ -1203,16 +1351,6 @@ def category_for_code(code: str | None,
     return None
 
 
-# Homoglyphs that respell a refusal reason past the classifier
-# (census6b): folded to Latin for classification only.
-_HOMOGLYPHS = str.maketrans({
-    "\u0430": "a", "\u0435": "e", "\u043e": "o",
-    "\u0440": "p", "\u0441": "c", "\u0445": "x",
-    "\u0456": "i", "\u0458": "j", "\u04bb": "h",
-    "\u0442": "t", "\u043c": "m", "\u043a": "k",
-    "\u0432": "b", "\u043d": "h"})
-
-
 def classify_reason(reason: str) -> str:
     """Map a legacy free-text refusal reason to its namespaced
     reason code.  Used where the refusal text is produced by a
@@ -1226,9 +1364,9 @@ def classify_reason(reason: str) -> str:
     are not paused/exception), and a negated mention ("not
     friction", "no exception", "market_closed=false") does not
     classify as the thing it denies."""
-    r = _plain(reason) or ""
-    low = r.translate(_HOMOGLYPHS) \
-        .replace("\u200b", "").replace("\ufeff", "").lower()
+    # Folded past respelling (census8b): fullwidth/combining/
+    # format-char dress classified as gate.location before.
+    low = _fold_label(reason) or ""
 
     def hit(*phrases):
         for phrase in phrases:
@@ -1523,7 +1661,12 @@ def funnel_fold_record(by_playbook: dict, state: dict,
                 and bucket not in ("shelf", "ineligible"):
             slot["reached_execution"] += 1
         ores = _token(dec.get("order_result"))
-        if ores is not None:
+        # A fill label on a non-ordered terminal is a
+        # contradiction, not an order (census8b): the
+        # orders map must not resurrect a refused fill.
+        if ores is not None and not (
+                ores in ORDERED_RESULTS
+                and bucket != "ordered"):
             slot["orders"][ores] = \
                 slot["orders"].get(ores, 0) + 1
 

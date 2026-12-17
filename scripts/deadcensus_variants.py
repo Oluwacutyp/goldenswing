@@ -382,14 +382,23 @@ def _declared_shapes():
 def _dedupe_rows(rows):
     """Duplicate setup rows counted once (census7c): the same
     (time, direction, stop, price) twice inflated the funnel
-    and read as two independent setups."""
-    seen, out = set(), []
+    and read as two independent setups.  Census8c: stop/price
+    jitter within a tick is the same setup respelled."""
+    seen, out = [], []
     for row in rows or []:
-        key = tuple(row[:4]) if isinstance(row, (list, tuple)) \
-            else None
-        if key is None or key in seen:
+        if not isinstance(row, (list, tuple)) or len(row) < 4:
             continue
-        seen.add(key)
+        t, d, stop, price = row[:4]
+        if any(str(st) == str(t) and sd == d
+               and _fin(ss) is not None
+               and _fin(stop) is not None
+               and abs(float(ss) - float(stop)) <= 0.05
+               and _fin(sp) is not None
+               and _fin(price) is not None
+               and abs(float(sp) - float(price)) <= 0.05
+               for st, sd, ss, sp in seen):
+            continue
+        seen.append((t, d, stop, price))
         out.append(row)
     return out
 
@@ -403,7 +412,13 @@ def _report_errors(out):
     if type(out) is not dict:
         return ["report is not a dict"]
     errors = []
-    for shape in _declared_shapes():
+    declared = _declared_shapes()
+    for shape in out:
+        if shape not in declared:
+            errors.append(f"undeclared shape in report: {shape}")
+    known_variants = set(VARIANTS) | {
+        "r15_control", "ext1272", "ext1618", "structural"}
+    for shape in declared:
         entry = out.get(shape)
         if type(entry) is not dict:
             errors.append(f"declared shape missing: {shape}")
@@ -412,9 +427,18 @@ def _report_errors(out):
         if type(setups) is not int or setups < 0:
             errors.append(f"{shape}: setups not counted")
             continue
+        variants = [v for v in entry
+                    if not v.startswith("_")]
+        if not variants:
+            # Even a zero-setup shape carries its variant rows
+            # in an honest report (census8c).
+            errors.append(f"{shape}: no variant rows")
         measured = 0
-        for variant, row in entry.items():
-            if variant.startswith("_"):
+        for variant in variants:
+            row = entry[variant]
+            if variant not in known_variants:
+                errors.append(
+                    f"{shape}/{variant}: undeclared variant")
                 continue
             if type(row) is not dict:
                 errors.append(f"{shape}/{variant}: junk row")
@@ -426,13 +450,58 @@ def _report_errors(out):
                     f"setups={setups}")
                 continue
             measured += n
-            exp = row.get("exp")
-            if n and (type(exp) not in (int, float)
-                      or not _isfinite(exp)
-                      or abs(exp) > 1e6):
+            # The whole row must agree with itself (census8c):
+            # forged pf/total/halves rode past an exp-only
+            # check into the accepted report.
+            exp, total, pf = (row.get("exp"), row.get("total"),
+                              row.get("pf"))
+            if n == 0:
+                if any(row.get(k) is not None for k in (
+                        "exp", "total", "pf", "h1", "h2")):
+                    errors.append(
+                        f"{shape}/{variant}: n=0 row carries "
+                        "a forged measurement")
+                continue
+            def _ok(v, cap=1e6):
+                return type(v) in (int, float) \
+                    and _isfinite(v) and abs(v) <= cap
+            if not (_ok(exp) and _ok(total, 1e9)):
                 errors.append(
-                    f"{shape}/{variant}: expectancy not "
-                    f"finite ({exp!r})")
+                    f"{shape}/{variant}: expectancy/total not "
+                    f"finite ({exp!r}/{total!r})")
+                continue
+            if abs(total - exp * n) > 0.01 * n + 0.05:
+                errors.append(
+                    f"{shape}/{variant}: total {total!r} != "
+                    f"exp*n ({exp!r}*{n})")
+            if pf is not None and not (_ok(pf) and pf >= 0):
+                errors.append(
+                    f"{shape}/{variant}: pf not sound ({pf!r})")
+            elif total > 0.05 and pf is not None and pf < 1:
+                errors.append(
+                    f"{shape}/{variant}: pf {pf!r} under a "
+                    "positive total")
+            elif total < -0.05 and (pf is None or pf > 1):
+                errors.append(
+                    f"{shape}/{variant}: pf {pf!r} over a "
+                    "negative total")
+            elif pf == 0 and total >= -0.05:
+                errors.append(
+                    f"{shape}/{variant}: pf 0 over a "
+                    "non-negative total")
+            for key in ("h1", "h2"):
+                v = row.get(key)
+                if v is not None and not _ok(v):
+                    errors.append(
+                        f"{shape}/{variant}: {key} not "
+                        f"finite ({v!r})")
+            for key in ("nonfinite", "censored"):
+                v = row.get(key)
+                if v is not None and (
+                        type(v) is not int or v < 0):
+                    errors.append(
+                        f"{shape}/{variant}: {key} not a "
+                        f"count ({v!r})")
         if setups and not measured:
             errors.append(
                 f"{shape}: {setups} setups, zero measured "
@@ -529,8 +598,13 @@ def _write_report(path, text) -> bool:
 
 
 def main():
-    fr = {tf: Frame(tf) for tf in
-          ("M1", "M5", "M15", "H1", "H4", "D1")}
+    try:
+        fr = {tf: Frame(tf) for tf in
+              ("M1", "M5", "M15", "H1", "H4", "D1")}
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"INCONCLUSIVE: input load failed: "
+              f"{type(exc).__name__} — report not overwritten")
+        return 3
     shapes = {}
     reversal = {}
     funnel0 = {}

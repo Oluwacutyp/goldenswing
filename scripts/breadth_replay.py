@@ -7,6 +7,7 @@ import json
 import math
 import re
 import sys
+import unicodedata
 from pathlib import Path
 
 # Repo root, never the cwd: sys.path "." let whatever directory
@@ -96,11 +97,14 @@ def _row_sound(s):
             and type(n2) is int and 0 <= n1 and 0 <= n2
             and n1 + n2 == n and n <= 10 ** 7):
         return False
-    if n == 0:
-        return True
     def fin(v, cap):
         return type(v) in (int, float) and math.isfinite(v) \
             and abs(v) <= cap
+    if n == 0:
+        # An n=0 row carrying a forged exp/total/pf is not a
+        # measurement (census8c); stats([]) carries none.
+        return all(s.get(k) is None
+                   for k in ("exp", "total", "pf", "h1", "h2"))
     if not (fin(exp, 1e6) and fin(total, 1e9)):
         return False
     if abs(total - exp * n) > 0.01 * n + 0.05:
@@ -112,11 +116,26 @@ def _row_sound(s):
     pf = s.get("pf")
     if pf is not None and not (fin(pf, 1e6) and pf >= 0):
         return False
-    if n1 and n2:
-        recomposed = (s["h1"] * n1 + s["h2"] * n2) / n
-        if abs(recomposed - exp) > 0.01:
-            return False
-    return True
+    # pf agrees with the total's sign (census8c): pf is
+    # wins/losses, None only when there were no losses.
+    if total > 0.05 and pf is not None and pf < 1:
+        return False
+    if total < -0.05 and (pf is None or pf > 1):
+        return False
+    if pf == 0 and total >= -0.05:
+        return False
+    # Halves recompose exp even when one half is empty — the
+    # surviving half IS the expectancy (census8c).
+    recomposed = ((s["h1"] * n1 if n1 else 0)
+                  + (s["h2"] * n2 if n2 else 0)) / n
+    return abs(recomposed - exp) <= 0.01
+
+
+_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0443": "y",
+    "\u0445": "x", "\u03b1": "a", "\u03bf": "o",
+    "\u03c1": "p", "\u03c4": "t"})
 
 
 def show(title, rows):
@@ -124,11 +143,15 @@ def show(title, rows):
     seen = set()
     for name, s in rows:
         label = _safe_label(name)
-        if label in seen:
-            # A duplicate row is not an independent earner.
+        # Aliased duplicates (case/fullwidth/homoglyph
+        # respellings) are one row, not independent earners
+        # (census8c).
+        ident = unicodedata.normalize("NFKC", label).casefold(
+        ).translate(_CONFUSABLES)
+        if ident in seen:
             print(f"{label:28s} duplicate — counted once")
             continue
-        seen.add(label)
+        seen.add(ident)
         if not _row_sound(s):
             print(f"{label:28s} n/a")
         elif s["n"]:
@@ -212,6 +235,13 @@ def main(argv: list[str] | None = None) -> int:
                     default=Path("/tmp/breadth_results.json"),
                     help="JSON results path")
     args = ap.parse_args(argv)
+    if str(args.out) == "-" or any(
+            ord(c) < 32 for c in str(args.out)):
+        # "--out=-" is not stdout here; it silently wrote a
+        # literal "-" file and exited 0 (census8c).
+        print("--out - is not a report path — refusing",
+              file=sys.stderr)
+        return 2
     absolute = args.out if args.out.is_absolute() \
         else Path.cwd() / args.out
     if args.out.is_symlink() or any(
@@ -223,7 +253,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"--out {_safe_label(str(args.out), 'path')} is "
               "a symlink/directory — refusing", file=sys.stderr)
         return 2
-    m15, m5, h1, h4 = load("M15"), load("M5"), load("H1"), load("H4")
+    try:
+        m15, m5, h1, h4 = (load("M15"), load("M5"),
+                           load("H1"), load("H4"))
+    except (OSError, ValueError, KeyError) as exc:
+        # Missing/corrupt input is inconclusive, never a
+        # traceback dressed as a result (census8c).
+        print(f"INCONCLUSIVE: input load failed: "
+              f"{_safe_label(type(exc).__name__, 'error')}")
+        return 3
     if len(m15) < 500:
         print(f"INCONCLUSIVE: {len(m15)} M15 bars below the "
               f"500-bar floor for a breadth reading.")
@@ -302,7 +340,13 @@ def main(argv: list[str] | None = None) -> int:
         print("INCONCLUSIVE: zero measured trades in every "
               "section — report not written")
         return 3
-    args.out.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        print(f"--out {_safe_label(str(args.out), 'path')} "
+              "parent not creatable — refusing",
+              file=sys.stderr)
+        return 2
     if not _write_report(args.out, json.dumps(
             _json_safe(results), indent=1, allow_nan=False)):
         print(f"--out {_safe_label(str(args.out), 'path')} "

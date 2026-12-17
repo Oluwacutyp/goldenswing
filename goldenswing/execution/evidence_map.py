@@ -1607,6 +1607,26 @@ def _materialize(values):
     return []
 
 
+_HOMOGLYPHS = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
+    "у": "y", "х": "x", "і": "i", "ј": "j", "ѕ": "s",
+    "һ": "h", "ԁ": "d", "А": "a", "В": "b", "Е": "e",
+    "К": "k", "М": "m", "Н": "h", "О": "o", "Р": "p",
+    "С": "c", "Т": "t", "Х": "x", "α": "a", "ο": "o",
+    "ρ": "p", "τ": "t", "ν": "v", "κ": "k"})
+
+
+def _fold(v):
+    """Text folded past respelling (census8b) for duplicate
+    identity: a homoglyph/fullwidth twin is one input."""
+    p = _unicodedata.normalize("NFKD", v).translate(_HOMOGLYPHS)
+    p = "".join(
+        ch for ch in p
+        if _unicodedata.category(ch) not in ("Cf", "Mn", "Me")
+        and ch not in "\u034f\u115f\u1160\uffa0")
+    return p.strip().casefold()
+
+
 def _token_list(values):
     out, seen = [], set()
     for v in _materialize(values):
@@ -1622,9 +1642,9 @@ def _text_list(values):
     out, seen = [], set()
     for v in _materialize(values):
         p = _clean_line(v, 500)
-        if p is None or p in seen:
+        if p is None or _fold(p) in seen:
             continue
-        seen.add(p)
+        seen.add(_fold(p))
         out.append(p)
     return out
 
@@ -1648,16 +1668,18 @@ def evidence_map() -> dict:
         seen_names = set()
         for name, row in dict.items(PLAYBOOK_EVIDENCE):
             name = _plain(name)
-            if name is None or not _TOKEN_RE.match(name) \
-                    or not isinstance(row, dict):
+            if name is None or not _TOKEN_RE.match(name):
                 continue
             # Duplicate stored name/key (evil str twin,
             # census7b): ambiguous identity — the row is
-            # dropped, never last-wins forged evidence.
+            # dropped, never last-wins forged evidence.  A
+            # junk twin still ambiguates (census8b).
             if name in seen_names:
                 playbooks.pop(name, None)
                 continue
             seen_names.add(name)
+            if not isinstance(row, dict):
+                continue
             stored = {}
             duplicate = False
             for k, v in dict.items(row):

@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
@@ -195,11 +196,21 @@ def _sound_frame_inner(frame):
     # stale evidence, never a live census bar (census6a).
     if type(frame) is not pd.DataFrame or len(frame) < 2:
         return None
-    if not isinstance(frame.index, pd.DatetimeIndex) \
+    # Exact index type (census8b): a DatetimeIndex subclass
+    # can lie about its stored stamps; and no future bar —
+    # a 2099 frame recorded a census that has not happened
+    # (+2d covers broker server-clock lead).
+    if type(frame.index) is not pd.DatetimeIndex \
             or frame.index.hasnans \
             or not frame.index.is_monotonic_increasing \
-            or frame.index[0].year < 2000 \
-            or frame.index[-1].year > 2100:
+            or frame.index[0].year < 2000:
+        return None
+    last = frame.index[-1]
+    last_utc = last.tz_convert("UTC").tz_localize(None) \
+        if frame.index.tz is not None else last
+    if last_utc > pd.Timestamp(
+            datetime.now(timezone.utc).replace(tzinfo=None)
+            + timedelta(days=2)):
         return None
     cols = list(frame.columns)
     if any(cols.count(c) != 1
@@ -268,9 +279,22 @@ def _section(fn, *args):
             or out.get("status") not in ("recorded",
                                          "unavailable"):
         return _unavailable("detector produced no usable read")
-    # Copy: two sections aliasing one detector dict must not
-    # mutate each other (or the detector's own object).
-    return dict(out)
+    # Deep copy of plain shapes (census8b): two sections
+    # aliasing one detector dict/list must not mutate each
+    # other (or the detector's own object) after recording.
+    def _copy(v, depth=0):
+        if depth > 8:
+            return None
+        if isinstance(v, dict):
+            return {k: _copy(val, depth + 1)
+                    for k, val in dict.items(v)
+                    if type(k) is str}
+        if isinstance(v, (list, tuple)):
+            return [_copy(x, depth + 1) for x in _materialize(
+                v, 10000) or []]
+        return v
+
+    return _copy(out)
 
 
 def _pattern_dict(inst, frame: pd.DataFrame) -> dict:
@@ -365,20 +389,24 @@ def chart_patterns_snapshot(frame: pd.DataFrame,
 
     rows, seen = [], set()
     active = _materialize(active, 512)
-    if active is not None and len(active) <= 512:
-        for inst in active:
-            d = _sound_pattern(inst)
-            if d is None:
-                continue
-            # Identity is kind/direction/status/formed bar: the
-            # same pattern respelled with different levels is
-            # one pattern, never two active counts.
-            key = tuple(d[k] for k in (
-                "kind", "direction", "status", "formed_bar_ts"))
-            if key in seen:  # same pattern counted twice
-                continue
-            seen.add(key)
-            rows.append(d)
+    # Overflow/junk roster is no read (census8b), never a
+    # recorded "none active" that drops dissent.
+    if active is None or len(active) > 512:
+        return _unavailable(
+            "chart pattern detector produced no usable read")
+    for inst in active:
+        d = _sound_pattern(inst)
+        if d is None:
+            continue
+        # Identity is kind/direction/status/formed bar: the
+        # same pattern respelled with different levels is
+        # one pattern, never two active counts.
+        key = tuple(d[k] for k in (
+            "kind", "direction", "status", "formed_bar_ts"))
+        if key in seen:  # same pattern counted twice
+            continue
+        seen.add(key)
+        rows.append(d)
     return {
         "status": "recorded",
         "active": rows,
@@ -417,6 +445,8 @@ def premium_discount_snapshot(frame: pd.DataFrame) -> dict:
             or range_low <= 0 \
             or range_high > 10.0 * range_low \
             or not range_low <= eq <= range_high \
+            or abs(eq - (range_high + range_low) / 2.0) \
+            > max(0.02 * (range_high - range_low), 1e-9) \
             or (zone, _exact_int(
                 pd_read.get("allowed_direction"),
                 allowed=(-1, 1))) not in (("premium", -1),
@@ -598,6 +628,12 @@ def candles_snapshot(frame: pd.DataFrame) -> dict:
     # Both directions at once is corrupt geometry, not a long.
     direction = 1 if bull and not bear else \
         -1 if bear and not bull else 0
+    taxonomy = _taxonomy(frame)
+    if taxonomy is None:
+        # Overflow/junk roster (census8b): unavailable, never
+        # a recorded "no patterns" dropping dissent.
+        return _unavailable(
+            "taxonomy detector produced no usable read")
     return {
         "status": "recorded",
         "engulfing": {
@@ -605,15 +641,17 @@ def candles_snapshot(frame: pd.DataFrame) -> dict:
             "checked": "last two bars (t, t-1)",
             "detector": "live/revival.has_engulfing "
                         "(experiments/candles.engulfing)"},
-        "taxonomy": _taxonomy(frame)}
+        "taxonomy": taxonomy}
 
 
-def _taxonomy(frame) -> list:
+def _taxonomy(frame):
     hits = _materialize(
         detect_named_patterns(frame, window=_TAXONOMY_WINDOW),
         512)
-    if hits is None or len(hits) > 512:
+    if hits is None:
         return []
+    if len(hits) > 512:
+        return None
     out, seen = [], set()
     for hit in hits:
         if not _plain_dict(hit):

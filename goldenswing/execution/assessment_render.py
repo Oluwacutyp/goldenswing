@@ -131,14 +131,22 @@ _SECRET_SHAPE = _re.compile(
     r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
     r"[A-Za-z0-9_-]{4,}"
     r"|(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,}"
-    r"|\bAKIA[0-9A-Z]{16}\b)")
+    r"|\bAKIA[0-9A-Z]{16}\b"
+    # Census8c provider-token shapes, email identity, UUID.
+    r"|\b(?:sk-(?:proj-)?|ghp_|gho_|github_pat_|glpat-|npm_"
+    r"|pypi-|hf_|xox[baprs]-)[A-Za-z0-9_-]{8,}"
+    r"|\bAIza[A-Za-z0-9_-]{20,}"
+    r"|\b[\w.+-]+@[\w-]+\.[\w.-]+\b"
+    r"|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b)")
 
 
 def _is_secret_text(text: str) -> bool:
     compact = _re.sub(r"[^a-z0-9]", "", _fold(text))
     if any(word in compact for word in _SECRET_WORDS):
         return True
-    if _SECRET_SHAPE.search(text):
+    if _SECRET_SHAPE.search(text) \
+            or _SECRET_SHAPE.search(_fold(text)):
         return True
     return any(len(tok) >= 32 and tok.isalnum()
                for tok in text.split())
@@ -539,7 +547,13 @@ def _kv_lines(block: dict, skip=("status", "note")) -> list[str]:
                 _fmt_num(v) for v in list(value)[:20])
             lines.append(f"  {name}: {inner}")
         else:
-            lines.append(f"  {name}: {_fmt_num(value)}")
+            shown = value
+            if _canon_word(key).endswith(
+                    ("pct", "percent", "percentile")):
+                num = _strict_num(value)
+                if num is None or not 0 <= num <= 100:
+                    shown = None
+            lines.append(f"  {name}: {_fmt_num(shown)}")
     return lines
 
 
@@ -628,16 +642,24 @@ def _census_table(record: dict) -> list[str]:
                       f"({_clean_label(ev_p.get('status'))}) "
                       "this bar")])
     pd_read = section("premium_discount")
-    if pd_read and pd_read.get("status") == "recorded":
+    if pd_read and pd_read.get("status") == "recorded" \
+            and direction(pd_read.get(
+                "allowed_direction")) is not None:
+        # Direction is derived from the recorded allowed side,
+        # never the claimed detail text (census8c: detail said
+        # "longs only" over allowed_direction=-1), and an
+        # inverted OTE range is absent, not a range.
         allowed = direction(pd_read.get("allowed_direction"))
-        detail = _clean_label(pd_read.get("detail"), "") or (
-            "shorts only" if allowed == -1 else
-            "longs only" if allowed == 1 else "either side")
+        detail = ("shorts only" if allowed == -1 else
+                  "longs only" if allowed == 1 else "either side")
+        ote_lo = _strict_price(pd_read.get("ote_low"))
+        ote_hi = _strict_price(pd_read.get("ote_high"))
+        ote = (f"{_fmt_price(ote_lo)}–{_fmt_price(ote_hi)}"
+               if ote_lo is not None and ote_hi is not None
+               and ote_lo <= ote_hi else "not recorded")
         rows.append(["premium/discount",
                      (f"{_clean_label(pd_read.get('zone'))} — "
-                      f"{detail} · OTE "
-                      f"{_fmt_price(pd_read.get('ote_low'))}–"
-                      f"{_fmt_price(pd_read.get('ote_high'))} "
+                      f"{detail} · OTE {ote} "
                       "· recorded only")])
     else:
         rows.append(["premium/discount",
@@ -662,22 +684,33 @@ def _census_table(record: dict) -> list[str]:
         sound = [f for f in freshest if type(f) is dict]
         if sound:
             f0 = sound[0]
+            bottom = _strict_price(f0.get("bottom"))
+            top = _strict_price(f0.get("top"))
+            span = (f"{_fmt_price(bottom)}–{_fmt_price(top)}"
+                    if bottom is not None and top is not None
+                    and bottom <= top else "range not recorded")
             bit += (f" (freshest: "
                     f"{_clean_label(f0.get('kind'), 'block')} "
-                    f"{_fmt_price(f0.get('bottom'))}–"
-                    f"{_fmt_price(f0.get('top'))}, bar "
+                    f"{span}, bar "
                     f"{_clean_label(f0.get('bar_ts'))})")
         rows.append([label, bit + " · recorded only"])
     rs = section("relative_strength")
     if rs and rs.get("status") == "recorded":
         dol = rs.get("dollar")
         dol = dol if type(dol) is dict else {}
+        # A percentile outside 0..100 and a non-positive ratio
+        # are corrupt claims, not readings (census8c).
+        pct = _strict_num(dol.get("percentile"))
+        pct = pct if pct is not None and 0 <= pct <= 100 \
+            else None
+        ratio = _strict_num(dol.get("ratio"))
+        ratio = ratio if ratio is not None and ratio > 0 \
+            else None
         rows.append(["relative strength",
                      ("H1 vs DXY: trend "
                       f"{_clean_label(dol.get('trend'))}, "
-                      f"percentile "
-                      f"{_fmt_num(dol.get('percentile'))}, ratio "
-                      f"{_fmt_num(dol.get('ratio'))} · silver: no "
+                      f"percentile {_fmt_num(pct)}, ratio "
+                      f"{_fmt_num(ratio)} · silver: no "
                       "live feed (unavailable)")])
     else:
         rows.append(["relative strength",
@@ -769,7 +802,7 @@ def _coverage_line(markers: dict) -> str:
         if type(name) is not str:
             continue
         canon = "_".join(
-            _re.sub(r"[^a-z0-9]+", " ", name.lower()).split())
+            _re.sub(r"[^a-z0-9]+", " ", _fold(name)).split())
         label = _MARKER_LABELS.get(canon) or _clean_label(
             name, "unknown marker")
         head = ""

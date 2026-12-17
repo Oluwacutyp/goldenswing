@@ -76,6 +76,7 @@ from .base import (
     Candidate,
     EngineContext,
     Playbook,
+    _pin_ok_class,
     _plain_copy,
     sound_ohlc_frame,
     sound_spread,
@@ -1414,6 +1415,12 @@ class _HierarchyBase(Playbook):
                 if type(mine) is not type(theirs) \
                         or mine != theirs:
                     return False
+        # Class-level mutation after creation (target_r /
+        # shape / trigger_kind rewritten on the registered
+        # class) is the same different shape (census8a);
+        # measurement variants declare a subclass.
+        if not _pin_ok_class(type(self)):
+            return False
         for attr in ("name", "shape", "bias_kind", "trigger_kind",
                      "base_tf", "base_route", "measured"):
             if type(getattr(self, attr, "")) is not str:

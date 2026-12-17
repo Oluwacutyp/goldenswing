@@ -202,7 +202,16 @@ _SECRET_TEXT = re.compile(
     r"[A-Za-z0-9_-]{4,}"
     r"|[A-Za-z]:\\|\\\\[\w.-]+\\"
     r"|(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,}"
-    r"|\bAKIA[0-9A-Z]{16}\b)")
+    r"|\bAKIA[0-9A-Z]{16}\b"
+    # Census8c provider-token shapes with no keyword beside
+    # them, an email identity, and a UUID: all rendered
+    # verbatim in a detector/note field before.
+    r"|\b(?:sk-(?:proj-)?|ghp_|gho_|github_pat_|glpat-|npm_"
+    r"|pypi-|hf_|xox[baprs]-)[A-Za-z0-9_-]{8,}"
+    r"|\bAIza[A-Za-z0-9_-]{20,}"
+    r"|\b[\w.+-]+@[\w-]+\.[\w.-]+\b"
+    r"|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b)")
 
 # Confusable skeleton (web7c): a Cyrillic/Greek lookalike name
 # is the same playbook identity, counted and rendered once —
@@ -240,7 +249,11 @@ def _text(value) -> str:
                     lambda m: m.group(0).replace(" ", ""),
                     folded)
     if _SECRET_TEXT.search(clean) \
-            or _SECRET_TEXT.search(folded):
+            or _SECRET_TEXT.search(folded) \
+            or any(len(tok) >= 32 and tok.isalnum()
+                   for tok in clean.split()):
+        # A bare long hex/alnum token is a key shape with no
+        # keyword beside it (census8c; assessment parity).
         return ""
     return html.escape(clean[:4096])
 

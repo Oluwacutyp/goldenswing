@@ -101,6 +101,41 @@ def _roman_value(token: str):
     return total if canon == token else None
 
 
+def _digit_claim(raw: str):
+    """(value, respelled) for a digit-shaped token, else None.
+
+    Census8c: a plus sign, decimal point, underscore grouping,
+    ordinal suffix or non-ASCII decimal digits (Arabic-Indic
+    and friends — NFKC folds fullwidth but not these) are the
+    same count respelled; markdown/punctuation wrappers around
+    a plain count are presentation, not respelling."""
+    token = raw.strip(
+        "(*`_\"'[]{}<>).;:!?\u201c\u201d\u2018\u2019")
+    if not token:
+        return None
+    cleaned = unicodedata.normalize(
+        "NFKC", token.translate(_INVISIBLE))
+    if re.fullmatch(r"[0-9][0-9,]*", cleaned):
+        return int(cleaned.replace(",", "")), raw != cleaned \
+            and token != cleaned
+    digits = "".join(
+        str(unicodedata.digit(c)) if c.isdigit() else c
+        for c in cleaned)
+    m = re.fullmatch(
+        r"\+?([0-9][0-9,_]*?)(?:\.([0-9]+))?"
+        r"(?:st|nd|rd|th)?", digits, re.IGNORECASE)
+    if m and (digits != cleaned or cleaned != token
+              or any(c in cleaned for c in "+_.")
+              or re.search(r"(?:st|nd|rd|th)$", cleaned,
+                           re.IGNORECASE)):
+        value = int(m.group(1).replace(",", "").replace("_", ""))
+        if m.group(2) and int(m.group(2)):
+            return value + int(m.group(2)) / 10 ** len(
+                m.group(2)), True
+        return value, True
+    return None
+
+
 def _claims_before(text: str, noun: str):
     """Every count claim immediately before ``noun``:
     (value, raw, respelled) for digit / spelled / roman forms,
@@ -116,12 +151,10 @@ def _claims_before(text: str, noun: str):
         tail = text[max(0, m.start() - 100):m.start()]
         token = re.search(r"([^\s]+?)(?:[\s-]+)$", tail)
         if token:
-            raw = token.group(1).strip("(*`")
-            cleaned = unicodedata.normalize(
-                "NFKC", raw.translate(_INVISIBLE))
-            if re.fullmatch(r"[0-9][0-9,]*", cleaned):
-                claims.append((int(cleaned.replace(",", "")),
-                               raw, raw != cleaned))
+            raw = token.group(1)
+            digit = _digit_claim(raw)
+            if digit is not None:
+                claims.append((digit[0], raw, digit[1]))
                 continue
         spelled = re.search(
             r"\b((?:(?:" + _NUM_WORD + r")[\s-]+)+)$",
@@ -141,8 +174,36 @@ def _claims_before(text: str, noun: str):
     return claims
 
 
+def _claims_after(text: str, noun: str):
+    """Count claims after the noun (census8c): "playbooks:
+    31", "playbooks (31)", "playbooks = 31" — the guard read
+    only before the noun, so the same false count walked past
+    by moving to the other side of it."""
+    claims = []
+    for m in re.finditer(
+            r"\b" + re.escape(noun) + r"\b\s*[:=\u2014-]\s*"
+            r"([^\s,;]+)|\b" + re.escape(noun)
+            + r"\b\s*\(\s*([^\s,;)]+)",
+            text, re.IGNORECASE):
+        raw = m.group(1) or m.group(2)
+        digit = _digit_claim(raw)
+        if digit is not None:
+            claims.append((digit[0], raw, digit[1]))
+    return claims
+
+
+def _all_claims(text, noun):
+    """Before, after, and singular-adjective ("31-playbook
+    roster") claims for a plural noun."""
+    claims = _claims_before(text, noun) + _claims_after(
+        text, noun)
+    if noun.endswith("s"):
+        claims += _claims_before(text, noun[:-1])
+    return claims
+
+
 def _claim_errors(text, noun, expected, label):
-    claims = _claims_before(text, noun)
+    claims = _all_claims(text, noun)
     errors = [f"{label}: no count claim before {noun!r}"]
     if claims:
         errors = []
@@ -199,35 +260,86 @@ def _count_test_functions(root):
     """(functions, files) from the AST, never regex over text:
     a ``def test_`` inside a string/comment, nested in another
     function, or under ``if False:`` is not a test pytest
-    collects; a top-level ``test_x = factory`` alias is."""
-    files = sorted(Path(root).glob("test_*.py"))
+    collects; a top-level ``test_x = factory`` alias is.
+
+    Census8c: match what pytest actually collects — duplicate
+    defs in one scope are one test (the second overwrites),
+    methods of a plain non-Test class are never collected
+    (unittest.TestCase subclasses are, whatever their name),
+    a Test class defining __init__ is skipped, inherited
+    methods collect under the subclass, and test files in
+    subdirectories or named ``*_test.py`` collect too."""
+    root = Path(root)
+    files = sorted(
+        p for p in root.rglob("*.py")
+        if (p.name.startswith("test_")
+            or p.name.endswith("_test.py"))
+        and "__pycache__" not in p.relative_to(root).parts)
     funcs = 0
     for p in files:
         tree = ast.parse(p.read_text(errors="ignore"),
                          filename=str(p))
         defined = set()
+        classes = {}
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef,
                                  ast.AsyncFunctionDef)) \
                     and node.name.startswith("test_"):
-                funcs += 1
                 defined.add(node.name)
             elif isinstance(node, ast.ClassDef):
-                for sub in node.body:
-                    if isinstance(sub, (ast.FunctionDef,
-                                        ast.AsyncFunctionDef)) \
-                            and sub.name.startswith("test_"):
-                        funcs += 1
+                classes[node.name] = node
             elif isinstance(node, (ast.Assign, ast.AnnAssign)):
                 targets = node.targets \
                     if isinstance(node, ast.Assign) \
                     else [node.target]
                 for t in targets:
                     if isinstance(t, ast.Name) \
-                            and t.id.startswith("test_") \
-                            and t.id not in defined:
-                        funcs += 1
+                            and t.id.startswith("test_"):
                         defined.add(t.id)
+        funcs += len(defined)
+
+        def _base_names(node):
+            names = []
+            for base in node.bases:
+                if isinstance(base, ast.Name):
+                    names.append(base.id)
+                elif isinstance(base, ast.Attribute):
+                    names.append(base.attr)
+            return names
+
+        def _testcase_derived(node, seen=(), classes=classes):
+            for base in _base_names(node):
+                if base == "TestCase":
+                    return True
+                parent = classes.get(base)
+                if parent is not None and base not in seen \
+                        and _testcase_derived(
+                            parent, seen + (base,)):
+                    return True
+            return False
+
+        def _collectable(node):
+            if _testcase_derived(node):
+                return True
+            return node.name.startswith("Test") and not any(
+                isinstance(s, ast.FunctionDef)
+                and s.name == "__init__"
+                for s in node.body)
+
+        def _methods(node, seen=(), classes=classes):
+            names = {s.name for s in node.body
+                     if isinstance(s, (ast.FunctionDef,
+                                       ast.AsyncFunctionDef))
+                     and s.name.startswith("test_")}
+            for base in _base_names(node):
+                parent = classes.get(base)
+                if parent is not None and base not in seen:
+                    names |= _methods(parent, seen + (base,))
+            return names
+
+        for node in classes.values():
+            if _collectable(node):
+                funcs += len(_methods(node))
     return funcs, len(files)
 
 
@@ -251,11 +363,20 @@ def _readme_test_count_errors(text, funcs, files):
     if len(raw_found) != len(found):
         errors.append("test-count: respelled (non-ASCII) "
                       "count claim")
-    for value, raw, _r in _claims_before(text, "test functions"):
-        if value != funcs:
+    for value, raw, respelled in (
+            _claims_before(text, "test functions")
+            + _claims_after(text, "test functions")):
+        if respelled or value != funcs:
             errors.append(
                 f"test-count: spelled/roman claim {raw!r} "
                 f"({value}), tree carries {funcs}")
+    for value, raw, respelled in (
+            _claims_before(text, "test files")
+            + _claims_after(text, "test files")):
+        if respelled or value != files:
+            errors.append(
+                f"test-count: claim {raw!r} ({value}) test "
+                f"files, tree carries {files}")
     return errors
 
 
@@ -280,7 +401,9 @@ def _readme_census_errors(text, recorded, voting):
             "'None votes'")
     for noun in ("vote in the judgment",
                  "votes in the judgment"):
-        for value, raw, respelled in _claims_before(text, noun):
+        for value, raw, respelled in (
+                _claims_before(text, noun)
+                + _claims_after(text, noun)):
             if respelled or value != len(voting):
                 errors.append(
                     f"census: claim {raw!r} before {noun!r}, "
@@ -331,23 +454,38 @@ def test_playbooks_command_count_is_computed():
         assert name in res.text
 
 
-def _stale_count_hits(surfaces, root):
+def _stale_count_hits(surfaces, root, expected=None):
     """Banned stale roster counts in any respelling (census7c):
     fullwidth/zero-width digits, spelled, roman, hyphenated or
     split across lines normalize to the same claim before the
     ban reads them.  Historical accounting ("31 at step18 +3")
-    names no noun and stays legal."""
+    names no noun and stays legal.
+
+    Census8c: claims after the noun and singular-adjective
+    claims count too, and any roster-scale plural claim that
+    is not the registry is stale — the banned set alone let
+    "100 playbooks" rot in a current surface.  Subset claims
+    below roster scale ("3 playbooks measured") stay legal;
+    singular counts of evaluations ("719 playbook
+    evaluations") are not roster claims."""
     banned = {31, 33, 34, 36}
+    if expected is None:
+        expected = len(PLAYBOOK_NAMES)
     hits = []
     for p in surfaces:
         text = p.read_text(errors="ignore")
-        playbook_claims = _claims_before(text, "playbooks")
+        playbook_claims = _claims_before(text, "playbooks") \
+            + _claims_after(text, "playbooks")
         for noun, claims in (
                 ("playbooks", playbook_claims),
+                ("playbook",
+                 _claims_before(text, "playbook")),
                 ("registered",
                  _claims_before(text, "registered"))):
             for value, raw, _r in claims:
-                if value in banned:
+                if value in banned or (
+                        noun == "playbooks" and value >= 20
+                        and value != expected):
                     hits.append(
                         f"{p.relative_to(root)}: stale count "
                         f"{raw!r} {noun}")
@@ -372,8 +510,12 @@ def _stale_count_hits(surfaces, root):
 
 
 def test_no_stale_playbook_counts_in_current_surfaces():
-    surfaces = [ROOT / "README.md"]
-    surfaces += sorted((ROOT / "docs").glob("*.md"))
+    # Census8c: root docs (SPEC/SYSTEM/FEATURES...) and docs
+    # subdirectories are current surfaces too — the guard
+    # scanned only README + docs/*.md, so a stale count in
+    # SPEC.md or docs/mining/ rotted silently.
+    surfaces = sorted(ROOT.glob("*.md"))
+    surfaces += sorted((ROOT / "docs").rglob("*.md"))
     surfaces += sorted((ROOT / "goldenswing").rglob("*.py"))
     surfaces += sorted((ROOT / "scripts").glob("*.py"))
     hits = _stale_count_hits(surfaces, ROOT)

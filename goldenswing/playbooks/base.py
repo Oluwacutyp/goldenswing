@@ -179,8 +179,144 @@ _GATE_IDENTITY_ATTRS = ("name", "live", "regime_scope",
                         "requires_narrative_chain")
 
 
+#: Seam wrappers carry this marker; the registry refuses a
+#: seam defined below Playbook without it (an
+#: __init_subclass__ that never calls super() leaves
+#: candidates unwrapped, emitting unchecked forgeries).
+_SEAM_WRAPPED = object()
+
+
+def _seam_is_wrapped(fn) -> bool:
+    return getattr(fn, "_gs_seam_wrapped", None) is _SEAM_WRAPPED
+
+
+def _class_descriptor_backed(cls, attrs) -> bool:
+    """True when a gate/seam attr is a data descriptor on
+    the class or its metaclass: it answers per read, after
+    any finite validation pass (census8a).  Plain class
+    fields and plain functions never trip this."""
+    for attr in attrs:
+        for klass in cls.__mro__:
+            if attr in klass.__dict__:
+                descr = klass.__dict__[attr]
+                if hasattr(descr, "__set__") \
+                        or isinstance(descr, property):
+                    return True
+                break
+        for klass in type(cls).__mro__:
+            if attr in klass.__dict__:
+                descr = klass.__dict__[attr]
+                if hasattr(descr, "__set__") \
+                        or isinstance(descr, property):
+                    return True
+                break
+    return False
+
+
+#: Declared identity pinned at subclass creation (census8a):
+#: mutating the CLASS after registration (name renamed to an
+#: unkillable alias, live_threshold lowered, target_r
+#: rewritten, hunting-ground contents inflated, a seam
+#: replaced) executed a different playbook while the census
+#: and kill switch read the registered declaration — and
+#: instance-vs-class comparison saw both sides move together.
+#: The pin is the creation-time declaration; a measurement
+#: variant is a subclass declaring its own values, never a
+#: mutation of a registered class.
+_IDENTITY_PIN_ATTRS = (
+    "name", "live", "regime_scope", "session_scope",
+    "live_threshold", "requires_sweep_confirmation",
+    "requires_narrative_chain", "description",
+    "context_description", "hunting_ground",
+    # earner measured identity (registered_earners)
+    "target_r", "timeout", "_scan_tf", "measured",
+    "trigger_kind", "variant", "earner_key", "kind",
+    "short_only", "min_score", "roster_name", "_bias_attr",
+    # hierarchy measured identity (hierarchy)
+    "shape", "bias_kind", "base_cls", "base_tf",
+    "base_route", "paul_shape", "_scan_tail")
+_PIN_SEAMS = ("candidates", "live_signal", "check_context",
+              "check_live_signal", "export_state",
+              "import_state", "evaluate", "_tactical_pattern")
+_PIN_MISSING = object()
+_PINNED_IDENTITY: dict = {}
+
+
+def _pin_value(value):
+    if type(value) is HuntingGround:
+        return ("__hunting__", frozenset(value.excluded),
+                dict(value.bonuses))
+    if type(value) is dict or type(value).__name__ \
+            == "mappingproxy":
+        return dict(value)
+    if type(value) in (list, set, frozenset):
+        return type(value)(value)
+    return value
+
+
+def _pin_equal(current, pinned) -> bool:
+    if pinned is _PIN_MISSING:
+        return current is _PIN_MISSING
+    if type(pinned) is tuple and len(pinned) == 3 \
+            and pinned[0] == "__hunting__":
+        return type(current) is HuntingGround \
+            and frozenset(current.excluded) == pinned[1] \
+            and dict(current.bonuses) == pinned[2]
+    if type(pinned) is dict:
+        return (type(current) is dict
+                or type(current).__name__ == "mappingproxy") \
+            and dict(current) == pinned
+    return type(current) is type(pinned) and current == pinned
+
+
+def _snapshot_pin(cls) -> dict:
+    attrs = {}
+    for attr in _IDENTITY_PIN_ATTRS:
+        try:
+            attrs[attr] = _pin_value(
+                getattr(cls, attr, _PIN_MISSING))
+        except Exception:  # noqa: BLE001 - unreadable pins bad
+            attrs[attr] = _PIN_MISSING
+    seams = {}
+    for seam in _PIN_SEAMS:
+        try:
+            seams[seam] = getattr(cls, seam, None)
+        except Exception:  # noqa: BLE001
+            seams[seam] = None
+    for seam, fn in list(cls.__dict__.items()):
+        if seam.startswith("set_") and callable(fn):
+            seams[seam] = getattr(cls, seam, None)
+    return {
+        "attrs": attrs, "seams": seams,
+        "descriptor_bad": _class_descriptor_backed(
+            cls, _IDENTITY_PIN_ATTRS + _PIN_SEAMS)}
+
+
+def _pin_ok_class(cls) -> bool:
+    """The class still declares exactly what it declared at
+    creation.  No pin (an __init_subclass__ bypass that
+    never reached Playbook) is not an identity."""
+    pin = _PINNED_IDENTITY.get(cls)
+    if pin is None or pin["descriptor_bad"]:
+        return False
+    try:
+        for attr, pinned in pin["attrs"].items():
+            if not _pin_equal(
+                    getattr(cls, attr, _PIN_MISSING), pinned):
+                return False
+        for seam, pinned in pin["seams"].items():
+            if getattr(cls, seam, None) is not pinned:
+                return False
+    except Exception:  # noqa: BLE001 - unreadable identity
+        return False
+    return True
+
+
 def _identity_ok(pb) -> bool:
     try:
+        if not _pin_ok_class(type(pb)):
+            return False
+        pin_attrs = _PINNED_IDENTITY[type(pb)]["attrs"]
         for attr in _GATE_IDENTITY_ATTRS:
             inst = getattr(pb, attr)
             cls = getattr(type(pb), attr)
@@ -194,6 +330,17 @@ def _identity_ok(pb) -> bool:
                     return False
                 continue
             if type(inst) is not type(cls) or inst != cls:
+                return False
+        # Instance-shadowed measured identity (target_r,
+        # shape, hunting contents...) is a different shape
+        # under the pinned name, even where the earner
+        # families' own checks do not look.
+        for attr, pinned in pin_attrs.items():
+            if attr in getattr(pb, "__dict__", {}) \
+                    and not (attr == "name"
+                             and pinned == "base") \
+                    and not _pin_equal(pb.__dict__[attr],
+                                       pinned):
                 return False
         return type(pb.name) is str and bool(pb.name)
     except Exception:  # noqa: BLE001 - unreadable identity
@@ -848,6 +995,7 @@ def _wrap_candidates(fn):
                              (getattr(c.outcome.signal, "targets",
                                       None) or ()))),
             snapshot=_snapshot_candidate)
+    wrapper._gs_seam_wrapped = _SEAM_WRAPPED
     return wrapper
 
 
@@ -919,6 +1067,7 @@ def _wrap_live_signal(fn):
                          _positive_price(
                              getattr(sig, "invalidation", None))),
             snapshot=_safe_deepcopy)
+    wrapper._gs_seam_wrapped = _SEAM_WRAPPED
     return wrapper
 
 
@@ -1038,6 +1187,7 @@ def _wrap_import_state(fn):
             self._processed = -1
         else:
             self._processed = int(processed)
+    wrapper._gs_seam_wrapped = _SEAM_WRAPPED
     return wrapper
 
 
@@ -1101,6 +1251,7 @@ def _wrap_frame_setter(fn):
         except Exception as exc:  # noqa: BLE001 - fail closed
             self.last_error = f"{type(exc).__name__}: {exc}"
             return None
+    wrapper._gs_seam_wrapped = _SEAM_WRAPPED
     return wrapper
 
 
@@ -1129,6 +1280,7 @@ def _wrap_check(fn):
             # text injects fake journal lines (round8).
             return out
         return False, "context check returned no verdict"
+    wrapper._gs_seam_wrapped = _SEAM_WRAPPED
     return wrapper
 
 
@@ -1141,6 +1293,7 @@ def _wrap_export_state(fn):
         except Exception as exc:  # noqa: BLE001 - fail closed
             self.last_error = f"{type(exc).__name__}: {exc}"
             return {}
+    wrapper._gs_seam_wrapped = _SEAM_WRAPPED
     return wrapper
 
 
@@ -1243,6 +1396,10 @@ class Playbook(abc.ABC):
         for name, fn in list(cls.__dict__.items()):
             if name.startswith("set_") and callable(fn):
                 setattr(cls, name, _wrap_frame_setter(fn))
+        # Pin the declared identity/seams (census8a): later
+        # class mutation is a different playbook, refused by
+        # _identity_ok and by the registry.
+        _PINNED_IDENTITY[cls] = _snapshot_pin(cls)
 
     @abc.abstractmethod
     def candidates(self, ctx: EngineContext) -> list[Candidate]:

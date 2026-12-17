@@ -30,6 +30,7 @@ every registered playbook is config-manageable.
 """
 from __future__ import annotations
 
+import abc
 import copy
 import re
 import unicodedata
@@ -179,6 +180,7 @@ from ..playbooks import (
     VwapHierM1Playbook,
     WilliamsHierM1Playbook,
 )
+from ..playbooks.base import _pin_ok_class, _seam_is_wrapped
 
 #: Route: evaluated inside the H1-clocked signal path (the roster).
 ROUTE_H1_ROSTER = "h1_roster"
@@ -298,7 +300,16 @@ _LEVEL_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
 #: The "_native" suffix is refused in PlaybookSpec for the
 #: same reason (it is the native order-route namespace).
 RESERVED_PLAYBOOK_NAMES: frozenset = frozenset(
-    {"hot_scalp", "arrival_zone"} | set(ROUTES))
+    {"hot_scalp", "arrival_zone",
+     # Connected order-route LABELS, management policy ids
+     # and trigger kinds are journal namespaces too: a
+     # playbook named e.g. "resting_limit" shadows the
+     # arrival-zone route's attribution (census8a).
+     "hot_scalp_promotion", "resting_limit",
+     "fixed_bracket_v1", "ladder_v1", "standard_v1",
+     "standard_scalp_v1", "standard_swing_v1"}
+    | set(ROUTES)
+    | {f"{tf.lower()}_trigger_fire" for tf in KNOWN_TFS})
 
 #: Route -> (native_tf, trigger_tf, refinement_tf) contract.
 #: The scheduled scans run hardcoded formation/trigger clocks
@@ -312,7 +323,10 @@ RESERVED_PLAYBOOK_NAMES: frozenset = frozenset(
 #: ``refinement_tf=None``: refinement must be unset (only the
 #: range contract refines; elsewhere it declares scenario
 #: clocks no scan runs).
-_ROUTE_CLOCKS: dict[str, tuple] = {
+#: Immutable (census8a): mutating the route/clock authority
+#: rewired every future spec validation while the census
+#: counts stayed put.
+_ROUTE_CLOCKS = MappingProxyType({
     ROUTE_H1_ROSTER: ("H1", "native", None),
     ROUTE_RANGE_H4_H1: ("H4", "H1", "H1"),
     ROUTE_VOLATILITY_EXPANSION: ("H1", "native", None),
@@ -321,9 +335,10 @@ _ROUTE_CLOCKS: dict[str, tuple] = {
     ROUTE_MEAN_REVERSION: ("H1", "M15", None),
     ROUTE_SESSION_RANGE: ("H1", "M15", None),
     ROUTE_NATIVE: (None, "any", None),
-}
+})
 
-_TF_INDEX = {tf: i for i, tf in enumerate(KNOWN_TFS)}
+_TF_INDEX = MappingProxyType(
+    {tf: i for i, tf in enumerate(KNOWN_TFS)})
 
 
 def _exact_name(name) -> str | None:
@@ -452,6 +467,15 @@ def _validate_gate_attrs(label: str, obj) -> None:
             f"{label}: hunting_ground unreadable") from None
 
 
+_SPEC_FIELDS = frozenset({
+    "name", "playbook_class", "native_tf", "route",
+    "manageable", "refinement_tf", "trigger_tf",
+    "validity_bars", "entry_thesis", "chase_skip_atr",
+    "flip_premise", "management_horizon",
+    "anchor_independent", "reversal", "chart_studies",
+    "clocks"})
+
+
 @dataclass(frozen=True)
 class PlaybookSpec:
     """One registered playbook: identity, class, native clock,
@@ -485,6 +509,20 @@ class PlaybookSpec:
         playbook whose trigger clock is H1 says so by declaring
         it, not by falling back to it."""
         return f"{(self.trigger_tf or self.native_tf).lower()}_trigger_fire"
+
+    def __getattribute__(self, name):
+        # Pinned facts (census8a): frozen only stops normal
+        # assignment — object.__setattr__ on the registry
+        # spec rerouted a native playbook onto the H1 roster
+        # and un-exempted its pendings while partitions and
+        # counts stayed put.  Field reads answer the
+        # validated declaration, never the mutated dict.
+        if name in _SPEC_FIELDS:
+            pinned = object.__getattribute__(
+                self, "__dict__").get("_pinned")
+            if pinned is not None:
+                return pinned[name]
+        return object.__getattribute__(self, name)
 
     #: Setup-lifecycle contract (owner rulings 2026-10-30 §1):
     #: how many native-clock bars a scan-detected candidate stays
@@ -604,6 +642,12 @@ class PlaybookSpec:
         string, or a str subclass respelling a name, is a
         forged identity, not a declaration.
         """
+        if type(self) is not PlaybookSpec:
+            # A spec subclass with a flipping route/name
+            # property registers one route and executes
+            # another (census8a).
+            raise ValueError(
+                "PlaybookSpec subclass is not a declaration")
         if type(self.name) is not str \
                 or not _NAME_RE.fullmatch(self.name) \
                 or len(self.name) > 48 \
@@ -621,6 +665,45 @@ class PlaybookSpec:
             raise ValueError(
                 f"{self.name}: playbook_class must be a concrete "
                 f"Playbook subclass")
+        # Census8a identity authority: a custom metaclass can
+        # lie about __mro__/name/seams per read; an
+        # __init_subclass__ bypass (no super()) leaves seams
+        # unwrapped and no identity pin; a faked
+        # __abstractmethods__ resurrects the abstract base
+        # candidates(); a same-name ancestor means this class
+        # overrides a measured earner's identity under its
+        # census name.  Every registered playbook is plain
+        # ABCMeta, pinned at creation, seams wrapped.
+        if type(cls) is not abc.ABCMeta \
+                or not _pin_ok_class(cls) \
+                or any(c.__dict__.get("name") == self.name
+                       for c in cls.__mro__[1:]):
+            raise ValueError(
+                f"{self.name}: playbook_class identity is not "
+                f"the pinned plain declaration")
+        for seam in ("candidates", "live_signal",
+                     "check_context", "check_live_signal",
+                     "export_state", "import_state"):
+            defining = next(
+                (c for c in cls.__mro__ if seam in c.__dict__),
+                None)
+            if defining is Playbook and seam == "candidates":
+                raise ValueError(
+                    f"{self.name}: candidates is the abstract "
+                    f"base, not a declared scanner")
+            if defining is not None and defining is not Playbook \
+                    and not _seam_is_wrapped(
+                        defining.__dict__[seam]):
+                raise ValueError(
+                    f"{self.name}: {seam} seam is unwrapped")
+        for klass in cls.__mro__:
+            if klass is Playbook:
+                break
+            for seam, fn in klass.__dict__.items():
+                if seam.startswith("set_") and callable(fn) \
+                        and not _seam_is_wrapped(fn):
+                    raise ValueError(
+                        f"{self.name}: {seam} seam is unwrapped")
         # Identity must agree across the census: the registry
         # name is what config/kill-switch/journal route by, the
         # class name is what the instance stamps on candidates.
@@ -880,6 +963,14 @@ class PlaybookSpec:
                 f"{self.name}: construction restamped the class "
                 f"name={post_name!r} live={post_live!r}")
         _validate_gate_attrs(self.name, cls)
+        if not _pin_ok_class(cls):
+            raise ValueError(
+                f"{self.name}: construction restamped the "
+                f"pinned identity/seams")
+        # Pin the validated facts (see __getattribute__).
+        object.__setattr__(self, "_pinned", {
+            field: self.__dict__[field]
+            for field in _SPEC_FIELDS})
 
 
 #: The registry, in canonical display order: the H1-clocked roster

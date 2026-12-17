@@ -209,3 +209,7 @@ __all__ = [
 if len(set(__all__)) != len(__all__) or any(
         name not in globals() for name in __all__):
     raise ValueError("playbooks __all__ has duplicate/missing names")
+# An aliased export (two names, one class object) is a
+# second census identity for one playbook (census8a).
+if len({id(globals()[name]) for name in __all__}) != len(__all__):
+    raise ValueError("playbooks __all__ aliases one object twice")

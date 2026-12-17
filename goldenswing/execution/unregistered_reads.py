@@ -21,6 +21,7 @@ from __future__ import annotations
 import math
 import re
 import threading
+from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 
 # name -> (measured verdict, lane record, registration shape)
@@ -133,9 +134,18 @@ def _tail(frames: dict, tf: str):
     if clock is not None and (clock.hasnans
                               or not clock.is_monotonic_increasing
                               or clock.has_duplicates
-                              or clock[0].year < 2000
-                              or clock[-1].year > 2100):
+                              or clock[0].year < 2000):
         return None
+    if clock is not None:
+        # No future bars (census8b): a 2099 frame read as a
+        # live bias; +2d covers broker server-clock lead.
+        last = clock[-1]
+        last_utc = last.tz_convert("UTC").tz_localize(None) \
+            if clock.tz is not None else last
+        if last_utc > pd.Timestamp(
+                datetime.now(timezone.utc).replace(tzinfo=None)
+                + timedelta(days=2)):
+            return None
     return out
 
 
@@ -244,8 +254,18 @@ def _unregistered_lines(frames: dict) -> list[str]:
             if df is None or len(df) < 200:
                 parts.append(f"{tf} ?")
             else:
+                # Producer shape (census8b): an exact 1-D
+                # integer array aligned to the frame — a
+                # dict/list dress claiming [-1] is no read.
+                import numpy as _np
+                series = direction_series(df)
+                if type(series) is not _np.ndarray \
+                        or series.ndim != 1 \
+                        or len(series) != len(df) \
+                        or series.dtype.kind not in "iu":
+                    raise TypeError("junk direction series")
                 parts.append(
-                    f"{tf} {_dir_word(direction_series(df)[-1])}")
+                    f"{tf} {_dir_word(series[-1])}")
         lines.append("owner-method bias (SMA 50/200): "
                      + " · ".join(parts)
                      + " — unregistered, +0.102R measured")
@@ -323,7 +343,17 @@ def _unregistered_lines(frames: dict) -> list[str]:
                 index = _exact_index(
                     getattr(t, "index", None), len(m15))
                 kind = getattr(t, "kind", None)
-                if index is not None and type(kind) is str:
+                direction = _exact_np_int(
+                    getattr(t, "direction", None))
+                # Identity dedupe (census8b): distinct objects
+                # spelling one (kind, bar, direction) trigger
+                # double-voted the sequence; junk direction
+                # is no trigger.
+                identity = (kind, index, direction)
+                if index is not None and type(kind) is str \
+                        and direction in (1, -1) \
+                        and identity not in seen_trig:
+                    seen_trig.add(identity)
                     trig.append((kind, t))
             recent = len(m15) - 96  # last ~day of M15
 
@@ -336,6 +366,13 @@ def _unregistered_lines(frames: dict) -> list[str]:
                     seen.add(id(t))
                     index = _exact_index(
                         getattr(t, "index", None), len(m15))
+                    identity = (
+                        getattr(t, "kind", None), index,
+                        _exact_np_int(
+                            getattr(t, "direction", None)))
+                    if identity in seen:
+                        continue
+                    seen.add(identity)
                     if index is not None and index >= recent:
                         count += 1
                 return count

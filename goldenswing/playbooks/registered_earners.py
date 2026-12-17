@@ -74,6 +74,7 @@ from .base import (
     _exact_bar_index,
     _exact_direction,
     _finite_number,
+    _pin_ok_class,
     _plain_copy,
     sound_ohlc_frame,
     sound_spread,
@@ -321,6 +322,10 @@ class _EarnerBase(Playbook):
                 if type(mine) is not type(theirs) \
                         or mine != theirs:
                     return False
+        # Class-level mutation after creation is the same
+        # different measured shape (census8a).
+        if not _pin_ok_class(type(self)):
+            return False
         spread = getattr(self, "spread", None)
         return type(getattr(self, "name", None)) is str \
             and bool(self.name) \
@@ -674,6 +679,10 @@ class MMDisplacementPlaybook(_EarnerBase):
                 if type(mine) is not type(theirs) \
                         or mine != theirs:
                     return False
+        # Class-level mutation after creation is the same
+        # different measured shape (census8a).
+        if not _pin_ok_class(type(self)):
+            return False
         spread = getattr(self, "spread", None)
         return type(getattr(self, "name", None)) is str \
             and bool(self.name) \
@@ -932,6 +941,10 @@ class _MtfPatternBase(_EarnerBase):
                 if type(mine) is not type(theirs) \
                         or mine != theirs:
                     return False
+        # Class-level mutation after creation is the same
+        # different measured shape (census8a).
+        if not _pin_ok_class(type(self)):
+            return False
         spread = getattr(self, "spread", None)
         return type(getattr(self, "name", None)) is str \
             and bool(self.name) \

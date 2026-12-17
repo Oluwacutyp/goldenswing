@@ -71,6 +71,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from datetime import datetime, timedelta, timezone
 
 from .funnel import (
@@ -178,6 +179,30 @@ _CODE = re.compile(
 # record, junk containers are named absence.
 def _plain(v):
     return str.__str__(v) if isinstance(v, str) else None
+
+
+_HOMOGLYPHS = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
+    "у": "y", "х": "x", "і": "i", "ј": "j", "ѕ": "s",
+    "һ": "h", "ԁ": "d", "А": "a", "В": "b", "Е": "e",
+    "К": "k", "М": "m", "Н": "h", "О": "o", "Р": "p",
+    "С": "c", "Т": "t", "Х": "x", "α": "a", "ο": "o",
+    "ρ": "p", "τ": "t", "ν": "v", "κ": "k"})
+
+
+def _fold_label(v):
+    """Label folded past respelling (census8b): fullwidth,
+    homoglyph, combining/format dress and case collapse —
+    a respelled "open"/"avoidable" still names itself."""
+    p = _plain(v)
+    if p is None:
+        return None
+    p = unicodedata.normalize("NFKD", p).translate(_HOMOGLYPHS)
+    p = "".join(
+        ch for ch in p
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me")
+        and ch not in "\u034f\u115f\u1160\uffa0")
+    return p.strip().casefold()
 
 
 def _snap(v) -> dict:
@@ -880,6 +905,13 @@ def measure(state: dict, *, registered=(), missed=(),
         "by_family": _diversity(ordered_by_family),
         "by_session": _diversity(ordered_by_session),
     }
+    # Slot contradiction (census8b): session slots claiming
+    # ordered takes the playbook slots never made (or the
+    # reverse) is forged state — diversity is absence, not
+    # a concentration read off one side of the lie.
+    if sum(ordered_by_pb.values()) \
+            != sum(ordered_by_session.values()):
+        diversity = {axis: None for axis in diversity}
 
     missed_rows = [_snap(m) for m in _rows(missed)
                    if isinstance(m, dict)]
@@ -907,7 +939,7 @@ def measure(state: dict, *, registered=(), missed=(),
         if oc:
             row["counterfactual_outcomes"][oc] = \
                 row["counterfactual_outcomes"].get(oc, 0) + 1
-        if _plain(m.get("avoidability")) == "avoidable":
+        if _fold_label(m.get("avoidability")) == "avoidable":
             row["avoidable"] += 1
             if cf_r is not None:
                 row["avoidable_cost_r"] += cf_r
@@ -1083,6 +1115,12 @@ def _sanitize_report(report) -> dict:
     by_class: dict[str, list[str]] = {}
     for row in playbooks:
         by_class.setdefault(row["class"], []).append(row["name"])
+    # Denominators reconcile with the rows present
+    # (census8b): a present-count of 999 / 999999 registered
+    # beside one playbook row is a forged denominator.
+    for s in sessions:
+        s["playbooks_present"] = min(
+            s["playbooks_present"], len(playbooks))
     blind = []
     seen_blind = set()
     for row in _rows(report.get("blind_spots")):
@@ -1093,7 +1131,8 @@ def _sanitize_report(report) -> dict:
         if session not in SESSIONS:
             continue
         blind_key = (_token(row.get("playbook"), "?"), session)
-        if blind_key in seen_blind:
+        if blind_key in seen_blind \
+                or blind_key[0] not in seen_playbooks:
             continue
         seen_blind.add(blind_key)
         blind.append({
@@ -1104,6 +1143,12 @@ def _sanitize_report(report) -> dict:
             else "statistical"})
     diversity = {}
     div_raw = _snap(report.get("diversity"))
+    ordered_total = sum(s["terminal"]["ordered"]
+                        for s in sessions)
+    top_vocab = {
+        "by_playbook": seen_playbooks,
+        "by_family": {p["route"] for p in playbooks},
+        "by_session": set(SESSIONS + ("unknown",))}
     for axis in ("by_playbook", "by_family", "by_session"):
         d = _snap(div_raw.get(axis))
         total = _count(d.get("total"))
@@ -1112,8 +1157,13 @@ def _sanitize_report(report) -> dict:
         # Shares must reconcile (census7b): top_share is at
         # least one take, and effective_n = 1/HHI lies
         # between 1/top_share and 1/top_share^2 — a 50% top
-        # cannot behave like 100 equal contributors.
-        if not total or top_share is None \
+        # cannot behave like 100 equal contributors.  The
+        # total is the sessions' ordered sum and the top is
+        # a row that exists (census8b).
+        if not total or total != ordered_total \
+                or _token(d.get("top"), "?") \
+                not in top_vocab[axis] \
+                or top_share is None \
                 or not 0.0 < top_share <= 1.0 \
                 or top_share < 1.0 / total - 1e-4 \
                 or effective is None or effective < 1.0 - 1e-6 \
@@ -1160,7 +1210,7 @@ def _sanitize_report(report) -> dict:
         if name not in _EXPECTANCY_VOCAB["risk_class"] \
                 and name != "unknown":
             continue
-        if expectancy is None:
+        if expectancy is None or not _count(row.get("closed")):
             continue
         exp_rows.append({
             "name": name, "expectancy": expectancy,
@@ -1174,7 +1224,8 @@ def _sanitize_report(report) -> dict:
         "playbooks": playbooks,
         "playbooks_by_class": by_class,
         "blind_spots": blind,
-        "registered": _count(report.get("registered")),
+        "registered": min(_count(report.get("registered")),
+                          len(playbooks)),
         "diversity": diversity,
         "missed": {
             "total": sum(r["total"] for r in missed_rows),
@@ -1303,12 +1354,10 @@ def _reason(row) -> str:
     row = _snap(row)
     values = []
     for key in ("reason", "exit_reason"):
-        p = _plain(row.get(key))
+        p = _fold_label(row.get(key))
         if p is None:
             continue
-        values.append(
-            p.replace("\u200b", "").replace("\ufeff", "")
-            .strip().lower())
+        values.append(p)
     if "open" in values:
         return "open"
     return values[0] if values else ""
@@ -1440,8 +1489,19 @@ def candidate_matrix(rows, *, registered=(), bar_share=None) -> dict:
             continue
         row = _snap(raw)
         name = _token(row.get("playbook"), "?")
-        sess = _session_of_ts(row.get("time")
-                              or row.get("entry_time"))
+        # Two clocks naming different bars (census8b): the
+        # session is unknown, never whichever clock the
+        # reader happened to pick first.
+        stamps = [row.get(k) for k in ("time", "entry_time")
+                  if row.get(k) is not None]
+        parsed = [_parse_ts(s) for s in stamps]
+        if len(stamps) > 1 and (None in parsed
+                                or parsed[0] != parsed[1]):
+            sess = "unknown"
+        elif stamps:
+            sess = _session_of_ts(stamps[0])
+        else:
+            sess = "unknown"
         pb = playbooks.setdefault(name, {
             "name": name,
             "route": routes.get(name, "unregistered"),

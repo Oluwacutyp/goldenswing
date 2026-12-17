@@ -210,10 +210,13 @@ def run_trades(df, trades, timeout=96):
                 or _finite_pos(stop) is None:
             continue
         i = int(i)
-        key = (i, _exact_dir(d), float(stop))
-        if key in seen_t:
+        # Jitter within a tick is the same setup respelled
+        # (census8c), not a second independent trade.
+        if any(si == i and sd == _exact_dir(d)
+               and abs(ss - float(stop)) <= 0.05
+               for si, sd, ss in seen_t):
             continue
-        seen_t.add(key)
+        seen_t.add((i, _exact_dir(d), float(stop)))
         clean.append((i, _exact_dir(d), float(stop), tag))
     trades = sorted(clean)
     rs, times, busy_until = [], [], -1
@@ -518,10 +521,10 @@ def candle_marginal(m15, triggers):
                 or atr[i] <= 0 or _finite_pos(c[i]) is None \
                 or (c[i] - stop) * d <= 0:
             continue
-        _key = (i, d, stop)
-        if _key in _seen_trig:
+        if any(si == i and sd == d and abs(ss - stop) <= 0.05
+               for si, sd, ss in _seen_trig):
             continue
-        _seen_trig.add(_key)
+        _seen_trig.add((i, d, stop))
         trig_only_all.append((i, d, stop, t.kind))
         # sequence: pattern completes while setup valid — dies on
         # close beyond stop or move already paid 1R from trigger close

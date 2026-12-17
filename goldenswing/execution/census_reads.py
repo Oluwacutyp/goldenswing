@@ -65,7 +65,7 @@ from __future__ import annotations
 
 import math
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 
 #: Census read names that vote in the judgment.  Empty since the
@@ -191,10 +191,17 @@ _CONFUSABLES = str.maketrans({
 
 
 def _canon_key(key: str) -> str:
-    stripped = "".join(
-        ch for ch in key
-        if ch not in "\u200b\u200c\u200d\ufeff\u00ad")
-    return stripped.strip().casefold().translate(_CONFUSABLES)
+    # Folded past respelling (census8b): fullwidth (NFKC),
+    # combining/format dress and homoglyphs collapse, so a
+    # respelled twin key cannot claim a second identity
+    # beside the real slot.
+    folded = unicodedata.normalize("NFKD", key) \
+        .translate(_CONFUSABLES)
+    folded = "".join(
+        ch for ch in folded
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me")
+        and ch not in "\u034f\u115f\u1160\uffa0")
+    return folded.strip().casefold()
 
 
 def _plain_dict(v, known_keys) -> bool:
@@ -258,17 +265,23 @@ def _parse_ts(v):
     naive row inside an aware snapshot (or the reverse) is
     a stamp from a different clock, never comparable."""
     if type(v) is not str or not v or len(v) > 64 \
-            or ":" not in v:
+            or ":" not in v or not v.isascii():
         return None
     try:
         out = datetime.fromisoformat(v.replace("Z", "+00:00"))
     except ValueError:
         return None
-    if not 2000 <= out.year <= 2100:
+    if out.year < 2000:
         return None
     aware = out.tzinfo is not None
     if aware:
         out = out.astimezone(timezone.utc).replace(tzinfo=None)
+    # No future bar (census8b): a 2099 stamp recorded a
+    # census that has not happened; +2d covers broker
+    # server-clock lead over UTC.
+    if out > datetime.now(timezone.utc).replace(tzinfo=None) \
+            + timedelta(days=2):
+        return None
     return out, aware
 
 
@@ -284,6 +297,37 @@ def _row_ts_ok(v, bar_ts) -> bool:
         and parsed[0] <= bar_ts[0]
 
 
+def _stored_rows(v):
+    """Exact list/tuple rows, snapshotted once (census8b):
+    a list subclass claiming __len__ 0 while iterating
+    duplicate/forged rows validated one set and
+    identity-checked another — junk container, no rows."""
+    if type(v) in (list, tuple):
+        return list(v)
+    return None
+
+
+_TF_SECONDS = {"M1": 60, "M5": 300, "M15": 900, "M30": 1800,
+               "H1": 3600, "H4": 14400, "D1": 86400,
+               "W1": 604800, "MN1": 2678400}
+
+
+def _age_ok(v, bar_ts, frame, bars) -> bool:
+    """Row stamp age against the census bar: a taxonomy hit
+    9 bars ago stamped in 2020, or a block freshest from
+    years back, is forged freshness (census8b).  Generous
+    (3x bar spacing + 2d weekend slack); unknown frame
+    cannot judge age."""
+    if v is None or not _row_ts_ok(v, bar_ts):
+        return v is None
+    tf_s = _TF_SECONDS.get(frame)
+    if tf_s is None:
+        return True
+    age = (bar_ts[0] - _parse_ts(v)[0]).total_seconds()
+    return age <= max(bars * tf_s * 3 + 172800,
+                      400 * 86400)
+
+
 def _price(v):
     f = _num(v)
     return f if f is not None and f > 0 else None
@@ -297,7 +341,7 @@ def _ratio_ok(hi, lo) -> bool:
         and hi >= lo and hi <= 10.0 * lo
 
 
-def _chart_row_ok(row, bar_ts) -> bool:
+def _chart_row_ok(row, bar_ts, frame=None) -> bool:
     if not _plain_dict(row, _ROW_KEYS):
         return False
     kind = dict.get(row, "kind")
@@ -318,10 +362,11 @@ def _chart_row_ok(row, bar_ts) -> bool:
     present = [f for f in levels if f is not None]
     if present and not _ratio_ok(max(present), min(present)):
         return False
-    return _row_ts_ok(dict.get(row, "formed_bar_ts"), bar_ts)
+    return _age_ok(dict.get(row, "formed_bar_ts"),
+                   bar_ts, frame, 200)
 
 
-def _block_row_ok(key, row, bar_ts) -> bool:
+def _block_row_ok(key, row, bar_ts, frame=None) -> bool:
     if not _plain_dict(row, _ROW_KEYS):
         return False
     kind = dict.get(row, "kind")
@@ -340,7 +385,8 @@ def _block_row_ok(key, row, bar_ts) -> bool:
         level = _price(level)
         if level is None or not bottom <= level <= top:
             return False
-    return _row_ts_ok(dict.get(row, "bar_ts"), bar_ts)
+    return _age_ok(dict.get(row, "bar_ts"), bar_ts,
+                   frame, 90)
 
 
 def _peer_ok(peer, *, available) -> bool:
@@ -365,7 +411,7 @@ def _peer_ok(peer, *, available) -> bool:
                      and _num(ratio) > 0)))
 
 
-def _section_ok(key, sec, bar_ts) -> bool:
+def _section_ok(key, sec, bar_ts, frame=None) -> bool:
     """Content shape of one family section (census5a/6a): a
     bare {"status": "recorded"} claimed a family was read when
     nothing was — and so did bare/forged ROWS inside a sound
@@ -379,24 +425,33 @@ def _section_ok(key, sec, bar_ts) -> bool:
     if status == "unavailable":
         if _clean_str(dict.get(sec, "reason"), cap=500) is None:
             return False
-        # An unavailable section carrying a forged available
-        # peer / live score is claiming a read it disowns.
-        silver = dict.get(sec, "silver")
-        if silver is not None and not _peer_ok(
-                silver, available=False):
+        # An unavailable section carrying a recorded payload
+        # (active rows, a count, an available peer) is
+        # claiming a read it disowns (census8b).  RS is the
+        # one producer shape that carries its peers/score
+        # fields while unavailable — both peers unavailable.
+        if key != "relative_strength":
+            return set(sec) <= {"status", "reason"}
+        if not set(sec) <= {"status", "reason", "frame",
+                            "dollar", "silver", "score"} \
+                or dict.get(sec, "score") is not None \
+                or dict.get(sec, "frame") not in (None, "H1"):
             return False
-        return dict.get(sec, "score") is None
+        return all(
+            dict.get(sec, peer) is None or _peer_ok(
+                dict.get(sec, peer), available=False)
+            for peer in ("dollar", "silver"))
     if status != "recorded":
         return False
     if key == "chart_patterns":
-        active = dict.get(sec, "active")
+        active = _stored_rows(dict.get(sec, "active"))
         event = dict.get(sec, "event")
-        if type(active) not in (list, tuple) \
+        if active is None \
                 or len(active) > 128 \
-                or not all(_chart_row_ok(r, bar_ts)
+                or not all(_chart_row_ok(r, bar_ts, frame)
                            for r in active) \
                 or (event is not None
-                    and not _chart_row_ok(event, bar_ts)):
+                    and not _chart_row_ok(event, bar_ts, frame)):
             return False
         # Identity is kind/direction/status/formed bar; the
         # older card shape carries no formed stamp, so its
@@ -415,8 +470,14 @@ def _section_ok(key, sec, bar_ts) -> bool:
         lo = _price(dict.get(sec, "range_low"))
         zone = dict.get(sec, "zone")
         allowed = _exact_int(dict.get(sec, "allowed_direction"))
+        # EQ is the range midpoint by definition
+        # (live/patterns.premium_discount, census8b): an
+        # eq at the range high claiming discount/long is
+        # forged geometry.
         if not _ratio_ok(hi, lo) or eq is None \
                 or not lo <= eq <= hi \
+                or abs(eq - (hi + lo) / 2.0) \
+                > max(0.02 * (hi - lo), 1e-9) \
                 or type(zone) is not str \
                 or (zone, allowed) not in (("premium", -1),
                                            ("discount", 1)):
@@ -447,11 +508,15 @@ def _section_ok(key, sec, bar_ts) -> bool:
         return detail is None or _clean_str(detail) is not None
     if key in ("breaker_blocks", "mitigation_blocks"):
         count = _exact_int(dict.get(sec, "count"))
-        freshest = dict.get(sec, "freshest")
+        freshest = _stored_rows(dict.get(sec, "freshest"))
+        # Count must carry rows (census8b): count=1000 with
+        # an empty freshest claimed blocks no row evidences
+        # (older cards ship fewer than min(3, n) rows).
         if count is None or not 0 <= count <= 1000 \
-                or type(freshest) not in (list, tuple) \
+                or freshest is None \
                 or len(freshest) > min(count, 3) \
-                or not all(_block_row_ok(key, r, bar_ts)
+                or (count > 0 and not freshest) \
+                or not all(_block_row_ok(key, r, bar_ts, frame)
                            for r in freshest):
             return False
         identities = [
@@ -482,11 +547,11 @@ def _section_ok(key, sec, bar_ts) -> bool:
             and (trend is None or score == float(trend))
     if key == "candles":
         engulfing = dict.get(sec, "engulfing")
-        taxonomy = dict.get(sec, "taxonomy")
+        taxonomy = _stored_rows(dict.get(sec, "taxonomy"))
         if not _plain_dict(engulfing, _ROW_KEYS) \
                 or _exact_int(dict.get(engulfing, "direction")) \
                 not in (-1, 0, 1) \
-                or type(taxonomy) not in (list, tuple) \
+                or taxonomy is None \
                 or len(taxonomy) > 128:
             return False
         for field in ("checked", "detector"):
@@ -509,8 +574,9 @@ def _section_ok(key, sec, bar_ts) -> bool:
                     or (bar_index is not None
                         and (_exact_int(bar_index) is None
                              or _exact_int(bar_index) < 0)) \
-                    or not _row_ts_ok(dict.get(row, "bar_ts"),
-                                      bar_ts):
+                    or not _age_ok(dict.get(row, "bar_ts"),
+                                   bar_ts, frame,
+                                   bars_ago + 2):
                 return False
             # Freshness identity (census7b): bars_ago 0 IS
             # the census bar; a stale stamp claiming fresh
@@ -594,7 +660,9 @@ def _census_reads(census) -> tuple[list, dict]:
                        and type(dict.get(sec, "status")) is str
                        and dict.get(sec, "status") == "recorded"
                        for _key, sec in sections) \
-            or any(not _section_ok(key, sec, bar_ts)
+            or any(not _section_ok(
+                       key, sec, bar_ts,
+                       dict.get(census, "frame"))
                    for key, sec in sections):
         return [], {
             "status": "not_recorded",
