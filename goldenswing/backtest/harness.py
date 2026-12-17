@@ -43,6 +43,38 @@ HORIZON = 72          # bars (~3 days of H1)
 COST_PER_OZ = 0.45    # round trip, dollars per ounce
 RISK_PCT = 0.01       # 1% of equity per trade
 
+# Round9 slice-A bounds (simulation core): geometry lives in the
+# same price band the bars are judged in, an epsilon cost/ATR is
+# corrupt quote precision (the geo6 ladder doctrine, now every
+# arm), and horizon / R-multiples are bounded so the trail math
+# cannot overflow into an infinite level.
+_PRICE_LO, _PRICE_HI = 1e-7, 1e7
+_MIN_COST = 1e-4
+_MAX_HORIZON = 1_000_000
+_MAX_R_MULT = 1e6
+_MAX_TARGETS = 64
+_MAX_GAP_RATIO = 10.0
+_SECRET_RE = re.compile(
+    r"(?i)(sk-[A-Za-z0-9_-]{16,}|bearer\s+[A-Za-z0-9._-]{16,}"
+    r"|(api[_-]?key|password|passwd|secret|token)\s*[:=]\s*\S+"
+    r"|[A-Za-z0-9+/=_-]{48,})")
+_KIND_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,128}$")
+
+
+def _cost_ok(cost: float) -> bool:
+    """Declared zero, or a measurable cost: 0 < cost < 1e-4 is
+    epsilon precision deleting friction, refused by the ladder
+    arm since geo6 and by every arm now (bt9a)."""
+    return cost == 0.0 or cost >= _MIN_COST
+
+
+def _price_band(v: float | None) -> float | None:
+    return v if v is not None and _PRICE_LO <= v <= _PRICE_HI else None
+
+
+def _secret_shaped(text: str) -> bool:
+    return bool(_SECRET_RE.search(text))
+
 
 # ------------------------------------------------- degenerate-input seam
 # Backtest-core audit: corrupt input reads ABSENT, never as evidence.
@@ -187,7 +219,7 @@ def _write_report_file(path: Path, text: str) -> None:
             os.close(fd)
 
 
-def _plain_context(x, _seen=frozenset(), _depth=0):
+def _plain_context(x, _seen=frozenset(), _depth=0, _budget=None):
     """Plain unaliased copy of a signal's declared live_context.
 
     The coil/impulse facts the ladder TP geometry was measured
@@ -200,6 +232,13 @@ def _plain_context(x, _seen=frozenset(), _depth=0):
     evidence."""
     if _depth > 32:
         return _CONTEXT_DROP  # deep nesting: absent, never a crash
+    # Breadth budget (bt9a): a 100k-item context rode the outcome
+    # snapshot whole; facts beyond the budget read absent.
+    if _budget is None:
+        _budget = [512]
+    if _budget[0] <= 0:
+        return _CONTEXT_DROP
+    _budget[0] -= 1
     if isinstance(x, dict):
         if id(x) in _seen:
             return {}
@@ -207,9 +246,10 @@ def _plain_context(x, _seen=frozenset(), _depth=0):
         out = {}
         for k in dict.__iter__(x):
             key = _plain_str(k)
-            if key is None:
+            if key is None or len(key) > 128 or _secret_shaped(key):
                 continue
-            val = _plain_context(dict.__getitem__(x, k), seen, _depth + 1)
+            val = _plain_context(dict.__getitem__(x, k), seen,
+                                 _depth + 1, _budget)
             if val is not _CONTEXT_DROP:
                 out[key] = val
         return out
@@ -218,11 +258,15 @@ def _plain_context(x, _seen=frozenset(), _depth=0):
         if id(x) in _seen:
             return [] if isinstance(x, list) else ()
         seen = _seen | {id(x)}
-        vals = [_plain_context(v, seen, _depth + 1) for v in items]
+        vals = [_plain_context(v, seen, _depth + 1, _budget)
+                for v in items]
         vals = [v for v in vals if v is not _CONTEXT_DROP]
         return vals if isinstance(x, list) else tuple(vals)
     if isinstance(x, str):
-        return str.__str__(x)
+        text = str.__str__(x)
+        if len(text) > 512 or _secret_shaped(text):
+            return _CONTEXT_DROP
+        return text
     if isinstance(x, bool) or x is None:
         return x
     if isinstance(x, (int, np.integer)):
@@ -270,11 +314,11 @@ def _targets(sig, entry: float | None = None,
     if raw is None:
         return []
     items = _plain_items(raw)
-    if items is None:
-        return None
+    if items is None or len(items) > _MAX_TARGETS:
+        return None  # a target flood is not a pool map (bt9a)
     out = []
     for p in items:
-        v = _pos(p)
+        v = _price_band(_pos(p))
         if v is None or (entry is not None and d is not None
                          and (v - entry) * d <= 0):
             return None
@@ -300,7 +344,11 @@ def _atr_measured(sig, coeff: float):
     if coeff == 0:
         return 0.0, None  # buffer disabled: ATR never read
     atr = _fin(getattr(sig, "atr", None))
-    if atr is None or atr < 0:
+    # Epsilon ATR (bt9a) silently deleted the buffer exactly as
+    # epsilon spread deleted friction; absurd ATR is outside the
+    # price band the bars live in.  Zero stays honest.
+    if atr is None or atr < 0 or atr > _PRICE_HI \
+            or 0.0 < atr < _MIN_COST:
         return None, atr
     return coeff * atr, atr
 
@@ -350,11 +398,39 @@ def _frame_arrays(df):
     elif type(df.index) is pd.RangeIndex:
         if df.index.step <= 0:
             return None
-    elif type(df.index) is pd.Index and df.index.dtype == object:
-        import datetime as _dt
-        if any(type(v) in (pd.Timestamp, _dt.datetime, _dt.date)
-               for v in df.index):
+    elif type(df.index) is pd.Index:
+        # Any other claimed order must itself be chronological
+        # (bt9a): reversed/duplicated/NaN numeric labels, bool
+        # labels and reversed date strings all simulated as if
+        # row order were time.  A monotonic offset index left by
+        # iloc slicing stays honest; plain text labels carry no
+        # clock claim unless they spell dates.
+        kind = df.index.dtype.kind
+        if kind in "iuf":
+            try:
+                vals = np.asarray(df.index, dtype=float)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if not np.isfinite(vals).all() \
+                    or not df.index.is_monotonic_increasing \
+                    or df.index.has_duplicates:
+                return None
+        elif df.index.dtype == object:
+            import datetime as _dt
+            for v in df.index:
+                if type(v) in (pd.Timestamp, _dt.datetime, _dt.date):
+                    return None
+                if v is not None and type(v) is not str:
+                    return None
+                if type(v) is str and re.match(
+                        r"^\d{4}-\d{2}-\d{2}", v):
+                    return None
+        else:
             return None
+    else:
+        # Timedelta/Period/Categorical/Multi/Interval indexes are
+        # claimed orders the positional walk cannot honour.
+        return None
     cols = ("open", "high", "low", "close")
     plain_cols = [_plain_str(c) for c in df.columns]
     vocab = [_vocab_key(c) if c is not None else None
@@ -395,7 +471,10 @@ def _frame_arrays(df):
              & (o <= 1e7) & (h <= 1e7) & (l <= 1e7)
              & (cl <= 1e7)
              & (h >= np.maximum(o, cl))
-             & (l <= np.minimum(o, cl)))
+             & (l <= np.minimum(o, cl))
+             # A 10000x within-bar range is a corrupt/
+             # redenominated tape, not a fill (bt9a).
+             & (h <= l * _MAX_GAP_RATIO))
     if type(df.index) is pd.DatetimeIndex and len(df):
         # Future bars are not history (bt8a): a bar whose open is
         # still ahead cannot fill, stop or time out a trade.
@@ -429,9 +508,10 @@ def _signal_head(df, sig, horizon, arrs=None, index=None):
     t = _int_ok(getattr(sig, "index", None))
     hz = _int_ok(horizon)
     d = getattr(sig, "direction", None)
-    inv = _pos(getattr(sig, "invalidation", None))
+    inv = _price_band(_pos(getattr(sig, "invalidation", None)))
     n = len(arrs[0])
-    if t is None or hz is None or hz < 1 or not _dir_ok(d) \
+    if t is None or hz is None or hz < 1 or hz > _MAX_HORIZON \
+            or not _dir_ok(d) \
             or inv is None or not (0 <= t < n - 1):
         return None
     open_, _h, _l, _c, valid = arrs
@@ -439,9 +519,10 @@ def _signal_head(df, sig, horizon, arrs=None, index=None):
         return None  # corrupt signal/entry bar: no signal, no fill
     entry = float(open_[t + 1])
     last = min(t + hz, n - 1)
-    if not _clock_ok(index, sig, t, last):
+    ok, stamp, gap_ok = _clock_ok(index, sig, t, last)
+    if not ok:
         return None
-    return arrs, t, _int_ok(d), entry, inv, last
+    return arrs, t, _int_ok(d), entry, inv, last, stamp, gap_ok
 
 
 def _risk_ok(risk: float, entry: float) -> bool:
@@ -461,70 +542,112 @@ def _friction_ok(cost: float, risk: float) -> bool:
     return cost <= MAX_COST_R * risk
 
 
-def _clock_ok(idx, sig, t: int, last: int) -> bool:
-    """Signal stamp + bar spacing against the frame clock.
+def _clock_ok(idx, sig, t: int, last: int):
+    """(ok, judged_stamp, gap_ok) against the frame clock.
 
     Only when the frame carries a DatetimeIndex: a signal timestamp
     that is present must BE bar t's stamp (a 2030 stamp on a 2026
-    frame, or a stamp for another bar, is a different signal), and
-    consecutive bars inside the walk may not jump more than a long
-    weekend (4 days: Fri close -> Mon/Tue open on H1, holiday
-    weekends included) — a 6-week hole read as adjacent bars
-    fabricated next-bar entry and hold time.  Positional frames
+    frame, or a stamp for another bar, is a different signal).
+    Consecutive bars may not jump more than a long weekend
+    (4 days) — but only bars the walk actually crosses are judged
+    (bt9a): a hole after the exit voiding a determined trade is
+    future selection, so ``gap_ok[k]`` is checked per walked bar,
+    never pre-judged to the horizon.  The stamp returned is the
+    one judged, pinned into the outcome so a flipping timestamp
+    getter cannot rewrite it after the walk.  Positional frames
     and unstamped signals carry no clock claim."""
+    gap_ok = np.ones(last + 1, dtype=bool)
     stamp = getattr(sig, "timestamp", None)
     if stamp is not None:
         # An unproven tzinfo claiming UTC while shifting is a
         # forged stamp on any frame, positional included (bt8a).
         tz = getattr(stamp, "tzinfo", None)
         if tz is not None and not plain_tz(tz):
-            return False
-    if type(idx) is not pd.DatetimeIndex:
-        return True
+            return False, None, gap_ok
+    judged = None
     if stamp is not None:
-        if isinstance(stamp, str):
-            stamp = _plain_str(stamp)
-        try:
-            ts = pd.Timestamp(stamp)
-        except (ValueError, TypeError, OverflowError):
-            return False
-        if isinstance(stamp, (bool, int, float)) or pd.isna(ts):
-            return False
+        import datetime as _dt
+        raw = _plain_str(stamp) if isinstance(stamp, str) else stamp
+        # ASCII spelling only (bt9a): a fullwidth-digit stamp
+        # parsed as the bar's clock while spelling another one.
+        if isinstance(raw, str) and not raw.isascii():
+            if type(idx) is pd.DatetimeIndex:
+                return False, None, gap_ok
+            raw = None
+        if raw is not None and type(raw) in (
+                str, _dt.datetime, _dt.date, pd.Timestamp,
+                np.datetime64):
+            try:
+                ts = pd.Timestamp(raw)
+            except (ValueError, TypeError, OverflowError):
+                ts = None
+            if ts is not None and not pd.isna(ts):
+                judged = ts
+        if type(idx) is pd.DatetimeIndex and judged is None:
+            return False, None, gap_ok
+    if type(idx) is not pd.DatetimeIndex:
+        return True, judged, gap_ok
+    if judged is not None:
         bar = idx[t]
+        ts = judged
         if ts.tzinfo is None and bar.tzinfo is not None:
             ts = ts.tz_localize("UTC")
         elif ts.tzinfo is not None and bar.tzinfo is None:
             ts = ts.tz_convert("UTC").tz_localize(None)
         if ts != bar:
-            return False
+            return False, None, gap_ok
+        judged = ts
     if last > t:
         gaps = idx[t + 1:last + 1] - idx[t:last]
-        if len(gaps) and gaps.max() > pd.Timedelta(days=4):
-            return False
-    return True
+        gap_ok[t + 1:last + 1] = np.asarray(
+            gaps <= pd.Timedelta(days=4))
+    return True, judged, gap_ok
 
 
-def _snapshot_signal(sig, t, d, inv, targets, atr=None):
+def _walk_bar_ok(open_, close, gap_ok, k: int) -> bool:
+    """Bar k may fill/stop/time-out the trade: no clock hole
+    crossed into it, and its open is not a discontinuity from
+    the previous close (bt9a: 100 -> 1e6 minted 99989R)."""
+    if not gap_ok[k]:
+        return False
+    prev = float(close[k - 1])
+    ratio = float(open_[k]) / prev if prev > 0 else 0.0
+    return 1.0 / _MAX_GAP_RATIO <= ratio <= _MAX_GAP_RATIO
+
+
+_STAMP_UNSET = object()
+
+
+def _snapshot_signal(sig, t, d, inv, targets, atr=None,
+                     stamp=_STAMP_UNSET):
     """Plain copy of the signal facts the trade was measured on.
 
     The outcome must not alias the caller's signal: mutating
     sig.score/index/targets after simulation rewrote book metrics
-    (bt6a).  Fields are the plain values actually read."""
+    (bt6a).  Fields are the plain values actually read; the stamp
+    is the one the clock judged when the simulator passes it
+    (bt9a flipping-getter pin)."""
     score = _fin(getattr(sig, "score", None))
     kind = _plain_str(getattr(sig, "kind", None)) or ""
+    if not _KIND_RE.match(kind) or _secret_shaped(kind):
+        kind = ""  # respelled/secret/overlong vocabulary: absent
     # The ATR the stop buffer was measured on, when the caller
     # already read it: a flipping atr property must not rewrite
     # the outcome's declared geometry after the walk (bt8a).
     atr = _fin(atr) if atr is not None \
         else _fin(getattr(sig, "atr", None))
-    entry_ref = _fin(getattr(sig, "entry_ref", None))
-    broker = _fin(getattr(sig, "broker_stop", None))
-    factors = _plain_items(getattr(sig, "factors", None)) or []
+    entry_ref = _price_band(_fin(getattr(sig, "entry_ref", None)))
+    broker = _price_band(_fin(getattr(sig, "broker_stop", None)))
+    factors = (_plain_items(getattr(sig, "factors", None)) or [])[:64]
     zone = _plain_items(getattr(sig, "entry_zone", None)) or []
-    zone_f = tuple(v for v in (_pos(z) for z in zone) if v)
-    stamp = getattr(sig, "timestamp", None)
+    zone_f = tuple(v for v in (_price_band(_pos(z)) for z in zone) if v)
+    if stamp is _STAMP_UNSET:
+        stamp = getattr(sig, "timestamp", None)
     if isinstance(stamp, str):
         stamp = _plain_str(stamp)
+        if stamp is not None and (not stamp.isascii()
+                                  or _secret_shaped(stamp)):
+            stamp = None
     elif stamp is not None:
         # Plain stamp only: an evil-tz object must not ride the
         # outcome into the book as its clock (bt8a).
@@ -542,7 +665,8 @@ def _snapshot_signal(sig, t, d, inv, targets, atr=None):
     return GoldenSignal(
         index=t, timestamp=stamp, direction=d,
         score=score if score is not None else 0.0, kind=kind,
-        factors=[f for f in (_plain_str(x) for x in factors) if f],
+        factors=[f for f in (_plain_str(x) for x in factors)
+                 if f and len(f) <= 256 and not _secret_shaped(f)],
         entry_zone=zone_f if len(zone_f) == 2 else (0.0, 0.0),
         entry_ref=entry_ref if entry_ref is not None else 0.0,
         invalidation=inv,
@@ -584,10 +708,12 @@ def simulate_signal(df: pd.DataFrame, sig: GoldenSignal,
     hz = _int_ok(horizon)
     head = _signal_head(df, sig, hz, snap[0], snap[1]) \
         if snap is not None and hz is not None else None
-    if head is None or cost_f is None or cost_f < 0:
+    if head is None or cost_f is None or cost_f < 0 \
+            or not _cost_ok(cost_f):
         return None
     horizon = hz
-    (open_, high, low, close, valid), t, d, entry, stop, last = head
+    (open_, high, low, close, valid), t, d, entry, stop, last, \
+        stamp, gap_ok = head
     risk = (entry - stop) * d
     if not _risk_ok(risk, entry) or not _friction_ok(cost_f, risk):
         return None  # gapped through the stop / friction eats risk
@@ -608,8 +734,8 @@ def simulate_signal(df: pd.DataFrame, sig: GoldenSignal,
 
     exit_price, exit_idx, reason = float(close[last]), last, "timeout"
     for k in range(t + 1, last + 1):
-        if not valid[k]:
-            return None  # corrupt bar in the walk: outcome unmeasured
+        if not valid[k] or not _walk_bar_ok(open_, close, gap_ok, k):
+            return None  # corrupt/hole/discontinuity bar: unmeasured
         if d == 1:
             if low[k] <= stop:
                 exit_price = stop if open_[k] > stop else open_[k]
@@ -635,9 +761,10 @@ def simulate_signal(df: pd.DataFrame, sig: GoldenSignal,
         exit_price, exit_idx, reason = float(close[last]), last, "timeout"
 
     r_net = d * (exit_price - entry) / risk - cost_f / risk
-    if not math.isfinite(r_net):
+    if not math.isfinite(r_net) or abs(r_net) > _MAX_R_MULT:
         return None
-    return Outcome(signal=_snapshot_signal(sig, t, d, stop, targets),
+    return Outcome(signal=_snapshot_signal(sig, t, d, stop, targets,
+                                           stamp=stamp),
                    entry_index=t + 1, exit_index=exit_idx,
                    exit_reason=reason, r_net=float(r_net),
                    hold_bars=exit_idx - t)
@@ -696,23 +823,30 @@ class ExitConfig:
         # so the sanitize lives at construction; the simulators
         # re-validate at use because fields are mutated in the wild
         # (session_range sets exits.cost after construction).
+        # Bounded ranges (bt9a): horizon/R-multiples at 1e308
+        # overflowed the trail level to inf; epsilon cost deleted
+        # friction.  Out-of-bound reads as the standing default.
         hz = _int_ok(self.horizon)
-        self.horizon = hz if hz is not None and hz >= 1 else HORIZON
+        self.horizon = hz if hz is not None \
+            and 1 <= hz <= _MAX_HORIZON else HORIZON
         cost = _fin(self.cost)
-        self.cost = cost if cost is not None and cost >= 0 else COST_PER_OZ
+        self.cost = cost if cost is not None and cost >= 0 \
+            and _cost_ok(cost) else COST_PER_OZ
         buf = _fin(self.stop_buffer_atr)
-        self.stop_buffer_atr = max(0.0, buf) if buf is not None else 0.25
+        self.stop_buffer_atr = max(0.0, buf) if buf is not None \
+            and buf <= _MAX_R_MULT else 0.25
         frac = _fin(self.partial_frac)
         self.partial_frac = min(1.0, max(0.0, frac)) \
             if frac is not None else 0.5
         pmr = _fin(self.partial_min_r)
-        self.partial_min_r = max(0.0, pmr) if pmr is not None else 1.0
+        self.partial_min_r = max(0.0, pmr) if pmr is not None \
+            and pmr <= _MAX_R_MULT else 1.0
         trig = _fin(self.trail_trigger_r)
         self.trail_trigger_r = trig \
-            if trig is not None and trig >= 0 else 1.5
+            if trig is not None and 0.0 <= trig <= _MAX_R_MULT else 1.5
         dist = _fin(self.trail_dist_r)
         self.trail_dist_r = dist \
-            if dist is not None and dist >= 0 else 1.0
+            if dist is not None and 0.0 <= dist <= _MAX_R_MULT else 1.0
         self.nina_ladder = self.nina_ladder is True
 
     def usable(self) -> bool:
@@ -721,13 +855,13 @@ class ExitConfig:
         cost, buf = _fin(self.cost), _fin(self.stop_buffer_atr)
         frac, pmr = _fin(self.partial_frac), _fin(self.partial_min_r)
         trig, dist = _fin(self.trail_trigger_r), _fin(self.trail_dist_r)
-        return (hz is not None and hz >= 1
-                and cost is not None and cost >= 0
-                and buf is not None and buf >= 0
+        return (hz is not None and 1 <= hz <= _MAX_HORIZON
+                and cost is not None and cost >= 0 and _cost_ok(cost)
+                and buf is not None and 0.0 <= buf <= _MAX_R_MULT
                 and frac is not None and 0.0 <= frac <= 1.0
-                and pmr is not None and pmr >= 0
-                and trig is not None and trig >= 0
-                and dist is not None and dist >= 0
+                and pmr is not None and 0.0 <= pmr <= _MAX_R_MULT
+                and trig is not None and 0.0 <= trig <= _MAX_R_MULT
+                and dist is not None and 0.0 <= dist <= _MAX_R_MULT
                 and isinstance(self.nina_ladder, bool))
 
 
@@ -750,12 +884,13 @@ def _exits_plain(exits) -> ExitConfig | None:
     trig = _fin(getattr(exits, "trail_trigger_r", None))
     dist = _fin(getattr(exits, "trail_dist_r", None))
     ladder = getattr(exits, "nina_ladder", None)
-    if hz is None or hz < 1 or cost is None or cost < 0 \
-            or buf is None or buf < 0 \
+    if hz is None or not 1 <= hz <= _MAX_HORIZON \
+            or cost is None or cost < 0 or not _cost_ok(cost) \
+            or buf is None or not 0.0 <= buf <= _MAX_R_MULT \
             or frac is None or not 0.0 <= frac <= 1.0 \
-            or pmr is None or pmr < 0 \
-            or trig is None or trig < 0 \
-            or dist is None or dist < 0 \
+            or pmr is None or not 0.0 <= pmr <= _MAX_R_MULT \
+            or trig is None or not 0.0 <= trig <= _MAX_R_MULT \
+            or dist is None or not 0.0 <= dist <= _MAX_R_MULT \
             or not isinstance(ladder, bool):
         return None
     return ExitConfig(horizon=hz, cost=cost, stop_buffer_atr=buf,
@@ -798,7 +933,8 @@ def _simulate_signal_v2_ladder(df: pd.DataFrame, sig: GoldenSignal,
     head = _signal_head(df, sig, exits.horizon, arrs, index)
     if head is None:
         return None
-    (open_, high, low, close, valid), t, d, entry, inv, last = head
+    (open_, high, low, close, valid), t, d, entry, inv, last, \
+        stamp, gap_ok = head
     buffer, atr = _atr_measured(sig, exits.stop_buffer_atr)
     if buffer is None:
         return None  # corrupt ATR: no silent zero buffer
@@ -859,8 +995,8 @@ def _simulate_signal_v2_ladder(df: pd.DataFrame, sig: GoldenSignal,
     exit_price, exit_idx, reason = float(close[last]), last, "timeout"
 
     for k in range(t + 1, last + 1):
-        if not valid[k]:
-            return None  # corrupt bar in the walk: outcome unmeasured
+        if not valid[k] or not _walk_bar_ok(open_, close, gap_ok, k):
+            return None  # corrupt/hole/discontinuity bar: unmeasured
         # did price cross the raw invalidation this bar? (fact, recorded
         # regardless of what the buffered stop does with it)
         if (d == 1 and low[k] < inv) or (d == -1 and high[k] > inv):
@@ -923,10 +1059,11 @@ def _simulate_signal_v2_ladder(df: pd.DataFrame, sig: GoldenSignal,
         + (frac2 if tp2_done else 0.0)
     r_net = r_banked + rest_frac * d * (exit_price - entry) / risk \
         - exits.cost * (1.0 + 0.5 * banked_frac) / risk
-    if not math.isfinite(r_net):
+    if not math.isfinite(r_net) or abs(r_net) > _MAX_R_MULT:
         return None
     return Outcome(
-        signal=_snapshot_signal(sig, t, d, inv, targets, atr=atr),
+        signal=_snapshot_signal(sig, t, d, inv, targets, atr=atr,
+                                stamp=stamp),
                    entry_index=t + 1, exit_index=exit_idx,
                    exit_reason=reason, r_net=float(r_net),
                    hold_bars=exit_idx - t, partial_taken=tp1_done,
@@ -947,7 +1084,8 @@ def simulate_signal_v2(df: pd.DataFrame, sig: GoldenSignal,
     head = _signal_head(df, sig, exits.horizon, arrs, index)
     if head is None:
         return None
-    (open_, high, low, close, valid), t, d, entry, inv, last = head
+    (open_, high, low, close, valid), t, d, entry, inv, last, \
+        stamp, gap_ok = head
     buffer, atr = _atr_measured(sig, exits.stop_buffer_atr)
     if buffer is None:
         return None  # corrupt ATR: no silent zero buffer
@@ -978,8 +1116,8 @@ def simulate_signal_v2(df: pd.DataFrame, sig: GoldenSignal,
     exit_price, exit_idx, reason = float(close[last]), last, "timeout"
 
     for k in range(t + 1, last + 1):
-        if not valid[k]:
-            return None  # corrupt bar in the walk: outcome unmeasured
+        if not valid[k] or not _walk_bar_ok(open_, close, gap_ok, k):
+            return None  # corrupt/hole/discontinuity bar: unmeasured
         # did price cross the raw invalidation this bar? (fact, recorded
         # regardless of what the buffered stop does with it)
         if (d == 1 and low[k] < inv) or (d == -1 and high[k] > inv):
@@ -1034,10 +1172,11 @@ def simulate_signal_v2(df: pd.DataFrame, sig: GoldenSignal,
     banked_frac = exits.partial_frac if partial_done else 0.0
     r_net = r_banked + rest_frac * d * (exit_price - entry) / risk \
         - exits.cost * (1.0 + 0.5 * banked_frac) / risk
-    if not math.isfinite(r_net):
+    if not math.isfinite(r_net) or abs(r_net) > _MAX_R_MULT:
         return None
     return Outcome(
-        signal=_snapshot_signal(sig, t, d, inv, targets, atr=atr),
+        signal=_snapshot_signal(sig, t, d, inv, targets, atr=atr,
+                                stamp=stamp),
                    entry_index=t + 1, exit_index=exit_idx,
                    exit_reason=reason, r_net=float(r_net),
                    hold_bars=exit_idx - t, partial_taken=partial_done,
@@ -1466,9 +1605,19 @@ def _pf_coherent(n: int, win_rate: float, avg_r: float, pf) -> bool:
         return pf_f == 0.0 and avg_r <= 0
     # PF above/below 1 is exactly the sign of total R.
     tol = 1e-9 * max(1.0, abs(avg_r))
-    return ((pf_f > 1.0 and avg_r > tol)
+    if not ((pf_f > 1.0 and avg_r > tol)
             or (pf_f < 1.0 and avg_r < -tol)
-            or (pf_f == 1.0 and abs(avg_r) <= tol))
+            or (pf_f == 1.0 and abs(avg_r) <= tol)):
+        return False
+    if pf_f in (0.0, 1.0):
+        return pf_f == 1.0 or avg_r < 0
+    # Gross geometry (bt9b): PF a hair above 1 on a huge avg R
+    # implies gross wins beyond wins x MAX_ABS_R.
+    total = avg_r * n
+    gross_loss = abs(total) / abs(pf_f - 1.0)
+    wins_i = round(wins)
+    return pf_f * gross_loss <= wins_i * MAX_ABS_R * (1 + 1e-6) \
+        and gross_loss <= (n - wins_i) * MAX_ABS_R * (1 + 1e-6)
 
 
 def _check_book_dict(b, cap: int, hold_cap: float = MAX_HOLD_BARS) -> dict:
@@ -1493,6 +1642,20 @@ def _check_book_dict(b, cap: int, hold_cap: float = MAX_HOLD_BARS) -> dict:
         raise ValueError("backtest report book forged")
     if vals["win_rate"] == 100.0 and trades > 0 and (
             vals["return_pct"] <= 0 or vals["max_dd_pct"] != 0.0):
+        raise ValueError("backtest report book forged")
+    # Composed coherence (bt9b): Sharpe carries avg R's sign
+    # (mean/std), a non-positive avg R cannot compound to a
+    # positive return (log-concavity), PF inf means no negative
+    # trade so no drawdown, and a wiped book drew down 100%.
+    if trades > 0 and (
+            (vals["sharpe"] != 0.0 and (
+                trades < 2 or vals["avg_r"] == 0.0
+                or (vals["sharpe"] > 0) != (vals["avg_r"] > 0)))
+            or (vals["avg_r"] <= 0 and vals["return_pct"] > 0)
+            or (plain["pf"] == float("inf")
+                and vals["max_dd_pct"] != 0.0)
+            or (vals["return_pct"] == -100.0
+                and vals["max_dd_pct"] != 100.0)):
         raise ValueError("backtest report book forged")
     pf = float("inf") if plain["pf"] == float("inf") \
         else _fin(plain["pf"])
@@ -1532,7 +1695,10 @@ def _check_bands(bands, n_signals: int) -> list[dict]:
             n_signals)
         total += checked["n"]
         out.append({"lo": lo_b, "hi": hi_b, **checked})
-    if total > n_signals:
+    if total != n_signals:
+        # Bands partition every simulated signal (score >= 35
+        # into 35-101): empty bands beside 100 signals forged
+        # the discrimination table (bt9b).
         raise ValueError("backtest report bands forged")
     return out
 
@@ -1551,6 +1717,30 @@ def _check_result_common(r) -> dict:
             or not start or not end \
             or any(ord(ch) < 32 or ch == "|" for ch in start + end) \
             or not isinstance(books_raw, dict):
+        raise ValueError("backtest report result forged")
+    # Start/end are bar stamps, not free text (bt9b): a
+    # secret-shaped or markdown start printed verbatim, and
+    # years bore no relation to the stamped span.
+    try:
+        start_ts = pd.Timestamp(start)
+        end_ts = pd.Timestamp(end)
+    except (ValueError, TypeError, OverflowError):
+        raise ValueError("backtest report result forged") from None
+    if pd.isna(start_ts) or pd.isna(end_ts) or end_ts <= start_ts \
+            or not re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}([ T][0-9:.+-]+)?",
+                start) \
+            or not re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}([ T][0-9:.+-]+)?",
+                end):
+        raise ValueError("backtest report result forged")
+    span_years = (end_ts - start_ts).total_seconds() \
+        / (365.25 * 86400.0)
+    now = pd.Timestamp.now(tz="UTC")
+    end_cmp = end_ts if end_ts.tzinfo is not None \
+        else end_ts.tz_localize("UTC")
+    if not 0.5 * span_years <= years <= 2.0 * span_years \
+            or end_cmp > now + pd.Timedelta(days=1):
         raise ValueError("backtest report result forged")
     books = {}
     for k in dict.__iter__(books_raw):
@@ -1583,7 +1773,7 @@ def build_report(r: BacktestResult) -> str:
         "",
         f"**Signals simulated (shadow, score ≥ 35):** {r.n_signals}",
         "",
-        f"## Traded book @ score ≥ {r.primary_threshold:.0f}",
+        f"## Traded book @ score ≥ {r.primary_threshold:g}",
         "",
         "| Metric | Value |",
         "|---|---|",
@@ -1604,7 +1794,7 @@ def build_report(r: BacktestResult) -> str:
     for th in sorted(r.books):
         b = r.books[th]
         lines.append(
-            f"| ≥{th:.0f} | {b['trades']} | {b['win_rate']:.1f} | {b['pf']:.2f} | "
+            f"| ≥{th:g} | {b['trades']} | {b['win_rate']:.1f} | {b['pf']:.2f} | "
             f"{b['return_pct']:+.2f}% | {b['max_dd_pct']:.2f}% | {b['sharpe']:.2f} | "
             f"{b['avg_r']:+.3f} |")
     lines += [
@@ -1851,6 +2041,38 @@ def _check_result2(r) -> BacktestResult2:
             or book_slices["sweep_reversal"]["n"] \
             + book_slices["continuation"]["n"] != primary_trades:
         raise ValueError("backtest report2 slices do not sum")
+    # Weighted coherence (bt9b): slice counts partitioned while
+    # long+short avg R both claimed +10 beside a -10 all-book.
+    def _weighted(slices, whole_n, whole_avg, label):
+        if sum(x["n"] for x in slices) != whole_n or abs(
+                sum(x["n"] * x["avg_r"] for x in slices)
+                - whole_n * whole_avg) > 1e-6 * max(
+                    1.0, abs(whole_n * whole_avg)):
+            raise ValueError(f"backtest report2 {label} forged")
+    _all = shadow["all"]
+    for _label, _parts in (
+            ("direction", ("long", "short")),
+            ("kind", ("sweep_reversal", "continuation"))):
+        _weighted([shadow[k] for k in _parts],
+                  _all["n"], _all["avg_r"], _label)
+    for _whole, _parts in (
+            ("sweep_reversal", ("long_sweep", "short_sweep")),
+            ("continuation", ("long_cont", "short_cont")),
+            ("long", ("long_sweep", "long_cont")),
+            ("short", ("short_sweep", "short_cont"))):
+        _weighted([shadow[k] for k in _parts],
+                  shadow[_whole]["n"], shadow[_whole]["avg_r"],
+                  _whole)
+    if shadow["sweep_gte60"]["n"] > shadow["sweep_reversal"]["n"] \
+            or shadow["cont_gte60"]["n"] \
+            > shadow["continuation"]["n"]:
+        raise ValueError("backtest report2 gte60 slices forged")
+    _primary_book = common["books"][common["primary_threshold"]]
+    _weighted([book_slices[k] for k in ("long", "short")],
+              primary_trades, _primary_book["avg_r"], "book")
+    _weighted(
+        [book_slices[k] for k in ("sweep_reversal", "continuation")],
+        primary_trades, _primary_book["avg_r"], "book")
     mix_raw = _plain_dict(getattr(r, "exit_mix", None))
     partial = _fin(getattr(r, "partial_rate", None))
     wicked = _int_ok(getattr(r, "wicked_survivors", None))
@@ -1868,6 +2090,13 @@ def _check_result2(r) -> BacktestResult2:
     if sum(exit_mix.values()) > 100.0 + 1e-6 \
             or (primary_trades == 0
                 and (any(exit_mix.values()) or partial != 0.0)):
+        raise ValueError("backtest report2 exit behaviour forged")
+    # Exit/partial rates are counts over the traded book:
+    # 33.3% of 10 trades is not a count (bt9b).
+    if primary_trades and any(
+            abs(v * primary_trades / 100.0
+                - round(v * primary_trades / 100.0)) > 1e-6
+            for v in (*exit_mix.values(), partial)):
         raise ValueError("backtest report2 exit behaviour forged")
     lc_raw = _plain_dict(getattr(r, "long_cont", None))
     if lc_raw is None or set(lc_raw) != {
@@ -1888,8 +2117,20 @@ def _check_result2(r) -> BacktestResult2:
         "book35_all": _check_book_dict(lc_raw["book35_all"],
                                        n_signals, common["bars"]),
     }
-    if long_cont["shadow_h1"]["n"] + long_cont["shadow_h2"]["n"] \
+    if long_cont["shadow_all"]["n"] != shadow["long_cont"]["n"] \
+            or abs(long_cont["shadow_all"]["avg_r"]
+                   - shadow["long_cont"]["avg_r"]) > 1e-9 * max(
+                       1.0, abs(shadow["long_cont"]["avg_r"])) \
+            or long_cont["shadow_h1"]["n"] + long_cont["shadow_h2"]["n"] \
             != long_cont["shadow_all"]["n"] \
+            or abs(long_cont["shadow_h1"]["n"]
+                   * long_cont["shadow_h1"]["avg_r"]
+                   + long_cont["shadow_h2"]["n"]
+                   * long_cont["shadow_h2"]["avg_r"]
+                   - long_cont["shadow_all"]["n"]
+                   * long_cont["shadow_all"]["avg_r"]) > 1e-6 * max(
+                       1.0, abs(long_cont["shadow_all"]["n"]
+                                * long_cont["shadow_all"]["avg_r"])) \
             or long_cont["book60_all"]["trades"] \
             > long_cont["shadow_all"]["n"] \
             or long_cont["book60_h1"]["trades"] \
@@ -1953,7 +2194,7 @@ def build_report2(r: BacktestResult2) -> str:
     for th in sorted(r.books):
         b = r.books[th]
         lines.append(
-            f"| ≥{th:.0f} | {b['trades']} | {b['win_rate']:.1f} | {b['pf']:.2f} | "
+            f"| ≥{th:g} | {b['trades']} | {b['win_rate']:.1f} | {b['pf']:.2f} | "
             f"{b['return_pct']:+.2f}% | {b['max_dd_pct']:.2f}% | {b['sharpe']:.2f} | "
             f"{b['avg_r']:+.3f} |")
     lines += [
@@ -1983,7 +2224,7 @@ def build_report2(r: BacktestResult2) -> str:
         lines.append(_fmt_slice(label, r.shadow_slices[key]))
     lines += [
         "",
-        f"## Traded-book slices @ ≥{r.primary_threshold:.0f} (Phase 2)",
+        f"## Traded-book slices @ ≥{r.primary_threshold:g} (Phase 2)",
         "",
         "| Slice | n | Win% | Avg R | PF |",
         "|---|---|---|---|---|",

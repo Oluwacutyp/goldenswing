@@ -106,12 +106,58 @@ def _idx_ok(i, n):
         return False
     return type(n) is int and 0 <= v < n
 
+def _months(df: pd.DataFrame):
+    """Exact elapsed months from the first bar (back9c):
+    ``.days`` truncated partial days, so a signal up to a
+    day before the 12mo boundary was booked out-of-sample
+    (scripts/walkforward.py fixed this shape; this script
+    kept the truncation)."""
+    return (df.index - df.index[0]).total_seconds() \
+        / 86400.0 / 30.44
+
+
+def _sound_candidates(cands, n_bars: int) -> list:
+    """Candidates whose indices form a causal trade inside
+    the frame (back9c, walkforward convention): exact
+    signal/entry/exit, signal == outcome signal, entry at
+    or after signal, exit at or after entry, no duplicate
+    object double-booking a window.  The baseline book
+    indexed ``months[c.signal_index]`` unchecked — a
+    negative index wrapped to the last bar and booked a
+    future candidate into an OOS window."""
+    out, seen = [], set()
+    for c in cands or []:
+        if id(c) in seen:
+            continue
+        seen.add(id(c))
+        si = getattr(c, "signal_index", None)
+        oc = getattr(c, "outcome", None)
+        sig = getattr(oc, "signal", None)
+        if not _idx_ok(si, n_bars) \
+                or not _dir_ok(getattr(c, "direction", None)) \
+                or oc is None or sig is None \
+                or getattr(sig, "index", None) != si \
+                or not _idx_ok(getattr(oc, "entry_index", None),
+                               n_bars) \
+                or not _idx_ok(getattr(oc, "exit_index", None),
+                               n_bars) \
+                or not si <= oc.entry_index <= oc.exit_index:
+            continue
+        out.append(c)
+    return out
+
+
 def trap_filter(cands, variant: str, trap_df: pd.DataFrame):
-    pred = {
+    preds = {
         "boost_only": lambda f: f["boost"],
         "nobait": lambda f: not f["bait"],
         "nooppose": lambda f: not f["oppose"],
-    }[variant]
+    }
+    if variant not in preds:
+        raise ValueError(
+            f"unknown trap variant {variant!r}; "
+            f"expected one of {sorted(preds)}")
+    pred = preds[variant]
 
     def ok(c):
         i = c.entry_index
@@ -133,16 +179,20 @@ def main() -> int:
     assert len(trap_df) == len(ctx.df)
 
     df = ctx.df
-    t0 = df.index[0]
-    months = (df.index - t0).days / 30.44
+    months = _months(df)
     total_months = float(months[-1])
     train_months, step_months = 12, 3
+    if total_months <= train_months:
+        print(f"INCONCLUSIVE: {total_months:.1f}mo sample "
+              f"cannot form a {train_months}mo train window "
+              "plus OOS windows — nothing measured.")
+        return 3
 
     for name, variants in TESTS.items():
         if not variants:
             print(f"\n{name}: no surviving variant — skipped")
             continue
-        cands = gated[name]
+        cands = _sound_candidates(gated[name], len(df))
         thr = THRESHOLDS[name]
         print(f"\n{'=' * 78}\n{name} (threshold {thr})")
         print(f"{'window':>12} {'variant':>12} {'n':>5} {'ret%':>9} "

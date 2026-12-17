@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -64,7 +65,9 @@ from .data import (
 )
 from ..live.multitf import (PAPER_START_BALANCE_12, PRESETS,
                             TimeframeConfig, evaluate, get_preset)
-from .harness import _dir_ok, _fin, _frame_arrays, _pos
+from .harness import (
+    _dir_ok, _fin, _frame_arrays, _int_ok, _plain_dict,
+    _plain_items, _plain_str, _pos, _vocab_key)
 
 # minutes per bar, for coarser/finer reasoning
 TF_MINUTES: dict[str, float] = {
@@ -446,43 +449,121 @@ def build_tf_frames(frames: dict[str, pd.DataFrame],
 
 
 # ------------------------------------------------------------------ core
+# ------------------------------------------------------- metrics helpers
+_SECRET_RE = re.compile(
+    r"sk-[A-Za-z0-9]|ghp_[A-Za-z0-9]|github_pat_|AKIA[0-9A-Z]{16}"
+    r"|xox[baprs]-|-----BEGIN|bearer\s|api[_-]?key"
+    r"|access[_-]?token|secret|password", re.IGNORECASE)
+_LONG_TOKEN_RE = re.compile(r"[A-Za-z0-9_\-]{40,}")
+
+
+def _secret_shaped(text) -> bool:
+    """A label that carries credential-shaped material must never
+    render into a report (bt9b): engine/gate/reject/hierarchy
+    labels are vocabulary, not a place to park a token."""
+    plain = _plain_str(text)
+    return plain is None or bool(
+        _SECRET_RE.search(plain) or _LONG_TOKEN_RE.search(plain))
+
+
+def _index_key(value) -> int | None:
+    """Trade identity index under type dress: 0, 0.0, "0" and
+    False are one signal bar for dedupe (bt9b) — the dressed
+    copy counted as a second trade before."""
+    iv = _int_ok(value)
+    if iv is not None:
+        return iv
+    if isinstance(value, bool):
+        return int(value)
+    fv = _fin(value)
+    if fv is not None and fv == int(fv) and abs(fv) <= 1e15:
+        return int(fv)
+    plain = _plain_str(value)
+    if plain is not None and re.fullmatch(r"[+-]?[0-9]+",
+                                         plain.strip()):
+        return int(plain.strip())
+    return None
+
+
+def _plain_trade(t) -> dict | None:
+    """Stored trade fields, read underlying once; a respelled
+    duplicate key beside the honest one (``r_net`` + homoglyph)
+    is one ambiguous trade, never a second sample (bt9b)."""
+    plain = _plain_dict(t)
+    if plain is None:
+        return None
+    if len({_vocab_key(k) for k in plain}) != len(plain):
+        return None
+    return plain
+
+
+def _canon_value(v):
+    if isinstance(v, bool) or v is None or isinstance(v, str):
+        return (type(v).__name__, _plain_str(v) if isinstance(
+            v, str) else v)
+    fv = _fin(v)
+    if fv is not None:
+        return ("num", fv)
+    iv = _int_ok(v)
+    return ("int", iv) if iv is not None else ("repr", repr(v))
+
+
 def _summarize(trades: list[dict], risk_money: float) -> dict:
     """Aggregate over measurable trades only: a non-finite r_net is
     unmeasured and excluded (it used to poison every total), and a
-    degenerate risk budget reports dollar_pnl 0, never sign-flipped."""
-    rs = []
+    degenerate risk budget reports dollar_pnl 0, never sign-flipped.
+
+    Drawdown follows trade chronology (exit, then entry/signal),
+    never list order — clustering the wins first in the list used
+    to double the reported drawdown of the same book (bt9b).
+    Dedupe registers only measurable rows, so a junk first copy
+    cannot poison the honest copy of the same trade."""
+    items = _plain_items(trades)
+    if items is None:
+        try:
+            items = list(trades) if trades is not None else []
+        except TypeError:
+            items = []
+    rows = []
     seen_ids: set[int] = set()
     seen_keys: set = set()
-    for t in trades or []:
-        if not isinstance(t, dict) or id(t) in seen_ids:
+    for seq, raw in enumerate(items):
+        if not isinstance(raw, dict) or id(raw) in seen_ids:
             continue           # same trade object listed twice
-        seen_ids.add(id(t))
-        t = dict(t)            # plain snapshot, no flipping get()
-        from .harness import _int_ok
-        sig_i, ent_i = (_int_ok(t.get("signal_index")),
-                        _int_ok(t.get("entry_index")))
-        if sig_i is not None and ent_i is not None:
-            if (sig_i, ent_i) in seen_keys:
-                continue       # respelled duplicate of one trade
-            seen_keys.add((sig_i, ent_i))
-        else:
-            # No identity: an exact-content copy is the same
-            # trade respelled, not a second sample.
-            exact = tuple(sorted(
-                (str(k), repr(v)) for k, v in t.items()))
-            if exact in seen_keys:
-                continue
-            seen_keys.add(exact)
+        seen_ids.add(id(raw))
+        t = _plain_trade(raw)
+        if t is None:
+            continue
         r = _fin(t.get("r_net"))
-        if r is not None and abs(r) <= MAX_R:
-            rs.append(r)       # beyond MAX_R: forged, sums overflow
+        if r is None or abs(r) > MAX_R:
+            continue           # unmeasured: never registers dedupe
+        sig_i = _index_key(t.get("signal_index"))
+        ent_i = _index_key(t.get("entry_index"))
+        exit_i = _index_key(t.get("exit_index"))
+        if sig_i is not None and ent_i is not None:
+            key = ("id", sig_i, ent_i)
+        else:
+            # No identity: an exact-content copy (under numeric
+            # type dress) is the same trade respelled.
+            key = ("exact", tuple(sorted(
+                (_vocab_key(k), _canon_value(v))
+                for k, v in t.items())))
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        order = exit_i if exit_i is not None else (
+            ent_i if ent_i is not None else sig_i)
+        rows.append(((order is None, order or 0, seq), r))
+    rows.sort(key=lambda row: row[0])
+    rs = [r for _order, r in rows]
     if not rs:
-        return {"total_trades": 0, "wins": 0, "win_rate": 0.0,
-                "total_R": 0.0, "avg_R": 0.0, "max_drawdown_R": 0.0,
-                "profit_factor": 0.0, "dollar_pnl": 0.0}
+        return {"total_trades": 0, "wins": 0, "zero_r": 0,
+                "win_rate": 0.0, "total_R": 0.0, "avg_R": 0.0,
+                "max_drawdown_R": 0.0, "profit_factor": 0.0,
+                "dollar_pnl": 0.0}
     wins = [r for r in rs if r > 0]
-    losses = [r for r in rs if r <= 0]
-    if losses and math.fsum(losses) != 0:
+    losses = [r for r in rs if r < 0]
+    if losses:
         pf = math.fsum(wins) / abs(math.fsum(losses))
     elif wins:
         pf = float("inf")      # no negative trade: honest infinity
@@ -501,11 +582,11 @@ def _summarize(trades: list[dict], risk_money: float) -> dict:
     if not math.isfinite(dollar):
         dollar = 0.0
     return {"total_trades": len(rs), "wins": len(wins),
+            "zero_r": sum(1 for r in rs if r == 0),
             "win_rate": 100.0 * len(wins) / len(rs),
             "total_R": float(total), "avg_R": float(total / len(rs)),
             "max_drawdown_R": float(max_dd), "profit_factor": float(pf),
             "dollar_pnl": float(dollar)}
-
 
 def run_mtf12_backtest(df_by_tf: dict[str, pd.DataFrame],
                        preset: TimeframeConfig, *,
@@ -806,80 +887,144 @@ def run_mtf12_backtest(df_by_tf: dict[str, pd.DataFrame],
 
 
 # ------------------------------------------------------------------ report
-def _check_summary(s, risk_money=None) -> None:
-    """A summary slice that can be printed honestly: typed counts,
-    finite R (PF inf is the one honest infinity), win_rate in
-    [0, 100], avg = total/trades.  NaN/inf slices used to print
+_SUMMARY_KEYS = {"total_trades", "wins", "win_rate", "total_R",
+                 "avg_R", "max_drawdown_R", "profit_factor",
+                 "dollar_pnl"}
+
+
+def _check_summary(s, risk_money=None) -> dict:
+    """A summary slice that can be printed honestly, returned as
+    a plain dict read once from stored values: exact keys (an
+    extra secret-shaped key is forged), typed counts, finite R
+    (PF inf is the one honest infinity, and only with zero-R
+    accounting for the non-wins), win_rate granular in trades,
+    avg = total/trades, and PF/drawdown geometry the counts and
+    total can actually produce (bt9b).  NaN/inf slices, a
+    drawdown beyond the gross loss, and PF a hair above 1 on a
+    huge total (gross wins beyond wins x MAX_R) used to print
     as results."""
-    if not isinstance(s, dict):
-        raise ValueError(  # noqa: TRY004 - named refusal
-            "report summary is not a summary")
-    n = s.get("total_trades")
-    if not isinstance(n, int) or isinstance(n, bool) or n < 0:
-        raise ValueError("report summary trades forged")
-    for key in ("win_rate", "total_R", "avg_R", "max_drawdown_R",
-                "dollar_pnl"):
-        if _fin(s.get(key)) is None:
-            raise ValueError(f"report summary {key} is not finite")
-    pf = s.get("profit_factor")
-    if _fin(pf) is None and pf != float("inf"):
-        raise ValueError("report summary profit_factor forged")
-    if pf is not None and _fin(pf) is not None and pf < 0:
-        raise ValueError("report summary profit_factor forged")
-    if not 0.0 <= s["win_rate"] <= 100.0 \
-            or s["max_drawdown_R"] < 0 \
-            or (n and abs(s["avg_R"] - s["total_R"] / n) > 1e-6) \
-            or (not n and (s["total_R"] != 0 or s["avg_R"] != 0)):
+    plain = _plain_dict(s)
+    if plain is None or not (
+            set(plain) == _SUMMARY_KEYS
+            or set(plain) == _SUMMARY_KEYS | {"zero_r"}):
+        raise ValueError("report summary is not a summary")
+    n = _int_ok(plain["total_trades"])
+    wins_raw = _int_ok(plain["wins"])
+    if wins_raw is None:
+        raise ValueError("report summary wins forged")
+    vals = {k: _fin(plain[k]) for k in
+            ("win_rate", "total_R", "avg_R", "max_drawdown_R",
+             "dollar_pnl")}
+    pf_raw = plain["profit_factor"]
+    pf = float("inf") if isinstance(pf_raw, float) \
+        and math.isinf(float.__float__(pf_raw)) \
+        and float.__float__(pf_raw) > 0 else _fin(pf_raw)
+    zero_r = _int_ok(plain["zero_r"]) if "zero_r" in plain else None
+    if n is None or n < 0 or any(v is None for v in vals.values()) \
+            or pf is None or pf < 0 \
+            or ("zero_r" in plain and zero_r is None):
+        raise ValueError("report summary numbers forged")
+    win_rate, total = vals["win_rate"], vals["total_R"]
+    avg, dd, dollar = vals["avg_R"], vals["max_drawdown_R"], \
+        vals["dollar_pnl"]
+    tol = 1e-6 * max(1.0, abs(total), dd)
+    if not 0.0 <= win_rate <= 100.0 or dd < 0 \
+            or abs(total) > n * MAX_R or abs(avg) > MAX_R \
+            or dd > n * MAX_R:
         raise ValueError("report summary numbers inconsistent")
-    if abs(s["total_R"]) > n * MAX_R or abs(s["avg_R"]) > MAX_R \
-            or s["max_drawdown_R"] > n * MAX_R:
-        raise ValueError("report summary R beyond per-trade bound")
+    if n == 0:
+        if wins_raw != 0 or zero_r not in (None, 0) \
+                or any(v != 0.0 for v in vals.values()) or pf != 0.0:
+            raise ValueError("report summary zero trades, nonzero R")
+        return {**plain, "total_trades": 0, "wins": 0, **vals,
+                "profit_factor": 0.0}
+    wins_f = win_rate * n / 100.0
+    wins = round(wins_f)
+    if abs(wins_f - wins) > 1e-6 \
+            or wins_raw != wins \
+            or abs(avg - total / n) > 1e-9 * max(1.0, abs(total)):
+        raise ValueError("report summary wins/avg forged")
+    if zero_r is not None and not 0 <= zero_r <= n - wins:
+        raise ValueError("report summary zero_r forged")
+    neg_cap = n - wins - (zero_r or 0)
     if risk_money is not None:
         risk_f = _fin(risk_money)
         if risk_f is None or risk_f < 0 or abs(
-                s["dollar_pnl"] - s["total_R"] * risk_f) > 1e-6 * max(
-                    1.0, abs(s["dollar_pnl"])):
+                dollar - total * risk_f) > 1e-6 * max(
+                    1.0, abs(dollar)):
             raise ValueError(
                 "report summary dollar_pnl is not total_R x risk_money")
-    if math.isinf(pf) and (s["win_rate"] != 100.0
-                           or s["total_R"] <= 0):
-        raise ValueError("report summary pf inf with losses")
-    if s["win_rate"] == 100.0 and n and not math.isinf(pf):
-        raise ValueError("report summary no losses but finite pf")
-    if s["win_rate"] == 0.0 and n and pf != 0.0:
-        raise ValueError("report summary no wins but nonzero pf")
-    wins = s.get("wins")
-    if "wins" in s and wins is None:
-        raise ValueError("report summary wins forged")
-    if wins is not None:
-        from .harness import _int_ok
-        if _int_ok(wins) is None or not 0 <= wins <= n \
-                or (n and abs(s["win_rate"]
-                              - 100.0 * wins / n) > 1e-6):
-            raise ValueError("report summary wins forged")
-        if math.isinf(pf) and wins != n:
-            raise ValueError("report summary pf inf with losses")
-        if n and wins == n and not math.isinf(pf):
-            raise ValueError("report summary no losses but finite pf")
-        if n and wins == 0 and pf != 0.0:
-            raise ValueError("report summary no wins but nonzero pf")
-    if n and _fin(pf) is not None and (
-            (pf < 1.0 and s["total_R"] >= 0)
-            or (pf > 1.0 and s["total_R"] <= 0)
-            or (pf == 1.0 and s["total_R"] != 0)):
-        raise ValueError("report summary pf/total inconsistent")
-    if wins is not None and n and (
-            (wins == 0 and s["total_R"] > 0)
-            or (wins == n and s["total_R"] <= 0)):
-        raise ValueError("report summary wins/total inconsistent")
-    if (s["total_R"] > 0 and s["dollar_pnl"] < 0) \
-            or (s["total_R"] < 0 and s["dollar_pnl"] > 0) \
-            or (s["total_R"] == 0 and s["dollar_pnl"] != 0):
+    if (total > 0 and dollar < 0) or (total < 0 and dollar > 0) \
+            or (total == 0 and dollar != 0):
         raise ValueError("report summary dollar sign forged")
+    # Drawdown geometry: peak starts at 0, so DD >= -total when
+    # total is negative; no negative trade means no drawdown;
+    # no wins means the curve only falls, DD == -total exactly.
+    if dd < max(0.0, -total) - tol:
+        raise ValueError("report summary drawdown forged")
+    if wins == n:
+        if not math.isinf(pf) or total <= 0 or dd > tol:
+            raise ValueError("report summary all-win geometry forged")
+    elif wins == 0:
+        if pf != 0.0 or total > tol or abs(dd + total) > tol:
+            raise ValueError("report summary no-win geometry forged")
+    elif math.isinf(pf):
+        # Wins beside zero-R trades only: without zero_r
+        # accounting the non-wins could be hidden losses.
+        if total <= 0 or dd > tol or zero_r != n - wins:
+            raise ValueError("report summary pf inf with losses")
+    else:
+        if pf == 0.0 or (pf < 1.0 and total >= 0) \
+                or (pf > 1.0 and total <= 0) \
+                or (pf == 1.0 and total != 0):
+            raise ValueError("report summary pf/total inconsistent")
+        if pf == 1.0:
+            gross_loss = None
+            if dd > min(wins, neg_cap) * MAX_R + tol:
+                raise ValueError("report summary drawdown forged")
+        else:
+            gross_loss = abs(total) / abs(pf - 1.0)
+            gross_win = pf * gross_loss
+            if gross_win > wins * MAX_R + tol \
+                    or gross_loss > neg_cap * MAX_R + tol \
+                    or dd > gross_loss + tol:
+                raise ValueError(
+                    "report summary pf/drawdown geometry forged")
+    out = {**plain, "total_trades": n, "wins": wins, **vals,
+           "profit_factor": pf}
+    if zero_r is not None:
+        out["zero_r"] = zero_r
+    return out
 
 
+def _check_partition(summary: dict, slices, label: str) -> None:
+    """Slices that partition the book must partition ALL of it:
+    trade counts, wins, total_R and dollars — counts alone let
+    long+short total -10R beside a +5R book (bt9b)."""
+    tol = 1e-6 * max(1.0, abs(summary["total_R"]))
+    if sum(s["total_trades"] for s in slices) \
+            != summary["total_trades"] \
+            or sum(s["wins"] for s in slices) != summary["wins"] \
+            or abs(sum(s["total_R"] for s in slices)
+                   - summary["total_R"]) > tol \
+            or abs(sum(s["dollar_pnl"] for s in slices)
+                   - summary["dollar_pnl"]) > 1e-6 * max(
+                       1.0, abs(summary["dollar_pnl"])):
+        raise ValueError(f"report {label} does not partition ALL")
+
+
+def _check_subset(summary: dict, sub: dict, label: str) -> None:
+    """A subset slice (feasible/QM/regime remainder): counts and
+    wins inside the book, and the remainder's total_R within
+    what its trades could carry at MAX_R each (bt9b)."""
+    rest = summary["total_trades"] - sub["total_trades"]
+    if rest < 0 or sub["wins"] > summary["wins"] \
+            or summary["wins"] - sub["wins"] > rest \
+            or abs(summary["total_R"] - sub["total_R"]) \
+            > rest * MAX_R + 1e-6 * max(1.0, abs(summary["total_R"])):
+        raise ValueError(f"report {label} is not a subset of ALL")
 def _row(label: str, s: dict) -> str:
-    _check_summary(s)
+    s = _check_summary(s)
     pf = "inf" if math.isinf(s["profit_factor"]) else f"{s['profit_factor']:.2f}"
     return (f"| {label} | {s['total_trades']} | {s['win_rate']:.1f} | "
             f"{s['total_R']:+.2f} | {s['avg_R']:+.3f} | "
@@ -921,31 +1066,39 @@ def format_report(result: dict) -> str:
         # evaluated==0, absent veto read as ON, and a risk_money
         # that is not balance x pct are forged results.
         raise ValueError("mtf12 report needs a measured result")
+    result = dict(result)
     for key in ("summary", "feasible_1unit"):
-        _check_summary(result.get(key), result["risk_money"])
+        result[key] = _check_summary(result.get(key),
+                                     result["risk_money"])
     for group, keys in (("by_direction", ("long", "short")),
                         ("by_half", ("first", "second")),
                         ("by_session", ("Asia", "London", "Overlap",
                                         "NY")),
                         ("by_regime", ("trend", "range"))):
-        sub = result.get(group)
-        if not isinstance(sub, dict) or set(sub) != set(keys):
+        sub = _plain_dict(result.get(group))
+        if sub is None or set(sub) != set(keys):
             raise ValueError(f"mtf12 report missing {group}")
-        for k in keys:
-            _check_summary(sub[k], result["risk_money"])
-    total = result["summary"]["total_trades"]
-    if total > result["evaluated_bars"] \
-            or result["feasible_1unit"]["total_trades"] > total \
-            or sum(result[g][k]["total_trades"] for k in
-                   ("long", "short")
-                   for g in ("by_direction",)) != total \
-            or sum(result["by_half"][k]["total_trades"]
-                   for k in ("first", "second")) != total \
-            or sum(result["by_session"][k]["total_trades"]
-                   for k in ("Asia", "London", "Overlap", "NY")) != total \
-            or sum(result["by_regime"][k]["total_trades"]
-                   for k in ("trend", "range")) > total:
+        result[group] = {k: _check_summary(sub[k],
+                                           result["risk_money"])
+                         for k in keys}
+    summary = result["summary"]
+    if summary["total_trades"] > result["evaluated_bars"]:
         raise ValueError("mtf12 report slices do not sum to the book")
+    _check_subset(summary, result["feasible_1unit"], "feasible")
+    for group in ("by_direction", "by_half", "by_session"):
+        _check_partition(summary, result[group].values(), group)
+    regime = list(result["by_regime"].values())
+    if sum(s["total_trades"] for s in regime) \
+            == summary["total_trades"]:
+        _check_partition(summary, regime, "by_regime")
+    else:
+        # Unknown-regime remainder: the named slices together
+        # are a subset, never richer than the book.
+        merged = {"total_trades": sum(
+                      s["total_trades"] for s in regime),
+                  "wins": sum(s["wins"] for s in regime),
+                  "total_R": sum(s["total_R"] for s in regime)}
+        _check_subset(summary, merged, "by_regime")
     p = result["preset"]
     lines = [
         "# GoldenSwing — Multi-TF $12 Backtest",

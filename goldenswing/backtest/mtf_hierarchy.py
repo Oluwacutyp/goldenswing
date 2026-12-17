@@ -48,14 +48,17 @@ import pandas as pd
 from ..entry.validator import confirm_at_poi
 from ..live.hierarchy import STACK_TFS, TF_MINUTES, TimeframeStack, evaluate_hierarchy
 from ..live.volume import volume_features
-from .harness import _fin, _int_ok
+from .harness import _fin, _int_ok, _plain_dict
 from .mtf12 import (
     MAX_BAND_REL,
     MIN_RISK_ABS,
     MIN_RISK_REL,
+    _check_partition,
+    _check_subset,
     _check_summary,
     _check_tz,
     _geometry_ok,
+    _secret_shaped,
     _spacing_ok,
     _summarize,
     load_ohlc_csv,
@@ -646,7 +649,7 @@ def _fmt(v, spec: str) -> str:
 def _row(label: str, s: dict) -> str:
     if type(label) is not str or "|" in label or "\n" in label:
         raise ValueError("hierarchy report row would forge rows")
-    _check_summary(s)   # typed, finite, internally consistent
+    s = _check_summary(s)  # plain, typed, internally consistent
     return (f"| {label} | {s['total_trades']} | "
             f"{_fmt(s['win_rate'], '.1f')} | "
             f"{_fmt(s['total_R'], '+.2f')} | {_fmt(s['avg_R'], '+.3f')} | "
@@ -667,8 +670,11 @@ def format_report(result: dict) -> str:
         raise ValueError("hierarchy report needs a measured result")
     result = dict(result)
     if type(result["hierarchy"]) is not str or any(
-            c in result["hierarchy"] for c in "|\n\r") or any(
-            ord(c) < 32 for c in result["hierarchy"]):
+            c in result["hierarchy"] for c in "|\n\r#*`[]") or any(
+            ord(c) < 32 for c in result["hierarchy"]) \
+            or len(result["hierarchy"]) > 120 \
+            or _secret_shaped(result["hierarchy"]):
+        # A secret-shaped label is not a hierarchy name (bt9b).
         raise ValueError("hierarchy label would forge report rows")
     counts = result["gate_counts"]
     rates = result["gate_block_rate"]
@@ -700,8 +706,9 @@ def format_report(result: dict) -> str:
         raise ValueError("hierarchy report needs a measured result")
     evaluated = result["evaluated_bars"]
     if any(type(k) is not str or not k or any(
-               c in k for c in "|\n\r")
+               c in k for c in "|\n\r#*`[]")
            or any(ord(c) < 32 for c in k)
+           or len(k) > 64 or _secret_shaped(k)
            or _int_ok(v) is None or v < 0
            for k, v in counts.items()) \
             or sum(counts.values()) != evaluated \
@@ -712,13 +719,17 @@ def format_report(result: dict) -> str:
         raise ValueError("hierarchy gate counts do not sum to "
                          "the evaluated bars")
     for key in ("summary", "feasible_1unit", "qm_confirmed"):
-        _check_summary(result[key], result["risk_money"])
+        result[key] = _check_summary(result[key],
+                                     result["risk_money"])
     if "candle_confirmed" in result:
-        _check_summary(result["candle_confirmed"],
-                       result["risk_money"])
+        result["candle_confirmed"] = _check_summary(
+            result["candle_confirmed"], result["risk_money"])
     for group in ("by_entry_clock", "by_direction"):
-        for sub in result[group].values():
-            _check_summary(sub, result["risk_money"])
+        plain_group = _plain_dict(result[group])
+        if plain_group is None:
+            raise ValueError("hierarchy report needs a measured result")
+        result[group] = {k: _check_summary(v, result["risk_money"])
+                         for k, v in plain_group.items()}
     for count_key, summary_key in (
             ("qm_confirmed_trades", "qm_confirmed"),
             ("candle_confirmed_trades", "candle_confirmed")):
@@ -729,16 +740,29 @@ def format_report(result: dict) -> str:
                 != result[summary_key]["total_trades"]):
             raise ValueError(
                 "hierarchy subset count disagrees with its summary")
-    total = result["summary"]["total_trades"]
-    if total > evaluated \
-            or result["feasible_1unit"]["total_trades"] > total \
-            or result["qm_confirmed"]["total_trades"] > total \
-            or sum(result["by_direction"][k]["total_trades"]
-                   for k in ("long", "short")) != total \
-            or sum(result["by_entry_clock"][k]["total_trades"]
-                   for k in ("M15", "M30")) > total:
+    summary = result["summary"]
+    if summary["total_trades"] > evaluated:
         raise ValueError("hierarchy report slices do not sum "
                          "to the book")
+    # Counts alone let long+short total -10R beside a +5R book:
+    # direction partitions ALL in wins/total_R/dollars too, and
+    # every subset stays inside the book (bt9b).
+    _check_partition(summary, result["by_direction"].values(),
+                     "by_direction")
+    clock = list(result["by_entry_clock"].values())
+    if sum(s_["total_trades"] for s_ in clock) \
+            == summary["total_trades"]:
+        _check_partition(summary, clock, "by_entry_clock")
+    else:
+        _check_subset(summary, {
+            "total_trades": sum(s_["total_trades"] for s_ in clock),
+            "wins": sum(s_["wins"] for s_ in clock),
+            "total_R": sum(s_["total_R"] for s_ in clock)},
+            "by_entry_clock")
+    for key in ("feasible_1unit", "qm_confirmed",
+                "candle_confirmed"):
+        if key in result:
+            _check_subset(summary, result[key], key)
     lines = [
         "# GoldenSwing — All-Timeframe Hierarchy Backtest",
         "",

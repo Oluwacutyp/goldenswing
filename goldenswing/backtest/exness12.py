@@ -89,7 +89,11 @@ from ..live.revival import (VARIANTS as REVIVAL_VARIANTS, body_stop_level, find_
 from .harness import (_NoDupAction, _ascii_float, _dir_ok, _fin,
                       _frame_arrays, _int_ok, _plain_dict,
                       _plain_items, _plain_str, _pos, _vocab_key)
-from .mtf12 import TF_MINUTES, _check_tf_frame, _check_tz, _closed_pos, _frame_duration, build_tf_frames, infer_tf, load_ohlc_csv, session_of
+from .mtf12 import (TF_MINUTES, _canon_value, _check_tf_frame,
+                    _check_tz, _closed_pos, _frame_duration,
+                    _index_key, _plain_trade, _secret_shaped,
+                    build_tf_frames, infer_tf, load_ohlc_csv,
+                    session_of)
 from .real_trader import EMERGENCY_BARS, PATIENCE_BARS, causal_asia_arrays, daily_pools, detect_displacement, detect_sweep, killzone_of, limit_fill_scan
 
 # Exness Standard MT5 specs (user screenshot + verified stop-out)
@@ -212,8 +216,7 @@ def _trade_plain(t) -> dict | None:
     """Stored trade fields, read underlying once: a dict subclass
     whose get() flips signal_index double-counted one trade,
     and a lying trades list yielded rows it does not store."""
-    plain = _plain_dict(t)
-    return plain
+    return _plain_trade(t)
 
 
 def _summarize_dollar(trades: list[dict]) -> dict:
@@ -233,22 +236,38 @@ def _summarize_dollar(trades: list[dict]) -> dict:
     # reality overflowed sums to inf, and the same trade listed
     # twice (object or signal identity) counted twice.
     rows, seen_ids, seen_keys = [], set(), set()
-    for t in items:
+    for seq, t in enumerate(items):
         if not isinstance(t, dict) or id(t) in seen_ids:
             continue
         seen_ids.add(id(t))
         plain = _trade_plain(t)
         if plain is None:
             continue
-        sig_i, ent_i = (_int_ok(plain.get("signal_index")),
-                        _int_ok(plain.get("entry_index")))
-        if sig_i is not None and ent_i is not None:
-            if (sig_i, ent_i) in seen_keys:
-                continue
-            seen_keys.add((sig_i, ent_i))
         v = _fin(plain.get("pnl_net"))
-        if v is not None and abs(v) <= 1e12:
-            rows.append((plain, v))
+        if v is None or abs(v) > 1e12:
+            # Unmeasured rows never register dedupe: a junk
+            # first copy poisoned the honest trade (bt9b).
+            continue
+        sig_i = _index_key(plain.get("signal_index"))
+        ent_i = _index_key(plain.get("entry_index"))
+        exit_i = _index_key(plain.get("exit_index"))
+        if sig_i is not None and ent_i is not None:
+            key = ("id", sig_i, ent_i)
+        else:
+            # No identity: an exact-content copy under type
+            # dress is one trade, not two samples (bt9b).
+            key = ("exact", tuple(sorted(
+                (_vocab_key(k), _canon_value(val))
+                for k, val in plain.items())))
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        order = exit_i if exit_i is not None else (
+            ent_i if ent_i is not None else sig_i)
+        rows.append(((order is None, order or 0, seq), plain, v))
+    # Drawdown follows trade chronology, never list order.
+    rows.sort(key=lambda row: row[0])
+    rows = [(plain, v) for _order, plain, v in rows]
     pnls = [v for _plain, v in rows]
     if not pnls:
         return dict(empty)
@@ -316,7 +335,11 @@ def run_exness_backtest(df_by_tf: dict[str, pd.DataFrame], preset: TimeframeConf
     # duplicate TF key beside the honest one, is forged input.
     plain_frames = _plain_dict(df_by_tf)
     if plain_frames is None or any(
-            _vocab_key(k).upper() in TF_MINUTES and k not in TF_MINUTES
+            # Vocab-vs-vocab: the leet-folding _vocab_key maps
+            # "H1" to "hl", so upper() never matched TF_MINUTES
+            # and a respelled duplicate TF key rode in (bt9b).
+            _vocab_key(k) in {_vocab_key(tf) for tf in TF_MINUTES}
+            and k not in TF_MINUTES
             for k in plain_frames):
         raise ValueError("frames must be keyed by exact timeframe names")
     df_by_tf = plain_frames
@@ -1074,6 +1097,25 @@ def _check_dollar_summary(s) -> dict:
                 or (losses > 0 and vals["avg_loss"] > 0) \
                 or (losses == 0 and vals["avg_loss"] != 0.0):
             raise ValueError("exness report summary forged")
+        # Per-trade bound + drawdown geometry (bt9b): a 1-trade
+        # $1e308 summary and an all-loss book with $0 drawdown
+        # printed as results.  |pnl| <= 1e12 per trade in
+        # _summarize_dollar; DD >= -total, DD == -total with no
+        # wins, DD == 0 with no negative trade, DD <= gross loss.
+        if abs(vals["total_pnl"]) > n * 1e12 \
+                or vals["avg_win"] > 1e12 \
+                or vals["avg_loss"] < -1e12 \
+                or vals["max_drawdown_dollar"] > n * 1e12 \
+                or vals["max_drawdown_dollar"] \
+                < max(0.0, -vals["total_pnl"]) - tol \
+                or vals["max_drawdown_dollar"] \
+                > losses * abs(vals["avg_loss"]) + tol \
+                or (wins == 0 and abs(
+                    vals["max_drawdown_dollar"]
+                    + vals["total_pnl"]) > tol) \
+                or (pf == float("inf")
+                    and vals["max_drawdown_dollar"] > tol):
+            raise ValueError("exness report summary forged")
         # PF above/below 1 is exactly the sign of total PnL;
         # inf is all-win (or wins beside zero-PnL trades).
         total = vals["total_pnl"]
@@ -1256,8 +1298,23 @@ def format_report(result: dict) -> str:
         # balance / forged growth: unmeasured, never printed.
         raise ValueError("exness report needs a measured result")
     engine = _plain_str(result.get("engine"))
-    if not engine or any(ord(ch) < 32 or ch == "|" for ch in engine):
+    if not engine or any(ord(ch) < 32 or ch == "|" for ch in engine) \
+            or len(engine) > 64 or _secret_shaped(engine) \
+            or any(not (ch.isalnum() or ch in "_.-")
+                   for ch in engine):
         raise ValueError("exness report engine forged")
+    # Reject labels render verbatim: vocabulary-shaped only,
+    # never a secret/markdown payload (bt9b).  cannot_open is
+    # only ever set beside an insufficient-margin/spread
+    # reject in the run — claiming it alone is forged.
+    if any(not k or len(k) > 64 or _secret_shaped(k)
+           or any(not (ch.isalnum() or ch in "_.-") for ch in k)
+           for k in result["rejects"]) \
+            or (result["cannot_open"] and not (
+                result["rejects"].get("insufficient_margin", 0)
+                or result["rejects"].get(
+                    "insufficient_for_spread", 0))):
+        raise ValueError("exness report rejects forged")
     result["engine"] = engine
     lev0 = result["leverage"]
     if not ((isinstance(lev0, float)

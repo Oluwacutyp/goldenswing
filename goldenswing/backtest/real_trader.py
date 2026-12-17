@@ -59,15 +59,18 @@ from .harness import (
     _friction_ok,
     _int_ok,
     _NoDupAction,
+    _plain_dict,
     _plain_items,
     _plain_str,
     _pos,
     _risk_ok,
 )
 from .mtf12 import (
+    MAX_R,
     TF_MINUTES,
     _closed_pos,
     _frame_duration,
+    _secret_shaped,
     _summarize,
     build_tf_frames,
     infer_tf,
@@ -983,6 +986,13 @@ def _report_slice(s) -> dict:
     if not isinstance(s, dict):
         raise ValueError(  # noqa: TRY004 - named refusal
             "report slice must be a dict")
+    plain = _plain_dict(s)
+    if plain is None or not set(plain) <= {
+            "total_trades", "wins", "zero_r", "win_rate", "total_R",
+            "avg_R", "max_drawdown_R", "profit_factor",
+            "dollar_pnl"}:
+        raise ValueError("report slice keys forged")
+    s = plain
     out = {}
     for k in ("total_trades", "win_rate", "total_R", "avg_R",
                "max_drawdown_R", "profit_factor", "dollar_pnl"):
@@ -1002,39 +1012,74 @@ def _report_slice(s) -> dict:
     # PF and $ signs disagreeing with total R, negative
     # drawdown, and non-zero totals over zero trades all
     # rendered as glowing markdown on base.
-    n = out["total_trades"]
+    n = int(out["total_trades"])
+    out["total_trades"] = n
     total = out["total_R"]
-    if not 0.0 <= out["win_rate"] <= 100.0 \
-            or out["max_drawdown_R"] < 0 \
-            or out["profit_factor"] < 0:
+    dd = out["max_drawdown_R"]
+    pf = out["profit_factor"]
+    if not 0.0 <= out["win_rate"] <= 100.0 or dd < 0 or pf < 0 \
+            or abs(total) > n * MAX_R or abs(out["avg_R"]) > MAX_R \
+            or dd > n * MAX_R:
         raise ValueError("report slice ranges are impossible")
-    wins = out["win_rate"] * n / 100.0
-    if abs(wins - round(wins)) > 1e-6:
+    wins_f = out["win_rate"] * n / 100.0
+    wins = round(wins_f)
+    if abs(wins_f - wins) > 1e-6:
         raise ValueError("report win_rate granularity impossible")
     if "wins" in s:
         w = dict.get(s, "wins")
-        if _int_ok(w) is None or _int_ok(w) != round(wins):
+        if _int_ok(w) is None or _int_ok(w) != wins:
             raise ValueError("report wins disagree with win_rate")
+    zero_r = _int_ok(dict.get(s, "zero_r")) \
+        if "zero_r" in s else None
+    if "zero_r" in s and (zero_r is None
+                          or not 0 <= zero_r <= n - wins):
+        raise ValueError("report zero_r forged")
+    out["wins"] = wins
+    if zero_r is not None:
+        out["zero_r"] = zero_r
+    tol = 1e-6 * max(1.0, abs(total), dd)
     if n == 0:
         if any(out[k] != 0 for k in
                ("win_rate", "total_R", "avg_R", "max_drawdown_R",
                 "profit_factor", "dollar_pnl")):
             raise ValueError("zero-trade slice must be all zero")
+        return out
+    if abs(out["avg_R"] - total / n) \
+            > 1e-9 * max(1.0, abs(total)):
+        raise ValueError("report avg_R != total_R / trades")
+    # PF/drawdown geometry (bt9b): no epsilon band dressing a
+    # PF-0 all-win slice, no $1e308 total, no drawdown beyond
+    # the gross loss PF/total imply, PF inf only all-win or
+    # wins beside accounted zero-R trades.
+    if dd < max(0.0, -total) - tol:
+        raise ValueError("report drawdown forged")
+    if wins == n:
+        if not math.isinf(pf) or total <= 0 or dd > tol:
+            raise ValueError("report all-win geometry forged")
+    elif wins == 0:
+        if pf != 0.0 or total > tol or abs(dd + total) > tol:
+            raise ValueError("report no-win geometry forged")
+    elif math.isinf(pf):
+        if total <= 0 or dd > tol or zero_r != n - wins:
+            raise ValueError("report PF inf with losses")
     else:
-        if abs(out["avg_R"] - total / n) \
-                > 1e-9 * max(1.0, abs(total)):
-            raise ValueError("report avg_R != total_R / trades")
-        pf = out["profit_factor"]
-        if total > 1e-12 and not pf > 1.0:
+        if pf == 0.0 or (pf < 1.0 and total >= 0) \
+                or (pf > 1.0 and total <= 0) \
+                or (pf == 1.0 and total != 0):
             raise ValueError("report PF disagrees with total_R")
-        if total < -1e-12 and not pf < 1.0:
-            raise ValueError("report PF disagrees with total_R")
-        if abs(total) <= 1e-12 and not (
-                abs(pf) <= 1e-12 or abs(pf - 1.0) <= 1e-9):
-            raise ValueError("report PF disagrees with total_R")
-        if out["dollar_pnl"] * total < 0 or (
-                total == 0 and out["dollar_pnl"] != 0):
-            raise ValueError("report $ sign disagrees with total_R")
+        neg_cap = n - wins - (zero_r or 0)
+        if pf == 1.0:
+            if dd > min(wins, neg_cap) * MAX_R + tol:
+                raise ValueError("report drawdown forged")
+        else:
+            gross_loss = abs(total) / abs(pf - 1.0)
+            if pf * gross_loss > wins * MAX_R + tol \
+                    or gross_loss > neg_cap * MAX_R + tol \
+                    or dd > gross_loss + tol:
+                raise ValueError("report PF/drawdown geometry forged")
+    if out["dollar_pnl"] * total < 0 or (
+            total == 0 and out["dollar_pnl"] != 0):
+        raise ValueError("report $ sign disagrees with total_R")
     return out
 
 
@@ -1057,15 +1102,22 @@ def format_report(result: dict) -> str:
                "blocked_long", "blocked_short"):
         if _k in result:
             result[_k] = _report_slice(result[_k])
-    for _group in ("by_direction", "by_killzone", "by_session",
-                   "by_regime", "by_amd", "blocked_by_direction"):
+    _group_keys = {
+        "by_direction": {"long", "short"},
+        "by_killzone": {"Asia", "London KZ", "NY KZ", "Off-KZ"},
+        "by_session": {"Asia", "London", "Overlap", "NY"},
+        "by_regime": {"trend", "range"},
+        "by_amd": {"manipulation_to_distribution"},
+        "blocked_by_direction": {"long", "short"}}
+    for _group, _keys in _group_keys.items():
         grp = dict.get(result, _group)
         if grp is not None:
-            if not isinstance(grp, dict):
-                raise ValueError(f"report {_group} must be a dict")
-            result[_group] = {
-                (_plain_str(k) or k): _report_slice(v)
-                for k, v in dict.items(grp)}
+            plain_grp = _plain_dict(grp)
+            if plain_grp is None or set(plain_grp) != _keys:
+                raise ValueError(
+                    f"report {_group} keys forged")
+            result[_group] = {k: _report_slice(v)
+                              for k, v in plain_grp.items()}
     for _k in ("n_trigger_bars", "evaluated_bars", "veto_blocked"):
         if _k in result and (_int_ok(result[_k]) is None
                              or _int_ok(result[_k]) < 0):
@@ -1084,7 +1136,8 @@ def format_report(result: dict) -> str:
     engine = result.get("engine", "real_trader_v1")
     if not isinstance(engine, str) or not all(
             ch.isalnum() or ch in "_.-" for ch in engine) \
-            or not engine or len(engine) > 64:
+            or not engine or len(engine) > 64 \
+            or _secret_shaped(engine):
         raise ValueError("report engine must be a plain name")
     result["engine"] = engine
     if not isinstance(result.get("veto_enabled", True), bool):
@@ -1103,7 +1156,8 @@ def format_report(result: dict) -> str:
         raise ValueError("report balance/risk arithmetic impossible")
     rejects = result["rejects"]
     if not isinstance(rejects, dict) or any(
-            not _plain_str(k) or not all(
+            not _plain_str(k) or len(k) > 64
+            or _secret_shaped(k) or not all(
                 ch.isalnum() or ch in "_.-" for ch in k)
             or _int_ok(v) is None or _int_ok(v) < 0
             for k, v in dict.items(rejects)):

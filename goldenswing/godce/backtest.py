@@ -105,9 +105,23 @@ def build_features(df: pd.DataFrame, dxy: pd.DataFrame, P: GodceParams) -> tuple
     return df, feat, sig
 
 
+def _checked_params(P) -> GodceParams:
+    # Exact type, revalidated at use (back9c): a mutated or
+    # subclassed bundle must not run a different engine than
+    # the parameters stated.  ``P or GodceParams()`` also let
+    # a falsy forged bundle silently become the default.
+    if P is None:
+        return GodceParams()
+    if type(P) is not GodceParams:
+        raise ValueError(
+            f"P must be GodceParams, got {type(P).__name__}")
+    P.validate()
+    return P
+
+
 def run_backtest(gold_path: str, dxy_path: str, P: GodceParams | None = None):
     """Load data, build features, run the engine. Returns (trades, df, feat)."""
-    P = P or GodceParams()
+    P = _checked_params(P)
     df = load_ohlc(gold_path, "America/New_York")
     dxy = load_ohlc(dxy_path, "UTC")
     df, feat, sig = build_features(df, dxy, P)
@@ -167,7 +181,25 @@ def walk_forward(gold_path: str, dxy_path: str, P: GodceParams | None = None,
 
     The engine runs on each test window with warmupBars=0: features are
     already stabilized (computed on full history), so no warmup is needed.)"""
-    P = P or GodceParams()
+    P = _checked_params(P)
+    # Fold geometry is exact (back9c): 0/negative/bool/float
+    # months produced zero folds and an empty book reading
+    # as a completed walk-forward.
+    for name, value in (("train_months", train_months),
+                        ("test_months", test_months)):
+        if type(value) is not int or not 1 <= value <= 600:
+            raise ValueError(
+                f"{name} must be an int in [1, 600], "
+                f"got {value!r}")
+    if P.useASOC:
+        # ASOC is in-sample self-optimization, deliberately
+        # OFF and not implemented: running it inside OOS
+        # folds would be holdout tuning under a walk-forward
+        # label.  Refuse, never silently ignore the knob.
+        raise ValueError(
+            "useASOC=True refused in walk_forward: "
+            "self-optimization inside OOS folds is holdout "
+            "tuning and is not implemented")
     df = load_ohlc(gold_path, "America/New_York")
     dxy = load_ohlc(dxy_path, "UTC")
     df, feat, sig = build_features(df, dxy, P)
@@ -189,5 +221,10 @@ def walk_forward(gold_path: str, dxy_path: str, P: GodceParams | None = None,
         folds.append(trades)
         k += 1
         fold_start = fold_end
-    all_trades = pd.concat(folds, ignore_index=True) if folds else pd.DataFrame()
+    if not folds:
+        raise ValueError(
+            "walk_forward formed zero folds: the sample "
+            "cannot support the stated train/test windows — "
+            "insufficient evidence, not an empty pass")
+    all_trades = pd.concat(folds, ignore_index=True)
     return all_trades, df, feat

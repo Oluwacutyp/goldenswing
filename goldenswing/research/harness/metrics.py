@@ -55,52 +55,93 @@ class BacktestMetrics:
         def _close(a, b):
             return abs(float(a) - float(b)) <= 1e-9 * max(
                 1.0, abs(float(a)), abs(float(b)))
+        # Plain values only: a lying float/int subclass renders
+        # its __float__/__format__ claim, not its stored value.
+        for name in ("n", "wins", "win_rate", "total_r",
+                     "expectancy_r", "max_drawdown_r",
+                     "gross_total_r", "friction_r",
+                     "profit_factor"):
+            v = getattr(self, name)
+            if v is not None and type(v) not in (int, float) \
+                    and type(v).__module__ != "numpy":
+                raise ValueError(f"metrics {name} is not plain")
+        total = float(self.total_r)
+        dd = float(self.max_drawdown_r)
+        tol = 1e-9 * max(1.0, abs(total), dd)
         if n == 0:
-            if wins or float(self.win_rate) or float(self.total_r) \
-                    or float(self.expectancy_r) \
+            if wins or float(self.win_rate) or total \
+                    or float(self.expectancy_r) or dd \
+                    or float(self.gross_total_r) \
+                    or float(self.friction_r) \
                     or self.profit_factor is not None:
                 raise ValueError("metrics n=0 but non-zero results")
         else:
             if not _close(self.win_rate, wins / n) \
-                    or not _close(self.expectancy_r,
-                                  float(self.total_r) / n) \
-                    or not _close(self.total_r,
+                    or not _close(self.expectancy_r, total / n) \
+                    or not _close(total,
                                   float(self.gross_total_r)
                                   - float(self.friction_r)):
                 raise ValueError("metrics internally inconsistent")
+            # PF/drawdown geometry (bt9b): PF sign is total's
+            # sign, PF None means no negative trade (so no
+            # drawdown and a positive total unless all zero),
+            # DD >= -total and DD <= gross loss.
             pf = self.profit_factor
-            if wins == 0 and pf not in (None, 0, 0.0):
-                raise ValueError("profit_factor > 0 with zero wins")
-            if wins == n and pf is not None:
-                raise ValueError(
-                    "profit_factor defined but no losing trades")
-            if wins > 0 and pf is not None and float(pf) == 0.0:
-                raise ValueError("profit_factor 0 with winning trades")
+            if dd < max(0.0, -total) - tol:
+                raise ValueError("metrics drawdown forged")
+            if wins == n:
+                if pf is not None or total <= 0 or dd > tol:
+                    raise ValueError("metrics all-win geometry forged")
+            elif wins == 0:
+                if total > tol or abs(dd + total) > tol or (
+                        pf is not None and float(pf) != 0.0) or (
+                        pf is None and total != 0.0):
+                    raise ValueError("metrics no-win geometry forged")
+            elif pf is None:
+                if total <= 0 or dd > tol:
+                    raise ValueError(
+                        "profit_factor None but losing trades")
+            else:
+                pf_f = float(pf)
+                if pf_f == 0.0 or (pf_f < 1.0 and total >= 0) \
+                        or (pf_f > 1.0 and total <= 0) \
+                        or (pf_f == 1.0 and total != 0):
+                    raise ValueError(
+                        "profit_factor disagrees with total_r")
+                if pf_f != 1.0 and dd > abs(total) / abs(
+                        pf_f - 1.0) + tol:
+                    raise ValueError("metrics drawdown forged")
 
     def summary(self) -> str:
+        # Revalidate at render: a frozen bundle mutated via
+        # object.__setattr__ must not print forged metrics.
+        self.__post_init__()
         pf = "n/a" if self.profit_factor is None \
             else f"{float(self.profit_factor):.2f}"
-        return (f"n={self.n} win={self.win_rate:.1%} "
-                f"total={self.total_r:+.2f}R PF={pf} "
-                f"exp={self.expectancy_r:+.3f}R "
-                f"maxDD={self.max_drawdown_r:.2f}R "
-                f"(gross {self.gross_total_r:+.2f}R, "
-                f"friction -{self.friction_r:.2f}R)")
+        return (f"n={int(self.n)} win={float(self.win_rate):.1%} "
+                f"total={float(self.total_r):+.2f}R PF={pf} "
+                f"exp={float(self.expectancy_r):+.3f}R "
+                f"maxDD={float(self.max_drawdown_r):.2f}R "
+                f"(gross {float(self.gross_total_r):+.2f}R, "
+                f"friction -{float(self.friction_r):.2f}R)")
 
 
 def compute_backtest(samples: list[TradeSample],
                      assumptions: ExecutionAssumptions) -> BacktestMetrics:
     samples = validate_samples(samples)
     validate_assumptions(assumptions)
-    ordered = sorted(samples, key=lambda s: (s.decision_ts, s.sample_id))
+    # Equity realizes at exit: drawdown follows outcome order,
+    # not decision order (bt9b).
+    ordered = sorted(samples, key=lambda s: (
+        s.outcome_ts, s.decision_ts, s.sample_id))
     net = [s.r_net(assumptions) for s in ordered]
     gross = [float(s.r_gross) for s in ordered]
     n = len(net)
     if n == 0:
         return BacktestMetrics(0, 0, 0.0, 0.0, 0.0, None, 0.0, 0.0, 0.0)
     wins = sum(1 for r in net if r > 0)
-    gross_win = sum(r for r in net if r > 0)
-    gross_loss = abs(sum(r for r in net if r < 0))
+    gross_win = math.fsum(r for r in net if r > 0)
+    gross_loss = abs(math.fsum(r for r in net if r < 0))
     # No losses: PF is undefined/absent, never inf.
     pf = (gross_win / gross_loss) if gross_loss > 0 else None
     equity = peak = max_dd = 0.0
@@ -108,7 +149,7 @@ def compute_backtest(samples: list[TradeSample],
         equity += r
         peak = max(peak, equity)
         max_dd = max(max_dd, peak - equity)
-    total, gross_total = sum(net), sum(gross)
+    total, gross_total = math.fsum(net), math.fsum(gross)
     friction = gross_total - total
     values = (total, gross_total, friction, max_dd, gross_win,
               gross_loss)

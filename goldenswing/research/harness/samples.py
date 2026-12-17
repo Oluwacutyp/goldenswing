@@ -21,8 +21,55 @@ from __future__ import annotations
 
 import math
 import numbers
+import re
+import unicodedata
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+
+#: Secret-shaped text in an identity/provenance field: these
+#: strings are printed in verdict summaries and error messages,
+#: so a credential pasted into one leaks with the measurement
+#: (back9c).  Shape only — a playbook named "tokenomics" is a
+#: name, "token: <value>" is a credential.
+_SECRET_SHAPE_RE = re.compile(
+    r"(?i)(?:api[._\- ]?key|private[._\- ]?key|access[._\- ]?key|"
+    r"pass[._\- ]?word|passphrase|access[._\- ]?token|"
+    r"auth[._\- ]?token|token|secret|password|passwd|pwd|"
+    r"authorization|bearer|credential)\s*[:=]\s*\S+"
+    r"|\bbearer\s+\S+"
+    r"|\b(?:sk-|gh[pousr]_)[A-Za-z0-9_-]{8,}"
+    r"|\bgithub_pat_[A-Za-z0-9_]{8,}"
+    r"|\bAKIA[0-9A-Z]{12,}"
+    r"|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+_HOMOGLYPHS = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "х": "x",
+    "у": "y", "і": "i", "ј": "j", "ѕ": "s", "һ": "h",
+    "ο": "o", "α": "a", "ε": "e", "ρ": "p", "τ": "t", "ν": "v",
+    "κ": "k", "χ": "x"})
+
+
+def secret_shaped(value: str) -> bool:
+    return bool(_SECRET_SHAPE_RE.search(value))
+
+
+def _clean_text(value, limit: int) -> bool:
+    return isinstance(value, str) and bool(value.strip()) \
+        and len(value) <= limit \
+        and all(ch.isprintable() and ch not in "\u2028\u2029"
+                 for ch in value) \
+        and not secret_shaped(value)
+
+
+def canon_identity(value: str) -> str:
+    """Respelled-identity key: fullwidth/homoglyph/zero-width/
+    combining/case variants of one id are one observation."""
+    s = unicodedata.normalize("NFKC", value)
+    s = "".join(ch for ch in s
+                if unicodedata.category(ch)
+                not in ("Cf", "Mn", "Me"))
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    return " ".join(s.translate(_HOMOGLYPHS).split()).casefold()
 
 
 def finite_number(value) -> float | None:
@@ -146,12 +193,7 @@ def validate_assumptions(assumptions) -> None:
             raise ValueError(
                 f"{name} must be finite and >= 0, got "
                 f"{getattr(assumptions, name, None)!r}")
-    if not isinstance(assumptions.provenance, str) \
-            or not assumptions.provenance.strip() \
-            or len(assumptions.provenance) > 200 \
-            or any(not ch.isprintable()
-                   or ch in "\u2028\u2029"
-                   for ch in assumptions.provenance):
+    if not _clean_text(assumptions.provenance, 200):
         raise ValueError("provenance must be a non-empty string")
 
 
@@ -234,17 +276,9 @@ def validate_trade_sample(sample) -> None:
     if type(sample) is not TradeSample:
         raise ValueError(
             f"expected TradeSample, got {type(sample).__name__}")
-    if not isinstance(sample.sample_id, str) \
-            or not sample.sample_id.strip() \
-            or len(sample.sample_id) > 500 \
-            or any(not ch.isprintable() or ch in "\u2028\u2029"
-                   for ch in sample.sample_id):
+    if not _clean_text(sample.sample_id, 500):
         raise ValueError("sample_id must be a clean string")
-    if not isinstance(sample.playbook, str) \
-            or not sample.playbook.strip() \
-            or len(sample.playbook) > 200 \
-            or any(not ch.isprintable() or ch in "\u2028\u2029"
-                   for ch in sample.playbook):
+    if not _clean_text(sample.playbook, 200):
         raise ValueError(
             f"sample {sample.sample_id}: playbook must be a string")
     direction = exact_int(sample.direction)
@@ -270,6 +304,19 @@ def validate_trade_sample(sample) -> None:
             or not 1980 <= sample.outcome_ts.year <= 2100:
         raise ValueError(
             f"sample {sample.sample_id}: timestamps out of band")
+    # A future decision/outcome is not measured history: a
+    # 2099 population passed the OOS gate and walk-forward
+    # outright (back9c).  One day of clock slack, the bar
+    # loaders' convention; naive stamps read as UTC.
+    horizon = datetime.now(timezone.utc) + timedelta(days=1)
+    for stamp in (sample.decision_ts, sample.outcome_ts):
+        aware = stamp if _tz_aware(stamp) \
+            else stamp.replace(tzinfo=timezone.utc)
+        if aware > horizon:
+            raise ValueError(
+                f"sample {sample.sample_id}: timestamp "
+                f"{stamp.isoformat()} is in the future — "
+                "not measured history")
     r_gross = finite_number(sample.r_gross)
     if r_gross is None or abs(r_gross) > 1e6:
         raise ValueError(
@@ -293,8 +340,24 @@ def validate_trade_sample(sample) -> None:
     if entry >= 0 and exit_ >= 0 and exit_ < entry:
         raise ValueError(
             f"sample {sample.sample_id}: exit before entry")
-    if not isinstance(sample.exit_reason, str):
-        raise ValueError(  # noqa: TRY004 - domain validation
+    # Entry/exit are a pair: an exit with no entry (or the
+    # reverse) is incoherent causal timing, and held bars
+    # spanning zero time never happened (back9c).
+    if (entry >= 0) != (exit_ >= 0):
+        raise ValueError(
+            f"sample {sample.sample_id}: entry/exit index pair "
+            "is incoherent (one absent, one present)")
+    if entry >= 0 and exit_ > entry \
+            and sample.outcome_ts <= sample.decision_ts:
+        raise ValueError(
+            f"sample {sample.sample_id}: held bars span no time")
+    if not isinstance(sample.exit_reason, str) \
+            or len(sample.exit_reason) > 200 \
+            or any(not ch.isprintable()
+                   or ch in "\u2028\u2029"
+                   for ch in sample.exit_reason) \
+            or secret_shaped(sample.exit_reason):
+        raise ValueError(
             f"sample {sample.sample_id}: exit_reason must be a string")
 
 
@@ -317,8 +380,7 @@ def validate_samples(samples) -> list:
     # ids — exact-string dedupe let it double-count and
     # straddle a split.  (Identical fields under genuinely
     # distinct ids are distinct same-bar setups, bt4b.)
-    normalized = [" ".join(s.sample_id.split()).casefold()
-                  for s in out]
+    normalized = [canon_identity(s.sample_id) for s in out]
     if len(set(normalized)) != len(normalized):
         raise ValueError(
             "duplicate sample_id in population under a "

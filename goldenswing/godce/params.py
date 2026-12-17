@@ -6,7 +6,8 @@ is deliberately OFF by default (in-sample adaptive tuning gets its own experimen
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, fields
 
 
 @dataclass(frozen=True)
@@ -104,6 +105,74 @@ class GodceParams:
     # ── Backtest-only knobs (not pine inputs) ──
     warmupBars: int = 600          # no trading before this many bars
     fillAtClose: bool = True       # pine fills at confirmed bar close
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        """Exact types + sane ranges (back9c): a NaN threshold
+        made every comparison False, a negative length or a
+        string bool type-dressed a parameter search into a
+        different engine than the one stated.  Re-run at use:
+        a frozen dataclass can still be mutated via
+        ``object.__setattr__``."""
+        if type(self) is not GodceParams:
+            raise ValueError("GodceParams subclass refused")
+        for f in fields(self):
+            value = getattr(self, f.name)
+            if f.type is bool or f.type == "bool":
+                if type(value) is not bool:
+                    raise ValueError(
+                        f"{f.name} must be bool, got {value!r}")
+            elif f.type is int or f.type == "int":
+                if type(value) is not int:
+                    raise ValueError(
+                        f"{f.name} must be an exact int, "
+                        f"got {value!r}")
+            else:
+                if type(value) not in (int, float) \
+                        or not math.isfinite(float(value)):
+                    raise ValueError(
+                        f"{f.name} must be finite, got {value!r}")
+        for name in ("fastLen", "medLen", "slowLen", "trendLen",
+                     "hmaLen", "atrLen", "adxLen", "zLen",
+                     "volLen", "hsAtrTol", "minElastic",
+                     "maxElastic", "regimeLen", "swingLen",
+                     "maxOBs", "maxFVGs", "zoneMaxAge",
+                     "maxLiqTier", "macdFast", "macdSlow",
+                     "macdSig", "rsiLen", "asocWindow",
+                     "minFactors", "maxTradesDay", "modeDwell",
+                     "trapMemoryBars", "brkLookback",
+                     "maxInvFvgs"):
+            if getattr(self, name) < 1:
+                raise ValueError(f"{name} must be >= 1")
+        if self.warmupBars < 0 or self.adxMin < 0:
+            raise ValueError("warmupBars/adxMin must be >= 0")
+        if self.minElastic > self.maxElastic:
+            raise ValueError("minElastic exceeds maxElastic")
+        if not self.rsiOSLvl < self.rsiOBLvl:
+            raise ValueError("rsiOSLvl must sit below rsiOBLvl")
+        if not self.macdFast < self.macdSlow:
+            raise ValueError("macdFast must sit below macdSlow")
+        if not 0 <= self.fvgMinPct <= 100:
+            raise ValueError("fvgMinPct must be in [0, 100]")
+        for name in ("eqTolerance", "eqTol", "optStep",
+                     "trailATR", "beOffsetR", "spikeAtrMult",
+                     "trapVolMult", "costBps", "minNetRR"):
+            if getattr(self, name) < 0:
+                raise ValueError(f"{name} must be >= 0")
+        for name in ("slMult", "tp1RR", "tp2RR", "accBalance",
+                     "tickValue", "maxDailyLossR", "qGravity"):
+            if getattr(self, name) <= 0:
+                raise ValueError(f"{name} must be > 0")
+        if not 0.0 <= self.regTrendTh <= 1.0 \
+                or not 0.0 <= self.qCorePct <= 1.0:
+            raise ValueError(
+                "regTrendTh/qCorePct must be in [0, 1]")
+        if not 0.0 <= self.baseThresh <= 100.0:
+            raise ValueError("baseThresh must be in [0, 100]")
+        if not 0.0 < self.riskPct <= 100.0:
+            raise ValueError("riskPct must be in (0, 100]")
 
 
 DEFAULT = GodceParams()

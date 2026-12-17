@@ -58,10 +58,17 @@ def smc_features(bars: pd.DataFrame, swing_n: int = SWING_N) -> pd.DataFrame:
     if swing is None or swing < 1:
         raise ValueError(f"swing_n must be an int >= 1, got {swing_n!r}")
     swing_n = swing
-    if not isinstance(bars, pd.DataFrame):
-        raise ValueError("bars must be a DataFrame")  # noqa: TRY004 - domain validation
+    if type(bars) is not pd.DataFrame or len(bars) == 0:
+        raise ValueError("bars must be a non-empty DataFrame")
     if bars.columns.duplicated().any():
         raise ValueError("bars has duplicate columns")
+    # A respelled sibling ("Close" beside "close") is a
+    # second statement of the same bar field (back9c).
+    from .samples import canon_identity
+    canon = [canon_identity(c) if type(c) is str else None
+             for c in bars.columns]
+    if len(set(canon)) != len(canon):
+        raise ValueError("bars has respelled duplicate columns")
     arrays = {}
     for col in ("open", "high", "low", "close"):
         if col not in bars.columns:
@@ -79,11 +86,41 @@ def smc_features(bars: pd.DataFrame, swing_n: int = SWING_N) -> pd.DataFrame:
         arrays[col] = arr
     if np.any(arrays["high"] < arrays["low"]):
         raise ValueError("bars high < low")
-    if isinstance(bars.index, pd.DatetimeIndex) and (
-            not bars.index.is_monotonic_increasing
-            or bars.index.has_duplicates):
+    # Row order IS time order (back9c, the triple-barrier /
+    # forecast walk-forward rule): a reversed numeric or
+    # lexical string index minted "causal" features on tape
+    # running future-to-past, and future bars are not
+    # history.  Only a strictly increasing datetime or
+    # finite numeric index states a verifiable chronology.
+    idx = bars.index
+    if type(idx) is pd.DatetimeIndex:
+        if idx.hasnans or not idx.is_monotonic_increasing \
+                or idx.has_duplicates:
+            raise ValueError(
+                "bars time index must be strictly increasing")
+        from datetime import datetime, timedelta, timezone
+        last = idx.max()
+        last = last if last.tzinfo is not None \
+            else last.tz_localize("UTC")
+        if last > pd.Timestamp(
+                datetime.now(timezone.utc) + timedelta(days=1)):
+            raise ValueError(
+                "bars are future-stamped — not measured history")
+    elif pd.api.types.is_numeric_dtype(idx.dtype) \
+            and not pd.api.types.is_bool_dtype(idx.dtype) \
+            and not pd.api.types.is_complex_dtype(idx.dtype):
+        vals = idx.to_numpy(dtype=float)
+        if not np.all(np.isfinite(vals)) or (
+                len(vals) > 1 and not np.all(np.diff(vals) > 0)):
+            raise ValueError(
+                "bars numeric index must be finite and strictly "
+                "increasing (reversed/shuffled rows read the "
+                "future as the past)")
+    else:
         raise ValueError(
-            "bars time index must be strictly increasing")
+            f"bars index dtype {idx.dtype} states no verifiable "
+            "chronology — datetime or strictly increasing "
+            "numeric index required")
     for col in ("open", "close"):
         if np.any(arrays[col] < arrays["low"]) \
                 or np.any(arrays[col] > arrays["high"]):

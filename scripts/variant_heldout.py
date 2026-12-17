@@ -56,9 +56,28 @@ def load_csv(path: Path) -> pd.DataFrame:
                          "not increasing (shuffled "
                          "export is lookahead)")
     cols = ["open", "high", "low", "close", "volume"]
-    missing = [c for c in cols if c not in df.columns]
-    if missing:
-        raise ValueError(f"{path.name}: missing columns {missing}")
+    # Exact columns (back9c): a respelled sibling ("Close"
+    # beside "close") or a secret-shaped extra column is
+    # ambiguous provenance, silently dropped before.
+    if list(df.columns) != cols:
+        raise ValueError(
+            f"{path.name}: columns {list(df.columns)} are not "
+            f"exactly {cols}")
+    # Future bars are not held-out history, and the claimed
+    # tape is H1: daily/dense/off-hour spacing wearing an
+    # H1 filename is a different measurement (back9c).
+    if len(df) and df.index.max() > pd.Timestamp.now(
+            tz="UTC") + pd.Timedelta(days=1):
+        raise ValueError(f"{path.name}: future bars")
+    if len(df) and ((df.index.minute != 0).any()
+                    or (df.index.second != 0).any()):
+        raise ValueError(f"{path.name}: bars off the H1 grid")
+    if len(df) > 1:
+        steps = np.diff(df.index.asi8) / 3_600_000_000_000
+        if np.any(steps < 1) or np.any(steps != np.round(steps)) \
+                or float(np.median(steps)) != 1.0:
+            raise ValueError(
+                f"{path.name}: bar spacing is not H1")
     df = df[cols].apply(pd.to_numeric, errors="coerce")
     if df.empty:
         raise ValueError(f"{path.name}: no bars")
@@ -74,6 +93,31 @@ def load_csv(path: Path) -> pd.DataFrame:
             or (df["volume"] < 0).any():
         raise ValueError(f"{path.name}: high<low or negative volume")
     return df
+
+
+#: The sacred held-out window this script claims to measure.
+HELDOUT_START = pd.Timestamp("2022-01-01", tz="UTC")
+HELDOUT_END = pd.Timestamp("2024-10-01", tz="UTC")
+
+
+def heldout_window_ok(df, silver) -> bool:
+    """Provenance of the claimed window (back9c): gold bars
+    inside 2022-01-01..2024-10-01 only — development-window
+    or future bars graded as held-out are the leak this
+    script exists to prevent — and a silver peer covering
+    the same window, not some other tape."""
+    try:
+        if not len(df) or not len(silver):
+            return False
+        if df.index.min() < HELDOUT_START \
+                or df.index.max() >= HELDOUT_END:
+            return False
+        slack = pd.Timedelta(days=7)
+        return bool(silver.index.min() <= df.index.min() + slack
+                    and silver.index.max()
+                    >= df.index.max() - slack)
+    except Exception:  # noqa: BLE001 - unproven provenance
+        return False
 
 
 
@@ -297,6 +341,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"INCONCLUSIVE: {len(df)} gold bars below the "
               f"{MIN_HELDOUT_BARS}-bar floor — no held-out "
               "verdict is possible on this sample.")
+        return 3
+    if not heldout_window_ok(df, silver):
+        print("INCONCLUSIVE: bars are outside the claimed "
+              "2022-01-01..2024-10-01 held-out window (or "
+              "the silver peer does not cover it) — no "
+              "held-out verdict on other tape.")
         return 3
     peers = {"silver": silver, "dollar": None}
     print(f"gold: {df.shape} {df.index[0]} -> {df.index[-1]}", flush=True)

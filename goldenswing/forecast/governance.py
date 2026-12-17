@@ -305,6 +305,16 @@ def validate_split(train_idx, holdout_idx, horizon: int = 24
     if not (np.diff(train) > 0).all() or not (np.diff(hold) > 0).all():
         raise ValueError(
             "split is not chronological: indices are not in time order")
+    # Each side is one contiguous block: a sparse side is a
+    # cherry-picked subset (losing holdout rows skipped, hard
+    # train rows dropped) wearing a chronological split's
+    # provenance (back9c).  The purge gap lives BETWEEN the
+    # blocks, never inside one.
+    if (len(train) > 1 and not (np.diff(train) == 1).all()) \
+            or (len(hold) > 1 and not (np.diff(hold) == 1).all()):
+        raise ValueError(
+            "split is not contiguous: a sparse train/holdout "
+            "side is a cherry-picked subset, not a split")
     if train.max() >= hold.min():
         raise ValueError(
             "split is not chronological: train rows run past the "

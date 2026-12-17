@@ -23,9 +23,22 @@ from .samples import (
     TradeSample,
     exact_int,
     finite_number,
+    secret_shaped,
     valid_datetime,
     validate_samples,
 )
+
+
+def _check_label(label) -> str:
+    # The label is printed in leakage errors: control/bidi
+    # text forges the message, secret-shaped text leaks.
+    if not isinstance(label, str) or not label.strip() \
+            or len(label) > 100 \
+            or any(not ch.isprintable()
+                   or ch in "\u2028\u2029" for ch in label) \
+            or secret_shaped(label):
+        raise ValueError("label must be a clean string")
+    return label
 
 
 def assert_no_future_decisions(samples: list[TradeSample],
@@ -33,6 +46,7 @@ def assert_no_future_decisions(samples: list[TradeSample],
                                label: str = "samples") -> None:
     """Raise if any sample was DECIDED at/after ``as_of`` — discovery
     and validation may only use decisions strictly before it."""
+    label = _check_label(label)
     samples = validate_samples(samples)
     if not valid_datetime(as_of):
         raise ValueError(f"as_of must be a real datetime, got {as_of!r}")
@@ -52,6 +66,7 @@ def assert_no_outcome_leakage(train: list[TradeSample],
     """Raise if any train sample's outcome was still unknown at the
     boundary (its horizon crosses it) — the purge invariant, as an
     assertion a caller can run on any split it built itself."""
+    label = _check_label(label)
     train = validate_samples(train)
     if not valid_datetime(boundary):
         raise ValueError(
@@ -177,8 +192,13 @@ def assert_causal(feature_fn: Callable[[pd.DataFrame], pd.DataFrame],
     first leaking column/index.
     """
     tol_f = finite_number(tol)
-    if tol_f is None or tol_f < 0:
-        raise ValueError(f"tol must be finite and >= 0, got {tol!r}")
+    # Tol is a float-noise allowance, not a weakening knob:
+    # tol=1e9 waved a shift(-1) leak through as "causal"
+    # (back9c).  The stated proof tolerance may tighten,
+    # never loosen past float noise.
+    if tol_f is None or not 0 <= tol_f <= 1e-6:
+        raise ValueError(
+            f"tol must be finite in [0, 1e-6], got {tol!r}")
     tol = tol_f
     if not isinstance(bars, pd.DataFrame) or len(bars) == 0:
         raise ValueError("bars must be a non-empty DataFrame")
@@ -197,6 +217,10 @@ def assert_causal(feature_fn: Callable[[pd.DataFrame], pd.DataFrame],
         ti = exact_int(t)
         if ti is None or ti < 0 or ti >= len(bars):
             raise ValueError(f"index {t!r} outside bars (n={len(bars)})")
+        if ti in checked_idx:
+            raise ValueError(
+                f"index {t!r} checked twice — duplicate "
+                "checks inflate the proof")
         checked_idx.append(ti)
     # Copies, never the caller's frame: a feature function
     # that mutates its input must not poison the truncated

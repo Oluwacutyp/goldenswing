@@ -259,17 +259,20 @@ def summarize_family(rows) -> dict:
     two.  Empty input aggregates to zeros, never a guess."""
     import math
 
-    from .harness import _fin, _int_ok
-    if not isinstance(rows, (list, tuple)):
-        rows = []  # forged container: unmeasured, never a crash
+    from .harness import _fin, _int_ok, _plain_dict, _plain_items
+    items = _plain_items(rows)
+    if items is None:
+        items = []  # forged/lying container: stored rows only
     clean = []
     seen_ids: set[int] = set()
     seen_keys: set = set()
-    for r in rows:
+    for r in items:
         if not isinstance(r, dict) or id(r) in seen_ids:
             continue
         seen_ids.add(id(r))
-        r = dict(r)         # plain snapshot, no flipping get()
+        r = _plain_dict(r)  # stored snapshot, no flipping get()
+        if r is None:
+            continue
         # Identity is required, exact and consistent: a row with
         # no playbook/signal/entry identity (or a respelled
         # "1" signal, entry not signal+1, exit before entry,
@@ -285,14 +288,11 @@ def summarize_family(rows) -> dict:
                 or entry_idx != sig_idx + 1 \
                 or exit_idx is None or exit_idx < entry_idx \
                 or exit_idx - entry_idx > 100_000 \
+                or type(r.get("exit_reason")) is not str \
                 or r.get("exit_reason") not in (
                     "target", "stop", "trail", "timeout", "partial") \
                 or risk is None or risk < MIN_RISK_ABS:
             continue
-        key = (_norm_playbook(playbook), sig_idx, entry_idx)
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
         vals = {k: _fin(r.get(k)) for k in
                 ("mfe_r", "mae_r", "realized_r", "potential_r")}
         if any(v is None or abs(v) > MAX_R for v in vals.values()):
@@ -306,6 +306,12 @@ def summarize_family(rows) -> dict:
                 or not isinstance(r.get("tp2_reached"), bool) \
                 or (r["tp2_reached"] and not r["tp1_reached"]):
             continue
+        # Dedupe registers only measurable rows: a junk first
+        # copy poisoned the honest trade (bt9b).
+        key = (_norm_playbook(playbook), sig_idx, entry_idx)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
         clean.append({**vals,
                       "tp1_reached": r["tp1_reached"],
                       "tp2_reached": r["tp2_reached"]})
