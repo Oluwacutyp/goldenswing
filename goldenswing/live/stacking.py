@@ -104,6 +104,8 @@ _ID_CONFUSABLES = {
     "\u03bf": "o", "\u03b1": "a", "\u043d": "h",
     "\u043a": "k", "\u043c": "m", "\u0442": "t",
     "\u0432": "b", "\u0454": "e", "\u0455": "s",
+    "\u0251": "a", "\u2113": "l", "\u0131": "i",
+    "\u017f": "s", "\u04bb": "h", "\u0501": "d",
 }
 
 
@@ -117,16 +119,44 @@ def _strict_id(value) -> str | None:
     # minted a fresh child id and a second layer booking.
     if not isinstance(value, str):
         return None
+    # Order8c: mirror tick layer_identity (size8c: any
+    # separator run, leading zeros, unicode digits, integral
+    # ".00") — "p/1" / "p-01" replayed the parent "p-1" as
+    # its own independent trigger and minted a fresh child id.
     decomposed = unicodedata.normalize(
         "NFKD", str.__str__(value))
     kept = []
     for c in decomposed:
         if unicodedata.category(c) in ("Cf", "Mn", "Me"):
             continue
-        c = _ID_CONFUSABLES.get(c, c)
-        kept.append("-" if c.isspace() or c in "_." else c)
-    parts = [part for part in "".join(kept).casefold().split("-")
-             if part]
+        kept.append(_ID_CONFUSABLES.get(c, c))
+    folded = "".join(kept).casefold()
+    out = []
+    i = 0
+    while i < len(folded):
+        c = folded[i]
+        if c == "." and out and out[-1].isdigit():
+            j = i + 1
+            while j < len(folded) and folded[j] == "0":
+                j += 1
+            if j > i + 1 and (j == len(folded)
+                              or not folded[j].isalnum()):
+                i = j
+                continue
+        if unicodedata.category(c) == "Nd":
+            out.append(str(unicodedata.digit(c)))
+        elif c.isalnum():
+            out.append(c)
+        else:
+            out.append("-")
+        i += 1
+    parts = []
+    for part in "".join(out).split("-"):
+        if not part:
+            continue
+        if part.isdigit():
+            part = part.lstrip("0") or "0"
+        parts.append(part)
     text = "-".join(parts)
     return text or None
 

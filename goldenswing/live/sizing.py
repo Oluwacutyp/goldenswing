@@ -842,6 +842,8 @@ _KEY_CONFUSABLES = {
     "\u03bf": "o", "\u03b1": "a", "\u043d": "h",
     "\u043a": "k", "\u043c": "m", "\u0442": "t",
     "\u0432": "b", "\u0454": "e", "\u0455": "s",
+    "\u0251": "a", "\u2113": "l", "\u0131": "i",
+    "\u017f": "s", "\u04bb": "h", "\u0501": "d",
 }
 
 
@@ -881,20 +883,54 @@ def _layer_key(layer_id) -> str:
         text = Decimal.__str__(layer_id)
     else:
         raise ValueError("layer id unreadable")
+    # Order8c: mirror tick layer_identity exactly (size8c
+    # widened it to ANY separator run, leading zeros, unicode
+    # digits and integral ".00" dress; the pool never followed,
+    # so "t/1" / "t-01" / "t.01" booked a second leg for the
+    # trigger the tick book deduped as "t-1").  The one pool
+    # addition is the duplicate-booking suffix: "same#dup2"
+    # is a distinct leg of identity "same", never identity
+    # "same-dup2", so the suffix is preserved verbatim.
+    suffix = ""
+    hash_at = text.rfind("#dup")
+    if hash_at >= 0 and text[hash_at + 4:].isdigit() \
+            and text[hash_at + 4:]:
+        suffix = "#dup" + str(int(text[hash_at + 4:]))
+        text = text[:hash_at]
     decomposed = unicodedata.normalize("NFKD", text)
     kept = []
     for c in decomposed:
         if unicodedata.category(c) in ("Cf", "Mn", "Me"):
             continue
-        c = _KEY_CONFUSABLES.get(c, c)
-        if c.isspace():
+        kept.append(_KEY_CONFUSABLES.get(c, c))
+    folded = "".join(kept).casefold()
+    out = []
+    i = 0
+    while i < len(folded):
+        c = folded[i]
+        if c == "." and out and out[-1].isdigit():
+            j = i + 1
+            while j < len(folded) and folded[j] == "0":
+                j += 1
+            if j > i + 1 and (j == len(folded)
+                              or not folded[j].isalnum()):
+                i = j
+                continue
+        if unicodedata.category(c) == "Nd":
+            out.append(str(unicodedata.digit(c)))
+        elif c.isalnum():
+            out.append(c)
+        else:
+            out.append("-")
+        i += 1
+    parts = []
+    for part in "".join(out).split("-"):
+        if not part:
             continue
-        kept.append("-" if c == "_" else c)
-    parts = "".join(kept).casefold().split("-")
-    return "-".join(
-        part[:-2] if part.endswith(".0")
-        and part[:-2].isdigit() else part
-        for part in parts)
+        if part.isdigit():
+            part = part.lstrip("0") or "0"
+        parts.append(part)
+    return "-".join(parts) + suffix
 
 
 def _pool_direction(value) -> int | None:
@@ -1143,6 +1179,12 @@ class RiskPool:
         direction_v = _pool_direction(direction)
         if direction_v is None:
             return False
+        # Order8c: one pool, one side.  An opposite-direction
+        # leg inside a position's ledger is a netting trap —
+        # it consumed headroom against a position it reduces.
+        if any(_pool_direction(layer.direction) != direction_v
+               for layer in dict.values(sane)):
+            return False
         try:
             lots_d, entry_d, stop_d = D(lots), D(entry), D(stop)
             tick_size = _read_twice(lambda: spec.tick_size)
@@ -1205,6 +1247,12 @@ class RiskPool:
         direction_v = _pool_direction(direction)
         if direction_v is None:
             return False
+        # Order8c: one pool, one side.  An opposite-direction
+        # leg inside a position's ledger is a netting trap —
+        # it consumed headroom against a position it reduces.
+        if any(_pool_direction(layer.direction) != direction_v
+               for layer in dict.values(sane)):
+            return False
         try:
             lots_d, entry_d, stop_d = D(lots), D(entry), D(stop)
             tick_size = _read_twice(lambda: spec.tick_size)
@@ -1230,6 +1278,17 @@ class RiskPool:
         dict.__setitem__(sane, key, layer)
         return True
 
+    @staticmethod
+    def _get_layer(sane, layer_id):
+        # Order8c: a missing/respelled-away key raised bare
+        # KeyError past every ValueError contract caller
+        # (stop sync distinguishes widening by ValueError).
+        try:
+            return dict.__getitem__(sane, _layer_key(layer_id))
+        except KeyError:
+            raise ValueError(
+                f"no pool layer {layer_id!r}") from None
+
     def move_stop(self, layer_id: str, new_stop) -> Decimal:
         with self._locked():
             return self._move_stop_locked(layer_id, new_stop)
@@ -1243,7 +1302,7 @@ class RiskPool:
         if sane is None:
             raise ValueError(
                 f"unreadable pool ledger for layer {layer_id}")
-        layer = dict.__getitem__(sane, _layer_key(layer_id))
+        layer = self._get_layer(sane, layer_id)
         new_stop_d = D(new_stop)  # junk stop: ValueError, by contract
         if new_stop_d < Decimal("1e-4"):
             # A zero/negative stop is not a price: for a short it
@@ -1346,7 +1405,7 @@ class RiskPool:
         if sane is None:
             raise ValueError(
                 f"unreadable pool ledger for layer {layer_id}")
-        layer = dict.__getitem__(sane, _layer_key(layer_id))
+        layer = self._get_layer(sane, layer_id)
         new_stop_d = D(new_stop)
         entry = D(layer.entry)
         if new_stop_d <= 0 or entry <= 0 \
@@ -1425,7 +1484,7 @@ class RiskPool:
         if sane is None:
             raise ValueError(
                 f"unreadable pool ledger for layer {layer_id}")
-        layer = dict.__getitem__(sane, _layer_key(layer_id))
+        layer = self._get_layer(sane, layer_id)
         dist = abs(D(layer.entry) - D(layer.stop))
         if dist > Decimal("1.7976931348623157e308"):
             raise ValueError(f"unreadable layer {layer_id}")

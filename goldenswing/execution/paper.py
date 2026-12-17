@@ -539,7 +539,8 @@ class PaperExecutor(Executor):
         if _bal is None or _bal <= 0:
             return OrderResult(
                 False, message="account blown (balance <= 0) — "
-                               "no new risk on a blown book")
+                               "no new risk on a blown book",
+                reason_code="order.no_money")
         # Size6c: the same candidate twice is ONE exposure — a
         # duplicate alert_id already pending or open refuses
         # named instead of doubling the position (the live path

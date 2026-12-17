@@ -610,8 +610,51 @@ def normalize_order_result(res) -> OrderResult:
         return OrderResult(
             False, message="executor result unreadable — refused",
             reason_code="order.result_unreadable")
+    # Respelled twin fields (order8a): a "retcode\u200b" /
+    # "Ticket" twin beside the canonical field is ambiguous
+    # evidence — the canonical DONE claim booked a clean TAKE
+    # while its twin carried the reject.  Judged on the stored
+    # __dict__ keys, separators/format/case folded.
+    try:
+        _attrs = vars(res)
+    except Exception:  # noqa: BLE001 - no __dict__, no twins
+        _attrs = {}
+    if isinstance(_attrs, dict):
+        import unicodedata as _ud
+        _canon = {"ok", "ticket", "price", "volume", "message",
+                  "retcode", "reasoncode", "bid", "ask"}
+        for _k in dict.keys(_attrs):
+            if type(_k) is str and _k in (
+                    "ok", "ticket", "price", "volume", "message",
+                    "retcode", "reason_code", "bid", "ask"):
+                continue
+            if isinstance(_k, (str, bytes)):
+                _t = _k.decode("utf-8", "ignore") \
+                    if isinstance(_k, bytes) else str.__str__(_k)
+                _fold = "".join(
+                    c for c in _t.casefold()
+                    if c not in "_-. \t" and _ud.category(c)
+                    not in ("Cf", "Mn", "Me", "Zl", "Zp"))
+                if _fold in _canon:
+                    return OrderResult(
+                        False,
+                        message="executor result carries a "
+                                "respelled twin field — "
+                                "outcome unknown, reconcile",
+                        reason_code="order.result_unreadable")
     try:
         ok = getattr(res, "ok", None)
+        # Bare shapes (order8a): no ok claim at all (NS(),
+        # object(), a generator/set result) normalized to a
+        # bare False with no code — booked clean NOT TAKEN
+        # against a possible fill.  ok must be an exact bool
+        # claim; anything else is unreadable/unknown.
+        if ok is not True and ok is not False:
+            return OrderResult(
+                False,
+                message="executor result carries no exact ok "
+                        "claim — outcome unknown, reconcile",
+                reason_code="order.result_unreadable")
         _ticket_raw = getattr(res, "ticket", None)
         ticket = _integral(_ticket_raw)
         if isinstance(_ticket_raw, (bool, float)):

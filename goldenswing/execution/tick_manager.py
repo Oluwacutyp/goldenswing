@@ -664,6 +664,10 @@ class TickAction:
     level: float | None = None   # SL level (modify_sl) / trigger (others)
     volume: float = 0.0          # lots to close (partial / stop / timeout /
                                  # layer_stop / trim / panic / scalp_cap)
+    alert_id: str | None = None  # layer identity (trim/layer_stop):
+                                 # a stale action re-applied must
+                                 # never pop the next layer that
+                                 # merely shares volume/stop
     reason: str = ""             # "breakeven" | "trail" | "partial" |
                                  # "stop" | "timeout" | "layer_stop" |
                                  # "trim" | "panic" | "scalp_cap" |
@@ -2117,8 +2121,10 @@ class TickManager:
             # the top leg only, strictly inside the position,
             # on a book that sums to the tracked volume.
             return None
-        return TickAction("trim", level=lvl, volume=vol,
-                          reason="trim")
+        return TickAction(
+            "trim", level=lvl, volume=vol, reason="trim",
+            alert_id=str.__str__(top.alert_id)
+            if isinstance(top.alert_id, str) else "")
 
     # ------------------------------------------------------------ per tick
     @_locked
@@ -2343,7 +2349,11 @@ class TickManager:
                 _layer_left -= layer_vol
                 actions.append(TickAction(
                     "layer_stop", level=layer_sl, volume=layer_vol,
-                    reason="layer_stop"))
+                    reason="layer_stop",
+                    alert_id=str.__str__(layer.alert_id)
+                    if isinstance(
+                        getattr(layer, "alert_id", None), str)
+                    else ""))
         if actions:
             return actions
 
@@ -2943,10 +2953,20 @@ class TickManager:
                 return
             matched_index = None
             matched_vol = None
+            _act_alert = getattr(action, "alert_id", None)
             for i, layer in enumerate(st.layers[1:], start=1):
                 layer_vol = _volume(getattr(layer, "volume", None)) \
                     if isinstance(layer, Layer) else None
                 layer_sl = _price(getattr(layer, "sl", None))
+                if _act_alert is not None and (
+                        not isinstance(_act_alert, str)
+                        or layer_identity(
+                            getattr(layer, "alert_id", None))
+                        != layer_identity(_act_alert)):
+                    # Order8c: identity-carrying action pops
+                    # ITS layer only — identical volume/stop
+                    # on the next layer is not a match.
+                    continue
                 if layer_vol == act_vol and (
                         act_level is None or layer_sl == act_level):
                     matched_index, matched_vol = i, layer_vol
@@ -2973,12 +2993,19 @@ class TickManager:
             act_vol = _volume(getattr(action, "volume", None))
             act_level = getattr(action, "level", None)
             book = self._layer_book_sum(st)
+            _act_alert = getattr(action, "alert_id", None)
             if top_vol is None or top_sl is None \
                     or current is None or act_vol is None \
                     or book is None \
                     or abs(book - current) > 1e-6 \
                     or top_vol >= current \
                     or act_vol != top_vol \
+                    or (_act_alert is not None and (
+                        not isinstance(_act_alert, str)
+                        or layer_identity(_act_alert)
+                        != layer_identity(
+                            getattr(st.layers[-1],
+                                    "alert_id", None)))) \
                     or (act_level is not None
                         and _price(act_level) != top_sl):
                 # Stale/re-applied trim for a layer already

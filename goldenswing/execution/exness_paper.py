@@ -339,19 +339,22 @@ class ExnessPaperExecutor(PaperExecutor):
                 return OrderResult(
                     False, message="insufficient margin: "
                                    "account state "
-                                   "unmeasurable — refused")
+                                   "unmeasurable — refused",
+                            reason_code="order.no_money")
             if balance <= 0:
                 return OrderResult(
                     False, message="account blown (balance "
                                    "<= 0) — Exness stop-out "
-                                   "already hit, no new risk")
+                                   "already hit, no new risk",
+                            reason_code="order.no_money")
             spread_total = float(half * 2.0 * oz)
             if balance <= spread_total:
                 return OrderResult(
                     False, message="insufficient_for_spread: "
                                    f"balance {balance:.2f} "
                                    f"<= spread "
-                                   f"{spread_total:.2f}")
+                                   f"{spread_total:.2f}",
+                            reason_code="order.no_money")
             margin = self.margin_for(entry_ref, _vol)
             try:
                 free = self.account_state().free_margin
@@ -376,7 +379,8 @@ class ExnessPaperExecutor(PaperExecutor):
                 return OrderResult(
                     False, message="insufficient margin: "
                                    "pending book unreadable "
-                                   "— refused")
+                                   "— refused",
+                            reason_code="order.no_money")
             headroom = _headroom(
                 [free, -margin, -spread_total]
                 + [-r for r in reserves]) \
@@ -402,7 +406,8 @@ class ExnessPaperExecutor(PaperExecutor):
                                    f"{math.fsum(reserves):.2f} "
                                    f"(entry {entry_ref:.1f}, "
                                    f"{_vol:.2f} lots, leverage "
-                                   f"1:{_lev_s})")
+                                   f"1:{_lev_s})",
+                            reason_code="order.no_money")
             return None
 
         # Two passes (size7b TOCTOU): balance/book flipping
