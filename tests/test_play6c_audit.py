@@ -364,9 +364,22 @@ def test_check_live_signal_owner_band():
     }
     for name in BAND_CLASSES:
         pb = getattr(P, name)()
-        ok, reason = pb.check_live_signal(_sig(), ctx, None)
+        # levels_h4_sup_buy verifies its own identity: the
+        # sane signal carries the kind its producer stamps
+        # (kind="x" is a foreign signal and refuses by name);
+        # the band cases below keep refusing on their own
+        # defect either way.
+        sane = _sig(kind=pb.name) \
+            if name == "LevelsH4SupBuyPlaybook" else _sig()
+        ok, reason = pb.check_live_signal(sane, ctx, None)
         assert ok, (name, "sane signal refused", reason)
         for label, sig in bad.items():
+            if name == "LevelsH4SupBuyPlaybook" \
+                    and label != "kind_empty":
+                # Carry the producer kind so the refusal is
+                # the band defect under test, not identity.
+                sig = copy.copy(sig)
+                sig.kind = pb.name
             ok, reason = pb.check_live_signal(sig, ctx, None)
             assert ok is False, (name, label)
             assert isinstance(reason, str) and reason

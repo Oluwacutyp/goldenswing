@@ -302,3 +302,48 @@ def test_confluence_live_book_not_shadow():
     assert len(rep.scored["qm_m5"]) == 1
     assert "qm_m5" not in rep.shadow  # live: never in the shadow book
     assert len(rep.live_outcomes) == 1  # the candidate books live
+
+
+def test_exact_duplicate_stamp_tolerated_conflicting_refused():
+    """Battery45: the real MT5 export stitches month files with
+    the month-start bar duplicated exactly (same stamp, same
+    OHLC).  The frame gate rejected the whole frame for that
+    shape and every QM clock went dead on real data.  An exact
+    duplicate is the same bar replayed — tolerated, indices
+    preserved; a conflicting duplicate (same stamp, different
+    OHLC) is two truths for one bar — refused whole.  A
+    wrong-clock frame still refuses."""
+    df = _df(BEARISH)
+    dup = pd.concat([df.iloc[:1], df])
+    assert len(QMM5Playbook().candidates(_ctx(dup))) == 1
+    bad = dup.copy()
+    bad.iloc[1, bad.columns.get_loc("close")] = 90.4
+    bad.iloc[1, bad.columns.get_loc("high")] = 90.6
+    assert QMM5Playbook().candidates(_ctx(bad)) == []
+    wrong = _df(BEARISH, freq="15min")
+    assert QMM5Playbook().candidates(_ctx(wrong)) == []
+
+
+def test_qm_m15_daily_identity_and_bias_on_every_path():
+    """Battery45: qm_m15_daily shared M15_PARAMS whole, so its
+    params identity read "qm_m15" under its own name and the
+    identity gate refused every frame — dead on real data.
+    With its own params row the textbook bearish touch fires
+    under the daily name/kind, and the definitional D1 bias
+    filters BOTH candidates and live_signal."""
+    from goldenswing.playbooks.qm_m15_daily import QMM15DailyPlaybook
+    df = _df(BEARISH, freq="15min")
+    for bias, want in ((-1, 1), (1, 0), (0, 0)):
+        pb = QMM15DailyPlaybook()
+        pb.set_d1_bias(bias)
+        cands = pb.candidates(_ctx(df))
+        assert len(cands) == want, bias
+        if cands:
+            assert cands[0].playbook == "qm_m15_daily"
+            assert cands[0].outcome.signal.kind == "qm_m15_daily"
+        pb2 = QMM15DailyPlaybook()
+        pb2.set_d1_bias(bias)
+        sigs = []
+        for t in range(len(df)):
+            sigs += pb2.live_signal([], t, df)
+        assert len(sigs) == want, bias

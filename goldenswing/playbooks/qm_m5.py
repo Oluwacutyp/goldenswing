@@ -902,6 +902,38 @@ def _prune_restored(engine, processed: int, swing_n: int) -> None:
     engine.broken = broken
 
 
+def duplicates_exact(df, times) -> bool:
+    """True when every duplicated stamp is the SAME bar replayed.
+
+    The real MT5 export stitches month files with the
+    month-start bar duplicated EXACTLY (identical stamp AND
+    identical OHLC — battery45: 7 such bars on the M15 export,
+    11 on D1).  Rejecting the whole frame for that shape
+    dead-lives every QM clock on real data; the measured basis
+    ran on this export as-is, indices included.  An exact
+    duplicate is never a second opinion: tolerate it.  A
+    CONFLICTING duplicate (same stamp, different OHLC) is two
+    truths for one bar — corrupt, refuse (the feed layer drops
+    divergent stamps the same way)."""
+    if not times.has_duplicates:
+        return True
+    cols = [c for c in ("open", "high", "low", "close")
+            if list(df.columns).count(c) == 1]
+    if "close" not in cols:
+        return False
+    try:
+        ohlc = df[cols].to_numpy(dtype=float)
+    except (TypeError, ValueError):
+        return False
+    seen: dict = {}
+    for i, stamp in enumerate(times):
+        prev = seen.get(stamp)
+        if prev is not None and not (ohlc[i] == ohlc[prev]).all():
+            return False
+        seen.setdefault(stamp, i)
+    return True
+
+
 class QMPlaybookBase(Playbook):
     """One QM playbook for one timeframe.  Subclasses supply
     :attr:`params` (the timeframe's numbers), :attr:`name`,
@@ -948,13 +980,20 @@ class QMPlaybookBase(Playbook):
                 return False
         else:
             return True  # synthetic bar-index frame
-        if times.hasnans or times.has_duplicates \
+        if times.hasnans \
                 or not times.is_monotonic_increasing or len(times) < 3:
             return len(times) < 3 and not times.hasnans
+        if not duplicates_exact(df, times):
+            return False
         diffs = np.diff(times.asi8) / 60e9
-        return bool(0.98 * tf_min <= np.median(diffs)
+        # Zero diffs are the exact duplicates above; every real
+        # step must still be at least half a bar (a finer clock
+        # wearing this timeframe's name refuses).
+        steps = diffs[diffs > 0]
+        return bool(len(steps)
+                    and 0.98 * tf_min <= np.median(diffs)
                     <= 1.02 * tf_min
-                    and diffs.min() >= 0.5 * tf_min)
+                    and steps.min() >= 0.5 * tf_min)
 
     # ------------------------------------------------------- batch path
     def candidates(self, ctx: EngineContext) -> list[Candidate]:

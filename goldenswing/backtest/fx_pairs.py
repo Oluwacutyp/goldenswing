@@ -100,11 +100,21 @@ def measure_symbol(symbol: str, per_tf: dict) -> dict:
     validation = {tf: validate_frame(per_tf[tf], tf)
                   for tf in METHOD_TFS}
     bad = [tf for tf, v in validation.items() if not v["ok"]]
-    if bad:
-        return {"symbol": symbol, "refused":
-                f"frame validation failed {bad}",
-                "validation": validation}
     spread = validation["M15"]["median_spread_price"]
+    if bad:
+        # Name the exact guard(s): a generic "validation failed"
+        # hid the spread-unknown refusal behind the spread-
+        # coverage reason (battery45) — every refusal names why.
+        why = "; ".join(
+            f"{tf}: {validation[tf].get('why', 'invalid')}"
+            for tf in bad)
+        prefix = ""
+        if spread is None or not np.isfinite(spread) or spread <= 0:
+            prefix = ("spread unknown (no measured spread_price); "
+                      "never assumed; ")
+        return {"symbol": symbol, "refused":
+                f"{prefix}frame validation failed {bad}: {why}",
+                "validation": validation}
     if spread is None or not np.isfinite(spread) or spread <= 0:
         return {"symbol": symbol, "refused":
                 "spread unknown (no measured spread_price); "

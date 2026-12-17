@@ -113,7 +113,11 @@ def run_config(df: pd.DataFrame, states, families, name: str) -> ValResult:
     datetime), states from another window, and unknown family sets
     are named refusals — they used to crash with IndexError or run
     on a negative span and report it as a measurement."""
-    years = _check_run_frame(df, 60.0)
+    # _check_run_frame returns (years, primary, thresholds);
+    # years is the span float alone — the whole tuple in
+    # SuiteResult/AblationResult.years failed the suite's own
+    # window check and poisoned book_metrics (battery45 C).
+    years, _primary, _thresholds = _check_run_frame(df, 60.0)
     families = check_families(families)
     if type(name) is not str or not name.strip() or any(
             c in name for c in "|\n\r") or any(
@@ -149,7 +153,11 @@ def run_config(df: pd.DataFrame, states, families, name: str) -> ValResult:
 
 def run_suite(df: pd.DataFrame, peers: dict | None, label: str,
               instrument: str, peers_note: str) -> SuiteResult:
-    years = _check_run_frame(df, 60.0)
+    # _check_run_frame returns (years, primary, thresholds);
+    # years is the span float alone — the whole tuple in
+    # SuiteResult/AblationResult.years failed the suite's own
+    # window check and poisoned book_metrics (battery45 C).
+    years, _primary, _thresholds = _check_run_frame(df, 60.0)
     if len(df) < 60:
         raise ValueError("suite frame too short to measure")
     if not all(isinstance(x, str)

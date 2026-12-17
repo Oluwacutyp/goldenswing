@@ -23,10 +23,21 @@ unmeasured — forward live-demo performance is the measurement.
 """
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pandas as pd
 
+from .qm_m5 import duplicates_exact
 from .qm_m15 import M15_PARAMS, QMM15Playbook
+
+#: The daily playbook's own parameter row: the M15 numbers
+#: verbatim, its OWN identity.  Sharing M15_PARAMS whole made
+#: params.name/kind read "qm_m15" under the qm_m15_daily name —
+#: the identity gate (rightly) refused every frame and the
+#: playbook was dead on real data (battery45).
+DAILY_PARAMS = replace(M15_PARAMS, kind="qm_m15_daily",
+                       name="qm_m15_daily")
 
 #: EMA length for the daily bias (Gold Trend Breakout Lite, A4).
 D1_EMA_LEN = 100
@@ -55,12 +66,20 @@ def d1_bias_from_frame(d1_df) -> int:
                 pd.to_datetime(d1_df["time"], utc=True))
         else:
             return 0
-        if times.hasnans or times.has_duplicates \
+        if times.hasnans \
                 or not times.is_monotonic_increasing:
             return 0
+        # Exact month-stitch duplicates (the real D1 export
+        # carries 11) are the same bar replayed — tolerated
+        # as in the QM frame gate; a conflicting duplicate
+        # is corrupt and the bias is honestly unknown.
+        if not duplicates_exact(d1_df, times):
+            return 0
         diffs = np.diff(times.asi8) / 60e9
-        if not (0.98 * 1440 <= np.median(diffs) <= 1.02 * 1440
-                and diffs.min() >= 720):
+        steps = diffs[diffs > 0]
+        if not len(steps) or not (
+                0.98 * 1440 <= np.median(diffs) <= 1.02 * 1440
+                and steps.min() >= 720):
             return 0
         if pd.api.types.is_bool_dtype(d1_df["close"].dtype) \
                 or not pd.api.types.is_numeric_dtype(
@@ -101,7 +120,7 @@ def _ema(values: np.ndarray, length: int) -> np.ndarray:
 
 
 class QMM15DailyPlaybook(QMM15Playbook):
-    params = M15_PARAMS
+    params = DAILY_PARAMS
     name = "qm_m15_daily"
     description = (
         "M15 Quasimodo with a daily bias: the D1 EMA(100) slope over "
@@ -156,3 +175,15 @@ class QMM15DailyPlaybook(QMM15Playbook):
         return [c for c in out
                 if type(c.direction) is int
                 and c.direction == self.d1_bias]
+
+    def live_signal(self, states: list, t: int, df=None) -> list:
+        # The bias filter is definitional on EVERY path: the
+        # inherited streaming machine emitted unfiltered QM
+        # under the daily name (battery45 — revived by the
+        # identity fix, so it must arrive filtered).
+        if type(self.d1_bias) is not int \
+                or self.d1_bias not in (-1, 1):
+            return []
+        return [s for s in super().live_signal(states, t, df=df)
+                if type(s.direction) is int
+                and s.direction == self.d1_bias]

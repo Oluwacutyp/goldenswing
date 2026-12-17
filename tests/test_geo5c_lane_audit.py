@@ -269,9 +269,15 @@ def test_killzone_live_gate_degenerate_facts_refused(over, zone):
 
 def test_killzone_live_gate_timestamp_session_mismatch():
     # Fact says london open; signal bar is in the off session.
-    sig = _signal(ts=pd.Timestamp("2026-01-05 22:00", tz="UTC"))
+    # The signal is internally consistent — index, stamp and
+    # facts all name the 22:00 bar (bar 22 of the hourly
+    # frame) — so the refusal under test is the session
+    # mismatch itself, not signal_sane's stamp != bar guard
+    # (which a 22:00 stamp stapled to bar 10 trips first).
+    sig = _signal(index=22,
+                  ts=pd.Timestamp("2026-01-05 22:00", tz="UTC"))
     ok, reason = KillzoneOpenPlaybook().check_live_signal(
-        sig, _ctx(), _facts())
+        sig, _ctx(), _facts(breakout_idx=20, retest_idx=22))
     assert ok is False and "session" in reason
 
 

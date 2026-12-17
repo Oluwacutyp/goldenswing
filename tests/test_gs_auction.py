@@ -425,17 +425,18 @@ def test_acceptance_signal_names_the_ladder():
 
 def test_acceptance_signal_with_zone_names_zone_as_tp1():
     """Audit §1(b) zone, battery33 floor verdict: the zone is
-    the signal's first target, but at 2006.0 it pays only
-    0.84R — still under the 1.50R floor, as are both
-    projections — so no ladder rung is declared.  A zone
-    becomes TP1 only when it (or a further level) clears."""
+    a named target, but at 2006.0 it pays only 0.84R — still
+    under the 1.50R floor, as are both projections — so no
+    ladder rung is declared.  A zone becomes TP1 only when
+    it (or a further level) clears.  Targets ride
+    nearest-first, so the nearer projections precede it."""
     h1, m15 = _acceptance_frames()
     m15 = extend_flat(m15)
     zones = [{"bottom": 2006.0}]
     pb = _acceptance_pb(h1, _situation(zones_above=zones))
     sig = pb.live_signal([], len(m15) - 1, m15)[0]
-    assert sig.targets[0] == pytest.approx(2006.0)
     assert 2006.0 in [float(t) for t in sig.targets]
+    assert sig.targets == sorted(sig.targets)
     ladder = sig.live_context["ladder"]
     assert sig.live_context["r_floor"]["decision"] == "refuse"
     assert ladder["tp1"] is None

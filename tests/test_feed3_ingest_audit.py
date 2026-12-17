@@ -284,8 +284,15 @@ def test_build_bars_bool_duplicate_and_dedupe_list():
 
 
 def test_ticks_from_m1_bool_bar_mints_nothing():
-    m1 = pd.DataFrame({"open": [True], "high": [2.0], "low": [0.5],
-                       "close": [1.5]}, index=IDX[:1])
+    # Multi-bar M1-spaced frame: a single bar cannot prove M1
+    # granularity and mints nothing regardless (bt7c guard), so
+    # the bool/dup contract needs a provable M1 tape (battery45).
+    idx = pd.date_range("2026-01-05", periods=3, freq="1min",
+                        tz="UTC")
+    m1 = pd.DataFrame({"open": [True] * 3, "high": [2.0] * 3,
+                       "low": [0.5] * 3, "close": [1.5] * 3},
+                      index=idx)
     assert ticks_from_m1(m1) == []
-    dup = pd.concat([m1.assign(open=[1.0]), m1[["open"]]], axis=1)
-    assert len(ticks_from_m1(dup)) == 4
+    dup = pd.concat([m1.assign(open=[1.0] * 3), m1[["open"]]],
+                    axis=1)
+    assert len(ticks_from_m1(dup)) == 12

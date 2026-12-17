@@ -88,8 +88,25 @@ def _norm_name(name) -> str:
 
 
 def _respelled_dup(columns) -> bool:
-    keys = [_norm_name(c) for c in columns if isinstance(c, str)]
-    return len(set(keys)) != len(keys)
+    """True iff two DISTINCT plain names collide after respelling
+    normalization (``open`` beside ``open\u200b``/``OPEN``).
+
+    An exact duplicate name is not respelled: in-memory ingest
+    dedupes it first-wins (_dedupe_columns, the feed3 contract),
+    while file-header / cache / validation callers refuse exact
+    duplicates with their own explicit check. Conflating the two
+    made every exact duplicate refuse/empty despite the dedupe
+    sitting right after this check (battery45)."""
+    seen: dict[str, str] = {}
+    for c in columns:
+        if not isinstance(c, str):
+            continue
+        plain = str.__str__(c)
+        key = _norm_name(c)
+        if key in seen and seen[key] != plain:
+            return True
+        seen[key] = plain
+    return False
 
 
 def _plain_columns(df: pd.DataFrame) -> pd.DataFrame:
@@ -309,7 +326,7 @@ def _refuse_duplicate_header(path, what: str) -> None:
                              errors="replace") as fh:
             text = fh.readline()
     header = next(_csv.reader(_io.StringIO(text)), [])
-    if _respelled_dup(header):
+    if len(set(header)) != len(header) or _respelled_dup(header):
         raise ValueError(f"{what}: duplicate columns {header}")
 
 

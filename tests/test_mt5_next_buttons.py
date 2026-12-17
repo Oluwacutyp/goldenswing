@@ -199,7 +199,12 @@ def test_feed_export_documents_carry_next_keyboards(tmp_path, monkeypatch):
     ctx = _mt5_ctx(j, tmp_path)
 
     def _fake_export(feed, start, end, out_path):
-        out_path.write_text("time,bid,ask\n")
+        # The handler recounts written data rows against the
+        # reported tick count — the stub must write what it
+        # reports (header + 123 rows), like the real export.
+        out_path.write_text(
+            "time,bid,ask\n"
+            + "2026-10-01T00:00:00Z,4000.0,4000.2\n" * 123)
         return out_path, 123
 
     monkeypatch.setattr(_mc, "export_tick_history", _fake_export)

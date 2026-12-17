@@ -567,6 +567,18 @@ class _AuctionValueBase(Playbook):
         if any(v is None for v in levels) or not targets \
                 or any(t is None for t in targets):
             return None
+        # Targets ride nearest-first, strictly ordered — the
+        # universal signal contract (Setup, declare_ladder and
+        # assess_r_floor all sort; the live band refuses
+        # unordered targets as corruption).  Acceptance named
+        # the situation zone first even when a measured
+        # projection sat nearer, so every zone-threaded
+        # acceptance signal died at the band (battery45 C).
+        # Sorting preserves every level; exact duplicates are
+        # one level stated twice.
+        targets = sorted(set(targets),
+                         key=lambda t: (t - float(entry_ref))
+                         * direction)
         sig = GoldenSignal(
             index=index, timestamp=timestamp,
             direction=direction, score=float(score),

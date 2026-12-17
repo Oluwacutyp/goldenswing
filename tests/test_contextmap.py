@@ -153,9 +153,13 @@ class _HGPB(Playbook):
 
 
 def _ctx_for(session="london", trend="up"):
-    df = pd.DataFrame({"open": [100.0] * 10, "high": [101.0] * 10,
-                       "low": [99.0] * 10, "close": [100.0] * 10})
-    states = [_state(session=session, trend=trend) for _ in range(10)]
+    # 20 bars: the candidate outcome exits at bar 10, and the
+    # emission seam drops a future exit_index beyond the chart
+    # (round7) — on a 10-bar frame the candidate never reached
+    # the context gates under test.
+    df = pd.DataFrame({"open": [100.0] * 20, "high": [101.0] * 20,
+                       "low": [99.0] * 20, "close": [100.0] * 20})
+    states = [_state(session=session, trend=trend) for _ in range(20)]
     return EngineContext(df=df, states=states, years=1.0)
 
 

@@ -37,7 +37,19 @@ class _FakeMT5:
 
     def copy_rates_range(self, symbol, tf, start, end):
         self.calls["rates"] += 1
-        times = pd.date_range(start, end, freq="h", tz="UTC")
+        # Honest per-TF density (battery45): hourly bars in an M1
+        # file are sparse tape the cache-cover participation
+        # guard rightly refuses. Cap rows so the 3y fetch test
+        # stays light; short cover windows keep true TF spacing.
+        minutes = {1: 1, 5: 5, 15: 15, 30: 30, 16385: 60,
+                   16388: 240, 16408: 1440, 32769: 10080,
+                   49153: 43200}.get(tf, 60)
+        span_min = max(1, int((pd.Timestamp(end)
+                               - pd.Timestamp(start)
+                               ).total_seconds() // 60))
+        step = max(minutes, -(-span_min // 60000))
+        times = pd.date_range(start, end, freq=f"{step}min",
+                              tz="UTC")
         if len(times) == 0:
             times = pd.DatetimeIndex([pd.Timestamp(start, tz="UTC")])
         n = len(times)

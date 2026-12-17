@@ -151,7 +151,16 @@ class _LimitedTicksMT5:
 
     def copy_rates_range(self, symbol, tf, start, end):
         self.calls["rates"] += 1
-        times = pd.date_range(start, end, freq="h", tz="UTC")
+        # Honest per-TF density (battery45, see test_mt5_fetch).
+        minutes = {1: 1, 5: 5, 15: 15, 30: 30, 16385: 60,
+                   16388: 240, 16408: 1440, 32769: 10080,
+                   49153: 43200}.get(tf, 60)
+        span_min = max(1, int((pd.Timestamp(end)
+                               - pd.Timestamp(start)
+                               ).total_seconds() // 60))
+        step = max(minutes, -(-span_min // 60000))
+        times = pd.date_range(start, end, freq=f"{step}min",
+                              tz="UTC")
         n = len(times)
         arr = np.zeros(n, dtype=[("time", "i8"), ("open", "f8"),
                                  ("high", "f8"), ("low", "f8"),
@@ -197,11 +206,15 @@ class _LimitedTicksMT5:
 
 
 def test_fetch_cache_reused_on_tick_window(tmp_path):
-    # Requested 1y, ticks limited to Jan 2026.. -> first fetch
+    # Requested window starts before the broker tick limit
+    # (Jan 2026), ticks limited to Jan 2026.. -> first fetch
     # records tick_history_limited; second ensure() must NOT
-    # re-fetch (it would return the same limited ticks).
-    start = pd.Timestamp("2025-10-17", tz="UTC")
-    end = pd.Timestamp("2026-10-16", tz="UTC")
+    # re-fetch (it would return the same limited ticks). Window
+    # kept to ~11 weeks so honest per-TF bar density (battery45
+    # participation guard) stays a light fixture; overlap is
+    # still >30d as ensure() requires.
+    start = pd.Timestamp("2025-12-01", tz="UTC")
+    end = pd.Timestamp("2026-02-15", tz="UTC")
     fake = _LimitedTicksMT5()
     first = mf.ensure_mt5_native("XAUUSDm", start, end, tmp_path,
                                  mt5_module=fake)

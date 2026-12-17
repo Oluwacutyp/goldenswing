@@ -227,7 +227,16 @@ class _FakeMT5MissingM1:
             "MN1": 49153}.items()}.get(tf)
         if tf_name in self.missing_tfs:
             return None
-        times = pd.date_range(start, end, freq="h", tz="UTC")
+        # Honest per-TF density (battery45, see test_mt5_fetch).
+        minutes = {"M1": 1, "M5": 5, "M15": 15, "M30": 30,
+                   "H1": 60, "H4": 240, "D1": 1440, "W1": 10080,
+                   "MN1": 43200}.get(tf_name, 60)
+        span_min = max(1, int((pd.Timestamp(end)
+                               - pd.Timestamp(start)
+                               ).total_seconds() // 60))
+        step = max(minutes, -(-span_min // 60000))
+        times = pd.date_range(start, end, freq=f"{step}min",
+                              tz="UTC")
         n = len(times)
         base = 4000.0 + np.arange(n) * 0.1
         arr = np.zeros(n, dtype=[("time", "i8"), ("open", "f8"),

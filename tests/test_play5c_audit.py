@@ -195,8 +195,13 @@ def test_check_live_signal_sane_signal_passes_generic_families():
                  "SessionOpeningBreakoutPlaybook",
                  "LevelsH4SupBuyPlaybook", "NarrativePlaybook",
                  "SweepReversalPlaybook"):
-        ok, reason = getattr(P, name)().check_live_signal(
-            _sig(), _ctx(), None)
+        pb = getattr(P, name)()
+        # levels_h4_sup_buy verifies its own identity: the
+        # sane signal carries the kind its producer stamps
+        # (kind="x" is a foreign signal and refuses by name).
+        sig = _sig(kind=pb.name) \
+            if name == "LevelsH4SupBuyPlaybook" else _sig()
+        ok, reason = pb.check_live_signal(sig, _ctx(), None)
         assert ok is True, (name, reason)
 
 

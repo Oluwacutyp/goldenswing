@@ -53,11 +53,18 @@ def test_no_threaded_frames_no_candidates():
 def test_fib_ext1618_live_signal_contract():
     pb = FibHierM1Playbook()
     ctx = EngineContext(df=_frame(), states=[], years=0.1)
+    # The evidence dict is the producer's own identity claim
+    # (trigger/bias/ltf_trigger, as candidates() stamps it);
+    # an empty dict is absent evidence and refuses — the
+    # contract under test is the ext1618 target geometry on
+    # a fully-evidenced signal.
+    ev = {"trigger": "fib", "bias": "ema",
+          "ltf_trigger": "m1_bos"}
     ok, _ = pb.check_live_signal(None, ctx, context={
         "entry": 4000.0, "stop": 3990.0, "target": 4030.0,
-        "direction": 1, "fib_hier_m1": {}})
+        "direction": 1, "fib_hier_m1": dict(ev)})
     assert ok
     ok, why = pb.check_live_signal(None, ctx, context={
         "entry": 4000.0, "stop": 3990.0, "target": 3995.0,
-        "direction": 1, "fib_hier_m1": {}})
+        "direction": 1, "fib_hier_m1": dict(ev)})
     assert not ok and "behind entry" in why

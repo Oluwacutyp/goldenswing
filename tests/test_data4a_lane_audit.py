@@ -197,15 +197,21 @@ def test_fetch_offset_and_window_degenerates():
 
 def _write_cache(tmp_path, *, corrupt=False, junk_time=False):
     idx = pd.date_range("2025-01-01", periods=72, freq="1h", tz="UTC")
-    bars = pd.DataFrame(
-        {"time": idx, "open": 100.0, "high": 101.0, "low": 99.0,
-         "close": 100.5, "tick_volume": 1, "spread": 20,
-         "real_volume": 0})
-    if corrupt:
-        bars.loc[0, "open"] = np.inf
-    if junk_time:
-        bars["time"] = "junk"
+    # Honest per-TF density (battery45): the same hourly frame in
+    # every TF file is sparse M1/M5 tape, not cover.
+    minutes = {"M1": 1, "M5": 5, "M15": 15, "M30": 30, "H1": 60,
+               "H4": 240, "D1": 1440, "W1": 10080, "MN1": 43200}
     for tf in mf.REQUIRED_TFS:
+        tf_idx = pd.date_range("2025-01-01", "2025-01-03 23:00",
+                               freq=f"{minutes[tf]}min", tz="UTC")
+        bars = pd.DataFrame(
+            {"time": tf_idx, "open": 100.0, "high": 101.0,
+             "low": 99.0, "close": 100.5, "tick_volume": 1,
+             "spread": 20, "real_volume": 0})
+        if corrupt:
+            bars.loc[0, "open"] = np.inf
+        if junk_time:
+            bars["time"] = "junk"
         bars.to_csv(tmp_path / f"MT5_X_{tf}_native.csv", index=False)
     pd.DataFrame({"time": idx, "bid": 100.0, "ask": 100.2,
                   "volume": 1.0}).to_csv(

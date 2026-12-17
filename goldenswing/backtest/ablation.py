@@ -458,7 +458,11 @@ def _run_config(df: pd.DataFrame, states, years: float,
     # Years are DERIVED from the frame span, never trusted from
     # the caller: years=1e-9 inflated Sharpe by ~30000x.  The
     # parameter stays for call-site compatibility and is ignored.
-    years = _check_run_frame(df, 60.0)
+    # _check_run_frame returns (years, primary, thresholds);
+    # years is the span float alone — the whole tuple in
+    # SuiteResult/AblationResult.years failed the suite's own
+    # window check and poisoned book_metrics (battery45 C).
+    years, _primary, _thresholds = _check_run_frame(df, 60.0)
     families = check_families(families)
     if isinstance(states, (list, tuple)):
         states = list(states)   # one plain pass: no flipping list
@@ -498,7 +502,11 @@ class AblationResult:
 
 def run_ablation(df: pd.DataFrame, peers: dict | None = None,
                  families: tuple = FAMILIES) -> AblationResult:
-    years = _check_run_frame(df, 60.0)
+    # _check_run_frame returns (years, primary, thresholds);
+    # years is the span float alone — the whole tuple in
+    # SuiteResult/AblationResult.years failed the suite's own
+    # window check and poisoned book_metrics (battery45 C).
+    years, _primary, _thresholds = _check_run_frame(df, 60.0)
     if len(df) < 60:
         raise ValueError("ablation frame too short to measure")
     check_peers(peers)

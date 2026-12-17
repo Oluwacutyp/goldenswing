@@ -34,6 +34,8 @@ from goldenswing.intelligence.charts import (
     render_chart_html,
     visual_qa,
 )
+from goldenswing.intelligence.roles import TimeframeRoleMap
+from goldenswing.intelligence.setup import Setup
 from goldenswing.intelligence.timeframe import TimeframeState
 from goldenswing.live.chart_read import ChartRead, poc_window_bars, read_chart
 
@@ -193,8 +195,15 @@ def test_bundle_tf_mismatch_render_and_qa():
 
 
 def test_qa_fabricated_and_invisible_annotations_fail():
-    setup = SimpleNamespace(entry=4000.5, stop=3995.0,
-                            targets=[4020.0], formed_ts=TS0)
+    # visual_qa re-validates the setup record: only an exact
+    # Setup validates (a SimpleNamespace lookalike is forged).
+    setup = Setup(
+        setup_id="s1", playbook="qm_m5", playbook_version="v1",
+        direction=1, entry=4000.5, stop=3995.0,
+        targets=[4020.0],
+        role_map=TimeframeRoleMap(
+            "H4", "M5", "M15", "M5", "M5", "M5", "M5", "30-120m"),
+        formed_ts=TS0)
     assert qa([ov()], setup=setup).passed
     # Fabricated entry/stop/target/touch vs the setup's own geometry.
     assert not qa([ov(price=4006.0)], setup=setup).passed

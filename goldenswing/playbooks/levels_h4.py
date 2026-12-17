@@ -160,8 +160,11 @@ class LevelsH4SupBuyPlaybook(Playbook):
         # tradable shape (exact direction/bar, invalidation on
         # the loss side, targets ahead) — a scanner regression
         # minting wrong-side geometry dies here, not at the desk.
-        if getattr(signal, "kind", None) != self.name \
-                or getattr(signal, "direction", None) != 1:
+        if getattr(signal, "kind", None) != self.name:
+            return False, (
+                f"signal kind {getattr(signal, 'kind', None)!r} "
+                f"!= {self.name!r}")
+        if getattr(signal, "direction", None) != 1:
             return False, "levels_h4_sup_buy is long-only"
         ok, reason = signal_sane(signal, ctx)
         return live_band_ok(signal, ctx) if ok else (ok, reason)

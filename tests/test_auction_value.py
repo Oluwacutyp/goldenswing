@@ -437,7 +437,11 @@ def test_acceptance_targets_next_situation_zone():
     pb = _acceptance_pb(h1, _situation(zones_above=zones))
     sig = pb.live_signal([], len(m15) - 1, m15)[0]
     assert sig.live_context["target_source"] == "situation_zone"
-    assert sig.targets[0] == pytest.approx(2006.0)
+    # Targets ride nearest-first (the ordered contract the
+    # live band enforces): the zone is a named target, after
+    # the nearer measured projections.
+    assert 2006.0 in [float(t) for t in sig.targets]
+    assert sig.targets == sorted(sig.targets)
 
 
 def test_acceptance_retest_voided_by_close_back_inside():
