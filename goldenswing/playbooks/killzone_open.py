@@ -995,5 +995,9 @@ class KillzoneOpenPlaybook(Playbook):
 
     def import_state(self, state: dict) -> None:
         state = state if isinstance(state, dict) else {}
-        self._processed = _int_or(state.get("processed", -1), -1)
+        # Exact cursor or reset (round8 slice C): int("99")/
+        # int(99.9) fabricated a skip the machine never made.
+        _proc = state.get("processed", -1)
+        self._processed = _proc if type(_proc) is int \
+            and -1 <= _proc <= 10 ** 7 else -1
         self._engine = _Engine.from_dict(state.get("engine"))

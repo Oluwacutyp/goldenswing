@@ -35,41 +35,42 @@ import numpy as np
 import pandas as pd
 
 from ..live.atr import atr_series
-from .base import sound_ohlc_frame
-from .hierarchy import TF_MIN, _HierarchyBase
+from .hierarchy import _frame_sound, _HierarchyBase
 from .owner_method import swings
 
 
 def _sound(f, want_tf=None) -> bool:
-    """A Paul collector frame: sound OHLC (open included —
-    inverted/NaN-open bars used to pass), strictly increasing
-    times, and median spacing actually the labelled TF (a
-    mislabelled HTF level frame is lookahead)."""
-    if want_tf is not None and getattr(f, "tf", None) != want_tf:
+    """A Paul collector frame: sound OHLC arrays that ARE
+    the df bars, strictly increasing times, median spacing
+    actually the labelled TF (a mislabelled HTF level frame
+    is lookahead; forged arrays disagreeing with the df
+    minted levels from bars never contained, round8)."""
+    if not _frame_sound(f, want_tf):
         return False
-    try:
-        if len(f.c) <= 60 or not sound_ohlc_frame(f.df):
-            return False
-        times = pd.DatetimeIndex(f.df["time"])
-    except (AttributeError, KeyError, TypeError, ValueError):
-        return False
-    if times.hasnans or not times.is_monotonic_increasing \
-            or times.has_duplicates or f.tf not in TF_MIN:
-        return False
-    diffs = np.diff(times.asi8) / 60e9
-    want = float(TF_MIN[f.tf])
-    return bool(0.98 * want <= np.median(diffs) <= 1.02 * want
-                and diffs.min() >= 0.5 * want)
+    return len(f.c) > 60
+
+
+_EXACT_NUMBERS = (int, float, np.float16, np.float32,
+                  np.float64, np.int8, np.int16, np.int32,
+                  np.int64, np.uint8, np.uint16, np.uint32,
+                  np.uint64)
 
 
 def _setup_ok(end, d, stop, price) -> bool:
-    return bool(isinstance(end, (pd.Timestamp, np.datetime64))
-                and not pd.isna(end)
-                and d in (1, -1) and not isinstance(d, bool)
-                and all(isinstance(v, (int, float, np.floating))
-                        and math.isfinite(float(v)) and v > 0
-                        for v in (stop, price))
-                and (price - stop) * d > 0)
+    if type(end) is not pd.Timestamp or pd.isna(end) \
+            or type(d) not in _EXACT_NUMBERS \
+            or float(d) not in (1.0, -1.0):
+        return False
+    d = int(float(d))
+    vals = []
+    for v in (stop, price):
+        if type(v) not in _EXACT_NUMBERS \
+                or not math.isfinite(float(v)) \
+                or not 0 < float(v) <= 10 ** 7:
+            return False
+        vals.append(float(v))
+    return bool(vals[0] and (vals[1] - vals[0]) * d
+                > vals[1] * 1e-9)
 
 
 def rbs_setups(m15):
@@ -120,12 +121,20 @@ def _poc_series(m15):
     c = m15.c
     vol = None
     for col in ("tick_volume", "volume"):
-        if col in m15.df and not pd.api.types.is_bool_dtype(
-                m15.df[col].dtype) \
-                and pd.api.types.is_numeric_dtype(
-                    m15.df[col].dtype):
-            vol = m15.df[col].to_numpy(float)
-            break
+        if list(m15.df.columns).count(col) != 1:
+            continue
+        raw = m15.df[col]
+        if pd.api.types.is_bool_dtype(raw.dtype) \
+                or pd.api.types.is_complex_dtype(raw.dtype) \
+                or not pd.api.types.is_numeric_dtype(raw.dtype):
+            # Junk volume present is absent POC, never
+            # fabricated unit volume (round8).
+            return np.full(len(c), np.nan)
+        vol = raw.to_numpy(float)
+        if vol.shape != c.shape or not np.isfinite(vol).all() \
+                or (vol < 0).any():
+            return np.full(len(c), np.nan)
+        break
     if vol is None:
         vol = np.ones(len(c))
     poc = np.full(len(c), np.nan)
@@ -148,9 +157,11 @@ def fresh_level_setups(fr, poc_confluence: bool = False,
                        poc_magnet: bool = False):
     """First touch of a fresh (untouched since formation) H4/D1
     swing level on M15, rejection close, trade against level."""
-    if not isinstance(poc_confluence, bool) \
-            or not isinstance(poc_magnet, bool):
+    if type(poc_confluence) is not bool \
+            or type(poc_magnet) is not bool \
+            or type(fr) is not dict:
         return []
+    fr = {k: fr[k] for k in ("M15", "H4", "D1") if k in fr}
     m15 = fr.get("M15")
     if m15 is None or not _sound(m15, "M15"):
         return []
@@ -247,7 +258,7 @@ def fresh_level_setups(fr, poc_confluence: bool = False,
 def left_shoulder_setups(m15, retest: bool = False):
     """H&S left-shoulder level return (first touch, or second
     touch after a first rejection for the retest variant)."""
-    if not _sound(m15, "M15") or not isinstance(retest, bool):
+    if not _sound(m15, "M15") or type(retest) is not bool:
         return []
     h, lo, c = m15.h, m15.lo, m15.c
     atr = atr_series(h, lo, c)
@@ -305,7 +316,8 @@ class _PaulBase(_HierarchyBase):
     paul_shape = ""
 
     def _setups(self, fr):
-        if fr.get("M15") is None:
+        if type(fr) is not dict or fr.get("M15") is None \
+                or type(self.paul_shape) is not str:
             return []
         if self.paul_shape == "rbs":
             return rbs_setups(fr["M15"])

@@ -41,6 +41,7 @@ evidence (close beyond stop, move already paid 1R), never bar count.
 from __future__ import annotations
 
 import math
+from types import MappingProxyType
 
 import numpy as np
 import pandas as pd
@@ -77,7 +78,8 @@ def _finite_pos(value) -> float | None:
     return out if math.isfinite(out) and out > 0 else None
 
 
-_TF_MIN = {"M5": 5, "M15": 15, "H1": 60, "H4": 240, "D1": 1440}
+_TF_MIN = MappingProxyType(
+    {"M5": 5, "M15": 15, "H1": 60, "H4": 240, "D1": 1440})
 
 
 def _frame_ok(df, tf: str) -> bool:
@@ -87,12 +89,18 @@ def _frame_ok(df, tf: str) -> bool:
             or "time" not in df \
             or list(df.columns).count("time") != 1:
         return False
+    # A string/epoch time column is not a clock (round8):
+    # it parsed here, then crashed every Timedelta read
+    # downstream, or silently named a different era.
+    if not pd.api.types.is_datetime64_any_dtype(df["time"]):
+        return False
     try:
-        times = pd.DatetimeIndex(
-            pd.to_datetime(df["time"], utc=True)) \
-            if not pd.api.types.is_datetime64_any_dtype(
-                df["time"]) else pd.DatetimeIndex(df["time"])
+        times = pd.DatetimeIndex(df["time"])
     except (TypeError, ValueError, OverflowError):
+        return False
+    if isinstance(df.index, pd.DatetimeIndex) and (
+            (df.index.tz is None) != (times.tz is None)
+            or not (df.index.asi8 == times.asi8).all()):
         return False
     if times.hasnans or not times.is_monotonic_increasing \
             or times.has_duplicates:
@@ -106,9 +114,21 @@ def _frame_ok(df, tf: str) -> bool:
 def _asof_age_ok(htf, tf: str, times) -> np.ndarray:
     """Per query bar: last closed HTF bar is fresh (TF + long
     weekend), not an ancient dead-feed bar voting forever."""
-    end = (htf["time"] + pd.Timedelta(minutes=_TF_MIN[tf])
-           ).to_numpy()
-    q = (times + pd.Timedelta(minutes=15)).to_numpy()
+    if type(tf) is not str or tf not in _TF_MIN \
+            or not _frame_ok(htf, tf):
+        return np.zeros(len(times), dtype=bool) \
+            if hasattr(times, "__len__") \
+            else np.zeros(0, dtype=bool)
+    h_times = pd.DatetimeIndex(htf["time"])
+    q_times = pd.DatetimeIndex(times) \
+        if pd.api.types.is_datetime64_any_dtype(
+            getattr(times, "dtype", None)) \
+        or isinstance(times, pd.DatetimeIndex) else None
+    if q_times is None or (h_times.tz is None) \
+            != (q_times.tz is None):
+        return np.zeros(len(times), dtype=bool)
+    end = (h_times + pd.Timedelta(minutes=_TF_MIN[tf])).to_numpy()
+    q = (q_times + pd.Timedelta(minutes=15)).to_numpy()
     idx = np.searchsorted(end, q, side="right") - 1
     age = (pd.DatetimeIndex(q).asi8
            - pd.DatetimeIndex(end).asi8[np.maximum(idx, 0)]) / 60e9
@@ -119,7 +139,8 @@ def _asof_age_ok(htf, tf: str, times) -> np.ndarray:
 def load(tf: str, root="~/workspace/gs-mt5-export-20261211"):
     if type(tf) is not str or tf not in _TF_MIN \
             or type(root) is not str or not root \
-            or any(ord(ch) < 32 for ch in root):
+            or any(ord(ch) < 32 for ch in root) \
+            or ".." in root.replace("\\", "/").split("/"):
         raise ValueError(f"unknown timeframe {tf!r}")
     import os
     p = os.path.expanduser(f"{root}/mt5-{tf}-20251201-20261211.csv")
@@ -266,11 +287,15 @@ def ichimoku_trades(m15, h1, h4):
         "kijun_bounce", "kijun_bounce_nobias",
         "kijun_bounce_smagate", "cloud_break",
         "cloud_break_nobias", "tk_cross", "tk_cross_nobias")}
-    if not _frame_ok(m15, "M15") or not _frame_ok(h1, "H1"):
+    if not _frame_ok(m15, "M15") or not _frame_ok(h1, "H1") \
+            or (pd.DatetimeIndex(m15["time"]).tz is None) \
+            != (pd.DatetimeIndex(h1["time"]).tz is None):
         return _empty
     # A corrupt H4 frame kills only the SMA-gate variant,
     # never the measured cloud/kijun shapes themselves.
-    h4_ok = _frame_ok(h4, "H4")
+    h4_ok = _frame_ok(h4, "H4") and (
+        pd.DatetimeIndex(h4["time"]).tz is None) == (
+        pd.DatetimeIndex(m15["time"]).tz is None)
     ich = ichimoku(h1)
     atr15 = atr_series(m15["high"].to_numpy(float),
                        m15["low"].to_numpy(float),
@@ -285,6 +310,11 @@ def ichimoku_trades(m15, h1, h4):
         else np.zeros(len(m15), dtype=int)
     # Stale H1 reads (dead feed) vote for nothing.
     _fresh = _asof_age_ok(h1, "H1", m15["time"])
+    # Own copies before writing NaN: an asof view over a
+    # read-only/CoW caller array must never be written.
+    score, kijun, ctop, cbot = (
+        np.array(a, dtype=float, copy=True)
+        for a in (score, kijun, ctop, cbot))
     for _arr in (score, kijun, ctop, cbot):
         _arr[~_fresh] = np.nan
     out = {k: [] for k in (
@@ -366,6 +396,13 @@ def ichimoku_trades(m15, h1, h4):
 
 
 def _htf_sma_bias(m15, h1, h4):
+    if not _frame_ok(m15, "M15") or not _frame_ok(h1, "H1") \
+            or not _frame_ok(h4, "H4") or len({
+                pd.DatetimeIndex(f["time"]).tz is None
+                for f in (m15, h1, h4)}) > 1:
+        return np.zeros(len(m15), dtype=int) \
+            if type(m15) is pd.DataFrame \
+            else np.zeros(0, dtype=int)
     d1 = asof_series(h1, direction_series(h1).astype(float), "H1",
                      m15["time"])
     d4 = asof_series(h4, direction_series(h4).astype(float), "H4",
@@ -457,12 +494,14 @@ def _pattern_arrays(o, h, lo, c, k, d):
 def candle_marginal(m15, triggers):
     """Confirmation-stage marginal per pattern family.
     triggers: market_maker Trigger list (bar, dir, stop...)."""
+    by_family, any_conf, trig_only_same, trig_only_all = {}, [], [], []
+    # Sound check FIRST (round8): junk crashed on the column
+    # reads above the guard that was meant to refuse it.
+    if not sound_ohlc_frame(m15):
+        return by_family, any_conf, trig_only_same, trig_only_all
     o = m15["open"].to_numpy(float); h = m15["high"].to_numpy(float)
     lo = m15["low"].to_numpy(float); c = m15["close"].to_numpy(float)
     atr = atr_series(h, lo, c)
-    by_family, any_conf, trig_only_same, trig_only_all = {}, [], [], []
-    if not sound_ohlc_frame(m15):
-        return by_family, any_conf, trig_only_same, trig_only_all
     _seen_trig = set()
     try:
         triggers = list(triggers) if triggers is not None else []
@@ -516,7 +555,9 @@ def chart_pattern_trades(h1, h4):
     """Breakout entries on H1. Returns dict variant -> trades (h1 bars)."""
     if not _frame_ok(h1, "H1"):
         return {}
-    h4_ok = _frame_ok(h4, "H4")
+    h4_ok = _frame_ok(h4, "H4") and (
+        pd.DatetimeIndex(h4["time"]).tz is None) == (
+        pd.DatetimeIndex(h1["time"]).tz is None)
     h = h1["high"].to_numpy(float); lo = h1["low"].to_numpy(float)
     c = h1["close"].to_numpy(float)
     atr = atr_series(h, lo, c)
@@ -527,6 +568,7 @@ def chart_pattern_trades(h1, h4):
                         "H4", h1["time"]) if h4_ok \
         else np.full(len(h1), np.nan)
     if h4_ok:
+        bias4 = np.array(bias4, dtype=float, copy=True)
         bias4[~_asof_age_ok(h4, "H4", h1["time"])] = np.nan
     out = {}
     fired = set()  # (pattern, swing idx) once
@@ -668,19 +710,27 @@ def structure_states(m15, m5, h1, h4):
         n = len(m15) if type(m15) is pd.DataFrame else 0
         z = np.zeros(n, dtype=int)
         return z, z.copy(), z.copy()
-    ext = last_bos_dir(h4, 240) if _frame_ok(h4, "H4") \
+    m15_naive = pd.DatetimeIndex(m15["time"]).tz is None
+
+    def _usable(df, tf):
+        return _frame_ok(df, tf) and (
+            pd.DatetimeIndex(df["time"]).tz is None) == m15_naive
+
+    ext = last_bos_dir(h4, 240) if _usable(h4, "H4") \
         else np.zeros(len(m15), dtype=int)
     internal = last_bos_dir(m15, 15)
-    d5 = last_bos_dir(m5, 5) if _frame_ok(m5, "M5") \
+    d5 = last_bos_dir(m5, 5) if _usable(m5, "M5") \
         else np.zeros(len(m15), dtype=int)
-    d1 = last_bos_dir(h1, 60) if _frame_ok(h1, "H1") \
+    d1 = last_bos_dir(h1, 60) if _usable(h1, "H1") \
         else np.zeros(len(m15), dtype=int)
     # A last-BOS direction from a dead feed is not alignment.
-    if _frame_ok(h4, "H4"):
+    # Own copies before writing (read-only/CoW safety).
+    ext, d1, d5 = (np.array(a, copy=True) for a in (ext, d1, d5))
+    if _usable(h4, "H4"):
         ext[~_asof_age_ok(h4, "H4", m15["time"])] = 0
-    if _frame_ok(h1, "H1"):
+    if _usable(h1, "H1"):
         d1[~_asof_age_ok(h1, "H1", m15["time"])] = 0
-    if _frame_ok(m5, "M5"):
+    if _usable(m5, "M5"):
         d5[~_asof_age_ok(m5, "M5", m15["time"])] = 0
     align = (np.sign(d5) + np.sign(internal) + np.sign(d1)
              + np.sign(ext))  # -4..+4

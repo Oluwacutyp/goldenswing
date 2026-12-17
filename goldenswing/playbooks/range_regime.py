@@ -788,9 +788,8 @@ class _RangeBase(Playbook):
     def import_state(self, state: dict) -> None:
         proc = state.get("processed", -1) \
             if isinstance(state, dict) else -1
-        self._processed = proc if isinstance(proc, int) \
-            and not isinstance(proc, bool) and proc >= -1 \
-            else -1
+        self._processed = proc if type(proc) is int \
+            and -1 <= proc <= 10 ** 7 else -1
 
 
 class RangeSweepReclaimPlaybook(_RangeBase):

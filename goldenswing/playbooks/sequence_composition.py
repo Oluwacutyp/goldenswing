@@ -82,6 +82,7 @@ MARKET-MAKER FOLD-IN (previous lane's named gaps):
 from __future__ import annotations
 
 import math
+from types import MappingProxyType
 
 import numpy as np
 import pandas as pd
@@ -92,55 +93,87 @@ from goldenswing.playbooks.market_maker import Context, Pool, stats
 from goldenswing.playbooks.owner_method import Trigger
 from goldenswing.playbooks.sweep_reclaim import detect as sr_detect
 
-WINDOWS = {"tight": (8, 4), "base": (16, 8), "wide": (32, 16)}
+WINDOWS = MappingProxyType(
+    {"tight": (8, 4), "base": (16, 8), "wide": (32, 16)})
+
+_EXACT_NUMBERS = (int, float, np.float16, np.float32,
+                  np.float64, np.int8, np.int16, np.int32,
+                  np.int64, np.uint8, np.uint16, np.uint32,
+                  np.uint64)
+_EXACT_INTS = (int, np.int8, np.int16, np.int32, np.int64,
+               np.uint8, np.uint16, np.uint32, np.uint64)
+
 
 def _exact_dir(value) -> int:
-    if isinstance(value, bool) or not isinstance(
-            value, (int, float, np.integer, np.floating)):
+    # Exact types only (round8): lying subclasses minted
+    # direction 2 / fabricated prices past this gate.
+    if type(value) not in _EXACT_NUMBERS:
         return 0
-    return int(value) if value in (1, -1) else 0
+    out = float(value)
+    return int(out) if out in (1.0, -1.0) else 0
 
 
 def _finite_pos(value) -> float | None:
-    if isinstance(value, bool) or not isinstance(
-            value, (int, float, np.integer, np.floating)):
+    if type(value) not in _EXACT_NUMBERS:
         return None
     out = float(value)
-    return out if math.isfinite(out) and out > 0 else None
+    return out if math.isfinite(out) and 0 < out <= 10 ** 7 \
+        else None
+
+
+def _snapshot_trigger(tr, n: int):
+    """Plain Trigger snapshot or None: exact side, in-frame
+    index (negative used to wrap bias/arrival reads to the
+    frame tail), finite prices, stop/target on their own
+    sides.  Fields are read ONCE (round8): a flipping
+    trigger object answered sound at validation and minted
+    the opposite trade in the state machine."""
+    try:
+        kind = getattr(tr, "kind", None)
+        index = getattr(tr, "index", None)
+        d = _exact_dir(getattr(tr, "direction", None))
+        entry = _finite_pos(getattr(tr, "entry", None))
+        stop = _finite_pos(getattr(tr, "stop", None))
+        target = _finite_pos(getattr(tr, "target", None))
+        zone = getattr(tr, "zone", (0.0, 0.0))
+    except Exception:  # noqa: BLE001 - junk trigger absent
+        return None
+    if type(kind) is not str or not kind or d == 0 \
+            or entry is None or stop is None or target is None \
+            or type(index) not in _EXACT_INTS \
+            or not 0 <= int(index) < n \
+            or not entry * 1e-9 < (entry - stop) * d <= entry \
+            or not entry * 1e-9 < (target - entry) * d <= entry:
+        return None
+    if type(zone) in (list, tuple) and len(zone) == 2 \
+            and _finite_pos(zone[0]) is not None \
+            and _finite_pos(zone[1]) is not None:
+        plain_zone = (float(zone[0]), float(zone[1]))
+    else:
+        plain_zone = (0.0, 0.0)
+    return Trigger(kind, int(index), d, entry, stop, target,
+                   plain_zone)
 
 
 def _sound_trigger(tr, n: int) -> bool:
-    """A trigger the state machine may consume: exact side,
-    in-frame index (negative used to wrap bias/arrival reads
-    to the frame tail), finite prices, stop/target on their
-    own sides.  A NaN stop passed every invalidation check
-    and minted a NaN-stop entry (play5b audit)."""
-    d = _exact_dir(getattr(tr, "direction", None))
-    entry = _finite_pos(getattr(tr, "entry", None))
-    stop = _finite_pos(getattr(tr, "stop", None))
-    target = _finite_pos(getattr(tr, "target", None))
-    return bool(isinstance(getattr(tr, "kind", None), str)
-                and bool(tr.kind)
-                and d != 0 and entry is not None and stop is not None
-                and target is not None
-                and isinstance(getattr(tr, "index", None), int)
-                and not isinstance(tr.index, bool)
-                and 0 <= tr.index < n
-                and (entry - stop) * d > 0
-                and (target - entry) * d > 0)
+    return _snapshot_trigger(tr, n) is not None
 
 
 def _dedupe_triggers(triggers, n: int):
     """Sound triggers, exact duplicates collapsed: the same
     trigger fed twice is one vote, not two entries."""
     out, seen = [], set()
-    for tr in triggers or []:
-        if not _sound_trigger(tr, n):
+    try:
+        presented = list(triggers) if triggers is not None else []
+    except Exception:  # noqa: BLE001 - evil iterable absent
+        return []
+    for raw in presented[:100_000]:
+        tr = _snapshot_trigger(raw, n)
+        if tr is None:
             continue
         # Kind is a label, not identity: the same geometry
         # respelled is one vote (play6b).
-        key = (tr.index, _exact_dir(tr.direction),
-               float(tr.stop), float(tr.target))
+        key = (tr.index, tr.direction, tr.stop, tr.target)
         if key in seen:
             continue
         seen.add(key)
@@ -148,53 +181,90 @@ def _dedupe_triggers(triggers, n: int):
     return out
 
 
-def _ctx_ok(m15, ctx) -> bool:
-    # Exact state, exact clock (play7b): bool bias, string
-    # keylevels, longer-than-frame arrays (another frame's
-    # state), forged BOS buckets and a wrong-TF frame all
-    # minted sequence entries before.
+def _snapshot_ctx(m15, ctx):
+    """Plain Context snapshot or None (round8): every field
+    read once and copied, so a flipping ctx object cannot
+    validate as one bias and sequence as another.  Exact
+    state, exact clock: bool bias, string keylevels,
+    longer-than-frame arrays, forged BOS buckets, a
+    wrong-TF frame and a string/epoch clock all minted
+    sequence entries before."""
     try:
         n = len(m15)
         if not sound_ohlc_frame(m15) or n < 3:
-            return False
+            return None
         if isinstance(m15.index, pd.DatetimeIndex):
             times = m15.index
         elif "time" in m15.columns:
-            times = pd.DatetimeIndex(
-                pd.to_datetime(m15["time"], utc=True))
+            # A present-but-string/epoch clock is junk; a
+            # clockless frame's bars are M15 by the caller's
+            # construction (pinned organ contract).
+            if list(m15.columns).count("time") != 1 or not \
+                    pd.api.types.is_datetime64_any_dtype(
+                        m15["time"]):
+                return None
+            times = pd.DatetimeIndex(m15["time"])
         else:
             times = None
-        if times is not None and (times.hasnans or times.has_duplicates \
-                or not times.is_monotonic_increasing):
-            return False
         if times is not None:
+            if times.hasnans or times.has_duplicates \
+                    or not times.is_monotonic_increasing:
+                return None
             diffs = np.diff(times.asi8) / 60e9
             if not (0.98 * 15 <= np.median(diffs) <= 1.02 * 15
                     and diffs.min() >= 7.5):
-                return False
-        for arr in (ctx.bias, ctx.bias_htf):
-            a = np.asarray(arr)
+                return None
+        bias_raw = getattr(ctx, "bias", None)
+        bias_htf_raw = getattr(ctx, "bias_htf", None)
+        keylevel_raw = getattr(ctx, "keylevel", None)
+        bos_raw = getattr(ctx, "bos_by_bar", None)
+        mid_raw = getattr(ctx, "dealing_mid", None)
+        arrays = {}
+        for name, raw in (("bias", bias_raw),
+                          ("bias_htf", bias_htf_raw)):
+            a = np.asarray(raw)
             if a.shape != (n,) or a.dtype == bool \
                     or not np.issubdtype(a.dtype, np.integer) \
                     or not set(np.unique(a).tolist()) <= {-1, 0, 1}:
-                return False
-        kl = np.asarray(ctx.keylevel)
+                return None
+            arrays[name] = np.array(a, dtype=int, copy=True)
+        kl = np.asarray(keylevel_raw)
         if kl.shape != (n,) or kl.dtype != bool:
-            return False
-        if not isinstance(ctx.bos_by_bar, dict):
-            return False
-        for k, vals in ctx.bos_by_bar.items():
-            if isinstance(k, bool) or not isinstance(
-                    k, (int, np.integer)) or not 0 <= int(k) < n \
-                    or not isinstance(vals, (list, tuple)) \
-                    or any(isinstance(v, bool) or not isinstance(
-                        v, (int, np.integer))
-                        or int(v) not in (-1, 1) for v in vals):
-                return False
-        mid = getattr(ctx, "dealing_mid", None)
-        return mid is None or np.asarray(mid).shape == (n,)
+            return None
+        if type(bos_raw) is not dict or len(bos_raw) > n:
+            return None
+        bos = {}
+        for k, vals in bos_raw.items():
+            if type(k) not in _EXACT_INTS \
+                    or not 0 <= int(k) < n \
+                    or type(vals) not in (list, tuple) \
+                    or len(vals) > 64:
+                return None
+            clean = []
+            for v in vals:
+                d = _exact_dir(v)
+                if d == 0 or type(v) not in _EXACT_INTS:
+                    return None
+                clean.append(d)
+            bos[int(k)] = clean
+        if mid_raw is None:
+            mid = None
+        else:
+            mid = np.asarray(mid_raw, dtype=float)
+            if mid.shape != (n,) or np.isinf(mid).any():
+                return None
+            mid = np.array(mid, dtype=float, copy=True)
+        return Context(
+            bias=arrays["bias"],
+            keylevel=np.array(kl, dtype=bool, copy=True),
+            struct={}, bos_by_bar=bos, dealing_mid=mid,
+            bias_htf=arrays["bias_htf"])
     except (TypeError, AttributeError, ValueError):
-        return False
+        return None
+
+
+def _ctx_ok(m15, ctx) -> bool:
+    return _snapshot_ctx(m15, ctx) is not None
 
 
 def _bos_scan(bos_by_bar, k, d):
@@ -225,8 +295,9 @@ def confirm_event(df: pd.DataFrame, k: int, d: int) -> str | None:
 
 
 def _confirm_arrays(o, h, lo, c, k: int, d: int) -> str | None:
-    if _exact_dir(d) == 0 or isinstance(k, bool) \
-            or not isinstance(k, int) or k < 2 or k >= len(c) \
+    d = _exact_dir(d)
+    if d == 0 or type(k) not in _EXACT_INTS \
+            or int(k) < 2 or int(k) >= len(c) \
             or not np.isfinite(
                 [o[k], h[k], lo[k], c[k], o[k - 1], h[k - 1],
                  lo[k - 1], c[k - 1], o[k - 2], h[k - 2],
@@ -286,21 +357,23 @@ def sweep_reclaim_triggers(m15, h1) -> list[Trigger]:
     atr = atr_series(h, lo, c)
     for s in sr_detect(m15, h1, bias=False):
         d = _exact_dir(getattr(s, "direction", None))
-        if d == 0 or isinstance(s.index, bool) \
-                or not isinstance(s.index, int) \
-                or not 0 <= s.index < len(c) \
-                or _finite_pos(s.entry) is None \
-                or _finite_pos(s.extreme) is None \
-                or not np.isfinite(atr[s.index]) \
-                or atr[s.index] <= 0:
+        index = getattr(s, "index", None)
+        entry = _finite_pos(getattr(s, "entry", None))
+        extreme = _finite_pos(getattr(s, "extreme", None))
+        if d == 0 or type(index) not in _EXACT_INTS \
+                or not 0 <= int(index) < len(c) \
+                or entry is None or extreme is None \
+                or not np.isfinite(atr[int(index)]) \
+                or atr[int(index)] <= 0:
             continue
-        stop = s.extreme - d * 0.1 * atr[s.index]
-        risk = (s.entry - stop) * d
-        if _finite_pos(stop) is None or risk < 0.2 * atr[s.index]:
+        index = int(index)
+        stop = extreme - d * 0.1 * atr[index]
+        risk = (entry - stop) * d
+        if _finite_pos(stop) is None or risk < 0.2 * atr[index]:
             continue
-        out.append(Trigger("sweep_reclaim", s.index, d,
-                           float(s.entry), float(stop),
-                           float(s.entry + d * 1.5 * risk)))
+        out.append(Trigger("sweep_reclaim", index, d,
+                           entry, float(stop),
+                           float(entry + d * 1.5 * risk)))
     return _dedupe_triggers(out, len(c))
 
 
@@ -341,14 +414,15 @@ def sequence_triggers(m15, ctx: Context, triggers, *,
     funnel = {"trigger": 0, "expired_bias": 0, "expired_arrival": 0,
               "expired_opposite_bos": 0, "expired_post": 0,
               "expired_invalidated": 0, "entered": 0}
-    if window not in WINDOWS or order not in (
-            "either", "struct_first", "confirm_first") or ablate not in (
-            "", "no_bias", "no_arrival", "no_confirm", "no_struct",
-            "trigger_only", "bias_all_align") \
-            or not _ctx_ok(m15, ctx):
+    ctx = _snapshot_ctx(m15, ctx)
+    if type(window) is not str or window not in WINDOWS \
+            or type(order) is not str or order not in (
+                "either", "struct_first", "confirm_first") \
+            or type(ablate) is not str or ablate not in (
+                "", "no_bias", "no_arrival", "no_confirm",
+                "no_struct", "trigger_only", "bias_all_align") \
+            or ctx is None:
         return [], funnel
-    if window not in WINDOWS or not _ctx_ok(m15, ctx):
-        return []
     w_arrive, w_post = WINDOWS[window]
     arr = _ohlc(m15)
     c = arr[3]
@@ -415,7 +489,9 @@ def sequence_triggers(m15, ctx: Context, triggers, *,
 def context_alone_sequenced(m15, ctx: Context, window: str = "base"):
     """Bias + arrival, then structure+confirmation either order.
     No named trigger — the baseline a trigger must beat."""
-    if window not in WINDOWS or not _ctx_ok(m15, ctx):
+    ctx = _snapshot_ctx(m15, ctx)
+    if type(window) is not str or window not in WINDOWS \
+            or ctx is None:
         return []
     w_arrive, w_post = WINDOWS[window]
     arr = _ohlc(m15)
@@ -460,8 +536,9 @@ def dealing_range(m15, ctx: Context):
         mid = np.asarray(mid, dtype=float)
     except (TypeError, ValueError):
         return np.full(len(c), np.nan)
-    if mid.shape != c.shape:
+    if mid.shape != c.shape or np.isinf(mid).any():
         return np.full(len(c), np.nan)
+    mid = np.array(mid, dtype=float, copy=True)
     # ATR warmup bars are 0.0: location there is absent
     # (NaN, which the consumer's isfinite gate skips), not
     # +/-inf premium/discount (startup-sim console warning).
@@ -527,20 +604,34 @@ def mm2_triggers(m15, ctx: Context, pools: list[Pool], *,
                "expired_inducement": 0,
                "expired_displacement": 0, "expired_retest": 0,
                "entered": 0}
-    if ablate not in ("", "no_dol", "no_location",
-                      "binary_location", "no_inducement",
-                      "no_confirm_struct") \
+    ctx = _snapshot_ctx(m15, ctx)
+    if type(ablate) is not str or ablate not in (
+            "", "no_dol", "no_location", "binary_location",
+            "no_inducement", "no_confirm_struct") \
+            or type(entry_mode) is not str \
             or entry_mode not in ("retest", "displacement") \
-            or not _ctx_ok(m15, ctx):
+            or ctx is None:
         return [], funnel0
-    pools = [pl for pl in (pools or [])
-             if _exact_dir(getattr(pl, "side", None)) != 0
-             and isinstance(getattr(pl, "side", None),
-                            (int, np.integer))
-             and _finite_pos(getattr(pl, "level", None)) is not None
-             and isinstance(getattr(pl, "avail", None), int)
-             and not isinstance(pl.avail, bool)
-             and 0 <= pl.avail < len(m15)]
+    try:
+        presented = list(pools) if pools is not None else []
+    except Exception:  # noqa: BLE001 - evil pool roster absent
+        presented = []
+    pools = []
+    for pl in presented[:100_000]:
+        # Snapshot once (round8): a flipping pool answered
+        # one level at validation, another in the scan.
+        side = _exact_dir(getattr(pl, "side", None))
+        level = _finite_pos(getattr(pl, "level", None))
+        avail = getattr(pl, "avail", None)
+        kind = getattr(pl, "kind", "")
+        if side == 0 or level is None \
+                or type(avail) not in _EXACT_INTS \
+                or not 0 <= int(avail) < len(m15):
+            continue
+        pools.append(Pool(level=level, side=side,
+                          avail=int(avail),
+                          kind=kind if type(kind) is str
+                          else ""))
     # exact duplicate pools are one pool, not two votes
     _seen_pools, _uniq = set(), []
     for pl in pools:
@@ -776,10 +867,12 @@ __all__ = [
 #  Ablations labelled as before; no_bias also drops the flip kill.
 
 def _arrival_valid(m15, ctx, t, d, atr, _c=None, _visits=None):
-    if _exact_dir(d) == 0 or isinstance(t, bool) \
-            or not isinstance(t, int) or t < 0 or t >= len(m15) \
-            or not np.isfinite(atr[t]) or atr[t] <= 0:
+    d = _exact_dir(d)
+    if d == 0 or type(t) not in _EXACT_INTS \
+            or int(t) < 0 or int(t) >= len(m15) \
+            or not np.isfinite(atr[int(t)]) or atr[int(t)] <= 0:
         return False
+    t = int(t)
     c = _c if _c is not None else m15["close"].to_numpy(float)
     if _visits is None:
         visits = np.where(ctx.keylevel[:t + 1])[0]
@@ -799,11 +892,13 @@ def _arrival_valid(m15, ctx, t, d, atr, _c=None, _visits=None):
 def validity_sequence_triggers(m15, ctx: Context, triggers, *,
                                ablate: str = "",
                                order: str = "either"):
-    if order not in ("either", "struct_first", "confirm_first") \
-            or ablate not in ("", "no_bias", "no_arrival",
-                              "no_confirm", "no_struct",
-                              "trigger_only", "bias_all_align") \
-            or not _ctx_ok(m15, ctx):
+    ctx = _snapshot_ctx(m15, ctx)
+    if type(order) is not str or order not in (
+            "either", "struct_first", "confirm_first") \
+            or type(ablate) is not str or ablate not in (
+                "", "no_bias", "no_arrival", "no_confirm",
+                "no_struct", "trigger_only", "bias_all_align") \
+            or ctx is None:
         return [], {"trigger": 0, "expired_bias": 0,
                     "expired_arrival": 0,
                     "expired_opposite_bos": 0,
@@ -933,19 +1028,20 @@ def validity_sequence_triggers(m15, ctx: Context, triggers, *,
 def conviction_sequence_triggers(m15, ctx: Context, triggers, *,
                                  ablate: str = "",
                                  threshold: float = 3.0):
-    if ablate not in ("", "no_bias", "no_arrival", "no_confirm",
-                      "no_struct", "trigger_only",
-                      "bias_all_align") \
-            or isinstance(threshold, bool) \
-            or not isinstance(threshold, (int, float)) \
+    ctx = _snapshot_ctx(m15, ctx)
+    if type(ablate) is not str or ablate not in (
+            "", "no_bias", "no_arrival", "no_confirm",
+            "no_struct", "trigger_only", "bias_all_align") \
+            or type(threshold) not in _EXACT_NUMBERS \
             or not math.isfinite(float(threshold)) \
             or not 0.0 < float(threshold) <= 20.0 \
-            or not _ctx_ok(m15, ctx):
+            or ctx is None:
         return [], {"trigger": 0, "killed_conviction": 0,
                     "killed_invalidated": 0,
                     "killed_consumed": 0, "entered": 0,
                     "wait_median": None, "wait_p90": None,
                     "wait_max": None}, []
+    threshold = float(threshold)
     triggers = _dedupe_triggers(triggers, len(m15))
     c = m15["close"].to_numpy(float); o = m15["open"].to_numpy(float)
     h = m15["high"].to_numpy(float); lo = m15["low"].to_numpy(float)

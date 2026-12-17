@@ -872,9 +872,8 @@ class _MeanReversionBase(Playbook):
         # never a crash and never a fabricated skip.
         proc = state.get("processed", -1) \
             if isinstance(state, dict) else -1
-        self._processed = proc if isinstance(proc, int) \
-            and not isinstance(proc, bool) and proc >= -1 \
-            else -1
+        self._processed = proc if type(proc) is int \
+            and -1 <= proc <= 10 ** 7 else -1
 
     # -- shared signal construction ---------------------------
 

@@ -74,6 +74,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -90,12 +91,14 @@ from .signal_sanity import (
     bar_index,
     context_of,
     direction_of,
-    facts_match_signal,
+    facts_keys_ok,
     fin,
     fin_pos,
     instrument_ok,
     signal_sane,
+    snapshot_signal,
 )
+from .sweep_reversal import strict_band_ok
 
 #: M5 trigger swing_n (SCALP config: M5 trigger, swing_n=3).
 SWING_N = 3
@@ -1055,52 +1058,100 @@ class QMPlaybookBase(Playbook):
 
     def check_live_signal(self, signal, ctx: EngineContext,
                           context: dict | None = None) -> tuple[bool, str]:
+        # Round8 slice C: this gate layered NO owner band and
+        # never bound its facts to the signal — entry 500 points
+        # from the bar, facts describing a different trade,
+        # epsilon risk under a forged epsilon ATR, another
+        # clock's kind and a direction flipping after signal_sane
+        # all verified (levels_qm inherited it).  One snapshot,
+        # the strict band, and the producer's own identities:
+        # entry IS the QM level, first target IS the neckline,
+        # invalidation IS head - direction*buffer*ATR.
         ok, reason = instrument_ok(
             ctx, VALIDATED_INSTRUMENTS, "XAUUSD")
         if not ok:
             return False, reason
-        ok, reason = signal_sane(signal, ctx)
+        if not self._identity_ok():
+            return False, "playbook identity mutated"
+        snap = snapshot_signal(signal)
+        if snap is None:
+            return False, "signal answers differently per read"
+        frozen = SimpleNamespace(**snap)
+        ok, reason = signal_sane(frozen, ctx)
         if not ok:
             return False, reason
+        ok, reason = strict_band_ok(frozen, ctx)
+        if not ok:
+            return False, reason
+        p = self.params
+        if snap["kind"] != p.kind:
+            return False, f"signal kind {snap['kind']!r} != {p.kind!r}"
+        score = fin(snap["score"])
+        base = fin(getattr(p, "base_score", None))
+        if score is None or base is None \
+                or not base - 6.0 <= score <= base + 6.0:
+            return False, "signal score outside QM base +- checklist"
         c = context_of(signal, context)
         need = ("touch_index", "qm_level", "head", "neckline",
                 "break_index", "direction")
+        if not facts_keys_ok(c, need):
+            return False, "setup facts carry a respelled key"
         missing = [k for k in need if k not in c]
         if missing:
             return False, f"missing setup facts: {missing}"
-        ok, reason = facts_match_signal(signal, c)
-        if not ok:
-            return False, reason
+        d = direction_of(snap["direction"])
+        if direction_of(c["direction"]) != d:
+            return False, "setup facts describe the opposite trade"
         touch = bar_index(c["touch_index"])
         brk = bar_index(c["break_index"])
-        if touch is None or brk is None or any(
-                fin_pos(c[k]) is None
-                for k in ("qm_level", "head", "neckline")):
+        qm_level = fin_pos(c["qm_level"])
+        head = fin_pos(c["head"])
+        neckline = fin_pos(c["neckline"])
+        if touch is None or brk is None or None in (
+                qm_level, head, neckline):
             return False, "degenerate setup facts"
         if brk >= touch:
             return False, "touch must come strictly after the break"
-        if touch != signal.index:
+        if touch != bar_index(snap["index"]):
             return False, "touch bar != signal bar"
-        d = signal.direction
-        if (fin_pos(c["qm_level"]) - fin_pos(c["head"])) * d <= 0:
+        if (qm_level - head) * d <= 0:
             return False, "head on the wrong side of the QM level"
-        if (fin_pos(c["neckline"]) - fin_pos(c["qm_level"])) * d <= 0:
+        if (neckline - qm_level) * d <= 0:
             return False, "neckline not ahead of the QM level"
-        atr = fin_pos(signal.atr)
-        p = self.params
+        for key in ("p0_index", "p1_index", "p2_index"):
+            if key in c and bar_index(c[key]) is None:
+                return False, "degenerate pivot facts"
+        if all(k in c for k in ("p0_index", "p1_index", "p2_index")):
+            p0, p1, p2 = (bar_index(c[k]) for k in
+                          ("p0_index", "p1_index", "p2_index"))
+            swing = getattr(p, "swing_n", 3)
+            if not p0 < p1 < p2 or p2 + swing > brk:
+                return False, "pivot facts out of causal order"
+        entry = fin_pos(snap["entry_ref"])
+        invalidation = fin_pos(snap["invalidation"])
+        atr = fin_pos(snap["atr"])
         band = [fin(getattr(p, k, None)) for k in
-                ("min_stop_atr", "max_stop_atr", "min_target_r")]
-        if atr is None or any(v is None for v in band):
+                ("min_stop_atr", "max_stop_atr", "min_target_r",
+                 "stop_buffer_atr")]
+        if None in (entry, invalidation, atr) \
+                or any(v is None for v in band):
             return False, "signal ATR / params unmeasured"
-        stop_atr = abs(signal.entry_ref - signal.invalidation) / atr
+        tol = max(1e-6, entry * 1e-9)
+        if abs(entry - qm_level) > tol:
+            return False, "entry is not the QM level"
+        targets = snap["targets"] or []
+        if not targets or fin_pos(targets[0]) is None \
+                or abs(fin_pos(targets[0]) - neckline) > tol:
+            return False, "first target is not the neckline"
+        if abs(invalidation - (head - d * band[3] * atr)) > tol:
+            return False, "invalidation is not head - buffer*ATR"
+        stop_atr = abs(entry - invalidation) / atr
         if not (band[0] <= stop_atr <= band[1]):
             return False, (
                 f"stop {stop_atr:.2f} ATR outside the validated "
                 f"{band[0]}-{band[1]} band")
-        risk = (signal.entry_ref - signal.invalidation) * d
-        if not signal.targets:
-            return False, "neckline target missing"
-        target_r = (signal.targets[0] - signal.entry_ref) * d / risk
+        risk = (entry - invalidation) * d
+        target_r = (fin_pos(targets[0]) - entry) * d / risk
         if target_r < band[2]:
             return False, (
                 f"neckline target {target_r:.2f}R below the "
@@ -1151,8 +1202,8 @@ class QMPlaybookBase(Playbook):
         # FRESH engine, never keep stale streaming state.
         state = state if isinstance(state, dict) else {}
         proc = state.get("processed", -1)
-        self._processed = proc if isinstance(proc, int) \
-            and not isinstance(proc, bool) and proc >= -1 else -1
+        self._processed = proc if type(proc) is int \
+            and -1 <= proc <= 10 ** 7 else -1
         self._engine = _QMEngine(self.params)
         for attr, cls in (("pivots", _Pivot), ("pending", _Triple),
                           ("broken", _Broken)):

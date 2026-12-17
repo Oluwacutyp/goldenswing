@@ -312,6 +312,11 @@ class VReversalPlaybook(Playbook):
                 "engine": self._engine.to_dict()}
 
     def import_state(self, state: dict) -> None:
-        state = state or {}
-        self._processed = int(state.get("processed", -1))
+        state = state if isinstance(state, dict) else {}
+        # Exact cursor or reset (round8 slice C): int("99")/
+        # int(True) fabricated a skip, junk raised and the base
+        # wrapper reset the sane engine beside it.
+        _proc = state.get("processed", -1)
+        self._processed = _proc if type(_proc) is int \
+            and -1 <= _proc <= 10 ** 7 else -1
         self._engine = _Engine.from_dict(state.get("engine"))

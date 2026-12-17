@@ -413,12 +413,10 @@ class _TrendMomentumBase(Playbook):
         return {"processed": self._processed}
 
     def import_state(self, state: dict) -> None:
-        try:
-            value = int(state.get("processed", -1)) \
-                if isinstance(state, dict) else -1
-        except (TypeError, ValueError, OverflowError):
-            value = -1
-        self._processed = max(value, -1)
+        value = state.get("processed", -1) \
+            if isinstance(state, dict) else -1
+        self._processed = value if type(value) is int \
+            and -1 <= value <= 10 ** 7 else -1
 
     # -- shared signal construction ---------------------------
 

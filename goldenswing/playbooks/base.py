@@ -134,18 +134,70 @@ def _exact_direction(value) -> int:
     """Exactly +1/-1, else 0.  ``int(1.9)`` truncating to a long,
     ``True`` as a long and ``"1"`` as a long all fabricate a side
     the trigger never declared; NaN/inf/text must not raise."""
-    if type(value) not in _EXACT_NUMBERS:
-        return 0
-    out = float(value)
+    out = _finite_number(value)
     return int(out) if out in (1.0, -1.0) else 0
 
 
 def _finite_number(value) -> float | None:
-    """An exact finite number (never bool/text), else None."""
+    """An exact finite number (never bool/text), else None.
+    A huge exact int (10**400) overflows float() — corrupt
+    is absent, never a crash in Candidate/EngineContext
+    construction or the emission filter (round8)."""
     if type(value) not in _EXACT_NUMBERS:
         return None
-    out = float(value)
+    try:
+        out = float(value)
+    except (OverflowError, ValueError):
+        return None
     return out if math.isfinite(out) else None
+
+
+def _descriptor_backed(obj, attrs) -> bool:
+    """True when a gate attr is a data descriptor (property)
+    on the class: it can answer differently on every read
+    after any finite validation pass (round8).  Plain-field
+    producers (dataclasses, namespaces) never trip this."""
+    for attr in attrs:
+        for klass in type(obj).__mro__:
+            if attr in klass.__dict__:
+                descr = klass.__dict__[attr]
+                if hasattr(descr, "__set__") \
+                        or isinstance(descr, property):
+                    return True
+                break
+    return False
+
+
+#: Gate identity attrs: the instance must declare exactly
+#: what its class declares.  An instance shadowed after
+#: construction (name="qm_m5", live_threshold=NaN) executed
+#: as another playbook / under another gate while the
+#: registry census read the class (round8).
+_GATE_IDENTITY_ATTRS = ("name", "live", "regime_scope",
+                        "session_scope", "live_threshold",
+                        "requires_sweep_confirmation",
+                        "requires_narrative_chain")
+
+
+def _identity_ok(pb) -> bool:
+    try:
+        for attr in _GATE_IDENTITY_ATTRS:
+            inst = getattr(pb, attr)
+            cls = getattr(type(pb), attr)
+            if attr == "name" and cls == "base":
+                # An unregistered stub declares its identity
+                # on the instance (class name is the base
+                # placeholder); a class that declares a real
+                # name is the census identity and the instance
+                # may not shadow it.
+                if type(inst) is not str or not inst:
+                    return False
+                continue
+            if type(inst) is not type(cls) or inst != cls:
+                return False
+        return type(pb.name) is str and bool(pb.name)
+    except Exception:  # noqa: BLE001 - unreadable identity
+        return False
 
 
 def _positive_price(value) -> float | None:
@@ -166,6 +218,36 @@ def sound_spread(value, default: float = 0.24) -> float:
         fallback = _finite_number(default)
         return fallback if fallback is not None \
             and 0 <= fallback <= 100 else 0.24
+    return out
+
+
+def without_junk_aux(df):
+    """Frame with junk aux columns (volume/tick_volume/spread
+    of text/bool/complex dtype) neutralised to NaN: junk aux
+    is absent aux, never a reason to idle every playbook on
+    a sound OHLC chart, and never fabricated unit volume
+    either (round8 merge: slice A refused the frame, slice B
+    treated junk volume as absent — composed, the chart
+    survives and volume consumers refuse on non-finite)."""
+    if type(df) is not pd.DataFrame:
+        return df
+    cols = list(df.columns)
+    junk = []
+    for aux in ("volume", "tick_volume", "spread"):
+        if cols.count(aux) == 1:
+            dtype = df[aux].dtype
+            if isinstance(dtype, np.dtype):
+                if dtype.kind not in "fiu":
+                    junk.append(aux)
+            elif pd.api.types.is_bool_dtype(dtype) \
+                    or pd.api.types.is_complex_dtype(dtype) \
+                    or not pd.api.types.is_numeric_dtype(dtype):
+                junk.append(aux)
+    if not junk:
+        return df
+    out = df.copy()
+    for aux in junk:
+        out[aux] = np.nan
     return out
 
 
@@ -215,6 +297,25 @@ def sound_ohlc_frame(df) -> bool:
             df.index.hasnans
             or not df.index.is_monotonic_increasing):
         return False
+    if isinstance(df.index.dtype, np.dtype) \
+            and df.index.dtype.kind in "fiub" \
+            and not df.index.is_monotonic_increasing:
+        # A reversed numeric index is the same lookahead by
+        # construction as a reversed clock (round8).
+        return False
+    for aux in ("volume", "tick_volume", "spread"):
+        if cols.count(aux) == 1:
+            # Consumers read these as numbers; a text/bool
+            # volume crashed the whole scan into containment
+            # instead of refusing the frame (round8).
+            dtype = df[aux].dtype
+            if isinstance(dtype, np.dtype):
+                if dtype.kind not in "fiu":
+                    return False
+            elif pd.api.types.is_bool_dtype(dtype) \
+                    or pd.api.types.is_complex_dtype(dtype) \
+                    or not pd.api.types.is_numeric_dtype(dtype):
+                return False
     if cols.count("time") > 1:
         # Duplicate time columns made df["time"] a DataFrame and
         # skipped the clock check whole (round7).
@@ -282,7 +383,10 @@ def sound_ohlc_frame(df) -> bool:
     if not lowest.min() > 1e-12:
         return False
     highest = np.maximum(np.maximum(o, h), np.maximum(lo, c))
-    if not math.isfinite(float(highest.max())):
+    if not math.isfinite(float(highest.max())) \
+            or float(highest.max()) > 1e7:
+        # Off-scale price (1e308) overflows every ratio/ATR
+        # built on it; fin_pos caps prices at 1e7 (round8).
         return False
     tol = 1e-6 * h
     lo_tol, h_tol = lo - tol, h + tol
@@ -313,6 +417,7 @@ class EngineContext:
         # reads as no bars, junk states as no states, and
         # years/balance fall back to their neutral defaults
         # (book_metrics / sizing read them directly).
+        self.df = without_junk_aux(self.df)
         if not sound_ohlc_frame(self.df):
             # Missing OHLC columns or bool/text/object prices:
             # corrupt frame reads as no bars (playbooks scanning
@@ -535,14 +640,19 @@ def _sound_candidate(cand, playbook_name, n_bars: int) -> bool:
     R/base_score stay on their contracts, the thesis/exit
     reason are journal-safe text, and declared context facts
     must not contradict the signal they describe."""
-    if not isinstance(cand, Candidate):
+    if type(cand) is not Candidate:
+        # A Candidate subclass with a flipping playbook
+        # property was kept under one name and read as
+        # another downstream (round8).
         return False
     if type(playbook_name) is not str \
             or type(cand.playbook) is not str \
             or cand.playbook != playbook_name:
         return False
     outcome = cand.outcome
-    if outcome is None:
+    if outcome is None or _descriptor_backed(
+            outcome, ("signal", "entry_index", "exit_index",
+                      "r_net", "hold_bars", "exit_reason")):
         return False
     if not _sound_signal(getattr(outcome, "signal", None),
                          max(n_bars - 1, -1)):
@@ -654,10 +764,33 @@ def _wrap_candidates(fn):
         if not isinstance(bound.arguments.get("ctx"),
                           EngineContext):
             return []
+        if not _identity_ok(self):
+            self.last_error = "playbook identity shadowed"
+            return []
         name_before = getattr(self, "name", None)
-        df_before = bound.arguments["ctx"].df
+        ctx_obj = bound.arguments["ctx"]
+        df_before = ctx_obj.df
+        # The scan reads a COPY of the chart: a body mutating
+        # ctx.df in place (rewritten closes) or renaming the
+        # instrument rewrote the validated chart for every
+        # later playbook sharing this context (round8).
+        # Honest scans only read; their emissions are checked
+        # against the original frame below.
+        ctx_snapshot = (ctx_obj.instrument, ctx_obj.years,
+                        ctx_obj.start_balance, ctx_obj.states,
+                        ctx_obj.trap_features,
+                        ctx_obj.forecast_table)
         try:
-            out = fn(self, *args, **kwargs)
+            if type(df_before) is pd.DataFrame:
+                ctx_obj.df = df_before.copy(deep=True)
+            try:
+                out = fn(self, *args, **kwargs)
+            finally:
+                ctx_obj.df = df_before
+                (ctx_obj.instrument, ctx_obj.years,
+                 ctx_obj.start_balance, ctx_obj.states,
+                 ctx_obj.trap_features,
+                 ctx_obj.forecast_table) = ctx_snapshot
         except (TypeError, ValueError):
             # Caller errors (unknown exit_mode, degenerate
             # cost/reference) raise by contract — swallowing
@@ -731,8 +864,23 @@ def _wrap_live_signal(fn):
         bound.arguments["states"] = list(states) \
             if type(states) in (list, tuple) else []
         df = bound.arguments.get("df")
+        if df is not None:
+            df = without_junk_aux(df)
+            bound.arguments["df"] = df
         if df is not None and not sound_ohlc_frame(df):
             return []
+        if not _identity_ok(self):
+            self.last_error = "playbook identity shadowed"
+            return []
+        if df is not None and bound.arguments.get("t") >= len(df):
+            # A future t mints signals from bars that do not
+            # exist yet; refuse BEFORE the body scans them.
+            self.last_error = "live_signal t beyond frame"
+            return []
+        if type(df) is pd.DataFrame:
+            # Body mutations hit a copy, never the loop's
+            # shared frame (round8).
+            bound.arguments["df"] = df.copy(deep=True)
         name_before = getattr(self, "name", None)
         try:
             out = fn(*bound.args, **bound.kwargs)
@@ -748,11 +896,6 @@ def _wrap_live_signal(fn):
             self.last_error = "playbook identity changed in scan"
             return []
         t = bound.arguments.get("t")
-        if df is not None and t >= len(df):
-            # A future t mints signals from bars that do not
-            # exist yet (round7).
-            self.last_error = "live_signal t beyond frame"
-            return []
 
         def _live_ok(sig):
             if not _sound_signal(sig, t):
@@ -783,6 +926,9 @@ def _wrap_live_signal(fn):
 #: a forged persisted state renaming the playbook to qm_m5 or
 #: flipping live/regime/threshold executes as another playbook
 #: (or never) while the registry census stays put (round7).
+_SEAM_ATTRS = ("candidates", "live_signal", "check_context",
+               "check_live_signal", "export_state",
+               "import_state", "evaluate", "_tactical_pattern")
 _IDENTITY_ATTRS = ("name", "live", "regime_scope",
                    "session_scope", "live_threshold",
                    "requires_sweep_confirmation",
@@ -810,6 +956,18 @@ def _wrap_import_state(fn):
                 class_identity[attr] = getattr(type(self), attr)
             except Exception:  # noqa: BLE001,S110
                 pass
+        class_seams = {}
+        own_seams = set()
+        for seam in _SEAM_ATTRS:
+            try:
+                class_seams[seam] = getattr(type(self), seam)
+                if seam in type(self).__dict__:
+                    own_seams.add(seam)
+            except Exception:  # noqa: BLE001,S110
+                pass
+        instance_seams = {
+            seam: self.__dict__[seam] for seam in _SEAM_ATTRS
+            if seam in getattr(self, "__dict__", {})}
         hunting = identity.get("hunting_ground")
         hunting_contents = None
         try:
@@ -851,6 +1009,29 @@ def _wrap_import_state(fn):
                 hunting.bonuses = dict(hunting_contents[1])
             except Exception:  # noqa: BLE001,S110
                 pass
+        # Seams are identity too: a forged state restamping
+        # type(self).candidates (or shadowing self.live_signal)
+        # executed as another playbook while name/live read
+        # clean (round8).
+        for seam, value in class_seams.items():
+            try:
+                if getattr(type(self), seam, None) is not value:
+                    if seam in own_seams:
+                        setattr(type(self), seam, value)
+                    elif seam in type(self).__dict__:
+                        delattr(type(self), seam)
+            except Exception:  # noqa: BLE001,S110
+                pass
+        for seam in _SEAM_ATTRS:
+            try:
+                if seam in instance_seams:
+                    if self.__dict__.get(seam) \
+                            is not instance_seams[seam]:
+                        self.__dict__[seam] = instance_seams[seam]
+                elif seam in self.__dict__:
+                    del self.__dict__[seam]
+            except Exception:  # noqa: BLE001,S110
+                pass
         processed = getattr(self, "_processed", -1)
         if type(processed) not in _EXACT_INTS \
                 or not -1 <= int(processed) <= 10 ** 6:
@@ -878,11 +1059,29 @@ def _wrap_frame_setter(fn):
                 # Own the threaded frame: caller mutation after
                 # set_frames must not rewrite the chart a
                 # playbook already validated.
+                value = without_junk_aux(value)
                 return value.copy(deep=True) \
                     if sound_ohlc_frame(value) else None
             if isinstance(value, dict):
-                return {_plain_copy(k): clean(v)
-                        for k, v in value.items()}
+                out = {}
+                seen_norm = set()
+                for k, v in value.items():
+                    plain_k = _plain_copy(k)
+                    # Duplicate/respelled frame keys ("M15"
+                    # beside an EvilStr twin or "m15") collapsed
+                    # last-wins: the threaded chart was chosen
+                    # by insertion order (round8).
+                    norm = normalize_key(plain_k) \
+                        if isinstance(plain_k, str) else None
+                    if plain_k in out or (
+                            norm is not None
+                            and norm in seen_norm):
+                        raise ValueError(
+                            f"duplicate frame key {plain_k!r}")
+                    if norm is not None:
+                        seen_norm.add(norm)
+                    out[plain_k] = clean(v)
+                return out
             if type(value) in (list, tuple):
                 return [clean(v) for v in value]
             if isinstance(value, str):
@@ -911,15 +1110,23 @@ def _wrap_check(fn):
     crash into the gate and never a pass."""
     @functools.wraps(fn)
     def wrapper(self, *args, **kwargs):
+        if not _identity_ok(self):
+            return False, "playbook identity shadowed"
         try:
             out = fn(self, *args, **kwargs)
         except Exception as exc:  # noqa: BLE001 - fail closed
             return False, f"context check error: {exc}"
+        if not _identity_ok(self):
+            return False, "playbook identity changed in check"
         if type(out) is tuple and len(out) == 2 \
                 and type(out[0]) is bool \
-                and type(out[1]) is str:
+                and type(out[1]) is str \
+                and (out[1] == ""
+                     or clean_text(out[1], limit=1000)):
             # Exact types: a tuple subclass flips its verdict
-            # between the wrapper's read and the gate's.
+            # between the wrapper's read and the gate's.  The
+            # reason is journalled verbatim: control/newline
+            # text injects fake journal lines (round8).
             return out
         return False, "context check returned no verdict"
     return wrapper
@@ -1063,7 +1270,8 @@ class Playbook(abc.ABC):
         The live loop calls :meth:`check_live_signal` directly, which
         shares the same gates without needing a pre-simulated outcome.
         """
-        if not isinstance(candidate, Candidate) \
+        if not _identity_ok(self) \
+                or not isinstance(candidate, Candidate) \
                 or type(candidate.playbook) is not str \
                 or type(self.name) is not str \
                 or candidate.playbook != self.name \
@@ -1161,6 +1369,24 @@ class Playbook(abc.ABC):
         name = self.name if type(self.name) is str and self.name \
             else type(self).__name__
         trigger_ctx = snapshot_trigger_context(ctx)
+        if not _identity_ok(self):
+            return PlaybookVerdict(
+                playbook=name, status="invalid", direction=0,
+                score=0.0,
+                reason="invalid: playbook identity shadowed",
+                trigger_context=trigger_ctx)
+        # The tactical pattern reads a COPY of the bars: one
+        # playbook rewriting the shared frame changed the
+        # next playbook's verdict (and the caller's chart)
+        # in evaluate_all (round8).  Read-only/CoW frames
+        # copy cleanly; honest patterns only read.
+        if type(bars) is pd.DataFrame:
+            bars = bars.copy(deep=True)
+        elif isinstance(bars, dict):
+            bars = {
+                k: (v.copy(deep=True)
+                    if type(v) is pd.DataFrame else v)
+                for k, v in bars.items()}
         direction = _exact_direction(trigger_ctx.get("direction"))
         if direction == 0:
             return PlaybookVerdict(
@@ -1241,6 +1467,11 @@ class Playbook(abc.ABC):
         for value in (entry, stop, target):
             if value is not None and _positive_price(value) is None:
                 geometry_ok = False
+        if entry is None and (stop is not None
+                              or target is not None):
+            # A stop/target with no entry has no verifiable
+            # side (round8).
+            geometry_ok = False
         if geometry_ok and entry is not None:
             entry_f = _positive_price(entry)
             # Invalidation/stop sit on the loss side, target ahead:
@@ -1401,7 +1632,10 @@ def _sound_verdict(verdict, name, trigger_direction: int) -> bool:
     geometry that does not contradict itself.  A forged
     ``valid`` verdict pointing the other way with a NaN score
     sailed through evaluate_all before this check."""
-    if not isinstance(verdict, PlaybookVerdict):
+    if type(verdict) is not PlaybookVerdict:
+        # A verdict subclass with flipping status/direction
+        # properties was ranked as one trade and read as
+        # another (round8).
         return False
     if type(verdict.playbook) is not str or not verdict.playbook \
             or type(name) is not str or not name \
@@ -1444,6 +1678,9 @@ def _sound_verdict(verdict, name, trigger_direction: int) -> bool:
             ctx_direction) != trigger_direction:
         return False
     entry = _positive_price(verdict.entry)
+    if verdict.entry is None and (verdict.stop is not None
+                                  or verdict.target is not None):
+        return False
     for value in (verdict.entry, verdict.stop, verdict.target):
         if value is not None and _positive_price(value) is None:
             return False
@@ -1536,11 +1773,17 @@ def evaluate_all_playbooks(playbooks, bars, ctx) -> list[PlaybookVerdict]:
                     "verdict facts unreadable") from None
             verdicts.append(snap)
         except Exception as exc:  # noqa: BLE001 - one bad playbook
+            # The reason is journalled verbatim: an exception
+            # string carrying newlines/control chars injects
+            # fake journal lines (round8).
+            detail = "".join(
+                ch if 32 <= ord(ch) != 127 else " "
+                for ch in f"{type(exc).__name__}: {exc}")[:400]
             verdicts.append(PlaybookVerdict(
                 playbook=name or type(pb).__name__,
                 status="invalid", direction=_exact_direction(
                     snapshot_trigger_context(ctx).get("direction")),
                 score=0.0,
-                reason=f"invalid: evaluate error: {exc}",
+                reason=f"invalid: evaluate error: {detail}",
                 trigger_context=snapshot_trigger_context(ctx)))
     return verdicts

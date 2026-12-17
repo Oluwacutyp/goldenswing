@@ -60,6 +60,7 @@ returns [] — hierarchy cannot be measured, never guessed.
 from __future__ import annotations
 
 import math
+from types import MappingProxyType
 from typing import ClassVar
 
 import numpy as np
@@ -78,6 +79,7 @@ from .base import (
     _plain_copy,
     sound_ohlc_frame,
     sound_spread,
+    without_junk_aux,
 )
 from .inversion import InversionPlaybook
 from .macd_momentum import MacdMomentumPlaybook
@@ -89,8 +91,8 @@ from .signal_sanity import facts_keys_ok
 from .strategy_breadth import ichimoku_trades
 from .sweep_reversal import SweepReversalPlaybook
 
-TF_MIN = {"M1": 1, "M5": 5, "M15": 15, "H1": 60, "H4": 240,
-          "D1": 1440}
+TF_MIN = MappingProxyType({"M1": 1, "M5": 5, "M15": 15,
+                           "H1": 60, "H4": 240, "D1": 1440})
 _TIMEOUT = 288
 _TRIGGER_KINDS = ("m1_bos", "m5_bos", "ha_m5", "setup_close",
                   "m1_bos_close", "m1_bos_retest")
@@ -115,7 +117,12 @@ def heikin_ashi(df):
             or pd.api.types.is_complex_dtype(df[col].dtype)
             or not pd.api.types.is_numeric_dtype(df[col].dtype)
             for col in ("open", "high", "low", "close")):
-        n = len(df) if hasattr(df, "__len__") else 0
+        try:
+            n = len(df)
+        except Exception:  # noqa: BLE001 - junk frame absent
+            n = 0
+        if type(n) is not int or not 0 <= n <= 10_000_000:
+            n = 0
         return tuple(np.full(n, np.nan) for _ in range(4))
     return heikin_ashi_arrays(
         df["open"].to_numpy(float), df["high"].to_numpy(float),
@@ -161,6 +168,7 @@ def _norm(df):
     possible bars, never bool/text) and strictly increasing
     bar-open times.  Junk threaded frames are absent, never a
     crash and never a fabricated candidate (play5b audit)."""
+    df = without_junk_aux(df)
     if df is None or not sound_ohlc_frame(df) or len(df) == 0:
         return None
     try:
@@ -387,53 +395,96 @@ def _prep_bos_levels(f: _F, fk=None):
 
 
 def _frame_sound(f, want_tf=None) -> bool:
-    """Collector input guard: finite positive possible bars.
-    A collector labelled M15/H1 fed another TF's frame reads a
-    different clock as its setup clock (play7b)."""
+    """Collector input guard: finite positive possible bars
+    that ARE the frame's df bars, on the labelled clock.
+    A forged _F whose arrays disagreed with its df minted
+    setups from bars the df never contained, at end times
+    the df never claimed (round8).  A collector labelled
+    M15/H1 fed another TF's frame reads a different clock
+    as its setup clock (play7b)."""
     if want_tf is not None and (
             type(getattr(f, "tf", None)) is not str
             or f.tf != want_tf):
         return False
     try:
         o, h, lo, c = f.o, f.h, f.lo, f.c
+        df, end = f.df, f.end
     except AttributeError:
         return False
     if not all(type(a) is np.ndarray and a.dtype.kind in "fiu"
                for a in (o, h, lo, c)) \
             or not len(o) == len(h) == len(lo) == len(c):
         return False
-    if not len(c):
+    if not len(c) or type(getattr(f, "tf", None)) is not str \
+            or f.tf not in TF_MIN:
         return False
-    # perf17b: combined min/max carry the finite verdicts
-    # (NaN makes the min NaN, +inf the max); the possible-bar
-    # comparisons are identical, reduced once.
     lowest = np.minimum(np.minimum(o, h), np.minimum(lo, c))
     highest = np.maximum(np.maximum(o, h), np.maximum(lo, c))
-    return bool(np.isfinite(lowest.min())
+    if not bool(np.isfinite(lowest.min())
                 and np.isfinite(highest.max())
                 and c.min() > 0
                 and ((h >= lo) & (o >= lo) & (o <= h)
-                     & (c >= lo) & (c <= h)).all())
+                     & (c >= lo) & (c <= h)).all()):
+        return False
+    if type(df) is not pd.DataFrame or len(df) != len(c) \
+            or list(df.columns).count("time") != 1 \
+            or not pd.api.types.is_datetime64_any_dtype(
+                df["time"]) or not sound_ohlc_frame(df):
+        return False
+    for col, arr in (("open", o), ("high", h), ("low", lo),
+                     ("close", c)):
+        if not np.array_equal(
+                df[col].to_numpy(float), np.asarray(arr, float)):
+            return False
+    times = pd.DatetimeIndex(df["time"])
+    if times.hasnans or times.has_duplicates \
+            or not times.is_monotonic_increasing:
+        return False
+    want_end = (times + pd.Timedelta(
+        minutes=TF_MIN[f.tf])).to_numpy()
+    try:
+        end_arr = np.asarray(end)
+    except (TypeError, ValueError):
+        return False
+    if end_arr.shape != want_end.shape \
+            or not np.array_equal(end_arr, want_end):
+        return False
+    return _spacing_ok(f.tf, df)
 
 
 def _sound_setups(rows):
     """Collector output gate: finite prices, stop on its own
-    side of the setup price.  A NaN-ATR or wrong-side stop
-    setup is absent, never a candidate geometry (play6b)."""
+    side of the setup price, real timestamp.  A NaN-ATR or
+    wrong-side stop setup is absent, never a candidate
+    geometry (play6b)."""
     out, seen = [], set()
     try:
-        rows = list(rows)
+        iterator = iter(rows)
     except Exception:  # noqa: BLE001 - junk collector absent
         return []
-    for row in rows[:100_000]:
+    for _ in range(100_000):
+        try:
+            row = next(iterator)
+        except StopIteration:
+            break
+        except Exception:  # noqa: BLE001 - evil iterator absent
+            break
         try:
             _t, d, stop, price = row[0], _exact_dir(row[1]), \
                 _finite_pos(row[2]), _finite_pos(row[3])
+            target = _finite_pos(row[4]) if len(row) > 4 else None
+            has_target = len(row) > 4
         except Exception:  # noqa: BLE001,S112
             continue
-        key = (repr(_t), d, stop, price)
+        if type(_t) is not pd.Timestamp or pd.isna(_t):
+            continue
+        key = (_t.value, d, stop, price, target)
         if d and stop is not None and price is not None \
+                and (not has_target or target is not None) \
                 and price * 1e-9 < (price - stop) * d <= price \
+                and (target is None
+                     or price * 1e-9 < (target - price) * d
+                     <= price) \
                 and key not in seen:
             seen.add(key)
             out.append(row)
@@ -680,8 +731,15 @@ def _wma_series(x, n):
     """Weighted moving average, weights 1..n (perf15 stride
     dot; same math as rolling(n).apply(dot(v, w)/w.sum()) —
     NaN in a window poisons exactly that window)."""
+    if type(n) is not int or not 1 <= n <= 100_000:
+        return np.full(0, np.nan)
+    try:
+        x = np.asarray(x, dtype=float)
+    except (TypeError, ValueError):
+        return np.full(0, np.nan)
+    if x.ndim != 1:
+        return np.full(0, np.nan)
     w = np.arange(1, n + 1, dtype=float)
-    x = np.asarray(x, dtype=float)
     out = np.full(len(x), np.nan)
     if len(x) >= n:
         out[n - 1:] = np.lib.stride_tricks \
@@ -697,7 +755,14 @@ def _wma_series(x, n):
 def _mean_deviation(x, n):
     """Rolling mean absolute deviation (perf15 stride form of
     rolling(n).apply(mean(abs(v - mean(v)))))."""
-    x = np.asarray(x, dtype=float)
+    if type(n) is not int or not 1 <= n <= 100_000:
+        return np.full(0, np.nan)
+    try:
+        x = np.asarray(x, dtype=float)
+    except (TypeError, ValueError):
+        return np.full(0, np.nan)
+    if x.ndim != 1:
+        return np.full(0, np.nan)
     out = np.full(len(x), np.nan)
     if len(x) >= n:
         win = np.lib.stride_tricks.sliding_window_view(x, n)
@@ -751,8 +816,25 @@ def _indicator_setups_uncached(m15: _F, shape: str):
         cci = ((pd.Series(tp) - sma_tp)
                / (0.015 * md.replace(0, np.nan))).to_numpy()
     if shape in ("vwap_reclaim", "poc_reclaim", "obv_ema"):
-        vol = m15.df["tick_volume"].to_numpy(float) \
-            if "tick_volume" in m15.df else np.ones(len(c))
+        if "tick_volume" not in m15.df:
+            vol = np.ones(len(c))
+        else:
+            raw_vol = m15.df["tick_volume"]
+            # Junk volume is absent, never a crash and never
+            # fabricated unit volume (round8): text crashed
+            # the collector, negative/inf volume minted
+            # VWAP/OBV setups from impossible flow.
+            if pd.api.types.is_bool_dtype(raw_vol.dtype) \
+                    or pd.api.types.is_complex_dtype(
+                        raw_vol.dtype) \
+                    or not pd.api.types.is_numeric_dtype(
+                        raw_vol.dtype):
+                return []
+            vol = raw_vol.to_numpy(float)
+            if vol.shape != c.shape \
+                    or not np.isfinite(vol).all() \
+                    or (vol < 0).any():
+                return []
     if shape in ("vwap_reclaim", "pivot_reclaim"):
         day = pd.DatetimeIndex(m15.df["time"]).floor("D")
     if shape == "vwap_reclaim":
@@ -1017,7 +1099,7 @@ def indicator_setups(m15: _F, shape: str):
     unhashable frame computes fresh, never a shared fallback.
     Callers get a copy — mutating the returned list cannot
     poison the cache."""
-    if not _frame_sound(m15, "M15") or not isinstance(shape, str):
+    if not _frame_sound(m15, "M15") or type(shape) is not str:
         return []
     fk = _frame_key(m15.tf, m15.df)
     if fk is None:
@@ -1082,7 +1164,7 @@ def candle_setups(f: _F, pattern: str, ha_candles: bool = False):
     run once per setup-frame close, not once per scan clock.
     Copy out, unhashable computes fresh."""
     if not _frame_sound(f) or not isinstance(ha_candles, bool) \
-            or not isinstance(pattern, str):
+            or type(pattern) is not str:
         return []
     fk = _frame_key(f.tf, f.df)
     if fk is None:
@@ -1111,8 +1193,11 @@ class _HierarchyBase(Playbook):
     trigger_kind = "m1_bos"
     _scan_tf: ClassVar[str] = "M5"
     # live scan windows (tail); measurement subclasses widen
-    _scan_tail: ClassVar[dict] = {"M1": 30000, "M15": 4000,
-                                  "H1": 4000}
+    # Immutable: in-place mutation rewired every hierarchy
+    # earner's warmup window at once (round8); measurement
+    # subclasses widen by declaring their own mapping.
+    _scan_tail: ClassVar = MappingProxyType(
+        {"M1": 30000, "M15": 4000, "H1": 4000})
 
     def __init__(self, *, spread: float = 0.24) -> None:
         self.spread = sound_spread(spread)
@@ -1333,11 +1418,18 @@ class _HierarchyBase(Playbook):
                      "base_tf", "base_route", "measured"):
             if type(getattr(self, attr, "")) is not str:
                 return False
+        spread = getattr(self, "spread", None)
+        if type(spread) not in _EXACT_NUMBERS \
+                or not math.isfinite(float(spread)) \
+                or not 0 <= float(spread) <= 100:
+            return False
         tail = self._scan_tail
-        return bool(type(tail) is dict and all(
-            type(k) is str and k in TF_MIN
-            and type(v) is int and 1 <= v <= 1_000_000
-            for k, v in tail.items()))
+        return bool(type(tail) in (dict, MappingProxyType)
+                    and all(
+                        type(k) is str and k in TF_MIN
+                        and type(v) is int
+                        and 1 <= v <= 1_000_000
+                        for k, v in tail.items()))
 
     def candidates(self, ctx: EngineContext) -> list[Candidate]:
         # Entry-approach lane: m1_bos_close scans on the M1
@@ -1479,9 +1571,12 @@ class _HierarchyBase(Playbook):
                         np.timedelta64(4, "h") + _STALE_EXTRA):
                     return None  # stale setup, dead-feed gap
                 a = _ss(m5, t, "right")
-                seg = m5.c[a:i]
-                if len(seg) and ((seg - stop) * d <= 0).any():
-                    return None
+                seg = m5.c[a:i + 1]
+                seg_x = m5.lo[a:i + 1] if d > 0 else m5.h[a:i + 1]
+                if len(seg) and (((seg - stop) * d <= 0).any()
+                                 or ((seg_x - stop) * d
+                                     <= 0).any()):
+                    return None  # stop crossed intrabar
                 return i, float(m5.c[i]), None
             if self.trigger_kind == "ha_m5":
                 a = _ss(m5, t, "right")
@@ -1694,8 +1789,13 @@ class _HierarchyBase(Playbook):
             relevant.add(self.shape.split(":")[1])
         if getattr(self, "paul_shape", "") == "fresh":
             relevant |= {"H4", "D1"}
-        bad_tf = [tf for tf in relevant
-                  if tf in fr and not _spacing_ok(
+        # Every threaded frame present must be its labelled
+        # TF, not only the ones this shape reads (round8):
+        # a fake clock in the declared context satisfied the
+        # presence gate and, for registry shapes, was threaded
+        # into the base playbook as a vote.
+        bad_tf = [tf for tf in fr
+                  if not _spacing_ok(
                       tf, fr[tf].df, end_ns=fr[tf].end_ns)]
         if bad_tf:
             self.last_error = (f"mislabelled frame spacing: "
@@ -1866,6 +1966,16 @@ class _HierarchyBase(Playbook):
     def check_live_signal(self, signal, ctx: EngineContext,
                           context: dict | None = None
                           ) -> tuple[bool, str]:
+        # Measured on gold: EURUSD facts verify nothing here
+        # (round8; ctx=None stays facts-only).
+        instrument = getattr(ctx, "instrument", None) \
+            if ctx is not None else None
+        if ctx is not None and (
+                type(instrument) is not str
+                or instrument not in ("XAUUSD", "GC=F")):
+            return False, (
+                f"validated universe is gold, "
+                f"got {instrument!r}")
         c = context or getattr(signal, "live_context", None) or {}
         if not isinstance(c, dict) \
                 or type(self.name) is not str \

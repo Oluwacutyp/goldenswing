@@ -291,7 +291,7 @@ MAX_CHOCH_AGE_AT_FILL = 48
 VALIDATED_INSTRUMENTS = ("GC=F", "XAUUSD")
 
 
-def _restored_setup(s) -> SleeveSetup | None:
+def _restored_setup(s, processed: int = -1) -> SleeveSetup | None:
     """A restored resting setup, coherent or absent (round6):
     exact direction/indices in causal order, finite positive
     prices, mid inside its FVG, stop on the loss side with
@@ -314,7 +314,17 @@ def _restored_setup(s) -> SleeveSetup | None:
             or top <= bottom or not bottom <= mid <= top \
             or (mid - stop) * d <= 0 \
             or abs(risk - abs(mid - stop)) > 1e-9 * max(1.0, risk) \
-            or not created <= index or not choch <= index:
+            or not created <= index or not choch <= index \
+            or index > processed \
+            or processed - index > ORDER_EXPIRY_BARS \
+            or index - choch > CHOCH_FRESH_BARS \
+            or created < choch - FVG_PAIR_BACK_BARS \
+            or atr > mid * 0.05 \
+            or not MIN_RISK_ATR <= risk / atr <= MAX_RISK_ATR:
+        # Round8 slice C: a future setup filled on the next bar,
+        # an ancient one lingered past expiry, atr 1e6 / epsilon
+        # atr restored verbatim.  Restored = reachable by the
+        # cursor under the producer's own bands, or absent.
         return None
     return SleeveSetup(index=index, direction=d, mid=mid,
                        stop=stop, risk=risk, atr=atr, fvg_top=top,
@@ -640,9 +650,16 @@ class FVGMidlinePlaybook(Playbook):
     def import_state(self, state: dict) -> None:
         state = state if isinstance(state, dict) else {}
         proc = state.get("processed", -1)
-        self._processed = proc if isinstance(proc, int) \
-            and not isinstance(proc, bool) and proc >= -1 else -1
+        self._processed = proc if type(proc) is int \
+            and -1 <= proc <= 10 ** 7 else -1
         raw = state.get("pending", [])
-        self._pending = [r for r in map(_restored_setup, raw)
-                         if r is not None] \
+        restored = [r for r in
+                    (_restored_setup(x, self._processed)
+                     for x in raw) if r is not None] \
             if isinstance(raw, (list, tuple)) else []
+        seen, self._pending = set(), []
+        for setup in restored:
+            key = (setup.index, setup.direction, setup.mid)
+            if key not in seen:
+                seen.add(key)
+                self._pending.append(setup)

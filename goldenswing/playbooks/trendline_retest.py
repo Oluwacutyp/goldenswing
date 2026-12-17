@@ -391,13 +391,11 @@ class TrendlineRetestPlaybook(Playbook):
         # machine is restored here.
         if not isinstance(state, dict):
             state = {}
-        try:
-            processed = int(state.get("processed", -1))
-        except (TypeError, ValueError, OverflowError):
-            processed = -1
-        self._processed = max(processed, -1)
+        processed = state.get("processed", -1)
+        self._processed = processed if type(processed) is int \
+            and -1 <= processed <= 10 ** 7 else -1
         pending = state.get("pending", [])
-        clean = []
+        clean, seen = [], set()
         if isinstance(pending, (list, tuple)):
             for b in pending:
                 # Exact or absent (round6): float("0.1")/int(95.9)
@@ -416,14 +414,28 @@ class TrendlineRetestPlaybook(Playbook):
                         or not isinstance(b.get("traded", False),
                                           bool) \
                         or not isinstance(b.get("armed", False),
-                                          bool):
+                                          bool) \
+                        or break_bar > self._processed \
+                        or self._processed - break_bar \
+                        > RETEST_WINDOW \
+                        or a1i > break_bar \
+                        or abs(slope) > a1p * 0.05 \
+                        or (not b.get("armed", False)
+                            and away >= RETEST_REARM_BARS):
+                    # Round8 slice C: future/ancient breaks and
+                    # away=999 (arm after one away bar) restored
+                    # verbatim; restored = reachable by cursor.
                     continue
-                clean.append({
+                record = {
                     "slope": slope, "a1i": a1i, "a1p": a1p,
                     "d_trade": d_trade, "break_bar": break_bar,
                     "traded": b.get("traded", False),
                     "away": away,
-                    "armed": b.get("armed", False)})
+                    "armed": b.get("armed", False)}
+                key = (break_bar, d_trade, a1i, a1p, slope)
+                if key not in seen:
+                    seen.add(key)
+                    clean.append(record)
         self._pending = clean
 
     def candidates(self, ctx: EngineContext) -> list[Candidate]:

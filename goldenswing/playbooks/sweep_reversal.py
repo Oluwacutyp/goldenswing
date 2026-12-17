@@ -27,6 +27,8 @@ Adoption is NOT decided by this lane; see the lane record
 """
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 from ..backtest.harness import ExitConfig, simulate_signal_v2
 from ..backtest.validation import COMBO_A
 from ..contextmap import HuntingGround
@@ -34,10 +36,12 @@ from ..golden.detector import DetectorConfig, GoldenSwingDetector
 from .base import Candidate, EngineContext, Playbook
 from .live_band import live_band_ok
 from .signal_sanity import (
+    bar_index,
     direction_of,
     fin_pos,
     instrument_ok,
     signal_sane,
+    snapshot_signal,
 )
 
 #: The validated anchor configuration.  Do not touch without a new
@@ -73,10 +77,18 @@ def strict_band_ok(signal, ctx, *, entry_near_bar: bool = True
     (fvg_edge_m15) whose entry legitimately rests away from
     the placement bar's close; every other bound still holds.
     """
-    ok, reason = live_band_ok(signal, ctx)
+    # ONE snapshot judged by both bands (round8 slice C): the
+    # strict layer used to re-read the live object after
+    # live_band_ok snapshotted it, so an atr getter answering
+    # 3000 for the band reads and 5.0 for the strict read
+    # verified an entry 30 honest ATR from the signal bar.
+    snap = snapshot_signal(signal)
+    if snap is None:
+        return False, "signal answers differently per read"
+    ok, reason = live_band_ok(SimpleNamespace(**snap), ctx)
     if not ok:
         return ok, reason
-    kind = getattr(signal, "kind", None)
+    kind = snap["kind"]
     if type(kind) is not str or not kind.strip() \
             or kind != kind.strip():
         return False, "signal kind unreadable"
@@ -84,10 +96,10 @@ def strict_band_ok(signal, ctx, *, entry_near_bar: bool = True
     # (fvg_midline candidates) legitimately carry None and
     # the round5/6 contract passes them; a PRESENT stamp
     # must still be the signal bar's own (live_band_ok).
-    d = direction_of(getattr(signal, "direction", None))
-    entry = fin_pos(getattr(signal, "entry_ref", None))
-    invalidation = fin_pos(getattr(signal, "invalidation", None))
-    atr = fin_pos(getattr(signal, "atr", None))
+    d = direction_of(snap["direction"])
+    entry = fin_pos(snap["entry_ref"])
+    invalidation = fin_pos(snap["invalidation"])
+    atr = fin_pos(snap["atr"])
     if d == 0 or entry is None or invalidation is None \
             or atr is None:
         return False, "signal geometry unmeasured"
@@ -98,7 +110,7 @@ def strict_band_ok(signal, ctx, *, entry_near_bar: bool = True
         return False, "signal risk beyond price scale"
     if risk < entry * MIN_GEOMETRY_FRAC:
         return False, "epsilon risk (degenerate geometry)"
-    targets = getattr(signal, "targets", None) or []
+    targets = snap["targets"] or []
     if targets:
         first = fin_pos(targets[0])
         if first is None or (first - entry) * d \
@@ -106,9 +118,9 @@ def strict_band_ok(signal, ctx, *, entry_near_bar: bool = True
             return False, "epsilon first target"
     if entry_near_bar:
         df = getattr(ctx, "df", None)
-        index = getattr(signal, "index", None)
-        if df is not None and type(index) is int \
-                and 0 <= index < len(df):
+        index = bar_index(snap["index"])
+        if df is not None and index is not None \
+                and index < len(df):
             try:
                 close = fin_pos(df["close"].iloc[index])
             except Exception:  # noqa: BLE001 - unreadable bar

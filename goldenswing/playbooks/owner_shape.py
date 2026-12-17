@@ -61,6 +61,7 @@ can never silently drift from the floor that judges it.
 from __future__ import annotations
 
 import math
+from types import MappingProxyType
 
 import numpy as np
 import pandas as pd
@@ -69,7 +70,14 @@ from ..backtest.harness import Outcome
 from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
 from ..live.atr import atr_series
-from .base import Candidate, EngineContext, Playbook, sound_ohlc_frame, sound_spread
+from .base import (
+    Candidate,
+    EngineContext,
+    Playbook,
+    _plain_copy,
+    sound_ohlc_frame,
+    sound_spread,
+)
 from .macd_momentum import _ema
 from .owner_method import (
     Trigger,
@@ -77,6 +85,7 @@ from .owner_method import (
     simulate,
     sma,
 )
+from .signal_sanity import facts_keys_ok
 
 #: Sleeve base score — documented placeholder ranking the sleeve,
 #: NOT a measured quality score (the fvg_edge_m15 convention).
@@ -93,23 +102,34 @@ FLOOR_MIN_TARGET_ATR = 1.00
 TRIGGER_KINDS = ("break_retest", "breaker")
 DIRECTION_MODES = ("sma_all_align", "ema200_h1_m15")
 CONFIRMATION_MODES = ("M15", "M5_or_M15")
-_DUR_MIN = {"M5": 5, "M15": 15, "H1": 60, "H4": 240}
+_DUR_MIN = MappingProxyType(
+    {"M5": 5, "M15": 15, "H1": 60, "H4": 240})
 _TIMEOUT_BARS = 96
 
 
+_EXACT_NUMBERS = (int, float, np.float16, np.float32,
+                  np.float64, np.int8, np.int16, np.int32,
+                  np.int64, np.uint8, np.uint16, np.uint32,
+                  np.uint64)
+_EXACT_INTS = (int, np.int8, np.int16, np.int32, np.int64,
+               np.uint8, np.uint16, np.uint32, np.uint64)
+
+
 def _exact_dir(value) -> int:
-    if isinstance(value, bool) or not isinstance(
-            value, (int, float, np.integer, np.floating)):
+    # Exact types only (round8): lying subclasses minted
+    # direction 2 / fabricated prices past this gate.
+    if type(value) not in _EXACT_NUMBERS:
         return 0
-    return int(value) if value in (1, -1) else 0
+    out = float(value)
+    return int(out) if out in (1.0, -1.0) else 0
 
 
 def _finite_pos(value) -> float | None:
-    if isinstance(value, bool) or not isinstance(
-            value, (int, float, np.integer, np.floating)):
+    if type(value) not in _EXACT_NUMBERS:
         return None
     out = float(value)
-    return out if math.isfinite(out) and out > 0 else None
+    return out if math.isfinite(out) and 0 < out <= 10 ** 7 \
+        else None
 
 
 def _frame_ok(df, tf: str) -> bool:
@@ -117,8 +137,8 @@ def _frame_ok(df, tf: str) -> bool:
     actually ``tf``.  A mislabelled HTF frame reads forming
     bars as closed (lookahead); a same-frame-for-every-TF
     threading aliases one clock into four votes (play5b)."""
-    if tf not in _DUR_MIN or not sound_ohlc_frame(df) \
-            or len(df) < 3:
+    if type(tf) is not str or tf not in _DUR_MIN \
+            or not sound_ohlc_frame(df) or len(df) < 3:
         return False
     try:
         times = _times(df)
@@ -131,8 +151,9 @@ def _frame_ok(df, tf: str) -> bool:
                 pd.to_datetime(df["time"], utc=True)) \
                 if not pd.api.types.is_datetime64_any_dtype(
                     df["time"]) else pd.DatetimeIndex(df["time"])
-            if len(col) != len(times) or not (
-                    col.asi8 == times.asi8).all():
+            if len(col) != len(times) \
+                    or (col.tz is None) != (times.tz is None) \
+                    or not (col.asi8 == times.asi8).all():
                 return False
     except Exception:  # noqa: BLE001 — junk frame is absent
         return False
@@ -150,10 +171,15 @@ _STALE_EXTRA_MIN = 96 * 60
 
 
 def _times(df: pd.DataFrame) -> pd.DatetimeIndex:
-    """Bar-open timestamps from a DatetimeIndex or a time column."""
+    """Bar-open timestamps from a DatetimeIndex or a time column.
+    A string/epoch time column is not a clock (round8): it
+    parses into an era the bars never claimed."""
     if isinstance(df.index, pd.DatetimeIndex):
         return df.index
-    return pd.DatetimeIndex(pd.to_datetime(df["time"], utc=True))
+    if list(df.columns).count("time") == 1 and \
+            pd.api.types.is_datetime64_any_dtype(df["time"]):
+        return pd.DatetimeIndex(df["time"])
+    return pd.DatetimeIndex([])
 
 
 def _asof_direction(htf: pd.DataFrame, tf: str,
@@ -162,7 +188,10 @@ def _asof_direction(htf: pd.DataFrame, tf: str,
 
     Confirmed-close only: an H4/H1 bar still forming at the M15
     trigger close never votes."""
-    if tf not in _DUR_MIN:
+    if type(tf) is not str or tf not in _DUR_MIN \
+            or not _frame_ok(htf, tf) \
+            or (_times(htf).tz is None) \
+            != (m15_times.tz is None):
         return np.zeros(len(m15_times), dtype=int)
     dirs = direction_series(htf)
     end = (_times(htf)
@@ -184,7 +213,9 @@ def _ema200_side_asof(df: pd.DataFrame, tf: str,
     (H1+M15 above EMA200), confirmed-close only.  EMA is the
     Pine-seeded ruler from macd_momentum, the measured pipeline
     of scripts/owner_method_variants.py."""
-    if tf not in _DUR_MIN or not sound_ohlc_frame(df):
+    if type(tf) is not str or tf not in _DUR_MIN \
+            or not _frame_ok(df, tf) \
+            or (_times(df).tz is None) != (m15_times.tz is None):
         return np.zeros(len(m15_times), dtype=int)
     close = df["close"].to_numpy(float)
     ema = _ema(close, 200)
@@ -219,6 +250,15 @@ def _direction_facts(prep: dict, tf: str,
     """The as-of direction read for one clock at M15 bar ``i``:
     the vote plus the SMA values behind it (evidence, not prose).
     HTF reads are the last bar CLOSED by the M15 bar end."""
+    if type(tf) is not str or tf not in _DUR_MIN \
+            or type(i) not in _EXACT_INTS:
+        return {"tf": tf, "direction": 0, "bar_index": None,
+                "close": None, "sma50": None, "sma200": None}
+    i = int(i)
+    if tf != "M15" and (prep["times"].tz is None) \
+            != (m15_times.tz is None):
+        return {"tf": tf, "direction": 0, "bar_index": None,
+                "close": None, "sma50": None, "sma200": None}
     if tf == "M15":
         k = i
     else:
@@ -252,6 +292,15 @@ def _swings_fast(high: np.ndarray, low: np.ndarray, w: int = 2):
     definition and ordering (high before low at the same bar),
     pinned equal by test.  The loop version over 100k M5 bars is
     the scan's hot spot on every M15 close."""
+    try:
+        high = np.asarray(high, dtype=float)
+        low = np.asarray(low, dtype=float)
+    except (TypeError, ValueError):
+        return []
+    if high.ndim != 1 or low.ndim != 1 or len(high) != len(low) \
+            or type(w) not in _EXACT_INTS or int(w) < 1:
+        return []
+    w = int(w)
     n = len(high)
     if n < 2 * w + 1:
         return []
@@ -282,6 +331,8 @@ def _swings_fast(high: np.ndarray, low: np.ndarray, w: int = 2):
 def _bos_events_fast(df: pd.DataFrame):
     """``owner_method.bos_events`` on the fast swing scan —
     identical events, pinned equal by test."""
+    if not sound_ohlc_frame(df):
+        return []
     h = df["high"].to_numpy(float)
     lo = df["low"].to_numpy(float)
     c = df["close"].to_numpy(float)
@@ -312,9 +363,11 @@ def _confirmation(o, h, lo, c, i: int, direction: int):
     identical engulfing/pin/inside-break definitions over bars
     [i-2, i], pinned equal by test (the df form reconverts whole
     columns per call, untenable inside a scan)."""
-    if _exact_dir(direction) == 0 or isinstance(i, bool) \
-            or not isinstance(i, int) or i < 1 or i >= len(c):
+    if _exact_dir(direction) == 0 or type(i) not in _EXACT_INTS \
+            or int(i) < 1 or int(i) >= len(c):
         return None
+    i = int(i)
+    direction = _exact_dir(direction)
     for j in range(max(1, i - 2), i + 1):
         if not np.isfinite([o[j], h[j], lo[j], c[j],
                             o[j - 1], h[j - 1], lo[j - 1],
@@ -453,6 +506,9 @@ def _bos_by_m15(m5: pd.DataFrame,
                 m15_times: pd.DatetimeIndex) -> dict[int, list[dict]]:
     """M5 BOS events bucketed to the M15 bar whose close first
     knows them (M5 bar end <= M15 bar end)."""
+    if not _frame_ok(m5, "M5") \
+            or (_times(m5).tz is None) != (m15_times.tz is None):
+        return {}
     m5_end = (_times(m5) + pd.Timedelta(minutes=5)).to_numpy()
     m15_end = (m15_times + pd.Timedelta(minutes=15)).to_numpy()
     out: dict[int, list[dict]] = {}
@@ -471,10 +527,16 @@ def _structure_shift(bos_by_m15: dict[int, list[dict]], i: int,
     """Latest M5 BOS in ``direction`` within M15 bars [i-3, i]
     with no opposite BOS after it — the lane's structure rule.
     Returns the shift facts or None."""
-    if _exact_dir(direction) == 0:
+    direction = _exact_dir(direction)
+    if direction == 0 or type(i) not in _EXACT_INTS \
+            or type(bos_by_m15) is not dict:
         return None
+    i = int(i)
     for k in range(i, max(-1, i - 4), -1):
         evs = bos_by_m15.get(k, [])
+        if type(evs) is not list or any(
+                type(e) is not dict for e in evs):
+            return None
         dirs = [_exact_dir(e.get("direction")) for e in evs]
         if direction in dirs:
             # An opposite BOS AFTER the direction BOS in the
@@ -509,20 +571,29 @@ def floor_legs(entry: float, stop: float, target: float,
                direction: int, atr: float) -> dict:
     """Geometry-floor legs for one candidate: invalidation and
     target distance in ATR units against the desk floors."""
-    if _exact_dir(direction) == 0 \
-            or _finite_pos(entry) is None \
-            or _finite_pos(stop) is None \
-            or _finite_pos(target) is None \
-            or not isinstance(atr, (int, float, np.floating)) \
-            or isinstance(atr, bool) \
-            or not np.isfinite(atr) or atr <= 0:
+    entry_v, stop_v, target_v = (_finite_pos(entry),
+                                 _finite_pos(stop),
+                                 _finite_pos(target))
+    atr_v = _finite_pos(atr)
+    if _exact_dir(direction) == 0 or entry_v is None \
+            or stop_v is None or target_v is None \
+            or atr_v is None:
         return {"floor_inv_x": None, "floor_tgt_x": None,
                 "floor_passed": False,
                 "floors": {"invalidation_atr":
                            FLOOR_MIN_INVALIDATION_ATR,
                            "target_atr": FLOOR_MIN_TARGET_ATR}}
-    inv_x = (entry - stop) * direction / atr
-    tgt_x = (target - entry) * direction / atr
+    direction = _exact_dir(direction)
+    inv_x = (entry_v - stop_v) * direction / atr_v
+    tgt_x = (target_v - entry_v) * direction / atr_v
+    if not (math.isfinite(inv_x) and math.isfinite(tgt_x)):
+        # Denormal ATR made both legs inf and floor_passed
+        # True on geometry nobody measured (round8).
+        return {"floor_inv_x": None, "floor_tgt_x": None,
+                "floor_passed": False,
+                "floors": {"invalidation_atr":
+                           FLOOR_MIN_INVALIDATION_ATR,
+                           "target_atr": FLOOR_MIN_TARGET_ATR}}
     return {
         "floor_inv_x": round(float(inv_x), 3),
         "floor_tgt_x": round(float(tgt_x), 3),
@@ -543,6 +614,10 @@ def render_assessment(context: dict) -> str:
     never invented prose for a missing read."""
     if not isinstance(context, dict):
         context = {}
+    try:
+        context = _plain_copy(context)
+    except Exception:  # noqa: BLE001 - junk facts absent
+        context = {}
     ev = context.get("owner_shape") or {}
     if not isinstance(ev, dict):
         ev = {}
@@ -553,8 +628,10 @@ def render_assessment(context: dict) -> str:
         v = _finite_pos(context.get(key))
         return v if v is not None else float("nan")
     verdict = "signal" if passed else "rejected"
+    trigger = ev.get("trigger")
+    trigger = trigger if trigger in TRIGGER_KINDS else "?"
     head = (f"{'🟢' if passed else '⛔'} {verdict.upper()} — "
-            f"owner_shape {side} {ev.get('trigger', '?')} "
+            f"owner_shape {side} {trigger} "
             f"entry {_px('entry'):.2f}, "
             f"stop {_px('stop'):.2f}, "
             f"target {_px('target'):.2f} "
@@ -581,27 +658,47 @@ def render_assessment(context: dict) -> str:
                      + ", ".join(bits))
     conf = ev.get("confirmation") or {}
     if isinstance(conf, dict) and conf:
+        pat = conf.get("pattern")
+        pat = pat if pat in ("engulfing", "pin",
+                             "inside_break") else "?"
+        ctf = conf.get("tf")
+        ctf = ctf if ctf in ("M5", "M15") else "?"
+        bar = conf.get("bar_index")
+        bar = bar if type(bar) in _EXACT_INTS else "?"
         lines.append(
-            f"Confirmation: {conf.get('pattern')} on "
-            f"{conf.get('tf')} (bar {conf.get('bar_index')})")
+            f"Confirmation: {pat} on {ctf} (bar {bar})")
     m5c = ev.get("m5_confirmation")
+    m5_pat = m5c.get("pattern") if isinstance(m5c, dict) else None
+    m5_bar = m5c.get("bar_index") if isinstance(m5c, dict) \
+        else None
     lines.append(
         "M5 confirmation read: "
-        + (f"{m5c['pattern']} (M5 bar {m5c['bar_index']})"
-           if isinstance(m5c, dict) and m5c.get("pattern")
+        + (f"{m5_pat} (M5 bar {m5_bar})"
+           if m5_pat in ("engulfing", "pin", "inside_break")
+           and type(m5_bar) in _EXACT_INTS
            else "none in window"))
     shift = ev.get("structure_shift") or {}
     if isinstance(shift, dict) and shift:
+        ago = shift.get("bars_ago_m15")
+        ago = ago if type(ago) in _EXACT_INTS else "?"
+        m5i = shift.get("m5_index")
+        m5i = m5i if type(m5i) in _EXACT_INTS else "?"
         lines.append(
             f"Structure: M5 BOS {'up' if d > 0 else 'down'} "
-            f"{shift.get('bars_ago_m15')} M15 bar(s) ago "
-            f"(M5 bar {shift.get('m5_index')}) — entry after "
+            f"{ago} M15 bar(s) ago "
+            f"(M5 bar {m5i}) — entry after "
             f"market structure")
+    inv_x = context.get("floor_inv_x")
+    inv_x = inv_x if type(inv_x) in _EXACT_NUMBERS \
+        and math.isfinite(float(inv_x)) else None
+    tgt_x = context.get("floor_tgt_x")
+    tgt_x = tgt_x if type(tgt_x) in _EXACT_NUMBERS \
+        and math.isfinite(float(tgt_x)) else None
     lines.append(
         f"Geometry floor legs: invalidation "
-        f"{context.get('floor_inv_x')}x ATR "
+        f"{inv_x}x ATR "
         f"(floor {FLOOR_MIN_INVALIDATION_ATR:.2f}x), target "
-        f"{context.get('floor_tgt_x')}x ATR "
+        f"{tgt_x}x ATR "
         f"(floor {FLOOR_MIN_TARGET_ATR:.2f}x) — "
         f"{'passed' if passed else 'REFUSED'}")
     return "\n".join(lines)
@@ -640,18 +737,21 @@ class OwnerShapePlaybook(Playbook):
                  one_active: bool = True,
                  direction_mode: str | None = None) -> None:
         if direction_mode is not None:
-            if direction_mode not in DIRECTION_MODES:
+            if type(direction_mode) is not str \
+                    or direction_mode not in DIRECTION_MODES:
                 raise ValueError(
                     f"direction_mode must be one of "
                     f"{DIRECTION_MODES}, got {direction_mode!r}")
             self.direction_mode = direction_mode
-        if confirmation_tf not in CONFIRMATION_MODES:
+        if type(confirmation_tf) is not str \
+                or confirmation_tf not in CONFIRMATION_MODES:
             raise ValueError(
                 f"confirmation_tf must be one of "
                 f"{CONFIRMATION_MODES}, got {confirmation_tf!r}")
         self.spread = sound_spread(spread)
         self.confirmation_tf = confirmation_tf
-        self.one_active = bool(one_active)
+        self.one_active = one_active if type(one_active) is bool \
+            else True
         self._m5_df: pd.DataFrame | None = None
         self._h1_df: pd.DataFrame | None = None
         self._h4_df: pd.DataFrame | None = None
@@ -676,7 +776,26 @@ class OwnerShapePlaybook(Playbook):
     # ------------------------------------------------------- batch path
     def _identity_ok(self) -> bool:
         # A registered subclass cannot relabel its direction
-        # mode; the base class keeps the named variant.
+        # mode; the base class keeps the named variant.  Name
+        # is never a constructor variant: an instance renamed
+        # qm_m5 traded this shape under another playbook's
+        # kill-switch (round8).  Spread/confirmation/one_active
+        # are constructor variants, so they must at least stay
+        # exact and inside their declared ranges.
+        if type(getattr(self, "name", None)) is not str \
+                or self.name != type(self).name \
+                or type(getattr(self, "direction_mode", None)) \
+                is not str \
+                or self.direction_mode not in DIRECTION_MODES \
+                or type(getattr(self, "confirmation_tf", None)) \
+                is not str \
+                or self.confirmation_tf not in CONFIRMATION_MODES \
+                or type(getattr(self, "one_active", None)) is not bool \
+                or type(getattr(self, "spread", None)) \
+                not in _EXACT_NUMBERS \
+                or not math.isfinite(float(self.spread)) \
+                or not 0 <= float(self.spread) <= 100:
+            return False
         return bool(
             type(self) is OwnerShapePlaybook
             or self.direction_mode
@@ -699,6 +818,10 @@ class OwnerShapePlaybook(Playbook):
         if len(m15) < 211 or not _frame_ok(m15, "M15"):
             return []
         m15_times = _times(m15)
+        if any((_times(f).tz is None) != (m15_times.tz is None)
+               for f in (self._m5_df, self._h1_df, self._h4_df)):
+            self.last_error = "mixed naive/aware frame clocks"
+            return []
         atr = atr_series(m15["high"].to_numpy(float),
                          m15["low"].to_numpy(float),
                          m15["close"].to_numpy(float))
@@ -860,8 +983,14 @@ class OwnerShapePlaybook(Playbook):
         if not self._identity_ok():
             return False, "direction mode relabelled"
         c = context or getattr(signal, "live_context", None) or {}
-        if not isinstance(c, dict):
+        if not isinstance(c, dict) or not facts_keys_ok(
+                c, ("entry", "stop", "target", "direction",
+                    "owner_shape")):
             return False, "setup facts are not a mapping"
+        try:
+            c = _plain_copy(c)
+        except Exception:  # noqa: BLE001 - duplicate keys refuse
+            return False, "setup facts unreadable"
         need = ("entry", "stop", "target", "direction",
                 "owner_shape")
         missing = [k for k in need if k not in c]
@@ -884,29 +1013,38 @@ class OwnerShapePlaybook(Playbook):
                 f"1.5R ({1.5 * risk:.4f}) — the measured shape "
                 f"has a single 1.5R target")
         if signal is not None and (
-                getattr(signal, "kind", None) != self.name
+                type(getattr(signal, "kind", None)) is not str
+                or getattr(signal, "kind", None) != self.name
                 or _exact_dir(getattr(signal, "direction",
                                       None)) != d
                 or _finite_pos(getattr(signal, "entry_ref",
                                        None)) != entry
                 or _finite_pos(getattr(signal, "invalidation",
                                        None)) != stop
-                or not getattr(signal, "targets", None)
+                or type(getattr(signal, "targets", None))
+                not in (list, tuple)
+                or not signal.targets
                 or _finite_pos(signal.targets[0]) != target):
             return False, "signal facts != context facts"
         ev = c["owner_shape"]
         if not isinstance(ev, dict):
             return False, "owner_shape evidence is not a mapping"
-        if ev.get("trigger") not in TRIGGER_KINDS:
+        if type(ev.get("trigger")) is not str \
+                or ev.get("trigger") not in TRIGGER_KINDS:
             return False, (
                 f"trigger {ev.get('trigger')!r} not in "
                 f"{TRIGGER_KINDS} — rejected kinds never produce")
         # Evidence cannot relabel the gates: the mode that
         # judges is this playbook's, not the candidate's claim.
-        if ev.get("direction_mode", self.direction_mode) \
+        if type(ev.get("direction_mode",
+                       self.direction_mode)) is not str \
+                or ev.get("direction_mode", self.direction_mode) \
                 != self.direction_mode:
             return False, "direction_mode evidence != playbook"
-        if ev.get("confirmation_mode", self.confirmation_tf) \
+        if type(ev.get("confirmation_mode",
+                       self.confirmation_tf)) is not str \
+                or ev.get("confirmation_mode",
+                          self.confirmation_tf) \
                 != self.confirmation_tf:
             return False, "confirmation_mode evidence != playbook"
         align = ev.get("direction_alignment") or {}
@@ -930,10 +1068,12 @@ class OwnerShapePlaybook(Playbook):
                     f"scanner regression")
         conf = ev.get("confirmation") or {}
         if not isinstance(conf, dict) \
+                or type(conf.get("pattern")) is not str \
                 or conf.get("pattern") not in (
                     "engulfing", "pin", "inside_break"):
             return False, "no confirmation candle on the candidate"
-        if conf.get("tf") not in (
+        if type(conf.get("tf")) is not str \
+                or conf.get("tf") not in (
                 ("M15",) if self.confirmation_tf == "M15"
                 else ("M15", "M5")):
             return False, (
@@ -944,9 +1084,8 @@ class OwnerShapePlaybook(Playbook):
             if isinstance(shift, dict) else None
         if not isinstance(shift, dict) \
                 or _exact_dir(shift.get("direction")) != d \
-                or isinstance(bars_ago, bool) \
-                or not isinstance(bars_ago, (int, np.integer)) \
-                or not 0 <= bars_ago <= 3:
+                or type(bars_ago) not in _EXACT_INTS \
+                or not 0 <= int(bars_ago) <= 3:
             return False, (
                 "no M5 structure shift in the trade direction "
                 "within the measured window — entry is always "
@@ -958,9 +1097,8 @@ class OwnerShapePlaybook(Playbook):
         """Signal fired at closed M15 bar ``t`` (stateless recompute
         on the truncated frame — parity with the batch producer by
         construction, confirmed-close only, non-repaint)."""
-        if df is None or isinstance(t, bool) \
-                or not isinstance(t, (int, np.integer)) \
-                or t < 0 or t >= len(df):
+        if df is None or type(t) not in _EXACT_INTS \
+                or int(t) < 0 or int(t) >= len(df):
             return []
         t = int(t)
         if not self.frames_threaded:

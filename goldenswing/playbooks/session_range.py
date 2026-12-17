@@ -546,8 +546,8 @@ class _SessionRangeBase(Playbook):
 
     def import_state(self, state: dict) -> None:
         v = state.get("processed", -1) if isinstance(state, dict) else -1
-        self._processed = v if isinstance(v, int) \
-            and not isinstance(v, bool) else -1
+        self._processed = v if type(v) is int \
+            and -1 <= v <= 10 ** 7 else -1
 
     # -- shared signal construction ---------------------------
 

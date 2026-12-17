@@ -496,9 +496,8 @@ class _AuctionValueBase(Playbook):
     def import_state(self, state: dict) -> None:
         raw = state.get("processed", -1) \
             if isinstance(state, dict) else -1
-        value = _fin(raw)
-        self._processed = int(value) \
-            if value is not None and value >= -1 else -1
+        self._processed = raw if type(raw) is int \
+            and -1 <= raw <= 10 ** 7 else -1
 
     # -- shared signal construction ---------------------------
 

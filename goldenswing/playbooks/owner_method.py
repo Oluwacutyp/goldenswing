@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from types import MappingProxyType
 
 import numpy as np
 import pandas as pd
@@ -48,28 +49,63 @@ from goldenswing.playbooks.base import sound_ohlc_frame
 
 SPREAD_GOLD = 0.24
 
+_EXACT_NUMBERS = (int, float, np.float16, np.float32,
+                  np.float64, np.int8, np.int16, np.int32,
+                  np.int64, np.uint8, np.uint16, np.uint32,
+                  np.uint64)
+_EXACT_INTS = (int, np.int8, np.int16, np.int32, np.int64,
+               np.uint8, np.uint16, np.uint32, np.uint64)
+
 
 def _exact_dir(value) -> int:
-    if isinstance(value, bool) or not isinstance(
-            value, (int, float, np.integer, np.floating)):
+    # Exact types only (round8): an int subclass stored as 2
+    # whose __eq__ answers for 1 minted direction 2, a float
+    # subclass stored negative whose __float__ answers 4000
+    # minted a price.  Decimal/Fraction dress is not declared.
+    if type(value) not in _EXACT_NUMBERS:
         return 0
-    return int(value) if value in (1, -1) else 0
+    out = float(value)
+    return int(out) if out in (1.0, -1.0) else 0
 
 
 def _finite_pos(value) -> float | None:
-    if isinstance(value, bool) or not isinstance(
-            value, (int, float, np.integer, np.floating)):
+    if type(value) not in _EXACT_NUMBERS:
         return None
     out = float(value)
-    return out if math.isfinite(out) and out > 0 else None
+    return out if math.isfinite(out) and 0 < out <= 10 ** 7 \
+        else None
+
+
+def _clock(times):
+    """DatetimeIndex for a real datetime clock, else None.
+    String/epoch clocks parse into a different era than the
+    bars they label (round8); only datetime dtype is a clock."""
+    try:
+        if isinstance(times, pd.DatetimeIndex):
+            return times
+        dtype = getattr(times, "dtype", None)
+        if dtype is not None and \
+                pd.api.types.is_datetime64_any_dtype(dtype):
+            return pd.DatetimeIndex(times)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return None
+
+
+def _same_awareness(a, b) -> bool:
+    return (a.tz is None) == (b.tz is None)
 
 
 def _spacing_ok(tf: str, times) -> bool:
     """Median bar spacing is the labelled TF; a mislabelled
     HTF frame reads forming bars as closed (lookahead)."""
-    if tf not in DUR or len(times) < 3:
+    clock = _clock(times)
+    if type(tf) is not str or tf not in DUR or clock is None \
+            or len(clock) < 3 or clock.hasnans \
+            or clock.has_duplicates \
+            or not clock.is_monotonic_increasing:
         return False
-    diffs = np.diff(pd.DatetimeIndex(times).asi8) / 60e9
+    diffs = np.diff(clock.asi8) / 60e9
     want = float(DUR[tf])
     return bool(0.98 * want <= np.median(diffs) <= 1.02 * want
                 and diffs.min() >= 0.5 * want)
@@ -92,10 +128,16 @@ class Trigger:
 
 
 def sma(x: np.ndarray, n: int) -> np.ndarray:
-    x = np.asarray(x, dtype=float)
+    try:
+        x = np.asarray(x, dtype=float)
+    except (TypeError, ValueError):
+        return np.full(0, np.nan)
+    if x.ndim != 1:
+        return np.full(0, np.nan)
     out = np.full(len(x), np.nan)
-    if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+    if type(n) not in _EXACT_INTS or not 1 <= int(n) <= 100_000:
         return out
+    n = int(n)
     if len(x) >= n:
         c = np.cumsum(np.insert(x, 0, 0.0))
         out[n - 1:] = (c[n:] - c[:-n]) / n
@@ -104,9 +146,11 @@ def sma(x: np.ndarray, n: int) -> np.ndarray:
 
 def direction_series(df: pd.DataFrame) -> np.ndarray:
     try:
-        if not isinstance(df, pd.DataFrame) \
+        if type(df) is not pd.DataFrame \
                 or list(df.columns).count("close") != 1 \
                 or pd.api.types.is_bool_dtype(df["close"].dtype) \
+                or pd.api.types.is_complex_dtype(
+                    df["close"].dtype) \
                 or not pd.api.types.is_numeric_dtype(
                     df["close"].dtype):
             n = len(df) if hasattr(df, "__len__") else 0
@@ -143,9 +187,10 @@ def swings(high: np.ndarray, low: np.ndarray, w: int = 2):
     if high.ndim != 1 or low.ndim != 1:
         return []
     n = len(high)
-    if n != len(low) or isinstance(w, bool) \
-            or not isinstance(w, int) or n <= 2 * w or w < 1:
+    if n != len(low) or type(w) not in _EXACT_INTS \
+            or n <= 2 * int(w) or int(w) < 1:
         return []
+    w = int(w)
     core_h = high[w:n - w]
     core_l = low[w:n - w]
     # Degenerate bars mint nothing (centre + confirmation window
@@ -180,10 +225,11 @@ def swings(high: np.ndarray, low: np.ndarray, w: int = 2):
 
 def confirmation_candle(df: pd.DataFrame, i: int, direction: int) -> str | None:
     direction = _exact_dir(direction)
-    if direction == 0 or isinstance(i, bool) \
-            or not isinstance(i, int) or not sound_ohlc_frame(df) \
-            or i < 1 or i >= len(df):
+    if direction == 0 or type(i) not in _EXACT_INTS \
+            or not sound_ohlc_frame(df) \
+            or int(i) < 1 or int(i) >= len(df):
         return None
+    i = int(i)
     o = df["open"].to_numpy(float); h = df["high"].to_numpy(float)
     lo = df["low"].to_numpy(float); c = df["close"].to_numpy(float)
     for j in range(max(1, i - 2), i + 1):
@@ -277,28 +323,34 @@ def simulate(df: pd.DataFrame, t: Trigger, spread: float = SPREAD_GOLD,
     entry = _finite_pos(getattr(t, "entry", None))
     stop = _finite_pos(getattr(t, "stop", None))
     target = _finite_pos(getattr(t, "target", None))
+    index = getattr(t, "index", None)
     if d == 0 or entry is None or stop is None or target is None \
-            or isinstance(t.index, bool) \
-            or not isinstance(t.index, (int, np.integer)) \
-            or isinstance(timeout, bool) \
-            or not isinstance(timeout, (int, np.integer)) or timeout < 1 \
-            or isinstance(spread, bool) \
-            or not isinstance(spread, (int, float, np.floating)) \
-            or not math.isfinite(float(spread)) or spread < 0:
+            or type(index) not in _EXACT_INTS \
+            or type(timeout) not in _EXACT_INTS \
+            or not 1 <= int(timeout) <= 1_000_000 \
+            or type(spread) not in _EXACT_NUMBERS \
+            or not math.isfinite(float(spread)) \
+            or not 0 <= float(spread) <= 100 \
+            or type(getattr(t, "kind", None)) is not str:
         return None
-    t = Trigger(t.kind, int(t.index), d, entry, stop, target,
+    timeout = int(timeout)
+    spread = float(spread)
+    t = Trigger(t.kind, int(index), d, entry, stop, target,
                 getattr(t, "zone", (0.0, 0.0)))
     h = df["high"].to_numpy(float); lo = df["low"].to_numpy(float)
     c = df["close"].to_numpy(float); o = df["open"].to_numpy(float)
     risk = (t.entry - t.stop) * d
-    if risk <= 0 or t.index < 0 or t.index + 1 >= len(df):
+    # Epsilon/off-scale risk divides sizing and spread cost
+    # into fabricated R (round8).
+    if not t.entry * 1e-9 < risk <= t.entry \
+            or t.index < 0 or t.index + 1 >= len(df):
         return None
     # The entry price must have traded inside the entry bar:
     # a fabricated entry far from the market minted R from
     # nothing (play6b).  Limit fills sit inside the fill bar.
     if not lo[t.index] <= t.entry <= h[t.index]:
         return None
-    if (t.target - t.entry) * d <= 0:
+    if not t.entry * 1e-9 < (t.target - t.entry) * d <= t.entry:
         return None
     cost_r = spread / risk
     end = min(len(df), t.index + 1 + timeout)
@@ -325,33 +377,40 @@ def simulate(df: pd.DataFrame, t: Trigger, spread: float = SPREAD_GOLD,
     return {"r": float(r), "exit": end - 1, "why": why}
 
 
-DUR = {"M1": 1, "M5": 5, "M15": 15, "H1": 60, "H4": 240,
-       "D1": 1440}
+DUR = MappingProxyType({"M1": 1, "M5": 5, "M15": 15,
+                        "H1": 60, "H4": 240, "D1": 1440})
 
 
 def asof_dir(htf: pd.DataFrame, dirs: np.ndarray, tf: str,
              times: pd.Series) -> np.ndarray:
     """Direction of last HTF bar CLOSED by each M15 bar end.
     Stale (dead-feed) or mislabelled-spacing HTF reads 0."""
-    try:
-        n_q = len(times)
-    except TypeError:
+    q_clock = _clock(times)
+    if q_clock is None:
         return np.zeros(0, dtype=int)
-    out = np.zeros(n_q, dtype=int)
-    if tf not in DUR or not isinstance(htf, pd.DataFrame) \
-            or "time" not in htf \
-            or len(dirs) != len(htf) \
-            or not _spacing_ok(tf, htf["time"]):
+    out = np.zeros(len(q_clock), dtype=int)
+    if type(tf) is not str or tf not in DUR \
+            or type(htf) is not pd.DataFrame \
+            or list(htf.columns).count("time") != 1 \
+            or dirs is None:
         return out
-    end = (htf["time"] + pd.Timedelta(minutes=DUR[tf])).to_numpy()
-    q = (times + pd.Timedelta(minutes=15)).to_numpy()
+    try:
+        dirs = list(dirs)
+    except TypeError:
+        return out
+    h_clock = _clock(htf["time"])
+    if h_clock is None or len(dirs) != len(htf) \
+            or not _same_awareness(h_clock, q_clock) \
+            or not _spacing_ok(tf, h_clock):
+        return out
+    end = (h_clock + pd.Timedelta(minutes=DUR[tf])).to_numpy()
+    q = (q_clock + pd.Timedelta(minutes=15)).to_numpy()
     idx = np.searchsorted(end, q, side="right") - 1
     age_min = (pd.DatetimeIndex(q).asi8
                - pd.DatetimeIndex(end).asi8[
                    np.maximum(idx, 0)]) / 60e9
     ok = (idx >= 0) & (age_min <= DUR[tf] + _STALE_EXTRA_MIN)
-    vals = np.array([_exact_dir(v) for v in np.asarray(dirs)],
-                    dtype=int)
+    vals = np.array([_exact_dir(v) for v in dirs], dtype=int)
     out[ok] = vals[idx[ok]]
     return out
 
@@ -359,22 +418,30 @@ def asof_dir(htf: pd.DataFrame, dirs: np.ndarray, tf: str,
 def key_level(h4: pd.DataFrame, times: pd.Series,
               price: np.ndarray) -> np.ndarray:
     """Price within 0.25xH4-ATR of a recent H4 swing or unfilled FVG."""
-    try:
-        out = np.zeros(len(times), dtype=bool)
-    except TypeError:
+    q_clock = _clock(times)
+    if q_clock is None:
         return np.zeros(0, dtype=bool)
-    if not sound_ohlc_frame(h4) or "time" not in h4 \
-            or not _spacing_ok("H4", h4["time"]) \
-            or len(price) != len(times):
+    out = np.zeros(len(q_clock), dtype=bool)
+    if not sound_ohlc_frame(h4) \
+            or list(h4.columns).count("time") != 1:
+        return out
+    h_clock = _clock(h4["time"])
+    try:
+        price = np.asarray(price, dtype=float)
+    except (TypeError, ValueError):
+        return out
+    if h_clock is None or not _same_awareness(h_clock, q_clock) \
+            or not _spacing_ok("H4", h_clock) \
+            or price.ndim != 1 or len(price) != len(q_clock):
         return out
     h = h4["high"].to_numpy(float); lo = h4["low"].to_numpy(float)
     c = h4["close"].to_numpy(float)
     atr = atr_series(h, lo, c)
     sw = swings(h, lo)
     fvgs = fvg_zones(h4)
-    end = (h4["time"] + pd.Timedelta(minutes=240)).to_numpy()
-    q = (times + pd.Timedelta(minutes=15)).to_numpy()
-    for n in range(len(times)):
+    end = (h_clock + pd.Timedelta(minutes=240)).to_numpy()
+    q = (q_clock + pd.Timedelta(minutes=15)).to_numpy()
+    for n in range(len(q_clock)):
         k = np.searchsorted(end, q[n], side="right") - 1
         if k < 0 or not np.isfinite(atr[k]) or atr[k] <= 0 \
                 or not np.isfinite(price[n]) or price[n] <= 0 \
@@ -401,9 +468,14 @@ def key_level(h4: pd.DataFrame, times: pd.Series,
 
 def gen_triggers(m15: pd.DataFrame, m5: pd.DataFrame):
     if not sound_ohlc_frame(m15) or not sound_ohlc_frame(m5) \
-            or "time" not in m15 or "time" not in m5 \
-            or not _spacing_ok("M15", m15["time"]) \
-            or not _spacing_ok("M5", m5["time"]):
+            or list(m15.columns).count("time") != 1 \
+            or list(m5.columns).count("time") != 1:
+        return [], {}
+    m15_clock, m5_clock = _clock(m15["time"]), _clock(m5["time"])
+    if m15_clock is None or m5_clock is None \
+            or not _same_awareness(m15_clock, m5_clock) \
+            or not _spacing_ok("M15", m15_clock) \
+            or not _spacing_ok("M5", m5_clock):
         return [], {}
     h = m15["high"].to_numpy(float); lo = m15["low"].to_numpy(float)
     c = m15["close"].to_numpy(float); o = m15["open"].to_numpy(float)
@@ -511,9 +583,9 @@ def gen_triggers(m15: pd.DataFrame, m5: pd.DataFrame):
 
     # --- fib continuation (M5 BOS = continuation structure) ---
     m5_bos = bos_events(m5)
-    m5_end = (m5["time"] + pd.Timedelta(minutes=5)).to_numpy()
+    m5_end = (m5_clock + pd.Timedelta(minutes=5)).to_numpy()
     bos_by_m15: dict[int, list[int]] = {}
-    m15_end = (m15["time"] + pd.Timedelta(minutes=15)).to_numpy()
+    m15_end = (m15_clock + pd.Timedelta(minutes=15)).to_numpy()
     for (bi, bd) in m5_bos:
         k = int(np.searchsorted(m15_end, m5_end[bi], side="left"))
         # Only a BOS ending inside that M15 bar's window
@@ -565,12 +637,20 @@ def gen_triggers(m15: pd.DataFrame, m5: pd.DataFrame):
 
 
 def stats(rows: list[dict]) -> dict:
-    rows = [x for x in (rows or [])
-            if isinstance(x, dict)
-            and isinstance(x.get("r"),
-                           (int, float, np.integer, np.floating))
-            and not isinstance(x.get("r"), bool)
-            and math.isfinite(float(x["r"]))]
+    try:
+        presented = list(rows) if rows is not None else []
+    except TypeError:
+        presented = []
+    clean = []
+    for x in presented[:100_000]:
+        if type(x) is not dict:
+            continue
+        r = x.get("r")
+        if type(r) in _EXACT_NUMBERS \
+                and math.isfinite(float(r)) \
+                and abs(float(r)) <= 1e6:
+            clean.append({"r": float(r)})
+    rows = clean
     if not rows:
         return {"n": 0}
     r = np.array([x["r"] for x in rows], dtype=float)
@@ -589,9 +669,10 @@ def stats(rows: list[dict]) -> dict:
 
 
 def session(hour: int) -> str:
-    if isinstance(hour, bool) or not isinstance(hour, int) \
-            or not 0 <= hour <= 23:
+    if type(hour) not in _EXACT_INTS \
+            or not 0 <= int(hour) <= 23:
         return "off"
+    hour = int(hour)
     return ("asia" if hour < 7 else "london" if hour < 12 else
             "overlap" if hour < 16 else "newyork" if hour < 21 else "off")
 

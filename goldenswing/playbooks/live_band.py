@@ -28,6 +28,8 @@ skipping them entirely.
 """
 from __future__ import annotations
 
+import pandas as pd
+
 from .signal_sanity import (
     bar_index,
     clean_text,
@@ -107,6 +109,13 @@ def live_band_ok(signal, ctx) -> tuple[bool, str]:
         return False, "signal targets not strictly ordered"
     index = bar_index(snap["index"])
     df = getattr(ctx, "df", None) if ctx is not None else None
+    if type(df) is not pd.DataFrame \
+            or list(df.columns).count("close") != 1:
+        # A dict-like/evil frame (lying len/iloc, duplicate
+        # close columns) fabricates the signal bar the entry
+        # is measured from (round8).  Real ctx frames are
+        # plain DataFrames (EngineContext owns one).
+        df = None
     if index is None or df is None:
         # No frame = no signal bar to reach from: the entry /
         # timestamp checks are the band, skipping them is the

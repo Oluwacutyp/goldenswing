@@ -346,11 +346,11 @@ class _VolExpansionBase(Playbook):
             self._processed, self._processed_ts = -1, None
             return
         raw = state.get("processed", -1)
-        self._processed = raw if isinstance(raw, int) \
-            and not isinstance(raw, bool) and raw >= -1 else -1
+        self._processed = raw if type(raw) is int \
+            and -1 <= raw <= 10 ** 7 else -1
         ts = state.get("processed_ts")
-        self._processed_ts = ts if isinstance(ts, str) and ts \
-            else None
+        self._processed_ts = ts if type(ts) is str and ts \
+            and len(ts) <= 64 else None
 
     # -- shared signal construction ---------------------------
 

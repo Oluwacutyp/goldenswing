@@ -201,3 +201,11 @@ __all__ = [
     "QmM15DailyHierPlaybook",
     "NarrativePlaybook",
 ]
+
+
+# Export integrity, checked at import: a duplicate or missing
+# __all__ entry is a second/absent identity for a playbook
+# class while the registry census reads its own list (round8).
+if len(set(__all__)) != len(__all__) or any(
+        name not in globals() for name in __all__):
+    raise ValueError("playbooks __all__ has duplicate/missing names")

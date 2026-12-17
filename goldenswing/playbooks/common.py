@@ -45,7 +45,12 @@ _EXACT_INTS = (int, np.int8, np.int16, np.int32, np.int64,
 def _plain_num(value) -> float | None:
     if type(value) not in _EXACT_NUMBERS:
         return None
-    out = float(value)
+    try:
+        out = float(value)
+    except (OverflowError, ValueError):
+        # A huge exact int (10**400) is corrupt, not a crash
+        # in the exit machine / summary (round8).
+        return None
     return out if np.isfinite(out) else None
 
 #: Fixed target, in R (fvg_limit's validated exit).
@@ -114,9 +119,12 @@ def avg_body(close, open_, i: int, n: int = 20) -> float:
         return 0.0
     i, n = int(i_f), int(n_f)
     c, o = _float_array(close), _float_array(open_)
-    if c is None or o is None:
+    if c is None or o is None or len(c) != len(o):
+        # Mismatched frames silently truncated to the prefix
+        # fabricate a body average from bars that never
+        # coexisted (round8; swings/simulate already refuse).
         return 0.0
-    m = min(len(c), len(o), i)
+    m = min(len(c), i)
     lo = max(0, m - n)
     if m <= lo:
         return 0.0
@@ -242,7 +250,9 @@ def summarize(r_multiples: list[float]) -> dict:
     all-breakeven book reads PF 0.0 (no gross win measured).
     """
     if r_multiples is None or isinstance(
-            r_multiples, (str, bytes, dict)):
+            r_multiples, (str, bytes, dict, set, frozenset)):
+        # A set's iteration order is arbitrary: max drawdown
+        # over a set is a fabricated equity curve (round8).
         rs: list[float] = []
     else:
         try:
@@ -329,21 +339,30 @@ def confirmed_swings(high, low, up_to: int, n: int = 3,
     core_l = l[lo:hi + 1]
     # An impossible centre bar (high < low) mints no swing.
     possible = core_h >= core_l
-    hi_ok = np.isfinite(core_h) & (core_h > 0) & possible
-    lo_ok = np.isfinite(core_l) & (core_l > 0) & possible
+    # Price scale, same floor/cap as the sound frame: a
+    # denormal (1e-310) or 1e308 centre is not a swing level
+    # any floor repair may select (round8).
+    hi_ok = np.isfinite(core_h) & (core_h > 1e-12) \
+        & (core_h <= 1e7) & possible
+    lo_ok = np.isfinite(core_l) & (core_l > 1e-12) \
+        & (core_l <= 1e7) & possible
     for k in range(1, n + 1):
         hi_ok &= core_h > h[lo - k:hi + 1 - k]
         hi_ok &= core_h > h[lo + k:hi + 1 + k]
         hi_ok &= np.isfinite(h[lo - k:hi + 1 - k]) \
-            & (h[lo - k:hi + 1 - k] > 0)
+            & (h[lo - k:hi + 1 - k] > 1e-12) \
+            & (h[lo - k:hi + 1 - k] <= 1e7)
         hi_ok &= np.isfinite(h[lo + k:hi + 1 + k]) \
-            & (h[lo + k:hi + 1 + k] > 0)
+            & (h[lo + k:hi + 1 + k] > 1e-12) \
+            & (h[lo + k:hi + 1 + k] <= 1e7)
         lo_ok &= core_l < l[lo - k:hi + 1 - k]
         lo_ok &= core_l < l[lo + k:hi + 1 + k]
         lo_ok &= np.isfinite(l[lo - k:hi + 1 - k]) \
-            & (l[lo - k:hi + 1 - k] > 0)
+            & (l[lo - k:hi + 1 - k] > 1e-12) \
+            & (l[lo - k:hi + 1 - k] <= 1e7)
         lo_ok &= np.isfinite(l[lo + k:hi + 1 + k]) \
-            & (l[lo + k:hi + 1 + k] > 0)
+            & (l[lo + k:hi + 1 + k] > 1e-12) \
+            & (l[lo + k:hi + 1 + k] <= 1e7)
     highs = [(int(i + lo), float(h[i + lo]))
              for i in np.flatnonzero(hi_ok)]
     lows = [(int(i + lo), float(l[i + lo]))
@@ -389,7 +408,10 @@ def promotion_verdict(summary: dict) -> tuple[bool, str]:
         # other field is checked finite by the caller.
         if type(v) not in _EXACT_NUMBERS:
             return None
-        return float(v)
+        try:
+            return float(v)
+        except (OverflowError, ValueError):
+            return None
     trades_f, total_f, pf_f = _num(trades), _num(total_r), _num(pf)
     if trades_f is None or not np.isfinite(trades_f) \
             or int(trades_f) != trades_f or trades_f < 0 \

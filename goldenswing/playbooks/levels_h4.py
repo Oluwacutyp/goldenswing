@@ -57,6 +57,7 @@ fresh export (24,456 M15 bars, $0.24 spread) — see
 from __future__ import annotations
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -68,7 +69,6 @@ from ..live import levels as _lv
 from ..live.trend_momentum import last_formation_bar
 from .base import Candidate, EngineContext, Playbook
 from .levels_qm import M15_PARAMS
-from .live_band import live_band_ok
 from .qm_m5 import (
     _arrays,
     _Broken,
@@ -79,7 +79,14 @@ from .qm_m5 import (
     _Touch,
     _Triple,
 )
-from .signal_sanity import bar_index, direction_of, fin_pos, signal_sane
+from .signal_sanity import (
+    bar_index,
+    direction_of,
+    fin_pos,
+    signal_sane,
+    snapshot_signal,
+)
+from .sweep_reversal import strict_band_ok
 
 FORMATION_TF = "H4"
 TRIGGER_TF = "M15"
@@ -160,14 +167,21 @@ class LevelsH4SupBuyPlaybook(Playbook):
         # tradable shape (exact direction/bar, invalidation on
         # the loss side, targets ahead) — a scanner regression
         # minting wrong-side geometry dies here, not at the desk.
-        if getattr(signal, "kind", None) != self.name:
+        # Round8 slice C: ONE snapshot (the getattr pre-reads let
+        # an evil __eq__ kind / flipping direction through) and
+        # the STRICT band (live_band alone let atr 3000 make the
+        # entry/risk bands vacuous).
+        snap = snapshot_signal(signal)
+        if snap is None:
+            return False, "signal answers differently per read"
+        if type(snap["kind"]) is not str or snap["kind"] != self.name:
             return False, (
-                f"signal kind {getattr(signal, 'kind', None)!r} "
-                f"!= {self.name!r}")
-        if getattr(signal, "direction", None) != 1:
+                f"signal kind {snap['kind']!r} != {self.name!r}")
+        if direction_of(snap["direction"]) != 1:
             return False, "levels_h4_sup_buy is long-only"
-        ok, reason = signal_sane(signal, ctx)
-        return live_band_ok(signal, ctx) if ok else (ok, reason)
+        frozen = SimpleNamespace(**snap)
+        ok, reason = signal_sane(frozen, ctx)
+        return strict_band_ok(frozen, ctx) if ok else (ok, reason)
 
     def __init__(self) -> None:
         self._processed = -1  # last TRIGGER bar scanned
@@ -687,8 +701,8 @@ class LevelsH4SupBuyPlaybook(Playbook):
     def import_state(self, state: dict) -> None:
         state = state if isinstance(state, dict) else {}
         proc = state.get("processed", -1)
-        self._processed = proc if isinstance(proc, int) \
-            and not isinstance(proc, bool) and proc >= -1 else -1
+        self._processed = proc if type(proc) is int \
+            and -1 <= proc <= 10 ** 7 else -1
         # Exact or absent (round6): float("3700.5")/int("3")/NaN
         # signalled entries fabricated already-traded levels.
         raw = state.get("signalled", [])

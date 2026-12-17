@@ -56,8 +56,11 @@ refusal stays with the desk.
 from __future__ import annotations
 
 import copy
+import math
+from types import MappingProxyType
 from typing import ClassVar
 
+import numpy as np
 import pandas as pd
 
 from ..backtest.harness import Outcome
@@ -244,6 +247,43 @@ def _times(df) -> pd.DatetimeIndex:
     return pd.DatetimeIndex(pd.to_datetime(df["time"], utc=True))
 
 
+_TF_MIN = MappingProxyType(
+    {"M1": 1, "M5": 5, "M15": 15, "H1": 60, "H4": 240,
+     "D1": 1440})
+_EXACT_NUMBERS = (int, float, np.float16, np.float32,
+                  np.float64, np.int8, np.int16, np.int32,
+                  np.int64, np.uint8, np.uint16, np.uint32,
+                  np.uint64)
+
+
+def _spacing_ok(tf, df) -> bool:
+    """Median bar spacing is the labelled TF (round8): one
+    aliased frame threaded into every slot voted as M5, H1,
+    H4 and D1 agreement it never contained."""
+    if type(tf) is not str or tf not in _TF_MIN \
+            or type(df) is not pd.DataFrame or len(df) < 3 \
+            or list(df.columns).count("time") != 1 \
+            or not pd.api.types.is_datetime64_any_dtype(
+                df["time"]):
+        return False
+    times = pd.DatetimeIndex(df["time"])
+    if times.hasnans or times.has_duplicates \
+            or not times.is_monotonic_increasing:
+        return False
+    diffs = np.diff(times.asi8) / 60e9
+    want = float(_TF_MIN[tf])
+    return bool(0.98 * want <= np.median(diffs) <= 1.02 * want
+                and diffs.min() >= 0.5 * want)
+
+
+def _gold_ctx_ok(ctx) -> bool:
+    instrument = getattr(ctx, "instrument", None) \
+        if ctx is not None else None
+    return ctx is None or (
+        type(instrument) is str
+        and instrument in ("XAUUSD", "GC=F"))
+
+
 class _EarnerBase(Playbook):
     live = True
     live_threshold = 0.0
@@ -274,15 +314,19 @@ class _EarnerBase(Playbook):
         for attr in ("name", "target_r", "timeout", "_scan_tf",
                      "measured", "trigger_kind", "variant",
                      "earner_key", "kind", "short_only",
-                     "min_score", "roster_name"):
+                     "min_score", "roster_name", "_bias_attr"):
             if attr in self.__dict__:
                 mine = self.__dict__[attr]
                 theirs = getattr(type(self), attr, None)
                 if type(mine) is not type(theirs) \
                         or mine != theirs:
                     return False
+        spread = getattr(self, "spread", None)
         return type(getattr(self, "name", None)) is str \
-            and bool(self.name)
+            and bool(self.name) \
+            and type(spread) in _EXACT_NUMBERS \
+            and math.isfinite(float(spread)) \
+            and 0 <= float(spread) <= 100
 
     @property
     def frames_threaded(self) -> bool:
@@ -327,6 +371,31 @@ class _EarnerBase(Playbook):
             # Never silent: a swallowed defect reads as a dead
             # earner live (liveaudit 2026-12-12). Runner journals.
             self.last_error = f"{type(exc).__name__}: {exc}"
+            return []
+        # Every threaded frame present, and the scan frame,
+        # must be its labelled TF (checked after trigger
+        # collection so a collector defect still surfaces as
+        # itself): aliased/mislabelled clocks faked HTF
+        # agreement (round8).  Mixed naive/aware clocks
+        # cannot be ordered against each other honestly.
+        threaded = {"M1": self._m1, "M5": self._m5,
+                    "M15": self._m15, "H1": self._h1,
+                    "H4": self._h4, "D1": self._d1}
+        bad_tf = [tf for tf, f in threaded.items()
+                  if f is not None and not _spacing_ok(tf, f)]
+        if type(self._scan_tf) is str and self._scan_tf \
+                and not _spacing_ok(self._scan_tf, frame):
+            bad_tf.append(self._scan_tf + "(scan)")
+        aware = {pd.DatetimeIndex(f["time"]).tz is not None
+                 for f in [frame, *threaded.values()]
+                 if f is not None
+                 and list(f.columns).count("time") == 1
+                 and pd.api.types.is_datetime64_any_dtype(
+                     f["time"])}
+        if bad_tf or len(aware) > 1:
+            self.last_error = (
+                f"mislabelled frame spacing: {bad_tf}"
+                if bad_tf else "mixed naive/aware frame clocks")
             return []
         times = _times(frame)
         atr = atr_series(frame["high"].to_numpy(float),
@@ -477,14 +546,10 @@ class _EarnerBase(Playbook):
         # stays the pinned facts-only contract (round7).
         if not self._identity_ok():
             return False, "instance identity shadowed"
-        instrument = getattr(ctx, "instrument", None) \
-            if ctx is not None else None
-        if ctx is not None and (
-                type(instrument) is not str
-                or instrument not in ("XAUUSD", "GC=F")):
+        if not _gold_ctx_ok(ctx):
             return False, (
-                f"validated universe is gold, "
-                f"got {instrument!r}")
+                "validated universe is gold, got "
+                f"{getattr(ctx, 'instrument', None)!r}")
         facts, err = _setup_facts(context, signal, self.name)
         if facts is None:
             return False, err
@@ -602,15 +667,19 @@ class MMDisplacementPlaybook(_EarnerBase):
         for attr in ("name", "target_r", "timeout", "_scan_tf",
                      "measured", "trigger_kind", "variant",
                      "earner_key", "kind", "short_only",
-                     "min_score", "roster_name"):
+                     "min_score", "roster_name", "_bias_attr"):
             if attr in self.__dict__:
                 mine = self.__dict__[attr]
                 theirs = getattr(type(self), attr, None)
                 if type(mine) is not type(theirs) \
                         or mine != theirs:
                     return False
+        spread = getattr(self, "spread", None)
         return type(getattr(self, "name", None)) is str \
-            and bool(self.name)
+            and bool(self.name) \
+            and type(spread) in _EXACT_NUMBERS \
+            and math.isfinite(float(spread)) \
+            and 0 <= float(spread) <= 100
 
     @property
     def frames_threaded(self) -> bool:
@@ -856,15 +925,19 @@ class _MtfPatternBase(_EarnerBase):
         for attr in ("name", "target_r", "timeout", "_scan_tf",
                      "measured", "trigger_kind", "variant",
                      "earner_key", "kind", "short_only",
-                     "min_score", "roster_name"):
+                     "min_score", "roster_name", "_bias_attr"):
             if attr in self.__dict__:
                 mine = self.__dict__[attr]
                 theirs = getattr(type(self), attr, None)
                 if type(mine) is not type(theirs) \
                         or mine != theirs:
                     return False
+        spread = getattr(self, "spread", None)
         return type(getattr(self, "name", None)) is str \
-            and bool(self.name)
+            and bool(self.name) \
+            and type(spread) in _EXACT_NUMBERS \
+            and math.isfinite(float(spread)) \
+            and 0 <= float(spread) <= 100
 
     @property
     def frames_threaded(self) -> bool:
@@ -1094,6 +1167,8 @@ class _ObMidpointBase(_EarnerBase):
                           ) -> tuple[bool, str]:
         if not self._identity_ok():
             return False, "instance identity shadowed"
+        if not _gold_ctx_ok(ctx):
+            return False, "validated universe is gold"
         facts, err = _setup_facts(context, signal, self.name)
         if facts is None:
             return False, err
@@ -1198,21 +1273,41 @@ class _RosterHierBase(_EarnerBase):
     def _triggers(self, frame):  # pragma: no cover - overridden path
         return []
 
-    def _bias(self, frame_df, when, direction) -> bool:
-        if _exact_direction(direction) == 0 \
+    def _bias(self, frame_df, when, direction, tf=None) -> bool:
+        """EMA200 bias of the last HTF bar CLOSED by ``when``.
+
+        Round8: sign.asof(when) on bar-OPEN times read the
+        forming HTF bar's close (future knowledge), voted
+        forever after a dead feed, and voted before EMA200
+        warmup.  Closed, fresh (TF + long weekend), warmed
+        (>= 200 bars), spacing actually ``tf``, same clock
+        awareness — or no vote."""
+        d = _exact_direction(direction)
+        if d == 0 or type(tf) is not str or tf not in _TF_MIN \
                 or type(frame_df) is not pd.DataFrame \
-                or len(frame_df) == 0:
+                or len(frame_df) == 0 \
+                or type(when) is not pd.Timestamp \
+                or pd.isna(when) \
+                or not _spacing_ok(tf, frame_df) \
+                or not sound_ohlc_frame(frame_df):
             return False
-        try:
-            close = frame_df["close"].astype(float)
-            ema = close.ewm(span=200, adjust=False).mean()
-            sign = (close - ema).apply(
-                lambda v: 1 if v > 0 else (-1 if v < 0 else 0))
-            sign.index = _times(frame_df)
-            val = sign.asof(when)
-        except Exception:  # noqa: BLE001 - unreadable bias absent
+        times = pd.DatetimeIndex(frame_df["time"])
+        if (times.tz is None) != (when.tzinfo is None):
             return False
-        return val == direction
+        end = times + pd.Timedelta(minutes=_TF_MIN[tf])
+        i = int(end.searchsorted(when, side="right")) - 1
+        if i < 200:
+            return False
+        age_min = (when - end[i]).total_seconds() / 60
+        if not 0 <= age_min <= _TF_MIN[tf] + 96 * 60:
+            return False
+        close = frame_df["close"].to_numpy(float)
+        if not np.isfinite(close[:i + 1]).all():
+            return False
+        ema = pd.Series(close[:i + 1]).ewm(
+            span=200, adjust=False).mean().iloc[-1]
+        return bool(np.isfinite(ema)
+                    and (close[i] - ema) * d > 0)
 
     def _thread_inner(self, pb) -> None:
         """Family producers need their formation frame threaded
@@ -1237,6 +1332,28 @@ class _RosterHierBase(_EarnerBase):
             return []
         times = _times(frame)
         out: list[Candidate] = []
+        bad_tf = [tf for tf, f in (("D1", self._d1),
+                                   ("H4", self._h4),
+                                   ("H1", self._h1),
+                                   ("M15", self._m15),
+                                   ("M5", self._m5),
+                                   ("M1", self._m1))
+                  if f is not None and not _spacing_ok(tf, f)]
+        if type(self._scan_tf) is str and self._scan_tf \
+                and not _spacing_ok(self._scan_tf, frame):
+            bad_tf.append(self._scan_tf + "(scan)")
+        aware = {pd.DatetimeIndex(f["time"]).tz is not None
+                 for f in (frame, self._d1, self._h4, self._h1,
+                           self._m15, self._m5, self._m1)
+                 if f is not None
+                 and list(f.columns).count("time") == 1
+                 and pd.api.types.is_datetime64_any_dtype(
+                     f["time"])}
+        if bad_tf or len(aware) > 1:
+            self.last_error = (
+                f"mislabelled frame spacing: {bad_tf}"
+                if bad_tf else "mixed naive/aware frame clocks")
+            return []
         if type(inner) not in (list, tuple):
             self.last_error = "roster producer returned no list"
             return []
@@ -1256,8 +1373,8 @@ class _RosterHierBase(_EarnerBase):
             if d == 0:
                 continue
             when = times[i]
-            if not (self._bias(self._d1, when, d)
-                    and self._bias(self._h4, when, d)):
+            if not (self._bias(self._d1, when, d, tf="D1")
+                    and self._bias(self._h4, when, d, tf="H4")):
                 continue
             sig = cand.outcome.signal
             entry = _finite_number(getattr(sig, "entry_ref", None))
@@ -1334,6 +1451,8 @@ class _RosterHierBase(_EarnerBase):
                           ) -> tuple[bool, str]:
         if not self._identity_ok():
             return False, "instance identity shadowed"
+        if not _gold_ctx_ok(ctx):
+            return False, "validated universe is gold"
         facts, err = _setup_facts(context, signal, self.name)
         if facts is None:
             return False, err
@@ -1480,6 +1599,8 @@ class QmM15DailyHierPlaybook(QmM15HierPlaybook):
         if not out or self._d1 is None:
             return []
         from .qm_m15_daily import D1_BIAS_DAYS, D1_EMA_LEN, _ema
+        if not _spacing_ok("D1", self._d1):
+            return []
         closes = self._d1["close"].to_numpy(dtype=float)
         if len(closes) < D1_EMA_LEN + D1_BIAS_DAYS + 1:
             return []

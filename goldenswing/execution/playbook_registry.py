@@ -799,7 +799,8 @@ class PlaybookSpec:
         # runner instantiates every spec with no arguments;
         # construction proves that here, at import.
         for seam in ("candidates", "live_signal",
-                     "check_context", "check_live_signal"):
+                     "check_context", "check_live_signal",
+                     "export_state", "import_state"):
             try:
                 seam_ok = callable(getattr(cls, seam, None))
             except Exception:  # noqa: BLE001 - junk seam refuses
@@ -808,6 +809,15 @@ class PlaybookSpec:
                 raise ValueError(
                     f"{self.name}: playbook_class.{seam} is not "
                     f"callable")
+        if getattr(cls, "check_live_signal", None) \
+                is Playbook.check_live_signal:
+            # The base gate returns (True, ""): a registered
+            # playbook inheriting it has NO live gate while
+            # the census counts it gated (round8).  Every
+            # registered family declares its own owner band.
+            raise ValueError(
+                f"{self.name}: check_live_signal is the "
+                f"inherited base pass, not a declared gate")
         try:
             instance = cls()
         except Exception as exc:  # noqa: BLE001 - refuse, never crash import
@@ -834,6 +844,23 @@ class PlaybookSpec:
                 f"name={inst_name!r} live={inst_live!r} or a "
                 f"junk seam")
         _validate_gate_attrs(f"{self.name} instance", instance)
+        # Instance gate attrs must EQUAL the class declaration,
+        # not merely be individually sound: an __init__
+        # shadowing live_threshold=0.0 (valid range) executes
+        # under a gate the census never declared (round8).
+        for attr in ("regime_scope", "session_scope",
+                     "live_threshold",
+                     "requires_sweep_confirmation",
+                     "requires_narrative_chain", "description",
+                     "context_description"):
+            inst_v, cls_v = getattr(instance, attr), getattr(cls, attr)
+            if type(inst_v) is not type(cls_v) or inst_v != cls_v:
+                raise ValueError(
+                    f"{self.name}: instance shadows {attr} "
+                    f"{inst_v!r} != class {cls_v!r}")
+        if instance.hunting_ground is not cls.hunting_ground:
+            raise ValueError(
+                f"{self.name}: instance replaces hunting_ground")
         # Reentrancy: __init__ may restamp the CLASS (name/live/
         # gates/seams) while the instance shadows sound values;
         # the census reads the class, so it must still declare

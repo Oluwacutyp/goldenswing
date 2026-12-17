@@ -58,9 +58,20 @@ def normalize_key(key) -> str | None:
     homoglyph characters removed.  None for non-text keys."""
     if not isinstance(key, str):
         return None
-    text = unicodedata.normalize("NFKC", str.__str__(key))
+    # Casefold FIRST: the confusable map is lowercase, so a
+    # capital Cyrillic/Greek homoglyph ("directi\u041en")
+    # casefolded after mapping stayed Cyrillic and slipped
+    # past as a second, ignored direction fact (round8).
+    # Combining marks and format chars (soft hyphen) are
+    # respelling too, never a distinct fact identity.
+    text = unicodedata.normalize(
+        "NFKC", str.__str__(key)).casefold()
     text = "".join(_CONFUSABLES.get(ch, ch) for ch in text)
-    return text.strip().casefold()
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(ch for ch in text
+                   if unicodedata.category(ch)
+                   not in ("Mn", "Cf"))
+    return text.strip()
 
 
 def facts_keys_ok(context: dict, known) -> bool:
@@ -138,6 +149,12 @@ def _plain_copy(value, _seen=frozenset()):
         return int.__int__(value)
     if isinstance(value, float):
         return float.__float__(value)
+    if hasattr(value, "__next__"):
+        # An iterator fact is exhausted by its first reader;
+        # the second reader sees different facts (base.py's
+        # copy already refused this shape; this one aliased
+        # the live generator into the gate's fact set).
+        raise ValueError("iterator fact is not plain data")
     try:
         return copy.deepcopy(value)
     except Exception:  # noqa: BLE001 - uncopyable rides by ref
@@ -252,6 +269,20 @@ def snapshot_signal(signal) -> dict | None:
     if signal is None or isinstance(
             signal, (str, bytes, dict, list, tuple)):
         return None
+    # A gate attr backed by a data descriptor (property) can
+    # answer differently on every read AFTER any finite
+    # double-read check — the gate approves one direction,
+    # the executor reads the opposite (round8).  Real
+    # producers carry plain fields; a descriptor-backed gate
+    # attr is not a signal.
+    for attr in _SIGNAL_ATTRS:
+        for klass in type(signal).__mro__:
+            if attr in klass.__dict__:
+                descr = klass.__dict__[attr]
+                if hasattr(descr, "__set__") \
+                        or isinstance(descr, property):
+                    return None
+                break
     snap = {}
     try:
         for attr in _SIGNAL_ATTRS:
@@ -269,6 +300,32 @@ def snapshot_signal(signal) -> dict | None:
 
 
 
+def plain_stamp(value):
+    """A stamp rebuilt as a plain datetime/date, else None.
+
+    A datetime SUBCLASS overriding __le__/__eq__ answers True
+    to every frame bound and bar equality — a future stamp
+    wearing this bar's geometry (round8).  Rebuilding from
+    the stored fields reads the value once, plainly.
+    pd.Timestamp (a datetime subclass) rebuilds the same."""
+    if isinstance(value, datetime.datetime):
+        try:
+            return datetime.datetime(
+                value.year, value.month, value.day,
+                value.hour, value.minute, value.second,
+                value.microsecond, tzinfo=value.tzinfo,
+                fold=value.fold)
+        except Exception:  # noqa: BLE001 - junk stamp absent
+            return None
+    if isinstance(value, datetime.date):
+        try:
+            return datetime.date(value.year, value.month,
+                                 value.day)
+        except Exception:  # noqa: BLE001
+            return None
+    return None
+
+
 def stamp_in_frame(stamp, df) -> bool:
     """A signal stamp that names a bar inside the frame.
 
@@ -276,16 +333,20 @@ def stamp_in_frame(stamp, df) -> bool:
     signal checked against the H1 context frame), so equality
     with df.index[index] is NOT the contract — but a junk
     stamp, or one before the first / after the last bar, is a
-    stale or future signal wearing this geometry (round7)."""
-    if not isinstance(stamp, (datetime.datetime, datetime.date)):
+    stale or future signal wearing this geometry (round7).
+    An empty/unreadable/non-datetime frame cannot verify the
+    stamp at all: unverifiable refuses, never passes
+    (round8 — the old except-branch returned True)."""
+    stamp = plain_stamp(stamp)
+    if stamp is None:
         return False
     try:
         index = df.index
-        first, last = index[0], index[-1]
+        first, last = plain_stamp(index[0]), plain_stamp(index[-1])
     except Exception:  # noqa: BLE001
-        return True
-    if not isinstance(first, (datetime.datetime, datetime.date)):
-        return True
+        return False
+    if first is None or last is None:
+        return False
     try:
         def _naive(v):
             return v.replace(tzinfo=None) \
@@ -343,7 +404,10 @@ def signal_sane(signal, ctx=None) -> tuple[bool, str]:
                 bar_stamp = df.index[index]
             except Exception:  # noqa: BLE001
                 bar_stamp = None
-            if bar_stamp is not None and stamp != bar_stamp:
+            if bar_stamp is not None and (
+                    plain_stamp(stamp) is None
+                    or plain_stamp(stamp)
+                    != plain_stamp(bar_stamp)):
                 return False, "signal timestamp != signal bar"
     entry = fin_pos(snap["entry_ref"])
     invalidation = fin_pos(snap["invalidation"])
@@ -446,6 +510,12 @@ def geometry_facts_ok(context: dict, direction: int
         if "entry" in context else None
     if "entry" in context and entry is None:
         return False, "entry fact degenerate"
+    if entry is None and any(
+            key in context
+            for key in ("stop", "invalidation", "target")):
+        # A stop/target with no entry fact has no verifiable
+        # side: wrong-side geometry verified clean (round8).
+        return False, "geometry facts carry no entry"
     for key in ("stop", "invalidation"):
         if key in context:
             value = fin_pos(context.get(key))
