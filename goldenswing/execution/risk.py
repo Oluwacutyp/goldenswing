@@ -48,29 +48,79 @@ from __future__ import annotations
 
 import functools
 import math
+import stat as _stat
 import threading
 import unicodedata
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, localcontext
+from fractions import Fraction
 from pathlib import Path
 
 from ..live.market_hours import trading_day
 from ..state_io import atomic_write_json, loads_state_json, quarantine, read_state_text
 
+_PATH_LOCKS: dict = {}
+_PATH_LOCKS_GUARD = threading.Lock()
+
+
+def _path_lock(path: Path) -> threading.RLock:
+    """One RLock per state file, shared by every instance on
+    it (risk8a): two live instances on one file (preflight +
+    engine) serialise against each other, not just against
+    their own threads."""
+    try:
+        key = str(path.resolve())
+    except Exception:  # noqa: BLE001 - unresolvable = literal
+        key = str(path.absolute())
+    with _PATH_LOCKS_GUARD:
+        return _PATH_LOCKS.setdefault(key, threading.RLock())
+
 
 def _locked(fn):
-    """Serialise one RiskGuards method on the instance RLock.
+    """Serialise one RiskGuards method on the instance RLock
+    plus the shared per-file RLock, reloading externally
+    changed state at the outermost call (risk8a).
 
     Races lane: outcomes book on the engine thread while
     command workers read state / reset the halt; a save whose
     serialization predates a concurrent booking must never
     replace the newer state file (lost outcome, stale halt).
-    """
+    Two instances on one file were the same race one level
+    up: the stale instance allowed new risk and its save
+    overwrote the other's latched halt / loss streak."""
     @functools.wraps(fn)
     def wrapper(self, *args, **kwargs):
-        with self._lock:
-            return fn(self, *args, **kwargs)
+        with self._lock, self._path_lock:
+            depth = getattr(self._local, "op_depth", 0)
+            if depth == 0 and not getattr(
+                    self._local, "callback_depth", 0) \
+                    and getattr(self, "_state", None) is not None:
+                self._reload_external()
+            self._local.op_depth = depth + 1
+            try:
+                return fn(self, *args, **kwargs)
+            finally:
+                self._local.op_depth = depth
     return wrapper
+
+
+def _reentry_guard(blocked):
+    """Refuse a mutating guard call reentered from an external
+    callback (risk8a): cfg.sanitized() / today_fn / a tzinfo
+    utcoffset calling reset_halt or record_outcome mid-check
+    cleared a streak halt inside the very check judging it,
+    and unbounded reentry hung the order path.  ``blocked``
+    is a factory so a shared mutable decision never leaks.
+    Read-only views stay available to callbacks."""
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(self, *args, **kwargs):
+            if getattr(self._local, "callback_depth", 0):
+                return blocked()
+            return fn(self, *args, **kwargs)
+        return wrapper
+    return deco
 
 
 def _snapshotted(fn):
@@ -147,6 +197,118 @@ def _count_value(v):
                 and plain == int(plain):
             return min(int(plain), 10 ** 9)
     return None
+
+
+_NUMPY_SCALARS = frozenset({
+    "float16", "float32", "float64", "int8", "int16", "int32",
+    "int64", "uint8", "uint16", "uint32", "uint64", "bool_"})
+
+
+def _numpy_item(v):
+    """Plain Python value of a numpy scalar, or None: exact
+    numpy type names only, item() result type-checked — a
+    forged module/name pair still cannot mint a value."""
+    cls = type(v)
+    if cls.__module__ != "numpy" or cls.__name__ not in _NUMPY_SCALARS:
+        return None
+    try:
+        item = v.item()
+    except Exception:  # noqa: BLE001 - unreadable scalar
+        return None
+    return item if type(item) in (bool, int, float) else None
+
+
+def _config_num(v, default: float) -> float | None:
+    """Config number, exact dress honoured only tighter
+    (risk8a): Decimal / Fraction / numpy config silently
+    defaulted — a tighter Decimal(0.05) drawdown limit
+    governed at the calibrated 0.15, weakening the guard
+    the operator set.  But degenerate dress never weakens
+    past the calibrated default either (risk7a pin: looser
+    Decimal(0.99) binds 0.15, and a dressed 0 — the
+    disable value — binds the default, never off).  Plain
+    float/int config keeps its documented semantics;
+    arbitrary objects still refuse (money reads keep
+    refusing Decimal — see _plain_num)."""
+    plain = _plain_num(v)
+    if plain is not None:
+        return plain
+    out = None
+    if type(v) is Decimal:
+        if v.is_finite():
+            try:
+                out = float(v)
+            except OverflowError:
+                out = None
+    elif type(v) is Fraction:
+        try:
+            out = float(v)
+        except OverflowError:
+            out = None
+    else:
+        item = _numpy_item(v)
+        out = _plain_num(item) if item is not None else None
+    if out is None or not math.isfinite(out) \
+            or not 0 < out <= default:
+        return None
+    return out
+
+
+def _config_count(v, default: int):
+    """Config count, exact dress honoured only tighter, or
+    None (risk8a): Fraction(1) positions governed at 3,
+    Decimal(2) streak at 6; looser dress and dressed 0
+    (disable) bind the calibrated default (risk7a pin).
+    Non-integral / negative counts stay unreadable."""
+    count = _count_value(v)
+    if count is not None:
+        return count
+    out = None
+    if type(v) is Decimal:
+        if v.is_finite() and v == v.to_integral_value() \
+                and 0 < v <= default:
+            out = int(v)
+    elif type(v) is Fraction:
+        if v.denominator == 1 and 0 < v.numerator <= default:
+            out = v.numerator
+    else:
+        item = _numpy_item(v)
+        out = _count_value(item) if item is not None else None
+    if out is None or not 0 < out <= default:
+        return None
+    return out
+
+
+def _config_bool(v):
+    if isinstance(v, bool):
+        return int.__int__(v) != 0
+    item = _numpy_item(v)
+    # Dressed False binds the fail-closed default True.
+    return True if item is True else None
+
+
+def _dd_decimal(start: float, current: float) -> Decimal:
+    """Drawdown ratio in Decimal from the decimal reprs
+    (risk8a): float arithmetic read an exact -15% small
+    account (1.20 -> 1.02) as 0.14999... and never latched,
+    and an exact -10% (1.20 -> 1.08) as below the recovery
+    threshold and cleared.  Boundary verdicts are decimal."""
+    with localcontext() as ctx:
+        ctx.prec = 50
+        s = Decimal(str(start))
+        return (s - Decimal(str(current))) / s
+
+
+def _exposure_over(open_risk: float, new_risk: float,
+                   pct: float, balance: float) -> bool:
+    """Exposure-cap verdict in Decimal (risk8a): exactly at
+    the cap (0.45 on a 15.00 balance at 3%) float read the
+    cap as 0.44999... and refused; the decimal verdict is
+    exact both ways — at cap allowed, a cent over refused."""
+    with localcontext() as ctx:
+        ctx.prec = 50
+        return (Decimal(str(open_risk)) + Decimal(str(new_risk))
+                > Decimal(str(pct)) * Decimal(str(balance)))
 
 
 _HOMOGLYPHS = str.maketrans({
@@ -433,6 +595,12 @@ def _stored_fields(obj) -> dict:
         return {}
     if not isinstance(stored, dict):
         return {}
+    if dict.__len__(stored) > 64:
+        # A config carries five fields; a forged __dict__ with
+        # 50k junk entries taxed every sanitized() call on the
+        # order path (risk8a).  Unreadable = calibrated
+        # defaults, never a scan.
+        return {}
     return {k: v for k, v in dict.items(stored)
             if type(k) is str}
 
@@ -470,22 +638,22 @@ class RiskConfig:
         # read truthy.  0 still disables each leg (documented
         # semantics); anything unreadable falls back to the
         # calibrated default, never to "off".
-        _dd = _plain_num(self.max_drawdown_pct)
+        _dd = _config_num(self.max_drawdown_pct, 0.15)
         if _dd is None or not 0 <= _dd <= 1:
             self.max_drawdown_pct = 0.15
         else:
             self.max_drawdown_pct = _dd
-        streak = _count_value(self.max_consecutive_losses)
+        streak = _config_count(self.max_consecutive_losses, 6)
         self.max_consecutive_losses = 6 if streak is None else streak
-        positions = _count_value(self.max_positions)
+        positions = _config_count(self.max_positions, 3)
         self.max_positions = 3 if positions is None else positions
-        _tr = _plain_num(self.max_total_risk_pct)
+        _tr = _config_num(self.max_total_risk_pct, 0.03)
         if _tr is None or not 0 <= _tr <= 1:
             self.max_total_risk_pct = 0.03
         else:
             self.max_total_risk_pct = _tr
-        if not isinstance(self.require_stops, bool):
-            self.require_stops = True
+        _rs = _config_bool(self.require_stops)
+        self.require_stops = True if _rs is None else _rs
 
     def sanitized(self) -> RiskConfig:
         """A re-validated copy — config mutated after construction
@@ -544,14 +712,18 @@ def drawdown_snapshot(*, day_start_balance: float | None, balance: float,
         return {"drawdown_pct": None, "distance_pct": None,
                 "breached": False}
     dd = (day_start_balance - balance) / day_start_balance
+    # Breach verdict in Decimal, mirroring the guard exactly
+    # at the boundary (risk8a).
+    breached = _dd_decimal(day_start_balance, balance) \
+        >= Decimal(str(limit))
     if not math.isfinite(dd):
         # Overflow arithmetic (denormal anchor, huge negative
         # balance) is absent percentages, never inf in /health;
         # the breach verdict itself still stands (risk4).
         return {"drawdown_pct": None, "distance_pct": None,
-                "breached": dd >= limit}
+                "breached": breached}
     return {"drawdown_pct": dd, "distance_pct": limit - dd,
-            "breached": dd >= limit}
+            "breached": breached}
 
 
 class RiskGuards:
@@ -566,30 +738,105 @@ class RiskGuards:
         self.state_path = Path(state_path)
         # `is not None`, never truthiness: a config whose
         # __bool__ raises crashed construction (size4a).
+        # Same dress on the other seams (risk8a): a falsey
+        # today_fn was silently replaced by the wall clock
+        # (rolling a latched halt clear in replay), a
+        # raising-__bool__ one crashed, and a junk/empty
+        # kill-switch path silently disabled the switch or
+        # crashed.  Junk kill path stays junk: the active
+        # check fails closed on it.
         self.cfg = config if config is not None else RiskConfig()
-        self.kill_switch_path = (Path(kill_switch_path)
-                                 if kill_switch_path else None)
-        self._today_fn = today_fn or trading_day
+        if kill_switch_path is None:
+            self.kill_switch_path = None
+        elif isinstance(kill_switch_path, (str, Path)):
+            self.kill_switch_path = Path(kill_switch_path)
+        else:
+            self.kill_switch_path = kill_switch_path
+        self._today_fn = (today_fn if today_fn is not None
+                          else trading_day)
         self.clock_error: str | None = None
         self.load_error: str | None = None
         self.save_error: str | None = None
         self._save_failures = 0
         self._active_cfg: RiskConfig | None = None
         self._active_day: date | None = None
-        self._human_reset_reanchor = False
+        # (day, anchor) the human reset accepted, spent on
+        # the first balance/equity read after it (risk8a) —
+        # never a bare flag a later day could spend.
+        self._human_reset_reanchor = None
         self.legacy_halt_voided: str | None = None
         self._lock = threading.RLock()
+        self._path_lock = _path_lock(self.state_path)
+        self._local = threading.local()
+        self._state = None
+        self._fingerprint = None
         # One day for the whole construction (risk7a): a
         # flipping clock answered today for the load's fresh
         # day and tomorrow for the roll, clearing a latched
         # drawdown halt before any check ran.
         self._active_day = self._today_raw()
         try:
-            self._state = self._load()
-            self._roll_periods()
-            self._void_legacy_halt()
+            with self._path_lock:
+                self._state = self._load()
+                self._roll_periods()
+                self._void_legacy_halt()
+                self._fingerprint = self._file_fingerprint()
         finally:
             self._active_day = None
+
+    def _external_call(self, fn, *args):
+        """Call operator/forged code (today_fn, sanitized,
+        tzinfo.utcoffset) with reentry marked (risk8a)."""
+        depth = getattr(self._local, "callback_depth", 0)
+        self._local.callback_depth = depth + 1
+        try:
+            return fn(*args)
+        finally:
+            self._local.callback_depth = depth
+
+    def _file_fingerprint(self):
+        """(inode, mtime_ns, size) of the state file, or
+        None: stat-cheap change detection for the reload
+        check on every outermost guard call; atomic writes
+        replace the inode, so a same-size rewrite by
+        another instance still registers."""
+        try:
+            info = self.state_path.stat()
+        except Exception:  # noqa: BLE001 - absent/unreadable
+            return None
+        if not _stat.S_ISREG(info.st_mode):
+            return None
+        return (info.st_ino, info.st_mtime_ns, info.st_size)
+
+    def _reload_external(self) -> None:
+        """Adopt a valid externally-written state file
+        (risk8a): another live instance's latch/streak is
+        this instance's truth too.  Missing/corrupt/
+        directory replacement keeps in-memory state
+        authoritative — deletion or tearing never clears a
+        latch, and the save path re-persists it.  While our
+        own persistence is broken the unpersisted in-memory
+        latch wins over any file."""
+        if self.save_error is not None:
+            return
+        if self._file_fingerprint() == self._fingerprint:
+            return
+        try:
+            text = read_state_text(self.state_path)
+        except Exception:  # noqa: BLE001 - memory wins
+            return
+        try:
+            raw = loads_state_json(text)
+        except Exception:  # noqa: BLE001 - memory wins
+            return
+        if not isinstance(raw, dict):
+            return
+        self._human_reset_reanchor = None
+        self.load_error = None
+        self._state = self._load()
+        self._roll_periods()
+        self._void_legacy_halt()
+        self._fingerprint = self._file_fingerprint()
 
     def _today(self) -> date:
         if self._active_day is not None:
@@ -607,7 +854,7 @@ class RiskGuards:
         day, named on clock_error, never a crash in the order
         path."""
         try:
-            today = self._today_fn()
+            today = self._external_call(self._today_fn)
         except Exception as exc:  # noqa: BLE001 - broken clock seam
             today = None
             self.clock_error = f"today_fn raised ({exc}); wall clock used"
@@ -617,6 +864,7 @@ class RiskGuards:
             # steered the roll and cleared a latched halt
             # although its stored instant never rolled.
             try:
+                tz = datetime.tzinfo.__get__(today)
                 plain = datetime(
                     datetime.year.__get__(today),
                     datetime.month.__get__(today),
@@ -625,7 +873,9 @@ class RiskGuards:
                     datetime.minute.__get__(today),
                     datetime.second.__get__(today),
                     datetime.microsecond.__get__(today),
-                    tzinfo=datetime.tzinfo.__get__(today))
+                    tzinfo=tz)
+                if tz is not None:
+                    plain = self._snapshot_tz(plain, tz)
             except Exception as exc:  # noqa: BLE001 - lying attrs
                 plain = None
                 self.clock_error = (f"today_fn datetime unreadable "
@@ -650,12 +900,41 @@ class RiskGuards:
                                 f"{type(today).__name__}; wall clock used")
         return trading_day() or datetime.now(timezone.utc).date()
 
+    def _snapshot_tz(self, plain: datetime, tz) -> datetime:
+        """Pin a custom tzinfo to one fixed offset (risk8a).
+
+        A tzinfo claiming -23h (no real zone exists past
+        -12/+14) answered tomorrow and the day roll cleared
+        a latched halt; a flipping utcoffset answered one
+        offset to the validity check and another to the NY
+        conversion; a timedelta subclass lied in
+        total_seconds.  Read the offset ONCE, at its stored
+        value, range-check it against real zones, and hand
+        the conversion a plain fixed-offset timezone.
+        Anything else is an unreadable clock (wall fallback,
+        named on clock_error by the caller)."""
+        offset = self._external_call(tz.utcoffset, plain)
+        if not isinstance(offset, timedelta):
+            raise TypeError(
+                f"tzinfo utcoffset returned "
+                f"{type(offset).__name__}")
+        plain_offset = timedelta(
+            days=timedelta.days.__get__(offset),
+            seconds=timedelta.seconds.__get__(offset),
+            microseconds=timedelta.microseconds.__get__(offset))
+        if not timedelta(hours=-12) <= plain_offset \
+                <= timedelta(hours=14):
+            raise ValueError(
+                f"tzinfo offset {plain_offset} outside real "
+                f"zone range")
+        return plain.replace(tzinfo=timezone(plain_offset))
+
     def _cfg_fresh(self) -> RiskConfig:
         # cfg replaced with None/junk after construction (or a
         # field deleted) must never crash the order path: the
         # calibrated defaults bind (risk4).
         try:
-            cfg = self.cfg.sanitized()
+            cfg = self._external_call(self.cfg.sanitized)
         except Exception:  # noqa: BLE001 - unreadable config
             return RiskConfig()
         # A sanitized() returning junk (forged config object)
@@ -972,7 +1251,9 @@ class RiskGuards:
         if not state["halted"] and state["halt_causes"] \
                 and "state_corrupt" not in state["halt_causes"]:
             # Causes/reason without a halt are stale display
-            # facts from an inconsistent file, not a latch.
+            # facts from an inconsistent file, not a latch
+            # (risk2 pin; the dd/streak legs re-latch on the
+            # next check if the underlying fact still stands).
             state["halt_causes"] = []
             state["halt_reason"] = ""
         if invalid:
@@ -998,6 +1279,7 @@ class RiskGuards:
                                "halt/anchor not durable")
             return False
         self.save_error = None
+        self._fingerprint = self._file_fingerprint()
         return True
 
     def _guard_anchorless_halt(self) -> None:
@@ -1083,6 +1365,9 @@ class RiskGuards:
             # yesterday's loss never halts today.  A halt carrying
             # "consecutive_losses" is NOT day-bound and keeps
             # latching until a human resets it.
+            # A human reset accepted yesterday's anchor, not
+            # today's (risk8a stale-token re-anchor).
+            self._human_reset_reanchor = None
             causes = self._state.get("halt_causes") or []
             if stored_date is not None and stored_date < today \
                     and self._state["halted"] \
@@ -1137,23 +1422,27 @@ class RiskGuards:
 
     # ------------------------------------------------------------- views
     @property
+    @_locked
     def state(self) -> dict:
-        with self._lock:
-            view = dict(self._state)
-            # Copy the one mutable value (risk5a): the shallow
-            # view aliased the live halt_causes list, so a
-            # reader clearing/appending it mutated the guard —
-            # persisted on the next save, and an emptied list
-            # read as a legacy peak-era halt at restart.
-            causes = view.get("halt_causes")
-            if isinstance(causes, list):
-                view["halt_causes"] = list(causes)
-            return view
+        if self._state is None:
+            return {}
+        view = dict(self._state)
+        # Copy the one mutable value (risk5a): the shallow
+        # view aliased the live halt_causes list, so a
+        # reader clearing/appending it mutated the guard —
+        # persisted on the next save, and an emptied list
+        # read as a legacy peak-era halt at restart.
+        causes = view.get("halt_causes")
+        if isinstance(causes, list):
+            view["halt_causes"] = list(causes)
+        return view
 
     @property
+    @_locked
     def halted(self) -> bool:
-        with self._lock:
-            return bool(self._state["halted"])
+        if self._state is None:
+            return True  # mid-construction: fail closed
+        return bool(self._state["halted"])
 
     def kill_switch_active(self) -> bool:
         # Mutated to junk after construction, the switch status
@@ -1194,27 +1483,45 @@ class RiskGuards:
         st = self._state
         anchor = _plain_num(st["day_start_balance"])
         current = _plain_num(current)
+        # The human-reset token is spent on the FIRST
+        # balance/equity read after the reset, used or not
+        # (risk8a): a bare flag survived normal reads and a
+        # day roll, then re-anchored tomorrow's bogus anchor
+        # beside booked outcomes on yesterday's human action.
+        # It also only ever matches the (day, anchor) the
+        # human actually reset.
+        token = self._human_reset_reanchor
+        self._human_reset_reanchor = None
         if anchor is None or anchor <= 0 \
                 or current is None or current <= 0:
             return False
         ratio = max(anchor, current) / min(anchor, current)
-        if ratio < 100.0:
-            return False
-        # Exec5: a SANE anchor (10000) with balance collapsing
-        # to 90 is a real 99% collapse, not a bogus read —
-        # re-anchoring erased the sole drawdown halt.  Only an
-        # anchor outside sane account magnitude (cent / trillion
-        # first reads, exec3 shapes) is the broken read.
-        if 1.0 <= anchor <= 1e9:
-            return False
-        if self._human_reset_reanchor and not st["halted"]:
+        human_accepted = (
+            token is not None and not st["halted"]
+            and token == (st["day"], anchor)
+            and (current > 20.0 * anchor
+                 or (ratio >= 100.0
+                     and not 1.0 <= anchor <= 1e9)))
+        if human_accepted:
             # The human just reset this halt in this process:
-            # the next sane read re-anchors the bogus anchor
-            # they accepted (risk7a) instead of re-latching
-            # the corrupt cause they cleared.  In-memory only
-            # — a restarted process sees the same file shape
-            # as a forged one and fails closed again.
-            self._human_reset_reanchor = False
+            # this read re-anchors what they accepted — a
+            # bogus anchor (risk7a) or a genuine huge deposit
+            # past the 20x broken-read line (risk8a) —
+            # instead of re-latching the cause they cleared.
+            # In-memory only: a restarted process sees the
+            # same file shape as a forged one and fails
+            # closed again.
+            pass
+        elif ratio < 100.0:
+            return False
+        elif 1.0 <= anchor <= 1e9:
+            # Exec5: a SANE anchor (10000) with balance
+            # collapsing to 90 is a real 99% collapse, not a
+            # bogus read — re-anchoring erased the sole
+            # drawdown halt.  Only an anchor outside sane
+            # account magnitude (cent / trillion first reads,
+            # exec3 shapes) is the broken read.
+            return False
         elif st["halted"] or st.get("trades_today") \
                 or st.get("day_pnl_unknown") \
                 or st.get("day_realized"):
@@ -1247,11 +1554,11 @@ class RiskGuards:
             st["peak_balance"] = current
         st["anchor_corrected_note"] = (
             f"day anchor re-anchored: {old:g} -> {current:.2f} "
-            f"({source} read {ratio:.0f}x off the anchor, no halt "
-            f"latched and no outcomes booked today) — bogus "
-            f"first read corrected before the halt decision")
+            f"({source} read {ratio:.0f}x off the anchor) — "
+            f"anchor corrected before the halt decision")
         return True
 
+    @_reentry_guard(lambda: None)
     @_locked
     @_snapshotted
     def note_balance(self, balance: float) -> None:
@@ -1283,6 +1590,8 @@ class RiskGuards:
         if changed:
             self._save()
 
+    @_reentry_guard(lambda: GuardDecision(
+        False, "reentrant guard call from callback refused"))
     @_locked
     @_snapshotted
     def check_new_trade(self, *, balance: float, open_risk_money: float,
@@ -1409,6 +1718,27 @@ class RiskGuards:
             self._save()
         if st["halted"]:
             return GuardDecision(False, self.halt_detail(current))
+        anchor = _plain_num(st["day_start_balance"])
+        if balance > 1e9 or (anchor is not None and anchor > 0
+                             and balance > 20.0 * anchor):
+            # Inflated balance / unbooked huge deposit
+            # (risk8a): balance 100x the day anchor allowed
+            # new risk at the inflated exposure cap and a
+            # later -50% of the deposited capital read as a
+            # gain against the stale anchor — the 20x
+            # broken-read rule compared equity to balance,
+            # never balance to the anchor it must be judged
+            # against; a fresh >1e9 anchor is the same bogus
+            # magnitude the re-anchor logic already names.
+            # Refusal, not a latch: a sane read trades again,
+            # and a human reset accepts a genuine deposit as
+            # the new anchor on the next read.
+            return GuardDecision(
+                False,
+                f"balance {balance:.2f} past 20x the day "
+                f"anchor {anchor} — inflated read or "
+                f"unbooked deposit refused; human reset "
+                f"accepts a genuine deposit as the new anchor")
         cfg = self._cfg()
         if unstopped_positions > 0 and cfg.require_stops:
             return GuardDecision(
@@ -1425,9 +1755,9 @@ class RiskGuards:
         # the other 0-disables in this file (drawdown /
         # consecutive-loss). The Exness $12 loop sets it to 0 because
         # margin + equity stop-out are its real constraint, not R.
-        if cfg.max_total_risk_pct and \
-                open_risk_money + new_risk_money > \
-                cfg.max_total_risk_pct * balance:
+        if cfg.max_total_risk_pct and _exposure_over(
+                open_risk_money, new_risk_money,
+                cfg.max_total_risk_pct, balance):
             cap = cfg.max_total_risk_pct * balance
             return GuardDecision(
                 False, f"exposure cap: open risk {open_risk_money:.2f} + new "
@@ -1462,7 +1792,7 @@ class RiskGuards:
         if start is not None and start > 0 and limit and \
                 balance is not None:
             dd = (start - balance) / start
-            if dd >= limit:
+            if _dd_decimal(start, balance) >= Decimal(str(limit)):
                 shown = f"{dd:.1%}" if math.isfinite(dd) \
                     else f"past {limit:.0%}"
                 return (f"daily drawdown hit ({shown} from day start "
@@ -1550,7 +1880,14 @@ class RiskGuards:
             # recovery read — the latch holds for a sane
             # read, the day roll, or a human reset.
             return False
-        if dd >= self._clear_threshold():
+        limit = self._cfg().max_drawdown_pct
+        threshold = (max(Decimal(), Decimal(str(limit))
+                         - Decimal("0.05"))
+                     if limit else Decimal())
+        if _dd_decimal(start, current) >= threshold:
+            # Decimal boundary (risk8a): exactly 10% holds —
+            # float dd/threshold both wobbled under it on
+            # small accounts and cleared the latch.
             return False
         note = (f"drawdown halt cleared on recovery: equity "
                 f"{current:.2f} vs day start {start:.2f} "
@@ -1569,6 +1906,7 @@ class RiskGuards:
         self._save()
         return True
 
+    @_locked
     def halt_detail(self, current: float | None = None) -> str:
         """Latched-halt verdict WITH numbers + clear condition."""
         st = self._state
@@ -1592,6 +1930,7 @@ class RiskGuards:
                 f"or at the trading-day roll")
         return " — ".join(parts)
 
+    @_reentry_guard(lambda: False)
     @_locked
     @_snapshotted
     def note_equity(self, equity: float,
@@ -1612,6 +1951,12 @@ class RiskGuards:
         equity = _plain_num(equity)
         if equity is None or equity <= 0:
             return False  # degenerate read is absent, never a clear
+        if balance is not None and _plain_num(balance) is None:
+            # A supplied-but-unreadable balance is a broken
+            # corroborating read, not an absent one (risk8a):
+            # anchoring a fresh day on floating equity beside
+            # it fabricated the drawdown basis.
+            return False
         balance = _plain_num(balance)
         # Inflated equity (cents/unit error) is a broken read,
         # uniformly with check_new_trade (exec4 closed check
@@ -1677,6 +2022,7 @@ class RiskGuards:
             else:
                 st[unknown_key] = int(st.get(unknown_key, 0)) + 1
 
+    @_reentry_guard(lambda: None)
     @_locked
     @_snapshotted
     def record_partial(self, pnl_money: float | None,
@@ -1733,6 +2079,7 @@ class RiskGuards:
         return (plain_balance if plain_balance is not None
                 else balance), False
 
+    @_reentry_guard(lambda: None)
     @_locked
     @_snapshotted
     def record_outcome(self, pnl_money: float | None,
@@ -1791,6 +2138,7 @@ class RiskGuards:
             self._maybe_clear_recovery(current)
         self._save()
 
+    @_reentry_guard(lambda: None)
     @_locked
     def reset_halt(self) -> None:
         """Human action: clear a latched halt (state stays on disk).
@@ -1803,5 +2151,7 @@ class RiskGuards:
         self._state["halt_reason"] = ""
         self._state["halt_causes"] = []
         self._state["consecutive_losses"] = 0
-        self._human_reset_reanchor = True
+        self._human_reset_reanchor = (
+            self._state["day"],
+            _plain_num(self._state.get("day_start_balance")))
         self._save()

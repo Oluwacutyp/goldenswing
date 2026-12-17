@@ -97,6 +97,37 @@ def _one_line(value, cap=200) -> str:
     return text[:cap]
 
 
+def _unbooked_row(row: dict) -> bool:
+    """A trade row declaring itself unbooked/unknown, or
+    whose declared outcome contradicts its R sign (risk8c:
+    booked=False / outcome="unknown" wore Win% 100)."""
+    for key in ("booked", "settled", "confirmed"):
+        if key in row and row.get(key) is not True \
+                and row.get(key) is not None:
+            return True
+    for key in ("unbooked", "pending", "void", "cancelled",
+                "canceled"):
+        value = row.get(key)
+        if value is not None and value is not False \
+                and value != 0:
+            return True
+    outcome = row.get("outcome")
+    if isinstance(outcome, str):
+        canon = _canon_label(outcome)
+        if canon in ("unknown", "open", "pending",
+                     "unbooked", "void", "cancelled",
+                     "canceled"):
+            return True
+        r_value = _finite(row.get("r_net"))
+        if r_value is not None and (
+                canon in ("win", "won", "profit")
+                and r_value <= 0
+                or canon in ("loss", "lost", "lose")
+                and r_value >= 0):
+            return True
+    return False
+
+
 def _dict_rows(rows) -> list[dict]:
     """Trade rows only — a junk entry is not a trade and must
     not inflate the count or render as one.  A dict subclass
@@ -119,7 +150,10 @@ def _dict_rows(rows) -> list[dict]:
                         "pnl_money", "stop", "volume",
                         "risk_money", "hold_bars", "reason",
                         "opened_ts", "closed_ts", "needs_review",
-                        "symbol", "instrument")):
+                        "symbol", "instrument", "booked",
+                        "settled", "confirmed", "unbooked",
+                        "pending", "void", "cancelled",
+                        "outcome")):
                     # A respelled twin field ("r_nеt"=-5
                     # beside r_net=+1) is a second read of the
                     # row (risk7c): economics unknown, never
@@ -139,6 +173,9 @@ def _dict_rows(rows) -> list[dict]:
                             and not isinstance(v, bool):
                         v = int.__int__(v)
                     plain[key] = v
+                if _unbooked_row(plain):
+                    # Economics unproven, never graded.
+                    plain = {"needs_review": True}
                 memo[id(r)] = plain
             except Exception:  # noqa: BLE001, S112 - unreadable
                 continue       # row is absent, never a trade
@@ -535,6 +572,28 @@ def _is_history_row(row: dict) -> bool:
     return ts <= datetime.now(timezone.utc) + timedelta(days=1)
 
 
+def _conflicting_identities(rows: list[dict]) -> int:
+    """Identity groups (alert+ticket+close stamp) carrying
+    conflicting economics (risk8c): id-reuse rows stay
+    listed and graded, but the identity conflict is
+    needs-review evidence — totals never present proven."""
+    groups: dict = {}
+    for row in rows:
+        aid = row.get("alert_id")
+        ticket = row.get("ticket")
+        if aid is None or ticket is None \
+                or row.get("closed_ts") is None:
+            continue
+        key = (_canon_label(aid), _canon_num(
+            float(ticket) if isinstance(ticket, str)
+            and ticket.strip().replace(".", "", 1).isdigit()
+            else ticket), _canon_ts(row.get("closed_ts")))
+        econ = (_canon_num(row.get("r_net")),
+                _canon_num(row.get("pnl_money")))
+        groups.setdefault(key, set()).add(econ)
+    return sum(1 for econs in groups.values() if len(econs) > 1)
+
+
 def _stats(rows: list[dict]) -> dict:
     # Aliased/exact-duplicate rows are one trade (the recap
     # dedupe rule), never triple-counted totals (size5b).
@@ -544,8 +603,9 @@ def _stats(rows: list[dict]) -> dict:
     if n == 0:
         return {"trades": 0}
     rs = [r for r in (_r_of(row) for row in rows) if r is not None]
-    wins = [r for r in rs if r > 0]
-    gross_win = sum(wins)
+    # Sub-cent R rounds to +0.00R: not a win (risk8c).
+    wins = [r for r in rs if r >= 0.005]
+    gross_win = sum(r for r in rs if r > 0)
     gross_loss = abs(sum(r for r in rs if r <= 0))
     total_pnl, pnl_unknown = known_pnl(rows)
     # Finite rows can overflow in aggregate (1e308R twice):
@@ -578,7 +638,8 @@ def _stats(rows: list[dict]) -> dict:
             1 for r in rows
             if r.get("needs_review") is not None
             and r.get("needs_review") is not False
-            and r.get("needs_review") != 0),
+            and r.get("needs_review") != 0)
+        + _conflicting_identities(rows),
     }
     if overflow:
         out["overflow"] = True
@@ -622,8 +683,9 @@ class _Agg:
         else:
             self.r_n += 1
             self._add_finite("total_r", r)
-            if r > 0:
+            if r >= 0.005:
                 self.wins += 1
+            if r > 0:
                 self._add_finite("gross_win", r)
             else:
                 self._add_finite("gross_loss", abs(r))
@@ -1190,8 +1252,8 @@ def render_recap_markdown(trades: list[dict], *, title: str,
         lines.append("(no closed trades in this window)")
         lines.append("")
         return "\n".join(lines)
-    wins = sum(1 for t in trades if (_r_of(t) or 0) > 0)
-    losses = sum(1 for t in trades if (_r_of(t) or 0) < 0)
+    wins = sum(1 for t in trades if (_r_of(t) or 0) >= 0.005)
+    losses = sum(1 for t in trades if (_r_of(t) or 0) <= -0.005)
     if stats.get("needs_review"):
         lines.append(
             f"⚠️ Needs review: {stats['needs_review']} "
@@ -1231,7 +1293,7 @@ def render_recap_markdown(trades: list[dict], *, title: str,
     for t in trades:
         r = _r_of(t)
         mark = ("❓" if r is None else
-                "✅" if r > 0 else "❌" if r < 0 else "➖")
+                "✅" if r >= 0.005 else "❌" if r <= -0.005 else "➖")
         pnl = _bounded(t.get("pnl_money"))
         pnl_s = "pnl unknown" if pnl is None else f"pnl {pnl:+.2f}"
         r_b = _bounded(r)
@@ -1365,8 +1427,8 @@ def daily_recap_image_stats(journal: TradeJournal, day, *,
     stats = _stats(trades)
     trades = _dict_rows(trades)
     n = int(stats.get("trades", 0))
-    wins = sum(1 for t in trades if (_r_of(t) or 0) > 0)
-    losses = sum(1 for t in trades if (_r_of(t) or 0) < 0)
+    wins = sum(1 for t in trades if (_r_of(t) or 0) >= 0.005)
+    losses = sum(1 for t in trades if (_r_of(t) or 0) <= -0.005)
     r_known = sum(1 for t in trades if _r_of(t) is not None)
     out: dict = {
         "day": day.isoformat(),
@@ -1413,9 +1475,19 @@ def daily_recap_image_stats(journal: TradeJournal, day, *,
         _resp = _respelled_keys(plain, (
             "ok", "equity", "balance", "currency",
             "drawdown_pct", "limit_pct", "halted",
-            "halt_reason", "needs_review", "status"))
+            "halt_reason", "needs_review", "status",
+            "breached", "error", "day_start_balance",
+            "distance_pct", "floating_pnl", "as_of",
+            "login", "account_id"))
         _contra = [k for k in _contradiction_fields(plain)
-                   if k != "halted"]
+                   if k != "halted"
+                   # An error beside a FAILED read is the
+                   # failure itself, not halt evidence (the
+                   # real failure shape carries halted=True
+                   # explicitly); beside ok=True it is a
+                   # contradiction.
+                   and not (k == "error"
+                            and plain.get("ok") is not True)]
         _halt_evidence = plain.get("halted") is True \
             or bool(_contra)
         if plain.get("ok") is True:
@@ -1423,8 +1495,14 @@ def daily_recap_image_stats(journal: TradeJournal, day, *,
             out["balance"] = _bounded(plain.get("balance"))
             out["currency"] = _one_line(
                 plain.get("currency") or "", 16)
-            out["drawdown_pct"] = _bounded(
-                plain.get("drawdown_pct"), 0.0, 1.0)
+            # Negative drawdown is a profit day (balance
+            # above the anchor), not corruption: the tile
+            # clamps to 0, reconciliation uses the raw read.
+            _raw_dd = _bounded(plain.get("drawdown_pct"),
+                               -1.0, 1.0)
+            out["drawdown_pct"] = (max(0.0, _raw_dd)
+                                   if _raw_dd is not None
+                                   else None)
             _lim = _bounded(plain.get("limit_pct"))
             if _lim is not None and 0 < _lim <= 1.0:
                 out["drawdown_limit"] = _lim
@@ -1437,18 +1515,103 @@ def daily_recap_image_stats(journal: TradeJournal, day, *,
                 if plain.get(_field) is not None \
                         and out[_field] is None:
                     out[_flag] = True
-            _reason = _one_line(plain.get("halt_reason") or "", 200)
+            _reason = _one_line(
+                plain.get("halt_reason") or "", 200)
+            # Markup is data, never a forged link/verdict.
+            _reason = (_reason.replace("[", "(")
+                       .replace("]", ")").replace("<", "‹")
+                       .replace(">", "›").replace("`", "'"))
             _junk_halt = "halted" in plain and plain.get(
                 "halted") is not True \
                 and plain.get("halted") is not False
             _dd_over = out["drawdown_pct"] is not None \
                 and out["drawdown_pct"] >= out["drawdown_limit"] \
                 and plain.get("halted") is not True
+            # Corrupt/absent vitals beside a healthy badge
+            # (risk8c): junk equity/balance/drawdown, a 99%
+            # limit disabling the guard, breached/error
+            # fields, anchor arithmetic that does not
+            # reconcile, a stale stamp, or a junk currency
+            # all rendered halted=False.
+            _corrupt = bool(
+                out.get("equity_unknown")
+                or out.get("balance_unknown")
+                or out.get("drawdown_unknown"))
+            _missing = any(
+                _f not in plain for _f in
+                ("equity", "balance", "drawdown_pct",
+                 "halted"))
+            if plain.get("equity") is None \
+                    or plain.get("balance") is None \
+                    or (out["equity"] is not None
+                        and out["equity"] <= 0) \
+                    or (out["balance"] is not None
+                        and out["balance"] < 0):
+                _corrupt = True
+            if "limit_pct" in plain and (
+                    _lim is None
+                    or not 0.01 <= _lim <= 0.50):
+                _corrupt = True
+            _anchor = _bounded(plain.get("day_start_balance"))
+            if "day_start_balance" in plain \
+                    and plain.get("day_start_balance") \
+                    is not None and (
+                    _anchor is None or _anchor <= 0
+                    or (out["balance"] is not None
+                        and _raw_dd is not None
+                        and abs((_anchor - out["balance"])
+                                / _anchor - _raw_dd)
+                        > 0.001)):
+                _corrupt = True
+            _distance = _bounded(plain.get("distance_pct"))
+            if "distance_pct" in plain \
+                    and plain.get("distance_pct") is not None \
+                    and (_distance is None or (
+                        _raw_dd is not None
+                        and abs(_distance - (
+                            out["drawdown_limit"]
+                            - _raw_dd)) > 0.001)):
+                _corrupt = True
+            _floating = _bounded(plain.get("floating_pnl"))
+            if "floating_pnl" in plain \
+                    and plain.get("floating_pnl") is not None \
+                    and (_floating is None or (
+                        out["equity"] is not None
+                        and out["balance"] is not None
+                        and abs(_floating - (
+                            out["equity"]
+                            - out["balance"])) > 0.01)):
+                _corrupt = True
+            _currency = plain.get("currency")
+            if _currency is not None and _currency != "" \
+                    and not (type(_currency) is str
+                             and re.fullmatch(
+                                 r"[A-Za-z]{3}",
+                                 _currency.strip())):
+                _corrupt = True
+                out["currency"] = ""
+            for _stamp_key in ("as_of", "ts", "updated_at",
+                               "timestamp"):
+                if plain.get(_stamp_key) is None:
+                    continue
+                _stamp = _parse_ts(plain.get(_stamp_key))
+                _raw = plain.get(_stamp_key)
+                if _stamp is None or (
+                        type(_raw) is str and not re.search(
+                            r"(?:Z|z|[+-]\d{2}:?\d{2})$",
+                            _raw.strip())):
+                    _corrupt = True
+                else:
+                    _age = (datetime.now(timezone.utc)
+                            - _stamp).total_seconds()
+                    if _age < -300 or _age > 3600:
+                        _corrupt = True
             if plain.get("halted") is True:
                 out["halted"] = True
                 out["halt_reason"] = _reason
             elif _dup or _resp or _contra or _junk_halt \
-                    or _reason or _dd_over:
+                    or _reason or _dd_over or _corrupt \
+                    or _missing:
                 out["halted"] = True
                 out["halt_reason"] = (
                     "halt state unproven — vitals contradict "
@@ -1459,7 +1622,10 @@ def daily_recap_image_stats(journal: TradeJournal, day, *,
             # unavailable, the badge does not vanish.
             out["halted"] = True
             out["halt_reason"] = _one_line(
-                plain.get("halt_reason") or "", 200) or (
+                plain.get("halt_reason") or "", 200).replace(
+                    "[", "(").replace("]", ")").replace(
+                    "<", "‹").replace(">", "›").replace(
+                    "`", "'") or (
                 "halt state unproven — vitals read failed")
     return out
 

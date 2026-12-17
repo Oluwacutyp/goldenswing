@@ -732,6 +732,65 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
             if len(broker_tickets) != len(positions):
                 raise TypeError(
                     "broker positions carry duplicate tickets")
+            # Risk8b: broker PENDINGS join the divergence scan
+            # — a journal-closed ticket resting as a pending
+            # (crash after send, close never landed, order
+            # re-armed) PASSed the gate and filled into a
+            # position the journal believes closed.  Same
+            # strict row shapes as positions; a fetch failure
+            # aborts the gate fail-closed.  An executor with
+            # no pending_orders at all is the legacy seam.
+            _pending_fn = getattr(
+                executor, "pending_orders", None)
+            _pending_rows = []
+            if _pending_fn is not None:
+                if not callable(_pending_fn):
+                    raise TypeError(
+                        "broker pending_orders unreadable: "
+                        "not callable")
+                _praw = _pending_fn(symbol)
+                if type(_praw) not in (list, tuple):
+                    raise TypeError(
+                        "broker pendings unreadable: "
+                        f"{type(_praw).__name__}")
+                for _p in list(_praw):
+                    _pm = getattr(_p, "magic", None)
+                    if type(_pm) is not int:
+                        raise TypeError(
+                            "broker pending magic unreadable: "
+                            f"{_pm!r}")
+                    _pending_rows.append(
+                        (_pm, getattr(_p, "ticket", None),
+                         getattr(_p, "volume", None),
+                         getattr(_p, "symbol", None)))
+            _pendings = [row for row in _pending_rows
+                         if row[0] == magic]
+            for _pm, _pticket, _pvol, _psym in _pendings:
+                if _exact_ticket(_pticket) is None:
+                    raise TypeError(
+                        "broker pending ticket unreadable: "
+                        f"{_pticket!r}")
+                if _pvol is not None and (
+                        type(_pvol) not in (int, float)
+                        or not math.isfinite(
+                            float.__float__(_pvol)
+                            if type(_pvol) is float
+                            else float(_pvol))
+                        or not 0 < float(_pvol) <= 100.0):
+                    raise TypeError(
+                        "broker pending volume unreadable: "
+                        f"{_pvol!r}")
+                _psym_text = str.__str__(_psym) \
+                    if isinstance(_psym, str) else _psym
+                if _psym is not None and _psym_text != symbol:
+                    raise TypeError(
+                        "broker pending symbol unreadable: "
+                        f"{_psym!r}")
+            _pending_tickets = {int(row[1])
+                                for row in _pendings}
+            if len(_pending_tickets) != len(_pendings):
+                raise TypeError(
+                    "broker pendings carry duplicate tickets")
             unresolved = _unresolved_divergences(str(gate_journal))
             divergent = []
             for _pos, _m, _ticket, _vol, _sym in positions:
@@ -751,6 +810,28 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                               "it in MT5 or clear the divergence"),
                         now=now)
                     divergent.append(str(ticket))
+            for _pm, _pticket, _pvol, _psym in _pendings:
+                ticket = int(_pticket)
+                if ticket in scan.closed_tickets \
+                        and str(ticket) not in unresolved \
+                        and str(ticket) not in divergent:
+                    append_reconciliation_to_journal(
+                        str(gate_journal), str(ticket), DIVERGENCE,
+                        broker_ts=now.isoformat(),
+                        blind_window=(now.isoformat(), now.isoformat()),
+                        close_price=None,
+                        close_qty=float(_pvol or 0.0),
+                        needs_review=True,
+                        note=("journal recorded ticket closed but "
+                              "the broker still shows it resting "
+                              "as a pending order at startup; "
+                              "human must cancel it in MT5 or "
+                              "clear the divergence"),
+                        now=now)
+                    divergent.append(str(ticket))
+            # A flagged ticket resting as a pending is not
+            # resolved by reality either.
+            broker_tickets |= _pending_tickets
             # Self-heal: a flagged ticket the broker no longer shows
             # is resolved by reality; record the clearance honestly.
             for tid in list(unresolved):

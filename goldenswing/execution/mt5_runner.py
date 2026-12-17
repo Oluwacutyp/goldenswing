@@ -864,8 +864,13 @@ _PB_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 def _pb_name(pb) -> str:
     """Playbook identity as exact stored text (order6a: an
     EvilStr name formatted as a clean playbook on the card
-    while its stored text carried junk into journals)."""
-    raw = getattr(pb, "name", None)
+    while its stored text carried junk into journals).
+    Risk8b: a raising name property crashed the risk refusal
+    itself unnamed — identity reads never raise."""
+    try:
+        raw = getattr(pb, "name", None)
+    except Exception:  # noqa: BLE001 — unreadable identity
+        return "playbook"
     if isinstance(raw, str):
         stored = str.__str__(raw)
         if _PB_NAME_RE.match(stored):
@@ -14010,13 +14015,13 @@ class MT5Runner:
         # Feed the closed trade's outcome to RiskGuards: the
         # daily/weekly/drawdown/consecutive-loss halts only work if
         # outcomes are booked.  Never breaks the close path.
-        # PNL-PARTIAL: the close books the REMAINDER only — the
-        # banked legs already entered day/week at partial time
-        # (record_partial).  Booking the total here would double
-        # -count every banked leg.  The journal close record above
-        # carries the trade TOTAL (banked + remainder, as the
-        # paper CloseRecord does); the ledger increment here is
-        # the remainder, so both surfaces reconcile to the total.
+        # PNL-PARTIAL: day/week money moves by the REMAINDER
+        # only — the banked legs already entered day/week at
+        # partial time (record_partial).  The journal close
+        # record above carries the trade TOTAL (banked +
+        # remainder, as the paper CloseRecord does); the ledger
+        # increment here reconciles to the same total, while
+        # the streak sign judges the total (risk8b, below).
         # Risk6b: the outcome books even when the account read
         # is junk/raising — gating on balance > 0 dropped the
         # close from the loss streak, so the 6th consecutive
@@ -14029,8 +14034,33 @@ class MT5Runner:
             _acct = {}
         _bal, _eq = _acct_balance_equity(_acct)
         try:
-            self.guards.record_outcome(
-                remainder_pnl, _bal, equity=_eq)
+            # Risk8b: the streak judges the TRADE TOTAL, never
+            # the remainder leg alone — a banked -100 partial
+            # with a breakeven remainder reset the streak (six
+            # such losses never halted), a banked +100 with a
+            # -40 remainder counted a loss.  Day/week money
+            # still moves by the remainder only: offset the
+            # banked leg (already booked at partial time)
+            # before booking the total as the outcome.  Banked
+            # money unknown = total sign unknowable: the known
+            # remainder books to day/week and the streak does
+            # not move on a guessed sign.
+            if remainder_pnl is not None \
+                    and _banked_f is not None \
+                    and _banked_f != 0.0:
+                self.guards.record_partial(
+                    -_banked_f, _bal, equity=_eq)
+                self.guards.record_outcome(
+                    pnl_money, _bal, equity=_eq)
+            elif remainder_pnl is not None \
+                    and _banked_f is None:
+                self.guards.record_partial(
+                    remainder_pnl, _bal, equity=_eq)
+                self.guards.record_outcome(
+                    None, _bal, equity=_eq)
+            else:
+                self.guards.record_outcome(
+                    remainder_pnl, _bal, equity=_eq)
         except Exception as exc:
             # Risk7b: the streak/DD outcome never landed — block
             # new entries at the send gate until restart/
@@ -29522,18 +29552,36 @@ class MT5Runner:
                 or type(foreign) not in (list, tuple, set,
                                          frozenset):
             return 999
+        # Risk8b: one ticket, one slot.  A pending whose ticket
+        # is already a tracked position (fill transition, the
+        # pending row not yet reaped) and a foreign row naming
+        # a tracked/duplicate ticket double-counted the same
+        # exposure and refused at a phantom cap; rows with no
+        # exact ticket identity still count in full.
+        _held = set(tickets)
         try:
             _layer_pendings = sum(
-                1 for s in dict.values(pendings)
-                if getattr(s, "is_layer", False) is True)
+                1 for t, s in dict.items(pendings)
+                if t not in _held
+                and getattr(s, "is_layer", False) is True)
             _pending_slots = sum(
-                1 for s in dict.values(pendings)
+                1 for t, s in dict.items(pendings)
                 # Exact True only: is_layer="false"/1 is junk,
                 # and junk counts a slot (never a free layer
                 # ride).  Order7c: a dying is_layer getter
                 # crashed dispatch unnamed; unreadable slot
                 # state reads FULL, like every shape above.
-                if getattr(s, "is_layer", False) is not True)
+                if t not in _held
+                and getattr(s, "is_layer", False) is not True)
+            _foreign_tickets = set()
+            _foreign_slots = 0
+            for _row in foreign:
+                _ft = getattr(_row, "ticket", None)
+                if type(_ft) is int and _ft > 0:
+                    if _ft in _held or _ft in _foreign_tickets:
+                        continue
+                    _foreign_tickets.add(_ft)
+                _foreign_slots += 1
         except Exception:  # noqa: BLE001 - dying pending row
             return 999
         # Size8c: ONE layer pending rides its held parent; an
@@ -29542,7 +29590,7 @@ class MT5Runner:
         # and filled over max_positions.
         _free_layer = 1 if tickets else 0
         _pending_slots += max(0, _layer_pendings - _free_layer)
-        return len(tickets) + _pending_slots + len(foreign)
+        return len(tickets) + _pending_slots + _foreign_slots
 
     def _check_risk_guards(self, pb, sig, lots: float, stop0: float,
                            acct: dict, is_layer: bool = False) -> bool:
@@ -29563,9 +29611,9 @@ class MT5Runner:
             # refusal, never a pass).
             self._record_blocked(
                 f"risk_guard: check failed, no symbol spec ({exc})",
-                pb.name)
+                _pb_name(pb))
             self.journal.log_note(
-                f"mt5: order refused {pb.name}: risk guard check "
+                f"mt5: order refused {_pb_name(pb)}: risk guard check "
                 f"failed, no symbol spec ({exc})")
             return False
         # Size6c: float() on the raw account/lots parsed strings
@@ -29609,9 +29657,9 @@ class MT5Runner:
                 f"{_stored_get(acct, 'balance') if isinstance(acct, dict) else acct!r}, "
                 f"equity "
                 f"{_stored_get(acct, 'equity') if isinstance(acct, dict) else None!r}) "
-                "— no order", pb.name)
+                "— no order", _pb_name(pb))
             self.journal.log_note(
-                f"mt5: order refused {pb.name}: risk guard — "
+                f"mt5: order refused {_pb_name(pb)}: risk guard — "
                 "unreadable lots/account snapshot, no order")
             return False
         lots = _lots
@@ -29650,9 +29698,9 @@ class MT5Runner:
             # (risk6b: a raising guards object crashed dispatch).
             self._record_blocked(
                 f"risk_guard: check failed ({exc}) — no order",
-                pb.name)
+                _pb_name(pb))
             self.journal.log_note(
-                f"mt5: order refused {pb.name}: risk guard check "
+                f"mt5: order refused {_pb_name(pb)}: risk guard check "
                 f"failed ({exc}) — no order")
             return False
         # Size7c TOCTOU: the snapshot mutated while the guard
@@ -29667,9 +29715,9 @@ class MT5Runner:
             self._record_blocked(
                 "risk_guard: account snapshot changed during "
                 "the guard check — no order on a stale book",
-                pb.name)
+                _pb_name(pb))
             self.journal.log_note(
-                f"mt5: order refused {pb.name}: risk guard — "
+                f"mt5: order refused {_pb_name(pb)}: risk guard — "
                 "account snapshot changed during check, no order")
             return False
         # Exact True only (risk6b): allowed="false" is truthy
@@ -29689,9 +29737,9 @@ class MT5Runner:
             f"{_open_count}, unstopped {unstopped}, "
             f"halted {getattr(self.guards, 'halted', 'unknown')}")
         self._record_blocked(
-            f"risk_guard: {_reason} [{_nums}]", pb.name)
+            f"risk_guard: {_reason} [{_nums}]", _pb_name(pb))
         self.journal.log_note(
-            f"mt5: order refused {pb.name}: risk guard — "
+            f"mt5: order refused {_pb_name(pb)}: risk guard — "
             f"{_reason} [{_nums}]")
         return False
 
@@ -30511,30 +30559,49 @@ class MT5Runner:
         request is the exact-type snapshot; symbol/magic must be
         the configured ones exactly; a reentrant dispatch
         refuses; an executor exception is a named send-unknown.
+
+        Risk8b: fresh equity is judged at send (note_equity,
+        latch-only — a collapse through 15% DD nobody had
+        noted placed over the breach; genuine <10% recovery
+        clears via tick/check, then this gate places);
+        account identity (login /
+        currency / server) must be continuous across both
+        passes and feed-vs-executor; max_positions counts the
+        broker book unioned by ticket with the tracked book
+        (manual positions/pendings between reconciles rode
+        free); an exception inside the check itself refuses
+        named, never crashes dispatch.
         """
+        # Risk8b: identity continuity across BOTH refusal
+        # passes — login/currency/server switching between the
+        # pre-snapshot check and dispatch (or disagreeing
+        # feed-vs-executor) placed on an account nobody judged,
+        # both reads demo.
+        _seen_identity: dict = {}
+
         def _refusal():
+            # Risk8b: an exception inside the risk check itself
+            # (raising cfg property, dying guards read) crashed
+            # dispatch unnamed.  Raise = refuse named, never
+            # place, never crash.
+            try:
+                return _refusal_inner()
+            except Exception as exc:  # noqa: BLE001 — refuse
+                return OrderResult(
+                    False,
+                    message="risk check at broker send raised "
+                            f"{type(exc).__name__}: {exc} — "
+                            "account/risk state unproven, "
+                            "refused",
+                    reason_code="path.risk_check")
+
+        def _refusal_inner():
             if getattr(self.cfg, "paused", None) is not False or \
                     getattr(self, "_regime_pause", None) is not None:
                 return OrderResult(
                     False,
                     message="runner paused at broker send",
                     reason_code="path.paused")
-            _guards = getattr(self, "guards", None)
-            try:
-                _halted = getattr(_guards, "halted", None)
-                _kill_fn = getattr(
-                    _guards, "kill_switch_active", None)
-                _kill = _kill_fn() if callable(_kill_fn) else None
-            except Exception:  # noqa: BLE001 — unknown = refuse
-                _halted, _kill = None, None
-            if _halted is not False or _kill is not False:
-                return OrderResult(
-                    False,
-                    message="risk halt re-check at broker send: "
-                            f"halted={_halted!r} "
-                            f"kill_switch={_kill!r} — not proven "
-                            "unhalted, refused",
-                    reason_code="path.halt")
             _gate_block = getattr(
                 self, "_startup_gate_block", None)
             if _gate_block is not None:
@@ -30559,109 +30626,245 @@ class MT5Runner:
                             "blocked until restart/reconcile, "
                             "refused",
                     reason_code="path.halt")
-            if getattr(self.cfg, "allow_live", None) is not True:
-                _modes = []
-                _demo_unknown = False
+            _allow_live = getattr(
+                self.cfg, "allow_live", None) is True
+            _modes = []
+            _demo_unknown = False
+            _identity: dict = {}
+            _identity_conflict = []
+            _money_pairs = []
+            _money_unknown = []
+            _absent = object()
 
-                def _identity_unknown(login, connected):
-                    # Present-but-junk identity (modes8a): the
-                    # empty/disconnected struct wears trade_mode
-                    # 0 with login 0/None or connected false.
-                    # Absent identity is the pinned legacy seam.
-                    _absent = _identity_unknown.absent
-                    return bool(
-                        (login is not _absent and (
-                            type(login) is not int
-                            or not 0 < login < 2 ** 63))
-                        or (connected is not _absent
-                            and connected is not True))
-                _identity_unknown.absent = object()
+            def _note_identity(field, value):
+                if field in _identity \
+                        and _identity[field] != value:
+                    _identity_conflict.append(
+                        f"{field} {_identity[field]!r} vs "
+                        f"{value!r}")
+                elif field in _seen_identity \
+                        and _seen_identity[field] != value:
+                    _identity_conflict.append(
+                        f"{field} switched "
+                        f"{_seen_identity[field]!r} -> "
+                        f"{value!r} mid-send")
+                _identity[field] = value
 
-                def _read_mode(state, *, dict_contract):
-                    nonlocal _demo_unknown
-                    _absent = _identity_unknown.absent
-                    if isinstance(state, dict):
-                        if _respelled_acct_keys(
-                                state, ("trade_mode", "login",
-                                        "connected")):
-                            _demo_unknown = True
-                        elif dict.__contains__(state, "trade_mode"):
-                            _modes.append(
-                                dict.get(state, "trade_mode"))
-                            if _identity_unknown(
-                                    dict.get(state, "login", _absent)
-                                    if dict.__contains__(
-                                        state, "login")
-                                    else _absent,
-                                    dict.get(
-                                        state, "connected",
-                                        _absent)
-                                    if dict.__contains__(
-                                        state, "connected")
-                                    else _absent):
-                                _demo_unknown = True
-                        else:
-                            # Exec8c: a mode-less account read is
-                            # UNKNOWN, not "no report" — it placed.
-                            _demo_unknown = True
+            def _read_account(state, *, dict_contract):
+                nonlocal _demo_unknown
+                if isinstance(state, dict):
+                    if _respelled_acct_keys(state, (
+                            "trade_mode", "login", "connected",
+                            "balance", "equity", "currency",
+                            "server")):
+                        _demo_unknown = True
+                        _money_unknown.append(
+                            "respelled account field")
                         return
-                    if dict_contract or state is None or \
-                            isinstance(state, (list, tuple, set,
-                                              str, bytes, int,
-                                              float, bool)):
-                        _demo_unknown = True
-                        return
-                    _mode = getattr(state, "trade_mode", _absent)
-                    if _mode is _absent:
-                        # Exec8c: an account object with no
-                        # trade_mode at all proves nothing.
+                    _get = lambda k: (
+                        dict.get(state, k)
+                        if dict.__contains__(state, k)
+                        else _absent)
+                elif dict_contract or state is None or \
+                        isinstance(state, (list, tuple, set,
+                                           str, bytes, int,
+                                           float, bool)):
+                    _demo_unknown = True
+                    return
+                else:
+                    _get = lambda k: getattr(
+                        state, k, _absent)
+                _mode = _get("trade_mode")
+                if _mode is _absent:
+                    # Exec8c: a mode-less account read is
+                    # UNKNOWN, not "no report" — it placed.
+                    _demo_unknown = True
+                else:
+                    # Present-but-None/junk is an unreadable
+                    # account, not "no report" (risk7b).
+                    _modes.append(_mode)
+                _login = _get("login")
+                if _login is not _absent:
+                    # Present-but-junk identity (modes8a):
+                    # the empty struct wears trade_mode 0
+                    # with login 0/None.  Absent identity is
+                    # the pinned legacy seam.
+                    if type(_login) is not int \
+                            or not 0 < _login < 2 ** 63:
                         _demo_unknown = True
                     else:
-                        # Present-but-None/junk is an unreadable
-                        # account, not "no report" (risk7b).
-                        _modes.append(_mode)
-                        if _identity_unknown(
-                                getattr(state, "login", _absent),
-                                getattr(
-                                    state, "connected", _absent)):
-                            _demo_unknown = True
+                        _note_identity("login", _login)
+                _connected = _get("connected")
+                if _connected is not _absent \
+                        and _connected is not True:
+                    _demo_unknown = True
+                _currency = _get("currency")
+                if _currency is not _absent:
+                    _cur = str.__str__(_currency) \
+                        if isinstance(_currency, str) else ""
+                    if len(_cur) == 3 and _cur.isascii() \
+                            and _cur.isalpha():
+                        _note_identity(
+                            "currency", _cur.upper())
+                    else:
+                        _demo_unknown = True
+                        _money_unknown.append(
+                            f"currency {_currency!r}")
+                _server = _get("server")
+                if _server is not _absent:
+                    _srv = str.__str__(_server) \
+                        if isinstance(_server, str) else ""
+                    if _srv and len(_srv) <= 64:
+                        _note_identity("server", _srv)
+                    else:
+                        _demo_unknown = True
+                _eq_raw = _get("equity")
+                _bal_raw = _get("balance")
+                _eq = _bal = None
+                if _eq_raw is not _absent:
+                    _eq = _layer_num(_eq_raw)
+                    if _eq is None or not 0.0 < _eq <= 1e12:
+                        _money_unknown.append(
+                            f"equity {_eq_raw!r}")
+                        _eq = None
+                if _bal_raw is not _absent:
+                    _bal = _layer_num(_bal_raw)
+                    if _bal is None or not 0.0 <= _bal <= 1e12:
+                        _money_unknown.append(
+                            f"balance {_bal_raw!r}")
+                        _bal = None
+                if _eq is not None:
+                    _money_pairs.append((_eq, _bal))
 
-                # Exec8c: a present-but-non-callable
-                # account_state, and NO account read at all,
-                # both placed on stale startup authority.  At
-                # least one read must PROVE demo at send; a
-                # half with no account_state attribute at all
-                # stays a legacy seam only beside a proven read.
-                _feed = getattr(self, "feed", None)
-                _feed_fn = getattr(_feed, "account_state", None) \
-                    if _feed is not None else None
-                if _feed_fn is not None:
-                    if not callable(_feed_fn):
+            # Exec8c: a present-but-non-callable account_state,
+            # and NO account read at all, both placed on stale
+            # startup authority.  At least one read must PROVE
+            # demo at send; a half with no account_state
+            # attribute at all stays a legacy seam only beside
+            # a proven read.  Risk8b: the reads also carry
+            # identity + money for the legs below, allow_live
+            # included — a live account still has a drawdown
+            # halt and an identity.
+            _feed = getattr(self, "feed", None)
+            _feed_fn = getattr(_feed, "account_state", None) \
+                if _feed is not None else None
+            if _feed_fn is not None:
+                if not callable(_feed_fn):
+                    _demo_unknown = True
+                else:
+                    try:
+                        _read_account(_feed_fn(),
+                                      dict_contract=True)
+                    except Exception:  # noqa: BLE001
                         _demo_unknown = True
-                    else:
-                        try:
-                            _read_mode(_feed_fn(),
-                                       dict_contract=True)
-                        except Exception:  # noqa: BLE001
-                            _demo_unknown = True
-                _exec_fn = getattr(executor, "account_state", None)
-                if _exec_fn is not None:
-                    if not callable(_exec_fn):
+            _exec_fn = getattr(executor, "account_state", None)
+            if _exec_fn is not None:
+                if not callable(_exec_fn):
+                    _demo_unknown = True
+                else:
+                    try:
+                        _read_account(_exec_fn(),
+                                      dict_contract=False)
+                    except Exception:  # noqa: BLE001
                         _demo_unknown = True
-                    else:
-                        try:
-                            _read_mode(_exec_fn(),
-                                       dict_contract=False)
-                        except Exception:  # noqa: BLE001
-                            _demo_unknown = True
-                if _demo_unknown or not _modes or any(
-                        not _mode_proven_demo(m) for m in _modes):
-                    return OrderResult(
-                        False,
-                        message="demo gate re-check at broker "
-                                f"send: trade_mode={_modes!r} "
-                                "not proven demo — refused",
-                        reason_code="path.demo_gate")
+            if _identity_conflict:
+                return OrderResult(
+                    False,
+                    message="account identity mismatch at "
+                            "broker send: "
+                            + "; ".join(_identity_conflict)
+                            + " — the account judged is not "
+                            "the account sending, refused",
+                    reason_code="path.account_identity")
+            _seen_identity.update(_identity)
+            if not _allow_live and (_demo_unknown
+                                    or not _modes or any(
+                                        not _mode_proven_demo(m)
+                                        for m in _modes)):
+                return OrderResult(
+                    False,
+                    message="demo gate re-check at broker "
+                            f"send: trade_mode={_modes!r} "
+                            "not proven demo — refused",
+                    reason_code="path.demo_gate")
+            if _money_unknown:
+                return OrderResult(
+                    False,
+                    message="account money unreadable at "
+                            "broker send: "
+                            + "; ".join(_money_unknown)
+                            + " — present-but-junk account "
+                            "state, refused",
+                    reason_code="path.account_state")
+            _guards = getattr(self, "guards", None)
+            _worst_eq = None
+            if _money_pairs:
+                # Risk8b: fresh equity judged HERE, not only
+                # the latched flag — an equity collapse
+                # through 15% DD after validation that nobody
+                # had noted placed over the breach.  The worse
+                # of the feed/executor reads governs;
+                # note_equity latches the breach and rolls the
+                # NY day.  Latch-only at send: a recovery read
+                # alone never clears a latched halt here (a
+                # stale-but-plausible read would resurrect
+                # entries; genuine recovery clears through the
+                # tick/check note_equity, then this gate
+                # places).
+                _worst_eq, _worst_bal = min(
+                    _money_pairs, key=lambda p: p[0])
+                _note_fn = getattr(_guards, "note_equity",
+                                   None)
+                try:
+                    _halted_before = getattr(
+                        _guards, "halted", None)
+                except Exception:  # noqa: BLE001 — unknown
+                    _halted_before = None
+                if callable(_note_fn) \
+                        and _halted_before is False:
+                    try:
+                        _note_fn(_worst_eq,
+                                 balance=_worst_bal)
+                    except Exception as exc:  # noqa: BLE001
+                        return OrderResult(
+                            False,
+                            message="risk equity note at "
+                                    "broker send raised "
+                                    f"{type(exc).__name__}: "
+                                    f"{exc} — drawdown state "
+                                    "unproven, refused",
+                            reason_code="path.risk_check")
+            try:
+                _halted = getattr(_guards, "halted", None)
+                _kill_fn = getattr(
+                    _guards, "kill_switch_active", None)
+                _kill = _kill_fn() if callable(_kill_fn) else None
+            except Exception:  # noqa: BLE001 — unknown = refuse
+                _halted, _kill = None, None
+            if _halted is not False or _kill is not False:
+                _nums = ""
+                if _worst_eq is not None:
+                    _start = None
+                    try:
+                        _gstate = getattr(
+                            _guards, "state", None)
+                        if isinstance(_gstate, dict):
+                            _start = _layer_num(dict.get(
+                                _gstate,
+                                "day_start_balance"))
+                    except Exception:  # noqa: BLE001
+                        _start = None
+                    _nums = (f" equity {_worst_eq:.2f}, day "
+                             f"start {_start:.2f}"
+                             if _start else
+                             f" equity {_worst_eq:.2f}")
+                return OrderResult(
+                    False,
+                    message="risk halt re-check at broker send: "
+                            f"halted={_halted!r} "
+                            f"kill_switch={_kill!r}{_nums} — "
+                            "not proven unhalted, refused",
+                    reason_code="path.halt")
             # A partially-constructed runner with no book at
             # all (legacy seam fixtures) has no slots to count;
             # the live runner always builds tick_manager before
@@ -30673,6 +30876,73 @@ class MT5Runner:
                     _cap = self._max_positions()
                 except Exception:  # noqa: BLE001 — unknown = full
                     _slots, _cap = 999, 3
+                # Risk8b: the broker book counts too — manual
+                # positions/pendings opened between reconciles
+                # (any symbol, any magic) rode free of the cap
+                # because only the internal book was counted.
+                # Union by ticket with the tracked book; an
+                # unreadable broker book is full, never room.
+                _broker_tickets = None
+                _broker_unknown = False
+                for _fn_name in ("positions",
+                                 "pending_orders"):
+                    _fn = getattr(executor, _fn_name, None)
+                    if _fn is None:
+                        continue
+                    if _broker_tickets is None:
+                        _broker_tickets = set()
+                    if not callable(_fn):
+                        _broker_unknown = True
+                        continue
+                    try:
+                        _rows = _fn()
+                    except Exception:  # noqa: BLE001
+                        _broker_unknown = True
+                        continue
+                    if type(_rows) not in (list, tuple):
+                        _broker_unknown = True
+                        continue
+                    for _row in _rows:
+                        try:
+                            _t = getattr(_row, "ticket", None)
+                        except Exception:  # noqa: BLE001
+                            _t = None
+                        if type(_t) is not int \
+                                or not 0 < _t < 2 ** 63:
+                            _broker_unknown = True
+                        else:
+                            _broker_tickets.add(_t)
+                if _broker_unknown:
+                    _slots = 999
+                elif _broker_tickets is not None:
+                    try:
+                        _union = set(_broker_tickets)
+                        _held = set(self.tick_manager.tickets())
+                        _union |= _held
+                        _pendings = getattr(
+                            self, "_pending_orders", {})
+                        _free_layer = 0
+                        if type(_pendings) is dict:
+                            _union |= set(dict.keys(_pendings))
+                            if _held and any(
+                                    t not in _held
+                                    and getattr(
+                                        s, "is_layer",
+                                        False) is True
+                                    for t, s in dict.items(
+                                        _pendings)):
+                                _free_layer = 1
+                        for _row in getattr(
+                                self, "_foreign_positions",
+                                []) or []:
+                            _t = getattr(_row, "ticket", None)
+                            if type(_t) is int and _t > 0:
+                                _union.add(_t)
+                        _slots = max(
+                            _slots,
+                            len(_union) - _free_layer)
+                    except Exception:  # noqa: BLE001 — full
+                        _slots = 999
                 if type(_slots) is not int or _slots >= _cap:
                     return OrderResult(
                         False,
@@ -30720,8 +30990,18 @@ class MT5Runner:
                         reason_code="order.identity_mismatch")
                 return None
 
-            _refused = _identity_refusal() or _refusal() \
-                or _identity_refusal()
+            try:
+                _refused = _identity_refusal() or _refusal() \
+                    or _identity_refusal()
+            except Exception as exc:  # noqa: BLE001 — refuse
+                # Risk8b: a raising cfg symbol/magic read
+                # crashed dispatch unnamed.
+                _refused = OrderResult(
+                    False,
+                    message="order identity check at broker "
+                            f"send raised {type(exc).__name__}: "
+                            f"{exc} — refused",
+                    reason_code="path.risk_check")
             if _refused is not None:
                 return _refused
             if getattr(self, "_order_send_inflight", False) \

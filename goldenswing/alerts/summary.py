@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 import re
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from ..live.market_hours import trading_day
 from ..live.preflight import _canon, _contradiction_fields, _redact, _respelled_keys
@@ -84,6 +84,65 @@ def _count(x):
     """Exact non-negative int count or None."""
     value = exact_int(x)
     return value if value is not None and value >= 0 else None
+
+
+def _ts_of(rec: dict):
+    """Aware stamp of a journal record or None (same parse
+    rules as _day_of, without the trading-day bucket)."""
+    for key in ("ts", "timestamp"):
+        ts = rec.get(key)
+        exact_ts = exact_datetime(ts)
+        ts_text = exact_str(ts)
+        if exact_ts is not None:
+            parsed = exact_ts
+        elif ts_text is not None and ts_text and (
+                "T" in ts_text or " " in ts_text.strip()):
+            try:
+                parsed = datetime.fromisoformat(
+                    ts_text.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+        else:
+            continue
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed
+    return None
+
+
+def _unbooked_close(rec: dict) -> bool:
+    """A close that declares itself unbooked/unknown/open,
+    or whose declared outcome contradicts its PnL sign
+    (risk8c: every one wore a green net + 100% win rate).
+    Close-scoped: an honest open/pending order record is
+    not a booked close and is judged elsewhere."""
+    if exact_str(rec.get("type")) != "close":
+        return False
+    for key in ("status", "state", "outcome"):
+        value = exact_str(rec.get(key))
+        if value is not None and _canon(value.strip()) in (
+                "open", "pending", "unknown", "unbooked",
+                "void", "cancelled", "canceled"):
+            return True
+    for key in ("booked", "settled", "confirmed"):
+        if key in rec and rec.get(key) is not True \
+                and rec.get(key) is not None:
+            return True
+    for key in ("unbooked", "pending", "void", "cancelled",
+                "canceled"):
+        value = rec.get(key)
+        if value is not None and value is not False \
+                and value != 0:
+            return True
+    outcome = exact_str(rec.get("outcome"))
+    pnl = _fin(rec.get("pnl_money"))
+    if outcome is not None and pnl is not None:
+        canon = _canon(outcome.strip())
+        if canon in ("win", "won", "profit") and pnl <= 0:
+            return True
+        if canon in ("loss", "lost", "lose") and pnl >= 0:
+            return True
+    return False
 
 
 def build_daily_summary(*, day: str | None = None,
@@ -188,7 +247,7 @@ def build_daily_summary(*, day: str | None = None,
     # Duplicate journal rows (same type + alert_id) count once:
     # a replayed close is not a second trade.  Id-less rows
     # cannot be told apart and all count.
-    seen_ids = set()
+    seen_ids = {}
     deduped = []
     for r in record_list:
         if isinstance(r, dict):
@@ -235,8 +294,19 @@ def build_daily_summary(*, day: str | None = None,
                 keys.append((_day_of(r), exact_str(r.get("type")),
                              "ticket", str(ticket)))
             if keys and any(k in seen_ids for k in keys):
+                # Conflicting duplicate (risk8c): same
+                # identity, different economics — first-wins
+                # hid a -500 close behind a +10 green net.
+                # Exact re-emits still count once.
+                _econ = (_fin(r.get("pnl_money")),
+                         _fin(r.get("r_net"), MAX_R))
+                if any(seen_ids[k] != _econ for k in keys
+                       if k in seen_ids):
+                    records_known = False
                 continue
-            seen_ids.update(keys)
+            for _k in keys:
+                seen_ids[_k] = (_fin(r.get("pnl_money")),
+                                _fin(r.get("r_net"), MAX_R))
         deduped.append(r)
     todays = [r for r in deduped if _day_of(r) == day]
     # A trade record that cannot be dated, or whose type is a
@@ -261,6 +331,16 @@ def build_daily_summary(*, day: str | None = None,
                 or (rtype in ("open", "close", "skip")
                     and _day_of(r) is None)):
             unresolved += 1
+        # Future-dated close dressed as today's booked
+        # result (risk8c): a close stamped hours ahead wore
+        # a green net + win rate.  Clock-skew allowance is
+        # minutes, not hours.
+        _stamp = _ts_of(r)
+        if rtype == "close" and _day_of(r) == day \
+                and _stamp is not None and _stamp > \
+                datetime.now(timezone.utc) + timedelta(
+                    minutes=5):
+            unresolved += 1
     # A needs-review record today (or undated) is unresolved
     # divergence evidence: it wore a green net + win rate
     # beside halted=False (risk7c).  Respelled variants already
@@ -273,7 +353,8 @@ def build_daily_summary(*, day: str | None = None,
              # status="halted" beside a green net + win rate
              # (jrnl7b): halt evidence under another name is
              # unresolved divergence, same as needs_review.
-             or _contradiction_fields(r))
+             or _contradiction_fields(r)
+             or _unbooked_close(r))
         and (_day_of(r) == day or _day_of(r) is None))
     opens = [r for r in todays if r.get("type") == "open"]
     closes = [r for r in todays if r.get("type") == "close"]
@@ -285,8 +366,10 @@ def build_daily_summary(*, day: str | None = None,
     pnl_values = [_fin(c.get("pnl_money")) for c in closes]
     known = [v for v in pnl_values if v is not None]
     pnl_unknown = len(closes) - len(known)
-    wins = [v for v in known if v > 0]
-    breakevens = [v for v in known if v == 0]
+    # Sub-cent PnL rounds to 0.00: a denormal +5e-324 close
+    # wore a green net, 1W and a 100% win rate (risk8c).
+    wins = [v for v in known if v >= 0.005]
+    breakevens = [v for v in known if abs(v) < 0.005]
     pnl = sum(known)
     if not math.isfinite(pnl) or abs(pnl) > MAX_MONEY or not known:
         pnl = None          # overflow / all unknown / empty day
@@ -314,9 +397,32 @@ def build_daily_summary(*, day: str | None = None,
         r_txt = f"{r_net:+.2f}R" if math.isfinite(r_net) \
             and abs(r_net) <= MAX_R else "R unknown (overflow)"
 
+    # Unknown/corrupt vitals beside a green net + win rate
+    # (risk8c): junk balance/drawdown/open-positions/alerts,
+    # a junk halt flag, a negative balance, a latched halt,
+    # or drawdown within a point of the 15% sole halt all
+    # wore green.  The verdict is unknown, never green.
+    _drawdown0 = _fin(drawdown_pct)
+    _balance0 = _fin(balance)
+    verdict_unknown = (
+        halted is True
+        or (halted is not True and halted is not False)
+        or (halted is False and (
+            (type(halt_reason) is str and halt_reason.strip())
+            or (halt_reason is not None
+                and type(halt_reason) is not str)))
+        or (balance is not None
+            and (_balance0 is None or _balance0 < 0))
+        or (drawdown_pct is not None
+            and (_drawdown0 is None
+                 or not 0.0 <= _drawdown0 <= 1.0))
+        or (_drawdown0 is not None and _drawdown0 >= 0.14)
+        or _count(open_positions) is None
+        or _count(alerts_sent) is None)
     # Partial or breakeven nets never wear the green/red verdict.
-    icon = ("⚪" if pnl is None or pnl == 0 or pnl_unknown
-            or needs_review or unresolved
+    icon = ("⚪" if pnl is None or abs(pnl) < 0.005
+            or pnl_unknown or needs_review or unresolved
+            or verdict_unknown
             else "🟢" if pnl > 0 else "🔴")
     net_txt = f"{pnl:+.2f}" if pnl is not None else "unknown"
     if pnl is not None and pnl_unknown:
@@ -354,24 +460,35 @@ def build_daily_summary(*, day: str | None = None,
         lines.append(f"Open positions: {positions_count}")
     if balance is not None:
         # Present-but-corrupt balance was silently omitted
-        # beside a healthy-looking recap (risk6c).
+        # beside a healthy-looking recap (risk6c); a negative
+        # balance is corrupt, not a number (risk8c).
         lines.append(f"Balance: {_fin(balance):,.2f}"
                      if _fin(balance) is not None
+                     and _fin(balance) >= 0
                      else "Balance: unknown")
     drawdown = _fin(drawdown_pct)
     if drawdown_pct is not None:
         # Same for drawdown: NaN/negative/>100%/junk omitted
-        # the line entirely — unknown, never absent.
-        lines.append(f"Drawdown today: {drawdown:.1%}"
-                     if drawdown is not None
-                     and 0.0 <= drawdown <= 1.0
-                     else "Drawdown today: unknown")
+        # the line entirely — unknown, never absent.  Near
+        # the 15% limit the display is precise (risk8c:
+        # 14.96% rendered "15.0%" beside green).
+        if drawdown is not None and 0.14 <= drawdown < 0.155:
+            lines.append(f"Drawdown today: {drawdown:.2%}")
+        else:
+            lines.append(f"Drawdown today: {drawdown:.1%}"
+                         if drawdown is not None
+                         and 0.0 <= drawdown <= 1.0
+                         else "Drawdown today: unknown")
     halt_unknown = halted is not True and halted is not False
     if halted is True:
         reason = single_line_text(
             _redact(halt_reason)
             if type(halt_reason) is str else halt_reason,
             "", 200) or "no reason given"
+        # Markup is data, never a forged link/verdict.
+        reason = (reason.replace("[", "(").replace("]", ")")
+                  .replace("<", "‹").replace(">", "›")
+                  .replace("`", "'"))
         lines.append("")
         lines.append(f"⛔ RISK HALT ACTIVE — {reason}")
         lines.append("new risk denied until a human resets the halt")
@@ -389,6 +506,12 @@ def build_daily_summary(*, day: str | None = None,
         lines.append("⚠️ Drawdown at/over the 15% limit but "
                      "no halt flagged — halt state unproven")
         halt_unknown = True
+    elif halted is False and drawdown is not None \
+            and drawdown >= 0.14:
+        lines.append(
+            f"⚠️ Drawdown {drawdown:.2%} within 1 point of "
+            "the 15% limit — one adverse move latches "
+            "the halt")
     if unresolved and records_known:
         lines.append(
             f"⚠️ Unresolved trade record(s): {unresolved} "
@@ -401,6 +524,7 @@ def build_daily_summary(*, day: str | None = None,
     if halt_unknown:
         lines.append("Halt state: unknown")
     if halted is not True and not halt_unknown \
+            and not verdict_unknown \
             and known and records_known and not unresolved:
         wr = len(wins) / len(known)
         suffix = " (partial — PnL unknown excluded)" \

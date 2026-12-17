@@ -213,18 +213,35 @@ _CONTRA_FLAG_KEYS = frozenset({
     "needsreview", "manualreview", "manualreviewrequired",
     "reviewrequired", "paused", "blocked", "killswitch",
     "halted", "haltlatched", "riskhalt", "entriesblocked",
-    "newriskdenied"})
+    "newriskdenied",
+    # Halt synonyms (risk8c): every one of these beside
+    # halted=False read PASS — the exact-field read alone
+    # never saw the second halt-truth claim.
+    "halt", "ishalted", "haltactive", "drawdownhalted",
+    "consecutivelosshalt", "stopped", "disabled", "frozen",
+    "locked", "suspended", "emergencystop", "circuitbreaker",
+    "manualclearrequired", "clearancerequired",
+    "riskstatemissing", "statefilemissing", "breached"})
 _CONTRA_STATE_KEYS = frozenset({"status", "state", "mode"})
 _CONTRA_STATE_VALUES = frozenset({
     "halt", "halted", "haltlatch", "haltlatched", "paused",
     "stopped", "degraded", "needsreview", "blocked",
-    "killswitch", "manualreview"})
+    "killswitch", "manualreview", "tripped", "frozen",
+    "locked", "suspended", "disabled"})
 _CONTRA_STAMP_KEYS = frozenset({
     "haltsince", "haltedsince", "haltedat", "haltstamp",
     "haltlatchedat"})
+#: Inverted enable flags: exactly True is the only healthy
+#: read; False/junk beside halted=False is a stopped engine
+#: wearing a nominal risk row (risk8c).
+_CONTRA_ENABLE_KEYS = frozenset({
+    "entriesenabled", "tradingenabled", "newriskenabled",
+    "riskallowed", "statefilepresent", "riskstatepresent"})
 
 
 def _truthy_evidence(value) -> bool:
+    if isinstance(value, (list, tuple, set, frozenset, dict)):
+        return len(value) > 0
     return value is not None and value is not False \
         and value != 0 and not (
             isinstance(value, str)
@@ -242,10 +259,28 @@ def _contradiction_fields(section) -> list:
         name = _key_canon(str.__str__(k))
         if str.__str__(k) == "halted":
             continue  # the exact field; its own seam judges it
+        # A recorded halt reason/cause or a read error
+        # beside a nominal claim is the contradiction
+        # itself (risk8c: recovery.json nominal +
+        # halt_reason loaded at full risk).
         if name in _CONTRA_FLAG_KEYS and _truthy_evidence(v) or name in _CONTRA_STATE_KEYS and isinstance(v, str) \
                 and _key_canon(str.__str__(v)) \
-                in _CONTRA_STATE_VALUES or name in _CONTRA_STAMP_KEYS and _truthy_evidence(v):
+                in _CONTRA_STATE_VALUES or name in _CONTRA_STAMP_KEYS and _truthy_evidence(v) or name in _CONTRA_ENABLE_KEYS and v is not True or name in ("haltreason", "haltcauses", "error") \
+                and _truthy_evidence(v):
             out.append(str.__str__(k))
+        elif name == "riskmultiplier" and v is not None:
+            mult = _finite(v)
+            if mult is None or mult != 1.0:
+                out.append(str.__str__(k))
+        elif name in ("drawdownpct", "currentdrawdownpct",
+                      "dailydrawdownpct", "drawdown") \
+                and v is not None:
+            # At/over the 15% sole halt, in fraction dress
+            # (0.20) or percent dress (20); the ambiguous
+            # band between is unreadable, never healthy.
+            dd = _finite(v)
+            if dd is None or 0.15 <= dd <= 1.0 or dd > 1.0:
+                out.append(str.__str__(k))
     return out
 
 
@@ -501,6 +536,48 @@ def _warmup_checks(snap: dict) -> list[Check]:
     return [Check("warmup", PASS, f"{len(report)}/{len(report)} warmed")]
 
 
+def _stamp_issue(section: dict, snap: dict, label: str):
+    """Stale/future/naive stamp or foreign day in one section
+    (risk8c): a risk read from 2020, tomorrow, or an unknown
+    timezone dressed as current read PASS.  Returns a detail
+    string or None.  Absent stamps prove nothing either way
+    (the real builder's sections carry none)."""
+    now = _parse_stamp(snap.get("now_iso")) \
+        or datetime.now(timezone.utc)
+    for key in ("as_of", "updated_at", "snapshot_ts", "ts",
+                "timestamp", "read_at", "checked_at"):
+        if section.get(key) is None:
+            continue
+        raw = section.get(key)
+        stamp = _parse_stamp(raw)
+        if stamp is None:
+            return (f"{label} {key} unreadable — freshness "
+                    "unproven")
+        if type(raw) is str and not re.search(
+                r"(?:Z|z|[+-]\d{2}:?\d{2})$", raw.strip()):
+            return (f"{label} {key} timezone-naive — "
+                    "freshness unproven")
+        age = (now - stamp).total_seconds()
+        if age < -300:
+            return (f"{label} {key} is {-age / 3600:.1f}h in "
+                    "the future — clock skew, freshness "
+                    "unproven")
+        if age > 3600:
+            return (f"{label} {key} stale — {age / 3600:.1f}h "
+                    "old, halt state unproven")
+    for key in ("day", "trading_day", "risk_day"):
+        if section.get(key) is None:
+            continue
+        from .market_hours import trading_day as _tday
+        current = _tday(now)
+        if current is None or section.get(key) \
+                != current.isoformat():
+            return (f"{label} {key}={section.get(key)!r} is "
+                    "not the current trading day — state "
+                    "from another day, halt state unproven")
+    return None
+
+
 def _risk_checks(snap: dict) -> list[Check]:
     """Stale halt latch class: engine up, halt latched from a
     previous day/session, silently taking nothing."""
@@ -532,8 +609,14 @@ def _risk_checks(snap: dict) -> list[Check]:
     halted = _flag(risk.get("halted"))
     if halted is True:
         reason = risk.get("halt_reason")
-        detail = (f"HALT LATCHED: "
-                  f"{reason if type(reason) is str and reason else '?'} "
+        # Markup is data, never a forged verdict/link
+        # (risk8c: "[🟢 PREFLIGHT PASSED](url) <b>ok</b>"
+        # rode the halt line verbatim).
+        reason = (reason.replace("[", "(").replace("]", ")")
+                  .replace("<", "‹").replace(">", "›")
+                  .replace("`", "'")
+                  if type(reason) is str and reason else "?")
+        detail = (f"HALT LATCHED: {reason} "
                   "— engine takes nothing until cleared")
         # Numbers, not just the verdict (halt lane 2026-12-14:
         # equity 56.14 vs day start 30.92 read as a plain latch).
@@ -544,9 +627,9 @@ def _risk_checks(snap: dict) -> list[Check]:
         if start and start > 0 and equity is not None:
             dd = (start - equity) / start
             detail += (f" — equity {equity:.2f}, day start "
-                       f"{start:.2f}, current drawdown {dd:.1%}")
+                       f"{start:.2f}, current drawdown {dd:.2%}")
             if peak is not None:
-                detail += f", peak drawdown {peak:.1%}"
+                detail += f", peak drawdown {peak:.2%}"
             causes = _materialize(risk.get("halt_causes"))
             if causes is not None and "drawdown" in causes and limit:
                 detail += (f"; clears automatically when "
@@ -564,6 +647,36 @@ def _risk_checks(snap: dict) -> list[Check]:
                       "halt evidence beside not-halted: "
                       f"{', '.join(_contra)} — guard state "
                       "inconsistent, halt state unproven")]
+    _fresh = _stamp_issue(risk, snap, "risk")
+    if _fresh:
+        return [Check("risk halt", WARN, _fresh)]
+    # Foreign account identity (risk8c): risk state carrying
+    # another login/account than the account read is another
+    # account's halt truth rendered current.
+    _acct0 = _section(snap, "account") or {}
+    for _key in ("login", "account_id", "account_login"):
+        if risk.get(_key) is None:
+            continue
+        _risk_id = _exact_int(risk.get(_key))
+        if _risk_id is None and type(risk.get(_key)) is str \
+                and risk.get(_key).strip().isdigit():
+            _risk_id = int(risk.get(_key).strip())
+        _acct_id = None
+        for _akey in ("login", "account_id", "account_login"):
+            _acct_id = _exact_int(_acct0.get(_akey))
+            if _acct_id is None and type(
+                    _acct0.get(_akey)) is str \
+                    and _acct0.get(_akey).strip().isdigit():
+                _acct_id = int(_acct0.get(_akey).strip())
+            if _acct_id is not None:
+                break
+        if _risk_id is None or _acct_id is None \
+                or _risk_id != _acct_id:
+            return [Check(
+                "risk halt", WARN,
+                f"risk {_key}={risk.get(_key)!r} does not "
+                f"match account login {_acct_id!r} — halt "
+                "state may be another account's, unproven")]
     # Current drawdown past the limit with no halt latched is
     # the streak-at-cap inconsistency in equity form: the guard
     # should have latched and did not (config4b: day start 100,
@@ -614,21 +727,48 @@ def _risk_checks(snap: dict) -> list[Check]:
                       f"max_drawdown_pct {_limit:.1%} outside the "
                       "sane 1%-50% band — drawdown guard "
                       "effectively disabled/corrupt")]
-    if _start and _start > 0 and _equity is not None and _limit:
-        _dd = (_start - _equity) / _start
+    # The guard judges equity when known, else the balance
+    # leg (risk8c: equity absent + realised balance 20% under
+    # the anchor read PASS because only equity was judged).
+    _bal0 = _finite(risk.get("balance"))
+    _current = _equity if _equity is not None else _bal0
+    _leg = "equity" if _equity is not None else "balance"
+    _dd = None
+    if _equity is not None and _bal0 is not None \
+            and _bal0 > 0 and _equity > 20.0 * _bal0:
+        # Unit-inflated equity is an unknown read to the
+        # guard (>20x balance); here it fabricated a deeply
+        # negative drawdown PASS (risk8c).
+        return [Check("risk halt", WARN,
+                      f"risk equity {_equity:.2f} is over 20x "
+                      f"balance {_bal0:.2f} — inflated read, "
+                      "halt proximity unproven")]
+    if _start and _start > 0 and _current is not None \
+            and _current > 0 and max(_start, _current) \
+            / min(_start, _current) > 20.0:
+        # Denormal/bogus anchor or inflated recovery read:
+        # the drawdown arithmetic is fiction (risk8c).
+        return [Check("risk halt", WARN,
+                      f"day start {_start:.2f} vs {_leg} "
+                      f"{_current:.2f} differ by over 20x — "
+                      "anchor/read corrupt, halt proximity "
+                      "unproven")]
+    if _start and _start > 0 and _current is not None and _limit:
+        _dd = (_start - _current) / _start
         if _dd >= _limit:
             return [Check(
                 "risk halt", FAIL,
-                f"drawdown {_dd:.1%} at/over "
-                f"the {_limit:.0%} limit but no halt latched — "
-                "guard state inconsistent")]
+                f"drawdown {_dd:.2%} ({_leg} "
+                f"{_current:.2f} vs day start {_start:.2f}) "
+                f"at/over the {_limit:.0%} limit but no halt "
+                "latched — guard state inconsistent")]
         if _peak is not None and _peak < _dd - 1e-9:
             # Peak is the day's maximum drawdown; below the
             # current drawdown the state is fabricated (c5b).
             return [Check(
                 "risk halt", FAIL,
-                f"peak drawdown {_peak:.1%} below current "
-                f"drawdown {_dd:.1%} — guard state inconsistent")]
+                f"peak drawdown {_peak:.2%} below current "
+                f"drawdown {_dd:.2%} — guard state inconsistent")]
         if _peak is not None and _peak >= _limit \
                 and _dd >= max(0.0, _limit - 0.05):
             # The latch fires at the limit and clears only
@@ -637,10 +777,20 @@ def _risk_checks(snap: dict) -> list[Check]:
             # is a latch that should be holding (c5b).
             return [Check(
                 "risk halt", FAIL,
-                f"peak drawdown {_peak:.1%} past the "
-                f"{_limit:.0%} limit, current {_dd:.1%} still "
+                f"peak drawdown {_peak:.2%} past the "
+                f"{_limit:.0%} limit, current {_dd:.2%} still "
                 "above the clear line, but no halt latched — "
                 "guard state inconsistent")]
+        if _dd >= _limit - 0.01:
+            # Within a point of the sole halt (risk8c:
+            # 14.96% displayed as 15.0% beside a green PASS
+            # with no proximity named at all).
+            return [Check(
+                "risk halt", WARN,
+                f"drawdown {_dd:.2%} within 1 point of the "
+                f"{_limit:.0%} limit ({_leg} "
+                f"{_current:.2f} vs day start {_start:.2f}) "
+                "— one adverse move latches the halt")]
     if _peak is not None and _peak > 1.0:
         # Peak past 100% means equity went deeply negative and
         # recovered — a fabricated/corrupt guard read (c5b2:
@@ -728,8 +878,11 @@ def _risk_checks(snap: dict) -> list[Check]:
         return [Check("risk halt", WARN,
                       f"consecutive losses {streak}/{cap} — one more "
                       "loss latches the halt")]
+    _dd_txt = (f", drawdown {_dd:.2%} of the "
+               f"{_limit:.0%} limit"
+               if _dd is not None and _limit else "")
     return [Check("risk halt", PASS,
-                  f"not halted, loss streak {streak}")]
+                  f"not halted, loss streak {streak}{_dd_txt}")]
 
 
 def _mirror_checks(snap: dict) -> list[Check]:
@@ -758,14 +911,32 @@ def _mirror_checks(snap: dict) -> list[Check]:
     # identity, or an alert recipient that IS the owner, read
     # PASS — owner-only surfaces then mirror to the wrong role.
     _owner_ids = set()
-    for _k, _v in snap.items():
-        if isinstance(_k, str) and _key_canon(str.__str__(_k)) \
-                in ("ownerchatid", "ownerid", "ownertelegramid",
-                    "telegramownerid"):
+    # Nested sections and float/Decimal dress too (risk8c:
+    # owner_chat_id=8858363750.0, or nested under account/
+    # risk, read PASS beside the mirror recipient).
+    _sections = [snap] + [
+        snap.get(_name) for _name in ("account", "risk",
+                                      "config", "telegram")]
+    for _section_map in _sections:
+        if type(_section_map) is not dict:
+            continue
+        for _k, _v in _section_map.items():
+            if not isinstance(_k, str) or _key_canon(
+                    str.__str__(_k)) not in (
+                    "ownerchatid", "ownerid",
+                    "ownertelegramid", "telegramownerid"):
+                continue
             if type(_v) is int:
                 _owner_ids.add(str(_v))
+            elif type(_v) is float and math.isfinite(_v) \
+                    and _v.is_integer():
+                _owner_ids.add(str(int(_v)))
             elif type(_v) is str:
                 _digits = re.sub(r"\D", "", _v)
+                if _digits:
+                    _owner_ids.add(str(int(_digits)))
+            elif type(_v).__name__ == "Decimal":
+                _digits = re.sub(r"\D", "", str(_v))
                 if _digits:
                     _owner_ids.add(str(int(_digits)))
     recipients = _str_list(snap.get("alert_recipients"))
@@ -1115,6 +1286,9 @@ def _account_checks(snap: dict) -> list[Check]:
     mode = _exact_int(acct.get("trade_mode"))
     equity = _finite(acct.get("equity"))
     out = []
+    _fresh = _stamp_issue(acct, snap, "account")
+    if _fresh:
+        out.append(Check("account", WARN, _fresh))
     if mode == 2:
         out.append(Check("account", WARN,
                          "LIVE account (trade_mode=2), not demo"))
@@ -1498,7 +1672,13 @@ def render_preflight(checks, *, code_version: str = "") -> str:
                     and type(detail) is str
                 _detail_canon = re.sub(
                     r"\b(?:not|no|never)\s+(?:halted|halt|blocked|"
-                    r"paused|degraded)\b|"
+                    r"paused|degraded|unknown|unproven|corrupt|"
+                    r"stale|missing|disabled|denied|frozen|"
+                    r"locked|suspended|warnings?|errors?|"
+                    r"failures?|unreadable|disconnected|"
+                    r"offline|empty)\b|"
+                    r"\b0\s+(?:warn\w*|fail\w*|error\w*|unknown|"
+                    r"missing)\b|"
                     r"\bhalt\s+cleared\b|"
                     r"\bno\s+halt\b", " ",
                     _canon(detail) if type(detail) is str else "")
@@ -1510,6 +1690,9 @@ def render_preflight(checks, *, code_version: str = "") -> str:
                 _squashed = _spaced.replace(" ", "")
                 _name_squashed = re.sub(
                     r"[^a-z0-9]", "", _canon(_name))
+                # Unknown/corrupt/stale beside PASS is the
+                # same contradiction (risk8c: every one of
+                # these details rendered a green headline).
                 _detail_halt = bool(re.search(
                     r"\bhalt\w*\b|\bblocked\b|\bdegraded\b|"
                     r"\bkill switch\b|\bnot ready\b|"
@@ -1518,17 +1701,34 @@ def render_preflight(checks, *, code_version: str = "") -> str:
                     r"\brisk denied\b|\bentries stopped\b|"
                     r"\btakes nothing\b|"
                     r"\bguard state inconsistent\b|"
-                    r"\bpreflight failed\b", _spaced)) or any(
+                    r"\bpreflight failed\b|"
+                    r"\bunknown\b|\bunproven\b|\bcorrupt\w*\b|"
+                    r"\bstale\b|\bdisconnected\b|\boffline\b|"
+                    r"\berrors?\b|\bfailed\b|\bfailures?\b|"
+                    r"\bmissing\b|\bdisabled\b|\bdenied\b|"
+                    r"\bunreadable\b|\bassumed\b|\bempty\b|"
+                    r"\bfrozen\b|\blocked\b|\bsuspended\b|"
+                    r"\btripped\b|\bwarnings?\b|\bstopped\b|"
+                    r"\bnot verified\b|\bno data\b|"
+                    r"\bclearance required\b|"
+                    r"\breview required\b|"
+                    r"\bcircuit breaker\b", _spaced)) or any(
                     w in _squashed for w in (
                         "halt", "needsreview", "manualreview",
                         "manualclearance", "killswitch",
-                        "notready")) or (
-                    type(detail) is str and "⛔" in detail)
+                        "notready", "unknown", "unproven",
+                        "corrupt", "disconnected",
+                        "clearancerequired",
+                        "reviewrequired")) or (
+                    type(detail) is str and any(
+                        mark in detail for mark in
+                        ("⛔", "⚠", "🔴", "🟡")))
                 _name_halt = _name_squashed not in (
                     "riskhalt", "preflight") and any(
                     w in _name_squashed for w in (
                         "halt", "needsreview", "manualreview",
-                        "killswitch"))
+                        "killswitch", "unknown", "corrupt",
+                        "stale", "disabled", "frozen"))
                 if status == PASS and type(status) is str \
                         and _readable and (_detail_halt
                                            or _name_halt):

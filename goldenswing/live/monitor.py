@@ -1067,6 +1067,16 @@ class RecoveryState:
                 "halt_timestamps", "probation_start_trades",
                 "is_probation", "probation_snapshot")):
             raise ValueError("recovery state corrupt")
+        # Exact shape (risk8c): foreign keys beside a
+        # nominal read — halt_reason, halt_causes, login,
+        # an invented field — loaded at full risk.  A
+        # newer build's state read by older code fails
+        # closed to HALT, never nominal.
+        if set(d) - {"status", "consecutive_clean",
+                     "halt_since", "halt_timestamps",
+                     "probation_start_trades", "is_probation",
+                     "probation_snapshot"}:
+            raise ValueError("recovery state foreign keys")
         # Contradiction keys beside a nominal read (risk7c:
         # needs_review/halted/paused/state="halt" in
         # recovery.json loaded NOMINAL at full risk).
@@ -1200,6 +1210,30 @@ class RecoveryController:
                     and _parse_stamp(t) <= _now + timedelta(days=1)
                     for t in st.halt_timestamps)) and (
             type(getattr(st, "probation_snapshot", None)) is dict)
+        # Recent halt stamp beside a non-HALT state (risk8c):
+        # the file loader already refuses NOMINAL beside a
+        # halt from yesterday; a mutated in-memory state
+        # evaluated straight back to full risk.  Probation
+        # legitimately carries a stamp >= 7d old.
+        _all_stamps = []
+        if type(st) is RecoveryState:
+            if st.halt_since is not None:
+                _all_stamps.append(_parse_stamp(st.halt_since))
+            if type(getattr(st, "halt_timestamps", None)) \
+                    is list:
+                _all_stamps += [_parse_stamp(t) for t in
+                                st.halt_timestamps]
+        _recent_halt = (
+            type(st) is RecoveryState
+            and st.status != Status.HALT
+            and any(t is not None and _now - t
+                    < timedelta(days=self.PROBATION_MIN_DAYS)
+                    for t in _all_stamps))
+        _snap = getattr(st, "probation_snapshot", None)
+        _snapshot_ok = type(_snap) is dict and all(
+            _finite(_snap.get(_k)) is not None
+            for _k in ("trades", "wins", "total_r")
+            if _k in _snap)
         if type(st) is not RecoveryState \
                 or st.status not in tuple(Status) \
                 or _exact_int(st.consecutive_clean) is None \
@@ -1209,7 +1243,8 @@ class RecoveryController:
                 or type(st.is_probation) is not bool \
                 or (st.is_probation
                     and st.status != Status.DEGRADED) \
-                or not _stamps_ok:
+                or not _stamps_ok or _recent_halt \
+                or not _snapshot_ok:
             # Mutated/corrupt in-memory state must not ride
             # into NOMINAL (risk6c; risk7c: a future/junk halt
             # stamp beside NOMINAL evaluated full-risk).
@@ -1364,6 +1399,19 @@ class RecoveryController:
         rs = live.recent_rs[-(live.trades - st.probation_start_trades):] \
             if live.trades > st.probation_start_trades else []
         rs = rs[-20:]  # sliding: most recent 20
+        # Slice vs lifetime counters (risk8c): 20 winning
+        # recent_rs beside wins=0/total_r=-20 graduated to
+        # full risk — the slice is a subset of the lifetime
+        # book and cannot out-win it.
+        _slice_wins = sum(1 for r in rs if r > 0)
+        _slice_losses = sum(1 for r in rs if r <= 0)
+        if _slice_wins > live.wins or _slice_losses > \
+                live.trades - live.wins:
+            return self._enter_halt(
+                "probation evidence corrupt: recent slice "
+                f"{_slice_wins}W/{_slice_losses}L contradicts "
+                f"lifetime {live.wins}W/"
+                f"{live.trades - live.wins}L")
         n = len(rs)
         if n < self.PROBATION_MIN_TRADES:
             return st.status, (f"probation: {n}/{self.PROBATION_MIN_TRADES} "
@@ -1427,7 +1475,19 @@ class RecoveryController:
             # No state file at all: could be first run OR lost state.
             # Distinguish by journal: empty journal = first run (NOMINAL);
             # non-empty journal with no state = lost state (HALT).
-            if live.trades == 0:
+            # Non-empty means ANY journaled bytes (risk8c: a
+            # corrupt line, a fill-only journal, or a trade
+            # with junk R all projected to trades=0 and read
+            # "first run" at full risk).
+            _journal_nonempty = False
+            try:
+                with open(journal_path, "rb") as _jf:
+                    _journal_nonempty = bool(
+                        _jf.read(65536).strip())
+            except OSError:
+                _journal_nonempty = os.path.exists(
+                    journal_path)
+            if live.trades == 0 and not _journal_nonempty:
                 # Persist the first-run state: otherwise a crash after the
                 # very first trade (but before any later save) would be
                 # misread as "lost state" and HALT spuriously.
@@ -1438,7 +1498,9 @@ class RecoveryController:
             st.halt_timestamps.append(st.halt_since)
             self._save()
             return Status.HALT, ("HALT: state file missing with "
-                                 f"{live.trades} journaled trades — manual review required")
+                                 f"{live.trades} journaled trades "
+                                 "and a non-empty journal — "
+                                 "manual review required")
 
         # State exists: validate coordinates against the journal.
         if _exact_int(st.probation_start_trades) is None \
@@ -1460,7 +1522,12 @@ class RecoveryController:
         """Human override: clear HALT/DEGRADED back to NOMINAL."""
         self.state = RecoveryState()  # full reset
         self._save()
-        return Status.NOMINAL, f"manual clearance: {note}"
+        # One line, markup-neutral: the note is data, never
+        # a forged verdict line in the reply.
+        clean = " ".join(str(note).split())[:200].replace(
+            "[", "(").replace("]", ")").replace(
+            "<", "‹").replace(">", "›").replace("`", "'")
+        return Status.NOMINAL, f"manual clearance: {clean}"
 
     def risk_multiplier(self) -> float:
         """Tier 4 reads this: 1.0 nominal, 0.5 degraded/probation, 0.0 halt.
