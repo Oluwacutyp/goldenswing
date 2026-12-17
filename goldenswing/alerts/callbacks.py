@@ -177,8 +177,16 @@ def _bad_alert_id(alert_id) -> bool:
     printable (no space) refuses.  Judged on stored text: a
     subclass __iter__ once hid the whitespace it carried."""
     text = _exact_text(alert_id)
+    # Charset (tg8a): colon/slash/dotdot/question ids forged a
+    # second identity in the callback grammar, journals and
+    # any path/URL a handler builds from the id.  Minted ids
+    # are alnum with -/_/. separators, never leading punctuation
+    # and never a dot run.
     return text is None or not text or len(text) > 64 \
-        or any(not 33 <= ord(c) <= 126 for c in text)
+        or not text[0].isascii() or not text[0].isalnum() \
+        or ".." in text \
+        or any(not (c.isascii() and (c.isalnum() or c in "-_."))
+               for c in text)
 
 
 def _exact_action(value) -> AlertAction | None:
@@ -394,10 +402,20 @@ class CallbackRegistry:
         claims, lock = store
         key = (alert_id, action.value)
         with lock:
+            if len(claims) > _MAX_CLAIMS * 4:
+                # Mutated/huge claim store (tg8a): refuse, never
+                # scan a degenerate store on every tap.
+                return (f"⛔ {action.value} refused — "
+                        "duplicate-tap claim unreadable; "
+                        "nothing acted.")
             for old_key, state in list(claims.items()):
                 if type(old_key) is not tuple or len(old_key) != 2 \
                         or type(old_key[0]) is not str \
-                        or type(old_key[1]) is not str:
+                        or type(old_key[1]) is not str \
+                        or state not in ("inflight", "done"):
+                    # Junk claim state (tg8a): an unknown state
+                    # for another action read as neither inflight
+                    # nor done and let a second action act.
                     # Mutated claim state (tg7a): refuse, never
                     # reset/overwrite a claim we cannot read.
                     return (f"⛔ {action.value} refused — "
@@ -530,10 +548,20 @@ class CallbackRegistry:
         # clears may still trade, so the registry claim
         # releases too.  "outcome unknown" (the order may
         # have filled) and every other reply keep the claim.
+        # Own label only, folded unknown (tg8a): another
+        # action's refusal, or a respelled outcome-unknown
+        # (OUTCOME UNKNOWN / outcome_unknown / zero-width),
+        # re-armed an Execute whose order may have filled.
+        folded = ""
+        if exact_reply is not None:
+            folded = _INVISIBLE_RE.sub(
+                "", exact_reply[:512]).lower()
+            folded = re.sub(r"[^a-z]+", "", folded)
         refused = exact_reply is not None \
-            and exact_reply.startswith("⛔") \
+            and exact_reply.startswith(
+                f"⛔ {action.value.upper()} ") \
             and " refused" in exact_reply[:96] \
-            and "outcome unknown" not in exact_reply
+            and "outcomeunknown" not in folded
         self._finish_claim(action, alert_id, keep=not refused)
         if exact_reply is None or not _clean_reply_text(
                 _redact_text(exact_reply[:4096]), 1000).strip():

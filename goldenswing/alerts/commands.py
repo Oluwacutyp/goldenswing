@@ -272,13 +272,22 @@ def command(name: str, description: str):
     instead of silently shadowing a live handler."""
     normalized = _normalize_command_name(name)
     if normalized is None:
+        # Type name only for non-text (tg8a): str() of an evil
+        # name raised out of the refusal / echoed unbounded.
+        shown = _exact_text(name)
         raise ValueError(
-            f"unreachable command name: {str(name)[:64]!r} "
-            f"(want /[a-z0-9_]{{1,32}})")
-    if not isinstance(description, str) or not description.strip():
+            "unreachable command name: "
+            f"{shown[:64]!r}" if shown is not None else
+            f"unreachable command name: {type(name).__name__} "
+            "(want /[a-z0-9_]{1,32})")
+    exact_desc = _exact_text(description)
+    if exact_desc is None or len(exact_desc) > 4096 \
+            or not exact_desc.strip():
+        # Bounded (tg8a): a huge description was strip/clean
+        # copied whole to keep 200 chars for /help.
         raise ValueError(
             f"command {normalized} needs a description for /help")
-    desc = _clean_text(_exact_text(description)).strip()[:200]
+    desc = _clean_text(exact_desc).strip()[:200]
 
     def deco(fn: Callable) -> Callable:
         if not callable(fn):
@@ -342,10 +351,14 @@ def _clean_reply_markup(markup) -> dict | None:
                 if type(btn) is not dict:
                     continue
                 text = _exact_text(btn.get("text"))
-                if text is None or not text.strip():
+                if text is None:
                     continue
-                clean_btn = {"text": _redact_text(
-                    _bounded_clean(text, 64))}
+                # Bounded clean first (tg8a): strip() on a huge
+                # button text copied it whole pre-check.
+                cleaned = _redact_text(_bounded_clean(text, 64))
+                if not cleaned.strip():
+                    continue
+                clean_btn = {"text": cleaned}
                 style = _exact_text(btn.get("style"))
                 if style in ("danger", "primary", "success"):
                     clean_btn["style"] = style
@@ -381,8 +394,10 @@ def _clean_reply_markup(markup) -> dict | None:
                 continue
             text = _exact_text(btn.get("text"))
             data = _exact_text(btn.get("callback_data"))
-            if text is None or not text.strip() \
-                    or not data:
+            if text is None or not data:
+                continue
+            cleaned = _redact_text(_bounded_clean(text, 64))
+            if not cleaned.strip():
                 continue
             if len(data) > 64:
                 continue
@@ -394,8 +409,7 @@ def _clean_reply_markup(markup) -> dict | None:
             if _redact_text(data) != data \
                     or _clean_text(data) != data:
                 continue      # secret/control shape never rides
-            clean_btn = {"text": _redact_text(
-                             _bounded_clean(text, 64)),
+            clean_btn = {"text": cleaned,
                          "callback_data": data}
             style = _exact_text(btn.get("style"))
             if style in ("danger", "primary", "success"):
@@ -463,7 +477,7 @@ class CommandResult:
                 doc = str(doc)
             else:
                 doc = _exact_text(doc)
-            if doc is None or not doc.strip() or len(doc) > 4096 \
+            if doc is None or len(doc) > 4096 or not doc.strip() \
                     or "\x00" in doc \
                     or _clean_text(doc) != doc:
                 problems.append(
@@ -893,7 +907,11 @@ def _parse_recipient_ids(raw) -> list[str]:
     made this quadratic in the duplicate check)."""
     if isinstance(raw, str):
         text = str.__getitem__(raw, slice(None))
-    elif isinstance(raw, int) and not isinstance(raw, bool):
+    elif isinstance(raw, int) and not isinstance(raw, bool) \
+            and int.bit_length(raw) <= 64:
+        # Bounded (tg8a): a huge int from a junk environ seam
+        # crashed str() on the int-max-str-digits guard in the
+        # /start welcome branch.
         text = str(int.__int__(raw))
     else:
         return []
@@ -1051,11 +1069,26 @@ def _authority_snapshot(container):
     sender_id, _stype = _sub_snapshot(sender)
     chat_id, ctype = _sub_snapshot(chat)
     junk = sender_chat is not None
+    # Indirect authorship (tg8a): forwarded / auto-forwarded /
+    # channel-signed / via-inline-bot text was not typed by the
+    # sender in this chat — a forwarded /pause is not an order.
+    if any(key in container for key in (
+            "via_bot", "is_automatic_forward", "author_signature",
+            "forward_from", "forward_from_chat",
+            "forward_sender_name", "forward_origin",
+            "forward_date", "forward_signature")):
+        junk = True
     if sender is not None and not _shape_ok(
             sender, ("id", "is_bot", "type")):
         junk = True
     if type(sender) is dict and "is_bot" in sender \
             and sender.get("is_bot") is not False:
+        junk = True
+    # Swapped authority fields (tg8a): a User carries is_bot,
+    # never type; a Chat carries type, never is_bot.
+    if type(sender) is dict and "type" in sender:
+        junk = True
+    if type(chat) is dict and "is_bot" in chat:
         junk = True
     return junk, sender_id, chat_id, ctype
 
@@ -1150,6 +1183,11 @@ def is_owner_callback(update: dict, owner_chat_id: str | int | None,
     # button MESSAGE's from is the bot itself (is_bot=True on
     # every real tap), never judged.
     msg = query.get("message")
+    if "message" in query and "inline_message_id" in query:
+        # Two button homes (tg8a) is a shape Telegram never
+        # sends — two reads of where the button sat.  Neither
+        # keeps the settled explicit-owner shape (tg4b).
+        return False
     junk, from_id, _qchat, _qtype = _authority_snapshot(query)
     if junk:
         return False
@@ -1282,9 +1320,12 @@ class CommandRouter:
             for key in self.registry:
                 normalized = _normalize_command_name(key)
                 if normalized is None:
+                    shown = _exact_text(key)
                     raise ValueError(
-                        f"unreachable command name in registry: "
-                        f"{str(key)[:64]!r}")
+                        "unreachable command name in registry: "
+                        f"{shown[:64]!r}" if shown is not None else
+                        "unreachable command name in registry: "
+                        f"{type(key).__name__}")
                 if normalized in seen:
                     raise ValueError(
                         f"duplicate command in registry: {normalized}")
@@ -1304,7 +1345,10 @@ class CommandRouter:
         for key, value in (aliases or {}).items() \
                 if type(aliases) is dict else ():
             key, value = _exact_text(key), _exact_text(value)
-            if key is None or value is None:
+            if key is None or value is None \
+                    or len(key) > 256 or len(value) > 1024:
+                # Bounded (tg8a): menu aliases are short; a huge
+                # key/value was strip/split copied whole here.
                 continue
             alias_key = " ".join(key.strip().lower().split())
             target = value.strip()
@@ -1357,7 +1401,16 @@ class CommandRouter:
         aliases = dict.copy(_aliases) \
             if type(_aliases) is dict and len(_aliases) <= 4096 \
             else {}
-        registry = _snap("registry", {})
+        _registry = _snap("registry", {})
+        # Snapshot the registry itself (tg8a): it stayed live
+        # through the env/alias seams, so a seam swapping
+        # registry["/pause"] between parse and entry lookup ran
+        # a handler the owner never addressed.  Registrations
+        # before dispatch still land (per-dispatch snapshot);
+        # junk/huge registries resolve unknown as before.
+        registry = dict.copy(_registry) \
+            if type(_registry) is dict and len(_registry) <= 4096 \
+            else {}
         msg, edited = _msg_and_edited(update)
         # Authority scalars BEFORE any env/alias seam (tg7a
         # TOCTOU): the gate, welcome and routing judge this
@@ -1506,6 +1559,22 @@ class CommandRouter:
                 return CommandResult(
                     text=f"{name} failed: unreadable result "
                          f"({_safe_exc(exc)})"), reply_chat
+        _chat, _user, _src = effective_owner_gate(
+            owner_chat_id, owner_user_id)
+        if reply_chat != _user and (
+                result.document is not None
+                or result.photo is not None
+                or result.caption is not None
+                or result.reply_markup is not None):
+            # Public navigation in the asking chat (tg8a): the
+            # mirror sits in that group, so a /help handler's
+            # document/photo/buttons must not ride along —
+            # attachments and Execute buttons are owner-DM
+            # material whatever handler produced them.  Text
+            # still lands; a document-only reply names itself.
+            result = CommandResult(text=result.text or (
+                "⚠️ attachment withheld outside the owner's DM "
+                "— ask again in DM"))
         return result, reply_chat
 
     def _registry_entry(self, name: str, registry=None):
@@ -2544,7 +2613,10 @@ def _atomic_text_write(path: Path, text: str) -> Path:
 def _strict_json_loads(text: str):
     """json.loads that refuses NaN/Infinity literals and
     overflow-magnitude numbers (1e999 -> inf): non-finite state
-    is damage, never bundleable truth."""
+    is damage, never bundleable truth.  Duplicate keys refuse
+    too (tg8a): last-wins parsing let a second spelling of one
+    field (``{"halted": true, "halted": false}``, escape-
+    respelled included) overwrite the first read."""
     def _bad(constant):
         raise ValueError(f"non-finite JSON constant {constant}")
     def _float(s):
@@ -2552,7 +2624,15 @@ def _strict_json_loads(text: str):
         if not math.isfinite(v):
             raise ValueError(f"non-finite JSON number {s}")
         return v
-    return json.loads(text, parse_constant=_bad, parse_float=_float)
+    def _pairs(pairs):
+        out = {}
+        for key, value in pairs:
+            if key in out:
+                raise ValueError(f"duplicate JSON key {key[:64]!r}")
+            out[key] = value
+        return out
+    return json.loads(text, parse_constant=_bad, parse_float=_float,
+                      object_pairs_hook=_pairs)
 
 
 def _md(value, limit: int = 200) -> str:

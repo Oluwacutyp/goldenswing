@@ -67,6 +67,13 @@ _WINDOWS_RESERVED = (
     | {f"lpt{i}" for i in range(1, 10)})
 
 
+_NAME_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0442": "t", "\u043a": "k", "\u03b1": "a",
+    "\u03bf": "o", "1": "l", "0": "o"})
+
+
 def _validate_member_name(name, is_dir: bool = False) -> str:
     """A confined archive member name or a clean refusal: no
     traversal, absolute paths, backslashes, empty/dot components,
@@ -81,6 +88,15 @@ def _validate_member_name(name, is_dir: bool = False) -> str:
         raise ValueError("bundle member name is too long")
     if any(not ch.isprintable() for ch in name) or "\\" in name:
         raise ValueError(f"bundle member name {name!r} is not clean")
+    # Variation selectors / format invisibles are printable
+    # to Python but invisible in a listing (tg8c:
+    # "file.txt\ufe0f" is a second, hidden identity).
+    if any(unicodedata.category(ch) == "Cf"
+           or "\ufe00" <= ch <= "\ufe0f"
+           or "\U000e0100" <= ch <= "\U000e01ef"
+           or "\u180b" <= ch <= "\u180d"
+           or "\ufff0" <= ch <= "\ufff8" for ch in name):
+        raise ValueError(f"bundle member name {name!r} is not clean")
     # NFC-canonical only: a decomposed twin is a duplicate on
     # NFC filesystems, never a second member.
     if unicodedata.normalize("NFC", name) != name:
@@ -90,7 +106,8 @@ def _validate_member_name(name, is_dir: bool = False) -> str:
     # Reserved under every respelling (tg7c): case/NFKC/dir
     # forms of the contract manifest collide with it on
     # case-insensitive filesystems at extraction.
-    if unicodedata.normalize("NFKC", body).casefold() == \
+    if unicodedata.normalize("NFKC", body).casefold() \
+            .translate(_NAME_CONFUSABLES) == \
             BUNDLE_MANIFEST_NAME:
         raise ValueError(
             f"bundle member name {name!r} is reserved for the "
@@ -118,11 +135,29 @@ def _validate_member_name(name, is_dir: bool = False) -> str:
         if ":" in part or part != part.rstrip(". "):
             raise ValueError(
                 f"bundle member name {name!r} is not Windows-clean")
-        if part.split(".")[0].casefold() in _WINDOWS_RESERVED:
+        # "con .txt" / superscript "com\u00b9.txt" are the
+        # reserved device under respelling (tg8c).
+        _stem = unicodedata.normalize(
+            "NFKC", part.split(".")[0]).strip(" .").casefold()
+        if _stem in _WINDOWS_RESERVED:
             raise ValueError(
                 f"bundle member name {name!r} is a Windows "
                 "reserved name")
     return name
+
+
+_SECRET_TEXT_RE = re.compile(
+    r"(?i)\b(?:access[\s_-]?token|api[\s_-]?key|"
+    r"secret[\s_-]?key|private[\s_-]?key|token|secret|"
+    r"password|passwd|auth|credential)"
+    r"\s*(?:[:=]|\bis\b|\s)\s*\S+"
+    r"|\bBearer\s+\S+"
+    r"|\b\d{5,}:[A-Za-z0-9_-]{20,}\b"
+    r"|\b(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)"
+    r"[A-Za-z0-9_-]{8,}\b"
+    r"|\bAKIA[0-9A-Z]{16}\b|BEGIN [A-Z ]*PRIVATE KEY"
+    r"|(?:^|\s)(?:/(?:home|Users|root|tmp|etc|var|usr|opt)/"
+    r"|~/|[A-Za-z]:[\\/]|\\\\[^\\\s]+\\|file://)")
 
 
 def _validate_text(value, field: str) -> str:
@@ -133,6 +168,12 @@ def _validate_text(value, field: str) -> str:
         raise ValueError(f"bundle {field} exceeds {_MAX_TEXT_LEN} chars")
     if any(not ch.isprintable() for ch in value):
         raise ValueError(f"bundle {field} is not clean text")
+    # Manifest metadata crosses hosts (tg8c): a credential
+    # or filesystem path in created_by/kind is disclosure
+    # packed into every bundle, never a family label.
+    if _SECRET_TEXT_RE.search(value):
+        raise ValueError(
+            f"bundle {field} carries a path/credential")
     return value
 
 
@@ -230,7 +271,8 @@ def bundle_manifest(members, *, created_by: str, kind: str = "",
     created_by = _validate_text(created_by, "created_by")
     kind = exact_str(kind)
     if kind is None or len(kind) > _MAX_TEXT_LEN or any(
-            not ch.isprintable() for ch in kind):
+            not ch.isprintable() for ch in kind) \
+            or _SECRET_TEXT_RE.search(kind):
         raise TypeError("bundle kind is not clean text")
     if created_at is None:
         created = time.time()
@@ -248,16 +290,22 @@ def bundle_manifest(members, *, created_by: str, kind: str = "",
         try:
             member_list = []
             for member in members:
-                member_list.append(member)
+                # Snapshot AS YIELDED (tg8c): a generator
+                # mutating an already-yielded member before
+                # the validation phase rewrote the manifest.
+                member_list.append(
+                    exact_dict(member)
+                    if isinstance(member, dict) else member)
                 if len(member_list) > _MAX_MEMBERS:
                     break
-        except TypeError:
+        except Exception:  # noqa: BLE001 — torn members
             raise TypeError(
                 "bundle members is not an iterable of dicts") from None
     if len(member_list) > _MAX_MEMBERS:
         raise ValueError(f"bundle members exceed {_MAX_MEMBERS}")
     entries = []
     seen: set[str] = set()
+    long_names: set[str] = set()
     file_paths: set[str] = set()
     prefixes: set[str] = set()
     for member in member_list:
@@ -294,6 +342,26 @@ def bundle_manifest(members, *, created_by: str, kind: str = "",
             raise ValueError(
                 f"bundle member {entry['name']!r} prefixes another "
                 "member")
+        # Windows 8.3 short-name alias (tg8c):
+        # "longfilename.txt" beside "LONGFI~1.TXT" is one
+        # file at extraction on a short-name filesystem.
+        _alias_parts = []
+        for _part in key.split("/"):
+            _stem, _dot, _ext = _part.partition(".")
+            _clean = "".join(
+                ch for ch in _stem if ch.isalnum())
+            _alias_parts.append(
+                _clean[:6] + "~1"
+                + (_dot + _ext[:3] if _dot else "")
+                if len(_clean) > 6 else _part)
+        _alias = "/".join(_alias_parts)
+        if "~" in key and key in long_names:
+            raise ValueError(
+                f"duplicate bundle member {entry['name']!r}")
+        if _alias != key and _alias in seen:
+            raise ValueError(
+                f"duplicate bundle member {entry['name']!r}")
+        long_names.add(_alias)
         seen.add(key)
         prefixes.update(ancestors)
         if not entry["is_dir"]:

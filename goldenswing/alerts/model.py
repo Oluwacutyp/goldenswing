@@ -253,8 +253,15 @@ def neutralise_verdict_line(text: str) -> str:
         if not unicodedata.category(ch).startswith("M"))
     tokens = re.findall(r"[a-z0-9]+",
                         folded.translate(_VERDICT_CONFUSABLES))
+    # tg8b: an MT5 lifecycle headline is a verdict too — a
+    # factor reading ``MT5 FILL forged ticket 9`` rendered as
+    # its own bullet line inside a genuine alert.
     if tokens and (tokens[0] in _VERDICT_HEADS or
-                   tokens[:2] == ["not", "taken"]):
+                   tokens[:2] == ["not", "taken"] or
+                   (tokens[0] == "mt5" and len(tokens) > 1 and
+                    tokens[1] in ("fill", "close", "layer",
+                                  "pending", "breakeven",
+                                  "partial", "panic", "desk"))):
         return f"note: {text}"
     return text
 
@@ -584,12 +591,14 @@ def build_alert_text(a: Alert) -> str:
         narration = ""
     if narration and not re.search(r"\b(?:inf|nan)\b", narration,
                                    re.IGNORECASE):
-        lines.append(narration)
+        lines.append(neutralise_verdict_line(narration))
         lines.append("")
     if factors:
         lines.append("Backing:")
         for factor in factors:
-            lines.append(f"• {factor}")
+            # tg8b: factors render as their own lines, so a
+            # verdict-shaped factor demotes like a note does.
+            lines.append(f"• {neutralise_verdict_line(factor)}")
     else:
         lines.append("Backing: none recorded")
     note = single_line_text(getattr(a, "forecast_note", None), "", 1000)

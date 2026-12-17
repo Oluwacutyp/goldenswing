@@ -171,8 +171,13 @@ def _build_payloads(alert, safe_id: str, safe_channel: str):
             exact_stamp.isoformat(), "", 200) or None
     elif callable(getattr(timestamp, "isoformat", None)):
         try:
-            stamp = single_line_text(timestamp.isoformat(), "", 200) \
-                or None
+            # tg8b: slice before scanning — an evil isoformat
+            # returning megabytes was cleaned whole for a
+            # 200-char stamp.
+            _iso = exact_str(timestamp.isoformat())
+            stamp = single_line_text(
+                _iso[:2000] if _iso is not None else None,
+                "", 200) or None
         except Exception:  # noqa: BLE001 — junk stamp is unknown
             stamp = None
     else:
@@ -240,7 +245,10 @@ def write_alert(outbox_dir: str | Path, alert: Alert,
         raise ValueError(f"outbox dir {outbox_dir!r} is not a usable path")
     safe_id = safe_filename_component(
         _safe(alert, "alert_id", None), "alert", 100)
-    safe_channel = safe_filename_component(channel, "channel", 32)
+    # tg8b: channel case is spelling, not a second claim —
+    # ``TELEGRAM`` replayed the same alert as a duplicate file.
+    safe_channel = safe_filename_component(
+        channel, "channel", 32).lower()
     payloads = _build_payloads(alert, safe_id, safe_channel)
     # Preflight + write are one critical section: concurrent
     # same-id writes cannot both pass preflight on an empty slot
@@ -260,10 +268,17 @@ def _write_alert_locked(out, safe_id, safe_channel, payloads):
     meta, meta_bytes, txt_bytes, chart, text = payloads
     # tg7b: a symlinked outbox dir redirects every write to
     # wherever it points — refused, like symlink targets.
-    if out.is_symlink():
-        raise ValueError(
-            f"outbox dir {out} is a symlink; refusing to "
-            "follow it")
+    # tg8b: a symlinked PARENT component redirects the same
+    # way (``link/sub`` wrote into the link target's sub).
+    _ancestor = out
+    while True:
+        if _ancestor.is_symlink():
+            raise ValueError(
+                f"outbox dir {out} traverses a symlink; "
+                "refusing to follow it")
+        if _ancestor.parent == _ancestor:
+            break
+        _ancestor = _ancestor.parent
     existed = out.exists()
     try:
         out.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -379,9 +394,21 @@ def _write_alert_locked(out, safe_id, safe_channel, payloads):
                 meta_path, _MAX_META_BYTES)
             if len(existing_meta) > _MAX_META_BYTES:
                 existing_meta = b"corrupt"
+            def _no_dupes(pairs):
+                # tg8b: duplicate keys are a second, contradictory
+                # read of the meta — corrupt, replaced clean,
+                # never last-wins "current".
+                out = {}
+                for key, value in pairs:
+                    if key in out:
+                        raise ValueError("duplicate key")
+                    out[key] = value
+                return out
+
             try:
                 parsed = json.loads(
                     existing_meta.decode("utf-8"),
+                    object_pairs_hook=_no_dupes,
                     parse_constant=lambda c: (_ for _ in ()).throw(
                         ValueError(c)))
             except (ValueError, UnicodeDecodeError, RecursionError):

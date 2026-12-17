@@ -204,8 +204,11 @@ def _redact(text, token=None) -> str:
     if exact_token:
         out = out.replace(exact_token, "<redacted>")
     if exact_token and len(exact_token) >= 8:
-        sep = (r"[\s\u00ad\u034f\u061c\u180e\u200b-\u200f"
-               r"\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff]{0,3}")
+        # tg8b: punctuation threading (``1.2.3.…:S.E.C…``) is
+        # the token to a reader too, not only format chars.
+        sep = (r"[\s.\-_/\\|·•\u00ad\u034f\u061c\u180e"
+               r"\u200b-\u200f\u202a-\u202e\u2060-\u2064"
+               r"\u2066-\u206f\ufeff]{0,3}")
         pattern = sep.join(re.escape(ch) for ch in exact_token)
         out = re.sub(pattern, "<redacted>", out)
         # Fully percent-encoded respelling (tg7b): every char
@@ -236,39 +239,120 @@ _FORMAT_CHARS_RE = re.compile(
     r"\u2060-\u2064\u2066-\u206f\ufeff]+")
 
 
+def _secret_variants(secret: str) -> tuple:
+    """Encoded spellings of the token (tg8b): base64 std/
+    urlsafe padded+unpadded, hex either case, fully percent-
+    or entity-encoded, and reversed — each is the bearer
+    secret to any reader who copies it out."""
+    raw = secret.encode("utf-8", "replace")
+    variants = {secret, secret[::-1], raw.hex(),
+                raw.hex().upper(),
+                "".join(f"%{ord(ch):02X}" for ch in secret),
+                "".join(f"%{ord(ch):02x}" for ch in secret),
+                "".join(f"&#{ord(ch)};" for ch in secret),
+                "".join(f"&#x{ord(ch):x};" for ch in secret)}
+    for blob in (base64.b64encode(raw),
+                 base64.urlsafe_b64encode(raw),
+                 base64.b32encode(raw), base64.b85encode(raw),
+                 base64.a85encode(raw)):
+        text = blob.decode("ascii")
+        variants.add(text)
+        variants.add(text.rstrip("="))
+    variants.add(secret.translate(str.maketrans(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+        "NOPQRSTUVWXYZABCDEFGHIJKLMnopqrstuvwxyzabcdefghijklm")))
+    return tuple(v for v in variants if len(v) >= 4)
+
+
+def _fold_secret_text(text: str) -> str:
+    """Text as a secret-reader sees it: NFKD (fullwidth token
+    spellings fold to ASCII), combining marks dropped,
+    confusables folded, casefolded."""
+    folded = unicodedata.normalize("NFKD", text)
+    folded = "".join(
+        ch for ch in folded
+        if not unicodedata.category(ch).startswith("M"))
+    return folded.casefold().translate(_CONFUSABLES)
+
+
 def _contains_secret(text, token) -> bool:
     """The bearer token rides inside this content, however
     respelled (zero-width/bidi threading, whitespace splitting,
     percent- or entity-encoding) — tg7b: a signal text/caption
     carrying the token once mirrored the secret itself to the
     recipient.  Scans the whole bounded content, never a
-    truncated prefix."""
+    truncated prefix.  tg8b: encoded forms (base64/hex/
+    reversed/fullwidth) and punctuation/HTML-tag threading
+    (``1.2.3.…``, ``123<b>456:…``) mirrored the secret too —
+    the alnum-compact fold catches threading, the variant
+    list catches encodings."""
     exact = _exact_text(text)
     secret = _exact_text(token)
     if exact is None or secret is None or len(secret) < 4:
         return False
-    if secret in exact:
+    if len(exact) > 1_000_000:
+        return True     # unscannable content: fail closed
+    variants = _secret_variants(secret)
+    if any(v in exact for v in variants):
         return True
     compact = _FORMAT_CHARS_RE.sub("", exact)
-    if secret in compact:
+    if any(v in compact for v in variants):
         return True
-    try:
-        if secret in urllib.parse.unquote(compact):
+    # Decoding layers: percent (twice — double-encoded) and
+    # HTML entities, then the same variant check.
+    decoded = compact
+    for _ in range(2):
+        try:
+            decoded = urllib.parse.unquote(decoded)
+        except Exception:  # noqa: BLE001 — junk encoding
+            break
+        if any(v in decoded for v in variants):
             return True
-    except Exception:  # noqa: BLE001 — junk encoding, keep going
-        pass
     try:
-        return secret in _html.unescape(compact)
+        if any(v in _html.unescape(compact) for v in variants):
+            return True
     except Exception:  # noqa: BLE001
-        return False
+        pass
+    # Folded + alnum-compact: fullwidth/homoglyph spellings
+    # and any separator threading collapse to the token's
+    # alnum skeleton.
+    folded = _fold_secret_text(exact)
+    if secret.casefold() in folded:
+        return True
+    # HTML tags threaded through the token render away.
+    folded = re.sub(r"<[^>]{0,64}>", "", folded)
+    skeleton = re.sub(r"[^a-z0-9]", "", folded)
+    secret_skeleton = re.sub(
+        r"[^a-z0-9]", "", secret.casefold())
+    if secret_skeleton and secret_skeleton in skeleton:
+        return True
+    return any(
+        (v_skel := re.sub(r"[^a-z0-9]", "", v.casefold()))
+        and len(v_skel) >= 8 and v_skel in skeleton
+        for v in variants)
+
+
+_NON_ALNUM_BYTES = bytes(
+    b for b in range(256)
+    if not (48 <= b <= 57 or 65 <= b <= 90 or 97 <= b <= 122))
 
 
 def _bytes_contain_secret(content, token) -> bool:
+    """tg8b: document/photo bytes carrying an encoded or
+    punctuation-threaded token mirrored the secret — the
+    exact-byte check alone was not the content."""
     secret = _exact_text(token)
     if secret is None or len(secret) < 4:
         return False
     raw = _exact_bytes(content)
-    return raw is not None and secret.encode() in raw
+    if raw is None:
+        return False
+    if any(v.encode() in raw for v in _secret_variants(secret)):
+        return True
+    skeleton = raw.translate(None, delete=_NON_ALNUM_BYTES).lower()
+    secret_skeleton = re.sub(
+        r"[^a-z0-9]", "", secret.casefold()).encode()
+    return bool(secret_skeleton) and secret_skeleton in skeleton
 
 
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_:\-]{0,127}$")
@@ -548,7 +632,24 @@ _MIRROR_BLOCKED_WORDS = frozenset({
     # ``Command reply`` all mirrored on neutral captions.
     "account", "margin", "orders", "trades", "pnl", "private",
     "secret", "token", "password", "credential", "credentials",
-    "owner", "command", "commands"})
+    "owner", "command", "commands",
+    # tg8b: ``Summaries`` is not a substring match on
+    # ``summary`` and mirrored as a neutral caption.
+    "summaries"})
+#: Owner-only phrases (tg8b): neither word alone is blocked
+#: (``order placed`` / ``trade lifecycle`` captions mirror),
+#: the pair announces account state or a credential.
+_MIRROR_BLOCKED_PHRASES = frozenset({
+    ("pending", "orders"), ("open", "positions"),
+    ("open", "orders"), ("engine", "status"),
+    ("account", "overview"), ("command", "reply"),
+    ("daily", "recap"), ("weekly", "summary"),
+    ("daily", "summary"), ("position", "report"),
+    ("open", "position"), ("order", "history"),
+    ("trade", "history"), ("otp", "code"),
+    ("verification", "code"), ("session", "cookie"),
+    ("api", "key"), ("recovery", "phrase"),
+    ("seed", "phrase"), ("private", "key")})
 #: Qualifier words that stack in front of an owner-only
 #: headline (``Engine status``, ``Daily account overview``):
 #: the blocked word behind one still announces the headline.
@@ -574,7 +675,18 @@ _CONFUSABLES = str.maketrans({
     "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e", "ꜰ": "f",
     "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j", "ᴋ": "k", "ʟ": "l",
     "ᴍ": "m", "ɴ": "n", "ᴏ": "o", "ᴘ": "p", "ʀ": "r", "ꜱ": "s",
-    "ᴛ": "t", "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
+    "ᴛ": "t", "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z",
+    # tg8b: stroked/dotless Latin lookalikes.
+    "ı": "i", "ł": "l", "ø": "o", "đ": "d", "ħ": "h", "ŧ": "t",
+    "ƒ": "f", "ƨ": "s", "ɑ": "a"})
+#: Symbol-leet (tg8b): ``st@tus`` / ``$tatu$`` read as status
+#: to the recipient while tokenising into harmless fragments.
+_SYMBOL_LEET = str.maketrans({
+    "@": "a", "$": "s", "!": "i", "+": "t",
+    "€": "e", "£": "l", "¥": "y", "¢": "c"})
+#: Regional-indicator letters (tg8b): 🇸🇹🇦🇹🇺🇸 is STATUS.
+_REGIONAL = str.maketrans({
+    chr(0x1F1E6 + i): chr(ord("a") + i) for i in range(26)})
 #: Leetspeak digit-for-letter respellings (``5tatus``, ``rec4p``,
 #: ``unkn0wn``): folded only inside mixed alpha/digit tokens.
 _LEET = str.maketrans({"0": "o", "3": "e", "4": "a", "5": "s",
@@ -629,13 +741,13 @@ def _fold_headline(head: str) -> str:
     # perf17c: NFKD/mark-drop/casefold/confusable/VS-drop are
     # all the identity-or-lower on ASCII text.
     if cleaned.isascii():
-        return cleaned.lower()
+        return cleaned.lower().translate(_SYMBOL_LEET)
     folded = unicodedata.normalize("NFKD", cleaned)
     folded = "".join(
         ch for ch in folded
         if not unicodedata.category(ch).startswith("M"))
-    return folded.casefold().translate(_CONFUSABLES).replace(
-        "\ufe0f", "")
+    return folded.casefold().translate(_CONFUSABLES).translate(
+        _REGIONAL).translate(_SYMBOL_LEET).replace("\ufe0f", "")
 
 
 @functools.lru_cache(maxsize=8192)
@@ -695,6 +807,66 @@ def _headline_blocked(tokens) -> bool:
     return False
 
 
+def _phrase_blocked(tokens, *, anywhere: bool = True) -> bool:
+    """An owner-only phrase in the token run (tg8b)."""
+    pairs = [tuple(tokens[i:i + 2])
+             for i in range(len(tokens) - 1)]
+    if anywhere:
+        return any(pair in _MIRROR_BLOCKED_PHRASES
+                   for pair in pairs)
+    if pairs and pairs[0] in _MIRROR_BLOCKED_PHRASES:
+        return True
+    return bool(len(pairs) > 1
+                and tokens[0] in _MIRROR_QUALIFIERS
+                and pairs[1] in _MIRROR_BLOCKED_PHRASES)
+
+
+def _signal_line_blocked(head: str) -> bool:
+    """Owner-only content appended to a signal line (tg8b).
+
+    tg7b split only on ``;|•``/em-dash, so ``MT5 FILL pb,
+    Status: balance``, ``(Status: balance)``, ``- Status:
+    balance``, ``MT5 FILL: Status: balance`` and a bare
+    space-appended ``Status: balance`` all mirrored.  A
+    blocked token carrying a colon, an owner phrase, or a
+    headline-shaped segment behind any separator blocks;
+    the descriptive ``— status filled, no error`` segment
+    stays a signal."""
+    if any(ch in head for ch in _MIRROR_BLOCKED_MARKERS):
+        return True
+    matches = list(re.finditer(r"[a-z0-9]+", head))
+    tokens = [m.group() for m in matches]
+    if _phrase_blocked(tokens):
+        return True
+    for match in matches:
+        if _blocked_token(match.group()) and head[
+                match.end():match.end() + 2].strip()[:1] == ":":
+            return True
+    parts = re.split(
+        r"(:\s|;|\||•|,|/|\\|\(|\)|\[|\]|\{|\}|\s[—–-]\s)",
+        head)
+    for sep, segment in zip(parts[1::2], parts[2::2]):
+        seg = segment.strip()
+        if any(ch in seg for ch in _MIRROR_BLOCKED_MARKERS):
+            return True
+        seg_tokens = re.findall(r"[a-z0-9]+", seg)
+        if _phrase_blocked(seg_tokens):
+            return True
+        if not _headline_blocked(seg_tokens):
+            continue
+        if seg_tokens[:2] in (["status", "filled"],
+                              ["status", "ok"],
+                              ["status", "complete"],
+                              ["status", "confirmed"],
+                              ["no", "error"],
+                              ["no", "errors"]) \
+                and ":" not in seg \
+                and sep.strip() not in (";", "|", "•"):
+            continue    # descriptive, not an appended headline
+        return True
+    return False
+
+
 def _mirror_blocked_caption(caption) -> bool:
     exact = _exact_str(caption)
     if exact is None or not exact.strip():
@@ -714,7 +886,12 @@ def _mirror_blocked_caption(caption) -> bool:
     # mirrors with its signal.  A mirror-worthy line exempts
     # only itself, never an appended segment.
     lines = []
-    for line in exact.split("\n"):
+    # tg8b: CR / LS / VT / FF / NEL are line breaks to the
+    # recipient too — a status headline behind one was not a
+    # second line to the old LF-only split and mirrored.
+    for line in re.split(
+            r"[\n\r\u2028\u2029\u000b\u000c\u0085\u001c-\u001e]",
+            exact):
         folded = _fold_headline(line).strip()
         if folded:
             lines.append((folded, line.strip()))
@@ -736,42 +913,22 @@ def _mirror_blocked_caption(caption) -> bool:
         if marker:
             return True
         if mirror_worthy(first_line):
-            # Appended owner-only segment on the signal line
-            # itself (``MT5 FILL pb; Status: balance``).
-            parts = re.split(r"([;|•]|\s[—–]\s)", head)
-            for sep, segment in zip(parts[1::2], parts[2::2]):
-                seg = segment.strip()
-                if any(ch in seg
-                       for ch in _MIRROR_BLOCKED_MARKERS):
-                    return True
-                seg_tokens = re.findall(r"[a-z0-9]+", seg)
-                # ``MT5 FILL pb — status filled, no error`` is a
-                # descriptive segment, not an appended headline;
-                # ``— Status: balance`` is.
-                if _headline_blocked(seg_tokens) and (
-                        sep.strip() in (";", "|", "•")
-                        or ":" in seg):
-                    return True
+            if _signal_line_blocked(head):
+                return True
             continue
         tokens = re.findall(r"[a-z0-9]+", head[idx:])
         if not tokens:
             continue
         if index < 2 and not (index == 1 and signal_headline):
-            if _tokens_blocked_whole(tokens):
+            if _tokens_blocked_whole(tokens) \
+                    or _phrase_blocked(tokens):
                 return True
-        elif _headline_blocked(tokens):
+        elif _headline_blocked(tokens) \
+                or _phrase_blocked(tokens, anywhere=False):
             return True
-        # Status-list / owner-only phrases behind any qualifier.
-        if any(tokens[i:i + 2] in (["pending", "orders"],
-                                   ["open", "positions"],
-                                   ["open", "orders"],
-                                   ["engine", "status"],
-                                   ["account", "overview"],
-                                   ["command", "reply"],
-                                   ["daily", "recap"],
-                                   ["weekly", "summary"],
-                                   ["daily", "summary"])
-               for i in range(min(len(tokens) - 1, 5))):
+        # Status-list / owner-only phrases behind a qualifier
+        # in the headline run.
+        if _phrase_blocked(tokens[:6]):
             return True
     return False
 
@@ -790,7 +947,8 @@ def _mirror_blocked_filename(name) -> bool:
         return False
     base = exact.replace("\\", "/").rsplit("/", 1)[-1]
     tokens = re.findall(r"[a-z0-9]+", _fold_headline(base))
-    return _tokens_blocked_whole(tokens)
+    return _tokens_blocked_whole(tokens) \
+        or _phrase_blocked(tokens)
 
 
 def _markup_json(reply_markup) -> str | None:
@@ -967,7 +1125,18 @@ _AMBIGUOUS_EXC = frozenset({
     "ConnectionResetError", "BrokenPipeError",
     # tg7b: a bare Timeout/TimeoutError from any transport is
     # delivered-unconfirmed, never a retryable duplicate.
-    "Timeout", "TimeoutError"})
+    "Timeout", "TimeoutError",
+    # tg8b: the same delivered-unconfirmed shape under other
+    # transports' names (httpx/aiohttp/urllib3/builtin) once
+    # retried into a duplicate signal.
+    "ConnectionAbortedError", "WriteTimeout", "ReadError",
+    "WriteError", "RemoteProtocolError", "EOFError",
+    "SSLZeroReturnError", "DecodingError", "TimeoutExpired",
+    "ServerDisconnectedError", "ClientPayloadError",
+    "ConnectionLostError", "WantReadError", "SysCallError"})
+#: Errnos that mean the request may have landed (reset/abort/
+#: broken pipe/timed out mid-flight), whatever the class name.
+_AMBIGUOUS_ERRNOS = frozenset({32, 103, 104, 110})
 
 
 def _snapshot_value(value, depth: int, budget: list):
@@ -1491,7 +1660,10 @@ class TelegramSender:
                     break
                 seen.add(id(current))
                 if any(cls.__name__ in _AMBIGUOUS_EXC
-                       for cls in type(current).__mro__):
+                       for cls in type(current).__mro__) \
+                        or _exact_int(_safe_attr(
+                            current, "errno")) \
+                        in _AMBIGUOUS_ERRNOS:
                     ambiguous = True
                     break
                 current = current.__cause__ or current.__context__
@@ -1871,7 +2043,31 @@ class TelegramSender:
                 and (target == "8858363750"
                      or target in self._recipients()):
             return None, None
-        return _markup_snapshot(reply_markup)
+        markup_dict, serialized = _markup_snapshot(reply_markup)
+        # tg8b: button text/url carrying the bearer token (any
+        # encoding) is secret content — the markup drops, the
+        # message still sends, whoever the target is.
+        if serialized is not None and _contains_secret(
+                serialized, self._token()):
+            return None, None
+        return markup_dict, serialized
+
+    def _secret_refusal(self, target, texts=(), blobs=()):
+        """Refusal when secret-bearing content addresses a
+        non-owner chat (tg8b): a direct send to the mirror
+        without the mirror assertion once delivered the
+        bearer token itself.  Owner content is untouched."""
+        if target is None or target == self._owner_chat():
+            return None
+        token = self._token()
+        if any(_contains_secret(text, token) for text in texts) \
+                or any(_bytes_contain_secret(blob, token)
+                       for blob in blobs):
+            return SendResult(
+                "telegram", False, self.mode,
+                "bearer token in content addressed to a "
+                "non-owner chat — refused, nothing sent")
+        return None
 
     def _junk_target(self, chat_id) -> SendResult | None:
         """Refusal result for a junk explicit target, else None."""
@@ -2330,6 +2526,9 @@ class TelegramSender:
         _markup_dict, _markup_serialized = \
             self._markup_for_target(chat_id, reply_markup)
         _target = self._target_chat(chat_id)
+        _secret = self._secret_refusal(_target, texts=(text,))
+        if _secret is not None:
+            return _secret
         if text is None or not _clean_text(text).strip():
             # Empty text once rode to the API and came back a fatal
             # 400 (or, in fakes, "delivered"); refuse honestly here.
@@ -2455,6 +2654,10 @@ class TelegramSender:
         # Display name is the sanitised sent name: a token-shaped
         # filename must not ride the detail/journal (tg6c).
         display = _sanitize_filename(p.name, "document.bin")
+        _secret = self._secret_refusal(
+            _target, texts=(caption, p.name))
+        if _secret is not None:
+            return _secret
         if self.mode == "outbox":
             return SendResult(
                 "telegram", False, "outbox",
@@ -2513,6 +2716,9 @@ class TelegramSender:
                 f"{display} grew over Telegram's "
                 f"{_DOCUMENT_LIMIT_MB}MB bot document limit — "
                 "nothing sent")
+        _secret = self._secret_refusal(_target, blobs=(content,))
+        if _secret is not None:
+            return _secret
         ok, detail = self._post_with_retry(
             _API_DOCUMENT.format(token=self._token()), data,
             files={"document": (display, content,
@@ -2565,6 +2771,10 @@ class TelegramSender:
             self._markup_for_target(chat_id, reply_markup)
         reply_markup = _markup_dict
         _target = self._target_chat(chat_id)
+        _secret = self._secret_refusal(
+            _target, texts=(caption, filename), blobs=(png,))
+        if _secret is not None:
+            return _secret
         if caption is not None and len(caption) > _MAX_TEXT_CHARS:
             return SendResult(
                 "telegram", False, self.mode,
@@ -2751,6 +2961,11 @@ class TelegramSender:
         _kb = inline_keyboard(_NS(alert_id=_snap_id))
         keyboard = _kb if _kb.get("inline_keyboard") else None
         _kb_dict, _kb_serialized = _markup_snapshot(keyboard)
+        if _kb_serialized is not None and _contains_secret(
+                _kb_serialized, self._token()):
+            # tg8b: a token-shaped alert_id mints callback_data
+            # carrying the secret — no keyboard beats that.
+            _kb_dict, _kb_serialized = None, None
         keyboard = _kb_dict
         _chart_len = _bytes_len(chart)
         if _chart_len is None or _chart_len == 0:

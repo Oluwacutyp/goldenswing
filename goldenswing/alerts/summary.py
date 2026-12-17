@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from datetime import date, datetime, timedelta, timezone
 
 from ..live.market_hours import trading_day
@@ -81,9 +82,44 @@ def _fin(x, cap=MAX_MONEY):
 
 
 def _count(x):
-    """Exact non-negative int count or None."""
+    """Exact non-negative int count or None.  A forged
+    10**17 open-positions/alerts count is unknown, never a
+    rendered fact (tg8c)."""
     value = exact_int(x)
-    return value if value is not None and value >= 0 else None
+    return value if value is not None \
+        and 0 <= value <= 1_000_000 else None
+
+
+def _flagged(value) -> bool:
+    """A present truthy flag, judged without ``==``: an
+    evil-eq object in needs_review/unbooked crashed the
+    summary whole (tg8c); any non-numeric present value is
+    flagged evidence, fail-closed."""
+    if value is None or value is False:
+        return False
+    if type(value) in (int, float):
+        return value != 0
+    return True
+
+
+_ID_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0442": "t", "\u043a": "k", "\u03b1": "a",
+    "\u03bf": "o", "\u03c1": "p", "\u03c4": "t"})
+
+
+def _canon_id(aid: str) -> str:
+    """One identity under respelling (tg8c): fullwidth,
+    case, surrounding/inner whitespace, zero-width and
+    homoglyph respellings of an alert id are the same
+    close, never a second trade in the net/win rate."""
+    folded = unicodedata.normalize("NFKC", aid).casefold()
+    folded = folded.translate(_ID_CONFUSABLES)
+    return "".join(
+        ch for ch in folded
+        if not ch.isspace()
+        and ch not in "\u200b\u200c\u200d\ufeff\u00ad")
 
 
 def _ts_of(rec: dict):
@@ -119,6 +155,12 @@ def _unbooked_close(rec: dict) -> bool:
     if exact_str(rec.get("type")) != "close":
         return False
     for key in ("status", "state", "outcome"):
+        # A present non-string status is unresolved
+        # evidence (tg8c: status=123 / an evil-eq object
+        # wore a green net + win rate).
+        if rec.get(key) is not None \
+                and exact_str(rec.get(key)) is None:
+            return True
         value = exact_str(rec.get(key))
         if value is not None and _canon(value.strip()) in (
                 "open", "pending", "unknown", "unbooked",
@@ -130,9 +172,7 @@ def _unbooked_close(rec: dict) -> bool:
             return True
     for key in ("unbooked", "pending", "void", "cancelled",
                 "canceled"):
-        value = rec.get(key)
-        if value is not None and value is not False \
-                and value != 0:
+        if _flagged(rec.get(key)):
             return True
     outcome = exact_str(rec.get("outcome"))
     pnl = _fin(rec.get("pnl_money"))
@@ -260,6 +300,8 @@ def build_daily_summary(*, day: str | None = None,
                 if aid is not None and len(aid.strip()) <= 19 \
                         and aid.strip().isdigit():
                     aid = str(int(aid.strip()))
+                elif aid is not None:
+                    aid = _canon_id(aid) or None
             elif isinstance(aid, bool):
                 aid = None
             elif isinstance(aid, int):
@@ -276,10 +318,14 @@ def build_daily_summary(*, day: str | None = None,
                 keys.append((_day_of(r), exact_str(r.get("type")),
                              "alert", str(aid)))
             ticket = r.get("ticket")
-            if isinstance(ticket, str) \
-                    and ticket.strip().isdigit() \
-                    and len(ticket.strip()) <= 19:
-                ticket = int(ticket.strip())
+            if isinstance(ticket, str):
+                # "+123" / fullwidth digits are ticket 123
+                # (tg8c: the respelling double-booked it).
+                _ticket_text = unicodedata.normalize(
+                    "NFKC", ticket).strip()
+                if re.fullmatch(r"\+?[0-9]{1,19}",
+                                _ticket_text):
+                    ticket = int(_ticket_text)
             elif type(ticket) is float \
                     and math.isfinite(ticket) \
                     and ticket.is_integer() \
@@ -347,9 +393,7 @@ def build_daily_summary(*, day: str | None = None,
     # made the counts unknown above.
     needs_review = sum(
         1 for r in deduped if type(r) is dict
-        and ((r.get("needs_review") is not None
-              and r.get("needs_review") is not False
-              and r.get("needs_review") != 0)
+        and (_flagged(r.get("needs_review"))
              # status="halted" beside a green net + win rate
              # (jrnl7b): halt evidence under another name is
              # unresolved divergence, same as needs_review.
@@ -369,6 +413,7 @@ def build_daily_summary(*, day: str | None = None,
     # Sub-cent PnL rounds to 0.00: a denormal +5e-324 close
     # wore a green net, 1W and a 100% win rate (risk8c).
     wins = [v for v in known if v >= 0.005]
+    losses = [v for v in known if v <= -0.005]
     breakevens = [v for v in known if abs(v) < 0.005]
     pnl = sum(known)
     if not math.isfinite(pnl) or abs(pnl) > MAX_MONEY or not known:
@@ -394,7 +439,10 @@ def build_daily_summary(*, day: str | None = None,
                  "missing R)")
     else:
         r_net = sum(v for v in r_values if v is not None)
-        r_txt = f"{r_net:+.2f}R" if math.isfinite(r_net) \
+        # Sub-cent R carries no sign (tg8c: "+0.00R").
+        r_txt = ("0.00R" if abs(r_net) < 0.005
+                 else f"{r_net:+.2f}R") \
+            if math.isfinite(r_net) \
             and abs(r_net) <= MAX_R else "R unknown (overflow)"
 
     # Unknown/corrupt vitals beside a green net + win rate
@@ -420,11 +468,16 @@ def build_daily_summary(*, day: str | None = None,
         or _count(open_positions) is None
         or _count(alerts_sent) is None)
     # Partial or breakeven nets never wear the green/red verdict.
+    # Breakeven-only drift (0W green / 0L red) is no verdict.
     icon = ("⚪" if pnl is None or abs(pnl) < 0.005
             or pnl_unknown or needs_review or unresolved
             or verdict_unknown
+            or (pnl > 0 and not wins)
+            or (pnl < 0 and not losses)
             else "🟢" if pnl > 0 else "🔴")
-    net_txt = f"{pnl:+.2f}" if pnl is not None else "unknown"
+    net_txt = ("0.00" if abs(pnl) < 0.005
+               else f"{pnl:+.2f}") \
+        if pnl is not None else "unknown"
     if pnl is not None and pnl_unknown:
         net_txt += " (partial — PnL unknown excluded)"
     alerts_count = _count(alerts_sent)
@@ -529,5 +582,14 @@ def build_daily_summary(*, day: str | None = None,
         wr = len(wins) / len(known)
         suffix = " (partial — PnL unknown excluded)" \
             if pnl_unknown else ""
-        lines.append(f"Win rate today: {wr:.0%}{suffix}")
+        # Never rounds across 0%/100% (tg8c: 199W/1L wore a
+        # "100%" win rate; 1W/199L wore "0%"): precision
+        # grows until the printed rate is on the true side.
+        wr_txt = f"{wr:.0%}"
+        for _places in (1, 2, 3, 4):
+            if wr_txt not in ("0%", "100%") or \
+                    wr in (0.0, 1.0):
+                break
+            wr_txt = f"{wr:.{_places}%}"
+        lines.append(f"Win rate today: {wr_txt}{suffix}")
     return "\n".join(lines)

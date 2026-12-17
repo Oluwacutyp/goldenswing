@@ -81,7 +81,25 @@ _NEGATION = re.compile(
 
 _EXAMPLE = re.compile(
     r"\b(?:example|e\.g\.|hypothetical|illustrat\w*|"
-    r"suppose|imagine|quoted?)\b", re.IGNORECASE)
+    r"suppose|imagine|quoted?|for instance|theoretically|"
+    r"would-be)\b", re.IGNORECASE)
+
+# Mention/negation detection reads a folded copy of the
+# prefix (tg8c): zero-width inside the marker word
+# ("exam\u200bple", "n\u200bo"), homoglyph first letters
+# and leet spellings ("examp1e") are the same mention.
+_MENTION_FOLD = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0442": "t", "\u043a": "k", "\u03b1": "a",
+    "\u03b5": "e", "\u03bf": "o", "\u03c4": "t",
+    "1": "l", "0": "o", "3": "e", "@": "a"})
+
+
+def _fold_mention(text: str) -> str:
+    return "".join(
+        ch for ch in text.casefold().translate(_MENTION_FOLD)
+        if ch not in "\u200b\u200c\u200d\ufeff\u00ad\ufe0f")
 
 
 def _search(pattern, text):
@@ -93,16 +111,31 @@ def _search(pattern, text):
     example narrated as a real sweep)."""
     for match in pattern.finditer(text):
         prefix = text[:match.start()].rsplit(";", 1)[-1]
-        words = prefix.split()[-5:]
+        folded = _fold_mention(prefix)
+        words = folded.split()[-5:]
         if _NEGATION.search(" ".join(words)):
             continue
-        if _EXAMPLE.search(prefix):
+        if _EXAMPLE.search(folded):
             continue
         if prefix.count('"') % 2 == 1 or \
-                prefix.count("\u201c") > prefix.count("\u201d"):
+                prefix.count("'") % 2 == 1 or \
+                prefix.count("\u201c") > prefix.count("\u201d") or \
+                prefix.count("\u2018") > prefix.count("\u2019") or \
+                prefix.count("\u00ab") > prefix.count("\u00bb"):
             continue            # inside a quoted mention
         return match
     return None
+
+
+def _negated(pattern, text) -> bool:
+    """A match under an explicit negation ("no fresh TK
+    cross..."): opposing evidence, not a mere mention."""
+    for match in pattern.finditer(text):
+        prefix = text[:match.start()].rsplit(";", 1)[-1]
+        words = _fold_mention(prefix).split()[-5:]
+        if _NEGATION.search(" ".join(words)):
+            return True
+    return False
 
 
 def _exact_str(value):
@@ -148,7 +181,13 @@ def _num(v) -> float | None:
 
 
 def _token_num(token: str, cap: float = _MAX_PRICE) -> float | None:
-    if len(token) > _MAX_NUM_TOKEN:
+    # ASCII digits with honest grouping only (tg8c:
+    # Arabic-Indic digits parsed as a price, and "2,6,50"
+    # regrouped into 2650).
+    if len(token) > _MAX_NUM_TOKEN or not token.isascii() \
+            or not re.fullmatch(
+                r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)"
+                r"(?:\.\d+)?|[+-]?\.\d+", token):
         return None
     try:
         f = float(token.replace(",", ""))
@@ -160,14 +199,16 @@ def _token_num(token: str, cap: float = _MAX_PRICE) -> float | None:
 
 
 def _token_age(token: str, cap: int = _MAX_AGE) -> int | None:
-    if len(token) > 6:
+    if len(token) > 6 or not token.isascii() \
+            or not token.isdigit():
         return None
     age = int(token)
     return age if age <= cap else None
 
 
 def _token_percentile(token: str) -> int | None:
-    if len(token) > 3:
+    if len(token) > 3 or not token.isascii() \
+            or not token.isdigit():
         return None
     value = int(token)
     return value if value <= 100 else None
@@ -181,13 +222,15 @@ def format_score(value: float) -> str:
     the 60 threshold (and the 100 cap) as the real score."""
     if float(value).is_integer():
         return f"{value:.0f}"
-    for places in (1, 2, 3, 4):
+    for places in (1, 2, 3, 4, 6, 8, 10):
         shown = f"{value:.{places}f}"
         parsed = float(shown)
         if (parsed >= 60.0) == (value >= 60.0) and \
                 (parsed >= 100.0) == (value >= 100.0):
             return shown
-    return f"{value:.4f}"
+    # Epsilon below a boundary (59.9999999999) prints the
+    # truncated side, never "60.0000000000" (tg8c).
+    return f"{math.floor(value * 100) / 100:.2f}"
 
 
 def _cap(s: str) -> str:
@@ -205,7 +248,20 @@ def _bars_ago(n: int) -> str:
 
 
 def _fmt_px(x: float) -> str:
+    # A small real price keeps its precision (tg8c: T1 at
+    # 0.04 narrated as "T1 at 0.0", a fabricated zero).
+    if abs(x) < 0.00005:
+        return f"{x:.4g}"
+    if abs(x) < 0.05:
+        return f"{x:.4f}".rstrip("0").rstrip(".")
     return f"{x:,.1f}"
+
+
+def _fmt_mult(x: float) -> str:
+    """An ATR multiple, never a fabricated 0.0x (tg8c)."""
+    if abs(x) < 0.05:
+        return f"{x:.4g}"
+    return f"{x:.1f}"
 
 
 class _Facts:
@@ -280,11 +336,28 @@ def _set_group(f: _Facts, key: str, pairs) -> None:
         setattr(f, name, value)
 
 
+_OPPOSABLE = (
+    (_FLIPPED, "flipped"), (_AWAITING, "awaiting"),
+    (_COMPRESSED, "compressed"), (_EXPANDED, "expanded"),
+    (_EXTENDED, "extended"), (_OVERLAP, "overlap"),
+    (_SQUEEZE, "squeezed"), (_WALK, "walk"),
+    (_WALK_OPP, "walk_opp"), (_REJ, "rejection"),
+    (_REJ_BAD, "rejection_bad"), (_OTE, "ote"),
+    (_TK, "tk"), (_TWIST, "twist"), (_CONT, "trend"),
+    (_CONFIRM_SWEEP, "confirm"))
+
+
 def _parse(factors) -> _Facts:
     f = _Facts()
     factors = _exact_sequence(factors)
     if factors is None:
         return f
+    if len(factors) > _MAX_FACTORS:
+        # Truncated evidence is flagged, never silently
+        # dropped (tg8c: the contradicting 51st factor
+        # vanished behind a clean narration).
+        f.conflict = True
+    negated: set = set()
     for s in factors[:_MAX_FACTORS]:
         # Stored factor wins (tg6a): a str subclass whose
         # slicing hides its stored negation ("no liquidity
@@ -292,7 +365,12 @@ def _parse(factors) -> _Facts:
         s = _exact_str(s)
         if s is None or len(s) > 500 or "\n" in s \
                 or "\r" in s or "\x00" in s:
+            if s and s.strip():
+                f.conflict = True   # skipped evidence, flagged
             continue
+        for _pattern, _attr in _OPPOSABLE:
+            if _negated(_pattern, s):
+                negated.add(_attr)
         m = _search(_SWEEP, s)
         if m:
             level = _token_num(m.group(2))
@@ -431,6 +509,15 @@ def _parse(factors) -> _Facts:
         if _search(_TWIST, s):
             f.twist = True
             continue
+    # An explicitly negated duplicate is opposing evidence
+    # (tg8c: "fresh TK cross" + "no fresh TK cross"
+    # narrated the cross as fact): the fact drops and the
+    # contradiction is flagged, in either order.
+    for attr in negated:
+        if getattr(f, attr, None):
+            setattr(f, attr, False if isinstance(
+                getattr(f, attr), bool) else None)
+            f.conflict = True
     return f
 
 
@@ -567,9 +654,12 @@ def narrate(signal_ctx) -> str:
         s2: list[str] = []
         if f.disp is not None:
             adj = "Strong displacement" if f.disp_strong else "Displacement"
-            s2.append(f"{adj.lower()} ran {f.disp:.1f}x ATR")
+            s2.append(f"{adj.lower()} ran {_fmt_mult(f.disp)}x ATR")
         if f.momentum is not None:
-            s2.append(f"momentum aligned ({f.momentum:+.1f} ATR)")
+            _mom = f"{f.momentum:+.4g}" \
+                if abs(f.momentum) < 0.05 \
+                else f"{f.momentum:+.1f}"
+            s2.append(f"momentum aligned ({_mom} ATR)")
         if f.level:
             s2.append(f"reacting at an {f.level}")
         if f.walk:
@@ -617,8 +707,8 @@ def narrate(signal_ctx) -> str:
             t1 = None
         if f.room_atr is not None and t1 is not None:
             sentences.append(
-                f"{f.room_atr:.1f}x ATR of room to T1 at "
-                f"{_fmt_px(t1)}.")
+                f"{_fmt_mult(f.room_atr)}x ATR of room to "
+                f"T1 at {_fmt_px(t1)}.")
 
         # honest caveats, kept short — one at most
         caveat = None

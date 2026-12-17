@@ -182,7 +182,10 @@ def _valid_png(png: bytes) -> bool:
                     or b"/" in _val or b"=" in _val \
                     or re.search(
                         rb"(?i)\b(token|secret|password|passwd|"
-                        rb"bearer|api[-_]?key)\b", _val):
+                        rb"bearer|api[-_]?key)\b", _val) \
+                    or re.search(
+                        rb"\b\d{5,}:[A-Za-z0-9_-]{20,}\b",
+                        _val):
                 # Provenance value is not a secret channel
                 # into Devon's draft queue (web6c).
                 return False
@@ -416,6 +419,9 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
     # markers are neutralised so it cannot inject bold/code
     # into whatever renders it there.
     caption = clean_multiline_text(caption).replace("`", "'")
+    # HTML is data in a plain-text caption (tg8c:
+    # "<b>TAKE</b>" rode to the draft queue as markup).
+    caption = caption.replace("<", "‹").replace(">", "›")
     while "**" in caption:      # tg7c star-run seam (model)
         caption = caption.replace("**", "* *")
     # A caption line cannot open as a trade verdict on the
@@ -436,11 +442,23 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
                  caption) or re.search(
             r"(?i)\b(?:access[\s_-]?token|api[\s_-]?key|"
             r"secret[\s_-]?key|private[\s_-]?key|token|secret|"
-            r"password|passwd|pwd)"
+            r"password|passwd|pwd|auth|credential|"
+            r"ssh[\s_-]?key|t[o0]ken|passw[o0]rd|s[e3]cret)"
             r"\s*(?:[:=]|\bis\b|\s)\s*\S+",
             caption) or re.search(
             r"(?i)\bBearer\s+\S+|://[^/@\s:]+:[^/@\s]+@|"
-            r"\bAKIA[0-9A-Z]{16}\b|BEGIN [A-Z ]*PRIVATE KEY",
+            r"\bAKIA[0-9A-Z]{16}\b|BEGIN [A-Z ]*PRIVATE KEY|"
+            # tg8c: bare credential shapes and path forms
+            # with no keyword at all — a bot token, a
+            # GitHub/OpenAI/JWT token, file:// and system
+            # paths, and ../ traversal all rode the caption.
+            r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b|"
+            r"\b(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)"
+            r"[A-Za-z0-9_-]{8,}\b|"
+            r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
+            r"[A-Za-z0-9_-]{4,}\b|"
+            r"file://|/(?:etc|var|usr|opt|proc|private)/|"
+            r"(?:^|[\s(])\.\.[\\/]",
             caption):
         # Beyond key=value (web6c): "token: ...", "password
         # is ...", Bearer/URL-credential/AWS-key/private-key
@@ -548,10 +566,19 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
                 or (win_rate is not None and win_rate > 1.0)):
             pnl = win_rate = None
         if win_rate is not None and trades:
-            lo = 100.0 * wins / trades
-            hi = 100.0 * (wins + trades - wins - losses) / trades
-            if not lo - 1.0 <= win_rate <= hi + 1.0:
+            # Wins+losses known: the remainder are
+            # breakevens, so the win rate is wins/trades
+            # exactly (tg8c: 1W/0L/1BE wore win_rate=100).
+            exact_rate = 100.0 * wins / trades
+            if not exact_rate - 1.0 <= win_rate \
+                    <= exact_rate + 1.0:
                 win_rate = None
+        if pnl is not None and trades and (
+                (wins == trades and pnl < 0.005)
+                or (losses == trades and pnl > -0.005)):
+            # All-win/all-loss books cannot net sub-cent
+            # (tg8c: 2 wins netting +0.001).
+            pnl = None
     currency = stats.get("currency")
     family = {
         "bundle": "goldenswing desk card",
@@ -568,6 +595,10 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
                 if re.fullmatch(
                     r"[A-Za-z$\u20ac\u00a3\u00a5 ]{1,16}",
                     single_line_text(currency, "", 16))
+                and single_line_text(
+                    currency, "", 16).casefold() not in (
+                    "token", "secret", "password", "auth",
+                    "credential")
                 else None),
             "trades": trades,
             "win_rate": win_rate,

@@ -51,7 +51,11 @@ _QUOTE_CLOSE = "</blockquote>"
 # Markers that open a verdict/marker row, never a section: lines
 # starting with these are content, not headers.
 _MARKER_HEADS = {"🟢", "🔴", "🟡", "➖", "✅", "❌", "⚠️", "⏸", "⏸️",
-                 "▶", "▶️", "⏭", "⏭️", "•", "-", "—"}
+                 "▶", "▶️", "⏭", "⏭️", "•", "-", "—",
+                 # Check-mark respellings of a verdict head are
+                 # content, never a bold section header (tg8c:
+                 # "✔️ TAKE — LONG filled:" wore header bold).
+                 "✔", "✔️", "☑", "☑️", "✓", "🟩", "⛔"}
 
 # Sub-header openers whose MORE-INDENTED children are deep detail:
 # the opener line itself stays visible; the children collapse into
@@ -85,6 +89,16 @@ _UNCLEAN_RE = re.compile(
 _MARKER_UNCLEAN_RE = re.compile(
     "(?<=[*`])" + _UNCLEAN_RE.pattern + "+"
     "|" + _UNCLEAN_RE.pattern + "+(?=[*`])")
+
+# Invisibles _UNCLEAN_RE must spare inside emoji/script text
+# (ZWJ sequences, VS16 presentation, ZWNJ) still may not join
+# two ASCII word characters into a fabricated token (tg8c:
+# "TAKE\u200dfilled" / "TAKE\ufe0ffilled" rode invisible).
+_JOINER_INVISIBLE_RE = re.compile(
+    "(?<=[A-Za-z0-9])"
+    "[\u200c\u200d\ufe00-\ufe0f\ufff0-\ufff8"
+    "\U0001bca0-\U0001bca3\U000e0100-\U000e01ef]+"
+    "(?=[A-Za-z0-9])")
 
 
 def _exact_text(text) -> str | None:
@@ -127,6 +141,8 @@ def _clean_text(text) -> str:
     if "\u2028" in text or "\u2029" in text:
         text = text.replace("\u2028", " ").replace(
             "\u2029", " ")
+    if _JOINER_INVISIBLE_RE.search(text) is not None:
+        text = _JOINER_INVISIBLE_RE.sub(" ", text)
     if _UNCLEAN_RE.search(text) is None:
         return text
     # An invisible BETWEEN span markers must not join them
@@ -203,7 +219,8 @@ def _is_header(line: str) -> bool:
     head, sep, rest = line.partition(" ")
     if not sep or not rest.strip():
         return False
-    if head in _MARKER_HEADS:
+    if head in _MARKER_HEADS or \
+            head.rstrip("\ufe0f") in _MARKER_HEADS:
         return False
     if any(ch.isalnum() for ch in head):
         return False                    # a word/digit-led line
@@ -242,6 +259,13 @@ def _detail_child_flags(lines: list[str]) -> list[bool]:
                 break
             if _indent_of(lines[j]) <= base:
                 break
+            # A verdict line indented under a detail opener is
+            # never collapsed out of sight (tg8c: an indented
+            # NOT TAKEN reason hid in the expandable quote).
+            if lines[j].strip().startswith(
+                    ("⛔", "✅", "❌")):
+                j += 1
+                continue
             flags[j] = True
             j += 1
         i = j

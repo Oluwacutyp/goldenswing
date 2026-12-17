@@ -9,6 +9,8 @@ is what the human is waiting for.  Mined from the v18 bot's
 """
 from __future__ import annotations
 
+import re
+
 from .model import (
     MAX_MONEY,
     MAX_R,
@@ -60,13 +62,40 @@ def _lots(x) -> str:
 
 def _pnl(x) -> str:
     f = bounded_number(x, MAX_MONEY)
-    return "PnL unknown" if f is None else f"PnL {f:+.2f}"
+    if f is None:
+        return "PnL unknown"
+    # Sub-cent PnL carries no sign (tg8c: "PnL +0.00" wore
+    # the money-bag icon over a breakeven close).
+    return "PnL 0.00" if abs(f) < 0.005 else f"PnL {f:+.2f}"
+
+
+_SECRET_LABEL_RE = re.compile(
+    r"(?i)\b(?:access[\s_-]?token|api[\s_-]?key|"
+    r"secret[\s_-]?key|private[\s_-]?key|token|secret|"
+    r"password|passwd|auth|credential)"
+    r"\s*(?:[:=]|\bis\b|\s)\s*\S+"
+    r"|\bBearer\s+\S+"
+    r"|\b\d{5,}:[A-Za-z0-9_-]{20,}\b"
+    r"|\b(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)"
+    r"[A-Za-z0-9_-]{8,}\b"
+    r"|\bAKIA[0-9A-Z]{16}\b")
+
+
+def _redact_label(text: str) -> str:
+    """Credential-shaped fragments in a data label are
+    redacted, never rendered to the lifecycle surface
+    (tg8c: a close reason carried its token verbatim)."""
+    return _SECRET_LABEL_RE.sub("<redacted>", text)
 
 
 def _label(value, limit: int = 64) -> str:
     """Text field as one sanitized line (no injected fake lines,
     no junk reprs)."""
-    return single_line_text(value, "unknown", limit) or "unknown"
+    # A label opening as a verdict ("✅ TAKE filled" as the
+    # instrument) is demoted to a note, never a fill claim
+    # riding beside the real direction (tg8c).
+    return neutralise_verdict_line(_redact_label(
+        single_line_text(value, "unknown", limit))) or "unknown"
 
 
 def _ticket(value) -> str:
@@ -112,14 +141,16 @@ class PositionNotifier:
                     f"{type(exc).__name__}: {exc}", "unknown", 300)
             except Exception:  # noqa: BLE001 — tg7c: an exception
                 detail = type(exc).__name__  # whose __str__ raises
-            return f"{text}\n[send failed: {detail}]"
+            return (f"{text}\n[send failed: "
+                    f"{_redact_label(detail)}]")
         # One contract (model.send_failure_detail): a sender
         # returning None reported nothing and counts delivered;
         # only delivered-is-True or None avoids the failure note.
         detail = send_failure_detail(res)
         if detail is None:
             return text
-        return f"{text}\n[send failed: {detail}]"
+        return (f"{text}\n[send failed: "
+                f"{_redact_label(detail)}]")
 
     # ------------------------------------------------------------------ #
     def on_fill(self, *, ticket: int, alert_id: str, direction: int,
@@ -134,11 +165,23 @@ class PositionNotifier:
         if side is None or fill is None or stop_v is None or (
                 stop_v >= fill if side == 1 else stop_v <= fill):
             stop_v = None
+        # Entry/stop that round to the same 1dp figure are
+        # shown at the precision that separates them (tg8c:
+        # entry 2650.04 / stop 2649.96 both read 2,650.0, a
+        # stop apparently AT entry).
+        if fill is not None and stop_v is not None \
+                and _fmt(fill) == _fmt(stop_v) and fill != stop_v:
+            entry_txt = f"{fill:,.2f}"
+            stop_txt = f"{stop_v:,.2f}"
+        else:
+            entry_txt = _fmt(fill_price)
+            stop_txt = _fmt(stop_v) \
+                if stop_v is not None else "unknown"
         text = (
             f"🎯 FILLED {arrow} {_label(instrument)}\n"
             f"ticket {_ticket(ticket)} · alert {_label(alert_id)}\n"
-            f"entry {_fmt(fill_price)} · {_lots(volume)} lots\n"
-            f"stop {_fmt(stop_v) if stop_v is not None else 'unknown'}")
+            f"entry {entry_txt} · {_lots(volume)} lots\n"
+            f"stop {stop_txt}")
         return self._send(text, silent=True)
 
     def on_partial(self, *, ticket: int, direction: int,
@@ -179,7 +222,7 @@ class PositionNotifier:
                  hold_bars: int, instrument: str = "XAUUSD") -> str:
         arrow = _arrow(direction, "▲", "▼")
         _p = bounded_number(pnl_money, MAX_MONEY)
-        icon = ("⚪" if _p is None or _p == 0
+        icon = ("⚪" if _p is None or abs(_p) < 0.005
                 else "💰" if _p > 0 else "💸")
         reason_txt = {"stop": "stopped", "trail": "trailed stop",
                       "timeout": "time stop"}.get(
@@ -197,7 +240,8 @@ class PositionNotifier:
             f"{icon} CLOSED {arrow} {_label(instrument)} "
             f"(ticket {_ticket(ticket)})\n"
             f"{reason_txt} @ {_fmt(exit_price)} · {pnl_s}"
-            + (f" · {_r:+.2f}R" if _r is not None else " · R unknown")
+            + (f" · {'0.00R' if abs(_r) < 0.005 else f'{_r:+.2f}R'}"
+               if _r is not None else " · R unknown")
             + f" · held {_count(hold_bars)} bars")
         # closes buzz — the outcome is what the human waits for
         return self._send(text, silent=False)

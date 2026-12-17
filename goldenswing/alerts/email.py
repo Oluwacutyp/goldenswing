@@ -31,6 +31,7 @@ from .model import (
     SendResult,
     clean_multiline_text,
     direction_value,
+    exact_dict,
     exact_int,
     exact_str,
     finite_number,
@@ -165,6 +166,22 @@ def _clean_password(value) -> str | None:
     return password
 
 
+_SECRET_SHAPE_RE = re.compile(
+    r"(?i)\b(?:access[\s_-]?token|api[\s_-]?key|"
+    r"secret[\s_-]?key|private[\s_-]?key|token|secret|"
+    r"password|passwd|auth|credential)"
+    r"\s*(?:[:=]|\bis\b|\s)\s*\S+"
+    r"|\bBearer\s+\S+"
+    r"|\b\d{5,}:[A-Za-z0-9_-]{20,}\b"
+    r"|\b(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)"
+    r"[A-Za-z0-9_-]{8,}\b"
+    r"|\bAKIA[0-9A-Z]{16}\b")
+
+
+def _redact_secret_shapes(text: str) -> str:
+    return _SECRET_SHAPE_RE.sub("<redacted>", text)
+
+
 class EmailSender:
     def __init__(self, host: str | None = None, port: int | None = None,
                  user: str | None = None, password: str | None = None,
@@ -231,7 +248,8 @@ class EmailSender:
         return value if value is not None \
             and 0 < value <= 600 else 30.0
 
-    def _detail(self, text: str, _password=None) -> str:
+    def _detail(self, text: str, _password=None,
+                _user=None) -> str:
         """Detail with the SMTP password redacted and capped —
         an auth exception echoing the password once rode the
         result into journals."""
@@ -254,7 +272,12 @@ class EmailSender:
             # AUTH PLAIN/LOGIN blob leaked the password
             # base64'd past the literal redaction.
             if len(password) <= 1024:
-                user = self._user() or ""
+                # Snapshot user too (tg8c): re-reading the
+                # attribute let a mid-send flip redact the
+                # wrong AUTH blob and leak the real one.
+                user = exact_str(_user) \
+                    if _user is not None else self._user()
+                user = user or ""
                 for blob in (
                         password.encode("utf-8", "replace"),
                         f"{user}:{password}".encode(
@@ -271,6 +294,17 @@ class EmailSender:
                         out = out.replace(text_blob, "<redacted>")
                         out = out.replace(
                             text_blob.rstrip("="), "<redacted>")
+                        # Whitespace-chunked base64 (tg8c: an
+                        # auth exception echoing the blob in
+                        # MIME-style groups) is the same
+                        # secret to a reader.
+                        _core = text_blob.rstrip("=")
+                        if 8 <= len(_core) <= 512:
+                            out = re.sub(
+                                r"\s*".join(
+                                    re.escape(ch)
+                                    for ch in _core)
+                                + r"=*", "<redacted>", out)
                 _hex = password.encode("utf-8", "replace").hex()
                 out = out.replace(_hex, "<redacted>")
                 out = out.replace(_hex.upper(), "<redacted>")
@@ -322,7 +356,41 @@ class EmailSender:
             or "unknown"
         mode = single_line_text(
             _safe(alert, "mode"), "unknown", 32) or "unknown"
-        config = _config if _config is not None else self._config()
+        if _config is None:
+            config = self._config()
+        elif isinstance(_config, dict) \
+                and exact_dict(_config) is not None:
+            _config = exact_dict(_config)
+            # A supplied config is revalidated field by
+            # field (tg8c: a forged _config injected a Bcc
+            # header and a comma recipient list past every
+            # constructor check).
+            _port = exact_int(_config.get("port"))
+            _timeout = finite_number(_config.get("timeout"))
+            config = {
+                "host": _valid_host(_config.get("host")),
+                "recipient": _valid_address(
+                    _config.get("recipient")),
+                "user": _valid_user(_config.get("user")),
+                "password": _clean_password(
+                    _config.get("password")),
+                "port": _port if _port is not None
+                and 1 <= _port <= 65535 else 587,
+                "timeout": _timeout if _timeout is not None
+                and 0 < _timeout <= 600 else 30.0,
+            }
+        else:
+            config = self._config()
+        # The SMTP password and credential shapes never ride
+        # the subject/body (tg8c: alert text echoing the
+        # password was emailed verbatim).
+        _password = config["password"]
+        if _password:
+            instrument = instrument.replace(
+                _password, "<redacted>")
+            mode = mode.replace(_password, "<redacted>")
+        instrument = _redact_secret_shapes(instrument)
+        mode = _redact_secret_shapes(mode)
         text = exact_str(_safe(alert, "text"))
         if text is None:
             raise TypeError("alert text is not a string")
@@ -333,7 +401,10 @@ class EmailSender:
                           f"score {score_txt}{star} — {mode}")
         msg["From"] = config["user"] or "goldenswing@localhost"
         msg["To"] = config["recipient"] or ""
-        msg.set_content(clean_multiline_text(text))
+        _body = clean_multiline_text(text)
+        if _password:
+            _body = _body.replace(_password, "<redacted>")
+        msg.set_content(_redact_secret_shapes(_body))
         chart = _safe(alert, "chart_png", b"")
         if chart:
             # Buffer length before the copy, never a lying
@@ -363,7 +434,8 @@ class EmailSender:
                     self._detail(
                         f"outbox write failed: "
                         f"{type(exc).__name__}: {exc}",
-                        config["password"]))
+                        config["password"],
+                        _user=config["user"]))
             detail = ("wrote " + ", ".join(p.name for p in paths)) \
                 if paths else "already in outbox (identical)"
             return SendResult(
@@ -402,7 +474,8 @@ class EmailSender:
                     "email", False, "live",
                     self._detail(
                         f"recipient refused: {names}",
-                        config["password"]))
+                        config["password"],
+                        _user=config["user"]))
             return SendResult(
                 "email", True, "live",
                 f"sent to {config['recipient']} via {host}")
@@ -411,4 +484,5 @@ class EmailSender:
                 "email", False, "live",
                 self._detail(
                     f"send failed: {type(exc).__name__}: {exc}",
-                    config["password"]))
+                    config["password"],
+                    _user=config["user"]))

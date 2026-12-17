@@ -78,6 +78,10 @@ def _clean_detail(detail) -> str:
     out = re.sub(r"/bot[^/\s\"']+", "/bot<redacted>",
                  detail[:4000])
     out = re.sub(r"\bbot\d+:[A-Za-z0-9_\-]+", "bot<redacted>", out)
+    # tg8b: punctuation/whitespace-threaded token shape.
+    out = re.sub(
+        r"\b\d(?:[.\-_\s]\d){4,}[.\-_\s]*:[.\-_\s]*"
+        r"(?:[A-Za-z0-9][.\-_\s]*){16,}", "<redacted>", out)
     out = "".join(ch if ch.isprintable() or ch in "\n\t" else " "
                   for ch in out)
     return out[:_DETAIL_CAP]
@@ -139,6 +143,19 @@ def _snapshot_signal(signal):
         value = _safe_attr(signal, name, missing)
         if value is not missing:
             setattr(snap, name, value)
+    # tg8b: nested lists are copied (bounded) — the renderer
+    # receives the snapshot, and mutating its targets/zone/
+    # factors in place once forged the built alert's geometry
+    # and thesis after the identity claim, or broke geometry
+    # so every retry of the same signal failed with it.
+    for name in ("entry_zone", "targets", "factors"):
+        value = getattr(snap, name, None)
+        if isinstance(value, list):
+            setattr(snap, name,
+                    list.__getitem__(value, slice(None, 1024)))
+        elif isinstance(value, tuple):
+            setattr(snap, name, list(
+                tuple.__getitem__(value, slice(None, 1024))))
     return snap
 
 
@@ -368,7 +385,10 @@ class AlertService:
             return None
         alert_id, prev_last = claim
         try:
-            png = self._render(df, state, signal,
+            # The renderer gets its own snapshot (tg8b): it
+            # must not mutate the signal the alert builds from.
+            png = self._render(df, state,
+                               _snapshot_signal(signal),
                                style=chart_style or self._chart_style,
                                features=features, forecast=forecast,
                                instrument=instrument, mode=mode)
