@@ -141,6 +141,28 @@ SESSIONS = ("asia", "london", "overlap", "newyork", "off")
 KILLZONES = ("london_kz", "ny_kz")
 
 
+def _stored_str(value):
+    """Plain stored text of a str (subclass claims ignored)."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return str.__str__(value)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _trusted_tz(tz) -> bool:
+    """Real tz database / fixed-offset zones only.  A forged
+    tzinfo subclass shifted 23:00 UTC into a killzone by lying
+    about its offset — an untrusted clock is absent."""
+    if tz is None:
+        return True
+    if type(tz) is timezone or type(tz) is ZoneInfo:
+        return True
+    module = type(tz).__module__ or ""
+    return module.startswith(("pytz", "dateutil"))
+
+
 def _as_utc(ts) -> datetime | None:
     """Coerce a timestamp to an aware UTC datetime (naive == UTC).
 
@@ -163,6 +185,8 @@ def _as_utc(ts) -> datetime | None:
                           g("microsecond"), tzinfo=g("tzinfo"))
         if ts.tzinfo is None:
             return ts.replace(tzinfo=UTC)
+        if not _trusted_tz(ts.tzinfo):
+            return None
         return ts.astimezone(UTC)
     except Exception:  # noqa: BLE001
         return None
@@ -331,7 +355,9 @@ def trading_day_keys(index) -> pd.DatetimeIndex:
     NaT stays NaT."""
     idx = index
     if isinstance(idx, pd.Series):
-        if idx.dtype.kind == "b":
+        if idx.dtype.kind in "biufc":
+            # Numeric bars are not epoch-ns clocks (an int series
+            # fabricated 1970 trading days).
             return pd.DatetimeIndex([pd.NaT] * len(idx))
         idx = pd.DatetimeIndex(idx)
     if not isinstance(idx, pd.DatetimeIndex):
@@ -392,7 +418,7 @@ def trading_day_close_ns(keys: pd.DatetimeIndex) -> np.ndarray:
     tz-aware keys, converted and added 17h AGAIN — an aware
     key's close landed ~17h late (feed4 lane)."""
     if isinstance(keys, pd.Series):
-        if keys.dtype.kind == "b":
+        if keys.dtype.kind in "biufc":
             return np.full(len(keys), np.iinfo(np.int64).min,
                            dtype=np.int64)
         keys = pd.DatetimeIndex(keys)
@@ -434,12 +460,10 @@ def _clean_label(value, known=()):
 
         _LABEL_RE = re.compile(
             r"^[A-Za-z0-9][A-Za-z0-9 _-]{0,63}$")
-    if not isinstance(value, str):
+    stored = _stored_str(value)
+    if stored is None:
         return None
-    try:
-        text = str(value).strip()
-    except Exception:  # noqa: BLE001
-        return None
+    text = stored.strip()
     if not text:
         return None
     if text.lower() in known:
@@ -454,12 +478,13 @@ def _clean_tags(tags):
     if not isinstance(tags, (list, tuple)):
         return ()
     out = []
-    for tag in list(tags)[:32]:
+    seq = list.__iter__(tags) if isinstance(tags, list) \
+        else tuple.__iter__(tags)
+    for tag in list(seq)[:32]:
         if not isinstance(tag, str):
             continue
-        try:
-            text = str(tag)
-        except Exception:  # noqa: BLE001, S112
+        text = _stored_str(tag)
+        if text is None:
             continue
         if 0 < len(text) <= 128 and all(
                 32 <= ord(c) < 127 for c in text):
@@ -494,19 +519,22 @@ class SessionMapping:
         # trigger_tf="M5" off-session fired the QM clock), and
         # labels/tags are sanitized plain text.
         def _canon(v):
-            if not isinstance(v, str):
-                return ""
-            try:
-                return str(v).strip().lower()
-            except Exception:  # noqa: BLE001
-                return ""
+            stored = _stored_str(v)
+            return stored.strip().lower() if stored else ""
 
         sess = _canon(self.session)
         object.__setattr__(
             self, "session", sess if sess in SESSIONS else "off")
         kz = _canon(self.killzone)
-        object.__setattr__(
-            self, "killzone", kz if kz in KILLZONES else None)
+        # Session/killzone must agree (asia+london_kz is the real
+        # DST gap-week shape; asia+ny_kz never occurs) — a forged
+        # pair must not mint the faster killzone clock.
+        _kz_sessions = {"london_kz": ("asia", "london"),
+                        "ny_kz": ("overlap",)}
+        if kz not in KILLZONES or self.session not in \
+                _kz_sessions.get(kz, ()):
+            kz = None
+        object.__setattr__(self, "killzone", kz)
         object.__setattr__(self, "bias_tf", BIAS_TF)
         object.__setattr__(self, "zone_tf", ZONE_TF)
         object.__setattr__(
@@ -619,10 +647,16 @@ def attach_session_context(signal, ts, *, amd_phase: str | None = None,
         existing = getattr(signal, "live_context", None)
     except Exception:  # noqa: BLE001
         existing = None
-    try:
-        ctx = dict(existing) if isinstance(existing, dict) else {}
-    except Exception:  # noqa: BLE001
-        ctx = {}
+    ctx = {}
+    if isinstance(existing, dict):
+        try:
+            for key, val in dict.items(existing):
+                plain = _stored_str(key)
+                name = plain if plain is not None else key
+                if name not in ctx:
+                    ctx[name] = val
+        except Exception:  # noqa: BLE001
+            ctx = {}
     ctx["session"] = compose(ts, amd_phase=amd_phase, playbook=playbook)
     try:
         signal.live_context = ctx

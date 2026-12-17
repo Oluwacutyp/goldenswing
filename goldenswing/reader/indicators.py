@@ -11,14 +11,32 @@ def _price_value(v) -> float:
     float()/to_numeric would fabricate 1.0 from True, discard a
     complex imaginary part, and parse b"2600" as a price."""
     import datetime as _dt
+    import math
 
-    if isinstance(v, (bool, np.bool_, complex, np.complexfloating,
-                       bytes, bytearray, _dt.date, _dt.timedelta)):
+    if v is np.ma.masked or isinstance(
+            v, (bool, np.bool_, complex, np.complexfloating,
+                bytes, bytearray, _dt.date, _dt.timedelta)):
         return float("nan")
     try:
-        return float(v)
+        # Int stored value wins over a lying __int__/__float__
+        # claim; float subclasses canonicalize to their claimed
+        # plain float (round6 contract), never the lying object.
+        if isinstance(v, int):
+            fv = float(int.__int__(v))
+        elif isinstance(v, np.integer):
+            fv = float(np.integer.__int__(v))
+        elif isinstance(v, str):
+            # ASCII numeric strings only: unicode-digit /
+            # underscore respellings and inf/nan are absent.
+            s = str.__str__(v).strip()
+            if not s.isascii() or "_" in s:
+                return float("nan")
+            fv = float(s)
+        else:
+            fv = float(v)
     except Exception:  # noqa: BLE001
         return float("nan")
+    return fv if math.isfinite(fv) else float("nan")
 
 
 def coerce_price_array(col: pd.Series) -> np.ndarray:
@@ -32,6 +50,11 @@ def coerce_price_array(col: pd.Series) -> np.ndarray:
     try:
         kind = col.dtype.kind
         n = len(col)
+        # Masked extension array: to_numeric drops the mask and
+        # leaks the hidden value as a price — masked is absent.
+        _under = getattr(col.array, "_ndarray", None)
+        if np.ma.isMaskedArray(_under):
+            return _float_array(_under)
     except Exception:  # noqa: BLE001
         return np.full(0, np.nan)
     if kind in "bcmM":
@@ -46,7 +69,7 @@ def coerce_price_array(col: pd.Series) -> np.ndarray:
     try:
         return pd.to_numeric(col, errors="coerce") \
             .to_numpy(dtype=float, na_value=np.nan)
-    except (TypeError, ValueError):
+    except Exception:  # noqa: BLE001
         try:
             return pd.to_numeric(col, errors="coerce") \
                 .to_numpy(dtype=float)
@@ -65,6 +88,24 @@ def _float_array(values) -> np.ndarray:
     matrix / generator is absent (empty)."""
     if isinstance(values, pd.Series):
         return coerce_price_array(values)
+    if np.ma.isMaskedArray(values):
+        # Masked entries are absent (NaN); np.asarray drops the
+        # mask and leaks the hidden value as evidence.
+        if values.ndim != 1:
+            return np.full(0, np.nan)
+        if values.dtype.kind in "bcmMS":
+            return np.full(len(values), np.nan)
+        if values.dtype.kind in "OU":
+            mask = np.ma.getmaskarray(values)
+            return np.array(
+                [np.nan if m else _price_value(v)
+                 for v, m in zip(values.data, mask)], dtype=float)
+        try:
+            out = values.data.astype(float).copy()
+        except Exception:  # noqa: BLE001
+            return np.full(len(values), np.nan)
+        out[np.ma.getmaskarray(values)] = np.nan
+        return out
     if isinstance(values, (list, tuple)):
         try:
             values = list(values)
@@ -106,17 +147,35 @@ def _column(df, name: str) -> pd.Series:
     # datetime dtype is absent — to_numeric would crash on the
     # duplicate and fabricate prices from the rest (True -> 1.0,
     # complex discards its imaginary part, timedelta -> seconds).
-    if not isinstance(col, pd.Series) or col.dtype.kind in "bcmM":
-        return pd.Series(np.nan, index=df.index, dtype=float)
-    return pd.Series(coerce_price_array(col), index=df.index,
-                     dtype=float)
+    try:
+        if not isinstance(col, pd.Series) \
+                or col.dtype.kind in "bcmM":
+            return pd.Series(np.nan, index=df.index, dtype=float)
+        return pd.Series(coerce_price_array(col), index=df.index,
+                         dtype=float)
+    except Exception:  # noqa: BLE001
+        return pd.Series(np.nan, dtype=float)
 
 
 def _period(period, default: int) -> int:
-    if isinstance(period, (bool, np.bool_)):
+    # Stored value wins; a string / fractional period is
+    # degenerate (default), never parsed/truncated into a window.
+    import math
+    import numbers
+
+    if isinstance(period, (bool, np.bool_)) \
+            or not isinstance(period, numbers.Real):
         return default
     try:
-        p = int(period)
+        if isinstance(period, int):
+            p = int.__int__(period)
+        elif isinstance(period, np.integer):
+            p = int(np.integer.__int__(period))
+        else:
+            fv = float(period)
+            if not math.isfinite(fv) or fv != int(fv):
+                return default
+            p = int(fv)
     except Exception:  # noqa: BLE001
         return default
     # Cap: ema alpha=1/period overflowed on a huge period and a

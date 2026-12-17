@@ -36,10 +36,8 @@ from .swings import (
     clean_mask,
     clean_ohlc,
     detect_swings,
-    exact_param_int,
     resolve_confirm_lag,
     shift_forward,
-    validate_tie,
 )
 
 
@@ -112,6 +110,117 @@ def _forward_fill_last_swing(
     return result
 
 
+def _stored_count(v, name: str, lo: int, hi: int = 10 ** 6) -> int:
+    """Exact stored int count, else a named ValueError.
+
+    A claim-only ``__index__`` object (nothing stored) and an
+    int subclass claiming a different window than it stores
+    both set the fractal width the journal contradicts."""
+    if type(v) is int:
+        n = v
+    elif isinstance(v, np.integer) \
+            and type(v).__module__ == "numpy":
+        n = int(np.asarray(v).item())
+    else:
+        raise ValueError(f"{name} must be an exact int, got {v!r}")
+    if not lo <= n <= hi:
+        raise ValueError(f"{name} must be in [{lo}, {hi}], got {n}")
+    return n
+
+
+def _stored_items(v):
+    """Stored items of a list/tuple, never its iteration claim:
+    a list subclass storing flat closes iterated a BOS."""
+    if isinstance(v, list):
+        return [list.__getitem__(v, i)
+                for i in range(list.__len__(v))]
+    if isinstance(v, tuple):
+        return [tuple.__getitem__(v, i)
+                for i in range(tuple.__len__(v))]
+    return None
+
+
+def _stored_number(v):
+    """The number a value STORES: a float/int subclass claiming
+    106 over a stored 100 minted the BOS its journal denies."""
+    if isinstance(v, (bool, np.bool_)):
+        return np.nan
+    if isinstance(v, float):
+        return float.__float__(v)
+    if isinstance(v, int):
+        try:
+            return float(int.__int__(v))
+        except OverflowError:
+            return np.nan
+    if isinstance(v, (np.integer, np.floating)) \
+            and type(v).__module__ == "numpy":
+        return float(np.asarray(v).item())
+    return np.nan
+
+
+def _snapshot_prices(v, name: str) -> npt.NDArray[np.float64]:
+    """Plain float64 snapshot of stored prices (NaN = absent).
+
+    Only list/tuple/ndarray containers carry stored bars; a
+    claim-only ``__array__``/iteration object is refused, and
+    an ndarray subclass is read through its stored buffer,
+    never its ``__array__`` claim."""
+    if isinstance(v, np.ma.MaskedArray):
+        out = _snapshot_prices(
+            np.asarray(v.data).view(np.ndarray), name)
+        mask = np.ma.getmaskarray(v)
+        if mask.shape == out.shape:
+            out = out.copy()
+            out[mask] = np.nan
+        return out
+    items = _stored_items(v)
+    if items is not None:
+        return np.array([_stored_number(x) for x in items],
+                        dtype=np.float64)
+    if isinstance(v, np.ndarray):
+        stored = v.view(np.ndarray)
+        if stored.ndim != 1:
+            raise ValueError(
+                f"{name}: expected 1-D array, got {stored.shape}")
+        if stored.dtype.kind in "fiu":
+            return stored.astype(np.float64)
+        if stored.dtype.kind == "O":
+            return np.array(
+                [_stored_number(x) for x in stored.tolist()],
+                dtype=np.float64)
+        return np.full(stored.shape[0], np.nan, dtype=np.float64)
+    raise ValueError(f"{name} must be a 1-D price array")
+
+
+def _snapshot_mask(v, name: str, n: int) -> npt.NDArray[np.bool_]:
+    """Plain bool snapshot of a stored swing mask."""
+    if isinstance(v, np.ma.MaskedArray):
+        out = _snapshot_mask(
+            np.asarray(v.data).view(np.ndarray), name, n)
+        mask = np.ma.getmaskarray(v)
+        if mask.shape == out.shape:
+            out = out.copy()
+            out[mask] = False
+        return out
+    items = _stored_items(v)
+    if items is not None:
+        if len(items) != n or any(
+                type(x) is not bool
+                and not isinstance(x, np.bool_) for x in items):
+            raise ValueError(
+                f"{name} must be a bool array of length {n}")
+        return np.array([bool(x) for x in items], dtype=bool)
+    if isinstance(v, np.ndarray):
+        stored = v.view(np.ndarray)
+        if stored.ndim != 1 or stored.dtype.kind != "b" \
+                or stored.shape[0] != n:
+            raise ValueError(
+                f"{name} must be a bool array of length {n}, "
+                f"got shape {stored.shape} dtype {stored.dtype}")
+        return stored.copy()
+    raise ValueError(f"{name} must be a bool mask")
+
+
 def detect_structure(
     high: npt.ArrayLike,
     low: npt.ArrayLike,
@@ -168,15 +277,22 @@ def detect_structure(
     # Validate every parameter up front — break_mode used to be
     # checked only after the too-short early return, and junk
     # window/tie/lag crashed with TypeError or coerced.
-    window_size = exact_param_int(window_size, "window_size", 1)
-    tie = validate_tie(tie)
-    if break_mode not in ("close", "wick", "both"):
+    window_size = _stored_count(window_size, "window_size", 1)
+    if type(tie) is not str or tie not in ("all", "first", "strict"):
+        raise ValueError(f"tie must be 'all','first','strict', got {tie!r}")
+    if type(break_mode) is not str \
+            or break_mode not in ("close", "wick", "both"):
         raise ValueError(f"break_mode must be 'close','wick','both', got {break_mode!r}")
+    if confirm_lag is not None:
+        confirm_lag = _stored_count(confirm_lag, "confirm_lag", 0)
     lag = resolve_confirm_lag(confirm_lag, window_size,
                               injected=swing_high is not None)
     if (swing_high is None) ^ (swing_low is None):
         raise ValueError("Either both swing_high and swing_low must be provided or neither")
-    cleaned = clean_ohlc(high=high, low=low, close=close)
+    cleaned = clean_ohlc(
+        high=_snapshot_prices(high, "high"),
+        low=_snapshot_prices(low, "low"),
+        close=_snapshot_prices(close, "close"))
     h, lo, cl = cleaned["high"], cleaned["low"], cleaned["close"]
     n = h.shape[0]
 
@@ -186,8 +302,12 @@ def detect_structure(
         sh_mask = swing_res.swing_high
         sl_mask = swing_res.swing_low
     else:
-        sh_mask = clean_mask(swing_high, "swing_high", n)
-        sl_mask = clean_mask(swing_low, "swing_low", n)
+        sh_mask = clean_mask(
+            _snapshot_mask(swing_high, "swing_high", n),
+            "swing_high", n)
+        sl_mask = clean_mask(
+            _snapshot_mask(swing_low, "swing_low", n),
+            "swing_low", n)
         # An injected swing on a corrupt bar is absent, like the bar.
         sh_mask &= np.isfinite(h)
         sl_mask &= np.isfinite(lo)

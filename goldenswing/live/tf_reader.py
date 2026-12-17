@@ -55,27 +55,93 @@ DESCENT: dict[str, tuple[str, ...]] = {
 }
 
 
+def _stored_str(value):
+    """Plain stored text of a str (subclass claims ignored)."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return str.__str__(value)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _clean_text(value, cap=200) -> str:
+    stored = _stored_str(value)
+    if stored is None:
+        return ""
+    return "".join(c if 32 <= ord(c) < 127 else " "
+                   for c in stored)[:cap].strip()
+
+
+def _exact_int(value):
+    """Stored int value, or None (bool/float/str/lying-eq rejected;
+    numpy integers from real measurements accepted)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        try:
+            return int.__int__(value)
+        except Exception:  # noqa: BLE001
+            return None
+    if (type(value).__module__ or "") == "numpy":
+        try:
+            return int(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return None
+
+
 def _direction(value) -> int:
-    return value if value in (1, -1) \
-        and not isinstance(value, bool) else 0
+    # A lying __eq__ object "equalled" 1 and was returned as the
+    # direction itself; 1.0 likewise.  Exact stored int only.
+    v = _exact_int(value)
+    return v if v in (1, -1) else 0
 
 
 def _price(value) -> float | None:
-    if isinstance(value, bool):
+    if isinstance(value, (bool, str, bytes)):
         return None
     try:
-        v = float(value)
-    except (TypeError, ValueError):
+        if isinstance(value, int):
+            v = float(int.__int__(value))
+        elif isinstance(value, float):
+            v = float.__float__(value)
+        elif (type(value).__module__ or "") in ("numpy", "decimal"):
+            v = float(value)
+        else:
+            return None
+    except (TypeError, ValueError, OverflowError):
         return None
-    return v if math.isfinite(v) and v > 0 else None
+    # Denormal/epsilon and overflow-scale prices are not prices.
+    return v if math.isfinite(v) and 1e-9 < v < 1e15 else None
+
+
+def _snapshot(value) -> dict:
+    """Plain dict snapshot: stored items, exact-str keys, first
+    wins — a lying dict subclass / duplicate lying key / TOCTOU
+    get() cannot swap the facts mid-read."""
+    if not isinstance(value, dict):
+        return {}
+    out = {}
+    try:
+        items = list(dict.items(value))
+    except Exception:  # noqa: BLE001
+        return {}
+    for key, val in items:
+        if type(key) is str and key not in out:
+            out[key] = val
+    return out
 
 
 def _read_field(read, name, default=None):
     if read is None:
         return default
     if isinstance(read, dict):
-        return read.get(name, default)
-    return getattr(read, name, default)
+        return _snapshot(read).get(name, default)
+    try:
+        return getattr(read, name, default)
+    except Exception:  # noqa: BLE001 — a raising property is absent
+        return default
 
 
 def _bias_of(read) -> int:
@@ -87,10 +153,12 @@ def _zone_geometry(zone):
 
     A NaN/inf/inverted/non-positive zone is not a zone: it must
     not vote confluence, claim intact, or name a stop."""
-    if not isinstance(zone, dict) or not zone:
+    zone = _snapshot(zone)
+    if not zone:
         return None, None, None
     top, bottom = _price(zone.get("top")), _price(zone.get("bottom"))
-    tf = str(zone.get("tf") or "") or None
+    raw_tf = _stored_str(zone.get("tf"))
+    tf = raw_tf if raw_tf in READER_TFS else None
     if top is None or bottom is None or top < bottom:
         return None, None, tf
     return top, bottom, tf
@@ -138,37 +206,80 @@ class SetupValidity:
     reason: str = ""
     updated_ts: str | None = None
 
+    def __post_init__(self) -> None:
+        # Forged fields fail closed: truthy strings are not intact,
+        # a minted max_reentry_attempts cannot grant re-entries,
+        # NaN/inverted zones name no stop.
+        self.setup_id = _clean_text(self.setup_id, 128)
+        self.playbook = _clean_text(self.playbook, 128)
+        self.direction = _direction(self.direction)
+        self.zone_top = _price(self.zone_top)
+        self.zone_bottom = _price(self.zone_bottom)
+        if self.zone_top is not None and self.zone_bottom is not None \
+                and self.zone_top < self.zone_bottom:
+            self.zone_top = self.zone_bottom = None
+        raw_tf = _stored_str(self.zone_tf)
+        self.zone_tf = raw_tf if raw_tf in READER_TFS else None
+        self.entry_level = _price(self.entry_level)
+        self.stop_level = _price(self.stop_level)
+        self.invalidation = _price(self.invalidation)
+        self.zone_intact = self.zone_intact is True
+        self.thesis_intact = self.thesis_intact is True
+        self.entry_moved_to = _price(self.entry_moved_to)
+        self.stop_belongs_at = _price(self.stop_belongs_at)
+        attempts = _exact_int(self.reentry_attempts)
+        self.reentry_attempts = min(
+            MAX_REENTRY_ATTEMPTS, max(0, attempts or 0))
+        cap = _exact_int(self.max_reentry_attempts)
+        self.max_reentry_attempts = min(
+            MAX_REENTRY_ATTEMPTS, max(0, cap or 0))
+        self.reason = _clean_text(self.reason, 500)
+        updated = _stored_str(self.updated_ts)
+        self.updated_ts = _clean_text(updated, 64) or None \
+            if updated else None
+
     @property
     def holds(self) -> bool:
-        """The idea is still valid: zone and thesis both intact."""
-        return bool(self.zone_intact and self.thesis_intact)
+        """The idea is still valid: zone and thesis both intact.
+        Exact bools on every read — post-construction mutation to
+        a truthy string cannot re-mint a hold."""
+        return self.zone_intact is True \
+            and self.thesis_intact is True
 
     @property
     def reentry_left(self) -> int:
-        """Re-entry attempts remaining for this idea."""
-        return max(0, max(0, self.max_reentry_attempts)
-                   - max(0, self.reentry_attempts))
+        """Re-entry attempts remaining for this idea (capped on
+        every read, mutation-proof)."""
+        cap = _exact_int(self.max_reentry_attempts) or 0
+        used = _exact_int(self.reentry_attempts) or 0
+        return max(0, min(MAX_REENTRY_ATTEMPTS, cap)
+                   - min(MAX_REENTRY_ATTEMPTS, max(0, used)))
 
     def to_dict(self) -> dict:
         """Plain data for the journal — the validity, verbatim."""
         return {
-            "setup_id": self.setup_id,
-            "playbook": self.playbook,
-            "direction": self.direction,
-            "zone": {"top": self.zone_top, "bottom": self.zone_bottom,
-                     "tf": self.zone_tf},
-            "entry_level": self.entry_level,
-            "stop_level": self.stop_level,
-            "invalidation": self.invalidation,
-            "zone_intact": self.zone_intact,
-            "thesis_intact": self.thesis_intact,
+            "setup_id": _clean_text(self.setup_id, 128),
+            "playbook": _clean_text(self.playbook, 128),
+            "direction": _direction(self.direction),
+            "zone": {"top": _price(self.zone_top),
+                     "bottom": _price(self.zone_bottom),
+                     "tf": self.zone_tf
+                     if _stored_str(self.zone_tf) in READER_TFS
+                     else None},
+            "entry_level": _price(self.entry_level),
+            "stop_level": _price(self.stop_level),
+            "invalidation": _price(self.invalidation),
+            "zone_intact": self.zone_intact is True,
+            "thesis_intact": self.thesis_intact is True,
             "holds": self.holds,
-            "entry_moved_to": self.entry_moved_to,
-            "stop_belongs_at": self.stop_belongs_at,
-            "reentry_attempts": self.reentry_attempts,
+            "entry_moved_to": _price(self.entry_moved_to),
+            "stop_belongs_at": _price(self.stop_belongs_at),
+            "reentry_attempts": min(
+                MAX_REENTRY_ATTEMPTS,
+                max(0, _exact_int(self.reentry_attempts) or 0)),
             "reentry_left": self.reentry_left,
-            "reason": self.reason,
-            "updated_ts": self.updated_ts,
+            "reason": _clean_text(self.reason, 500),
+            "updated_ts": _clean_text(self.updated_ts, 64) or None,
         }
 
 
@@ -178,15 +289,18 @@ class TFReader:
     runner owns the cadence (re-read on closes + at triggers)."""
 
     def __init__(self, frames: dict | None = None):
-        self.frames: dict = dict(frames) \
-            if isinstance(frames, dict) else {}
+        self.frames: dict = {
+            tf: frame for tf, frame in _snapshot(frames).items()
+            if tf in READER_TFS}
 
     def refresh(self, frames: dict | None) -> None:
         """Point the reader at the current frames (after appends).
 
         An empty refresh CLEARS: keeping the old frames would
         present a stale read as the standing state."""
-        self.frames = dict(frames) if isinstance(frames, dict) else {}
+        self.frames = {
+            tf: frame for tf, frame in _snapshot(frames).items()
+            if tf in READER_TFS}
 
     def read_all(self, *, direction: int = 0,
                  level: float | None = None,
@@ -232,10 +346,13 @@ class TFReader:
                 continue
             bias = _bias_of(read)
             per_tf[tf] = {"available": True, "bias": bias,
-                          "phase": str(_read_field(read, "phase", "")
-                                       or "unknown"),
-                          "bias_detail": str(_read_field(
-                              read, "bias_detail", "") or "")}
+                          "phase": _stored_str(
+                              _read_field(read, "phase"))
+                          if _stored_str(_read_field(read, "phase"))
+                          in ("trend", "range", "unknown")
+                          else "unknown",
+                          "bias_detail": _clean_text(
+                              _read_field(read, "bias_detail", ""))}
             if bias in votes:
                 votes[bias] += 1
         majority = (1 if votes[1] > votes[-1]
@@ -280,7 +397,7 @@ class TFReader:
         in the verdict, never a veto.
         """
         direction = _direction(direction)
-        reads = reads if isinstance(reads, dict) else {}
+        reads = _snapshot(reads)
         agree: list[str] = []
         conflict: list[str] = []
         absent: list[str] = []
@@ -295,14 +412,14 @@ class TFReader:
                 missing.append(tf)
                 absent.append(tf)
                 continue
-            if _bias_of(read) == 0:
+            bias = _bias_of(read)  # read once: no TOCTOU flip
+            if bias == 0:
                 # Read fine, but no direction measured — the TF
                 # is flat/neutral.  NOT missing: its bars are
                 # there, they just vote nothing.
                 neutral.append(tf)
                 absent.append(tf)
                 continue
-            bias = _bias_of(read)
             votes[bias] = votes.get(bias, 0) + 1
             # No candidate direction: a directional read neither
             # agrees nor conflicts — it is measured, unclassified.
@@ -350,7 +467,8 @@ class TFReader:
         pieces) in the journal — not just take the trade.
         """
         direction = _direction(direction)
-        reads = reads if isinstance(reads, dict) else {}
+        reads = _snapshot(reads)
+        zone = _snapshot(zone) if isinstance(zone, dict) else zone
         # Staleness: a read whose last closed bar is older than
         # two TF durations at ``now`` is a dead frame — its
         # pieces must not vote as fresh confluence.  now=None
@@ -392,7 +510,9 @@ class TFReader:
                     age_min = (now_ts - bar_ts).total_seconds() / 60.0
                     # bar opens at bar_ts, closes dur later;
                     # stale when >2 durations past its close.
-                    if age_min > 3 * dur:
+                    if age_min > 3 * dur or age_min < -1:
+                        # Future bars are lookahead, not freshness
+                        # (1 minute of clock skew tolerated).
                         stale.append(tf)
                 if stale:
                     reads = {tf: (None if tf in stale else r)
@@ -417,8 +537,11 @@ class TFReader:
             try:
                 (_i0, p0), (_i1, p1) = points
                 p0, p1 = _price(p0), _price(p1)
+                i0, i1 = _exact_int(_i0), _exact_int(_i1)
             except (TypeError, ValueError):
                 continue
+            if i0 is None or i1 is None or i1 <= i0:
+                continue  # reversed/duplicate points are no trendline
             if p0 is None or p1 is None:
                 continue
             if (direction > 0 and p1 > p0) or \
@@ -432,10 +555,21 @@ class TFReader:
                 fib_levels = _read_field(read, "fib_levels")
                 if read is None or not fib_levels:
                     continue
+                by_frac = {}
                 try:
-                    by_frac = {float(f): _price(p)
-                               for f, p in fib_levels}
-                except (TypeError, ValueError):
+                    for f, p in fib_levels:
+                        if isinstance(f, (bool, str, bytes)):
+                            continue
+                        frac = float.__float__(f) \
+                            if isinstance(f, float) else \
+                            float(f) if isinstance(f, int) else None
+                        if frac is None or not math.isfinite(frac):
+                            continue
+                        # Duplicate frac rows: first wins, a later
+                        # forged row cannot move the level.
+                        if frac not in by_frac:
+                            by_frac[frac] = _price(p)
+                except (TypeError, ValueError, OverflowError):
                     continue
                 for frac in (0.5, 0.618, 0.786):
                     lvl = by_frac.get(frac)
@@ -456,17 +590,17 @@ class TFReader:
                     break
         # Fresh zone: a REAL zone, active and lightly tested.
         # Unknown/negative/non-finite touches are not "fresh".
-        if zone_mid is not None and isinstance(zone, dict):
-            status = str(zone.get("status") or "active")
-            raw_touches = zone.get("touches")
-            try:
-                touches = int(raw_touches) \
-                    if raw_touches is not None else 0
-                if isinstance(raw_touches, bool) or touches < 0 or \
-                        float(raw_touches) != touches:
+        if zone_mid is not None and zone_tf is not None \
+                and isinstance(zone, dict) and zone:
+            raw_status = _stored_str(zone.get("status"))
+            status = raw_status.strip().lower() \
+                if raw_status else "active"
+            if "touches" not in zone or zone.get("touches") is None:
+                touches = 0
+            else:
+                touches = _exact_int(zone.get("touches"))
+                if touches is not None and touches < 0:
                     touches = None
-            except (TypeError, ValueError, OverflowError):
-                touches = None
             if status in ("active", "tested") and touches is not None \
                     and touches <= FRESH_MAX_TOUCHES:
                 pieces.append("fresh_zone")
@@ -516,11 +650,12 @@ class TFReader:
         "hunt", "setup" or "wait".
         """
         direction = _direction(direction)
-        reads = reads if isinstance(reads, dict) else {}
+        reads = _snapshot(reads)
+        birth_tf = _stored_str(birth_tf)
         if birth_tf not in DESCENT:
-            return (birth_tf, "wait",
-                    (f"unknown birth TF {birth_tf} — no descent "
-                     f"route measured, WAIT FOR CONFIRMATION"))
+            return (birth_tf or "unknown", "wait",
+                    ("unknown birth TF — no descent "
+                     "route measured, WAIT FOR CONFIRMATION"))
         if not direction:
             return (birth_tf, "wait",
                     ("no candidate direction — nothing to hunt, "
@@ -533,8 +668,10 @@ class TFReader:
             saw_read = True
             if _bias_of(read) not in (0, direction):
                 continue
-            displacement = _read_field(read, "displacement")
-            acceptance = _read_field(read, "acceptance")
+            displacement = _stored_str(
+                _read_field(read, "displacement"))
+            acceptance = _stored_str(
+                _read_field(read, "acceptance"))
             if displacement in ("weak", "strong") \
                     and _direction(_read_field(
                         read, "displacement_direction")) == direction \
@@ -549,7 +686,8 @@ class TFReader:
                     ("no lower TF readable at the confluence zone "
                      "(absent frames) — use the entry from the "
                      "setup itself"))
-        if first_touch_declared and first_touch_validated:
+        if first_touch_declared is True \
+                and first_touch_validated is True:
             return (birth_tf, "setup",
                     ("first-touch execution declared and validated "
                      "for this strategy — use the entry from the "
@@ -570,27 +708,35 @@ class TFReader:
         setup's own TF, or "wait"), the reason, and the TFs that
         agreed — a journaled field, never a silent branch.
         """
-        setup = setup if isinstance(setup, dict) else {}
-        confluence = confluence if isinstance(confluence, dict) else {}
-        birth_tf = str(setup.get("birth_tf") or "H1")
+        setup = _snapshot(setup)
+        confluence = _snapshot(confluence)
+        birth_tf = _stored_str(setup.get("birth_tf")) or "H1"
         direction = _direction(setup.get("direction"))
         hunt_tf, decision, reason = self.descent_route(
             birth_tf, reads, direction=direction,
             confluence=confluence,
-            first_touch_declared=bool(
-                setup.get("first_touch_declared")),
-            first_touch_validated=bool(
-                setup.get("first_touch_validated")))
+            first_touch_declared=setup.get(
+                "first_touch_declared") is True,
+            first_touch_validated=setup.get(
+                "first_touch_validated") is True)
         return {
-            "setup_id": setup.get("setup_id"),
-            "playbook": setup.get("playbook"),
+            "setup_id": setup.get("setup_id")
+            if _exact_int(setup.get("setup_id")) is not None
+            else _clean_text(setup.get("setup_id"), 128) or None,
+            "playbook": _clean_text(setup.get("playbook"), 128)
+            or None,
             "birth_tf": birth_tf,
             "direction": direction,
             "decision": decision,
             "hunt_tf": hunt_tf,
             "reason": reason,
             "zone": confluence.get("zone"),
-            "confluence_pieces": confluence.get("pieces", []),
+            "confluence_pieces": [
+                _stored_str(piece) for piece in
+                confluence.get("pieces", [])
+                if _stored_str(piece) is not None][:16]
+            if isinstance(confluence.get("pieces"), (list, tuple))
+            else [],
         }
 
     # ------------------------------------------------- re-read at fire time
@@ -635,8 +781,8 @@ class TFReader:
         """
         if frames is not None:
             self.refresh(frames)
-        setup = setup if isinstance(setup, dict) else {}
-        reads = reads if isinstance(reads, dict) else {}
+        setup = _snapshot(setup)
+        reads = _snapshot(reads)
         direction = _direction(direction)
         entry, stop = _price(entry), _price(stop)
         invalidation = _price(invalidation)
@@ -660,9 +806,10 @@ class TFReader:
                 elif direction < 0:
                     zone_intact = not (
                         last_close > zone_top + buf)
-            except Exception:  # noqa: BLE001 — a failed
-                # validity read holds the last state, never invents one
-                zone_intact = True
+            except Exception:  # noqa: BLE001 — a present-but-
+                # corrupt frame cannot prove the zone intact; an
+                # absent frame leaves the leg unmeasured.
+                zone_intact = frame is None
         confluence = self.confluence_read(
             reads, direction=direction, zone=zone)
         thesis_intact = confluence["score"] >= CONFLUENCE_MIN_PIECES
@@ -712,8 +859,8 @@ class TFReader:
             entry_moved_to = zone_top if direction > 0 else \
                 zone_bottom if direction < 0 else None
         return SetupValidity(
-            setup_id=str(setup.get("setup_id") or ""),
-            playbook=str(setup.get("playbook") or ""),
+            setup_id=_clean_text(setup.get("setup_id"), 128),
+            playbook=_clean_text(setup.get("playbook"), 128),
             direction=direction,
             zone_top=zone_top, zone_bottom=zone_bottom,
             zone_tf=zone_tf,
@@ -723,9 +870,8 @@ class TFReader:
             thesis_intact=bool(thesis_intact),
             entry_moved_to=entry_moved_to,
             stop_belongs_at=stop_belongs_at,
-            reentry_attempts=max(0, int(reentry_attempts))
-            if isinstance(reentry_attempts, (int, float))
-            and math.isfinite(float(reentry_attempts)) else 0,
+            reentry_attempts=max(
+                0, _exact_int(reentry_attempts) or 0),
             reason=reason or (
                 "zone intact, thesis intact" if
                 (zone_intact and thesis_intact) else

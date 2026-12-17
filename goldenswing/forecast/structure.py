@@ -63,7 +63,15 @@ SWING_RANGE_COLS = ("swing_range_pos_120", "swing_range_pos_240",
 
 
 def _exact_indices(indices, count=None):
-    if type(indices) not in (list, tuple) or not indices:
+    if isinstance(indices, list):
+        indices = [list.__getitem__(indices, i)
+                   for i in range(list.__len__(indices))]
+    elif isinstance(indices, tuple):
+        indices = [tuple.__getitem__(indices, i)
+                   for i in range(tuple.__len__(indices))]
+    else:
+        return None
+    if not indices:
         return None
     if count is not None and len(indices) != count:
         return None
@@ -74,6 +82,22 @@ def _exact_indices(indices, count=None):
         return None
     idx = [int(i) for i in indices]
     return idx if len(set(idx)) == len(idx) else None
+
+
+def _score_state(obj, count=None):
+    """(direction, indices) re-validated at predict time.
+
+    Mutated state (negative indices wrapping to another column,
+    a junk direction silently read as "up") and a forged
+    restore with no state at all both scored confidently;
+    the state that scores is the state that validates now."""
+    direction = getattr(obj, "direction", None)
+    if type(direction) is not str or direction not in ("up", "dn"):
+        raise ValueError(f"unknown direction {direction!r}")
+    idx = _exact_indices(getattr(obj, "indices", None), count=count)
+    if idx is None:
+        raise ValueError("indices must be distinct non-negative ints")
+    return direction, idx
 
 
 class StructureScore:
@@ -115,17 +139,18 @@ class StructureScore:
     def predict_proba(self, X):
         import warnings
 
+        direction, indices = _score_state(self)
         arr = _matrix(X)
-        if arr.ndim != 2 or max(self.indices) >= arr.shape[1]:
+        if arr.ndim != 2 or max(indices) >= arr.shape[1]:
             raise ValueError("feature matrix lacks structure cols")
-        Xv = arr[:, self.indices].astype(float)
+        Xv = arr[:, indices].astype(float)
         Xv[(Xv < 0.0) | (Xv > 1.0)] = np.nan
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", category=RuntimeWarning)
             s = np.nanmean(Xv, axis=1)
         s = np.where(np.isfinite(s), s, 0.5)
         s = np.clip(s, 0.0, 1.0)
-        p = s if self.direction == "dn" else 1.0 - s
+        p = s if direction == "dn" else 1.0 - s
         return np.column_stack([1.0 - p, p])
 
 
@@ -133,6 +158,8 @@ def structure_member(direction: str, feature_names):
     """The structure-score ensemble member for one direction, or
     None when the frame does not carry the swing-range columns
     (an older frame: the ensemble is just the 3 learned models)."""
+    if type(direction) is not str or direction not in ("up", "dn"):
+        return None
     if type(feature_names) not in (list, tuple) \
             or not all(type(n) is str for n in feature_names) \
             or len(set(feature_names)) != len(feature_names):
@@ -182,18 +209,19 @@ class ChopScore:
         return self
 
     def predict_proba(self, X):
+        direction, indices = _score_state(self, count=2)
         arr = _matrix(X)
-        if arr.ndim != 2 or max(self.indices) >= arr.shape[1]:
+        if arr.ndim != 2 or max(indices) >= arr.shape[1]:
             raise ValueError("feature matrix lacks chop cols")
-        short = arr[:, self.indices[0]].astype(float)
-        long_ = arr[:, self.indices[1]].astype(float)
+        short = arr[:, indices[0]].astype(float)
+        long_ = arr[:, indices[1]].astype(float)
         for v in (short, long_):
             v[(v < 0.0) | (v > 1.0)] = np.nan
         with np.errstate(invalid="ignore"):
             disag = short - long_
         prob = np.clip((disag + 1.0) / 2.0, 0.0, 1.0)
         prob = np.where(np.isfinite(disag), prob, 0.5)
-        if self.direction == "dn":
+        if direction == "dn":
             p1 = prob
         else:
             p1 = 1.0 - prob
@@ -204,6 +232,8 @@ def chop_member(direction: str, feature_names):
     """Build the chop member for a direction from the frame's
     feature names, or None when the frame predates the
     swing-range columns (an older frame: no chop member)."""
+    if type(direction) is not str or direction not in ("up", "dn"):
+        return None
     if type(feature_names) not in (list, tuple) \
             or not all(type(n) is str for n in feature_names) \
             or len(set(feature_names)) != len(feature_names):
@@ -226,10 +256,26 @@ def build_structure_features(h1: pd.DataFrame, *, as_of=None
     from .lookahead import frame_cutoff
     from .mtf import _atr
 
+    if not isinstance(h1, pd.DataFrame):
+        raise ValueError(  # noqa: TRY004 - named refusal
+            "H1 frame must be a DataFrame")
+    if type(h1) is not pd.DataFrame:
+        # Stored bars are the record: a subclass whose
+        # sort_index claims an extreme final bar minted a
+        # range position the stored frame never printed.
+        try:
+            h1 = pd.DataFrame(vars(h1)["_mgr"].copy(deep=True))
+        except Exception as exc:
+            raise ValueError(
+                "H1 frame must be a DataFrame") from exc
+    if not isinstance(h1.index, pd.DatetimeIndex):
+        # A RangeIndex/string index is not a clock: count-based
+        # windows over it minted structure from row numbers.
+        raise ValueError(  # noqa: TRY004 - named refusal
+            "H1 frame index is not a clock")
     if as_of is not None:
         frame_cutoff(h1, as_of, what="H1 frame")
-    if isinstance(h1.index, pd.DatetimeIndex) and (
-            h1.index.hasnans or h1.index.duplicated().any()):
+    if h1.index.hasnans or h1.index.duplicated().any():
         # Two bars claiming one stamp (keep-last picked the
         # forged one) or a NaT bar: refuse, as build_mtf_frame.
         raise ValueError("H1 frame duplicate/NaT index")

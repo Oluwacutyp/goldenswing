@@ -42,6 +42,15 @@ def session_of(ts: pd.Timestamp) -> tuple[str, bool]:
                           g("hour"), g("minute"), g("second"),
                           g("microsecond"), tzinfo=g("tzinfo"))
         if ts.tzinfo is not None:
+            from zoneinfo import ZoneInfo
+
+            tz = ts.tzinfo
+            module = type(tz).__module__ or ""
+            if not (type(tz) is timezone or type(tz) is ZoneInfo
+                    or module.startswith(("pytz", "dateutil"))):
+                # Forged tzinfo lying about its offset minted a
+                # killzone at 23:00 UTC — absent, never guessed.
+                return "off", False
             ts = ts.astimezone(timezone.utc)
     except Exception:  # noqa: BLE001
         return "off", False

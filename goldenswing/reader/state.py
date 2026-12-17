@@ -105,7 +105,9 @@ class FairValueGap:
             if isinstance(v, bool) or not isinstance(v, numbers.Real):
                 return None
             try:
-                fv = float(v)
+                # Int stored wins; float claim canonicalizes.
+                fv = float(int.__int__(v)) if isinstance(v, int) \
+                    else float(v)
             except Exception:  # noqa: BLE001
                 return None
             return fv if math.isfinite(fv) else None
@@ -216,13 +218,18 @@ class MarketState:
     # Phase 2 in that case.
     features: object = None
 
-    def _nearest_zone(self, items, direction):
+    def _nearest_zone(self, items, direction, kind):
         """Nearest ACTIVE zone in ``direction``; mitigated zones
         and junk entries (missing/boom/bool/non-finite bounds,
         missing mitigation state) are absent, never a match or
         a crash.  Direction/close/bounds are canonicalized
         once: a lying EvilInt(999) == 1 or a huge-int close
-        must not fabricate a match or overflow."""
+        must not fabricate a match or overflow.  A zone created
+        after this state (future lookahead), with off-scale
+        bounds, or an OB candle after its creation is absent.
+        Non-plain zones materialize as validated plain objects:
+        a TOCTOU property cannot rewrite the returned zone.
+        An exact plain honest zone keeps identity."""
         import math
         import numbers
 
@@ -231,7 +238,8 @@ class MarketState:
                     or not isinstance(v, numbers.Integral):
                 return None
             try:
-                return int(v)
+                return int.__int__(v) if isinstance(v, int) \
+                    else int(v)
             except Exception:  # noqa: BLE001
                 return None
 
@@ -240,14 +248,18 @@ class MarketState:
                     or not isinstance(v, numbers.Real):
                 return None
             try:
-                fv = float(v)
+                fv = float(int.__int__(v)) if isinstance(v, int) \
+                    else float(v)
             except Exception:  # noqa: BLE001
                 return None
-            return fv if math.isfinite(fv) else None
+            return fv if math.isfinite(fv) \
+                and 1e-12 <= fv <= 1e12 else None
 
         direction = _int(direction)
         close = _float(self.close)
-        if direction not in (1, -1) or close is None:
+        index = _int(getattr(self, "index", None))
+        if direction not in (1, -1) or close is None \
+                or index is None or index < 0:
             return None
         if type(items) not in (list, tuple):
             if not isinstance(items, (list, tuple)):
@@ -264,13 +276,20 @@ class MarketState:
                 mitigated = getattr(g, "mitigated_at", "junk")
                 top = _float(getattr(g, "top", None))
                 bottom = _float(getattr(g, "bottom", None))
+                created = _int(getattr(g, "created_at", None))
+                candle = _int(getattr(g, "candle_index", None)) \
+                    if kind == "ob" else None
             except Exception:  # noqa: BLE001, S112
                 continue
             if d != direction or mitigated is not None \
-                    or top is None or bottom is None or top < bottom:
+                    or top is None or bottom is None or top < bottom \
+                    or created is None or not 0 <= created <= index:
                 continue
-            if type(g) is FairValueGap and top <= bottom:
+            if kind == "fvg" and top <= bottom:
                 continue  # a gap has width
+            if kind == "ob" and (candle is None
+                                 or not 0 <= candle <= created):
+                continue
             if close > top:
                 dist = close - top
             elif close < bottom:
@@ -278,7 +297,24 @@ class MarketState:
             else:
                 dist = 0.0
             if dist < best_dist:
-                best, best_dist = g, dist
+                # Exact plain honest zone: identity.  Anything
+                # else: validated plain materialization.
+                exact = (type(g) is FairValueGap and kind == "fvg") \
+                    or (type(g) is OrderBlock and kind == "ob")
+                if exact and type(g.top) is float \
+                        and type(g.bottom) is float \
+                        and type(g.direction) is int \
+                        and type(g.created_at) is int \
+                        and (kind == "fvg"
+                             or type(g.candle_index) is int):
+                    best = g
+                elif kind == "ob":
+                    best = OrderBlock(top, bottom, direction,
+                                      created, candle)
+                else:
+                    best = FairValueGap(top, bottom, direction,
+                                        created)
+                best_dist = dist
         return best
 
     def nearest_fvg(self, direction: int) -> FairValueGap | None:
@@ -286,7 +322,7 @@ class MarketState:
 
         Degenerate direction / close / zone is absent — None,
         never a NaN-distance match."""
-        return self._nearest_zone(self.active_fvgs, direction)
+        return self._nearest_zone(self.active_fvgs, direction, "fvg")
 
     def nearest_ob(self, direction: int) -> OrderBlock | None:
-        return self._nearest_zone(self.active_obs, direction)
+        return self._nearest_zone(self.active_obs, direction, "ob")

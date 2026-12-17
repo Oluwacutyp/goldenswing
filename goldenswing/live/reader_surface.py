@@ -60,27 +60,88 @@ _DECISION_WORD = {
 }
 
 
+def _stored_str(value):
+    """Plain stored text of a str (subclass claims ignored)."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return str.__str__(value)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _clean_text(value, cap=200) -> str:
+    """Single-line printable text: no forged surface lines."""
+    stored = _stored_str(value)
+    if stored is None:
+        return ""
+    return "".join(c if 32 <= ord(c) < 127 else " "
+                   for c in stored)[:cap].strip()
+
+
+def _exact_int(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        try:
+            return int.__int__(value)
+        except Exception:  # noqa: BLE001
+            return None
+    if (type(value).__module__ or "") == "numpy":
+        try:
+            return int(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return None
+
+
+def _snapshot(value) -> dict:
+    """Stored items, exact-str keys, first wins (lying dict /
+    duplicate lying key / TOCTOU get cannot swap facts)."""
+    if not isinstance(value, dict):
+        return {}
+    out = {}
+    try:
+        items = list(dict.items(value))
+    except Exception:  # noqa: BLE001
+        return {}
+    for key, val in items:
+        if type(key) is str and key not in out:
+            out[key] = val
+    return out
+
+
 def _read_field(read, name, default=None):
     if read is None:
         return default
     if isinstance(read, dict):
-        return read.get(name, default)
-    return getattr(read, name, default)
+        return _snapshot(read).get(name, default)
+    try:
+        return getattr(read, name, default)
+    except Exception:  # noqa: BLE001
+        return default
 
 
 def _direction(value) -> int:
-    return value if value in (1, -1) \
-        and not isinstance(value, bool) else 0
+    v = _exact_int(value)
+    return v if v in (1, -1) else 0
 
 
 def _price(value) -> float | None:
-    if isinstance(value, bool):
+    if isinstance(value, (bool, str, bytes)):
         return None
     try:
-        v = float(value)
-    except (TypeError, ValueError):
+        if isinstance(value, int):
+            v = float(int.__int__(value))
+        elif isinstance(value, float):
+            v = float.__float__(value)
+        elif (type(value).__module__ or "") in ("numpy", "decimal"):
+            v = float(value)
+        else:
+            return None
+    except (TypeError, ValueError, OverflowError):
         return None
-    return v if math.isfinite(v) and v > 0 else None
+    return v if math.isfinite(v) and 1e-9 < v < 1e15 else None
 
 
 def _bias_of(read) -> int:
@@ -88,7 +149,7 @@ def _bias_of(read) -> int:
 
 
 def _dict_or_empty(value) -> dict:
-    return value if isinstance(value, dict) else {}
+    return _snapshot(value)
 
 
 def _tf_list(value) -> list:
@@ -97,9 +158,10 @@ def _tf_list(value) -> list:
     if not isinstance(value, (list, tuple)):
         return []
     out = []
-    for tf in value:
-        if tf in READER_TFS and tf not in out:
-            out.append(tf)
+    for tf in list(value)[:64]:
+        stored = _stored_str(tf)
+        if stored in READER_TFS and stored not in out:
+            out.append(stored)
     return out
 
 
@@ -132,13 +194,14 @@ def reader_surface_model(reader_data, *, direction: int = 0,
     majority, and the verdict says so.  Absent reader data yields
     an explicit absent model, never an invented read.
     """
-    if not isinstance(reader_data, dict) or not reader_data:
+    reader_data = _snapshot(reader_data)
+    if not reader_data:
         return {"available": False,
                 "verdict_line": "Reader: no measurement — the reader "
                                 "did not run for this candidate.",
                 "rows": [], "confluence_line": "",
                 "entry_line": "", "validity_line": "",
-                "as_of": as_of}
+                "as_of": _clean_text(as_of, 64)}
     reads = _dict_or_empty(reader_data.get("chart_reads"))
     agreement = _dict_or_empty(reader_data.get("tf_agreement"))
     confluence = _dict_or_empty(reader_data.get("confluence"))
@@ -234,8 +297,13 @@ def reader_surface_model(reader_data, *, direction: int = 0,
             state = "conflict"
         else:
             state = "neutral"
-        disp = str(_read_field(read, "displacement", "absent"))
-        acc = str(_read_field(read, "acceptance", "absent"))
+        disp = _stored_str(_read_field(read, "displacement")) \
+            or "absent"
+        if disp not in ("absent", "none", "weak", "strong"):
+            disp = "absent"
+        acc = _stored_str(_read_field(read, "acceptance")) or "absent"
+        if acc not in ("absent", "accepted", "forming", "rejected"):
+            acc = "absent"
         reaction = ""
         if disp != "absent" or acc != "absent":
             reaction = f"displacement {disp}, acceptance {acc}"
@@ -243,29 +311,46 @@ def reader_surface_model(reader_data, *, direction: int = 0,
         ote_band = None
         if isinstance(ote, (list, tuple)) and len(ote) == 2:
             lo, hi = _price(ote[0]), _price(ote[1])
-            if lo is not None and hi is not None:
+            if lo is not None and hi is not None and lo <= hi:
                 ote_band = [lo, hi]
-        bars = _read_field(read, "bars_count", 0)
+        bars = _exact_int(_read_field(read, "bars_count", 0))
         rows.append({
             "tf": tf, "state": state,
             "bias_word": _BIAS_WORD.get(bias, "flat"),
-            "phase": str(_read_field(read, "phase", "") or ""),
+            "phase": (_stored_str(_read_field(read, "phase"))
+                      if _stored_str(_read_field(read, "phase"))
+                      in ("trend", "range", "unknown") else ""),
             "poc": _price(_read_field(read, "poc")),
             "ote_band": ote_band,
             "reaction": reaction,
-            "bars_count": (max(0, int(bars)) if isinstance(
-                bars, (int, float)) and not isinstance(bars, bool)
-                and math.isfinite(float(bars)) else 0),
+            "bars_count": min(10_000_000, max(0, bars or 0)),
         })
     raw_pieces = confluence.get("pieces")
-    pieces = [_piece_words(p) for p in raw_pieces
-              if isinstance(p, str)] \
-        if isinstance(raw_pieces, (list, tuple)) else []
+    pieces = []
+    if isinstance(raw_pieces, (list, tuple)):
+        seen_pieces = set()
+        for raw in list(raw_pieces)[:32]:
+            piece = _stored_str(raw)
+            if piece is None or piece in seen_pieces:
+                continue
+            # Only real confluence piece shapes render; forged /
+            # duplicate / homoglyph pieces cannot inflate the count.
+            kind, _, rest = piece.partition(":")
+            piece_tf, _, frac = rest.partition("@")
+            valid = piece == "fresh_zone" or (
+                kind in ("trendline", "poc")
+                and piece_tf in READER_TFS and not frac) or (
+                kind == "fib_flip" and piece_tf in READER_TFS
+                and frac in ("0.5", "0.618", "0.786"))
+            if valid:
+                seen_pieces.add(piece)
+                pieces.append(_piece_words(piece))
     zone = _dict_or_empty(confluence.get("zone"))
     z_top, z_bottom = _price(zone.get("top")), _price(zone.get("bottom"))
     if z_top is not None and z_bottom is not None and z_top >= z_bottom:
+        zone_tf = _stored_str(zone.get("tf"))
         where = (f"zone {z_bottom:,.1f}–{z_top:,.1f} "
-                 f"({zone.get('tf') or '?'})")
+                 f"({zone_tf if zone_tf in READER_TFS else '?'})")
     else:
         where = "no zone measured"
     votes = _direction(confluence.get("direction"))
@@ -275,29 +360,35 @@ def reader_surface_model(reader_data, *, direction: int = 0,
         + f" ({len(pieces)} piece(s)"
         + (", enough to vote" if votes and votes == ref
            else ", not enough to vote") + ").")
-    decision = str(entry_source.get("decision") or "")
+    decision = _stored_str(entry_source.get("decision")) or ""
     entry_line = ""
-    if decision:
-        entry_line = (f"Entry: {_DECISION_WORD.get(decision, decision)}"
-                      f" — {entry_source.get('reason') or ''}").rstrip(" —")
+    if decision in _DECISION_WORD:
+        reason = _clean_text(entry_source.get("reason"), 300)
+        entry_line = (f"Entry: {_DECISION_WORD[decision]}"
+                      + (f" — {reason}" if reason else ""))
     validity_line = ""
     if validity:
-        holds = validity.get("holds")
-        if not isinstance(holds, bool):
-            holds = (bool(validity.get("zone_intact")
-                          and validity.get("thesis_intact"))
-                     if "zone_intact" in validity
-                     and "thesis_intact" in validity else None)
+        # Exact bools only: "false" strings read broken/absent,
+        # never intact.
+        zone_ok = validity.get("zone_intact") \
+            if type(validity.get("zone_intact")) is bool else None
+        thesis_ok = validity.get("thesis_intact") \
+            if type(validity.get("thesis_intact")) is bool else None
+        holds = validity.get("holds") \
+            if type(validity.get("holds")) is bool else None
+        if holds is None and zone_ok is not None \
+                and thesis_ok is not None:
+            holds = zone_ok and thesis_ok
+        if holds and (zone_ok is False or thesis_ok is False):
+            holds = False
         bits = []
         if holds is not None:
             bits.append("idea still holds" if holds
                         else "idea no longer holds")
-        if "zone_intact" in validity:
-            bits.append("zone intact" if validity.get("zone_intact")
-                        else "zone broken")
-        if "thesis_intact" in validity:
-            bits.append("thesis intact"
-                        if validity.get("thesis_intact")
+        if zone_ok is not None:
+            bits.append("zone intact" if zone_ok else "zone broken")
+        if thesis_ok is not None:
+            bits.append("thesis intact" if thesis_ok
                         else "thesis broken")
         stop_at = _price(validity.get("stop_belongs_at"))
         if stop_at is not None:
@@ -305,11 +396,9 @@ def reader_surface_model(reader_data, *, direction: int = 0,
         moved = _price(validity.get("entry_moved_to"))
         if moved is not None:
             bits.append(f"entry moved to {moved:,.1f}")
-        left = validity.get("reentry_left")
-        if isinstance(left, (int, float)) \
-                and not isinstance(left, bool) \
-                and math.isfinite(float(left)):
-            bits.append(f"{max(0, int(left))} re-entry "
+        left = _exact_int(validity.get("reentry_left"))
+        if left is not None:
+            bits.append(f"{min(2, max(0, left))} re-entry "
                         f"attempt(s) left")
         if bits:
             validity_line = "Validity: " + "; ".join(bits) + "."
@@ -317,7 +406,7 @@ def reader_surface_model(reader_data, *, direction: int = 0,
             "rows": rows, "confluence_line": confluence_line,
             "entry_line": entry_line, "validity_line": validity_line,
             "majority": majority, "direction": direction,
-            "as_of": as_of}
+            "as_of": _clean_text(as_of, 64)}
 
 
 def render_reader_text(model: dict, *, compact: bool = False) -> str:
@@ -327,35 +416,40 @@ def render_reader_text(model: dict, *, compact: bool = False) -> str:
     carried, then verdict first and one line per evidence kind.
     Full adds the per-TF table (the MTF bias-table shape).
     """
-    if not isinstance(model, dict) or not model.get("available"):
-        line = (model.get("verdict_line") if isinstance(model, dict)
-                else None) or "Reader: no measurement."
+    model = _snapshot(model)
+    if not model.get("available"):
+        line = _clean_text(model.get("verdict_line"), 500) \
+            or "Reader: no measurement."
         return f"reader: {line}"
-    lines = [f"reader: {model.get('verdict_line') or ''}"]
-    if model.get("confluence_line"):
-        lines.append(model["confluence_line"])
-    if model.get("entry_line"):
-        lines.append(model["entry_line"])
-    if model.get("validity_line"):
-        lines.append(model["validity_line"])
+    lines = [f"reader: {_clean_text(model.get('verdict_line'), 500)}"]
+    for key in ("confluence_line", "entry_line", "validity_line"):
+        cleaned = _clean_text(model.get(key), 500)
+        if cleaned:
+            lines.append(cleaned)
     if not compact:
         lines.append("")
         lines.append(f"{'TF':<5}{'bias':<8}{'phase':<9}{'state':<14}"
                      f"{'POC':>10}  reaction")
         rows = model.get("rows")
-        for r in rows if isinstance(rows, (list, tuple)) else []:
+        for r in list(rows)[:32] \
+                if isinstance(rows, (list, tuple)) else []:
             if not isinstance(r, dict):
                 continue
+            r = _snapshot(r)
             poc_v = _price(r.get("poc"))
             poc = f"{poc_v:,.1f}" if poc_v is not None else "—"
+            tf = _stored_str(r.get("tf"))
+            bias_word = _stored_str(r.get("bias_word"))
+            state = _stored_str(r.get("state"))
             lines.append(
-                f"{r.get('tf') or ''!s:<5}"
-                f"{r.get('bias_word') or ''!s:<8}"
-                f"{r.get('phase') or ''!s:<9}"
-                f"{_STATE_WORD.get(r.get('state'), str(r.get('state') or '')):<14}"
-                f"{poc:>10}  {r.get('reaction') or ''}")
-        if model.get("as_of"):
-            lines.append(f"as of {model['as_of']} (closed bars only)")
+                f"{tf if tf in READER_TFS else '?':<5}"
+                f"{bias_word if bias_word in _BIAS_WORD.values() else 'flat':<8}"
+                f"{_stored_str(r.get('phase')) if _stored_str(r.get('phase')) in ('trend', 'range', 'unknown') else '':<9}"
+                f"{_STATE_WORD.get(state, 'no direction'):<14}"
+                f"{poc:>10}  {_clean_text(r.get('reaction'), 200)}")
+        as_of = _clean_text(model.get("as_of"), 64)
+        if as_of:
+            lines.append(f"as of {as_of} (closed bars only)")
     return "\n".join(lines)
 
 
@@ -374,11 +468,13 @@ def measure_reader_on_frames(frames, *, direction: int = 0,
     """
     from .tf_reader import TFReader
 
-    frames = frames if isinstance(frames, dict) else {}
+    frames = _snapshot(frames)
     direction = _direction(direction)
     level, stop = _price(level), _price(stop)
+    birth_tf = _stored_str(birth_tf)
     if birth_tf not in READER_TFS:
         birth_tf = "H1"
+    playbook = _clean_text(playbook, 128) or "reader_surface"
     reader = TFReader(frames)
     reads = reader.read_all(direction=direction, level=level,
                             stop=stop)

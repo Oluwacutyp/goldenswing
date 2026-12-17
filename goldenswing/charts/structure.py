@@ -152,19 +152,45 @@ def _count(x, default, *, lo=0, hi=100000):
     return v if lo <= v <= hi else default
 
 
+def _stored_frame(frame):
+    """Plain-DataFrame snapshot of the STORED bars.
+
+    A DataFrame subclass whose ``sort_index``/``columns`` claim
+    different bars than it stores minted swings from a frame
+    that never traded; the stored block manager is the record.
+    """
+    if type(frame) is pd.DataFrame:
+        return frame
+    try:
+        mgr = vars(frame)["_mgr"].copy(deep=True)
+        out = pd.DataFrame(mgr)
+        attrs = vars(frame).get("_attrs")
+        out.attrs = dict(attrs) if type(attrs) is dict else {}
+        return out
+    except Exception as exc:
+        raise ValueError(
+            "workspace structure needs a non-empty frame") from exc
+
+
 def _frame(frame) -> pd.DataFrame:
     """A sorted, validated copy of the bars frame.
 
     The clock must be a real DatetimeIndex (a RangeIndex read as
     epoch-ns invented 1970 sessions; NaT invented a weekday).
-    Duplicate stamps keep the last read. A corrupt bar (non-finite
+    Duplicate stamps are ambiguous evidence — every row claiming
+    the stamp is absent, never whichever an unstable sort left
+    last (twenty forged duplicates minted a 900 session high).
+    A corrupt bar (non-finite
     or non-positive OHLC, high below low) is absent — dropped, so
     one inf high can never mint an inf swing / session level /
     FVG the JSON payload then cannot carry. Clean frames pass
     through byte-identical apart from the sort.
     """
-    if frame is None or not isinstance(frame, pd.DataFrame) \
-            or len(frame) == 0 or len(frame) > 500000 \
+    if frame is None or not isinstance(frame, pd.DataFrame):
+        raise ValueError(
+            "workspace structure needs a non-empty frame")
+    frame = _stored_frame(frame)
+    if len(frame) == 0 or len(frame) > 500000 \
             or len(frame.columns) > 64:
         raise ValueError("workspace structure needs a non-empty frame")
     for col in ("open", "high", "low", "close"):
@@ -183,6 +209,8 @@ def _frame(frame) -> pd.DataFrame:
     if isinstance(carried, np.ndarray) \
             and carried.dtype.kind in "iu" \
             and len(carried) == len(frame) \
+            and int(carried.min(initial=0)) >= 0 \
+            and int(carried.max(initial=0)) <= 10 ** 7 \
             and not frame.index.isna().any() \
             and (len(carried) < 2
                  or bool(np.all(np.diff(carried.astype(np.int64)) > 0))):
@@ -199,7 +227,7 @@ def _frame(frame) -> pd.DataFrame:
         and order is not None else np.arange(len(out))
     keep = ~out.index.isna()
     out, positions = out[keep], positions[keep]
-    keep = ~out.index.duplicated(keep="last")
+    keep = ~out.index.duplicated(keep=False)
     out, positions = out[keep], positions[keep]
     cols = {}
     for col in ("open", "high", "low", "close"):
@@ -236,7 +264,10 @@ def _frame(frame) -> pd.DataFrame:
 
 def _positions(df):
     pos = df.attrs.get("gs_positions") if hasattr(df, "attrs") else None
-    if isinstance(pos, np.ndarray) and len(pos) == len(df):
+    if isinstance(pos, np.ndarray) and len(pos) == len(df) \
+            and pos.dtype.kind in "iu" \
+            and int(pos.min(initial=0)) >= 0 \
+            and int(pos.max(initial=0)) <= 10 ** 7:
         return pos
     return np.arange(len(df))
 
@@ -258,7 +289,8 @@ def _clean_swings(swings, df):
     for s in _seq(swings, 20000):
         if not isinstance(s, SwingPoint):
             continue
-        kind = s.kind if type(s.kind) is str else ""
+        raw_kind = s.kind
+        kind = raw_kind if type(raw_kind) is str else ""
         index = _exact_int(s.index)
         if kind not in ("high", "low") or index is None:
             continue
@@ -348,7 +380,8 @@ def label_swings(points) -> list[dict]:
     for p in _seq(points, 20000):
         if not isinstance(p, SwingPoint):
             continue
-        kind = p.kind if type(p.kind) is str else ""
+        raw_kind = p.kind
+        kind = raw_kind if type(raw_kind) is str else ""
         index = _exact_int(p.index)
         price = _fin(p.price)
         if kind not in ("high", "low") or index is None \
@@ -356,10 +389,11 @@ def label_swings(points) -> list[dict]:
             continue
         if (index, kind) in _seen:
             continue  # contradictory duplicate: first read stands
-        if not isinstance(p.ts, pd.Timestamp):
+        raw_ts = p.ts
+        if not isinstance(raw_ts, pd.Timestamp):
             continue  # a junk ts is an injection vector, not a time
         try:
-            ts = pd.Timestamp(p.ts)
+            ts = pd.Timestamp(raw_ts)
         except (TypeError, ValueError, OverflowError):
             continue
         if pd.isna(ts):
@@ -761,6 +795,7 @@ def expected_path(frame, levels, *, target: str = "prior_low",
         if cand["end_bar"] == end_bar \
                 and abs(cand[key] - target_price) <= max(
                     1e-9, abs(target_price) * 1e-12) \
+                and type(prior.get("date")) is str \
                 and cand.get("date") == prior.get("date"):
             real = cand
             break
