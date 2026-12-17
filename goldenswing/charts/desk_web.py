@@ -41,6 +41,7 @@ from __future__ import annotations
 import html
 import math
 import re
+import unicodedata
 from datetime import date
 from itertools import islice
 
@@ -92,7 +93,9 @@ def _num(value, default=0.0):
             else float.__float__(value)
     except OverflowError:
         return default
-    return v if math.isfinite(v) and abs(v) <= 1e15 else default
+    if not math.isfinite(v) or abs(v) > 1e15:
+        return default
+    return v + 0.0 if v == 0 else v  # -0.0 is not a loss
 
 
 def _count_or_none(value) -> int | None:
@@ -131,24 +134,89 @@ def _label(value):
     "token=...") are disclosure, not playbook names (web5b)."""
     if not isinstance(value, str):
         return None
-    label = " ".join(str.__str__(value).split())[:128]
+    # Cap before scanning: a megabyte label was split whole
+    # before its 128-char cap applied.
+    label = " ".join(str.__str__(value)[:4096].split())[:128]
     if not label or any(c in label for c in "/\\=:") \
             or not all(c.isprintable() for c in label):
         return None
     # A secret named in words ("token <value>", "Bearer <value>")
     # or a lone opaque token is disclosure, not a split name —
-    # the "=" spelling was already refused (web6b).
+    # the "=" spelling was already refused (web6b). Respelled
+    # secret words (homoglyph "t\u043eken", "pass_word", "pwd",
+    # "api.key") and separator-shaped opaque secrets (JWT,
+    # hyphenated keys) fold to the same refusal (web7b).
+    folded = re.sub(r"[_\-.]", " ", unicodedata.normalize(
+        "NFKC", label).casefold().translate(_HOMOGLYPHS))
     if re.search(r"(?i)(pass\s*word|passwd|secret|token|bearer|"
                  r"api[ _-]?key|credential|cookie|authorization|"
                  r"private[ _-]?key)", label) \
-            or any(len(tok) >= 32 and tok.isalnum()
-                   for tok in label.split()):
+            or re.search(r"\b(pass\s*word|passwd|pwd|api\s*key|"
+                         r"secret|token|bearer|credential|"
+                         r"cookie|authorization|"
+                         r"private\s*key|auth)\b", folded) \
+            or any(_opaque_token(tok) for tok in label.split()):
+        return None
+    # A split name is an identifier, not a verdict: "LIVE TAKE
+    # guaranteed" as a row name forges the page's own verdict,
+    # while honest identifiers (live_band, owner_method) ride.
+    words = [w.casefold() for w in label.split()]
+    if label.upper() in ("TAKE", "LIVE", "HOLD", "EXECUTED",
+                         "GUARANTEED") or (
+            len(words) > 1 and set(words) & {
+                "take", "live", "executed", "guaranteed"}):
         return None
     return label
 
 
+_HOMOGLYPHS = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u043a": "k",
+    "\u043c": "m", "\u043d": "h", "\u0442": "t",
+    "\u0432": "b", "\u03bf": "o", "\u03b1": "a",
+    "\u03b5": "e", "\u03b9": "i", "\u03ba": "k",
+    "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
+    "\u03c7": "x"})
+
+
+def _opaque_token(tok: str) -> bool:
+    """Separator-shaped opaque secret (JWT / hyphenated key),
+    as in signal_web: the plain >=32-alnum rule let both ride
+    as split names."""
+    tok = tok.strip(",;()[]{}<>\"'")
+    if len(tok) >= 32 and tok.isalnum():
+        return True
+    if not re.fullmatch(r"[A-Za-z0-9._\-]+", tok):
+        return False
+    segments = re.split(r"[._\-]", tok)
+    joined = "".join(segments)
+    return (len(joined) >= 32 and len(segments) >= 3
+            and min(len(seg) for seg in segments) >= 4
+            and any(c.isdigit() for c in joined)
+            and any(c.isalpha() for c in joined))
+
+
 def _cls(v: float) -> str:
+    # An epsilon expectancy displayed at 3dp is not green/red:
+    # +0.0004R dressed "+0.000R" in the up colour (web7b).
+    if round(v, 3) == 0:
+        return ""
     return "up" if v > 0 else "down" if v < 0 else ""
+
+
+def _fmt_exp(v: float) -> str:
+    if v != 0 and round(v, 3) == 0:
+        return f"{v:+.6f}R"
+    return f"{v:+.3f}R"
+
+
+def _pct(rate: float) -> str:
+    """199/200 is 99.5%, never a dressed 100% (nor 1/200 0%)."""
+    if 0.0 < rate < 1.0 and round(rate * 100) in (0, 100):
+        return f"{rate:.1%}"
+    return f"{rate:.0%}"
 
 
 def _split_table(title: str, split) -> str:
@@ -184,8 +252,8 @@ def _split_table(title: str, split) -> str:
             f"<tr><td>{html.escape(k)}</td>"
             f"<td>{_count_or_none(v.get('closed'))}</td>"
             f"<td class='{_cls(exp or 0.0)}'>"
-            f"{'—' if exp is None else f'{exp:+.3f}R'}</td>"
-            f"<td>{'—' if win is None else f'{win:.0%}'}</td></tr>")
+            f"{'—' if exp is None else _fmt_exp(exp)}</td>"
+            f"<td>{'—' if win is None else _pct(win)}</td></tr>")
 
     body = "".join(_row(k, v) for k, v in rows)
     return (f"<h2>{html.escape(title)}</h2><table><tr><th>Name</th>"
@@ -325,14 +393,28 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
     if closed is None and exp not in (None, 0.0) and _had_stats:
         contradictions.append(
             "expectancy without a closed count")
+    _complete_weighted = {}
     for split_key in ("by_risk_class", "by_playbook"):
         split = stats.get(split_key)
-        if closed is None or not isinstance(split, dict) or not split:
+        if not isinstance(split, dict) or not split:
             continue
         rows = [v for v in islice(split.values(), 5000)
                 if isinstance(v, dict)]
         counts = [_count_or_none(v.get("closed")) for v in rows]
         readable = [c for c in counts if c is not None]
+        # A split closing more than was proposed/evaluated
+        # cannot be true even when the closed count itself is
+        # unknown — the table dressed it as measured (web7b).
+        if readable and proposed is not None \
+                and sum(readable) > proposed:
+            contradictions.append(
+                f"{split_key} closed sum exceeds proposed")
+        if readable and evaluated is not None \
+                and sum(readable) > evaluated:
+            contradictions.append(
+                f"{split_key} closed sum exceeds evaluated")
+        if closed is None:
+            continue
         # A split may be partial (sum < closed is a shown
         # subset); sum > closed cannot be true at all — even
         # when some rows are unreadable.
@@ -361,11 +443,21 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
                 weighted += c * e
             elif complete:
                 complete = False
+        if complete:
+            _complete_weighted[split_key] = weighted / closed
         if complete and exp is not None and abs(
                 weighted / closed - exp) > 0.01:
             contradictions.append(
                 f"{split_key} expectancy disagrees with "
                 f"desk expectancy")
+    # Two complete splits are two spellings of the same book:
+    # weighted expectancies that disagree cannot both be true,
+    # even with no desk expectancy to check against (web7b).
+    if len(_complete_weighted) == 2 and abs(
+            _complete_weighted["by_risk_class"]
+            - _complete_weighted["by_playbook"]) > 0.01:
+        contradictions.append(
+            "risk-class and playbook splits disagree")
     if contradictions:
         verdict = ("Desk stats contradict themselves ("
                    + "; ".join(contradictions)
@@ -378,7 +470,7 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
         verdict = "Closed trades unknown — desk is measuring"
         vcls = ""
     elif closed and exp is not None:
-        verdict = (f"Desk expectancy {exp:+.3f}R "
+        verdict = (f"Desk expectancy {_fmt_exp(exp)} "
                    f"over {closed} closed")
         vcls = _cls(exp)
     elif closed:
@@ -405,7 +497,7 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
     kpis = [
         ("Evaluated", _kpi_count("evaluated")),
         ("Proposed", _kpi_count("proposed")),
-        ("Participation", f"{part:.0%}" if part_ok else "—"),
+        ("Participation", _pct(part) if part_ok else "—"),
         ("Closed", "—" if closed is None else f"{closed}"),
         ("Missed", _kpi_count("missed")),
         ("Justified", _kpi_count("justified")),
@@ -473,7 +565,10 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
     day_ok = ""
     if isinstance(day, str):
         try:
-            parsed = date.fromisoformat(day.strip())
+            # Stored text only: a lying str subclass's strip()
+            # crashed the whole page (web7b).
+            parsed = date.fromisoformat(
+                str.__str__(day).strip()[:32])
         except ValueError:
             parsed = None
         if parsed is not None and parsed <= date.today():

@@ -42,6 +42,7 @@ from __future__ import annotations
 import math
 import re as _re
 import time as _time
+import unicodedata
 from itertools import pairwise
 
 from ..reader import (
@@ -380,19 +381,26 @@ def _lifecycle_lines(lifecycle) -> list[str]:
                         if fill_ts else "")
                      + (f" · ticket {ticket}" if ticket else ""))
     for ev in _sorted_events(lifecycle, "stop_events"):
-        if not in_life(ev["ts"]):
-            continue
+        if not in_life(ev["ts"]) or (
+                fill is not None
+                and not fill / 2 <= ev["level"] <= fill * 2):
+            continue  # far-scale print is not this position
         lines.append(f"{_hhmm(ev['ts'])} SL → "
                      f"{_fmt(ev['level'])}"
                      + (f" ({ev['reason']})"
                         if ev["reason"] else ""))
     for leg in _snapshot_partials(lifecycle):
-        if not in_life(leg["ts"], partial=True):
+        if not in_life(leg["ts"], partial=True) or (
+                fill is not None
+                and not fill / 2 <= leg["price"] <= fill * 2):
             continue
         lines.append(f"Partial {leg['volume']:g} @ "
                      f"{_fmt(leg['price'])}"
                      + (f" at {_hhmm(leg['ts'])} UTC"
                         if leg["ts"] else ""))
+    if exit_price is not None and fill is not None and not \
+            fill / 2 <= exit_price <= fill * 2:
+        exit_price = None  # far-scale exit never closed this
     if exit_price is not None:
         reason = _safe_text(
             getattr(lifecycle, "exit_reason", ""), 256)
@@ -413,7 +421,21 @@ def _lifecycle_payload(lifecycle):
              if in_life(e["ts"])]
     partials = [leg for leg in _snapshot_partials(lifecycle)
                 if in_life(leg["ts"], partial=True)]
+    # Far-scale lifecycle prints (web7c): an exit/stop/partial
+    # orders of magnitude from the fill/entry anchor is another
+    # instrument's book, never this position's close.
+    if anchor is not None:
+        stops = [e for e in stops
+                 if anchor / 2 <= e["level"] <= anchor * 2]
+        partials = [leg for leg in partials
+                    if anchor / 2 <= leg["price"] <= anchor * 2]
+        if exit_price is not None and not \
+                anchor / 2 <= exit_price <= anchor * 2:
+            exit_price = None
     initial = _price(getattr(lifecycle, "initial_broker_stop", None))
+    if initial is not None and anchor is not None and not \
+            anchor / 2 <= initial <= anchor * 2:
+        initial = None
     if initial is not None and direction and anchor is not None \
             and (initial - anchor) * direction >= 0:
         initial = None  # initial SL on the profit side: corrupt
@@ -602,8 +624,16 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
     # under a gold instrument is not a gold signal, and a
     # secret/path label is not an instrument or playbook.
     _inst = _safe_text(instrument, 32)
-    _gold = _inst.upper().startswith(
-        ("XAU", "GOLD", "GC")) or not _inst
+    # Canonical symbol (web7c): a homoglyph XAUUSD lookalike
+    # slipped the gold-scale guard with an EURUSD entry and
+    # rendered as gold.  Non-symbol instrument text is unknown
+    # — gold guard on, default label — never the claim.
+    _canon_inst = unicodedata.normalize("NFKC", _inst).strip()
+    if not _re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._#+\-]{0,31}", _canon_inst):
+        _canon_inst = ""
+    _gold = _canon_inst.upper().startswith(
+        ("XAU", "GOLD", "GC")) or not _canon_inst
     if _gold:
         def _gold_price(v):
             return v if v is not None \
@@ -680,10 +710,7 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
     alert_id = _safe_text(alert_id)
     if " " in alert_id or "/" in alert_id:
         alert_id = ""
-    instrument = _safe_text(instrument, 32)
-    if " " in instrument or "/" in instrument:
-        instrument = instrument.split()[0] if instrument else ""
-    instrument = instrument or "XAUUSD"
+    instrument = _canon_inst or "XAUUSD"
     signal_time = _text(signal_time, 64)
     _signal_epoch = None
     if signal_time:
@@ -714,6 +741,16 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
         except Exception:
             bars = []
         if bars:
+            # Wrong-symbol-scale bars (web7c): EURUSD/points-
+            # scale candles under a gold entry are another
+            # series dressed as this signal — the timeframe is
+            # unavailable, never drawn as gold history.
+            _closes = sorted(r[4] for r in bars)
+            _median = _closes[len(_closes) // 2]
+            _ref = entry
+            if _ref is not None and not \
+                    _ref / 2 <= _median <= _ref * 2:
+                continue
             bars_by_tf[tf] = bars
     tfs = [tf for tf in TF_ORDER if tf in bars_by_tf]
     if not tfs:

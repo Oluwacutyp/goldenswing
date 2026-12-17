@@ -105,8 +105,9 @@ import os
 import re
 import stat as _stat
 import time as _time
+import unicodedata
 from datetime import datetime, timezone
-from itertools import pairwise
+from itertools import islice, pairwise
 from pathlib import Path
 
 import pandas as pd
@@ -196,7 +197,9 @@ def _exact(value):
             return None
     except (TypeError, ValueError, OverflowError):
         return None
-    return v if math.isfinite(v) and abs(v) < 1e15 else None
+    if not math.isfinite(v) or abs(v) >= 1e15:
+        return None
+    return v + 0.0 if v == 0 else v  # -0.0 is not a loss
 
 
 def _plain_seq(values, cap=10000):
@@ -232,13 +235,38 @@ def _count_or_none(value):
     return int(v)
 
 
+def _pct_text(rate: float) -> str:
+    """A rate as a percent that never rounds a near-perfect
+    book to 100% (or a real win to 0%): 199/200 is 99.5%."""
+    if 0.0 < rate < 1.0 and round(rate * 100) in (0, 100):
+        return f"{rate:.1%}"
+    return f"{rate:.0%}"
+
+
+def _share_text(pct: float) -> str:
+    if 0.0 < pct < 100.0 and round(pct) in (0, 100):
+        return f"{pct:.1f}%"
+    return f"{pct:.0f}%"
+
+
+def _fmt_r(value: float) -> str:
+    """Signed R that never dresses an epsilon as +0.00R: a
+    result rounding to zero at 2dp shows its real digits."""
+    if value != 0 and round(value, 2) == 0:
+        return f"{value:+.4f}R"
+    return f"{value:+.2f}R"
+
+
 def _text(value, cap=128):
     """A bounded plain string or None: junk types (dict/bool/
     huge int — str() crashed) and control chars never render."""
     if not isinstance(value, str):
         return None
+    # Cap before scanning: a 60MB free-text field was joined
+    # char by char whole before its 512-char cap applied.
+    raw = str.__str__(value)[:cap * 4 + 1024]
     text = "".join(ch if ch.isprintable() else " "
-                   for ch in str.__str__(value)).strip()[:cap]
+                   for ch in raw).strip()[:cap]
     return text or None
 
 
@@ -251,17 +279,65 @@ _SECRET_TEXT = re.compile(
     r"|\b[\w-]+\.(?:example|com|net|org|io|xyz|top|site)/)")
 
 
+_HOMOGLYPHS = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u043a": "k",
+    "\u043c": "m", "\u043d": "h", "\u0442": "t",
+    "\u0432": "b", "\u03bf": "o", "\u03b1": "a",
+    "\u03b5": "e", "\u03b9": "i", "\u03ba": "k",
+    "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
+    "\u03c7": "x"})
+
+
+def _fold_text(text: str) -> str:
+    """One spelling for a check: NFKC, homoglyphs and
+    separators fold away, so "t\u043eken", "pass_word" and
+    "api.key" cannot respell past the secret vocabulary."""
+    folded = unicodedata.normalize(
+        "NFKC", text).casefold().translate(_HOMOGLYPHS)
+    return re.sub(r"[_\-.]", " ", folded)
+
+
+def _opaque_token(tok: str) -> bool:
+    """A separator-shaped opaque secret (JWT, hyphenated key):
+    >=32 alnum chars across >=3 segments, digits and letters
+    mixed. The plain >=32-alnum rule let both ride whole."""
+    tok = tok.strip(",;()[]{}<>\"'")
+    if len(tok) >= 32 and tok.isalnum():
+        return True
+    if not re.fullmatch(r"[A-Za-z0-9._\-]+", tok):
+        return False
+    segments = re.split(r"[._\-]", tok)
+    joined = "".join(segments)
+    return (len(joined) >= 32 and len(segments) >= 3
+            and min(len(seg) for seg in segments) >= 4
+            and any(c.isdigit() for c in joined)
+            and any(c.isalpha() for c in joined))
+
+
 def _safe_text(value, cap=512):
     """Free text a page may print, or None (web6b): a verdict/
     reader/fib line carrying a secret assignment, a bearer
     token, a filesystem path or a URL is disclosure dressed as
     analysis — the field whitelist alone let the content ride.
-    A lone opaque token (>=32 alnum) is likewise refused."""
+    A lone opaque token (>=32 alnum, or separator-shaped like
+    a JWT) is likewise refused, as is forged status wording:
+    a reader/fib line saying TAKE / executed / live / owner
+    is a verdict the book never earned (web7b)."""
     text = _text(value, cap)
     if text is None or _SECRET_TEXT.search(text):
         return None
-    if any(len(tok) >= 32 and tok.isalnum()
-           for tok in text.split()):
+    folded = _fold_text(text)
+    if re.search(r"\b(pass\s*word|passwd|pwd|api\s*key|secret|"
+                 r"token|bearer|credential|cookie|"
+                 r"authorization|private\s*key|auth)\b",
+                 folded) \
+            or re.search(r"\b(take|live|executed|guaranteed|"
+                         r"owner)\b", folded):
+        return None
+    if any(_opaque_token(tok) for tok in text.split()):
         return None
     return text
 
@@ -311,7 +387,9 @@ def _stamp(value):
         return None
     if epoch > _time.time() + 3600:
         return None
-    return text
+    # Normalized to UTC: a +05:00 stamp rendered beside the
+    # page's UTC labels misstates the instant by hours.
+    return parsed.astimezone(timezone.utc).isoformat()
 
 
 def _geometry_ok(c) -> bool:
@@ -420,8 +498,10 @@ class _TradeDedup:
 
     def __init__(self):
         self._buckets: dict = {}
+        self.last_match = None
 
     def is_duplicate(self, row) -> bool:
+        self.last_match = None
         epoch = _stamp_epoch(row.get("time"))
         entry = row.get("entry")
         if entry is None or epoch == float("inf"):
@@ -430,9 +510,11 @@ class _TradeDedup:
             key = (epoch, entry, row.get("stop"),
                    row.get("target"))
             bucket = self._buckets.setdefault("exact", [])
-            if key in bucket:
-                return True
-            bucket.append(key)
+            for seen_key, seen_row in bucket:
+                if seen_key == key:
+                    self.last_match = seen_row
+                    return True
+            bucket.append((key, row))
             return False
         width = max(1.0, entry * 0.002)
         base = int(entry // width)
@@ -457,10 +539,27 @@ class _TradeDedup:
                             for i, k in enumerate(
                                 ("entry", "stop", "target"),
                                 start=1)):
+                        self.last_match = seen[4]
                         return True
         self._buckets.setdefault((base, day), []).append(
-            (epoch, entry, row.get("stop"), row.get("target")))
+            (epoch, entry, row.get("stop"), row.get("target"),
+             row))
         return False
+
+
+def _poison_contradictory_twin(dedup, row) -> None:
+    """One trade spelled two ways with two outcomes (target
+    +2R and stop -1R on the same geometry) is a contradiction,
+    not a first-wins winner: the kept row's result is voided
+    so order can never decide the verdict (web7b)."""
+    kept = dedup.last_match
+    if kept is None:
+        return
+    kept_r, row_r = kept.get("r"), row.get("r")
+    if kept.get("reason") != row.get("reason") or (
+            kept_r is not None and row_r is not None
+            and abs(kept_r - row_r) > 0.05):
+        kept["r"] = None
 
 
 def _bounded_copy(obj, depth=0, _budget=None, _seen=frozenset()):
@@ -491,7 +590,7 @@ def _bounded_copy(obj, depth=0, _budget=None, _seen=frozenset()):
             return None
         seen = _seen | {id(obj)}
         out = {}
-        for k, v in list(dict.items(obj))[:500]:
+        for k, v in islice(dict.items(obj), 500):
             if isinstance(k, str) and is_secret_key(k):
                 continue
             key = _text(k, 128) if isinstance(k, str) else None
@@ -744,6 +843,7 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
         # Identity is the instant + trade geometry, near
         # spellings included (chart5b/web6b).
         if dedup.is_duplicate(row):
+            _poison_contradictory_twin(dedup, row)
             duplicates += 1
             continue
         # Corrupt numerics/geometry/sign are absent, never a
@@ -807,8 +907,9 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
     if verdict == "TAKE":
         verdict_line = (
             f"This route earns on the replay: {n} finished trades, "
-            f"{len(wins)} winners, +{total_r:.2f}R in total — "
-            f"+{exp:.2f}R per trade on average, {win_rate:.0%} winners, "
+            f"{len(wins)} winners, {_fmt_r(total_r)} in total — "
+            f"{_fmt_r(exp)} per trade on average, "
+            f"{_pct_text(win_rate)} winners, "
             + ("no losing trade." if pf is None
                else f"{pf:.2f}R banked for every 1R lost."))
     elif n == 0:
@@ -818,13 +919,14 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
         verdict_line = (
             f"Only {n} finished trades — too few to judge the route "
             f"on (the rule needs at least 10). What they show: "
-            f"{total_r:+.2f}R in total, {exp:+.2f}R per trade on "
-            f"average, {win_rate:.0%} winners.")
+            f"{_fmt_r(total_r)} in total, {_fmt_r(exp)} per trade "
+            f"on average, {_pct_text(win_rate)} winners.")
     else:
         verdict_line = (
             f"This route does not earn on the replay: {n} finished "
-            f"trades, {total_r:+.2f}R in total, {exp:+.2f}R per trade "
-            f"on average, {win_rate:.0%} winners. Hold — do not take "
+            f"trades, {_fmt_r(total_r)} in total, {_fmt_r(exp)} per "
+            f"trade on average, {_pct_text(win_rate)} winners. "
+            f"Hold — do not take "
             f"the next signal on this route's word alone.")
     if corrupt_closed or duplicates:
         verdict_line += (
@@ -991,7 +1093,11 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
         if _clean_cov is None \
                 or _clean_cov["candidates"] > len(rows) \
                 or _cov_fin > n or abs(_cov_total - total_r) \
-                > 0.01 * max(1, n):
+                > 0.01 * max(1, n) \
+                or not _coverage_matches_book(_clean_cov, [
+                    c for c in rows if c.get("reason") == "open"
+                    or (c.get("reason") in _FINISHED
+                        and c.get("r") is not None)]):
             _coverage = None  # contradicts its own book
     if _coverage is None:
         _coverage = _route_coverage([
@@ -1080,9 +1186,40 @@ def _clean_expected_path(path):
                if p["ts"] is not None]
     if _epochs != sorted(_epochs):
         return None  # a path out of clock order is fabricated
+    # Only the target endpoint is projected (web7b): a
+    # projected close/swing is a fabricated bar, and a
+    # non-projected target claims it already printed.
+    for pt in points:
+        if pt["projected"] and pt["kind"] != "target":
+            return None
+        if pt["kind"] == "target" and not pt["projected"]:
+            return None
     return {"points": points, "target_price": target,
             "target_label": _safe_text(
                 _get(path, "target_label"), 128) or "target"}
+
+
+def _coverage_matches_book(coverage, rows) -> bool:
+    """Claimed session coverage must be the candidate clock's
+    own sessions (web7b): totals alone let ten London trades
+    render as Asia coverage with London named blind."""
+    try:
+        derived = _route_coverage(rows)
+    except Exception:  # noqa: BLE001 — unverifiable, absent
+        return False
+    want = {s["session"]: s for s in derived["sessions"]}
+    got = {s["session"]: s for s in coverage["sessions"]}
+    for code in set(want) | set(got):
+        w = want.get(code) or {"candidates": 0, "finished": 0,
+                                "total_r": 0.0}
+        g = got.get(code) or {"candidates": 0, "finished": 0,
+                               "total_r": 0.0}
+        if g["candidates"] != w["candidates"] \
+                or g["finished"] != w["finished"] \
+                or abs(g["total_r"] - w["total_r"]) \
+                > 0.01 * max(1, w["finished"]) + 0.01:
+            return False
+    return True
 
 
 def _route_coverage(rows) -> dict:
@@ -1292,7 +1429,7 @@ footer b{color:var(--hud-text)}
           <div class="val %%TOTAL_CLASS%%"><span class="ticker" data-value="%%TOTAL_R%%" data-decimals="2" data-suffix="R">—</span></div>
           <div class="note">all finished trades added up</div></div>
         <div class="metric"><div class="lbl">Winners</div>
-          <div class="val"><span class="ticker" data-value="%%WIN_PCT%%" data-decimals="0" data-suffix="%">—</span></div>
+          <div class="val"><span class="ticker" data-value="%%WIN_PCT%%" data-decimals="%%WIN_DEC%%" data-suffix="%">—</span></div>
           <div class="note">%%WINS%% of %%N%% finished trades won · profit factor %%PF%%</div></div>
       </div>
       <div style="margin-top:12px"><div class="mut">Running total, trade by trade (R)</div>
@@ -1585,6 +1722,7 @@ def _normalized_groups(model) -> list:
             # One trade once across groups too, near spellings
             # included (chart5b/web6b).
             if dedup.is_duplicate(row):
+                _poison_contradictory_twin(dedup, row)
                 duplicates += 1
                 continue
             cands.append(row)
@@ -1699,8 +1837,10 @@ def _group_cards(model: dict) -> str:
         if total_r is None:
             total_html, cls = "— R in total", ""
         else:
-            cls = "up" if total_r > 0 else "dn" if total_r < 0 else ""
-            total_html = f"{total_r:+.2f}R in total"
+            cls = ("up" if total_r > 0 else "dn"
+                   if total_r < 0 else "") \
+                if round(total_r, 2) != 0 else ""
+            total_html = f"{_fmt_r(total_r)} in total"
         cards.append(
             f"<div class=\"card\" data-spot style=\"margin-bottom:14px\">"
             f"<h3>{_esc(g['title'])} · {g['count']}</h3>"
@@ -1892,7 +2032,7 @@ def _coverage_section(model: dict) -> str:
                 f'{_SESSION_COLORS[s["session"]]}">'
                 f'<div class="name">{name}</div>'
                 f'<div class="n">{s["candidates"]}</div>'
-                f'<div class="sub">candidates · {share:.0f}% '
+                f'<div class="sub">candidates · {_share_text(share)} '
                 f'of the route</div></div>')
         else:
             cells.append(
@@ -1940,11 +2080,11 @@ def _coverage_section(model: dict) -> str:
         segs.append(
             f'<i style="width:{share:.1f}%;background:{color}" '
             f'title="{html.escape(s["plain"])}: '
-            f'{s["candidates"]} ({share:.0f}%)"></i>')
+            f'{s["candidates"]} ({_share_text(share)})"></i>')
         legend.append(
             f'<span><span class="dot" style="background:'
             f'{color}"></span>{html.escape(s["plain"])} '
-            f'<b>{s["candidates"]} · {share:.0f}%</b></span>')
+            f'<b>{s["candidates"]} · {_share_text(share)}</b></span>')
     catbar = (
         '<div class="mut">Where the candidates come from — '
         'share of all candidates</div>'
@@ -1958,7 +2098,7 @@ def _coverage_section(model: dict) -> str:
     for s in present:
         exp = s["expectancy"]
         cls = ("up" if exp > 0 else "dn" if exp < 0 else "") \
-            if exp is not None else ""
+            if exp is not None and round(exp, 2) != 0 else ""
         share = 100.0 * s["candidates"] / total if total else 0.0
         width = 50.0 * abs(s["total_r"]) / max_abs
         side = "left:50%" if s["total_r"] >= 0 else "right:50%"
@@ -1967,14 +2107,14 @@ def _coverage_section(model: dict) -> str:
         rows.append(
             f"<tr><td>{html.escape(s['plain'])}</td>"
             f"<td>{s['candidates']} "
-            f"<span class=\"share\">({share:.0f}%)</span></td>"
+            f"<span class=\"share\">({_share_text(share)})</span></td>"
             f"<td>{s['finished']}</td>"
             f'<td><div class="deltabar" role="img" '
-            f'aria-label="total {s["total_r"]:+.2f}R">'
+            f'aria-label="total {_fmt_r(s["total_r"])}">'
             f'<i style="{side};width:{width:.1f}%;'
             f'background:{bar_color}"></i></div></td>'
-            f"<td class=\"{cls}\">{s['total_r']:+.2f}R</td>"
-            f"<td>{'—' if exp is None else f'{exp:+.2f}R'}</td>"
+            f"<td class=\"{cls}\">{_fmt_r(s['total_r'])}</td>"
+            f"<td>{'—' if exp is None else _fmt_r(exp)}</td>"
             f"</tr>")
     table = (
         '<div class="tblwrap"><table class="reader"><thead><tr>'
@@ -1989,6 +2129,14 @@ def _coverage_section(model: dict) -> str:
             + html.escape(", ".join(s["plain"] for s in absent))
             + " — blind there on this replay.</p>")
     return verdict + kpis + catbar + tracker + table + absent_line
+
+
+def _reaction_text(value) -> str:
+    text = _safe_text(value, 128) or ""
+    return text if re.fullmatch(
+        r"displacement (absent|none|weak|strong), "
+        r"acceptance (absent|accepted|forming|rejected)",
+        text) else ""
 
 
 def _clean_reader(reader, last_close=None):
@@ -2025,13 +2173,17 @@ def _clean_reader(reader, last_close=None):
             "bias_word": _text(_get(r, "bias_word"), 32)
             if _text(_get(r, "bias_word"), 32) in (
                 "long", "short", "flat", "no data") else "no data",
-            "phase": _safe_text(_get(r, "phase"), 64) or "",
+            # Phase/reaction are closed vocabularies in the
+            # reader itself; free text there forged a status.
+            "phase": _text(_get(r, "phase"), 64)
+            if _text(_get(r, "phase"), 64) in (
+                "trend", "range", "unknown") else "",
             "state": _text(_get(r, "state"), 32)
             if _text(_get(r, "state"), 32) in (
                 "agree", "conflict", "neutral", "missing")
             else "missing",
             "poc": _poc, "ote_band": ote,
-            "reaction": _safe_text(_get(r, "reaction"), 128) or ""})
+            "reaction": _reaction_text(_get(r, "reaction"))})
     out = {"available": True,
            "verdict_line": _safe_text(_get(reader, "verdict_line"), 512),
            "rows": rows, "as_of": _stamp(_get(reader, "as_of"))}
@@ -2343,9 +2495,9 @@ def build_signal_web_page(model) -> str:
         # guaranteed" as its verdict line.
         verdict_line = (
             f"{n} finished trades, {wins} winners, "
-            f"{total_r:+.2f}R in total — "
-            f"{derived_exp:+.2f}R per trade on average, "
-            f"{derived_wr:.0%} winners.")
+            f"{_fmt_r(total_r)} in total — "
+            f"{_fmt_r(derived_exp)} per trade on average, "
+            f"{_pct_text(derived_wr)} winners.")
     else:
         verdict_line = _safe_text(
             _get(model, "verdict_line"), 512) or \
@@ -2445,15 +2597,81 @@ def build_signal_web_page(model) -> str:
                        for s in coverage["sessions"])
         _cov_total = sum(s["total_r"]
                          for s in coverage["sessions"])
+        _fully_listed = all(
+            g["count"] == len(g["candidates"]) for g in groups)
         if not summary_ok \
                 or coverage["candidates"] > candidate_count \
                 or _cov_fin > (n or 0) \
                 or (total_r is not None and abs(
                     _cov_total - total_r)
-                    > 0.01 * max(1, n or 0)):
+                    > 0.01 * max(1, n or 0)) \
+                or (_fully_listed and groups
+                    and not _coverage_matches_book(coverage, [
+                        c for g in groups
+                        for c in g["candidates"]
+                        if g["code"] == "open"
+                        or (g["code"] in _FINISHED
+                            and c["r"] is not None)])):
             # Coverage contradicting the book it summarises
             # is absent, never a second verdict (web6b).
             coverage = None
+    # Export-stamp coherence (web7b): hub/chart/reader data
+    # dated after the export (beyond one bar of clock grace)
+    # is lookahead dressed as the replay's edge, and an H1
+    # hub/chart price contradicting the H1 ticker at the same
+    # stamp is a second, forged quote. The projected expected
+    # target legitimately sits after the stamp; its
+    # non-projected points may not.
+    _as_of_epoch = _stamp_epoch(as_of) \
+        if as_of != "unknown" else None
+    if _as_of_epoch is not None:
+        for _h in hub:
+            if _h["available"] and _stamp_epoch(
+                    _h["last_ts"]) > _as_of_epoch + 3600:
+                _h["available"] = False
+                _h["reason"] = "no bars in this export"
+        for _chart in charts.values():
+            _bars = [b for b in _chart["bars"]
+                     if b["time"] <= _as_of_epoch + 3600]
+            if len(_bars) != len(_chart["bars"]):
+                _times = {b["time"] for b in _bars}
+                _chart["bars"] = _bars
+                _chart["rsi"] = [pt for pt in _chart["rsi"]
+                                  if pt["time"] in _times]
+                _chart["last_close"] = \
+                    _bars[-1]["close"] if _bars else None
+                _chart["last_time"] = \
+                    _bars[-1]["time"] if _bars else None
+        if reader and reader.get("available") \
+                and reader.get("as_of") and _stamp_epoch(
+                    reader["as_of"]) > _as_of_epoch + 3600:
+            reader = None
+        if expected is not None and any(
+                not pt["projected"] and pt["ts"]
+                and _stamp_epoch(pt["ts"]) > _as_of_epoch + 3600
+                for pt in expected["points"]):
+            expected = None
+    if last_close is not None:
+        _tol = max(0.01, 0.001 * last_close)
+        for _h in hub:
+            if _h["available"] and _h["tf"] == "H1" and (
+                    _as_of_epoch is None or abs(
+                        _stamp_epoch(_h["last_ts"])
+                        - _as_of_epoch) <= 3600) and abs(
+                        _h["last_close"] - last_close) > _tol:
+                _h["available"] = False
+                _h["reason"] = "no bars in this export"
+        _h1_chart = charts.get("H1")
+        if _h1_chart and _h1_chart["bars"] and (
+                _as_of_epoch is None
+                or _h1_chart["bars"][-1]["time"]
+                >= _as_of_epoch - 3600) and abs(
+                    _h1_chart["bars"][-1]["close"]
+                    - last_close) > _tol:
+            _h1_chart["bars"] = []
+            _h1_chart["rsi"] = []
+            _h1_chart["last_close"] = None
+            _h1_chart["last_time"] = None
     embedded = {
         "symbol": symbol, "playbook": playbook, "as_of": as_of,
         "verdict": verdict, "verdict_line": verdict_line,
@@ -2490,13 +2708,20 @@ def build_signal_web_page(model) -> str:
         "VERDICT_LINE": html.escape(verdict_line),
         "EXP": _ticker(exp),
         "EXP_CLASS": ("up" if exp > 0 else "dn" if exp < 0 else "")
-        if exp is not None else "",
+        if exp is not None and round(exp, 2) != 0 else "",
         "TOTAL_R": _ticker(total_r),
         "TOTAL_CLASS": ("up" if total_r > 0
                         else "dn" if total_r < 0 else "")
-        if total_r is not None else "",
-        "WIN_PCT": _ticker(100.0 * win_rate, 0)
+        if total_r is not None and round(total_r, 2) != 0
+        else "",
+        "WIN_PCT": _ticker(
+            100.0 * win_rate,
+            1 if win_rate is not None and 0.0 < win_rate < 1.0
+            and round(win_rate * 100) in (0, 100) else 0)
         if win_rate is not None else "",
+        "WIN_DEC": "1" if win_rate is not None
+        and 0.0 < win_rate < 1.0
+        and round(win_rate * 100) in (0, 100) else "0",
         "PF": "—" if pf is None else f"{pf:.2f}",
         "LAST_CLOSE": _ticker(last_close),
         "H1_ATR": _ticker(h1_atr),

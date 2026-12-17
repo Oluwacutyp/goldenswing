@@ -63,6 +63,8 @@ reference chart); dark theme is the amber-on-black terminal.
 from __future__ import annotations
 
 import html
+import re
+import unicodedata
 
 TERMINAL_PAGE = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
@@ -154,19 +156,23 @@ async function fetchT(url,opts){const ctl=new AbortController();
   const timer=setTimeout(()=>ctl.abort(),10000);
   try{return await fetch(url,Object.assign({},opts,{signal:ctl.signal}));}
   finally{clearTimeout(timer);}}
-function cleanBars(rows){const byT=new Map();
-  arr(rows).forEach(b=>{if(!Array.isArray(b)||b.length<5
+function cleanBars(rows){const byT=new Map();const poisoned=new Set();
+  arr(rows,5000).forEach(b=>{if(!Array.isArray(b)||b.length<5
     ||typeof b[0]!=='string'||!fin(b[1])||!fin(b[2])||!fin(b[3])||!fin(b[4])
-    ||!(b[1]>0)||b[2]<Math.max(b[1],b[4])||b[3]>Math.min(b[1],b[4])||!(b[3]>0))return;
-    const t=Date.parse(b[0]);if(!isFinite(t)||t>Date.now()+172800000)return;
+    ||!(b[1]>0)||b[2]>1e7||b[3]<1e-8||b[2]<Math.max(b[1],b[4])||b[3]>Math.min(b[1],b[4])||!(b[3]>0))return;
+    const t=Date.parse(b[0]);if(!isFinite(t)||t<946684800000||t>Date.now()+120000)return;
+    if(poisoned.has(t))return;
+    const prev=byT.get(t);
+    if(prev&&[1,2,3,4].some(i=>Math.abs(b[i]-prev[i])>Math.max(1,0.0025*Math.abs(prev[4])))){
+      byT.delete(t);poisoned.add(t);return;}
     const row=b.slice(0,5);
-    if(fin(b[5])&&b[5]>0)row.push(b[5]);
+    if(fin(b[5])&&b[5]>0&&b[5]<=1e12)row.push(b[5]);
     byT.set(t,row);});
   return [...byT.entries()].sort((a,b)=>a[0]-b[0]).map(e=>e[1]).slice(-500);}
 function ov(id){return document.getElementById(id).checked}
 function esc(x){return String(x==null?'':x).replace(/[&<>"']/g,
   c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
-function arr(x){return Array.isArray(x)?x:[];}
+function arr(x,cap){return Array.isArray(x)?x.slice(0,cap||500):[];}
 function fin(x){return typeof x==='number'&&isFinite(x);}
 const OV_MAP={'ov-slevels':'session_levels','ov-srange':'session_range','ov-path':'expected_path','ov-swings':'swings','ov-breaks':'breaks','ov-fvg':'fvgs','ov-liq':'liquidity','ov-vol':'volatility'};
 function overlayParam(){return Object.keys(OV_MAP).filter(id=>ov(id)).map(id=>OV_MAP[id]).join(',');}
@@ -321,7 +327,7 @@ function showFresh(){const el=document.getElementById('fresh');
   const TF_SEC={M1:60,M5:300,M15:900,M30:1800,H1:3600,H4:14400,D1:86400};
   if(before){el.innerHTML='<span class="stale">HISTORICAL · '+esc(tf)+' viewing up to '+esc(before.replace('T',' '))+'</span>';}
   else if(status.market_open===false){el.innerHTML='MARKET CLOSED · last '+esc(tf)+' bar '+esc(s&&s.last_bar?s.last_bar:'unknown')+hist;el.className='';}
-  else if(status.market_open!==true||!s||typeof s.age_s!=='number'||!isFinite(s.age_s)||s.age_s<0||typeof s.last_bar!=='string'||!s.last_bar||!isFinite(Date.parse(s.last_bar))||Date.parse(s.last_bar)>Date.now()+120000){
+  else if(status.market_open!==true||!s||typeof s.age_s!=='number'||!isFinite(s.age_s)||s.age_s<0||typeof s.last_bar!=='string'||!s.last_bar||!isFinite(Date.parse(s.last_bar))||Date.parse(s.last_bar)>Date.now()+120000||Math.abs(s.age_s-(Date.now()-Date.parse(s.last_bar))/1000)>300){
     el.innerHTML='<span class="stale">STALE · '+esc(tf)+' last bar unknown (age unknown)</span>'+hist;}
   else if(s.stale!==false||!(tf in TF_SEC)||s.age_s>2*TF_SEC[tf]||Date.now()-Date.parse(s.last_bar)>2*TF_SEC[tf]*1000+120000){el.innerHTML='<span class="stale">STALE · '+esc(tf)+' last bar '+esc(s.last_bar)+' ('+Math.round(s.age_s)+'s ago)</span>'+hist;}
   else{el.innerHTML='<span class="live">LIVE · '+esc(tf)+' last bar '+esc(s.last_bar)+' ('+Math.round(s.age_s)+'s ago)</span>'+hist;}
@@ -337,7 +343,7 @@ function showFresh(){const el=document.getElementById('fresh');
   else{hist_el.textContent='';}}
 function showMtf(){const el=document.getElementById('mtf');
   el.innerHTML='';if(!mtf)return;
-  Object.keys((mtf.tfs&&typeof mtf.tfs==='object')?mtf.tfs:{}).forEach(t=>{
+  Object.keys((mtf.tfs&&typeof mtf.tfs==='object')?mtf.tfs:{}).slice(0,32).forEach(t=>{
     const s=mtf.tfs[t];const chip=document.createElement('span');
     chip.className='chip'+(t===tf?' on':'');
     if(!s||s.available!==true){chip.innerHTML='<span class="t">'+esc(t)+'</span> · unavailable';}
@@ -383,10 +389,10 @@ async function showDivergences(seq){
     // row hid live divergences behind an empty banner.
     if(!d||typeof d!=='object'||Array.isArray(d)
       ||!Array.isArray(d.divergences)
-      ||!Number.isInteger(d.total)||d.total<d.divergences.length)
+      ||!Number.isInteger(d.total)||d.total<d.divergences.length||d.total>100000)
       throw new Error('malformed divergences payload');
-    rows=d.divergences.filter(x=>x&&typeof x==='object'
-      &&typeof x.trade_id==='string'&&x.trade_id
+    rows=d.divergences.slice(0,500).filter(x=>x&&typeof x==='object'
+      &&typeof x.trade_id==='string'&&x.trade_id&&x.trade_id.length<=128
       &&Number.isInteger(x.divergence_seq)&&x.divergence_seq>=0).slice(0,500);
     const seenDiv=new Set();
     for(const x of rows){const k=x.trade_id+'\u0000'+x.divergence_seq;
@@ -411,9 +417,9 @@ async function showDivergences(seq){
   rows.forEach(d=>{
     const row=document.createElement('div');row.className='drow';
     const note=document.createElement('div');note.className='dnote';
-    note.textContent=d.trade_id+' · '+(d.event||'divergence')+
-      (d.detected_at?' · detected '+d.detected_at:'')+
-      (d.note?' — '+d.note:'');
+    note.textContent=d.trade_id+' · '+String(d.event||'divergence').slice(0,64)+
+      (d.detected_at?' · detected '+String(d.detected_at).slice(0,64):'')+
+      (d.note?' — '+String(d.note).slice(0,500):'');
     const reason=document.createElement('input');
     reason.placeholder='What did you do? (reason)';reason.size=34;
     const token=document.createElement('input');
@@ -496,8 +502,18 @@ def build_terminal_page(*, instrument: str = "XAUUSD") -> str:
     # slice/iteration must not write it into the page.
     raw = str.__getitem__(instrument, slice(None, 64)) \
         if isinstance(instrument, str) else ""
-    clean = "".join(
+    # Canonical symbol only (web7c): a secret-shaped config value
+    # printed in the title, and a Cyrillic-homoglyph XAUUSD
+    # dressed a foreign instrument as gold.  Fullwidth respells
+    # canonicalize (NFKC); anything not symbol-shaped is the
+    # default instrument, never the claimed text.
+    clean = unicodedata.normalize("NFKC", "".join(
         c for c in raw
         if c.isprintable() and not 0xD800 <= ord(c) <= 0xDFFF)
+    ).strip()[:32]
+    if not clean or any(ord(c) > 127 for c in clean) or re.search(
+            r"(?i)(password|passwd|secret|token|api[-_]?key)"
+            r"\s*[:=]", clean):
+        clean = "XAUUSD"
     return TERMINAL_PAGE.replace(
-        "__INSTRUMENT__", html.escape(clean.strip()[:32]))
+        "__INSTRUMENT__", html.escape(clean))

@@ -176,7 +176,7 @@ def _fin(value):
 _SECRET_KV_RE = re.compile(
     r"(?i)\b(bot_token|api[-_]?key|apikey|access_token|"
     r"auth_token|password|passwd|pwd|secret|token)"
-    r"(\s*(?:[:=]|\bis\b)\s*|\s+)\S+")
+    r"(\s*(?:[:=]|%3[dD]|\bis\b)\s*|\s+)\S+")
 _BOT_TOKEN_RE = re.compile(r"(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,}")
 # Shapes beyond key=value (web6c): "password hunter2",
 # "passwd=...", "api-key: ...", a Bearer credential, and
@@ -184,6 +184,18 @@ _BOT_TOKEN_RE = re.compile(r"(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,}")
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+\S+")
 _URL_CRED_RE = re.compile(r"(://)[^/@\s:]+:[^/@\s]+@")
 _AWS_KEY_RE = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
+# Round7 shapes: JSON-quoted keys/values, quoted multi-word
+# values, %3D-encoded separators, Basic auth, bare JWTs — all
+# rode the detail verbatim past the key=value redactor.
+_BASIC_RE = re.compile(r"(?i)\bBasic\s+[A-Za-z0-9+/=]{8,}")
+_JWT_RE = re.compile(
+    r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}"
+    r"\.[A-Za-z0-9_-]{4,}")
+_QUOTED_KV_RE = re.compile(
+    r"(?i)\b(bot_token|api[-_]?key|apikey|access_token|"
+    r"auth_token|password|passwd|pwd|secret|token)"
+    r"([\"']?\s*(?:[:=]|%3[dD])\s*)"
+    r"(\"[^\"]*\"|'[^']*')")
 
 
 def _safe_detail(exc) -> str:
@@ -197,6 +209,9 @@ def _safe_detail(exc) -> str:
     detail = " ".join(detail.split())[:200]
     detail = _URL_CRED_RE.sub(r"\1<redacted>@", detail)
     detail = _BEARER_RE.sub("Bearer <redacted>", detail)
+    detail = _BASIC_RE.sub("Basic <redacted>", detail)
+    detail = _JWT_RE.sub("<redacted>", detail)
+    detail = _QUOTED_KV_RE.sub(r"\1\2<redacted>", detail)
     detail = _BOT_TOKEN_RE.sub("<redacted>", detail)
     detail = _AWS_KEY_RE.sub("<redacted>", detail)
     return _SECRET_KV_RE.sub(r"\1\2<redacted>", detail)
@@ -413,6 +428,15 @@ def candles_to_frame(candles: Sequence[CandleLike],
                         and str.__str__(rec_symbol)
                         != expected_symbol)):
                 continue
+            if rec_symbol is not None:
+                # Identity stable across reads (web7c, tick
+                # parity): a symbol answering XAUUSD then
+                # EURUSD is a foreign series, absent whole.
+                again = getattr(c, "symbol", None)
+                if not isinstance(again, str) or \
+                        str.__str__(again) \
+                        != str.__str__(rec_symbol):
+                    continue
             t = _exact_int(getattr(c, "time", None))
             o, h = _fin(getattr(c, "open", None)), _fin(
                 getattr(c, "high", None))
@@ -618,14 +642,23 @@ def tick_to_dict(tick: TickLike,
             or not EPOCH_FLOOR <= stamp < EPOCH_CEILING:
         raise ValueError(
             f"corrupt web-terminal tick: {type(tick).__name__}")
-    # Spread points contradicting the quote (0 points beside a
-    # real spread, points beside a locked bid==ask) is a
-    # corrupt/spliced print.  The points scale is the symbol's
-    # digits, unknown here, so only zero-vs-nonzero is judged.
-    if counts["spread"] is not None and (
-            (counts["spread"] == 0) != (ask == bid)):
-        raise ValueError(
-            f"corrupt web-terminal tick: {type(tick).__name__}")
+    # Spread points contradicting the quote is a corrupt/
+    # spliced print.  The points scale is the symbol's digits,
+    # unknown here — but at SOME digits 0..8 the points must
+    # equal ask-bid (web7c: 999999 points beside a 0.20 spread
+    # is points-vs-dollars confusion at every scale, and 1
+    # point beside 0.20 likewise; zero beside a real spread
+    # was the only shape judged before).
+    if counts["spread"] is not None:
+        _pts = counts["spread"]
+        _width = ask - bid
+        if _pts == 0 or not any(
+                abs(_pts - _width * 10 ** d)
+                <= 0.51 + 0.01 * _width * 10 ** d
+                for d in range(9)):
+            raise ValueError(
+                f"corrupt web-terminal tick: "
+                f"{type(tick).__name__}")
     ts = datetime.fromtimestamp(stamp, tz=timezone.utc)
     if offset:
         ts = ts - timedelta(seconds=offset)

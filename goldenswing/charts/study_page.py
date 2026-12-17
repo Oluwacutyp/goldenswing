@@ -405,23 +405,36 @@ def build_render_model(df, state, signal=None, *, style="classic",
             cfg["lines"].append(_line(eq, "#6e7686", "EQ",
                                       width=1, style=_DASHED))
         if features is not None:
-            fwin = features[start:sig_i + 1]
+            # Junk features degrade (web7c): a dict/str/feature
+            # row without ichimoku crashed the whole render.
+            try:
+                fwin = features[start:sig_i + 1] if isinstance(
+                    features, (list, tuple)) else []
+                if isinstance(fwin, tuple):
+                    fwin = list(fwin)
+            except Exception:  # noqa: BLE001 — no studies
+                fwin = []
 
-            def _series(vals, color, width=1):
-                pts = [{"time": t, "value": _price(v)}
-                       for t, v in zip(times, vals)
-                       if t is not None and _price(v) is not None]
+            def _series(getter, color, width=1):
+                pts = []
+                for t, f in zip(times, fwin):
+                    try:
+                        v = _price(getter(f))
+                    except Exception:  # noqa: BLE001,S112
+                        continue
+                    if t is not None and v is not None:
+                        pts.append({"time": t, "value": v})
                 if len(pts) > 1:
                     cfg["lineSeries"].append(
                         {"color": color, "width": width,
                          "points": pts})
-            _series([f.ichimoku.cloud_top for f in fwin],
+            _series(lambda f: f.ichimoku.cloud_top,
                     "rgba(38,166,154,0.55)")
-            _series([f.ichimoku.cloud_bottom for f in fwin],
+            _series(lambda f: f.ichimoku.cloud_bottom,
                     "rgba(239,83,80,0.55)")
-            _series([f.bollinger.upper for f in fwin], "#5b8def")
-            _series([f.bollinger.mid for f in fwin], "#5b8def")
-            _series([f.bollinger.lower for f in fwin], "#5b8def")
+            _series(lambda f: f.bollinger.upper, "#5b8def")
+            _series(lambda f: f.bollinger.mid, "#5b8def")
+            _series(lambda f: f.bollinger.lower, "#5b8def")
         # Zones: nearest-first relevance caps (the drawing
         # rule).  Junk zones/pools (NaN top, negative OB, flood
         # lists, lying attrs) are absent, never drawn (web5b).
@@ -570,8 +583,18 @@ def build_render_model(df, state, signal=None, *, style="classic",
             zone, (list, tuple)) and len(zone) >= 2 else None
         zhi = _price(zone[1]) if isinstance(
             zone, (list, tuple)) and len(zone) >= 2 else None
-        if zlo is not None and zhi is not None and zhi >= zlo > 0 \
-                and times:
+        # Wrong-side geometry is corrupt, never drawn as the
+        # plan (web7c): a long stop above entry / target below
+        # it rode the chart as STOP/T lines (signal_view and
+        # the verdict lines already refuse this shape).
+        if d and entry_ref is not None \
+                and invalidation is not None and (
+                    invalidation - entry_ref) * d >= 0:
+            invalidation = None
+        if zlo is not None and zhi is not None and zhi > zlo > 0 \
+                and times and (entry_ref is None or (
+                    entry_ref / 2 <= zlo
+                    and zhi <= entry_ref * 2)):
             cfg["bands"].append({
                 "top": zhi, "bottom": zlo,
                 "from": times[-1], "fill": "rgba(247,185,36,0.28)",
@@ -591,6 +614,9 @@ def build_render_model(df, state, signal=None, *, style="classic",
         targets = [t for t in (_price(t) for t in _seq(raw_targets, 100))
                    if t is not None][:20] \
             if isinstance(raw_targets, (list, tuple)) else []
+        if d and entry_ref is not None:
+            targets = [t for t in targets
+                       if (t - entry_ref) * d > 0]
         for j, t in enumerate(targets):
             cfg["lines"].append(_line(t, "#2e7d32",
                                       f"T{j + 1} {_fmt(t)}",
@@ -869,9 +895,18 @@ def build_mt5_study_models(h1, *, zone, entry, stop, targets=None,
         cfg["bars"] = tv_page._bars_json(view)
         cfg["volume"] = tv_page._volume_json(view)
         cfg["timeBands"] = _killzone_bands(view)
-        candidates = [v for v in (stop, entry) if v is not None] \
-            + list(targets)
-        if broker_stop is not None:
+        def _side_ok(v, *, stop_side):
+            if not direction or entry is None or v is None:
+                return True
+            return (v - entry) * direction < 0 if stop_side \
+                else (v - entry) * direction > 0
+        candidates = ([stop] if _side_ok(stop, stop_side=True)
+                      and stop is not None else []) \
+            + ([entry] if entry is not None else []) \
+            + [t for t in targets if _side_ok(t, stop_side=False)]
+        if broker_stop is not None and (
+                fill_price is not None
+                or _side_ok(broker_stop, stop_side=True)):
             candidates.append(broker_stop)
         if fill_price is not None:
             candidates.append(fill_price)
@@ -971,16 +1006,30 @@ def build_mt5_study_models(h1, *, zone, entry, stop, targets=None,
                         "color": "#8e24aa", "shape": "circle",
                         "text": "QM TOUCH"})
         # Shared trade levels, identical on every panel.
+        # Wrong-side stop/target lines are not drawn (web7c):
+        # the verdict ledger flags the inconsistency, the chart
+        # must not still draw it as the plan.
+        _stop_ok = stop is not None and not (
+            direction and entry is not None
+            and (stop - entry) * direction >= 0)
+        _broker_ok = broker_stop is not None and not (
+            direction and entry is not None
+            and fill_price is None
+            and (broker_stop - entry) * direction >= 0)
+        _targets_ok = [t for t in targets if not (
+            direction and entry is not None
+            and (t - entry) * direction <= 0)]
         cfg["lines"].append(_line(entry, "#c99700",
                                   f"ENTRY {_fmt(entry)}", width=3))
-        cfg["lines"].append(_line(
-            stop, "#d32f2f", f"STOP {_fmt(stop)} (structural)",
-            width=3))
-        if broker_stop is not None:
+        if _stop_ok:
+            cfg["lines"].append(_line(
+                stop, "#d32f2f",
+                f"STOP {_fmt(stop)} (structural)", width=3))
+        if _broker_ok:
             cfg["lines"].append(_line(
                 broker_stop, "#ff7043",
                 f"BROKER SL {_fmt(broker_stop)}", width=3))
-        shown, total = chart_targets(targets, entry=entry,
+        shown, total = chart_targets(_targets_ok, entry=entry,
                                      direction=direction)
         for rank, t in shown:
             cfg["lines"].append(_line(
@@ -988,9 +1037,10 @@ def build_mt5_study_models(h1, *, zone, entry, stop, targets=None,
                 f"T{rank} {_fmt(t)}"
                 + (" (ladder top)" if rank == total and total > 3
                    else ""), width=2, style=_DASHED))
-        if risk > 0 and direction and entry is not None:
+        _risk = risk if (_stop_ok or _broker_ok) else 0.0
+        if _risk > 0 and direction and entry is not None:
             cfg["lines"].append(_line(
-                entry + direction * 2.0 * risk, "#2e7d32", "2R",
+                entry + direction * 2.0 * _risk, "#2e7d32", "2R",
                 width=1, style=_DOTTED))
         if fill_price is not None:
             cfg["lines"].append(_line(
@@ -1049,7 +1099,10 @@ def _esc(text) -> str:
         return ""
     clean = "".join(c if c.isprintable() else " "
                     for c in str.__str__(text))
-    return _html.escape(clean[:1024], quote=True)
+    # Escaping is not redaction (web7c): a secret-shaped
+    # instrument/title/ledger line printed verbatim, escaped.
+    return _html.escape(
+        redact_secret_text(clean)[:1024], quote=True)
 
 
 def build_chart_page(cfg: dict) -> str:
@@ -1082,11 +1135,10 @@ def build_chart_page(cfg: dict) -> str:
     theme = _THEMES[dark]
     header = _get(cfg, "header") if isinstance(
         _get(cfg, "header"), dict) else {}
-    ledger = [_text(x, 500) for x in cfg["ledger"][:50]
-              if isinstance(x, str)] \
-        if isinstance(_get(cfg, "ledger"), (list, tuple)) else []
-    style = _get(cfg, "style") if isinstance(_get(cfg, "style"), str) \
-        else ""
+    ledger = [_text(x, 500)
+              for x in _seq(_get(cfg, "ledger"), 50)
+              if isinstance(x, str)]
+    style = _plain(_get(cfg, "style")) or ""
     if style == "signal" and _get(header, "direction") is not None:
         d = _direction(_get(header, "direction"))
         tint = "#e9f6f3" if d == 1 else "#fdecea" if d == -1 \
@@ -1534,6 +1586,13 @@ def build_bento_model(stats: dict, *, kind: str,
         model["target"] = strip
     else:
         model["target"] = None
+    if equity is not None and equity < 0 and drawdown is not None \
+            and drawdown < limit and not halted:
+        # Negative equity beside "15% of room" is a forged
+        # all-clear (web7c): the pair contradicts, drawdown
+        # reads unavailable, never room to trade.
+        drawdown = None
+        model["drawdown"] = None
     if drawdown is None:
         model["drawdown_unavailable"] = (
             "drawdown unavailable — no day-start balance recorded")
@@ -1719,12 +1778,17 @@ def build_bento_page(model: dict) -> str:
                  f"{_losses or 0}L")
         # Honest currency/R prefix rides only when the counts
         # suffix agrees exactly with the model's numbers.
-        model["pnl_sub"] = _sub if _sub == _want or (
+        _r_match = _re.search(r"([+-]\d+\.\d\d)R ·", _sub)
+        _r_ok = _r_match is None or (
+            _pnl is not None and _pnl != 0
+            and (float(_r_match.group(1)) > 0) == (_pnl > 0))
+        # R sign fighting the money sign is forged (web7c).
+        model["pnl_sub"] = _sub if _r_ok and (_sub == _want or (
             _sub.endswith(" · " + _want)
             and _re.fullmatch(
                 r"([A-Z]{3} · )?([+-]\d+\.\d\dR · )?"
                 r"\d+ closed · \d+W / \d+L"
-                r"( · \d+ PnL unknown excluded)?", _sub)) else _want
+                r"( · \d+ PnL unknown excluded)?", _sub))) else _want
     else:
         model["pnl_sub"] = "no closed trades — nothing realized"
     _equity = _bento_fin(_get(model, "equity"))
@@ -1786,6 +1850,30 @@ def build_bento_page(model: dict) -> str:
             r"[+-]?[\d,]+\.\d{2} of [\d,]+\.\d{2}( [A-Z]{3})?",
             _amount) else ""
         model["target"] = _target
+    # Free-text tiles are not a secret/verdict channel (web7c):
+    # shape-checked numbers beside free text printed
+    # "password=..." verbatim through _esc.
+    for _k, _fallback in (
+            ("trades_sub", "closed"),
+            ("win_rate_unavailable", "no closed trades this day"),
+            ("equity_unavailable", "account read n/a"),
+            ("open_unavailable", "read n/a"),
+            ("drawdown_unavailable",
+             ("drawdown unavailable — no day-start balance "
+              "recorded"))):
+        _v = _text(_get(model, _k), 200)
+        model[_k] = _v if _v and "[redacted]" not in _v \
+            else (_fallback if _get(model, _k) else _v)
+    if _equity is not None and _equity < 0 \
+            and model["drawdown"] is not None \
+            and model["drawdown"] < _limit \
+            and _get(model, "halted") is not True:
+        model["drawdown"] = None
+        model["drawdown_text"] = "—"
+        model["drawdown_state"] = ""
+        model["drawdown_unavailable"] = (
+            "drawdown unavailable — no day-start balance "
+            "recorded")
     accent = "#26a69a" if _pnl is not None and _pnl > 0 else \
         "#ef5350" if _pnl is not None and _pnl < 0 else "#6e7686"
     if kind == "desk":

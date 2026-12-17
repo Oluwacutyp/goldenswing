@@ -194,7 +194,31 @@ _SECRET_TEXT = re.compile(
     r"(?i)(pass\s*word|passwd|api[ _-]?key|secret|token|bearer|"
     r"credential|cookie|authorization|private[ _-]?key"
     r"|://|(?:^|\s)(?:/[\w.-]+){2,}|~/|\.\./"
-    r"|\b[\w.-]+/[\w.-]+/[\w.-]+)")
+    r"|\b[\w.-]+/[\w.-]+/[\w.-]+"
+    # Round7 shapes: Basic auth, bare JWT, Windows/UNC paths,
+    # bot-token and AWS-key shapes with no keyword beside them.
+    r"|\bbasic\s+[A-Za-z0-9+/=]{8,}"
+    r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
+    r"[A-Za-z0-9_-]{4,}"
+    r"|[A-Za-z]:\\|\\\\[\w.-]+\\"
+    r"|(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,}"
+    r"|\bAKIA[0-9A-Z]{16}\b)")
+
+# Confusable skeleton (web7c): a Cyrillic/Greek lookalike name
+# is the same playbook identity, counted and rendered once —
+# NFKC/casefold alone let "аlpha" (Cyrillic а) duplicate
+# "alpha" as a second measured row.
+_CONFUSABLES = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
+    "у": "y", "х": "x", "А": "A", "В": "B", "Е": "E",
+    "К": "K", "М": "M", "Н": "H", "О": "O", "Р": "P",
+    "С": "C", "Т": "T", "Х": "X", "α": "a", "ο": "o",
+    "ρ": "p", "τ": "t", "ν": "v", "ι": "i", "κ": "k",
+})
+
+
+def _skeleton(text: str) -> str:
+    return text.translate(_CONFUSABLES)
 
 
 def _text(value) -> str:
@@ -269,14 +293,33 @@ def render_evidence_section(model) -> str:
     by_code = {}
     for g in _rows(_get(model, "groups")):
         code = _canon(_get(g, "code"))
-        if code not in STATES:
-            continue
-        items = by_code.setdefault(code, [])
+        if code not in STATES and _get(g, "code") is not None:
+            continue  # bogus claimed code: forged group
         for row in _rows(_get(g, "playbooks")):
+            # No code claimed: the row's notes are its state,
+            # never the claimed title (chart6b contract).
+            row_code = code if code in STATES \
+                else _state_of(row)
+            items = by_code.setdefault(row_code, [])
             name = _canon(_get(row, "name"))
-            ident = unicodedata.normalize(
-                "NFKC", name).casefold()
+            ident = _skeleton(unicodedata.normalize(
+                "NFKC", name)).casefold()
             if not name or ident in seen_names:
+                continue
+            # The row's own notes contradicting its group is a
+            # forged verdict (web7c): "measured" over notes
+            # saying DOES NOT REPRODUCE (or any non-measured
+            # note), a measured note under a lesser group, or
+            # an unvalidated/uncertain note elsewhere — absent.
+            # Silent notes keep the group authority (census7c).
+            _derived = _state_of(row)
+            _notes = _canon(_get(row, "notes"))
+            if (_derived in ("does_not_reproduce",
+                             "unvalidated", "uncertain",
+                             "measured")
+                    and _derived != row_code) or (
+                    row_code == "measured" and _notes
+                    and _derived != "measured"):
                 continue
             seen_names.add(ident)
             items.append(row)
@@ -333,7 +376,7 @@ def render_evidence_section(model) -> str:
                     if note_text else "")
             items.append(
                 f'<details class="ev-row"><summary>'
-                f"<b>{_text(_get(row, 'name'))}</b> "
+                f"<b>{_text(_skeleton(_canon(_get(row, 'name'))))}</b> "
                 f'<span class="mut">· {_text(_get(row, "route"))}'
                 f"</span></summary>"
                 f'<div class="ev-detail">'

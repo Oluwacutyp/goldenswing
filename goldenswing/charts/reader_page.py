@@ -30,7 +30,9 @@ import html
 import math
 import numbers
 import os
+import re
 import time
+import unicodedata
 from pathlib import Path
 
 from ..features.divergence import rsi_wilder
@@ -67,6 +69,19 @@ def _text(value, cap=256):
     clean = "".join(c if c.isprintable() else " "
                     for c in str.__str__(value))
     return redact_secret_text(" ".join(clean.split()))[:cap]
+
+
+def _symbol(value) -> str:
+    """Canonical instrument symbol or '' (web7c): a homoglyph
+    XAUUSD lookalike dressed a foreign series as gold in the
+    title; fullwidth respells canonicalize, non-symbol text
+    is absent."""
+    if not isinstance(value, str):
+        return ""
+    clean = unicodedata.normalize(
+        "NFKC", str.__str__(value)).strip()
+    return clean if re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9._#+\-]{0,31}", clean) else ""
 
 
 def _seq(value, cap):
@@ -403,7 +418,7 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
             "text": "entry",
         })
     side = {1: "+1", -1: "-1", 0: "no direction"}[direction]
-    symbol = _text(symbol, 32)
+    symbol = _symbol(symbol)
     entry_clock = _text(entry_clock, 16)
     title = " ".join(x for x in (
         symbol, entry_clock, "—", _text(playbook, 128), side,
@@ -436,9 +451,9 @@ def _reader_html(reader) -> str:
     state_word = {"agree": "agrees", "conflict": "fights it",
                   "neutral": "no direction", "missing": "no data"}
     rows = []
-    raw_rows = _get(reader, "rows")
-    for r in (raw_rows[:50] if isinstance(raw_rows, (list, tuple))
-              else []):
+    # Stored items only (web7c): a lying list slice invented
+    # 5000 rows, a lying dict __getitem__ crashed the page.
+    for r in _seq(_get(reader, "rows"), 50):
         if not isinstance(r, dict):
             continue
         poc_v = _price(_get(r, "poc"))
@@ -451,7 +466,8 @@ def _reader_html(reader) -> str:
             f"<td>{poc}</td>"
             f"<td>{html.escape(_text(_get(r, 'reaction'), 128) or '—')}</td></tr>")
     lines = "".join(
-        f'<p class="note">{html.escape(_text(reader[k], 512))}</p>'
+        f'<p class="note">'
+        f'{html.escape(_text(_get(reader, k), 512))}</p>'
         for k in ("confluence_line", "entry_line", "validity_line")
         if _text(_get(reader, k), 512))
     return (
@@ -475,7 +491,14 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
     # Whitelist the embedded model (web5b): extra keys / blobs
     # a caller attached never ride the page file.
     from .safe_json import clean_bar_dicts as _clean_bars
-    _bars = _clean_bars(_get(model, "bars"))[:500]
+    _raw_bars = _get(model, "bars")
+    if isinstance(_raw_bars, list):
+        _raw_bars = list.__getitem__(
+            _raw_bars, slice(-5000, None))
+    elif isinstance(_raw_bars, tuple):
+        _raw_bars = list(tuple.__getitem__(
+            _raw_bars, slice(-5000, None)))
+    _bars = _clean_bars(_raw_bars)[-500:]
     # Deep whitelist: shallow dict filtering let extra keys
     # (token/path) inside level/fib/marker dicts ride the page.
     import re as _re
@@ -506,7 +529,10 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
                 if isinstance(frac, int) \
                 and not isinstance(frac, bool) else None
             if frac is not None and math.isfinite(frac) \
-                    and 0.0 <= frac <= 2.0:
+                    and 0.0 <= frac <= 2.0 and all(
+                        x["frac"] != frac for x in _fib):
+                # One price per fraction (web7c): a duplicate
+                # frac at a far price drew two fib ladders.
                 _fib.append({"frac": frac,
                              "price": _price(_get(f, "price"))})
     _trend = []
@@ -517,22 +543,41 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
                 _trend.append({"p1": p1, "p2": p2,
                                "color": _color(_get(t, "color")),
                                "label": _text(_get(t, "label"), 64)})
-    _levels = [{"price": _price(_get(lv, "price")),
-                "label": _text(_get(lv, "label"), 64),
-                "color": _color(_get(lv, "color"))}
-               for lv in _rows("levels", 50)
-               if isinstance(lv, dict)
-               and _price(_get(lv, "price")) is not None]
+    _levels, _seen_labels = [], set()
+    for lv in _rows("levels", 50):
+        if not isinstance(lv, dict) \
+                or _price(_get(lv, "price")) is None:
+            continue
+        _label = _text(_get(lv, "label"), 64)
+        if _label and _label in _seen_labels:
+            continue  # second "entry" at a far price: forged
+        _seen_labels.add(_label)
+        _levels.append({"price": _price(_get(lv, "price")),
+                        "label": _label,
+                        "color": _color(_get(lv, "color"))})
     _rsi = []
     for r in _rows("rsi", 500):
         if isinstance(r, dict) and _epoch(_get(r, "time")) is not None:
             v = _get(r, "value")
             v = float.__float__(v) if isinstance(v, float) else None
-            if v is not None and math.isfinite(v) and 0 <= v <= 100:
+            if v is not None and math.isfinite(v) \
+                    and 0 <= v <= 100 and all(
+                        x["time"] != _epoch(_get(r, "time"))
+                        for x in _rsi):
+                # Duplicate/unsorted RSI times crash LWC into a
+                # blank chart (web7c): one value per time, sorted.
                 _rsi.append({"time": _epoch(_get(r, "time")),
                              "value": v})
-    _markers = []
+    _rsi.sort(key=lambda x: x["time"])
+    _markers, _seen_markers = [], set()
     for mk in _rows("markers", 50):
+        _mk_key = (_epoch(_get(mk, "time"))
+                   if isinstance(mk, dict) else None,
+                   _text(_get(mk, "text"), 64)
+                   if isinstance(mk, dict) else "")
+        if _mk_key in _seen_markers:
+            continue
+        _seen_markers.add(_mk_key)
         if isinstance(mk, dict) \
                 and _epoch(_get(mk, "time")) is not None:
             _markers.append({
@@ -546,7 +591,7 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
                 "color": _color(_get(mk, "color")),
                 "text": _text(_get(mk, "text"), 64)})
     model = {
-        "symbol": _text(_get(model, "symbol"), 32),
+        "symbol": _symbol(_get(model, "symbol")),
         "tf": _text(_get(model, "tf"), 16),
         "title": _text(_get(model, "title"), 512),
         "note": _text(_get(model, "note"), 1024),

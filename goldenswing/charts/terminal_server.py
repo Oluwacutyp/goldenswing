@@ -68,11 +68,13 @@ not a breach.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import numbers
 import re
 import socket
+import time
 import unicodedata
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -712,6 +714,167 @@ def _clean_divergences(rows):
             "truncated": total > len(out)}
 
 
+# Absolute per-request read deadline (web7a): the socket timeout
+# is per-recv, so a client dripping one header/body byte every
+# few seconds reset it forever and pinned a handler slot.
+_REQUEST_DEADLINE_S = 30.0
+_HEADER_NAME_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+_SINGLETON_HEADERS = ("Host", "Content-Length", "Transfer-Encoding",
+                      "Authorization", "Content-Type", "Origin",
+                      "Referer", "Expect")
+# Hop-by-hop Connection tokens naming a framing/credential header
+# ask intermediaries to strip that header — a parser differential
+# against this server, which reads it. Refuse the shape.
+_HOP_HEADERS = {"host", "content-length", "transfer-encoding",
+                "authorization", "content-type", "origin",
+                "referer", "expect"}
+
+
+def _deadline_s() -> float:
+    value = _REQUEST_DEADLINE_S
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float)) \
+            or not math.isfinite(value) or not 0 < value <= 3600:
+        return 30.0
+    return float(value)
+
+
+class _DeadlineReader:
+    """Buffered socket reader enforcing the request deadline.
+
+    Every fill re-arms the socket timeout to the time LEFT, so
+    slow-drip bytes cannot extend the request past its deadline
+    the way they reset a plain per-recv timeout."""
+
+    def __init__(self, connection, handler):
+        self._conn = connection
+        self._handler = handler
+        self._buf = bytearray()
+        self.closed = False
+
+    def _fill(self) -> bool:
+        deadline = getattr(self._handler, "_request_deadline", None)
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("request deadline exceeded")
+            self._conn.settimeout(min(10.0, remaining))
+        chunk = self._conn.recv(8192)
+        if chunk:
+            self._buf += chunk
+            return True
+        return False
+
+    def readline(self, limit=-1):
+        while True:
+            idx = self._buf.find(b"\n")
+            if idx >= 0:
+                end = idx + 1
+                if limit is not None and limit >= 0:
+                    end = min(end, limit)
+                out = bytes(self._buf[:end])
+                del self._buf[:end]
+                return out
+            if limit is not None and 0 <= limit <= len(self._buf):
+                out = bytes(self._buf[:limit])
+                del self._buf[:limit]
+                return out
+            if not self._fill():
+                out = bytes(self._buf)
+                self._buf.clear()
+                return out
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            while self._fill():
+                pass
+            out = bytes(self._buf)
+            self._buf.clear()
+            return out
+        while len(self._buf) < size and self._fill():
+            pass
+        out = bytes(self._buf[:size])
+        del self._buf[:size]
+        return out
+
+    def close(self):
+        self.closed = True
+        self._buf.clear()
+
+
+def _origin_allowed(origin, bound_host: str) -> bool:
+    """Mutation Origin gate (web7a, defense in depth behind the
+    Bearer token): a browser page from another origin must not
+    drive the one write, and ``Origin: null`` (sandboxed/file
+    pages) is not this terminal. Loopback binds accept loopback
+    origins; a wildcard bind accepts IP-literal/localhost
+    origins (the LAN page) but not named domains — the
+    rebinding shape. Absent Origin (curl/local tooling) is the
+    caller's existing allowance, handled by the caller."""
+    origin = _stored_str(origin, 512)
+    if origin is None or origin != origin.strip() or not origin:
+        return False
+    try:
+        parsed = urlparse(origin)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https") \
+            or parsed.username or parsed.password \
+            or parsed.path not in ("", "/") \
+            or parsed.query or parsed.fragment \
+            or not parsed.hostname:
+        return False
+    if port is not None and not 0 < port <= 65535:
+        return False
+    host = parsed.hostname.lower()
+    bound = (_stored_str(bound_host, 255) or "").lower()
+    if host in _LOOPBACK_HOSTS or host == bound:
+        return True
+    if bound in _WILDCARD_HOSTS:
+        try:
+            ipaddress.ip_address(host)
+            return True
+        except ValueError:
+            return False
+    return False
+
+
+def _ctype_json_ok(ctype) -> bool:
+    """Absent Content-Type stays allowed (local tooling; the
+    token is the barrier). A stated one must be exactly
+    application/json with at most one charset=utf-8 parameter:
+    charset respellings/duplicates are parser differentials
+    against the utf-8 decode that follows (web7a)."""
+    if ctype is None:
+        return True
+    parts = ctype.split(";")
+    if parts[0].strip().lower() != "application/json":
+        return False
+    seen_charset = False
+    for param in parts[1:]:
+        name, eq, value = param.partition("=")
+        if not eq or name.strip().lower() != "charset" \
+                or seen_charset:
+            return False
+        seen_charset = True
+        if value.strip().strip('"').lower() != "utf-8":
+            return False
+    return True
+
+
+def _auth_shape_ok(auth) -> bool:
+    # One ASCII space, one token: tab/multiple-space shapes are
+    # parser differentials against the hook, and a unicode/
+    # control respelling is never a dashboard token.
+    if not isinstance(auth, str):
+        return False
+    parts = auth.split(" ")
+    return len(parts) == 2 and parts[0].lower() == "bearer" \
+        and bool(parts[1]) and len(parts[1]) <= 4096 \
+        and all(33 <= ord(c) <= 126 for c in parts[1])
+
+
 def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
     """Build the request handler class bound to one provider."""
     # Cleaned once at the seam: /api/status echoed the raw
@@ -730,24 +893,167 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
         def log_message(self, *args):  # keep the engine log clean
             pass
 
+        def setup(self):
+            super().setup()
+            self._request_deadline = \
+                time.monotonic() + _deadline_s()
+            buffered, self.rfile = self.rfile, \
+                _DeadlineReader(self.connection, self)
+            buffered.close()
+
+        def handle_one_request(self):
+            # The deadline is per request: keep-alive idleness
+            # and slow-drip both count against it.
+            self._request_deadline = \
+                time.monotonic() + _deadline_s()
+            super().handle_one_request()
+
+        def parse_request(self):
+            # Canonical request line only (web7a): tab/multi-
+            # space separators, HTTP/1.2+/0.9 and bare-LF lines
+            # were all served — HTTP/0.9 with no headers at all,
+            # so no Host guard ever ran. Unknown uppercase
+            # methods still fall through to the generic 501.
+            raw = self.raw_requestline or b""
+            if not re.fullmatch(
+                    rb"[A-Z][A-Z0-9_-]{0,31} [!-~]+ HTTP/1\.[01]\r\n",
+                    raw):
+                self.command = ""
+                self.requestline = ""
+                self.request_version = "HTTP/1.1"
+                self.close_connection = True
+                self.send_error(400)
+                return False
+            return super().parse_request()
+
+        def handle_expect_100(self):
+            # 100-continue is granted only to a request that
+            # would pass the guard + resolve gate (web7a):
+            # stdlib granted it during parse, before Host, auth
+            # shape, origin or length were ever checked, inviting
+            # an unauthenticated/oversized body onto the socket.
+            self.close_connection = True
+            try:
+                if not self._guard():
+                    return False
+                parsed = urlparse(self.path)
+                hook = getattr(provider, "divergence_resolve", None)
+                if self.command != "POST" or parsed.scheme \
+                        or parsed.netloc or parsed.params \
+                        or parsed.query or parsed.fragment \
+                        or parsed.path != "/api/divergences/resolve" \
+                        or not callable(hook):
+                    self._send_json(
+                        405, {"status": "error",
+                              "error": "terminal is read-only"},
+                        extra=(("Allow", "GET, POST"),))
+                    return False
+                gate = self._resolve_gate(check_auth=True)
+                if gate is not None:
+                    code, error = gate
+                    self._send_json(
+                        code, {"status": "error", "error": error},
+                        extra=(("WWW-Authenticate", "Bearer"),)
+                        if code == 401 else ())
+                    return False
+            except Exception:  # noqa: BLE001 — never grant blind
+                try:
+                    self._send_json(500, {"status": "error",
+                                          "error": "internal error"})
+                except Exception:  # noqa: BLE001, S110
+                    pass
+                return False
+            return super().handle_expect_100()
+
+        def _resolve_gate(self, *, check_auth: bool):
+            """Pre-body resolve checks -> (code, error) or None.
+
+            Shared by the Expect gate (auth shape included: the
+            body has not been sent yet, so refusing early costs
+            an honest client nothing) and _do_post (auth shape
+            stays after JSON parsing there, preserving the
+            established error order for sent bodies)."""
+            origin = self.headers.get("Origin")
+            if origin is not None and not _origin_allowed(
+                    origin, bound_host):
+                return 403, "origin not allowed"
+            if not _ctype_json_ok(self.headers.get("Content-Type")):
+                return 415, "body must be JSON"
+            cl_raw = (self.headers.get("Content-Length")
+                      or "").strip()
+            length = int(cl_raw) if re.fullmatch(
+                r"[0-9]{1,10}", cl_raw) else 0
+            if length <= 0 or length > 65536:
+                return 400, "bad body length"
+            if check_auth and not _auth_shape_ok(
+                    self.headers.get("Authorization")):
+                return 401, "unauthorized"
+            return None
+
         def _guard(self) -> bool:
-            """Host + size gate shared by every method."""
+            """Host + framing gate shared by every method."""
             if len(self.path or "") > 8192:
                 self.close_connection = True
                 self._send_json(414, {"error": "path too long"})
                 return False
-            # Duplicate Host / Content-Length is a smuggling
-            # shape: different parsers pick different copies.
-            # This server reads one; refuse the ambiguity.
-            for name in ("Host", "Content-Length"):
-                if len(self.headers.get_all(name) or []) > 1:
-                    self.close_connection = True
-                    self._send_json(400, {"error": "duplicate header"})
-                    return False
-            if not _host_allowed(self.headers.get("Host"), bound_host):
+
+            def refuse(code, error):
                 self.close_connection = True
-                self._send_json(403, {"error": "host not allowed"})
+                self._send_json(code, {"error": error})
                 return False
+
+            # Header names must be tokens and values control-
+            # free (web7a): "Host : evil" parsed as a header
+            # named "Host " — read as missing Host, it bypassed
+            # the rebinding guard entirely; obs-folded values
+            # carry a newline different parsers unfold
+            # differently.
+            # A malformed header line ("Host : evil", a colon-
+            # less line) is dropped by the email parser with a
+            # defect recorded — and every following header with
+            # it. Dropped framing/credential headers must refuse,
+            # never read as absent.
+            if getattr(self.headers, "defects", None):
+                return refuse(400, "bad header")
+            try:
+                items = list(self.headers.items())
+            except Exception:  # noqa: BLE001 — lying header block
+                return refuse(400, "bad header")
+            for name, value in items:
+                if not isinstance(name, str) \
+                        or not _HEADER_NAME_RE.fullmatch(name) \
+                        or not isinstance(value, str) \
+                        or any((ord(c) < 32 and c != "\t")
+                               or ord(c) == 127 for c in value):
+                    return refuse(400, "bad header")
+            # Duplicate singleton headers are a smuggling shape:
+            # different parsers pick different copies. This
+            # server reads one; refuse the ambiguity — for the
+            # credential/framing set on every method, not only
+            # on the resolve route.
+            for name in _SINGLETON_HEADERS:
+                if len(self.headers.get_all(name) or []) > 1:
+                    return refuse(400, "duplicate header")
+            # Chunked framing is never decoded here, on any
+            # method: a TE body (alone or beside Content-
+            # Length, the canonical smuggle) is refused, not
+            # served-and-closed.
+            if self.headers.get("Transfer-Encoding") is not None:
+                return refuse(400, "bad framing")
+            # Canonical Content-Length on every method: junk,
+            # signed or zero-padded lengths were served on GET
+            # (close-after) — parser differentials, refused.
+            cl = self.headers.get("Content-Length")
+            if cl is not None and not re.fullmatch(
+                    r"0|[1-9][0-9]{0,9}", cl.strip()):
+                return refuse(400, "bad framing")
+            for value in self.headers.get_all("Connection") or []:
+                tokens = {t.strip().lower()
+                          for t in value.split(",") if t.strip()}
+                if tokens & _HOP_HEADERS:
+                    return refuse(400, "bad framing")
+            if not _host_allowed(self.headers.get("Host"), bound_host):
+                return refuse(403, "host not allowed")
             return True
 
         def send_error(self, code, message=None, explain=None):
@@ -766,6 +1072,13 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
 
         def _send(self, code: int, data: bytes,
                   content_type: str, extra=()) -> None:
+            # The read deadline may have armed a near-zero
+            # socket timeout; the response write gets its own
+            # bounded window, not the request's remainder.
+            try:
+                self.connection.settimeout(10)
+            except Exception:  # noqa: BLE001, S110 — unit fakes
+                pass
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
@@ -794,13 +1107,10 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                     return
                 # A GET body is never read; leftover bytes would
                 # poison the next request on a keep-alive
-                # connection. A chunked body (Transfer-Encoding)
-                # has no Content-Length to notice — same close.
-                if self.headers.get("Transfer-Encoding") is not None:
-                    self.close_connection = True
-                # Any stated body (incl. negative/junk lengths
-                # int() parses or rejects) closes: unread bytes
-                # are the next request on a keep-alive socket.
+                # connection. Any stated body closes: unread
+                # bytes are the next request on the socket.
+                # (Chunked/junk framing never reaches here —
+                # _guard refuses it.)
                 cl = self.headers.get("Content-Length")
                 if cl is not None and cl.strip() != "0":
                     self.close_connection = True
@@ -824,8 +1134,16 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             # ("GET http://evil/api/frames") is a proxy shape,
             # and "//host/path" smuggles a netloc past a naive
             # path check. This server serves its own paths.
-            if parsed.scheme or parsed.netloc \
+            if parsed.scheme or parsed.netloc or parsed.params \
+                    or parsed.fragment \
                     or not path.startswith("/"):
+                self._send_json(400, {"error": "bad path"})
+                return
+            # Only /api/frames takes a query (web7a): unknown/
+            # duplicate params, semicolon params and fragments
+            # rode every route — respellings other parsers route
+            # differently. Refuse, never ignore.
+            if path != "/api/frames" and "?" in self.path:
                 self._send_json(400, {"error": "bad path"})
                 return
             if path == "/":
@@ -864,7 +1182,14 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 # ambiguous (first-wins here, last-wins in other
                 # parsers) — refused, never guessed. Error
                 # bodies never reflect the junk back.
+                if any(not seg or "=" not in seg
+                       for seg in parsed.query.split("&")):
+                    self._send_json(400, {"error": "bad query"})
+                    return
                 query = parse_qs(parsed.query, keep_blank_values=True)
+                if set(query) - {"tf", "before", "overlays"}:
+                    self._send_json(400, {"error": "unknown query"})
+                    return
                 for name in ("tf", "before", "overlays"):
                     if len(query.get(name) or []) > 1:
                         self._send_json(
@@ -1163,50 +1488,23 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             # the read-only boundary is the default, not a promise.
             parsed = urlparse(self.path)
             hook = getattr(provider, "divergence_resolve", None)
-            if parsed.scheme or parsed.netloc \
+            if parsed.scheme or parsed.netloc or parsed.params \
+                    or parsed.query or parsed.fragment \
+                    or "?" in self.path \
                     or parsed.path != "/api/divergences/resolve" \
                     or not callable(hook):
                 self._method_not_allowed(guarded=True)
                 return
-            # Duplicate Authorization: the headers dict handed
-            # to the hook keeps the LAST copy, so two tokens
-            # made auth depend on header order. Refuse.
-            if len(self.headers.get_all("Content-Type") or []) > 1:
-                self._send_json(400, {"status": "error",
-                                      "error": "duplicate header"})
+            # Duplicate singleton headers and chunked framing
+            # were refused in _guard; origin/content-type/length
+            # gate here, before any body byte is read.
+            gate = self._resolve_gate(check_auth=False)
+            if gate is not None:
+                code, error = gate
+                self._send_json(code, {"status": "error",
+                                       "error": error})
                 return
-            if len(self.headers.get_all("Authorization") or []) > 1:
-                self._send_json(400, {"status": "error",
-                                      "error": "duplicate header"})
-                return
-            # A stated non-JSON content type is the simple-
-            # request/CSRF shape (form-encoded); the page and
-            # API clients send JSON. Absent stays allowed for
-            # local tooling — the Bearer token is the barrier.
-            ctype = self.headers.get("Content-Type")
-            if ctype is not None and ctype.split(";")[0] \
-                    .strip().lower() != "application/json":
-                self._send_json(415, {"status": "error",
-                                      "error": "body must be JSON"})
-                return
-            if self.headers.get("Transfer-Encoding") is not None:
-                # Chunked bodies are never decoded here; reading
-                # Content-Length bytes of a chunked stream would
-                # parse framing as JSON. Refuse outright.
-                self._send_json(400, {"status": "error",
-                                      "error": "bad body length"})
-                return
-            cl_raw = (self.headers.get("Content-Length")
-                      or "").strip()
-            # Canonical digits only: int() also parses "+5",
-            # " 5 ", unicode digits — parser differentials are
-            # the smuggling shape.
-            length = int(cl_raw) if re.fullmatch(
-                r"[0-9]{1,10}", cl_raw) else 0
-            if length <= 0 or length > 65536:
-                self._send_json(400, {"status": "error",
-                                      "error": "bad body length"})
-                return
+            length = int(self.headers.get("Content-Length").strip())
             raw = self.rfile.read(length)
             if len(raw) != length:
                 self._send_json(400, {"status": "error",
@@ -1285,18 +1583,11 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             # check must not become an unauthenticated write).
             # Token validity itself stays the hook's call.
             auth = self.headers.get("Authorization") or ""
-            # One ASCII space, one token: tab/multiple-space
-            # shapes are parser differentials against the hook.
-            parts = auth.split(" ")
-            # config6c: one ASCII token — a unicode/control
-            # respelling is a parser differential against the
-            # hook's compare, never a dashboard token.
-            if len(parts) != 2 or parts[0].lower() != "bearer" \
-                    or not parts[1] or len(parts[1]) > 4096 \
-                    or any(not 33 <= ord(c) <= 126
-                           for c in parts[1]):
-                self._send_json(401, {"status": "error",
-                                      "error": "unauthorized"})
+            if not _auth_shape_ok(auth):
+                self._send_json(
+                    401, {"status": "error",
+                          "error": "unauthorized"},
+                    extra=(("WWW-Authenticate", "Bearer"),))
                 return
             # Shape gate: an object carrying only known fields,
             # each correctly typed when present. Completeness
@@ -1334,7 +1625,11 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 self._send_json(400, {"status": "error",
                                       "error": "bad clearance body"})
                 return
-            headers = {k: v for k, v in self.headers.items()}
+            # Only the credential crosses to the hook (web7a):
+            # every client header rode along before — cookies,
+            # API keys, user agents — into whatever the hook
+            # logs, and duplicate-case names collapsed last-wins.
+            headers = {"Authorization": auth}
             try:
                 code, payload = hook(headers, body)
             except Exception:  # noqa: BLE001 — never leak internals
@@ -1357,7 +1652,23 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                      ("status", "error", "journal_seq", "trade_id",
                       "divergence_seq", "idempotency_key", "actor",
                       "channel") if dict.__contains__(payload, k)}
-            if not isinstance(clean.get("status"), str):
+            # Reply identity/vocabulary (web7a): a hook reply
+            # naming another trade/seq, inventing a status, or
+            # pairing 200 with error / 403 with resolved is a
+            # contradiction — relayed as-is, an API client reads
+            # a clearance that never happened. Generic 500.
+            status = clean.get("status")
+            consistent = status in ("resolved", "duplicate",
+                                    "pending", "error") and (
+                (code < 300 and status in ("resolved", "duplicate"))
+                or (code >= 400 and status in ("pending", "error")))
+            if "trade_id" in clean and clean["trade_id"] \
+                    != body.get("trade_id"):
+                consistent = False
+            if "divergence_seq" in clean and clean["divergence_seq"] \
+                    != body.get("divergence_seq"):
+                consistent = False
+            if not consistent:
                 clean = {"status": "error",
                          "error": "internal error"}
                 code = 500
@@ -1373,6 +1684,12 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                     extra=(("Allow", "GET, POST"),))
             except (BrokenPipeError, ConnectionResetError):
                 pass
+            except Exception:  # noqa: BLE001 — never drop/traceback
+                self.close_connection = True
+                try:
+                    self._send_json(500, {"error": "internal error"})
+                except Exception:  # noqa: BLE001, S110 — socket gone
+                    pass
 
         do_PUT = _method_not_allowed  # noqa: N802
         do_DELETE = _method_not_allowed  # noqa: N802
@@ -1413,6 +1730,14 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
     the engine process. Excess connections close at once."""
     daemon_threads = True
     request_queue_size = 64
+
+    def handle_error(self, request, client_address):
+        # Client disconnects, resets and slow-drip deadline
+        # expiries are routine here; socketserver's default
+        # printed a full traceback (paths, internals) to the
+        # engine log for each one (web7a). Refusals that can
+        # be answered already were, in-band.
+        return
 
     def __init__(self, *args, **kwargs):
         # win7b: per-instance slots — the class attribute was
