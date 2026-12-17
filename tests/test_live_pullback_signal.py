@@ -62,7 +62,8 @@ def _zigzag(direction, n, start, slope, amp, idx):
     return _frame(prices, idx)
 
 
-def _pullback_stack(*, h4_slope=0.1, forming_open="2026-10-14 08:00"):
+def _pullback_stack(*, h4_slope=0.1, forming_open="2026-10-14 08:00",
+                    confirm_close_off=-12.0):
     # h4_slope 0.1: a pullback, not a first break — at 0.4 the
     # H4 leg CHoCH/MSB-flips the D1 bias (survey 2.4 faster-clock
     # correction) and the setup arms LONG continuation instead.
@@ -103,7 +104,21 @@ def _pullback_stack(*, h4_slope=0.1, forming_open="2026-10-14 08:00"):
                  m15_idx)
     comp_idx = pd.date_range(forming_open, periods=4, freq="15min",
                              tz="UTC")
-    comp = _frame([poi - 2.0, poi + 3.0, poi - 18.0, poi - 8.0],
+    # The confirming leg must HOLD: the breaker closes poi-18 and
+    # the last composing bar closes poi-12, retracing 6/18 = 0.333
+    # of the leg.  At poi-8 the retracement is 10/18 = 0.556 —
+    # beyond the displacement organ's 50% rule the follow-through
+    # read FAILS and votes LONG, tying displacement+acceptance
+    # SHORT against follow-through+tf-agreement LONG (H4+H1, the
+    # pullback leg clocks, outvote D1 2-1 in the reader's TF
+    # majority).  The judgment core then abstains on the tie
+    # (judgment.abstain, active authority) — correct behaviour
+    # for that shape, pinned by
+    # test_pullback_failed_follow_through_abstains_named below —
+    # but it is not the qualified candidate this stack exists to
+    # prove reaches the executor.
+    comp = _frame([poi - 2.0, poi + 3.0, poi - 18.0,
+                   poi + confirm_close_off],
                   comp_idx)
     # Breaker bar (08:30): displacement bar closing below the zone.
     comp.loc[comp_idx[2], ["open", "high", "low", "close"]] = [
@@ -366,6 +381,39 @@ def test_live_clock_pullback_reaches_order(tmp_path):
     assert accepted, "no accepted signal journaled"
     assert accepted[0]["hierarchy"]["bias_h4"] == +1
     assert accepted[0]["direction"] == -1
+
+
+def test_pullback_failed_follow_through_abstains_named(tmp_path):
+    # The same pullback candidate with the breaker leg retraced
+    # 0.556 (> the organ's 50% follow-through rule): displacement
+    # + acceptance SHORT tie follow-through + tf-agreement LONG,
+    # so the judgment core abstains.  Non-placement here is NOT
+    # silent — it is refused with the exact named guard
+    # (judgment.abstain) and the reads/numbers on the record.
+    # This pins the guard the held-leg fixture above must not
+    # weaken: a qualified candidate places, a conflicted one is
+    # refused by name.
+    frames = _pullback_stack(confirm_close_off=-8.0)
+    setup = live_setup(frames)
+    assert setup is not None
+    zone = setup["zone"]
+    mid = (zone["bottom"] + zone["top"]) / 2
+    stub = StubPlaybook(entry=mid, stop=zone["top"] + setup["buf"],
+                        target=mid - 2 * (zone["top"] + setup["buf"]
+                                          - mid))
+    runner = _runner(tmp_path, frames, playbook=stub)
+    stats: dict = {"ticks": 0, "bars": 0, "signals": 0, "executed": 0,
+                   "shadow": 0, "gated": 0, "hierarchy_blocked": 0,
+                   "tick_actions": 0, "reconciled_closed": 0,
+                   "triggers": 0, "invalidated": 0}
+    _eval(runner, _tick("2026-10-14 08:05", mid), stats)
+    assert stats.get("triggers", 0) == 1
+    assert runner.executor.orders == []
+    assert stats.get("judgment_refused", 0) == 1
+    journal = (tmp_path / "mt5_journal.jsonl").read_text()
+    assert "judgment.abstain" in journal
+    assert "follow_through LONG (leg retraced 0.556)" in journal
+    assert "tf_agreement LONG" in journal
 
 
 def test_no_signal_when_truly_no_setup(tmp_path):

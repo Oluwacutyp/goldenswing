@@ -288,9 +288,16 @@ def _frame(close, n=60):
 
 
 def test_signal_flipping_frames_dict_is_snapshotted():
+    # Stored frames are the truth; a flipping get() inventing a
+    # different frame per read must never split hub/chart/h1
+    # (chart6b lying-dict rule superseded the get()-only
+    # fixture: empty storage is no bars, however get() claims).
     class Flip(dict):
         def __init__(self):
-            super().__init__()
+            super().__init__(
+                H1=_frame(2000.0), M15=_frame(2000.0),
+                M30=_frame(2000.0), H4=_frame(2000.0),
+                D1=_frame(2000.0))
             self.calls = {}
 
         def get(self, key, default=None):
@@ -304,17 +311,16 @@ def test_signal_flipping_frames_dict_is_snapshotted():
             assert hub["last_close"] == \
                 model["charts"][hub["tf"]]["last_close"]
     assert model["charts"]["H1"]["last_close"] == \
-        model["h1"]["last_close"]
+        model["h1"]["last_close"] == 2000.0
 
 
 def test_composed_frames_candidates_to_page_take():
     frames = {tf: _frame(2000.0, n=300)
               for tf in ("H1", "M15", "M30", "H4", "D1")}
-    cands = []
-    for i in range(10):
-        row = _cand(i, entry=2000.0 + i)
-        row["time"] = f"2026-01-01T{i:02d}:00:00+00:00"
-        cands.append(row)
+    # Daily candidates (the canonical legit shape): hourly
+    # rows $1 apart are near-duplicate respellings inside the
+    # chart6b dedup hour/tolerance and rightly count once.
+    cands = [_cand(i, entry=2000.0 + i) for i in range(10)]
     model = sw.build_signal_web_model(
         frames=frames, candidates=cands, symbol="XAUUSD",
         playbook="levels_h4")

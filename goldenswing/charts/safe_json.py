@@ -88,6 +88,18 @@ def _fold_key(key) -> str:
     return "".join(ch for ch in folded if ch.isalnum())
 
 
+#: Legitimate words whose spelling merely contains a secret
+#: word as a morpheme (web6a: "tokenizer" is a model component,
+#: not a token; the chart6c substring fold dropped it). Exact
+#: word forms only — "tokenizer_value" still names a value and
+#: stays secret below.
+_LEGIT_WORDS = frozenset({
+    "tokenize", "tokenizer", "tokenizers", "tokenized",
+    "tokenizing", "tokenization", "tokenise", "tokeniser",
+    "tokenisers", "tokenised", "tokenising", "tokenisation",
+    "secretary", "secretaries", "secretarial"})
+
+
 def is_secret_key(key) -> bool:
     """True when a mapping key names a secret, any spelling."""
     folded = _fold_key(key)
@@ -96,6 +108,8 @@ def is_secret_key(key) -> bool:
     # Trailing digits are a respelling (token2, bearer2), never
     # a different field.
     core = folded.rstrip("0123456789")
+    if core in _LEGIT_WORDS:
+        return False
     if core in _SECRET_WORDS or core.endswith(_SECRET_SUFFIXES):
         return True
     if any(word in core for word in (

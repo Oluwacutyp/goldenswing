@@ -38,6 +38,21 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig,
     close, open_ = a["close"], a["open"]
     n = len(df)
 
+    # Forged/mutated RVOL gates: ``rv >= 0`` passes every bar,
+    # minting institutional/chase prints from ordinary volume.
+    # A non-positive or junk gate falls back to the default
+    # (config sanitize does the same at the config seam).
+    def _rvol_gate(name, default):
+        v = getattr(cfg, name, default)
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return default
+        v = float.__float__(v) if isinstance(v, float) \
+            else float(int.__int__(v))
+        return v if math.isfinite(v) and v > 0 else default
+
+    inst_rvol = _rvol_gate("fp_inst_rvol", 1.6)
+    chase_rvol = _rvol_gate("fp_chase_rvol", 1.5)
+
     inst_active = False
     inst_dir = 0
     inst_since: int | None = None
@@ -64,7 +79,7 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig,
                 rv = rvol[disp_bar] if 0 <= disp_bar < len(rvol) else np.nan
                 seg = close[disp_bar:t + 1]
                 seg = seg[np.isfinite(seg)]
-                if np.isfinite(rv) and rv >= cfg.fp_inst_rvol \
+                if np.isfinite(rv) and rv >= inst_rvol \
                         and len(seg) and np.isfinite(close[t]) \
                         and np.isfinite(atr):
                     peak = float(np.max(seg)) if d == 1 \
@@ -126,7 +141,7 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig,
                 (d == -1 and s.eq_position <= 0.12)
             rv = rvol[t] if t < len(rvol) else np.nan
             if at_extreme and abs(s.momentum) >= cfg.fp_chase_momentum_atr \
-                    and np.isfinite(rv) and rv >= cfg.fp_chase_rvol:
+                    and np.isfinite(rv) and rv >= chase_rvol:
                 chase = d
                 last_chase = (t, d, 0.5 * (open_[t] + close[t]))
                 tags.append("retail_chase")

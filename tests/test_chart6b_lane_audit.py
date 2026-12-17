@@ -294,6 +294,18 @@ def test_web_model_asof_and_reader_coverage_leakage():
     assert m["verdict"] == "HOLD" and m["summary"]["n"] == 0
     assert "hunter2" not in json.dumps(m["reader"])
     assert "hunter2" not in json.dumps(m["coverage"])
+    # The derived stamp bounds the book too (battery44): no
+    # as_of supplied, H1 export ends 2024-01-01 04:00, and
+    # every candidate after it is lookahead, never judged.
+    idx = pd.date_range("2024-01-01", periods=5, freq="h",
+                        tz="UTC")
+    past = pd.DataFrame(
+        {"open": 3700.0, "high": 3710.0, "low": 3690.0,
+         "close": 3705.0, "volume": 1.0}, index=idx)
+    m2 = sw.build_signal_web_model(
+        frames={"H1": past},
+        candidates=[_cand(i + 1) for i in range(12)])
+    assert m2["verdict"] == "HOLD" and m2["summary"]["n"] == 0
 
 
 def test_web_model_lying_frames_dict_uses_stored():

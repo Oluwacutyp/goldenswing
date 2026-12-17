@@ -132,12 +132,30 @@ def test_ichimoku_vector_matches_loop_tiny(n):
 
 
 def test_ichimoku_junk_displacement_keeps_loop():
+    # Config6a mutation sanitize supersedes the old pin: a
+    # mutated negative displacement (lookahead) clamps to 0 at
+    # the config seam, so compute no longer raises — it reads
+    # the causal d=0 cloud, byte-identical to explicit 0 and
+    # to the retained loop, with no future bar touched
+    # (prefix-stable) and chikou neutral.  A forged config
+    # bypassing sanitize still keeps the loop's IndexError.
     df = _frame(120)
     states = MarketReader().read(df)
     cfg = FeatureConfig()
     cfg.displacement = -1
+    assert cfg.displacement == 0
+    out = ichimoku.compute(df, states, cfg)
+    cfg0 = FeatureConfig()
+    cfg0.displacement = 0
+    assert repr(out) == repr(ichimoku.compute(df, states, cfg0))
+    assert repr(out) == repr(ichimoku._compute_loop(df, states, cfg))
+    prefix = ichimoku.compute(df.iloc[:100], states[:100], cfg)
+    assert repr(prefix) == repr(out[:100])
+    assert all(s.chikou == 0 for s in out)
+    forged = FeatureConfig()
+    object.__setattr__(forged, "displacement", -1)
     with pytest.raises(IndexError):
-        ichimoku.compute(df, states, cfg)
+        ichimoku.compute(df, states, forged)
 
 
 # ----------------------------------------------------------------- mtf

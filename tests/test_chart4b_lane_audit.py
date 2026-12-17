@@ -319,9 +319,23 @@ def test_web_clean_charts_day_time_and_huge_high():
 
 
 def test_web_coverage_missing_sessions_are_blind_not_omitted():
-    page = sw.build_signal_web_page({"coverage": {"sessions": [
-        {"session": "asia", "candidates": 5, "finished": 5,
-         "total_r": 5.0}]}})
+    # Coverage rides a consistent book (web6b: coverage with no
+    # summary/groups beneath it is a claim, not a measurement).
+    cands = [{"bar": i, "time": f"2026-01-{i + 1:02d}T00:00:00+00:00",
+              "entry": 3700.0 + i, "stop": 3690.0 + i,
+              "target": 3720.0 + i, "atr": 5.0, "r": 1.0,
+              "reason": "target", "hold": 3} for i in range(5)]
+    page = sw.build_signal_web_page({
+        "verdict": "HOLD", "as_of": "2026-02-01T00:00:00+00:00",
+        "summary": {"n": 5, "wins": 5, "total_r": 5.0,
+                    "expectancy": 1.0, "win_rate": 1.0,
+                    "profit_factor": None},
+        "groups": [{"code": "target", "count": 5, "total_r": 5.0,
+                    "candidates": cands}],
+        "r_sequence": [1.0] * 5,
+        "coverage": {"sessions": [
+            {"session": "asia", "candidates": 5, "finished": 5,
+             "total_r": 5.0}]}})
     assert "blind" in page
     assert "across all 1 sessions" not in page
     m = re.search(r'id="sw-model">(.*?)</script>', page, re.DOTALL)

@@ -568,13 +568,16 @@ def _chart_tf_model(frame, *, tf: str) -> dict:
     with their times: computing it on raw closes while bars were
     deduped/corrupt-dropped misaligned every RSI point and could
     emit duplicate times LWC throws on."""
-    bars = []
-    try:
-        tail = frame.iloc[-MAX_BARS:] if frame is not None \
-            and len(frame) else None
-    except Exception:  # noqa: BLE001 — junk frame, no bars
-        tail = None
-    if tail is not None:
+
+    def _collect(cap):
+        bars = []
+        try:
+            tail = frame.iloc[-cap:] if frame is not None \
+                and len(frame) else None
+        except Exception:  # noqa: BLE001 — junk frame, no bars
+            tail = None
+        if tail is None:
+            return bars
         try:
             rows = list(tail.iterrows())
         except Exception:  # noqa: BLE001
@@ -601,7 +604,23 @@ def _chart_tf_model(frame, *, tf: str) -> dict:
                 "low": vals[2], "close": vals[3],
                 "volume": vol if vol is not None and vol > 0 else 0.0,
             })
-    bars = clean_bar_dicts(bars)
+        return clean_bar_dicts(bars)
+
+    # Cap AFTER cleaning (battery44): a future/corrupt tail
+    # shrank the drawn window instead of older valid bars
+    # filling it. Widen the examined window (bounded) until
+    # MAX_BARS valid bars stand or the frame is exhausted.
+    try:
+        total = len(frame) if frame is not None else 0
+    except Exception:  # noqa: BLE001 — junk frame
+        total = 0
+    cap = MAX_BARS
+    bars = _collect(cap)
+    while len(bars) < MAX_BARS and cap < total \
+            and cap < MAX_BARS * 8:
+        cap = min(total, cap * 2, MAX_BARS * 8)
+        bars = _collect(cap)
+    bars = bars[-MAX_BARS:]
     rsi = []
     if len(bars) > RSI_PERIOD:
         try:
@@ -740,6 +759,20 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
         rows.append(row)
     rows.sort(key=lambda c: _stamp_epoch(c.get("time")))
     _as_of_stamp = _stamp(as_of) if as_of else None
+    if _as_of_stamp is None and not as_of:
+        # The derived export stamp (M5/H1 last bar, named as
+        # as_of below) bounds the book too (battery44): a
+        # candidate after it is lookahead, and counting it
+        # made the model contradict its own as_of — the page
+        # then nuked the summary and coverage whole.
+        _m5 = _frame_of(frames, "M5")
+        _src = _m5 if _m5 is not None and len(_m5) \
+            else _frame_of(frames, "H1")
+        try:
+            _as_of_stamp = _stamp(str(_src.index[-1])) \
+                if _src is not None and len(_src) else None
+        except Exception:  # noqa: BLE001 — no stamp measured
+            _as_of_stamp = None
     if _as_of_stamp is not None:
         # Candidates after the export stamp are lookahead
         # (chart6b): excluded from the math, never judged.

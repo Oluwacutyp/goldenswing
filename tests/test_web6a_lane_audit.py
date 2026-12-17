@@ -160,6 +160,11 @@ def test_sensitive_key_respellings_never_ride(key):
 def test_legit_keys_still_ride(key):
     from goldenswing.charts.terminal_server import _bounded_payload
     assert key in _bounded_payload({key: "v"})
+    # The tokeniz* word family rides; a value named under it
+    # is still a secret-bearing key (battery44).
+    assert "tokenize" in _bounded_payload({"tokenize": "v"})
+    assert "tokenizer_value" not in _bounded_payload(
+        {"tokenizer_value": "v"})
 
 
 # --- host guard ------------------------------------------------------

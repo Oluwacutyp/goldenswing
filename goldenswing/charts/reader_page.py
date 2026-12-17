@@ -208,14 +208,16 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
         frame = _get(frames, _plain(entry_clock))
     except TypeError:  # unhashable clock name
         frame = None
-    bars = []
-    times = []
-    try:
-        tail = frame.iloc[-MAX_BARS:] if frame is not None \
-            and len(frame) else None
-    except Exception:  # noqa: BLE001 — unmeasurable frame, no bars
-        tail = None
-    if tail is not None:
+
+    def _collect(cap):
+        bars, times = [], []
+        try:
+            tail = frame.iloc[-cap:] if frame is not None \
+                and len(frame) else None
+        except Exception:  # noqa: BLE001 — no bars
+            tail = None
+        if tail is None:
+            return bars
         for ts, row in tail.iterrows():
             try:
                 t = _ts_of(ts)
@@ -244,7 +246,20 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
                 continue
             times.append(t)
             bars.append(bar)
-    bars = clean_bar_dicts(bars)
+        return clean_bar_dicts(bars)
+
+    # Cap AFTER cleaning (battery44), as terminal_server.
+    try:
+        total = len(frame) if frame is not None else 0
+    except Exception:  # noqa: BLE001 — junk frame
+        total = 0
+    cap = MAX_BARS
+    bars = _collect(cap)
+    while len(bars) < MAX_BARS and cap < total \
+            and cap < MAX_BARS * 8:
+        cap = min(total, cap * 2, MAX_BARS * 8)
+        bars = _collect(cap)
+    bars = bars[-MAX_BARS:]
     times = [b["time"] for b in bars]
     # RSI(14) on the CLEANED bars' closes, timestamped with
     # their times: raw closes misaligned RSI after dedupe /

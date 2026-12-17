@@ -266,6 +266,16 @@ class FeatureConfig:
             # bands to inf downstream; cap at a meaningless-
             # but-finite ceiling (config6a).
             _float(name, lo=0.0, hi=1000.0)
+        # RVOL climax gates are ``rv >= threshold``: clamping a
+        # mutated negative to 0.0 made EVERY bar a climax /
+        # institutional / chase print.  A non-positive gate is
+        # not a gate; it falls back to the field default (the
+        # aoc half-life shape below), never to always-pass.
+        for name in ("vol_climax_rvol", "fp_inst_rvol",
+                     "fp_chase_rvol"):
+            if getattr(self, name) <= 0.0:
+                object.__setattr__(self, name,
+                                   float(defaults[name]))
         _float("bb_mult", lo=0.0, hi=100.0)
         _float("div_min_drsi", lo=0.0, hi=100.0)
         _float("bb_squeeze_pct", lo=0.0, hi=100.0)

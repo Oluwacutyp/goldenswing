@@ -75,13 +75,26 @@ def _json(srv, method, path, **kw):
 # --- bars: newest window regardless of frame order ------------------
 def test_descending_and_shuffled_frames_draw_newest():
     from goldenswing.charts.terminal_server import bars_to_rows
+    # Closed past bars: the raw fixture ended 2026-12-26, so
+    # future bars (chart6c: not the live edge) shrank the
+    # window as the wall clock approached — a time bomb.
     frame = _frame()
+    frame.index = frame.index - pd.Timedelta(days=60)
     for variant in (frame, frame.iloc[::-1],
                     frame.sample(frac=1.0, random_state=7)):
         rows = bars_to_rows(variant)
         assert len(rows) == 500
         assert rows[-1][0] == frame.index[-1].isoformat()
         assert [r[0] for r in rows] == sorted(r[0] for r in rows)
+    # Cap after cleaning (battery44): a future tail fills the
+    # window from older valid bars, never shrinks it.
+    tailed = frame.copy()
+    tailed.index = list(frame.index[:500]) + list(
+        pd.date_range("2027-06-01", periods=100, freq="1h",
+                      tz="UTC"))
+    rows = bars_to_rows(tailed)
+    assert len(rows) == 500
+    assert rows[-1][0] == frame.index[499].isoformat()
 
 
 def test_same_instant_two_offsets_is_one_bar():

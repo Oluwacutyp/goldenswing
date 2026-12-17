@@ -291,7 +291,11 @@ def test_signal_web_coverage_section():
          "entry": 100.0, "stop": 99.0, "target": 101.5,
          "atr": 1.0, "r": 2.0, "reason": "target", "hold": 3},
     ]
-    idx = pd.date_range("2026-01-01", periods=60, freq="h",
+    # Export frame ends after the last candidate (2026-04-14
+    # 11:00): candidates after the derived as_of are lookahead
+    # and excluded (chart6b/battery44), so a Jan frame beside
+    # Jan/Apr candidates was never a real export shape.
+    idx = pd.date_range("2026-04-12", periods=60, freq="h",
                         tz="UTC")
     frame = pd.DataFrame(
         {"open": 100.0, "high": 101.0, "low": 99.0,

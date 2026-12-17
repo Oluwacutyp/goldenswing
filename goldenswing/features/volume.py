@@ -130,16 +130,21 @@ def volume_arrays(df: pd.DataFrame, cfg: FeatureConfig):
 def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[VolumeState]:
     if not isinstance(df, pd.DataFrame):
         return []
-    # Mutated thresholds: a negative climax bar made EVERY
-    # bar a climax; invalid reads fall back to the defaults.
-    def _threshold(name, default):
+    # Mutated/forged thresholds: a non-positive climax gate
+    # (``rv >= 0``) made EVERY bar a climax; invalid reads
+    # fall back to the defaults.  The dry gate at 0 is the
+    # opposite shape (never dry), so it stays admissible.
+    def _threshold(name, default, *, positive=False):
         v = getattr(cfg, name, default)
         if isinstance(v, bool) or not isinstance(v, (int, float)):
             return default
-        v = float(v)
-        return v if math.isfinite(v) and v >= 0 else default
+        v = float.__float__(v) if isinstance(v, float) \
+            else float(int.__int__(v))
+        ok = v > 0 if positive else v >= 0
+        return v if math.isfinite(v) and ok else default
 
-    climax_rvol = _threshold("vol_climax_rvol", 2.0)
+    climax_rvol = _threshold("vol_climax_rvol", 2.0,
+                             positive=True)
     dry_rvol = _threshold("vol_dry_rvol", 0.6)
     a = ohlcv_arrays(df)
     high, low, close, open_ = a["high"], a["low"], a["close"], a["open"]

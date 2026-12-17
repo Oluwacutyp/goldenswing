@@ -653,8 +653,12 @@ class TFReader:
         reads = _snapshot(reads)
         birth_tf = _stored_str(birth_tf)
         if birth_tf not in DESCENT:
+            # Name the refused TF (cleaned/capped: the stored
+            # string is caller-controlled) — a refusal that
+            # does not name its guard is itself a defect.
+            named = _clean_text(birth_tf, 32) or "unknown"
             return (birth_tf or "unknown", "wait",
-                    ("unknown birth TF — no descent "
+                    (f"unknown birth TF {named} — no descent "
                      "route measured, WAIT FOR CONFIRMATION"))
         if not direction:
             return (birth_tf, "wait",

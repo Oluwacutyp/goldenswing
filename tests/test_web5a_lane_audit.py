@@ -54,9 +54,20 @@ def test_absent_or_junk_pf_is_not_no_losing_trade(pf):
 
 def test_all_winners_pf_absent_still_takes():
     from goldenswing.charts.signal_web import build_signal_web_page
-    model = {"verdict": "TAKE", "summary": {
-        "n": 10, "wins": 10, "expectancy": 2.0, "total_r": 20.0,
-        "win_rate": 1.0, "profit_factor": None}}
+    # The book beneath the summary (chart6b: a summary alone
+    # never mints TAKE, however clean its PF arithmetic).
+    cands = [_cand(bar=i, time=f"2026-01-{i + 1:02d}T00:00:00+00:00",
+                   entry=4000.0 + i, stop=3990.0 + i,
+                   target=4020.0 + i) for i in range(10)]
+    model = {"verdict": "TAKE",
+             "as_of": "2026-02-01T00:00:00+00:00",
+             "summary": {
+                 "n": 10, "wins": 10, "expectancy": 2.0,
+                 "total_r": 20.0, "win_rate": 1.0,
+                 "profit_factor": None},
+             "groups": [{"code": "target", "count": 10,
+                         "total_r": 20.0, "candidates": cands}],
+             "r_sequence": [2.0] * 10}
     assert "verdict take" in build_signal_web_page(model)
 
 

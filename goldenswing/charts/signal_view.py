@@ -200,43 +200,59 @@ def _bars_for_json(frame, cutoff=None) -> list:
            for c in ("open", "high", "low", "close")):
         return []
     has_vol = cols.count("volume") == 1
-    rows = []
-    view = frame.iloc[-_BARS_CAP:]
-    for ts, row in view.iterrows():
-        try:
-            iso = ts.isoformat() if hasattr(ts, "isoformat") \
-                else str(ts)
-        except Exception:
-            continue
-        ohlc = [_price(row[c])
-                for c in ("open", "high", "low", "close")]
-        if any(v is None for v in ohlc):
-            continue
-        o, h, l, c = ohlc
-        if h < max(o, c) or l > min(o, c):
-            continue  # impossible bar: never traded
-        vol = _num(row["volume"]) if has_vol else None
-        vol = vol if vol is not None and 0 < vol < 1e15 else None
-        rows.append([iso, o, h, l, c, vol])
-    # A future bar is lookahead, never drawn on a frozen page.
-    from datetime import datetime, timezone
-    # Frozen page: bars after the signal time are lookahead,
-    # however past they are by wall clock (chart6b).
-    wall = _time.time() + 3600
-    cutoff = wall if cutoff is None else min(wall, cutoff)
-    kept = []
-    for row in clean_bar_rows(rows):
-        try:
-            ts = datetime.fromisoformat(
-                str(row[0]).replace("Z", "+00:00"))
-            if ts.tzinfo is None:
-                ts = ts.replace(tzinfo=timezone.utc)
-            if ts.timestamp() > cutoff:
+
+    def _collect(cap):
+        rows = []
+        view = frame.iloc[-cap:]
+        for ts, row in view.iterrows():
+            try:
+                iso = ts.isoformat() if hasattr(ts, "isoformat") \
+                    else str(ts)
+            except Exception:
                 continue
-        except (ValueError, OverflowError, OSError):
-            continue
-        kept.append(row)
-    return kept
+            ohlc = [_price(row[c])
+                    for c in ("open", "high", "low", "close")]
+            if any(v is None for v in ohlc):
+                continue
+            o, h, l, c = ohlc
+            if h < max(o, c) or l > min(o, c):
+                continue  # impossible bar: never traded
+            vol = _num(row["volume"]) if has_vol else None
+            vol = vol if vol is not None and 0 < vol < 1e15 else None
+            rows.append([iso, o, h, l, c, vol])
+        # A future bar is lookahead, never drawn on a frozen page.
+        from datetime import datetime, timezone
+        # Frozen page: bars after the signal time are lookahead,
+        # however past they are by wall clock (chart6b).
+        wall = _time.time() + 3600
+        limit = wall if cutoff is None else min(wall, cutoff)
+        kept = []
+        for row in clean_bar_rows(rows):
+            try:
+                ts = datetime.fromisoformat(
+                    str(row[0]).replace("Z", "+00:00"))
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone.utc)
+                if ts.timestamp() > limit:
+                    continue
+            except (ValueError, OverflowError, OSError):
+                continue
+            kept.append(row)
+        return kept
+
+    # Cap AFTER cleaning (battery44), as terminal_server: a
+    # future/corrupt tail fills from older valid bars, bounded.
+    try:
+        total = len(frame)
+    except Exception:  # noqa: BLE001 — junk frame
+        total = 0
+    cap = _BARS_CAP
+    kept = _collect(cap)
+    while len(kept) < _BARS_CAP and cap < total \
+            and cap < _BARS_CAP * 8:
+        cap = min(total, cap * 2, _BARS_CAP * 8)
+        kept = _collect(cap)
+    return kept[-_BARS_CAP:]
 
 
 def _session_spans(bars) -> list:

@@ -443,15 +443,30 @@ def _tail_view(frame, cap: int):
 
 
 def _cleaned_view(frame):
-    """The capped frame reduced to its drawn bars, or None."""
+    """The capped frame reduced to its drawn bars, or None.
+
+    Cap AFTER cleaning (battery44): the newest _BARS_CAP raw
+    rows carrying future/corrupt/duplicate bars drew a shrunken
+    window (335 of 500) instead of older valid bars filling
+    it. Widen the examined window (bounded) until _BARS_CAP
+    valid bars stand or the frame is exhausted; bars, session
+    spans and structure indices share these coordinates."""
     if frame is None or not hasattr(frame, "iloc") \
             or not hasattr(frame, "columns"):
         return None
     try:
-        view = _tail_view(frame, _BARS_CAP)
-        if view is None:
-            return None
-        positions = _clean_positions(view)
+        total = len(frame)
+        cap = _BARS_CAP
+        while True:
+            view = _tail_view(frame, cap)
+            if view is None:
+                return None
+            positions = _clean_positions(view)
+            if len(positions) >= _BARS_CAP or cap >= total \
+                    or cap >= _BARS_CAP * 8:
+                break
+            cap = min(total, cap * 2, _BARS_CAP * 8)
+        positions = positions[-_BARS_CAP:]
         return view.iloc[positions] if positions else None
     except Exception:  # noqa: BLE001
         return None

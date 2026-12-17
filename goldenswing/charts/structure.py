@@ -172,14 +172,80 @@ def _stored_frame(frame):
             "workspace structure needs a non-empty frame") from exc
 
 
+def _duplicate_keep(stamps, cols, sound, positions):
+    """Keep mask resolving duplicate stamps (sorted clock).
+
+    Identical sound copies dedupe to the one representative
+    whose original position keeps the kept sequence consecutive
+    (re-delivery invariance is exact, append or prepend);
+    divergent sound copies make the stamp absent; corrupt
+    copies never vote.  Unique stamps keep the sound verdict.
+    """
+    keep = sound.copy()
+    _uniq, starts, counts = np.unique(
+        stamps, return_index=True, return_counts=True)
+    groups = list(zip(starts.tolist(), counts.tolist()))
+    # Next unique sound stamp's (group index, position), for
+    # choosing a representative that lands consecutively
+    # before it when no previous kept bar anchors the choice.
+    next_unique = [None] * len(groups)
+    nxt = None
+    for gi in range(len(groups) - 1, -1, -1):
+        next_unique[gi] = nxt
+        start, count = groups[gi]
+        if count == 1 and sound[start]:
+            nxt = (gi, int(positions[start]))
+    prev_pos = None
+    for gi, (start, count) in enumerate(groups):
+        if count == 1:
+            if sound[start]:
+                prev_pos = int(positions[start])
+            continue
+        keep[start:start + count] = False
+        rows = [r for r in range(start, start + count)
+                if sound[r]]
+        distinct = {tuple(cols[c][r] for c in
+                           ("open", "high", "low", "close"))
+                    for r in rows}
+        if len(distinct) != 1:
+            continue
+        cand = sorted(rows, key=lambda r: int(positions[r]))
+        chosen = None
+        targets = []
+        if prev_pos is not None:
+            targets.append(prev_pos + 1)
+        if next_unique[gi] is not None:
+            ngi, npos = next_unique[gi]
+            targets.append(npos - (ngi - gi))
+        for target in targets:
+            chosen = next(
+                (r for r in cand
+                 if int(positions[r]) == target), None)
+            if chosen is not None:
+                break
+        if chosen is None and prev_pos is not None:
+            chosen = next(
+                (r for r in cand
+                 if int(positions[r]) > prev_pos), None)
+        if chosen is None:
+            chosen = cand[-1]
+        keep[chosen] = True
+        prev_pos = int(positions[chosen])
+    return keep
+
+
 def _frame(frame) -> pd.DataFrame:
     """A sorted, validated copy of the bars frame.
 
     The clock must be a real DatetimeIndex (a RangeIndex read as
     epoch-ns invented 1970 sessions; NaT invented a weekday).
-    Duplicate stamps are ambiguous evidence — every row claiming
-    the stamp is absent, never whichever an unstable sort left
-    last (twenty forged duplicates minted a 900 session high).
+    A divergent duplicate stamp is ambiguous evidence — every
+    sound row claiming it is absent, never whichever an unstable
+    sort left last (twenty forged duplicates minted a 900
+    session high).  An identical re-delivery is the same bar
+    twice, not ambiguity: it dedupes to one (the codebase-wide
+    divergent-vs-identical contract), and a corrupt copy beside
+    a sound one leaves the sound bar standing.
     A corrupt bar (non-finite
     or non-positive OHLC, high below low) is absent — dropped, so
     one inf high can never mint an inf swing / session level /
@@ -227,8 +293,6 @@ def _frame(frame) -> pd.DataFrame:
         and order is not None else np.arange(len(out))
     keep = ~out.index.isna()
     out, positions = out[keep], positions[keep]
-    keep = ~out.index.duplicated(keep=False)
-    out, positions = out[keep], positions[keep]
     cols = {}
     for col in ("open", "high", "low", "close"):
         series = out[col]
@@ -248,6 +312,9 @@ def _frame(frame) -> pd.DataFrame:
     # session levels or FVGs.
     sound &= cols["high"] >= np.maximum(cols["open"], cols["close"])
     sound &= cols["low"] <= np.minimum(cols["open"], cols["close"])
+    if not out.index.is_unique:
+        sound = _duplicate_keep(out.index.asi8, cols, sound,
+                                positions)
     if not sound.all():
         out, positions = out[sound], positions[sound]
     if len(out) == 0:
