@@ -44,6 +44,7 @@ import pandas as pd
 from ._guard import (
     atomic_write,
     check_output_path,
+    class_labels,
     frame_arrays,
     model_ok,
     pos_int,
@@ -445,9 +446,11 @@ def _validate_chronological(X: pd.DataFrame, h1: pd.DataFrame, atr,
                         if _masked(raw_obj):
                             continue
                         proba = np.asarray(raw_obj, dtype=float)
-                        classes = list(getattr(
+                        classes = class_labels(getattr(
                             m, "classes_", [0, 1]))
-                        if proba.shape[0] == int(hold_mask.sum()) \
+                        if classes is not None \
+                                and proba.shape[0] == int(
+                                    hold_mask.sum()) \
                                 and proba_ok(proba, classes):
                             ps.append(prob_array(
                                 proba[:, classes.index(1)]))
@@ -496,7 +499,9 @@ def _forward_oof_probs(Xv, y_up, y_dn, horizon: int, rows,
         yy = y.to_numpy(dtype=float)
         oof[dname] = {}
         for name, model in make_models(0).items():
-            model.fit(Xv[fit_rows], yy[fit_rows])
+            # Int labels: float-fitted classes_ [0., 1.] was
+            # refused by the exact-int class guards downstream.
+            model.fit(Xv[fit_rows], yy[fit_rows].astype(int))
             oof[dname][name] = np.asarray(
                 model.predict_proba(Xv[pred_rows]), dtype=float)[:, 1]
         # The structure score needs no fitting: it reads the
@@ -551,7 +556,9 @@ def _fit_on_rows(Xv, y_up, y_dn, horizon: int, rows,
                 "both classes present")
         models[dname] = {}
         for name, model in make_models(0).items():
-            model.fit(Xv[rows], yy)
+            # yy validated {0.0, 1.0} above; int labels keep
+            # classes_ [0, 1] for the class guards.
+            model.fit(Xv[rows], yy.astype(int))
             models[dname][name] = model
         member = structure_member(dname, feature_names)
         if member is not None:
@@ -623,16 +630,11 @@ def calibrated_probs(fitted: dict, dname: str, Xrows) -> np.ndarray:
         if raw.dtype.kind not in "fiu":
             continue
         proba = raw.astype(float)
-        try:
-            classes = list(getattr(m, "classes_", [0, 1]))
-        except TypeError:
+        # Stored labels normalized (float-fitted [0., 1.] is
+        # the honest ensemble; bool/str/lying is absent).
+        classes = class_labels(getattr(m, "classes_", [0, 1]))
+        if classes is None:
             continue
-        if not all(type(c) is int or (
-                isinstance(c, np.integer)
-                and type(c).__module__ == "numpy")
-                for c in classes):
-            continue
-        classes = [int(c) for c in classes]
         if proba.shape[0] == n and proba_ok(proba, classes):
             ps.append(prob_array(proba[:, classes.index(1)]))
     p = np.nanmean(ps, axis=0) if ps else np.full(n, np.nan)
@@ -767,9 +769,11 @@ def _reference_quantiles(Xv, horizons: dict) -> dict:
                 if raw.dtype.kind not in "fiu":
                     continue
                 proba = raw.astype(float)
-                classes = list(getattr(m, "classes_", [0, 1]))
-                if proba.shape[0] == len(Xv) and proba_ok(
-                        proba, classes):
+                classes = class_labels(
+                    getattr(m, "classes_", [0, 1]))
+                if classes is not None \
+                        and proba.shape[0] == len(Xv) \
+                        and proba_ok(proba, classes):
                     ps.append(prob_array(proba[:, classes.index(1)]))
             p = np.nanmean(ps, axis=0) if ps else np.full(
                 len(Xv), np.nan)
@@ -1190,13 +1194,10 @@ def score_last_row(frames: dict, bundle: dict,
                 if raw.dtype.kind not in "fiu":
                     continue  # bool/string proba is not a probability
                 proba = raw.astype(float)
-                classes = list(getattr(m, "classes_", [0, 1]))
-                if not all(type(c) is int or (
-                        isinstance(c, np.integer)
-                        and type(c).__module__ == "numpy")
-                        for c in classes):
+                classes = class_labels(
+                    getattr(m, "classes_", [0, 1]))
+                if classes is None:
                     continue
-                classes = [int(c) for c in classes]
                 if proba.ndim == 2 and proba.shape[0] != 1 \
                         and classes.count(1) == 1 \
                         and proba.shape[1] == len(classes):

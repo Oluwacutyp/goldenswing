@@ -57,6 +57,7 @@ from ..state_io import (
 )
 from ._guard import (
     _numeric_array,
+    class_labels,
     count,
     fin,
     frame_arrays,
@@ -66,7 +67,6 @@ from ._guard import (
     prob_array,
     rank100,
     stored_dict,
-    stored_int,
     stored_list,
     stored_str,
 )
@@ -333,7 +333,11 @@ def fit_platt_calibrator(probs, labels):
     clipped = np.clip(p, 1e-6, 1 - 1e-6)
     logit = np.log(clipped / (1 - clipped)).reshape(-1, 1)
     clf = LogisticRegression(C=1.0, max_iter=1000)
-    clf.fit(logit, y)
+    # y is validated {0, 1} above; fit on INT labels so
+    # classes_ is [0, 1], not the float [0., 1.] the exact-int
+    # class guard refused (apply read its own calibrator as
+    # forged and stated NaN for every row).
+    clf.fit(logit, y.astype(int))
     return clf
 
 
@@ -356,23 +360,21 @@ def apply_platt_calibrator(calibrator, probs):
         raw = np.asarray(calibrator.predict_proba(logit))
     except Exception:  # noqa: BLE001 — absent, never a crash
         return out
-    raw_classes = getattr(calibrator, "classes_", [0, 1])
-    snap = stored_list(raw_classes)
-    if snap is None:
-        try:
-            snap = list(raw_classes)
-        except TypeError:
-            return out
-    classes = [stored_int(c) for c in snap]
+    # Stored labels normalized: a calibrator fitted before the
+    # int-label fit (or by any float-label path) carries
+    # classes_ [0., 1.] and is still the honest calibrator;
+    # bool/str/lying-subclass classes normalize to None.
+    classes = class_labels(
+        getattr(calibrator, "classes_", [0, 1]))
     # Bool/string proba coerced under dtype=float (True->1.0
     # clipped to a stated 0.99); extra columns / rows not
     # summing to 1 / duplicate or bool classes are a forged
     # calibrator, not a probability.
-    if raw.dtype.kind not in "fiu" or raw.ndim != 2 \
+    if classes is None or raw.dtype.kind not in "fiu" \
+            or raw.ndim != 2 \
             or len(raw) != int(ok.sum()) \
             or raw.shape[1] != len(classes) \
-            or sorted(classes, key=str) != [0, 1] \
-            or any(c is None for c in classes):
+            or sorted(classes) != [0, 1]:
         return out
     proba = raw.astype(float)
     if not np.all(np.isfinite(proba)) \

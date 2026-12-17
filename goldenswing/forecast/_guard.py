@@ -39,6 +39,56 @@ def stored_int(value: Any) -> int | None:
     return None
 
 
+def class_label(value: Any) -> int | None:
+    """The class label a fitted model STORES, as an int.
+
+    sklearn keeps the label dtype it was fitted on: every
+    classifier here trains on float labels (``label_array`` /
+    ``to_numpy(dtype=float)``), so ``classes_`` is
+    ``[0., 1.]`` / ``[0., 1., 2.]`` — and the exact-int read
+    refused the system's OWN models, silently stating nothing
+    (Platt apply all-NaN, trained probabilities
+    "uncalibrated", learned ensemble members dropped).  A
+    stored integral float is the same label; read it stored
+    (``float.__float__`` / array storage), so a subclass
+    storing 999 while claiming 1.0 reads as the 999 it stores
+    (and fails every expected-class set) and one storing 1.0
+    reads as 1.  Bool/str/Decimal/a non-integral float is
+    not a class label."""
+    v = stored_int(value)
+    if v is not None:
+        return v if abs(v) <= 10 ** 6 else None
+    if isinstance(value, (bool, np.bool_)):
+        return None
+    if isinstance(value, float):
+        f = float.__float__(value)
+    elif isinstance(value, np.floating) \
+            and type(value).__module__ == "numpy":
+        f = float(np.asarray(value).item())
+    else:
+        return None
+    if not math.isfinite(f) or f != int(f) or abs(f) > 10 ** 6:
+        return None
+    return int(f)
+
+
+def class_labels(classes) -> list[int] | None:
+    """A model's ``classes_`` normalized to stored int labels,
+    or None when any entry is not a class label.  Callers
+    index columns by the NORMALIZED list — ``list.index(1)``
+    on the raw list runs each entry's ``__eq__`` hook."""
+    snap = stored_list(classes)
+    if snap is None:
+        try:
+            snap = list(classes)
+        except TypeError:
+            return None
+    out = [class_label(c) for c in snap]
+    if any(c is None for c in out):
+        return None
+    return out
+
+
 def stored_str(value: Any) -> str | None:
     """The text a str subclass STORES as a plain str, else
     None.  Equality hooks claim "live"/"calibrated" over
@@ -330,14 +380,8 @@ def proba_ok(proba, classes, expected_classes=(0, 1)) -> bool:
     finite entries in [0, 1], every row summing to ~1. A row
     [0.99, 0.99] or a lone class-[1] column at 0.99 stated a
     probability no distribution ever made."""
-    snap = stored_list(classes)
-    if snap is None:
-        try:
-            snap = list(classes)
-        except TypeError:
-            return False
-    cls = [stored_int(c) for c in snap]
-    if any(c is None for c in cls) \
+    cls = class_labels(classes)
+    if cls is None \
             or len(cls) != len(expected_classes) \
             or set(cls) != set(expected_classes):
         return False

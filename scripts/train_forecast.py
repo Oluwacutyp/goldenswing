@@ -78,7 +78,9 @@ def _fit_entry(df, Xv, atr, horizon: int) -> dict:
                 f"{MIN_CLASS_BARS} floor — not training")
         models[dname] = {}
         for name, model in make_models(0).items():
-            model.fit(Xv[known], y)
+            # y validated binary above; int labels keep
+            # classes_ [0, 1] for the class guards.
+            model.fit(Xv[known], y.astype(int))
             models[dname][name] = model
         base_rates[dname] = float(y.mean())
     return {

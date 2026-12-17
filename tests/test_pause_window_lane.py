@@ -34,6 +34,12 @@ def _runner(executor):
                                  magic=260101)
     runner._regime_pause = None
     runner._mutation_lock = threading.RLock()
+    # Real shape: the send seam re-checks the risk halt inside
+    # the mutation lock (risk6b) — exact False halted/kill only;
+    # a fixture with no guards reads UNKNOWN and is refused
+    # before the executor (battery43), which is the gate working.
+    runner.guards = SimpleNamespace(
+        halted=False, kill_switch_active=lambda: False)
     runner.executor = executor
     runner.journal = _Journal()
     runner._health = SimpleNamespace(

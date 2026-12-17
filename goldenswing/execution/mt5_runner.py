@@ -28202,6 +28202,9 @@ class MT5Runner:
                 unstopped_positions=unstopped,
                 new_position=not is_layer)
         except NativeCallKilled:
+            # A native hard-kill is not a guard failure: it
+            # propagates (named already by the proxy), never
+            # refused as a solvency failure (risk6b).
             raise
         except Exception as exc:  # noqa: BLE001 — guard cannot
             # answer = refusal named, never a crash, never a pass

@@ -27,7 +27,13 @@ import numpy as np
 import pandas as pd
 
 from ..backtest.data import REPO_ROOT
-from ._guard import _numeric_array, prob_array, proba_ok, rank100
+from ._guard import (
+    _numeric_array,
+    class_labels,
+    prob_array,
+    proba_ok,
+    rank100,
+)
 from ._guard import fin as _fin
 from .labels import HORIZONS, spec_for
 
@@ -258,14 +264,14 @@ class MultiHorizonScorer:
                         if raw.dtype.kind not in "fiu":
                             continue  # bool/string proba: absent
                         proba = raw.astype(float)
-                        try:
-                            classes = list(getattr(
-                                m, "classes_", [0, 1]))
-                        except TypeError:
-                            continue
-                        if not all(_exact_int(c) for c in classes):
+                        # Stored labels: float-fitted models
+                        # carry classes_ [0., 1.] and are the
+                        # honest ensemble; bool/str/lying
+                        # labels normalize to None (absent).
+                        classes = class_labels(getattr(
+                            m, "classes_", [0, 1]))
+                        if classes is None:
                             continue  # lying class labels
-                        classes = [int(c) for c in classes]
                         if len(proba) == len(Xv) and proba_ok(
                                 proba, classes):
                             ps.append(prob_array(

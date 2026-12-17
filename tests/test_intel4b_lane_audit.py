@@ -182,10 +182,18 @@ def _fresh(regimes="default", atr=None, spread=None):
                      index=idx)
     y = np.random.default_rng(2).integers(0, 2, n).astype(float)
     kw = {} if isinstance(regimes, str) else {"regimes": regimes}
+    # Real label/prob shape (battery43): up/down labels are
+    # mutually exclusive and probs state a direction. The old
+    # fixture passed y as BOTH labels (half the rows corrupt,
+    # fresh-known first block spanning 14.33d — the sparse-tape
+    # rule rightly graded nothing) and tied .7/.7 probs (a tie
+    # fires nothing, so friction had nothing to refuse).
     return evaluate_fresh(
-        X, y, y, atr if atr is not None else np.full(n, 5.0),
+        X, y, 1.0 - y, atr if atr is not None else np.full(n, 5.0),
         spread if spread is not None else np.full(n, 0.1),
-        fit_predict=lambda Xv, yu, yd, t, r: (np.full(len(r), .7),) * 3,
+        fit_predict=lambda Xv, yu, yd, t, r: (
+            np.full(len(r), .7), np.full(len(r), .2),
+            np.full(len(r), .7)),
         **kw)
 
 

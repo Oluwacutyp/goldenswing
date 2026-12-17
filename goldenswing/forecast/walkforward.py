@@ -30,7 +30,15 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-from ._guard import count, label_array, pos_int, prob_array, stored_int, stored_list
+from ._guard import (
+    class_labels,
+    count,
+    label_array,
+    pos_int,
+    prob_array,
+    stored_int,
+    stored_list,
+)
 
 INITIAL_TRAIN = 5000   # bars before the first test block
 STEP = 500             # test block size / retrain cadence
@@ -256,11 +264,17 @@ def run_walk_forward(X: pd.DataFrame, labels: pd.DataFrame,
                 continue
             preds = []
             for mname, model in make_models(seed).items():
-                model.fit(Xv[tr], ytr)
+                # Int labels (ytr is label_array {0, 1} on
+                # known rows): float classes_ [0., 1.] was
+                # refused by the exact-int class guards.
+                model.fit(Xv[tr], ytr.astype(int)
+                          if np.isfinite(ytr).all() else ytr)
                 proba = np.asarray(model.predict_proba(Xv[te]),
                                    dtype=float)
-                classes = list(getattr(model, "classes_", [0, 1]))
-                if proba.ndim != 2 or 1 not in classes:
+                classes = class_labels(
+                    getattr(model, "classes_", [0, 1]))
+                if classes is None or proba.ndim != 2 \
+                        or 1 not in classes:
                     continue
                 p = prob_array(proba[:, classes.index(1)])
                 if len(p) != len(te):

@@ -293,13 +293,32 @@ def test_except_return_census():
     # executor mid-send failure journaled send-unknown +
     # named OrderResult.  Every single reasoned and every
     # multi surfacing (asserted below).
-    assert len(ending) == 201
+    # 206 on 10f7339 (battery43, census red on pristine): +5
+    # net ending handlers since 8284aee (risk6b round6 +
+    # battery42 fixes), handler-by-handler diff +5/-0 gross,
+    # each verified in context: _open_risk_state tickets()
+    # unreadable -> (0.0, 999) unstopped-full single (reasoned
+    # in place, guard refuses); _open_risk_state position()
+    # unreadable -> unstopped += 1 continue multi (surfaced
+    # unstopped count); _check_risk_guards NativeCallKilled
+    # bare-raise propagation (hard-kill named by proxy, never
+    # a solvency refusal — reasoned in place); _check_risk_
+    # guards guard-check exception -> _record_blocked +
+    # log_note + return False multi (journaled refusal);
+    # account_vitals guards unreadable -> error field return
+    # multi (halted=True stands, rendered unavailable).
+    # Single 84 -> 85, multi 99 -> 102, bare-raise 7 -> 8,
+    # raise-ending 18 -> 19, break 0 unchanged; reason/
+    # surface assertions below verify every one.
+    assert len(ending) == 206
     assert not [n for n in ending
                 if isinstance(n.body[-1], ast.Break)]
     bare_raise = [n for n in ending if len(n.body) == 1
                   and isinstance(n.body[0], ast.Raise)
                   and n.body[0].exc is None]
-    assert len(bare_raise) == 7  # named propagations, all reasoned
+    # 8 on 10f7339 (battery43): +1 _check_risk_guards
+    # NativeCallKilled propagation enumerated above.
+    assert len(bare_raise) == 8  # named propagations, all reasoned
 
     single = [n for n in ending if len(n.body) == 1 and isinstance(
         n.body[0], (ast.Return, ast.Continue))]
@@ -341,7 +360,10 @@ def test_except_return_census():
     # or normal-exhaustion and reasoned in place (asserted
     # below; _dec_float gained its missing reason comment
     # in this lane).
-    assert len(single) == 84
+    # 85 on 10f7339 (battery43): +1 _open_risk_state
+    # tickets-unreadable single enumerated above, reasoned
+    # in place (asserted below).
+    assert len(single) == 85
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (
@@ -375,7 +397,10 @@ def test_except_return_census():
     # 99 on 8284aee (battery42): +3 net surfacing multi
     # handlers since fd96e7c (see census note above; all
     # journal via log_note), token-asserted below.
-    assert len(multi) == 99
+    # 102 on 10f7339 (battery43): +3 surfacing multi handlers
+    # enumerated above (unstopped count / journaled guard
+    # refusal / error field), token-asserted below.
+    assert len(multi) == 102
     # Every multi-statement handler surfaces somehow: journal/log/
     # swallow-note, an UNKNOWN/error/veto value, or an emit/record.
     # "unstopped" (battery8): unreadable foreign exposure books

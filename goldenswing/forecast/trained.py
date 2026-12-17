@@ -93,6 +93,7 @@ from ._guard import (
     _numeric_array,
     atomic_write,
     check_output_path,
+    class_labels,
     model_ok,
     pos_int,
     proba_ok,
@@ -347,7 +348,11 @@ def _oof_probs(factory, Xv: np.ndarray, y: np.ndarray,
         if len(np.unique(ytr[~np.isnan(ytr)])) < 2:
             continue
         model = _clf(seed)
-        model.fit(Xv[tr], ytr)
+        # Int labels keep classes_ integral for the class
+        # guards; a NaN label keeps sklearn's loud refusal
+        # (astype(int) would mint a garbage INT_MIN class).
+        model.fit(Xv[tr], ytr.astype(int)
+                  if np.isfinite(ytr).all() else ytr)
         proba = np.asarray(model.predict_proba(Xv[te]),
                            dtype=float)
         for j, cls in enumerate(model.classes_):
@@ -399,7 +404,7 @@ def _oof_direction(Xv: np.ndarray, ret: np.ndarray,
         if len(np.unique(ytr)) < 2:
             continue
         model = _clf(seed)
-        model.fit(Xv[tr], ytr)
+        model.fit(Xv[tr], ytr.astype(int))
         proba = np.asarray(model.predict_proba(Xv[te]),
                            dtype=float)
         for j, cls_idx in enumerate(model.classes_):
@@ -478,7 +483,10 @@ def _horizon_entry(X: pd.DataFrame, Xv: np.ndarray,
 
     # ── direction: final fit + OOF isotonic per class ──
     dir_model = _clf(seed)
-    dir_model.fit(Xv[known], cls[known])
+    # Int labels: float classes_ [0., 1., 2.] was refused by
+    # proba_ok at predict, so every horizon read
+    # "uncalibrated" however honest its isotonic fit.
+    dir_model.fit(Xv[known], cls[known].astype(int))
     entry["dir_model"] = dir_model
     # OOF labels/outcomes under per-fold train-only deadbands
     # (_oof_direction) — never the full-sample cls above.
@@ -496,7 +504,7 @@ def _horizon_entry(X: pd.DataFrame, Xv: np.ndarray,
     for side, y in (("up", y_up), ("dn", y_dn)):
         yk = np.isfinite(y)
         model = _clf(seed)
-        model.fit(Xv[yk], y[yk])
+        model.fit(Xv[yk], y[yk].astype(int))
         entry[f"{side}_model"] = model
         yb = np.where(yk, y, np.nan)
         oof_b = _oof_probs("binary", Xv, yb, yk, horizon, seed)
@@ -1348,17 +1356,23 @@ class TrainedOutlook:
             return None, None, {}
         try:
             raw = np.asarray(model.predict_proba(row))
-            classes = list(getattr(model, "classes_", []))
+            # Stored labels normalized: artifacts fitted on
+            # float labels carry classes_ [0., 1., 2.] and
+            # answer without a retrain; int(cls)/index hooks
+            # on the raw list are never run.
+            classes = class_labels(
+                getattr(model, "classes_", []))
         except Exception:  # noqa: BLE001 — junk model absent
             return None, None, {}
-        if raw.dtype.kind not in "fiu" or raw.shape[0] != 1 \
+        if classes is None or raw.dtype.kind not in "fiu" \
+                or raw.shape[0] != 1 \
                 or not proba_ok(raw.astype(float), classes,
                                 expected_classes=(0, 1, 2)):
             # Bool/string proba coerced under dtype=float; rows
             # not summing to 1 are not a distribution.
             return None, None, {}
         proba = raw.astype(float)[0]
-        raw_probs = {CLASSES[int(cls)]: float(proba[j])
+        raw_probs = {CLASSES[cls]: float(proba[j])
                      for j, cls in enumerate(classes)}
         calibrators = entry.get("dir_calibrators")
         calibrators = calibrators if type(calibrators) is dict \
@@ -1384,11 +1398,13 @@ class TrainedOutlook:
                 continue
             try:
                 bp_raw = np.asarray(bm.predict_proba(row))
-                bclasses = list(getattr(bm, "classes_", []))
+                bclasses = class_labels(
+                    getattr(bm, "classes_", []))
             except Exception:  # noqa: BLE001
                 large[side] = None
                 continue
-            if bp_raw.dtype.kind not in "fiu" \
+            if bclasses is None \
+                    or bp_raw.dtype.kind not in "fiu" \
                     or bp_raw.shape[0] != 1 or not proba_ok(
                         bp_raw.astype(float), bclasses):
                 large[side] = None

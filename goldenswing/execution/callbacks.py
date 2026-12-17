@@ -512,8 +512,17 @@ class ExecutionCallbackHandler:
         # mutated after construction (5, "0.01", True, 10**400)
         # sized at 500% of balance or crashed the order path.
         # Construction range is the contract; junk refuses named.
+        # Construction normalizes a plain-decimal string once
+        # (tg6b _exact_float, for config-file shapes) and stores
+        # a float; a string still present at use is mutated,
+        # unreadable config — never re-coerced into a live size
+        # (battery43: tg6b string acceptance at use let mutated
+        # risk_pct="0.01" place the order size5a refuses).
+        def _cfg_float(v):
+            return None if isinstance(v, str) else _exact_float(v)
+
         def _sane_pct(v):
-            f = _exact_float(v)
+            f = _cfg_float(v)
             return f if f is not None and 0 < f <= 0.10 else None
         risk_pct = _sane_pct(risk_pct_cfg)
         if source == "execute":
@@ -566,7 +575,7 @@ class ExecutionCallbackHandler:
             # Mutated fixed_lots/spec re-validated (size5a): inf
             # crashed int(), a huge value emitted past VOLUME_MAX,
             # a NaN step compared False into nonsense lots.
-            fixed = _exact_float(fixed_lots_cfg)
+            fixed = _cfg_float(fixed_lots_cfg)
             spec_vals = [
                 _fin(getattr(spec, f, None))
                 for f in ("volume_min", "volume_max", "volume_step")]

@@ -358,7 +358,13 @@ def test_summary_str_bool_numerics_refused():
     out = build_daily_summary(
         day=_DAY, records=[_rec(pnl_money="10", r_net=True)],
         balance="1000", drawdown_pct="0.1")
-    assert "Balance:" not in out and "Drawdown" not in out
+    # Present-but-corrupt renders unknown, never silently
+    # omitted beside a healthy recap (risk6c, battery43 pin
+    # trued) — and the corrupt values never leak as numbers.
+    assert "Balance: unknown" in out
+    assert "Drawdown today: unknown" in out
+    assert "1000" not in out and "1,000" not in out
+    assert "10.0%" not in out
     assert "PnL unknown" in out
 
 
@@ -366,7 +372,12 @@ def test_summary_drawdown_sane_range_and_counts_exact():
     for dd in (-0.5, 1.5, 15.0, float("inf"), True):
         out = build_daily_summary(day=_DAY, records=[],
                                   drawdown_pct=dd)
-        assert "Drawdown today:" not in out, dd
+        # Out-of-range/bool drawdown says unknown (risk6c);
+        # its value is never rendered as a percentage.
+        assert "Drawdown today: unknown" in out, dd
+        for leak in ("-50.0%", "150.0%", "1,500.0%", "100.0%",
+                     "inf%"):
+            assert leak not in out, (dd, leak)
     out = build_daily_summary(day=_DAY, records=[], drawdown_pct=0.1)
     assert "Drawdown today: 10.0%" in out
     out = build_daily_summary(day=_DAY, records=[],
