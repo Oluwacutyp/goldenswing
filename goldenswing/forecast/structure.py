@@ -94,6 +94,15 @@ def _score_state(obj, count=None):
     direction = getattr(obj, "direction", None)
     if type(direction) is not str or direction not in ("up", "dn"):
         raise ValueError(f"unknown direction {direction!r}")
+    classes = getattr(obj, "classes_", None)
+    if isinstance(classes, np.ndarray):
+        classes = classes.tolist()
+    if type(classes) not in (list, tuple) or len(classes) != 2 \
+            or any(type(c) is not int for c in classes) \
+            or list(classes) != [0, 1]:
+        # Mutated classes_ [1, 0] made every consumer read
+        # column 0 (1-p) as the positive probability (round8).
+        raise ValueError("classes_ must be [0, 1]")
     idx = _exact_indices(getattr(obj, "indices", None), count=count)
     if idx is None:
         raise ValueError("indices must be distinct non-negative ints")
@@ -148,6 +157,9 @@ class StructureScore:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", category=RuntimeWarning)
             s = np.nanmean(Xv, axis=1)
+        # A partial row (1 of 3 swing cols) is not the 3-scale
+        # read the member names: neutral, like chop (round8).
+        s = np.where(np.isfinite(Xv).all(axis=1), s, np.nan)
         s = np.where(np.isfinite(s), s, 0.5)
         s = np.clip(s, 0.0, 1.0)
         p = s if direction == "dn" else 1.0 - s

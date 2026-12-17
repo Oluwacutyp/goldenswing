@@ -133,8 +133,9 @@ def magnitude_block(horizons: dict) -> dict[str, dict[str, Any]]:
             continue
         key = horizon
         pair = stored_dict(pair) or {}
-        if any(metric_norm(k) in ("up", "dn")
-               and k not in ("up", "dn") for k in pair):
+        if any(type(k) is not str or (
+                metric_norm(k) in ("up", "dn")
+                and k not in ("up", "dn")) for k in pair):
             # A respelled rank sibling ("UP": 99 beside
             # up=50) is a second statement of the rank the
             # read never took (round7): unscored, not quiet.
@@ -190,6 +191,15 @@ def _bar_position(record: dict, h1: pd.DataFrame) -> int | None:
                        np.floating)):
         return None
     plain = stored_str(bar_time)
+    if plain is None:
+        # Exact stamp types only (round8, as stamps_sane):
+        # a datetime subclass / claim object pd.Timestamp
+        # parses through its hooks states a bar nothing
+        # stored.
+        import datetime as _dt
+        if type(bar_time) not in (_dt.datetime, _dt.date,
+                                  pd.Timestamp, np.datetime64):
+            return None
     try:
         ts = pd.Timestamp(
             plain if plain is not None else bar_time)
@@ -326,6 +336,13 @@ def fit_platt_calibrator(probs, labels):
     from one outcome or from nothing."""
     from sklearn.linear_model import LogisticRegression
 
+    if type(probs) is pd.Series and type(labels) is pd.Series \
+            and not probs.index.equals(labels.index):
+        # Positional pairing of differently-indexed series
+        # fits probs against other rows' labels (round8).
+        raise ValueError(
+            "cannot fit Platt calibrator: probs/labels indexes "
+            "do not agree")
     p = prob_array(probs)
     y = label_array(labels)
     if p.ndim != 1 or y.ndim != 1:
@@ -387,8 +404,10 @@ def apply_platt_calibrator(calibrator, probs):
     # int-label fit (or by any float-label path) carries
     # classes_ [0., 1.] and is still the honest calibrator;
     # bool/str/lying-subclass classes normalize to None.
+    # No classes_ stated is no label order (round8): the
+    # [0, 1] default fabricated which column was up.
     classes = class_labels(
-        getattr(calibrator, "classes_", [0, 1]))
+        getattr(calibrator, "classes_", None))
     # Bool/string proba coerced under dtype=float (True->1.0
     # clipped to a stated 0.99); extra columns / rows not
     # summing to 1 / duplicate or bool classes are a forged
@@ -649,6 +668,24 @@ class CalibrationBook:
         # untrusted as persisted data.
         self.data = CalibrationBook(self.data).data
         horizons = stored_dict(record.get("horizons")) or {}
+        # Void is a statement too (round8): a horizon stated
+        # both resolved and void is contradictory evidence
+        # and folds nothing; a respelled/malformed void is
+        # ambiguous and folds nothing at all.
+        void_h: set[int] = set()
+        for key, value in resolution.items():
+            if metric_norm(key) == "void" and key != "void":
+                return 0
+            if key == "void":
+                items = stored_list(value)
+                if items is None and isinstance(
+                        value, (set, frozenset)):
+                    items = list(value)
+                if items is None:
+                    return 0
+                void_h = {h for h in (
+                    _canon_horizon(v) for v in items)
+                    if h is not None}
         seen: set[int] = set()
         for key, outcome in resolution.items():
             if stored_str(key) == "void":
@@ -656,8 +693,14 @@ class CalibrationBook:
             outcome = stored_dict(outcome)
             if outcome is None:
                 continue
+            if any(type(k) is not str or (
+                    metric_norm(k) in ("yup", "ydn")
+                    and k not in ("y_up", "y_dn"))
+                    for k in outcome):
+                continue  # respelled outcome sibling (round8)
             horizon = _canon_horizon(key)
-            if horizon is None or horizon in seen:
+            if horizon is None or horizon in seen \
+                    or horizon in void_h:
                 continue
             seen.add(horizon)
             y_up, y_dn = label01(outcome.get("y_up")), \
@@ -668,6 +711,13 @@ class CalibrationBook:
             if pair is None:
                 pair = stored_dict(horizons.get(horizon))
             pair = pair or {}
+            if any(type(k) is not str or (
+                    metric_norm(k) in ("up", "dn")
+                    and k not in ("up", "dn")) for k in pair):
+                # Respelled rank sibling (round8, as
+                # magnitude_block): ranks are ambiguous, so
+                # no band folds; the base resolution stands.
+                pair = {}
             ranks = {}
             for direction, y in (("up", y_up), ("dn", y_dn)):
                 rank = rank100(pair.get(direction))
@@ -843,9 +893,31 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
             "liveallowed", "status", "blockers", "gates",
             "verdict", "live", "gatesetversion"}
 
+    def _strip_value(value, depth=0):
+        # Nested claims ride too (round8): a live_allowed
+        # buried in an unknown/sample/pending sub-dict rode
+        # into the next save exactly as a top-level one did.
+        if depth > 20:
+            return None
+        if isinstance(value, dict):
+            return {k: _strip_value(v, depth + 1)
+                    for k, v in value.items()
+                    if not _self_certifying(k)}
+        if isinstance(value, list):
+            return [_strip_value(v, depth + 1) for v in value]
+        return value
+
     def _strip_claims(entry: dict) -> dict:
-        return {k: v for k, v in entry.items()
-                if not _self_certifying(k)}
+        return _strip_value(entry)
+
+    def _identity(value):
+        if isinstance(value, dict):
+            return tuple(sorted(
+                (str(k), _identity(v))
+                for k, v in value.items()))
+        if isinstance(value, list):
+            return tuple(_identity(v) for v in value)
+        return (type(value).__name__, repr(value))
 
     if isinstance(loaded.get("samples"), list):
         # Present fields must be possible: a forged sample
@@ -868,12 +940,12 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
             # An exact duplicate sample is one sample
             # (round7): forged copies flooded the
             # conditioning pool with one bar's weight counted
-            # a hundred times.  Pending already deduped;
-            # samples did not.  Only KEPT samples dedupe — a
+            # a hundred times.  Only KEPT samples dedupe — a
             # forged first statement must not evict the
-            # honest second one.  Same bar/horizon with
-            # different outcomes is a distinct statement
-            # shape the pool already carries.
+            # honest second one.  Same bar+horizon with
+            # CONTRADICTORY outcomes is neither statement
+            # (round8): one forecast resolves once, so both
+            # drop rather than weighting the pool twice.
             dedupe = None
             bad = False
             for rank_key in ("up", "dn"):
@@ -913,20 +985,29 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
                 bad = True
             if not bad:
                 clean = _strip_claims(e)
-                dedupe = tuple(sorted(
-                    (str(k), repr(v))
-                    for k, v in clean.items()))
+                dedupe = _identity(clean)
                 if dedupe in seen_samples:
                     continue
                 seen_samples.add(dedupe)
-                samples.append(clean)
-        state["samples"] = samples[-SAMPLE_RING_CAP:]
+                horizon = _canon_horizon(e.get("horizon")) \
+                    if "horizon" in e else None
+                keyed = (int(stamp.value), horizon) \
+                    if stamp is not None \
+                    and horizon is not None else None
+                samples.append((keyed, dedupe, clean))
+        contradictory = {
+            keyed for keyed, _d, _c in samples if keyed
+            and len({d for k, d, _c in samples
+                     if k == keyed}) > 1}
+        state["samples"] = [
+            clean for keyed, _d, clean in samples
+            if keyed not in contradictory][-SAMPLE_RING_CAP:]
     if isinstance(loaded.get("pending"), list):
         # Pending entries the cycle dereferences whole: a
         # shapeless entry crashed it far from the load, and a
         # duplicated bar folded its resolution twice.
         pending = []
-        seen_bars = set()
+        seen_pending = set()
         for e in loaded["pending"]:
             if not isinstance(e, dict):
                 continue
@@ -936,10 +1017,25 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
             stamp = _stamp_ok(bar)
             if stamp is None:
                 continue
-            key = int(stamp.value)
-            if key in seen_bars:
+            # Horizon statements must be possible (round8):
+            # an unregistered/alias horizon, a shapeless
+            # pair, a respelled rank sibling, or an
+            # impossible rank rode verbatim into the cycle.
+            horizons_ok = True
+            for h_key, pair in e["horizons"].items():
+                horizon = _canon_horizon(h_key)
+                if horizon is None or h_key != str(horizon) \
+                        or not isinstance(pair, dict) or any(
+                            metric_norm(k) in ("up", "dn")
+                            and k not in ("up", "dn")
+                            for k in pair) or any(
+                            pair.get(d) is not None
+                            and rank100(pair.get(d)) is None
+                            for d in ("up", "dn")):
+                    horizons_ok = False
+                    break
+            if not horizons_ok:
                 continue
-            seen_bars.add(key)
             resolved = e.get("resolved")
             e = _strip_claims(e)
             e["resolved"] = sorted({
@@ -948,8 +1044,21 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
                     for r in (resolved if isinstance(
                         resolved, (list, tuple)) else ()))
                 if h is not None}, key=int)
-            pending.append(e)
-        state["pending"] = pending[-400:]  # register cap
+            identity = _identity(e)
+            if identity in seen_pending:
+                continue
+            seen_pending.add(identity)
+            pending.append((int(stamp.value), identity, e))
+        # Same bar, contradictory statements (round8):
+        # first-wins let a forged first entry evict the
+        # honest second; neither is the forecast.
+        contradictory = {
+            bar_key for bar_key, _i, _e in pending
+            if len({i for k, i, _e in pending
+                    if k == bar_key}) > 1}
+        state["pending"] = [
+            e for bar_key, _i, e in pending
+            if bar_key not in contradictory][-400:]
     for key in ("book", "prob_book", "fresh_gate"):
         if isinstance(loaded.get(key), dict):
             state[key] = loaded[key]
@@ -974,7 +1083,7 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
     # ride into the next save as if the system stated it.
     for key, value in loaded.items():
         if key not in state and not _self_certifying(key):
-            state[key] = value
+            state[key] = _strip_value(value)
     return state, False
 
 

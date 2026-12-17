@@ -115,6 +115,26 @@ def _check_frame(df, name):
         raise ValueError(f"{name}: impossible OHLCV")
     return df
 
+_TF_MINUTES = {"M5": 5, "M15": 15, "M30": 30, "H1": 60,
+               "H2": 120, "H4": 240, "D1": 1440}
+
+
+def _check_cadence(df, tf, name):
+    """The export's median bar spacing must be its named
+    timeframe (round8): a minute tape in the H1 file (or
+    an H2 tape wearing H1) grades a different clock than
+    the gate design states.  Median, so weekend/holiday
+    gaps on an honest tape do not trip it."""
+    if len(df) > 2 and tf in _TF_MINUTES:
+        gaps = np.diff(df.index.asi8) / 60e9
+        median = float(np.median(gaps))
+        expected = _TF_MINUTES[tf]
+        if not 0.5 * expected <= median <= 1.5 * expected:
+            raise ValueError(
+                f"{name}: bar cadence {median:g}min is "
+                f"not {tf}")
+    return df
+
 def load_frames() -> dict:
     frames = {}
     for tf in ("M5", "M15", "M30", "H1", "H2", "H4", "D1"):
@@ -170,7 +190,8 @@ def load_frames() -> dict:
         df.index = pd.DatetimeIndex(df.index)
         if df.index.tz is None:
             df.index = df.index.tz_localize("UTC")
-        frames[tf] = _check_frame(df, path.name)
+        frames[tf] = _check_cadence(
+            _check_frame(df, path.name), tf, path.name)
     return frames
 
 
@@ -314,6 +335,23 @@ def measure(X, y_up, y_dn, atr_row, spread_row, train_mask,
             and (X.index.has_duplicates
                  or not X.index.is_monotonic_increasing):
         raise ValueError("measure: X index is not a clean timeline")
+    if isinstance(X.index, pd.DatetimeIndex) and len(X) > 2:
+        # Dense/future tape (round8): the gate window is
+        # H1 bars that have happened — a minute tape (or a
+        # future tape) graded as the H1 holdout went live
+        # on perfect scores.  Median spacing, so weekend
+        # gaps on an honest H1 tape do not trip it.
+        gaps = np.diff(X.index.asi8) / 1e9
+        if float(np.median(gaps)) < 1800.0:
+            raise ValueError(
+                "measure: X is a dense tape, not H1 bars")
+        last = X.index[-1]
+        if last.tzinfo is None:
+            last = last.tz_localize("UTC")
+        if last > pd.Timestamp.now(tz="UTC") \
+                + pd.Timedelta(days=1):
+            raise ValueError(
+                "measure: X carries future-stamped bars")
     if _strict_floats(atr_row) is None \
             or len(_strict_floats(atr_row)) != len(X) \
             or _strict_floats(spread_row) is None \
@@ -561,17 +599,25 @@ def _json_safe(obj, _seen=None, _depth=0, _key=None):
         # not a verdict string and never reaches the file.
         if _key in _JSON_STR_VOCAB:
             return obj if obj in _JSON_STR_VOCAB[_key] else None
+        # Closed vocabularies (round8): a lowercase token
+        # shaped like a system/version/fresh_start string
+        # is still a token — only the producer's exact
+        # identity strings reach the file.
         if _key == "fresh_start":
-            return obj if re.fullmatch(
-                r"\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}"
-                r"(:\d{2})?([+-]\d{2}:?\d{2}|Z)?)?",
-                obj) else None
+            return obj if obj in (
+                "2026-12-12", "2026-12-12 00:00:00",
+                "2026-12-12 00:00:00+00:00",
+                "2026-12-12T00:00:00+00:00") else None
         if _key == "system":
-            return obj if re.fullmatch(
-                r"forecast-(fresh-)?[a-z_]+", obj) else None
+            return obj if obj in (
+                "forecast-A_gate_window", "forecast-B_fresh",
+                "forecast-B_expanding",
+                "forecast-fresh-expanding_all",
+                "forecast-fresh-trend_matched",
+                "forecast-fresh-vol_matched",
+                "forecast-fresh-trend_vol_matched") else None
         if _key == "gate_set_version":
-            return obj if re.fullmatch(
-                r"[a-z0-9][a-z0-9._-]{0,63}", obj) else None
+            return obj if obj == "p5-gates-v1" else None
         return None
     return None
 

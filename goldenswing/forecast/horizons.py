@@ -127,9 +127,10 @@ def calibration_summary(calib: pd.DataFrame) -> dict:
     w = calib["n"].to_numpy(dtype=float)
     pred = calib["mean_pred"].to_numpy(dtype=float)
     emp = calib["empirical"].to_numpy(dtype=float)
-    ok = np.isfinite(w) & (w > 0) & np.isfinite(pred) \
+    ok = np.isfinite(w) & (w > 0) & (w == np.floor(w)) \
+        & np.isfinite(pred) \
         & np.isfinite(emp) & (pred >= 0.0) & (pred <= 1.0) \
-        & (emp >= 0.0) & (emp <= 1.0)
+        & (emp >= 0.0) & (emp <= 1.0)  # fractional n: no decile
     if len(pred) < 2 or len(set(pred.tolist())) != len(pred):
         # A lone decile, or duplicate decile predictions with
         # conflicting empirical rates, state no reliability
@@ -236,8 +237,14 @@ class HorizonResult:
                     self.auc.columns) \
                 or self.auc.columns.duplicated().any():
             return float("nan")
-        row = self.auc[(self.auc["direction"] == direction)
-                       & (self.auc["model"] == "ensemble")]
+        # Exact vocabulary cells: a selective-equality str
+        # storing junk equalled "up"/"ensemble" (round8).
+        _dirs = self.auc["direction"].tolist()
+        _mods = self.auc["model"].tolist()
+        _mask = [type(d) is str and d == direction
+                 and type(m) is str and m == "ensemble"
+                 for d, m in zip(_dirs, _mods)]
+        row = self.auc[_mask]
         if len(row) != 1:
             # Duplicate ensemble rows: first-wins quoted the
             # flattering AUC (round6).
@@ -495,9 +502,15 @@ def verdict_for(r: HorizonResult) -> str:
     # minted REAL SIGNAL (round7). Base rates are mutually
     # exclusive races: up+dn > 1 is incoherent evidence.
     base_up, base_dn = _unit(r.base_rate_up), _unit(r.base_rate_dn)
+    _counts = [_count(r.n_eff_oof), _count(r.oof_bars),
+               _count(r.n_eff_labelled), _count(r.labelled_bars)]
     if base_up is None or base_dn is None \
             or base_up + base_dn > 1.0 + 1e-9 \
-            or _count(r.n_eff_oof) is None:
+            or any(c is None for c in _counts) \
+            or _counts[0] > _counts[1] \
+            or _counts[2] > _counts[3]:
+        # More effective windows than bars is incoherent
+        # evidence, however good the AUC prints (round8).
         return ("UNMEASURED — base rates / effective sample "
                 "are incoherent; no verdict is quoted from "
                 "impossible numbers.")
@@ -516,7 +529,14 @@ def verdict_for(r: HorizonResult) -> str:
             _fin(ctrl.get("book_return_mean")),
             _fin(shadow.get("avg_r")),
             _fin(ctrl.get("shadow_avg_r_mean"))]
-    beats_null = all(v is not None for v in nums) and (
+    # A book/shadow that states its size states it honestly:
+    # zero trades / zero shadow rows beat nothing (round8).
+    _sizes_ok = all(
+        _count(d.get(k)) not in (0,)
+        and not (k in d and _count(d.get(k)) is None)
+        for d, k in ((book, "trades"), (shadow, "n")))
+    beats_null = _sizes_ok and all(
+        v is not None for v in nums) and (
         nums[0] > nums[1] and nums[2] > nums[3])
     if auc_min >= 0.53 and beats_null:
         v = ("REAL SIGNAL — ensemble discriminates in both directions "

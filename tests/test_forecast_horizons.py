@@ -261,7 +261,9 @@ def test_scorer_reads_legacy_bundle_as_72_only():
     table = scorer.table()
     assert table.horizons == (72,)
     assert np.allclose(table.scores[72].prob_up, 0.7)
-    assert table.scores[72].rank_up[-1] == 100.0
+    # Constant scores have no spread: midrank 50, not top-1%
+    # rank 100 on every bar (round8 true-up).
+    assert table.scores[72].rank_up[-1] == 50.0
 
 
 def test_scorer_reads_multi_horizon_bundle():

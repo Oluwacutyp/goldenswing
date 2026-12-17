@@ -287,6 +287,12 @@ def build_mtf_frame(frames: dict, *, as_of=None,
         if not hasattr(frame, "index"):
             raise ValueError(
                 f"cannot build MTF frame: {tf} is not a frame")
+        if getattr(frame, "columns", None) is not None \
+                and frame.columns.duplicated().any():
+            # h1["close"] is then a DataFrame: .dtype crashed
+            # with AttributeError, not a named refusal (round8).
+            raise ValueError(
+                f"cannot build MTF frame: {tf} duplicate columns")
         if len(frame) == 0:
             continue
         if not isinstance(frame.index, pd.DatetimeIndex):
@@ -323,10 +329,16 @@ def build_mtf_frame(frames: dict, *, as_of=None,
         # agreement — its bar spacing is not that TF's clock.
         if h1_med is not None and "close" in frame.columns \
                 and frame["close"].dtype.kind in "fiu":
-            med = float(np.nanmedian(
-                frame["close"].to_numpy(dtype=float)))
+            closes = frame["close"].to_numpy(dtype=float)
+            med = float(np.nanmedian(closes))
+            finite = closes[np.isfinite(closes)]
+            last = float(finite[-1]) if len(finite) else float("nan")
             if not np.isfinite(med) or med <= 0 \
-                    or not 0.5 <= med / h1_med <= 2.0:
+                    or not 0.5 <= med / h1_med <= 2.0 \
+                    or not np.isfinite(last) or last <= 0 \
+                    or not 0.5 <= last / h1_med <= 2.0:
+                # Median alone waved a spliced foreign-scale
+                # tail (recent bars another instrument) (round8).
                 raise ValueError(
                     f"cannot build MTF frame: {tf} not gold scale")
         if len(frame) >= 10:
@@ -570,6 +582,14 @@ def _fit_on_rows(Xv, y_up, y_dn, horizon: int, rows,
             or int(rows.sum()) < 50:
         raise ValueError(
             f"horizon {horizon}: too few labelled rows to fit")
+    _yu = y_up.to_numpy(dtype=float)[rows]
+    _yd = y_dn.to_numpy(dtype=float)[rows]
+    if np.isfinite(_yu).all() and np.isfinite(_yd).all() \
+            and ((_yu == 1.0) & (_yd == 1.0)).any():
+        # Both barrier races won is impossible; fitting both
+        # minted base rates summing past 1 (round8).
+        raise ValueError(
+            f"horizon {horizon}: both-races-won labels")
     models: dict[str, dict] = {}
     base_rates: dict[str, float] = {}
     for dname, y in (("up", y_up), ("dn", y_dn)):
@@ -642,10 +662,12 @@ def calibrated_probs(fitted: dict, dname: str, Xrows) -> np.ndarray:
             or type(fitted) is not dict or _masked(Xrows):
         return np.full(n, np.nan)
     ps = []
-    models = (fitted.get("models") or {}).get(dname) \
-        if isinstance(fitted.get("models"), dict) else None
+    # Exact dicts only: a lying nested dict subclass whose
+    # .values()/.get() claims other models scored them (round8).
+    models = fitted.get("models")
+    models = models.get(dname) if type(models) is dict else None
     seen_models: set[int] = set()
-    for m in models.values() if isinstance(models, dict) else []:
+    for m in models.values() if type(models) is dict else []:
         if id(m) in seen_models:
             continue  # one object aliased N times weights once
         seen_models.add(id(m))
@@ -669,8 +691,8 @@ def calibrated_probs(fitted: dict, dname: str, Xrows) -> np.ndarray:
         if proba.shape[0] == n and proba_ok(proba, classes):
             ps.append(prob_array(proba[:, classes.index(1)]))
     p = np.nanmean(ps, axis=0) if ps else np.full(n, np.nan)
-    cal = (fitted.get("calibrators") or {}).get(dname) \
-        if isinstance(fitted.get("calibrators"), dict) else None
+    _cals = fitted.get("calibrators")
+    cal = _cals.get(dname) if type(_cals) is dict else None
     if cal is not None and ps:
         try:
             p = prob_array(apply_platt_calibrator(cal, p))
@@ -729,6 +751,7 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
     if _norm_keys(horizons) is None or set(
             _norm_keys(horizons)) != set(HORIZONS):
         return False, "bundle horizon keys are not the registered set"
+    _seen_model_ids: set[int] = set()
     for h in HORIZONS:
         entry = horizons.get(h) or horizons.get(str(h))
         if not isinstance(entry, dict):
@@ -737,11 +760,21 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
         if not isinstance(mh, dict) or not _models_ok(mh.get("up")) \
                 or not _models_ok(mh.get("dn")):
             return False, f"bundle horizon {h} lacks up/dn models"
+        for _d in ("up", "dn"):
+            for _m in mh[_d].values():
+                if id(_m) in _seen_model_ids:
+                    # One object aliased across horizons /
+                    # directions is one read, not a bundle of
+                    # independent clocks (round8).
+                    return False, "bundle model aliased"
+                _seen_model_ids.add(id(_m))
         rates = entry.get("base_rates")
         if rates is not None and (type(rates) is not dict
                 or any(not _exact_scalar(rates.get(d))
                        or _unit(rates.get(d)) is None
-                       for d in ("up", "dn"))):
+                       for d in ("up", "dn"))
+                or _unit(rates.get("up"))
+                + _unit(rates.get("dn")) > 1.0 + 1e-9):
             return False, f"bundle horizon {h} base_rates junk"
         labelled = entry.get("labelled_bars")
         if labelled is not None and (
@@ -829,6 +862,8 @@ def _rank_from_quantiles(score: float, quantiles) -> float:
             or (q < 0).any() or (q > 1).any() \
             or (np.diff(q) < -1e-9).any():
         return float("nan")
+    if q[0] == q[-1] and float(score) == float(q[0]):
+        return 50.0  # constant reference, equal score: middle
     return float(100.0 * (q <= score).mean())
 
 
@@ -1203,12 +1238,13 @@ def score_last_row(frames: dict, bundle: dict,
         return None, "MTF row has NaN/non-finite features"
     ranks: dict[int, dict[str, float]] = {}
     model_probs: dict[int, dict[str, list]] = {}
+    _bundle_model_ids: set[int] = set()
     for h in sorted(horizon_keys):
         entry = bundle["horizons"][horizon_keys[h]]
         qentry = bundle["ref_quantiles"][quantile_keys[h]]
         ranks[h] = {}
         model_probs[h] = {}
-        horizon_model_ids: set[int] = set()
+        horizon_model_ids = _bundle_model_ids
         for dname in ("up", "dn"):
             # Each predict_proba answers for the ONE scored row, so
             # its [:, 1] column is a 1-element array; extract the
@@ -1223,7 +1259,7 @@ def score_last_row(frames: dict, bundle: dict,
                 if id(m) in horizon_model_ids:
                     # One object cannot be both barrier races.
                     return None, (f"bundle invalid: horizon {h} "
-                                  "model aliased across directions")
+                                  "model aliased across directions/horizons")
                 horizon_model_ids.add(id(m))
                 try:
                     raw_obj = m.predict_proba(Xv)

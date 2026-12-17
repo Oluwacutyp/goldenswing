@@ -103,14 +103,28 @@ def _num(value):
     return float(value) if math.isfinite(value) else None
 
 
+def _bounded(value, lo, hi):
+    """A finite number inside its possible range or absent
+    (round8): AUC 99, win_rate 9999%, PF 1e308 and a
+    negative max drawdown rendered as measurements."""
+    v = _num(value)
+    return v if v is not None and lo <= v <= hi else None
+
+
 def _book_row(name: str, b: dict) -> str:
     # Exact stored numbers only (intel6c): a lying dict/float
     # or an injected name must not mint a book row.
     if type(b) is not dict:
         b = {}
-    vals = {k: _num(b.get(k)) for k in (
-        "trades", "win_rate", "pf", "return_pct", "max_dd_pct",
-        "sharpe", "avg_r")}
+    vals = {
+        "trades": _bounded(b.get("trades"), 0, 10 ** 9),
+        "win_rate": _bounded(b.get("win_rate"), 0, 100),
+        "pf": _bounded(b.get("pf"), 0, 1e6),
+        "return_pct": _bounded(
+            b.get("return_pct"), -100, 1e6),
+        "max_dd_pct": _bounded(b.get("max_dd_pct"), 0, 100),
+        "sharpe": _bounded(b.get("sharpe"), -1e6, 1e6),
+        "avg_r": _bounded(b.get("avg_r"), -1e6, 1e6)}
     label = name if type(name) is str and name.isprintable() \
         and len(name) <= 64 else "book"
     if any(v is None for v in vals.values()):
@@ -192,15 +206,16 @@ def build_report(r: ForecastRun) -> str:
           f"- Out-of-fold coverage: {_count(r.oof_bars) or 0:,} "
           f"bars (from bar {_count(r.oof_start_bar) or 0}).  "
           "Base rates on OOF rows: big-up "
-          f"{100 * (_num(r.base_rate_up) or 0):.1f}%, big-down "
-          f"{100 * (_num(r.base_rate_dn) or 0):.1f}% (so "
+          f"{100 * (_bounded(r.base_rate_up, 0, 1) or 0):.1f}%, big-down "
+          f"{100 * (_bounded(r.base_rate_dn, 0, 1) or 0):.1f}% (so "
           "always-predict-base-rate has AUC 0.500 by "
           "construction).", "",
           "## Discrimination (AUC, out-of-fold)", "",
           "| Direction | Model | AUC | n |",
           "|---|---|---|---|"]
     for row in _rows(r.auc):
-        auc_v, n_v = _num(row.get("auc")), _count(row.get("n"))
+        auc_v = _bounded(row.get("auc"), 0, 1)
+        n_v = _count(row.get("n"))
         if auc_v is None or n_v is None:
             continue
         L.append(
@@ -214,9 +229,11 @@ def build_report(r: ForecastRun) -> str:
           "| P threshold | Alerts | Alert rate | Precision | Recall | Base rate |",
           "|---|---|---|---|---|---|"]
     for q in _rows(r.quality_up):
-        vals = [_num(q.get(k)) for k in (
-            "threshold", "alert_rate_pct", "precision",
-            "recall", "base_rate")]
+        vals = [_bounded(q.get("threshold"), 0, 1),
+                _bounded(q.get("alert_rate_pct"), 0, 100),
+                _bounded(q.get("precision"), 0, 1),
+                _bounded(q.get("recall"), 0, 1),
+                _bounded(q.get("base_rate"), 0, 1)]
         alerts = _count(q.get("alerts"))
         if alerts is None or any(v is None for v in vals):
             continue
@@ -227,9 +244,11 @@ def build_report(r: ForecastRun) -> str:
           "| P threshold | Alerts | Alert rate | Precision | Recall | Base rate |",
           "|---|---|---|---|---|---|"]
     for q in _rows(r.quality_dn):
-        vals = [_num(q.get(k)) for k in (
-            "threshold", "alert_rate_pct", "precision",
-            "recall", "base_rate")]
+        vals = [_bounded(q.get("threshold"), 0, 1),
+                _bounded(q.get("alert_rate_pct"), 0, 100),
+                _bounded(q.get("precision"), 0, 1),
+                _bounded(q.get("recall"), 0, 1),
+                _bounded(q.get("base_rate"), 0, 1)]
         alerts = _count(q.get("alerts"))
         if alerts is None or any(v is None for v in vals):
             continue
@@ -241,7 +260,8 @@ def build_report(r: ForecastRun) -> str:
           "| n | Mean predicted | Empirical |", "|---|---|---|"]
     for c in _rows(r.calib_up):
         n_v = _count(c.get("n"))
-        mp, emp = _num(c.get("mean_pred")), _num(c.get("empirical"))
+        mp = _bounded(c.get("mean_pred"), 0, 1)
+        emp = _bounded(c.get("empirical"), 0, 1)
         if n_v is None or mp is None or emp is None:
             continue
         L.append(f"| {n_v} | {mp:.3f} | {emp:.3f} |")
@@ -249,7 +269,8 @@ def build_report(r: ForecastRun) -> str:
           "|---|---|---|"]
     for c in _rows(r.calib_dn):
         n_v = _count(c.get("n"))
-        mp, emp = _num(c.get("mean_pred")), _num(c.get("empirical"))
+        mp = _bounded(c.get("mean_pred"), 0, 1)
+        emp = _bounded(c.get("empirical"), 0, 1)
         if n_v is None or mp is None or emp is None:
             continue
         L.append(f"| {n_v} | {mp:.3f} | {emp:.3f} |")
@@ -282,8 +303,8 @@ def build_report(r: ForecastRun) -> str:
             if type(gt.get("shadow")) is dict else {}
         dshadow = gt.get("dropped_shadow") \
             if type(gt.get("dropped_shadow")) is dict else {}
-        s_r, d_r = _num(shadow.get("avg_r")), \
-            _num(dshadow.get("avg_r"))
+        s_r = _bounded(shadow.get("avg_r"), -1e6, 1e6)
+        d_r = _bounded(dshadow.get("avg_r"), -1e6, 1e6)
         if s_r is None or d_r is None:
             continue
         L.append(
@@ -308,8 +329,9 @@ def build_report(r: ForecastRun) -> str:
             if type(st.get("shadow")) is dict else {}
         book = st.get("book") \
             if type(st.get("book")) is dict else {}
-        vals = [_num(shadow.get("avg_r")),
-                _num(book.get("return_pct")), _num(book.get("pf"))]
+        vals = [_bounded(shadow.get("avg_r"), -1e6, 1e6),
+                _bounded(book.get("return_pct"), -100, 1e6),
+                _bounded(book.get("pf"), 0, 1e6)]
         if any(v is None for v in vals):
             continue
         L.append(
@@ -319,9 +341,17 @@ def build_report(r: ForecastRun) -> str:
             f"{_count(book.get('trades')) or 0} | "
             f"{vals[1]:+.2f}% | {vals[2]:.2f} |")
     c = r.control if type(r.control) is dict else {}
-    c_vals = {k: _num(c.get(k)) for k in (
-        "threshold", "book_return_mean", "book_return_min",
-        "book_return_max", "book_pf_mean", "shadow_avg_r_mean")}
+    c_vals = {
+        "threshold": _bounded(c.get("threshold"), 0, 1),
+        "book_return_mean": _bounded(
+            c.get("book_return_mean"), -100, 1e6),
+        "book_return_min": _bounded(
+            c.get("book_return_min"), -100, 1e6),
+        "book_return_max": _bounded(
+            c.get("book_return_max"), -100, 1e6),
+        "book_pf_mean": _bounded(c.get("book_pf_mean"), 0, 1e6),
+        "shadow_avg_r_mean": _bounded(
+            c.get("shadow_avg_r_mean"), -1e6, 1e6)}
     if c and all(v is not None for v in c_vals.values()) \
             and _count(c.get("seeds")) is not None:
         L += ["", "## Trading test 3 — permutation control (the null)",

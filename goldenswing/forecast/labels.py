@@ -127,6 +127,17 @@ def build_labels(df: pd.DataFrame, atr: np.ndarray,
             index.hasnans or not index.is_monotonic_increasing
             or not index.is_unique):
         return out
+    if isinstance(index, pd.DatetimeIndex) and len(index) > 2:
+        # Dense tape (round8): the registered horizons are
+        # H1-bar counts ("24" is the 1-day big move), so a
+        # minute tape's 24-bar window is 24 minutes wearing
+        # a 1-day label.  Median spacing under half an hour
+        # is not the H1 tape these labels are defined on —
+        # unknown, never a minted big move.  (Median, so
+        # weekend gaps on an honest H1 tape do not trip it.)
+        gaps = np.diff(index.asi8) / 1e9
+        if float(np.median(gaps)) < 1800.0:
+            return out
     if pd.api.types.is_numeric_dtype(index.dtype) \
             and not pd.api.types.is_bool_dtype(index.dtype) \
             and len(index) > 1:

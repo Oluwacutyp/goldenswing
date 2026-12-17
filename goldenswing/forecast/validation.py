@@ -201,16 +201,30 @@ def read_journal(path: str | Path) -> tuple[list[dict], int]:
     ``bar_time`` rewrote the record — and bare NaN/Infinity/
     1e999 tokens entered as poison floats.  Those lines are
     malformed.  A FIFO/device path refuses promptly instead
-    of blocking the reader (symlink to a regular file stays
-    legitimate, as in state_io)."""
+    of blocking the reader.  A symlink/hardlink journal (or
+    one under a symlinked directory) refuses whole
+    (round8): the validate script pre-checks the path and
+    then this reader reopened it BY PATH, so a swap between
+    check and read redirected the battery to planted
+    evidence.  The refusal lives in the reader itself —
+    opened O_NOFOLLOW, identity checked on the descriptor —
+    so no caller can reopen the seam."""
     import os
     import stat as _stat
 
+    journal_path = Path(path)
+    if journal_path.is_symlink() or any(
+            parent.is_symlink()
+            for parent in journal_path.absolute().parents):
+        raise OSError(
+            f"journal path is a link — refused: {path}")
     fd = os.open(str(path), os.O_RDONLY
+                 | getattr(os, "O_NOFOLLOW", 0)
                  | getattr(os, "O_NONBLOCK", 0)
                  | getattr(os, "O_BINARY", 0))
     try:
-        if not _stat.S_ISREG(os.fstat(fd).st_mode):
+        st = os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
             raise OSError(
                 f"journal path is not a regular file: {path}")
         chunks = []
@@ -432,6 +446,27 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
         order.append(key)
         if isinstance(row.get("outlook"), dict):
             n_with_outlook += 1
+    # Distinct copies of one resolution (round8, ring
+    # provenance): the producer journals one forecast per
+    # H1 bar, so bars closer than an H1 cadence are the
+    # same statement shifted — 200 minute-shifted copies
+    # scored as 200 bars and minted a firm holdout verdict
+    # from one resolution.  Thin chronologically to H1
+    # spacing (55min leaves clock-skew room); thinned bars
+    # stay counted in coverage, never scored.
+    _min_gap_ns = 55 * 60 * 1_000_000_000
+    _kept: list = []
+    _last_ns: int | None = None
+    for key in sorted(
+            order,
+            key=lambda k: k[1] if k[0] == "ts" else 0):
+        if key[0] == "ts":
+            if _last_ns is not None \
+                    and key[1] - _last_ns < _min_gap_ns:
+                continue
+            _last_ns = key[1]
+        _kept.append(key)
+    order = _kept
     reconciled: dict = {}
     for row in records:
         if row is None or stored_str(row.get("type")) \
@@ -1412,19 +1447,41 @@ def battery_summary(result: dict[str, Any], *,
                 gen = None
         except Exception:  # noqa: BLE001 — absent stamp
             gen = None
+    # Closed trigger vocabulary (round8): the summary
+    # journals verbatim, so an arbitrary trigger string
+    # (a token/injection) is not provenance.  The runner
+    # states exactly these two retrain triggers.
     trig = stored_str(trigger)
+    # The holdout boundary is a bar stamp or absent — a
+    # secret in that slot journaled verbatim (round8).
+    boundary = stored_str(result.get("holdout_boundary"))
+    if boundary is not None:
+        try:
+            import datetime as _dt
+
+            import pandas as _pd
+            stamp = _pd.Timestamp(boundary)
+            aware = stamp if stamp.tzinfo is not None \
+                else stamp.tz_localize("UTC")
+            now = _pd.Timestamp(
+                _dt.datetime.now(_dt.timezone.utc))
+            if pd_isna(stamp) or aware < _pd.Timestamp(
+                    "2000-01-01", tz="UTC") \
+                    or aware > now + _pd.Timedelta(days=1):
+                boundary = None
+        except Exception:  # noqa: BLE001 — absent stamp
+            boundary = None
     return {
         "generated_at": gen,
-        "trigger": trig if trig is not None
-        and len(trig) <= 64 else None,
+        "trigger": trig if trig in (
+            "f2_retrain", "ensemble_retrain") else None,
         "overall": (overall if overall in (
             "report_ready", "insufficient_data") else None),
         "journal_records": _count(result.get("journal_records")),
         "malformed_lines": _count(result.get("malformed_lines")),
         "scored_rows": _count(coverage.get("scored_rows")),
         "forecast_bars": _count(coverage.get("forecast_bars")),
-        "holdout_boundary": stored_str(
-            result.get("holdout_boundary")),
+        "holdout_boundary": boundary,
         "horizons": horizons,
     }
 

@@ -129,7 +129,9 @@ def _shown(value) -> str:
     """Bounded display of an untrusted value: a huge int's
     repr raises past Python's digit limit, so formatting it
     into a gate detail crashed the verdict instead of
-    blocking it."""
+    blocking it.  Never repr the untrusted object itself
+    (round8): a lying/raising __repr__ and a huge Fraction
+    crashed the same way."""
     if isinstance(value, bool) or value is None:
         return repr(value)
     v = _stored_int(value)
@@ -137,8 +139,17 @@ def _shown(value) -> str:
         return str(v) if abs(v) <= 10 ** 12 else "<huge int>"
     if isinstance(value, float):
         return repr(_fin(value))
-    text = repr(value)
-    return text if len(text) <= 48 else text[:45] + "..."
+    if type(value) is str:
+        return repr(value) if len(value) <= 48 \
+            else repr(value[:45] + "...")
+    return f"<{type(value).__name__[:32]}>"
+
+
+def _key_shown(key) -> str:
+    """Bounded display of an untrusted dict key (see _shown)."""
+    if type(key) is str and len(key) <= 48:
+        return repr(key)
+    return f"<{type(key).__name__[:32]} key>"
 
 
 def _split_n(n) -> int:
@@ -169,13 +180,13 @@ def chronological_split(n: int, holdout_frac: float = 0.20,
     n = _split_n(n)
     if h is None:
         raise ValueError(
-            f"cannot split: horizon {horizon!r} is not a "
+            f"cannot split: horizon {_shown(horizon)} is not a "
             "positive bar count (a negative horizon inverts "
             "the purge into a leak)")
     horizon = h
     if frac is None or not 0.0 < frac < 1.0:
         raise ValueError(
-            f"cannot split: holdout_frac {holdout_frac!r} is "
+            f"cannot split: holdout_frac {_shown(holdout_frac)} is "
             "not inside (0, 1)")
     cut = int(n * (1.0 - frac))
     if cut >= n:
@@ -221,7 +232,7 @@ def anchored_split(n: int, holdout_start: int, horizon: int = 24
     n = _split_n(n)
     if h is None:
         raise ValueError(
-            f"cannot split: horizon {horizon!r} is not a "
+            f"cannot split: horizon {_shown(horizon)} is not a "
             "positive bar count")
     horizon = h
     start = _stored_int(holdout_start)
@@ -344,6 +355,13 @@ def _respelled(measured_in: dict, known: set) -> str | None:
     for key in measured_in:
         if key in known and type(key) is str:
             continue
+        if type(key) is not str:
+            # Foreign key (round8): gate evidence keys are
+            # plain text; a non-text key is a second statement
+            # in a dress the metric check cannot read.  (A
+            # display string, never the key itself: None is
+            # the no-bad-key sentinel.)
+            return _key_shown(key)
         # Round7: tab/dot/trailing-space/camelCase/bytes/
         # tuple respellings normalize to the same metric.
         if _metric_norm(key) in known_norm:
@@ -379,7 +397,7 @@ def _oos_gate(oos_in) -> dict:
               "auc"})
     if bad_key is not None:
         return _gate("out_of_sample", FAIL,
-                     f"respelled metric key {bad_key!r} beside "
+                     f"respelled metric key {_key_shown(bad_key)} beside "
                      "the stated measurement", measured)
     if horizon != GATES.oos_horizon:
         return _gate("out_of_sample", FAIL,
@@ -428,7 +446,7 @@ def _calibration_gate(calibration_in) -> dict:
         calibration, {"n", "ece", "ece_dn", "ece_up"})
     if bad_key is not None:
         return _gate("calibration", FAIL,
-                     f"respelled metric key {bad_key!r} beside "
+                     f"respelled metric key {_key_shown(bad_key)} beside "
                      "the stated measurement", measured)
     if n is None or n < GATES.cal_min_n:
         return _gate("calibration", FAIL,
@@ -455,6 +473,15 @@ def _calibration_gate(calibration_in) -> dict:
         return _gate("calibration", FAIL,
                      "up-direction ECE is not within the "
                      "calibration ceiling", measured)
+    if "ece_up" in calibration and abs(
+            ece - measured["ece_up"]) > 0.001 + 1e-9:
+        # The headline ece IS the up-direction ECE in every
+        # producer (fresh_pipeline ties them at 1e-6): ece=0
+        # beside ece_up=0.10 is one measurement stated two
+        # ways (round8).
+        return _gate("calibration", FAIL,
+                     "stated ECE does not agree with the "
+                     "up-direction ECE", measured)
     return _gate("calibration", PASS,
                  f"ECE {ece:.3f} on n={n}", measured)
 
@@ -471,18 +498,39 @@ def _friction_gate(friction_in) -> dict:
         and refused_c <= n_c else None
     measured = {"n_signals": n_c, "n_refused": refused_c,
                 "refused_ratio": ratio, "hit_rate": hit_rate}
+    for extra in ("n_fired", "n_dropped_no_coverage"):
+        if extra in friction:
+            measured[extra] = _exact_count(friction.get(extra))
     bad_key = _respelled(
         friction, {"n_signals", "n_refused", "hit_rate",
-                   "refused_ratio"})
+                   "refused_ratio", "n_fired",
+                   "n_dropped_no_coverage"})
     if bad_key is not None:
         return _gate("friction", FAIL,
-                     f"respelled metric key {bad_key!r} beside "
+                     f"respelled metric key {_key_shown(bad_key)} beside "
                      "the stated measurement", measured)
     if n_c is None or n_c < GATES.friction_min_n:
         return _gate("friction", FAIL,
                      f"n_signals "
                      f"{_shown(friction.get('n_signals'))} "
                      f"< {GATES.friction_min_n}", measured)
+    # Coverage accounting the producer states beside the
+    # gate fields (round8): fired = signals with coverage +
+    # dropped without.  0 fired beside 40 signals, or a
+    # dropped set larger than the holdout, is impossible
+    # arithmetic / coverage cherry-picking the surviving
+    # hit rate never sat.
+    fired_c = measured.get("n_fired")
+    dropped_c = measured.get("n_dropped_no_coverage")
+    if ("n_fired" in friction and fired_c is None) or (
+            "n_dropped_no_coverage" in friction
+            and dropped_c is None) or (
+            fired_c is not None and fired_c < n_c) or (
+            fired_c is not None and dropped_c is not None
+            and fired_c != n_c + dropped_c):
+        return _gate("friction", FAIL,
+                     "stated fired/dropped coverage counts do "
+                     "not agree with the signal count", measured)
     if "refused_ratio" in friction:
         stated_ratio = _unit_val(friction.get("refused_ratio"))
         if stated_ratio is None or ratio is None or abs(
@@ -596,7 +644,7 @@ def _stability_gate(stability_in) -> dict:
                     break
     if bad_key is not None:
         return _gate("stability", FAIL,
-                     f"respelled metric key {bad_key!r} beside "
+                     f"respelled metric key {_key_shown(bad_key)} beside "
                      "the stated measurement", measured)
     if len(chunks) != GATES.stability_chunks:
         return _gate("stability", FAIL,
@@ -709,14 +757,32 @@ def evaluate_gates(*, system: str, oos=None, calibration=None,
                   _m("out_of_sample", "auc_dn")) \
         if _unit(_m("out_of_sample", "auc_up")) \
         and _unit(_m("out_of_sample", "auc_dn")) else None
+    fric_fired = _exact_count(_m("friction", "n_fired"))
+    if fric_fired is None:
+        dropped = _exact_count(
+            _m("friction", "n_dropped_no_coverage"))
+        if fric_n is not None and dropped is not None:
+            fric_fired = fric_n + dropped
+    pooled_sides = [
+        (_m("stability", "pooled_auc_up"),
+         _m("out_of_sample", "auc_up")),
+        (_m("stability", "pooled_auc_dn"),
+         _m("out_of_sample", "auc_dn"))]
     if oos_n is not None and (
             (cal_n is not None and cal_n != oos_n)
             or (fric_n is not None and fric_n > oos_n)
+            or (fric_fired is not None and fric_fired > oos_n)
             or (all(c is not None for c in chunk_ns)
                 and len(chunk_ns) == GATES.stability_chunks
                 and sum(chunk_ns) != oos_n)
             or (auc_min is not None and _unit(pooled)
-                and abs(pooled - auc_min) > 0.05)):
+                and abs(pooled - auc_min) > 0.05)
+            # Pooled direction AUCs pool the same holdout
+            # (round8): 0.99 pooled-up over 0.55 up is not
+            # their pool, however each reads alone.
+            or any(_unit(side) and _unit(oos_side)
+                   and abs(side - oos_side) > 0.05
+                   for side, oos_side in pooled_sides)):
         blockers.append("cross_field")
     # A verdict for no named system is not a live verdict:
     # live_use_decision already refused it, but consumers

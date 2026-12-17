@@ -97,6 +97,7 @@ from ._guard import (
     atomic_write,
     check_output_path,
     class_labels,
+    metric_norm,
     model_ok,
     pos_int,
     proba_ok,
@@ -674,6 +675,15 @@ def train_trained(frames: dict, out_path: str | Path, *,
 def _validate_artifact(artifact) -> tuple[bool, str]:
     if type(artifact) is not dict:
         return False, "artifact is not a dict"
+    # Closed artifact vocabulary (round8): an extra field
+    # (a secret-bearing note, a respelled claim) is not
+    # provenance the trainer wrote, and it journals with
+    # the artifact wherever provenance renders.
+    if set(artifact) - {
+            "version", "feature_set", "symbol", "features",
+            "train_start", "trained_through", "trained_at",
+            "train_rows", "horizons", "skipped_horizons"}:
+        return False, "artifact has unknown fields"
     if type(artifact.get("version")) is not str \
             or artifact.get("version") != ARTIFACT_VERSION:
         # Never echo the claimed value: a token planted in
@@ -705,6 +715,21 @@ def _validate_artifact(artifact) -> tuple[bool, str]:
             stamp = None
         if stamp is None or pd.isna(stamp):
             return False, "artifact train_start junk"
+        # A train window starting after its own cutoff is
+        # a contradiction, not provenance (round8).
+        try:
+            through = pd.Timestamp(
+                artifact.get("trained_through"))
+        except Exception:  # noqa: BLE001 — stamps_sane names it
+            through = None
+        if through is not None and not pd.isna(through):
+            start_a = stamp if stamp.tzinfo is not None \
+                else stamp.tz_localize("UTC")
+            through_a = through \
+                if through.tzinfo is not None \
+                else through.tz_localize("UTC")
+            if start_a > through_a:
+                return False, "artifact train_start junk"
     if "train_rows" in artifact and (
             _exact_count(artifact.get("train_rows")) is None
             or not artifact.get("train_rows")):
@@ -731,23 +756,49 @@ def _validate_artifact(artifact) -> tuple[bool, str]:
             return False, "artifact horizon key is junk"
         seen_h.add(h_int)
         if type(entry) is not dict \
+                or set(entry) - {
+                    "deadband_pct", "n_train", "oof_n",
+                    "base_rates", "dir_model",
+                    "dir_calibrators", "up_model", "dn_model",
+                    "up_calibrator", "dn_calibrator",
+                    "calibration", "quantiles",
+                    "exc_models"} \
                 or not model_ok(entry.get("dir_model")):
             return False, f"artifact horizon {h} lacks a model"
+        # A horizon trained on more rows than the stated
+        # window holds is impossible accounting (round8).
+        train_rows = _exact_count(artifact.get("train_rows"))
+        for slot in ("n_train", "oof_n"):
+            stated = _exact_count(entry.get(slot))
+            if train_rows is not None \
+                    and stated is not None \
+                    and stated > train_rows:
+                return False, \
+                    f"artifact horizon {h} {slot} junk"
         # Optional model slots, when present, must be models —
         # junk there crashes scoring, not validation.
         for slot in ("up_model", "dn_model"):
             if entry.get(slot) is not None \
                     and not model_ok(entry.get(slot)):
                 return False, f"artifact horizon {h} {slot} junk"
-        for slot in ("quantiles", "exc_models"):
+        # Model-slot keys are the trainer's closed sets
+        # (round8): a secret/junk key beside the real
+        # quantile/excursion/calibrator models is not a
+        # slot the trainer wrote.
+        for slot, allowed in (
+                ("quantiles", {_Q_LO, 0.5, _Q_HI}),
+                ("exc_models", {"up", "dn"})):
             models = entry.get(slot)
             if models is not None and (
-                    type(models) is not dict or not all(
+                    type(models) is not dict
+                    or not set(models) <= allowed
+                    or not all(
                         model_ok(m, "predict")
                         for m in models.values())):
                 return False, f"artifact horizon {h} {slot} junk"
         cals = entry.get("dir_calibrators")
         if cals is not None and (type(cals) is not dict
+                or not set(cals) <= set(CLASSES)
                 or any(v is not None and not model_ok(v, "predict")
                        for v in cals.values())):
             return False, f"artifact horizon {h} calibrators junk"
@@ -770,8 +821,28 @@ def _validate_artifact(artifact) -> tuple[bool, str]:
         cal = entry.get("calibration")
         if cal is not None:
             if type(cal) is not dict \
+                    or set(cal) - {
+                        "status", "reason", "oof_n",
+                        "dir_calibrated", "deadband_oof",
+                        "barrier_calibrated"} \
                     or cal.get("status") not in (
                         "calibrated", "uncalibrated"):
+                return False, f"artifact horizon {h} cal junk"
+            if "oof_n" in cal and _exact_count(
+                    cal.get("oof_n")) is None:
+                return False, f"artifact horizon {h} cal junk"
+            if "dir_calibrated" in cal and type(
+                    cal.get("dir_calibrated")) is not bool:
+                return False, f"artifact horizon {h} cal junk"
+            if "deadband_oof" in cal and cal.get(
+                    "deadband_oof") != "per-fold train-only":
+                return False, f"artifact horizon {h} cal junk"
+            barrier = cal.get("barrier_calibrated")
+            if barrier is not None and (
+                    type(barrier) is not dict
+                    or not set(barrier) <= {"up", "dn"}
+                    or any(type(v) is not bool
+                           for v in barrier.values())):
                 return False, f"artifact horizon {h} cal junk"
             reason = cal.get("reason")
             # The reason renders into fields/journal: only
@@ -801,6 +872,10 @@ def _validate_artifact(artifact) -> tuple[bool, str]:
                 or abs(sum(_exact_unit(rates[c])
                            for c in CLASSES) - 1.0) > 0.01):
             return False, f"artifact horizon {h} base_rates junk"
+    if skipped and set(skipped) & seen_h:
+        # A horizon both skipped and present contradicts
+        # itself (round8).
+        return False, "artifact skipped_horizons junk"
     stamp_reason = stamps_sane(artifact.get("trained_through"),
                                artifact.get("trained_at"))
     if stamp_reason:
@@ -861,15 +936,34 @@ def retrain_accrual(artifact: dict | None, h1_index,
         through = through.tz_localize("UTC")
     elif idx.tz is None and through.tzinfo is not None:
         through = through.tz_localize(None)
-    # trained_through is a CLOSE stamp: the next bar's open
-    # equals it and is genuinely new — count >=, not >.
-    new_bars = int((idx >= through).sum())
     trained_at = pd.Timestamp(artifact["trained_at"])
     now_ts = pd.Timestamp(now)
     if pd.isna(now_ts):
         acc.update(cause="invalid",
                    reason="now is NaT — retraining")
         return acc
+    # trained_through is a CLOSE stamp: the next bar's open
+    # equals it and is genuinely new — count >=, not >.
+    # But only bars that exist and are H1-spaced count
+    # (round8): 600 one-minute bars are ten hours, not
+    # 500 new H1 bars, and future-dated bars have not
+    # accrued at all.  Thin chronologically to H1 spacing.
+    cap = now_ts
+    if idx.tz is not None and cap.tzinfo is None:
+        cap = cap.tz_localize("UTC")
+    elif idx.tz is None and cap.tzinfo is not None:
+        cap = cap.tz_localize(None)
+    cap = cap + pd.Timedelta(days=1)
+    new_bars = 0
+    last_counted = None
+    for stamp in sorted(idx):
+        if stamp < through or stamp > cap:
+            continue
+        if last_counted is not None and stamp - last_counted \
+                < pd.Timedelta(minutes=55):
+            continue
+        last_counted = stamp
+        new_bars += 1
     if (now_ts.tzinfo is None) != (trained_at.tzinfo is None):
         # Engine convention is UTC; align, never crash /status.
         if now_ts.tzinfo is None:
@@ -970,8 +1064,15 @@ def direction_class(ret_pct: float | None,
         db = 0.0
     else:
         db_v = _f(deadband_pct)
-        if db_v is None or db_v < 0:
-            return None  # unknown/negative deadband: unmeasurable
+        if db_v is None or not 0.0 <= db_v <= 10.0:
+            # Unknown/negative/absurd deadband (round8): a
+            # forged 1e9% deadband makes every realized
+            # class neutral and a neutral-heavy statement
+            # "calibrates" into graduation.  The producer's
+            # deadband is 0.15x return stdev, well under
+            # 10% (validation's cap) — beyond it the
+            # resolution is unmeasurable, never neutral.
+            return None
         db = db_v
     if ret > db:
         return "up"
@@ -1099,10 +1200,55 @@ class ProbabilityBook:
                             "cells": cells}
                 if clean_h:
                     clean["horizons"][h] = clean_h
+        # Resolution provenance (round8, ring residual):
+        # the instants already folded, as
+        # "instant_ns|horizon|source" strings.  Distinct
+        # dict copies of one resolution re-folded under
+        # respelled stamps counted separately toward
+        # graduation; the seen set makes one resolution
+        # one statement, across persistence.  Only exact
+        # producer-shaped entries survive a reload.
+        seen_in = data.get("seen") if type(data) is dict \
+            else None
+        if type(seen_in) is list:
+            seen = []
+            for item in seen_in:
+                if type(item) is str and re.fullmatch(
+                        r"-?\d+\|(12|24|72|168|360)"
+                        r"\|(trained|empirical)", item) \
+                        and item not in seen:
+                    seen.append(item)
+            if seen:
+                clean["seen"] = seen[-4000:]
         self.data = clean
 
+    @staticmethod
+    def _provenance_key(provenance, horizon, source):
+        """Canonical resolution identity or None: the bar
+        instant (respelled stamps of one instant are one
+        resolution), horizon and source.  A junk/future
+        stamp is no provenance — fail-closed."""
+        if type(provenance) is not str \
+                or not 0 < len(provenance) <= 64:
+            return None
+        try:
+            stamp = pd.Timestamp(provenance)
+        except Exception:  # noqa: BLE001 — junk stamp
+            return None
+        if pd.isna(stamp):
+            return None
+        aware = stamp if stamp.tzinfo is not None \
+            else stamp.tz_localize("UTC")
+        now = pd.Timestamp(
+            datetime.datetime.now(datetime.timezone.utc))
+        if aware < pd.Timestamp("2000-01-01", tz="UTC") \
+                or aware > now + pd.Timedelta(days=1):
+            return None
+        return f"{int(aware.value)}|{horizon}|{source}"
+
     def add(self, horizon: int, source: str, probs: dict,
-            realized: str | None) -> bool:
+            realized: str | None, *,
+            provenance: str | None = None) -> bool:
         """Fold one resolved stated forecast. Returns False
         (folds nothing) when the source or outcome is unusable —
         a statement without a measurable outcome is not data.
@@ -1126,7 +1272,21 @@ class ProbabilityBook:
         # statement and must not count toward graduation.
         if abs(sum(float(v) for v in vals.values()) - 1.0) > 0.002:
             return False
+        # Provenance, when stated, must be a real bar stamp
+        # and a resolution not already folded: distinct
+        # copies of one resolution count once (round8).
+        # Callers that state no provenance keep the legacy
+        # fold — the runner wiring is the residual seam.
+        prov_key = None
+        if provenance is not None:
+            prov_key = self._provenance_key(
+                provenance, h, source)
+            if prov_key is None:
+                return False
         self.data = ProbabilityBook(self.data).data
+        if prov_key is not None \
+                and prov_key in self.data.get("seen", []):
+            return False
         slot = self.data["horizons"].setdefault(
             str(h), {}).setdefault(
                 source, {"n": 0, "cells": {}})
@@ -1139,6 +1299,10 @@ class ProbabilityBook:
             cell["sum"] = round(cell["sum"] + p, 4)
             cell["hits"] += 1 if realized == cls else 0
         slot["n"] += 1
+        if prov_key is not None:
+            seen = self.data.setdefault("seen", [])
+            seen.append(prov_key)
+            del seen[:-4000]
         return True
 
     def _source_view(self, slot: dict) -> dict:
@@ -1239,13 +1403,42 @@ def stated_probabilities(outlook: dict | None) -> dict:
     if type(outlook) is not dict:
         return out
     horizons = outlook.get("horizons")
+    def _respelled(block, known):
+        # A respelled sibling of a known field ("up " beside
+        # up, "STATE" beside state) is a second statement
+        # the registrar never read (round8): ambiguous.
+        if type(block) is not dict:
+            return False
+        known_norm = {metric_norm(k) for k in known}
+        return any(
+            not (type(k) is str and k in known)
+            and metric_norm(k) in known_norm
+            for k in block)
+
+    _prob_keys = {"state", "n", "up", "dn", "neutral",
+                  "large_up", "large_dn", "deadband_pct",
+                  "basis", "reason", "oof_n", "trained_at",
+                  "train_window"}
     for key, ho in (horizons if type(horizons) is dict
                     else {}).items():
         if type(ho) is not dict:
             continue
+        if _respelled(ho, {
+                "method", "direction", "point_price",
+                "deadband_pct", "interval", "probabilities",
+                "barriers", "fav_excursion_usd",
+                "adv_excursion_usd", "disagreement",
+                "trained_shadow", "expected_move_usd",
+                "expected_move_pct", "scenario",
+                "invalidation", "unavailable_reason", "n",
+                "trained_at", "train_window"}):
+            continue
         probs = ho.get("probabilities")
         probs = probs if type(probs) is dict else {}
         shadow = ho.get("trained_shadow")
+        if _respelled(probs, _prob_keys) \
+                or _respelled(shadow, _prob_keys):
+            continue
         entry = None
         if type(ho.get("method")) is str \
                 and ho.get("method") == TRAINED_METHOD \
@@ -1280,7 +1473,8 @@ def stated_probabilities(outlook: dict | None) -> dict:
         if horizon in HORIZONS:
             seen_h.add(horizon)
         if entry is not None and horizon in HORIZONS \
-                and deadband is not None and deadband >= 0 \
+                and deadband is not None \
+                and 0.0 <= deadband <= 10.0 \
                 and all(_exact_unit(entry[c]) is not None
                         for c in CLASSES) \
                 and abs(sum(float(entry[c]) for c in CLASSES)

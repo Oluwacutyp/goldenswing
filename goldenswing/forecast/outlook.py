@@ -345,7 +345,10 @@ def _disagreement(model_probs: Any, horizon: int) -> float | None:
     ups, dns = entry.get("up"), entry.get("dn")
     if type(ups) not in (list, tuple) \
             or type(dns) not in (list, tuple) \
+            or ups is dns \
             or len(ups) != len(dns) or len(ups) < 2:
+        # One list aliased as both races faked zero
+        # disagreement (round8).
         return None
     pairs = [(_unit(u), _unit(d)) for u, d in zip(ups, dns)]
     if any(u is None or d is None for u, d in pairs):
@@ -425,7 +428,9 @@ def _trained_fields_ok(fields: Any) -> bool:
             or deadband is None or deadband < 0 \
             or fav is None or fav < 0 or fav > 1e7 \
             or adv is None or adv < 0 or adv > 1e7 \
-            or not _count(fields.get("n")):
+            or (_count(fields.get("n")) or 0) < MIN_PROB_N \
+            or fields.get("trained_at") is not None \
+            and type(fields.get("trained_at")) is not str:
         return False
     # Direction must agree with the stated move vs its deadband
     # (0.01 slack for the estimator's rounding).
@@ -571,6 +576,18 @@ def _apply_trained(out: dict, entry: dict | None,
                 or abs((point - close_v) - move_usd) > max(
                     0.2, close_v * 0.0005):
             effective = False
+        _bar = fields.get("barriers") if type(
+            fields.get("barriers")) is dict else None
+        if effective and _bar is not None:
+            _bf, _ba = _f(_bar.get("fav")), _f(_bar.get("adv"))
+            # The race must straddle THIS close: a fav barrier
+            # already below spot (up) is a race already won.
+            if _bf is None or _ba is None or (
+                    _is(_bar.get("side"), "up")
+                    and not _ba < close_v - 0.05 < _bf - 0.1) or (
+                    _is(_bar.get("side"), "dn")
+                    and not _bf < close_v - 0.05 < _ba - 0.1):
+                effective = False
     def _meta_text(v):
         return v if type(v) is str else None
     out["trained"] = {
@@ -702,7 +719,9 @@ def _horizon_outlook_f1(*, horizon: int, up_rank: float | None,
 
     ret = est["ret_pct"]
     sd = float(np.std(ret))
-    deadband = DEADBAND_SIGMA * sd
+    # Deadband floor: identical returns give sd=0, and a 0.01%
+    # mean then read as a certain directional call (round8).
+    deadband = max(DEADBAND_SIGMA * sd, 0.02)
     mean_ret = float(np.mean(ret))
     if mean_ret > deadband:
         direction = "UP"
@@ -717,11 +736,15 @@ def _horizon_outlook_f1(*, horizon: int, up_rank: float | None,
     fav_src = est["run_up"] if eff_dir == "up" else est["run_dn"]
     adv_src = est["run_dn"] if eff_dir == "up" else est["run_up"]
     point = close * (1.0 + mean_ret / 100.0)
-    if not all(np.isfinite(v) for v in (
+    if float(np.mean(fav_src)) > close \
+            or float(np.mean(adv_src)) > close \
+            or not all(np.isfinite(v) for v in (
             point, sd, deadband, mean_ret,
             float(np.mean(fav_src)), float(np.mean(adv_src)),
             close * (1.0 + float(q_lo) / 100.0),
             close * (1.0 + float(q_hi) / 100.0))) or point <= 0:
+        # An excursion larger than the instrument itself is
+        # foreign-scale evidence (round8).
         # Corrupt magnitudes (ret 1e308) overflowed the mean
         # into an inf point price — absent, never rendered.
         out["unavailable_reason"] = "corrupt estimation sample"
@@ -837,10 +860,18 @@ def _probabilities(cond_pool: list[dict],
     dn_c = int(np.sum(ret < -db))
     neutral_c = n - up_c - dn_c
     def _race_labels(rows):
-        ups = [v for v in (label01(s_.get("y_up"))
-                           for _v, s_ in rows) if v is not None]
-        dns = [v for v in (label01(s_.get("y_dn"))
-                           for _v, s_ in rows) if v is not None]
+        # A both-races-won row is impossible evidence: absent
+        # from BOTH counts, not counted in each (round8).
+        ups, dns = [], []
+        for _v, s_ in rows:
+            yu, yd = label01(s_.get("y_up")), label01(
+                s_.get("y_dn"))
+            if yu == 1 and yd == 1:
+                continue
+            if yu is not None:
+                ups.append(yu)
+            if yd is not None:
+                dns.append(yd)
         return ups, dns
     y_up, y_dn = _race_labels(valid)
     lu_c = int(sum(y_up))
@@ -922,6 +953,8 @@ def build_outlook(*, ranks: dict, close: float | None,
         model_version = None
     if type(feature_set) is not str:
         feature_set = None
+    created_invalid = created not in (None, "") \
+        and type(created) is not str
     if type(created) is not str:
         created = None
     # A non-string cutoff stays for the invalid-cutoff path
@@ -961,13 +994,19 @@ def build_outlook(*, ranks: dict, close: float | None,
     # either way (round7). Expiry still keys on the explicit
     # cutoff only.
     enforce = cutoff
+    if created_invalid:
+        cutoff_invalid = True
     if enforce is None and not cutoff_invalid \
             and created not in (None, ""):
         try:
             created_ts = pd.Timestamp(created)
-        except Exception:  # noqa: BLE001 — unparseable: no clock
+        except Exception:  # noqa: BLE001 — unparseable clock
             created_ts = None
-        if created_ts is not None and not pd.isna(created_ts):
+        if created_ts is None or pd.isna(created_ts):
+            # An unparseable created is a forged clock: it
+            # admitted future samples as evidence (round8).
+            cutoff_invalid = True
+        else:
             enforce = created_ts
     eff_h1, eff_samples = h1, samples
     if enforce is not None:
@@ -1149,7 +1188,16 @@ def horizon_line(tag: str, ho: dict,
             or (_nums[2] > 0.01 and _nums[1] < 0) \
             or (_nums[2] < -0.01 and _nums[1] > 0) \
             or not 0.0 < _iv[2] <= 1.0 \
-            or _nums[3] < 0 or _nums[4] < 0:
+            or _nums[3] < 0 or _nums[4] < 0 \
+            or _nums[0] - _nums[1] <= 0 \
+            or abs(_nums[1] / (_nums[0] - _nums[1]) * 100.0
+                   - _nums[2]) > 0.05 \
+            or (_f(close) is not None and _f(close) > 0 and (
+                abs((_nums[0] - _f(close)) - _nums[1])
+                > max(0.2, _f(close) * 0.0005))):
+        # Point/move/close must price one instrument: a point
+        # at 8000 with a +100 (+2.5%) move off a 4000 close
+        # rendered as a call (round8).
         # String/bool/None fields crashed formatting or printed
         # as a forecast no estimator stated.
         return f"{_clean_text(tag, 16)} outlook unavailable — corrupt fields"
@@ -1231,20 +1279,17 @@ def _headline_contradiction(horizons: dict,
     tag = tag_for(h)
     cmap = _canonical_map(horizons)
     own = cmap.get(h) or {}
-    own_dir = own.get("direction") \
-        if type(own) is dict and any(
-            _is(own.get("direction"), d)
-            for d in ("UP", "DOWN", "NEUTRAL")) else None
+    # Coherent direction only: an UP carrying a -25% move is
+    # not agreement, opposition, or a lead (round8).
+    own_dir = _coherent_direction(own)
     opp_tags = []
     other_directional = 0
     for key, ho in cmap.items():
         if key == h:
             continue
-        if type(ho) is dict and any(
-                _is(ho.get("direction"), d)
-                for d in ("UP", "DOWN")):
+        if _coherent_direction(ho) in ("UP", "DOWN"):
             other_directional += 1
-            if _is(ho.get("direction"), opp_out):
+            if _coherent_direction(ho) == opp_out:
                 opp_tags.append(tag_for(key))
     head_txt = (f"big-move rank {rank:.0f} {head_out} @{tag}")
     if own_dir == opp_out:
@@ -1497,8 +1542,7 @@ def render_card(*, close: float | None, bar_time: Any,
         head_h = _canon_horizon(headline[1])
         head_rank = _rank100(headline[2])
         own = cmap.get(head_h) or {}
-        head_ok = type(own) is dict and _is(
-            own.get("direction"),
+        head_ok = _coherent_direction(own) == (
             "UP" if _is(headline[0], "up") else "DOWN")
     if head_ok and head_rank is not None and head_h in HORIZONS:
         head += (f" — new crossing: big-move rank "

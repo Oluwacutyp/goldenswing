@@ -186,6 +186,16 @@ def standalone_alerts(df: pd.DataFrame, probs: pd.DataFrame,
         if last > pd.Timestamp.now(tz="UTC") \
                 + pd.Timedelta(days=1):
             return []
+    if isinstance(df.index, pd.DatetimeIndex) \
+            and len(df) > 2:
+        # Dense tape (round8): cooldown/geometry are H1-bar
+        # counts, so a minute tape mints an alert every
+        # 24 minutes on a 24-bar cooldown meant as a day.
+        # Median spacing under half an hour is not the H1
+        # tape standalone alerts are defined on.
+        gaps = np.diff(df.index.asi8) / 1e9
+        if float(np.median(gaps)) < 1800.0:
+            return []
     close = df["close"].to_numpy(dtype=float)
     # When full OHLC is carried, the signal bar must be sound:
     # an inverted high/low bar minted alerts off its close.

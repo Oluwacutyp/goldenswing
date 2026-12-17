@@ -66,7 +66,9 @@ def _band_samples(n=40, *, horizon=24, up=85.0, dn=10.0,
         horizon=horizon, up=up, dn=dn, ret=rets[i % len(rets)],
         run_up=run_up, run_dn=run_dn,
         y_up=1 if i < y_up_hits else 0,
-        y_dn=1 if i < y_dn_hits else 0) for i in range(n)]
+        # Mutually exclusive races (round8 true-up): dn hits
+        # sit on rows the up race did not win, same counts.
+        y_dn=1 if i >= n - y_dn_hits else 0) for i in range(n)]
 
 
 def _drift_frame(n=400, step=2.0, start=3000.0):

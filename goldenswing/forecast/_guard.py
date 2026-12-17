@@ -113,7 +113,16 @@ def stored_dict(value: Any) -> dict | None:
     over failing stored ones minted live verdicts the journal
     contradicts.  Keys normalize to plain stored text; a
     collision after normalization is ambiguous evidence and
-    refuses (None) rather than picking a winner."""
+    refuses (None) rather than picking a winner.
+
+    Foreign keys refuse the whole snapshot (round8): a custom
+    key object hashing as ``auc_up`` while never equalling it
+    sat beside the stated measurement as a second, failing
+    statement no respelling check read (its ``metric_norm``
+    is None), and inserting it ran its lying hash/eq.  Tuple/
+    bytes/frozenset keys are the same dress.  Honest evidence
+    keys are plain str/int/float (horizon and standalone
+    shapes); anything else is not a statement of record."""
     if not isinstance(value, dict):
         return None
     out: dict = {}
@@ -129,10 +138,24 @@ def stored_dict(value: Any) -> dict | None:
             norm = int.__int__(key)
         elif isinstance(key, float):
             norm = float.__float__(key)
+            if not math.isfinite(norm):
+                # A NaN key is unfindable evidence: two NaN
+                # keys coexist and no lookup states which.
+                return None
         elif isinstance(key, np.integer):
             norm = int(np.asarray(key).item())
+        elif isinstance(key, np.floating):
+            norm = float(np.asarray(key).item())
+            if not math.isfinite(norm):
+                return None
+        elif type(key) in (Decimal, Fraction):
+            norm = fin(key)
+            if norm is None:
+                return None
+        elif key is None:
+            norm = None
         else:
-            norm = key
+            return None
         if norm in out:
             return None
         out[norm] = item
@@ -165,10 +188,12 @@ def metric_norm(key) -> str | None:
     if isinstance(key, (bytes, bytearray)):
         key = bytes(key).decode("utf-8", errors="replace")
     elif isinstance(key, tuple):
-        parts = [stored_str(p) for p in key]
+        # Nested tuples respell too (round8):
+        # (("auc",), "_up") normalized to None and hid.
+        parts = [metric_norm(p) for p in key]
         if any(p is None for p in parts):
             return None
-        key = "".join(parts)
+        return "".join(parts)
     plain = stored_str(key)
     if plain is None:
         return None
@@ -351,9 +376,13 @@ def _numeric_array(values) -> np.ndarray:
                 out[i] = fv
         return out.reshape(shape)
     cls = type(values)
-    if cls.__module__.startswith("pandas") and cls.__name__ \
-            in ("Series", "Index", "RangeIndex",
-                "DatetimeIndex", "Float64Index", "Int64Index"):
+    # Exact pandas identity (round8): __module__/__name__ are
+    # assignable, so a claim class wearing
+    # "pandas.core.series"/"Series" stated a stored buffer
+    # nothing stored.  Identity cannot be assigned.
+    import pandas as _pd
+    if cls in (_pd.Series, _pd.Index, _pd.RangeIndex,
+               _pd.DatetimeIndex):
         try:
             raw = values.to_numpy()
         except Exception:  # noqa: BLE001 — absent
@@ -426,9 +455,10 @@ def frame_arrays(df, cols=("open", "high", "low", "close")):
     # Exact frame only (round7): a DataFrame subclass whose
     # columns/index/to_numpy properties flip between the
     # checks below and the reads is a claim, not a frame.
-    cls = type(df)
-    if not (cls.__module__.startswith("pandas")
-            and cls.__name__ == "DataFrame"):
+    # Identity, not module/name text (round8): both are
+    # assignable on a claim class.
+    import pandas as _pd
+    if type(df) is not _pd.DataFrame:
         return None, None
     try:
         if df.columns.duplicated().any():
@@ -479,8 +509,14 @@ def _sklearn_available_if(attr, name: str) -> bool:
     every caller already reads as absent.  A descriptor
     wrapping anything else stays a claim."""
     import types as _types
-    if type(attr).__module__ != "sklearn.utils._available_if" \
-            or type(attr).__name__ != "_AvailableIfDescriptor":
+    # Exact descriptor identity (round8): a claim descriptor
+    # wearing sklearn's module/name text flipped between the
+    # guard and the caller.  Identity cannot be assigned.
+    try:
+        from sklearn.utils._available_if import _AvailableIfDescriptor
+    except Exception:  # noqa: BLE001 — no sklearn, no pass
+        return False
+    if type(attr) is not _AvailableIfDescriptor:
         return False
     stored = getattr(attr, "__dict__", None)
     if not isinstance(stored, dict):
@@ -505,7 +541,19 @@ def descriptor_claim(obj, name: str) -> bool:
     implementing the descriptor protocol can flip — and
     sklearn's ``available_if`` wrapper around its own plain
     method is honest too (see ``_sklearn_available_if``)."""
-    inst = getattr(obj, "__dict__", None)
+    # Flipping attribute protocols (round8): an overridden
+    # __getattribute__ states one attribute to the guard and
+    # another to the caller however the name is stored, and
+    # __getattr__ supplies a name nothing stored, flipping
+    # per access.  Read the instance dict past any override.
+    for klass in type(obj).__mro__:
+        if klass is not object \
+                and "__getattribute__" in klass.__dict__:
+            return True
+    try:
+        inst = object.__getattribute__(obj, "__dict__")
+    except Exception:  # noqa: BLE001 — no stored state
+        inst = None
     if isinstance(inst, dict) and name in inst:
         return False
     import types as _types
@@ -519,7 +567,8 @@ def descriptor_claim(obj, name: str) -> bool:
                 return False
             return (hasattr(type(attr), "__get__")
                     and not _sklearn_available_if(attr, name))
-    return False
+    return any("__getattr__" in klass.__dict__
+               for klass in type(obj).__mro__)
 
 
 def model_ok(obj, method: str = "predict_proba") -> bool:
@@ -615,8 +664,14 @@ def check_output_path(path, *, refuse_parent_symlink=False):
     out = Path(plain if plain is not None else path)
     if out.is_symlink() or out.is_dir():
         raise ValueError(f"output {out} is a symlink/directory")
-    if refuse_parent_symlink and out.parent.is_symlink():
-        raise ValueError(f"output {out} is under a symlinked directory")
+    if refuse_parent_symlink:
+        # Every existing ancestor, not just the immediate
+        # parent (round8): link/sub/out.txt wrote through
+        # the grandparent link the parent check never saw.
+        for ancestor in out.parents:
+            if ancestor.is_symlink():
+                raise ValueError(
+                    f"output {out} is under a symlinked directory")
     try:
         mode = out.lstat().st_mode
     except FileNotFoundError:

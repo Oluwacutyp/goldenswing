@@ -119,11 +119,31 @@ class ForecastRanks:
                 or horizon not in HORIZONS \
                 or type(self.ranks) is not dict:
             return float("nan")
-        pair = self.ranks.get(horizon)
-        if type(pair) is not dict:
-            pair = self.ranks.get(str(horizon))
+        # Two claims on one horizon (24 and "24") or a
+        # respelled sibling beside the stated rank (" up")
+        # are ambiguous evidence (round8): the first claim
+        # winning silently is how a forged second statement
+        # hides beside the one that alerts.
+        claims = [k for k in self.ranks
+                  if (type(k) is int and k == horizon)
+                  or (type(k) is str and k == str(horizon))]
+        respelled = [k for k in self.ranks
+                     if type(k) is str
+                     and k != str(horizon)
+                     and "".join(
+                         c for c in k if c.isalnum())
+                     == str(horizon)]
+        if len(claims) != 1 or respelled:
+            return float("nan")
+        pair = self.ranks.get(claims[0])
         if type(pair) is not dict:
             return float("nan")
+        for k in pair:
+            norm = "".join(
+                c for c in k if c.isalnum()).casefold() \
+                if type(k) is str else None
+            if norm in ("up", "dn") and k not in ("up", "dn"):
+                return float("nan")
         v = _exact_rank(pair.get(direction))
         return v if v is not None else float("nan")
 
@@ -450,9 +470,13 @@ class MT5Forecaster:
         if threshold is None or threshold <= 0:
             return None, "invalid alert threshold — no alert"
         crossed: list[tuple[str, int, float]] = []
+        snapshot: dict[int, dict[str, float]] = {}
         for h in ALERT_HORIZONS:
             pair = {d: _exact_rank(ranks.rank(h, d))
                     for d in ("up", "dn")}
+            snapshot[h] = {
+                d: pair[d] for d in ("up", "dn")
+                if pair[d] is not None}
             if pair["up"] is not None \
                     and pair["up"] == pair["dn"]:
                 for direction in ("up", "dn"):
@@ -469,7 +493,32 @@ class MT5Forecaster:
         if not crossed:
             return None, "no new threshold crossing"
         top = max(crossed, key=lambda c: c[2])
-        return format_forecast_alert(ranks, headline=top), "forecast alert"
+        # Format from the decision snapshot (round8): a
+        # ranks object answering differently on the format
+        # re-read flipped the announced direction opposite
+        # the crossing that fired.  Display horizons beyond
+        # the gating pair are read once into the same
+        # snapshot; the headline comes from the decision.
+        horizons = ranks.horizons if type(
+            getattr(ranks, "horizons", None)) in (
+                tuple, list) else ALERT_HORIZONS
+        for h in horizons:
+            if type(h) is int and h in HORIZONS \
+                    and h not in snapshot:
+                pair = {d: _exact_rank(ranks.rank(h, d))
+                        for d in ("up", "dn")}
+                snapshot[h] = {
+                    d: pair[d] for d in ("up", "dn")
+                    if pair[d] is not None}
+        frozen = ForecastRanks(
+            bar_time=getattr(ranks, "bar_time", None),
+            close=getattr(ranks, "close", None),
+            ranks=snapshot,
+            horizons=tuple(
+                h for h in horizons
+                if type(h) is int and h in HORIZONS))
+        return format_forecast_alert(
+            frozen, headline=top), "forecast alert"
 
     def maybe_alert(
         self, frames: dict

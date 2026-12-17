@@ -367,6 +367,131 @@ def _entry_possible(entry, graded: int) -> bool:
     return True
 
 
+def _payload_clean(state) -> bool:
+    """No secret/respelled extras anywhere in a PASS payload
+    (round8): the payload journals verbatim into
+    calibration state, so a secret in a gate detail or an
+    arbitrary extra string field rides into the record
+    beside a live vote, and a respelled sibling
+    ("live_allowed " = False, "fired_up " = 40) contradicts
+    the stated verdict/accounting beside the fields the
+    deep check reads.  Strings live only in the producer's
+    closed vocabularies / sentence shapes; every other
+    string, and every respelled known key, is forged."""
+    import re as _re
+
+    known = {
+        "fresh_start", "block_bars", "blocks_evaluated",
+        "fresh_rows_graded", "trigger_blocks", "variants",
+        "live_variant", "live_allowed", "status",
+        "expanding_all", "trend_matched", "vol_matched",
+        "trend_vol_matched", "n_scored", "abstained",
+        "fit_failures", "auc_up", "auc_dn", "ece_up",
+        "ece_dn", "fired", "fired_up", "fired_dn",
+        "hit_rate", "base_up", "base_dn", "verdict",
+        "blockers", "gates", "gate_set_version", "system",
+        "detail", "measured", "out_of_sample",
+        "calibration", "friction", "stability",
+        "n_holdout", "horizon", "n", "ece", "auc",
+        "n_signals", "n_refused", "refused_ratio",
+        "chunks", "pooled_auc", "pooled_auc_up",
+        "pooled_auc_dn", "label", "refused"}
+    known_norm = {"".join(c for c in k if c.isalnum())
+                  .casefold() for k in known}
+    vocab = {
+        "status": {"live", "blocked"},
+        "live_variant": {spec["name"] for spec in VARIANTS},
+        "verdict": {"PASS", "FAIL", "UNMEASURED"},
+        "label": {"A_gate_window", "B_fresh",
+                  "B_expanding"},
+        "blockers": {"out_of_sample", "calibration",
+                     "friction", "stability",
+                     "cross_field", "system"},
+    }
+    # Producer PASS and FAIL sentence shapes (blocked
+    # variants in an honest payload carry FAIL details);
+    # a quoted/arbitrary string matches none of them.
+    _shown = r"(?:-?[\d.]+|None|True|False|<huge int>)"
+    detail_shapes = (
+        r"ok",
+        r"AUC up \d\.\d{3} / down \d\.\d{3} on n=\d+",
+        r"ECE \d\.\d{3} on n=\d+",
+        (r"refused ratio \d\.\d{3}, surviving hit rate "
+         r"\d\.\d{3} on n=\d+"),
+        r"\d+ chunks all >= [\d.]+",
+        r"no (?:out-of-sample|calibration|friction|stability) measurement",
+        r"respelled metric key '[\w ]+' beside the stated measurement",
+        rf"measured at horizon {_shown}, gate is \d+",
+        rf"n_holdout {_shown} < \d+",
+        r"one direction has no valid AUC",
+        (r"AUC up \d\.\d{3} / down \d\.\d{3} below "
+         r"[\d.]+"),
+        r"stated pooled AUC is not within the out-of-sample floor",
+        rf"n {_shown} < \d+",
+        r"no valid ECE measured",
+        r"ECE \d\.\d{3} > [\d.]+",
+        r"(?:down|up)-direction ECE is not within the calibration ceiling",
+        rf"n_signals {_shown} < \d+",
+        r"stated refused ratio does not agree with the refused/signal counts",
+        r"refused count is not a valid subset of signals",
+        r"refused ratio \d\.\d{3} > [\d.]+",
+        r"no valid hit rate on the surviving set",
+        r"surviving-set hit rate \d\.\d{3} <= 0\.50",
+        r"hit rate is not a possible count over the surviving set",
+        r"\d+ chunks != \d+ predeclared",
+        r"pooled AUC missing or not a valid AUC",
+        r"pooled AUC \d\.\d{3} < [\d.]+",
+        r"stated pooled_auc_(?:up|dn) is not within the stability floor",
+        r"chunk \d+: not a measurement",
+        rf"chunk \d+: n {_shown} < \d+",
+        r"chunk \d+: AUC (?:\d\.\d{3}|invalid) < [\d.]+",
+        r"chunk \d+: AUC does not agree with its direction AUCs",
+        r"chunk sizes \[[\d, ]+\] are not a partition of the holdout",
+    )
+
+    def walk(value, key, depth):
+        if depth > 12:
+            return False
+        if type(value) is dict:
+            for k, v in value.items():
+                if type(k) is not str:
+                    return False
+                norm = "".join(
+                    c for c in k if c.isalnum()).casefold()
+                if norm in known_norm and k not in known:
+                    return False
+                if not walk(v, k, depth + 1):
+                    return False
+            return True
+        if type(value) in (list, tuple):
+            return all(walk(v, key, depth + 1)
+                       for v in value)
+        if type(value) is str:
+            if key in vocab:
+                return value in vocab[key]
+            if key == "detail":
+                return any(_re.fullmatch(shape, value)
+                           for shape in detail_shapes)
+            if key == "fresh_start":
+                try:
+                    return pd.Timestamp(value) == FRESH_START
+                except Exception:  # noqa: BLE001
+                    return False
+            if key == "system":
+                return value in {
+                    f"forecast-fresh-{spec['name']}"
+                    for spec in VARIANTS} | {
+                    "forecast-A_gate_window",
+                    "forecast-B_fresh",
+                    "forecast-B_expanding"}
+            if key == "gate_set_version":
+                return value == GATE_SET_VERSION
+            return False
+        return True
+
+    return walk(state, None, 0)
+
+
 def fresh_gate_live(state) -> bool:
     """Deep consistency check for a persisted fresh-gate
     payload before the evidence vote trusts it. A shallow
@@ -390,7 +515,8 @@ def fresh_gate_live(state) -> bool:
     if type(state) is not dict \
             or state.get("live_allowed") is not True \
             or type(state.get("status")) is not str \
-            or state.get("status") != "live":
+            or state.get("status") != "live" \
+            or not _payload_clean(state):
         return False
     variant = state.get("live_variant")
     if type(variant) is not str:

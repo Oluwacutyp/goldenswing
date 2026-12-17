@@ -221,6 +221,11 @@ def build_feature_frame(states: list[MarketState],
         raise ValueError(  # noqa: TRY004 — guard channel
             "build_feature_frame: states carry a corrupt entry")
     states = list(states)  # snapshot once (round6 TOCTOU)
+    if len({id(s) for s in states}) != len(states):
+        # One state object aliased as several bars (no index /
+        # stamp to catch it) minted independent rows (round8).
+        raise ValueError(
+            "build_feature_frame: states carry a corrupt entry")
     if any(s is None or not _has_attr(s, "close")
             or not _has_attr(s, "features") for s in states):
         raise ValueError(
@@ -369,9 +374,10 @@ def build_feature_frame(states: list[MarketState],
 
         # ---- reader: premium/discount + regime
         r["eq_position"] = _clip_fin(s.eq_position, -1.0, 2.0)
-        r["zone_premium"] = 1.0 if _is(s.zone, "premium") else 0.0
+        zone_raw = s.zone  # one read: flipping zone was both
+        r["zone_premium"] = 1.0 if _is(zone_raw, "premium") else 0.0
         r["zone_discount"] = 1.0 if _is(
-            s.zone, "discount") else 0.0
+            zone_raw, "discount") else 0.0
         rh, rl = _fin(s.range_high), _fin(s.range_low)
         # Inverted/non-positive range clipped to range_atr=0 —
         # a fabricated tight range. Corrupt range is absent.
@@ -393,9 +399,11 @@ def build_feature_frame(states: list[MarketState],
         r["daily_bias"] = _dir(daily_bias_raw) \
             if _fin(daily_bias_raw) in (-1.0, 0.0, 1.0) else 0.0
         r["daily_trend_ord"] = _ord({"up": 1.0, "down": -1.0}, s.daily_trend, 0.0)
+        session_raw = s.session  # one read: flipping session
+        # was in every session at once (round8)
         for sess in _SESSIONS:
             r[f"sess_{sess}"] = 1.0 if _is(
-                s.session, sess) else 0.0
+                session_raw, sess) else 0.0
         r["killzone"] = 1.0 if s.killzone is True else 0.0
         sh, sl = _fin(s.session_high), _fin(s.session_low)
         if sh is not None and sl is not None and sh > sl > 0 \
@@ -489,8 +497,11 @@ def build_feature_frame(states: list[MarketState],
                 getattr(f, "in_ote_short", None))
             r["at_fib"] = _flag(getattr(f, "at_fib", None))
             fib_v = _fin(getattr(f, "nearest_dist_atr", None))
+            # A negative distance clipped to 0 read as "at the
+            # fib"; corrupt distance is the absent cap (round8).
             r["fib_dist_atr"] = (float(np.clip(fib_v, 0.0, 3.0))
-                                 if fib_v is not None else 3.0)
+                                 if fib_v is not None
+                                 and fib_v >= 0 else 3.0)
 
             # ---- ichimoku
             i = _g("ichimoku")

@@ -87,6 +87,11 @@ def rank_series(values: np.ndarray) -> np.ndarray:
     out = np.full(len(values), np.nan)
     if len(finite) < 2:
         return out
+    if finite[0] == finite[-1]:
+        # No spread: share-<= called every identical bar rank
+        # 100 (top 1%). A constant series is the middle (round8).
+        out[np.isfinite(values)] = 50.0
+        return out
     idx = np.searchsorted(finite, values[np.isfinite(values)],
                           side="right")
     out[np.isfinite(values)] = idx / len(finite) * 100.0
@@ -126,6 +131,14 @@ class HorizonScores:
                 raise ValueError(
                     "HorizonScores series must be 1-D")
             lengths.add(len(arr))
+            bound = 1.0 if name.startswith("prob") else 100.0
+            if np.isfinite(arr).any() and (
+                    (arr[np.isfinite(arr)] < 0.0).any()
+                    or (arr[np.isfinite(arr)] > bound).any()):
+                # A prob of 999 / rank of 9999 is not a scored
+                # table, however it is cited downstream (round8).
+                raise ValueError(
+                    "HorizonScores series out of range")
             setattr(self, name, arr)
         if len(lengths) != 1:
             # A rank series longer than the prob series cited
@@ -267,9 +280,13 @@ class MultiHorizonScorer:
             entries[72] = {"models": bundle["models"]}   # legacy bundle
 
         self.table_scores: dict[int, HorizonScores] = {}
+        # One object cannot be several clocks either: the same
+        # model aliased across horizons cited @1d/@3d/@1w from a
+        # single read (round8). First horizon wins, rest absent.
+        bundle_model_ids: set[int] = set()
         for h, entry in sorted(entries.items()):
             probs: dict[str, np.ndarray] = {}
-            horizon_model_ids: set[int] = set()
+            horizon_model_ids = bundle_model_ids
             for dname in ("up", "dn"):
                 models = entry.get("models")
                 # Exact key only: a selective-equality "up"
