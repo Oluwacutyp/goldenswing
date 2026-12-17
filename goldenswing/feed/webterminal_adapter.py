@@ -609,8 +609,10 @@ def tick_to_dict(tick: TickLike,
                 f"corrupt web-terminal tick: {type(tick).__name__}")
     # Locked bid==ask is a degenerate spread (data5b audit):
     # zero friction passes every spread gate downstream.
+    # Epsilon above locked is locked too (feed7b audit).
     if bid is None or ask is None or bid < MIN_PRICE or ask <= bid \
             or ask > MAX_PRICE \
+            or ask - bid <= 1e-9 * bid \
             or ask - bid > max(0.05 * bid, 1.0) \
             or stamp is None \
             or not EPOCH_FLOOR <= stamp < EPOCH_CEILING:
@@ -705,6 +707,23 @@ class WebTerminalFeed:
         except Exception:  # noqa: BLE001 - corrupt print absent
             return
         with self._tick_lock:
+            # Stored-vs-claimed (feed7b audit): a poisoned
+            # _last_tick_bid beside the cached quote let a
+            # jump print pass as continuation.  Inconsistent
+            # stored state drops the print, clears the cache.
+            if self._last_tick is not None:
+                _cb = _fin(dict.get(self._last_tick, "bid")) \
+                    if isinstance(self._last_tick, dict) else None
+                if _cb is None or self._last_tick_bid != _cb \
+                        or dict.get(self._last_tick, "time") \
+                        != self._last_tick_ts:
+                    self._last_tick = None
+                    self._last_tick_ts = None
+                    self._last_tick_bid = None
+                    self._anchor_bid = None
+                    self._jump_anchor = None
+                    self._jump_count = 0
+                    return
             # An expired cache is no anchor: its stamp/bid
             # must not jump-reject or out-order the first
             # print of a revived stream (web4c).
@@ -969,6 +988,7 @@ class WebTerminalFeed:
                         for v in _vols)
                 and bid is not None and ask is not None
                 and MIN_PRICE <= bid < ask <= MAX_PRICE
+                and ask - bid > 1e-9 * bid
                 and ask - bid <= max(0.05 * bid, 1.0)
                 and mid is not None and bid <= mid <= ask
                 # Mid is the midpoint, not any in-spread value

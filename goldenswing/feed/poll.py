@@ -31,6 +31,7 @@ _log = logging.getLogger(__name__)
 # data, not a bar (feed3 audit).  Real gold/FX/index prices and
 # tick volumes sit orders of magnitude below these caps.
 _MAX_PRICE = 1e12
+_MIN_PRICE = 1e-8  # denormal print is corrupt (wt parity)
 _MAX_VOLUME = 1e15
 _FUTURE_SKEW = pd.Timedelta(seconds=60)
 _EPOCH_FLOOR = pd.Timestamp("2000-01-01", tz="UTC")
@@ -287,7 +288,12 @@ def normalize_bars(raw: pd.DataFrame) -> pd.DataFrame:
     empty = _empty_bars()
     if not isinstance(raw, pd.DataFrame) or len(raw) == 0:
         return empty
-    df = raw.copy()
+    try:
+        df = raw.copy()
+    except Exception:  # noqa: BLE001 — dying container = absent
+        return empty
+    if not isinstance(df, pd.DataFrame):
+        return empty
     if isinstance(df.columns, pd.MultiIndex):
         # Foreign ticker level (feed6b audit): normalize
         # dropped the ticker and relabeled EURUSD bars GC=F;
@@ -327,7 +333,7 @@ def normalize_bars(raw: pd.DataFrame) -> pd.DataFrame:
                     & (df.index <= now + _FUTURE_SKEW),
                     index=df.index) \
         & ohlc.notna().all(axis=1) \
-        & (ohlc > 0).all(axis=1) \
+        & (ohlc >= _MIN_PRICE).all(axis=1) \
         & (ohlc <= _MAX_PRICE).all(axis=1) \
         & (df["high"] >= df[["open", "close"]].max(axis=1)) \
         & (df["low"] <= df[["open", "close"]].min(axis=1)) \
@@ -739,6 +745,15 @@ class ReplayFeed:
         return self._df.iloc[:self._warm_bars].copy()
 
     def fetch_new(self, since: pd.Timestamp) -> pd.DataFrame:
+        if not isinstance(self._cursor, int) \
+                or isinstance(self._cursor, bool) \
+                or not 0 <= self._cursor <= len(self._df) \
+                or not isinstance(self._chunk, int) \
+                or self._chunk < 1:
+            # Stored-vs-claimed (feed7b audit): a negative
+            # release cursor served a wrong chunk, status ok.
+            self._cursor_error = "replay cursor unreadable"
+            return self._df.iloc[0:0].copy()
         cursor = _cursor_or_none(since)
         if cursor is None:
             # A junk/future cursor consumed the whole frame
@@ -767,6 +782,12 @@ class ReplayFeed:
         return out.copy()
 
     def poll_status(self) -> dict:
+        if not isinstance(self._cursor, int) \
+                or isinstance(self._cursor, bool) \
+                or not 0 <= self._cursor <= len(self._df):
+            return {"ok": False,
+                    "reason": "replay cursor unreadable",
+                    "exhausted": False}
         if self._cursor_error:
             return {"ok": False, "reason": self._cursor_error,
                     "exhausted": self.exhausted}

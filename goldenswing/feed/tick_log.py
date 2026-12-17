@@ -107,11 +107,37 @@ _SYMBOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-+#/ ]{0,63}$")
 
 
 def _clean_symbol(value) -> str:
-    """Broker-symbol label or "" when ``value`` is not one."""
+    """Broker-symbol label or "" when ``value`` is not one.
+
+    The UNDERLYING string decides (feed7c): a lying subclass's
+    strip() claimed "XAUUSD" for an underlying "=cmd|evil" /
+    "EURUSD" label and the foreign/injected series was stamped
+    as the logger's own."""
     if not isinstance(value, str):
         return ""
-    label = value.strip()
+    label = str.__str__(value).strip()
     return label if _SYMBOL_RE.match(label) else ""
+
+
+#: Tick-dict / frame-column names with a claimed meaning.  A
+#: RESPELLED one ("Symbol", " symbol ", "Bid") is a second,
+#: ambiguous claim about the same field (feed7c): a foreign
+#: tick carrying Symbol=EURUSD entered under the logger's
+#: label because only the exact "symbol" key was judged.
+_KNOWN_TICK_KEYS = frozenset({
+    "time", "bid", "ask", "symbol", "spread", "mid",
+    "tick_volume", "real_volume", "volume", "volume_real",
+    "flags",
+})
+
+#: Stored-row canonical shapes: the logger writes prices and
+#: spread at exactly 5dp, volumes as whole counts, stamps as
+#: UTC isoformat.  Anything else in a day file (sub-resolution
+#: locked row, 4_000 / 4e3 / spaced numerics, 1.0 volume,
+#: respelled/offset stamp) is a row this logger never wrote —
+#: corrupt stored series, never a seed (feed7c).
+_STORED_PRICE_RE = re.compile(r"^[0-9]+\.[0-9]{5}$")
+_STORED_VOLUME_RE = re.compile(r"^[0-9]+$")
 
 
 def _plain_str(value) -> str:
@@ -281,9 +307,11 @@ class TickLogger:
             if not isinstance(directory, (str, Path)) \
                     or not _plain_str(directory):
                 raise ValueError("directory must be a path")
-            self.directory = Path(_plain_str(directory)
-                                  if isinstance(directory, str)
-                                  else directory)
+            # Plain rebuild (feed7c): a Path subclass's lying
+            # join/glob/unlink never decides the warehouse.
+            self.directory = Path(_plain_str(
+                directory if isinstance(directory, str)
+                else os.fspath(directory)))
             if _dir_under_symlink(self.directory):
                 # Symlinked warehouse dir or parent (feed6b/
                 # feed6r-c audits): every day file wrote
@@ -302,7 +330,7 @@ class TickLogger:
         # injection) disables the logger instead of stamping
         # unlabeled rows dressed as a series (feed5c audit).
         self.symbol = _clean_symbol(symbol)
-        if isinstance(symbol, str) and symbol.strip() \
+        if isinstance(symbol, str) and _plain_str(symbol).strip() \
                 and not self.symbol:
             self._disabled = True
         # retain_days=0 is explicit (today only, pinned);
@@ -381,17 +409,37 @@ class TickLogger:
                 # All length math is BYTE-level: decode-replace
                 # length math on invalid UTF-8 truncated into
                 # the valid row before a torn tail.
-                with path.open("rb") as fh:
-                    head = fh.readline(65536)
-                    fh.seek(0, os.SEEK_END)
-                    size = fh.tell()
-                    start = max(0, size - 65536)
-                    prev = b"\n"
-                    if start:
-                        fh.seek(start - 1)
-                        prev = fh.read(1)
-                    fh.seek(start)
-                    chunk = fh.read()
+                # Fd-identity read (feed7c): lstat said regular,
+                # then a swapped symlink/FIFO was followed /
+                # blocked on by path.open.  No-follow + nonblock
+                # + fstat identity against the lstat, or blocked.
+                fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW
+                             | _O_NONBLOCK)
+                try:
+                    opened = os.fstat(fd)
+                    if not stat.S_ISREG(opened.st_mode) \
+                            or opened.st_nlink > 1 \
+                            or (opened.st_dev, opened.st_ino) \
+                            != (info.st_dev, info.st_ino):
+                        tail["blocked"] = True
+                        head, chunk, start, prev = b"", b"", 0, b"\n"
+                        size = info.st_size
+                    else:
+                        with os.fdopen(fd, "rb") as fh:
+                            fd = None
+                            head = fh.readline(65536)
+                            fh.seek(0, os.SEEK_END)
+                            size = fh.tell()
+                            start = max(0, size - 65536)
+                            prev = b"\n"
+                            if start:
+                                fh.seek(start - 1)
+                                prev = fh.read(1)
+                            fh.seek(start)
+                            chunk = fh.read()
+                finally:
+                    if fd is not None:
+                        os.close(fd)
                 header = tuple(next(csv.reader(io.StringIO(
                     head.decode("utf-8-sig", "replace"))), []))
                 header_known = header in (
@@ -403,6 +451,24 @@ class TickLogger:
                     # Unknown layout: appending current-shape
                     # rows under a foreign header corrupts both.
                     tail["blocked"] = True
+                def _truncate_torn(length):
+                    # Identity before truncate (feed7c): a day
+                    # file swapped for a hardlink between lstat
+                    # and truncate truncated the victim inode.
+                    fd = os.open(path, os.O_RDWR | _O_NOFOLLOW
+                                 | _O_NONBLOCK)
+                    try:
+                        opened = os.fstat(fd)
+                        if not stat.S_ISREG(opened.st_mode) \
+                                or opened.st_nlink > 1 \
+                                or (opened.st_dev, opened.st_ino) \
+                                != (info.st_dev, info.st_ino) \
+                                or opened.st_size != size:
+                            raise OSError("day file swapped")
+                        os.ftruncate(fd, length)
+                    finally:
+                        os.close(fd)
+
                 if chunk and not chunk.endswith((b"\n", b"\r")):
                     # Crash-torn final row: appending merged the
                     # next tick into it, corrupting both.  Drop
@@ -412,10 +478,7 @@ class TickLogger:
                     if cut >= 0:
                         keep = chunk[:cut + 1]
                         try:
-                            fd = os.open(path, os.O_RDWR
-                                         | _O_NOFOLLOW)
-                            with os.fdopen(fd, "r+b") as fh:
-                                fh.truncate(start + cut + 1)
+                            _truncate_torn(start + cut + 1)
                         except OSError:
                             tail["blocked"] = True
                         chunk = keep
@@ -423,10 +486,7 @@ class TickLogger:
                         # One unterminated line is the whole
                         # file: torn, retire it.
                         try:
-                            fd = os.open(path, os.O_RDWR
-                                         | _O_NOFOLLOW)
-                            with os.fdopen(fd, "r+b") as fh:
-                                fh.truncate(0)
+                            _truncate_torn(0)
                             retired_empty = True
                         except OSError:
                             tail["blocked"] = True
@@ -556,6 +616,19 @@ class TickLogger:
         if key is None or key.strftime("%Y%m%d") != day \
                 or key > now + timedelta(seconds=60):
             return None
+        # Canonical stored shape only (feed7c): the stamp is
+        # the logger's own UTC isoformat and numerics are its
+        # 5dp / whole-count writing.  float() alone seeded
+        # sub-resolution locked rows and 4_000/4e3/spaced
+        # numerics this logger never wrote.
+        if row.get("time", "") != key.isoformat():
+            return None
+        for col in ("bid", "ask", "spread"):
+            if not _STORED_PRICE_RE.match(row.get(col, "")):
+                return None
+        for col in ("tick_volume", "real_volume"):
+            if not _STORED_VOLUME_RE.match(row.get(col, "")):
+                return None
         try:
             bid = float(row.get("bid", ""))
             ask = float(row.get("ask", ""))
@@ -615,7 +688,7 @@ class TickLogger:
                 self._note_floor(key)
                 break
 
-    def _open_day(self, day: str) -> bool:
+    def _open_day(self, day: str, _retry: bool = False) -> bool:
         """Open ``day``'s file for append; False when the day is
         blocked (unknown layout, symlink/non-regular file) or
         cannot be opened — the caller counts the refusal."""
@@ -666,6 +739,20 @@ class TickLogger:
                 os.close(fd)
                 self._tails[day]["blocked"] = True
                 return False
+            sig = self._tails[day].get("sig")
+            if not _retry and (
+                    (sig is not None and (info.st_dev, info.st_ino,
+                                          info.st_size)
+                     != sig[:3])
+                    or (sig is None and info.st_size > 0)):
+                # File swapped/created between seed and open
+                # (feed7c): the guards judged a different file
+                # than the one about to be appended — a newer
+                # tail swapped in inverted the series.  Close,
+                # re-seed the real file, retry once.
+                os.close(fd)
+                self._tails.pop(day, None)
+                return self._open_day(day, _retry=True)
             self._fh = os.fdopen(fd, "a", newline="",
                                  encoding="utf-8", errors="replace")
         except OSError:
@@ -708,6 +795,24 @@ class TickLogger:
                 # a symlinked dir wrote through, an injected
                 # label stamped every row.
                 return False
+            # Snapshot label/dir (feed7c): tick.get callbacks
+            # mutated self.symbol to an injection label and
+            # swapped the warehouse dir for a symlink AFTER
+            # the entry check; revalidated before the open.
+            symbol = _plain_str(self.symbol)
+            directory = Path(_plain_str(os.fspath(self.directory)))
+            # Respelled known keys (feed7c): Symbol=EURUSD is a
+            # foreign claim, never an ignorable extra field.
+            # Underlying keys only — a lying dict subclass's
+            # keys() never hides one.
+            for key_name in dict.keys(tick):
+                if isinstance(key_name, str):
+                    plain = _plain_str(key_name)
+                    if plain not in _KNOWN_TICK_KEYS and \
+                            plain.strip().casefold() \
+                            in _KNOWN_TICK_KEYS:
+                        self.dropped_corrupt += 1
+                        return False
             ts = tick.get("time")
             if ts is None:
                 return False
@@ -799,14 +904,27 @@ class TickLogger:
                 # and mixed an unlabeled series into the file.
                 self.dropped_foreign += 1
                 return False
-            if "symbol" in tick \
-                    and (tick_symbol or "").strip() != self.symbol:
+            if dict.__contains__(tick, "symbol") and (
+                    _plain_str(tick_symbol).strip()
+                    if isinstance(tick_symbol, str) else ""
+                    ) != symbol:
                 # An explicit empty label is unattributable
                 # (data5b audit), distinct from a missing
                 # symbol field on a generic tick dict; an
                 # unlabeled logger likewise never strips a
                 # tick's own label into an unlabeled row.
+                # Underlying label only (feed7c): a lying
+                # strip() claimed the logger's symbol for a
+                # foreign print.
                 self.dropped_foreign += 1
+                return False
+            if _plain_str(self.symbol) != symbol \
+                    or Path(_plain_str(
+                        os.fspath(self.directory))) != directory \
+                    or _dir_under_symlink(directory):
+                # Callback mutation/swap during tick reads
+                # (feed7c): never stamp or write through it.
+                self.dropped_corrupt += 1
                 return False
             if day != self._day:
                 self._scan_later_floor(day)
@@ -824,16 +942,28 @@ class TickLogger:
             self._note_floor(self._tails[day].get("key"))
             assert self._writer is not None
             tail = self._tails[day]
-            def _vol(name):
+            def _vol(name, alias):
                 # Fractional volume is absent volume (0):
-                # MT5 counts are whole (feed4a audit).
-                v = _num(name, 0)
+                # MT5 counts are whole (feed4a audit).  The
+                # terminal alias (volume/volume_real) is a
+                # claim about the same count (feed7c): used
+                # when the canonical key is absent, absent
+                # when the two claims diverge — never a
+                # silent pick between claimed and stored.
+                present = [n for n in (name, alias)
+                           if dict.__contains__(tick, n)]
+                if not present:
+                    return 0
+                vals = [_num(n) for n in present]
+                if len(set(vals)) > 1:
+                    return 0
+                v = vals[0]
                 if v is None or v < 0 or v > MAX_VOLUME \
                         or v % 1 != 0:
                     return 0
                 return int(v)
-            tvol = _vol("tick_volume")
-            rvol = _vol("real_volume")
+            tvol = _vol("tick_volume", "volume")
+            rvol = _vol("real_volume", "volume_real")
             key = _tick_ts_key(ts, ts_txt)
             exact = (key, bid, ask, tvol, rvol)
             if key is not None and tail["key"] is not None:
@@ -893,7 +1023,7 @@ class TickLogger:
                     tail["jump_count"] = 0
                     tail["jump_seen"] = set()
             values = {
-                "symbol": self.symbol,
+                "symbol": symbol,
                 "time": ts_txt,
                 "bid": f"{bid:.5f}",
                 "ask": f"{ask:.5f}",
@@ -987,6 +1117,12 @@ class TickLogger:
                 keep_since_day = _plain_str(keep_since_day)
             if tick_csv_day(f"mt5_ticks_{today}.csv") is None:
                 return []
+            if today > datetime.now(timezone.utc).strftime(
+                    "%Y%m%d"):
+                # Claimed today in the future (feed7c): a
+                # corrupt span — with retain_days=0 it evicted
+                # the real today's file.  Never evict on it.
+                return []
             if keep_since_day is not None and (
                     tick_csv_day(
                         f"mt5_ticks_{keep_since_day}.csv") is None
@@ -1000,26 +1136,51 @@ class TickLogger:
             protected = {today}
             if self._day is not None:
                 protected.add(self._day)
-            deleted = []
-            for path in sorted(self.directory.glob("mt5_ticks_*.csv")):
-                day = tick_csv_day(path.name)
-                if day is None or day in protected:
-                    continue
-                # Either protection keeps the file: within
-                # retention, or at/after the earliest open
-                # position's day.  keep_since_day only ever
-                # EXTENDS retention backward, never shrinks it.
-                if day >= cutoff:
-                    continue
-                if keep_since_day is not None \
-                        and day >= keep_since_day:
-                    continue
-                try:
-                    path.unlink()
-                except OSError:
-                    continue
-                deleted.append(path.name)
-            return deleted
+            # Pin the warehouse inode (feed7c): listing/unlink
+            # by path after an ancestor swap deleted day files
+            # outside the warehouse.  Dir-fd where supported
+            # (POSIX); the Windows live box keeps the checked
+            # path form.
+            dir_fd = None
+            if os.unlink in os.supports_dir_fd:
+                dir_fd = os.open(
+                    self.directory,
+                    os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK)
+                if not stat.S_ISDIR(os.fstat(dir_fd).st_mode):
+                    os.close(dir_fd)
+                    return []
+            try:
+                names = sorted(os.listdir(dir_fd)) \
+                    if dir_fd is not None else sorted(
+                        p.name for p in self.directory.glob(
+                            "mt5_ticks_*.csv"))
+                deleted = []
+                for name in names:
+                    day = tick_csv_day(name)
+                    if day is None or day in protected:
+                        continue
+                    # Either protection keeps the file: within
+                    # retention, or at/after the earliest open
+                    # position's day.  keep_since_day only ever
+                    # EXTENDS retention backward, never shrinks
+                    # it.
+                    if day >= cutoff:
+                        continue
+                    if keep_since_day is not None \
+                            and day >= keep_since_day:
+                        continue
+                    try:
+                        if dir_fd is not None:
+                            os.unlink(name, dir_fd=dir_fd)
+                        else:
+                            (self.directory / name).unlink()
+                    except OSError:
+                        continue
+                    deleted.append(name)
+                return deleted
+            finally:
+                if dir_fd is not None:
+                    os.close(dir_fd)
         except Exception:
             return []
 
@@ -1149,7 +1310,7 @@ def normalize_tick_frame(df, symbol: str = ""):
             or df.columns.has_duplicates \
             or not {"time", "bid", "ask"} <= set(df.columns):
         return empty
-    if isinstance(symbol, str) and symbol.strip() \
+    if isinstance(symbol, str) and _plain_str(symbol).strip() \
             and not _clean_symbol(symbol):
         # Explicit label injection: empty, never relabeled to
         # the frame's own series or written out (feed5c audit).
@@ -1157,19 +1318,39 @@ def normalize_tick_frame(df, symbol: str = ""):
             "normalize_tick_frame: corrupt symbol label %r — "
             "empty export", symbol)
         return empty
+    # Respelled known columns (feed7c): a Symbol=EURUSD column
+    # is a foreign claim that was relabeled under the caller's
+    # symbol; a Bid column is a second price claim.  Ambiguous
+    # frame, empty export — never a silent pick.
+    for col_name in df.columns:
+        if isinstance(col_name, str):
+            plain = _plain_str(col_name)
+            if plain not in _KNOWN_TICK_KEYS and \
+                    plain.strip().casefold() in _KNOWN_TICK_KEYS:
+                _log.warning(
+                    "normalize_tick_frame: respelled column %r "
+                    "— empty export", col_name)
+                return empty
     work = pd.DataFrame(index=df.index)
     # 5dp warehouse resolution, as the logger stores it:
     # sub-resolution prints dedupe to the stored row.
     work["bid"] = _clean_numeric(df["bid"]).round(5)
     work["ask"] = _clean_numeric(df["ask"]).round(5)
-    # Terminal names win; the warehouse's own column names are
-    # accepted so a logged day file round-trips its volumes
-    # instead of zeroing them (feed5c audit).
+    # The warehouse's own column names are accepted so a
+    # logged day file round-trips its volumes instead of
+    # zeroing them (feed5c audit).  Both names present is two
+    # claims about one count (feed7c): agreeing rows keep the
+    # value, divergent rows are absent volume (0).
     for col, alias in (("volume", "tick_volume"),
                        ("volume_real", "real_volume")):
-        src = col if col in df.columns else alias
-        work[col] = _clean_numeric(df[src]) \
-            if src in df.columns else 0.0
+        if col in df.columns and alias in df.columns:
+            first = _clean_numeric(df[col])
+            second = _clean_numeric(df[alias])
+            work[col] = first.where(first == second, 0.0)
+        else:
+            src = col if col in df.columns else alias
+            work[col] = _clean_numeric(df[src]) \
+                if src in df.columns else 0.0
     # Microsecond warehouse resolution (feed6r-c): ns stamps
     # exported as one us stamp, so dedupe/divergence must
     # judge the stamp that will actually be stored.
@@ -1343,8 +1524,11 @@ def export_tick_history(feed, start: datetime, end: datetime,
         raise ValueError(
             f"export_tick_history out_path must be a path, "
             f"got {out_path!r}")
-    out_path = Path(_plain_str(out_path)
-                    if isinstance(out_path, str) else out_path)
+    # Plain rebuild (feed7c): a Path subclass's lying
+    # is_symlink/parent never decides the destination.
+    out_path = Path(_plain_str(
+        out_path if isinstance(out_path, str)
+        else os.fspath(out_path)))
     if out_path.is_dir():
         raise ValueError(
             f"export_tick_history out_path is a directory: "
@@ -1366,7 +1550,32 @@ def export_tick_history(feed, start: datetime, end: datetime,
         raise ValueError(
             f"export_tick_history path {out_path} is under a "
             "symlink; refusing to write through it")
+    # Pin the parent inode (feed7c): the feed callback swapped
+    # the parent for a symlink after these checks and the
+    # export published outside the checked tree.
+    try:
+        parent_info = out_path.parent.lstat()
+        parent_sig = (parent_info.st_dev, parent_info.st_ino)
+    except OSError:
+        parent_sig = None
+
+    def _parent_intact():
+        if parent_sig is None:
+            return False
+        try:
+            info = out_path.parent.lstat()
+        except OSError:
+            return False
+        return not stat.S_ISLNK(info.st_mode) \
+            and stat.S_ISDIR(info.st_mode) \
+            and (info.st_dev, info.st_ino) == parent_sig \
+            and not _dir_under_symlink(out_path.parent)
+
     df = feed.ticks_range(start_utc, end_utc)
+    if not _parent_intact():
+        raise ValueError(
+            f"export_tick_history path {out_path} parent was "
+            "swapped; refusing to write through it")
     try:
         symbol = getattr(getattr(feed, "cfg", None), "symbol", "") \
             or getattr(feed, "symbol", "") or ""
@@ -1406,7 +1615,7 @@ def export_tick_history(feed, start: datetime, end: datetime,
             raise ValueError(
                 f"export_tick_history tmp {tmp_name} was "
                 "swapped; refusing to publish it")
-        if out_path.is_symlink():
+        if out_path.is_symlink() or not _parent_intact():
             raise ValueError(
                 f"export_tick_history path {out_path} became "
                 "a symlink; refusing to write through it")

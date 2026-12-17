@@ -98,8 +98,13 @@ def to_oanda_granularity(tf: str) -> str:
     internal D1/W1/MN1 spellings need translation.  A token
     outside the enum is refused, never sent raw.
     """
-    if not isinstance(tf, str) or tf not in VALID_GRANULARITIES:
+    if not isinstance(tf, str) \
+            or str.__str__(tf) not in VALID_GRANULARITIES:
         raise TypeError(f"invalid granularity {tf!r}")
+    # Exact stored spelling (feed7b audit): a str subclass
+    # whose __str__ lies sent a foreign granularity while the
+    # identity check compared the claimed one.
+    tf = str.__str__(tf)
     return OANDA_GRANULARITY.get(tf, tf)
 
 
@@ -107,6 +112,7 @@ def to_oanda_granularity(tf: str) -> str:
 # Magnitude floors (feed3 audit): a finite 1e308 price/volume
 # is corrupt data; int(1e308) volume was a giant-int poison.
 _MAX_PRICE = 1e12
+_MIN_PRICE = 1e-8  # denormal print is corrupt (wt parity)
 _MAX_VOLUME = 1e15
 _FUTURE_SKEW = pd.Timedelta(seconds=60)
 _EPOCH_FLOOR = pd.Timestamp("2000-01-01", tz="UTC")
@@ -131,6 +137,24 @@ def _safe_float(value):
     except (OverflowError, ValueError):
         return None
     return v if math.isfinite(v) else None
+
+
+def _exact_dict(value):
+    """Stored mapping exactly (feed7b audit): a dict subclass
+    whose .get answers XAU_USD over a stored EUR_USD relabelled
+    a foreign series; dict.items reads the stored pairs."""
+    if not isinstance(value, dict):
+        return None
+    return dict(dict.items(value))
+
+
+def _respelled_keys(mapping, names) -> bool:
+    """A near-miss key ("tradeable ", "Instrument") beside the
+    exact vocabulary is ambiguous evidence (feed7b audit): the
+    halted/foreign value was ignored and the print served."""
+    return any(isinstance(k, str) and k not in names
+               and str.__str__(k).strip().lower() in names
+               for k in mapping)
 
 
 def _empty_bars() -> pd.DataFrame:
@@ -436,7 +460,11 @@ def _token() -> str:
             try:
                 st = os.fstat(fd)
                 if not _stat.S_ISREG(st.st_mode) \
+                        or st.st_nlink != 1 \
                         or st.st_size > 4096:
+                    # Hardlink (feed7b audit): a regular file
+                    # whose content is another file's was
+                    # served as the bearer token.
                     raise OSError("not a small regular file")
                 raw = os.read(fd, 4097)
             finally:
@@ -466,6 +494,24 @@ def _get(path: str, params: dict, timeout: float = 15.0) -> dict:
         raise RuntimeError(f"OANDA path refused: {path!r}")
     if not isinstance(params, dict):
         raise TypeError("OANDA params must be a dict")
+    # Exact stored spellings (feed7b audit): a lying-str path
+    # ("@evil.example/...") moved the bearer token to a
+    # foreign authority; lying param values rewrote the query.
+    path = str.__str__(path)
+    _exact_params = {}
+    for _k, _v in dict.items(params):
+        if not isinstance(_k, str):
+            raise TypeError("OANDA param name must be a string")
+        if isinstance(_v, bool):
+            raise TypeError("OANDA param value must not be bool")
+        if isinstance(_v, str):
+            _v = str.__str__(_v)
+        elif isinstance(_v, int):
+            _v = int.__int__(_v)
+        elif isinstance(_v, float):
+            _v = float.__float__(_v)
+        _exact_params[str.__str__(_k)] = _v
+    params = _exact_params
     _timeout = _safe_float(timeout)
     if _timeout is None or not 0 < _timeout <= 120.0:
         timeout = 15.0
@@ -482,7 +528,21 @@ def _get(path: str, params: dict, timeout: float = 15.0) -> dict:
             raw = resp.read(16 * 1024 * 1024 + 1)
             if len(raw) > 16 * 1024 * 1024:
                 raise RuntimeError("OANDA response too large")
-            payload = json.loads(raw)
+            def _no_dup(pairs):
+                # Duplicate keys (feed7b audit): last-wins let
+                # a halted/foreign first print be overwritten
+                # by a healthy second in the same payload.
+                obj = {}
+                for _k, _v in pairs:
+                    if _k in obj:
+                        raise ValueError(
+                            f"duplicate JSON key {_k!r}")
+                    obj[_k] = _v
+                return obj
+            payload = json.loads(
+                raw, object_pairs_hook=_no_dup,
+                parse_constant=lambda _c: (_ for _ in ()).throw(
+                    ValueError(f"non-JSON constant {_c}")))
     except urllib.error.HTTPError as exc:
         try:
             body = exc.read().decode("utf-8", "replace")[:300]
@@ -508,9 +568,19 @@ def normalize_oanda_candles(payload: dict,
     DatetimeIndex, sorted, deduplicated.
     """
     rows = []
-    candles = payload.get("candles") if isinstance(payload, dict) else None
-    for c in candles if isinstance(candles, list) else []:
-        if not isinstance(c, dict):
+    payload = _exact_dict(payload)
+    candles = payload.get("candles") if payload else None
+    if isinstance(candles, list):
+        # Exact stored prints (feed7b audit): a list subclass
+        # dying mid-iteration crashed the normalize seam.
+        candles = [list.__getitem__(candles, i)
+                   for i in range(list.__len__(candles))]
+    else:
+        candles = []
+    for c in candles:
+        c = _exact_dict(c)
+        if c is None or _respelled_keys(
+                c, {"time", "complete", "mid", "volume"}):
             continue
         # Exactly True: a truthy "false" string must never admit
         # the forming bar (lookahead).  Only an explicit False
@@ -519,8 +589,9 @@ def normalize_oanda_candles(payload: dict,
         if complete_only is not False \
                 and c.get("complete") is not True:
             continue
-        m = c.get("mid") or {}
-        if not isinstance(m, dict) or not isinstance(
+        m = _exact_dict(c.get("mid"))
+        if m is None or _respelled_keys(m, {"o", "h", "l", "c"}) \
+                or not isinstance(
                 c.get("time"), str) \
                 or not _RFC3339_RE.match(c["time"].strip()):
             # A date-only/naive stamp is not an instant:
@@ -536,8 +607,8 @@ def normalize_oanda_candles(payload: dict,
                 if v is None:
                     return None
             num = _safe_float(v)
-            return num if num is not None and 0 < num <= _MAX_PRICE \
-                else None
+            return num if num is not None \
+                and _MIN_PRICE <= num <= _MAX_PRICE else None
 
         prices = [_price(v) for v in raw_vals]
         # Volume exact: 1.9 truncated to 1 and 1e308 became a
@@ -609,13 +680,21 @@ def fetch_oanda(instrument: str = INSTRUMENT, granularity: str = "H1",
             or not 1 <= int.__int__(count) <= 5000:
         raise TypeError(f"invalid candle count {count!r}")
     count = int.__int__(count)
-    if price not in ("M", "B", "A", "BA", "MBA"):
+    if not isinstance(price, str) \
+            or str.__str__(price) not in ("M", "B", "A", "BA", "MBA"):
         raise TypeError(f"invalid price component {price!r}")
+    instrument = str.__str__(instrument)
+    price = str.__str__(price)
     payload = _get(
         f"/v3/instruments/{instrument}/candles",
         {"granularity": to_oanda_granularity(granularity),
          "count": count, "price": price},
     )
+    payload = _exact_dict(payload)
+    if payload is None or _respelled_keys(
+            payload, {"instrument", "granularity", "candles"}):
+        raise RuntimeError(
+            "OANDA candles payload identity unreadable/respelled")
     # Identity (data4b audit): a payload naming a different
     # instrument/granularity is another series, never served
     # as the requested one.  Absent fields stay tolerated
@@ -753,12 +832,25 @@ def fetch_pricing_mid(instrument: str = INSTRUMENT,
     if not isinstance(account_id, str) or not account_id.strip() \
             or any(not (c.isalnum() or c in "_-") for c in account_id):
         raise RuntimeError(f"invalid OANDA account id {account_id!r}")
+    instrument = str.__str__(instrument)
+    account_id = str.__str__(account_id)
     payload = _get(
         f"/v3/accounts/{account_id}/pricing",
         {"instruments": instrument},
     )
+    payload = _exact_dict(payload)
+    if payload is None or _respelled_keys(payload, {"prices"}):
+        raise RuntimeError("unparseable pricing response: respelled")
     try:
-        p = payload["prices"][0]
+        _prices = payload["prices"]
+        if isinstance(_prices, list):
+            _prices = [list.__getitem__(_prices, i)
+                       for i in range(list.__len__(_prices))]
+        p = _exact_dict(_prices[0])
+        if p is None or _respelled_keys(
+                p, {"instrument", "tradeable", "time",
+                    "bids", "asks"}):
+            raise TypeError("respelled pricing identity/status")
         if isinstance(p, dict) and p.get("instrument") is not None \
                 and p.get("instrument") != instrument:
             raise RuntimeError(
@@ -770,8 +862,20 @@ def fetch_pricing_mid(instrument: str = INSTRUMENT,
             # false/"false"/0/None served as a live mid.
             raise RuntimeError(
                 "OANDA pricing instrument not tradeable")
-        raw_bids = [b["price"] for b in p["bids"]]
-        raw_asks = [a["price"] for a in p["asks"]]
+        def _levels(key):
+            levels = p[key]
+            if not isinstance(levels, list):
+                raise TypeError("pricing book is not a list")
+            out = []
+            for i in range(list.__len__(levels)):
+                level = _exact_dict(list.__getitem__(levels, i))
+                if level is None or _respelled_keys(
+                        level, {"price"}):
+                    raise TypeError("respelled pricing level")
+                out.append(level["price"])
+            return out
+        raw_bids = _levels("bids")
+        raw_asks = _levels("asks")
         if not raw_bids or not raw_asks:
             raise TypeError("empty pricing book")
         def _px(v):
@@ -797,7 +901,10 @@ def fetch_pricing_mid(instrument: str = INSTRUMENT,
     # Locked bid==ask is zero friction served live (MT5/
     # webterminal parity); huge/wide quotes are corrupt.
     if not (math.isfinite(bid) and math.isfinite(ask)
-            and 0 < bid < ask <= _MAX_PRICE
+            and _MIN_PRICE <= bid < ask <= _MAX_PRICE
+            # Epsilon above locked is locked (feed7b audit):
+            # zero-friction quote passed every spread gate.
+            and ask - bid > 1e-9 * bid
             and ask - bid <= max(0.05 * bid, 1.0)) \
             or not isinstance(stamp, str):
         raise RuntimeError(
@@ -808,8 +915,8 @@ def fetch_pricing_mid(instrument: str = INSTRUMENT,
     # not a real instant, or ahead of now, is corrupt here.
     _pts = _stamp_or_none(stamp) \
         if _RFC3339_RE.match(stamp.strip()) else None
-    if _pts is None or _pts > pd.Timestamp.now(tz="UTC") \
-            + _FUTURE_SKEW:
+    if _pts is None or _pts < _EPOCH_FLOOR \
+            or _pts > pd.Timestamp.now(tz="UTC") + _FUTURE_SKEW:
         raise RuntimeError(
             f"corrupt pricing stamp: {stamp!r}")
     # bid+(ask-bid)/2: (bid+ask)/2 overflowed to inf at 1e308.
@@ -859,7 +966,7 @@ def sanity_gate(df: pd.DataFrame, ref: pd.DataFrame | None,
     now = pd.Timestamp.now(tz="UTC")
     bad = (
         ohlc.isna().any(axis=1)
-        | (ohlc <= 0).any(axis=1)
+        | (ohlc < _MIN_PRICE).any(axis=1)
         | (ohlc > _MAX_PRICE).any(axis=1)
         | (ohlc["high"] < ohlc["low"])
         | (ohlc["high"] > ohlc["low"] * 1.5 + 1.0)
@@ -1095,10 +1202,17 @@ class OandaFeed:
         return base
 
     def warm_start(self) -> pd.DataFrame:
+        # Read once (feed7b audit): a warm_bars property
+        # flipping 2000->3 between the fetch count and the
+        # thin-warm floor read a 3-bar warm healthy.
+        want = getattr(self.cfg, "warm_bars", 2000)
+        want = want if isinstance(want, int) \
+            and not isinstance(want, bool) \
+            and 1 <= int.__int__(want) <= 5000 else 2000
+        want = int.__int__(want)
         try:
             df = fetch_oanda(_PINNED_INSTRUMENT, self._granularity,
-                             count=getattr(self.cfg,
-                                           "warm_bars", 2000))
+                             count=want)
             df, rej, why = sanity_gate(
                 df, None, self.cfg,
                 granularity=self._granularity)
@@ -1116,10 +1230,6 @@ class OandaFeed:
                 # 2000-bar warm contract read healthy.  Served
                 # degraded, named; only a full warm clears it
                 # (MT5 warm-error shape).
-                want = getattr(self.cfg, "warm_bars", 2000)
-                want = want if isinstance(want, int) \
-                    and not isinstance(want, bool) \
-                    and 1 <= want <= 5000 else 2000
                 floor = min(want, max(20, want // 2))
                 if len(df) < floor:
                     self._warm_error = (
@@ -1260,7 +1370,9 @@ class OandaFeed:
             return {"ok": False,
                     "reason": f"no successful poll for {idle:.0f} min "
                               f"(last error: {self._last_error})"}
-        if self._gate_note and self._gate_rejections:
+        if self._gate_note:
+            # Note alone (feed7b audit): zeroing the stored
+            # rejection count cleared gate health.
             return {"ok": False,
                     "reason": f"sanity gate: {self._gate_note}"}
         if self._xcheck_note:
@@ -1524,6 +1636,7 @@ class MultiOandaFeed:
         except TypeError:
             _grans = ()
         self.cfg.granularities = _grans or STACK_TFS
+        self._tfs = tuple(self.cfg.granularities)
         for tf in self.cfg.granularities:
             self.feeds[tf] = OandaFeed(OandaFeedConfig(
                 instrument=_PINNED_INSTRUMENT, granularity=tf,
@@ -1538,15 +1651,31 @@ class MultiOandaFeed:
                 max_rejections_per_batch=self.cfg.max_rejections_per_batch,
                 cross_check=(tf == "H1")))
 
+    def _roster_ok(self) -> bool:
+        # Stored-vs-claimed (feed7b audit): the feeds roster
+        # swapped for a fake ok feed read healthy whole.
+        feeds = getattr(self, "feeds", None)
+        tfs = getattr(self, "_tfs", None)
+        if not isinstance(feeds, dict) or not tfs:
+            return False
+        stored = dict(dict.items(feeds))
+        return set(stored) == set(tfs) and all(
+            isinstance(stored[tf], OandaFeed)
+            and getattr(stored[tf], "_granularity", None) == tf
+            for tf in tfs)
+
     # ------------------------------------------------------------ iface
     @property
     def poll_interval(self) -> float:
-        h1 = self.feeds.get("H1")
+        h1 = self.feeds.get("H1") if self._roster_ok() else None
         return h1.poll_interval if h1 is not None \
             else _cfg_num(getattr(self.cfg, "poll_seconds", None),
                           300.0, 0.0, 86400.0)
 
     def warm_start_all(self) -> dict[str, pd.DataFrame]:
+        if not self._roster_ok():
+            return {tf: _empty_bars()
+                    for tf in getattr(self, "_tfs", ())}
         return {tf: feed.warm_start()
                 for tf, feed in self.feeds.items()}
 
@@ -1555,6 +1684,9 @@ class MultiOandaFeed:
         if not isinstance(since_by_tf, dict):
             since_by_tf = {}
         out: dict[str, pd.DataFrame] = {}
+        if not self._roster_ok():
+            return {tf: _empty_bars()
+                    for tf in getattr(self, "_tfs", ())}
         for tf, feed in self.feeds.items():
             since = since_by_tf.get(tf)
             if since is None:
@@ -1566,21 +1698,22 @@ class MultiOandaFeed:
         return out
 
     def warm_start(self) -> pd.DataFrame:
-        h1 = self.feeds.get("H1")
+        h1 = self.feeds.get("H1") if self._roster_ok() else None
         if h1 is None:
             _log.warning("MultiOandaFeed has no H1 feed")
             return _empty_bars()
         return h1.warm_start()
 
     def fetch_new(self, since: pd.Timestamp) -> pd.DataFrame:
-        h1 = self.feeds.get("H1")
+        h1 = self.feeds.get("H1") if self._roster_ok() else None
         if h1 is None:
             return _empty_bars()
         return h1.fetch_new(since)
 
     def poll_status(self) -> dict:
-        if not self.feeds:
-            return {"ok": False, "reason": "no TF feeds configured"}
+        if not self._roster_ok():
+            return {"ok": False,
+                    "reason": "TF feed roster unreadable/swapped"}
         for tf, feed in self.feeds.items():
             try:
                 status = feed.poll_status()
