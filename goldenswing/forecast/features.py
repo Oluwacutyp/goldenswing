@@ -157,13 +157,19 @@ def _zone_dist(close, bottom, top) -> float:
 
 def _nearest_dist_atr(state: MarketState, direction: int, which: str,
                       cap: float = 5.0, close_raw=None,
-                      atr_raw=None) -> float:
+                      atr_raw=None, items=None,
+                      state_idx_raw=None) -> float:
     """Distance in ATRs from close to the nearest FVG/OB of the given
     direction (0 when inside it); ``cap`` when none is active."""
-    items = state.active_fvgs if which == "fvg" else state.active_obs
+    if items is None:
+        items = state.active_fvgs if which == "fvg" \
+            else state.active_obs
     if not isinstance(items, (list, tuple)):
         items = []
-    state_idx = _fin(getattr(state, "index", None))
+    else:
+        items = list(items)  # snapshot: flipping list TOCTOU
+    state_idx = _fin(state_idx_raw if state_idx_raw is not None
+                     else getattr(state, "index", None))
     best = np.inf
     for it in items:
         if _dir(getattr(it, "direction", None)) != direction:
@@ -228,6 +234,8 @@ def build_feature_frame(states: list[MarketState],
     # without a spliced-clock gap.
     prev_index = None
     prev_stamp = None
+    captured_fs = []
+    captured_index = []
     for t, s in enumerate(states):
         s_index = getattr(s, "index", None)
         if s_index is not None:
@@ -241,8 +249,10 @@ def build_feature_frame(states: list[MarketState],
                 raise ValueError(
                     "build_feature_frame: states do not align")
             prev_index = int(s_index)
-        fs_index = getattr(getattr(s, "features", None),
-                           "index", None)
+        fs_obj = getattr(s, "features", None)
+        captured_fs.append(fs_obj)
+        captured_index.append(s_index)
+        fs_index = getattr(fs_obj, "index", None)
         if fs_index is not None:
             want = int(s_index) if s_index is not None else t
             if type(fs_index) is not int \
@@ -297,7 +307,9 @@ def build_feature_frame(states: list[MarketState],
     opinions = opinions.copy(deep=True)
     rows: list[dict] = []
     for t, s in enumerate(states):
-        fs = s.features
+        # The FeatureSet/index validated above, not a second
+        # read a flipping property swaps after validation.
+        fs = captured_fs[t]
         # Read close/atr ONCE per row: a flipping property
         # stated gold for the pool check and EURUSD for the
         # session position in the same row (round6).
@@ -310,8 +322,9 @@ def build_feature_frame(states: list[MarketState],
         # ---- reader: structure / trend
         # bias/daily_bias are exactly -1/0/+1 (reader/state);
         # 10**9 passed through as a feature magnitude.
-        r["bias"] = _dir(s.bias) if _fin(s.bias) in (-1.0, 0.0, 1.0) \
-            else 0.0
+        bias_raw = s.bias  # one read: flipping property TOCTOU
+        r["bias"] = _dir(bias_raw) \
+            if _fin(bias_raw) in (-1.0, 0.0, 1.0) else 0.0
         r["trend_ord"] = _ord({"up": 1.0, "down": -1.0}, s.trend, 0.0)
         r["struct_age"] = _age(s.structure_event_age, 150.0)
         ev = s.last_structure_event
@@ -319,7 +332,7 @@ def build_feature_frame(states: list[MarketState],
         r["last_event_choch"] = 1.0 if _is(
             getattr(ev, "kind", None), "CHOCH") else 0.0
         since_v = _fin(s.trend_since)
-        s_idx = getattr(s, "index", None)
+        s_idx = captured_index[t]
         r["trend_age"] = _age(
             None if since_v is None else
             (int(s_idx) if type(s_idx) is int else t) - since_v,
@@ -348,10 +361,11 @@ def build_feature_frame(states: list[MarketState],
         r["bear_disp_age"] = _age(s.bear_disp_age, 50.0)
 
         # ---- reader: ICT level proximity
-        r["fvg_up_dist"] = _nearest_dist_atr(s, 1, "fvg", close_raw=close_raw, atr_raw=atr_raw)
-        r["fvg_dn_dist"] = _nearest_dist_atr(s, -1, "fvg", close_raw=close_raw, atr_raw=atr_raw)
-        r["ob_up_dist"] = _nearest_dist_atr(s, 1, "ob", close_raw=close_raw, atr_raw=atr_raw)
-        r["ob_dn_dist"] = _nearest_dist_atr(s, -1, "ob", close_raw=close_raw, atr_raw=atr_raw)
+        fvgs_raw, obs_raw = s.active_fvgs, s.active_obs
+        r["fvg_up_dist"] = _nearest_dist_atr(s, 1, "fvg", close_raw=close_raw, atr_raw=atr_raw, items=fvgs_raw, state_idx_raw=s_idx)
+        r["fvg_dn_dist"] = _nearest_dist_atr(s, -1, "fvg", close_raw=close_raw, atr_raw=atr_raw, items=fvgs_raw, state_idx_raw=s_idx)
+        r["ob_up_dist"] = _nearest_dist_atr(s, 1, "ob", close_raw=close_raw, atr_raw=atr_raw, items=obs_raw, state_idx_raw=s_idx)
+        r["ob_dn_dist"] = _nearest_dist_atr(s, -1, "ob", close_raw=close_raw, atr_raw=atr_raw, items=obs_raw, state_idx_raw=s_idx)
 
         # ---- reader: premium/discount + regime
         r["eq_position"] = _clip_fin(s.eq_position, -1.0, 2.0)
@@ -375,8 +389,9 @@ def build_feature_frame(states: list[MarketState],
         r["body_ratio"] = _clip_fin(s.body_ratio, -2.0, 2.0)
 
         # ---- reader: higher timeframe + sessions
-        r["daily_bias"] = _dir(s.daily_bias) \
-            if _fin(s.daily_bias) in (-1.0, 0.0, 1.0) else 0.0
+        daily_bias_raw = s.daily_bias
+        r["daily_bias"] = _dir(daily_bias_raw) \
+            if _fin(daily_bias_raw) in (-1.0, 0.0, 1.0) else 0.0
         r["daily_trend_ord"] = _ord({"up": 1.0, "down": -1.0}, s.daily_trend, 0.0)
         for sess in _SESSIONS:
             r[f"sess_{sess}"] = 1.0 if _is(
@@ -401,9 +416,16 @@ def build_feature_frame(states: list[MarketState],
             # Nested feature groups may be None on a corrupt
             # state: absent group = absent features, not a
             # crash that kills the whole frame.
-            def _g(name, _fs=fs):
-                grp = getattr(_fs, name, None)
-                return grp if grp is not None else NS()
+            _groups: dict = {}
+
+            def _g(name, _fs=fs, _cache=_groups):
+                # One read per group per row: a flipping group
+                # property stated phase from one object and
+                # phase_age from another in the same row.
+                if name not in _cache:
+                    grp = getattr(_fs, name, None)
+                    _cache[name] = grp if grp is not None else NS()
+                return _cache[name]
             # ---- phases (AMD) — one-hot + age + event direction
             ph = getattr(_g("phase"), "phase", None)
             for p in _PHASES:

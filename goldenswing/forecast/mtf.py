@@ -303,14 +303,41 @@ def build_mtf_frame(frames: dict, *, as_of=None,
     if as_of is not None:
         for tf, frame in frames.items():
             frame_cutoff(frame, as_of, what=f"{tf} frame")
+    h1_med = None
     if "close" in h1.columns \
             and h1["close"].dtype.kind in "fiu" and len(h1):
-        med = float(np.nanmedian(
+        h1_med = float(np.nanmedian(
             h1["close"].to_numpy(dtype=float)))
-        if not np.isfinite(med) or med < 100.0:
+        if not np.isfinite(h1_med) or h1_med < 100.0:
             # Foreign-scale (EURUSD) frame as gold (round6).
             raise ValueError(
                 "cannot build MTF frame: H1 not gold scale")
+    for tf, frame in frames.items():
+        if frame is None or len(frame) == 0 \
+                or tf not in MTF_TFS:
+            continue
+        # Every TF is the same instrument on its own clock
+        # (round7): a foreign-scale H4 (EURUSD beside gold H1)
+        # minted ratio features for another instrument, and one
+        # hourly frame aliased as H4/D1 faked multi-timeframe
+        # agreement — its bar spacing is not that TF's clock.
+        if h1_med is not None and "close" in frame.columns \
+                and frame["close"].dtype.kind in "fiu":
+            med = float(np.nanmedian(
+                frame["close"].to_numpy(dtype=float)))
+            if not np.isfinite(med) or med <= 0 \
+                    or not 0.5 <= med / h1_med <= 2.0:
+                raise ValueError(
+                    f"cannot build MTF frame: {tf} not gold scale")
+        if len(frame) >= 10:
+            diffs = np.diff(
+                frame.index.sort_values().asi8) / 60e9
+            spacing = float(np.median(diffs))
+            nominal = TF_MINUTES[tf]
+            if not 0.9 * nominal <= spacing <= 1.5 * nominal:
+                raise ValueError(
+                    f"cannot build MTF frame: {tf} bar spacing "
+                    f"{spacing:g}min is not the {tf} clock")
     base = pd.DataFrame(index=h1.sort_index().index)
     blocks = []
     for tf in MTF_TFS:
@@ -617,7 +644,11 @@ def calibrated_probs(fitted: dict, dname: str, Xrows) -> np.ndarray:
     ps = []
     models = (fitted.get("models") or {}).get(dname) \
         if isinstance(fitted.get("models"), dict) else None
+    seen_models: set[int] = set()
     for m in models.values() if isinstance(models, dict) else []:
+        if id(m) in seen_models:
+            continue  # one object aliased N times weights once
+        seen_models.add(id(m))
         if not model_ok(m):
             continue
         try:
@@ -1177,13 +1208,23 @@ def score_last_row(frames: dict, bundle: dict,
         qentry = bundle["ref_quantiles"][quantile_keys[h]]
         ranks[h] = {}
         model_probs[h] = {}
+        horizon_model_ids: set[int] = set()
         for dname in ("up", "dn"):
             # Each predict_proba answers for the ONE scored row, so
             # its [:, 1] column is a 1-element array; extract the
             # scalar through _scalar (float() on the array itself
             # is a hard TypeError on NumPy >= 2 — see _scalar).
             ps = []
+            seen_models = set()
             for m in entry["models"][dname].values():
+                if id(m) in seen_models:
+                    continue  # aliased object weights once
+                seen_models.add(id(m))
+                if id(m) in horizon_model_ids:
+                    # One object cannot be both barrier races.
+                    return None, (f"bundle invalid: horizon {h} "
+                                  "model aliased across directions")
+                horizon_model_ids.add(id(m))
                 try:
                     raw_obj = m.predict_proba(Xv)
                     if _masked(raw_obj):

@@ -31,8 +31,10 @@ import numpy as np
 import pandas as pd
 
 from ._guard import (
+    _numeric_array,
     class_labels,
     count,
+    label01,
     label_array,
     pos_int,
     prob_array,
@@ -119,30 +121,56 @@ def make_folds(n: int, label_known: np.ndarray, horizon: int,
             f"make_folds: initial_train={initial_train} does "
             f"not cover the purge horizon={h} — the "
             "first test block would have no training rows")
+    # Stored mask only (round7): evil-int elements claimed
+    # known over stored unknown, masked cells read hidden
+    # True, and a bare __array__ claim fabricated a mask.
+    # astype(bool) read NaN and 2 as "known" — only a real
+    # bool mask (or exact stored 0/1) is a known-label mask.
+    def _known_from_items(items):
+        out = []
+        for v in items:
+            if isinstance(v, (bool, np.bool_)):
+                out.append(bool(v))
+                continue
+            lab = label01(v)
+            if lab is None:
+                raise ValueError(
+                    "make_folds: label_known must be bool or "
+                    "exact 0/1 — NaN/other values are "
+                    "unknown, not known")
+            out.append(bool(lab))
+        return np.asarray(out, dtype=bool)
+
     snap = stored_list(label_known)
-    known = np.asarray(snap if snap is not None else label_known)
+    if snap is not None:
+        known = _known_from_items(snap)
+    elif isinstance(label_known, np.ma.MaskedArray):
+        raise ValueError(
+            "make_folds: label_known masked cells are "
+            "unknown, not known")
+    elif isinstance(label_known, np.ndarray):
+        direct = np.asarray(label_known)
+        if direct.dtype == bool and direct.ndim == 1:
+            known = direct.copy()
+        elif direct.ndim == 1:
+            known = _known_from_items(
+                list(np.asarray(label_known, dtype=object)))
+        else:
+            raise ValueError(
+                "make_folds: label_known is not a 1-D mask")
+    elif type(label_known) is pd.Series:
+        if label_known.dtype == bool:
+            known = label_known.to_numpy(dtype=bool)
+        else:
+            known = _known_from_items(list(label_known))
+    else:
+        raise ValueError(
+            "make_folds: label_known is not a stored "
+            "bool/0-1 mask")
     if known.shape != (n,):
         raise ValueError(
             f"make_folds: label_known shape {known.shape} does "
             f"not align with n={n}")
-    # astype(bool) read NaN and 2 as "known" — rows whose label
-    # is NOT known then trained/tested as if it were.  Only a
-    # real bool mask (or exact 0/1) is a known-label mask.
-    if known.dtype == bool:
-        pass
-    elif np.issubdtype(known.dtype, np.number) \
-            and not np.issubdtype(known.dtype, np.complexfloating):
-        vals = known.astype(float)
-        if not np.all(np.isfinite(vals)) \
-                or not np.all((vals == 0.0) | (vals == 1.0)):
-            raise ValueError(
-                "make_folds: label_known must be bool or exact "
-                "0/1 — NaN/other values are unknown, not known")
-        known = vals.astype(bool)
-    else:
-        raise ValueError(
-            f"make_folds: label_known dtype {known.dtype} is "
-            "not a bool mask")
     folds: list[Fold] = []
     start = initial_train
     k = 0
@@ -179,9 +207,12 @@ def run_walk_forward(X: pd.DataFrame, labels: pd.DataFrame,
     positionally with ``X``.
     """
     _check_seed(seed)
-    if not isinstance(X, pd.DataFrame) \
-            or not isinstance(labels, pd.DataFrame):
-        raise ValueError(  # noqa: TRY004 - domain validation
+    if type(X) is not pd.DataFrame \
+            or type(labels) is not pd.DataFrame:
+        # Exact frames only (round7): a subclass whose
+        # index/columns flip between the chronology check
+        # and to_numpy trains on a different frame.
+        raise ValueError(
             "run_walk_forward: X/labels must be DataFrames")
     if X.columns.duplicated().any() \
             or labels.columns.duplicated().any():
@@ -269,8 +300,10 @@ def run_walk_forward(X: pd.DataFrame, labels: pd.DataFrame,
                 # refused by the exact-int class guards.
                 model.fit(Xv[tr], ytr.astype(int)
                           if np.isfinite(ytr).all() else ytr)
-                proba = np.asarray(model.predict_proba(Xv[te]),
-                                   dtype=float)
+                # Stored elements only (round7): evil/masked
+                # proba rows are absent, not distributions.
+                proba = _numeric_array(
+                    model.predict_proba(Xv[te]))
                 classes = class_labels(
                     getattr(model, "classes_", [0, 1]))
                 if classes is None or proba.ndim != 2 \

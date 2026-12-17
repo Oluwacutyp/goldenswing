@@ -25,6 +25,15 @@ import pandas as pd
 from ._guard import stored_list, stored_str
 
 
+def _exact_stamp(value) -> bool:
+    """A stamp of an exact honest type (round7): a datetime/
+    Timestamp subclass with a flipping tzinfo is a claim."""
+    import datetime as _dt
+    return stored_str(value) is not None or type(value) in (
+        pd.Timestamp, _dt.datetime, _dt.date, np.datetime64,
+        type(pd.NaT))
+
+
 def check_cutoff(timestamps: Iterable, as_of, *, what: str) -> None:
     """Raise ValueError if any timestamp is after ``as_of``.
 
@@ -49,6 +58,10 @@ def check_cutoff(timestamps: Iterable, as_of, *, what: str) -> None:
             f"look-ahead guard: as_of {as_of!r} is not a "
             f"timestamp for {what} — an epoch number admits "
             "nothing")
+    if not _exact_stamp(as_of):
+        raise ValueError(
+            f"look-ahead guard: as_of {as_of!r} is not a "
+            f"timestamp for {what}")
     plain_as_of = stored_str(as_of)
     try:
         cutoff = pd.Timestamp(
@@ -70,8 +83,22 @@ def check_cutoff(timestamps: Iterable, as_of, *, what: str) -> None:
     # Read once into a snapshot: a flipping iterable that
     # yields past stamps to the guard and future stamps to
     # the caller is checked on exactly what it stated here.
+    if isinstance(timestamps, np.ma.MaskedArray):
+        raise ValueError(  # noqa: TRY004 — guard channel
+            f"look-ahead guard: masked timestamps in {what} "
+            "are absent, not past")
     snap = stored_list(timestamps)
     if snap is None:
+        if hasattr(timestamps, "__array__") and not isinstance(
+                timestamps, np.ndarray) \
+                and type(timestamps).__module__ != "pandas" \
+                and not type(timestamps).__module__.startswith(
+                    "pandas"):
+            # A bare __array__ claim fabricates stamps
+            # nothing stored (round7).
+            raise ValueError(
+                f"look-ahead guard: no timestamps stated "
+                f"for {what}")
         try:
             snap = list(timestamps)
         except TypeError as exc:
@@ -83,8 +110,9 @@ def check_cutoff(timestamps: Iterable, as_of, *, what: str) -> None:
         # read as 1970), not a bar time; NaT is a missing
         # decision input, not a pass. Both refuse.
         if isinstance(ts, (bool, int, float, np.integer,
-                           np.floating, np.bool_)):
-            raise ValueError(  # noqa: TRY004 — guard channel
+                           np.floating, np.bool_)) \
+                or not _exact_stamp(ts):
+            raise ValueError(
                 f"look-ahead guard: timestamp {ts!r} in {what} "
                 "is not a timestamp")
         plain_ts = stored_str(ts)
@@ -119,8 +147,10 @@ def frame_cutoff(frame: pd.DataFrame, as_of, *, what: str) -> None:
         # pass the caller can lean on.
         check_cutoff((), as_of, what=what)
         return
-    if not isinstance(frame, pd.DataFrame):
-        raise ValueError(  # noqa: TRY004 — guard channel
+    if type(frame) is not pd.DataFrame:
+        # Exact frame only (round7): a subclass index
+        # flipping after the guard leaks future bars.
+        raise ValueError(
             f"look-ahead guard: {what} is not a bar frame")
     check_cutoff(frame.index, as_of, what=what)
 
@@ -141,5 +171,22 @@ def states_cutoff(states: Iterable[Any], as_of) -> None:
                 raise ValueError(
                     "look-ahead guard: states is not "
                     "iterable") from exc
-    check_cutoff([getattr(s, "timestamp", None) for s in snap],
+    def _stored_timestamp(state):
+        """The timestamp the state STORES (round7): instance
+        dict, slots member, or namedtuple field.  A property
+        flipping past->future, or a class-level shared
+        stamp, is a claim — absent, and the guard refuses."""
+        inst = getattr(state, "__dict__", None)
+        if isinstance(inst, dict) and "timestamp" in inst:
+            return inst["timestamp"]
+        for klass in type(state).__mro__:
+            if "timestamp" in klass.__dict__:
+                attr = klass.__dict__["timestamp"]
+                if type(attr).__name__ in (
+                        "member_descriptor", "_tuplegetter"):
+                    return getattr(state, "timestamp", None)
+                return None
+        return None
+
+    check_cutoff([_stored_timestamp(s) for s in snap],
                  as_of, what="MarketState")

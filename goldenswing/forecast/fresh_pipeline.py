@@ -175,6 +175,33 @@ def _clean_regimes(regimes, index) -> pd.DataFrame:
 
 # ------------------------------------------------------------ blocks
 
+def _block_coverage_ok(times, blk) -> bool:
+    """One block is BLOCK_BARS H1 rows of one tape: span at
+    most a fortnight (sparse tape, intel6c) AND at least
+    half an hour per row (a dense minute tape graded as a
+    week, intel7c), with no intra-block hole beyond a
+    weekend+holiday (~4 days)."""
+    if len(blk) < 2:
+        return False
+    stamps = times[blk]
+    span = stamps[-1] - stamps[0]
+    if span > pd.Timedelta(days=14) \
+            or span < pd.Timedelta(minutes=30 * (len(blk) - 1)):
+        return False
+    return bool((stamps[1:] - stamps[:-1]).max()
+                <= pd.Timedelta(days=4))
+
+
+def _respelled_dupes(columns) -> bool:
+    seen = set()
+    for col in columns:
+        key = "".join(c for c in col if c.isalnum()).casefold()
+        if key in seen:
+            return True
+        seen.add(key)
+    return False
+
+
 def plan_blocks(times, known, fresh_start=FRESH_START,
                 block_bars=BLOCK_BARS) -> list[np.ndarray]:
     """Complete blocks of fresh labelled row positions, in
@@ -258,8 +285,7 @@ def plan_blocks(times, known, fresh_start=FRESH_START,
                 blk for blk in (
                     run[j * block_bars:(j + 1) * block_bars]
                     for j in range(len(run) // block_bars))
-                if times[blk[-1]] - times[blk[0]]
-                <= pd.Timedelta(days=14))
+                if _block_coverage_ok(times, blk))
             run_start = i
     return blocks
 
@@ -329,7 +355,7 @@ def _entry_possible(entry, graded: int) -> bool:
     if any(v is None for v in counts.values()):
         return False
     if counts["n_scored"] > graded \
-            or counts["n_scored"] + counts["abstained"] > graded \
+            or counts["n_scored"] + counts["abstained"] != graded \
             or counts["fired"] > counts["n_scored"] \
             or counts["fit_failures"] > counts["abstained"]:
         return False
@@ -453,6 +479,12 @@ def fresh_gate_live(state) -> bool:
             return False
         n_scored = _exact_count(entry.get("n_scored"))
         fired = _exact_count(entry.get("fired"))
+        if "fired_up" in entry or "fired_dn" in entry:
+            fu = _exact_count(entry.get("fired_up"))
+            fd = _exact_count(entry.get("fired_dn"))
+            if fu is None or fd is None or fired is None \
+                    or fu + fd != fired:
+                return False
         # Gate minima: calibration n>=60, stability 3x20.
         if n_scored is None or n_scored < 60 \
                 or n_scored > graded or fired is None:
@@ -721,6 +753,7 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
     if type(X) is not pd.DataFrame or len(X.columns) == 0 \
             or any(type(c) is not str for c in X.columns) \
             or X.columns.duplicated().any() \
+            or _respelled_dupes(X.columns) \
             or any(X[c].dtype.kind not in "fiu" for c in X.columns) \
             or not isinstance(X.index, pd.DatetimeIndex) \
             or X.index.hasnans or X.index.duplicated().any() \
@@ -753,7 +786,11 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
             "evaluate_fresh: labels do not align with X")
     # Up/down labels are mutually exclusive: a row claiming
     # both outcomes is corrupt, not known.
-    known = np.isfinite(yu) & np.isfinite(yd) & (yu + yd <= 1)
+    # A label exists only when its full forward window is in
+    # the data: claimed outcomes for the last HORIZON rows
+    # grade future bars that never happened (intel7c).
+    known = np.isfinite(yu) & np.isfinite(yd) & (yu + yd <= 1) \
+        & (np.arange(len(X)) + HORIZON < len(X))
     blocks = plan_blocks(times, known, fresh_start, block_bars)
     # No regimes supplied = regimes UNKNOWN (trend 0 / vol -1),
     # never fabricated trend=up/vol=calm for every row: the
@@ -1004,6 +1041,11 @@ def evaluate_frames(frames: dict, now=None) -> dict:
                 "evaluate_frames: now is not a timestamp")
         if cap.tzinfo is None:
             cap = cap.tz_localize("UTC")
+        if cap > pd.Timestamp.now(tz="UTC") + pd.Timedelta(days=1):
+            # A future decision clock uncaps future bars and
+            # grades outcomes that have not happened.
+            raise ValueError(
+                "evaluate_frames: now is in the future")
         capped = {}
         for tf, frame in frames.items():
             minutes = TF_MINUTES.get(tf)
@@ -1074,6 +1116,8 @@ def fresh_block_count(h1_index, now=None) -> int:
             return 0
         if cap.tzinfo is None:
             cap = cap.tz_localize("UTC")
+        cap = min(cap, pd.Timestamp.now(tz="UTC")
+                  + pd.Timedelta(days=1))
         times = times[times <= cap]
     fresh_times = times[times >= FRESH_START]
     # Same coverage rule as plan_blocks: sparse rows are
@@ -1090,8 +1134,9 @@ def fresh_block_count(h1_index, now=None) -> int:
             # not a week of H1 coverage (intel6c).
             total += sum(
                 1 for j in range(len(labelled) // BLOCK_BARS)
-                if labelled[(j + 1) * BLOCK_BARS - 1]
-                - labelled[j * BLOCK_BARS]
-                <= pd.Timedelta(days=14))
+                if _block_coverage_ok(
+                    labelled,
+                    np.arange(j * BLOCK_BARS,
+                              (j + 1) * BLOCK_BARS)))
             run_start = i
     return total

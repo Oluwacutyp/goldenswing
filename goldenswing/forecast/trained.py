@@ -83,6 +83,9 @@ from __future__ import annotations
 
 import datetime
 import math
+import os
+import re
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -588,7 +591,11 @@ def train_trained(frames: dict, out_path: str | Path, *,
             and type(out_path).__module__ == "pathlib")) \
             or type(frames) is not dict:
         raise ValueError("cannot train F2: junk frames/path")
-    check_output_path(out_path)
+    check_output_path(out_path, refuse_parent_symlink=True)
+    if any(a.is_symlink()
+           for a in Path(out_path).absolute().parents):
+        raise ValueError("cannot train F2: output under a "
+                         "symlinked directory")
     if type(seed) is not int or seed < 0:
         raise ValueError("seed is not a non-negative int")
     frames = _slice_frames(frames, through)
@@ -642,7 +649,8 @@ def train_trained(frames: dict, out_path: str | Path, *,
     if not valid:
         raise ValueError(f"trained artifact invalid: {reason}")
     out_path = Path(out_path)
-    atomic_write(out_path, lambda tmp: joblib.dump(artifact, tmp))
+    atomic_write(out_path, lambda tmp: joblib.dump(artifact, tmp),
+                 refuse_parent_symlink=True)
     uncalibrated = {
         h: (entry.get("calibration") or {}).get("reason")
         for h, entry in horizons.items()
@@ -668,22 +676,46 @@ def _validate_artifact(artifact) -> tuple[bool, str]:
         return False, "artifact is not a dict"
     if type(artifact.get("version")) is not str \
             or artifact.get("version") != ARTIFACT_VERSION:
-        return False, (f"artifact version "
-                       f"{artifact.get('version')!r} != "
-                       f"{ARTIFACT_VERSION!r}")
+        # Never echo the claimed value: a token planted in
+        # the version slot journaled through the reason.
+        return False, "artifact version mismatch"
     if type(artifact.get("feature_set")) is not str \
             or artifact.get("feature_set") != FEATURE_SET:
         # Pre-mtf-v3 artifacts trained on open-stamp-leaked
         # features; scoring them on aligned features is the
         # train/serve skew in reverse. Refuse -> retrain.
-        return False, (f"artifact feature_set "
-                       f"{artifact.get('feature_set')!r} != "
-                       f"{FEATURE_SET!r}")
+        return False, "artifact feature_set mismatch"
     feats = artifact.get("features")
     if type(feats) is not list or not feats \
-            or not all(type(f) is str and f for f in feats) \
-            or len(set(feats)) != len(feats):
+            or not all(type(f) is str and f and len(f) <= 128
+                       and f.isprintable() for f in feats) \
+            or len(set(feats)) != len(feats) \
+            or len({"".join(c for c in f if c.isalnum())
+                    .casefold() for f in feats}) != len(feats):
         return False, "artifact has no clean feature list"
+    # Train window provenance is journaled verbatim: a
+    # secret/injection there is not provenance (intel7c).
+    if "train_start" in artifact:
+        start = artifact.get("train_start")
+        try:
+            stamp = pd.Timestamp(start) \
+                if type(start) is str and len(start) <= 64 \
+                else None
+        except Exception:  # noqa: BLE001
+            stamp = None
+        if stamp is None or pd.isna(stamp):
+            return False, "artifact train_start junk"
+    if "train_rows" in artifact and (
+            _exact_count(artifact.get("train_rows")) is None
+            or not artifact.get("train_rows")):
+        return False, "artifact train_rows junk"
+    skipped = artifact.get("skipped_horizons")
+    if skipped is not None and (
+            type(skipped) is not list
+            or any(type(h) is not int or h not in HORIZONS
+                   for h in skipped)
+            or len(set(skipped)) != len(skipped)):
+        return False, "artifact skipped_horizons junk"
     if type(artifact.get("symbol")) is not str \
             or artifact.get("symbol") != "XAUUSD":
         return False, "artifact symbol is not XAUUSD"
@@ -696,7 +728,7 @@ def _validate_artifact(artifact) -> tuple[bool, str]:
                  int(h) if type(h) is str and h.isdigit()
                  and str(int(h)) == h else None)
         if h_int not in HORIZONS or h_int in seen_h:
-            return False, f"artifact horizon key {h!r} is junk"
+            return False, "artifact horizon key is junk"
         seen_h.add(h_int)
         if type(entry) is not dict \
                 or not model_ok(entry.get("dir_model")):
@@ -725,15 +757,49 @@ def _validate_artifact(artifact) -> tuple[bool, str]:
                 return False, f"artifact horizon {h} {slot} junk"
         deadband = entry.get("deadband_pct")
         if deadband is not None and (_f(deadband) is None
-                                     or _f(deadband) < 0):
+                                     or not 0 <= _f(deadband)
+                                     <= 100.0):
             return False, f"artifact horizon {h} deadband junk"
+        if entry.get("n_train") is not None \
+                and entry.get("oof_n") is not None \
+                and _exact_count(entry.get("oof_n")) is not None \
+                and _exact_count(entry.get("n_train")) is not None \
+                and _exact_count(entry.get("oof_n")) \
+                > _exact_count(entry.get("n_train")):
+            return False, f"artifact horizon {h} oof_n junk"
+        cal = entry.get("calibration")
+        if cal is not None:
+            if type(cal) is not dict \
+                    or cal.get("status") not in (
+                        "calibrated", "uncalibrated"):
+                return False, f"artifact horizon {h} cal junk"
+            reason = cal.get("reason")
+            # The reason renders into fields/journal: only
+            # the trainer's own sentence shapes are provenance.
+            if cal.get("status") == "calibrated":
+                if reason is not None:
+                    return False, \
+                        f"artifact horizon {h} cal junk"
+            elif type(reason) is not str or not re.fullmatch(
+                    r"(only \d+ out-of-fold pairs \(< \d+\) on "
+                    r"a \d+-row window: horizon \d+ needs a "
+                    r"longer training window for its \d+-bar "
+                    r"purge|\d+ out-of-fold pairs but no "
+                    r"isotonic fit for class [a-z,]+ \(single "
+                    r"realized class in the out-of-fold "
+                    r"rows\))", reason):
+                return False, f"artifact horizon {h} cal junk"
         for slot in ("n_train", "oof_n"):
             v = entry.get(slot)
             if v is not None and _exact_count(v) is None:
                 return False, f"artifact horizon {h} {slot} junk"
         rates = entry.get("base_rates")
         if rates is not None and (type(rates) is not dict
-                or any(_exact_unit(rates.get(c)) is None for c in CLASSES)):
+                or set(rates) != set(CLASSES)
+                or any(_exact_unit(rates.get(c)) is None
+                       for c in CLASSES)
+                or abs(sum(_exact_unit(rates[c])
+                           for c in CLASSES) - 1.0) > 0.01):
             return False, f"artifact horizon {h} base_rates junk"
     stamp_reason = stamps_sane(artifact.get("trained_through"),
                                artifact.get("trained_at"))
@@ -1169,6 +1235,7 @@ def stated_probabilities(outlook: dict | None) -> dict:
     empirical source is F1's calibrated band frequencies.  A
     horizon that stated nothing registers nothing."""
     out: dict[str, Any] = {}
+    seen_h: set[int] = set()
     if type(outlook) is not dict:
         return out
     horizons = outlook.get("horizons")
@@ -1205,6 +1272,13 @@ def stated_probabilities(outlook: dict | None) -> dict:
             and str(int(key)) == key else None)
         deadband = _f(entry.get("deadband_pct")) \
             if entry is not None else None
+        if horizon in HORIZONS and horizon in seen_h:
+            # Two claims on one horizon (24 and "24") are
+            # ambiguous evidence: register neither (intel7c).
+            out.pop(str(horizon), None)
+            continue
+        if horizon in HORIZONS:
+            seen_h.add(horizon)
         if entry is not None and horizon in HORIZONS \
                 and deadband is not None and deadband >= 0 \
                 and all(_exact_unit(entry[c]) is not None
@@ -1249,7 +1323,8 @@ def render_prob_book_lines(book_view: dict,
         # string (token/injection) never renders verbatim.
         if type(state) is not str or not (
                 state in ("graduated", "shadow", "no artifact")
-                or state.startswith("shadow — held by battery")):
+                or state == "shadow — held by battery "
+                "(outside_band, firm)"):
             state = "unknown" if state else ""
         if state and (state != "no artifact"
                       or trained.get("n") or empirical.get("n")):
@@ -1291,56 +1366,71 @@ class TrainedOutlook:
             and type(path).__module__ == "pathlib") \
             else Path("__no_trained_artifact__")
         self._artifact: dict | None = None
-        self._mtime: float | None = None
+        self._mtime: tuple | None = None
         self._note = "not loaded"
 
     def artifact(self) -> tuple[dict | None, str]:
-        # A symlinked/hardlinked checkpoint is a traversal to
-        # a pickle somebody else planted (intel6c): the
-        # artifact the trainer wrote is a plain regular file.
-        try:
-            st = self.path.lstat()
-        except OSError:
-            st = None
-        if st is not None and (self.path.is_symlink()
-                               or st.st_nlink > 1):
+        # A symlinked/hardlinked checkpoint (or one under a
+        # symlinked directory) is a traversal to a pickle
+        # somebody else planted (intel6c/7c): open the file
+        # itself O_NOFOLLOW and load from that descriptor,
+        # so a path swapped between check and load (TOCTOU)
+        # cannot redirect the unpickle. Cache key is the
+        # opened file's identity, not mtime alone: a
+        # same-mtime replacement is a different artifact.
+        if any(a.is_symlink()
+               for a in self.path.absolute().parents):
             self._artifact, self._mtime = None, None
             self._note = "trained artifact is a link — refused"
             return None, self._note
-        if not self.path.is_file():
+        if self.path.is_symlink():
             self._artifact, self._mtime = None, None
-            self._note = f"no trained artifact at {self.path}"
+            self._note = "trained artifact is a link — refused"
             return None, self._note
         try:
-            import joblib
-        except ImportError:
-            # Missing optional dependency, not a broken artifact:
-            # F2 reports unavailable and F1 keeps answering.
+            fd = os.open(self.path,
+                         os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_NONBLOCK", 0))
+        except OSError:
             self._artifact, self._mtime = None, None
-            self._note = ("trained artifact exists but joblib is not "
-                          "installed on this host — trained outlook "
-                          "unavailable")
+            self._note = "no trained artifact"
             return None, self._note
         try:
-            mtime = self.path.stat().st_mtime
-        except OSError as exc:
-            self._artifact, self._mtime = None, None
-            self._note = f"artifact unreadable: {exc}"
-            return None, self._note
-        if self._artifact is not None and self._mtime == mtime:
-            return self._artifact, "artifact cached"
-        try:
-            artifact = joblib.load(self.path)
-        except Exception as exc:  # noqa: BLE001
-            self._artifact, self._mtime = None, None
-            self._note = f"artifact unloadable: {exc}"
-            return None, self._note
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+                self._artifact, self._mtime = None, None
+                self._note = ("trained artifact is a link "
+                              "— refused")
+                return None, self._note
+            key = (st.st_ino, st.st_size, st.st_mtime_ns)
+            if self._artifact is not None \
+                    and self._mtime == key:
+                return self._artifact, "artifact cached"
+            try:
+                import joblib
+            except ImportError:
+                self._artifact, self._mtime = None, None
+                self._note = ("trained artifact exists but "
+                              "joblib is not installed on this "
+                              "host — trained outlook "
+                              "unavailable")
+                return None, self._note
+            try:
+                with os.fdopen(os.dup(fd), "rb") as fh:
+                    artifact = joblib.load(fh)
+            except Exception as exc:  # noqa: BLE001
+                self._artifact, self._mtime = None, None
+                self._note = ("artifact unloadable: "
+                              f"{type(exc).__name__}")
+                return None, self._note
+        finally:
+            os.close(fd)
         valid, reason = _validate_artifact(artifact)
         if not valid:
             self._artifact, self._mtime = None, None
             self._note = f"artifact invalid: {reason}"
             return None, self._note
-        self._artifact, self._mtime = artifact, mtime
+        self._artifact, self._mtime = artifact, key
         self._note = "artifact loaded"
         return artifact, self._note
 
@@ -1569,8 +1659,9 @@ class TrainedOutlook:
                     f"isotonic-calibrated on "
                     f"{_exact_count(entry.get('oof_n')) or 0} out-of-fold "
                     f"rows; live book n={live_n}")
-                if tview.get("ece") is not None:
-                    basis += f", ECE {tview['ece']}"
+                ece_v = _exact_unit(tview.get("ece"))
+                if ece_v is not None:
+                    basis += f", ECE {ece_v}"
                 # Stated n is the calibration evidence behind
                 # the probabilities (out-of-fold rows the
                 # isotonic fit saw), not the live book count —

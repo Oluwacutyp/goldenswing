@@ -383,6 +383,11 @@ def forecast_block(*, ranks: Any, direction: int,
     word = "up" if direction == 1 else "dn"
     opp = "dn" if direction == 1 else "up"
     block["direction"] = word
+    # Snapshot trust BEFORE reading ranks: a ranks object
+    # that mutates the gate/book mid-read (TOCTOU, intel7c)
+    # must not mint a vote from state that was revoked or
+    # forged during the read.
+    trust_snapshot = trust_for(book_view, horizon, word)
     try:
         dir_rank = _rank(ranks.rank(horizon, word))
         opp_rank = _rank(ranks.rank(horizon, opp))
@@ -410,7 +415,12 @@ def forecast_block(*, ranks: Any, direction: int,
                 and opp_rank - dir_rank >= STANCE_MIN_LEAD:
             stance = "contradictory"
     block["stance"] = stance
-    block["trust"] = trust_for(book_view, horizon, word)
+    if not _fresh_gate_live(fresh_gate):
+        block["fresh_gate"] = "blocked"
+        block["fresh_gate_variant"] = None
+    block["trust"] = trust_snapshot \
+        if trust_for(book_view, horizon, word) \
+        == trust_snapshot else "unproven"
     if stance in ("supporting", "contradictory") \
             and block["bar_time"] is not None \
             and fresh is True \

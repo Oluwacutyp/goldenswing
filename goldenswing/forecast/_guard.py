@@ -77,12 +77,19 @@ def class_labels(classes) -> list[int] | None:
     or None when any entry is not a class label.  Callers
     index columns by the NORMALIZED list — ``list.index(1)``
     on the raw list runs each entry's ``__eq__`` hook."""
+    # Stored containers only (round7): a flipping iterable /
+    # __array__ claim / masked array stated classes nothing
+    # stored.  sklearn's classes_ is an ndarray; plain
+    # list/tuple are the journaled shapes.
+    if isinstance(classes, np.ma.MaskedArray):
+        return None
     snap = stored_list(classes)
-    if snap is None:
-        try:
-            snap = list(classes)
-        except TypeError:
+    if snap is None and isinstance(classes, np.ndarray):
+        if classes.ndim != 1:
             return None
+        snap = list(np.asarray(classes, dtype=object))
+    if snap is None:
+        return None
     out = [class_label(c) for c in snap]
     if any(c is None for c in out):
         return None
@@ -112,7 +119,20 @@ def stored_dict(value: Any) -> dict | None:
     out: dict = {}
     for key, item in dict.items(value):
         plain = stored_str(key)
-        norm = plain if plain is not None else key
+        if plain is not None:
+            norm = plain
+        elif isinstance(key, bool):
+            norm = key
+        elif isinstance(key, int):
+            # An int-subclass key storing 1 beside plain 1 is
+            # one key stated twice (round7).
+            norm = int.__int__(key)
+        elif isinstance(key, float):
+            norm = float.__float__(key)
+        elif isinstance(key, np.integer):
+            norm = int(np.asarray(key).item())
+        else:
+            norm = key
         if norm in out:
             return None
         out[norm] = item
@@ -133,6 +153,29 @@ def stored_list(value: Any) -> list | None:
     return None
 
 
+def metric_norm(key) -> str | None:
+    """A key's metric identity with every respelling stripped
+    (round7): NFKC, casefold, then alphanumerics only — tab/
+    dot/trailing-space/double-underscore/variation-selector/
+    soft-hyphen/camelCase/bytes/tuple spellings of ``auc_up``
+    all normalize to ``aucup``.  Round6's normalization
+    (Cf-strip, hyphen/space to underscore) let those siblings
+    sit beside the stated measurement, never read."""
+    import unicodedata as _ud
+    if isinstance(key, (bytes, bytearray)):
+        key = bytes(key).decode("utf-8", errors="replace")
+    elif isinstance(key, tuple):
+        parts = [stored_str(p) for p in key]
+        if any(p is None for p in parts):
+            return None
+        key = "".join(parts)
+    plain = stored_str(key)
+    if plain is None:
+        return None
+    norm = _ud.normalize("NFKC", plain).casefold()
+    return "".join(ch for ch in norm if ch.isalnum())
+
+
 def fin(value: Any) -> float | None:
     """Finite float or None. Bool/str/None/non-finite = absent.
 
@@ -149,6 +192,11 @@ def fin(value: Any) -> float | None:
         if value.ndim > 0 or value.dtype.kind not in "fiu":
             # 0-d bool/string/complex array: float() coerced
             # np.array(True)->1.0 and np.array("0.9")->0.9.
+            return None
+        if isinstance(value, np.ma.MaskedArray) \
+                and np.ma.getmaskarray(value).any():
+            # Masked is absent (round7): the hidden stored
+            # value under the mask is not a measurement.
             return None
         out = float(np.asarray(value).item())
     elif isinstance(value, float):
@@ -215,27 +263,7 @@ def label01(value: Any) -> int | None:
     return int(v)
 
 
-def _numeric_array(values) -> np.ndarray:
-    """Float array, corrupt elements absent (NaN). Bool/str/
-    bytes elements are not measurements — np.asarray(dtype=
-    float) coerced True->1.0 and "0.9"->0.9, fabricating
-    probabilities and labels the scalar guard refuses.
-    Scalars/None/overflow are absent (empty), never a crash."""
-    if values is None or isinstance(
-            values, (str, bytes, bytearray, dict)):
-        return np.full(0, np.nan)
-    snap = stored_list(values)
-    if snap is not None:
-        values = snap
-    try:
-        direct = np.asarray(values)
-        if direct.dtype.kind in "fiu" and direct.ndim > 0:
-            return direct.astype(float)
-        raw = np.asarray(values, dtype=object)
-    except (TypeError, ValueError):
-        return np.full(0, np.nan)
-    if raw.ndim == 0:
-        return np.full(0, np.nan)
+def _object_floats(raw: np.ndarray) -> np.ndarray:
     flat = raw.ravel()
     out = np.full(flat.shape, np.nan)
     for i, v in enumerate(flat):
@@ -243,6 +271,106 @@ def _numeric_array(values) -> np.ndarray:
         if fv is not None:
             out[i] = fv
     return out.reshape(raw.shape)
+
+
+def _list_shape(snap: list):
+    """(shape, flat stored items) for a rectangular nested
+    list/tuple, else None.  Ragged nesting is absent."""
+    if not snap:
+        return (0,), []
+    if all(isinstance(v, (list, tuple)) for v in snap):
+        parts = []
+        for v in snap:
+            inner = _list_shape(stored_list(v))
+            if inner is None:
+                return None
+            parts.append(inner)
+        if len({shape for shape, _flat in parts}) != 1:
+            return None
+        flat = [item for _shape, items in parts
+                for item in items]
+        return (len(snap),) + parts[0][0], flat
+    if any(isinstance(v, (list, tuple)) for v in snap):
+        return None
+    return (len(snap),), list(snap)
+
+
+def _numeric_array(values) -> np.ndarray:
+    """Float array, corrupt elements absent (NaN). Bool/str/
+    bytes elements are not measurements — np.asarray(dtype=
+    float) coerced True->1.0 and "0.9"->0.9, fabricating
+    probabilities and labels the scalar guard refuses.
+    Scalars/None/overflow are absent (empty), never a crash.
+
+    Stored elements only (round7): ``np.asarray`` on a plain
+    list of float/int subclasses calls their lying
+    ``__float__``/``__int__`` (stored 0.10 claimed 0.99
+    inside an honest list), a masked array's hidden values
+    read as measurements, and a bare ``__array__`` claim
+    fabricated a probability vector nothing stored.  Lists
+    read elementwise through :func:`fin`; masked cells are
+    NaN; claim/flipping iterables are absent.  Exact pandas
+    Series/Index (the producers' shape) read their stored
+    buffer; subclasses do not."""
+    if values is None or isinstance(
+            values, (str, bytes, bytearray, dict)):
+        return np.full(0, np.nan)
+    if isinstance(values, np.ma.MaskedArray):
+        if values.ndim == 0:
+            return np.full(0, np.nan)
+        mask = np.ma.getmaskarray(values)
+        data = np.asarray(values.data)
+        if data.dtype.kind in "fiu":
+            out = data.astype(float)
+        else:
+            out = _object_floats(
+                np.asarray(values.data, dtype=object))
+        out = out.copy()
+        out[mask] = np.nan
+        return out
+    if isinstance(values, np.ndarray):
+        # asarray strips an ndarray subclass to its stored
+        # buffer; object elements still read through fin.
+        direct = np.asarray(values)
+        if direct.ndim == 0:
+            return np.full(0, np.nan)
+        if direct.dtype.kind in "fiu":
+            return direct.astype(float)
+        return _object_floats(
+            np.asarray(values, dtype=object))
+    snap = stored_list(values)
+    if snap is not None:
+        shaped = _list_shape(snap)
+        if shaped is None:
+            return np.full(0, np.nan)
+        shape, flat = shaped
+        out = np.full(len(flat), np.nan)
+        for i, v in enumerate(flat):
+            fv = fin(v)
+            if fv is not None:
+                out[i] = fv
+        return out.reshape(shape)
+    cls = type(values)
+    if cls.__module__.startswith("pandas") and cls.__name__ \
+            in ("Series", "Index", "RangeIndex",
+                "DatetimeIndex", "Float64Index", "Int64Index"):
+        try:
+            raw = values.to_numpy()
+        except Exception:  # noqa: BLE001 — absent
+            return np.full(0, np.nan)
+        if isinstance(raw, np.ndarray) and raw.ndim > 0:
+            if raw.dtype.kind in "fiu":
+                return raw.astype(float)
+            return _object_floats(
+                np.asarray(raw, dtype=object))
+        return np.full(0, np.nan)
+    if isinstance(values, range):
+        return np.asarray(list(values), dtype=float)
+    from array import array as _array_type
+    if isinstance(values, _array_type) \
+            and values.typecode in "fdilqILQ":
+        return np.asarray(values, dtype=float)
+    return np.full(0, np.nan)
 
 
 def prob_array(values) -> np.ndarray:
@@ -295,6 +423,13 @@ def frame_arrays(df, cols=("open", "high", "low", "close")):
     absent data, not a crash in the order-adjacent path."""
     if df is None:
         return None, None
+    # Exact frame only (round7): a DataFrame subclass whose
+    # columns/index/to_numpy properties flip between the
+    # checks below and the reads is a claim, not a frame.
+    cls = type(df)
+    if not (cls.__module__.startswith("pandas")
+            and cls.__name__ == "DataFrame"):
+        return None, None
     try:
         if df.columns.duplicated().any():
             return None, None
@@ -325,11 +460,34 @@ def frame_arrays(df, cols=("open", "high", "low", "close")):
     return arrays, mask
 
 
+def descriptor_claim(obj, name: str) -> bool:
+    """True when ``name`` is supplied by a property/custom
+    descriptor on the type rather than stored state or a
+    plain method (round7 TOCTOU): a flipping property
+    stated a callable/classes_/timestamp to the guard and
+    a different one to the caller.  Stored instance state
+    and plain functions are the honest shapes."""
+    inst = getattr(obj, "__dict__", None)
+    if isinstance(inst, dict) and name in inst:
+        return False
+    import types as _types
+    for klass in type(obj).__mro__:
+        if name in klass.__dict__:
+            attr = klass.__dict__[name]
+            return not isinstance(attr, (
+                _types.FunctionType,
+                _types.BuiltinFunctionType,
+                classmethod, staticmethod))
+    return False
+
+
 def model_ok(obj, method: str = "predict_proba") -> bool:
     """A fitted model carries a callable prediction method; a
     junk string/dict in a bundle's model slot is not a model —
     validation that only checks truthiness waves it through to
     a crash (or a silent no-score) at scoring time."""
+    if descriptor_claim(obj, method):
+        return False
     return callable(getattr(obj, method, None))
 
 
@@ -351,6 +509,12 @@ def stamps_sane(trained_through, trained_at) -> str | None:
                               np.integer, np.floating)):
             return f"{key} is not a timestamp"
         plain = stored_str(value)
+        if plain is None and type(value) not in (
+                _dt.datetime, _dt.date, _pd.Timestamp,
+                np.datetime64):
+            # A datetime/Timestamp subclass with a flipping
+            # tzinfo is a claim, not a stamp (round7).
+            return f"{key} is not a timestamp"
         try:
             stamp = _pd.Timestamp(
                 plain if plain is not None else value)
@@ -385,11 +549,13 @@ def proba_ok(proba, classes, expected_classes=(0, 1)) -> bool:
             or len(cls) != len(expected_classes) \
             or set(cls) != set(expected_classes):
         return False
-    arr = np.asarray(proba)
-    if arr.dtype.kind not in "fiu" or arr.ndim != 2 \
-            or arr.shape[1] != len(cls) or arr.shape[0] == 0:
+    # Stored elements only (round7): evil-element rows,
+    # masked rows and __array__ claims read through the
+    # numeric seam, where they are absent, not distributions.
+    vals = _numeric_array(proba)
+    if vals.ndim != 2 \
+            or vals.shape[1] != len(cls) or vals.shape[0] == 0:
         return False
-    vals = arr.astype(float)
     return bool(np.isfinite(vals).all()
                 and (vals >= 0.0).all() and (vals <= 1.0).all()
                 and np.allclose(vals.sum(axis=1), 1.0,
@@ -401,7 +567,8 @@ def check_output_path(path, *, refuse_parent_symlink=False):
     a symlink (final component), a directory, or a non-regular
     file (FIFO/device — opening one blocks or writes to a
     device). Returns the Path; raises ValueError."""
-    out = Path(path)
+    plain = stored_str(path)
+    out = Path(plain if plain is not None else path)
     if out.is_symlink() or out.is_dir():
         raise ValueError(f"output {out} is a symlink/directory")
     if refuse_parent_symlink and out.parent.is_symlink():

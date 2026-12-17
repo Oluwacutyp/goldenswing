@@ -108,7 +108,8 @@ from typing import Any
 
 from ._guard import count as _count
 from ._guard import fin as _fin2
-from ._guard import label01, pos_int, stored_dict, stored_list, stored_str
+from ._guard import label01, metric_norm, pos_int, stored_dict, stored_list, stored_str
+from ._guard import rank100 as _rank100
 from ._guard import unit as _unit
 from .labels import HORIZONS
 from .outlook import INTERVAL_COVERAGE, TRAINED_METHOD, tag_for
@@ -222,11 +223,29 @@ def read_journal(path: str | Path) -> tuple[list[dict], int]:
         os.close(fd)
     text = b"".join(chunks).decode("utf-8-sig", errors="replace")
 
+    _critical = {
+        "type", "bartime", "generatedat", "close", "horizons",
+        "outlook", "method", "direction", "pointprice",
+        "deadbandpct", "interval", "probabilities", "state",
+        "up", "dn", "neutral", "retpct", "runup", "rundn",
+        "yup", "ydn", "coverage", "low", "high", "n"}
+
     def _no_dupes(pairs):
         out = {}
+        seen_norm = {}
         for key, value in pairs:
             if key in out:
                 raise ValueError(f"duplicate key {key!r}")
+            norm = metric_norm(key)
+            if norm in _critical:
+                if norm in seen_norm \
+                        and seen_norm[norm] != key:
+                    # A respelled duplicate ("type" beside
+                    # "type\u200b") is a second statement of
+                    # a critical field (round7).
+                    raise ValueError(
+                        f"respelled duplicate key {key!r}")
+                seen_norm[norm] = key
             out[key] = value
         return out
 
@@ -336,6 +355,25 @@ def _bar_key(bar: str):
         return ("raw", bar)
 
 
+def _respelled_in(block: dict, known: set) -> bool:
+    """A respelled sibling of a known field in a journal
+    block (round7): "DIRECTION" beside direction, "STATE"
+    beside state — a second statement the scorer never
+    read.  The block is ambiguous evidence."""
+    known_norm = {metric_norm(k) for k in known}
+    return any(
+        not (type(k) is str and k in known)
+        and metric_norm(k) in known_norm
+        for k in block)
+
+
+def _triple_ok(block: dict) -> bool:
+    vals = [_unit(block.get(c))
+            for c in ("up", "dn", "neutral")]
+    return all(v is not None for v in vals) \
+        and abs(sum(vals) - 1.0) <= 0.01
+
+
 def _canonical_horizon(key) -> int | None:
     """Registered horizon under its canonical key only:
     24/"24", never "024"/24.0/999 — alias keys scored one
@@ -382,6 +420,10 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
         if row is None or stored_str(row.get("type")) != "forecast":
             continue
         n_forecast += 1
+        if _respelled_in(row, {
+                "type", "bar_time", "generated_at", "close",
+                "horizons", "outlook"}):
+            continue
         bar = stored_str(row.get("bar_time")) or ""
         key = _bar_key(bar)
         if not bar or key in forecasts:
@@ -395,6 +437,8 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
         if row is None or stored_str(row.get("type")) \
                 != "forecast_reconciliation":
             continue
+        if _respelled_in(row, {"type", "bar_time", "horizons"}):
+            continue
         bar = stored_str(row.get("bar_time")) or ""
         if not bar:
             continue
@@ -403,6 +447,10 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
         for key, outcome in horizons_in.items():
             horizon = _canonical_horizon(key)
             outcome = stored_dict(outcome)
+            if outcome is not None and _respelled_in(
+                    outcome, {"ret_pct", "run_up", "run_dn",
+                              "y_up", "y_dn"}):
+                outcome = None
             if outcome is not None and horizon is not None \
                     and str(horizon) not in slot:
                 slot[str(horizon)] = outcome
@@ -429,6 +477,14 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
                     n_unresolved += 1
                 continue
             seen_horizons.add(horizon)
+            if _respelled_in(ho, {
+                    "method", "direction", "point_price",
+                    "deadband_pct", "interval",
+                    "probabilities", "barriers",
+                    "fav_excursion_usd", "adv_excursion_usd",
+                    "disagreement", "trained_shadow"}):
+                n_unresolved += 1
+                continue
             method = _method_of(ho)
             outcome = outcomes.get(str(horizon)) or {}
             ret = _f(outcome.get("ret_pct"))
@@ -460,6 +516,29 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
                         (gen_ts.tzinfo is None)
                         != (bar_ts.tzinfo is None)) or (
                         gen_ts > bar_ts)
+                    if not late:
+                        # Future/ancient bars and stale
+                        # statements are forged journal rows
+                        # (round7): a 2099 forecast with its
+                        # reconciliation scored as evidence,
+                        # and a statement generated decades
+                        # before its bar is not that bar's
+                        # forecast.  Same sanity window as
+                        # load_state; generated within 31d
+                        # before the bar (producer stamps at
+                        # the bar).
+                        import datetime as _dt
+                        bar_aware = bar_ts if (
+                            bar_ts.tzinfo is not None) else \
+                            bar_ts.tz_localize("UTC")
+                        now = _pd.Timestamp(_dt.datetime.now(
+                            _dt.timezone.utc))
+                        late = bar_aware < _pd.Timestamp(
+                            "2000-01-01", tz="UTC") \
+                            or bar_aware > now + _pd.Timedelta(
+                                days=1) \
+                            or gen_ts < bar_ts - _pd.Timedelta(
+                                days=31)
                 except Exception:  # noqa: BLE001
                     late = True
                 if late:
@@ -467,7 +546,12 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
                     continue
             pair = stored_dict(ranks.get(str(horizon))) \
                 or stored_dict(ranks.get(horizon)) or {}
-            up_r, dn_r = _f(pair.get("up")), _f(pair.get("dn"))
+            if _respelled_in(pair, {"up", "dn"}):
+                pair = {}
+            # Ranks are percentile ranks (round7): 999/-5
+            # stated a dominant side no ranker produced.
+            up_r, dn_r = _rank100(pair.get("up")), \
+                _rank100(pair.get("dn"))
             dom = None
             if up_r is not None and dn_r is not None:
                 dom = "up" if up_r >= dn_r else "dn"
@@ -523,10 +607,16 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
             probs_ok = stored_str(probs.get("state")) \
                 == "calibrated" and (
                 "n" not in probs
-                or (_count(probs.get("n")) or 0) >= REPORT_MIN_N)
+                or (_count(probs.get("n")) or 0)
+                >= REPORT_MIN_N) \
+                and _triple_ok(probs) \
+                and not _respelled_in(probs, {
+                    "state", "n", "up", "dn", "neutral",
+                    "large_up", "large_dn", "deadband_pct"})
             shadow_ok = shadow is not None \
                 and stored_str(shadow.get("state")) == "shadow" \
-                and shadow.get("up") is not None
+                and shadow.get("up") is not None \
+                and _triple_ok(shadow)
             y_up, y_dn = outcome.get("y_up"), outcome.get("y_dn")
             if label01(y_up) == 1 and label01(y_dn) == 1:
                 # The barrier race is mutually exclusive: both
@@ -1303,9 +1393,30 @@ def battery_summary(result: dict[str, Any], *,
         horizons[str(horizon)] = entry
     coverage = stored_dict(result.get("coverage")) or {}
     overall = stored_str(result.get("overall"))
+    gen = stored_str(generated_at)
+    if gen is not None:
+        # A future/ancient summary stamp is a forged clock
+        # (round7), not the battery's generation time.
+        try:
+            import datetime as _dt
+
+            import pandas as _pd
+            stamp = _pd.Timestamp(gen)
+            aware = stamp if stamp.tzinfo is not None \
+                else stamp.tz_localize("UTC")
+            now = _pd.Timestamp(
+                _dt.datetime.now(_dt.timezone.utc))
+            if pd_isna(stamp) or aware < _pd.Timestamp(
+                    "2000-01-01", tz="UTC") \
+                    or aware > now + _pd.Timedelta(days=1):
+                gen = None
+        except Exception:  # noqa: BLE001 — absent stamp
+            gen = None
+    trig = stored_str(trigger)
     return {
-        "generated_at": stored_str(generated_at),
-        "trigger": stored_str(trigger),
+        "generated_at": gen,
+        "trigger": trig if trig is not None
+        and len(trig) <= 64 else None,
         "overall": (overall if overall in (
             "report_ready", "insufficient_data") else None),
         "journal_records": _count(result.get("journal_records")),

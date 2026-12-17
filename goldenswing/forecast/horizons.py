@@ -44,6 +44,7 @@ from . import evaluate, trading
 from ._guard import count as _count_g
 from ._guard import fin as _fin_g
 from ._guard import pos_int as _pos_int_g
+from ._guard import stored_dict
 from ._guard import unit as _unit_g
 
 
@@ -129,6 +130,11 @@ def calibration_summary(calib: pd.DataFrame) -> dict:
     ok = np.isfinite(w) & (w > 0) & np.isfinite(pred) \
         & np.isfinite(emp) & (pred >= 0.0) & (pred <= 1.0) \
         & (emp >= 0.0) & (emp <= 1.0)
+    if len(pred) < 2 or len(set(pred.tolist())) != len(pred):
+        # A lone decile, or duplicate decile predictions with
+        # conflicting empirical rates, state no reliability
+        # spread (round7).
+        return absent
     if not ok.all():
         # One impossible decile row corrupts the table whole.
         return absent
@@ -484,9 +490,28 @@ def verdict_for(r: HorizonResult) -> str:
                 "be measured in both directions; no verdict is "
                 "quoted from missing numbers.")
     auc_min = min(auc_up, auc_dn)
-    book = r.standalone[0.5]["book"]
-    shadow = r.standalone[0.5]["shadow"]
-    ctrl = r.control
+    # Stored items only: a dict subclass whose .get claims
+    # passing book/shadow numbers over failing stored ones
+    # minted REAL SIGNAL (round7). Base rates are mutually
+    # exclusive races: up+dn > 1 is incoherent evidence.
+    base_up, base_dn = _unit(r.base_rate_up), _unit(r.base_rate_dn)
+    if base_up is None or base_dn is None \
+            or base_up + base_dn > 1.0 + 1e-9 \
+            or _count(r.n_eff_oof) is None:
+        return ("UNMEASURED — base rates / effective sample "
+                "are incoherent; no verdict is quoted from "
+                "impossible numbers.")
+    standalone = stored_dict(r.standalone) \
+        if isinstance(r.standalone, dict) else None
+    entry = stored_dict(standalone.get(0.5)) if standalone \
+        and isinstance(standalone.get(0.5), dict) else None
+    book = stored_dict(entry.get("book")) if entry \
+        and isinstance(entry.get("book"), dict) else {}
+    shadow = stored_dict(entry.get("shadow")) if entry \
+        and isinstance(entry.get("shadow"), dict) else {}
+    ctrl = stored_dict(r.control) \
+        if isinstance(r.control, dict) else {}
+    book, shadow, ctrl = book or {}, shadow or {}, ctrl or {}
     nums = [_fin(book.get("return_pct")),
             _fin(ctrl.get("book_return_mean")),
             _fin(shadow.get("avg_r")),

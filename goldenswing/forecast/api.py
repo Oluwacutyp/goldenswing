@@ -33,6 +33,7 @@ from ._guard import (
     prob_array,
     proba_ok,
     rank100,
+    stored_dict,
 )
 from ._guard import fin as _fin
 from .labels import HORIZONS, spec_for
@@ -105,13 +106,32 @@ class HorizonScores:
     def __post_init__(self):
         # Copy arrays in: mutating the caller's arrays after
         # construction must not rewrite the scored table.
+        if not _exact_int(self.horizon):
+            raise ValueError("HorizonScores horizon not exact int")
+        lengths = set()
         for name in ("prob_up", "prob_dn", "rank_up", "rank_dn"):
             v = getattr(self, name)
             if isinstance(v, np.ma.MaskedArray):
                 v = np.where(np.ma.getmaskarray(v), np.nan,
-                             np.asarray(v.data, dtype=float))
-            setattr(self, name, np.array(v, dtype=float,
-                                         copy=True))
+                             np.asarray(v.data, dtype=float)) \
+                    if v.dtype.kind in "fiu" else np.full(
+                        v.shape, np.nan)
+            raw = np.asarray(v)
+            if raw.dtype.kind not in "fiu":
+                # Bool/string/lying-object cells are absent,
+                # never coerced through __float__ claims.
+                raw = np.full(raw.shape, np.nan)
+            arr = np.array(raw, dtype=float, copy=True)
+            if arr.ndim != 1:
+                raise ValueError(
+                    "HorizonScores series must be 1-D")
+            lengths.add(len(arr))
+            setattr(self, name, arr)
+        if len(lengths) != 1:
+            # A rank series longer than the prob series cited
+            # bars the scorer never scored (round7).
+            raise ValueError(
+                "HorizonScores series lengths disagree")
 
     def rank(self, direction: int, t: int) -> float:
         if not _exact_int(direction) \
@@ -133,14 +153,21 @@ class ForecastTable:
     scores: dict[int, HorizonScores]
 
     def __post_init__(self):
-        # Snapshot the mapping and each horizon's arrays.
+        # Snapshot the mapping's STORED items and each
+        # horizon's arrays. An entry whose scores belong to a
+        # different horizon than its key (72-bar scores cited
+        # as @1d) is dropped, never relabelled (round7).
+        snap = stored_dict(self.scores) \
+            if isinstance(self.scores, dict) else None
         self.scores = {
             h: HorizonScores(
                 horizon=hs.horizon, tag=hs.tag,
                 prob_up=hs.prob_up, prob_dn=hs.prob_dn,
                 rank_up=hs.rank_up, rank_dn=hs.rank_dn)
-            if isinstance(hs, HorizonScores) else hs
-            for h, hs in dict(self.scores).items()}
+            for h, hs in (snap or {}).items()
+            if isinstance(hs, HorizonScores)
+            and _exact_int(h) and _exact_int(hs.horizon)
+            and int(h) == int(hs.horizon)}
 
     @property
     def horizons(self) -> tuple[int, ...]:
@@ -242,6 +269,7 @@ class MultiHorizonScorer:
         self.table_scores: dict[int, HorizonScores] = {}
         for h, entry in sorted(entries.items()):
             probs: dict[str, np.ndarray] = {}
+            horizon_model_ids: set[int] = set()
             for dname in ("up", "dn"):
                 models = entry.get("models")
                 # Exact key only: a selective-equality "up"
@@ -252,7 +280,15 @@ class MultiHorizonScorer:
                     if type(models) is dict else None
                 ps = []
                 if type(models) is dict:
+                    seen_models: set[int] = set()
                     for m in models.values():
+                        if id(m) in seen_models \
+                                or id(m) in horizon_model_ids:
+                            # Aliased object weights once and
+                            # cannot be both barrier races.
+                            continue
+                        seen_models.add(id(m))
+                        horizon_model_ids.add(id(m))
                         try:
                             raw_obj = m.predict_proba(Xv)
                             if isinstance(

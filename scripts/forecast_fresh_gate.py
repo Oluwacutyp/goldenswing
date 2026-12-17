@@ -63,12 +63,19 @@ def _check_frame(df, name):
     on the same bar field (intel6c)."""
     import math as _math
     from datetime import datetime, timedelta, timezone
+    # Exact export vocabulary only (intel7c): a respelled
+    # duplicate ("Close", " close", zero-width) is a second
+    # claim on a bar field, and an arbitrary extra column
+    # is not an MT5 export field.
+    _allowed = {"open", "high", "low", "close", "volume",
+                "tick_volume", "real_volume", "spread"}
     if type(df) is not pd.DataFrame \
             or df.columns.duplicated().any() \
-            or any(type(c) is not str for c in df.columns) \
+            or any(type(c) is not str or c not in _allowed
+                   for c in df.columns) \
             or not isinstance(df.index, pd.DatetimeIndex) \
             or df.index.hasnans or df.index.has_duplicates:
-        raise ValueError(f"{name}: corrupt frame shape")
+        raise ValueError(f"{name}: corrupt/respelled frame shape")
     if not df.index.is_monotonic_increasing:
         raise ValueError(f"{name}: timestamps not increasing")
     if len(df) and df.index[-1].to_pydatetime() > \
@@ -83,9 +90,17 @@ def _check_frame(df, name):
         if vals.isna().any() or not vals.map(_math.isfinite).all():
             raise ValueError(f"{name}: corrupt {col}")
         df[col] = vals
-    if "spread" in df.columns \
-            and df["spread"].dtype.kind not in "fiu":
-        raise ValueError(f"{name}: corrupt spread")
+    for _extra in ("spread", "tick_volume", "real_volume"):
+        if _extra not in df.columns:
+            continue
+        if df[_extra].dtype.kind not in "fiu":
+            raise ValueError(f"{name}: corrupt {_extra}")
+        _vals = df[_extra].astype(float)
+        # Negative/infinite spread is fabricated friction;
+        # NaN spread stays unknown (refused downstream).
+        if (_vals < 0).any() or _vals.map(
+                lambda v: v == float("inf")).any():
+            raise ValueError(f"{name}: corrupt {_extra}")
     if (df[["open", "high", "low", "close"]] <= 0).any().any() \
             or (df["volume"] < 0).any() \
             or (df["high"] < df["low"]).any() \
@@ -106,7 +121,31 @@ def load_frames() -> dict:
                 or not _stat.S_ISREG(path.lstat().st_mode) \
                 or path.lstat().st_nlink > 1:
             raise ValueError(f"{path.name}: not a regular file")
-        df = pd.read_csv(path)
+        # Read the opened descriptor (TOCTOU, intel7c):
+        # a path swapped after the link check cannot
+        # redirect the measurement to another export.
+        _fd = os.open(path, os.O_RDONLY
+                      | getattr(os, "O_NOFOLLOW", 0)
+                      | getattr(os, "O_NONBLOCK", 0))
+        try:
+            import stat as _st2
+            _fst = os.fstat(_fd)
+            if not _st2.S_ISREG(_fst.st_mode) \
+                    or _fst.st_nlink > 1:
+                raise ValueError(
+                    f"{path.name}: not a regular file")
+            with os.fdopen(os.dup(_fd), "rb") as _fh:
+                df = pd.read_csv(_fh)
+        finally:
+            os.close(_fd)
+        _norm = ["".join(c for c in col if c.isalnum()).casefold()
+                 if type(col) is str else ""
+                 for col in df.columns]
+        if len(set(_norm)) != len(_norm) or any(
+                type(col) is str and col.strip() != col
+                for col in df.columns):
+            raise ValueError(
+                f"{path.name}: respelled/corrupt columns")
         if "time" not in df.columns \
                 or df.columns.duplicated().any() \
                 or any(type(c) is not str or "." in c
@@ -232,8 +271,15 @@ def _friction_refused(fired, spread, atr):
 
 def measure(X, y_up, y_dn, atr_row, spread_row, train_mask,
             hold_mask, label):
+    # Closed label vocabulary: an arbitrary string never
+    # prints/journals as the measured system (intel7c).
+    if label not in ("A_gate_window", "B_fresh", "B_expanding"):
+        label = "measure"
     if type(X) is not pd.DataFrame or len(X.columns) == 0 \
             or X.columns.duplicated().any() \
+            or len({"".join(c for c in col if c.isalnum())
+                    .casefold() for col in X.columns
+                    if type(col) is str}) != len(X.columns) \
             or any(type(c) is not str for c in X.columns) \
             or any(X[c].dtype.kind not in "fiu"
                    for c in X.columns):
@@ -250,6 +296,16 @@ def measure(X, y_up, y_dn, atr_row, spread_row, train_mask,
         # Overlapping train/holdout is leakage by construction:
         # the gate would grade rows the fit already saw.
         raise ValueError("measure: train/holdout masks overlap")
+    if train_mask.any() and hold_mask.any():
+        # Purge: a train row whose 24-bar label window
+        # reaches the holdout leaked its outcome into the
+        # fit, however the masks are stated (intel7c).
+        _train_pos = np.flatnonzero(train_mask)
+        _hold_pos = np.flatnonzero(hold_mask)
+        if _train_pos.max() + HORIZON >= _hold_pos.min() \
+                or _hold_pos.max() < _train_pos.min():
+            raise ValueError(
+                "measure: train/holdout not purged/chronological")
     if isinstance(X.index, pd.DatetimeIndex) and len(X) \
             and (X.index.has_duplicates
                  or not X.index.is_monotonic_increasing):
@@ -276,6 +332,20 @@ def measure(X, y_up, y_dn, atr_row, spread_row, train_mask,
                 or len(_strict_floats(vals)) != len(X):
             raise ValueError(
                 f"measure: {name} does not align with X")
+        _finite = _strict_floats(vals)
+        _finite = _finite[np.isfinite(_finite)]
+        if not set(np.unique(_finite)) <= {0.0, 1.0}:
+            raise ValueError(
+                f"measure: {name} labels are not binary")
+    # Up/down outcomes are mutually exclusive: both-1 rows
+    # make every fired signal hit by construction.
+    _yu = _strict_floats(
+        y_up.to_numpy() if type(y_up) is pd.Series else y_up)
+    _yd = _strict_floats(
+        y_dn.to_numpy() if type(y_dn) is pd.Series else y_dn)
+    if np.isfinite(_yu).any() and bool(
+            ((_yu == 1.0) & (_yd == 1.0)).any()):
+        raise ValueError("measure: labels claim both outcomes")
     Xv = X.to_numpy(dtype=float)
     if np.isinf(Xv).any():
         raise ValueError("measure: X carries infinite features")
@@ -420,7 +490,18 @@ def _out_overwrites_input(out: Path | None) -> bool:
     return False
 
 
-def _json_safe(obj, _seen=None, _depth=0):
+_JSON_STR_VOCAB = {
+    "status": {"live", "blocked"},
+    "live_variant": {"expanding_all", "trend_matched",
+                     "vol_matched", "trend_vol_matched"},
+    "verdict": {"PASS", "FAIL"},
+    "label": {"A_gate_window", "B_fresh", "B_expanding"},
+    "blockers": {"out_of_sample", "calibration", "friction",
+                 "stability"},
+}
+
+
+def _json_safe(obj, _seen=None, _depth=0, _key=None):
     """JSON-safe copy: non-finite floats become None, numpy
     scalars become plain, cycles/depth bombs become None
     instead of a RecursionError at write time."""
@@ -456,7 +537,7 @@ def _json_safe(obj, _seen=None, _depth=0):
             "n_signals", "n_refused", "refused_ratio", "chunks",
             "pooled_auc", "auc", "label", "fired_up", "fired_dn",
             "refused", "A_gate_window", "B_fresh", "B_expanding"}
-        out = {k: _json_safe(v, _seen, _depth + 1)
+        out = {k: _json_safe(v, _seen, _depth + 1, k)
                for k, v in obj.items()
                if type(k) is str and k in _KEYS}
         _seen.discard(id(obj))
@@ -466,13 +547,28 @@ def _json_safe(obj, _seen=None, _depth=0):
         if id(obj) in _seen:
             return None
         _seen.add(id(obj))
-        out = [_json_safe(v, _seen, _depth + 1) for v in obj]
+        out = [_json_safe(v, _seen, _depth + 1, _key)
+               for v in obj]
         _seen.discard(id(obj))
         return out
     if type(obj) is str:
-        # Single-line, bounded: report strings are verdict
-        # vocabulary, not a channel for injected records.
-        return obj[:512] if obj.isprintable() else None
+        # Closed vocabulary per key (intel7c): a secret
+        # under a known key ("detail", "status", ...) is
+        # not a verdict string and never reaches the file.
+        if _key in _JSON_STR_VOCAB:
+            return obj if obj in _JSON_STR_VOCAB[_key] else None
+        if _key == "fresh_start":
+            return obj if re.fullmatch(
+                r"\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}"
+                r"(:\d{2})?([+-]\d{2}:?\d{2}|Z)?)?",
+                obj) else None
+        if _key == "system":
+            return obj if re.fullmatch(
+                r"forecast-(fresh-)?[a-z_]+", obj) else None
+        if _key == "gate_set_version":
+            return obj if re.fullmatch(
+                r"[a-z0-9][a-z0-9._-]{0,63}", obj) else None
+        return None
     return None
 
 
@@ -503,8 +599,32 @@ def _ascii_int(value):
             f"must be an ASCII integer, got {value!r}")
     return int(value)
 
+
+def _duplicate_flag(argv, flags) -> bool:
+    """Duplicate value flags return 2 (not an argparse
+    SystemExit): last-wins silently overwrote the first
+    stated destination."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv or any(t in ("-h", "--help") for t in argv):
+        return False
+    seen = set()
+    for tok in argv:
+        if tok == "--":
+            break
+        name = tok.split("=", 1)[0]
+        if name in flags:
+            if name in seen:
+                return True
+            seen.add(name)
+    return False
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    if _duplicate_flag(argv, ('--out',)):
+        print('duplicate flag — refusing',
+              file=sys.stderr)
+        return 2
     ap.add_argument("--out", action=_OnceAction, type=Path, default=None)
     args = ap.parse_args(argv)
     if _out_overwrites_input(args.out):

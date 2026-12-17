@@ -59,10 +59,12 @@ from ._guard import (
     _numeric_array,
     class_labels,
     count,
+    descriptor_claim,
     fin,
     frame_arrays,
     label01,
     label_array,
+    metric_norm,
     pos_int,
     prob_array,
     rank100,
@@ -131,6 +133,15 @@ def magnitude_block(horizons: dict) -> dict[str, dict[str, Any]]:
             continue
         key = horizon
         pair = stored_dict(pair) or {}
+        if any(metric_norm(k) in ("up", "dn")
+               and k not in ("up", "dn") for k in pair):
+            # A respelled rank sibling ("UP": 99 beside
+            # up=50) is a second statement of the rank the
+            # read never took (round7): unscored, not quiet.
+            out[str(key)] = {
+                "move_pressure": None, "lean": None,
+                "conviction": None, "side": None}
+            continue
         up_v, dn_v = rank100(pair.get("up")), rank100(pair.get("dn"))
         up_f = up_v if up_v is not None else float("nan")
         dn_f = dn_v if dn_v is not None else float("nan")
@@ -167,7 +178,11 @@ def _bar_position(record: dict, h1: pd.DataFrame) -> int | None:
     duplicate's window is a later bar's outcome. An unparseable
     or timezone-mismatched stamp is absent, never a crash."""
     record = stored_dict(record)
-    if record is None or h1 is None:
+    if record is None or h1 is None \
+            or type(h1) is not pd.DataFrame:
+        # Exact frame only (round7): a subclass whose index
+        # flips between position lookup and window read
+        # resolves a different bar than it stated.
         return None
     bar_time = record.get("bar_time")
     if bar_time is None or isinstance(
@@ -351,13 +366,21 @@ def apply_platt_calibrator(calibrator, probs):
     ok = np.isfinite(p)
     if not ok.any():
         return out
+    if descriptor_claim(calibrator, "classes_") \
+            or descriptor_claim(calibrator, "predict_proba"):
+        # A flipping property stated classes_/predict_proba
+        # to the guard and another to the caller (round7).
+        return out
     # Corrupt probabilities are absent: predict_proba on a
     # NaN logit raised in sklearn, crashing the live caller
     # instead of stating nothing for that row.
     clipped = np.clip(p[ok], 1e-6, 1 - 1e-6)
     logit = np.log(clipped / (1 - clipped)).reshape(-1, 1)
     try:
-        raw = np.asarray(calibrator.predict_proba(logit))
+        # Stored elements only (round7): evil-element rows
+        # claimed a distribution over stored [0.99, 0.99],
+        # masked rows read their hidden values.
+        raw = _numeric_array(calibrator.predict_proba(logit))
     except Exception:  # noqa: BLE001 — absent, never a crash
         return out
     # Stored labels normalized: a calibrator fitted before the
@@ -370,13 +393,12 @@ def apply_platt_calibrator(calibrator, probs):
     # clipped to a stated 0.99); extra columns / rows not
     # summing to 1 / duplicate or bool classes are a forged
     # calibrator, not a probability.
-    if classes is None or raw.dtype.kind not in "fiu" \
-            or raw.ndim != 2 \
+    if classes is None or raw.ndim != 2 \
             or len(raw) != int(ok.sum()) \
             or raw.shape[1] != len(classes) \
             or sorted(classes) != [0, 1]:
         return out
-    proba = raw.astype(float)
+    proba = raw
     if not np.all(np.isfinite(proba)) \
             or np.any(proba < 0.0) or np.any(proba > 1.0) \
             or np.any(np.abs(proba.sum(axis=1) - 1.0) > 1e-4):
@@ -433,8 +455,14 @@ def realized_outcomes(record: dict, h1: pd.DataFrame) -> dict:
         window_lo = low[pos + 1: pos + horizon + 1]
         end_close = close[pos + horizon]
         ret_pct = fin((end_close / ref - 1.0) * 100.0)
-        run_up = fin(window_hi.max() - ref)
-        run_dn = fin(ref - window_lo.min())
+        # Excursions are magnitudes (round7): a window that
+        # never traded above the reference has run_up 0, not
+        # a negative run — outlook/trained clip at 0 and
+        # load_state/validation treat runs as >= 0, so the
+        # negative primitive was dropped/graded as corrupt
+        # downstream instead of stating no excursion.
+        run_up = fin(max(0.0, window_hi.max() - ref))
+        run_dn = fin(max(0.0, ref - window_lo.min()))
         if ret_pct is None or run_up is None or run_dn is None:
             continue  # overflow outcome is unknown, never inf
         out[str(horizon)] = {
@@ -801,6 +829,18 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
             return None
         return aware
 
+    def _self_certifying(key) -> bool:
+        # Round7 respellings: trailing space, dot, camelCase
+        # ("live_allowed ", "live.allowed", "liveAllowed")
+        # rode into the next save as gate vocabulary.
+        return metric_norm(key) in {
+            "liveallowed", "status", "blockers", "gates",
+            "verdict", "live", "gatesetversion"}
+
+    def _strip_claims(entry: dict) -> dict:
+        return {k: v for k, v in entry.items()
+                if not _self_certifying(k)}
+
     if isinstance(loaded.get("samples"), list):
         # Present fields must be possible: a forged sample
         # (both labels won, ret +500%, future bar) entered the
@@ -808,15 +848,27 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
         # stay absent (legacy partial samples; the pool
         # filters incomplete rows itself).
         samples = []
+        seen_samples = set()
         for e in loaded["samples"]:
             if not isinstance(e, dict):
                 continue
             if "horizon" in e \
                     and _canon_horizon(e.get("horizon")) is None:
                 continue
-            if "bar_time" in e and _stamp_ok(
-                    e.get("bar_time")) is None:
+            stamp = _stamp_ok(e.get("bar_time")) \
+                if "bar_time" in e else None
+            if "bar_time" in e and stamp is None:
                 continue
+            # An exact duplicate sample is one sample
+            # (round7): forged copies flooded the
+            # conditioning pool with one bar's weight counted
+            # a hundred times.  Pending already deduped;
+            # samples did not.  Only KEPT samples dedupe — a
+            # forged first statement must not evict the
+            # honest second one.  Same bar/horizon with
+            # different outcomes is a distinct statement
+            # shape the pool already carries.
+            dedupe = None
             bad = False
             for rank_key in ("up", "dn"):
                 if e.get(rank_key) is not None and rank100(
@@ -827,11 +879,24 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
             if "ret_pct" in e and (ret is None or ret <= -100.0
                                    or ret > 1e6):
                 bad = True
+            runs = {}
             for run_key in ("run_up", "run_dn"):
                 if run_key in e:
                     run = fin(e.get(run_key))
-                    if run is None or run < 0:
+                    runs[run_key] = run
+                    # An excursion past a million dollars on
+                    # gold is poison, not a conditioning
+                    # sample (round7: run_up=1e308 rode in).
+                    if run is None or run < 0 or run > 1e6:
                         bad = True
+            if ret is not None:
+                # Endpoint geometry: a positive endpoint
+                # return traded above the reference, so
+                # run_up cannot be 0 (mirror for negative).
+                if ret > 0 and runs.get("run_up") == 0.0:
+                    bad = True
+                if ret < 0 and runs.get("run_dn") == 0.0:
+                    bad = True
             y_up = label01(e.get("y_up")) if "y_up" in e else None
             y_dn = label01(e.get("y_dn")) if "y_dn" in e else None
             if ("y_up" in e and e.get("y_up") is not None
@@ -841,7 +906,14 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
                     or (y_up == 1 and y_dn == 1):
                 bad = True
             if not bad:
-                samples.append(e)
+                clean = _strip_claims(e)
+                dedupe = tuple(sorted(
+                    (str(k), repr(v))
+                    for k, v in clean.items()))
+                if dedupe in seen_samples:
+                    continue
+                seen_samples.add(dedupe)
+                samples.append(clean)
         state["samples"] = samples[-SAMPLE_RING_CAP:]
     if isinstance(loaded.get("pending"), list):
         # Pending entries the cycle dereferences whole: a
@@ -863,7 +935,7 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
                 continue
             seen_bars.add(key)
             resolved = e.get("resolved")
-            e = dict(e)
+            e = _strip_claims(e)
             e["resolved"] = sorted({
                 str(h) for h in (
                     _canon_horizon(r)
@@ -883,26 +955,17 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
             state[key] = v
     for key in ("last_summary_day", "last_cycle_bar"):
         value = loaded.get(key)
-        if isinstance(value, str) and 0 < len(value) <= 64:
+        # A day/bar stamp is a sane date or it is absent
+        # (round7: "2999-01-01"/"not-a-day" rode verbatim
+        # and suppressed summaries/cycles by comparison).
+        if isinstance(value, str) and 0 < len(value) <= 64 \
+                and _stamp_ok(value) is not None:
             state[key] = value
     # Unknown keys ride along for forward compatibility —
     # except self-certifying gate vocabulary: a forged
     # top-level live_allowed/status/verdict (or a respelled
     # variant) is not state, it is a claim, and it does not
     # ride into the next save as if the system stated it.
-    import unicodedata as _ud
-
-    def _self_certifying(key) -> bool:
-        if not isinstance(key, str):
-            return True
-        norm = _ud.normalize("NFKC", key)
-        norm = "".join(ch for ch in norm
-                       if _ud.category(ch) != "Cf")
-        norm = norm.casefold().replace("-", "_") \
-            .replace(" ", "_")
-        return norm in {"live_allowed", "status", "blockers",
-                        "gates", "verdict", "live"}
-
     for key, value in loaded.items():
         if key not in state and not _self_certifying(key):
             state[key] = value

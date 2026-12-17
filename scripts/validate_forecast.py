@@ -114,7 +114,9 @@ def main(argv: list[str] | None = None) -> int:
     if _journal.is_symlink() or any(
             parent.is_symlink()
             for parent in _journal.absolute().parents) or (
-            _journal.exists() and not _journal.is_file()):
+            _journal.exists() and not _journal.is_file()) or (
+            _journal.exists()
+            and _journal.stat().st_nlink > 1):
         print("--journal is not a regular file", file=sys.stderr)
         return 2
     try:

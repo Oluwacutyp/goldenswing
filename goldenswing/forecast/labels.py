@@ -113,13 +113,27 @@ def build_labels(df: pd.DataFrame, atr: np.ndarray,
             or not 0.25 <= adv <= 4.0 \
             or not 0.5 <= fav <= 8.0 or fav <= adv:
         return out
+    if type(df) is not pd.DataFrame:
+        # Exact frame only (round7): a subclass flipping
+        # index/columns between checks and reads labels a
+        # different frame than it stated.
+        return out
     # Unsorted/duplicate timestamps label from the past: the
-    # window t+1..t+h is only forward if time is. A non-time
-    # index carries no order claim and is left to the caller.
+    # window t+1..t+h is only forward if time is.  A numeric
+    # index is a chronology claim too (round7): reversed
+    # positions label from the past exactly as reversed
+    # timestamps do.
     if isinstance(index, pd.DatetimeIndex) and (
             index.hasnans or not index.is_monotonic_increasing
             or not index.is_unique):
         return out
+    if pd.api.types.is_numeric_dtype(index.dtype) \
+            and not pd.api.types.is_bool_dtype(index.dtype) \
+            and len(index) > 1:
+        vals = index.to_numpy(dtype=float)
+        if not np.all(np.isfinite(vals)) \
+                or not np.all(np.diff(vals) > 0):
+            return out
     arrays, sound = frame_arrays(df)
     if arrays is None:
         return out
@@ -136,6 +150,15 @@ def build_labels(df: pd.DataFrame, atr: np.ndarray,
             break                      # no full window ahead: unknown
         a = atr_arr[t]
         if not np.isfinite(a) or a <= 0 or not sound[t]:
+            continue
+        # Epsilon/huge ATR (round7): a denormal ATR puts
+        # both barriers on the reference tick and mints a
+        # win on any uptick; an ATR dwarfing the price puts
+        # barriers no bar can reach and fabricates 0/0
+        # no-move.  Real H1 gold ATR is ~1e-3 of price;
+        # outside [1e-7, 10] x reference the scale is
+        # corrupt and the label is unknown.
+        if a < close[t] * 1e-7 or a > close[t] * 10.0:
             continue
         if corrupt[t + h + 1] - corrupt[t + 1] > 0:
             continue                   # corrupt bar in window: unknown

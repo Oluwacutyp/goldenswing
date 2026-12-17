@@ -63,6 +63,18 @@ def _years(value) -> float:
     return v if v is not None and v > 0 else 0.0
 
 
+def _respelled_dupes(columns) -> bool:
+    seen = set()
+    for col in columns:
+        if type(col) is not str:
+            return True
+        key = "".join(c for c in col if c.isalnum()).casefold()
+        if key in seen:
+            return True
+        seen.add(key)
+    return False
+
+
 def _prob_map(probs) -> dict[int, tuple]:
     """{bar index: (ens_up, ens_dn)} from clean rows only:
     exact int index, numeric-dtype columns, no duplicates
@@ -71,6 +83,7 @@ def _prob_map(probs) -> dict[int, tuple]:
     out: dict[int, tuple] = {}
     if type(probs) is not pd.DataFrame \
             or probs.columns.duplicated().any() \
+            or _respelled_dupes(probs.columns) \
             or not {"ens_up", "ens_dn"} <= set(probs.columns):
         return out
     if any(probs[c].dtype.kind not in "fiu"
@@ -157,12 +170,22 @@ def standalone_alerts(df: pd.DataFrame, probs: pd.DataFrame,
             or probs is None:
         return []
     cooldown, fav_mult, adv_mult = cd, fav, adv
+    if _respelled_dupes(df.columns):
+        return []
     # Duplicate/unsorted stamps: the alert's timestamp would
-    # claim a bar the geometry never read.
+    # claim a bar the geometry never read. Future bars have
+    # not happened: no alert mints off them (intel7c).
     if isinstance(df.index, pd.DatetimeIndex) and (
             df.index.hasnans or df.index.duplicated().any()
             or not df.index.is_monotonic_increasing):
         return []
+    if isinstance(df.index, pd.DatetimeIndex) and len(df):
+        last = df.index[-1]
+        if last.tzinfo is None:
+            last = last.tz_localize("UTC")
+        if last > pd.Timestamp.now(tz="UTC") \
+                + pd.Timedelta(days=1):
+            return []
     close = df["close"].to_numpy(dtype=float)
     # When full OHLC is carried, the signal bar must be sound:
     # an inverted high/low bar minted alerts off its close.
@@ -243,7 +266,12 @@ def standalone_test(df: pd.DataFrame, probs: pd.DataFrame,
     matches the forecast's clock."""
     years = _years(years)
     res = {}
+    seen_th: set[float] = set()
     for th in thresholds or ():
+        if _prob(th) is not None:
+            if float(th) in seen_th:
+                continue
+            seen_th.add(float(th))
         if _prob(th) is None or _prob(th) <= 0:
             continue
         sigs = standalone_alerts(df, probs, atr, th, cooldown=cooldown,
@@ -280,8 +308,9 @@ def permutation_control(df: pd.DataFrame, probs: pd.DataFrame,
     if _prob(threshold) is None or _prob(threshold) <= 0 \
             or type(probs) is not pd.DataFrame \
             or probs.columns.duplicated().any() \
+            or _respelled_dupes(probs.columns) \
             or not {"ens_up", "ens_dn"} <= set(probs.columns):
-        return {"threshold": threshold, "seeds": 0,
+        return {"threshold": _prob(threshold), "seeds": 0,
                 "book_return_mean": float("nan"),
                 "book_return_min": float("nan"),
                 "book_return_max": float("nan"),
@@ -308,14 +337,14 @@ def permutation_control(df: pd.DataFrame, probs: pd.DataFrame,
         books.append(st["book"])
         shadows.append(st["shadow"])
     if not books:
-        return {"threshold": threshold, "seeds": 0,
+        return {"threshold": _prob(threshold), "seeds": 0,
                 "book_return_mean": float("nan"),
                 "book_return_min": float("nan"),
                 "book_return_max": float("nan"),
                 "book_pf_mean": float("nan"),
                 "shadow_avg_r_mean": float("nan")}
     return {
-        "threshold": threshold,
+        "threshold": _prob(threshold),
         "seeds": len(books),
         "book_return_mean": float(np.mean([b["return_pct"] for b in books])),
         "book_return_min": float(np.min([b["return_pct"] for b in books])),

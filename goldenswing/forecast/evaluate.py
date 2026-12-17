@@ -26,6 +26,8 @@ def _frames_ok(probs, labels) -> bool:
     # expands its label onto every alias row).
     return isinstance(probs, pd.DataFrame) \
         and isinstance(labels, pd.DataFrame) \
+        and all(type(c) is str for c in probs.columns) \
+        and all(type(c) is str for c in labels.columns) \
         and not probs.columns.duplicated().any() \
         and not labels.columns.duplicated().any() \
         and not probs.index.duplicated().any() \
@@ -43,10 +45,19 @@ def auc_table(probs: pd.DataFrame, labels: pd.DataFrame,
         return pd.DataFrame()
     rows = []
     idx = probs.index
+    # Both barrier races won on one bar is geometrically
+    # impossible (mutually exclusive labels): the row is
+    # absent from BOTH directions, never an AUC point.
+    both_won = np.zeros(len(idx), dtype=bool)
+    if {"y_up", "y_dn"} <= set(labels.columns):
+        yu = label_array(labels["y_up"].reindex(idx))
+        yd = label_array(labels["y_dn"].reindex(idx))
+        both_won = (yu == 1.0) & (yd == 1.0)
     for dname, ycol in (("up", "y_up"), ("dn", "y_dn")):
         if ycol not in labels.columns:
             continue
         y = label_array(labels[ycol].reindex(idx))
+        y = np.where(both_won, np.nan, y)
         # Bool/string detector scores coerced under to_numeric
         # (True->1, "0.9"->0.9): absent, never a fabricated AUC.
         if not isinstance(det_signed, pd.Series) \
@@ -110,7 +121,9 @@ def alert_quality(probs: pd.DataFrame, labels: pd.DataFrame,
     seen_th: set[float] = set()
     for th in thresholds:
         th_v = _unit(th)
-        if th_v is None or th_v in seen_th:
+        if th_v is None or th_v <= 0.0 or th_v in seen_th:
+            # Threshold 0 fires on every bar: an alert rate
+            # manufactured from the threshold, not the model.
             continue
         seen_th.add(th_v)
         th = th_v

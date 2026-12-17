@@ -28,13 +28,17 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from ._guard import _numeric_array, label_array, prob_array
+from ._guard import _numeric_array, label_array, prob_array, stored_list, stored_str
 from ._guard import fin as _fin_g
 from ._guard import unit as _unit_g
 
 
 def _exact(value) -> bool:
-    return type(value) in (int, float) or (
+    # Exact Decimal/Fraction are real stored numerics
+    # (round7 dress); their subclasses are claims.
+    from decimal import Decimal
+    from fractions import Fraction
+    return type(value) in (int, float, Decimal, Fraction) or (
         isinstance(value, (np.integer, np.floating))
         and type(value).__module__ == "numpy")
 
@@ -85,6 +89,13 @@ def load_bar_spreads(path: str | Path) -> pd.Series:
     bars["time"] = pd.to_datetime(
         bars["time"], errors="coerce", utc=True, format="mixed")
     bars = bars[bars["time"].notna()]
+    # Future/ancient spread hours are forged coverage
+    # (round7): a 2099 bar cannot cover a live signal.
+    import datetime as _dt
+    _now = pd.Timestamp(_dt.datetime.now(_dt.timezone.utc))
+    bars = bars[(bars["time"] >= pd.Timestamp(
+        "2000-01-01", tz="UTC"))
+        & (bars["time"] <= _now + pd.Timedelta(days=1))]
     bars["spread"] = pd.to_numeric(bars["spread"], errors="coerce")
     # Sub-point spread is a corrupt quote, not free execution.
     bars = bars[np.isfinite(bars["spread"])
@@ -112,17 +123,26 @@ def merge_spread_coverage(tick_spreads: pd.Series,
     """One spread per hour: tick median where measured, else the
     bar spread. Both are real measurements of the same hour; the
     tick median is the finer one and wins overlaps."""
-    if len(tick_spreads) == 0:
-        return bar_spreads.sort_index()
-    if len(bar_spreads) == 0:
-        return tick_spreads.sort_index()
     def _clean(series):
-        if not isinstance(series, pd.Series) \
+        if type(series) is not pd.Series \
                 or series.dtype.kind not in "fiu":
             # Bool/string spreads coerce under to_numeric
             # (True->1.0, "0.2"->0.2): not measurements.
+            # Exact Series only (round7): a subclass index
+            # flipping between clean and merge is a claim.
             return pd.Series(dtype=float)
         vals = series.astype(float)
+        # Respelled hours are one hour (round7): a string-
+        # indexed tick series beside a Timestamp-indexed
+        # bar series stated two spreads for one hour and
+        # the merge kept both.
+        if not pd.api.types.is_numeric_dtype(vals.index.dtype):
+            try:
+                vals.index = pd.to_datetime(
+                    vals.index, errors="coerce", utc=True,
+                    format="mixed")
+            except Exception:  # noqa: BLE001 — absent index
+                return pd.Series(dtype=float)
         vals = vals[np.isfinite(vals) & (vals >= POINT)]
         vals = vals[~vals.index.isna()]
         # Conflicting duplicates are ambiguous, not last-wins.
@@ -131,6 +151,10 @@ def merge_spread_coverage(tick_spreads: pd.Series,
         return vals[~vals.index.duplicated(keep="first")]
     merged = _clean(bar_spreads)
     tick = _clean(tick_spreads)
+    if len(tick) == 0:
+        return merged.sort_index()
+    if len(merged) == 0:
+        return tick.sort_index()
     merged.loc[tick.index] = tick
     return merged.sort_index()
 
@@ -155,14 +179,34 @@ def measure_friction(times, p_up, p_dn, y_up, y_dn, atr,
     y_up = label_array(_unmasked(y_up))
     y_dn = label_array(_unmasked(y_dn))
     atr = _numeric_array(_unmasked(atr))
-    times = list(times) if isinstance(
-        times, (list, tuple, np.ndarray, pd.Index)) else times
+    # Stored snapshot only (round7): a generator/set/dict of
+    # times crashed on len()/indexing instead of stating no
+    # signals, and a flipping iterable stated one set of
+    # instants to the length check and another to the loop.
+    snap = stored_list(times)
+    if snap is not None:
+        times = snap
+    elif isinstance(times, np.ndarray) \
+            and not isinstance(times, np.ma.MaskedArray):
+        times = list(np.asarray(times, dtype=object))
+    elif type(times).__module__.startswith("pandas") \
+            and type(times).__name__ in (
+                "Index", "DatetimeIndex", "RangeIndex",
+                "Series"):
+        times = list(times)
+    else:
+        times = None
     th = _unit(threshold)
-    if not isinstance(spreads, pd.Series):
+    if type(spreads) is not pd.Series:
         spreads = pd.Series(dtype=float)
+    # Conflicting duplicate spread hours are ambiguous
+    # coverage (round7), never first-wins tiny.
+    _dup_nunique = spreads.groupby(level=0).nunique() \
+        if len(spreads) else pd.Series(dtype=float)
     n = len(p_up)
-    if th is None or not (len(p_dn) == len(y_up) == len(y_dn)
-                          == len(atr) == len(times) == n):
+    if th is None or times is None or not (
+            len(p_dn) == len(y_up) == len(y_dn)
+            == len(atr) == len(times) == n):
         return {"n_fired": 0, "n_signals": 0,
                 "n_dropped_no_coverage": 0, "n_refused": 0,
                 "hit_rate": None}
@@ -178,7 +222,9 @@ def measure_friction(times, p_up, p_dn, y_up, y_dn, atr,
         # One decision instant is one signal: duplicate rows
         # double-counted the gate denominator (round6).
         try:
-            tkey = pd.Timestamp(times[i])
+            plain_t = stored_str(times[i])
+            tkey = pd.Timestamp(
+                plain_t if plain_t is not None else times[i])
         except Exception:  # noqa: BLE001
             tkey = None
         if tkey is None or pd.isna(tkey) or tkey in seen_times:
@@ -192,8 +238,18 @@ def measure_friction(times, p_up, p_dn, y_up, y_dn, atr,
             n_dropped += 1  # tie: no dominant direction stated
             continue
         hour = times[i]
-        spread_v = spreads.loc[hour] if hour in spreads.index \
-            else None
+        spread_v = None
+        for cand in (hour, tkey):
+            try:
+                present = cand in spreads.index
+            except Exception:  # noqa: BLE001
+                present = False
+            if present:
+                if int(_dup_nunique.get(cand, 1)) > 1:
+                    spread_v = None
+                else:
+                    spread_v = spreads.loc[cand]
+                break
         if isinstance(spread_v, pd.Series):
             spread_v = spread_v.iloc[0] if len(spread_v) else None
         # Bool/string spread is absent coverage, and a zero

@@ -164,10 +164,12 @@ def structure_member(direction: str, feature_names):
             or not all(type(n) is str for n in feature_names) \
             or len(set(feature_names)) != len(feature_names):
         return None
-    idx = [feature_names.index(n) for n in SWING_RANGE_COLS
-           if n in feature_names]
-    if not idx:
+    if not all(n in feature_names for n in SWING_RANGE_COLS):
+        # A partial swing block (only the 120 column) is a
+        # different read than the 3-column member the ensemble
+        # was built with — absent, like chop_member (round7).
         return None
+    idx = [feature_names.index(n) for n in SWING_RANGE_COLS]
     return StructureScore(direction, idx)
 
 
@@ -275,6 +277,14 @@ def build_structure_features(h1: pd.DataFrame, *, as_of=None
             "H1 frame index is not a clock")
     if as_of is not None:
         frame_cutoff(h1, as_of, what="H1 frame")
+    if len(h1) >= 10:
+        diffs = np.diff(h1.index.sort_values().asi8) / 60e9
+        spacing = float(np.median(diffs))
+        if not 54.0 <= spacing <= 90.0:
+            # Daily-spaced bars labelled H1 make the 120-bar
+            # swing window 120 days, not 5 (round7).
+            raise ValueError(
+                "H1 frame bar spacing is not the H1 clock")
     if h1.index.hasnans or h1.index.duplicated().any():
         # Two bars claiming one stamp (keep-last picked the
         # forged one) or a NaT bar: refuse, as build_mtf_frame.

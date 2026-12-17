@@ -22,6 +22,8 @@ distribution, never probabilities, and every alert says so.
 
 from __future__ import annotations
 
+import os
+import stat
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -35,6 +37,7 @@ from .calibration import magnitude_block
 from .labels import HORIZONS
 from .mtf import (
     BUNDLE_VERSION,
+    FEATURE_SET,
     MIN_USABLE_ROWS_TRAIN,
     _validate_bundle,
     build_mtf_frame,
@@ -60,20 +63,31 @@ def _exact_rank(value):
 
 
 def _clean_stamp(value):
-    """A bar stamp or nothing: arbitrary strings (tokens,
-    injections) never render/journal as a stamp."""
+    """A sane bar stamp or nothing: arbitrary strings
+    (tokens, injections) and future/ancient stamps never
+    render/journal as a stamp (intel7c)."""
     if type(value) is not str or not 0 < len(value) <= 64:
         return None
     try:
         stamp = pd.Timestamp(value)
     except Exception:  # noqa: BLE001 — not a stamp
         return None
-    return value if not pd.isna(stamp) else None
+    if pd.isna(stamp):
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.tz_localize("UTC")
+    floor = pd.Timestamp("2000-01-01", tz="UTC")
+    ceil = pd.Timestamp.now(tz="UTC") + pd.Timedelta(days=1)
+    return value if floor <= stamp <= ceil else None
 
 
-def _clean_meta(value):
+def _clean_meta(value, allowed=None):
+    """Closed-vocabulary meta only: a printable token in
+    the version/feature_set/symbol slot is not provenance."""
     if type(value) is not str or not 0 < len(value) <= 128 \
             or not value.isprintable():
+        return None
+    if allowed is not None and value not in allowed:
         return None
     return value
 
@@ -124,16 +138,24 @@ def notable(
     never trigger one on their own.
     """
     th = _exact_rank(threshold)
-    if th is None:
+    if th is None or th <= 0:
+        # Threshold zero alerted on a rank-0 bar: a gate
+        # that cannot fail is no gate (intel7c).
         return None
     threshold = th
     best: tuple[str, int, float] | None = None
     for h in ALERT_HORIZONS:
-        if ranks.rank(h, "up") == ranks.rank(h, "dn"):
+        # Snapshot once: a ranks object answering differently
+        # on the tie read and the value read fabricated the
+        # crossing direction (intel7c).
+        pair = {d: _exact_rank(ranks.rank(h, d))
+                for d in ("up", "dn")}
+        if pair["up"] is not None \
+                and pair["up"] == pair["dn"]:
             continue  # exact tie states no direction
         for direction in ("up", "dn"):
-            r = ranks.rank(h, direction)
-            if np.isfinite(r) and r >= threshold:
+            r = pair[direction]
+            if r is not None and r >= threshold:
                 if best is None or r > best[2]:
                     best = (direction, h, float(r))
     return best
@@ -152,6 +174,7 @@ def format_forecast_alert(ranks: ForecastRanks,
     """
     parts = []
     seen_h = set()
+    snap: dict[tuple[int, str], float | None] = {}
     horizons = ranks.horizons if type(ranks.horizons) in (
         tuple, list) else ()
     for h in horizons:
@@ -159,21 +182,41 @@ def format_forecast_alert(ranks: ForecastRanks,
                 or h in seen_h:
             continue
         seen_h.add(h)
-        up, dn = ranks.rank(h, "up"), ranks.rank(h, "dn")
-        up_s = f"{up:.0f}" if np.isfinite(up) else "—"
-        dn_s = f"{dn:.0f}" if np.isfinite(dn) else "—"
+        for d in ("up", "dn"):
+            snap[(h, d)] = _exact_rank(ranks.rank(h, d))
+        up, dn = snap[(h, "up")], snap[(h, "dn")]
+        up_s = f"{up:.0f}" if up is not None else "—"
+        dn_s = f"{dn:.0f}" if dn is not None else "—"
         parts.append(f"{_horizon_label(h)} up {up_s} / dn {dn_s}")
-    top = headline if headline is not None else notable(ranks)
+    for h in ALERT_HORIZONS:
+        for d in ("up", "dn"):
+            snap.setdefault((h, d),
+                            _exact_rank(ranks.rank(h, d)))
+    top = headline
     if top is not None:
         # A forged headline tuple crashed formatting or printed
-        # a direction/rank no crossing ever stated.
+        # a direction/rank no crossing ever stated: the
+        # headline must be a rank the snapshot actually holds.
         try:
             _dir, _h, _r = top[0], top[1], _exact_rank(top[2])
         except (TypeError, IndexError, KeyError):
             _dir, _h, _r = None, None, None
         top = (_dir, _h, _r) if type(_dir) is str \
             and _dir in ("up", "dn") and type(_h) is int \
-            and _h in HORIZONS and _r is not None else notable(ranks)
+            and _h in HORIZONS and _r is not None \
+            and snap.get((_h, _dir)) == _r else None
+    if top is None:
+        best = None
+        for h in ALERT_HORIZONS:
+            if snap.get((h, "up")) is not None \
+                    and snap.get((h, "up")) == snap.get((h, "dn")):
+                continue
+            for d in ("up", "dn"):
+                r = snap.get((h, d))
+                if r is not None and r >= DEFAULT_THRESHOLD \
+                        and (best is None or r > best[2]):
+                    best = (d, h, float(r))
+        top = best
     headline_txt = (
         f"big-move rank {top[2]:.0f} {top[0].upper()} "
         f"@{_horizon_label(top[1])}" if top else "no gating rank above threshold"
@@ -215,7 +258,7 @@ class MT5Forecaster:
     _above: dict[tuple[str, int], bool] = field(
         default_factory=dict, repr=False)
     _bundle: dict | None = field(default=None, repr=False)
-    _bundle_mtime: float | None = field(default=None, repr=False)
+    _bundle_mtime: tuple | None = field(default=None, repr=False)
     _train_result: tuple[bool, str] | None = field(
         default=None, repr=False)
     _training: bool = field(default=False, repr=False)
@@ -242,46 +285,52 @@ class MT5Forecaster:
                 and type(self.bundle_path).__module__ == "pathlib"):
             return None, "no forecaster bundle configured"
         path = Path(self.bundle_path)
-        try:
-            st = path.lstat()
-        except OSError:
-            st = None
-        if st is not None and (path.is_symlink()
-                               or st.st_nlink > 1):
+        # Link/ancestor-link refusal + load from the opened
+        # descriptor (TOCTOU, intel7c): a path swapped
+        # between check and load cannot redirect the
+        # unpickle, and the cache key is the file identity,
+        # not mtime alone.
+        if any(a.is_symlink() for a in path.absolute().parents):
             return None, "forecaster bundle is a link — refused"
-        if not path.is_file():
-            return None, f"no forecaster bundle at {path}"
+        if path.is_symlink():
+            return None, "forecaster bundle is a link — refused"
         try:
-            import joblib
-        except ImportError:
-            # Missing optional dependency, not a broken bundle:
-            # the forecast reports unavailable and the engine
-            # keeps running on the detector (same shape as
-            # ForecasterScorer / MultiHorizonScorer.try_load).
-            return None, ("bundle exists but joblib is not installed "
-                          "on this host — forecast unavailable")
+            fd = os.open(path,
+                         os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_NONBLOCK", 0))
+        except OSError:
+            return None, "no forecaster bundle"
         try:
-            mtime = path.stat().st_mtime
-        except OSError as exc:
-            return None, f"bundle unreadable: {exc}"
-        with self._train_lock:
-            if self._bundle is not None \
-                    and self._bundle_mtime == mtime:
-                return self._bundle, "bundle cached"
-        try:
-            bundle = joblib.load(path)
-        except Exception as exc:  # noqa: BLE001 — loader honesty
-            return None, f"bundle unloadable: {exc}"
-        valid, reason = _validate_bundle(bundle)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+                return None, ("forecaster bundle is a link "
+                              "— refused")
+            key = (st.st_ino, st.st_size, st.st_mtime_ns)
+            with self._train_lock:
+                if self._bundle is not None \
+                        and self._bundle_mtime == key:
+                    return self._bundle, "bundle cached"
+            try:
+                import joblib
+            except ImportError:
+                return None, ("bundle exists but joblib is not "
+                              "installed on this host — forecast "
+                              "unavailable")
+            try:
+                with os.fdopen(os.dup(fd), "rb") as fh:
+                    bundle = joblib.load(fh)
+            except Exception as exc:  # noqa: BLE001
+                return None, ("bundle unloadable: "
+                              f"{type(exc).__name__}")
+        finally:
+            os.close(fd)
+        valid, _reason = _validate_bundle(bundle)
         if not valid:
-            return None, f"bundle invalid: {reason}"
+            return None, "bundle invalid"
         with self._train_lock:
-            # A concurrent loader may have cached a NEWER bundle
-            # while this load ran; never overwrite it with the
-            # older read (the pair would read stale-as-current).
             if self._bundle_mtime is None \
-                    or mtime >= self._bundle_mtime:
-                self._bundle, self._bundle_mtime = bundle, mtime
+                    or key[2] >= self._bundle_mtime[2]:
+                self._bundle, self._bundle_mtime = bundle, key
             else:
                 return self._bundle, "bundle cached"
         return bundle, "bundle loaded"
@@ -352,14 +401,15 @@ class MT5Forecaster:
             try:
                 summary = train_from_frames(
                     frames_copy, self.bundle_path)
-                result = (
-                    True,
-                    f"trained through {summary['trained_through']}")
+                stamp = _clean_stamp(
+                    summary.get("trained_through"))
+                result = (True, f"trained through {stamp}")
             except BaseException as exc:  # noqa: BLE001 — recorded
                 # win5b: SystemExit/KeyboardInterrupt in the
                 # trainer left _training=True for the process
                 # life — training silently never ran again.
-                result = (False, f"training failed: {exc}")
+                result = (False,
+                          f"training failed: {type(exc).__name__}")
             with self._train_lock:
                 self._train_result = result
                 self._training = False
@@ -390,19 +440,19 @@ class MT5Forecaster:
         # str threshold crashed the comparison, NaN silenced
         # every alert, -5 alerted on everything, True meant 1.
         threshold = _exact_rank(self.threshold)
-        if threshold is None:
-            return None, (f"invalid alert threshold "
-                          f"{self.threshold!r} — no alert")
+        if threshold is None or threshold <= 0:
+            return None, "invalid alert threshold — no alert"
         crossed: list[tuple[str, int, float]] = []
         for h in ALERT_HORIZONS:
-            if _exact_rank(ranks.rank(h, "up")) is not None \
-                    and _exact_rank(ranks.rank(h, "up")) \
-                    == _exact_rank(ranks.rank(h, "dn")):
+            pair = {d: _exact_rank(ranks.rank(h, d))
+                    for d in ("up", "dn")}
+            if pair["up"] is not None \
+                    and pair["up"] == pair["dn"]:
                 for direction in ("up", "dn"):
                     self._above[(direction, h)] = False
                 continue
             for direction in ("up", "dn"):
-                r = _exact_rank(ranks.rank(h, direction))
+                r = pair[direction]
                 r = r if r is not None else float("nan")
                 is_above = bool(np.isfinite(r) and r >= threshold)
                 was_above = self._above.get((direction, h), False)
@@ -500,8 +550,10 @@ class MT5Forecaster:
             # move pressure / lean / conviction per horizon,
             # derived from the same ranks (see calibration.py).
             "magnitude": magnitude_block(horizon_ranks),
-            "model_version": _clean_meta(meta.get("version")),
-            "feature_set": _clean_meta(meta.get("feature_set")),
+            "model_version": _clean_meta(
+                meta.get("version"), (BUNDLE_VERSION,)),
+            "feature_set": _clean_meta(
+                meta.get("feature_set"), (FEATURE_SET,)),
             "trained_through": _clean_stamp(
                 meta.get("trained_through")),
             "alert_fired": text is not None,
@@ -538,9 +590,12 @@ class MT5Forecaster:
             "reason": note,
             "bundle_path": str(self.bundle_path),
             "model_loaded": ready,
-            "version": _clean_meta(meta.get("version")),
-            "feature_set": _clean_meta(meta.get("feature_set")),
-            "symbol": _clean_meta(meta.get("symbol")),
+            "version": _clean_meta(
+                meta.get("version"), (BUNDLE_VERSION,)),
+            "feature_set": _clean_meta(
+                meta.get("feature_set"), (FEATURE_SET,)),
+            "symbol": _clean_meta(
+                meta.get("symbol"), ("XAUUSD",)),
             "trained_at": _clean_stamp(meta.get("trained_at")),
             "trained_through": _clean_stamp(
                 meta.get("trained_through")),
@@ -556,7 +611,12 @@ class MT5Forecaster:
                 for entry in [horizons_meta.get(h)
                               or horizons_meta.get(str(h), {})]}
             if ready else None,
-            "validation": meta.get("validation")
+            "validation": {
+                k: v for k, v in meta["validation"].items()
+                if type(k) is str and k in (
+                    "n", "labelled_bars", "oof_n", "auc_up",
+                    "auc_dn", "ece_up", "ece_dn")
+                and type(v) in (int, float)}
             if type(meta.get("validation")) is dict else None,
             "last_evaluation": last_eval,
             "last_error": self._last_error,

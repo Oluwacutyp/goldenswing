@@ -127,7 +127,9 @@ def _validate_features(Xv, atr, columns=None) -> None:
     if columns is not None:
         cols = list(columns)
         if len(cols) != len(set(cols)) \
-                or any(type(c) is not str or not c for c in cols):
+                or any(type(c) is not str or not c for c in cols) \
+                or len({"".join(ch for ch in c if ch.isalnum())
+                        .casefold() for c in cols}) != len(cols):
             raise ValueError("feature columns are duplicated/junk")
     # Lying-float elements claim feature values they do not
     # store (intel6c): object matrices are read element-exact.
@@ -169,6 +171,8 @@ def _save_bundle(bundle: dict, out: Path) -> None:
     """Atomic bundle write: dump to a temp file in the same
     directory, then rename over the target.  A crash mid-dump
     used to leave a truncated model where the live bundle was."""
+    if any(a.is_symlink() for a in Path(out).absolute().parents):
+        raise ValueError("bundle out under a symlinked directory")
     check_output_path(out, refuse_parent_symlink=True)
     atomic_write(out, lambda tmp: joblib.dump(bundle, tmp),
                  refuse_parent_symlink=True)
@@ -207,6 +211,10 @@ def main(argv: list[str] | None = None) -> int:
     out = args.out if args.out is not None else (
         Path(__file__).resolve().parents[1] / "data"
         / "forecast_models.joblib")
+    if any(a.is_symlink() for a in out.absolute().parents):
+        print("--out under a symlinked directory — refusing",
+              file=sys.stderr)
+        return 2
     try:
         check_output_path(out, refuse_parent_symlink=True)
     except ValueError as exc:

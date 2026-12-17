@@ -27,13 +27,13 @@ fail-closed: live use needs all four gates PASS.
 from __future__ import annotations
 
 import re
-import unicodedata
 from dataclasses import dataclass
 
 import numpy as np
 
 from ._guard import count as _count_exact
 from ._guard import fin as _fin
+from ._guard import metric_norm as _metric_norm
 from ._guard import pos_int as _pos_int
 from ._guard import stored_dict as _stored_dict
 from ._guard import stored_int as _stored_int
@@ -57,6 +57,13 @@ class GateSet:
     stability_chunks: int = 3
     stability_min_auc: float = 0.55
     stability_min_chunk_n: int = 20
+
+    def __init_subclass__(cls, **kwargs):
+        # A subclass overriding __post_init__ skipped every
+        # floor and wore the predeclared version over a
+        # loosened gate (round7).  The contract is not
+        # subclassable; tightening is constructor arguments.
+        raise TypeError("GateSet is not subclassable")
 
     def __post_init__(self):
         # Floors are the predeclared contract: tightening is a
@@ -171,6 +178,13 @@ def chronological_split(n: int, holdout_frac: float = 0.20,
             f"cannot split: holdout_frac {holdout_frac!r} is "
             "not inside (0, 1)")
     cut = int(n * (1.0 - frac))
+    if cut >= n:
+        # A denormal/epsilon frac rounded the cut to n and
+        # returned an EMPTY holdout as a chronological split
+        # (round7).
+        raise ValueError(
+            f"cannot split {n} rows: holdout_frac {frac!r} "
+            "leaves no holdout rows")
     if cut <= horizon:
         raise ValueError(
             f"cannot split {n} rows: too few for a "
@@ -243,6 +257,12 @@ def validate_split(train_idx, holdout_idx, horizon: int = 24
         snap = _stored_list(values)
         if snap is not None:
             raw = snap
+        elif isinstance(values, np.ma.MaskedArray):
+            # Masked indices are absent, not the hidden
+            # stored positions under the mask (round7).
+            raise ValueError(
+                f"split {name} indices must be "
+                "non-negative ints")
         elif isinstance(values, np.ndarray):
             if values.ndim != 1:
                 raise ValueError(
@@ -320,16 +340,13 @@ def _respelled(measured_in: dict, known: set) -> str | None:
     omitted by respelling.  Unknown extras (full friction
     accounting) stay legal; a key that normalizes to a known
     metric without BEING it quarantines the gate."""
+    known_norm = {_metric_norm(k) for k in known}
     for key in measured_in:
-        if not isinstance(key, str) or key in known:
+        if key in known and type(key) is str:
             continue
-        norm = unicodedata.normalize("NFKC", key)
-        norm = "".join(
-            ch for ch in norm
-            if unicodedata.category(ch) != "Cf")
-        norm = norm.casefold().replace("-", "_") \
-            .replace(" ", "_")
-        if norm in known:
+        # Round7: tab/dot/trailing-space/camelCase/bytes/
+        # tuple respellings normalize to the same metric.
+        if _metric_norm(key) in known_norm:
             return key
     return None
 
@@ -355,8 +372,11 @@ def _oos_gate(oos_in) -> dict:
     horizon = _pos_int(oos.get("horizon"))
     measured = {"n_holdout": n, "auc_up": auc_up, "auc_dn": auc_dn,
                 "horizon": horizon}
+    if "auc" in oos:
+        measured["auc"] = _unit_val(oos.get("auc"))
     bad_key = _respelled(
-        oos, {"n_holdout", "auc_up", "auc_dn", "horizon"})
+        oos, {"n_holdout", "auc_up", "auc_dn", "horizon",
+              "auc"})
     if bad_key is not None:
         return _gate("out_of_sample", FAIL,
                      f"respelled metric key {bad_key!r} beside "
@@ -378,6 +398,15 @@ def _oos_gate(oos_in) -> dict:
             "out_of_sample", FAIL,
             f"AUC up {auc_up:.3f} / down {auc_dn:.3f} "
             f"below {GATES.oos_min_auc}", measured)
+    if "auc" in measured and (
+            measured["auc"] is None
+            or measured["auc"] < GATES.oos_min_auc):
+        # A stated pooled AUC below the floor beside passing
+        # directions is a failing sibling, not decoration
+        # (round7).
+        return _gate("out_of_sample", FAIL,
+                     "stated pooled AUC is not within the "
+                     "out-of-sample floor", measured)
     return _gate("out_of_sample", PASS,
                  f"AUC up {auc_up:.3f} / down {auc_dn:.3f} "
                  f"on n={n}", measured)
@@ -393,7 +422,10 @@ def _calibration_gate(calibration_in) -> dict:
     measured = {"n": n, "ece": ece}
     if "ece_dn" in calibration:
         measured["ece_dn"] = _unit_val(calibration.get("ece_dn"))
-    bad_key = _respelled(calibration, {"n", "ece", "ece_dn"})
+    if "ece_up" in calibration:
+        measured["ece_up"] = _unit_val(calibration.get("ece_up"))
+    bad_key = _respelled(
+        calibration, {"n", "ece", "ece_dn", "ece_up"})
     if bad_key is not None:
         return _gate("calibration", FAIL,
                      f"respelled metric key {bad_key!r} beside "
@@ -413,6 +445,15 @@ def _calibration_gate(calibration_in) -> dict:
             or measured["ece_dn"] > GATES.cal_max_ece):
         return _gate("calibration", FAIL,
                      "down-direction ECE is not within the "
+                     "calibration ceiling", measured)
+    if "ece_up" in calibration and (
+            measured["ece_up"] is None
+            or measured["ece_up"] > GATES.cal_max_ece):
+        # The producer states ece_up beside ece (round7):
+        # a failing up-direction ECE cannot hide behind a
+        # passing headline.
+        return _gate("calibration", FAIL,
+                     "up-direction ECE is not within the "
                      "calibration ceiling", measured)
     return _gate("calibration", PASS,
                  f"ECE {ece:.3f} on n={n}", measured)
@@ -442,6 +483,18 @@ def _friction_gate(friction_in) -> dict:
                      f"n_signals "
                      f"{_shown(friction.get('n_signals'))} "
                      f"< {GATES.friction_min_n}", measured)
+    if "refused_ratio" in friction:
+        stated_ratio = _unit_val(friction.get("refused_ratio"))
+        if stated_ratio is None or ratio is None or abs(
+                stated_ratio - ratio) > 0.001 + 1e-9:
+            # Stated ratio contradicting its own counts is
+            # impossible arithmetic (round7): 0.99 beside
+            # 0 refused of 40 passed on the derived ratio
+            # while the journal stated near-total refusal.
+            return _gate("friction", FAIL,
+                         "stated refused ratio does not agree "
+                         "with the refused/signal counts",
+                         measured)
     if ratio is None or ratio > 1.0:
         return _gate("friction", FAIL,
                      "refused count is not a valid subset of "
@@ -527,7 +580,12 @@ def _stability_gate(stability_in) -> dict:
     clean = [_sanitize_chunk(c) for c in chunks]
     pooled = _unit_val(stability.get("pooled_auc"))
     measured = {"chunks": clean, "pooled_auc": pooled}
-    bad_key = _respelled(stability, {"chunks", "pooled_auc"})
+    for side in ("pooled_auc_up", "pooled_auc_dn"):
+        if side in stability:
+            measured[side] = _unit_val(stability.get(side))
+    bad_key = _respelled(
+        stability, {"chunks", "pooled_auc", "pooled_auc_up",
+                    "pooled_auc_dn"})
     if bad_key is None:
         for c in chunks:
             snap = _stored_dict(c)
@@ -553,6 +611,13 @@ def _stability_gate(stability_in) -> dict:
         return _gate("stability", FAIL,
                      f"pooled AUC {pooled:.3f} < "
                      f"{GATES.stability_min_auc}", measured)
+    for side in ("pooled_auc_up", "pooled_auc_dn"):
+        if side in measured and (
+                measured[side] is None
+                or measured[side] < GATES.stability_min_auc):
+            return _gate("stability", FAIL,
+                         f"stated {side} is not within the "
+                         "stability floor", measured)
     for i, chunk in enumerate(clean):
         if not isinstance(chunks[i], dict):
             return _gate("stability", FAIL,

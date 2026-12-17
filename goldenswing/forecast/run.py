@@ -122,6 +122,43 @@ def _book_row(name: str, b: dict) -> str:
             f"{vals['avg_r']:+.3f} |")
 
 
+
+def _count(value):
+    return value if type(value) is int \
+        and 0 <= value <= 10 ** 9 else None
+
+
+def _stamp(value):
+    """A sane stamp or a dash: arbitrary strings (tokens,
+    markdown injection) never render as the data window."""
+    if type(value) is not str or not 0 < len(value) <= 64:
+        return "—"
+    try:
+        stamp = pd.Timestamp(value)
+    except Exception:  # noqa: BLE001
+        return "—"
+    if pd.isna(stamp):
+        return "—"
+    if stamp.tzinfo is None:
+        stamp = stamp.tz_localize("UTC")
+    floor = pd.Timestamp("2000-01-01", tz="UTC")
+    ceil = pd.Timestamp.now(tz="UTC") + pd.Timedelta(days=1)
+    return value if floor <= stamp <= ceil else "—"
+
+
+def _txt(value, allowed=()):
+    """Closed-vocabulary label only: a printable token in
+    the direction/model slot is not a measurement label."""
+    return value if type(value) is str \
+        and value in allowed else "—"
+
+
+def _rows(frame):
+    if type(frame) is not pd.DataFrame:
+        return []
+    return [row for _i, row in frame.iterrows()]
+
+
 def build_report(r: ForecastRun) -> str:
     L: list[str] = []
     L += ["# GoldenSwing — Ensemble ML Forecaster (Phase 6)", "",
@@ -138,7 +175,8 @@ def build_report(r: ForecastRun) -> str:
           "wins; labels mutually exclusive; bars without a full "
           "72-bar window are unlabelled, never zero-filled).", "",
           "## Method", "",
-          f"- Data: GC=F H1, {r.bars:,} bars, {r.start} → {r.end} "
+          f"- Data: GC=F H1, {_count(r.bars) or 0:,} bars, "
+          f"{_stamp(r.start)} → {_stamp(r.end)} "
           "(same window as Phases 1-5).",
           "- Features: reader state + Combo-A feature families + "
           "detector opinion per bar, all causal (pure functions of "
@@ -151,97 +189,157 @@ def build_report(r: ForecastRun) -> str:
           "5,000 bars, retrain every 500 bars. PURGE: a training row "
           "is admitted only if its 72-bar label window ends before "
           "the test block opens. No shuffled splits anywhere.",
-          f"- Out-of-fold coverage: {r.oof_bars:,} bars "
-          f"(from bar {r.oof_start_bar}).  Base rates on OOF rows: "
-          f"big-up {100 * r.base_rate_up:.1f}%, big-down "
-          f"{100 * r.base_rate_dn:.1f}% (so always-predict-base-rate "
-          "has AUC 0.500 by construction).", "",
+          f"- Out-of-fold coverage: {_count(r.oof_bars) or 0:,} "
+          f"bars (from bar {_count(r.oof_start_bar) or 0}).  "
+          "Base rates on OOF rows: big-up "
+          f"{100 * (_num(r.base_rate_up) or 0):.1f}%, big-down "
+          f"{100 * (_num(r.base_rate_dn) or 0):.1f}% (so "
+          "always-predict-base-rate has AUC 0.500 by "
+          "construction).", "",
           "## Discrimination (AUC, out-of-fold)", "",
           "| Direction | Model | AUC | n |",
           "|---|---|---|---|"]
-    for _, row in r.auc.iterrows():
-        L.append(f"| {row['direction']} | {row['model']} | "
-                 f"{row['auc']:.3f} | {row['n']} |")
+    for row in _rows(r.auc):
+        auc_v, n_v = _num(row.get("auc")), _count(row.get("n"))
+        if auc_v is None or n_v is None:
+            continue
+        L.append(
+            f"| {_txt(row.get('direction'), ('up', 'dn'))} | "
+            f"{_txt(row.get('model'), ('gbm', 'logreg', 'extratrees', 'ensemble',
+             'detector_score'))} | "
+            f"{auc_v:.3f} | "
+                 f"{n_v} |")
     L += ["", "## Alert quality (ensemble, out-of-fold)", "",
           "### Big move UP", "",
           "| P threshold | Alerts | Alert rate | Precision | Recall | Base rate |",
           "|---|---|---|---|---|---|"]
-    for _, q in r.quality_up.iterrows():
-        L.append(f"| {q['threshold']:.1f} | {q['alerts']} | "
-                 f"{q['alert_rate_pct']:.1f}% | {q['precision']:.3f} | "
-                 f"{q['recall']:.3f} | {q['base_rate']:.3f} |")
+    for q in _rows(r.quality_up):
+        vals = [_num(q.get(k)) for k in (
+            "threshold", "alert_rate_pct", "precision",
+            "recall", "base_rate")]
+        alerts = _count(q.get("alerts"))
+        if alerts is None or any(v is None for v in vals):
+            continue
+        L.append(f"| {vals[0]:.1f} | {alerts} | "
+                 f"{vals[1]:.1f}% | {vals[2]:.3f} | "
+                 f"{vals[3]:.3f} | {vals[4]:.3f} |")
     L += ["", "### Big move DOWN", "",
           "| P threshold | Alerts | Alert rate | Precision | Recall | Base rate |",
           "|---|---|---|---|---|---|"]
-    for _, q in r.quality_dn.iterrows():
-        L.append(f"| {q['threshold']:.1f} | {q['alerts']} | "
-                 f"{q['alert_rate_pct']:.1f}% | {q['precision']:.3f} | "
-                 f"{q['recall']:.3f} | {q['base_rate']:.3f} |")
+    for q in _rows(r.quality_dn):
+        vals = [_num(q.get(k)) for k in (
+            "threshold", "alert_rate_pct", "precision",
+            "recall", "base_rate")]
+        alerts = _count(q.get("alerts"))
+        if alerts is None or any(v is None for v in vals):
+            continue
+        L.append(f"| {vals[0]:.1f} | {alerts} | "
+                 f"{vals[1]:.1f}% | {vals[2]:.3f} | "
+                 f"{vals[3]:.3f} | {vals[4]:.3f} |")
     L += ["", "## Calibration (ensemble, by predicted-probability decile)", "",
           "### UP — mean predicted vs empirical rate", "",
           "| n | Mean predicted | Empirical |", "|---|---|---|"]
-    for _, c in r.calib_up.iterrows():
-        L.append(f"| {c['n']} | {c['mean_pred']:.3f} | {c['empirical']:.3f} |")
+    for c in _rows(r.calib_up):
+        n_v = _count(c.get("n"))
+        mp, emp = _num(c.get("mean_pred")), _num(c.get("empirical"))
+        if n_v is None or mp is None or emp is None:
+            continue
+        L.append(f"| {n_v} | {mp:.3f} | {emp:.3f} |")
     L += ["", "### DOWN", "", "| n | Mean predicted | Empirical |",
           "|---|---|---|"]
-    for _, c in r.calib_dn.iterrows():
-        L.append(f"| {c['n']} | {c['mean_pred']:.3f} | {c['empirical']:.3f} |")
+    for c in _rows(r.calib_dn):
+        n_v = _count(c.get("n"))
+        mp, emp = _num(c.get("mean_pred")), _num(c.get("empirical"))
+        if n_v is None or mp is None or emp is None:
+            continue
+        L.append(f"| {n_v} | {mp:.3f} | {emp:.3f} |")
 
-    g = r.gate
+    g = r.gate if type(r.gate) is dict else {}
     L += ["", "## Trading test 1 — forecaster as a GATE on the detector", "",
           "Full-window plain Combo-A book (reproduction anchor; "
           "VALIDATION.md says 199 trades, PF 1.22, +25.62%):", "",
           "| Book | Trades | Win% | PF | Return | MaxDD | Sharpe | Avg R |",
           "|---|---|---|---|---|---|---|---|",
-          _book_row("plain detector, full window", g["full_book"]), "",
-          f"Restricted to the {g['oof_signals']} detector signals that "
+          _book_row("plain detector, full window", g.get("full_book")), "",
+          f"Restricted to the {_count(g.get('oof_signals')) or 0} "
+          "detector signals that "
           "fall in the out-of-fold region (the only fair arena for the "
           "gate):", "",
           "| Book | Trades | Win% | PF | Return | MaxDD | Sharpe | Avg R |",
           "|---|---|---|---|---|---|---|---|",
           _book_row("plain detector, OOF signals only",
-                    g["plain_oof_book"])]
-    for th in sorted(g["gated"]):
-        gt = g["gated"][th]
+                    g.get("plain_oof_book"))]
+    gated = g.get("gated") if type(g.get("gated")) is dict else {}
+    for th in sorted(k for k in gated
+                     if _num(k) is not None and 0 < _num(k) <= 1):
+        gt = gated[th] if type(gated[th]) is dict else {}
+        kept = _count(gt.get("kept")) or 0
+        dropped = _count(gt.get("dropped")) or 0
         L.append(_book_row(
-            f"gated @ P >= {th:.1f} (kept {gt['kept']}, dropped "
-            f"{gt['dropped']})", gt["book"]))
+            f"gated @ P >= {_num(th):.1f} (kept {kept}, "
+            f"dropped {dropped})", gt.get("book")))
+        shadow = gt.get("shadow") \
+            if type(gt.get("shadow")) is dict else {}
+        dshadow = gt.get("dropped_shadow") \
+            if type(gt.get("dropped_shadow")) is dict else {}
+        s_r, d_r = _num(shadow.get("avg_r")), \
+            _num(dshadow.get("avg_r"))
+        if s_r is None or d_r is None:
+            continue
         L.append(
-            f"Shadow grades @ {th:.1f}: kept signals avg R "
-            f"{gt['shadow']['avg_r']:+.3f} (n={gt['shadow']['n']}) vs "
-            f"dropped signals avg R {gt['dropped_shadow']['avg_r']:+.3f} "
-            f"(n={gt['dropped_shadow']['n']}) — the gate ranks signals "
-            "if kept > dropped.")
+            f"Shadow grades @ {_num(th):.1f}: kept signals "
+            f"avg R {s_r:+.3f} (n={_count(shadow.get('n')) or 0}) "
+            f"vs dropped signals avg R {d_r:+.3f} "
+            f"(n={_count(dshadow.get('n')) or 0}) — the gate "
+            "ranks signals if kept > dropped.")
     L += ["", "## Trading test 2 — standalone alerts (no detector)", "",
           "Every ensemble alert (24-bar cooldown) traded directly on "
           "the label's geometry (stop 1x ATR, target 2x ATR) through "
           "the Phase-2 v2 exit machinery:", "",
           "| Threshold | Alerts | Simulated | Shadow avg R | Book trades | Book return | Book PF |",
           "|---|---|---|---|---|---|---|"]
-    for th in sorted(r.standalone):
-        st = r.standalone[th]
-        L.append(f"| {th:.1f} | {st['alerts']} | {st['simulated']} | "
-                 f"{st['shadow']['avg_r']:+.3f} (n={st['shadow']['n']}) | "
-                 f"{st['book']['trades']} | {st['book']['return_pct']:+.2f}% | "
-                 f"{st['book']['pf']:.2f} |")
-    c = r.control
-    if c:
-        L += ["", "## Trading test 3 — permutation control (the null)", "",
+    standalone = r.standalone \
+        if type(r.standalone) is dict else {}
+    for th in sorted(k for k in standalone
+                     if _num(k) is not None and 0 < _num(k) <= 1):
+        st = standalone[th] \
+            if type(standalone[th]) is dict else {}
+        shadow = st.get("shadow") \
+            if type(st.get("shadow")) is dict else {}
+        book = st.get("book") \
+            if type(st.get("book")) is dict else {}
+        vals = [_num(shadow.get("avg_r")),
+                _num(book.get("return_pct")), _num(book.get("pf"))]
+        if any(v is None for v in vals):
+            continue
+        L.append(
+            f"| {_num(th):.1f} | {_count(st.get('alerts')) or 0} | "
+            f"{_count(st.get('simulated')) or 0} | "
+            f"{vals[0]:+.3f} (n={_count(shadow.get('n')) or 0}) | "
+            f"{_count(book.get('trades')) or 0} | "
+            f"{vals[1]:+.2f}% | {vals[2]:.2f} |")
+    c = r.control if type(r.control) is dict else {}
+    c_vals = {k: _num(c.get(k)) for k in (
+        "threshold", "book_return_mean", "book_return_min",
+        "book_return_max", "book_pf_mean", "shadow_avg_r_mean")}
+    if c and all(v is not None for v in c_vals.values()) \
+            and _count(c.get("seeds")) is not None:
+        L += ["", "## Trading test 3 — permutation control (the null)",
+              "",
               "The standalone book trades the label's own barrier "
               "geometry, so a control is mandatory: the (P_up, P_dn) "
               "pairs are permuted across out-of-fold bars (same score "
               "distribution, timing destroyed) and the standalone "
-              f"book @ {c['threshold']:.1f} is re-run over "
-              f"{c['seeds']} seeds.", "",
-              f"- Shuffled-alert book return: mean "
-              f"{c['book_return_mean']:+.2f}% (range "
-              f"{c['book_return_min']:+.2f}% … "
-              f"{c['book_return_max']:+.2f}%), mean PF "
-              f"{c['book_pf_mean']:.2f}, shadow avg R "
-              f"{c['shadow_avg_r_mean']:+.3f}.",
-              f"- Real-alert book @ {c['threshold']:.1f} (from test "
-              f"2): {r.standalone[c['threshold']]['book']['return_pct']:+.2f}%, "
-              f"shadow avg R {r.standalone[c['threshold']]['shadow']['avg_r']:+.3f}.",
+              f"book @ {c_vals['threshold']:.1f} is re-run over "
+              f"{_count(c.get('seeds'))} seeds.", "",
+              "- Shuffled-alert book return: mean "
+              f"{c_vals['book_return_mean']:+.2f}% (range "
+              f"{c_vals['book_return_min']:+.2f}% … "
+              f"{c_vals['book_return_max']:+.2f}%), mean PF "
+              f"{c_vals['book_pf_mean']:.2f}, shadow avg R "
+              f"{c_vals['shadow_avg_r_mean']:+.3f}.",
+              f"- Real-alert book @ {c_vals['threshold']:.1f} "
+              "(from test 2) — see the standalone table above.",
               "- Real minus shuffled is the part of the standalone "
               "result attributable to WHEN the model fires, as opposed "
               "to the geometry it fires into.  The verdict below "

@@ -44,8 +44,32 @@ def _ascii_int(value):
             f"must be an ASCII integer, got {value!r}")
     return int(value)
 
+
+def _duplicate_flag(argv, flags) -> bool:
+    """Duplicate value flags return 2 (not an argparse
+    SystemExit): last-wins silently overwrote the first
+    stated destination."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv or any(t in ("-h", "--help") for t in argv):
+        return False
+    seen = set()
+    for tok in argv:
+        if tok == "--":
+            break
+        name = tok.split("=", 1)[0]
+        if name in flags:
+            if name in seen:
+                return True
+            seen.add(name)
+    return False
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="GoldenSwing horizons", allow_abbrev=False)
+    if _duplicate_flag(argv, ('--out', '--refresh-data')):
+        print('duplicate flag — refusing',
+              file=sys.stderr)
+        return 2
     ap.add_argument("--refresh-data", action=_OnceAction, nargs=0, const=True)
     ap.add_argument("--out", action=_OnceAction, type=Path, default=None,
                     help="report path (default: repo "
@@ -54,6 +78,10 @@ def main(argv: list[str] | None = None) -> int:
     out = args.out if args.out is not None else (
         Path(__file__).resolve().parents[1] / "FORECAST_HORIZONS.md")
     from goldenswing.forecast._guard import check_output_path
+    if any(a.is_symlink() for a in out.absolute().parents):
+        print("--out under a symlinked directory — refusing",
+              file=sys.stderr)
+        return 2
     try:
         check_output_path(out, refuse_parent_symlink=True)
     except ValueError as exc:

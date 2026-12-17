@@ -271,12 +271,28 @@ def _sample_horizon(s: dict, horizon: int) -> bool:
     return h is not None and h == horizon
 
 
+def _dedupe_pool(pool: list[dict]) -> list[dict]:
+    """One resolution object counts once (round7): the same
+    dict aliased N times minted a band sample and calibrated
+    probabilities from a single resolved forecast. Distinct
+    dicts — even identical same-stamp rows, the ring's
+    placeholder-stamp shape — are distinct evidence and stay."""
+    seen_ids: set[int] = set()
+    out = []
+    for s in pool:
+        if id(s) in seen_ids:
+            continue
+        seen_ids.add(id(s))
+        out.append(s)
+    return out
+
+
 def _horizon_pool(samples: list, horizon: int) -> list[dict]:
     """Every resolved sample at this horizon, any band — the
     unconditional base rate the shrunk probabilities pull toward."""
-    return [s for s in samples or []
-            if isinstance(s, dict)
-            and _sample_horizon(s, horizon)]
+    return _dedupe_pool([s for s in samples or []
+                         if isinstance(s, dict)
+                         and _sample_horizon(s, horizon)])
 
 
 def _band_pool(samples: list, horizon: int, dom_dir: str,
@@ -294,7 +310,7 @@ def _band_pool(samples: list, horizon: int, dom_dir: str,
         if d == dom_dir and r is not None \
                 and band_for_rank(r) == dom_band:
             pool.append(s)
-    return pool
+    return _dedupe_pool(pool)
 
 
 def _pool_arrays(pool: list[dict]) -> dict:
@@ -453,7 +469,11 @@ def _trained_fields_ok(fields: Any) -> bool:
                 or (_is(side, "dn") and ba - bf <= 0.1) \
                 or (_is(direction, "UP") and not _is(side, "up")) \
                 or (_is(direction, "DOWN")
-                    and not _is(side, "dn")):
+                    and not _is(side, "dn")) \
+                or (_is(side, "up") and ba >= point) \
+                or (_is(side, "dn") and ba <= point):
+            # Invalidation on the wrong side of the point is
+            # a race already lost/won, not a barrier (round7).
             return False
         inv = _f(fields.get("invalidation"))
         if inv is None or abs(inv - ba) > 0.11 \
@@ -509,7 +529,8 @@ def _graduation_ok(entry: dict) -> bool:
                 or not 0.0 < max_ece <= 1.0 or ece > max_ece)
 
 
-def _apply_trained(out: dict, entry: dict | None) -> None:
+def _apply_trained(out: dict, entry: dict | None,
+                   close: Any = None) -> None:
     """F2: fold one horizon's trained estimate into its F1 block.
 
     GRADUATED (the live probability book has earned it — see
@@ -533,6 +554,23 @@ def _apply_trained(out: dict, entry: dict | None) -> None:
     meta = meta if type(meta) is dict else {}
     fields = entry.get("fields")
     effective = _graduation_ok(entry) and _trained_fields_ok(fields)
+    close_v = _f(close)
+    if effective and close_v is not None and close_v > 0:
+        # The block must price THIS instrument at THIS close:
+        # a foreign-scale point (100 against a 4000 close)
+        # substituted whole because every field was internally
+        # consistent on its own scale (round7). The producer
+        # derives point/move from close exactly, so coherence
+        # is checkable to rounding.
+        point = _f(fields.get("point_price"))
+        move_pct = _f(fields.get("expected_move_pct"))
+        move_usd = _f(fields.get("expected_move_usd"))
+        if point is None or move_pct is None or move_usd is None \
+                or abs((point / close_v - 1.0) * 100.0
+                       - move_pct) > 0.05 \
+                or abs((point - close_v) - move_usd) > max(
+                    0.2, close_v * 0.0005):
+            effective = False
     def _meta_text(v):
         return v if type(v) is str else None
     out["trained"] = {
@@ -577,7 +615,7 @@ def horizon_outlook(*, horizon: int, up_rank: float | None,
         horizon=horizon, up_rank=up_rank, dn_rank=dn_rank,
         close=close, atr=atr, samples=samples, h1=h1,
         disagreement=disagreement)
-    _apply_trained(out, trained_entry)
+    _apply_trained(out, trained_entry, close=close)
     return out
 
 
@@ -917,8 +955,23 @@ def build_outlook(*, ranks: dict, close: float | None,
                     else a.tz_localize(None)
             if a < b:
                 cutoff, cutoff_invalid = None, True
+    # ``created`` is the decision instant even when no explicit
+    # cutoff rides along: future/unresolved samples, future h1
+    # bars and a trained artifact from after it are look-ahead
+    # either way (round7). Expiry still keys on the explicit
+    # cutoff only.
+    enforce = cutoff
+    if enforce is None and not cutoff_invalid \
+            and created not in (None, ""):
+        try:
+            created_ts = pd.Timestamp(created)
+        except Exception:  # noqa: BLE001 — unparseable: no clock
+            created_ts = None
+        if created_ts is not None and not pd.isna(created_ts):
+            enforce = created_ts
     eff_h1, eff_samples = h1, samples
-    if cutoff is not None:
+    if enforce is not None:
+        cutoff = enforce
         if h1 is not None and not isinstance(
                 getattr(h1, "index", None), pd.DatetimeIndex):
             eff_h1 = None  # cutoff unenforceable: no estimation
@@ -981,6 +1034,8 @@ def build_outlook(*, ranks: dict, close: float | None,
                     else a.tz_localize(None)
             if a > b:
                 trained_horizons = {}  # trained on future bars
+    if enforce is not None and data_cutoff in (None, ""):
+        cutoff = None  # expiry keys on the explicit cutoff
     rank_map = _canonical_map(ranks)
     for h in sorted(rank_map):
         pair = rank_map[h]
@@ -1038,6 +1093,32 @@ def build_outlook(*, ranks: dict, close: float | None,
 # ── rendering (deterministic text; no LLM anywhere) ─────────────
 
 
+def _coherent_direction(ho: Any) -> str | None:
+    """The stated direction when the stated move agrees with
+    it (round7): an UP call carrying a -25% expected move (or
+    a DOWN carrying +25%) is a forged/incoherent block — it
+    must not render as a call, fake a horizons split, or
+    oppose the ranks. 0.01 slack for estimator rounding;
+    NEUTRAL must sit inside its stated deadband when carried."""
+    if type(ho) is not dict:
+        return None
+    direction = ho.get("direction")
+    if not any(_is(direction, d) for d in ("UP", "DOWN", "NEUTRAL")):
+        return None
+    move = _f(ho.get("expected_move_pct"))
+    if move is None:
+        return None
+    if direction == "UP" and move < -0.01:
+        return None
+    if direction == "DOWN" and move > 0.01:
+        return None
+    if direction == "NEUTRAL":
+        db = _f(ho.get("deadband_pct"))
+        if db is not None and abs(move) > db + 0.01:
+            return None
+    return direction
+
+
 def horizon_line(tag: str, ho: dict,
                  close: float | None = None) -> str:
     """One horizon's outlook in plain trader language, numbers
@@ -1063,6 +1144,10 @@ def horizon_line(tag: str, ho: dict,
            _f(iv.get("coverage"))]
     if any(v is None for v in _nums + _iv) or _nums[0] <= 0 \
             or not 0 < _iv[0] <= _iv[1] \
+            or not _iv[0] - 0.11 <= _nums[0] <= _iv[1] + 0.11 \
+            or _coherent_direction(ho) is None \
+            or (_nums[2] > 0.01 and _nums[1] < 0) \
+            or (_nums[2] < -0.01 and _nums[1] > 0) \
             or not 0.0 < _iv[2] <= 1.0 \
             or _nums[3] < 0 or _nums[4] < 0:
         # String/bool/None fields crashed formatting or printed
@@ -1115,7 +1200,12 @@ def horizon_line(tag: str, ho: dict,
     if type(scenario) is str and scenario:
         line += f" · {_clean_text(scenario, 200)}"
         inv = _f(ho.get("invalidation"))
-        if inv is not None and inv > 0:
+        if inv is not None and inv > 0 and (
+                (_is(ho.get("direction"), "UP")
+                 and inv < _nums[0])
+                or (_is(ho.get("direction"), "DOWN")
+                    and inv > _nums[0])
+                or _is(ho.get("direction"), "NEUTRAL")):
             line += f" · invalidates at {inv:,.1f}"
     return line
 
@@ -1190,9 +1280,9 @@ def _horizons_split_line(horizons: dict) -> str | None:
         if move is None:
             continue
         tag = tag_for(h)
-        if _is(ho.get("direction"), "UP"):
+        if _coherent_direction(ho) == "UP":
             ups.append((tag, move))
-        elif _is(ho.get("direction"), "DOWN"):
+        elif _coherent_direction(ho) == "DOWN":
             dns.append((tag, move))
     if not ups or not dns:
         return None
@@ -1217,9 +1307,7 @@ def ranks_disagreement_line(horizons: dict,
     rank_map = _canonical_map(ranks)
     for h in sorted(_canonical_map(horizons)):
         ho = _canonical_map(horizons)[h]
-        if type(ho) is not dict or not any(
-                _is(ho.get("direction"), d)
-                for d in ("UP", "DOWN")):
+        if _coherent_direction(ho) not in ("UP", "DOWN"):
             continue
         pair = rank_map.get(h)
         if type(pair) is not dict:
@@ -1293,9 +1381,7 @@ def contradiction_narration(horizons: dict) -> str | None:
     contradiction_line)."""
     rows: list[tuple[int, str, str, float, float | None]] = []
     for h, ho in _canonical_map(horizons).items():
-        if type(ho) is not dict or not any(
-                _is(ho.get("direction"), d)
-                for d in ("UP", "DOWN")):
+        if _coherent_direction(ho) not in ("UP", "DOWN"):
             continue
         move = _f(ho.get("expected_move_pct"))
         if move is None:
