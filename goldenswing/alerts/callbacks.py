@@ -35,9 +35,11 @@ pretend a trade happened.
 from __future__ import annotations
 
 import re
+import threading
 import unicodedata
 from dataclasses import dataclass
 from enum import Enum
+from itertools import islice
 from typing import Mapping, Protocol, runtime_checkable
 
 CALLBACK_PREFIX = "gs"
@@ -94,6 +96,11 @@ def _clean_reply_text(text, limit: int) -> str:
     text = _exact_text(text)
     if text is None:
         return ""
+    # Bound the scan before cleaning (tg7a): a handler reply of
+    # 100MB was cleaned/redacted whole to keep 1000 chars.  The
+    # margin keeps a secret shape starting inside the kept span
+    # matchable (and therefore redactable) across the slice.
+    text = text[:limit * 4 + 64]
     cleaned = _UNCLEAN_RE.sub("", text)
     if len(cleaned) > limit:
         cleaned = cleaned[:limit - 1] + "…"
@@ -141,8 +148,11 @@ def _safe_exc(exc: BaseException, limit: int = 300) -> str:
     name = type(exc).__name__
     try:
         detail = str(exc)
-    except Exception:  # noqa: BLE001 — a hostile __str__ is named only
+    except BaseException:  # noqa: BLE001 — hostile __str__ named only
         detail = ""
+    if not isinstance(detail, str):
+        detail = ""
+    detail = _exact_text(detail)[:4096]
     detail = _UNCLEAN_RE.sub("", detail)
     detail = " ".join(detail.split())
     detail = _redact_text(detail)
@@ -167,7 +177,7 @@ def _bad_alert_id(alert_id) -> bool:
     printable (no space) refuses.  Judged on stored text: a
     subclass __iter__ once hid the whitespace it carried."""
     text = _exact_text(alert_id)
-    return text is None or not text \
+    return text is None or not text or len(text) > 64 \
         or any(not 33 <= ord(c) <= 126 for c in text)
 
 
@@ -192,11 +202,17 @@ def make_callback_data(action: AlertAction, alert_id: str) -> str:
     # buttons that parse back as unknown alerts — refuse at build.
     exact_action = _exact_action(action)
     if exact_action is None:
+        # Type name only (tg7a): str() of an evil action raised
+        # out of the builder, or echoed a huge/secret spelling.
         raise ValueError(
-            f"callback needs a real action: {str(action)[:64]!r}")
+            f"callback needs a real action: {type(action).__name__}")
     if _bad_alert_id(alert_id):
+        shown = _exact_text(alert_id)
         raise ValueError(
-            f"callback needs a real alert_id: {str(alert_id)[:64]!r}")
+            "callback needs a real alert_id: "
+            f"{shown[:64]!r}" if shown is not None else
+            f"callback needs a real alert_id: "
+            f"{type(alert_id).__name__}")
     alert_id = _exact_text(alert_id)
     data = f"{CALLBACK_PREFIX}:{exact_action.value}:{alert_id}"
     try:
@@ -218,6 +234,11 @@ def parse_callback_data(data: str) -> tuple[AlertAction, str]:
         # ValueError is the parse contract dispatch catches.
         raise ValueError(
             "not a GoldenSwing callback: not text")
+    if len(data) > 64:
+        # Char count first (tg7a): encoding a 100MB payload to
+        # learn it exceeds Telegram's 64-byte cap copied it whole.
+        raise ValueError(
+            f"callback_data over 64 bytes: {data[:64]!r}")
     try:
         size = len(data.encode("utf-8"))
     except UnicodeEncodeError:
@@ -271,11 +292,18 @@ class CallbackResult:
             self.alert_id = None
         else:
             self.alert_id = _clean_reply_text(
-                _redact_text(exact_id), 128) or None
+                _redact_text(exact_id[:512]), 128) or None
         exact_msg = _exact_text(self.message)
         self.message = _clean_reply_text(
-            _redact_text(exact_msg) if exact_msg is not None
-            else None, 1000)
+            _redact_text(exact_msg[:4096])
+            if exact_msg is not None else None, 1000)
+
+
+#: Duplicate-tap claims kept per registry (tg7a).  The runner
+#: evicts alerts at 256, so an evicted done claim names an alert
+#: that is unknown by then; inflight claims are never evicted.
+_MAX_CLAIMS = 1024
+_CLAIMS_INIT_LOCK = threading.Lock()
 
 
 class CallbackRegistry:
@@ -284,6 +312,16 @@ class CallbackRegistry:
     def __init__(self) -> None:
         self._handler: CallbackHandler | None = None
         self._handle = None
+        # (alert_id, action) -> inflight|done (tg7a): the
+        # registry itself had NO claim — a duplicate/concurrent/
+        # re-entrant Execute tap re-invoked the handler, and only
+        # one handler implementation's private claim stood
+        # between a double tap and a second order.  Any action
+        # inflight for an alert blocks the others; a DONE action
+        # blocks only itself (Paper then Execute/Skip remains
+        # the owner's choice, as in the execution handler).
+        self._claims: dict[tuple[str, str], str] = {}
+        self._claims_lock = threading.Lock()
 
     def register(self, handler: CallbackHandler) -> None:
         # Snapshot the callable once (tg6b): a flipping ``handle``
@@ -291,7 +329,7 @@ class CallbackRegistry:
         # check and the tap.  A property that raises is no handler.
         try:
             handle = handler.handle
-        except Exception:  # noqa: BLE001 — junk handler shape
+        except BaseException:  # noqa: BLE001 — junk handler shape
             handle = None
         if not callable(handle):
             raise TypeError("handler must implement CallbackHandler "
@@ -301,7 +339,115 @@ class CallbackRegistry:
 
     @property
     def has_handler(self) -> bool:
-        return self._handle is not None
+        try:
+            return self._handle is not None
+        except BaseException:  # noqa: BLE001 — evil getattr (tg7a)
+            return False
+
+    def _claim_store(self):
+        """(claims, lock) or None — lazily initialized.
+
+        A subclass whose __init__ never called super() (win5b
+        handler-snapshot shape) has no claim state; dispatch
+        must neither crash nor act unclaimed (tg7a).  Junk/
+        unreadable claim state refuses the tap, fail closed —
+        it is never reset, which would forget done claims and
+        re-arm a duplicate Execute."""
+        missing = object()
+        lock_type = type(threading.Lock())
+
+        def read():
+            try:
+                return (getattr(self, "_claims", missing),
+                        getattr(self, "_claims_lock", missing))
+            except BaseException:  # noqa: BLE001 — evil getattr
+                return None, None
+
+        claims, lock = read()
+        if type(claims) is dict and type(lock) is lock_type:
+            return claims, lock
+        if claims is not missing or lock is not missing:
+            return None                # present but junk
+        with _CLAIMS_INIT_LOCK:
+            claims, lock = read()
+            if type(claims) is dict and type(lock) is lock_type:
+                return claims, lock
+            if claims is not missing or lock is not missing:
+                return None
+            claims, lock = {}, threading.Lock()
+            try:
+                object.__setattr__(self, "_claims", claims)
+                object.__setattr__(self, "_claims_lock", lock)
+            except BaseException:  # noqa: BLE001 — cannot claim
+                return None
+            return claims, lock
+
+    def _claim(self, action: AlertAction, alert_id: str) -> str | None:
+        """Claim (alert, action) or return a duplicate refusal."""
+        try:
+            store = self._claim_store()
+        except BaseException:  # noqa: BLE001 — claim seam total
+            store = None
+        if store is None:
+            return (f"⛔ {action.value} refused — duplicate-tap "
+                    "claim unavailable; nothing acted.")
+        claims, lock = store
+        key = (alert_id, action.value)
+        with lock:
+            for old_key, state in list(claims.items()):
+                if type(old_key) is not tuple or len(old_key) != 2 \
+                        or type(old_key[0]) is not str \
+                        or type(old_key[1]) is not str:
+                    # Mutated claim state (tg7a): refuse, never
+                    # reset/overwrite a claim we cannot read.
+                    return (f"⛔ {action.value} refused — "
+                            "duplicate-tap claim unreadable; "
+                            "nothing acted.")
+                old_id, old_action = old_key
+                if old_id != alert_id:
+                    continue
+                if old_action == action.value:
+                    return (f"⏭ {action.value} already "
+                            f"{'in progress' if state == 'inflight' else 'done'} "
+                            "for this alert — duplicate tap "
+                            "ignored, nothing acted twice.")
+                if state == "inflight":
+                    return (f"⏭ {action.value} already in progress "
+                            f"for this alert ({old_action} is "
+                            "acting) — duplicate tap ignored, "
+                            "nothing acted twice.")
+            if len(claims) >= _MAX_CLAIMS:
+                for old_key, state in list(claims.items()):
+                    if state == "done":
+                        del claims[old_key]
+                        break
+                else:
+                    return (f"⛔ {action.value} refused — too many "
+                            "actions in flight; nothing acted.")
+            claims[key] = "inflight"
+            return None
+
+    def _finish_claim(self, action: AlertAction, alert_id: str,
+                      *, keep: bool = True) -> None:
+        # Kept done on acted/ambiguous outcomes (tg7a): a
+        # handler that raised or returned junk may have placed
+        # the order before failing — at-most-once, never invite
+        # a retry that could act twice.  Released only on the
+        # handler's explicit pre-send refusal reply (below),
+        # matching its own claim rollback.
+        try:
+            store = self._claim_store()
+            if store is None:
+                return
+            claims, lock = store
+            with lock:
+                if keep:
+                    claims[(alert_id, action.value)] = "done"
+                elif claims.get((alert_id, action.value)) \
+                        == "inflight":
+                    del claims[(alert_id, action.value)]
+        except BaseException:  # noqa: BLE001,S110 — never break reply
+            pass
 
     def dispatch(self, data: str, alerts: Mapping[str, object],
                  *, owner_ok: bool = False) -> CallbackResult:
@@ -312,10 +458,13 @@ class CallbackRegistry:
         owner gate, or this is the engine's own internal
         auto-dispatch) may reach the handler.  Absent/junk fails
         closed before parsing, so no caller can act on the
-        account by forgetting the gate.
+        account by forgetting the gate.  A refused tap claims
+        nothing: the mirror tapping Execute first must not burn
+        the owner's one dispatch.
 
-        Never pretends: parse errors, unknown alerts and a missing
-        handler all come back ``handled=False`` with the reason.
+        Never pretends: parse errors, unknown alerts, a missing
+        handler and duplicate taps all come back
+        ``handled=False`` with the reason.
         """
         if owner_ok is not True:
             return CallbackResult(
@@ -325,11 +474,23 @@ class CallbackRegistry:
             action, alert_id = parse_callback_data(data)
         except ValueError as exc:
             return CallbackResult(False, message=str(exc))
-        # Exact dict only (tg6b): a dict subclass lying in .get
-        # returned an alert for an unknown id and the tap acted
-        # on an alert nobody sent.  A junk mapping is unknown-alert.
-        alert = dict.get(alerts, alert_id) \
-            if type(alerts) is dict else None
+        # Exact dict, exact key (tg6b/tg7a): a dict subclass
+        # lying in .get returned an alert for an unknown id, and
+        # a str-subclass KEY stored "ZZZ" with lying hash/eq
+        # answered a lookup for "X1" — the tap acted on an alert
+        # nobody sent under that id.  Only an exact-str key
+        # spelling the id names the alert.  The scan is bounded
+        # (the runner caps alerts at 256); a junk/huge/mutating
+        # mapping is unknown-alert.
+        alert = None
+        if type(alerts) is dict:
+            try:
+                for key in islice(dict.keys(alerts), 4096):
+                    if type(key) is str and key == alert_id:
+                        alert = dict.__getitem__(alerts, key)
+                        break
+            except (KeyError, RuntimeError):
+                alert = None
         if alert is None:
             shown = alert_id if len(alert_id) <= 24 \
                 else alert_id[:24] + "…"
@@ -339,19 +500,49 @@ class CallbackRegistry:
         # win5b: snapshot once — a concurrent re-register
         # between the None-check and the call dispatched into
         # None / a different handler than the one checked.
-        handle = self._handle
+        # An unreadable _handle (evil getattr, tg7a) is no handler.
+        try:
+            handle = self._handle
+        except BaseException:  # noqa: BLE001
+            handle = None
         if handle is None:
             return CallbackResult(
                 False, action, alert_id,
                 "no callback handler registered — the execution phase "
                 "is not wired yet; nothing was executed")
+        refusal = self._claim(action, alert_id)
+        if refusal is not None:
+            return CallbackResult(False, action, alert_id, refusal)
         try:
             reply = handle(action, alert)
-        except Exception as exc:  # noqa: BLE001 — a tap never breaks
-            # the poll loop; the failure is the reply, named,
-            # redacted and bounded (a transport exception can
-            # carry the bot-token URL).
+        except BaseException as exc:  # noqa: BLE001 — a tap never
+            # breaks the poll loop (SystemExit included, tg7a —
+            # commands dispatch already caught BaseException);
+            # the failure is the reply, named, redacted, bounded.
+            self._finish_claim(action, alert_id)
             return CallbackResult(
                 False, action, alert_id,
                 f"{action.value} failed: {_safe_exc(exc)}")
+        exact_reply = _exact_text(reply)
+        # Explicit pre-send refusal (tg7a): the execution
+        # handler's "⛔ <LABEL> ... refused" reply is its
+        # claim-rollback signal — a retry after the guard
+        # clears may still trade, so the registry claim
+        # releases too.  "outcome unknown" (the order may
+        # have filled) and every other reply keep the claim.
+        refused = exact_reply is not None \
+            and exact_reply.startswith("⛔") \
+            and " refused" in exact_reply[:96] \
+            and "outcome unknown" not in exact_reply
+        self._finish_claim(action, alert_id, keep=not refused)
+        if exact_reply is None or not _clean_reply_text(
+                _redact_text(exact_reply[:4096]), 1000).strip():
+            # Junk/empty reply (tg7a): the handler WAS invoked
+            # and may have acted — handled, claim kept, but the
+            # reply names the unreadable report instead of
+            # silent success.
+            return CallbackResult(
+                True, action, alert_id,
+                f"{action.value} acted — report unreadable; "
+                "duplicate tap blocked.")
         return CallbackResult(True, action, alert_id, reply)

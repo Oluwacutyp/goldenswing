@@ -79,15 +79,28 @@ _NEGATION = re.compile(
     r"didn't|doesn't)\b", re.IGNORECASE)
 
 
+_EXAMPLE = re.compile(
+    r"\b(?:example|e\.g\.|hypothetical|illustrat\w*|"
+    r"suppose|imagine|quoted?)\b", re.IGNORECASE)
+
+
 def _search(pattern, text):
     """First match not negated by the words just before it:
     'no liquidity sweep of...' / 'not trend-aligned...' claim
-    the opposite of the factor shape and must not narrate it."""
+    the opposite of the factor shape and must not narrate it.
+    A match inside quotes, or under an example/hypothetical
+    marker, is a mention, not evidence (tg7c: a quoted sweep
+    example narrated as a real sweep)."""
     for match in pattern.finditer(text):
         prefix = text[:match.start()].rsplit(";", 1)[-1]
         words = prefix.split()[-5:]
         if _NEGATION.search(" ".join(words)):
             continue
+        if _EXAMPLE.search(prefix):
+            continue
+        if prefix.count('"') % 2 == 1 or \
+                prefix.count("\u201c") > prefix.count("\u201d"):
+            continue            # inside a quoted mention
         return match
     return None
 
@@ -129,7 +142,7 @@ def _num(v) -> float | None:
             f = float(v)
         else:
             return None
-    except (OverflowError, ValueError, ZeroDivisionError):
+    except Exception:  # noqa: BLE001 — evil dress unknown
         return None
     return f if math.isfinite(f) else None
 
@@ -158,6 +171,23 @@ def _token_percentile(token: str) -> int | None:
         return None
     value = int(token)
     return value if value <= 100 else None
+
+
+def format_score(value: float) -> str:
+    """A score as displayed, never rounded across a verdict
+    boundary (tg7c: 59.97 printed "60.0" beside no GOLDEN
+    star, 59.6 printed "60" in the email subject): precision
+    grows until the printed number sits on the same side of
+    the 60 threshold (and the 100 cap) as the real score."""
+    if float(value).is_integer():
+        return f"{value:.0f}"
+    for places in (1, 2, 3, 4):
+        shown = f"{value:.{places}f}"
+        parsed = float(shown)
+        if (parsed >= 60.0) == (value >= 60.0) and \
+                (parsed >= 100.0) == (value >= 100.0):
+            return shown
+    return f"{value:.4f}"
 
 
 def _cap(s: str) -> str:
@@ -218,19 +248,21 @@ class _Facts:
         self._conflicted: set = set()
 
 
-def _set_fact(f: _Facts, name: str, value) -> None:
+def _set_fact(f: _Facts, name: str, value) -> bool:
     """First value wins; a DIFFERENT later value is a contradiction
     (fact dropped + flagged), never silent last-wins — duplicate
-    opposing factors once narrated whichever came last as truth."""
+    opposing factors once narrated whichever came last as truth.
+    Returns True only when this call newly set the fact."""
     if name in f._conflicted:
-        return
+        return False
     current = getattr(f, name)
     if current is not None and current != value:
         f.conflict = True
         f._conflicted.add(name)
         setattr(f, name, None)
-        return
+        return False
     setattr(f, name, value)
+    return current is None
 
 
 def _set_group(f: _Facts, key: str, pairs) -> None:
@@ -302,10 +334,11 @@ def _parse(factors) -> _Facts:
         m = _search(_DISP, s)
         if m:
             value = _token_num(m.group(2), _MAX_ATR_MULT)
-            if value:       # 0.0x ATR displacement is no claim
-                _set_fact(f, "disp", value)
-                if f.disp == value:
-                    f.disp_strong = bool(m.group(1))
+            # 0.0x ATR displacement is no claim; strength is
+            # part of the first claim (tg7c: a later duplicate
+            # respelled "strong" upgraded a plain displacement).
+            if value and _set_fact(f, "disp", value):
+                f.disp_strong = bool(m.group(1))
             continue
         m = _search(_LEVEL, s)
         if m:
@@ -615,8 +648,7 @@ def narrate(signal_ctx) -> str:
     # unknown (never clamped into a fabricated 100).
     value = _num(score)
     if value is not None and 0.0 <= value <= 100.0:
-        shown = (f"{value:.0f}" if float(value).is_integer()
-                 else f"{value:.1f}")
+        shown = format_score(value)
         return (f"Signal fired with score {shown} — "
                 f"see the backing below.")
     if has_evidence:

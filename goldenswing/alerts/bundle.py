@@ -86,11 +86,15 @@ def _validate_member_name(name, is_dir: bool = False) -> str:
     if unicodedata.normalize("NFC", name) != name:
         raise ValueError(
             f"bundle member name {name!r} is not NFC-normalised")
-    if name == BUNDLE_MANIFEST_NAME:
+    body = name.removesuffix("/")
+    # Reserved under every respelling (tg7c): case/NFKC/dir
+    # forms of the contract manifest collide with it on
+    # case-insensitive filesystems at extraction.
+    if unicodedata.normalize("NFKC", body).casefold() == \
+            BUNDLE_MANIFEST_NAME:
         raise ValueError(
             f"bundle member name {name!r} is reserved for the "
             "contract manifest")
-    body = name.removesuffix("/")
     if name.endswith("/") and not is_dir:
         raise ValueError(
             f"bundle member name {name!r} ends in / but is not a dir")
@@ -102,7 +106,10 @@ def _validate_member_name(name, is_dir: bool = False) -> str:
             raise ValueError(
                 f"bundle member name {name!r} has a traversal/empty "
                 "component")
-        if len(part) > _MAX_COMPONENT_LEN:
+        if len(part) > _MAX_COMPONENT_LEN or \
+                len(part.encode("utf-8")) > _MAX_COMPONENT_LEN:
+            # Byte length too (tg7c): 200 two-byte chars pass a
+            # char cap and bust the 255-byte filesystem limit.
             raise ValueError(
                 f"bundle member name {name!r} component too long")
         # Windows: ADS colon anywhere, trailing dot/space (the
@@ -271,7 +278,7 @@ def bundle_manifest(members, *, created_by: str, kind: str = "",
             sha256=member["sha256"],
             is_dir=member.get("is_dir", False))
         key = unicodedata.normalize(
-            "NFC", entry["name"].rstrip("/")).casefold()
+            "NFKC", entry["name"].rstrip("/")).casefold()
         if key in seen:
             raise ValueError(
                 f"duplicate bundle member {entry['name']!r}")

@@ -80,8 +80,14 @@ def _shape_ok(container, known) -> bool:
     exact-str keys), and a subclass key stored "from" with a
     lying hash/eq coexisted beside the plain key — two reads
     of who sent this.  Real JSON keys are exact strs."""
+    # Bounded shape (tg7a): a crafted update with 5000 keys /
+    # megabyte key spellings made the respelled-key canon scan
+    # pre-auth work.  Real Telegram containers carry <64 short
+    # keys; anything bigger is junk, fail closed.
     return type(container) is dict \
-        and all(type(k) is str for k in container) \
+        and len(container) <= 64 \
+        and all(type(k) is str and len(k) <= 128
+                for k in container) \
         and not _respelled_keys(container, known)
 
 
@@ -169,7 +175,11 @@ def normalize_updates(updates, offset) -> list:
         return []
     seen: set[int] = set()
     out: list[tuple[int, dict]] = []
-    for upd in list.__getitem__(updates, slice(None)):
+    # Bounded scan (tg7a): getUpdates returns at most 100; a
+    # degenerate million-entry batch was scanned/sorted whole
+    # pre-auth.  The first 65536 entries are more than any real
+    # batch; the rest stays unconfirmed, never dispatched.
+    for upd in list.__getitem__(updates, slice(0, 65536)):
         if type(upd) is not dict:
             continue
         uid = dict.get(upd, "update_id")
@@ -246,7 +256,7 @@ def _normalize_command_name(name) -> str | None:
 
     Strips whitespace, supplies a missing slash, lowercases —
     then the result must be a reachable Telegram command name."""
-    if not isinstance(name, str):
+    if not isinstance(name, str) or len(_exact_text(name)) > 64:
         return None
     text = _exact_text(name).strip().lower()
     if text and not text.startswith("/"):
@@ -292,7 +302,12 @@ _RESULT_CAPTION_MAX = 1024
 
 
 def _bounded_clean(value, limit: int) -> str:
-    cleaned = _clean_text(_exact_text(value))
+    exact = _exact_text(value)
+    if exact is not None:
+        # Bound the scan (tg7a): cleaning a 100MB handler reply
+        # whole to keep ``limit`` chars copied it several times.
+        exact = exact[:limit * 4 + 64]
+    cleaned = _clean_text(exact)
     if len(cleaned) > limit:
         cleaned = cleaned[:limit - 1] + "…"
     return cleaned
@@ -368,6 +383,8 @@ def _clean_reply_markup(markup) -> dict | None:
             data = _exact_text(btn.get("callback_data"))
             if text is None or not text.strip() \
                     or not data:
+                continue
+            if len(data) > 64:
                 continue
             try:
                 if len(data.encode("utf-8")) > 64:
@@ -446,7 +463,7 @@ class CommandResult:
                 doc = str(doc)
             else:
                 doc = _exact_text(doc)
-            if doc is None or not doc.strip() \
+            if doc is None or not doc.strip() or len(doc) > 4096 \
                     or "\x00" in doc \
                     or _clean_text(doc) != doc:
                 problems.append(
@@ -461,7 +478,10 @@ class CommandResult:
                 # __bool__/__len__ once sent an empty photo.
                 self.photo = bytes.__getitem__(
                     self.photo, slice(None))
-            if not isinstance(self.photo, bytes) or not self.photo:
+            if not isinstance(self.photo, bytes) or not self.photo \
+                    or bytes.__len__(self.photo) > 10_000_000:
+                # Telegram sendPhoto caps at 10MB (tg7a): a huge
+                # photo rode unbounded into the sender copy.
                 problems.append(
                     f"invalid photo ({type(self.photo).__name__})")
                 self.photo = None
@@ -811,6 +831,8 @@ def _valid_tg_id(value) -> str | None:
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, int):
+        if int.bit_length(value) > 64:
+            return None                # beyond int64 magnitude
         # Exact underlying value: an int subclass whose
         # __str__/__int__ lie once canonicalized 999 to the
         # mirror recipient's id (tg5a).
@@ -819,6 +841,8 @@ def _valid_tg_id(value) -> str | None:
             return None
         return str(exact)
     if isinstance(value, str):
+        if len(_exact_text(value)) > 64:
+            return None                # padded/huge spelling
         # Exact underlying value: a str subclass whose strip()
         # lies once named a different chat than it carries.
         text = str.__getitem__(value, slice(None)).strip()
@@ -919,7 +943,13 @@ def effective_owner_gate(owner_chat_id: str | int | None = None,
 def _alert_recipient_ids() -> set[str]:
     """Extra alert/signal recipient ids (same source as the
     sender: GS_TELEGRAM_ALERT_CHAT_IDS, default 8858363750)."""
-    raw = os.environ.get("GS_TELEGRAM_ALERT_CHAT_IDS", "8858363750")
+    try:
+        raw = os.environ.get(
+            "GS_TELEGRAM_ALERT_CHAT_IDS", "8858363750")
+    except BaseException:  # noqa: BLE001 — env read is a seam
+        # (tg7a): a raising environ crashed the /start branch;
+        # unreadable config welcomes nobody, fail closed.
+        return set()
     return set(_parse_recipient_ids(raw))
 
 
@@ -966,7 +996,10 @@ def _norm_bot_username(value, *, strip_at: bool = True) -> str | None:
     the token was already split on its first ``@``, so a suffix
     still carrying one (``/cmd@@BotName``) is a spelling
     Telegram never sends, not this bot (tg5b)."""
-    if not isinstance(value, str):
+    if not isinstance(value, str) or len(_exact_text(value)) > 64:
+        # Telegram usernames cap at 32 chars (tg7a): a huge
+        # configured username matching a huge suffix ran a
+        # suffixed command no real bot name could address.
         return None
     name = _exact_text(value).strip()
     if strip_at:
@@ -977,64 +1010,73 @@ def _norm_bot_username(value, *, strip_at: bool = True) -> str | None:
     return name.lower()
 
 
+def _sub_snapshot(sub):
+    """(id, type) scalars of a from/chat subdict, read once."""
+    if not _shape_ok(sub, ("id", "is_bot", "type")):
+        return None, None
+    ctype = _exact_text(sub.get("type"))
+    return _valid_tg_id(sub.get("id")), ctype or None
+
+
 def _sub_id(container, key: str) -> str | None:
     sub = container.get(key) if type(container) is dict else None
-    if not _shape_ok(sub, ("id", "is_bot", "type")):
-        return None
-    return _valid_tg_id(sub.get("id"))
+    return _sub_snapshot(sub)[0]
 
 
-def _authority_junk(container) -> bool:
-    """True when a message/query carries a sender shape that can
-    never be the owner acting as himself:
+def _authority_snapshot(container):
+    """(junk, sender_id, chat_id, chat_type) — ONE snapshot.
 
-    - ``sender_chat`` present — the message was sent ON BEHALF OF
-      a chat (anonymous admin / channel post), so ``from`` does
-      not name the human who typed it;
-    - ``from.is_bot`` set (anything but exactly False/absent) —
-      a bot account never commands the engine, owner id or not.
+    Authority scalars are read exactly once, from subdict
+    references taken up front (tg7a): dispatch used to snapshot
+    text/chat/sender, then re-read the whole update in
+    ``_is_owner`` — an environ seam (or a concurrent writer)
+    flipping ``from.id``/``chat.id`` mirror->owner between the
+    two reads ran /pause typed by the mirror.  Every later
+    verdict (gate, welcome, routing) judges these scalars,
+    never the mutable update again.
+
+    Junk = a sender shape that can never be the owner acting
+    as himself: ``sender_chat`` present (sent ON BEHALF OF a
+    chat), ``from.is_bot`` set (anything but exactly
+    False/absent), or a respelled-duplicate container shape.
     """
     if not _shape_ok(container, ("text", "caption", "from",
                                  "chat", "sender_chat", "message",
                                  "data", "id", "inline_message_id",
                                  "chat_instance", "game_short_name")):
-        return True
-    if container.get("sender_chat") is not None:
-        return True
+        return True, None, None, None
     sender = container.get("from")
+    chat = container.get("chat")
+    sender_chat = container.get("sender_chat")
+    sender_id, _stype = _sub_snapshot(sender)
+    chat_id, ctype = _sub_snapshot(chat)
+    junk = sender_chat is not None
     if sender is not None and not _shape_ok(
             sender, ("id", "is_bot", "type")):
-        return True
-    return type(sender) is dict and "is_bot" in sender \
-        and sender.get("is_bot") is not False
+        junk = True
+    if type(sender) is dict and "is_bot" in sender \
+            and sender.get("is_bot") is not False:
+        junk = True
+    return junk, sender_id, chat_id, ctype
+
+
+def _authority_junk(container) -> bool:
+    return _authority_snapshot(container)[0]
 
 
 def _chat_type(container) -> str | None:
     """The ``chat.type`` of a message dict, None when absent/junk."""
-    chat = container.get("chat") if type(container) is dict else None
-    if not _shape_ok(chat, ("id", "is_bot", "type")):
-        return None
-    ctype = _exact_text(chat.get("type"))
-    return ctype if ctype else None
+    return _authority_snapshot(container)[3]
 
 
-def _is_owner(update: dict, owner_chat_id: str | int | None,
-              owner_user_id: str | int | None = None) -> bool:
-    """Owner check for a message update.
-
-    Sender-keyed when an owner user id is configured: the owner's
-    commands count in ANY chat he uses (the alert-bot group chat is
-    not his DM — a chat-only check drops every tap he makes there,
-    silently).  When no owner user id is configured, fall back to
-    the legacy chat-id check.  Fail closed either way: unconfigured
-    or junk ids (see :func:`_valid_tg_id`) = nobody.
-    """
-    msg = _msg_of(update)
-    if _authority_junk(msg):
+def _owner_verdict(junk, sender_id, chat_id, ctype,
+                   owner_chat_id, owner_user_id) -> bool:
+    """Owner verdict on snapshotted scalars (see _is_owner)."""
+    if junk:
         return False
     user = _owner_id(owner_user_id)
     if user is not None and int(user) > 0:
-        return _sub_id(msg, "from") == user
+        return sender_id == user
     chat = _owner_id(owner_chat_id)
     if chat is None or int(chat) <= 0:
         # Fail closed: unconfigured = nobody, and a GROUP chat id
@@ -1055,11 +1097,24 @@ def _is_owner(update: dict, owner_chat_id: str | int | None,
     # that is present must say "private" — a group/supergroup/
     # channel type with a DM-shaped id is a crafted update, not
     # his DM.
-    ctype = _chat_type(msg)
     if ctype is not None and ctype != "private":
         return False
-    return _sub_id(msg, "chat") == chat \
-        and _sub_id(msg, "from") == chat
+    return chat_id == chat and sender_id == chat
+
+
+def _is_owner(update: dict, owner_chat_id: str | int | None,
+              owner_user_id: str | int | None = None) -> bool:
+    """Owner check for a message update.
+
+    Sender-keyed when an owner user id is configured: the owner's
+    commands count in ANY chat he uses (the alert-bot group chat is
+    not his DM — a chat-only check drops every tap he makes there,
+    silently).  When no owner user id is configured, fall back to
+    the legacy chat-id check.  Fail closed either way: unconfigured
+    or junk ids (see :func:`_valid_tg_id`) = nobody.
+    """
+    return _owner_verdict(*_authority_snapshot(_msg_of(update)),
+                          owner_chat_id, owner_user_id)
 
 
 def is_owner_callback(update: dict, owner_chat_id: str | int | None,
@@ -1089,11 +1144,20 @@ def is_owner_callback(update: dict, owner_chat_id: str | int | None,
                              "id", "inline_message_id",
                              "chat_instance", "game_short_name")):
         return False
-    if _authority_junk(query):
-        # Tapper shape only: the button MESSAGE's from is the bot
-        # itself (is_bot=True on every real tap), never judged.
+    # One snapshot of tapper + button-message scalars (tg7a):
+    # the message reference is taken before any verdict read,
+    # so a mid-check flip cannot swap the chat half.  The
+    # button MESSAGE's from is the bot itself (is_bot=True on
+    # every real tap), never judged.
+    msg = query.get("message")
+    junk, from_id, _qchat, _qtype = _authority_snapshot(query)
+    if junk:
         return False
-    from_id = _sub_id(query, "from")
+    msg_ok = _shape_ok(msg, ("text", "caption", "from", "chat",
+                             "sender_chat"))
+    msg_sender_chat = msg.get("sender_chat") if msg_ok else None
+    _mjunk, _msender, msg_chat_id, msg_ctype = \
+        _authority_snapshot(msg) if msg_ok else (True, None, None, None)
     user = _owner_id(owner_user_id)
     if user is not None and int(user) > 0:
         return from_id == user
@@ -1104,21 +1168,16 @@ def is_owner_callback(update: dict, owner_chat_id: str | int | None,
         # a crafted tapper id equal to the group id through, and
         # a tap with no message/chat at all failed OPEN.
         return False
-    if from_id != chat:
+    if from_id != chat or not msg_ok:
         return False
-    msg = query.get("message")
-    if not _shape_ok(msg, ("text", "caption", "from", "chat",
-                           "sender_chat")):
-        return False
-    if msg.get("sender_chat") is not None:
+    if msg_sender_chat is not None:
         # Legacy trusts the chat (tg6b): a button message sent
         # on behalf of a chat is not the owner's DM button.
         return False
     # Legacy trusts the chat: a present chat.type must be private.
-    ctype = _chat_type(msg)
-    if ctype is not None and ctype != "private":
+    if msg_ctype is not None and msg_ctype != "private":
         return False
-    return _sub_id(msg, "chat") == chat
+    return msg_chat_id == chat
 
 
 #: Commands whose reply may land in the asking chat: pure
@@ -1169,7 +1228,9 @@ def reply_chat_for_command(name, chat_id, owner_chat_id,
     # Stored text only: a subclass claiming "/help" over a
     # stored "/status" routed the sensitive reply into the
     # asking chat (risk6c).
-    if _exact_text(name) in _PUBLIC_COMMANDS \
+    exact_name = _exact_text(name)
+    if exact_name is not None and len(exact_name) <= 32 \
+            and exact_name in _PUBLIC_COMMANDS \
             and asking is not None:
         return asking
     # Sensitive, junk-named, or junk-chat: the owner's DM when
@@ -1270,13 +1331,44 @@ class CommandRouter:
         # Snapshot authority config once (tg6b): a flipping
         # owner_user_id property once passed the gate as the
         # owner, then routed the sensitive reply to the mirror.
-        owner_chat_id = self.owner_chat_id
-        owner_user_id = self.owner_user_id
-        bot_username = self.bot_username
-        on_denied = self.on_denied
-        aliases = self.aliases if type(self.aliases) is dict else {}
+        # Unreadable attributes fail closed, never crash the
+        # poll loop (tg7a evil getattr): owner slots become
+        # junk (nobody), bot_username becomes junk (suffixed
+        # commands ignored, plain ones untouched), the denial
+        # hook/aliases drop, the registry reads empty.
+        def _snap(attr, fallback):
+            try:
+                return getattr(self, attr)
+            except BaseException:  # noqa: BLE001 — evil getattr
+                return fallback
+
+        _unreadable = object()
+        owner_chat_id = _snap("owner_chat_id", _unreadable)
+        owner_user_id = _snap("owner_user_id", _unreadable)
+        if owner_chat_id is _unreadable \
+                or owner_user_id is _unreadable:
+            # Either owner slot unreadable = nobody (tg7a): an
+            # unreadable explicit user id must not fall back to
+            # the legacy chat gate it may have been restricting.
+            owner_chat_id = owner_user_id = object()
+        bot_username = _snap("bot_username", object())
+        on_denied = _snap("on_denied", None)
+        _aliases = _snap("aliases", {})
+        aliases = dict.copy(_aliases) \
+            if type(_aliases) is dict and len(_aliases) <= 4096 \
+            else {}
+        registry = _snap("registry", {})
         msg, edited = _msg_and_edited(update)
+        # Authority scalars BEFORE any env/alias seam (tg7a
+        # TOCTOU): the gate, welcome and routing judge this
+        # snapshot, never a re-read of the mutable update.
+        junk, sender, chat_id, ctype = _authority_snapshot(msg)
         raw_text = _exact_text(msg.get("text"))
+        if raw_text is not None and len(raw_text) > 8192:
+            # Telegram messages cap at 4096 chars (tg7a): a huge
+            # crafted text was split/copied pre-auth and carried
+            # whole into the denied trace.  Silence, no trace.
+            return None, None
         text = raw_text.strip() if raw_text is not None else ""
         via_alias = False
         if not text.startswith("/"):
@@ -1286,7 +1378,7 @@ class CommandRouter:
                 return None, None
             text = alias
             via_alias = True
-        if not text.startswith("/"):
+        if not text.startswith("/") or len(text) > 8192:
             return None, None
         parts = text.split()
         token, args = parts[0], parts[1:]
@@ -1300,9 +1392,15 @@ class CommandRouter:
             # configured to verify against, is ignored.  Plain
             # unsuffixed commands are untouched.
             name, suffix = token.split("@", 1)
-            configured = _norm_bot_username(
-                bot_username if bot_username is not None
-                else os.environ.get("GS_TELEGRAM_BOT_USERNAME"))
+            if bot_username is not None:
+                configured_raw = bot_username
+            else:
+                try:
+                    configured_raw = os.environ.get(
+                        "GS_TELEGRAM_BOT_USERNAME")
+                except BaseException:  # noqa: BLE001 — env seam
+                    configured_raw = None
+            configured = _norm_bot_username(configured_raw)
             if configured is None \
                     or _norm_bot_username(suffix, strip_at=False) \
                     != configured:
@@ -1310,8 +1408,6 @@ class CommandRouter:
         else:
             name = token
         name = name.lower()
-        chat_id = _sub_id(msg, "chat")
-        sender = _sub_id(msg, "from")
 
         def _denied_trace() -> None:
             # One journal line per gated-out command (via
@@ -1332,7 +1428,8 @@ class CommandRouter:
             # The refusal still leaves its denied trace.
             _denied_trace()
             return None, None
-        if not _is_owner(update, owner_chat_id, owner_user_id):
+        if not _owner_verdict(junk, sender, chat_id, ctype,
+                              owner_chat_id, owner_user_id):
             # Alert recipient /start (owner order 2026-12-12):
             # extra alert/signal recipients get a welcome so they
             # know delivery is armed; every other command stays
@@ -1341,10 +1438,9 @@ class CommandRouter:
             # or a suffixed spelling must not re-trigger it),
             # own DM only (chat id == sender id, private type
             # when present), never on behalf of a chat / a bot.
-            ctype = _chat_type(msg)
             if (name == "/start" and not edited and not via_alias
                     and not suffixed and token == "/start"
-                    and not _authority_junk(msg)
+                    and not junk
                     and (ctype is None or ctype == "private")
                     and sender is not None
                     and chat_id == sender
@@ -1365,7 +1461,7 @@ class CommandRouter:
         # keeps the asking chat — there is nowhere safer known.
         reply_chat = reply_chat_for_command(
             name, chat_id, owner_chat_id, owner_user_id)
-        entry = self._registry_entry(name)
+        entry = self._registry_entry(name, registry)
         if entry is None:
             # Echo bounded + sendable + redacted: a 5k-char /
             # surrogate / token-shaped command name must not ride
@@ -1412,12 +1508,18 @@ class CommandRouter:
                          f"({_safe_exc(exc)})"), reply_chat
         return result, reply_chat
 
-    def _registry_entry(self, name: str):
+    def _registry_entry(self, name: str, registry=None):
         """Registry entry for a normalized name, resolving keys
         registered in a non-canonical spelling (``/Status``).
         Ambiguous duplicates inserted after construction resolve
-        to None (unknown) rather than picking a shadow handler."""
-        registry = self.registry
+        to None (unknown) rather than picking a shadow handler.
+        ``registry`` is dispatch's snapshot (tg7a); a direct
+        call reads the attribute once, unreadable = unknown."""
+        if registry is None:
+            try:
+                registry = self.registry
+            except BaseException:  # noqa: BLE001 — evil getattr
+                return None
         # Exact dict, stored entry (tg6b): a dict subclass
         # lying in __getitem__ once ran the /pause handler for
         # /status; a list-subclass entry lying in __iter__
@@ -1437,6 +1539,8 @@ class CommandRouter:
                 continue
         if keys is None:
             return None
+        if len(keys) > 4096:
+            return None                # degenerate registry
         matches = [k for k in keys
                    if _normalize_command_name(k) == name]
         if len(matches) != 1:

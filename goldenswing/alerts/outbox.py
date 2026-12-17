@@ -16,6 +16,7 @@ junk never leaves partial files.
 """
 from __future__ import annotations
 
+import itertools
 import json
 import numbers
 import os
@@ -29,7 +30,6 @@ from .model import (
     direction_value,
     exact_datetime,
     exact_int,
-    exact_sequence,
     exact_str,
     finite_number,
     safe_filename_component,
@@ -91,18 +91,32 @@ def _meta_number(value):
 
 
 def _meta_text(value):
+    exact = exact_str(value)
+    if exact is not None:
+        value = exact[:2000]   # tg7b: never scan megabytes
     cleaned = single_line_text(value, "", 200)
     return cleaned or None
+
+
+def _bounded_sequence(value, cap):
+    """Stored members, bounded (tg7b): exact_sequence copied a
+    million-entry list whole before the cap refused it."""
+    if isinstance(value, list):
+        snap = list.__getitem__(value, slice(None, cap + 1))
+    elif isinstance(value, tuple):
+        snap = list(tuple.__getitem__(value, slice(None, cap + 1)))
+    else:
+        return None
+    return snap if len(snap) <= cap else None
 
 
 def _numeric_list(value, name, *, exact_len=None):
     """List/tuple of numerics -> [finite-or-None]; structural junk
     (str/dict/wrong length/non-numeric members) is refused."""
-    value = exact_sequence(value)
+    value = _bounded_sequence(value, _MAX_TARGETS)
     if value is None:
-        raise TypeError(f"alert {name} is not a list/tuple")
-    if len(value) > _MAX_TARGETS:
-        raise TypeError(f"alert {name} holds too many values")
+        raise TypeError(f"alert {name} is not a list/tuple "
+                        "in cap")
     if exact_len is not None and len(value) != exact_len:
         raise TypeError(
             f"alert {name} must hold exactly {exact_len} values")
@@ -137,13 +151,11 @@ def _build_payloads(alert, safe_id: str, safe_channel: str):
     chart = snapshot_bytes(chart, _MAX_CHART_BYTES)
     if chart is None:
         raise TypeError("alert chart_png is not bytes in cap")
-    factors = exact_sequence(_safe(alert, "factors", None))
+    factors = _bounded_sequence(
+        _safe(alert, "factors", None), _MAX_FACTORS)
     if factors is None:
-        raise TypeError("alert factors is not a list/tuple of strings")
-    if len(factors) > _MAX_FACTORS:
-        # Count before scanning members: a million-entry list
-        # was walked whole before the cap refused it.
-        raise TypeError("alert factors holds too many values")
+        raise TypeError("alert factors is not a list/tuple of "
+                        "strings in cap")
     if any(exact_str(f) is None for f in factors):
         raise TypeError("alert factors is not a list/tuple of strings")
     bar_index = exact_int(_safe(alert, "bar_index", None))
@@ -152,7 +164,8 @@ def _build_payloads(alert, safe_id: str, safe_channel: str):
     timestamp = _safe(alert, "timestamp", None)
     exact_stamp = exact_datetime(timestamp)
     if exact_str(timestamp) is not None:
-        stamp = single_line_text(timestamp, "", 200) or None
+        stamp = single_line_text(
+            exact_str(timestamp)[:2000], "", 200) or None
     elif exact_stamp is not None:
         stamp = single_line_text(
             exact_stamp.isoformat(), "", 200) or None
@@ -181,7 +194,9 @@ def _build_payloads(alert, safe_id: str, safe_channel: str):
             _safe(alert, "invalidation", None)),
         "targets": _numeric_list(
             _safe(alert, "targets", None), "targets"),
-        "factors": [single_line_text(f, "", 500) for f in factors],
+        "factors": [single_line_text(
+            (exact_str(f) or "")[:2000], "", 500)
+            for f in factors],
         "bar_index": bar_index,
         "timestamp": stamp,
         "forecast_note": _meta_text(
@@ -234,15 +249,34 @@ def write_alert(outbox_dir: str | Path, alert: Alert,
         return _write_alert_locked(out, safe_id, safe_channel, payloads)
 
 
+def _read_capped(path: Path, limit: int) -> bytes:
+    """Bounded read (tg7b): a file growing between the size
+    check and the read was loaded whole."""
+    with path.open("rb") as fh:
+        return fh.read(limit + 1)
+
+
 def _write_alert_locked(out, safe_id, safe_channel, payloads):
     meta, meta_bytes, txt_bytes, chart, text = payloads
+    # tg7b: a symlinked outbox dir redirects every write to
+    # wherever it points — refused, like symlink targets.
+    if out.is_symlink():
+        raise ValueError(
+            f"outbox dir {out} is a symlink; refusing to "
+            "follow it")
+    existed = out.exists()
     try:
-        out.mkdir(parents=True, exist_ok=True)
+        out.mkdir(parents=True, exist_ok=True, mode=0o700)
     except OSError as exc:
         raise ValueError(
             f"outbox dir {out} unusable: {exc}") from exc
-    if not out.is_dir():
+    if not out.is_dir() or out.is_symlink():
         raise ValueError(f"outbox dir {out} is not a directory")
+    if not existed:
+        try:
+            os.chmod(out, 0o700)
+        except OSError:
+            pass
     png_path = out / f"{safe_id}.{safe_channel}.png"
     txt_path = out / f"{safe_id}.{safe_channel}.txt"
     meta_path = out / f"{safe_id}.json"
@@ -277,7 +311,8 @@ def _write_alert_locked(out, safe_id, safe_channel, payloads):
             return None
         if size != expected_len:
             return _mismatch
-        return path.read_bytes()
+        data = _read_capped(path, expected_len)
+        return data if len(data) == expected_len else _mismatch
 
     existing_txt = _existing(txt_path, len(txt_bytes))
     if existing_txt is not None and existing_txt != txt_bytes:
@@ -292,10 +327,17 @@ def _write_alert_locked(out, safe_id, safe_channel, payloads):
     # Other channels' files for this id must tell the same story —
     # this is what catches a corrupt/missing meta hiding a conflict.
     expected_body = (text + "\n").encode("utf-8")
-    for other in out.iterdir():
+    # Matching entries only, capped (tg7b): walking a huge
+    # outbox whole per write, or a planted flood of same-id
+    # entries, is refused rather than scanned unbounded.
+    others = list(itertools.islice(
+        out.glob(f"{safe_id}.*"), 257))
+    if len(others) > 256:
+        raise ValueError(
+            f"outbox holds too many entries for {safe_id}; "
+            "refusing to guess")
+    for other in others:
         if other in (png_path, txt_path, meta_path):
-            continue
-        if not other.name.startswith(f"{safe_id}."):
             continue
         if other.is_symlink() or not other.is_file():
             raise ValueError(
@@ -311,7 +353,9 @@ def _write_alert_locked(out, safe_id, safe_channel, payloads):
                 raise FileExistsError(
                     f"outbox already holds a different alert as "
                     f"{safe_id} ({other.name}); refusing to overwrite")
-            body = other.read_bytes().split(b"\n\n", 1)
+            body = _read_capped(
+                other, len(expected_body) + 512).split(
+                    b"\n\n", 1)
             if len(body) != 2 or body[1] != expected_body:
                 raise FileExistsError(
                     f"outbox already holds a different alert as "
@@ -331,7 +375,10 @@ def _write_alert_locked(out, safe_id, safe_channel, payloads):
             # corrupt and replaced, like any corrupt meta.
             meta_state = "corrupt"
         else:
-            existing_meta = meta_path.read_bytes()
+            existing_meta = _read_capped(
+                meta_path, _MAX_META_BYTES)
+            if len(existing_meta) > _MAX_META_BYTES:
+                existing_meta = b"corrupt"
             try:
                 parsed = json.loads(
                     existing_meta.decode("utf-8"),

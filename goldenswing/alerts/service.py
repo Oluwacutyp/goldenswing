@@ -23,7 +23,9 @@ import threading
 from types import SimpleNamespace
 
 from .. import charts
+from ..live.preflight import _canon
 from .model import (
+    MAX_CHART_BYTES,
     Alert,
     SendResult,
     build_alert,
@@ -216,13 +218,18 @@ class AlertService:
 
     @staticmethod
     def _identity(instrument, direction, bar_index):
-        name = single_line_text(instrument, "").upper()
+        raw = single_line_text(instrument, "")
+        # Canonical identity (tg7c): separators/punctuation,
+        # fullwidth and homoglyph respellings are spelling, not
+        # a new instrument — "XAUUSD." / "XAU USD" / fullwidth /
+        # Cyrillic-ХAUUSD each re-alerted inside the cooldown.
+        name = re.sub(r"[^a-z0-9]", "", _canon(raw)).upper()
         side = direction_value(direction)
         index = exact_int(bar_index)
         # Negative (or absurd) bars are not real bars — refuse,
         # never mint an alert identity for them.  An over-long
         # instrument name is junk config, not an identity key.
-        if not name or len(name) > 256 or side is None \
+        if not name or len(raw) > 256 or side is None \
                 or index is None or index < 0 or index > 2 ** 63 - 1:
             return None
         return (name, index, side)
@@ -231,8 +238,11 @@ class AlertService:
         if identity in self._seen:
             return True
         last = self._last_alert_bar.get((identity[0], identity[2]))
+        # Absolute distance (tg7c): replaying bars just BEFORE
+        # the last alert (499, 498, ... after 500) each alerted
+        # again — the signed diff read as outside cooldown.
         return last is not None and \
-            0 <= identity[1] - last < self._cooldown_bars
+            abs(identity[1] - last) < self._cooldown_bars
 
     def is_duplicate(self, instrument: str, direction: int,
                      bar_index: int, alert_id: str = "") -> bool:
@@ -362,7 +372,7 @@ class AlertService:
                                style=chart_style or self._chart_style,
                                features=features, forecast=forecast,
                                instrument=instrument, mode=mode)
-            png = snapshot_bytes(png)
+            png = snapshot_bytes(png, MAX_CHART_BYTES)
             if png is None:
                 raise TypeError("chart renderer did not return bytes")
             forecast_line = None

@@ -12,7 +12,7 @@ from datetime import datetime, timedelta
 from fractions import Fraction
 from types import SimpleNamespace
 
-from .narrator import narrate
+from .narrator import format_score, narrate
 
 # --------------------------------------------------------------------- #
 # Shared strict-value helpers for the alerts surface.  The rule across
@@ -71,11 +71,15 @@ def exact_dict(value) -> dict | None:
     if not isinstance(value, dict):
         return None
     out: dict = {}
-    for key, item in dict.items(value):
-        exact_key = exact_str(key) if isinstance(key, str) else key
-        if exact_key in out:
-            return None
-        out[exact_key] = item
+    try:
+        for key, item in dict.items(value):
+            exact_key = exact_str(key) \
+                if isinstance(key, str) else key
+            if exact_key in out:
+                return None
+            out[exact_key] = item
+    except Exception:  # noqa: BLE001 — evil key hash/eq (tg7c:
+        return None     # a raising __hash__ crashed the summary)
     return out
 
 
@@ -93,7 +97,7 @@ def snapshot_bytes(value, cap: int | None = None) -> bytes | None:
         if cap is not None and view.nbytes > cap:
             return None
         return bytes(view)
-    except (ValueError, BufferError):
+    except Exception:  # noqa: BLE001 — junk buffer unknown
         return None
 
 
@@ -144,8 +148,8 @@ def finite_number(value) -> float | None:
             out = float(value)
         else:
             return None
-    except (TypeError, ValueError, OverflowError, ZeroDivisionError):
-        return None
+    except Exception:  # noqa: BLE001 — tg7c: an uninitialised
+        return None     # Fraction raised AttributeError here
     return out if math.isfinite(out) else None
 
 
@@ -186,7 +190,7 @@ def exact_int(value) -> int | None:
             out = int(value)
         else:
             return None
-    except (TypeError, ValueError, OverflowError):
+    except Exception:  # noqa: BLE001 — evil Integral dress
         return None
     return out if abs(out) <= MAX_EXACT_INT else None
 
@@ -210,7 +214,11 @@ def single_line_text(value, default: str = "",
     # Dynamic text is DATA, never markup: neutralise the Telegram
     # span markers so a factor/instrument cannot inject bold/code
     # spans into the rendered message.
-    cleaned = cleaned.replace("`", "'").replace("**", "* *")
+    cleaned = cleaned.replace("`", "'")
+    # Iterate (tg7c): one pass over "*****TAKE*****" left a
+    # fresh "**" pair at the seam and the renderer bolded it.
+    while "**" in cleaned:
+        cleaned = cleaned.replace("**", "* *")
     out = " ".join(cleaned.split())
     lim = exact_int(limit) if limit is not None else None
     if lim is not None:
@@ -219,6 +227,36 @@ def single_line_text(value, default: str = "",
         if len(out) > lim:
             out = out[:lim - 1].rstrip() + "…" if lim > 1 else "…"
     return out
+
+
+_VERDICT_HEADS = frozenset({
+    "take", "filled", "execute", "closed", "long", "short",
+    "buy", "sell"})
+_VERDICT_CONFUSABLES = str.maketrans({
+    "\u0442": "t", "\u0430": "a", "\u043a": "k",
+    "\u0435": "e", "\u043e": "o", "\u0441": "c",
+    "\u0445": "x", "\u0440": "p", "\u03c4": "t",
+    "\u03b1": "a", "\u03ba": "k", "\u03b5": "e"})
+
+
+def neutralise_verdict_line(text: str) -> str:
+    """Dynamic text that would OPEN a line as a trade verdict
+    (TAKE / NOT TAKEN / FILLED / LONG ..., fullwidth and
+    homoglyph respellings included) is demoted to a quoted
+    note (tg7c: a forecast note rendered as its own
+    "✅ TAKE — LONG filled" line inside the alert, mirroring
+    as a fill that never happened).  TAKE is only ever the
+    outcome card's word, never a data field's."""
+    folded = unicodedata.normalize("NFKD", text).casefold()
+    folded = "".join(
+        ch for ch in folded
+        if not unicodedata.category(ch).startswith("M"))
+    tokens = re.findall(r"[a-z0-9]+",
+                        folded.translate(_VERDICT_CONFUSABLES))
+    if tokens and (tokens[0] in _VERDICT_HEADS or
+                   tokens[:2] == ["not", "taken"]):
+        return f"note: {text}"
+    return text
 
 
 def clean_multiline_text(value, default: str = "") -> str:
@@ -370,8 +408,13 @@ def make_alert_id(instrument: str, bar_index: int, direction: int) -> str:
     64 bytes): e.g. ``XAU50412L``.  Bounded to 64 chars even for a
     monster bar index (hashed then — dedup identity in the service
     is the full instrument+bar+direction tuple, not this prefix)."""
-    tag = "".join(ch for ch in single_line_text(instrument).upper()
-                  if ch.isalnum())[:3] or "GS"
+    # ASCII tag only (tg7c): a fullwidth instrument minted a
+    # fullwidth id whose UTF-8 bytes bust the 64-byte callback
+    # cap and visually alias the ASCII id.
+    folded = unicodedata.normalize(
+        "NFKD", single_line_text(instrument)).upper()
+    tag = "".join(ch for ch in folded
+                  if ch.isascii() and ch.isalnum())[:3] or "GS"
     index = exact_int(bar_index)
     side = {1: "L", -1: "S"}.get(direction_value(direction), "X")
     if index is None:
@@ -447,7 +490,15 @@ def build_alert_text(a: Alert) -> str:
 
     def _fmt(v):
         f = price_number(v)
-        return f"{f:,.1f}" if f is not None else "unknown"
+        if f is None:
+            return "unknown"
+        # Small real prices keep precision (tg7c: entry 0.04
+        # rendered "Entry: 0.0", a fabricated zero).
+        if f < 0.00005:
+            return f"{f:.4g}"
+        if f < 0.05:
+            return f"{f:.4f}".rstrip("0").rstrip(".")
+        return f"{f:,.1f}"
 
     def _correct_side(v, *, stop: bool):
         f = price_number(v)
@@ -465,16 +516,14 @@ def build_alert_text(a: Alert) -> str:
                           and zlo_v > zhi_v):
         zlo = zhi = "unknown"
         if len(zone) == 1 and zlo_v is not None:
-            zlo = f"{zlo_v:,.1f}"
+            zlo = _fmt(zlo_v)
     else:
-        zlo = f"{zlo_v:,.1f}" if zlo_v is not None else "unknown"
-        zhi = f"{zhi_v:,.1f}" if zhi_v is not None else "unknown"
+        zlo = _fmt(zlo_v) if zlo_v is not None else "unknown"
+        zhi = _fmt(zhi_v) if zhi_v is not None else "unknown"
     stop_v = _correct_side(getattr(a, "invalidation", None), stop=True)
     # A fractional score keeps its fraction: 59.6 must not print
     # as "score 60" beside a missing GOLDEN star.
-    score_txt = (f"{score:.0f}" if score is not None
-                 and float(score).is_integer()
-                 else f"{score:.1f}" if score is not None else "")
+    score_txt = format_score(score) if score is not None else ""
     lines = [
         f"{icon} {arrow} {label} {instrument} — "
         f"score {score_txt}{star}" if score is not None else
@@ -484,7 +533,7 @@ def build_alert_text(a: Alert) -> str:
         "",
         (f"Entry: {_fmt(entry)} (zone {zlo}–{zhi})"),
         "Stop (invalidation): "
-        + (f"{stop_v:,.1f}" if stop_v is not None else "unknown"),
+        + (_fmt(stop_v) if stop_v is not None else "unknown"),
     ]
     targets = exact_sequence(getattr(a, "targets", None)) or []
     if targets:
@@ -501,7 +550,7 @@ def build_alert_text(a: Alert) -> str:
             if tv is not None:
                 prev = tv
             shown.append(f"T{j + 1} "
-                         + (f"{tv:,.1f}" if tv is not None
+                         + (_fmt(tv) if tv is not None
                             else "unknown"))
         line = "Targets: " + " · ".join(shown)
         if len(targets) > MAX_TARGETS:
@@ -517,7 +566,8 @@ def build_alert_text(a: Alert) -> str:
         ratio = bounded_number(risk / atr, MAX_R)
         if ratio is not None:
             lines.append(
-                f"Risk distance: {risk:.1f} ({ratio:.2f}x ATR)")
+                f"Risk distance: {_fmt(risk)} "
+                f"({ratio:.2f}x ATR)")
     lines.append("")
     factors = _clean_factors(getattr(a, "factors", None))
     # Narrate from a sanitized shim: junk factors/score/targets can
@@ -545,7 +595,7 @@ def build_alert_text(a: Alert) -> str:
     note = single_line_text(getattr(a, "forecast_note", None), "", 1000)
     if note:
         lines.append("")
-        lines.append(note)
+        lines.append(neutralise_verdict_line(note))
     return "\n".join(lines)
 
 
@@ -597,15 +647,21 @@ def build_alert(signal, *, instrument: str = "XAUUSD", mode: str = "swing",
     if zone_raw is None or len(zone_raw) != 2:
         raise TypeError("signal entry_zone is not a 2-item list/tuple")
     zone = _finite_list(zone_raw, "entry_zone")
-    targets = _finite_list(_require(signal, "targets"), "targets")
-    factors_raw = exact_sequence(_require(signal, "factors"))
-    if factors_raw is None or any(
-            exact_str(f) is None for f in factors_raw):
-        raise TypeError("signal factors is not a list/tuple of strings")
-    if len(targets) > MAX_TARGETS:
+    # Caps before conversion (tg7c): a monster targets/factors
+    # list was fully converted/scanned before its cap refused.
+    targets_raw = exact_sequence(_require(signal, "targets"))
+    if targets_raw is None:
+        raise TypeError("signal targets is not a list/tuple")
+    if len(targets_raw) > MAX_TARGETS:
         raise ValueError(f"signal targets exceed {MAX_TARGETS} legs")
+    targets = _finite_list(targets_raw, "targets")
+    factors_raw = exact_sequence(_require(signal, "factors"))
+    if factors_raw is None:
+        raise TypeError("signal factors is not a list/tuple of strings")
     if len(factors_raw) > MAX_FACTORS:
         raise ValueError(f"signal factors exceed {MAX_FACTORS}")
+    if any(exact_str(f) is None for f in factors_raw):
+        raise TypeError("signal factors is not a list/tuple of strings")
     chart_bytes = snapshot_bytes(chart_png, MAX_CHART_BYTES)
     if chart_bytes is None:
         raise TypeError(

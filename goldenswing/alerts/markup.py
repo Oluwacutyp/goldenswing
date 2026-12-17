@@ -75,10 +75,16 @@ _SPAN_RE = re.compile(r"\*\*([^*`\n]+)\*\*|`([^`\n]+)`")
 # spoofing / fake line breaks / transport poison).
 _UNCLEAN_RE = re.compile(
     "[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u00ad\u034f"
-    "\u061c\u115f\u17b4\u17b5\u180e\u200b\u200e\u200f"
-    "\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f"
+    "\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b\u200e\u200f"
+    "\u202a-\u202e\u2060-\u206f"
     "\u2800\u3164"
-    "\ufeff\uffa0\ud800-\udfff\U000e0000-\U000e007f]")
+    "\ufeff\uffa0\ufff9-\ufffb\ud800-\udfff"
+    "\U000e0000-\U000e007f]")
+
+
+_MARKER_UNCLEAN_RE = re.compile(
+    "(?<=[*`])" + _UNCLEAN_RE.pattern + "+"
+    "|" + _UNCLEAN_RE.pattern + "+(?=[*`])")
 
 
 def _exact_text(text) -> str | None:
@@ -114,8 +120,21 @@ def _clean_text(text) -> str:
     # "alpha\rbeta" must not render as the fabricated "alphabeta".
     if "\r" in text:
         text = text.replace("\r\n", "\n").replace("\r", "\n")
+    # Zl/Zp are breaks, never word-joiners (tg7c):
+    # "alpha\u2028beta" deleted to the fabricated "alphabeta".
+    # A space, not a newline: a separator must not mint a new
+    # line-start verdict either ("note\u2028TAKE ...").
+    if "\u2028" in text or "\u2029" in text:
+        text = text.replace("\u2028", " ").replace(
+            "\u2029", " ")
     if _UNCLEAN_RE.search(text) is None:
         return text
+    # An invisible BETWEEN span markers must not join them
+    # into a span the source never showed (tg7c:
+    # "*\\u200b*TAKE*\\u200b*" rendered bold TAKE, a forged
+    # verdict emphasis): marker-adjacent unclean chars become
+    # a space, the rest still drop as before.
+    text = _MARKER_UNCLEAN_RE.sub(" ", text)
     return _UNCLEAN_RE.sub("", text)
 
 

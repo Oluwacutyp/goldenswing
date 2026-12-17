@@ -16,6 +16,7 @@ from .model import (
     direction_value,
     exact_int,
     exact_str,
+    neutralise_verdict_line,
     price_number,
     send_failure_detail,
     single_line_text,
@@ -106,8 +107,11 @@ class PositionNotifier:
         try:
             res = self._send_text(text, silent=silent)
         except Exception as exc:  # noqa: BLE001 — notify never breaks
-            detail = single_line_text(
-                f"{type(exc).__name__}: {exc}", "unknown", 300)
+            try:
+                detail = single_line_text(
+                    f"{type(exc).__name__}: {exc}", "unknown", 300)
+            except Exception:  # noqa: BLE001 — tg7c: an exception
+                detail = type(exc).__name__  # whose __str__ raises
             return f"{text}\n[send failed: {detail}]"
         # One contract (model.send_failure_detail): a sender
         # returning None reported nothing and counts delivered;
@@ -180,7 +184,9 @@ class PositionNotifier:
         reason_txt = {"stop": "stopped", "trail": "trailed stop",
                       "timeout": "time stop"}.get(
                           exact_str(reason) or "",
-                          _label(reason))
+                          # Unknown reason is data at line start
+                          # (tg7c): it cannot open as TAKE.
+                          neutralise_verdict_line(_label(reason)))
         pnl_s = _pnl(pnl_money)
         _r = bounded_number(r_net, MAX_R)
         if _r is not None and _p is not None and (

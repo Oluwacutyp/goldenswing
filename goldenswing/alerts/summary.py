@@ -13,7 +13,7 @@ import re
 from datetime import date, datetime, timezone
 
 from ..live.market_hours import trading_day
-from ..live.preflight import _respelled_keys
+from ..live.preflight import _canon, _respelled_keys
 from .model import (
     MAX_MONEY,
     MAX_R,
@@ -134,6 +134,10 @@ def build_daily_summary(*, day: str | None = None,
         # the snapshot phase rewrote the day's net.
         nonlocal records_known
         if not isinstance(rec, dict):
+            # Junk rows are unknown counts (tg7c: ["junk", 42]
+            # rendered a fabricated zero day with a win-rate
+            # slot), never silently dropped evidence.
+            records_known = False
             return rec
         exact_rec = exact_dict(rec)
         if exact_rec is None:
@@ -190,17 +194,53 @@ def build_daily_summary(*, day: str | None = None,
             aid = r.get("alert_id")
             if isinstance(aid, str):
                 aid = exact_str(aid)
-            elif isinstance(aid, int) and not isinstance(aid, bool):
+                # "05" / "5" / 5 / 5.0 are one identity (tg7c:
+                # a float id bypassed dedup and double-counted
+                # the close into the net and win rate).
+                if aid is not None and len(aid.strip()) <= 19 \
+                        and aid.strip().isdigit():
+                    aid = str(int(aid.strip()))
+            elif isinstance(aid, bool):
+                aid = None
+            elif isinstance(aid, int):
                 aid = exact_int(aid)
+            elif type(aid) is float and math.isfinite(aid) \
+                    and aid.is_integer() and abs(aid) <= 10 ** 18:
+                aid = int(aid)
             else:
                 aid = None
             if aid is not None and str(aid):
-                key = (exact_str(r.get("type")), str(aid))
+                # Day-scoped (tg7c): yesterday's same-id close
+                # claimed the key and today's loss vanished.
+                key = (_day_of(r), exact_str(r.get("type")),
+                       str(aid))
                 if key in seen_ids:
                     continue
                 seen_ids.add(key)
         deduped.append(r)
     todays = [r for r in deduped if _day_of(r) == day]
+    # A trade record that cannot be dated, or whose type is a
+    # respelling of open/close/skip ("Close", homoglyphs), is
+    # unresolved evidence (tg7c: an undated -500 close hid
+    # behind a 100% win rate).  Dated counts still render
+    # (junk stamps are absent, never a guessed day), but the
+    # day is partial: no verdict colour, no win rate, and the
+    # exclusion is named.  Other days' respellings and
+    # non-trade notes stay ignored.
+    unresolved = 0
+    for r in deduped:
+        if type(r) is not dict:
+            continue
+        rtype = exact_str(r.get("type"))
+        if rtype is None:
+            continue
+        canon = _canon(rtype)
+        if canon in ("open", "close", "skip") and (
+                (rtype not in ("open", "close", "skip")
+                 and _day_of(r) in (day, None))
+                or (rtype in ("open", "close", "skip")
+                    and _day_of(r) is None)):
+            unresolved += 1
     # A needs-review record today (or undated) is unresolved
     # divergence evidence: it wore a green net + win rate
     # beside halted=False (risk7c).  Respelled variants already
@@ -230,8 +270,18 @@ def build_daily_summary(*, day: str | None = None,
     # sum is never presented as the day's R.
     r_values = [_fin(c.get("r_net"), MAX_R) for c in closes]
     r_unknown = sum(1 for v in r_values if v is None)
+    r_contra = any(
+        p is not None and rv is not None and (
+            (p == 0 and rv != 0)
+            or (p > 0) != (rv > 0) and rv != 0)
+        for p, rv in zip(pnl_values, r_values))
     if not closes:
         r_txt = "R unknown (no closes)"
+    elif r_contra:
+        # PnL/R sign contradiction (tg7c): a -100 close wore
+        # +2.00R in the recap; positions.py already refuses
+        # this pairing, the summary now agrees.
+        r_txt = "R unknown (PnL/R sign contradiction)"
     elif r_unknown:
         r_txt = (f"R unknown ({r_unknown}/{len(closes)} closes "
                  "missing R)")
@@ -242,7 +292,7 @@ def build_daily_summary(*, day: str | None = None,
 
     # Partial or breakeven nets never wear the green/red verdict.
     icon = ("⚪" if pnl is None or pnl == 0 or pnl_unknown
-            or needs_review
+            or needs_review or unresolved
             else "🟢" if pnl > 0 else "🔴")
     net_txt = f"{pnl:+.2f}" if pnl is not None else "unknown"
     if pnl is not None and pnl_unknown:
@@ -313,6 +363,10 @@ def build_daily_summary(*, day: str | None = None,
         lines.append("⚠️ Drawdown at/over the 15% limit but "
                      "no halt flagged — halt state unproven")
         halt_unknown = True
+    if unresolved and records_known:
+        lines.append(
+            f"⚠️ Unresolved trade record(s): {unresolved} "
+            "undated/respelled, excluded — day is partial")
     if needs_review:
         lines.append(f"⚠️ Needs review: {needs_review} "
                      "record(s) — unresolved divergence, "
@@ -321,7 +375,7 @@ def build_daily_summary(*, day: str | None = None,
     if halt_unknown:
         lines.append("Halt state: unknown")
     if halted is not True and not halt_unknown \
-            and known and records_known:
+            and known and records_known and not unresolved:
         wr = len(wins) / len(known)
         suffix = " (partial — PnL unknown excluded)" \
             if pnl_unknown else ""

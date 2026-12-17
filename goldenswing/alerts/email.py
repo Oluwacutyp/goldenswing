@@ -32,6 +32,7 @@ from .model import (
     exact_int,
     exact_str,
     finite_number,
+    format_score,
     safe_filename_component,
     score_number,
     single_line_text,
@@ -290,7 +291,9 @@ class EmailSender:
         score = score_number(_safe(alert, "score"))
         star = " ★ GOLDEN" if score is not None \
             and score >= GOLDEN_SCORE else ""
-        score_txt = f"{score:.0f}" if score is not None else "unknown"
+        # Never rounds across the GOLDEN boundary (tg7c).
+        score_txt = format_score(score) \
+            if score is not None else "unknown"
         instrument = single_line_text(
             _safe(alert, "instrument"), "unknown", 64) \
             or "unknown"

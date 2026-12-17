@@ -40,6 +40,7 @@ from .model import (
     clean_multiline_text,
     exact_dict,
     exact_str,
+    neutralise_verdict_line,
     single_line_text,
     snapshot_bytes,
 )
@@ -414,8 +415,14 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
     # Caption is DATA crossing to Devon's draft queue: span
     # markers are neutralised so it cannot inject bold/code
     # into whatever renders it there.
-    caption = clean_multiline_text(caption).replace(
-        "`", "'").replace("**", "* *")
+    caption = clean_multiline_text(caption).replace("`", "'")
+    while "**" in caption:      # tg7c star-run seam (model)
+        caption = caption.replace("**", "* *")
+    # A caption line cannot open as a trade verdict on the
+    # public draft queue (tg7c TAKE forge).
+    caption = "\n".join(
+        neutralise_verdict_line(line)
+        for line in caption.split("\n"))
     if not caption.strip():
         raise ValueError("desk bundle caption is empty")
     if len(caption) > MAX_CAPTION_CHARS:
@@ -427,8 +434,10 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
     if re.search(r"(?:^|\s)(?:/home/|/Users/|/root/|/tmp/|"
                  r"[A-Za-z]:[\\/]|~/|\\\\[^\\\s]+\\)",
                  caption) or re.search(
-            r"(?i)\b(?:token|secret|password|passwd|pwd|"
-            r"api[_-]?key)\s*(?:[:=]|\bis\b|\s)\s*\S+",
+            r"(?i)\b(?:access[\s_-]?token|api[\s_-]?key|"
+            r"secret[\s_-]?key|private[\s_-]?key|token|secret|"
+            r"password|passwd|pwd)"
+            r"\s*(?:[:=]|\bis\b|\s)\s*\S+",
             caption) or re.search(
             r"(?i)\bBearer\s+\S+|://[^/@\s:]+:[^/@\s]+@|"
             r"\bAKIA[0-9A-Z]{16}\b|BEGIN [A-Z ]*PRIVATE KEY",
@@ -504,6 +513,25 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
         win_rate = None
     wins = _stat_count(stats.get("wins"))
     losses = _stat_count(stats.get("losses"))
+    if trades:
+        # Partial counts still bind (tg7c: wins=10 over
+        # trades=2 with losses absent carried win_rate=100
+        # and a negative pnl into the family manifest).
+        if (wins is not None and wins > trades) or \
+                (losses is not None and losses > trades):
+            pnl = win_rate = None
+        if win_rate is not None:
+            lo = 100.0 * (wins or 0) / trades
+            hi = 100.0 * (trades - (losses or 0)) / trades
+            if (wins is not None or losses is not None) and \
+                    not lo - 1.0 <= win_rate <= hi + 1.0:
+                win_rate = None
+        if wins is not None and wins == trades and \
+                pnl is not None and pnl < 0:
+            pnl = None
+        if losses is not None and losses == trades and \
+                pnl is not None and pnl > 0:
+            pnl = None
     if trades and wins is not None and losses is not None:
         if wins + losses > trades:
             pnl = win_rate = None
