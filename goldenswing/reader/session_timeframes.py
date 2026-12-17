@@ -97,7 +97,7 @@ CONTRACT (standing rules)
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -178,6 +178,38 @@ def _trusted_tz(tz) -> bool:
         return False
 
 
+def _wall_is_real(ts: datetime) -> bool:
+    """True iff the wall time actually occurred in its zone.
+
+    A DST-gap wall stamp (2026-03-08 02:30 America/New_York)
+    never existed; zoneinfo silently assigns the pre-transition
+    offset and it landed in a killzone.  Round-tripping through
+    UTC exposes it: the wall fields change.  A pytz zone
+    attached directly (no localize) carries the LMT offset and
+    shifts boundary verdicts — its offset disagrees with the
+    same zone read through zoneinfo, so it is absent too.
+    Fold (ambiguous) stamps round-trip with identical wall
+    fields and stay real."""
+    try:
+        back = ts.astimezone(UTC).astimezone(ts.tzinfo)
+        fields = ("year", "month", "day", "hour", "minute",
+                  "second", "microsecond")
+        if any(getattr(back, f) != getattr(ts, f) for f in fields):
+            return False
+        zone = getattr(ts.tzinfo, "zone", None)
+        if isinstance(zone, str) and "/" in zone:
+            # Either fold of an ambiguous wall time is real;
+            # the LMT offset matches neither.
+            ref = ZoneInfo(zone)
+            if ts.utcoffset() not in (
+                    ts.replace(tzinfo=ref, fold=0).utcoffset(),
+                    ts.replace(tzinfo=ref, fold=1).utcoffset()):
+                return False
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _as_utc(ts) -> datetime | None:
     """Coerce a timestamp to an aware UTC datetime (naive == UTC).
 
@@ -186,6 +218,10 @@ def _as_utc(ts) -> datetime | None:
     try:
         if ts is None or ts is pd.NaT:
             return None
+        if isinstance(ts, np.datetime64):
+            if np.isnat(ts):
+                return None
+            ts = pd.Timestamp(ts)
         if isinstance(ts, pd.Timestamp):
             if pd.isna(ts):
                 return None
@@ -197,10 +233,11 @@ def _as_utc(ts) -> datetime | None:
                 datetime, name).__get__(ts)
             ts = datetime(g("year"), g("month"), g("day"),
                           g("hour"), g("minute"), g("second"),
-                          g("microsecond"), tzinfo=g("tzinfo"))
+                          g("microsecond"), tzinfo=g("tzinfo"),
+                          fold=g("fold"))
         if ts.tzinfo is None:
             return ts.replace(tzinfo=UTC)
-        if not _trusted_tz(ts.tzinfo):
+        if not _trusted_tz(ts.tzinfo) or not _wall_is_real(ts):
             return None
         return ts.astimezone(UTC)
     except Exception:  # noqa: BLE001
@@ -380,6 +417,55 @@ def tag_sessions(index) -> tuple[list[str], list[str | None]]:
     return names, kzs
 
 
+_ISO_CLOCK_RE = None
+
+
+def _clean_clock_value(value):
+    """One clock element, or None (absent) if degenerate.
+
+    String clocks must name a full ISO date: pd.to_datetime
+    parses "08:00"/"now" as TODAY and "2026" as Jan 1, and
+    ambiguous numeric orders (01/05/2026) pick MDY silently —
+    each fabricates a trading day.  Aware datetimes must carry
+    a trusted zone and a wall time that actually occurred."""
+    global _ISO_CLOCK_RE
+    if _ISO_CLOCK_RE is None:
+        import re
+
+        _ISO_CLOCK_RE = re.compile(
+            r"^\d{4}[-/]\d{2}[-/]\d{2}"
+            r"([T ]\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?"
+            r"\s*(Z|z|[+-]\d{2}:?\d{2})?)?$")
+    if value is None or value is pd.NaT:
+        return None
+    if isinstance(value, str):
+        text = _stored_str(value)
+        if text is None:
+            return None
+        text = text.strip()
+        return text if _ISO_CLOCK_RE.match(text) else None
+    if isinstance(value, np.datetime64):
+        return None if np.isnat(value) else value
+    if isinstance(value, pd.Timestamp):
+        return None if pd.isna(value) else value
+    if isinstance(value, datetime):
+        if type(value) is not datetime:
+            g = lambda name: getattr(
+                datetime, name).__get__(value)
+            value = datetime(g("year"), g("month"), g("day"),
+                             g("hour"), g("minute"), g("second"),
+                             g("microsecond"), tzinfo=g("tzinfo"),
+                             fold=g("fold"))
+        if value.tzinfo is not None and (
+                not _trusted_tz(value.tzinfo)
+                or not _wall_is_real(value)):
+            return None
+        return value
+    if isinstance(value, date):
+        return value
+    return None
+
+
 def _coerce_clock_index(index):
     """DatetimeIndex from a clock-like input or None (absent).
 
@@ -395,23 +481,41 @@ def _coerce_clock_index(index):
                 return None
         if index.dtype.kind in "biufc":
             return pd.DatetimeIndex([pd.NaT] * len(index))
-        try:
-            return _plain_dti(pd.DatetimeIndex(index))
-        except Exception:  # noqa: BLE001
+        if index.dtype.kind == "M" or isinstance(
+                index.dtype, pd.DatetimeTZDtype):
+            try:
+                return _plain_dti(pd.DatetimeIndex(index))
+            except Exception:  # noqa: BLE001
+                return None
+        if len(index) > 1_000_000:
             return None
-    if isinstance(index, pd.DatetimeIndex):
+        # Object/categorical/string series: elementwise, so a
+        # time-only string cannot fabricate today's day.
+        index = pd.Series.tolist(index)
+    elif isinstance(index, pd.DatetimeIndex):
         return _plain_dti(index)
-    if index is None or isinstance(
+    elif index is None or isinstance(
             index, (str, bytes, int, float, dict, set, frozenset)):
         return None
-    if isinstance(index, np.ndarray):
+    elif isinstance(index, np.ndarray):
         if index.ndim != 1 or index.dtype.kind in "biufc":
             return None
-        index = index.tolist()
+        if isinstance(index, np.ma.MaskedArray):
+            # Masked stamps are absent; stored values must not
+            # leak through an unmasked conversion.
+            index = np.ma.MaskedArray.tolist(index)
+        elif index.dtype.kind == "M":
+            try:
+                return _plain_dti(pd.DatetimeIndex(index))
+            except Exception:  # noqa: BLE001
+                return None
+        else:
+            # Stored elements win over a lying subclass tolist.
+            index = np.ndarray.tolist(index)
     elif isinstance(index, pd.Index):
         if index.dtype.kind in "biufc":
             return None
-        index = list(index)
+        index = pd.Index.tolist(index)
     elif isinstance(index, (list, tuple)):
         seq = list.__iter__(index) if isinstance(index, list) \
             else tuple.__iter__(index)
@@ -423,9 +527,10 @@ def _coerce_clock_index(index):
         return None
     if len(index) > 1_000_000:
         return None
+    index = [_clean_clock_value(v) for v in index]
     try:
         idx = pd.to_datetime(index, utc=True, errors="coerce")
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return idx if isinstance(idx, pd.DatetimeIndex) else None
 
@@ -474,7 +579,9 @@ def trading_day_ids(index) -> np.ndarray:
     nat = np.asarray(keys.isna())
     if nat.any():
         days = days.copy()
-        days[nat] = -1 - np.arange(len(days))[nat]
+        # Far below any real day id (pre-1970 days are small
+        # negatives; -1-pos collided with 1969-12-31 at pos 0).
+        days[nat] = -(2 ** 62) - np.arange(len(days))[nat]
     return days
 
 
@@ -512,6 +619,29 @@ def trading_day_close_ns(keys: pd.DatetimeIndex) -> np.ndarray:
 
 
 _LABEL_RE = None
+_SECRET_RE = None
+
+
+def _secret_shaped(text: str) -> bool:
+    """Credential-shaped text must never ride into a journal
+    tag / live_context / repr via an amd/playbook label or a
+    free-form tag.  Known credential prefixes and key=value
+    shapes, plus long single-token blobs (hex/base64-ish, no
+    word separators — never a phase or playbook name)."""
+    global _SECRET_RE
+    if _SECRET_RE is None:
+        import re
+
+        _SECRET_RE = re.compile(
+            r"(?i)(sk[-_]|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_"
+            r"|akia[0-9a-z]{16}|xox[baprs]-|bearer\s"
+            r"|token\s*[:=]|api[_-]?key|secret|password|passwd"
+            r"|authorization|private[_-]?key)")
+    if _SECRET_RE.search(text):
+        return True
+    return any(len(tok) >= 32 and "_" not in tok
+               and "-" not in tok and ":" not in tok
+               for tok in text.split())
 
 
 def _clean_label(value, known=()):
@@ -534,6 +664,8 @@ def _clean_label(value, known=()):
         return None
     if text.lower() in known:
         return text.lower()
+    if _secret_shaped(text):
+        return None
     return text if _LABEL_RE.match(text) else None
 
 
@@ -552,10 +684,11 @@ def _clean_tags(tags):
         if not isinstance(tag, str):
             continue
         text = _stored_str(tag)
-        if text is None:
+        if text is None or text in out:
             continue
         if 0 < len(text) <= 128 and all(
-                32 <= ord(c) < 127 for c in text):
+                32 <= ord(c) < 127 for c in text) \
+                and not _secret_shaped(text):
             out.append(text)
     return tuple(out)
 
@@ -614,7 +747,38 @@ class SessionMapping:
         object.__setattr__(
             self, "playbook",
             _clean_label(self.playbook, ("qm_m5", "qm_d1")))
-        object.__setattr__(self, "tags", _clean_tags(self.tags))
+        # Reserved tags must agree with the mapping's own facts:
+        # a forged "killzone:ny_kz"/"entry_clock:M5"/
+        # "direction:long" tag on an off-session mapping minted
+        # context the fields themselves refuse to claim.
+        _expected = {f"session:{self.session}",
+                     f"entry_clock:{self.trigger_tf}"}
+        if self.killzone:
+            _expected.add(f"killzone:{self.killzone}")
+        if self.amd_phase:
+            _expected.add(f"amd:{self.amd_phase}")
+            if self.amd_phase == "manipulation" and self.killzone:
+                _expected.add("manipulation_in_killzone")
+        if self.playbook == "qm_m5":
+            _expected.add(
+                "qm_m5 keeps M5 clock; session is annotation only")
+        elif self.playbook == "qm_d1":
+            _expected.add(
+                "qm_d1 keeps D1 clock; session is annotation only")
+        elif self.playbook:
+            _expected.add(f"playbook:{self.playbook}")
+        _reserved = ("session:", "killzone:", "entry_clock:",
+                     "amd:", "playbook:", "direction:", "bias:",
+                     "bias_tf:", "zone_tf:", "trigger_tf:",
+                     "in_killzone:", "side:")
+        object.__setattr__(self, "tags", tuple(
+            t for t in _clean_tags(self.tags)
+            if t in _expected or not (
+                t.strip().lower().startswith(_reserved)
+                or t.strip().lower()
+                == "manipulation_in_killzone"
+                or t.strip().lower().startswith(
+                    ("qm_m5 keeps", "qm_d1 keeps")))))
 
     @property
     def entry_clock(self) -> str:
@@ -711,8 +875,10 @@ def attach_session_context(signal, ts, *, amd_phase: str | None = None,
     """
     if signal is None:
         return signal
+    is_dict = isinstance(signal, dict)
     try:
-        existing = getattr(signal, "live_context", None)
+        existing = dict.get(signal, "live_context", None) \
+            if is_dict else getattr(signal, "live_context", None)
     except Exception:  # noqa: BLE001
         existing = None
     ctx = {}
@@ -721,13 +887,24 @@ def attach_session_context(signal, ts, *, amd_phase: str | None = None,
             for key, val in dict.items(existing):
                 plain = _stored_str(key)
                 name = plain if plain is not None else key
+                # Case/space shadow keys ("Session", " session ")
+                # must not sit beside the real session entry.
+                if isinstance(name, str) \
+                        and name.strip().lower() == "session":
+                    continue
                 if name not in ctx:
                     ctx[name] = val
         except Exception:  # noqa: BLE001
             ctx = {}
     ctx["session"] = compose(ts, amd_phase=amd_phase, playbook=playbook)
     try:
-        signal.live_context = ctx
+        if is_dict:
+            # Stored dict wins over a lying subclass __setitem__;
+            # a dict signal was previously returned silently
+            # unattached, looking annotated when it was not.
+            dict.__setitem__(signal, "live_context", ctx)
+        else:
+            signal.live_context = ctx
     except Exception:  # noqa: BLE001, S110
         pass
     return signal

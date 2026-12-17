@@ -11,6 +11,8 @@ def _price_value(v) -> float:
     float()/to_numeric would fabricate 1.0 from True, discard a
     complex imaginary part, and parse b"2600" as a price."""
     import datetime as _dt
+    import decimal as _dec
+    import fractions as _frac
     import math
 
     if v is np.ma.masked or isinstance(
@@ -25,6 +27,13 @@ def _price_value(v) -> float:
             fv = float(int.__int__(v))
         elif isinstance(v, np.integer):
             fv = float(np.integer.__int__(v))
+        elif isinstance(v, _dec.Decimal):
+            # Stored ratio wins over a lying __float__ claim.
+            num, den = _dec.Decimal.as_integer_ratio(v)
+            fv = num / den
+        elif isinstance(v, _frac.Fraction):
+            fv = (_frac.Fraction.numerator.__get__(v)
+                  / _frac.Fraction.denominator.__get__(v))
         elif isinstance(v, str):
             # ASCII numeric strings only: unicode-digit /
             # underscore respellings and inf/nan are absent.
@@ -45,8 +54,17 @@ def _plain_series(col):
     if type(col) is pd.Series:
         return col
     try:
-        mgr = object.__getattribute__(col, "_mgr")
-        return pd.Series._from_mgr(mgr, axes=mgr.axes)
+        # Stored instance dict wins: a subclass _mgr property
+        # claiming another series' manager must not fabricate
+        # its prices (object.__getattribute__ would invoke that
+        # property; _from_mgr alone drops _name on this pandas
+        # and the column coerced to all-NaN).
+        plain = object.__new__(pd.Series)
+        object.__getattribute__(plain, "__dict__").update(
+            object.__getattribute__(col, "__dict__"))
+        if "_mgr" not in object.__getattribute__(plain, "__dict__"):
+            return None
+        return plain
     except Exception:  # noqa: BLE001
         return None
 
@@ -57,8 +75,12 @@ def _plain_frame(df):
     if type(df) is pd.DataFrame:
         return df
     try:
-        mgr = object.__getattribute__(df, "_mgr")
-        return pd.DataFrame._from_mgr(mgr, axes=mgr.axes)
+        plain = object.__new__(pd.DataFrame)
+        object.__getattribute__(plain, "__dict__").update(
+            object.__getattribute__(df, "__dict__"))
+        if "_mgr" not in object.__getattribute__(plain, "__dict__"):
+            return None
+        return plain
     except Exception:  # noqa: BLE001
         return None
 
@@ -212,22 +234,39 @@ def _column(df, name: str) -> pd.Series:
 def _period(period, default: int) -> int:
     # Stored value wins; a string / fractional period is
     # degenerate (default), never parsed/truncated into a window.
+    import decimal
+    import fractions
     import math
     import numbers
 
-    if isinstance(period, (bool, np.bool_)) \
-            or not isinstance(period, numbers.Real):
+    if isinstance(period, (bool, np.bool_)):
         return default
     try:
         if isinstance(period, int):
             p = int.__int__(period)
         elif isinstance(period, np.integer):
             p = int(np.integer.__int__(period))
-        else:
-            fv = float(period)
+        elif isinstance(period, decimal.Decimal):
+            # Decimal is not numbers.Real, so an honest
+            # Decimal(14) config silently became the default
+            # window.  Stored ratio wins over subclass claims.
+            num, den = decimal.Decimal.as_integer_ratio(period)
+            if den != 1:
+                return default
+            p = num
+        elif isinstance(period, fractions.Fraction):
+            if fractions.Fraction.denominator.__get__(period) != 1:
+                return default
+            p = fractions.Fraction.numerator.__get__(period)
+        elif isinstance(period, numbers.Real):
+            # Stored float wins over a lying __float__ claim.
+            fv = float.__float__(period) \
+                if isinstance(period, float) else float(period)
             if not math.isfinite(fv) or fv != int(fv):
                 return default
             p = int(fv)
+        else:
+            return default
     except Exception:  # noqa: BLE001
         return default
     # Cap: ema alpha=1/period overflowed on a huge period and a
@@ -251,13 +290,21 @@ def true_range(df: pd.DataFrame) -> pd.Series:
     # never inf/negative evidence.  Clean frames are identical.
     # Absolute price guard too: 1e308/1e-308 bars are unit
     # corruption — their true range overflowed to inf evidence.
+    prev_high, prev_low = high.shift(1), low.shift(1)
     sound = (
         np.isfinite(high) & np.isfinite(low) & np.isfinite(close)
         & (high <= 1e12) & (low >= 1e-12) & (close >= 1e-12)
         & (close <= 1e12) & (high >= low)
+        # Geometry: a close outside [low, high] is a corrupt bar
+        # (it minted a ~2373 range on honest 3.0 bars); the same
+        # for the previous close this bar's range is measured
+        # against.  First bar has no previous bar to check.
+        & (close >= low) & (close <= high)
         & (prev_close.isna() | (np.isfinite(prev_close)
                                 & (prev_close >= 1e-12)
-                                & (prev_close <= 1e12)))
+                                & (prev_close <= 1e12)
+                                & (prev_close >= prev_low)
+                                & (prev_close <= prev_high)))
     )
     return tr.where(sound)
 
@@ -280,9 +327,17 @@ def atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
         return col.where(np.isfinite(col) & (col >= 1e-12)
                          & (col <= 1e12))
 
+    high, low, close = _guarded("high"), _guarded("low"), \
+        _guarded("close")
+    # Incoherent geometry (inverted, or close outside
+    # [low, high]) is a corrupt bar: mask it whole so the
+    # canonical recursion skips it (and the next bar, whose
+    # previous close is now absent) instead of minting a giant
+    # ATR from a close the bar never contained.
+    sound = (high >= low) & (close >= low) & (close <= high)
     return pd.Series(
-        _canonical_atr_series(_guarded("high"), _guarded("low"),
-                              _guarded("close"), _period(period, 14)),
+        _canonical_atr_series(high.where(sound), low.where(sound),
+                              close.where(sound), _period(period, 14)),
         index=df.index)
 
 
@@ -342,12 +397,20 @@ def rolling_percentile(values: np.ndarray, window: int) -> np.ndarray:
 
 def body_ratio(df: pd.DataFrame, atr_s: pd.Series) -> np.ndarray:
     """Signed candle body in ATR units: (close-open)/ATR."""
-    body = (_column(df, "close").to_numpy(dtype=float)
-            - _column(df, "open").to_numpy(dtype=float))
+    close = _column(df, "close").to_numpy(dtype=float)
+    open_ = _column(df, "open").to_numpy(dtype=float)
+    # Price-scale guard, as in true_range/atr: foreign-scale or
+    # non-positive prices are unit corruption — 1e308/1e308
+    # minted a clean 1.0 body ratio, negative prices a 50x one.
+    def _sound_price(v):
+        return np.where(np.isfinite(v) & (v >= 1e-12)
+                        & (v <= 1e12), v, np.nan)
+
+    body = _sound_price(close) - _sound_price(open_)
     a = _float_array(atr_s)
     if len(a) != len(body):
         return np.full(len(body), np.nan)
-    a = np.where(np.isfinite(a) & (a > 0), a, np.nan)
+    a = np.where(np.isfinite(a) & (a > 0) & (a <= 1e12), a, np.nan)
     with np.errstate(invalid="ignore", divide="ignore"):
         out = body / a
     return np.where(np.isfinite(out), out, np.nan)

@@ -11,6 +11,7 @@ New York 12:00-15:00 UTC.
 """
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 
 
@@ -44,6 +45,10 @@ def session_of(ts: pd.Timestamp) -> tuple[str, bool]:
     try:
         if ts is None or ts is pd.NaT:
             return "off", False
+        if isinstance(ts, np.datetime64):
+            if np.isnat(ts):
+                return "off", False
+            ts = pd.Timestamp(ts)
         if isinstance(ts, pd.Timestamp):
             if pd.isna(ts):
                 return "off", False
@@ -59,7 +64,8 @@ def session_of(ts: pd.Timestamp) -> tuple[str, bool]:
                 datetime, name).__get__(ts)
             ts = datetime(g("year"), g("month"), g("day"),
                           g("hour"), g("minute"), g("second"),
-                          g("microsecond"), tzinfo=g("tzinfo"))
+                          g("microsecond"), tzinfo=g("tzinfo"),
+                          fold=g("fold"))
         if ts.tzinfo is not None:
             from zoneinfo import ZoneInfo
 
@@ -70,6 +76,23 @@ def session_of(ts: pd.Timestamp) -> tuple[str, bool]:
                 # killzone at 23:00 UTC — absent, never guessed.
                 # A spoofed __module__ = "pytz.evil" is not proof:
                 # only real pytz/dateutil classes are trusted.
+                return "off", False
+            # A DST-gap wall stamp never occurred (zoneinfo
+            # silently assigns the pre-transition offset and it
+            # landed in a killzone); a pytz zone attached
+            # directly carries the LMT offset.  Both absent.
+            back = ts.astimezone(timezone.utc).astimezone(tz)
+            if any(getattr(back, f) != getattr(ts, f) for f in
+                   ("year", "month", "day", "hour", "minute",
+                    "second", "microsecond")):
+                return "off", False
+            zone = getattr(tz, "zone", None)
+            if isinstance(zone, str) and "/" in zone and \
+                    ts.utcoffset() not in (
+                        ts.replace(tzinfo=ZoneInfo(zone), fold=0)
+                        .utcoffset(),
+                        ts.replace(tzinfo=ZoneInfo(zone), fold=1)
+                        .utcoffset()):
                 return "off", False
             ts = ts.astimezone(timezone.utc)
     except Exception:  # noqa: BLE001

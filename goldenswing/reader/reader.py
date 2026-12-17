@@ -19,6 +19,7 @@ import datetime as _datetime
 import math
 import numbers
 import re as _re
+import unicodedata as _unicodedata
 from collections import deque
 from dataclasses import dataclass
 from decimal import Decimal
@@ -159,6 +160,7 @@ import pandas as pd
 
 from ..heikin_ashi import valid_ohlc
 from . import indicators
+from .session_timeframes import _trusted_tz
 from .session_timeframes import tag_sessions as _dst_tag_sessions
 from .session_timeframes import trading_day_keys as _trading_day_keys
 from .state import (
@@ -171,6 +173,144 @@ from .state import (
     SweepEvent,
     SwingPoint,
 )
+
+# Header identity (reader-9a): a respelled duplicate header
+# ("Close", Cyrillic/fullwidth/padded/leet "c1ose") beside the
+# honest column makes which column is the price ambiguous —
+# the intelligence/data CSV seam already refuses it, the reader
+# silently ignored the impostor.  Fold = NFKC + casefold +
+# confusables + separator/zero-width stripping; leet digits
+# are ambiguous (1 = l or i) so every variant is checked.
+_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i",
+    "\u0458": "j", "\u04bb": "h", "\u03bf": "o", "\u03b1": "a",
+    "\u03b5": "e", "\u03b9": "i", "\u03ba": "k", "\u03bd": "v",
+    "\u03c1": "p", "\u03c4": "t", "\u03c7": "x"})
+_LEET = {"0": "o", "1": "li", "3": "e", "4": "a", "5": "s",
+         "7": "t", "8": "b"}
+_OHLC = ("open", "high", "low", "close")
+
+
+def _fold_variants(name):
+    folded = _unicodedata.normalize("NFKC", name)
+    folded = "".join(
+        c for c in folded
+        if _unicodedata.category(c) not in ("Cf", "Cs", "Mn", "Me"))
+    folded = folded.strip().casefold().translate(_CONFUSABLES)
+    folded = "".join(c for c in folded if c not in "_-. /")
+    variants = [""]
+    for c in folded:
+        opts = _LEET.get(c, c)
+        variants = [v + o for v in variants for o in opts][:64]
+    return variants
+
+
+def _header_positions(cols):
+    """{ohlc: position} from STORED label texts, else None.
+
+    Stored text, never eq/hash claims: a hash-lying duplicate
+    "close" evaded duplicated()/count, and an eq-all label
+    could shadow the honest column in label lookup.  A label
+    folding to an OHLC name without being it is a respelled
+    duplicate — ambiguous, absent.  Non-OHLC extras are fine."""
+    try:
+        labels = list(cols)
+    except Exception:  # noqa: BLE001
+        return None
+    positions = {}
+    for pos, label in enumerate(labels):
+        if not isinstance(label, str):
+            continue
+        stored = _canon_str(label)
+        if stored is None:
+            return None
+        if stored in _OHLC:
+            if stored in positions:
+                return None  # duplicate OHLC, hash/eq aside
+            positions[stored] = pos
+        elif any(v in _OHLC for v in _fold_variants(stored)):
+            return None  # respelled duplicate beside honest
+    return positions if len(positions) == len(_OHLC) else None
+
+
+def _object_price(v):
+    """One object-dtype price, stored dress wins (reader-9a).
+
+    indicators._price_value float()s Decimal/Fraction dress,
+    so a lying __float__ claim (3711 for a stored 3700) minted
+    a fabricated frame close while _snapshot read the stored
+    value.  Here Decimal/Fraction/numpy/int stored values win
+    via _fin and the lying callback never runs; numeric
+    strings still parse, bool/complex/bytes/date junk absent."""
+    if v is np.ma.masked or isinstance(
+            v, (bool, np.bool_, complex, np.complexfloating,
+                bytes, bytearray, _datetime.date,
+                _datetime.timedelta)):
+        return float("nan")
+    if isinstance(v, str):
+        s = str.__str__(v).strip()
+        if not s.isascii() or "_" in s:
+            return float("nan")
+        try:
+            fv = float(s)
+        except Exception:  # noqa: BLE001
+            return float("nan")
+        return fv if math.isfinite(fv) else float("nan")
+    fv = _fin(v)
+    return fv if fv is not None else float("nan")
+
+
+def _price_array(values):
+    """Float array with object dress read stored (above);
+    every other shape keeps indicators' canonical coercion."""
+    if isinstance(values, pd.Series):
+        return _series_price_array(values)
+    if np.ma.isMaskedArray(values) and values.ndim == 1 \
+            and values.dtype.kind in "OU":
+        mask = np.ma.getmaskarray(values)
+        return np.array(
+            [float("nan") if m else _object_price(v)
+             for v, m in zip(values.data, mask)], dtype=float)
+    if isinstance(values, (list, tuple)):
+        seq = _items(values)
+        if any(isinstance(v, (list, tuple, dict, set, np.ndarray))
+               for v in seq):
+            return indicators._float_array(values)
+        return np.array([_object_price(v) for v in seq],
+                        dtype=float)
+    if isinstance(values, np.ndarray) and values.ndim == 1 \
+            and values.dtype.kind in "OU":
+        return np.array([_object_price(v) for v in values],
+                        dtype=float)
+    return indicators._float_array(values)
+
+
+def _series_price_array(s):
+    """One OHLC column as floats (read/daily shared seam)."""
+    if isinstance(s, pd.Series) and np.ma.isMaskedArray(
+            getattr(s.array, "_ndarray", None)):
+        # Masked extension column: to_numpy drops the mask.
+        return _price_array(s.array._ndarray)
+    if isinstance(s, pd.Series) and s.dtype.kind in "bcmM":
+        # bool/complex/timedelta/datetime prices are absent —
+        # coercion fabricated 1.0 / real part / seconds.
+        return np.full(len(s), np.nan)
+    if isinstance(s, pd.Series) and s.dtype.kind in "fiu":
+        try:
+            return s.to_numpy(dtype=float, na_value=np.nan)
+        except (TypeError, ValueError):
+            pass
+        try:
+            return s.to_numpy(dtype=float)
+        except (TypeError, ValueError):
+            return _price_array(list(s))
+    # Object/string/categorical dtype: elementwise stored dress.
+    try:
+        return np.array([_object_price(v) for v in list(s)],
+                        dtype=float)
+    except Exception:  # noqa: BLE001
+        return np.full(len(s), np.nan)
 
 
 def _swing_flags(arr, n, kind):
@@ -187,7 +327,7 @@ def _swing_flags(arr, n, kind):
         arr = arr.view(np.ndarray)  # stored, not __getitem__ lie
     if np.ma.isMaskedArray(arr) or not isinstance(arr, np.ndarray) \
             or arr.dtype.kind not in "fiu":
-        arr = indicators._float_array(arr)
+        arr = _price_array(arr)
     elif arr.dtype != np.float64:
         arr = arr.astype(float)
     flags = np.zeros(len(arr), dtype=bool)
@@ -687,7 +827,7 @@ class MarketReader:
         if np.ma.isMaskedArray(arr) \
                 or not isinstance(arr, np.ndarray) \
                 or arr.dtype.kind not in "fiu":
-            arr = indicators._float_array(arr)
+            arr = _price_array(arr)
         if arr.ndim != 1 or i < n or i + n >= len(arr):
             return False
         v = arr[i]
@@ -705,9 +845,15 @@ class MarketReader:
     def read(self, df: pd.DataFrame) -> list[MarketState]:
         # Base-class sanitize: a subclass overriding sanitized()
         # (or a junk cfg assigned post-init) must not bypass the
-        # degenerate-field defaults.
+        # degenerate-field defaults.  cfg is read ONCE: a
+        # flipping property returned fractal_n=2 to the isinstance
+        # check and 1000 to sanitized (reader-9a).
+        try:
+            _cfg = self.cfg
+        except Exception:  # noqa: BLE001
+            _cfg = None
         cfg = ReaderConfig.sanitized(
-            self.cfg if isinstance(self.cfg, ReaderConfig)
+            _cfg if isinstance(_cfg, ReaderConfig)
             else ReaderConfig())
         # Absent frame / absent OHLC columns / absent clock is
         # absent data — [], never a crash and never fabricated
@@ -736,46 +882,32 @@ class MarketReader:
             # df["open"] is a frame, not a series — ambiguous,
             # absent, never a crash.
             return []
+        # Header identity from stored label texts (reader-9a):
+        # missing/duplicate/respelled-duplicate OHLC is absent,
+        # never a guessed series; eq/hash-lying labels cannot
+        # shadow the honest column.
+        _positions = _header_positions(_cols)
+        if _positions is None:
+            return []
         try:
-            _missing = any(c not in _cols
-                           for c in ("open", "high", "low", "close"))
-            _dup = _cols.duplicated().any() and any(
-                list(_cols).count(c) > 1
-                for c in ("open", "high", "low", "close"))
+            # Object-dtype callbacks could mutate the caller's
+            # frame mid-extraction (a __float__ side effect
+            # rewriting a not-yet-read column): snapshot the
+            # stored blocks first.  Numeric frames take no copy.
+            if any(df.iloc[:, _positions[c]].dtype.kind
+                   not in "fiu" for c in _OHLC):
+                df = pd.DataFrame(vars(df)["_mgr"].copy(deep=True))
+            # Plain OHLC-only frame by POSITION: label lookup on
+            # the caller's labels (eq/hash lies, stale "_ts")
+            # never reaches extraction or the sort/dedup path.
+            df = pd.DataFrame(
+                {c: df.iloc[:, _positions[c]].array
+                 for c in _OHLC}, index=df.index)
         except Exception:  # noqa: BLE001
             return []
-        if _missing:
-            return []
-        if _dup:
-            # Duplicate OHLC column is ambiguous — absent,
-            # never a crash in _col / a guessed series.
-            return []
+
         def _col(frame, name):
-            s = frame[name]
-            # Numeric dtypes convert identically without the
-            # to_numeric scan (perf3); anything else coerces.
-            if isinstance(s, pd.Series) and np.ma.isMaskedArray(
-                    getattr(s.array, "_ndarray", None)):
-                # Masked extension column: to_numpy drops the mask.
-                return indicators.coerce_price_array(s)
-            if isinstance(s, pd.Series) and s.dtype.kind in "bcmM":
-                # bool/complex/timedelta/datetime prices are
-                # absent — coercion fabricated 1.0 / real part /
-                # seconds as prices.
-                return np.full(len(frame), np.nan)
-            if isinstance(s, pd.Series) \
-                    and s.dtype.kind in "fiu":
-                try:
-                    return s.to_numpy(dtype=float, na_value=np.nan)
-                except (TypeError, ValueError):
-                    pass
-                try:
-                    return s.to_numpy(dtype=float)
-                except (TypeError, ValueError):
-                    return indicators.coerce_price_array(s)
-            # Object dtype: elementwise — bool/complex/bytes junk
-            # is absent, numeric strings still parse.
-            return indicators.coerce_price_array(s)
+            return _series_price_array(frame[name])
 
         def _valid_mask(frame):
             o, h, lo, c = (_col(frame, "open"), _col(frame, "high"),
@@ -784,6 +916,20 @@ class MarketReader:
 
         index = df.index
         if isinstance(index, pd.DatetimeIndex):
+            if type(index) is not pd.DatetimeIndex:
+                # Lying subclass: is_monotonic/is_unique claims
+                # bypassed sort/dedup (reversed/duplicate states)
+                # and __iter__ minted 2030 timestamps (reader-9a).
+                # Plain index over the stored stamps.
+                try:
+                    index = pd.DatetimeIndex(index)
+                except Exception:  # noqa: BLE001
+                    return []
+                df.index = index
+            if index.tz is not None and not _trusted_tz(index.tz):
+                # Spoofed tzinfo shifted the clock 12h into a
+                # fabricated session — untrusted clock absent.
+                return []
             try:
                 index_utc = (index.tz_convert("UTC")
                              if index.tz is not None
@@ -796,20 +942,42 @@ class MarketReader:
             # epoch-ns invented a 1970 clock, and bare dates have
             # no intraday instant — both absent, never fabricated.
             _aware_seen = _naive_seen = False
+            _canon = []
             for v in index:
-                if isinstance(v, (numbers.Number, bytes, bytearray)) \
+                if v is pd.NaT or isinstance(
+                        v, (numbers.Number, bytes, bytearray)) \
                         or (isinstance(v, _datetime.date)
                             and not isinstance(v, _datetime.datetime)):
                     return []
                 if isinstance(v, _datetime.datetime):
+                    # Stored fields/tzinfo win over subclass
+                    # property lies; a spoofed tzinfo is an
+                    # untrusted clock (reader-9a).
                     try:
-                        _aware = v.tzinfo is not None \
-                            and v.tzinfo.utcoffset(v) is not None
+                        if type(v) in (_datetime.datetime,
+                                       pd.Timestamp):
+                            _tz = v.tzinfo
+                            _plain = v
+                        else:
+                            def g(name, _v=v):
+                                return getattr(
+                                    _datetime.datetime,
+                                    name).__get__(_v)
+                            _tz = g("tzinfo")
+                            _plain = _datetime.datetime(
+                                g("year"), g("month"), g("day"),
+                                g("hour"), g("minute"), g("second"),
+                                g("microsecond"), tzinfo=_tz)
+                        _aware = _tz is not None \
+                            and _tz.utcoffset(_plain) is not None
                     except Exception:  # noqa: BLE001
+                        return []
+                    if _aware and not _trusted_tz(_tz):
                         return []
                     _aware_seen = _aware_seen or _aware
                     _naive_seen = _naive_seen or not _aware
-                if isinstance(v, str):
+                    _canon.append(_plain)
+                elif isinstance(v, str):
                     _s = str.__str__(v).strip()
                     # Bare-date / non-ASCII respelled clocks mint
                     # a midnight session — absent, like date
@@ -821,11 +989,16 @@ class MarketReader:
                     _aware = bool(_OFFSET_CLOCK.search(_s))
                     _aware_seen = _aware_seen or _aware
                     _naive_seen = _naive_seen or not _aware
+                    _canon.append(_s)
+                else:
+                    _canon.append(v)
             if _aware_seen and _naive_seen:
                 # Naive assumed-UTC beside aware converted is
                 # two clocks in one frame — absent.
                 return []
-            index_utc = pd.to_datetime(index, utc=True, errors="coerce")
+            index_utc = pd.to_datetime(
+                pd.Index(_canon, dtype=object),
+                utc=True, errors="coerce")
         else:  # numeric / RangeIndex: no clock, no read
             return []
         if index_utc.isna().any():
@@ -883,7 +1056,14 @@ class MarketReader:
         # never a page of fabricated range states.
         ok = _scale_ok(high, low, close,
                        valid_ohlc(open_, high, low, close))
-        if not ok.any():
+        if int(ok.sum()) * 2 <= n_bars:
+            # Majority-absent frame (reader-9a): 5 foreign-scale
+            # head bars poisoned the scale reference and erased
+            # 955 honest bars into 960 fabricated states at 10x;
+            # a spliced foreign tail / NaN majority carried a
+            # stale close under fresh timestamps.  At best half
+            # the frame is evidence — its identity is absent.
+            # Minority corruption keeps the absent-bar contract.
             return []
         if not ok.all():
             open_ = np.where(ok, open_, np.nan)
@@ -1326,26 +1506,36 @@ class MarketReader:
                 return {}
         if not isinstance(df, pd.DataFrame) or len(df) == 0 \
                 or not isinstance(bar_day, pd.DatetimeIndex) \
-                or len(bar_day) != len(df) \
-                or any(c not in df.columns
-                       for c in ("open", "high", "low", "close")):
+                or len(bar_day) != len(df):
             # bar_day is a trading-day DatetimeIndex; a list of
             # strings/unhashables grouped into junk keys (or
             # crashed) — absent, never fabricated days.  An
             # unordered/NaT day sequence has no honest day order.
             return {}
-        if bar_day.hasnans or not bar_day.is_monotonic_increasing:
+        if bar_day.hasnans or not bar_day.is_monotonic_increasing \
+                or (bar_day.tz is not None
+                    and not _trusted_tz(bar_day.tz)):
+            return {}
+        # Header identity + position extraction, as read()
+        # (reader-9a): respelled duplicates are ambiguous.
+        _positions = _header_positions(df.columns) \
+            if not isinstance(df.columns, pd.MultiIndex) else None
+        if _positions is None:
             return {}
         cfg = ReaderConfig.sanitized(cfg) \
             if isinstance(cfg, ReaderConfig) else ReaderConfig()
         # Float frame always: string prices groupby-max
         # lexicographically ("999" > "2600"); object junk is
-        # absent.  read() already passes floats — this keeps
-        # direct callers honest too.
-        df = pd.DataFrame(
-            {c: indicators._column(df, c)
-             for c in ("open", "high", "low", "close")},
-            index=df.index)
+        # absent, Decimal/Fraction dress reads stored.  read()
+        # already passes floats — this keeps direct callers
+        # honest too.
+        try:
+            df = pd.DataFrame(
+                {c: _series_price_array(
+                    df.iloc[:, _positions[c]]) for c in _OHLC},
+                index=df.index)
+        except Exception:  # noqa: BLE001
+            return {}
         # Last VALID close of the day: a corrupt final bar (NaN
         # after the seam) must not erase the day's close / EMA
         # tilt.  max/min already skip NaN; all-corrupt day = NaN.
@@ -1381,6 +1571,10 @@ class MarketReader:
             & np.isfinite(d_close) & (d_high >= d_low) \
             & (d_close <= d_high) & (d_close >= d_low)
         _ok = _scale_ok(d_high, d_low, d_close, _geom)
+        if int(_ok.sum()) * 2 <= len(days):
+            # Majority-absent days: a foreign-scale head minted
+            # the daily bias for every honest day after it.
+            return {}
         d_high[~_ok] = np.nan
         d_low[~_ok] = np.nan
         d_close[~_ok] = np.nan
@@ -1546,22 +1740,22 @@ class MarketReader:
         if type(open_) is not np.ndarray or open_.ndim != 1 \
                 or open_.dtype.kind != "f" \
                 or open_.dtype.itemsize != 8:
-            open_ = indicators._float_array(open_)
+            open_ = _price_array(open_)
         if type(high) is not np.ndarray or high.ndim != 1 \
                 or high.dtype.kind != "f" \
                 or high.dtype.itemsize != 8:
-            high = indicators._float_array(high)
+            high = _price_array(high)
         if type(low) is not np.ndarray or low.ndim != 1 \
                 or low.dtype.kind != "f" \
                 or low.dtype.itemsize != 8:
-            low = indicators._float_array(low)
+            low = _price_array(low)
         if type(close) is not np.ndarray or close.ndim != 1 \
                 or close.dtype.kind != "f" \
                 or close.dtype.itemsize != 8:
-            close = indicators._float_array(close)
+            close = _price_array(close)
         if type(br) is not np.ndarray or br.ndim != 1 \
                 or br.dtype.kind != "f" or br.dtype.itemsize != 8:
-            br = indicators._float_array(br)
+            br = _price_array(br)
         if t >= min(len(open_), len(high), len(low), len(close), len(br)):
             return None
         disp_min = ob_search = None
@@ -1649,7 +1843,11 @@ class MarketReader:
         if ts is not None:
             if type(ts) is _datetime.datetime or \
                     type(ts) is pd.Timestamp:
-                pass
+                # A spoofed tzinfo is an untrusted clock: absent,
+                # never a fabricated offset for consumers.
+                if ts.tzinfo is not None \
+                        and not _trusted_tz(ts.tzinfo):
+                    ts = None
             elif isinstance(ts, _datetime.datetime):
                 try:
                     # Base descriptors: a subclass .hour property
@@ -1660,6 +1858,9 @@ class MarketReader:
                         g("year"), g("month"), g("day"), g("hour"),
                         g("minute"), g("second"), g("microsecond"),
                         tzinfo=g("tzinfo"))
+                    if ts.tzinfo is not None \
+                            and not _trusted_tz(ts.tzinfo):
+                        ts = None
                 except Exception:  # noqa: BLE001
                     ts = None
             else:
@@ -1788,7 +1989,10 @@ class MarketReader:
         # cfg: the read's already-sanitized config (perf3 —
         # re-sanitizing per bar dominated the snapshot).  Only
         # range_lookback is read here; validate that one field.
-        _cfg = cfg if cfg is not None else self.cfg
+        try:
+            _cfg = cfg if cfg is not None else self.cfg
+        except Exception:  # noqa: BLE001
+            _cfg = None
         _rl = None
         if type(_cfg) is ReaderConfig:
             try:
@@ -1911,8 +2115,8 @@ class MarketReader:
                 r_hi, r_lo = _hi_f, _lo_f
         if r_hi is None:
             w = slice(max(0, t - 50), t + 1)
-            hw = indicators._float_array(high)[w]
-            lw = indicators._float_array(low)[w]
+            hw = _price_array(high)[w]
+            lw = _price_array(low)[w]
             hw = hw[np.isfinite(hw) & (hw >= _ABS_PRICE_MIN)
                     & (hw <= _ABS_PRICE_MAX)]
             lw = lw[np.isfinite(lw) & (lw >= _ABS_PRICE_MIN)

@@ -7,7 +7,162 @@ known at or before ``t`` — that is what makes the reader causal.
 """
 from __future__ import annotations
 
+# ------------------------------------------------------------------
+# Fail-closed canonicalization (round9b).  These dataclasses are
+# the reader's evidence surface: a forged/incoherent field must
+# read as ABSENT (NaN price, 0 direction/bias, "" kind, neutral
+# enum, None age, inactive zone), never as minted evidence, and
+# type dress (EvilInt/EvilStr/bool/Decimal...) canonicalizes to
+# plain stored values so equality/hash/repr cannot be spoofed.
+# Honest reader constructions are unchanged.  Post-init reads
+# stored slots directly: a subclass property claiming other
+# values must not reach canonicalization or the properties.
+# ------------------------------------------------------------------
+import decimal as _decimal
+import fractions as _fractions
+import math as _math
+import numbers as _numbers
 from dataclasses import dataclass, field
+
+
+def _stored(obj, cls, name):
+    try:
+        return cls.__dict__[name].__get__(obj)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _canon(obj, cls, name, value):
+    object.__setattr__(obj, name, value)
+
+
+def _plain_float(v):
+    """Plain finite float from a real number, else None."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, _decimal.Decimal):
+        try:
+            num, den = _decimal.Decimal.as_integer_ratio(v)
+            fv = num / den
+        except Exception:  # noqa: BLE001
+            return None
+    elif isinstance(v, _fractions.Fraction):
+        try:
+            fv = (_fractions.Fraction.numerator.__get__(v)
+                  / _fractions.Fraction.denominator.__get__(v))
+        except Exception:  # noqa: BLE001
+            return None
+    elif isinstance(v, int):
+        try:
+            fv = float(int.__int__(v))
+        except Exception:  # noqa: BLE001
+            return None
+    elif isinstance(v, _numbers.Real):
+        try:
+            fv = float(v)
+        except Exception:  # noqa: BLE001
+            return None
+    else:
+        return None
+    return fv if _math.isfinite(fv) else None
+
+
+def _price(v) -> float:
+    fv = _plain_float(v)
+    if fv is None or not 1e-12 <= fv <= 1e12:
+        return float("nan")
+    return fv
+
+
+def _plain_int(v):
+    """Plain int for an integral value (int/Decimal/Fraction
+    dress, stored wins), else None.  None is distinct from
+    every real value: an absent direction must never read as
+    -1 (bearish) through a sentinel collision."""
+    if isinstance(v, bool):
+        return None
+    try:
+        if isinstance(v, _decimal.Decimal):
+            num, den = _decimal.Decimal.as_integer_ratio(v)
+            return num if den == 1 else None
+        if isinstance(v, _fractions.Fraction):
+            if _fractions.Fraction.denominator.__get__(v) != 1:
+                return None
+            return _fractions.Fraction.numerator.__get__(v)
+        if isinstance(v, int):
+            return int.__int__(v)
+        if isinstance(v, _numbers.Integral):
+            return int(v)
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def _bar_index(v) -> int:
+    iv = _plain_int(v)
+    if iv is None or not -10**12 <= iv <= 10**12:
+        return -1
+    return iv
+
+
+def _direction(v) -> int:
+    iv = _plain_int(v)
+    return iv if iv in (-1, 1) else 0
+
+
+def _bias(v) -> int:
+    iv = _plain_int(v)
+    return iv if iv in (-1, 0, 1) else 0
+
+
+def _enum(v, allowed, absent):
+    if isinstance(v, str):
+        sv = str.__str__(v)
+        if sv in allowed:
+            return sv
+    return absent
+
+
+def _stamp(v):
+    """Mitigation/sweep stamp: None stays active-eligible; a
+    valid bar stays; junk becomes -1 (inactive), never None —
+    canonicalizing junk to None would reactivate the zone."""
+    if v is None:
+        return None
+    iv = _bar_index(v)
+    return iv if iv >= 0 else -1
+
+
+def _age(v, index):
+    iv = _bar_index(v)
+    return iv if 0 <= iv <= index else None
+
+
+def _unit(v, lo, hi, neutral):
+    fv = _plain_float(v)
+    return fv if fv is not None and lo <= fv <= hi else neutral
+
+
+def _signed(v):
+    fv = _plain_float(v)
+    return fv if fv is not None else 0.0
+
+
+def _magnitude(v):
+    fv = _plain_float(v)
+    return fv if fv is not None and fv >= 0 else 0.0
+
+
+def _copy_list(v):
+    """Snapshot copy: caller mutation after construction must
+    not rewrite the state; stored items win over a lying
+    subclass __iter__; non-list junk is absent ([])."""
+    if isinstance(v, list):
+        return list(list.__iter__(v))
+    if isinstance(v, tuple):
+        return list(tuple.__iter__(v))
+    return []
+
 
 
 @dataclass(frozen=True, slots=True)
@@ -18,6 +173,15 @@ class SwingPoint:
     index: int          # bar where the swing extreme sits
     confirmed_at: int   # bar where the fractal became knowable (index + n)
     kind: str           # "high" | "low"
+
+    def __post_init__(self):
+        cls = SwingPoint
+        _canon(self, cls, "price", _price(_stored(self, cls, "price")))
+        _canon(self, cls, "index", _bar_index(_stored(self, cls, "index")))
+        _canon(self, cls, "confirmed_at",
+               _bar_index(_stored(self, cls, "confirmed_at")))
+        _canon(self, cls, "kind",
+               _enum(_stored(self, cls, "kind"), ("high", "low"), ""))
 
 
 @dataclass(slots=True)
@@ -33,6 +197,22 @@ class FlipLevel:
     swing_index: int     # bar of the original swing point
     active: bool = True
 
+    def __post_init__(self):
+        cls = FlipLevel
+        price = _price(_stored(self, cls, "price"))
+        broken = _bar_index(_stored(self, cls, "broken_at"))
+        swing = _bar_index(_stored(self, cls, "swing_index"))
+        direction = _direction(_stored(self, cls, "direction"))
+        active = _stored(self, cls, "active") is True
+        if _math.isnan(price) or direction == 0 or broken < 0 \
+                or swing < 0 or swing > broken:
+            active = False
+        _canon(self, cls, "price", price)
+        _canon(self, cls, "broken_at", broken)
+        _canon(self, cls, "direction", direction)
+        _canon(self, cls, "swing_index", swing)
+        _canon(self, cls, "active", active)
+
 
 @dataclass(slots=True)
 class LiquidityPool:
@@ -46,9 +226,24 @@ class LiquidityPool:
     swept_at: int | None = None
     cleared_at: int | None = None
 
+    def __post_init__(self):
+        cls = LiquidityPool
+        _canon(self, cls, "price", _price(_stored(self, cls, "price")))
+        _canon(self, cls, "side",
+               _enum(_stored(self, cls, "side"), ("bsl", "ssl"), ""))
+        strength = _bar_index(_stored(self, cls, "strength"))
+        _canon(self, cls, "strength", max(0, strength))
+        _canon(self, cls, "created_at",
+               _bar_index(_stored(self, cls, "created_at")))
+        _canon(self, cls, "swept_at",
+               _stamp(_stored(self, cls, "swept_at")))
+        _canon(self, cls, "cleared_at",
+               _stamp(_stored(self, cls, "cleared_at")))
+
     @property
     def active(self) -> bool:
-        return self.swept_at is None and self.cleared_at is None
+        return _stored(self, LiquidityPool, "swept_at") is None \
+            and _stored(self, LiquidityPool, "cleared_at") is None
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +260,22 @@ class SweepEvent:
     extreme: float      # wick extreme that took the liquidity
     direction: int      # +1 bullish (swept lows) | -1 bearish (swept highs)
 
+    def __post_init__(self):
+        cls = SweepEvent
+        level = _price(_stored(self, cls, "level"))
+        extreme = _price(_stored(self, cls, "extreme"))
+        direction = _direction(_stored(self, cls, "direction"))
+        # Geometry: +1 swept lows (extreme below level), -1 swept
+        # highs (extreme above level); anything else is absent.
+        if _math.isnan(level) or _math.isnan(extreme) or not (
+                (direction == 1 and extreme < level)
+                or (direction == -1 and extreme > level)):
+            direction = 0
+        _canon(self, cls, "index", _bar_index(_stored(self, cls, "index")))
+        _canon(self, cls, "level", level)
+        _canon(self, cls, "extreme", extreme)
+        _canon(self, cls, "direction", direction)
+
 
 @dataclass(frozen=True, slots=True)
 class StructureEvent:
@@ -75,6 +286,16 @@ class StructureEvent:
     kind: str           # "BOS" | "CHOCH"
     direction: int      # +1 up break | -1 down break
     level: float        # the swing price that was broken
+
+    def __post_init__(self):
+        cls = StructureEvent
+        _canon(self, cls, "index",
+               _bar_index(_stored(self, cls, "index")))
+        _canon(self, cls, "kind",
+               _enum(_stored(self, cls, "kind"), ("BOS", "CHOCH"), ""))
+        _canon(self, cls, "direction",
+               _direction(_stored(self, cls, "direction")))
+        _canon(self, cls, "level", _price(_stored(self, cls, "level")))
 
 
 @dataclass(slots=True)
@@ -88,9 +309,24 @@ class FairValueGap:
     created_at: int
     mitigated_at: int | None = None
 
+    def __post_init__(self):
+        cls = FairValueGap
+        top = _price(_stored(self, cls, "top"))
+        bottom = _price(_stored(self, cls, "bottom"))
+        direction = _direction(_stored(self, cls, "direction"))
+        if _math.isnan(top) or _math.isnan(bottom) or top <= bottom:
+            direction = 0
+        _canon(self, cls, "top", top)
+        _canon(self, cls, "bottom", bottom)
+        _canon(self, cls, "direction", direction)
+        _canon(self, cls, "created_at",
+               _bar_index(_stored(self, cls, "created_at")))
+        _canon(self, cls, "mitigated_at",
+               _stamp(_stored(self, cls, "mitigated_at")))
+
     @property
     def active(self) -> bool:
-        return self.mitigated_at is None
+        return _stored(self, FairValueGap, "mitigated_at") is None
 
     @property
     def midpoint(self) -> float:
@@ -112,8 +348,13 @@ class FairValueGap:
                 return None
             return fv if math.isfinite(fv) else None
 
-        top, bottom = _f(self.top), _f(self.bottom)
-        if top is None or bottom is None:
+        top = _f(_stored(self, FairValueGap, "top"))
+        bottom = _f(_stored(self, FairValueGap, "bottom"))
+        # Inverted/flat/off-scale bounds are absent: an inverted
+        # gap minted a plausible midpoint, 1e308 bounds a
+        # foreign-scale one.
+        if top is None or bottom is None or top < bottom \
+                or not 1e-12 <= bottom or top > 1e12:
             return float("nan")
         return 0.5 * top + 0.5 * bottom
 
@@ -130,9 +371,30 @@ class OrderBlock:
     candle_index: int
     mitigated_at: int | None = None
 
+    def __post_init__(self):
+        cls = OrderBlock
+        top = _price(_stored(self, cls, "top"))
+        bottom = _price(_stored(self, cls, "bottom"))
+        direction = _direction(_stored(self, cls, "direction"))
+        created = _bar_index(_stored(self, cls, "created_at"))
+        candle = _bar_index(_stored(self, cls, "candle_index"))
+        # Candle-after-creation coherence is enforced by
+        # nearest_ob, not here: synthetic/research OBs carry
+        # candle metadata their consumers never read.
+        if _math.isnan(top) or _math.isnan(bottom) or top < bottom \
+                or created < 0 or candle < 0:
+            direction = 0
+        _canon(self, cls, "top", top)
+        _canon(self, cls, "bottom", bottom)
+        _canon(self, cls, "direction", direction)
+        _canon(self, cls, "created_at", created)
+        _canon(self, cls, "candle_index", candle)
+        _canon(self, cls, "mitigated_at",
+               _stamp(_stored(self, cls, "mitigated_at")))
+
     @property
     def active(self) -> bool:
-        return self.mitigated_at is None
+        return _stored(self, OrderBlock, "mitigated_at") is None
 
 
 @dataclass(slots=True)
@@ -144,27 +406,28 @@ class MarketState:
     """
 
     index: int
-    timestamp: object           # pandas Timestamp of the bar
+    timestamp: object = field(repr=False)  # pandas Timestamp
     close: float
     atr: float
 
     # structure
     trend: str                  # "up" | "down" | "range"
     bias: int                   # +1 / -1 / 0 derived from trend
-    recent_swing_highs: list[SwingPoint] = field(default_factory=list)
-    recent_swing_lows: list[SwingPoint] = field(default_factory=list)
-    last_structure_event: StructureEvent | None = None
+    recent_swing_highs: list[SwingPoint] = field(default_factory=list, repr=False)
+    recent_swing_lows: list[SwingPoint] = field(default_factory=list, repr=False)
+    last_structure_event: StructureEvent | None = field(
+        default=None, repr=False)
     structure_event_age: int | None = None
 
     # liquidity
-    pools_above: list[LiquidityPool] = field(default_factory=list)  # nearest first
-    pools_below: list[LiquidityPool] = field(default_factory=list)  # nearest first
-    last_sweep: SweepEvent | None = None
+    pools_above: list[LiquidityPool] = field(default_factory=list, repr=False)  # nearest first
+    pools_below: list[LiquidityPool] = field(default_factory=list, repr=False)  # nearest first
+    last_sweep: SweepEvent | None = field(default=None, repr=False)
     sweep_age: int | None = None
 
     # ICT levels
-    active_fvgs: list[FairValueGap] = field(default_factory=list)
-    active_obs: list[OrderBlock] = field(default_factory=list)
+    active_fvgs: list[FairValueGap] = field(default_factory=list, repr=False)
+    active_obs: list[OrderBlock] = field(default_factory=list, repr=False)
 
     # dealing range / premium-discount
     range_high: float = float("nan")
@@ -203,7 +466,7 @@ class MarketState:
     # A broken support (direction=-1) is a short setup when price
     # rallies back into it; a broken resistance (direction=+1) is a
     # long setup when price pulls back into it.
-    active_flips: list = field(default_factory=list)
+    active_flips: list = field(default_factory=list, repr=False)
 
     # sessions
     session: str = "off"            # asia|london|overlap|newyork|off
@@ -216,7 +479,85 @@ class MarketState:
     # never imports the features package (no import cycle).  None means
     # "features not computed" and the detector must behave exactly as
     # Phase 2 in that case.
-    features: object = None
+    features: object = field(default=None, repr=False)
+
+    def __post_init__(self):
+        cls = MarketState
+
+        def get(name):
+            return _stored(self, cls, name)
+
+        def put(name, value):
+            _canon(self, cls, name, value)
+
+        index = _bar_index(get("index"))
+        put("index", index)
+        put("close", _price(get("close")))
+        atr = _plain_float(get("atr"))
+        put("atr", atr if atr is not None and 0 <= atr <= 1e12
+            else float("nan"))
+        # Incoherent trend/bias: both neutral, never derived
+        # from each other — deriving would mint direction.
+        # Range trend with a bias is the honest EMA-tilt shape.
+        trend = _enum(get("trend"), ("up", "down", "range"), "range")
+        bias = _bias(get("bias"))
+        if (trend == "up" and bias != 1) \
+                or (trend == "down" and bias != -1):
+            trend, bias = "range", 0
+        put("trend", trend)
+        put("bias", bias)
+        daily_trend = _enum(get("daily_trend"),
+                            ("up", "down", "range"), "range")
+        daily_bias = _bias(get("daily_bias"))
+        if (daily_trend == "up" and daily_bias != 1) \
+                or (daily_trend == "down" and daily_bias != -1):
+            daily_trend, daily_bias = "range", 0
+        put("daily_trend", daily_trend)
+        put("daily_bias", daily_bias)
+        put("ema_stack", _bias(get("ema_stack")))
+        for name in ("recent_swing_highs", "recent_swing_lows",
+                     "pools_above", "pools_below", "active_fvgs",
+                     "active_obs", "active_flips"):
+            put(name, _copy_list(get(name)))
+        for name in ("structure_event_age", "sweep_age",
+                     "bull_disp_age", "bear_disp_age",
+                     "bull_disp_fvg_age", "bear_disp_fvg_age"):
+            put(name, _age(get(name), index))
+        put("trend_since", _age(get("trend_since"), index))
+        for hi_name, lo_name in (("range_high", "range_low"),
+                                 ("session_high", "session_low")):
+            hi, lo = _price(get(hi_name)), _price(get(lo_name))
+            if _math.isnan(hi) or _math.isnan(lo) or hi < lo:
+                hi = lo = float("nan")
+            put(hi_name, hi)
+            put(lo_name, lo)
+        d_hi, d_lo = get("daily_swing_high"), get("daily_swing_low")
+        d_hi = None if d_hi is None else _price(d_hi)
+        d_lo = None if d_lo is None else _price(d_lo)
+        if (d_hi is not None and _math.isnan(d_hi)) \
+                or (d_lo is not None and _math.isnan(d_lo)) \
+                or (d_hi is not None and d_lo is not None
+                    and d_hi < d_lo):
+            d_hi = d_lo = None
+        put("daily_swing_high", d_hi)
+        put("daily_swing_low", d_lo)
+        put("zone", _enum(get("zone"),
+                          ("premium", "discount", "equilibrium"),
+                          "equilibrium"))
+        put("eq_position", _unit(get("eq_position"), 0.0, 1.0, 0.5))
+        put("atr_percentile",
+            _unit(get("atr_percentile"), 0.0, 100.0, 50.0))
+        put("vol_regime", _enum(get("vol_regime"),
+                                ("compressed", "normal", "expanded"),
+                                "normal"))
+        put("session", _enum(get("session"),
+                             ("asia", "london", "overlap",
+                              "newyork", "off"), "off"))
+        put("killzone", get("killzone") is True)
+        put("momentum", _signed(get("momentum")))
+        put("body_ratio", _signed(get("body_ratio")))
+        put("bull_disp_3", _magnitude(get("bull_disp_3")))
+        put("bear_disp_3", _magnitude(get("bear_disp_3")))
 
     def _nearest_zone(self, items, direction, kind):
         """Nearest ACTIVE zone in ``direction``; mitigated zones
@@ -244,9 +585,12 @@ class MarketState:
                 return None
 
         def _float(v):
-            if isinstance(v, bool) \
-                    or not isinstance(v, numbers.Real):
+            if isinstance(v, bool):
                 return None
+            if not isinstance(v, numbers.Real):
+                fv = _plain_float(v)  # Decimal dress, stored ratio
+                return fv if fv is not None \
+                    and 1e-12 <= fv <= 1e12 else None
             try:
                 fv = float(int.__int__(v)) if isinstance(v, int) \
                     else float(v)
@@ -256,8 +600,9 @@ class MarketState:
                 and 1e-12 <= fv <= 1e12 else None
 
         direction = _int(direction)
-        close = _float(self.close)
-        index = _int(getattr(self, "index", None))
+        # Stored slots win over subclass property claims.
+        close = _float(_stored(self, MarketState, "close"))
+        index = _int(_stored(self, MarketState, "index"))
         if direction not in (1, -1) or close is None \
                 or index is None or index < 0:
             return None
@@ -327,7 +672,9 @@ class MarketState:
 
         Degenerate direction / close / zone is absent — None,
         never a NaN-distance match."""
-        return self._nearest_zone(self.active_fvgs, direction, "fvg")
+        return self._nearest_zone(
+            _stored(self, MarketState, "active_fvgs"), direction, "fvg")
 
     def nearest_ob(self, direction: int) -> OrderBlock | None:
-        return self._nearest_zone(self.active_obs, direction, "ob")
+        return self._nearest_zone(
+            _stored(self, MarketState, "active_obs"), direction, "ob")
