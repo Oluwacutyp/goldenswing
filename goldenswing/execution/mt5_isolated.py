@@ -903,17 +903,39 @@ class IsolatedMT5Feed:
         # inside the shared lot envelope, and zero margin is
         # margin skipped, not satisfied — None, so every
         # consumer refuses on it the same way.
+        # Size7b: sub-cent/epsilon margin is zero in miniature,
+        # epsilon volume prices nothing, margin must SCALE
+        # with volume (flat calc margined any size as the
+        # probe size), and a raising worker is None (named
+        # refusal downstream), never a raise into sizing —
+        # NativeCallKilled still propagates for its journal.
         vol, px = _num(volume), _wire_price(price)
-        if vol is None or not 0 < vol <= 100 or px is None \
+        if vol is None or not 1e-8 <= vol <= 100 or px is None \
                 or type(direction) is not int \
                 or direction not in (1, -1):
             return None
-        result = self._call(
-            "feed.order_margin",
-            {"volume": vol, "price": px, "direction": direction})
-        margin = _num(result)
-        return margin if margin is not None \
-            and 0 < margin <= 1e15 else None
+
+        def calc(v):
+            try:
+                result = self._call(
+                    "feed.order_margin",
+                    {"volume": v, "price": px,
+                     "direction": direction})
+            except NativeCallKilled:
+                raise
+            except Exception:  # noqa: BLE001 — unknown margin
+                return None
+            margin = _num(result)
+            return margin if margin is not None \
+                and 0.01 <= margin <= 1e15 else None
+        margin = calc(vol)
+        if margin is None:
+            return None
+        probe = calc(vol * 2.0)
+        if probe is None \
+                or not 1.5 * margin <= probe <= 4.0 * margin:
+            return None
+        return margin
 
     def account_state(self) -> dict:
         result = self._call("feed.account_state")

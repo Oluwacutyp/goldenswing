@@ -85,6 +85,7 @@ from __future__ import annotations
 
 import math
 import threading
+import unicodedata
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import ROUND_FLOOR, Decimal
@@ -92,6 +93,45 @@ from fractions import Fraction
 
 #: Friction reserve fraction kept from every stop-tightening refund.
 FRICTION_FRAC = Decimal("0.05")
+
+# Plausibility envelope (size7a): broker facts orders of magnitude
+# outside every real contract are forged/corrupt evidence, never a
+# sizing input — tick_value=1e-9 minted VOLUME_MAX on a $20 budget
+# (realized risk read $0.000025), volume_max=1e308 emitted millions
+# of lots, a denormal step quantized through Decimal context
+# rounding.  Bounds are generous (FX tick ratio ~1e4-1e5, share
+# lots to 1e6, money to the desks' 1e15 price ceiling); subtle
+# lying specs inside the envelope remain the broker/margin gate's
+# truth to catch, not arithmetic's.
+_MONEY_MAX = Decimal("1e15")
+_VOL_MIN_FLOOR = Decimal("1e-8")
+_VOL_CEIL = Decimal("1e7")
+_TICK_SIZE_MIN = Decimal("1e-8")
+_TICK_SIZE_MAX = Decimal("1e3")
+_TICK_VALUE_MIN = Decimal("1e-6")
+_TICK_VALUE_MAX = Decimal("1e6")
+_TICK_RATIO_MIN = Decimal("1e-4")
+_TICK_RATIO_MAX = Decimal("1e10")
+_KELLY_ROW_CAP = 200_000
+
+
+def _tick_ok(tick_size: Decimal, tick_value: Decimal) -> bool:
+    return (_TICK_SIZE_MIN <= tick_size <= _TICK_SIZE_MAX
+            and _TICK_VALUE_MIN <= tick_value <= _TICK_VALUE_MAX
+            and _TICK_RATIO_MIN <= tick_value / tick_size
+            <= _TICK_RATIO_MAX)
+
+
+def _read_twice(getter) -> Decimal:
+    """Snapshot a spec/constraints field with a consistency
+    re-read (size7a TOCTOU): a flipping property validated at one
+    tick value and sized at another; two reads that disagree are
+    unreadable evidence and raise into the caller's decline."""
+    first = D(getter())
+    second = D(getter())
+    if first != second:
+        raise ValueError("flipping spec field")
+    return first
 
 
 def _numpy_plain(x):
@@ -207,10 +247,11 @@ class VolumeConstraints:
             lim = D(limit)
             if lim == 0:
                 lim = None
-        return cls(min_volume=D(spec.volume_min),
-                   max_volume=D(spec.volume_max),
-                   step=D(spec.volume_step),
-                   limit=lim)
+        return cls(
+            min_volume=_read_twice(lambda: spec.volume_min),
+            max_volume=_read_twice(lambda: spec.volume_max),
+            step=_read_twice(lambda: spec.volume_step),
+            limit=lim)
 
 
 def quantize_down(raw: Decimal, step: Decimal) -> Decimal:
@@ -228,8 +269,11 @@ def quantize_down(raw: Decimal, step: Decimal) -> Decimal:
                 and abs(raw) < Decimal("5e-324")):
             raise
     step = D(step)
-    if step <= 0:
-        raise ValueError(f"volume step must be positive, got {step}")
+    if step <= 0 or step < Decimal("1e-12") \
+            or step > Decimal("1e12") or abs(raw) > _MONEY_MAX:
+        # Denormal step quantized through context rounding to a
+        # non-step lot count; past-money raw is not lots (size7a).
+        raise ValueError(f"degenerate quantize inputs: {raw}/{step}")
     steps = (raw / step).to_integral_value(rounding=ROUND_FLOOR)
     return steps * step
 
@@ -260,15 +304,35 @@ class SizingResult:
     def ok(self) -> bool:
         # Forged/mutated lots (inf/NaN/string/bool/float) read
         # not-ok (size5a): verdict "ok" alone previously licensed
-        # float(inf) lots downstream.
-        if self.verdict != "ok" \
-                or not isinstance(self.lots, Decimal):
+        # float(inf) lots downstream.  Coherence too (size7a): a
+        # result claiming ok with negative realized risk, drag
+        # that is not risk-realized, or a non-bool min_override
+        # is forged evidence, never an order shape.
+        if not isinstance(self.verdict, str) \
+                or str.__str__(self.verdict) != "ok" \
+                or type(self.min_override) is not bool:
             return False
+        def _d(v):
+            try:
+                return D(v)
+            except ValueError:
+                # Subnormal-tiny honest fields (tiny-balance min
+                # floor: raw 5e-327) read as zero, not forged.
+                if isinstance(v, Decimal) and v.is_finite() \
+                        and abs(v) < Decimal("5e-324"):
+                    return Decimal(0)
+                raise
         try:
-            lots = D(self.lots)
+            lots = _d(self.lots)
+            raw = _d(self.raw_lots)
+            risk = _d(self.risk_money)
+            realized = _d(self.realized_risk)
+            drag = _d(self.drag)
         except ValueError:
             return False
-        return lots > 0
+        return (0 < lots <= _VOL_CEIL and raw >= 0 and risk > 0
+                and realized >= 0 and drag == risk - realized
+                and (self.min_override or realized <= risk))
 
     @property
     def estimated_stop_exposure(self) -> Decimal:
@@ -298,16 +362,24 @@ def size_for_risk(risk_money, stop_distance, spec, *,
         # Supplied-but-falsy constraints (0/""/[]/False) are junk,
         # not "use the spec": the old `or` silently dropped a
         # supplied ceiling and sized at VOLUME_MAX (size4d).
-        cons = constraints if constraints is not None \
-            else VolumeConstraints.from_spec(spec)
+        if constraints is None:
+            cons = VolumeConstraints.from_spec(spec)
+        else:
+            # Constraints snapshotted BEFORE the spec tick reads
+            # and re-read for consistency (size7a): a tick getter
+            # mutating cons.max_volume, or a flipping cons getter,
+            # previously widened the ceiling after validation.
+            _lim = constraints.limit
+            cons = VolumeConstraints(
+                _read_twice(lambda: constraints.min_volume),
+                _read_twice(lambda: constraints.max_volume),
+                _read_twice(lambda: constraints.step),
+                D(_lim) if _lim is not None else None)
         risk_money = D(risk_money)
         stop_distance = D(stop_distance)
-        tick_size = D(spec.tick_size)
-        tick_value = D(spec.tick_value)
+        tick_size = _read_twice(lambda: spec.tick_size)
+        tick_value = _read_twice(lambda: spec.tick_value)
         open_vol = D(open_volume)
-        cons = VolumeConstraints(
-            D(cons.min_volume), D(cons.max_volume), D(cons.step),
-            D(cons.limit) if cons.limit is not None else None)
     except Exception:  # noqa: BLE001 - unreadable input declines
         return SizingResult("decline_nonpositive", None, zero,
                             zero, zero, zero)
@@ -320,11 +392,18 @@ def size_for_risk(risk_money, stop_distance, spec, *,
     # (tick 0.01) sized VOLUME_MAX while spread alone exceeds
     # the stop many times over.  Decline, never mint max lots
     # from an epsilon denominator.  Exactly one tick still sizes.
-    if risk_money <= 0 or stop_distance < tick_size or tick_size <= 0 \
-            or tick_value <= 0 or cons.min_volume <= 0 \
-            or cons.max_volume < cons.min_volume or cons.step <= 0 \
-            or (cons.limit is not None and cons.limit < 0) \
-            or open_vol < 0:
+    if risk_money <= 0 or risk_money > _MONEY_MAX \
+            or stop_distance < tick_size \
+            or stop_distance > _MONEY_MAX \
+            or not _tick_ok(tick_size, tick_value) \
+            or cons.min_volume < _VOL_MIN_FLOOR \
+            or cons.max_volume < cons.min_volume \
+            or cons.max_volume > _VOL_CEIL \
+            or cons.step < _VOL_MIN_FLOOR \
+            or cons.step > _VOL_CEIL \
+            or (cons.limit is not None
+                and not 0 <= cons.limit <= _VOL_CEIL) \
+            or not 0 <= open_vol <= _VOL_CEIL:
         return SizingResult("decline_nonpositive", None, zero,
                             risk_money, zero, zero)
     ticks = stop_distance / tick_size
@@ -343,9 +422,7 @@ def size_for_risk(risk_money, stop_distance, spec, *,
     if abs(risk_per_lot) > _float_max or abs(raw) > _float_max:
         return SizingResult("decline_nonpositive", None, zero,
                             risk_money, zero, risk_money)
-    lots = quantize_down(raw, cons.step)
-    if lots > cons.max_volume:
-        lots = quantize_down(cons.max_volume, cons.step)
+    lots = quantize_down(min(raw, cons.max_volume), cons.step)
     if cons.limit is not None and cons.limit > 0:
         allowed = cons.limit - open_vol
         if lots > allowed:
@@ -391,6 +468,16 @@ def size_for_risk(risk_money, stop_distance, spec, *,
     realized = lots * risk_per_lot
     return SizingResult("ok", lots, raw, risk_money, realized,
                         risk_money - realized)
+
+
+def _canon_row_key(key) -> str:
+    if not isinstance(key, str):
+        return ""
+    text = unicodedata.normalize("NFKC", str.__str__(key))
+    return "".join(
+        ch for ch in text.casefold()
+        if ch.isalnum()
+        and unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
 
 
 def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
@@ -460,13 +547,38 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
     usable = []
     skipped = 0
     broken = False
+    # Snapshot a list/tuple population before reading any row
+    # (size7a aliasing): a row value whose read appended forged
+    # wins to the caller's list had them counted as journal
+    # evidence.  Stored-storage iteration, never a subclass
+    # __iter__/__len__ claim.
+    if isinstance(rows, (list, tuple)):
+        _len = list.__len__(rows) if isinstance(rows, list) \
+            else tuple.__len__(rows)
+        if _len > _KELLY_ROW_CAP:
+            return {"fraction": float(cold_start), "n": 0,
+                    "win_rate": None, "payoff": None,
+                    "full_kelly": None, "source": "cold_start",
+                    "skipped": _len}
+        _iter = list.__iter__(rows) if isinstance(rows, list) \
+            else tuple.__iter__(rows)
+        rows = list(_iter)
     try:
         iterator = iter(rows) if rows is not None else iter(())
     except Exception:  # noqa: BLE001 - hostile __iter__: cold start
         iterator = iter(())  # non-iterable rows: cold start (risk4)
         skipped += 1
         broken = rows is not None
+    _seen = 0
     while True:
+        _seen += 1
+        if _seen > _KELLY_ROW_CAP:
+            # Unbounded/huge stream (size7a): an infinite
+            # generator hung the order path forever.  A truncated
+            # population cannot prove edge — cold start.
+            skipped += 1
+            broken = True
+            break
         try:
             r = next(iterator)
         except StopIteration:
@@ -485,10 +597,34 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
             # __float__.  Non-dict rows are unreadable evidence.
             if not isinstance(r, dict):
                 raise TypeError("row not a dict")
+            # Respelled twin key (size7a): {"r_net": 2,
+            # "r_net\u200b": -1} is two contradictory reads of
+            # one field — the row is absent evidence, never the
+            # exact-key claim another reader might not pick.
+            for _k in dict.keys(r):
+                if _k != "r_net" and _canon_row_key(_k) == "rnet":
+                    raise TypeError("respelled r_net twin")
             raw_r = dict.__getitem__(r, "r_net")
             value = _plain_float(raw_r)
             if value is None:
                 raise TypeError("r_net not numeric")
+            # Forged win/result fields contradicting r_net's sign
+            # (size7a): one row, two verdicts — absent evidence.
+            if dict.__contains__(r, "win"):
+                _win = dict.__getitem__(r, "win")
+                if type(_win) is not bool or _win != (value > 0):
+                    raise TypeError("win field contradicts r_net")
+            if dict.__contains__(r, "result"):
+                _res = dict.__getitem__(r, "result")
+                if isinstance(_res, str):
+                    _res = str.__str__(_res).strip().lower()
+                    if (_res == "win") != (value > 0) and \
+                            _res in ("win", "loss", "breakeven"):
+                        raise TypeError(
+                            "result field contradicts r_net")
+                    if _res == "breakeven" and value != 0:
+                        raise TypeError(
+                            "result field contradicts r_net")
         except Exception:  # noqa: BLE001 - unreadable row skipped
             # r_net=10**400: float() overflows — skipped like any
             # other unreadable row, never raised (exec3).  A row
@@ -602,8 +738,10 @@ class _PoolLayer:
             raise ValueError(f"bad layer direction: {self.direction!r}")
         lots, entry, stop = D(self.lots), D(self.entry), D(self.stop)
         tick_size, tick_value = D(self.tick_size), D(self.tick_value)
-        if lots <= 0 or entry <= 0 or stop <= 0 \
-                or tick_size <= 0 or tick_value <= 0:
+        if lots <= 0 or lots > _VOL_CEIL or entry <= 0 \
+                or entry > _MONEY_MAX or stop <= 0 \
+                or stop > _MONEY_MAX \
+                or not _tick_ok(tick_size, tick_value):
             raise ValueError("unreadable layer fields")
         dist = (entry - stop) * D(int.__int__(self.direction))
         if dist <= 0:
@@ -643,7 +781,8 @@ class RiskPool:
         # previously drove consumption to -inf, minting infinite
         # headroom (sizing lane 2026-12-13).
         try:
-            self.budget = max(Decimal(0), D(budget))
+            self.budget = min(_MONEY_MAX,
+                              max(Decimal(0), D(budget)))
         except ValueError:
             self.budget = Decimal(0)
         try:
@@ -661,7 +800,9 @@ class RiskPool:
         # crashed authorize, to inf minted infinite headroom,
         # to a string/None crashed the comparison.
         try:
-            return max(Decimal(0), D(self.budget))
+            # Capped at the money ceiling (size7a): a 1e308
+            # budget minted infinite headroom in Decimal form.
+            return min(_MONEY_MAX, max(Decimal(0), D(self.budget)))
         except ValueError:
             return Decimal(0)
 
@@ -815,11 +956,14 @@ class RiskPool:
             return False
         try:
             lots_d, entry_d, stop_d = D(lots), D(entry), D(stop)
-            tick_size, tick_value = D(spec.tick_size), D(spec.tick_value)
+            tick_size = _read_twice(lambda: spec.tick_size)
+            tick_value = _read_twice(lambda: spec.tick_value)
         except Exception:  # noqa: BLE001 - unreadable layer books nothing
             return False
-        if lots_d <= 0 or entry_d <= 0 or stop_d <= 0 \
-                or tick_size <= 0 or tick_value <= 0:
+        if lots_d <= 0 or lots_d > _VOL_CEIL or entry_d <= 0 \
+                or entry_d > _MONEY_MAX or stop_d <= 0 \
+                or stop_d > _MONEY_MAX \
+                or not _tick_ok(tick_size, tick_value):
             return False
         layer = _PoolLayer(lots=lots_d, entry=entry_d, stop=stop_d,
                            direction=int.__int__(direction),
@@ -862,12 +1006,14 @@ class RiskPool:
             return False
         try:
             lots_d, entry_d, stop_d = D(lots), D(entry), D(stop)
-            tick_size, tick_value = D(spec.tick_size), \
-                D(spec.tick_value)
+            tick_size = _read_twice(lambda: spec.tick_size)
+            tick_value = _read_twice(lambda: spec.tick_value)
         except Exception:  # noqa: BLE001 - unreadable layer
             return False
-        if lots_d <= 0 or entry_d <= 0 or stop_d <= 0 \
-                or tick_size <= 0 or tick_value <= 0:
+        if lots_d <= 0 or lots_d > _VOL_CEIL or entry_d <= 0 \
+                or entry_d > _MONEY_MAX or stop_d <= 0 \
+                or stop_d > _MONEY_MAX \
+                or not _tick_ok(tick_size, tick_value):
             return False
         layer = _PoolLayer(lots=lots_d, entry=entry_d, stop=stop_d,
                            direction=int.__int__(direction),
@@ -992,7 +1138,11 @@ class RiskPool:
             raise
         if new_risk <= old_raw:
             layer.stop = old_stop
-            return self.move_stop(layer_id, new_stop)
+            # Pass the validated Decimal snapshot, never the raw
+            # object (size7a TOCTOU): move_stop re-reading a
+            # flipping stop claimed profit-side geometry the
+            # envelope above had refused, refunding the pool.
+            return self.move_stop(layer_id, new_stop_d)
         layer.accounted = new_risk
         return old_raw - new_risk
 

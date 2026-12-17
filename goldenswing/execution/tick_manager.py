@@ -254,7 +254,15 @@ def _clean_tiers(raw) -> tuple:
                 trig_raw, frac_raw = item
         except Exception:  # noqa: BLE001,S112 - hostile pair
             continue
-        trig, frac = _fin(trig_raw), _fin(frac_raw)
+        # Size7c: an exact Decimal trigger/fraction is the
+        # sizing path's own number shape, not junk — dropping
+        # it silently rewrote the declared schedule.  A Decimal
+        # subclass (lying __float__) stays refused.
+        def _tier_num(v):
+            if type(v) is Decimal:
+                return float(v) if v.is_finite() else None
+            return _fin(v)
+        trig, frac = _tier_num(trig_raw), _tier_num(frac_raw)
         # Size5c/7c: a 0R/epsilon tier banks at entry before
         # any excursion; a 1e308 trigger is a disabled tier
         # wearing a schedule; denormal fractions bank dust.
@@ -266,6 +274,10 @@ def _clean_tiers(raw) -> tuple:
     # past 1.0 (0.6+0.6+0.6) banked the whole position by
     # tier 2 and left the runner leg nothing.  Truncate the
     # rung that crosses 1.0, drop the rest.
+    # Size7c: an exact duplicate row (forged/replayed schedule)
+    # banked the runner leg at the first trigger — one rung
+    # per declared (trigger, fraction), exactly once.
+    tiers = list(dict.fromkeys(tiers))
     out, total = [], 0.0
     for trig, frac in sorted(tiers):
         if total >= 1.0:
@@ -2291,13 +2303,23 @@ class TickManager:
         plan = st.narrative_plan \
             if isinstance(st.narrative_plan, dict) else None
         ladder_owns = bool(getattr(st, "ladder_tiers", None))
+        _raw_tiers = getattr(tcfg, "partial_tiers", ())
         if plan is not None:
             tiers = self._narrative_tiers(plan) \
-                or _clean_tiers(getattr(tcfg, "partial_tiers", ()))
+                or _clean_tiers(_raw_tiers)
         elif ladder_owns:
             tiers = _clean_tiers(st.ladder_tiers)
         else:
-            tiers = _clean_tiers(getattr(tcfg, "partial_tiers", ()))
+            tiers = _clean_tiers(_raw_tiers)
+        # Size7c: a DECLARED tier schedule that cleans to
+        # nothing (respelled/hostile fractions mutated in after
+        # construction) is a corrupt schedule, not "no tiers" —
+        # falling back to the legacy 50% pool partial banked
+        # MORE than the declared split.  No partial banks.
+        _tiers_corrupt = not tiers and not ladder_owns and (
+            _raw_tiers is not None and not (
+                isinstance(_raw_tiers, (list, tuple))
+                and len(_raw_tiers) == 0))
         tier_min = _cfg_cap(tcfg, "tier_min_volume", 0.03,
                             lo=0.0, hi=_VOLUME_MAX)
         if (tiers or ladder_owns) and not pos.no_partial \
@@ -2336,7 +2358,8 @@ class TickManager:
                             "partial", level=level, volume=vol,
                             reason=f"partial_tier_{idx + 1}"))
                     break
-        elif not pos.no_partial and not pos.partial_done \
+        elif not _tiers_corrupt and not pos.no_partial \
+                and not pos.partial_done \
                 and pos.partial_price is not None:
             crossed = price >= pos.partial_price if d == 1 \
                 else price <= pos.partial_price
@@ -2750,8 +2773,19 @@ class TickManager:
             # Exec6c: level required, volume may not exceed
             # what the position holds (capping a forged
             # 100-lot partial closed the whole book).
+            # Size7c: the banked leg must sit ON the broker
+            # volume grid — an off-grid/denormal/epsilon-over
+            # partial booked a remainder no broker grid holds
+            # and re-banked dust against it.  A full remaining
+            # leg below one step (orig off-grid) still banks.
+            _step = _volume_step(self.tick_cfg)
+            _grid_q = round(vol / _step) if vol is not None else 0
+            _on_grid = vol is not None and (
+                vol == current or (
+                    _grid_q >= 1
+                    and abs(_grid_q * _step - vol) <= 1e-9))
             if vol is None or current is None \
-                    or vol > current + 1e-9 \
+                    or vol > current + 1e-12 or not _on_grid \
                     or _pos_fin(level) is None:
                 return
             _entry = _price(pos.entry_price)

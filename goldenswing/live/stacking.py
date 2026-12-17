@@ -20,6 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from hashlib import sha256
 import math
+import unicodedata
 from typing import Any
 
 
@@ -50,15 +51,37 @@ def _strict_num(value) -> float | None:
     return out if math.isfinite(out) else None
 
 
+_ID_CONFUSABLES = {
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u03bf": "o", "\u03b1": "a", "\u043d": "h",
+    "\u043a": "k", "\u043c": "m", "\u0442": "t",
+    "\u0432": "b", "\u0454": "e", "\u0455": "s",
+}
+
+
 def _strict_id(value) -> str | None:
     # Order6c: stored text, whitespace/zero-width respellings
     # are one identity — a str subclass whose strip() claims
     # another trigger minted a fresh child id for a used one.
+    # Size7c: case / separator / fullwidth / homoglyph /
+    # combining respellings are the same identity too — a
+    # consumed trigger replayed as "Trig_1" for "trig-1"
+    # minted a fresh child id and a second layer booking.
     if not isinstance(value, str):
         return None
-    text = "".join(
-        c for c in str.__str__(value).strip()
-        if c not in "\u200b\u200c\u200d\ufeff").strip()
+    decomposed = unicodedata.normalize(
+        "NFKD", str.__str__(value))
+    kept = []
+    for c in decomposed:
+        if unicodedata.category(c) in ("Cf", "Mn", "Me"):
+            continue
+        c = _ID_CONFUSABLES.get(c, c)
+        kept.append("-" if c.isspace() or c in "_." else c)
+    parts = [part for part in "".join(kept).casefold().split("-")
+             if part]
+    text = "-".join(parts)
     return text or None
 
 
@@ -200,7 +223,9 @@ def evaluate_layer_add(*, parent_setup_id: str, mode: str,
         return no("stack.direction_mismatch", "layer direction does not match parent thesis")
     if not trigger_fresh:
         return no("stack.trigger_stale", "layer trigger is not fresh")
-    if not trigger_independent:
+    if not trigger_independent or trigger == parent_id:
+        # Size7c: the parent setup replayed as its own trigger
+        # is not independent evidence, whatever the flag claims.
         return no("stack.correlated_trigger", "trigger duplicates evidence already used by the parent")
     if trigger_already_used:
         return no("stack.trigger_duplicate", "this child trigger has already been consumed")
@@ -212,6 +237,10 @@ def evaluate_layer_add(*, parent_setup_id: str, mode: str,
     if not broker_stop_verified:
         return no("stack.stop_unverified", "broker-normalized protective stop is not verified")
     unreal_r = _strict_num(parent_unrealized_r)
+    if unreal_r is not None and abs(unreal_r) > 1000.0:
+        # Size7c: a 1e308R excursion is a forged mark, not
+        # favourable progress (thresholds cap at 100R).
+        unreal_r = None
     if unreal_r is None:
         return no("stack.parent_pnl_unknown", "parent mark-to-market in R is unavailable")
     threshold = (cfg_pyramid if clean_mode == "pyramid"
@@ -229,11 +258,17 @@ def evaluate_layer_add(*, parent_setup_id: str, mode: str,
     if any(v is None for v in parsed):
         return no("stack.risk_unknown", "shared budget or normalized stop-risk is unknown")
     budget, existing, proposed = parsed
-    if budget <= 0 or existing < 0 or proposed <= 0:
+    # Size7c money envelope: a denormal proposed risk booked a
+    # layer against no budget, a zero existing risk erased the
+    # parent leg, and a 1e15 forged budget minted headroom no
+    # account holds.  Real worst-case risk is cents or more on
+    # a book inside the account envelope.
+    if not 0.01 <= budget <= 1e12 or existing < 0.01 \
+            or proposed < 0.01:
         return no("stack.risk_invalid", "risk budget must be positive and layer risks valid")
     combined = existing + proposed
     if not math.isfinite(combined) \
-            or combined > budget + max(1e-8, budget * 1e-9):
+            or combined > budget + 1e-6:
         return no("stack.parent_budget_exceeded",
                   f"combined worst-case risk {combined:.2f} exceeds shared budget {budget:.2f}")
 

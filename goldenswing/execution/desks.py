@@ -275,9 +275,26 @@ def desk_risk_cap(kelly_fraction: float, risk_pct: float) -> float:
     # Degenerate inputs cap at zero, never NaN/negative: min()
     # with a NaN operand returns the NaN, which sized straight
     # into risk_money (sizing lane 2026-12-13).
+    # Decimal/Fraction dress at stored value (size7a), matching
+    # the sizing core; strings/bytes/huge ints stay absent.
+    from decimal import Decimal
+    from fractions import Fraction
+
+    def _dressed(v):
+        if isinstance(v, Decimal):
+            try:
+                return _fin(float(Decimal.__str__(v)))
+            except (ValueError, OverflowError):
+                return None
+        if type(v) is Fraction:
+            try:
+                return _fin(v.numerator / v.denominator)
+            except (OverflowError, ZeroDivisionError):
+                return None
+        return _fin(v)
     vals = []
     for v in (kelly_fraction, risk_pct):
-        f = _fin(v)  # exact: "0.003"/b"0.003"/10**400 absent
+        f = _dressed(v)  # exact: "0.003"/b"0.003"/10**400 absent
         # A fraction of bankroll above 1 is impossible evidence
         # (a forged winrate > 1 upstream): it caps at zero, it
         # does not mint the maximum desk size (size4 slice B:

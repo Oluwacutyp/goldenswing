@@ -203,6 +203,14 @@ class SymbolSpec:
         if dist is None or tick_size is None or tick_value is None \
                 or tick_size <= 0 or tick_value <= 0:
             return 0.0
+        # Tick-ratio envelope (size7b): epsilon tick_value
+        # minted per-lot risk ~0 (sizing capped at volume_max
+        # on forged tick economics); absurd ratio likewise.
+        # Sub-tick distance is unrepresentable risk, not a
+        # proportional miniature of it.
+        ratio = tick_value / tick_size
+        if not 1e-6 <= ratio <= 1e7 or abs(dist) < tick_size:
+            return 0.0
         out = abs(dist) / tick_size * tick_value
         return out if math.isfinite(out) else 0.0
 
@@ -297,6 +305,13 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
         _plain_num(volume_step))
     if balance <= 0:
         return SizingResult(0.0, 0.0, f"balance must be positive (got {balance})")
+    # Account-money envelope (size7b): balance past the
+    # 1e15 account cap every account seam enforces is forged
+    # money sizing at volume_max, not a rich account.
+    if balance > 1e15:
+        return SizingResult(
+            0.0, 0.0, f"balance {balance} past account-money "
+                      f"envelope refused")
     if risk_pct <= 0 or risk_pct > 0.25:
         return SizingResult(0.0, 0.0, f"risk_pct out of sane range (got {risk_pct})")
     if entry <= 0 or stop <= 0:
@@ -306,14 +321,23 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
         return SizingResult(
             0.0, 0.0, f"entry/stop must be positive prices "
                       f"(got entry {entry}, stop {stop})")
+    # Price envelope (size7b): entry/stop at 1e12 with a
+    # sane-looking 10.0 distance sized normally on a price
+    # no symbol trades at.
+    if entry > 1e7 or stop > 1e7:
+        return SizingResult(
+            0.0, 0.0, f"entry/stop past price envelope "
+                      f"(got entry {entry}, stop {stop})")
     distance = abs(entry - stop)
     if distance <= 0:
         return SizingResult(0.0, 0.0, "stop distance is zero — no stop, no size")
     # Per-lot risk computed from the guarded fields directly
     # (SymbolSpec.risk_per_lot arithmetic): a duck spec without
     # the method must not crash the sizer either.
+    _ratio = (tick_value / tick_size
+              if tick_size > 0 and tick_value > 0 else 0.0)
     per_lot = (distance / tick_size * tick_value
-               if tick_size > 0 and tick_value > 0 else 0.0)
+               if 1e-6 <= _ratio <= 1e7 else 0.0)
     if not math.isfinite(per_lot):
         per_lot = 0.0
     if per_lot <= 0:
@@ -331,8 +355,8 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
     raw = budget / per_lot
     # Degenerate volume rules refuse: step=0 with min=0 divided
     # by zero; max < min emitted past the cap (sizing lane).
-    if volume_min <= 0 or volume_max < volume_min \
-            or volume_step <= 0:
+    if volume_min < 1e-8 or volume_max < volume_min \
+            or volume_max > 100_000 or volume_step < 1e-8:
         return SizingResult(
             0.0, 0.0, f"symbol {spec_name} has unusable volume "
                       f"rules (min {volume_min} max "

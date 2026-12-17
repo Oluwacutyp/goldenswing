@@ -568,8 +568,32 @@ class _ReplayFeed:
         return {"equity": 10000.0, "balance": 10000.0,
                 "free_margin": 10000.0}
 
-    def order_margin(self, *, volume, price, direction) -> float:
-        return float(volume) * 100.0 * float(price) / 500.0
+    def order_margin(self, *, volume, price, direction):
+        # Strict replay margin (size7b): float() coercion
+        # priced "0.01"/True/negative/NaN volume and ignored
+        # direction entirely — a negative or NaN margin
+        # passed the runner's solvency comparison shape.
+        # Junk is None, the same refusal every feed gives.
+        def _plain(v):
+            if isinstance(v, bool) \
+                    or not isinstance(v, (int, float)):
+                return None
+            try:
+                out = float.__float__(v) \
+                    if isinstance(v, float) \
+                    else float(int.__int__(v))
+            except OverflowError:
+                return None
+            return out if math.isfinite(out) else None
+        vol, px = _plain(volume), _plain(price)
+        if vol is None or not 1e-8 <= vol <= 100 \
+                or px is None or not 1e-4 <= px <= 1e7 \
+                or type(direction) is not int \
+                or direction not in (1, -1):
+            return None
+        margin = vol * 100.0 * px / 500.0
+        return margin if math.isfinite(margin) \
+            and 0.01 <= margin <= 1e15 else None
 
     def fetch_new_all(self, since_by_tf=None, *, tfs=None):
         since_by_tf = since_by_tf or {}

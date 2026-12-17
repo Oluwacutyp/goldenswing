@@ -42,6 +42,15 @@ HONESTY LIMITS (read before trusting a CPI result from this loop):
 from __future__ import annotations
 
 import math
+from decimal import Decimal
+
+
+def _headroom(values) -> Decimal:
+    """Decimal(str) headroom (size7b): float order
+    cancellation swallowed shortfalls at large scale, while
+    exact-binary fsum refused decimal equality
+    ($1.20 = $1.00 margin + $0.20 spread)."""
+    return sum((Decimal(str(v)) for v in values), Decimal(0))
 
 from ..backtest.harness import ExitConfig
 from .executor import (
@@ -82,15 +91,24 @@ def margin_required(entry: float, lot_oz: float = LOT_OZ,
         f = float.__float__(v) if isinstance(v, float) \
             else float(int.__int__(v))
         return f if math.isfinite(f) and f > 0 else None
-    if leverage is None or (isinstance(leverage, float)
-                            and math.isinf(leverage)):
+    # Stored leverage only (size7b): a float subclass stored
+    # 2000 claiming inf minted $0 margin, and stored -inf
+    # read as unlimited.  Only stored +inf (or None, the
+    # documented unlimited shape) is unlimited.
+    _stored_lev = float.__float__(leverage) \
+        if isinstance(leverage, float) else leverage
+    if leverage is None or _stored_lev == float("inf"):
         lev = None
     else:
         lev = _pos(leverage)
         if lev is None:
             return 1e18  # junk leverage: unaffordable, finite
     e, oz = _pos(entry), _pos(lot_oz)
-    if e is None or oz is None:
+    # Price/oz envelopes (size7b): epsilon entry/oz minted
+    # epsilon margin; absurd entry minted finite-but-absurd
+    # margin evidence.  Unmeasurable = unaffordable.
+    if e is None or oz is None or not 1e-4 <= e <= 1e7 \
+            or not 1e-6 <= oz <= 1e6:
         return 1e18  # unmeasurable margin = unaffordable, finite
     if lev is None:
         return 0.0
@@ -100,8 +118,9 @@ def margin_required(entry: float, lot_oz: float = LOT_OZ,
     lev = min(lev, 100000.0)
     out = float(e * oz / lev)
     # Overflow notional (1e308 x 1e308) is unaffordable finite,
-    # never inf margin evidence.
-    return out if math.isfinite(out) else 1e18
+    # never inf margin evidence.  Sub-cent finite-leverage
+    # margin rounds UP to the cent — never epsilon-skipped.
+    return max(out, 0.01) if math.isfinite(out) else 1e18
 
 
 def stop_out_price(entry: float, direction: int, balance_before: float,
@@ -201,7 +220,7 @@ class ExnessPaperExecutor(PaperExecutor):
     def margin_for(self, entry: float, volume_lots: float) -> float:
         """Margin for ``volume_lots`` at ``entry`` under this leverage."""
         vol = _pos_fin(volume_lots)
-        if vol is None or vol > 100.0:
+        if vol is None or vol < 1e-8 or vol > 100.0:
             return 1e18  # junk/oversize lots are unmeasurable
         return margin_required(
             entry, lot_oz=vol * OZ_PER_LOT,
@@ -271,29 +290,13 @@ class ExnessPaperExecutor(PaperExecutor):
         refusal = validate_order_request(request)
         if refusal is not None:
             return refusal
-        balance = _fin(self._balance)
-        half = _fin(self._half_spread)
-        if balance is None or half is None or half < 0:
-            return OrderResult(
-                False, message="insufficient margin: account "
-                               "state unmeasurable — refused")
-        if balance <= 0:
-            return OrderResult(
-                False, message="account blown (balance <= 0) — "
-                               "Exness stop-out already hit, no new risk")
         # Volume captured once, underlying value (size6b).
         _vol = _pos_fin(request.volume)
-        if _vol is None:
+        if _vol is None or _vol < 1e-8:
             return OrderResult(
                 False, message="insufficient margin: volume "
                                "unmeasurable — refused")
         oz = _vol * OZ_PER_LOT
-        spread_total = float(half * 2.0 * oz)
-        if balance <= spread_total:
-            return OrderResult(
-                False, message="insufficient_for_spread: balance "
-                               f"{balance:.2f} <= spread "
-                               f"{spread_total:.2f}")
 
         def _scale(r):
             # Notional scale = the HIGHEST honest price ref
@@ -314,40 +317,100 @@ class ExnessPaperExecutor(PaperExecutor):
             return OrderResult(
                 False, message="insufficient margin: entry "
                                "unmeasurable — refused")
-        margin = self.margin_for(entry_ref, _vol)
-        # Exec6c: FREE margin, with pending orders reserved —
-        # equity alone let 20 queued orders each pass against
-        # the same $12 and fill together on credit, and an
-        # open position's used margin was never subtracted.
-        # Size6b: a forged queue/book refuses by name instead
-        # of raising, and free margin must cover margin AND
-        # the spread the fill will pay — unlimited leverage
-        # (margin $0) placed on $0.10 equity against a $0.20
-        # spread because balance alone was judged.
-        try:
-            free = self.account_state().free_margin
-            pending = list(list.__iter__(self._pending_orders)) \
-                if isinstance(self._pending_orders, list) \
-                else list(self._pending_orders)
-            for _entry in pending:
-                _t, _req = _entry
-                _pref = _scale(_req)
-                free -= self.margin_for(
-                    _pref if _pref is not None else entry_ref,
-                    getattr(_req, "volume", None))
-        except Exception:  # noqa: BLE001 — named refusal
-            return OrderResult(
-                False, message="insufficient margin: pending "
-                               "book unreadable — refused")
-        if not math.isfinite(margin) or not math.isfinite(free) \
-                or free <= 0 or free < margin + spread_total:
-            return OrderResult(
-                False, message="insufficient margin: free margin "
-                               f"{free:.2f} < margin {margin:.2f} "
-                               f"+ spread {spread_total:.2f} "
-                               f"(entry {entry_ref:.1f}, "
-                               f"{_vol:.2f} lots, "
-                               f"leverage 1:{self._leverage:.0f})")
+
+        def _judge():
+            """One full margin pass, or the named refusal.
+
+            Exec6c: FREE margin, pending orders reserved —
+            equity alone let 20 queued orders each pass
+            against the same $12 and fill together on credit.
+            Size6b: forged queue/book refuses by name; free
+            must cover margin AND spread.  Size7b: duplicate
+            ticket = one order reserved once (max of copies,
+            never double-counted, never under-counted), junk
+            ticket identity is a corrupt book, fsum headroom
+            (float cancellation swallowed shortfalls), and
+            the leverage in the refusal message is formatted
+            from the stored value — a mutated str leverage
+            raised ValueError out of place_order."""
+            balance = _fin(self._balance)
+            half = _fin(self._half_spread)
+            if balance is None or half is None or half < 0:
+                return OrderResult(
+                    False, message="insufficient margin: "
+                                   "account state "
+                                   "unmeasurable — refused")
+            if balance <= 0:
+                return OrderResult(
+                    False, message="account blown (balance "
+                                   "<= 0) — Exness stop-out "
+                                   "already hit, no new risk")
+            spread_total = float(half * 2.0 * oz)
+            if balance <= spread_total:
+                return OrderResult(
+                    False, message="insufficient_for_spread: "
+                                   f"balance {balance:.2f} "
+                                   f"<= spread "
+                                   f"{spread_total:.2f}")
+            margin = self.margin_for(entry_ref, _vol)
+            try:
+                free = self.account_state().free_margin
+                pending = list(
+                    list.__iter__(self._pending_orders)) \
+                    if isinstance(self._pending_orders, list) \
+                    else list(self._pending_orders)
+                reserve_by_ticket = {}
+                for _entry in pending:
+                    _t, _req = _entry
+                    if type(_t) is not int or _t <= 0:
+                        raise TypeError(
+                            "pending ticket identity corrupt")
+                    _pref = _scale(_req)
+                    _need = self.margin_for(
+                        _pref if _pref is not None else entry_ref,
+                        getattr(_req, "volume", None))
+                    reserve_by_ticket[_t] = max(
+                        _need, reserve_by_ticket.get(_t, 0.0))
+                reserves = list(reserve_by_ticket.values())
+            except Exception:  # noqa: BLE001 — named refusal
+                return OrderResult(
+                    False, message="insufficient margin: "
+                                   "pending book unreadable "
+                                   "— refused")
+            headroom = _headroom(
+                [free, -margin, -spread_total]
+                + [-r for r in reserves]) \
+                if math.isfinite(free) else Decimal(-1)
+            if not math.isfinite(margin) \
+                    or not math.isfinite(free) or free <= 0 \
+                    or headroom < 0:
+                _lev = _fin(self._leverage)
+                if _lev is not None:
+                    _lev_s = f"{_lev:.0f}"
+                elif isinstance(self._leverage, float) and \
+                        float.__float__(self._leverage) \
+                        == float("inf"):
+                    _lev_s = "inf"
+                else:
+                    _lev_s = "unmeasurable"
+                return OrderResult(
+                    False, message="insufficient margin: "
+                                   f"free margin {free:.2f} "
+                                   f"< margin {margin:.2f} "
+                                   f"+ spread {spread_total:.2f} "
+                                   f"+ reserve "
+                                   f"{math.fsum(reserves):.2f} "
+                                   f"(entry {entry_ref:.1f}, "
+                                   f"{_vol:.2f} lots, leverage "
+                                   f"1:{_lev_s})")
+            return None
+
+        # Two passes (size7b TOCTOU): balance/book flipping
+        # between the first read and the queueing must not
+        # ride the stale snapshot; both passes must pass.
+        refusal = _judge() or _judge()
+        if refusal is not None:
+            return refusal
         return super().place_order(request)
 
     # ------------------------------------------------------------ bar pump
@@ -416,7 +479,20 @@ class ExnessPaperExecutor(PaperExecutor):
         # queue bypassed place_order's reserve — each fill
         # must still meet margin at the open price against
         # free margin, or it is refused named, never credited.
+        _filled_tickets = set()
         for ticket, req in pending_orders:
+            # Duplicate ticket fills ONCE (size7b): the same
+            # order copied in the queue is one reservation,
+            # released exactly once — the copy is refused
+            # named, never a second position on one margin.
+            if type(ticket) is not int or ticket <= 0 \
+                    or ticket in _filled_tickets:
+                events.append({"kind": "fill_refused",
+                               "ticket": ticket, "price": o,
+                               "reason": "duplicate pending "
+                                         "ticket"})
+                continue
+            _filled_tickets.add(ticket)
             _need = self.margin_for(o, getattr(req, "volume", None))
             _free = self.account_state().free_margin
             # Fill pays the half spread too (size6b): margin
@@ -430,7 +506,7 @@ class ExnessPaperExecutor(PaperExecutor):
                 and _vol is not None else None
             if not math.isfinite(_need) or not math.isfinite(_free) \
                     or _spread is None or _free <= 0 \
-                    or _free < _need + _spread:
+                    or _headroom([_free, -_need, -_spread]) < 0:
                 events.append({"kind": "fill_refused",
                                "ticket": ticket, "price": o,
                                "reason": "insufficient margin at fill"})

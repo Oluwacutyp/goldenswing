@@ -20451,8 +20451,23 @@ class MT5Runner:
             _tier, _ceil = self._traffic(zone_d)
             _k, _kelly = self._dynamic_risk_fraction()
             _confidence_mult = 1.0  # unresolved — see base path
-            risk_money = float(acct.get("equity", 0.0)) \
-                * _k * _confidence_mult
+            # Size7c: float(acct.get("equity")) parsed a string
+            # / lying-get equity into resting-limit lots; the
+            # stored snapshot + bounded Kelly govern, as base.
+            _equity = _finite_float(_stored_get(acct, "equity")) \
+                if isinstance(acct, dict) and not \
+                _respelled_acct_keys(
+                    acct, ("balance", "equity", "free_margin")) \
+                else None
+            if _equity is None or not 0.0 < _equity <= 1e12 \
+                    or _finite_float(_k) is None \
+                    or not 0.0 < _k <= 0.10:
+                self.journal.log_note(
+                    "mt5 resting limit: DECLINED sizing — account "
+                    "snapshot / Kelly scalar unreadable, no order "
+                    "sized on a fabricated book")
+                return
+            risk_money = _equity * _k * _confidence_mult
             _stop_dist = abs(entry - stop0)
             result = size_for_risk(
                 risk_money, _stop_dist, spec)
@@ -21439,7 +21454,17 @@ class MT5Runner:
             try:
                 _spec = self.executor.symbol_spec(self.cfg.symbol)
                 _acct = self.feed.account_state()
-                _equity = float(_acct.get("equity", 0.0) or 0.0)
+                # Size7c: stored equity only — a lying/string
+                # equity inflated the aggregate envelope and
+                # minted stacking headroom.
+                _equity = _finite_float(
+                    _stored_get(_acct, "equity")) \
+                    if isinstance(_acct, dict) and not \
+                    _respelled_acct_keys(
+                        _acct, ("balance", "equity",
+                                "free_margin")) else None
+                _equity = _equity if _equity is not None \
+                    and 0.0 < _equity <= 1e12 else 0.0
                 _g_dir = 1 if int(candidate.get("direction", 0)) > 0 \
                     else -1
                 _g_entry = float(candidate.get("entry_reference")
@@ -21486,8 +21511,15 @@ class MT5Runner:
                     _sleeve_open = float(sum(_open_exp.values()))
                     _parent_open = float(sum(
                         _open_exp[s["ticket"]] for s in _same_thesis))
-                    _envelope = _equity * _dyn_f \
-                        * float(self.cfg.layer_max_total_risk_mult)
+                    _mult = _finite_float(getattr(
+                        self.cfg, "layer_max_total_risk_mult",
+                        None))
+                    _mult = _mult if _mult is not None \
+                        and 0.0 <= _mult <= 10.0 else 2.0
+                    _dyn = _finite_float(_dyn_f)
+                    _dyn = _dyn if _dyn is not None \
+                        and 0.0 < _dyn <= 0.10 else 0.0
+                    _envelope = _equity * _dyn * _mult
                     _sleeve_cap = _envelope * float(
                         self._max_positions())
                     if _same_thesis and \
@@ -22999,7 +23031,12 @@ class MT5Runner:
         if type(raw) is str and _norm_env_word(raw) in (
                 "risk", "legacy"):
             return _norm_env_word(raw)
-        return str(raw or "risk")
+        # Size7c: str(raw) minted "risk" from a lying str
+        # subclass stored "legacy" and from any object whose
+        # __str__ claimed it.  A junk/mutated mode is INVALID —
+        # every order site refuses a non-risk mode, so the
+        # corruption fails closed, never into risk sizing.
+        return "invalid"
 
     def _manifest_kelly_fraction(self) -> tuple[float, dict]:
         """Kelly fraction for the manifest ONLY — bounded, never
@@ -23016,20 +23053,39 @@ class MT5Runner:
         """
         try:
             _size = Path(self.cfg.journal_path).stat().st_size
-        except OSError:
+        except (OSError, TypeError, ValueError):
+            # Size7c: a junk journal_path type crashed the
+            # manifest (TypeError is not OSError).
             _size = 0
+        _cap_raw = _finite_float(getattr(self.cfg, "risk_pct", None))
+        _cap = _cap_raw if _cap_raw is not None \
+            and 0 < _cap_raw <= 0.10 else 0.02
+        _cold = min(0.01, _cap)
         if _size > 2 * 1024 * 1024:
-            # Mutated risk_pct (nan/str/huge) must not crash the
-            # manifest or raise the cold fraction (size5a).
-            _cap = _finite_float(getattr(self.cfg, "risk_pct", None))
-            _cold = min(0.01, _cap) if _cap is not None \
-                and 0 < _cap <= 0.10 else 0.01
             return _cold, {
                 "fraction": _cold,
                 "manifest_kelly": "skipped_large_journal",
                 "journal_bytes": _size,
             }
-        return self._dynamic_risk_fraction()
+        _frac, _ev = self._dynamic_risk_fraction()
+        _frac_f = _finite_float(_frac)
+        if _frac_f is None or not 0.0 < _frac_f <= _cap:
+            # Size7c: forged/duplicate/stale journal rows (or a
+            # lying fraction shape) past the account cap read
+            # as the bounded cold start, named — the manifest
+            # never journals a fraction sizing could not take.
+            return _cold, {
+                "fraction": _cold,
+                "manifest_kelly": "invalid_fraction",
+                "journal_bytes": _size,
+            }
+        if not isinstance(_ev, dict):
+            _ev = {"fraction": _frac_f}
+        elif _finite_float(_stored_get(_ev, "fraction")) \
+                != _frac_f:
+            _ev = dict(_stored_items(_ev))
+            _ev["fraction"] = _frac_f
+        return _frac_f, _ev
 
     def _dynamic_risk_fraction(self, playbook: str | None = None,
                                cap: float | None = None
@@ -28519,10 +28575,21 @@ class MT5Runner:
             if isinstance(acct, dict) and not _respelled else None
         _entry = _strict_price(getattr(sig, "entry_ref", None))
         _stop = _strict_price(stop0)
+        _dir = _exact_direction(getattr(sig, "direction", None))
+        # Size7c geometry: entry == stop priced ZERO risk money
+        # and minted lots past every room check; a wrong-side /
+        # epsilon / half-price stop is corrupt geometry, and a
+        # junk layer flag flipped new_position accounting.
+        _dist = _dir * (_entry - _stop) \
+            if _dir is not None and _entry is not None \
+            and _stop is not None else None
         if _lots is None or _bal is None or _eq is None \
                 or not 0.0 <= _bal <= 1e12 \
                 or not 0.0 < _eq <= 1e12 \
-                or _entry is None or _stop is None:
+                or _entry is None or _stop is None \
+                or _dist is None \
+                or not _entry * 1e-5 < _dist <= _entry * 0.5 \
+                or not isinstance(is_layer, bool):
             self._record_blocked(
                 f"risk_guard: unreadable lots/account read (lots "
                 f"{lots!r}, balance "
@@ -28536,15 +28603,26 @@ class MT5Runner:
             return False
         lots = _lots
         try:
-            open_risk, unstopped = self._open_risk_state(spec)
+            _state = self._open_risk_state(spec)
+            if not isinstance(_state, tuple) or len(_state) != 2:
+                raise ValueError("open risk state unreadable")
+            open_risk = _finite_float(_state[0])
+            unstopped = _counter_value(_state[1])
+            _open_count = _counter_value(self._open_slot_count())
+            # Size7c: a negative/NaN open-risk or junk count
+            # minted headroom inside the guard's room math —
+            # the seam validates what it hands the guard.
+            if open_risk is None or open_risk < 0 \
+                    or unstopped is None or _open_count is None:
+                raise ValueError("open risk state unreadable")
             new_risk = _finite_float(spec.money_for_move(
-                abs(_entry - _stop), lots))
-            if new_risk is None or new_risk < 0:
+                _dist, lots))
+            if new_risk is None or new_risk <= 0:
                 raise ValueError("new risk money unreadable")
             decision = self.guards.check_new_trade(
                 balance=_bal, equity=_eq,
                 open_risk_money=open_risk, new_risk_money=new_risk,
-                open_count=self._open_slot_count(),
+                open_count=_open_count,
                 unstopped_positions=unstopped,
                 new_position=not is_layer)
         except NativeCallKilled:
@@ -28562,6 +28640,23 @@ class MT5Runner:
                 f"mt5: order refused {pb.name}: risk guard check "
                 f"failed ({exc}) — no order")
             return False
+        # Size7c TOCTOU: the snapshot mutated while the guard
+        # judged it (equity collapsed inside check_new_trade) —
+        # the decision priced a book that no longer exists.
+        if _respelled_acct_keys(
+                acct, ("balance", "equity", "free_margin")) \
+                or _finite_float(_stored_get(acct, "balance")) \
+                != _bal \
+                or _finite_float(_stored_get(acct, "equity")) \
+                != _eq:
+            self._record_blocked(
+                "risk_guard: account snapshot changed during "
+                "the guard check — no order on a stale book",
+                pb.name)
+            self.journal.log_note(
+                f"mt5: order refused {pb.name}: risk guard — "
+                "account snapshot changed during check, no order")
+            return False
         # Exact True only (risk6b): allowed="false" is truthy
         # and placed over a latched halt.
         if getattr(decision, "allowed", None) is True:
@@ -28576,7 +28671,7 @@ class MT5Runner:
             f"free margin {_free:.2f}, "
             f"lots {float(lots):.2f}, new risk {new_risk:.2f}, "
             f"open risk {open_risk:.2f}, open positions "
-            f"{self._open_slot_count()}, unstopped {unstopped}, "
+            f"{_open_count}, unstopped {unstopped}, "
             f"halted {getattr(self.guards, 'halted', 'unknown')}")
         self._record_blocked(
             f"risk_guard: {_reason} [{_nums}]", pb.name)
@@ -28721,6 +28816,14 @@ class MT5Runner:
             return v if v is not None and 0.0 <= v <= 100.0 else default
         buffer_pct = _pct("margin_buffer_pct", 5.0)
         shield_pct = _pct("margin_shield_pct", 40.0)
+        # Size7c: a junk layer flag (0/"false"/None) skipped
+        # the margin shield for a layer; only a real bool
+        # names the order shape.
+        if not isinstance(is_layer, bool):
+            self._record_blocked(
+                f"margin: unreadable layer flag {is_layer!r} "
+                "— no order", pb.name)
+            return False
         lots_f = _strict_volume(lots)
         # Risk6b: stored rows only; respelled margin rows refuse.
         _respelled = _respelled_acct_keys(
@@ -28762,8 +28865,28 @@ class MT5Runner:
                 f"mt5: order refused {pb.name}: margin check failed "
                 f"({exc}) — no order without a margin number")
             return False
+        # Size7c TOCTOU: free margin/equity mutated inside
+        # order_margin — the buffered requirement was compared
+        # against a snapshot that no longer exists.
+        if _respelled_acct_keys(
+                acct, ("balance", "equity", "free_margin",
+                       "margin")) \
+                or _finite_float(_stored_get(acct, "free_margin")) \
+                != free \
+                or _finite_float(_stored_get(acct, "equity")) \
+                != equity:
+            self._record_blocked(
+                "margin: account snapshot changed during the "
+                "margin check — no order on a stale book",
+                pb.name)
+            return False
         margin_req = _finite_float(margin_req)
-        if margin_req is None or margin_req <= 0:
+        # Size7c: a denormal/epsilon margin requirement is a
+        # lying terminal read, not margin satisfied — real
+        # margin on gold lots is orders above lots*entry*1e-4
+        # (leverage past 1:100000 does not exist here).
+        if margin_req is None or margin_req <= 0 \
+                or margin_req < lots * entry * 1e-4:
             # Zero margin for positive lots is margin skipped,
             # not margin satisfied (size5a) — same refusal as an
             # uncomputable number.
@@ -28787,7 +28910,17 @@ class MT5Runner:
                 f"mt5: order refused {pb.name}: margin — required "
                 f"{buffered:.2f} (buffered) > free margin {free:.2f}")
             return False
-        if is_layer or self._alignment.golden_swing:
+        _gs = getattr(getattr(self, "_alignment", None),
+                      "golden_swing", None)
+        if not isinstance(_gs, bool):
+            # Size7c: junk swing flag — shield applicability
+            # unreadable fails closed, never skipped.
+            self._record_blocked(
+                f"margin_shield: unreadable golden_swing flag "
+                f"{_gs!r} [free {free:.2f}, equity "
+                f"{equity:.2f}, lots {lots:.2f}]", pb.name)
+            return False
+        if is_layer or _gs:
             post_free = free - margin_req
             shield = shield_pct / 100.0
             if post_free / equity < shield:
@@ -30141,13 +30274,24 @@ class MT5Runner:
             # the 0.5% desk cap) sizes from that population,
             # never hot_scalp's; every other signal rides the
             # standing defaults (hot_scalp population, cfg cap).
-            _lc = getattr(sig, "live_context", None) or {}
+            _lc = getattr(sig, "live_context", None)
+            # Size7c: stored live_context rows only — a lying
+            # get() named another desk's Kelly population / cap
+            # for this signal's lots.
             _k, _kelly = self._dynamic_risk_fraction(
-                playbook=_lc.get("kelly_playbook"),
-                cap=_lc.get("risk_cap"))
+                playbook=_stored_get(_lc, "kelly_playbook")
+                if isinstance(_lc, dict) else None,
+                cap=_stored_get(_lc, "risk_cap")
+                if isinstance(_lc, dict) else None)
             _confidence_mult = 1.0  # unresolved — see above
-            _equity = _finite_float(acct.get("equity")) \
-                if isinstance(acct, dict) else None
+            # Size7c: stored equity only — a lying get() minted
+            # a million-dollar book for lot computation while
+            # the guards judged the stored rows.
+            _equity = _finite_float(_stored_get(acct, "equity")) \
+                if isinstance(acct, dict) and not \
+                _respelled_acct_keys(
+                    acct, ("balance", "equity", "free_margin")) \
+                else None
             if _equity is None or not 0.0 < _equity <= 1e12 \
                     or _finite_float(_k) is None \
                     or not 0.0 < _k <= 0.10 \
@@ -30161,7 +30305,7 @@ class MT5Runner:
                 self._record_blocked(
                     "sizing_decline: account snapshot / sizing "
                     f"scalar unreadable (equity "
-                    f"{acct.get('equity') if isinstance(acct, dict) else acct!r}, "
+                    f"{_stored_get(acct, 'equity') if isinstance(acct, dict) else acct!r}, "
                     f"kelly {_k!r}, session {_session_mult!r}) — "
                     "no order sized on a fabricated book", pb.name)
                 self.journal.log_note(
@@ -30189,9 +30333,8 @@ class MT5Runner:
                     f"{risk_money:.2f} over stop distance "
                     f"{_stop_dist:.2f} gives raw "
                     f"{result.raw_lots} lots [equity "
-                    f"{float(acct.get('equity', 0.0) or 0.0):.2f}, "
-                    f"free margin "
-                    f"{float(acct.get('free_margin', 0.0) or 0.0):.2f}]",
+                    f"{_equity:.2f}, free margin "
+                    f"{_finite_float(_stored_get(acct, 'free_margin')) or 0.0:.2f}]",
                     pb.name)
                 self.journal.log_note(
                     f"mt5: order DECLINED {pb.name}: sizing "

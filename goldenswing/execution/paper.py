@@ -99,8 +99,38 @@ def _alert_identity(value) -> str:
     for c in decomposed:
         if unicodedata.category(c) in ("Cf", "Mn", "Me"):
             continue
-        kept.append(_CONFUSABLES.get(c, c))
-    return "".join(kept).strip().casefold()
+        c = _CONFUSABLES.get(c, c)
+        # Size7c: separator respellings ("a_1" / "a 1" for
+        # "a-1") are one candidate, never a second exposure.
+        kept.append("-" if c.isspace() or c == "_" else c)
+    parts = []
+    for part in "".join(kept).casefold().split("-"):
+        if not part:
+            continue
+        # "a1.0" is the integral-float respelling of "a1".
+        if part.endswith(".0") and part[:-2].isalnum():
+            part = part[:-2]
+        parts.append(part)
+    return "-".join(parts)
+
+
+def _on_spec_grid(spec, volume) -> bool:
+    """Volume on the spec's broker grid inside its envelope
+    (size7c): an off-grid / below-minimum / above-maximum paper
+    volume booked a position no broker could hold, and its
+    partial legs banked dust off every grid.  A junk spec grid
+    refuses — no assumed grid mints lots."""
+    vol = _pos_fin(volume)
+    vmin = _pos_fin(getattr(spec, "volume_min", None))
+    vmax = _pos_fin(getattr(spec, "volume_max", None))
+    step = _pos_fin(getattr(spec, "volume_step", None))
+    if vol is None or vmin is None or vmax is None \
+            or step is None or not 0.001 <= vmin <= vmax <= 100.0 \
+            or not 0.001 <= step <= 1.0 \
+            or not vmin - 1e-12 <= vol <= vmax + 1e-12:
+        return False
+    q = round(vol / step)
+    return q >= 1 and abs(q * step - vol) <= 1e-9
 
 
 def _snapshot_request(request) -> OrderRequest | None:
@@ -374,21 +404,81 @@ class PaperExecutor(Executor):
         # duplicate alert_id already pending or open refuses
         # named instead of doubling the position (the live path
         # dedups by fingerprint; paper must not be softer).
+        if not _on_spec_grid(self._spec, request.volume):
+            return OrderResult(
+                False, message=f"volume {request.volume!r} is "
+                "off the broker volume grid / outside the spec "
+                "envelope — no paper lots minted off-grid",
+                reason_code="order.invalid_volume")
         alert = _alert_identity(request.alert_id)
-        if alert and (
-                any(_alert_identity(getattr(r, "alert_id", ""))
-                    == alert
-                    for _t, r in list(self._pending_orders)) or any(
-                    _alert_identity(
-                        (dict.get(self._meta, t) or _Meta()).alert_id)
-                    == alert
-                    for t in list(dict.keys(self._tracked))
-                    if isinstance(self._meta, dict)
-                    and isinstance(self._tracked, dict))):
-                return OrderResult(
-                    False, message=f"duplicate candidate {alert!r} "
-                    "already pending/open — one exposure per alert",
-                    reason_code="order.duplicate_candidate")
+        # Size7c: the duplicate scan judges STORED containers —
+        # a lying/hostile pending book that dies mid-iteration
+        # refuses named instead of crashing or waving a second
+        # exposure through.
+        try:
+            _pending = list(list.__iter__(self._pending_orders)) \
+                if isinstance(self._pending_orders, list) else None
+            _tracked_keys = list(dict.keys(self._tracked)) \
+                if isinstance(self._tracked, dict) else None
+            _meta_ok = isinstance(self._meta, dict)
+        except Exception:  # noqa: BLE001 - hostile book
+            _pending = _tracked_keys = None
+            _meta_ok = False
+        if _pending is None or _tracked_keys is None or not _meta_ok:
+            return OrderResult(
+                False, message="pending/open book unreadable — "
+                "duplicate exposure cannot be ruled out",
+                reason_code="order.duplicate_candidate")
+        def _same_shape(r) -> bool:
+            # Empty-alert identity: the candidate SHAPE is the
+            # identity — the identical order twice is one
+            # exposure, alert id or not (size7c).
+            return (
+                _alert_identity(getattr(r, "symbol", ""))
+                == _alert_identity(request.symbol)
+                and getattr(r, "direction", None)
+                == request.direction
+                and _pos_fin(getattr(r, "volume", None))
+                == _pos_fin(request.volume)
+                and _pos_fin(getattr(r, "stop_loss", None))
+                == _pos_fin(request.stop_loss)
+                and _pos_fin(getattr(r, "entry_ref", None))
+                == _pos_fin(request.entry_ref)
+                and _integral(getattr(r, "bar_index", None))
+                == _integral(request.bar_index))
+        _dup = any(
+            _alert_identity(getattr(r, "alert_id", "")) == alert
+            if alert else _same_shape(r)
+            for _t, r in _pending if isinstance(r, OrderRequest))
+        if not _dup:
+            for t in _tracked_keys:
+                _m = dict.get(self._meta, t) or _Meta()
+                if alert:
+                    _dup = _alert_identity(
+                        getattr(_m, "alert_id", "")) == alert
+                else:
+                    _pos = dict.get(self._tracked, t)
+                    _dup = _pos is not None and (
+                        not _alert_identity(
+                            getattr(_m, "alert_id", ""))
+                        and _alert_identity(
+                            getattr(_pos, "symbol", ""))
+                        == _alert_identity(request.symbol)
+                        and getattr(_pos, "direction", None)
+                        == request.direction
+                        and _pos_fin(getattr(
+                            _pos, "orig_volume", None))
+                        == _pos_fin(request.volume)
+                        and _integral(getattr(
+                            _pos, "signal_bar", None))
+                        == _integral(request.bar_index))
+                if _dup:
+                    break
+        if _dup:
+            return OrderResult(
+                False, message=f"duplicate candidate {alert!r} "
+                "already pending/open — one exposure per alert",
+                reason_code="order.duplicate_candidate")
         entry_ref = _pos_fin(request.entry_ref)
         if entry_ref is not None and \
                 (entry_ref - request.stop_loss) * request.direction <= 0:
@@ -495,6 +585,16 @@ class PaperExecutor(Executor):
                 # close budget and queued an oversize close.
                 claimed += _cv if _cv is not None else current
         want = _pos_fin(volume) if volume is not None else current
+        # Size7c: a partial close leg sits on the broker grid
+        # (or is the whole remainder) — off-grid dust closes
+        # booked a remainder no grid holds.
+        if volume is not None and want != current \
+                and not _on_spec_grid(self._spec, want):
+            return OrderResult(
+                False, ticket=tkt,
+                message=f"close volume {want} is off the broker "
+                "volume grid",
+                reason_code="order.invalid_close_volume")
         if claimed + want > current + 1e-9:
             return OrderResult(
                 False, ticket=tkt,
@@ -609,6 +709,7 @@ class PaperExecutor(Executor):
         req = _snapshot_request(req)
         if req is None \
                 or validate_order_request(req) is not None \
+                or not _on_spec_grid(self._spec, req.volume) \
                 or ticket in self._tracked:
             return
         # Exec7c: a pending fill on a blown/NaN book booked

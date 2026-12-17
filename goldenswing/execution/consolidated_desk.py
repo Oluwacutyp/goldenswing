@@ -949,8 +949,25 @@ def size_for_trade(*, balance: float, risk_pct: float,
     sizing is standard (Turtle 1% per 1N — Part D #9).
     Returns 0.0 for a degenerate stop.
     """
-    vals = [_fin(v) for v in (balance, risk_pct)]
-    prices = [_geo_pos(v) for v in (entry, stop)]
+    # Decimal/Fraction dress at stored value (size7a), matching
+    # the sizing core; each input read once into a plain float.
+    from decimal import Decimal
+    from fractions import Fraction
+
+    def _dressed(v):
+        if isinstance(v, Decimal):
+            try:
+                return float(Decimal.__str__(v))
+            except (ValueError, OverflowError):
+                return None
+        if type(v) is Fraction:
+            try:
+                return v.numerator / v.denominator
+            except (OverflowError, ZeroDivisionError):
+                return None
+        return v
+    vals = [_fin(_dressed(v)) for v in (balance, risk_pct)]
+    prices = [_geo_pos(_dressed(v)) for v in (entry, stop)]
     if any(v is None for v in vals + prices):
         return 0.0  # entry/stop are positive bounded prices
     balance, risk_pct = vals

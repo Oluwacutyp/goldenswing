@@ -44,6 +44,9 @@ margin insufficient for min lot risk".
 from __future__ import annotations
 
 import math
+import unicodedata
+from decimal import Decimal
+from fractions import Fraction
 
 MIN_LOT = 0.01
 XAUUSD_OZ_PER_LOT = 100.0
@@ -63,15 +66,51 @@ def _plain(v) -> float | None:
     """Stored numeric value as plain float, or None (size6a):
     float(v) dispatched to lying subclass __float__ — equity
     stored $12 claiming $1e9 hid an 83%-of-equity min risk, and
-    free margin stored $0 claiming cover passed the shield."""
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
+    free margin stored $0 claiming cover passed the shield.
+    Decimal/Fraction/numpy dress reads at face value (size7a),
+    matching the sizing core: honest Decimal equity previously
+    skipped the min lot the doctrine says never to abandon."""
+    if isinstance(v, bool) or v is None:
         return None
     try:
-        out = float.__float__(v) if isinstance(v, float) \
-            else float(int.__int__(v))
-    except OverflowError:
+        if isinstance(v, float):
+            out = float.__float__(v)
+        elif isinstance(v, int):
+            out = float(int.__int__(v))
+        elif isinstance(v, Decimal):
+            out = float(Decimal.__str__(v))
+        elif type(v) is Fraction:
+            out = v.numerator / v.denominator
+        elif type(v).__module__ == "numpy" \
+                and type(v).__name__ != "bool_":
+            item = v.item()
+            if type(item) not in (int, float):
+                return None
+            out = float(item)
+        else:
+            return None
+    except (OverflowError, ValueError, ZeroDivisionError):
         return None
     return out if math.isfinite(out) else None
+
+
+def _canon_mode(mode) -> str | None:
+    """Canonical mode word (size7a): respellings of FIXED_LOTS
+    (zero-width, hyphen/space separators, fullwidth) previously
+    missed FAST_GROWTH_MODES and bypassed the one-trade guard
+    while still accepting the minimum."""
+    if mode is None:
+        return ""
+    if not isinstance(mode, str):
+        return None
+    text = unicodedata.normalize("NFKC", str.__str__(mode))
+    text = "".join(
+        ch for ch in text
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
+    text = text.strip().upper().replace("-", "_").replace(" ", "_")
+    while "__" in text:
+        text = text.replace("__", "_")
+    return text.strip("_")
 
 
 def _finite(v) -> bool:
@@ -85,9 +124,10 @@ def min_lot_risk(sl_distance: float) -> float:
     """$ risk of the minimum 0.01-lot order at this SL.
     Unreadable distance is inf risk — never a crash, never a
     small number a caller could size against (size4a)."""
-    if not _finite(sl_distance):
+    plain = _plain(sl_distance)
+    if plain is None:
         return float("inf")
-    return MIN_LOT * abs(_plain(sl_distance)) * XAUUSD_OZ_PER_LOT
+    return MIN_LOT * abs(plain) * XAUUSD_OZ_PER_LOT
 
 
 def evaluate_min_lot(*, sl_distance: float, target_risk: float,
@@ -105,46 +145,39 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
     # Non-finite inputs skip: NaN equity previously read as
     # pct=NaN, exceeds_allowance=False and ACCEPTED the minimum
     # against an unreadable account.
-    # strip: " fixed_lots " (config whitespace) previously
-    # missed FAST_GROWTH_MODES and bypassed the one-trade guard.
-    # Stored text only (size6a): str(mode) dispatched to a lying
-    # __str__; a non-str mode is unreadable and skips below.
-    if mode is None:
-        mode = ""
-    elif isinstance(mode, str):
-        mode = str.__str__(mode).strip().upper()
-    else:
-        mode = None
-    # Margin/open-trade reads are part of the shield: a NaN free
-    # margin previously compared False against every threshold
-    # and ACCEPTED with the shield unreadable; NaN open_trades
-    # bypassed the one-trade fast-growth guard; lowercase mode
-    # bypassed both (sizing lane 2026-12-13).  open_trades is
-    # validated in EVERY mode: the one-trade check below
-    # evaluates `open_trades >= 1` before the mode test, so a
-    # None/str count crashed even in PERCENT mode (size4a).
-    # _finite, never bare math.isfinite: a huge-int read
-    # (10**400) raised OverflowError inside the shield.
-    _shield_bad = mode is None or any(
-        v is not None and (_plain(v) is None or _plain(v) < 0)
-        for v in (free_margin, margin_required)) or (
+    # Mode canonicalized (size7a): respelled FIXED_LOTS missed
+    # the one-trade guard.  Stored text only (size6a).
+    mode = _canon_mode(mode)
+    # Every input snapshotted ONCE into a plain float (size7a
+    # TOCTOU): repeated _plain reads let a flipping numpy-dress
+    # item() validate cover at one value and size at another.
+    _sl, _target, _equity = (_plain(sl_distance),
+                             _plain(target_risk), _plain(equity))
+    _free = None if free_margin is None else _plain(free_margin)
+    _req = None if margin_required is None \
+        else _plain(margin_required)
+    _open_ok = not isinstance(open_trades, bool) \
+        and isinstance(open_trades, int) \
+        and int.__int__(open_trades) >= 0
+    _shield_bad = mode is None or not _open_ok or (
+        free_margin is not None and (_free is None or _free < 0)) or (
+        margin_required is not None
+        and (_req is None or _req < 0)) or (
         # Free margin above equity is a fabricated account read
         # (size5a; preflight flags the same shape): the shield
         # verified cover against money that cannot exist.
-        free_margin is not None and _plain(free_margin) is not None
-        and _plain(equity) is not None and _plain(equity) > 0
-        and _plain(free_margin) > _plain(equity) + 0.01) or (
-        isinstance(open_trades, bool)
-        or not isinstance(open_trades, int)
-        or int.__int__(open_trades) < 0)
-    if _shield_bad or not all(
-            _finite(v)
-            for v in (sl_distance, target_risk, equity)) \
-            or _plain(equity) <= 0 or _plain(sl_distance) <= 0 \
-            or _plain(target_risk) < 0:
+        _free is not None and _equity is not None and _equity > 0
+        and _free > _equity + 0.01)
+    if _shield_bad or _sl is None or _target is None \
+            or _equity is None or _equity <= 0 or _sl <= 0 \
+            or _target < 0:
         return {"decision": "skip", "lots": 0.0, "min_risk": 0.0,
                 "min_risk_pct": float("inf"),
-                "target_risk": target_risk, "mode": mode or "",
+                # Plain snapshot, never the caller's object
+                # (size7a): a lying float subclass journaled its
+                # claimed target risk from the skip record.
+                "target_risk": _target if _target is not None else 0.0,
+                "mode": mode or "",
                 "guards": {"max_trades": 1, "no_layering": True,
                            "no_scaling_in": True,
                            "margin_shield": True},
@@ -155,14 +188,9 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
                        "(non-finite/nonpositive equity)"}
     # Plain floats from here: a float subclass with lying
     # comparisons must not steer the shield (size4a).
-    sl_distance, target_risk, equity = (_plain(sl_distance),
-                                        _plain(target_risk),
-                                        _plain(equity))
+    sl_distance, target_risk, equity = _sl, _target, _equity
     open_trades = int.__int__(open_trades)
-    free_margin = (None if free_margin is None
-                   else _plain(free_margin))
-    margin_required = (None if margin_required is None
-                       else _plain(margin_required))
+    free_margin, margin_required = _free, _req
     min_risk = min_lot_risk(sl_distance)
     pct = (min_risk / equity) if equity > 0 else float("inf")
     target_pct = (target_risk / equity) if equity > 0 else 0.0
@@ -252,49 +280,89 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
     partial decision dict (persisted status state) renders
     n/a — never a KeyError/format crash on the status path
     (size4a; callers also guard, this is the pure layer)."""
+    equity_plain = _plain(equity)
     if not isinstance(decision, dict) or not decision \
-            or not _finite(equity):
+            or equity_plain is None or equity_plain <= 0:
         return "Risk: min lot n/a"
-    # Stored dict values / stored numbers only (size6a): a dict
-    # subclass .get or float subclass __float__ fabricated a
-    # $0.00 min-risk status line over a real $10 exposure.
+    # Stored dict values / stored numbers only (size6a), each
+    # field snapshotted once (size7a).  A respelled twin key is
+    # a second contradictory read — n/a, never the exact claim.
+    _known = {"decision", "lots", "min_risk", "min_risk_pct",
+              "target_risk", "mode", "guards", "warnings",
+              "exceeds_halt_allowance", "log"}
+    for _k in dict.keys(decision):
+        if isinstance(_k, str) and _k not in _known:
+            _canon = "".join(
+                ch for ch in unicodedata.normalize(
+                    "NFKC", str.__str__(_k)).casefold()
+                if ch.isalnum()
+                and unicodedata.category(ch)
+                not in ("Cf", "Mn", "Me"))
+            if _canon in {k.replace("_", "") for k in _known}:
+                return "Risk: min lot n/a"
     def _get(key):
         try:
             return dict.__getitem__(decision, key)
         except KeyError:
             return None
-    min_risk = _get("min_risk")
-    if _plain(min_risk) is None and not (
-            isinstance(min_risk, float)
-            and float.__float__(min_risk) == float("inf")):
-        return "Risk: min lot n/a"
-    min_risk = _plain(min_risk)
-    if min_risk is None:
+    verdict = _get("decision")
+    verdict = str.__str__(verdict) if isinstance(verdict, str) \
+        else None
+    min_risk_raw = _get("min_risk")
+    min_risk = _plain(min_risk_raw)
+    if min_risk is None and isinstance(min_risk_raw, float) \
+            and float.__float__(min_risk_raw) == float("inf"):
         min_risk = float("inf")
-    if isinstance(_get("decision"), str) and str.__str__(_get("decision")) == "skip":
+    if min_risk is None or min_risk < 0:
+        return "Risk: min lot n/a"
+    lots_raw = _get("lots")
+    lots = None if lots_raw is None else _plain(lots_raw)
+    if verdict == "skip":
+        if lots_raw is not None and lots != 0.0:
+            return "Risk: min lot n/a"
         log = _get("log")
         return (f"SKIP: min lot risk "
                 f"${min_risk:.2f} — "
                 f"{str.__str__(log) if isinstance(log, str) else 'skipped'}")
-    pct = _get("min_risk_pct")
-    target = _plain(_get("target_risk"))
-    mode = _get("mode")
-    pct_plain = _plain(pct)
-    if pct_plain is None and isinstance(pct, float) \
-            and float.__float__(pct) == float("inf"):
+    pct_raw = _get("min_risk_pct")
+    pct_plain = _plain(pct_raw)
+    if pct_plain is None and isinstance(pct_raw, float) \
+            and float.__float__(pct_raw) == float("inf"):
         pct_plain = float("inf")
-    if not (isinstance(_get("decision"), str) and str.__str__(_get("decision")) == "accept") \
-            or target is None \
-            or not isinstance(mode, str) \
-            or pct_plain is None:
+    target = _plain(_get("target_risk"))
+    mode_raw = _get("mode")
+    mode = _canon_mode(mode_raw) \
+        if isinstance(mode_raw, str) else None
+    # Absent flag derives from the numbers (older persisted
+    # decisions); a present flag must be a bool that agrees.
+    exceeds = _get("exceeds_halt_allowance") \
+        if dict.__contains__(decision, "exceeds_halt_allowance") \
+        else min_risk > HALT_ALLOWANCE_PCT * equity_plain
+    # Coherence (size7a): forged accept dicts rendered a $0.00 /
+    # 0% min-risk line over real exposure, lots=50 as "min lot
+    # 0.01", and a truthy "false" string as the halt warning.
+    # An accept must be the decision evaluate_min_lot can emit:
+    # positive min risk, pct == min_risk/equity, lots the
+    # minimum or normal-sizing None, canonical known mode, and
+    # a bool halt flag agreeing with the 15% allowance.
+    if verdict != "accept" or target is None or target < 0 \
+            or mode not in ("", "PERCENT") + tuple(FAST_GROWTH_MODES) \
+            or str.__str__(mode_raw) != mode \
+            or pct_plain is None or min_risk <= 0 \
+            or (lots_raw is not None and lots != MIN_LOT) \
+            or type(exceeds) is not bool \
+            or exceeds != (min_risk
+                           > HALT_ALLOWANCE_PCT * equity_plain) \
+            or not math.isclose(pct_plain, min_risk / equity_plain,
+                                rel_tol=0.01, abs_tol=1e-9):
         return "Risk: min lot n/a"
     line = (f"Risk: min lot 0.01 risks "
             f"${min_risk:.2f} "
             f"({pct_plain * 100:.0f}% equity "
-            f"${_plain(equity):.2f}), target "
+            f"${equity_plain:.2f}), target "
             f"${target:.2f}, mode "
-            f"{str.__str__(mode)}, margin shield ON, max 1 trade")
-    if _get("exceeds_halt_allowance"):
+            f"{mode}, margin shield ON, max 1 trade")
+    if exceeds:
         line += (" — exceeds the 15% halt allowance "
                  "(halt bounds further trading, not this loss)")
     return line
