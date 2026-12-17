@@ -93,6 +93,32 @@ ACCEPTED_RESULTS = ("accepted", "ordered", "layered")
 REJECTED_BUCKETS = ("refused", "ineligible")
 
 
+_LEET = str.maketrans({"0": "o", "1": "l", "3": "e", "4": "a",
+                       "5": "s", "7": "t", "@": "a", "$": "s"})
+
+
+def _leet_canon(text: str) -> str:
+    """Vocabulary identity incl. leet dress (jrnl8b: "cl0se" /
+    "w4rmup_scan" hid a loss / isolation breach behind the
+    homoglyph-only canon).  Compared only against known
+    vocabularies, never used to rewrite a label."""
+    return _canon(text).translate(_LEET) \
+        .replace("l", "1").replace("i", "1")
+
+
+def _leet_respelled_keys(rec: dict, known) -> bool:
+    """A key whose leet-squashed spelling is a known field
+    ("r_n3t" beside r_net) is a respelled twin."""
+    known_sq = {re.sub(r"[^a-z0-9]", "", _leet_canon(k))
+                for k in known}
+    return any(isinstance(k, str)
+               and str.__str__(k) not in known
+               and re.sub(r"[^a-z0-9]", "",
+                          _leet_canon(str.__str__(k)))
+               in known_sq
+               for k in rec)
+
+
 def source_class(record: dict) -> str:
     """``live`` / ``analytical`` / ``unknown`` for one
     evaluation record.  Missing source is "unknown" — never
@@ -113,8 +139,9 @@ def source_class(record: dict) -> str:
     # "unknown" (jrnl7b): analytical respellings classify
     # analytical; a respelled LIVE source stays unknown,
     # never minted live.
-    canon = _canon(src).strip().replace("-", "_").replace(" ", "_")
-    if canon in ANALYTICAL_SOURCES:
+    canon = _leet_canon(src).strip().replace("-", "_") \
+        .replace(" ", "_")
+    if canon in {_leet_canon(s) for s in ANALYTICAL_SOURCES}:
         return "analytical"
     return "unknown"
 
@@ -166,17 +193,22 @@ def _identity(value):
     normalized to str.  Bool/float/list identities collided
     with real ones under str() ("True", "1.0")."""
     if isinstance(value, str) and value:
-        # " a1<zw>" is the same alert respelled, not a second
-        # identity that orphans the close (jrnl7b).
+        # " a1<zw>" / "A1" / homoglyph / "+001" is the same
+        # alert respelled, not a second identity that orphans
+        # the close (jrnl7b/8b; summary canon_id agrees).
         text = unicodedata.normalize("NFKC", str.__str__(value))
-        text = "".join(ch for ch in text
-                       if ch not in "\u200b\u200c\u200d\ufeff\u00ad")
-        text = text.strip()
-        if text.isdigit() and len(text) <= 19:
-            return str(int(text))
+        match = re.fullmatch(r"\+?(\d{1,19})(?:\.0+)?",
+                             text.strip())
+        if match:
+            return str(int(match.group(1)))
+        text = "".join(_canon(text).split())
         return text or None
     if isinstance(value, int) and not isinstance(value, bool):
         return str(int.__int__(value))
+    if isinstance(value, float) and math.isfinite(value) \
+            and float.__float__(value).is_integer() \
+            and abs(value) <= 10 ** 18:
+        return str(int(float.__float__(value)))
     return None
 
 
@@ -187,10 +219,17 @@ def _ticket(value):
     if isinstance(value, int) and not isinstance(value, bool) \
             and value > 0:
         return int.__int__(value)
+    if isinstance(value, float) and math.isfinite(value) \
+            and float.__float__(value).is_integer() \
+            and 0 < value <= 10 ** 18:
+        return int(float.__float__(value))
     if isinstance(value, str):
-        text = str.__str__(value).strip()
-        if text.isascii() and text.isdigit() and len(text) <= 19:
-            number = int(text)
+        # "+9" / fullwidth / "9.0" are ticket 9 respelled.
+        text = unicodedata.normalize(
+            "NFKC", str.__str__(value)).strip()
+        match = re.fullmatch(r"\+?(\d{1,19})(?:\.0+)?", text)
+        if match:
+            number = int(match.group(1))
             return number if number > 0 else None
     return None
 
@@ -338,7 +377,8 @@ class LedgerFold:
             return
         self._records_seen += 1
         rec = _plain_snapshot(rec)
-        if _respelled_keys(rec, _KNOWN_FIELDS):
+        if _respelled_keys(rec, _KNOWN_FIELDS) \
+                or _leet_respelled_keys(rec, _KNOWN_FIELDS):
             # A respelled twin field ("r_n\u0435t"=-5 beside
             # r_net=+2) is a second read of the row: corrupt,
             # named in reconciliation, never graded on the
@@ -347,8 +387,9 @@ class LedgerFold:
             return
         rtype = rec.get("type")
         if isinstance(rtype, str) and rtype not in _KNOWN_TYPES \
-                and _canon(rtype).strip().replace("-", "_") \
-                .replace(" ", "_") in _KNOWN_TYPES:
+                and _leet_canon(rtype).strip().replace("-", "_") \
+                .replace(" ", "_") in {
+                    _leet_canon(t) for t in _KNOWN_TYPES}:
             # Respelled type ("Close") hid the loss entirely
             # behind reconciles=yes (jrnl7b).
             self._corrupt_records += 1
@@ -400,9 +441,10 @@ class LedgerFold:
         row[f"evaluated_{cls}"] += 1
         if rec.get("outcome") != "candidate_emitted":
             outcome = rec.get("outcome")
-            if isinstance(outcome, str) and _canon(outcome).strip() \
+            if isinstance(outcome, str) \
+                    and _leet_canon(outcome).strip() \
                     .replace("-", "_").replace(" ", "_") \
-                    == "candidate_emitted":
+                    == _leet_canon("candidate_emitted"):
                 self._corrupt_records += 1
             return
         row[f"candidates_{cls}"] += 1
@@ -463,7 +505,14 @@ class LedgerFold:
             self._seen_close_keys.discard(("ticket", ticket))
 
     def _add_management(self, rec: dict) -> None:
-        fp = _fingerprint(rec)
+        # Re-emit identity is the verdict's known fields: a
+        # junk note respelling is not a second verdict.
+        fp = _fingerprint({
+            k: rec.get(k) for k in (
+                "ticket", "alert_id", "playbook", "ts",
+                "timestamp", "reason", "verdict", "stall",
+                "validity_expired", "structure_break",
+                "preserve") if k in rec}) or _fingerprint(rec)
         if fp is not None:
             if fp in self._seen_management:
                 return
@@ -514,9 +563,10 @@ class LedgerFold:
                 return
             row["fully_graded"] += 1
             row["total_r"] += r_float
-            if r_float > 0:
+            # Sub-cent R rounds to 0.00R: not a win/loss.
+            if r_float >= 0.005:
                 row["wins"] += 1
-            elif r_float < 0:
+            elif r_float <= -0.005:
                 row["losses"] += 1
 
     def _add_close(self, rec: dict) -> None:
@@ -822,11 +872,38 @@ def render_lines(ledger: dict) -> list[str]:
     _row_sums = {stage: sum(
         _count(v.get(stage)) for v in by_route.values()
         if isinstance(v, dict)) for stage in STAGES}
+    def _row_bad(v) -> bool:
+        if not isinstance(v, dict):
+            return False
+        c = {stage: _count(v.get(stage)) for stage in STAGES}
+        graded = c["fully_graded"]
+        wins, losses = _count(v.get("wins")), _count(
+            v.get("losses"))
+        total_r = _bounded_r(v.get("total_r"))
+        return bool(
+            c["candidate"] > c["evaluated"]
+            or c["accepted"] > c["candidate"]
+            or c["rejected"] > c["candidate"]
+            or c["submitted"] > c["accepted"]
+            or graded > c["closed"]
+            or _count(v.get("evaluated_live"))
+            + _count(v.get("evaluated_analytical"))
+            > c["evaluated"]
+            or abs(total_r) > 1000.0 * graded
+            or wins + losses > graded
+            or (graded and wins == graded and total_r <= 0)
+            or (graded and losses == graded and total_r >= 0))
+
     inconsistent = (
         # Forged +999R over zero graded trades, duplicate
         # respelled routes, and totals disagreeing with the
         # route rows are withheld, never reconciled (jrnl7b).
-        len(_route_labels) != len(set(_route_labels))
+        # Stage geometry too (jrnl8b: 999 accepted of 1
+        # candidate rendered reconciles=yes).
+        any(_row_bad(v) for v in by_route.values())
+        or totals["accepted"] > totals["candidate"]
+        or totals["rejected"] > totals["candidate"]
+        or len(_route_labels) != len(set(_route_labels))
         or abs(totals["total_r"]) > 1000.0 * totals["fully_graded"]
         or (bool(by_route) and any(
             _row_sums[stage] != totals[stage]

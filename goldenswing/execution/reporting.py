@@ -16,7 +16,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from ..live.preflight import _contradiction_fields, _redact, _respelled_keys
+from ..live.preflight import _canon, _contradiction_fields, _redact, _respelled_keys
 from .learning import TradeBookFold, TradeJournal, _join_open_close, known_pnl
 
 #: Where /report writes its document (overwritten each run).
@@ -38,13 +38,72 @@ _SECRET_KEY_RE = re.compile(
 _GOLD_SYMBOLS = {"XAUUSD", "XAUUSDM", "GOLD", "GC=F", "XAU"}
 
 
+_LEET = str.maketrans({"0": "o", "1": "l", "3": "e", "4": "a",
+                       "5": "s", "7": "t", "@": "a", "$": "s"})
+_SECRET_WORDS = frozenset({
+    "token", "secret", "password", "passwd", "apikey",
+    "accesstoken", "bottoken", "bearer",
+    "credent1a1", "credent1a1s", "pr1vatekey",
+    "author1zat1on"})
+
+
+def _leet_canon(value) -> str:
+    """Vocabulary identity incl. leet dress (jrnl8b:
+    status="0pen" / outcome="unkn0wn" graded as a win)."""
+    return _canon_label(value).translate(_LEET) \
+        .replace("l", "1").replace("i", "1")
+
+
+def _leet_squash(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", _leet_canon(text))
+
+
+def _leet_respelled(row: dict, known) -> bool:
+    known_sq = {_leet_squash(k) for k in known}
+    return any(isinstance(k, str)
+               and str.__str__(k) not in known
+               and _leet_squash(str.__str__(k)) in known_sq
+               for k in row)
+
+
+def _redact_secrets(text: str) -> str:
+    """Secret spellings in any dress: space form, leet /
+    homoglyph keyword, "Authorization Basic X" (jrnl8b)."""
+    text = _SECRET_SPACE_RE.sub(
+        r"\1=<redacted>", _redact(
+            _SECRET_TEXT_RE.sub(r"\1=<redacted>", text)))
+    words = text.split(" ")
+    out, i = [], 0
+    while i < len(words):
+        squash = _leet_squash(words[i].rstrip(":="))
+        pair = squash + _leet_squash(words[i + 1]) \
+            if i + 1 < len(words) else ""
+        if squash in _SECRET_WORDS or pair in _SECRET_WORDS:
+            step = 2 if pair in _SECRET_WORDS \
+                and squash not in _SECRET_WORDS else 1
+            out.extend(words[i:i + step])
+            j = i + step
+            if squash == "author1zat1on" and j < len(words) \
+                    and _leet_squash(words[j]) in (
+                        "bas1c", "bearer", "d1gest"):
+                out.append(words[j])
+                j += 1
+            if j < len(words) and words[j]:
+                out.append("<redacted>")
+                j += 1
+            i = j
+        else:
+            out.append(words[i])
+            i += 1
+    return " ".join(out)
+
+
 def _canon_label(value) -> str:
-    text = unicodedata.normalize(
-        "NFKC", str.__str__(value) if isinstance(value, str)
-        else str(value))
-    text = "".join(ch for ch in text
-                   if ch not in "\u200b\u200c\u200d\ufeff\u00ad")
-    return " ".join(text.split()).casefold()
+    # Homoglyph respellings fold too (jrnl8b: a homoglyph
+    # alert/playbook was a second identity/sample).
+    text = _canon(str.__str__(value)
+                  if isinstance(value, str) else str(value))
+    return " ".join(text.split())
 
 
 def _finite(value) -> float | None:
@@ -87,9 +146,7 @@ def _one_line(value, cap=200) -> str:
     forged report line or floods the message."""
     raw = str.__str__(value) if isinstance(value, str) \
         else str(value)
-    raw = _SECRET_SPACE_RE.sub(
-        r"\1=<redacted>", _redact(
-            _SECRET_TEXT_RE.sub(r"\1=<redacted>", raw)))
+    raw = _redact_secrets(raw)
     text = "".join(
         ch if ch.isprintable() and ch not in "\u2028\u2029"
         else " " for ch in raw)
@@ -113,16 +170,18 @@ def _unbooked_row(row: dict) -> bool:
             return True
     outcome = row.get("outcome")
     if isinstance(outcome, str):
-        canon = _canon_label(outcome)
-        if canon in ("unknown", "open", "pending",
-                     "unbooked", "void", "cancelled",
-                     "canceled"):
+        canon = _leet_canon(outcome)
+        if canon in {_leet_canon(v) for v in (
+                "unknown", "open", "pending", "unbooked",
+                "void", "cancelled", "canceled")}:
             return True
         r_value = _finite(row.get("r_net"))
         if r_value is not None and (
-                canon in ("win", "won", "profit")
+                canon in {_leet_canon(v) for v in
+                          ("win", "won", "profit")}
                 and r_value <= 0
-                or canon in ("loss", "lost", "lose")
+                or canon in {_leet_canon(v) for v in
+                             ("loss", "lost", "lose")}
                 and r_value >= 0):
             return True
     return False
@@ -144,16 +203,22 @@ def _dict_rows(rows) -> list[dict]:
         if id(r) not in memo:
             try:
                 plain = {}
-                if _respelled_keys(dict.copy(r), (
-                        "alert_id", "ticket", "playbook",
-                        "direction", "entry", "exit", "r_net",
-                        "pnl_money", "stop", "volume",
-                        "risk_money", "hold_bars", "reason",
-                        "opened_ts", "closed_ts", "needs_review",
-                        "symbol", "instrument", "booked",
-                        "settled", "confirmed", "unbooked",
-                        "pending", "void", "cancelled",
-                        "outcome")):
+                _known = (
+                    "alert_id", "ticket", "playbook",
+                    "direction", "entry", "exit", "r_net",
+                    "pnl_money", "stop", "volume",
+                    "risk_money", "hold_bars", "reason",
+                    "opened_ts", "closed_ts", "needs_review",
+                    "symbol", "instrument", "booked",
+                    "settled", "confirmed", "unbooked",
+                    "pending", "void", "cancelled",
+                    "canceled", "outcome", "status", "state",
+                    "kind", "type", "oos_trades",
+                    "oos_return_pct", "oos_total_r", "oos_pf",
+                    "variant", "source")
+                if _respelled_keys(dict.copy(r), _known) \
+                        or _leet_respelled(dict.copy(r),
+                                           _known):
                     # A respelled twin field ("r_nеt"=-5
                     # beside r_net=+1) is a second read of the
                     # row (risk7c): economics unknown, never
@@ -367,8 +432,22 @@ def _trade_key(t: dict):
             ("missing",) if ticket is None or ticket == ""
             else ("s", _one_line(ticket, 64)))
     direction = t.get("direction")
+    # 1 / 1.0 / "+001" / "1.0" are one alert identity.
+    if isinstance(aid, float) and math.isfinite(aid) \
+            and float.__float__(aid).is_integer():
+        aid_key = str(int(float.__float__(aid)))
+    elif isinstance(aid, str) and re.fullmatch(
+            r"\+?(\d{1,19})(?:\.0+)?",
+            unicodedata.normalize(
+                "NFKC", str.__str__(aid)).strip()):
+        aid_key = str(int(re.fullmatch(
+            r"\+?(\d{1,19})(?:\.0+)?",
+            unicodedata.normalize(
+                "NFKC", str.__str__(aid)).strip()).group(1)))
+    else:
+        aid_key = "".join(_canon_label(aid).split())
     return (
-        _canon_label(aid), ticket_key,
+        aid_key, ticket_key,
         _canon_ts(t.get("closed_ts")),
         _canon_ts(t.get("opened_ts")),
         _canon_label(t.get("playbook") or "?"),
@@ -543,8 +622,9 @@ def _open_state_row(row: dict) -> bool:
     a +2R win in the recap)."""
     for key in ("status", "state", "kind", "type"):
         value = row.get(key)
-        if isinstance(value, str) and _canon_label(value) \
-                in _OPEN_STATE_VALUES:
+        if isinstance(value, str) and _leet_canon(value) \
+                in {_leet_canon(v)
+                    for v in _OPEN_STATE_VALUES}:
             return True
     return False
 
@@ -613,6 +693,8 @@ def _stats(rows: list[dict]) -> dict:
     # convention), never a printed inf.
     total_r = _finite(sum(rs)) if rs else None
     pf = _pf(gross_win, gross_loss, len(wins) == len(rs))
+    if max(gross_win, gross_loss) < 0.005:
+        pf = None  # epsilon-only gross: PF undefined, not 0.00
     overflow = total_r is None and bool(rs)
     if not (math.isfinite(gross_win) and math.isfinite(gross_loss)):
         pf = None
@@ -701,6 +783,8 @@ class _Agg:
         total_r = _finite(self.total_r) if self.r_n else None
         pf = _pf(self.gross_win, self.gross_loss,
                  self.wins == self.r_n)
+        if max(self.gross_win, self.gross_loss) < 0.005:
+            pf = None
         if not (math.isfinite(self.gross_win)
                 and math.isfinite(self.gross_loss)):
             pf = None  # overflowed gross: PF undefined, not inf
@@ -865,9 +949,20 @@ def load_measured_oos(path: str | Path | None = None) -> list[dict]:
         # Secret-named fields never ride a report; respelled
         # duplicates (playbook " pb " / variant respelling)
         # are one record, never two sleeves of evidence.
-        clean = {k: v for k, v in r.items()
-                 if isinstance(k, str)
-                 and not _SECRET_KEY_RE.search(_canon_label(k))}
+        def _scrub(value, depth=0):
+            if isinstance(value, dict) and depth <= 4:
+                return {k: _scrub(v, depth + 1)
+                        for k, v in value.items()
+                        if isinstance(k, str)
+                        and not _SECRET_KEY_RE.search(
+                            _leet_squash(k))}
+            if isinstance(value, list) and depth <= 4:
+                return [_scrub(v, depth + 1) for v in value]
+            if isinstance(value, str):
+                return _redact_secrets(value)
+            return value
+
+        clean = _scrub(r)
         key = (_canon_label(clean.get("playbook") or "?"),
                _canon_label(clean.get("variant") or "?"),
                _count(clean.get("oos_trades")),
@@ -885,7 +980,26 @@ def load_measured_oos(path: str | Path | None = None) -> list[dict]:
 
 def _fmt(value, fmt="{:+.2f}", lo=None, hi=None) -> str:
     v = _bounded(value, lo, hi)
-    return "n/a" if v is None else fmt.format(v)
+    if v is None:
+        return "n/a"
+    # Sub-cent magnitude carries no sign (jrnl8b: -0.00R).
+    if ".2f" in fmt and abs(v) < 0.005:
+        return "0.00"
+    return fmt.format(v)
+
+
+def _win_fmt(value) -> str:
+    """Win% never rounds across 0/100 (jrnl8b: 199W/1L wore
+    100, 1W/199L wore 0; summary already grew precision)."""
+    v = _bounded(value, 0, 100)
+    if v is None:
+        return "n/a"
+    text = f"{v:.0f}"
+    for places in (1, 2, 3, 4):
+        if text not in ("0", "100") or v in (0.0, 100.0):
+            break
+        text = f"{v:.{places}f}"
+    return text
 
 
 def _avg_pf_fmt(s: dict) -> tuple[str, str]:
@@ -907,8 +1021,6 @@ def _avg_pf_fmt(s: dict) -> tuple[str, str]:
     if win is not None and (
             (win >= 100 and pf != float("inf"))
             or (win < 100 and pf == float("inf"))
-            or (win == 0 and isinstance(pf, (int, float))
-                and not isinstance(pf, bool) and pf > 0)
             or (win > 0 and pf == 0)):
         pf_txt = "n/a"
     return avg_txt, pf_txt
@@ -940,7 +1052,6 @@ def _book_geometry_ok(b: dict) -> bool:
     pf_v = _bounded(pf, lo=0.0)
     return not (pf_v is not None and (
         (win == 100.0)
-        or (win == 0.0 and pf_v > 0)
         or (win not in (None, 0.0) and pf_v == 0)
         or (total is not None and (
             (pf_v < 1 and total > 0.011)
@@ -982,10 +1093,16 @@ def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
             duplicate_label = True
             continue
         seen_labels.add(label)
+        if not _book_geometry_ok(s):
+            # Forged per-playbook geometry (jrnl8b: 50% of 3
+            # trades, PF 2 beside -5R) withheld like the book.
+            lines.append(f"| {_md(pb)} | n/a | n/a | n/a | "
+                         "n/a | n/a | n/a |")
+            continue
         avg_txt, pf_txt = _avg_pf_fmt(s)
         lines.append(
             f"| {_md(pb)} | {n} | "
-            f"{_fmt(s.get('win_rate'), '{:.0f}', 0, 100)} | "
+            f"{_win_fmt(s.get('win_rate'))} | "
             f"{_fmt(s.get('total_r'))} | {avg_txt} | "
             f"{pf_txt} | {_fmt(s.get('total_pnl'))} |")
     b = stats.get("book")
@@ -1048,7 +1165,7 @@ def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
         avg_txt, pf_txt = _avg_pf_fmt(b)
         lines.append(
             f"| **book** | **{_count(b.get('trades'))}** | "
-            f"**{_fmt(b.get('win_rate'), '{:.0f}', 0, 100)}** | "
+            f"**{_win_fmt(b.get('win_rate'))}** | "
             f"**{_fmt(b.get('total_r'))}** | "
             f"**{avg_txt}** | "
             f"**{pf_txt}** | "
@@ -1111,7 +1228,10 @@ def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
             f"{total_r:+.1f}R" if total_r is not None else "n/a"
         pf_txt = "n/a" if empty else _pf_fmt(row.get("oos_pf"))
         if row.get("oos_pf") == float("inf") and (
-                total_r is None or total_r <= 0):
+                total_r is None or total_r <= 0
+                or (_bounded(row.get("oos_return_pct"))
+                    is not None
+                    and _bounded(row.get("oos_return_pct")) < 0)):
             pf_txt = "n/a"  # PF inf cannot sit on a losing book
         _pf_v = _bounded(row.get("oos_pf"), lo=0.0)
         if _pf_v is not None and total_r is not None and (
@@ -1122,11 +1242,19 @@ def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
         status_txt = _md(row.get("status", "?"))
         _status_canon = _canon_label(row.get("status") or "")
         _ret_v = _bounded(row.get("oos_return_pct"))
-        if _status_canon in ("pass", "passed", "promoted",
-                             "green", "ok") and (
-                (total_r is not None and total_r < 0)
+        if _leet_canon(row.get("status") or "") in {
+                _leet_canon(v) for v in (
+                    "pass", "passed", "promoted", "green",
+                    "ok")} and (
+                # Promotion bar is >=50 OOS trades (footer):
+                # PASS on 1 trade is a verdict without
+                # evidence (jrnl8b).
+                oos_n is None or oos_n < 50
+                or (total_r is not None and total_r < 0)
                 or (_pf_v is not None and _pf_v < 1)
-                or (_ret_v is not None and _ret_v < 0)):
+                or (_ret_v is not None and _ret_v < 0)
+                or (row.get("oos_pf") == float("inf")
+                    and _ret_v is not None and _ret_v < 0)):
             # PASS beside losing numbers is a contradiction,
             # never a verdict (jrnl7b).
             status_txt = "status unproven (contradicts numbers)"
@@ -1223,7 +1351,17 @@ def _pf_fmt(pf: float) -> str:
     if pf == float("inf"):
         return "∞"
     v = _bounded(pf, lo=0.0)
-    return "n/a" if v is None else f"{v:.2f}"
+    if v is None:
+        return "n/a"
+    # PF dressing (jrnl8b): 0.9996 is not 1.00 beside a
+    # losing total; a positive PF is not 0.00.
+    text = f"{v:.2f}"
+    for places in (3, 4, 5, 6):
+        if not ((text == "1.00" and v != 1.0)
+                or (text == "0.00" and v > 0)):
+            break
+        text = f"{v:.{places}f}"
+    return text
 
 
 def render_recap_markdown(trades: list[dict], *, title: str,
@@ -1262,7 +1400,7 @@ def render_recap_markdown(trades: list[dict], *, title: str,
     lines += [
         f"Trades: {stats['trades']} · Wins: {wins} · "
         f"Losses: {losses} · Win%: "
-        f"{_fmt(stats['win_rate'], '{:.0f}', 0, 100)} · "
+        f"{_win_fmt(stats['win_rate'])} · "
         f"Total: {_fmt(stats['total_r'])}R · PF: "
         f"{_pf_fmt(stats['pf'])} · PnL: {_fmt(stats['total_pnl'])}"
         + (f" (+{stats['r_unknown']} trade(s) R unknown, "
@@ -1282,7 +1420,7 @@ def render_recap_markdown(trades: list[dict], *, title: str,
         s = _stats(rows)
         lines.append(
             f"| {_md(pb)} | {s['trades']} | "
-            f"{_fmt(s['win_rate'], '{:.0f}', 0, 100)} | "
+            f"{_win_fmt(s['win_rate'])} | "
             f"{_fmt(s['total_r'])} | {_fmt(s['avg_r'])} | "
             f"{_pf_fmt(s['pf'])} |")
     lines += [
@@ -1295,9 +1433,10 @@ def render_recap_markdown(trades: list[dict], *, title: str,
         mark = ("❓" if r is None else
                 "✅" if r >= 0.005 else "❌" if r <= -0.005 else "➖")
         pnl = _bounded(t.get("pnl_money"))
-        pnl_s = "pnl unknown" if pnl is None else f"pnl {pnl:+.2f}"
+        pnl_s = "pnl unknown" if pnl is None else \
+            f"pnl {_fmt(pnl)}"
         r_b = _bounded(r)
-        r_s = f"{r_b:+.2f}R" if r_b is not None else "R unknown"
+        r_s = f"{_fmt(r_b)}R" if r_b is not None else "R unknown"
         lines.append(
             f"- {mark} {_md(t.get('closed_ts') or '?')} "
             f"{_md(t.get('playbook', '?'))} {_side(t.get('direction'))} "
@@ -1425,7 +1564,11 @@ def daily_recap_image_stats(journal: TradeJournal, day, *,
     start, end = trading_day_window(day)
     trades = recap_trades(journal, since=start, until=end)
     stats = _stats(trades)
-    trades = _dict_rows(trades)
+    # Wins/losses over the SAME filtered sample _stats
+    # graded: an unfiltered foreign/open row minted wins
+    # beyond the trade count (jrnl8b).
+    trades = [t for t in _dedupe_trades(_dict_rows(trades))
+              if _is_history_row(t)]
     n = int(stats.get("trades", 0))
     wins = sum(1 for t in trades if (_r_of(t) or 0) >= 0.005)
     losses = sum(1 for t in trades if (_r_of(t) or 0) <= -0.005)

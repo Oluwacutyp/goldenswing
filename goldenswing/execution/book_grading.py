@@ -91,13 +91,74 @@ def _canon_word(value) -> str:
     if type(value) is not str:
         return ""
     if value.isascii() and value == value.lower() \
-            and value == value.strip():
+            and value == value.strip() and "%" not in value \
+            and "&" not in value and "\\" not in value:
         return value
-    text = unicodedata.normalize("NFKC", value)
-    text = "".join(ch for ch in text
-                   if unicodedata.category(ch) != "Cf")
+    text = unicodedata.normalize(
+        "NFKD", _decode_encoded(value))
+    text = "".join(
+        ch for ch in text
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
     text = text.translate(_CONFUSABLES)
     return " ".join(text.split()).casefold()
+
+
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a",
+                       "5": "s", "7": "t", "8": "b",
+                       "@": "a", "$": "s"})
+
+
+def _decode_encoded(text: str) -> str:
+    """Percent/HTML/literal-escape spellings are the word
+    they encode (journal8c)."""
+    for _ in range(3):
+        decoded = re.sub(
+            r"%([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), text)
+        decoded = re.sub(
+            r"&#x([0-9A-Fa-f]{1,6});",
+            lambda m: chr(int(m.group(1), 16))
+            if int(m.group(1), 16) <= 0x10FFFF else " ",
+            decoded)
+        decoded = re.sub(
+            r"&#([0-9]{1,7});",
+            lambda m: chr(int(m.group(1)))
+            if int(m.group(1)) <= 0x10FFFF else " ", decoded)
+        decoded = re.sub(
+            r"\\u([0-9A-Fa-f]{4})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        if decoded == text:
+            break
+        text = decoded
+    return text
+
+
+def _vocab_word(value, known) -> str:
+    """A vocabulary word with leet respellings folded only
+    into the known set (journal8c): "invalidat3d" is
+    invalidated, never survival; unknown words keep their
+    spelling and grade "other"."""
+    word = _canon_word(value)
+    if word not in known:
+        leet = word.translate(_LEET)
+        if leet in known:
+            return leet
+    return word
+
+
+_KNOWN_TFS = ("D1", "H4", "H2", "H1", "M30", "M15", "M5",
+              "M3", "M1")
+
+
+def _canon_tf(value) -> str:
+    word = _canon_word(value).upper()
+    if word in _KNOWN_TFS:
+        return word
+    # Digit/letter confusions in a clock name: Hl is H1,
+    # MS is M5 (journal8c).
+    folded = word.translate(str.maketrans(
+        {"L": "1", "I": "1", "S": "5", "O": "0"}))
+    return folded if folded in _KNOWN_TFS else word
 
 
 _CONFUSABLES = str.maketrans({
@@ -111,6 +172,16 @@ _CONFUSABLES = str.maketrans({
     "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03b5": "e"})
 
 
+_CONFUSABLES.update(str.maketrans({
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+    "\u1d05": "d", "\u1d07": "e", "\u0262": "g",
+    "\u029c": "h", "\u026a": "i", "\u029f": "l",
+    "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o",
+    "\u1d18": "p", "\u0280": "r", "\ua731": "s",
+    "\u1d1b": "t", "\u1d1c": "u", "\u1d20": "v",
+    "\u017f": "s", "\u0131": "i", "\u0251": "a"}))
+
+
 def _plain(value) -> dict:
     if not isinstance(value, dict):
         return {}
@@ -118,6 +189,16 @@ def _plain(value) -> dict:
         return dict(dict.items(value))
     except Exception:  # noqa: BLE001
         return {}
+
+
+def _stored_items(records):
+    """Stored entries of a list/tuple, never its iteration
+    (journal8c evil list)."""
+    if isinstance(records, list):
+        return list.__getitem__(records, slice(1000000))
+    if isinstance(records, tuple):
+        return tuple.__getitem__(records, slice(1000000))
+    return records
 
 
 def _id_key(value) -> str | None:
@@ -236,13 +317,37 @@ def _clean_window(value):
         if depth > 4:
             return None
         if isinstance(node, dict):
+            def _secret(k) -> bool:
+                if type(k) is not str:
+                    return True
+                canon = "".join(
+                    c for c in _canon_word(k)
+                    .translate(_LEET) if c.isalnum())
+                return canon in ("auth", "session",
+                                 "private", "cookie") or any(
+                    word in canon for word in (
+                        "token", "secret", "password",
+                        "passwd", "pwd", "apikey",
+                        "privatekey", "credential",
+                        "authorization", "bearer",
+                        "sessionkey", "accesskey", "authkey",
+                        "cookie"))
+
             return {str(k)[:64]: clean(v, depth + 1)
                     for k, v in list(_plain(node).items())[:32]
-                    if not _SECRET_KEY.search(str(k))}
+                    if not _secret(k)}
         if isinstance(node, (list, tuple)):
-            return [clean(v, depth + 1) for v in list(node)[:32]]
+            return [clean(v, depth + 1)
+                    for v in _stored_items(node)[:32]]
         if type(node) is str:
-            return node[:256]
+            return re.sub(
+                r"(?i)\b(?:t[0o]ken|s3cret|password|passwd|"
+                r"pwd|api[_\- ]?key|authorization|bearer)"
+                r"\s*(?:[:=]|%3d)\s*\S+"
+                r"|\b(?:sk|pk)-[A-Za-z0-9_-]{6,}"
+                r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
+                r"[A-Za-z0-9_-]{4,}",
+                "<redacted>", node[:256])
         if type(node) in (int, float, bool) or node is None:
             return node
         return None
@@ -332,14 +437,16 @@ def _fold_situations(state: dict, records: list[dict]
     if not isinstance(records, (list, tuple)):
         records = []
     seen_objects: set = set()
-    for raw_row in records:
+    for raw_row in _stored_items(records):
         if not isinstance(raw_row, dict) \
                 or id(raw_row) in seen_objects:
             continue
         seen_objects.add(id(raw_row))
         row = _plain(raw_row)
-        if _canon_word(row.get("type")) != "situation" \
-                or _canon_word(row.get("kind")) != \
+        if _vocab_word(row.get("type"),
+                       {"situation"}) != "situation" \
+                or _vocab_word(row.get("kind"),
+                               {"situation_snapshot"}) != \
                 "situation_snapshot":
             continue
         situation = _plain(row.get("situation"))
@@ -357,14 +464,31 @@ def _fold_situations(state: dict, records: list[dict]
             # formed under the original.  First wins.
             continue
         per_tf = {}
+        _dup_tf = set()
         raw_per_tf = situation.get("per_tf")
         for tf, raw_tf_state in (_plain(raw_per_tf).items()):
             tf_state = _plain(raw_tf_state)
-            # Respelled clock keys are the same clock; first
-            # spelling wins (journal7c).
-            canon_tf = _canon_word(tf).upper()
-            if not canon_tf or canon_tf in per_tf \
-                    or not tf_state or len(per_tf) >= 32:
+            # Respelled clock keys are the same clock
+            # (journal7c); contradictory voices for one clock
+            # are unreadable evidence, never first-wins
+            # (journal8c).
+            canon_tf = _canon_tf(tf)
+            if not canon_tf or not tf_state \
+                    or len(per_tf) >= 32:
+                continue
+            if canon_tf in per_tf:
+                _prior = per_tf[canon_tf]
+                _bias = tf_state.get("bias")
+                _phase = tf_state.get("structure_phase")
+                if _prior.get("bias") != (
+                        _bias if _exact_sign(_bias) or (
+                            type(_bias) in (int, float)
+                            and _bias == 0) else None) \
+                        or _prior.get("structure_phase") != (
+                            _clean_label(_phase, 64)
+                            if type(_phase) is str
+                            and _phase.strip() else None):
+                    _dup_tf.add(canon_tf)
                 continue
             bias = tf_state.get("bias")
             phase = tf_state.get("structure_phase")
@@ -382,14 +506,14 @@ def _fold_situations(state: dict, records: list[dict]
             rel = _plain(raw_rel)
             if rel and len(rels) < 128:
                 rels.append({
-                    "htf": _canon_word(rel.get("htf")).upper()
-                    or None,
-                    "ltf": _canon_word(rel.get("ltf")).upper()
-                    or None,
+                    "htf": _canon_tf(rel.get("htf")) or None,
+                    "ltf": _canon_tf(rel.get("ltf")) or None,
                     "kind": _canon_word(rel.get("kind"))[:64]
                     or None,
                     "source": _canon_word(rel.get("source"))
                     or None})
+        for _tf in _dup_tf:
+            per_tf.pop(_tf, None)
         snap_ts = row.get("ts")
         situations[sid_key] = {
             "per_tf": per_tf, "relationships": rels,
@@ -409,15 +533,15 @@ def _cell_of(scenario: dict, snap: dict) -> str | None:
     unmeasurable, stated as such)."""
     scenario = _plain(scenario)
     clocks = _plain(scenario.get("clocks"))
-    ftf = _canon_word(clocks.get("formation_tf")).upper()
-    ttf = _canon_word(clocks.get("trigger_tf")).upper()
+    ftf = _canon_tf(clocks.get("formation_tf"))
+    ttf = _canon_tf(clocks.get("trigger_tf"))
     if not ftf:
         return None
     snap = _plain(snap)
     per_tf = _plain(snap.get("per_tf"))
     tf_state = None
     for key, value in per_tf.items():
-        if _canon_word(key).upper() == ftf:
+        if _canon_tf(key) == ftf:
             tf_state = _plain(value)
             break
     if not isinstance(tf_state, dict):
@@ -442,8 +566,8 @@ def _cell_of(scenario: dict, snap: dict) -> str | None:
         rel = _plain(raw_rel)
         if _canon_word(rel.get("source")) not in ("", "engine"):
             continue
-        if _canon_word(rel.get("htf")).upper() == ftf \
-                and _canon_word(rel.get("ltf")).upper() == ttf \
+        if _canon_tf(rel.get("htf")) == ftf \
+                and _canon_tf(rel.get("ltf")) == ttf \
                 and _canon_word(rel.get("kind")):
             rel_kind = _canon_word(rel.get("kind"))[:64]
             break
@@ -479,7 +603,7 @@ def _is_degenerate(scenario: dict) -> bool:
     # (gold tick 0.01) — excluded, never graded as survival.
     if abs(entry_f - stop_f) < 0.01:
         return True
-    targets = geometry.get("targets")
+    targets = _stored_items(geometry.get("targets"))
     if not isinstance(targets, (list, tuple)) or not targets \
             or len(targets) > 64:
         return True
@@ -544,7 +668,8 @@ def _grade_one(state: dict, scenario: dict) -> None:
         slot["degenerate_excluded"] = _count(
             slot.get("degenerate_excluded")) + 1
         return
-    reason = _canon_word(scenario.get("close_reason"))
+    reason = _vocab_word(scenario.get("close_reason"),
+                         set(KNOWN_OUTCOMES))
     outcome = reason if reason in KNOWN_OUTCOMES else "other"
     slot["graded"] += 1
     slot["outcomes"][outcome] += 1
@@ -552,7 +677,8 @@ def _grade_one(state: dict, scenario: dict) -> None:
     # S1 cross-tab: what the per-candidate core said about
     # this scenario, graded by what the book recorded.
     s1 = _plain(scenario.get("s1"))
-    decision = _canon_word(s1.get("decision")) or None
+    decision = _vocab_word(s1.get("decision"),
+                           {"take", "abstain"}) or None
     if decision in ("take", "abstain"):
         arm = slot["s1"][decision]
         arm["graded"] += 1
@@ -674,32 +800,76 @@ def snapshot(state: dict) -> dict:
     per situation cell."""
     if not isinstance(state, dict):
         state = new_state()
+    # Respelled family/cell keys pool (journal8c): "Fam" and
+    # "fam" in standing state are one family's evidence,
+    # never two thin families beside a pooled total.
+    def _merged(slots_in, *, family_rows):
+        merged: dict[str, dict] = {}
+        labels: dict[str, str] = {}
+        if not isinstance(slots_in, dict):
+            return merged, labels
+        for raw_key, slot in sorted(
+                _plain(slots_in).items(),
+                key=lambda kv: str(kv[0])):
+            slot = slot if isinstance(slot, dict) else {}
+            canon = _canon_word(raw_key)[:256] \
+                if type(raw_key) is str else ""
+            key = canon or _clean_label(raw_key)
+            labels.setdefault(
+                key, key if family_rows
+                else _clean_label(raw_key))
+            acc = merged.setdefault(key, {
+                "graded": 0, "outcomes": {},
+                "degenerate_excluded": 0, "unpaired": 0,
+                "cell_unknown": 0,
+                "s1": {"take": {"graded": 0,
+                                "invalidated": 0},
+                       "abstain": {"graded": 0,
+                                   "invalidated": 0},
+                       "none": 0}})
+            acc["graded"] += _count(slot.get("graded"))
+            outcomes_in = slot.get("outcomes")
+            outcomes_in = outcomes_in if isinstance(
+                outcomes_in, dict) else {}
+            for name in KNOWN_OUTCOMES + ("other",):
+                acc["outcomes"][name] = acc["outcomes"].get(
+                    name, 0) + _count(outcomes_in.get(name))
+            for field in ("degenerate_excluded", "unpaired",
+                          "cell_unknown"):
+                acc[field] += _count(slot.get(field))
+            s1 = _s1_snapshot(slot)
+            for arm in ("take", "abstain"):
+                acc["s1"][arm]["graded"] += s1[arm]["graded"]
+                acc["s1"][arm]["invalidated"] += \
+                    s1[arm]["invalidated"]
+            acc["s1"]["none"] += s1["none"]
+        return merged, labels
+
     families: dict[str, dict] = {}
-    families_in = state.get("families")
-    for family, slot in sorted(
-            (families_in.items()
-             if isinstance(families_in, dict) else []),
-            key=lambda kv: str(kv[0])):
+    merged_families, family_labels = _merged(
+        state.get("families"), family_rows=True)
+    for key, slot in merged_families.items():
         row = _row(slot)
         row.update({
-            "degenerate_excluded": _count(
-                slot.get("degenerate_excluded")
-                if isinstance(slot, dict) else 0),
-            "unpaired": _count(slot.get("unpaired")
-                               if isinstance(slot, dict) else 0),
-            "cell_unknown": _count(
-                slot.get("cell_unknown")
-                if isinstance(slot, dict) else 0),
-            "s1": _s1_snapshot(slot),
+            "degenerate_excluded": slot["degenerate_excluded"],
+            "unpaired": slot["unpaired"],
+            "cell_unknown": slot["cell_unknown"],
+            "s1": slot["s1"],
         })
-        families.setdefault(_clean_label(family), row)
-    cells_in = state.get("cells")
+        # S1 cross-tab cannot exceed the graded closes it
+        # cross-tabulates (journal8c jointly impossible).
+        s1_total = (slot["s1"]["take"]["graded"]
+                    + slot["s1"]["abstain"]["graded"]
+                    + slot["s1"]["none"])
+        if s1_total > row["graded"]:
+            row["status"] = "insufficient_data"
+            row["survival_rate"] = None
+        families[family_labels[key]] = row
     cells: dict[str, dict] = {}
-    for key, slot in sorted(
-            (cells_in.items()
-             if isinstance(cells_in, dict) else []),
-            key=lambda kv: str(kv[0])):
-        cells.setdefault(_clean_label(key), _row(slot))
+    merged_cells, cell_labels = _merged(
+        state.get("cells"), family_rows=False)
+    for key, slot in merged_cells.items():
+        cells[cell_labels[key]] = _row(slot)
     window_start = state.get("window_start")
     return {
         "floors": {"min_graded": MIN_GRADED},
@@ -759,8 +929,8 @@ def cycle(*, state: dict, records: list[dict],
         if key is not None and key not in folded:
             folded.add(key)
             folded_list.append(key)
-    scenarios = closed_scenarios if isinstance(
-        closed_scenarios, (list, tuple)) else []
+    scenarios = _stored_items(closed_scenarios) \
+        if isinstance(closed_scenarios, (list, tuple)) else []
     for raw_scenario in scenarios:
         if not isinstance(raw_scenario, dict):
             continue
@@ -772,7 +942,10 @@ def cycle(*, state: dict, records: list[dict],
         # still in a live state, or closed after the cycle's
         # now, is not graded yet — and not folded, so its real
         # close still grades when it lands.
-        state_word = _canon_word(scenario.get("state"))
+        state_word = _vocab_word(
+            scenario.get("state"),
+            {"closed", "proposed", "forming", "armed",
+             "triggered", "entered", "managing"})
         if state_word and state_word != "closed":
             continue
         closed_instant = _instant(scenario.get("closed_ts"))
@@ -884,6 +1057,7 @@ def render_lines(state: dict) -> list[str]:
         outcomes_all = outcomes_all if isinstance(
             outcomes_all, dict) else {}
         rate = row.get("survival_rate")
+        _s1_render = _s1_snapshot(row)
         measured = (
             row.get("status") == "measured"
             and row.get("graded", 0) >= MIN_GRADED
@@ -892,7 +1066,19 @@ def render_lines(state: dict) -> list[str]:
             and 0.0 <= float(rate) <= 1.0
             and sum(_count(outcomes_all.get(name))
                     for name in KNOWN_OUTCOMES + ("other",))
-            == row.get("graded", 0))
+            == row.get("graded", 0)
+            # The rate must be the distribution's own rate,
+            # the totals must cover the family, and the S1
+            # cross-tab must fit inside it (journal8c: 20
+            # invalidated rendered survival 100%).
+            and abs(float(rate) - (
+                row.get("graded", 0)
+                - _count(outcomes_all.get("invalidated")))
+                / row.get("graded", 1)) <= 0.001
+            and totals.get("graded", 0) >= row.get("graded", 0)
+            and _s1_render["take"]["graded"]
+            + _s1_render["abstain"]["graded"]
+            + _s1_render["none"] <= row.get("graded", 0))
         if measured:
             head = (f"  {_clean_label(family)}: survival "
                     f"{_pct(row.get('survival_rate'))} over "
@@ -935,7 +1121,11 @@ def render_lines(state: dict) -> list[str]:
             # already required (journal7c).
             and sum(_count(outcomes.get(name))
                     for name in KNOWN_OUTCOMES + ("other",))
-            == _count(row.get("graded")))
+            == _count(row.get("graded"))
+            and abs(float(row["survival_rate"]) - (
+                _count(row.get("graded"))
+                - _count(outcomes.get("invalidated")))
+                / max(1, _count(row.get("graded")))) <= 0.001)
 
     measured_cells = [key for key, row in cells.items()
                       if _cell_measured(row)]

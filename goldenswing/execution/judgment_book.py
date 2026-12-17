@@ -162,12 +162,43 @@ _CONFUSABLES = str.maketrans({
 })
 
 
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a",
+                       "5": "s", "7": "t", "8": "b",
+                       "@": "a", "$": "s"})
+
+
+def _decode_encoded(text: str) -> str:
+    """Percent/HTML/literal-escape spellings are the word
+    they encode (journal8c)."""
+    for _ in range(3):
+        decoded = re.sub(
+            r"%([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), text)
+        decoded = re.sub(
+            r"&#x([0-9A-Fa-f]{1,6});",
+            lambda m: chr(int(m.group(1), 16))
+            if int(m.group(1), 16) <= 0x10FFFF else " ",
+            decoded)
+        decoded = re.sub(
+            r"&#([0-9]{1,7});",
+            lambda m: chr(int(m.group(1)))
+            if int(m.group(1)) <= 0x10FFFF else " ", decoded)
+        decoded = re.sub(
+            r"\\u([0-9A-Fa-f]{4})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        if decoded == text:
+            break
+        text = decoded
+    return text
+
+
 def _identity_key(value):
     """Canonical identity for a scenario/group/config name."""
     value = _exact_str(value)
     if value is None or len(value) > 4096:
         return None
-    text = unicodedata.normalize("NFKD", value).translate(
+    text = unicodedata.normalize(
+        "NFKD", _decode_encoded(value)).translate(
         _CONFUSABLES)
     text = "".join(
         ch for ch in text
@@ -195,6 +226,18 @@ def _canon_word(value):
     word ("Competing" / " competing " / "competing-pair")."""
     key = _identity_key(value)
     return key or ""
+
+
+def _vocab_word(value, known) -> str:
+    """Vocabulary with leet folded only into the known set
+    (journal8c): "t4ke"/"invalidat3d"/"r34dy" are those
+    words; unknown words keep their spelling."""
+    word = _canon_word(value)
+    if word not in known:
+        leet = word.translate(_LEET)
+        if leet in known:
+            return leet
+    return word
 
 
 def _canon_tf(value):
@@ -284,7 +327,8 @@ def _s1_view(scenario: dict) -> dict | None:
         # Beyond the geometry cap: forged.  Denormal-epsilon
         # expected_r is no evidence a bar can clear (journal7c).
         expected = None
-    decision = _exact_str(s1.get("decision"))
+    decision = _vocab_word(s1.get("decision"),
+                           {"take", "abstain"}) or None
     reason = _exact_str(s1.get("reason"))
     return {
         "expected_r": expected,
@@ -298,23 +342,35 @@ def _s1_view(scenario: dict) -> dict | None:
 
 
 _SECRET_TEXT = re.compile(
-    r"(?i)\b(token|secret|password|passwd|pwd|api[_-]?key|"
-    r"authorization|bearer)\s*[:=]?\s+\S+"
-    r"|\b(token|secret|password|passwd|pwd|api[_-]?key|"
-    r"authorization|bearer)\s*[:=]\s*\S+")
+    r"(?i)\b(?:t[0o]ken|s3cret|p[a4]ssw[o0]rd|passwd|pwd|"
+    r"api[_\- ]?key|authorization|bearer|credential)"
+    r"\s*(?:[:=]|%3d)\s*\S+"
+    r"|\b(?:t[0o]ken|s3cret|password|passwd|pwd|"
+    r"api[_\- ]?key|authorization|bearer)\s+\S+"
+    r"|\b(?:sk|pk)-[A-Za-z0-9_-]{6,}"
+    r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
+    r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
+    r"[A-Za-z0-9_-]{4,}")
 
 
 def _redact(text):
     if text is None:
         return None
-    return _SECRET_TEXT.sub(
-        lambda m: (m.group(1) or m.group(2) or "secret")
-        + "=<redacted>", text)
+    return _SECRET_TEXT.sub("<redacted>", text)
 
 
 def _text_or_none(value, cap=128):
     value = _exact_str(value)
-    return value[:cap] if value else None
+    if not value:
+        return None
+    # Labels ride into journal records (journal8c): secret
+    # shapes redact, format/ANSI bytes cannot forge lines.
+    text = _redact(value[:cap])
+    text = "".join(
+        ch if ch >= " " and ch != "\x7f"
+        and unicodedata.category(ch) != "Cf" else " "
+        for ch in text)
+    return " ".join(text.split())[:cap] or None
 
 
 def _stamp_or_none(value):
@@ -359,7 +415,10 @@ def _side_of(scenario: dict) -> str:
     if not isinstance(scenario, dict):
         return "range"
     scenario = _dict(scenario)
-    named = _exact_str(scenario.get("thesis_scenario"))
+    named = _vocab_word(
+        scenario.get("thesis_scenario"),
+        {"bullish", "bearish", "range", "reversal",
+         "continuation"})
     if named in ("bullish", "bearish", "range", "reversal",
                  "continuation"):
         return named
@@ -389,7 +448,7 @@ def _groups_of(scenario) -> list:
         if key is None or key in seen:
             continue
         seen.add(key)
-        out.append(g.strip()[:128])
+        out.append(_redact(g.strip()[:128]))
     return out
 
 
@@ -452,11 +511,49 @@ def _unjudgeable(scenario) -> str | None:
     if _exact_f(scenario.get("direction")) not in (1.0, -1.0):
         return "direction is not exactly +/-1"
     standing = _standing_of(scenario)
-    standing_state = _exact_str(standing.get("state"))
+    standing_state = _vocab_word(
+        standing.get("state"),
+        {"intact", "weakened", "invalidated"})
     if standing.get("state") is not None \
             and standing_state not in ("intact", "weakened"):
-        return (f"assessor standing state "
-                f"{standing_state!r} is not intact/weakened")
+        return ("assessor standing state is not "
+                "intact/weakened")
+    _p = _exact_f(standing.get("p"))
+    _peak = _exact_f(standing.get("peak_p"))
+    if (standing.get("p") is not None
+            and (_p is None or not 0.0 <= _p <= 1.0)) \
+            or (standing.get("peak_p") is not None
+                and (_peak is None
+                     or not 0.0 <= _peak <= 1.0)) \
+            or (_p is not None and _peak is not None
+                and _peak < _p):
+        return "assessor standing p/peak is impossible"
+    geometry = _dict(scenario.get("geometry"))
+    if geometry:
+        # Insane geometry never takes (journal8c): a forged
+        # live scenario with stop/target on the wrong side
+        # of entry took on its S1 numbers alone.  Absent
+        # geometry stays absent (older scenarios).
+        direction = _exact_f(scenario.get("direction"))
+        entry = _exact_f(geometry.get("entry"))
+        stop = _exact_f(geometry.get("stop"))
+        targets = _seq(geometry.get("targets"), 64)
+        if entry is None or stop is None or not targets \
+                or entry <= 0 or stop <= 0 \
+                or abs(entry - stop) <= entry * 1e-5 \
+                or (direction > 0 and stop >= entry) \
+                or (direction < 0 and stop <= entry):
+            return "scenario geometry is insane"
+        for target in targets:
+            target_f = _exact_f(target)
+            if target_f is None or target_f <= 0 \
+                    or (direction > 0
+                        and target_f - entry
+                        <= entry * 1e-5) \
+                    or (direction < 0
+                        and entry - target_f
+                        <= entry * 1e-5):
+                return "scenario geometry is insane"
     thesis_inv = scenario.get("thesis_invalidated")
     if thesis_inv is not None and thesis_inv is not False:
         return "thesis invalidation is on record"
@@ -492,7 +589,9 @@ def _inputs_block(scenario: dict) -> dict:
         "assessor_side": _side_of(scenario),
         "assessor_p": (assessor_p if assessor_p is not None
                        and 0.0 <= assessor_p <= 1.0 else None),
-        "standing_state": _text_or_none(standing.get("state")),
+        "standing_state": _vocab_word(
+            standing.get("state"),
+            {"intact", "weakened", "invalidated"}) or None,
         "evidence_groups": _groups_of(scenario),
     }
 
@@ -538,7 +637,9 @@ def judge_pair(a: dict, b: dict, *, ts, situation_id,
     closest_id = None
     for sc in (a, b):
         standing = _standing_of(sc)
-        standing_state = _exact_str(standing.get("state"))
+        standing_state = _vocab_word(
+            standing.get("state"),
+            {"intact", "weakened", "invalidated"})
         if standing_state in ("weakened", "invalidated"):
             reasons.append(
                 f"assessor standing: {_sid_of(sc)} "
@@ -547,8 +648,10 @@ def judge_pair(a: dict, b: dict, *, ts, situation_id,
                 f"{_exact_f(standing.get('peak_p'))}) — "
                 f"the assessor's "
                 f"own read of this scenario's thesis")
-    a_state = _exact_str(a.get("state"))
-    b_state = _exact_str(b.get("state"))
+    a_state = _vocab_word(a.get("state"), set(_LIVE_STATES)
+                          | {"closed"})
+    b_state = _vocab_word(b.get("state"), set(_LIVE_STATES)
+                          | {"closed"})
     if a_state not in _LIVE_STATES or b_state not in _LIVE_STATES:
         verdict = "abstain"
         verdicts = {x: "abstain"
@@ -686,7 +789,9 @@ def judge_lone_triggered(scenario: dict, *, ts, situation_id,
     view = _s1_view(scenario)
     reasons: list[str] = []
     standing = _standing_of(scenario)
-    standing_state = _exact_str(standing.get("state"))
+    standing_state = _vocab_word(
+        standing.get("state"),
+        {"intact", "weakened", "invalidated"})
     if standing_state in ("weakened", "invalidated"):
         reasons.append(
             f"assessor standing: {sid} {standing_state} "
@@ -697,12 +802,14 @@ def judge_lone_triggered(scenario: dict, *, ts, situation_id,
     if sid is None:
         verdict = "abstain"
         reasons.append("scenario identity unreadable — abstain")
-    elif _exact_str(scenario.get("state")) != "triggered":
+    elif _vocab_word(scenario.get("state"),
+                     set(_LIVE_STATES) | {"closed"}) \
+            != "triggered":
         verdict = "abstain"
         closest_id = sid
         reasons.append(
             f"scenario state "
-            f"{_exact_str(scenario.get('state'))!r} is not "
+            f"{_text_or_none(scenario.get('state'))!r} is not "
             "triggered — a lone take needs a triggered "
             "scenario, never a dead or merely proposed one")
     elif _unjudgeable(scenario) is not None:
@@ -806,7 +913,8 @@ def configurations_of(situation: dict) -> list[dict]:
             continue
         state = _dict(per_tf_canon.get(tf))
         if not state \
-                or _canon_word(state.get("readiness")) != "ready":
+                or _vocab_word(state.get("readiness"),
+                               {"ready"}) != "ready":
             continue
         bias_f = _exact_f(state.get("bias"))
         if bias_f not in (-1.0, 0.0, 1.0):
@@ -837,12 +945,15 @@ def configurations_of(situation: dict) -> list[dict]:
             continue
         source = rel.get("source")
         if source is not None \
-                and _canon_word(source) != "engine":
+                and _vocab_word(source, {"engine"}) != "engine":
             continue
         # Kind is vocabulary: "Independent" is the absence of
         # a relationship, never a coverage configuration,
         # and "Competing" is the competing kind (judge6b).
-        kind = _canon_word(rel.get("kind"))
+        kind = _vocab_word(
+            rel.get("kind"),
+            {"independent", "competing", "conflicting",
+             "aligned", "nested", "parent_child"})
         if not kind or len(kind) > 64:
             continue
         if kind == "independent":
@@ -886,8 +997,8 @@ def configuration_covered(config: dict, live: list[dict]
         scenario = _dict(raw_scenario)
         if not scenario:
             continue
-        if _canon_word(scenario.get("state")) \
-                not in _LIVE_STATES:
+        if _vocab_word(scenario.get("state"),
+                       set(_LIVE_STATES)) not in _LIVE_STATES:
             continue  # dead/stateless proposes into nothing
         if _exact_f(scenario.get("direction")) \
                 not in (1.0, -1.0):
@@ -947,7 +1058,7 @@ def _cycle_identity(value):
     text = _exact_str(value)
     if text is None or not text.strip() or len(text) > 128:
         return None
-    text = _visible(text).strip()
+    text = _visible(_decode_encoded(text)).strip()
     # ISO instant respellings.
     stamp = text[:-1] + "+00:00" if text.endswith(
         ("Z", "z")) else text
@@ -1239,7 +1350,8 @@ def _clean_gap_record(raw):
     return {
         "type": "coverage_gap",
         "ts": _stamp_or_none(row.get("ts")),
-        "config_key": config_key[:256] if config_key else None,
+        "config_key": _redact(config_key[:256])
+        if config_key else None,
         "configuration": clean_config,
         "label": _redact(" ".join(label[:256].split()))
         if label else None,
@@ -1359,8 +1471,14 @@ def evaluate_book(book, *, ts, situation_id=None,
         # "Kind": "competing" beside "kind": "independent",
         # and {"A": .., "B": ..} / {"a_id": ..} endpoints
         # must never fall through to two lone takes.
-        kinds = {_canon_word(v) for k, v in rel.items()
-                 if _canon_word(k) == "kind"}
+        kinds = {_vocab_word(
+            v, {"competing", "competing_pair", "conflicting",
+                "opposing", "conflict", "versus", "vs",
+                "rival", "head_to_head", "opposite",
+                "competing_scenarios", "independent",
+                "aligned", "nested", "parent_child"})
+            for k, v in rel.items()
+            if _canon_word(k) == "kind"}
         if not rel or not kinds.intersection(
                 {"competing", "competing_pair", "conflicting",
                  "opposing", "conflict", "versus", "vs",
@@ -1423,7 +1541,8 @@ def evaluate_book(book, *, ts, situation_id=None,
                else "pairs_abstained"] += 1
     seen_lone: set = set()
     for scenario in live:
-        if _canon_word(scenario.get("state")) != "triggered":
+        if _vocab_word(scenario.get("state"),
+                       set(_LIVE_STATES)) != "triggered":
             continue
         # A respelled triggered state is recorded (judged
         # abstain on the exact state), never silently
@@ -1466,8 +1585,9 @@ def evaluate_book(book, *, ts, situation_id=None,
             if _exact_str(clean_strongest.get("config_key")) \
                     and _exact_str(clean_strongest.get("label")):
                 extras["coverage_gap"] = {
-                    "config_key": _exact_str(
-                        clean_strongest.get("config_key"))[:256],
+                    "config_key": _redact(_exact_str(
+                        clean_strongest.get(
+                            "config_key"))[:256]),
                     "label": _redact(" ".join(
                         _exact_str(clean_strongest.get(
                             "label"))[:256].split())),

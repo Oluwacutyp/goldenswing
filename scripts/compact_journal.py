@@ -106,11 +106,23 @@ class _OnceAction(argparse.Action):
                 self.const if self.nargs == 0 else values)
 
 
+_SECRET_LABEL = re.compile(
+    r"(?i)\b(?:sk|pk)-[A-Za-z0-9_-]{6,}"
+    r"|\b(?:token|secret|password|passwd|pwd|api[_-]?key|"
+    r"authorization|bearer)\s*[:=]"
+    r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
+    r"[A-Za-z0-9_-]{4,}")
+
+
 def _label(raw: bytes) -> str:
     """Display-only type label, terminal-safe: ANSI/bidi/
     zero-width bytes in a journal type must not forge the
-    compaction report."""
+    compaction report, and a secret-shaped type is journal
+    content that must not echo into operator logs
+    (journal8c)."""
     text = raw.decode("utf-8", "replace")
+    if _SECRET_LABEL.search(text):
+        return "?"
     text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text)
     text = re.sub(r"\x1b.", "", text)
     text = "".join(
@@ -130,15 +142,73 @@ _CONFUSABLES = str.maketrans({
     "\u0421": "c", "\u0422": "t", "\u0425": "x",
     "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03b5": "e"})
 _LOAD_BEARING = {"seq", "type", "ts"}
+# Small-caps / IPA / long-s homoglyphs (journal8c): a respelling
+# in these letters is the same word wearing a disguise.
+_CONFUSABLES.update(str.maketrans({
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+    "\u1d05": "d", "\u1d07": "e", "\ua730": "f",
+    "\u0262": "g", "\u029c": "h", "\u026a": "i",
+    "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+    "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o",
+    "\u1d18": "p", "\u0280": "r", "\ua731": "s",
+    "\u1d1b": "t", "\u1d1c": "u", "\u1d20": "v",
+    "\u1d21": "w", "\u028f": "y", "\u1d22": "z",
+    "\u017f": "s", "\u0131": "i", "\u0251": "a"}))
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a",
+                       "5": "s", "7": "t", "8": "b",
+                       "@": "a", "$": "s"})
+
+
+def _decode_encoded(text: str) -> str:
+    """Percent / HTML-numeric / literal \\uXXXX spellings of a
+    word are that word (journal8c): "%74ype", "&#116;ype" and
+    "\\u0074ype" beside an exact "type" are a second voice,
+    never an unrelated key.  Bounded, decode-only."""
+    for _ in range(3):
+        decoded = re.sub(
+            r"%([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), text)
+        decoded = re.sub(
+            r"&#x([0-9A-Fa-f]{1,6});",
+            lambda m: chr(int(m.group(1), 16))
+            if int(m.group(1), 16) <= 0x10FFFF else " ",
+            decoded)
+        decoded = re.sub(
+            r"&#([0-9]{1,7});",
+            lambda m: chr(int(m.group(1)))
+            if int(m.group(1)) <= 0x10FFFF else " ", decoded)
+        decoded = re.sub(
+            r"\\u([0-9A-Fa-f]{4})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = re.sub(
+            r"\\x([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        if decoded == text:
+            break
+        text = decoded
+    return text
+
+
+def _fold_word(text: str) -> str:
+    text = unicodedata.normalize("NFKD", _decode_encoded(text))
+    text = "".join(
+        ch for ch in text
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
+    return text.translate(_CONFUSABLES).strip().casefold()
 
 
 def _canon_key(key) -> str:
     if not isinstance(key, str):
         return ""
-    text = unicodedata.normalize("NFKC", key)
-    text = "".join(ch for ch in text
-                   if unicodedata.category(ch) != "Cf")
-    return text.translate(_CONFUSABLES).strip().casefold()
+    text = _fold_word(str.__str__(key))
+    if text not in _LOAD_BEARING:
+        # Leet is vocabulary-only (journal8c): "typ3"/"s3q"/
+        # "t5" name load-bearing fields; an unknown key keeps
+        # its own spelling.
+        leet = text.translate(_LEET)
+        if leet in _LOAD_BEARING:
+            return leet
+    return text
 
 
 def _respelled_load_bearing(rec: dict) -> bool:
@@ -161,6 +231,16 @@ def _respelled_load_bearing(rec: dict) -> bool:
             if key != canon and canon != "seq":
                 return True
             seen[canon] = key
+    typ = rec.get("type")
+    if isinstance(typ, str) and typ not in DROP_TYPE_STRS:
+        # A leet/encoded/separator respelling of a bulky type
+        # ("b00k_judgment") is not a type downstream
+        # recognizes (journal8c): damaged — kept verbatim and
+        # reported, never dropped and never clean.
+        folded = _fold_word(typ).replace("-", "_").replace(
+            " ", "_").translate(_LEET)
+        if folded in DROP_TYPE_STRS:
+            return True
     return False
 
 
@@ -304,7 +384,11 @@ def _dst_name_refusal(dst: Path) -> str | None:
             continue
         if ":" in part:
             return f"destination carries an ADS colon: {dst}"
-        if part != part.rstrip(". "):
+        if part != part.rstrip(". ") \
+                or part != part.rstrip() \
+                or part[-1:] in ("\u2024", "\u3002", "\uff0e") \
+                or any(unicodedata.category(ch) == "Cf"
+                       for ch in part):
             return f"destination has a trailing dot/space: {dst}"
         stem = part.split(".", 1)[0].upper()
         if stem in _RESERVED_STEMS:
@@ -711,8 +795,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     src_absolute = src if src.is_absolute() else Path.cwd() / src
     if dst_absolute.parent == src_absolute.parent and \
-            dst_absolute.name.casefold() == \
-            src_absolute.name.casefold():
+            _fold_word(dst_absolute.name) == \
+            _fold_word(src_absolute.name):
         # A case-variant spelling is the source itself on a
         # case-insensitive filesystem (journal7c); refuse on
         # every platform, like the reserved-name spellings.

@@ -28,6 +28,48 @@ from .model import (
 )
 
 _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_LEET = str.maketrans({"0": "o", "1": "l", "3": "e", "4": "a",
+                       "5": "s", "7": "t", "@": "a", "$": "s"})
+_SECRET_WORDS = frozenset({
+    "token", "secret", "password", "passwd", "apikey",
+    "accesstoken", "bottoken", "bearer",
+    "credent1a1", "credent1a1s", "pr1vatekey",
+    "author1zat1on"})
+
+
+def _leet_canon(text: str) -> str:
+    return _canon(text).translate(_LEET) \
+        .replace("l", "1").replace("i", "1")
+
+
+def _redact_secrets(text: str) -> str:
+    """Space/leet/homoglyph secret spellings (jrnl8b: halt
+    reason "token X" rode the summary verbatim)."""
+    text = _redact(text)
+    words = text.split(" ")
+    out, i = [], 0
+    while i < len(words):
+        squash = re.sub(r"[^a-z0-9]", "",
+                        _leet_canon(words[i].rstrip(":=")))
+        pair = squash + re.sub(
+            r"[^a-z0-9]", "", _leet_canon(words[i + 1])) \
+            if i + 1 < len(words) else ""
+        if squash in _SECRET_WORDS or pair in _SECRET_WORDS:
+            step = 2 if pair in _SECRET_WORDS \
+                and squash not in _SECRET_WORDS else 1
+            out.extend(words[i:i + step])
+            j = i + step
+            if squash == "author1zat1on" and j < len(words) \
+                    and re.sub(r"[^a-z0-9]", "",
+                               _leet_canon(words[j])) in (
+                        "bas1c", "bearer", "d1gest"):
+                out.append(words[j]); j += 1
+            if j < len(words) and words[j]:
+                out.append("<redacted>"); j += 1
+            i = j
+        else:
+            out.append(words[i]); i += 1
+    return " ".join(out)
 _MAX_RECORDS = 200_000
 
 
@@ -162,9 +204,10 @@ def _unbooked_close(rec: dict) -> bool:
                 and exact_str(rec.get(key)) is None:
             return True
         value = exact_str(rec.get(key))
-        if value is not None and _canon(value.strip()) in (
-                "open", "pending", "unknown", "unbooked",
-                "void", "cancelled", "canceled"):
+        if value is not None and _leet_canon(
+                value.strip()) in {_leet_canon(v) for v in (
+                    "open", "pending", "unknown", "unbooked",
+                    "void", "cancelled", "canceled")}:
             return True
     for key in ("booked", "settled", "confirmed"):
         if key in rec and rec.get(key) is not True \
@@ -177,10 +220,12 @@ def _unbooked_close(rec: dict) -> bool:
     outcome = exact_str(rec.get("outcome"))
     pnl = _fin(rec.get("pnl_money"))
     if outcome is not None and pnl is not None:
-        canon = _canon(outcome.strip())
-        if canon in ("win", "won", "profit") and pnl <= 0:
+        canon = _leet_canon(outcome.strip())
+        if canon in {_leet_canon(v) for v in
+                     ("win", "won", "profit")} and pnl <= 0:
             return True
-        if canon in ("loss", "lost", "lose") and pnl >= 0:
+        if canon in {_leet_canon(v) for v in
+                     ("loss", "lost", "lose")} and pnl >= 0:
             return True
     return False
 
@@ -262,11 +307,25 @@ def build_daily_summary(*, day: str | None = None,
             if len(stored) > _MAX_RECORDS:
                 stored = stored[:_MAX_RECORDS + 1]
                 records_known = False
-            record_list = [_snapshot_rec(r) for r in stored]
+            # Same object listed twice is an alias, not a
+            # second id-less trade (jrnl8b).
+            _seen_obj, _uniq = set(), []
+            for _r in stored:
+                if isinstance(_r, dict):
+                    if id(_r) in _seen_obj:
+                        continue
+                    _seen_obj.add(id(_r))
+                _uniq.append(_r)
+            record_list = [_snapshot_rec(r) for r in _uniq]
         else:
             try:
                 record_list = []
+                _seen_obj = set()
                 for rec in records:
+                    if isinstance(rec, dict):
+                        if id(rec) in _seen_obj:
+                            continue
+                        _seen_obj.add(id(rec))
                     record_list.append(_snapshot_rec(rec))
                     if len(record_list) > _MAX_RECORDS:
                         records_known = False
@@ -274,11 +333,20 @@ def build_daily_summary(*, day: str | None = None,
             except Exception:  # noqa: BLE001 — torn journal
                 record_list = []
                 records_known = False
+    _known = ("type", "ts", "timestamp", "alert_id",
+              "ticket", "pnl_money", "r_net", "needs_review",
+              "status", "state", "outcome", "booked",
+              "settled", "confirmed", "unbooked", "pending",
+              "void", "cancelled", "canceled")
     if records_known and any(
-            _respelled_keys(r, ("type", "ts", "timestamp",
-                                "alert_id", "ticket",
-                                "pnl_money", "r_net",
-                                "needs_review", "status"))
+            _respelled_keys(r, _known) or any(
+                isinstance(k, str)
+                and str.__str__(k) not in _known
+                and re.sub(r"[^a-z0-9]", "",
+                           _leet_canon(str.__str__(k)))
+                in {re.sub(r"[^a-z0-9]", "", _leet_canon(k))
+                    for k in _known}
+                for k in r)
             for r in record_list if type(r) is dict):
         # A respelled duplicate field ("tуpe"="open" beside
         # type="close", risk6c) is a second read of the row;
@@ -370,8 +438,9 @@ def build_daily_summary(*, day: str | None = None,
         rtype = exact_str(r.get("type"))
         if rtype is None:
             continue
-        canon = _canon(rtype)
-        if canon in ("open", "close", "skip") and (
+        canon = _leet_canon(rtype)
+        if canon in {_leet_canon(v) for v in
+                     ("open", "close", "skip")} and (
                 (rtype not in ("open", "close", "skip")
                  and _day_of(r) in (day, None))
                 or (rtype in ("open", "close", "skip")
@@ -424,8 +493,11 @@ def build_daily_summary(*, day: str | None = None,
     r_unknown = sum(1 for v in r_values if v is None)
     r_contra = any(
         p is not None and rv is not None and (
-            (p == 0 and rv != 0)
-            or (p > 0) != (rv > 0) and rv != 0)
+            # Sub-cent on one side, real on the other, is
+            # the same contradiction (jrnl8b: 0.004 PnL
+            # wore +2.00R; $100 wore 0.00R).
+            (abs(p) < 0.005) != (abs(rv) < 0.005)
+            or (p > 0) != (rv > 0) and rv != 0 and p != 0)
         for p, rv in zip(pnl_values, r_values))
     if not closes:
         r_txt = "R unknown (no closes)"
@@ -535,7 +607,7 @@ def build_daily_summary(*, day: str | None = None,
     halt_unknown = halted is not True and halted is not False
     if halted is True:
         reason = single_line_text(
-            _redact(halt_reason)
+            _redact_secrets(halt_reason)
             if type(halt_reason) is str else halt_reason,
             "", 200) or "no reason given"
         # Markup is data, never a forged link/verdict.

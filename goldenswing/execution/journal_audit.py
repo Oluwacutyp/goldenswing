@@ -78,6 +78,91 @@ NON_LIVE_SOURCE_NOTES = {
 }
 
 
+
+# Confusable homoglyphs / leet / encoded respellings (journal8a):
+# audit facts and identity fields must not display as a different
+# fact, route, source or secret key than they are.
+_CONFUSABLES = {
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0455": "s",
+    "\u0456": "i", "\u0458": "j", "\u04bb": "h", "\u043a": "k",
+    "\u043c": "m", "\u043d": "h", "\u0442": "t", "\u0432": "b",
+    "\u0410": "A", "\u0412": "B", "\u0415": "E", "\u041a": "K",
+    "\u041c": "M", "\u041d": "H", "\u041e": "O", "\u0420": "P",
+    "\u0421": "C", "\u0422": "T", "\u0425": "X", "\u0405": "S",
+    "\u0406": "I", "\u0408": "J",
+    "\u03b1": "a", "\u03b5": "e", "\u03b9": "i", "\u03ba": "k",
+    "\u03bd": "v", "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
+    "\u03c5": "u", "\u03c7": "x", "\u03c9": "w", "\u03b2": "b",
+    "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0397": "H",
+    "\u0399": "I", "\u039a": "K", "\u039c": "M", "\u039d": "N",
+    "\u039f": "O", "\u03a1": "P", "\u03a4": "T", "\u03a7": "X",
+    "\u0396": "Z",
+}
+_ENCODED_RE = re.compile(
+    r"%[0-9a-fA-F]{2}|&#[xX]?[0-9a-fA-F]+;"
+    r"|\\u[0-9a-fA-F]{4}|\\x[0-9a-fA-F]{2}")
+_LEET = {"0": "o", "1": "l", "3": "e", "4": "a", "5": "s",
+         "7": "t", "8": "b", "@": "a", "$": "s"}
+
+
+def _has_confusable(text) -> bool:
+    return any(c in _CONFUSABLES for c in text)
+
+
+def _decode_encoded(text: str) -> str:
+    def pct(m):
+        return chr(int(m.group(0)[1:], 16))
+    def ent(m):
+        body = m.group(0)[2:-1]
+        try:
+            return chr(int(body[1:], 16) if body[:1] in "xX"
+                       else int(body))
+        except (ValueError, OverflowError):
+            return m.group(0)
+    text = re.sub(r"%[0-9a-fA-F]{2}", pct, text)
+    text = re.sub(r"&#[xX]?[0-9a-fA-F]+;", ent, text)
+    text = re.sub(r"\\u([0-9a-fA-F]{4})",
+                  lambda m: chr(int(m.group(1), 16)), text)
+    text = re.sub(r"\\x([0-9a-fA-F]{2})",
+                  lambda m: chr(int(m.group(1), 16)), text)
+    return text
+
+
+def _skeleton(text: str) -> str:
+    folded = unicodedata.normalize("NFKC", _decode_encoded(text))
+    folded = "".join(_CONFUSABLES.get(c, c) for c in folded)
+    folded = "".join(_LEET.get(c, c) for c in folded.casefold())
+    return "".join(c for c in folded if c not in "._- ")
+
+
+_SECRET_KEY_EXACT = {
+    "token", "auth", "bearer", "password", "passwd", "secret",
+    "apikey", "privatekey", "accesstoken", "refreshtoken",
+    "fencingtoken", "authorization", "credential", "credentials",
+    "clientsecret", "sessionkey", "encryptionkey", "signingkey",
+    "secretkey", "sharedsecret",
+}
+_SECRET_KEY_SUFFIX = (
+    "password", "passwd", "secret", "apikey", "privatekey",
+    "accesstoken", "refreshtoken", "fencingtoken",
+    "authorization", "credentials", "secretkey")
+_SECRET_KEY_ALLOW = {
+    "tokenversion", "tokencount", "tokentype", "tokenid",
+    "tokenname", "secretnote", "passwordhint"}
+_SECRET_VALUE_RE = re.compile(
+    r"Bearer\s+\S+|sk-[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{16}"
+    r"|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{8,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
+
+
+def _is_secret_key(key: str) -> bool:
+    squashed = "".join(c for c in _skeleton(key) if c.isalnum())
+    if squashed in _SECRET_KEY_ALLOW:
+        return False
+    return squashed in _SECRET_KEY_EXACT or squashed.endswith(
+        _SECRET_KEY_SUFFIX)
+
 def _clean_text(value, cap: int) -> str:
     """Plain text snapshot: no subclass lie, no lone surrogate,
     no control / bidi / zero-width formatting characters."""
@@ -94,6 +179,9 @@ def _fact_key_ok(key) -> bool:
     # never the reserved generated "<name>_idx_ts" twin namespace:
     # a supplied twin overwrote the frame-mapped timestamp.
     return (type(key) is str and len(key) <= 128
+            and not _has_confusable(key)
+            and not _ENCODED_RE.search(key)
+            and not _skeleton(key).endswith("idxts")
             and not key.endswith("_idx_ts")
             and not any(ord(c) < 32 or ord(c) == 127
                         or 0xD800 <= ord(c) <= 0xDFFF
@@ -111,7 +199,13 @@ def _measurable_ts(value) -> bool:
             value, datetime.datetime):
         return False
     if isinstance(value, str):
-        text = _clean_text(value, 128)
+        # Bounded plain ASCII (journal8a): truncation dropped a
+        # padded string's UTC offset, fullwidth digits parsed as
+        # a date, and a NUL separator was cleaned into a space.
+        if len(value) > 64 or not value.isascii() or any(
+                ord(c) < 32 or ord(c) == 127 for c in value):
+            return False
+        text = value.strip()
         # Date AND time (journal7a): a time-only stamp ("12:00")
         # parsed as today and read 0.0s fresh; a date-only stamp
         # parsed as midnight (journal6b).  Neither measures age.
@@ -122,7 +216,12 @@ def _measurable_ts(value) -> bool:
             r"\d{1,2}:\d{2}|T\d{2}(?::|Z|[+-]|$)",
             text) is not None
         return has_date and has_time
-    return True
+    if isinstance(value, datetime.datetime):
+        return True
+    # numpy datetime64 bars are a real caller shape; every other
+    # object (Decimal epoch, printable evil) is unmeasurable.
+    return type(value).__module__ == "numpy" \
+        and type(value).__name__ == "datetime64"
 
 
 def freshness_seconds(now, last_bar_ts, timeframe) -> float | None:
@@ -144,11 +243,38 @@ def freshness_seconds(now, last_bar_ts, timeframe) -> float | None:
     try:
         import pandas as pd
 
-        now_ts = pd.Timestamp(
-            _clean_text(now, 128) if isinstance(now, str) else now)
-        bar_ts = pd.Timestamp(
-            _clean_text(last_bar_ts, 128)
-            if isinstance(last_bar_ts, str) else last_bar_ts)
+        def _stamp(value):
+            if isinstance(value, str):
+                return pd.Timestamp(value.strip())
+            if isinstance(value, datetime.datetime):
+                # Stored fields + ONE utcoffset call (journal8a):
+                # a flipping tzinfo / lying subclass property
+                # must not move the measurement between reads.
+                tz = datetime.datetime.tzinfo.__get__(value)
+                plain = datetime.datetime(
+                    datetime.datetime.year.__get__(value),
+                    datetime.datetime.month.__get__(value),
+                    datetime.datetime.day.__get__(value),
+                    datetime.datetime.hour.__get__(value),
+                    datetime.datetime.minute.__get__(value),
+                    datetime.datetime.second.__get__(value),
+                    datetime.datetime.microsecond.__get__(value))
+                if tz is None:
+                    return pd.Timestamp(plain)
+                offset = tz.utcoffset(plain)
+                if offset is None:
+                    return pd.Timestamp(plain)
+                if not isinstance(offset, datetime.timedelta) \
+                        or abs(offset) >= datetime.timedelta(days=1):
+                    return None
+                return pd.Timestamp(
+                    plain - offset).tz_localize("UTC")
+            return pd.Timestamp(value)
+
+        now_ts = _stamp(now)
+        bar_ts = _stamp(last_bar_ts)
+        if now_ts is None or bar_ts is None:
+            return None
         # NaT arithmetic yields NaN and max(0.0, nan) read as
         # 0.0 — an unmeasured feed rendered "just now".
         if pd.isna(now_ts) or pd.isna(bar_ts):
@@ -198,8 +324,18 @@ def _clean_facts(ctx, frame=None) -> dict:
             value is None
             or isinstance(value, (bool, int, float, str)))}
     facts: dict = {}
+    seen_skeletons: set = set()
     for key in heapq.nsmallest(64, candidates):
+        skeleton = _skeleton(key)
+        if skeleton in seen_skeletons:
+            continue  # leet/respelled twin of an earlier fact
+        seen_skeletons.add(skeleton)
         value = candidates[key]
+        if _is_secret_key(key):
+            facts[key] = "[redacted]"
+            if len(facts) >= 32:
+                break
+            continue
         if isinstance(value, bool):
             facts[key] = value
         elif isinstance(value, int):
@@ -211,7 +347,10 @@ def _clean_facts(ctx, frame=None) -> dict:
             plain = float.__float__(value)
             facts[key] = plain if math.isfinite(plain) else None
         elif isinstance(value, str):
-            facts[key] = _clean_text(value, 512)
+            cleaned = _clean_text(value, 512)
+            facts[key] = ("[redacted]"
+                          if _SECRET_VALUE_RE.search(cleaned)
+                          else cleaned)
         elif value is None:
             facts[key] = None
         if isinstance(value, int) and not isinstance(value, bool) \
@@ -268,7 +407,10 @@ def trigger_decision_block(*, route: str, source: str,
     itself never orders.
     """
     def _text(value):
-        if not isinstance(value, str):
+        if not isinstance(value, str) or _has_confusable(value) \
+                or _ENCODED_RE.search(value):
+            # A homoglyph route/source displays as the live
+            # identity it is not (journal8a).
             return None
         return _clean_text(value, 256)
 

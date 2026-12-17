@@ -100,12 +100,61 @@ _CONFUSABLES = str.maketrans({
 })
 
 
+_CONFUSABLES.update(str.maketrans({
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+    "\u1d05": "d", "\u1d07": "e", "\ua730": "f",
+    "\u0262": "g", "\u029c": "h", "\u026a": "i",
+    "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+    "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o",
+    "\u1d18": "p", "\u0280": "r", "\ua731": "s",
+    "\u1d1b": "t", "\u1d1c": "u", "\u1d20": "v",
+    "\u1d21": "w", "\u028f": "y", "\u1d22": "z",
+    "\u017f": "s", "\u0131": "i", "\u0251": "a"}))
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a",
+                       "5": "s", "7": "t", "8": "b",
+                       "@": "a", "$": "s"})
+
+
+def _decode_encoded(text: str) -> str:
+    """Percent / HTML-numeric / literal \\uXXXX spellings are
+    the word they encode (journal8c): "%63lose" is a close,
+    "a%31" is alert a1.  Bounded, decode-only."""
+    for _ in range(3):
+        decoded = re.sub(
+            r"%([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), text)
+        decoded = re.sub(
+            r"&#x([0-9A-Fa-f]{1,6});",
+            lambda m: chr(int(m.group(1), 16))
+            if int(m.group(1), 16) <= 0x10FFFF else " ",
+            decoded)
+        decoded = re.sub(
+            r"&#([0-9]{1,7});",
+            lambda m: chr(int(m.group(1)))
+            if int(m.group(1)) <= 0x10FFFF else " ", decoded)
+        decoded = re.sub(
+            r"\\u([0-9A-Fa-f]{4})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = re.sub(
+            r"\\x([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        if decoded == text:
+            break
+        text = decoded
+    return text
+
+
 def _canonical_text(value: str) -> str:
-    """NFKC + invisible/confusable folding + whitespace
-    collapse: ' pb\u200b', fullwidth spelling and 'pb' are
-    one label; composed/decomposed accents are one identity."""
-    text = unicodedata.normalize("NFKC", value)
-    text = text.translate(_INVISIBLE).translate(_CONFUSABLES)
+    """Encoded/invisible/combining/confusable folding +
+    whitespace collapse: ' pb\u200b', fullwidth, small-caps,
+    accented and percent-encoded spellings are one label
+    (journal8c)."""
+    text = unicodedata.normalize(
+        "NFKD", _decode_encoded(str.__str__(value)))
+    text = "".join(
+        ch for ch in text
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
+    text = text.translate(_CONFUSABLES)
     return " ".join(text.split())
 
 
@@ -202,7 +251,7 @@ def _check_str_keys(value, _seen=None) -> None:
     if isinstance(value, dict):
         _seen.add(id(value))
         for key, sub in value.items():
-            if not isinstance(key, str):
+            if type(key) is not str:
                 raise TypeError(
                     "journal record keys must be str, got "
                     f"{type(key).__name__}")
@@ -235,10 +284,46 @@ def _plain(value) -> dict:
         return {}
 
 
+_KNOWN_FIELDS = frozenset({
+    "type", "ts", "ch", "alert_id", "r_net", "pnl_money",
+    "seq", "playbook", "phase", "mode", "source", "reason",
+    "hold_bars", "ticket", "instrument", "symbol", "features",
+    "score", "direction", "entry", "stop", "exit", "volume",
+    "risk_money", "kind", "outcome"})
+
+
+def _stored_items(records):
+    """Stored entries of a list/tuple, never its iteration: a
+    lying list subclass whose __iter__ yields extra closes
+    minted trades its storage never held (journal8c).
+    Generators still stream."""
+    if isinstance(records, list):
+        return list.__getitem__(records, slice(1000000))
+    if isinstance(records, tuple):
+        return tuple.__getitem__(records, slice(1000000))
+    return records
+
+
+def _consistent_r_pnl(r_value, pnl_value):
+    """(r, pnl) with a material sign contradiction read
+    unknown: friction can flip a near-breakeven net R
+    against gross money, but a beyond-1R net close that
+    lost money (or the reverse) is jointly impossible
+    evidence — neither number may label, win-rate or train
+    as fact (journal8c)."""
+    r_net = r_or_none(r_value)
+    pnl = pnl_or_none(pnl_value)
+    if r_net is not None and pnl is not None \
+            and abs(r_net) > 1.0 and pnl != 0.0 \
+            and (r_net > 0) != (pnl > 0):
+        return None, None
+    return r_net, pnl
+
+
 def _canon_key(key) -> str:
-    if type(key) is not str:
+    if not isinstance(key, str):
         return ""
-    return _canon_key_str(key)
+    return _canon_key_str(str.__str__(key))
 
 
 @functools.lru_cache(maxsize=1024)
@@ -247,10 +332,21 @@ def _canon_key_str(key: str) -> str:
     # a multi-GB replay/append stream; the fold is pure.
     # Fast path: an already-canonical ASCII key (the journal's
     # own spelling) needs no normalization pass.
-    if key.isascii() and key == key.lower() \
-            and key == key.strip():
+    if key in _KNOWN_FIELDS:
         return key
-    return _canonical_text(key).casefold()
+    if key.isascii() and key == key.lower() \
+            and key == key.strip() \
+            and all(ch.isalpha() or ch == "_" for ch in key):
+        return key
+    text = _canonical_text(key).casefold()
+    if text not in _KNOWN_FIELDS:
+        # Leet is vocabulary-only (journal8c): "typ3"/
+        # "r_n3t" name load-bearing fields beside the exact
+        # spelling; unknown keys keep their spelling.
+        leet = text.translate(_LEET)
+        if leet in _KNOWN_FIELDS:
+            return leet
+    return text
 
 
 def _first_ambiguous(rec: dict, names) -> str | None:
@@ -295,7 +391,12 @@ def _type_word(rec: dict) -> str | None:
         return None
     if value in ("open", "close", "skip", "note"):
         return value
-    return _canonical_text(value).casefold() or None
+    word = _canonical_text(value).casefold()
+    if word not in ("open", "close", "skip", "note"):
+        leet = word.translate(_LEET)
+        if leet in ("open", "close", "skip", "note"):
+            return leet
+    return word or None
 
 
 class TradeBookFold:
@@ -511,6 +612,8 @@ def _join_open_close(o: dict, r: dict) -> dict:
     reporting — reporting imports this module, so the reverse
     import would be a cycle.  Reporting re-exports it."""
     o, r = _plain(o), _plain(r)
+    _r_net, _pnl = _consistent_r_pnl(
+        _field(r, "r_net")[0], _field(r, "pnl_money")[0])
     ticket = _ticket_or_none(r.get("ticket"))
     if ticket is None:
         ticket = _ticket_or_none(o.get("ticket"))
@@ -528,12 +631,13 @@ def _join_open_close(o: dict, r: dict) -> dict:
         "risk_money": _to_float(o.get("risk_money")),
         "exit": _to_float(r.get("exit")),
         "reason": _label(r.get("reason"), "?"),
-        "pnl_money": pnl_or_none(_field(r, "pnl_money")[0]),
+        "pnl_money": _pnl,
         # Unknown R stays None (r_or_none), never a fabricated
         # 0.0 breakeven: missing/NaN/inf/bool/string r_net is
         # absent data, and aggregates exclude + count it.
-        "r_net": r_or_none(_field(r, "r_net")[0]),
-        "hold_bars": _to_int(r.get("hold_bars")),
+        "r_net": _r_net,
+        "hold_bars": min(10 ** 9, max(0, _to_int(
+            r.get("hold_bars")))),
         "opened_ts": o.get("ts"),
         "closed_ts": r.get("ts"),
     }
@@ -1212,7 +1316,14 @@ class TradeJournal:
         record never survives."""
         into["record_count"] += 1
         into["last_record"] = rec
-        rtype = rec.get("type")
+        # Respelled type/kind/playbook/ts are the same record
+        # the fold grades (journal8c): an "Open" the fold
+        # joined was invisible as last_open, an "Evaluation"
+        # never displaced anything.
+        rtype = _type_word(_plain(rec))
+        _kind_raw = _field(_plain(rec), "kind")[0]
+        _kind_word = (_canonical_text(_kind_raw).casefold()
+                      if type(_kind_raw) is str else None)
         # The trade book folds through the ONE identity seam
         # (bounded duplicate window = the index memory bound;
         # joined closes capped to the recent window —
@@ -1231,17 +1342,18 @@ class TradeJournal:
             # stamped one.  Parsed order decides; an
             # unparseable ts sorts as absent, never as newest.
             cur = into["last_open"]
-            ts = _parse_ts(rec.get("ts"))
+            ts = _parse_ts(_field(_plain(rec), "ts")[0])
             if ts is not None and _is_far_future(ts):
                 ts = None  # future open is not the last open
-            cur_ts = _parse_ts(cur.get("ts")) \
+            cur_ts = _parse_ts(
+                _field(_plain(cur), "ts")[0]) \
                 if cur is not None else None
             if cur is None or (ts is not None and (
                     cur_ts is None or ts >= cur_ts)):
                 into["last_open"] = rec
-        elif rtype == "evaluation" and rec.get("kind") in (
-                None, "playbook_eval"):
-            name = rec.get("playbook")
+        elif rtype == "evaluation" and _kind_word in (
+                None, "", "playbook_eval"):
+            name = _field(_plain(rec), "playbook")[0]
             name = _canonical_text(name) if type(name) is str else ""
             if name:
                 # Latest by real time, not file position: a
@@ -1249,7 +1361,7 @@ class TradeJournal:
                 # stale evidence, not the latest (journal5c).
                 # Canonical key pools respelled playbooks.
                 cur = into["latest_eval"].get(name)
-                ts = _parse_ts(rec.get("ts"))
+                ts = _parse_ts(_field(_plain(rec), "ts")[0])
                 if ts is not None and _is_far_future(ts):
                     # A future-dated evaluation is not the
                     # latest evidence (journal7c); it must not
@@ -1262,7 +1374,8 @@ class TradeJournal:
                             except Exception:  # noqa: BLE001, S110
                                 pass
                     return
-                cur_ts = _parse_ts(cur.get("ts")) \
+                cur_ts = _parse_ts(
+                    _field(_plain(cur), "ts")[0]) \
                     if cur is not None else None
                 if cur is None or (ts is None and cur_ts is None) \
                         or (ts is not None and (
@@ -1566,7 +1679,7 @@ class PerformanceBook:
         self.rows: list[dict] = []
         self.skips: list[dict] = []
         seen_skip_objects: set = set()
-        for raw in records:
+        for raw in _stored_items(records):
             if not isinstance(raw, dict):
                 continue
             r = _plain(raw)
@@ -1583,6 +1696,9 @@ class PerformanceBook:
             o = fold.add(raw)
             if o is None:
                 continue
+            _r_net, _pnl = _consistent_r_pnl(
+                _field(r, "r_net")[0],
+                _field(r, "pnl_money")[0])
             self.rows.append({
                 "alert_id": _scalar_id(_field(r, "alert_id")[0]),
                 # Labels are words or honestly unknown: a
@@ -1597,10 +1713,11 @@ class PerformanceBook:
                               and o.get("direction") in (1, -1)
                               else 0),
                 "score": _to_float(o.get("score")),
-                "r_net": r_or_none(_field(r, "r_net")[0]),
-                "pnl_money": pnl_or_none(_field(r, "pnl_money")[0]),
+                "r_net": _r_net,
+                "pnl_money": _pnl,
                 "reason": _label(r.get("reason"), ""),
-                "hold_bars": _to_int(r.get("hold_bars")),
+                "hold_bars": min(10 ** 9, max(0, _to_int(
+                    r.get("hold_bars")))),
             })
         self.duplicate_opens = fold.duplicate_opens
         self.duplicate_closes = fold.duplicate_closes
@@ -1629,6 +1746,47 @@ class PerformanceBook:
             "time_inverted_closes": self.time_inverted_closes,
             "ambiguous_records": self.ambiguous_records,
         }
+
+
+_SECRET_WORDS = (
+    "token", "secret", "password", "passwd", "pwd", "apikey",
+    "privatekey", "credential", "authorization", "bearer",
+    "sessionkey", "accesskey", "authkey", "cookie")
+_SECRET_TEXT_RE = re.compile(
+    r"(?i)\b(?:t[0o]ken|s3cret|p[a4]ssw[o0]rd|passwd|pwd|"
+    r"api[_\- ]?k3y|api[_\- ]?key|authorization|bearer|"
+    r"credential)\s*(?:[:=]|%3d)\s*\S+"
+    r"|\b(?:t[0o]ken|s3cret|p[a4]ssw[o0]rd|passwd|pwd|"
+    r"api[_\- ]?key|authorization|bearer)\s+\S+"
+    r"|\b(?:sk|pk)-[A-Za-z0-9_-]{6,}"
+    r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
+    r"|\bxox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+    r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
+    r"[A-Za-z0-9_-]{4,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
+
+
+def _secret_key_name(key) -> bool:
+    """A secret-named key in any respelling (journal8c):
+    leet/encoded/combining "t0ken"/"tok%65n"/"api\u0301key"
+    and bare "auth" are secret names, never features."""
+    if type(key) is not str:
+        return True
+    compact = "".join(
+        ch for ch in _canonical_text(key).casefold()
+        .translate(_LEET) if ch.isalnum())
+    if compact in ("auth", "session", "private", "cookie"):
+        return True
+    if _SECRET_TEXT_RE.search(key):
+        return True
+    return any(word in compact for word in _SECRET_WORDS)
+
+
+def _redact_secret_text(text: str) -> str:
+    """Secret shapes in free text (journal8c): leet/encoded
+    keyword forms and bare token/JWT shapes redact whole."""
+    return _SECRET_TEXT_RE.sub("<redacted>", text)
 
 
 # -------------------------------------------------------- retraining data
@@ -1660,23 +1818,12 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
         raise ValueError(
             f"training export path {path} is under a symlink/"
             "hardlink or not a regular file")
-    _secret_key = re.compile(
-        r"token|secret|password|passwd|pwd|api[_-]?key|"
-        r"private[_-]?key|credential|authorization|bearer|"
-        r"session[_-]?key|access[_-]?key", re.IGNORECASE)
-    # "Bearer <value>" and "token <value>" space forms carry
-    # the secret just as surely as "token=<value>" (journal7c).
-    _secret_text = re.compile(
-        r"(?i)\b(token|secret|password|passwd|pwd|api[_-]?key|"
-        r"authorization|bearer)\s*[:=]?\s+\S+"
-        r"|\b(token|secret|password|passwd|pwd|api[_-]?key|"
-        r"authorization|bearer)\s*[:=]\s*\S+")
     _gold = {"XAUUSD", "XAUUSDM", "GOLD", "GC=F", "XAU"}
     _now = datetime.now(timezone.utc)
     fold = TradeBookFold()
     lines = []
     seen_rows: set = set()
-    for r in list(records):
+    for r in _stored_items(records):
         if not isinstance(r, dict):
             continue
         # Stored entries only: a lying dict's get must not
@@ -1708,11 +1855,16 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
                 _bad_row = True
             if _ts is not None and (
                     (_ts - _now).total_seconds() > 86400
-                    or _ts.year < 1980):
+                    # Ancient rows predate this journal by
+                    # decades: corrupt stamps, never training
+                    # history (journal8c).
+                    or _ts.year < 2000):
                 _bad_row = True
         if _bad_row:
             continue
-        r_net = r_or_none(_field(r, "r_net")[0])
+        r_net, _pnl = _consistent_r_pnl(
+            _field(r, "r_net")[0],
+            _field(r, "pnl_money")[0])
         if r_net is None or (r_net != 0.0 and abs(r_net) < 1e-12):
             # Unknown outcome: no label exists.  Exporting it
             # as label 0 / r 0.0 fabricates a losing example
@@ -1737,12 +1889,10 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
                     continue
                 if not key or key in features:
                     continue
-                if _secret_key.search(key):
+                if _secret_key_name(key):
                     continue  # secret features never export
                 if type(v) is str:
-                    features[key] = _secret_text.sub(
-                        lambda m: (m.group(1) or m.group(2)
-                                   or "secret") + "=<redacted>",
+                    features[key] = _redact_secret_text(
                         _canonical_text(v))[:256]
                 elif type(v) is bool or v is None:
                     features[key] = v
@@ -1768,7 +1918,7 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
             "features": features,
             "label": 1 if r_net > 0 else 0,
             "r_net": r_net,
-            "pnl_money": pnl_or_none(_field(r, "pnl_money")[0]),
+            "pnl_money": _pnl,
         }), allow_nan=False, sort_keys=True, default=str)
         if row_key in seen_rows:
             continue
@@ -1777,7 +1927,7 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
             "alert_id": aid, "features": features,
             "label": 1 if r_net > 0 else 0,
             "r_net": r_net,
-            "pnl_money": pnl_or_none(_field(r, "pnl_money")[0]),
+            "pnl_money": _pnl,
         }), allow_nan=False, default=str))
     if not lines:
         # Empty export is not success and must not truncate a

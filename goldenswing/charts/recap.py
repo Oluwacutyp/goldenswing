@@ -24,6 +24,7 @@ same stats dict renders byte-identical output.
 from __future__ import annotations
 
 import io
+import re
 
 from ._mpl import plt as _mpl
 from .tiles import BG as _BG
@@ -69,6 +70,24 @@ def _sanitize_recap_stats(stats):
                 dup = True
             plain[name] = value
     respelled = _respelled_keys(plain, _RECAP_KEYS)
+    # Leet-dressed halt keys (jrnl8b: "h4lted"=True /
+    # "need5_review" beside halted=False wore green).
+    _leet = str.maketrans({"0": "o", "1": "l", "3": "e",
+                           "4": "a", "5": "s", "7": "t",
+                           "@": "a", "$": "s"})
+
+    def _squash(text):
+        from ..live.preflight import _canon
+        return re.sub(r"[^a-z0-9]", "",
+                      _canon(text).translate(_leet)
+                      .replace("l", "1").replace("i", "1"))
+
+    _known_sq = {_squash(k) for k in _RECAP_KEYS}
+    if any(isinstance(k, str) and str.__str__(k)
+           not in _RECAP_KEYS
+           and _squash(str.__str__(k)) in _known_sq
+           for k in plain):
+        respelled = list(respelled) + ["leet-respelled"]
     contra = [k for k in _contradiction_fields(plain)
               if k != "halted"]
     clean = dict(plain)
@@ -79,7 +98,9 @@ def _sanitize_recap_stats(stats):
         is not True and plain.get("halted") is not False
     needs = plain.get("needs_review")
     needs_flag = needs is not None and needs is not False \
-        and needs != 0
+        and not (type(needs) in (int, float) and needs == 0) \
+        and not (isinstance(needs, str)
+                 and not str.__str__(needs).strip())
     dd = plain.get("drawdown_pct")
     limit = plain.get("drawdown_limit")
     dd_over = type(dd) in (int, float) \
@@ -97,6 +118,30 @@ def _sanitize_recap_stats(stats):
     _nums_bad = any(
         v is not None and not _exact(v)
         for v in (_trades, _wins, _losses, _pnl, _rnet, _wr))
+    _equity, _balance = plain.get("equity"), plain.get("balance")
+    _open_pos = plain.get("open_positions")
+    _money_bad = bool(
+        any(v is not None and not _exact(v)
+            for v in (_equity, _balance, dd, limit, _open_pos))
+        or (_exact(_equity) and _equity < 0)
+        or (_exact(_balance) and _balance < 0)
+        or (_exact(dd) and not 0 <= dd <= 1)
+        or (_exact(limit) and not 0 < limit <= 0.5)
+        or (_exact(_open_pos) and (
+            _open_pos < 0 or _open_pos > 1_000_000
+            or int(_open_pos) != _open_pos))
+        # Fully decided book: all wins cannot lose money,
+        # all losses cannot make it (jrnl8b).
+        or (_exact(_trades) and _exact(_wins)
+            and _exact(_losses) and _trades > 0
+            and _wins + _losses == _trades
+            and ((_wins == 0 and _exact(_pnl) and _pnl >= 0.005)
+                 or (_losses == 0 and _exact(_pnl)
+                     and _pnl <= -0.005)
+                 or (_wins == 0 and _exact(_rnet)
+                     and _rnet >= 0.005)
+                 or (_losses == 0 and _exact(_rnet)
+                     and _rnet <= -0.005))))
     _joint_bad = bool(
         (_exact(_trades) and _exact(_wins)
          and (_wins > _trades or _wins < 0))
@@ -113,12 +158,51 @@ def _sanitize_recap_stats(stats):
     if plain.get("halted") is not True and (
             dup or respelled or contra or junk_halt
             or needs_flag or dd_over or reason_text
-            or _nums_bad or _joint_bad):
+            or _nums_bad or _joint_bad or _money_bad):
         clean["halted"] = True
         clean["halt_reason"] = (
             "halt state unproven — recap stats contradict "
             "themselves")
+    if isinstance(clean.get("halt_reason"), str):
+        # Secret spellings never ride the badge (jrnl8b).
+        _words = str.__str__(clean["halt_reason"]).split(" ")
+        _secret = {_squash(v) for v in (
+            "token", "secret", "password", "passwd",
+            "apikey", "authorization", "bearer",
+            "credential", "credentials", "privatekey")}
+        _out, _i = [], 0
+        while _i < len(_words):
+            _sq = _squash(_words[_i].rstrip(":="))
+            if _sq in _secret:
+                _out.append(_words[_i])
+                _j = _i + 1
+                if _sq == _squash("authorization") \
+                        and _j < len(_words) \
+                        and _squash(_words[_j]) in (
+                            "bas1c", "bearer", "d1gest"):
+                    _out.append(_words[_j]); _j += 1
+                if _j < len(_words) and _words[_j]:
+                    _out.append("<redacted>"); _j += 1
+                _i = _j
+            else:
+                _out.append(_words[_i]); _i += 1
+        clean["halt_reason"] = " ".join(_out)
     model = build_bento_model(clean, kind="recap")
+    # Boundary dressing (jrnl8b): sub-cent PnL is 0.00 with
+    # no sign; win rate never rounds across 0/100.
+    if _exact(_pnl) and abs(_pnl) < 0.005 \
+            and model.get("pnl_text") in ("-0.00", "+0.00"):
+        model["pnl_text"] = "0.00"
+    if _exact(_trades) and _exact(_wins) and _trades > 0 \
+            and isinstance(model.get("win_rate_text"), str):
+        _rate = 100.0 * _wins / _trades
+        _text = f"{_rate:.0f}%"
+        for _places in (1, 2, 3, 4):
+            if _text not in ("0%", "100%") \
+                    or _rate in (0.0, 100.0):
+                break
+            _text = f"{_rate:.{_places}f}%"
+        model["win_rate_text"] = _text
     # Corrupt-present balance: the model omits the sub-line;
     # name it unknown instead (honest absent stays absent).
     balance = plain.get("balance")

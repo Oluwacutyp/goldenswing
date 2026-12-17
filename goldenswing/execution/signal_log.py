@@ -69,7 +69,11 @@ def _exact_num(value):
             value, (int, float)):
         return None
     try:
-        number = float(value)
+        # Stored value only: a lying __float__ never dresses
+        # the journaled score (jrnl8b).
+        number = float.__float__(value) \
+            if isinstance(value, float) \
+            else float(int.__int__(value))
     except OverflowError:
         return None
     return number if math.isfinite(number) else None
@@ -80,17 +84,79 @@ _SECRET_SPACE_RE = re.compile(
     r"token|secret|password|passwd)\s+\S+")
 
 
+_LEET = str.maketrans({"0": "o", "1": "l", "3": "e", "4": "a",
+                       "5": "s", "7": "t", "@": "a", "$": "s"})
+_SECRET_WORDS = frozenset({
+    "token", "secret", "password", "passwd", "apikey",
+    "accesstoken", "bottoken", "bearer",
+    "credent1a1", "credent1a1s", "pr1vatekey",
+    "author1zat1on"})
+_SECRET_KEY_WORDS = ("token", "secret", "password", "passwd",
+                     "ap1key", "pr1vatekey", "credent1a1",
+                     "author1zat1on")
+
+
+def _leet_squash(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "",
+                  _canon(text).translate(_LEET)
+                  .replace("l", "1").replace("i", "1"))
+
+
 def _redact_text(text: str) -> str:
-    return _SECRET_SPACE_RE.sub(r"\1=<redacted>", _redact(text))
+    """Secrets in any dress (jrnl8b): space form, leet /
+    homoglyph keyword ("p4ssword X", "tоken X"), and
+    "Authorization Basic X" all rode the journal verbatim."""
+    text = _SECRET_SPACE_RE.sub(r"\1=<redacted>", _redact(text))
+    words = text.split(" ")
+    out, i = [], 0
+    while i < len(words):
+        word = words[i]
+        squash = _leet_squash(word.rstrip(":="))
+        pair = squash + _leet_squash(words[i + 1]) \
+            if i + 1 < len(words) else ""
+        if squash in _SECRET_WORDS or pair in _SECRET_WORDS:
+            step = 2 if pair in _SECRET_WORDS \
+                and squash not in _SECRET_WORDS else 1
+            out.extend(words[i:i + step])
+            j = i + step
+            # "Authorization Basic X": the scheme word is
+            # not the secret; the value after it is.
+            if squash == "author1zat1on" and j < len(words) \
+                    and _leet_squash(words[j]) in (
+                        "bas1c", "bearer", "d1gest"):
+                out.append(words[j])
+                j += 1
+            if j < len(words) and words[j]:
+                out.append("<redacted>")
+                j += 1
+            i = j
+        else:
+            out.append(word)
+            i += 1
+    return " ".join(out)
+
+
+def _secret_key(key) -> bool:
+    if not isinstance(key, str):
+        return False
+    squash = _leet_squash(str.__str__(key))
+    return any(word in squash for word in _SECRET_KEY_WORDS)
 
 
 def _canon_id(value) -> str:
+    # Homoglyph/case/space/numeric respellings are one
+    # identity (jrnl8b: homoglyph id double-counted).
+    if isinstance(value, float) and math.isfinite(value) \
+            and float.__float__(value).is_integer():
+        return str(int(float.__float__(value)))
     text = unicodedata.normalize(
         "NFKC", str.__str__(value) if isinstance(value, str)
         else str(value))
-    text = "".join(ch for ch in text
-                   if ch not in "\u200b\u200c\u200d\ufeff\u00ad")
-    return " ".join(text.split()).casefold()
+    match = re.fullmatch(r"\+?(\d{1,19})(?:\.0+)?",
+                         text.strip())
+    if match:
+        return str(int(match.group(1)))
+    return "".join(_canon(text).split())
 
 
 def _plain(value, depth=0):
@@ -100,8 +166,11 @@ def _plain(value, depth=0):
     if isinstance(value, dict):
         if depth > 5:
             return {}
+        # A secret-named key's VALUE is the secret, however
+        # innocuous it reads alone (jrnl8b).
         return {(str.__str__(k) if isinstance(k, str) else k):
-                _plain(v, depth + 1)
+                ("<redacted>" if _secret_key(k)
+                 and v is not None else _plain(v, depth + 1))
                 for k, v in dict.items(value)}
     if isinstance(value, (list, tuple)):
         return [_plain(v, depth + 1)
@@ -193,9 +262,11 @@ def log_signal(journal, *, signal_id: str, playbook: str,
                 str(floor_verdict.get("line") or ""))
         if reason_code is None and floor_verdict:
             reason_code = floor_verdict.get("reason_code")
-        clean_direction = (direction if isinstance(direction, int)
-                           and not isinstance(direction, bool)
-                           and direction in (1, -1) else 0)
+        clean_direction = (
+            int.__int__(direction)
+            if isinstance(direction, int)
+            and not isinstance(direction, bool)
+            and int.__int__(direction) in (1, -1) else 0)
         clean_score = _exact_num(score)
         record = {
             "type": "signal",
@@ -206,9 +277,14 @@ def log_signal(journal, *, signal_id: str, playbook: str,
             "decision": decision,
             "reason": reason or "",
             "confluence": _exact_num(confluence),
-            "bar_ts": str(bar_ts) if isinstance(
-                bar_ts, (str, int, float))
-                and not isinstance(bar_ts, bool) else None,
+            "bar_ts": (str.__str__(bar_ts)
+                       if isinstance(bar_ts, str) else
+                       str(int.__int__(bar_ts))
+                       if isinstance(bar_ts, int) else
+                       str(float.__float__(bar_ts))
+                       if isinstance(bar_ts, float) else None)
+                      if isinstance(bar_ts, (str, int, float))
+                      and not isinstance(bar_ts, bool) else None,
             "entry": _exact_num(entry),
             "stop": _exact_num(stop),
             "targets": [n for n in (
@@ -252,15 +328,19 @@ def log_signal(journal, *, signal_id: str, playbook: str,
         provider = getattr(journal, "shared_evidence_provider", None)
         if decision != "management" and callable(provider):
             try:
-                record["shared_evidence"] = provider(
+                # Provider output is untrusted journal data:
+                # snapshot + redact like every other block.
+                record["shared_evidence"] = _plain(provider(
                     direction=clean_direction,
                     playbook=_label(playbook),
-                    entry=_exact_num(entry), bar_ts=bar_ts, context=context or {})
+                    entry=_exact_num(entry), bar_ts=bar_ts,
+                    context=_plain(context or {})))
             except Exception as exc:  # observational failure never blocks a signal
                 record["shared_evidence"] = {
                     "status": "unavailable",
                     "reason_code": "shared_evidence.provider_error",
-                    "error": f"{type(exc).__name__}: {exc}",
+                    "error": _redact_text(
+                        f"{type(exc).__name__}: {exc}")[:300],
                     "execution_gate": False,
                 }
         return journal.append(record)
@@ -282,7 +362,8 @@ def signal_records(records: list[dict]) -> list[dict]:
         if rtype == "signal":
             out.append(plain)
         elif isinstance(rtype, str) \
-                and _canon(rtype).strip() == "signal":
+                and _leet_squash(rtype) == _leet_squash(
+                    "signal"):
             # Respelled type hid a gated record entirely;
             # named unknown, never dropped (jrnl7b).
             out.append({"type": "signal", "playbook": "?",
@@ -304,7 +385,18 @@ def summarize_signals(records: list[dict]) -> dict:
     for r in signal_records(records):
         if _respelled_keys(r, ("type", "playbook", "decision",
                                "signal_id", "reason", "bar_ts",
-                               "reason_code", "floor_verdict")):
+                               "reason_code", "floor_verdict")) \
+                or any(isinstance(k, str)
+                       and str.__str__(k) not in (
+                           "type", "playbook", "decision",
+                           "signal_id", "reason", "bar_ts",
+                           "reason_code", "floor_verdict")
+                       and _leet_squash(str.__str__(k)) in {
+                           _leet_squash(v) for v in (
+                               "type", "playbook", "decision",
+                               "signal_id", "reason", "bar_ts",
+                               "reason_code", "floor_verdict")}
+                       for k in r):
             slot = by_playbook.setdefault("?", {})
             slot["?"] = slot.get("?", 0) + 1
             slot["total"] = slot.get("total", 0) + 1
@@ -316,12 +408,37 @@ def summarize_signals(records: list[dict]) -> dict:
         # "?" — counted, never dressed as a real decision.
         dec = dec if dec in DECISIONS else "?"
         sid = r.get("signal_id")
-        if isinstance(sid, (str, int)) \
+        # One instant, any stamp spelling (Z vs +00:00).
+        raw_ts = r.get("bar_ts")
+        ts_key = str(raw_ts or "")
+        if isinstance(raw_ts, str):
+            try:
+                from datetime import datetime, timezone
+                parsed = datetime.fromisoformat(
+                    raw_ts.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(
+                        tzinfo=timezone.utc)
+                ts_key = parsed.astimezone(
+                    timezone.utc).isoformat()
+            except ValueError:
+                pass
+        if isinstance(sid, (str, int, float)) \
                 and not isinstance(sid, bool) and str(sid):
             key = (_canon_id(sid), _canon_id(pb), dec,
                    r.get("reason") if isinstance(
                        r.get("reason"), str) else "",
-                   str(r.get("bar_ts") or ""))
+                   ts_key)
+        else:
+            # Identityless exact re-emit (alias or copy) is
+            # one signal, not a minted second sample.
+            try:
+                key = ("idless", repr(sorted(
+                    (str(k), repr(v))
+                    for k, v in r.items())))
+            except Exception:  # noqa: BLE001
+                key = None
+        if key is not None:
             if key in seen:
                 continue  # exact re-emit is one signal
             seen.add(key)

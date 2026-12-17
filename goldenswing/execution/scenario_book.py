@@ -203,16 +203,16 @@ class ScenarioBookStore:
                 f"(got {type(state).__name__})")
         if type(state.get("kind")) is not str \
                 or state.get("kind") != STATE_KIND:
+            # Never echo the stated kind/version: a forged
+            # state file's fields are untrusted content and
+            # may be secret-shaped (journal8c).
             raise ScenarioBookStateError(
-                f"book state kind is {state.get('kind')!r}, "
-                f"expected {STATE_KIND!r}")
+                f"book state kind is not {STATE_KIND!r}")
         # True == 1 and 1.0 == 1: exact int only (journal7c).
         if type(state.get("version")) is not int \
                 or state.get("version") != STATE_VERSION:
             raise ScenarioBookStateError(
-                f"book state version is "
-                f"{state.get('version')!r}, expected "
-                f"{STATE_VERSION}")
+                f"book state version is not {STATE_VERSION}")
         missing = [k for k in STATE_KEYS if k not in state]
         if missing:
             raise ScenarioBookStateError(
@@ -286,9 +286,6 @@ def targets_as_prices(targets) -> list[float]:
         # not a rung and mints nothing.
         stored = {k: v for k, v in list(dict.items(targets))[:64]
                   if type(k) is str}
-        # A rung gap (tp2/tp3 declared, tp1 absent) let the
-        # far rung pose as TP1 (judge8c): the ladder's first
-        # rung is TP1 or there is no ladder.
         _rungs = ("tp1", "tp2", "tp3")
         _present = [r for r in _rungs
                     if stored.get(r) is not None]
@@ -557,7 +554,11 @@ def _identity_key(value) -> str:
     if not isinstance(value, str):
         return ""
     text = unicodedata.normalize(
-        "NFKC", str.__str__(value)).strip().lower()
+        "NFKD", _decode_encoded(str.__str__(value)))
+    text = "".join(
+        ch for ch in text
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
+    text = text.translate(_CONFUSABLES).strip().lower()
     return "".join(c for c in text if c.isalnum())
 
 
@@ -574,24 +575,77 @@ def _prob_or_none(value):
         and 0.0 <= number <= 1.0 else None
 
 
+_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u043a": "k",
+    "\u043c": "m", "\u0442": "t", "\u0432": "b",
+    "\u043d": "h", "\u1d04": "c", "\u029f": "l",
+    "\u1d0f": "o", "\u1d07": "e", "\u017f": "s",
+    "\u026a": "i"})
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a",
+                       "5": "s", "7": "t", "8": "b",
+                       "@": "a", "$": "s"})
+
+
+def _decode_encoded(text: str) -> str:
+    """Percent/HTML/literal-escape spellings are the word
+    they encode (journal8c)."""
+    for _ in range(3):
+        decoded = re.sub(
+            r"%([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), text)
+        decoded = re.sub(
+            r"&#x([0-9A-Fa-f]{1,6});",
+            lambda m: chr(int(m.group(1), 16))
+            if int(m.group(1), 16) <= 0x10FFFF else " ",
+            decoded)
+        decoded = re.sub(
+            r"&#([0-9]{1,7});",
+            lambda m: chr(int(m.group(1)))
+            if int(m.group(1)) <= 0x10FFFF else " ", decoded)
+        decoded = re.sub(
+            r"\\u([0-9A-Fa-f]{4})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        if decoded == text:
+            break
+        text = decoded
+    return text
+
+
 def _canon_word(value) -> str:
     if type(value) is not str:
         return ""
     if value.isascii() and value == value.lower() \
-            and value == value.strip():
+            and value == value.strip() and "%" not in value \
+            and "&" not in value and "\\" not in value:
         return value
-    text = unicodedata.normalize("NFKC", value)
-    text = "".join(ch for ch in text
-                   if unicodedata.category(ch) != "Cf")
+    text = unicodedata.normalize(
+        "NFKD", _decode_encoded(value))
+    text = "".join(
+        ch for ch in text
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
+    text = text.translate(_CONFUSABLES)
     return " ".join(text.split()).casefold()
+
+
+def _vocab_word(value, known) -> str:
+    """Vocabulary with leet folded only into the known set
+    (journal8c): "invalidat3d" closes, unknown words keep
+    their spelling."""
+    word = _canon_word(value)
+    if word not in known:
+        leet = word.translate(_LEET)
+        if leet in known:
+            return leet
+    return word
 
 
 def _canon_id(value) -> str:
     """Compact scenario identity: respellings (case, padding,
     zero-width, separators) are one scenario, never a twin
     competing with itself (journal7c)."""
-    if type(value) is str and value.isascii():
-        return "".join(c for c in value.lower() if c.isalnum())
     return _identity_key(value)
 
 
@@ -600,18 +654,72 @@ _SECRET_KEY = re.compile(
     r"private[_-]?key|credential|authorization|bearer",
     re.IGNORECASE)
 _SECRET_TEXT = re.compile(
-    r"(?i)\b(token|secret|password|passwd|pwd|api[_-]?key|"
-    r"authorization|bearer)\s*[:=]?\s+\S+"
-    r"|\b(token|secret|password|passwd|pwd|api[_-]?key|"
-    r"authorization|bearer)\s*[:=]\s*\S+")
+    r"(?i)\b(?:t[0o]ken|s3cret|p[a4]ssw[o0]rd|passwd|pwd|"
+    r"api[_\- ]?key|authorization|bearer|credential)"
+    r"\s*(?:[:=]|%3d)\s*\S+"
+    r"|\b(?:t[0o]ken|s3cret|password|passwd|pwd|"
+    r"api[_\- ]?key|authorization|bearer)\s+\S+"
+    r"|\b(?:sk|pk)-[A-Za-z0-9_-]{6,}"
+    r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
+    r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
+    r"[A-Za-z0-9_-]{4,}")
 
 
 def _redact_text(value, cap=512):
     if type(value) is not str:
         return ""
-    return _SECRET_TEXT.sub(
-        lambda m: (m.group(1) or m.group(2) or "secret")
-        + "=<redacted>", value[:cap])
+    return _SECRET_TEXT.sub("<redacted>", value[:cap])
+
+
+def _secret_key_name(key) -> bool:
+    if type(key) is not str:
+        return True
+    compact = "".join(
+        ch for ch in _canon_word(key).translate(_LEET)
+        if ch.isalnum())
+    return compact in ("auth", "session", "private",
+                       "cookie") or any(
+        word in compact for word in (
+            "token", "secret", "password", "passwd", "pwd",
+            "apikey", "privatekey", "credential",
+            "authorization", "bearer", "sessionkey",
+            "accesskey", "authkey", "cookie"))
+
+
+def _clean_label_text(value, cap=256) -> str:
+    """A stored label: single-line, format-free, secret
+    shapes redacted (journal8c)."""
+    if type(value) is not str:
+        return ""
+    text = _redact_text(value, cap)
+    text = "".join(
+        ch if ch >= " " and ch != "\x7f"
+        and unicodedata.category(ch) != "Cf" else " "
+        for ch in text)
+    return " ".join(text.split())[:cap]
+
+
+def _clean_deep(value, depth=0):
+    """Bounded deep copy with secret keys dropped and secret
+    strings redacted at every depth (journal8c)."""
+    if depth > 4:
+        return None
+    if type(value) is str:
+        return _redact_text(value)
+    if isinstance(value, dict):
+        return {
+            k: _clean_deep(v, depth + 1)
+            for k, v in list(dict.items(value))[:64]
+            if type(k) is str and not _secret_key_name(k)}
+    if isinstance(value, (list, tuple)):
+        stored = (list.__getitem__(value, slice(64))
+                  if isinstance(value, list)
+                  else tuple.__getitem__(value, slice(64)))
+        return [_clean_deep(item, depth + 1)
+                for item in stored]
+    if type(value) in (int, float, bool) or value is None:
+        return value
+    return None
 
 
 def _clean_s1(value):
@@ -768,16 +876,99 @@ class ScenarioBook:
             # junk standing state, respelled clock roles,
             # duplicate/both-sides evidence groups and a
             # self-parent all restored as fact (judge7c).
-            if sc.get("state") in POSITION_STATES:
+            if sc.get("direction") in (1, -1) \
+                    and sc.get("family") != THESIS_FAMILY:
+                # Insane geometry restores for no live
+                # directional scenario (journal8c), not only
+                # positions: the proposal gate would refuse
+                # it, and judgment must never take it.  An
+                # armed sleeve scenario may legitimately
+                # carry no targets yet.
                 geo = sc.get("geometry") or {}
-                if scenario_geometry_reason(
-                        entry=geo.get("entry"),
-                        stop=geo.get("stop"),
-                        targets=geo.get("targets"),
-                        direction=sc.get("direction")) \
-                        is not None:
-                    gap(f"scenario {sid!r} is a position "
-                        "with insane geometry")
+                _geo_reason = scenario_geometry_reason(
+                    entry=geo.get("entry"),
+                    stop=geo.get("stop"),
+                    targets=geo.get("targets"),
+                    direction=sc.get("direction"))
+                if _geo_reason is not None and not (
+                        _geo_reason == "no target"
+                        and sc.get("state") == "armed"):
+                    gap(f"scenario {sid!r} geometry is insane")
+            # Version/history/ts jointly possible (journal8c):
+            # version 999 over a one-entry history, or a
+            # created stamp after updated / in year 9999, is
+            # forged state, never a book that ran.
+            _hist_versions = [
+                _exact_int(h.get("version"))
+                for h in sc.get("history") or []]
+            if any(v is None or v < 1 or v > version
+                   for v in _hist_versions) \
+                    or _hist_versions != sorted(
+                        _hist_versions) \
+                    or (_hist_versions
+                        and _hist_versions[-1] != version
+                        and sc.get("family")
+                        != THESIS_FAMILY):
+                gap(f"scenario {sid!r} version/history "
+                    "is impossible")
+            def _stamp_ok(value):
+                if value is None:
+                    return True
+                if type(value) in (int, float):
+                    # Bar-index / epoch caller stamps are
+                    # opaque instants the book has always
+                    # carried.
+                    return math.isfinite(float(value)) \
+                        and abs(float(value)) <= 10 ** 15
+                if type(value) is not str:
+                    return False
+                text = value.strip()
+                # Caller bar stamps ("T0") are opaque labels
+                # the book has always carried; ISO-shaped
+                # stamps must be real, bounded instants.
+                if len(text) >= 10 and text[:4].isdigit() \
+                        and text[4:5] == "-":
+                    from datetime import datetime
+                    try:
+                        parsed = datetime.fromisoformat(
+                            text.replace("Z", "+00:00"))
+                    except ValueError:
+                        return False
+                    return 2000 <= parsed.year <= 2100
+                return len(text) <= 128
+
+            if not _stamp_ok(sc.get("created_ts")) \
+                    or not _stamp_ok(sc.get("updated_ts")):
+                gap(f"scenario {sid!r} timestamps are corrupt")
+            _created = sc.get("created_ts")
+            _updated = sc.get("updated_ts")
+            if type(_created) is str and type(_updated) is str \
+                    and len(_created) >= 10 \
+                    and len(_updated) >= 10 \
+                    and _created[:4].isdigit() \
+                    and _updated[:4].isdigit() \
+                    and _created > _updated:
+                gap(f"scenario {sid!r} created after updated")
+            # Secret-bearing state never restores (journal8c):
+            # it would re-journal on every summary/save.
+            def _secret_scan(node, depth=0):
+                if depth > 6:
+                    return False
+                if isinstance(node, dict):
+                    return any(
+                        _secret_key_name(k)
+                        or _secret_scan(v, depth + 1)
+                        for k, v in dict.items(node))
+                if isinstance(node, (list, tuple)):
+                    return any(
+                        _secret_scan(v, depth + 1)
+                        for v in node)
+                return type(node) is str and bool(
+                    _SECRET_TEXT.search(node))
+
+            if _secret_scan(sc):
+                gap(f"scenario {sid!r} carries secret "
+                    "material")
             _p = _prob_or_none(standing.get("p"))
             _peak = _prob_or_none(standing.get("peak_p"))
             if _p is not None and _peak is not None \
@@ -827,9 +1018,12 @@ class ScenarioBook:
         canon_ids = [_canon_id(sid) for sid in scenarios]
         if len(set(canon_ids)) != len(canon_ids):
             gap("'scenarios' carries respelled duplicate ids")
-        alert_ids = [str(sc.get("alert_id"))
-                     for sc in scenarios.values()
-                     if sc.get("alert_id") is not None]
+        alert_ids = [
+            _canon_id(sc.get("alert_id"))
+            if type(sc.get("alert_id")) is str
+            else str(sc.get("alert_id"))
+            for sc in scenarios.values()
+            if sc.get("alert_id") is not None]
         if len(set(alert_ids)) != len(alert_ids):
             gap("two live scenarios carry the same alert_id")
         for sid, sc in scenarios.items():
@@ -878,6 +1072,12 @@ class ScenarioBook:
                     "invalidated", "expired", "filled",
                     "superseded", "rejected", "merged"):
                 gap("a closed scenario close_reason is corrupt")
+        if seq < len(scenarios) + min(len(closed),
+                                      CLOSED_CAP):
+            # Every live/closed scenario was a proposal that
+            # advanced seq (journal8c): seq 0 beside a live
+            # scenario is forged bookkeeping.
+            gap("'seq' is below the scenario count")
         relationships = state.get("relationships")
         if not isinstance(relationships, dict) \
                 or len(relationships) > 100000 or any(
@@ -999,7 +1199,9 @@ class ScenarioBook:
             _exact_int(scenario.get("version")) or 1) + 1
         scenario["updated_ts"] = ts
         entry = {"version": scenario["version"], "ts": ts,
-                 "kind": kind, "detail": detail}
+                 "kind": kind,
+                 "detail": _redact_text(detail)
+                 if type(detail) is str else detail}
         entry.update(extra)
         scenario["history"].append(entry)
 
@@ -1015,8 +1217,10 @@ class ScenarioBook:
             "from_state": from_state,
             "to_state": scenario["state"],
             "close_reason": scenario.get("close_reason"),
-            "stage": stage,
-            "detail": detail,
+            "stage": _clean_label_text(stage, 64)
+            if type(stage) is str else stage,
+            "detail": _redact_text(detail)
+            if type(detail) is str else detail,
             "version": scenario["version"],
             "situation_id": situation_id,
         }
@@ -1154,8 +1358,10 @@ class ScenarioBook:
             if isinstance(setup.live_context, dict) else None)
         scenario = {
             "scenario_id": setup.setup_id,
-            "family": setup.playbook,
-            "route": setup.route,
+            "family": _clean_label_text(setup.playbook, 128)
+            if type(setup.playbook) is str else setup.playbook,
+            "route": _clean_label_text(setup.route, 128)
+            if type(setup.route) is str else setup.route,
             "authority": authority,
             "direction": int(setup.direction),
             "horizon": (
@@ -1193,7 +1399,7 @@ class ScenarioBook:
                 if isinstance(evidence_groups, (list, tuple))
                 else []),
             "counter_evidence_groups": [],
-            "management": copy.deepcopy(setup.management or {}),
+            "management": _clean_deep(setup.management or {}),
             "management_context": None,
             "thesis_invalidated": None,
             "ticket": _clean_ticket(setup.ticket),
@@ -1555,11 +1761,12 @@ class ScenarioBook:
         self._seq += 1
         scenario = {
             "scenario_id": scenario_id,
-            "family": family,
-            "route": route,
-            "authority": authority,
+            "family": _clean_label_text(family, 128),
+            "route": _clean_label_text(route, 128)
+            if route is not None else None,
+            "authority": _clean_label_text(authority, 64),
             "direction": int(direction),
-            "horizon": horizon,
+            "horizon": _clean_label_text(horizon, 64),
             "clocks": dict(clocks or {}),
             "state": initial_state,
             "close_reason": None,
@@ -1570,8 +1777,10 @@ class ScenarioBook:
                 "zone_id": geometry.get("zone_id")},
             "invalidation": {
                 "price": geometry.get("stop"),
-                "terms": list(invalidation_terms or [])},
-            "validity": copy.deepcopy(validity) if isinstance(
+                "terms": [_redact_text(term)
+                          for term in
+                          (invalidation_terms or [])]},
+            "validity": _clean_deep(validity) if isinstance(
                 validity, dict) else {
                 "formed_bar_ts": None, "touch_ts": None,
                 "expires_ts": None, "validity_bars": None},
@@ -1581,7 +1790,7 @@ class ScenarioBook:
             "thesis_version": None,
             "evidence_groups": [],
             "counter_evidence_groups": [],
-            "management": copy.deepcopy(management or {}),
+            "management": _clean_deep(management or {}),
             "management_context": None,
             "thesis_invalidated": None,
             "ticket": None,
@@ -1598,7 +1807,8 @@ class ScenarioBook:
             "version": 1,
             "history": [{"version": 1, "ts": ts,
                          "kind": "proposed",
-                         "detail": detail}],
+                         "detail": _redact_text(detail)
+                         if type(detail) is str else detail}],
             "relationships": [],
             "created_ts": ts,
             "updated_ts": ts,
@@ -1628,8 +1838,9 @@ class ScenarioBook:
                 "type": "scenario_refused",
                 "ts": ts,
                 "scenario_id": scenario_id,
-                "family": family,
-                "route": route,
+                "family": _clean_label_text(family, 128),
+                "route": _clean_label_text(route, 128)
+                if route is not None else None,
                 "reason": _reason,
                 "geometry": dict(scenario["geometry"]),
                 "note": ("insane geometry refused — never "
@@ -1666,11 +1877,12 @@ class ScenarioBook:
         # "Invalidated" close must land, never leave the
         # scenario live (journal7c).
         if to_state is not None:
-            to_state = _canon_word(to_state)
+            to_state = _vocab_word(to_state, set(LIVE_STATES))
             if to_state not in LIVE_STATES:
                 return []
         if close_reason is not None:
-            close_reason = _canon_word(close_reason)
+            close_reason = _vocab_word(
+                close_reason, set(_CLOSE_REASONS))
             if close_reason not in _CLOSE_REASONS:
                 return []
         # A resolved (entered/managing) scenario cannot
@@ -1702,12 +1914,23 @@ class ScenarioBook:
                 geometry_patch = None
             patch = {}
             if isinstance(geometry_patch, dict):
+                _dup_patch = set()
                 for k, v in dict.items(geometry_patch):
                     canon = _canon_word(k)
                     if canon in ("entry", "stop", "targets",
-                                 "zone_id") \
-                            and canon not in patch:
-                        patch[canon] = v
+                                 "zone_id"):
+                        if canon in patch:
+                            # Ambiguous respelled patch keys
+                            # are unreadable evidence
+                            # (journal8c): the patch is
+                            # refused whole, a close/state
+                            # move in the same sync still
+                            # lands.
+                            _dup_patch.add(canon)
+                        else:
+                            patch[canon] = v
+                if _dup_patch:
+                    patch = {}
             if "zone_id" in patch and patch["zone_id"] is not None \
                     and (not isinstance(patch["zone_id"], str)
                          or len(patch["zone_id"]) > 256):
@@ -1883,7 +2106,7 @@ class ScenarioBook:
                 key = _identity_key(g)
                 if key and key not in seen:
                     seen.add(key)
-                    out.append(g.strip())
+                    out.append(_redact_text(g.strip()))
             return out
 
         clean_for = _groups(groups_for)
@@ -1938,13 +2161,22 @@ class ScenarioBook:
         the book's mirror is how OTHER scenarios parent to it
         and how the book's relationships see it."""
         records: list[dict] = []
-        for thesis in closed_theses or ():
+        _closed_in = closed_theses or ()
+        if isinstance(_closed_in, list):
+            _closed_in = list.__getitem__(
+                _closed_in, slice(10000))
+        elif isinstance(_closed_in, tuple):
+            _closed_in = tuple.__getitem__(
+                _closed_in, slice(10000))
+        for thesis in _closed_in:
             if not isinstance(thesis, dict):
                 continue
             scenario = self.scenarios.get(thesis.get("id"))
             if scenario is None:
                 continue
-            status_word = _canon_word(thesis.get("status"))
+            status_word = _vocab_word(
+                thesis.get("status"),
+                set(THESIS_CLOSE_REASONS))
             reason = THESIS_CLOSE_REASONS.get(
                 status_word, "invalidated")
             records.append(self._close(
@@ -2046,12 +2278,14 @@ class ScenarioBook:
                     "invalidation": {
                         "price": plan.get("invalidation_price"),
                         "terms": [
-                            c.get("text") for c in (
+                            _redact_text(c.get("text"))
+                            for c in (
                                 active.get("invalidation")
                                 if isinstance(
                                     active.get("invalidation"),
                                     (list, tuple)) else [])
-                            if isinstance(c, dict)]},
+                            if isinstance(c, dict)
+                            and type(c.get("text")) is str]},
                     "validity": {
                         "formed_bar_ts": None,
                         "touch_ts": None,
@@ -2064,8 +2298,10 @@ class ScenarioBook:
                         and active.get("supersedes") != tid
                         else None),
                     "thesis_id": tid,
-                    "thesis_scenario":
-                        active.get("scenario"),
+                    "thesis_scenario": _clean_label_text(
+                        active.get("scenario"), 64)
+                    if type(active.get("scenario")) is str
+                    else None,
                     "thesis_version":
                         active.get("version"),
                     "evidence_groups": [],
@@ -2094,11 +2330,14 @@ class ScenarioBook:
                             or _prob_or_none(
                                 active.get("peak_p"))
                             is not None else None),
-                        "state": (_canon_word(active.get("state"))
-                                  if _canon_word(
-                                      active.get("state"))
-                                  in ("intact", "weakened")
-                                  else "intact")},
+                        "state": (_vocab_word(
+                            active.get("state"),
+                            {"intact", "weakened"})
+                            if _vocab_word(
+                                active.get("state"),
+                                {"intact", "weakened"})
+                            in ("intact", "weakened")
+                            else "intact")},
                     "s1": None,
                     "version": (min(max(_exact_int(
                         active.get("version")) or 1, 1), 10 ** 9)),
@@ -2129,7 +2368,10 @@ class ScenarioBook:
             else:
                 standing = scenario["standing"]
                 scenario["thesis_scenario"] = \
-                    active.get("scenario")
+                    _clean_label_text(
+                        active.get("scenario"), 64) \
+                    if type(active.get("scenario")) is str \
+                    else None
                 standing["p"] = _prob_or_none(
                     active.get("winner_p"))
                 _peak = _prob_or_none(active.get("peak_p"))
@@ -2137,19 +2379,27 @@ class ScenarioBook:
                     _peak = max(standing["p"], _peak or 0.0)
                 standing["peak_p"] = _peak
                 standing["state"] = (
-                    _canon_word(active.get("state"))
-                    if _canon_word(active.get("state"))
+                    _vocab_word(active.get("state"),
+                                {"intact", "weakened"})
+                    if _vocab_word(active.get("state"),
+                                   {"intact", "weakened"})
                     in ("intact", "weakened")
                     else standing.get("state")
                     if standing.get("state")
                     in ("intact", "weakened") else "intact")
-                scenario["thesis_version"] = \
-                    active.get("version")
-                if (_exact_int(active.get("version")) or 1) \
-                        != (_exact_int(
-                            scenario.get("version")) or 1):
-                    scenario["version"] = (
-                        _exact_int(active.get("version")) or 1)
+                # Version never regresses (journal8c): a
+                # junk/negative keeper version keeps the
+                # book's current version, so its own
+                # snapshot still restores.
+                _thesis_version = max(
+                    _exact_int(scenario.get("version")) or 1,
+                    min(max(
+                        _exact_int(active.get("version"))
+                        or 1, 1), 10 ** 9))
+                scenario["thesis_version"] = _thesis_version
+                if _thesis_version != (_exact_int(
+                        scenario.get("version")) or 1):
+                    scenario["version"] = _thesis_version
                     scenario["history"].append({
                         "version": scenario["version"],
                         "ts": ts, "kind": "thesis_revision",
@@ -2230,7 +2480,15 @@ class ScenarioBook:
         # A junk ticket in the broker list means the list
         # itself cannot be trusted: closing a position because
         # its ticket failed to parse would fabricate a close.
-        raw_tickets = list(open_tickets or ())
+        _tickets_in = open_tickets or ()
+        if isinstance(_tickets_in, list):
+            raw_tickets = list.__getitem__(
+                _tickets_in, slice(100000))
+        elif isinstance(_tickets_in, tuple):
+            raw_tickets = list(tuple.__getitem__(
+                _tickets_in, slice(100000)))
+        else:
+            raw_tickets = list(_tickets_in)
         if any(_clean_ticket(t) is None for t in raw_tickets):
             return []
         open_set = {_clean_ticket(t) for t in raw_tickets}
@@ -2498,11 +2756,50 @@ class ScenarioBook:
         if isinstance(extras, dict):
             extras = dict(dict.items(extras))
             if isinstance(extras.get("judgment"), dict):
-                summary["judgment"] = copy.deepcopy(
-                    extras["judgment"])
+                # Counts are jointly bounded (journal8c):
+                # taken/abstained cannot exceed the pairs /
+                # lone scenarios they count.
+                raw_j = dict(dict.items(extras["judgment"]))
+
+                def _cnt(name):
+                    value = _exact_int(raw_j.get(name))
+                    return min(max(value or 0, 0), 10 ** 6)
+
+                pairs = _cnt("pairs")
+                lone = _cnt("lone_triggered")
+                summary["judgment"] = {
+                    "pairs": pairs,
+                    "pairs_taken": min(
+                        _cnt("pairs_taken"), pairs),
+                    "pairs_abstained": min(
+                        _cnt("pairs_abstained"), pairs),
+                    "lone_triggered": lone,
+                    "lone_taken": min(
+                        _cnt("lone_taken"), lone),
+                    "lone_abstained": min(
+                        _cnt("lone_abstained"), lone)}
             if isinstance(extras.get("coverage_gap"), dict):
-                summary["coverage_gap"] = copy.deepcopy(
-                    extras["coverage_gap"])
+                raw_g = dict(dict.items(
+                    extras["coverage_gap"]))
+                summary["coverage_gap"] = {
+                    "config_key": _redact_text(
+                        raw_g.get("config_key"), 256)
+                    if type(raw_g.get("config_key")) is str
+                    else None,
+                    "label": _redact_text(
+                        raw_g.get("label"), 256)
+                    if type(raw_g.get("label")) is str
+                    else None,
+                    "first_seen_ts": raw_g.get("first_seen_ts")
+                    if type(raw_g.get("first_seen_ts"))
+                    in (str, int, float) else None,
+                    "first_situation_id": raw_g.get(
+                        "first_situation_id")
+                    if type(raw_g.get("first_situation_id"))
+                    in (str, int, float) else None,
+                    "cycles": min(max(
+                        _exact_int(raw_g.get("cycles")) or 0,
+                        0), 10000)}
         return summary
 
     def cycle(self, *, ts, situation_id=None, assessment=None,

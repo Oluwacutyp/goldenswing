@@ -38,6 +38,7 @@ import hmac
 import json
 import math
 import os
+import re
 import stat
 import struct
 import threading
@@ -160,7 +161,9 @@ class IdempotencyConflict(JournalError):
     """Same idempotency key, different payload hash (409)."""
 
     def __init__(self, key: str, committed_seq: int):
-        super().__init__(f"idempotency_key_conflict: {key} at seq {committed_seq}")
+        shown = key if len(key) <= 64 else key[:64] + "..."
+        super().__init__(
+            f"idempotency_key_conflict: {shown} at seq {committed_seq}")
         self.key = key
         self.committed_seq = committed_seq
 
@@ -179,14 +182,115 @@ def _has_format_char(text: str) -> bool:
         for c in text)
 
 
+
+# Confusable homoglyphs (journal8a): Cyrillic/Greek letters that
+# display as Latin.  NFKC does not fold them, so "k\u0435y" minted
+# a second idempotency identity beside "key" and a homoglyph
+# leader displayed as the real one.
+_CONFUSABLES = {
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0455": "s",
+    "\u0456": "i", "\u0458": "j", "\u04bb": "h", "\u043a": "k",
+    "\u043c": "m", "\u043d": "h", "\u0442": "t", "\u0432": "b",
+    "\u0410": "A", "\u0412": "B", "\u0415": "E", "\u041a": "K",
+    "\u041c": "M", "\u041d": "H", "\u041e": "O", "\u0420": "P",
+    "\u0421": "C", "\u0422": "T", "\u0425": "X", "\u0405": "S",
+    "\u0406": "I", "\u0408": "J",
+    "\u03b1": "a", "\u03b5": "e", "\u03b9": "i", "\u03ba": "k",
+    "\u03bd": "v", "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
+    "\u03c5": "u", "\u03c7": "x", "\u03c9": "w", "\u03b2": "b",
+    "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0397": "H",
+    "\u0399": "I", "\u039a": "K", "\u039c": "M", "\u039d": "N",
+    "\u039f": "O", "\u03a1": "P", "\u03a4": "T", "\u03a7": "X",
+    "\u0396": "Z",
+}
+_ENCODED_RE = re.compile(
+    r"%[0-9a-fA-F]{2}|&#[xX]?[0-9a-fA-F]+;"
+    r"|\\u[0-9a-fA-F]{4}|\\x[0-9a-fA-F]{2}")
+_LEET = {"0": "o", "1": "l", "3": "e", "4": "a", "5": "s",
+         "7": "t", "8": "b", "@": "a", "$": "s"}
+
+
+def _has_confusable(text: str) -> bool:
+    return any(c in _CONFUSABLES for c in text)
+
+
+def _decode_encoded(text: str) -> str:
+    """One pass of percent/HTML/escape decoding, for identity
+    comparison only: "%6bey" and "&#107;ey" name "key" to any
+    downstream decoder (journal8a)."""
+    def pct(m):
+        return chr(int(m.group(0)[1:], 16))
+    def ent(m):
+        body = m.group(0)[2:-1]
+        try:
+            return chr(int(body[1:], 16) if body[:1] in "xX"
+                       else int(body))
+        except (ValueError, OverflowError):
+            return m.group(0)
+    text = re.sub(r"%[0-9a-fA-F]{2}", pct, text)
+    text = re.sub(r"&#[xX]?[0-9a-fA-F]+;", ent, text)
+    text = re.sub(r"\\u([0-9a-fA-F]{4})",
+                  lambda m: chr(int(m.group(1), 16)), text)
+    text = re.sub(r"\\x([0-9a-fA-F]{2})",
+                  lambda m: chr(int(m.group(1), 16)), text)
+    return text
+
+
+def _skeleton(text: str) -> str:
+    """Identity skeleton: decoded, NFKC, homoglyph/leet folded,
+    casefolded, separators dropped.  Two identities sharing a
+    skeleton are one identity respelled (journal8a)."""
+    folded = unicodedata.normalize("NFKC", _decode_encoded(text))
+    folded = "".join(_CONFUSABLES.get(c, c) for c in folded)
+    folded = folded.casefold()
+    folded = "".join(_LEET.get(c, c) for c in folded)
+    return "".join(c for c in folded if c not in "._- ")
+
+
+_SECRET_KEY_EXACT = {
+    "token", "auth", "bearer", "password", "passwd", "secret",
+    "apikey", "privatekey", "accesstoken", "refreshtoken",
+    "fencingtoken", "authorization", "credential", "credentials",
+    "clientsecret", "sessionkey", "encryptionkey", "signingkey",
+    "secretkey", "sharedsecret",
+}
+_SECRET_KEY_SUFFIX = (
+    "password", "passwd", "secret", "apikey", "privatekey",
+    "accesstoken", "refreshtoken", "fencingtoken",
+    "authorization", "credentials", "secretkey")
+_SECRET_KEY_ALLOW = {
+    "tokenversion", "tokencount", "tokentype", "tokenid",
+    "tokenname", "secretnote", "passwordhint"}
+_SECRET_VALUE_RE = re.compile(
+    r"Bearer\s+\S+|sk-[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{16}"
+    r"|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{8,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
+
+
+def _is_secret_key(key: str) -> bool:
+    squashed = "".join(
+        c for c in _skeleton(key) if c.isalnum())
+    if squashed in _SECRET_KEY_ALLOW:
+        return False
+    return squashed in _SECRET_KEY_EXACT or squashed.endswith(
+        _SECRET_KEY_SUFFIX)
+
+
+def _redact_secret_value(text: str) -> str:
+    return "[redacted]" if _SECRET_VALUE_RE.search(text) else text
+
 def _check_leader_id(leader_id) -> str:
     # A surrogate leader_id passed construction then crashed
     # token()'s utf-8 encode untyped (journal6a); a newline /
     # zero-width leader forges log lines and fence identities
     # that display as the real leader (journal7a).
     if type(leader_id) is not str or not leader_id \
+            or len(leader_id) > 256 \
             or leader_id.strip() != leader_id \
-            or _has_format_char(leader_id):
+            or _has_format_char(leader_id) \
+            or _has_confusable(leader_id) \
+            or _ENCODED_RE.search(leader_id):
         raise TypeError(
             "leader_id must be a non-empty plain str")
     return leader_id
@@ -198,8 +302,9 @@ def _canonical_key(key) -> str:
     A respelled (NFD) key appended a second frame instead of
     replaying, and a surrogate key was stored cleaned but
     indexed raw, duplicating after reload (journal6a)."""
-    if type(key) is not str or not key \
-            or key.strip() != key or _has_format_char(key):
+    if type(key) is not str or not key or len(key) > 512 \
+            or key.strip() != key or _has_format_char(key) \
+            or _has_confusable(key) or _ENCODED_RE.search(key):
         raise TypeError(
             "idempotency_key must be a non-empty plain str")
     # NFKC, not NFC (journal7a): a fullwidth respelling folded
@@ -253,7 +358,8 @@ def _check_str_keys(value) -> None:
 
 
 def _snapshot_data(value, _depth: int = 0,
-                   _seen: frozenset = frozenset()):
+                   _seen: frozenset = frozenset(),
+                   _budget: list | None = None):
     """Exact, plain-JSON snapshot of payload data, or TypeError.
 
     sanitize_finite dispatched to subclass overrides: a lying
@@ -268,6 +374,13 @@ def _snapshot_data(value, _depth: int = 0,
     non-finite numbers and unrepresentable types refuse."""
     if _depth > 64:
         raise TypeError("payload nesting too deep")
+    if _budget is None:
+        _budget = [0]
+    # Node/char budget (journal8a): the payload cap was only
+    # checked after json.dumps materialized an unbounded blob.
+    _budget[0] += 1
+    if _budget[0] > 4_000_000:
+        raise TypeError("payload too large")
     if value is None or type(value) is bool:
         return value
     if isinstance(value, int):
@@ -284,7 +397,10 @@ def _snapshot_data(value, _depth: int = 0,
         exact = str.__str__(value)
         if _has_surrogate(exact):
             raise TypeError("payload strings must not carry surrogates")
-        return exact
+        _budget[0] += len(exact)
+        if _budget[0] > 4_000_000:
+            raise TypeError("payload too large")
+        return _redact_secret_value(exact)
     if isinstance(value, dict):
         if id(value) in _seen:
             raise TypeError("payload must not contain cycles")
@@ -299,17 +415,26 @@ def _snapshot_data(value, _depth: int = 0,
                 raise TypeError(
                     "payload keys must be exact str, got "
                     f"{type(key).__name__}")
-            if _has_format_char(key):
+            if _has_format_char(key) or _has_confusable(key):
                 raise TypeError(
                     "payload keys must not carry format/control "
-                    "characters")
+                    "or homoglyph characters")
             canon = unicodedata.normalize("NFC", key)
-            fold = unicodedata.normalize("NFKC", key)
+            fold = _skeleton(key)
             if canon in out or fold in folded:
                 raise TypeError(
-                    f"duplicate payload key after folding: {canon!r}")
+                    "duplicate payload key after folding: "
+                    f"{canon[:64]!r}")
             folded.add(fold)
-            out[canon] = _snapshot_data(sub, _depth + 1, seen)
+            _budget[0] += len(key)
+            if _is_secret_key(key):
+                # Secrets never reach durability (journal8a);
+                # the subtree is not even traversed, so a
+                # callback hiding in it never runs.
+                out[canon] = "[redacted]"
+            else:
+                out[canon] = _snapshot_data(
+                    sub, _depth + 1, seen, _budget)
         return out
     if isinstance(value, (list, tuple)):
         if id(value) in _seen:
@@ -319,7 +444,7 @@ def _snapshot_data(value, _depth: int = 0,
             stored = list.__getitem__(value, slice(None))
         else:
             stored = tuple.__getitem__(value, slice(None))
-        return [_snapshot_data(sub, _depth + 1, seen)
+        return [_snapshot_data(sub, _depth + 1, seen, _budget)
                 for sub in stored]
     if isinstance(value, decimal.Decimal):
         try:
@@ -357,7 +482,7 @@ def _snapshot_data(value, _depth: int = 0,
             raise TypeError(
                 "payload scalar has no exact JSON form") from exc
         if type(item) in (int, float, str, bool) or item is None:
-            return _snapshot_data(item, _depth + 1, _seen)
+            return _snapshot_data(item, _depth + 1, _seen, _budget)
     raise TypeError(
         f"payload value of type {type(value).__name__} "
         "has no exact JSON form")
@@ -390,7 +515,8 @@ def _parse_payload(raw: bytes) -> dict:
         obj = {}
         for key, value in pairs:
             if key in obj:
-                raise ValueError(f"duplicate JSON key {key!r}")
+                raise ValueError(
+                    f"duplicate JSON key {key[:64]!r}")
             obj[key] = value
         return obj
 
@@ -429,7 +555,14 @@ def _parse_payload(raw: bytes) -> dict:
     try:
         # Snapshot canonicalizes respelled keys; a duplicate
         # after NFC (or a surrogate string) is corruption.
-        payload["data"] = _snapshot_data(payload["data"])
+        # The snapshot must EQUAL the stored data (journal8a):
+        # a nested NFD key was silently remapped on load, and
+        # a raw secret value was laundered by redaction.
+        snapshot = _snapshot_data(payload["data"])
+        if snapshot != payload["data"]:
+            raise CorruptionError(
+                "frame data is not stored canonical")
+        payload["data"] = snapshot
         actual_hash = payload_hash(payload["data"])
     except (TypeError, ValueError, RecursionError) as exc:
         raise CorruptionError(
@@ -580,12 +713,21 @@ class FencedAuthority:
             # the historical TypeError contract.
             raise FencingError(str(exc)) from exc
         if type(cur_leader) is not str or not cur_leader \
+                or len(cur_leader) > 256 \
+                or cur_leader.strip() != cur_leader \
                 or _has_format_char(cur_leader) \
+                or _has_confusable(cur_leader) \
+                or _ENCODED_RE.search(cur_leader) \
                 or type(raw_secret) not in (bytes, bytearray) \
                 or not raw_secret:
             raise FencingError("authority is corrupt")
         cur_secret = bytes(raw_secret)
-        if type(leader_id) is not str or _has_format_char(leader_id):
+        if type(leader_id) is not str or not leader_id \
+                or len(leader_id) > 256 \
+                or leader_id.strip() != leader_id \
+                or _has_format_char(leader_id) \
+                or _has_confusable(leader_id) \
+                or _ENCODED_RE.search(leader_id):
             # A str subclass with lying __eq__ read as the
             # leader while naming someone else (journal5a);
             # a surrogate crashed the token encode (journal6a).
@@ -853,6 +995,14 @@ class DeterministicJournal:
     def _check_idempotency_locked(self, key: str, phash: str):
         rec = self._idempotency.get(key)
         if rec is None:
+            # A leet/encoded respelling of a committed key is
+            # a conflict, never a fresh identity (journal8a).
+            skeleton = _skeleton(key)
+            for committed_key, committed in \
+                    self._idempotency.items():
+                if _skeleton(committed_key) == skeleton:
+                    raise IdempotencyConflict(
+                        key, committed["seq"])
             return "new", None
         if type(phash) is str and rec["payload_hash"] == phash:
             return "replay", copy.deepcopy(rec)
@@ -880,6 +1030,13 @@ class DeterministicJournal:
         the fd releases it.  Creation is O_EXCL under the pinned
         directory identity, so a planted symlink is never
         followed into a victim."""
+        dir_st = os.stat(os.path.dirname(
+            os.path.abspath(self.path)))
+        if (dir_st.st_dev, dir_st.st_ino) != self._dir_identity:
+            # Ancestor swapped for a symlink after init: the
+            # path now names a victim tree (journal8a).
+            raise CorruptionError(
+                "journal directory changed since open")
         if os.path.lexists(self.path):
             writable = True
             try:
@@ -898,10 +1055,6 @@ class DeterministicJournal:
             return fd, False, writable
         if not create:
             return None, False, True
-        dir_st = os.stat(os.path.dirname(os.path.abspath(self.path)))
-        if (dir_st.st_dev, dir_st.st_ino) != self._dir_identity:
-            raise CorruptionError(
-                "journal directory changed since open")
         created = True
         try:
             fd, _st = self._open_regular(
@@ -923,7 +1076,12 @@ class DeterministicJournal:
         if isinstance(items, (str, bytes, dict)) or not hasattr(
                 items, "__iter__"):
             raise TypeError("items must be a list of dicts")
-        items = list(items)
+        bounded = []
+        for _item in items:
+            bounded.append(_item)
+            if len(bounded) > 10_000:
+                raise ValueError("batch too large")
+        items = bounded
         if not items:
             # An empty flush on a vanished/poisoned journal
             # reported success (journal6a).  Flock first so the
@@ -1034,6 +1192,11 @@ class DeterministicJournal:
             if not key:
                 continue
             ph = payload_hash(item["data"])
+            if key not in batch_keys and any(
+                    _skeleton(other) == _skeleton(key)
+                    for other in batch_keys):
+                raise IdempotencyConflict(
+                    key, self.head + len(batch_keys) + 1)
             if key in batch_keys:
                 first_hash, first_idx = batch_keys[key]
                 if first_hash != ph:
@@ -1276,6 +1439,9 @@ class DeterministicJournal:
             # the journal vanish/diverge (journal7a).
             return False
         try:
+            if self.head == 0 and self._fingerprint is None \
+                    and not os.path.lexists(self.path):
+                return True  # fresh journal: empty is clean
             # Pure verify (no truncating load).  FD-based with
             # O_NONBLOCK: a FIFO swapped in after init blocked
             # verify's open forever (win6c/journal6a).

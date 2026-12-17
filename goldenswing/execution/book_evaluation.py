@@ -195,12 +195,52 @@ def _damaged(value) -> bool:
     return True
 
 
+_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u043a": "k",
+    "\u043c": "m", "\u0442": "t", "\u0432": "b",
+    "\u043d": "h", "\u1d04": "c", "\u029f": "l",
+    "\u1d0f": "o", "\u1d07": "e", "\u017f": "s",
+    "\u026a": "i"})
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a",
+                       "5": "s", "7": "t", "8": "b",
+                       "@": "a", "$": "s"})
+
+
+def _decode_encoded(text: str) -> str:
+    for _ in range(3):
+        decoded = re.sub(
+            r"%([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), text)
+        decoded = re.sub(
+            r"&#x([0-9A-Fa-f]{1,6});",
+            lambda m: chr(int(m.group(1), 16))
+            if int(m.group(1), 16) <= 0x10FFFF else " ",
+            decoded)
+        decoded = re.sub(
+            r"&#([0-9]{1,7});",
+            lambda m: chr(int(m.group(1)))
+            if int(m.group(1)) <= 0x10FFFF else " ", decoded)
+        decoded = re.sub(
+            r"\\u([0-9A-Fa-f]{4})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        if decoded == text:
+            break
+        text = decoded
+    return text
+
+
 def _canon_word(value) -> str:
     if type(value) is not str:
         return ""
-    text = unicodedata.normalize("NFKC", value)
-    text = "".join(ch for ch in text
-                   if unicodedata.category(ch) != "Cf")
+    text = unicodedata.normalize(
+        "NFKD", _decode_encoded(value))
+    text = "".join(
+        ch for ch in text
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
+    text = text.translate(_CONFUSABLES)
     return " ".join(text.split()).casefold()
 
 
@@ -251,12 +291,17 @@ def _clean_window(value):
                 if type(k) is not str:
                     return True
                 canon = "".join(
-                    c for c in unicodedata.normalize(
-                        "NFKC", k).casefold() if c.isalnum())
-                return any(word in canon for word in (
-                    "token", "secret", "password", "passwd",
-                    "pwd", "apikey", "privatekey",
-                    "credential", "authorization", "bearer"))
+                    c for c in _canon_word(k)
+                    .translate(_LEET) if c.isalnum())
+                return canon in ("auth", "session",
+                                 "private", "cookie") or any(
+                    word in canon for word in (
+                        "token", "secret", "password",
+                        "passwd", "pwd", "apikey",
+                        "privatekey", "credential",
+                        "authorization", "bearer",
+                        "sessionkey", "accesskey", "authkey",
+                        "cookie"))
 
             return {str(k)[:64]: clean(v, depth + 1)
                     for k, v in list(_plain(node).items())[:32]
@@ -267,7 +312,16 @@ def _clean_window(value):
                        else tuple.__getitem__(node, slice(32)))
             return [clean(v, depth + 1) for v in _stored]
         if type(node) is str:
-            return node[:256]
+            # Bare/leet secret shapes in values redact too
+            # (journal8c), not only secret-named keys.
+            return re.sub(
+                r"(?i)\b(?:t[0o]ken|s3cret|password|passwd|"
+                r"pwd|api[_\- ]?key|authorization|bearer)"
+                r"\s*(?:[:=]|%3d)\s*\S+"
+                r"|\b(?:sk|pk)-[A-Za-z0-9_-]{6,}"
+                r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
+                r"[A-Za-z0-9_-]{4,}",
+                "<redacted>", node[:256])
         if type(node) in (int, float, bool) or node is None:
             return node
         return None
@@ -277,7 +331,13 @@ def _clean_window(value):
 
 def _dedupe_alias(records):
     """The same record object aliased xN folds once
-    (journal7c); distinct identical dicts are journal facts."""
+    (journal7c); distinct identical dicts are journal facts.
+    Stored entries only: a lying list iteration mints
+    records (journal8c)."""
+    if isinstance(records, list):
+        records = list.__getitem__(records, slice(1000000))
+    elif isinstance(records, tuple):
+        records = tuple.__getitem__(records, slice(1000000))
     seen = set()
     out = []
     for rec in records:
@@ -468,9 +528,21 @@ def comparison(*, family_states: dict | None,
         seen_sub_ids.add(id(sub))
         return sub
 
+    def _family_state(key):
+        # A respelled family key ("Range") is that family's
+        # state, never an empty snapshot beside it
+        # (journal8c); the exact spelling wins if both ride.
+        plain = _plain(family_states)
+        if key in plain:
+            return plain[key]
+        for raw_key, value in plain.items():
+            if _canon_word(raw_key) == key:
+                return value
+        return None
+
     groups: list[dict] = []
     for key, label, specs in FAMILY_GROUPS:
-        sub = _fresh_sub(family_states.get(key))
+        sub = _fresh_sub(_family_state(key))
         routes_map = _routes_map_for(specs)
         playbooks = _playbooks_for(specs)
         if isinstance(sub, dict):
@@ -487,7 +559,7 @@ def comparison(*, family_states: dict | None,
     connected_map = {"hot_scalp": "hot_scalp_promotion",
                      "arrival_zone": "resting_limit"}
     connected_playbooks = ("hot_scalp", "arrival_zone")
-    connected_sub = _fresh_sub(family_states.get("connected"))
+    connected_sub = _fresh_sub(_family_state("connected"))
     if isinstance(connected_sub, dict):
         connected_snap = _eval.snapshot(
             connected_sub, routes_map=connected_map,
@@ -612,8 +684,8 @@ def evaluate_records(records: list[dict], *, now=None) -> dict:
     performs."""
     if not isinstance(records, (list, tuple)):
         records = []
-    records = _dedupe_alias(
-        [r for r in records if isinstance(r, dict)])
+    records = _dedupe_alias(records)
+    records = [r for r in records if isinstance(r, dict)]
     if now is None:
         # Derive "now" from real instants, never lexical max:
         # a 9999 stamp matured every outcome at once, and
@@ -706,6 +778,30 @@ _VERDICT_PLAIN = {
 }
 
 
+def _derived_verdict(verdict, evaluated, take, abstain):
+    """A ready verdict is derived, never believed (journal8c):
+    thin arms, a negative take median, or inverted
+    discrimination cannot render ready however the forged
+    snapshot labels itself."""
+    if verdict != _eval.VERDICT_READY:
+        return verdict
+    floor = _eval.MIN_PAIRED_PER_ARM
+    take_med = take.get("median_r")
+    abstain_med = abstain.get("median_r")
+    take_hit = take.get("hit_rate")
+    abstain_hit = abstain.get("hit_rate")
+    if take.get("paired", 0) < floor \
+            or abstain.get("paired", 0) < floor \
+            or take.get("paired", 0) \
+            + abstain.get("paired", 0) > evaluated \
+            or take_med is None or abstain_med is None \
+            or take_hit is None or abstain_hit is None \
+            or take_med < 0 or abstain_med > take_med \
+            or abstain_hit > take_hit:
+        return _eval.VERDICT_INSUFFICIENT
+    return verdict
+
+
 def render_lines(state: dict) -> list[str]:
     """The /status block, plain words first: one line per
     group with its pooled read and its routes' verdict
@@ -765,9 +861,20 @@ def render_lines(state: dict) -> list[str]:
                        abstain.get("median_r")),
                    "hit_rate": _rate_or_none(
                        abstain.get("hit_rate"))}
-        if take["paired"] + abstain["paired"] \
-                > pooled["evaluated"]:
-            verdict = _eval.VERDICT_INSUFFICIENT
+        verdict = _derived_verdict(
+            verdict, pooled["evaluated"], take, abstain)
+        # Route verdict counts are derived from the route
+        # rows themselves (journal8c): a forged count of
+        # ready routes beside no rows is not a measurement.
+        _routes_in = group.get("routes")
+        if isinstance(_routes_in, dict) and _routes_in:
+            counts = _verdict_counts(_routes_in)
+        elif counts.get(_eval.VERDICT_READY) \
+                or counts.get(_eval.VERDICT_NOT_READY):
+            counts = {_eval.VERDICT_READY: 0,
+                      _eval.VERDICT_NOT_READY: 0,
+                      _eval.VERDICT_INSUFFICIENT: counts.get(
+                          _eval.VERDICT_INSUFFICIENT, 0)}
         head = (f"  {_label(group.get('label'))}: pooled "
                 f"{_VERDICT_PLAIN.get(verdict, verdict)}")
         if pooled.get("evaluated"):
@@ -821,6 +928,8 @@ def render_lines(state: dict) -> list[str]:
             if not isinstance(r_verdict, str) \
                     or r_verdict not in _VERDICT_PLAIN:
                 r_verdict = _eval.VERDICT_INSUFFICIENT
+            r_verdict = _derived_verdict(
+                r_verdict, row["evaluated"], r_take, r_abstain)
             lines.append(
                 f"    {_label(name)}: "
                 f"{_VERDICT_PLAIN.get(r_verdict, r_verdict)}"

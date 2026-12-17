@@ -39,6 +39,7 @@ import json
 import logging
 import math
 import os
+import re
 import stat
 import threading
 import time
@@ -52,6 +53,89 @@ except ImportError:  # Windows (the live MT5 box): msvcrt byte-range locks
     import msvcrt
 
 log = logging.getLogger(__name__)
+
+# Confusable homoglyphs / leet / encoded respellings (journal8a):
+# "\u0455eq", "s3q", "%73eq" and "seq:" all display/decode as the
+# stamped seq key a downstream reader would collapse.
+_CONFUSABLES = {
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0455": "s",
+    "\u0456": "i", "\u0458": "j", "\u04bb": "h", "\u043a": "k",
+    "\u043c": "m", "\u043d": "h", "\u0442": "t", "\u0432": "b",
+    "\u0410": "A", "\u0412": "B", "\u0415": "E", "\u041a": "K",
+    "\u041c": "M", "\u041d": "H", "\u041e": "O", "\u0420": "P",
+    "\u0421": "C", "\u0422": "T", "\u0425": "X", "\u0405": "S",
+    "\u0406": "I", "\u0408": "J",
+    "\u03b1": "a", "\u03b5": "e", "\u03b9": "i", "\u03ba": "k",
+    "\u03bd": "v", "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
+    "\u03c5": "u", "\u03c7": "x", "\u03c9": "w", "\u03b2": "b",
+    "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0397": "H",
+    "\u0399": "I", "\u039a": "K", "\u039c": "M", "\u039d": "N",
+    "\u039f": "O", "\u03a1": "P", "\u03a4": "T", "\u03a7": "X",
+    "\u0396": "Z",
+}
+_LEET = {"0": "o", "1": "l", "3": "e", "4": "a", "5": "s",
+         "7": "t", "8": "b", "@": "a", "$": "s"}
+
+
+def _has_confusable(text) -> bool:
+    return any(c in _CONFUSABLES for c in text)
+
+
+def _decode_encoded(text: str) -> str:
+    def pct(m):
+        return chr(int(m.group(0)[1:], 16))
+    def ent(m):
+        body = m.group(0)[2:-1]
+        try:
+            return chr(int(body[1:], 16) if body[:1] in "xX"
+                       else int(body))
+        except (ValueError, OverflowError):
+            return m.group(0)
+    text = re.sub(r"%[0-9a-fA-F]{2}", pct, text)
+    text = re.sub(r"&#[xX]?[0-9a-fA-F]+;", ent, text)
+    text = re.sub(r"\\u([0-9a-fA-F]{4})",
+                  lambda m: chr(int(m.group(1), 16)), text)
+    text = re.sub(r"\\x([0-9a-fA-F]{2})",
+                  lambda m: chr(int(m.group(1), 16)), text)
+    return text
+
+
+def _skeleton(text: str) -> str:
+    folded = unicodedata.normalize("NFKC", _decode_encoded(text))
+    folded = "".join(_CONFUSABLES.get(c, c) for c in folded)
+    folded = "".join(_LEET.get(c, c) for c in folded.casefold())
+    return "".join(c for c in folded if c.isalnum())
+
+
+_SECRET_KEY_EXACT = {
+    "token", "auth", "bearer", "password", "passwd", "secret",
+    "apikey", "privatekey", "accesstoken", "refreshtoken",
+    "fencingtoken", "authorization", "credential", "credentials",
+    "clientsecret", "sessionkey", "encryptionkey", "signingkey",
+    "secretkey", "sharedsecret",
+}
+_SECRET_KEY_SUFFIX = (
+    "password", "passwd", "secret", "apikey", "privatekey",
+    "accesstoken", "refreshtoken", "fencingtoken",
+    "authorization", "credentials", "secretkey")
+_SECRET_KEY_ALLOW = {
+    "tokenversion", "tokencount", "tokentype", "tokenid",
+    "tokenname", "secretnote", "passwordhint"}
+_SECRET_VALUE_RE = re.compile(
+    r"Bearer\s+\S+|sk-[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{16}"
+    r"|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{8,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
+
+
+def _is_secret_key(key: str) -> bool:
+    squashed = _skeleton(key)
+    if squashed in _SECRET_KEY_ALLOW:
+        return False
+    return squashed in _SECRET_KEY_EXACT or squashed.endswith(
+        _SECRET_KEY_SUFFIX)
+
+
 
 
 def _lock_exclusive(f, blocking: bool, _msvcrt=None) -> bool:
@@ -230,10 +314,13 @@ def _repair_torn_tail(journal_path: str, identity=None,
         # journal to 0.  Only a file with no newline anywhere
         # truncates to 0.
         end = size
+        saw_cr = False
         while end > 0:
             window = min(end, 65536)
             f.seek(end - window)
             tail = f.read(window)
+            if b"\r" in tail:
+                saw_cr = True
             if end == size and tail.endswith(b"\n"):
                 return  # clean
             idx = tail.rfind(b"\n")
@@ -243,6 +330,12 @@ def _repair_torn_tail(journal_path: str, identity=None,
                 os.fsync(f.fileno())
                 return
             end -= window
+        if saw_cr:
+            # CR-separated records are a foreign/corrupt journal,
+            # not one torn line: truncating to 0 wiped it (8a).
+            raise OSError(
+                "journal has CR line endings, refused: "
+                f"{journal_path}")
         f.truncate(0)  # no complete line anywhere
         f.flush()
         os.fsync(f.fileno())
@@ -278,7 +371,31 @@ def journal_transaction(journal_path: str, blocking: bool = True):
     journal_path = os.path.realpath(str(validate_state_path(
         journal_path, what="journal path")))
     lock_path = _sibling_path(journal_path, ".lock")
-    os.makedirs(os.path.dirname(os.path.abspath(lock_path)), exist_ok=True)
+    _dir = os.path.dirname(os.path.abspath(lock_path))
+    _ancestor = _dir
+    while not os.path.isdir(_ancestor):
+        _parent = os.path.dirname(_ancestor)
+        if _parent == _ancestor:
+            break
+        _ancestor = _parent
+    try:
+        _anc_st = os.stat(_ancestor)
+        _ancestor_id = (_anc_st.st_dev, _anc_st.st_ino)
+    except OSError:
+        _ancestor_id = None
+    os.makedirs(_dir, exist_ok=True)
+    if _ancestor_id is not None:
+        # An ancestor swapped for a symlink during makedirs
+        # redirects lock+journal into a victim tree (journal8a).
+        try:
+            _now_st = os.stat(_ancestor)
+            _now_id = (_now_st.st_dev, _now_st.st_ino)
+        except OSError:
+            _now_id = None
+        if _now_id != _ancestor_id:
+            raise OSError(
+                "journal directory changed during transaction: "
+                f"{journal_path}")
     key = _key(lock_path)
 
     pid = os.getpid()
@@ -636,7 +753,7 @@ def call_with_timeout(fn, timeout_s, *, label="call"):
         raise TypeError("fn must be callable")
     if type(label) is not str:
         raise TypeError("label must be an exact str")
-    if len(label) > 128 or any(
+    if len(label) > 128 or _has_confusable(label) or any(
             ord(c) < 32 or ord(c) == 127
             or 0xD800 <= ord(c) <= 0xDFFF
             or unicodedata.category(c) in ("Cf", "Zl", "Zp")
@@ -712,6 +829,41 @@ def _count_records(f) -> int:
     return count
 
 
+def _count_and_check_seq(f) -> int:
+    """Record count, refusing a forged seq counter (journal8a).
+
+    Append assigns count+1; a prefilled line claiming seq 5 in a
+    1-record journal (or duplicate seqs) guarantees a future
+    duplicate seq/trade_id.  The invariant every honest journal
+    keeps is max(seq) <= count with no duplicates."""
+    f.seek(0)
+    count = 0
+    seen: set = set()
+    max_seq = 0
+    for raw in f:
+        if not raw.strip():
+            continue
+        count += 1
+        if len(raw) > _MAX_RECORD_CHARS:
+            continue
+        try:
+            rec = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(rec, dict) and type(rec.get("seq")) is int:
+            seq = rec["seq"]
+            if seq < 0 or seq in seen:
+                raise OSError(
+                    f"journal seq counter forged: {seq}")
+            seen.add(seq)
+            max_seq = max(max_seq, seq)
+    if max_seq > count:
+        raise OSError(
+            f"journal seq counter forged: max {max_seq} "
+            f"over {count} records")
+    return count
+
+
 def _journal_length(journal_path: str) -> int:
     """Number of complete records in the journal.
 
@@ -751,6 +903,7 @@ def append_journal_record(journal_path: str, record: dict) -> int:
             f"got {type(record).__name__}")
 
     nodes = [0]
+    chars = [0]
 
     def plain(value, depth, path):
         # Plain-storage snapshot (journal6b): sanitize_finite
@@ -774,27 +927,33 @@ def append_journal_record(journal_path: str, record: dict) -> int:
                         ord(c) < 32 or ord(c) == 127
                         or 0xD800 <= ord(c) <= 0xDFFF
                         or unicodedata.category(c)
-                        in ("Cf", "Zl", "Zp") for c in key):
+                        in ("Cf", "Zl", "Zp") for c in key) \
+                        or _has_confusable(key):
                     raise TypeError(
                         "journal record keys must be exact "
-                        f"plain str, got {key!r}")
-                fold = unicodedata.normalize("NFKC", key)
+                        f"plain str, got {key[:64]!r}")
+                chars[0] += len(key)
+                if chars[0] > 4_000_000:
+                    raise ValueError("journal record too large")
+                fold = _skeleton(key)
                 if fold in folded:
                     raise TypeError(
-                        f"duplicate record key after folding: {key!r}")
+                        "duplicate record key after folding: "
+                        f"{key[:64]!r}")
                 folded.add(fold)
-                if depth == 0 and key != "seq":
-                    # Respelled seq (journal7a): fullwidth,
-                    # separators and case all fold to the stamped
-                    # key a downstream reader would collapse.
-                    squashed = "".join(
-                        c for c in fold.strip().casefold()
-                        if c not in "._- ")
-                    if squashed == "seq":
-                        raise TypeError(
-                            f"respelled seq key refused: {key!r}")
-                out[key] = plain(sub, depth + 1,
-                                 path | {id(value)})
+                if depth == 0 and key != "seq" and fold == "seq":
+                    # Respelled seq (journal7a/8a): fullwidth,
+                    # separators, case, homoglyph, leet and
+                    # encoded forms all fold to the stamped key.
+                    raise TypeError(
+                        f"respelled seq key refused: {key[:64]!r}")
+                if _is_secret_key(key):
+                    # Secrets never reach the journal file (8a);
+                    # the subtree is not traversed.
+                    out[key] = "[redacted]"
+                else:
+                    out[key] = plain(sub, depth + 1,
+                                     path | {id(value)})
             return out
         if isinstance(value, (list, tuple)):
             if id(value) in path:
@@ -805,11 +964,14 @@ def append_journal_record(journal_path: str, record: dict) -> int:
             return [plain(sub, depth + 1, path | {id(value)})
                     for sub in stored]
         if isinstance(value, (set, frozenset)):
-            return [plain(sub, depth + 1, path)
-                    for sub in set.__iter__(value)] \
-                if isinstance(value, set) else \
-                [plain(sub, depth + 1, path)
-                 for sub in frozenset.__iter__(value)]
+            # Deterministic order (journal8a): hash-randomized
+            # set iteration journaled a different line per run.
+            items = [plain(sub, depth + 1, path)
+                     for sub in (set.__iter__(value)
+                                 if isinstance(value, set)
+                                 else frozenset.__iter__(value))]
+            return sorted(items, key=lambda v: json.dumps(
+                v, sort_keys=True, default=str))
         if isinstance(value, bool) or value is None:
             return value
         if isinstance(value, int):
@@ -817,9 +979,15 @@ def append_journal_record(journal_path: str, record: dict) -> int:
         if isinstance(value, float):
             return float.__float__(value)
         if isinstance(value, str):
-            return str.encode(
+            chars[0] += len(value)
+            if chars[0] > 4_000_000:
+                raise ValueError("journal record too large")
+            plain_str = str.encode(
                 value, "utf-8", "surrogatepass").decode(
                 "utf-8", "surrogatepass")
+            return ("[redacted]"
+                    if _SECRET_VALUE_RE.search(plain_str)
+                    else plain_str)
         # No unknown object reaches sanitize_finite (journal7a):
         # its float()/item()/isoformat() dispatch ran caller
         # callbacks DURING in-transaction serialize, and a
@@ -936,7 +1104,7 @@ def append_journal_record(journal_path: str, record: dict) -> int:
                 if fcntl is not None and not already:
                     _lock_exclusive(f, True)
                     flocked = True
-                seq = _count_records(f) + 1
+                seq = _count_and_check_seq(f) + 1
                 line = serialize(seq)
                 f.seek(0, os.SEEK_END)
                 f.write(line.encode("utf-8"))
@@ -1011,15 +1179,21 @@ def _load_skip_state(path: str) -> dict:
     # Only known fields survive: a poisoned skip file's extra
     # keys were copied forward on every save (journal6b).
     last = d.get("last_skip_ts")
+    consecutive = _skip_count(
+        d.get("consecutive_contention_skips"))
+    total = max(_skip_count(d.get("total_contention_skips")),
+                consecutive)
     return {
-        "consecutive_contention_skips": _skip_count(
-            d.get("consecutive_contention_skips")),
-        "total_contention_skips": _skip_count(
-            d.get("total_contention_skips")),
+        "consecutive_contention_skips": consecutive,
+        "total_contention_skips": total,
         "alerted_for_streak":
             d.get("alerted_for_streak") is True,
+        # Only the exact stamp this module writes survives: a
+        # forged newline stamp was copied forward (journal8a).
         **({"last_skip_ts": last}
-           if type(last) is str and len(last) <= 64 else {}),
+           if type(last) is str and re.fullmatch(
+               r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", last)
+           else {}),
     }
 
 
@@ -1059,7 +1233,12 @@ def _record_contention_skip(journal_path: str, alert_after: int,
         st["last_skip_ts"] = time.strftime(
             "%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         n = st["consecutive_contention_skips"]
-        if n >= alert_after and not st.get("alerted_for_streak"):
+        if n >= alert_after and (
+                not st.get("alerted_for_streak")
+                or n == alert_after):
+            # A forged alerted flag preset before the threshold
+            # suppressed the alert forever (journal8a); crossing
+            # the threshold always alerts once.
             st["alerted_for_streak"] = True
             msg = (f"journal contested for {n} consecutive ticks "
                    f"({journal_path}): recovery may be stuck")

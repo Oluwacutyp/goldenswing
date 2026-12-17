@@ -67,7 +67,11 @@ def _clean_bytes(value) -> int:
 
 def _parse_kb_line(line: str) -> int | None:
     """'VmRSS:\t 1234 kB' -> bytes, else None.  Negative,
-    unit-mismatched or absurd values are corrupt, not data."""
+    unit-mismatched or absurd values are corrupt, not data.
+    Exact str only: a lying subclass split() is not a
+    /proc line (journal8c)."""
+    if type(line) is not str:
+        return None
     parts = line.split()
     # ASCII digits only, bounded: isdigit() accepts superscript
     # and other-script digits int() then crashes on, and a
@@ -179,15 +183,20 @@ def system_memory() -> tuple[int, int]:
 
 def _system_memory_meminfo() -> tuple[int, int]:
     total = available = 0
+    seen_total = seen_available = False
     try:
         with open("/proc/meminfo", encoding="utf-8") as fh:
             for line in fh:
-                # First occurrence wins (journal5c): a duplicate
-                # MemTotal line cannot rewrite the total.
-                if line.startswith("MemTotal:") and not total:
+                # First occurrence wins (journal5c/8c): a
+                # duplicate MemTotal line cannot rewrite the
+                # total, even when the first line was corrupt.
+                if line.startswith("MemTotal:") \
+                        and not seen_total:
+                    seen_total = True
                     total = _parse_kb_line(line) or 0
                 elif line.startswith("MemAvailable:") \
-                        and not available:
+                        and not seen_available:
+                    seen_available = True
                     available = _parse_kb_line(line) or 0
     except OSError:
         pass
@@ -237,10 +246,32 @@ def _snapshot() -> tuple[int, int, int, int]:
         avail = 0
     elif avail > total:
         avail = total
+    if total > 0:
+        # Resident memory cannot exceed physical total: an
+        # impossible reading is corrupt, read unknown rather
+        # than printed as fact (journal8c).
+        if rss > total:
+            rss = 0
+        if peak > total:
+            peak = rss
     return rss, peak, total, avail
 
 
+_SECRET_TAG = re.compile(
+    r"(?i)\b(?:token|secret|password|passwd|pwd|api[_-]?key|"
+    r"authorization|bearer)\s*[:=]\s*\S+"
+    r"|\b(?:sk|pk)-[A-Za-z0-9_-]{6,}")
+
+
 def _line_from(rss, peak, total, avail, tag: str = "") -> str:
+    rss, peak = _clean_bytes(rss), _clean_bytes(peak)
+    total, avail = _clean_bytes(total), _clean_bytes(avail)
+    if total > 0:
+        avail = min(avail, total)
+        if rss > total:
+            rss = 0
+        peak = min(max(peak, rss), total) if peak <= total \
+            else rss
     line = (f"MT5 memory: RSS {_mb(rss)} MB (peak {_mb(peak)} MB), "
             f"system {_mb(total)} MB total / {_mb(avail)} MB free")
     # Single-line tag only: a newline in the tag forged a
@@ -248,7 +279,10 @@ def _line_from(rss, peak, total, avail, tag: str = "") -> str:
     # ANSI/bidi/format bytes in a tag forged the log line as
     # surely as a newline (journal7c); cap before splitting so
     # a huge tag is not materialized whole.
-    raw_tag = str(tag)[:256] if tag is not None else ""
+    # Exact str only (journal8c): a lying subclass __str__
+    # forged the tag; a secret-shaped tag never logs.
+    raw_tag = tag[:256] if type(tag) is str else ""
+    raw_tag = _SECRET_TAG.sub("<redacted>", raw_tag)
     raw_tag = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", raw_tag)
     raw_tag = "".join(
         ch if ch >= " " and ch != "\x7f" else " "
