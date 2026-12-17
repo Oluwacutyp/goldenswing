@@ -22,6 +22,7 @@ import pandas as pd
 from ..backtest.harness import Outcome
 from ..contextmap import HuntingGround
 from ..reader.state import MarketState
+from .signal_sanity import clean_text, facts_keys_ok, normalize_key, stamp_in_frame
 
 #: Exact numeric scalar types a producer may legitimately emit
 #: (plain int/float, or a numpy scalar read off a frame/array).
@@ -49,8 +50,23 @@ def _plain_copy(value, _seen=frozenset()):
         if id(value) in _seen:
             return {}
         seen = _seen | {id(value)}
-        return {_plain_copy(k, seen): _plain_copy(v, seen)
-                for k, v in value.items()}
+        out = {}
+        for k, v in value.items():
+            plain_k = _plain_copy(k, seen)
+            # Duplicate keys after plain normalization (an
+            # EvilStr twin beside the exact key) collapse
+            # last-wins — the surviving fact is chosen by
+            # insertion order.  Refuse the fact set whole;
+            # callers treat unreadable facts as absent.
+            try:
+                duplicate = plain_k in out
+            except TypeError:
+                duplicate = False
+            if duplicate:
+                raise ValueError(
+                    f"duplicate fact key {plain_k!r}")
+            out[plain_k] = _plain_copy(v, seen)
+        return out
     if isinstance(value, (list, tuple)):
         if id(value) in _seen:
             return [] if isinstance(value, list) else ()
@@ -90,6 +106,12 @@ def canonical_instrument(symbol: str) -> str:
         # forged instrument (EURUSD content, XAUUSD strip) past
         # the tripwire; homoglyph/fullwidth spellings never match
         # the ASCII pattern below and trip it as themselves.
+        return ""
+    if any(ord(ch) < 32 or ord(ch) == 127
+           or ch in "\u200b\u200c\u200d\ufeff"
+           for ch in symbol):
+        # "XAUUSD\n" stripped into gold: a control/zero-width
+        # respelling is a forged identity, not a broker suffix.
         return ""
     s = symbol.strip().upper()
     # Only a real broker suffix canonicalizes (single letter:
@@ -173,6 +195,10 @@ def sound_ohlc_frame(df) -> bool:
             df.index.hasnans
             or not df.index.is_monotonic_increasing):
         return False
+    if list(df.columns).count("time") > 1:
+        # Duplicate time columns made df["time"] a DataFrame and
+        # skipped the clock check whole (round7).
+        return False
     if list(df.columns).count("time") == 1:
         # A time column is a clock claim: descending time
         # strings, epoch ints, or a stale column disagreeing
@@ -222,8 +248,10 @@ def sound_ohlc_frame(df) -> bool:
         return False
     tol = 1e-6 * h
     return bool(
-        (o > 0).all() and (h > 0).all() and (lo > 0).all()
-        and (c > 0).all()
+        # Denormal prices (5e-324) are positive yet every
+        # ratio/ATR built on them is meaningless (round7).
+        (o > 1e-12).all() and (h > 1e-12).all()
+        and (lo > 1e-12).all() and (c > 1e-12).all()
         and (h >= lo - tol).all()
         and (o >= lo - tol).all() and (o <= h + tol).all()
         and (c >= lo - tol).all() and (c <= h + tol).all())
@@ -271,13 +299,16 @@ class EngineContext:
         else:
             self.states = []
         years = _finite_number(self.years)
-        self.years = years if years is not None and years >= 0 else 0.0
+        self.years = years if years is not None \
+            and 0 <= years <= 1000 else 0.0
         balance = _positive_price(self.start_balance)
         self.start_balance = balance if balance is not None else 10_000.0
         if self.trap_features is not None:
             self.trap_features = (
                 self.trap_features.copy(deep=True)
                 if type(self.trap_features) is pd.DataFrame
+                and len(set(self.trap_features.columns))
+                == len(self.trap_features.columns)
                 else None)
     start_balance: float = 10_000.0
     forecast_table: object = None  # ForecastTable | None — the quality
@@ -320,8 +351,11 @@ class Candidate:
             if isinstance(self.playbook, str) else ""
         self.thesis = str.__str__(self.thesis) \
             if isinstance(self.thesis, str) else ""
-        self.context = _plain_copy(self.context) \
-            if isinstance(self.context, dict) else {}
+        try:
+            self.context = _plain_copy(self.context) \
+                if isinstance(self.context, dict) else {}
+        except Exception:  # noqa: BLE001 - duplicate keys absent
+            self.context = {}
 
     # Properties are total: a junk outcome reads as absent
     # (-1 / 0), never an AttributeError into the ranking path.
@@ -368,21 +402,32 @@ def _sound_signal(sig, max_index: int) -> bool:
     not contradict itself (wrong-side stop / target behind /
     NaN prices are corrupt, never a trade).  Unset geometry
     (entry_ref/invalidation 0.0, no targets) stays readable —
-    older producers predate those fields."""
-    if sig is None or isinstance(sig, (str, bytes, dict, list)):
+    older producers predate those fields.
+
+    Round7: the WHOLE ladder is ordered (rung 2 behind entry
+    sailed through a first-rung-only check), the broker stop
+    is side/scale-checked, score stays on the 0-100 contract,
+    ATR stays on entry scale, and every attr is read twice —
+    a flipping property minting the opposite trade downstream
+    of the emission filter is not a signal."""
+    from .signal_sanity import snapshot_signal
+    snap = snapshot_signal(sig)
+    if snap is None:
         return False
-    direction = _exact_direction(getattr(sig, "direction", None))
-    idx = _exact_bar_index(getattr(sig, "index", None))
+    direction = _exact_direction(snap["direction"])
+    idx = _exact_bar_index(snap["index"])
     if direction == 0 or idx is None or idx > max_index:
         return False
-    kind = getattr(sig, "kind", None)
-    if kind is not None and not (type(kind) is str and kind):
+    kind = snap["kind"]
+    if kind is not None and not clean_text(kind):
         return False
-    score = getattr(sig, "score", None)
-    if score is not None and _finite_number(score) is None:
-        return False
-    entry = getattr(sig, "entry_ref", None)
-    stop = getattr(sig, "invalidation", None)
+    score = snap["score"]
+    if score is not None:
+        score_f = _finite_number(score)
+        if score_f is None or not 0 <= score_f <= 100:
+            return False
+    entry = snap["entry_ref"]
+    stop = snap["invalidation"]
     for value in (entry, stop):
         # Exact unset only: a float subclass whose __ne__
         # answers False to 0 read as unset geometry and
@@ -398,20 +443,48 @@ def _sound_signal(sig, max_index: int) -> bool:
         risk = (entry_f - stop_f) * direction
         # Epsilon/overflow risk is degenerate geometry: sizing
         # divides by it (signal_sanity's floor, at emission).
-        if not math.isfinite(risk) or risk <= entry_f * 1e-9:
+        # Risk beyond the entry price is off-scale geometry.
+        if not math.isfinite(risk) or risk <= entry_f * 1e-9 \
+                or risk > entry_f:
             return False
-    targets = getattr(sig, "targets", None)
+    broker_stop = snap["broker_stop"]
+    if broker_stop is not None and not (
+            type(broker_stop) in _EXACT_NUMBERS
+            and float(broker_stop) == 0.0):
+        broker_f = _positive_price(broker_stop)
+        if broker_f is None or entry_f is None \
+                or (entry_f - broker_f) * direction \
+                <= entry_f * 1e-9 \
+                or (entry_f - broker_f) * direction > entry_f:
+            return False
+    atr = snap["atr"]
+    if atr is not None:
+        atr_f = _finite_number(atr)
+        if atr_f is None or atr_f < 0 \
+                or (entry_f is not None and atr_f > entry_f) \
+                or (entry_f is not None
+                    and 0 < atr_f <= entry_f * 1e-9):
+            return False
+    targets = snap["targets"]
     if targets is not None:
-        if type(targets) not in (list, tuple):
+        if type(targets) not in (list, tuple) \
+                or len(targets) > 32:
             return False
         prices = [_positive_price(t) for t in targets]
         if any(t is None for t in prices):
             return False
+        if prices and entry_f is None:
+            return False
         if prices and entry_f is not None:
-            dist = (prices[0] - entry_f) * direction
-            if not math.isfinite(dist) \
-                    or dist <= entry_f * 1e-9:
-                return False
+            prev = entry_f
+            for price in prices:
+                dist = (price - prev) * direction
+                if not math.isfinite(dist) \
+                        or dist <= entry_f * 1e-9 \
+                        or (price - entry_f) * direction \
+                        > entry_f:
+                    return False
+                prev = price
     return True
 
 
@@ -419,7 +492,13 @@ def _sound_candidate(cand, playbook_name, n_bars: int) -> bool:
     """A candidate the engine may rank: this playbook's own
     (a forged/alias name routes orders and kill-switches to
     another playbook), causal signal, ordered indices, finite
-    R, sound signal geometry."""
+    R, sound signal geometry.
+
+    Round7: entry/exit indices are bounded by the chart (a
+    future exit_index books lookahead R no bar produced),
+    R/base_score stay on their contracts, the thesis/exit
+    reason are journal-safe text, and declared context facts
+    must not contradict the signal they describe."""
     if not isinstance(cand, Candidate):
         return False
     if type(playbook_name) is not str \
@@ -435,13 +514,56 @@ def _sound_candidate(cand, playbook_name, n_bars: int) -> bool:
     entry_i = _exact_bar_index(getattr(outcome, "entry_index", None))
     exit_i = _exact_bar_index(getattr(outcome, "exit_index", None))
     if entry_i is None or exit_i is None \
-            or entry_i < cand.signal_index or exit_i < entry_i:
+            or entry_i < cand.signal_index or exit_i < entry_i \
+            or exit_i > n_bars - 1:
         return False
-    return _finite_number(
-        getattr(outcome, "r_net", None)) is not None
+    r_net = _finite_number(getattr(outcome, "r_net", None))
+    if r_net is None or abs(r_net) > 1e6:
+        return False
+    base_score = _finite_number(cand.base_score)
+    if base_score is None or not 0 <= base_score <= 100:
+        return False
+    if not clean_text(cand.thesis, limit=10000) \
+            and cand.thesis != "":
+        return False
+    if "\n" in cand.thesis or "\r" in cand.thesis:
+        return False
+    exit_reason = getattr(outcome, "exit_reason", None)
+    if exit_reason is not None \
+            and not clean_text(exit_reason, limit=128):
+        return False
+    hold = _exact_bar_index(getattr(outcome, "hold_bars", None))
+    if hold is None:
+        return False
+    context = cand.context
+    if isinstance(context, dict) and context:
+        if not facts_keys_ok(
+                context, ("direction", "entry", "stop",
+                          "invalidation", "target")):
+            return False
+        if "direction" in context and _exact_direction(
+                context.get("direction")) != cand.direction:
+            return False
+    return True
 
 
-def _filter_emitted(self, out, keep, key):
+def _snapshot_candidate(cand):
+    """An unaliased copy of a kept candidate: producer mutation
+    after emission (direction flipped, entry rewritten, R
+    inflated through the shared outcome/signal objects) must
+    not rewrite the trade the filter just approved."""
+    snap = copy.copy(cand)
+    snap.outcome = _safe_deepcopy(cand.outcome)
+    snap.context = _plain_copy(cand.context) \
+        if isinstance(cand.context, dict) else {}
+    snap.playbook = str.__str__(cand.playbook)
+    snap.thesis = str.__str__(cand.thesis) \
+        if isinstance(cand.thesis, str) else ""
+    snap.base_score = float(cand.base_score)
+    return snap
+
+
+def _filter_emitted(self, out, keep, key, snapshot=None):
     """Drop junk/forged/future/duplicate emissions, journalled
     via last_error — never silently, never into the book."""
     kept, seen, dropped = [], set(), 0
@@ -463,7 +585,7 @@ def _filter_emitted(self, out, keep, key):
             dropped += 1
             continue
         seen.add(k)
-        kept.append(item)
+        kept.append(snapshot(item) if snapshot else item)
     if dropped:
         self.last_error = (
             f"dropped {dropped} junk/forged/future/duplicate "
@@ -513,9 +635,22 @@ def _wrap_candidates(fn):
             # in the wrapper after the body returned [].
             self.last_error = "degenerate ctx.df: no length"
             return []
+        def _stamp_ok(cand):
+            # The stamp must name the signal bar when the chart
+            # carries timestamps (future/stale stamp = a
+            # different signal wearing this geometry).
+            try:
+                stamp = getattr(cand.outcome.signal,
+                                "timestamp", None)
+                if stamp is None:
+                    return True
+                return stamp_in_frame(stamp, ctx.df)
+            except Exception:  # noqa: BLE001
+                return False
         return _filter_emitted(
             self, out,
-            lambda c: _sound_candidate(c, self.name, n_bars),
+            lambda c: _sound_candidate(c, self.name, n_bars)
+            and _stamp_ok(c),
             lambda c: (c.signal_index, c.direction,
                        _positive_price(getattr(
                            c.outcome.signal, "entry_ref", None)),
@@ -523,7 +658,8 @@ def _wrap_candidates(fn):
                            c.outcome.signal, "invalidation", None)),
                        tuple(_positive_price(t) for t in
                              (getattr(c.outcome.signal, "targets",
-                                      None) or ()))))
+                                      None) or ()))),
+            snapshot=_snapshot_candidate)
     return wrapper
 
 
@@ -553,22 +689,62 @@ def _wrap_live_signal(fn):
             self.last_error = "live_signal() returned no plain list"
             return []
         t = bound.arguments.get("t")
+        if df is not None and t >= len(df):
+            # A future t mints signals from bars that do not
+            # exist yet (round7).
+            self.last_error = "live_signal t beyond frame"
+            return []
+
+        def _live_ok(sig):
+            if not _sound_signal(sig, t):
+                return False
+            if df is None:
+                return True
+            try:
+                stamp = getattr(sig, "timestamp", None)
+                if stamp is None:
+                    return True
+                return stamp_in_frame(stamp, df)
+            except Exception:  # noqa: BLE001
+                return False
         return _filter_emitted(
             self, out,
-            lambda sig: _sound_signal(sig, t),
+            _live_ok,
             lambda sig: (_exact_bar_index(sig.index),
                          _exact_direction(sig.direction),
                          _positive_price(
                              getattr(sig, "entry_ref", None)),
                          _positive_price(
-                             getattr(sig, "invalidation", None))))
+                             getattr(sig, "invalidation", None))),
+            snapshot=_safe_deepcopy)
     return wrapper
+
+
+#: Identity/gate attrs a restored state may never restamp:
+#: a forged persisted state renaming the playbook to qm_m5 or
+#: flipping live/regime/threshold executes as another playbook
+#: (or never) while the registry census stays put (round7).
+_IDENTITY_ATTRS = ("name", "live", "regime_scope",
+                   "session_scope", "live_threshold",
+                   "requires_sweep_confirmation",
+                   "requires_narrative_chain",
+                   "hunting_ground")
 
 
 def _wrap_import_state(fn):
     @functools.wraps(fn)
     def wrapper(self, state):
-        state = _plain_copy(state) if isinstance(state, dict) else {}
+        try:
+            state = _plain_copy(state) \
+                if isinstance(state, dict) else {}
+        except Exception:  # noqa: BLE001 - duplicate keys reset
+            state = {}
+        identity = {}
+        for attr in _IDENTITY_ATTRS:
+            try:
+                identity[attr] = getattr(self, attr)
+            except Exception:  # noqa: BLE001,S110
+                pass
         try:
             fn(self, state)
         except Exception as exc:  # noqa: BLE001 - corrupt state
@@ -582,6 +758,12 @@ def _wrap_import_state(fn):
                 self.last_error += (
                     f"; reset also failed: "
                     f"{type(reset_exc).__name__}: {reset_exc}")
+        for attr, value in identity.items():
+            try:
+                if getattr(self, attr, None) is not value:
+                    setattr(self, attr, value)
+            except Exception:  # noqa: BLE001,S110
+                pass
         processed = getattr(self, "_processed", -1)
         if type(processed) not in _EXACT_INTS \
                 or not -1 <= int(processed) <= 10 ** 6:
@@ -661,10 +843,10 @@ def _wrap_export_state(fn):
     def wrapper(self):
         try:
             out = fn(self)
+            return _plain_copy(out) if isinstance(out, dict) else {}
         except Exception as exc:  # noqa: BLE001 - fail closed
             self.last_error = f"{type(exc).__name__}: {exc}"
             return {}
-        return _plain_copy(out) if isinstance(out, dict) else {}
     return wrapper
 
 
@@ -916,8 +1098,17 @@ class Playbook(abc.ABC):
         if isinstance(found, dict):
             # Plain facts: a dict/str/float subclass lies per
             # read, and the verdict must not alias the tactical
-            # result the caller can still mutate.
-            found = _plain_copy(found)
+            # result the caller can still mutate.  Duplicate /
+            # respelled known keys are contradictory facts.
+            if not facts_keys_ok(
+                    found, ("direction", "score", "invalidation",
+                            "costs", "entry", "stop", "target")):
+                found = None
+            else:
+                try:
+                    found = _plain_copy(found)
+                except Exception:  # noqa: BLE001
+                    found = None
         if not isinstance(found, dict):
             return PlaybookVerdict(
                 playbook=name, status="invalid",
@@ -938,14 +1129,17 @@ class Playbook(abc.ABC):
         invalidation = _positive_price(found.get("invalidation"))
         costs = found.get("costs")
         if isinstance(costs, dict):
+            # A huge cost overflows every ranking sum (round7);
+            # empty costs stay the pinned readable shape.
             costs_ok = all(
                 type(k) is str
                 and (_finite_number(v) is not None
-                     and _finite_number(v) >= 0)
+                     and 0 <= _finite_number(v) <= 1e6)
                 for k, v in costs.items())
         else:
             cost_value = _finite_number(costs)
-            costs_ok = cost_value is not None and cost_value >= 0
+            costs_ok = cost_value is not None \
+                and 0 <= cost_value <= 1e6
         entry = found.get("entry")
         stop = found.get("stop")
         target = found.get("target")
@@ -957,16 +1151,22 @@ class Playbook(abc.ABC):
             entry_f = _positive_price(entry)
             # Invalidation/stop sit on the loss side, target ahead:
             # a wrong-side level is corrupt geometry, not a trade.
-            if invalidation is not None \
-                    and (entry_f - invalidation) * direction <= 0:
+            # Epsilon/off-scale geometry is degenerate, the
+            # same floor signal_sanity applies (round7).
+            if invalidation is not None and not (
+                    entry_f * 1e-9
+                    < (entry_f - invalidation) * direction
+                    <= entry_f):
                 geometry_ok = False
-            if stop is not None \
-                    and (entry_f - _positive_price(stop)) \
-                    * direction <= 0:
+            if stop is not None and not (
+                    entry_f * 1e-9
+                    < (entry_f - _positive_price(stop)) * direction
+                    <= entry_f):
                 geometry_ok = False
-            if target is not None \
-                    and (_positive_price(target) - entry_f) \
-                    * direction <= 0:
+            if target is not None and not (
+                    entry_f * 1e-9
+                    < (_positive_price(target) - entry_f)
+                    * direction <= entry_f):
                 geometry_ok = False
         if score is None or not 0 <= score <= 100 \
                 or invalidation is None \
@@ -991,9 +1191,10 @@ class Playbook(abc.ABC):
             entry=_positive_price(entry),
             stop=_positive_price(stop),
             target=_positive_price(target),
-            pattern=pattern if type(pattern) is str else name,
+            pattern=pattern if clean_text(pattern) else name,
             location=_plain_copy(found.get("location")),
-            reason=reason if type(reason) is str else "valid",
+            reason=reason if clean_text(reason, limit=1000)
+            else "valid",
             trigger_context=trigger_ctx)
 
 @dataclass(frozen=True)
@@ -1048,8 +1249,16 @@ def snapshot_trigger_context(ctx) -> dict:
         return {"direction": 0}
     if isinstance(ctx, dict):
         # Plain copy: a dict subclass whose __setitem__ is a
-        # no-op ate the normalised direction whole.
-        raw = _plain_copy(ctx)
+        # no-op ate the normalised direction whole.  Duplicate
+        # normalized keys / respelled direction twins are
+        # contradictory trigger facts: no direction (round7).
+        if not facts_keys_ok(ctx, ("direction",
+                                   "trigger_direction")):
+            return {"direction": 0}
+        try:
+            raw = _plain_copy(ctx)
+        except Exception:  # noqa: BLE001
+            return {"direction": 0}
     else:
         raw = {}
         for key in ("direction", "trigger_direction", "zone",
@@ -1067,7 +1276,12 @@ def snapshot_trigger_context(ctx) -> dict:
     if "direction" not in out and "trigger_direction" in out:
         out["direction"] = out.pop("trigger_direction")
     out["direction"] = _exact_direction(out.get("direction"))
-    if "ttl_bars" not in out and "ttl" in out:
+    if "ttl_bars" in out and "ttl" in out \
+            and out["ttl_bars"] != out["ttl"]:
+        # Two TTL truths: the longer one extends a trigger
+        # the playbook must never extend.  Neither survives.
+        del out["ttl_bars"], out["ttl"]
+    elif "ttl_bars" not in out and "ttl" in out:
         out["ttl_bars"] = out["ttl"]
     return out
 
@@ -1102,29 +1316,39 @@ def _sound_verdict(verdict, name, trigger_direction: int) -> bool:
         return False
     costs = verdict.costs
     if isinstance(costs, dict):
-        if not all(type(k) is str
-                   and _finite_number(v) is not None
-                   and _finite_number(v) >= 0
-                   for k, v in costs.items()):
+        if not all(
+                type(k) is str
+                and _finite_number(v) is not None
+                and 0 <= _finite_number(v) <= 1e6
+                for k, v in costs.items()):
             return False
     else:
         cost = _finite_number(costs)
-        if cost is None or cost < 0:
+        if cost is None or not 0 <= cost <= 1e6:
             return False
+    if not (verdict.pattern == ""
+            or clean_text(verdict.pattern)) \
+            or not clean_text(verdict.reason, limit=1000):
+        return False
+    ctx_direction = verdict.trigger_context.get("direction")
+    if ctx_direction is not None and _exact_direction(
+            ctx_direction) != trigger_direction:
+        return False
     entry = _positive_price(verdict.entry)
     for value in (verdict.entry, verdict.stop, verdict.target):
         if value is not None and _positive_price(value) is None:
             return False
     if entry is not None:
-        if (entry - invalidation) * trigger_direction <= 0:
+        if not entry * 1e-9 < (entry - invalidation) \
+                * trigger_direction <= entry:
             return False
         stop = _positive_price(verdict.stop)
-        if stop is not None \
-                and (entry - stop) * trigger_direction <= 0:
+        if stop is not None and not entry * 1e-9 < (
+                entry - stop) * trigger_direction <= entry:
             return False
         target = _positive_price(verdict.target)
-        if target is not None \
-                and (target - entry) * trigger_direction <= 0:
+        if target is not None and not entry * 1e-9 < (
+                target - entry) * trigger_direction <= entry:
             return False
     return True
 
@@ -1158,18 +1382,37 @@ def evaluate_all_playbooks(playbooks, bars, ctx) -> list[PlaybookVerdict]:
         # double-counts its vote in every ranking sum.
         name = getattr(pb, "name", None)
         name = name if type(name) is str and name else None
-        if id(pb) in seen_ids or (name and name in seen_names):
+        # Respelled twins ("qm_m5 ", "QM_M5", homoglyph) are
+        # the same playbook voting twice (round7).
+        norm_name = normalize_key(name) if name else None
+        if id(pb) in seen_ids or (
+                norm_name and norm_name in seen_names):
             continue
         seen_ids.add(id(pb))
-        if name:
-            seen_names.add(name)
+        if norm_name:
+            seen_names.add(norm_name)
         try:
             verdict = pb.evaluate(bars, ctx)
             if not _sound_verdict(verdict, name,
                                   trigger_direction):
                 raise ValueError(
                     f"evaluate returned no verdict: {verdict!r}")
-            verdicts.append(verdict)
+            # Snapshot: the verdict's mutable context/costs
+            # must not be rewritten after the desk ranked it.
+            snap = copy.copy(verdict)
+            try:
+                object.__setattr__(
+                    snap, "trigger_context",
+                    _plain_copy(verdict.trigger_context))
+                object.__setattr__(
+                    snap, "costs", _plain_copy(verdict.costs))
+                object.__setattr__(
+                    snap, "location",
+                    _plain_copy(verdict.location))
+            except Exception:  # noqa: BLE001
+                raise ValueError(
+                    "verdict facts unreadable") from None
+            verdicts.append(snap)
         except Exception as exc:  # noqa: BLE001 - one bad playbook
             verdicts.append(PlaybookVerdict(
                 playbook=name or type(pb).__name__,

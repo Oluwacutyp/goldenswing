@@ -40,11 +40,13 @@ from .hierarchy import TF_MIN, _HierarchyBase
 from .owner_method import swings
 
 
-def _sound(f) -> bool:
+def _sound(f, want_tf=None) -> bool:
     """A Paul collector frame: sound OHLC (open included —
     inverted/NaN-open bars used to pass), strictly increasing
     times, and median spacing actually the labelled TF (a
     mislabelled HTF level frame is lookahead)."""
+    if want_tf is not None and getattr(f, "tf", None) != want_tf:
+        return False
     try:
         if len(f.c) <= 60 or not sound_ohlc_frame(f.df):
             return False
@@ -73,7 +75,7 @@ def _setup_ok(end, d, stop, price) -> bool:
 def rbs_setups(m15):
     """M15 resistance-becomes-support / support-becomes-
     resistance flip retests."""
-    if not _sound(m15):
+    if not _sound(m15, "M15"):
         return []
     h, lo, c = m15.h, m15.lo, m15.c
     atr = atr_series(h, lo, c)
@@ -85,6 +87,9 @@ def rbs_setups(m15):
             continue
         brk = None
         for k in range(start, min(len(c), start + 96)):
+            if not np.isfinite(atr[k]) or atr[k] <= 0:
+                brk = None
+                break  # corrupt bar: flip state unknowable
             if (c[k] - level) * d > 0.1 * atr[k]:
                 brk = k
                 break
@@ -93,6 +98,8 @@ def rbs_setups(m15):
         if brk is None:
             continue
         for k in range(brk + 1, min(len(c), brk + 97)):
+            if not np.isfinite(atr[k]) or atr[k] <= 0:
+                break
             if (c[k] - level) * d < -0.5 * atr[k]:
                 break  # flip failed before retest
             touched = lo[k] <= level + 0.25 * atr[k] if d > 0 \
@@ -145,7 +152,7 @@ def fresh_level_setups(fr, poc_confluence: bool = False,
             or not isinstance(poc_magnet, bool):
         return []
     m15 = fr.get("M15")
-    if m15 is None or not _sound(m15):
+    if m15 is None or not _sound(m15, "M15"):
         return []
     atr = atr_series(m15.h, m15.lo, m15.c)
     poc = _poc_series(m15) if (poc_confluence or poc_magnet) \
@@ -153,7 +160,7 @@ def fresh_level_setups(fr, poc_confluence: bool = False,
     out, used = [], set()
     for tf in ("H4", "D1"):
         f = fr.get(tf)
-        if f is None or not _sound(f):
+        if f is None or not _sound(f, tf):
             continue
         for idx, level, kind in swings(f.h, f.lo):
             # resistance (swing high) -> short on first touch
@@ -173,6 +180,8 @@ def fresh_level_setups(fr, poc_confluence: bool = False,
                                       side="right"))
             pre_h, pre_lo = m15.h[pre:a], m15.lo[pre:a]
             pre_atr = atr[pre:a]
+            if len(pre_atr) and not np.isfinite(pre_atr).all():
+                continue
             if len(pre_h) and ((pre_h >= level - 0.1 * pre_atr)
                                if d < 0 else
                                (pre_lo <= level
@@ -197,8 +206,9 @@ def fresh_level_setups(fr, poc_confluence: bool = False,
             if not touched:
                 continue
             k = a + int(hit)
-            if not np.isfinite(atr[k]) or atr[k] <= 0:
-                continue
+            if not np.isfinite(atr[a:k + 1]).all() \
+                    or not np.isfinite(atr[k]) or atr[k] <= 0:
+                continue  # an earlier touch may have been spent
             # rejection: close back away from the level, in the
             # trade-direction half of the bar
             rng = max(m15.h[k] - m15.lo[k], 1e-12)
@@ -237,7 +247,7 @@ def fresh_level_setups(fr, poc_confluence: bool = False,
 def left_shoulder_setups(m15, retest: bool = False):
     """H&S left-shoulder level return (first touch, or second
     touch after a first rejection for the retest variant)."""
-    if not _sound(m15) or not isinstance(retest, bool):
+    if not _sound(m15, "M15") or not isinstance(retest, bool):
         return []
     h, lo, c = m15.h, m15.lo, m15.c
     atr = atr_series(h, lo, c)
@@ -249,7 +259,8 @@ def left_shoulder_setups(m15, retest: bool = False):
         if not (k_ls == k_hd == -k_n1 == -k_n2):
             continue
         d = -int(k_ls)  # LS high -> short on return
-        if (hd - ls) * (-d) < 0.25 * atr[i_hd]:
+        if not np.isfinite(atr[i_hd]) or atr[i_hd] <= 0 \
+                or (hd - ls) * (-d) < 0.25 * atr[i_hd]:
             continue  # head must exceed left shoulder
         if i_n2 - i_ls > 160:
             continue

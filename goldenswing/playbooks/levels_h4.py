@@ -73,6 +73,7 @@ from .qm_m5 import (
     _arrays,
     _Broken,
     _Pivot,
+    _prune_restored,
     _QMEngine,
     _simulate,
     _Touch,
@@ -159,6 +160,9 @@ class LevelsH4SupBuyPlaybook(Playbook):
         # tradable shape (exact direction/bar, invalidation on
         # the loss side, targets ahead) — a scanner regression
         # minting wrong-side geometry dies here, not at the desk.
+        if getattr(signal, "kind", None) != self.name \
+                or getattr(signal, "direction", None) != 1:
+            return False, "levels_h4_sup_buy is long-only"
         ok, reason = signal_sane(signal, ctx)
         return live_band_ok(signal, ctx) if ok else (ok, reason)
 
@@ -186,9 +190,17 @@ class LevelsH4SupBuyPlaybook(Playbook):
     def set_formation(self, frame, tf) -> None:
         """The formation clock + its frame for the scan about to
         run (the scan's own frame is the trigger clock's)."""
-        if tf:
-            self._formation_tf = str(tf)
-        self._formation_frame = frame
+        # Respelled formation TF is not H4 (play7b).
+        self._formation_tf = tf if tf == FORMATION_TF else ""
+        self._formation_frame = frame if tf == FORMATION_TF \
+            else None
+        if self._formation_frame is not None:
+            try:
+                n_f = len(self._formation_frame)
+            except TypeError:
+                n_f = 0
+            self._signalled = {(p_, f_) for p_, f_
+                               in self._signalled if f_ < n_f}
 
     # -- detection ---------------------------------------------
 
@@ -425,7 +437,14 @@ class LevelsH4SupBuyPlaybook(Playbook):
         qm_tol = QM_TOL_H4_ATR * h4_atr_f
         touch = None
         for cand in (qm_touches or []):
-            if cand.direction != +1:
+            if cand.direction != +1 \
+                    or type(cand.direction) is not int \
+                    or cand.touch_index not in (m, m - 1) \
+                    or not 0 <= cand.break_index < cand.touch_index \
+                    or fin_pos(cand.qm_level) is None \
+                    or fin_pos(cand.head) is None \
+                    or fin_pos(cand.neckline) is None \
+                    or fin_pos(cand.atr) is None:
                 continue
             if abs(cand.qm_level - level.price) <= qm_tol:
                 touch = cand
@@ -567,8 +586,11 @@ class LevelsH4SupBuyPlaybook(Playbook):
         return out
 
     def live_signal(self, states: list, t: int, df=None) -> list:
-        if df is None or t < 0 or t >= len(df):
+        if df is None or isinstance(t, bool) \
+                or not isinstance(t, (int, np.integer)) \
+                or t < 0 or t >= len(df):
             return []
+        t = int(t)
         if t <= self._processed:
             return []  # replayed bar: never rewind (fvg_limit rule)
         out = [sig for _m, sig in
@@ -597,8 +619,16 @@ class LevelsH4SupBuyPlaybook(Playbook):
             return []
         o, h, l, c = _arrays(df)
         out: list[Candidate] = []
-        for m, sig in self._scan(df, 0, len(df) - 1,
-                                 engine=_QMEngine(M15_PARAMS)):
+        # Batch research must not consume the live dedupe set
+        # (play7b): a candidates() call used to silence the
+        # live signal for that (level, H4 bar) forever.
+        saved_signalled = set(self._signalled)
+        try:
+            scanned = self._scan(df, 0, len(df) - 1,
+                                 engine=_QMEngine(M15_PARAMS))
+        finally:
+            self._signalled = saved_signalled
+        for m, sig in scanned:
             if sig.index + 1 >= len(df):
                 # The signal fired on the LAST bar: there is no
                 # next bar to simulate an outcome on.  The live
@@ -678,9 +708,15 @@ class LevelsH4SupBuyPlaybook(Playbook):
                     [r for r in map(cls.from_dict, raw)
                      if r is not None]
                     if isinstance(raw, (list, tuple)) else [])
+        _prune_restored(self._qm_engine, self._processed,
+                        M15_PARAMS.swing_n)
         raw = state.get("qm_prev", [])
+        # qm_prev is the LAST scanned bar's touches: a future
+        # or ancient restored touch confirming the next hold
+        # is forged state (play7b).
         self._qm_prev = [r for r in map(_touch_from_dict, raw)
-                         if r is not None] \
+                         if r is not None
+                         and r.touch_index == self._processed] \
             if isinstance(raw, (list, tuple)) else []
 
 
@@ -721,8 +757,9 @@ def _touch_from_dict(d: dict) -> _Touch | None:
             or not isinstance(tags, (list, tuple)) \
             or not all(isinstance(t, str) for t in tags) \
             or not idx["p0_index"] < idx["p1_index"] \
-            < idx["p2_index"] <= idx["break_index"] \
-            <= idx["touch_index"] \
+            < idx["p2_index"] \
+            or idx["p2_index"] + 3 > idx["break_index"] \
+            or idx["break_index"] >= idx["touch_index"] \
             or (price["neckline"] - price["qm_level"]) \
             * direction <= 0 \
             or (price["qm_level"] - price["head"]) \

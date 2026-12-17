@@ -83,6 +83,7 @@ from .signal_sanity import (
     instrument_ok,
     signal_sane,
 )
+from .sweep_reversal import strict_band_ok
 
 #: Validated instruments (XAUUSD H1).
 VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
@@ -702,6 +703,9 @@ class FVGLimitPlaybook(Playbook):
         ok, reason = signal_sane(signal, ctx)
         if not ok:
             return False, reason
+        ok, reason = strict_band_ok(signal, ctx)
+        if not ok:
+            return False, reason
         c = context_of(signal, context)
         need = ("touch_index", "edge", "stop", "direction")
         missing = [k for k in need if k not in c]
@@ -738,7 +742,8 @@ class FVGLimitPlaybook(Playbook):
         self._consumed: set[int] = set()  # zone.formed_idx, traded
         self._processed = -1              # last bar run through the machine
 
-    def _process_bar(self, o, h, l, c, t, collect) -> list:
+    def _process_bar(self, o, h, l, c, t, collect,
+                     timestamp=None) -> list:
         """One bar of the resting-limit machine.
 
         Bars <= t are always fed to the tracker (state advances); a
@@ -783,7 +788,7 @@ class FVGLimitPlaybook(Playbook):
             else:
                 targets = [target]
             sig = GoldenSignal(
-                index=t, timestamp=None, direction=d,
+                index=t, timestamp=timestamp, direction=d,
                 score=SLEEVE_BASE_SCORE, kind=self.name,
                 factors=["fvg_first_touch"],
                 entry_zone=(entry, entry), entry_ref=entry,
@@ -820,8 +825,9 @@ class FVGLimitPlaybook(Playbook):
             return []
         out: list = []
         for t2 in range(self._processed + 1, t + 1):
-            out.extend(self._process_bar(o, h, l, c, t2,
-                                         collect=(t2 == t)))
+            out.extend(self._process_bar(
+                o, h, l, c, t2, collect=(t2 == t),
+                timestamp=df.index[t2]))
         self._processed = t
         return out
 
@@ -831,18 +837,58 @@ class FVGLimitPlaybook(Playbook):
                 "tracker": self._tracker.to_dict()}
 
     def import_state(self, state: dict) -> None:
-        state = state or {}
-        self._processed = int(state.get("processed", -1))
-        self._consumed = set(state.get("consumed", []))
+        state = state if isinstance(state, dict) else {}
+        proc = bar_index(state.get("processed"))
+        self._processed = proc if proc is not None else -1
+        # Exact bar indices only: junk consumed entries
+        # ("x"/None/True/NaN) restored verbatim made
+        # export_state raise sorting them, reading as {}
+        # forever (round7 slice C).
+        raw = state.get("consumed")
+        self._consumed = {
+            v for v in raw
+            if bar_index(v) is not None} if isinstance(
+                raw, (list, tuple, set)) else set()
         tracker_state = state.get("tracker")
         # {} means RESET (fresh load, or rebase fast-forward in runner.py).
         # Must create a FRESH tracker, never keep the stale one: rebase
         # replays from idx=0, and a stale tracker with last_idx=1999
         # crashes on out-of-order bars. This was the previous bug.
-        if tracker_state is not None:
-            self._tracker = FVGTracker.from_dict(tracker_state)
-        else:
-            self._tracker = FVGTracker(max_age_bars=100)
+        # A corrupt/forged tracker is absent, never a brick: a
+        # tracker ahead of the cursor raised ValueError out of
+        # every live_signal call (the base wrapper re-raises
+        # ValueError), the cursor never advanced, dead-live.
+        # The validated tracker shape is fixed (max_age 100,
+        # keep 5); forged params and duplicate zones are
+        # normalized/deduped, consumed/processed survive.
+        self._tracker = FVGTracker(max_age_bars=100)
+        if isinstance(tracker_state, dict):
+            cleaned = dict(tracker_state)
+            cleaned["max_age_bars"] = 100
+            cleaned["keep_bars"] = 5
+            zones = cleaned.get("zones")
+            if isinstance(zones, (list, tuple)):
+                seen, deduped = set(), []
+                for z in zones:
+                    if not isinstance(z, dict):
+                        continue
+                    key = (z.get("formed_idx"), z.get("direction"),
+                           z.get("top"), z.get("bottom"))
+                    try:
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                    except TypeError:
+                        continue
+                    deduped.append(z)
+                cleaned["zones"] = deduped
+            try:
+                tracker = FVGTracker.from_dict(cleaned)
+            except Exception:  # noqa: BLE001 - corrupt = absent
+                tracker = None
+            if tracker is not None and \
+                    tracker.last_idx <= self._processed:
+                self._tracker = tracker
 
 
 class FVGLimitH4Playbook(FVGLimitPlaybook):

@@ -108,7 +108,7 @@ import pandas as pd
 
 from ..backtest.harness import Outcome
 from ..contextmap import HuntingGround
-from .base import Candidate, EngineContext
+from .base import Candidate, EngineContext, sound_ohlc_frame
 from .qm_checklist import checklist_evidence
 from .qm_m5 import (
     QMParams,
@@ -200,13 +200,11 @@ def h4_level_context(h4_df, cutoff, qm_level) -> H4LevelContext | None:
     when there is no usable H4 frame, no confirmed swing low in
     the lookback, or no usable ATR.
     """
-    if h4_df is None or len(h4_df) < 20:
+    if h4_df is None or len(h4_df) < 20 \
+            or not sound_ohlc_frame(h4_df):
         return None
-    try:
-        qm_level = float(qm_level)
-    except (TypeError, ValueError):
-        return None
-    if not np.isfinite(qm_level):
+    qm_level = fin_pos(qm_level)
+    if qm_level is None:
         return None
     idx = h4_df.index
     # Live frames are UTC DatetimeIndex (TimeframeStack contract).
@@ -216,13 +214,26 @@ def h4_level_context(h4_df, cutoff, qm_level) -> H4LevelContext | None:
     # containment; degenerate shapes fail closed instead.
     if not isinstance(idx, pd.DatetimeIndex) or idx.hasnans:
         return None
-    if not idx.is_monotonic_increasing or len(idx) < 2:
+    if not idx.is_monotonic_increasing or idx.has_duplicates \
+            or len(idx) < 2:
         return None
     times = idx.values
     step = np.median(np.diff(times))
-    if not step > np.timedelta64(0, "ns"):
+    # The frame must actually be H4 (play7b): an M15/D1 frame
+    # in the H4 slot read its own clock as formation.
+    if not np.timedelta64(235, "m") <= step \
+            <= np.timedelta64(245, "m") \
+            or np.min(np.diff(times)) < np.timedelta64(120, "m"):
         return None
-    cut_ts = pd.Timestamp(cutoff)
+    if not isinstance(cutoff, (pd.Timestamp,)) and not hasattr(
+            cutoff, "tzinfo"):
+        return None
+    try:
+        cut_ts = pd.Timestamp(cutoff)
+    except (TypeError, ValueError):
+        return None
+    if pd.isna(cut_ts):
+        return None
     if cut_ts.tzinfo is None:
         cut_ts = cut_ts.tz_localize("UTC")
     else:
@@ -231,6 +242,10 @@ def h4_level_context(h4_df, cutoff, qm_level) -> H4LevelContext | None:
     # Last CLOSED H4 bar: open + step <= cutoff.
     hc = int(np.searchsorted(times + step, cut, side="right") - 1)
     if hc < ATR_N_H4:
+        return None
+    # Stale H4 feed: last closed bar far behind the cutoff is
+    # not a level read (TF + long weekend, play7b).
+    if cut - (times[hc] + step) > np.timedelta64(100, "h"):
         return None
     h = h4_df["high"].to_numpy(dtype=float)
     l = h4_df["low"].to_numpy(dtype=float)
@@ -324,7 +339,7 @@ class LevelsQMPlaybook(QMPlaybookBase):
 
     # ------------------------------------------------------- batch path
     def candidates(self, ctx: EngineContext) -> list[Candidate]:
-        if self._h4 is None:
+        if self._h4 is None or not self._frame_ok(ctx.df):
             return []
         o, h, l, c = _arrays(ctx.df)
         engine = _QMEngine(self.params)
@@ -416,6 +431,12 @@ class LevelsQMPlaybook(QMPlaybookBase):
             return False, (
                 f"H4 level {dist:.2f} ATR away, "
                 f"outside the {LEVEL_TOL_ATR} ATR tolerance")
+        atr_h4 = fin_pos(c.get("h4_atr"))
+        qm_level = fin_pos(c.get("qm_level"))
+        if atr_h4 is None or qm_level is None or abs(
+                abs(fin_pos(c["h4_level"]) - qm_level) / atr_h4
+                - dist) > 1e-6:
+            return False, "H4 level distance != stored facts"
         return True, ""
 
     # ------------------------------------------------------- live path
@@ -426,8 +447,11 @@ class LevelsQMPlaybook(QMPlaybookBase):
         ``t`` AND sits at a confirmed H4 level — the same signal
         the batch path books the trade from.  No H4 -> no signal.
         """
-        if df is None or t < 0 or self._h4 is None:
+        if df is None or isinstance(t, bool) \
+                or not isinstance(t, (int, np.integer)) or t < 0 \
+                or self._h4 is None or not self._frame_ok(df):
             return []
+        t = int(t)
         o, h, l, c = _arrays(df)
         if t >= len(o):
             return []

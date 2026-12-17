@@ -91,6 +91,7 @@ from .signal_sanity import (
     append_unique_setup, bar_index, context_of, direction_of,
     facts_match_signal, fin_pos, geometry_facts_ok, instrument_ok,
     signal_sane)
+from .sweep_reversal import strict_band_ok
 
 #: Validated instruments (XAUUSD H1, like the other sleeves).
 VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
@@ -341,6 +342,27 @@ class SweepRecord:
             v = getattr(rec, f)
             if v is not None and bar_index(v) is None:
                 raise ValueError("degenerate sweep record")
+        # Sweep-bar geometry must cohere (the judas rule):
+        # trigger is the sweep close, extremes bracket
+        # open/close, the swept extreme is beyond the level
+        # on the adverse side and is the bar extreme it
+        # claims to be.  Without it a forged record with
+        # entry 500 points away emitted as-is (round7c).
+        d0 = rec.direction
+        if rec.trigger_level != rec.sweep_close \
+                or rec.sweep_high < max(rec.sweep_open,
+                                        rec.sweep_close) \
+                or rec.sweep_low > min(rec.sweep_open,
+                                       rec.sweep_close) \
+                or (rec.sweep_level - rec.sweep_extreme) * d0 <= 0 \
+                or rec.sweep_extreme != (rec.sweep_high
+                                         if d0 == -1
+                                         else rec.sweep_low) \
+                or rec.opp_extreme != (rec.sweep_low
+                                       if d0 == -1
+                                       else rec.sweep_high) \
+                or rec.expiry_bar < rec.sweep_idx:
+            raise ValueError("sweep record geometry degenerate")
         if rec.phase in ("triggered", "armed") \
                 and rec.trigger_idx is None:
             raise ValueError("triggered record without trigger bar")
@@ -357,7 +379,15 @@ class SweepRecord:
                     or rec.fvg_top < rec.fvg_bottom \
                     or (rec.entry - rec.stop) * d <= 0 \
                     or (rec.entry - rec.invalidation) * d <= 0 \
-                    or (rec.target - rec.entry) * d <= 0:
+                    or (rec.target - rec.entry) * d <= 0 \
+                    or not rec.confirm_idx <= rec.expiry_bar \
+                    <= rec.confirm_idx + ARMED_BARS \
+                    or rec.atr > rec.entry * 0.05 \
+                    or (rec.entry - rec.stop) * d \
+                    > rec.entry * 0.05 \
+                    or not rec.fvg_bottom - rec.entry * 0.05 \
+                    <= rec.entry \
+                    <= rec.fvg_top + rec.entry * 0.05:
                 raise ValueError("armed record geometry degenerate")
         return rec
 
@@ -526,9 +556,16 @@ class _Engine:
         if isinstance(pending, dict):
             for k, v in pending.items():
                 try:
-                    eng.pending[int(k)] = SweepRecord.from_dict(v)
+                    key = int(k)
+                    rec = SweepRecord.from_dict(v)
                 except (TypeError, ValueError, OverflowError):
                     continue  # degenerate record is absent
+                # Key IS the sweep bar (judas rule): the same
+                # sweep under a mismatched second key emitted
+                # twice (round7c).
+                if key != rec.sweep_idx or key in eng.pending:
+                    continue
+                eng.pending[key] = rec
         tracker_state = state.get("tracker")
         if tracker_state is not None:
             try:
@@ -632,6 +669,9 @@ class TurtleSoupPlaybook(Playbook):
         if not ok:
             return False, reason
         ok, reason = signal_sane(signal, ctx)
+        if not ok:
+            return False, reason
+        ok, reason = strict_band_ok(signal, ctx)
         if not ok:
             return False, reason
         c = context_of(signal, context)

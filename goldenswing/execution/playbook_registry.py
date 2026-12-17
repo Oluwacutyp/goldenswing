@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import copy
 import re
+import unicodedata
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -345,7 +346,9 @@ def _clean_text(value, *, limit: int) -> bool:
     journal lines)."""
     return type(value) is str and bool(value.strip()) \
         and len(value) <= limit \
-        and all(32 <= ord(ch) != 127 for ch in value)
+        and all(32 <= ord(ch) != 127
+                and unicodedata.category(ch) not in
+                ("Cf", "Zl", "Zp") for ch in value)
 
 
 def _hunting_cell_ok(cell) -> bool:
@@ -409,7 +412,20 @@ def _validate_gate_attrs(label: str, obj) -> None:
                    or type(b) not in (int, float)
                    or not 0 < b <= BONUS_TIER_2
                    for c, b in hunting.bonuses.items()) \
-            or set(hunting.excluded) & set(hunting.bonuses):
+            or set(hunting.excluded) & set(hunting.bonuses) \
+            or (len({(dim, level.casefold())
+                     for dim, level in hunting.excluded})
+                != len(hunting.excluded)) \
+            or (len({(dim, level.casefold())
+                     for dim, level in hunting.bonuses})
+                != len(hunting.bonuses)) \
+            or ({(dim, level.casefold())
+                 for dim, level in hunting.excluded}
+                & {(dim, level.casefold())
+                   for dim, level in hunting.bonuses}):
+        # Respelled cells ("Trend" vs "trend") are one cell
+        # declared twice — excluded and bonused at once under
+        # two spellings is lying evidence (round7).
         raise ValueError(
             f"{label}: junk hunting_ground contents")
 
@@ -592,6 +608,11 @@ class PlaybookSpec:
         # the census counts as executing.
         try:
             cls_name, cls_live = cls.name, cls.live
+            # Double-read: a metaclass property flipping
+            # name/live per read registers one identity and
+            # executes another (round7 TOCTOU).
+            if (cls.name, cls.live) != (cls_name, cls_live):
+                cls_name, cls_live = None, None
         except Exception:  # noqa: BLE001 - junk class attrs refuse, never crash
             cls_name, cls_live = None, None
         if type(cls_name) is not str or cls_name != self.name \
@@ -768,6 +789,9 @@ class PlaybookSpec:
                 f"failed: {exc!r}") from None
         try:
             inst_name, inst_live = instance.name, instance.live
+            if (instance.name, instance.live) != (
+                    inst_name, inst_live):
+                inst_name, inst_live = None, None
         except Exception:  # noqa: BLE001 - junk instance refuses
             inst_name, inst_live = None, None
         if type(inst_name) is not str \

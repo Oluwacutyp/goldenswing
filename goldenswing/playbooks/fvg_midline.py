@@ -50,7 +50,6 @@ from ..live.shared_mechanisms import R_FLOOR, assess_r_floor, ladder_progress
 from .base import Candidate, EngineContext, Playbook
 from .common import confirmed_swings
 from .fvg_limit import declare_floor_ladder
-from .live_band import live_band_ok
 from .signal_sanity import (
     bar_index,
     context_of,
@@ -60,6 +59,7 @@ from .signal_sanity import (
     instrument_ok,
     signal_sane,
 )
+from .sweep_reversal import strict_band_ok
 
 #: Base score is a documented placeholder, NOT a measured score — the
 #: sleeve was validated without scoring.  OOS promotion must calibrate
@@ -434,7 +434,7 @@ class FVGMidlinePlaybook(Playbook):
         ok, reason = signal_sane(signal, ctx)
         if not ok:
             return False, reason
-        ok, reason = live_band_ok(signal, ctx)
+        ok, reason = strict_band_ok(signal, ctx)
         if not ok:
             return False, reason
         c = context_of(signal, context)

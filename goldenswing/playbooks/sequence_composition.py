@@ -119,7 +119,9 @@ def _sound_trigger(tr, n: int) -> bool:
     entry = _finite_pos(getattr(tr, "entry", None))
     stop = _finite_pos(getattr(tr, "stop", None))
     target = _finite_pos(getattr(tr, "target", None))
-    return bool(d != 0 and entry is not None and stop is not None
+    return bool(isinstance(getattr(tr, "kind", None), str)
+                and bool(tr.kind)
+                and d != 0 and entry is not None and stop is not None
                 and target is not None
                 and isinstance(getattr(tr, "index", None), int)
                 and not isinstance(tr.index, bool)
@@ -147,14 +149,51 @@ def _dedupe_triggers(triggers, n: int):
 
 
 def _ctx_ok(m15, ctx) -> bool:
-    n = len(m15)
+    # Exact state, exact clock (play7b): bool bias, string
+    # keylevels, longer-than-frame arrays (another frame's
+    # state), forged BOS buckets and a wrong-TF frame all
+    # minted sequence entries before.
     try:
-        return bool(sound_ohlc_frame(m15)
-                    and len(ctx.bias) >= n
-                    and len(ctx.bias_htf) >= n
-                    and len(ctx.keylevel) >= n
-                    and isinstance(ctx.bos_by_bar, dict))
-    except (TypeError, AttributeError):
+        n = len(m15)
+        if not sound_ohlc_frame(m15) or n < 3:
+            return False
+        if isinstance(m15.index, pd.DatetimeIndex):
+            times = m15.index
+        elif "time" in m15.columns:
+            times = pd.DatetimeIndex(
+                pd.to_datetime(m15["time"], utc=True))
+        else:
+            times = None
+        if times is not None and (times.hasnans or times.has_duplicates \
+                or not times.is_monotonic_increasing):
+            return False
+        if times is not None:
+            diffs = np.diff(times.asi8) / 60e9
+            if not (0.98 * 15 <= np.median(diffs) <= 1.02 * 15
+                    and diffs.min() >= 7.5):
+                return False
+        for arr in (ctx.bias, ctx.bias_htf):
+            a = np.asarray(arr)
+            if a.shape != (n,) or a.dtype == bool \
+                    or not np.issubdtype(a.dtype, np.integer) \
+                    or not set(np.unique(a).tolist()) <= {-1, 0, 1}:
+                return False
+        kl = np.asarray(ctx.keylevel)
+        if kl.shape != (n,) or kl.dtype != bool:
+            return False
+        if not isinstance(ctx.bos_by_bar, dict):
+            return False
+        for k, vals in ctx.bos_by_bar.items():
+            if isinstance(k, bool) or not isinstance(
+                    k, (int, np.integer)) or not 0 <= int(k) < n \
+                    or not isinstance(vals, (list, tuple)) \
+                    or any(isinstance(v, bool) or not isinstance(
+                        v, (int, np.integer))
+                        or int(v) not in (-1, 1) for v in vals):
+                return False
+        mid = getattr(ctx, "dealing_mid", None)
+        return mid is None or np.asarray(mid).shape == (n,)
+    except (TypeError, AttributeError, ValueError):
         return False
 
 
@@ -341,8 +380,18 @@ def sequence_triggers(m15, ctx: Context, triggers, *,
             entry_bar = max(struct_bar, confirm_bar)
         if entry_bar is None:
             funnel["expired_post"] += 1; continue
-        # invalidation / bias flip while waiting for stages
+        # invalidation / bias flip while waiting for stages:
+        # an intrabar stop cross or a target touch before the
+        # entry close kills/consumes it (play7b) — closes alone
+        # entered after both.
+        _h, _lo = arr[1], arr[2]
+        _x = _lo[t + 1:entry_bar + 1] if d > 0 \
+            else _h[t + 1:entry_bar + 1]
+        _y = _h[t + 1:entry_bar + 1] if d > 0 \
+            else _lo[t + 1:entry_bar + 1]
         if ((c[t:entry_bar + 1] - tr.stop) * d <= 0).any() or \
+                (len(_x) and ((_x - tr.stop) * d <= 0).any()) or \
+                (len(_y) and ((_y - tr.target) * d >= 0).any()) or \
                 (ablate != "no_bias"
                  and (bias_arr[t:entry_bar + 1] == -d).any()):
             funnel["expired_invalidated"] += 1; continue
@@ -353,6 +402,9 @@ def sequence_triggers(m15, ctx: Context, triggers, *,
                 or atr[entry_bar] <= 0 \
                 or risk < 0.2 * atr[entry_bar]:
             funnel["expired_invalidated"] += 1; continue
+        if any(o.index == entry_bar and o.direction == d
+               for o in out):
+            continue  # one opportunity, one vote
         out.append(Trigger(tr.kind + "_seq", entry_bar, d, entry,
                            float(tr.stop),
                            float(entry + d * 1.5 * risk)))
@@ -787,7 +839,9 @@ def validity_sequence_triggers(m15, ctx: Context, triggers, *,
         entry_bar = None
         dead = None
         for k in range(t + 1, len(m15)):
-            if (c[k] - tr.stop) * d <= 0:
+            if (c[k] - tr.stop) * d <= 0 or \
+                    (lo[k] <= tr.stop if d > 0
+                     else h[k] >= tr.stop):
                 dead = "expired_invalidated"; break
             if (h[k] >= tr.target if d > 0 else lo[k] <= tr.target):
                 dead = "expired_consumed"; break
@@ -827,6 +881,9 @@ def validity_sequence_triggers(m15, ctx: Context, triggers, *,
                 or not np.isfinite(atr[entry_bar]) \
                 or atr[entry_bar] <= 0 \
                 or risk < 0.2 * atr[entry_bar]:
+            funnel["expired_invalidated"] += 1; continue
+        if any(o.index == entry_bar and o.direction == d
+               for o in out):
             funnel["expired_invalidated"] += 1; continue
         out.append(Trigger(tr.kind + "_vseq", entry_bar, d, entry,
                            float(tr.stop),
@@ -882,6 +939,7 @@ def conviction_sequence_triggers(m15, ctx: Context, triggers, *,
             or isinstance(threshold, bool) \
             or not isinstance(threshold, (int, float)) \
             or not math.isfinite(float(threshold)) \
+            or not 0.0 < float(threshold) <= 20.0 \
             or not _ctx_ok(m15, ctx):
         return [], {"trigger": 0, "killed_conviction": 0,
                     "killed_invalidated": 0,
@@ -917,12 +975,16 @@ def conviction_sequence_triggers(m15, ctx: Context, triggers, *,
         confirm_seen = ablate == "no_confirm"
         bias_state = int(bias_arr[t])
         buffer_warned = progress_warned = False
+        disp_for_counted = disp_against_counted = False
+        zone_counted = False
         flip_counted = establish_counted = False
         entry_bar = None
         dead = None
         risk0 = abs(tr.entry - tr.stop)
         for k in range(t + 1, len(m15)):
-            if (c[k] - tr.stop) * d <= 0:
+            if (c[k] - tr.stop) * d <= 0 or \
+                    (lo[k] <= tr.stop if d > 0
+                     else h[k] >= tr.stop):
                 dead = "killed_invalidated"; break
             if h[k] >= tr.target if d > 0 else lo[k] <= tr.target:
                 dead = "killed_consumed"; break
@@ -949,14 +1011,22 @@ def conviction_sequence_triggers(m15, ctx: Context, triggers, *,
                     confirm_seen = True
                     conv += 1.5; ev.append((k, f"confirm:{pat}", 1.5))
             body = (c[k] - o[k]) * d
-            if atr[k] > 0 and body >= 0.5 * atr[k] and body > 0:
+            # Repeated identical evidence is one fact, not a
+            # per-bar conviction farm (play7b).
+            if atr[k] > 0 and body >= 0.5 * atr[k] and body > 0 \
+                    and not disp_for_counted:
+                disp_for_counted = True
                 conv += 1.0; ev.append((k, "displacement_for", 1.0))
-            elif atr[k] > 0 and body <= -0.75 * atr[k] and body < 0:
+            elif atr[k] > 0 and body <= -0.75 * atr[k] and body < 0 \
+                    and not disp_against_counted:
+                disp_against_counted = True
                 conv -= 2.0; ev.append((k, "displacement_against", -2.0))
             zlo, zhi = (tr.stop, tr.entry) if d > 0 else \
                 (tr.entry, tr.stop)
             if lo[k] <= zhi and h[k] >= zlo and \
-                    (c[k] - tr.entry) * d > 0 and body > 0:
+                    (c[k] - tr.entry) * d > 0 and body > 0 \
+                    and not zone_counted:
+                zone_counted = True
                 conv += 1.0; ev.append((k, "zone_respect", 1.0))
             if not buffer_warned and \
                     abs(c[k] - tr.stop) < 0.2 * atr[k]:
@@ -983,6 +1053,9 @@ def conviction_sequence_triggers(m15, ctx: Context, triggers, *,
                 or not np.isfinite(atr[entry_bar]) \
                 or atr[entry_bar] <= 0 \
                 or risk < 0.2 * atr[entry_bar]:
+            funnel["killed_invalidated"] += 1; continue
+        if any(o.index == entry_bar and o.direction == d
+               for o in out):
             funnel["killed_invalidated"] += 1; continue
         out.append(Trigger(tr.kind + "_cseq", entry_bar, d, entry,
                            float(tr.stop),

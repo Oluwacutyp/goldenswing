@@ -101,17 +101,29 @@ def checklist_evidence(touch, o, h, l, c, *, timestamp=None,
     ``h4_level`` marks QM-level proximity to an H4 swing.
     Pure: no I/O, no state, no expiry.
     """
-    d = touch.direction
+    # Forged/respelled facts abstain (play7b): exact direction,
+    # ordered in-frame indices, tags as a real sequence.
+    d = touch.direction if type(touch.direction) is int \
+        and touch.direction in (-1, 1) else 0
     ti, bi = touch.touch_index, touch.break_index
+    tags = touch.tags if isinstance(
+        touch.tags, (list, tuple)) else []
     ev: dict[str, float] = {}
-    if "sweep_head" in touch.tags:
+    if d == 0 or type(ti) is not int or type(bi) is not int \
+            or not bi < ti < len(c) or ti < 0:
+        return {"conviction": 0.0, "evidence": {},
+                "wait_bars": 0, "session": None,
+                "rejection": False}
+    if "sweep_head" in tags:
         ev["sweep_head"] = WEIGHTS["sweep_head"]
     else:
         ev["no_sweep_head"] = WEIGHTS["no_sweep_head"]
-    if "displacement_break" in touch.tags:
+    if "displacement_break" in tags:
         ev["displacement_break"] = WEIGHTS["displacement_break"]
     # FVG in the break leg (p2 -> break), 3-bar gap in direction.
-    for k in range(touch.p2_index + 2, bi + 1):
+    p2 = touch.p2_index if type(touch.p2_index) is int \
+        and 0 <= touch.p2_index <= bi else bi
+    for k in range(p2 + 2, bi + 1):
         if (d == -1 and h[k] < l[k - 2]) or (d == 1 and l[k] > h[k - 2]):
             ev["fvg_break_leg"] = WEIGHTS["fvg_break_leg"]
             break
@@ -127,13 +139,13 @@ def checklist_evidence(touch, o, h, l, c, *, timestamp=None,
                    and (min(o[ti], c[ti]) - l[ti]) > body)
         if rej:
             ev["rejection_candle"] = WEIGHTS["rejection_candle"]
-    if htf_bias == d and d != 0:
+    if type(htf_bias) is int and htf_bias == d:
         ev["htf_agree"] = WEIGHTS["htf_agree"]
-    elif htf_bias == -d and d != 0:
+    elif type(htf_bias) is int and htf_bias == -d:
         ev["htf_against"] = WEIGHTS["htf_against"]
-    if h4_level:
+    if h4_level is True:
         ev["h4_level"] = WEIGHTS["h4_level"]
-    if touch.target_r >= 2.0:
+    if np.isfinite(touch.target_r) and touch.target_r >= 2.0:
         ev["target_2r"] = WEIGHTS["target_2r"]
     wait = ti - bi
     if wait <= 4:

@@ -72,6 +72,7 @@ from .signal_sanity import (
     instrument_ok,
     signal_sane,
 )
+from .sweep_reversal import strict_band_ok
 
 #: Base score is a documented placeholder, NOT a measured score — the
 #: sleeve was validated without scoring.  OOS promotion must calibrate
@@ -473,6 +474,9 @@ class TrendlineRetestPlaybook(Playbook):
         if not ok:
             return False, reason
         ok, reason = signal_sane(signal, ctx)
+        if not ok:
+            return False, reason
+        ok, reason = strict_band_ok(signal, ctx)
         if not ok:
             return False, reason
         t = getattr(signal, "index", None)

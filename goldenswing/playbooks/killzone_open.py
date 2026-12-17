@@ -116,6 +116,7 @@ from ..live.atr import FrameAtr
 from .signal_sanity import (
     bar_index, context_of, facts_match_signal, fin_pos, geometry_facts_ok,
     instrument_ok, signal_sane)
+from .sweep_reversal import strict_band_ok
 
 import math
 
@@ -492,7 +493,8 @@ def _restored_armed(arm, block_session) -> dict | None:
     pre_high, pre_low = _fin(arm.get("pre_high")), _fin(arm.get("pre_low"))
     armed_idx = arm.get("armed_idx")
     if pre_high is None or pre_low is None \
-            or not pre_high > pre_low > 0 \
+            or not pre_high - pre_low > pre_high * 1e-9 \
+            or not pre_low > 0 \
             or isinstance(armed_idx, bool) \
             or not isinstance(armed_idx, (int, np.integer)) \
             or armed_idx < 0:
@@ -958,6 +960,11 @@ class KillzoneOpenPlaybook(Playbook):
             return False, "signal timestamp unreadable (session unknown)"
         if session_of(signal.timestamp)[0] != c["session"]:
             return False, "signal bar session != setup session fact"
+        # Owner band after the session fact: a session-mismatch
+        # refusal must name the session, not the bar stamp.
+        ok, reason = strict_band_ok(signal, ctx)
+        if not ok:
+            return False, reason
         return geometry_facts_ok(c, signal.direction)
 
     # ------------------------------------------------------- live path

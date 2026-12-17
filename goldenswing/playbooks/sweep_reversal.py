@@ -33,7 +33,12 @@ from ..contextmap import HuntingGround
 from ..golden.detector import DetectorConfig, GoldenSwingDetector
 from .base import Candidate, EngineContext, Playbook
 from .live_band import live_band_ok
-from .signal_sanity import instrument_ok, signal_sane
+from .signal_sanity import (
+    direction_of,
+    fin_pos,
+    instrument_ok,
+    signal_sane,
+)
 
 #: The validated anchor configuration.  Do not touch without a new
 #: experiment — the confluence book's canary depends on it.
@@ -46,6 +51,72 @@ ANCHOR_FLAGS = dict(require_sweep_confirmation=True, daily_veto=True)
 #: is EXTERNAL to it: the validated universe and the book-membership
 #: score rule.
 VALIDATED_INSTRUMENTS = ("GC=F", "XAUUSD")
+
+
+#: Scale caps for the strict band (round7 slice C).  The round6
+#: band measures entry/risk in ATRs, so forging the ATR itself
+#: (atr 1e6) made "within 20 ATR" vacuous and a whitespace
+#: kind read as readable.  Gold ATR is a fraction of a percent of price on
+#: every traded timeframe (D1 in a violent tape ~2%); 5% of
+#: entry is corruption territory for ATR, risk and entry
+#: distance alike, and the epsilon floor mirrors signal_sane's
+#: relative geometry floor at a tradable scale.
+MAX_SCALE_FRAC = 0.05
+MIN_GEOMETRY_FRAC = 1e-5
+
+
+def strict_band_ok(signal, ctx, *, entry_near_bar: bool = True
+                   ) -> tuple[bool, str]:
+    """live_band_ok plus the scale/stamp/kind strictness the
+    ATR-relative band cannot see.  Assumes signal_sane passed.
+    ``entry_near_bar=False`` is for resting-limit placements
+    (fvg_edge_m15) whose entry legitimately rests away from
+    the placement bar's close; every other bound still holds.
+    """
+    ok, reason = live_band_ok(signal, ctx)
+    if not ok:
+        return ok, reason
+    kind = getattr(signal, "kind", None)
+    if type(kind) is not str or not kind.strip() \
+            or kind != kind.strip():
+        return False, "signal kind unreadable"
+    # A missing timestamp stays readable: some producers
+    # (fvg_midline candidates) legitimately carry None and
+    # the round5/6 contract passes them; a PRESENT stamp
+    # must still be the signal bar's own (live_band_ok).
+    d = direction_of(getattr(signal, "direction", None))
+    entry = fin_pos(getattr(signal, "entry_ref", None))
+    invalidation = fin_pos(getattr(signal, "invalidation", None))
+    atr = fin_pos(getattr(signal, "atr", None))
+    if d == 0 or entry is None or invalidation is None \
+            or atr is None:
+        return False, "signal geometry unmeasured"
+    if atr > entry * MAX_SCALE_FRAC:
+        return False, "signal ATR beyond price scale"
+    risk = (entry - invalidation) * d
+    if risk > entry * MAX_SCALE_FRAC:
+        return False, "signal risk beyond price scale"
+    if risk < entry * MIN_GEOMETRY_FRAC:
+        return False, "epsilon risk (degenerate geometry)"
+    targets = getattr(signal, "targets", None) or []
+    if targets:
+        first = fin_pos(targets[0])
+        if first is None or (first - entry) * d \
+                < entry * MIN_GEOMETRY_FRAC:
+            return False, "epsilon first target"
+    if entry_near_bar:
+        df = getattr(ctx, "df", None)
+        index = getattr(signal, "index", None)
+        if df is not None and type(index) is int \
+                and 0 <= index < len(df):
+            try:
+                close = fin_pos(df["close"].iloc[index])
+            except Exception:  # noqa: BLE001 - unreadable bar
+                close = None
+            if close is not None and abs(entry - close) \
+                    > close * MAX_SCALE_FRAC:
+                return False, "signal entry far from signal bar"
+    return True, ""
 
 
 class SweepReversalPlaybook(Playbook):
@@ -98,7 +169,7 @@ class SweepReversalPlaybook(Playbook):
         if not ok:
             return False, reason
         ok, reason = signal_sane(signal, ctx)
-        return live_band_ok(signal, ctx) if ok else (ok, reason)
+        return strict_band_ok(signal, ctx) if ok else (ok, reason)
 
     def candidates(self, ctx: EngineContext) -> list[Candidate]:
         out: list[Candidate] = []

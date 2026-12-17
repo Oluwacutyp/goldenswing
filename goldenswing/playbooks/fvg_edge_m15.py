@@ -89,13 +89,16 @@ from ..golden.detector import GoldenSignal
 from ..live.atr import atr_series
 from .base import Candidate, EngineContext, Playbook
 from .signal_sanity import (
+    bar_index,
     context_of,
     direction_of,
     facts_match_signal,
+    fin,
     fin_pos,
     instrument_ok,
     signal_sane,
 )
+from .sweep_reversal import strict_band_ok
 
 #: Validated instruments (XAUUSD M15, MT5 XAUUSDm feed).
 VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
@@ -580,6 +583,9 @@ class FVGEdgeM15Playbook(Playbook):
         ok, reason = signal_sane(signal, ctx)
         if not ok:
             return False, reason
+        ok, reason = strict_band_ok(signal, ctx, entry_near_bar=False)
+        if not ok:
+            return False, reason
         c = context_of(signal, context)
         need = ("entry", "stop", "target", "direction",
                 "zone_top", "zone_bottom")
@@ -712,12 +718,15 @@ class FVGEdgeM15Playbook(Playbook):
         }
 
     def import_state(self, state: dict) -> None:
-        state = state or {}
+        state = state if isinstance(state, dict) else {}
         # {} means RESET (fresh load, or rebase fast-forward):
         # drop the machine entirely; the next live_signal call
         # re-binds it from the fresh frame.
-        self._processed = int(state.get("processed", -1))
-        zones_data = state.get("zones") or []
+        proc = bar_index(state.get("processed"))
+        self._processed = proc if proc is not None else -1
+        zones_data = state.get("zones")
+        if not isinstance(zones_data, (list, tuple)):
+            zones_data = []
         if not zones_data and state.get("pending") is None \
                 and state.get("pos") is None:
             self._machine = None
@@ -725,38 +734,93 @@ class FVGEdgeM15Playbook(Playbook):
         # Restore the machine shell (arrays bind on the next
         # live_signal call); zones / pending / position are
         # restored by mid_idx so a restart never re-places a
-        # zone or loses a live pending.
+        # zone or loses a live pending.  Per-record validation
+        # (round7 slice C): coercion restored direction 7,
+        # inverted/NaN/duplicate/future zones verbatim, and
+        # one junk zone raised KeyError so the base wrapper
+        # reset the whole machine, nuking the sane zones
+        # beside it.  A corrupt record is absent; its sane
+        # neighbours survive.
         m = _EdgeMachine(start=0)
         by_mid: dict[int, _Zone] = {}
         for zd in zones_data:
-            z = _Zone(int(zd["mid_idx"]), int(zd["direction"]),
-                      float(zd["top"]), float(zd["bottom"]),
-                      float(zd["time_s"]))
-            z.order_placed = bool(zd["order_placed"])
-            z.mitigated = bool(zd["mitigated"])
+            if not isinstance(zd, dict):
+                continue
+            mid = bar_index(zd.get("mid_idx"))
+            d = direction_of(zd.get("direction"))
+            top, bottom = fin_pos(zd.get("top")), \
+                fin_pos(zd.get("bottom"))
+            time_s = fin(zd.get("time_s"))
+            if mid is None or mid > self._processed or d == 0 \
+                    or top is None or bottom is None \
+                    or not top - bottom > top * 1e-9 \
+                    or time_s is None or time_s < 0 \
+                    or type(zd.get("order_placed")) is not bool \
+                    or type(zd.get("mitigated")) is not bool \
+                    or mid in by_mid:
+                continue
+            z = _Zone(mid, d, top, bottom, time_s)
+            z.order_placed = zd["order_placed"]
+            z.mitigated = zd["mitigated"]
             m.zones.append(z)
             m.zone_by_mid.add(z.mid_idx)
             by_mid[z.mid_idx] = z
             if not z.order_placed and not z.mitigated:
                 m.active.append(z)
-        if state.get("pending") is not None:
-            pd_ = state["pending"]
-            z = by_mid.get(int(pd_["zone_mid_idx"]))
-            if z is not None:
-                m.pending = {
-                    "zone": z, "direction": int(pd_["direction"]),
-                    "entry": float(pd_["entry"]),
-                    "sl": float(pd_["sl"]), "tp": float(pd_["tp"]),
-                    "placed_idx": int(pd_["placed_idx"]), "atr": 0.0}
-        if state.get("pos") is not None:
-            ps = state["pos"]
-            z = by_mid.get(int(ps["zone_mid_idx"]))
-            if z is not None:
-                m.pos = {
-                    "zone": z, "direction": int(ps["direction"]),
-                    "entry": float(ps["entry"]),
-                    "sl": float(ps["sl"]), "tp": float(ps["tp"]),
-                    "be_sl": ps["be_sl"],
-                    "fill_idx": int(ps["fill_idx"]),
-                    "placed_idx": ps.get("placed_idx")}
+
+        def _restored_order(raw, *, is_pos):
+            """A pending/pos coherent with its zone's own
+            levels, or absent: direction is the zone's, and
+            entry/sl/tp are exactly _levels(zone) — a forged
+            far/wrong-side order never rests or fills."""
+            if not isinstance(raw, dict):
+                return None
+            z = by_mid.get(bar_index(raw.get("zone_mid_idx"))
+                           if bar_index(raw.get(
+                               "zone_mid_idx")) is not None
+                           else -1)
+            if z is None or direction_of(
+                    raw.get("direction")) != z.direction:
+                return None
+            entry, sl, tp = (fin_pos(raw.get("entry")),
+                             fin_pos(raw.get("sl")),
+                             fin_pos(raw.get("tp")))
+            want = _levels(z.direction, z.top, z.bottom)
+            if None in (entry, sl, tp) or any(
+                    abs(got - exp) > 0.01
+                    for got, exp in zip((entry, sl, tp), want)):
+                return None
+            placed = bar_index(raw.get("placed_idx")) \
+                if raw.get("placed_idx") is not None else None
+            if raw.get("placed_idx") is not None and (
+                    placed is None or placed <= z.mid_idx
+                    or placed > self._processed):
+                return None
+            out = {"zone": z, "direction": z.direction,
+                   "entry": entry, "sl": sl, "tp": tp,
+                   "placed_idx": placed, "atr": 0.0}
+            if is_pos:
+                fill = bar_index(raw.get("fill_idx"))
+                be_sl = raw.get("be_sl")
+                if fill is None or fill > self._processed \
+                        or (placed is not None and fill < placed):
+                    return None
+                if be_sl is not None:
+                    be_sl = fin_pos(be_sl)
+                    # BE stop sits at/just beyond entry on the
+                    # profit side by construction, never far.
+                    if be_sl is None or not (
+                            0 <= (be_sl - entry) * z.direction
+                            <= 0.01):
+                        return None
+                out.update(be_sl=be_sl, fill_idx=fill)
+            elif placed is None:
+                return None
+            return out
+
+        m.pending = _restored_order(state.get("pending"),
+                                    is_pos=False)
+        m.pos = _restored_order(state.get("pos"), is_pos=True)
+        if m.pos is not None:
+            m.pending = None
         self._machine = m

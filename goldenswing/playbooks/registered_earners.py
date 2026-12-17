@@ -81,6 +81,7 @@ from .market_maker import build_context, gen_pools, gen_triggers
 from .owner_method import Trigger, simulate
 from .owner_shape import SLEEVE_BASE_SCORE, floor_legs
 from .sequence_composition import conviction_sequence_triggers, mm2_triggers
+from .signal_sanity import facts_keys_ok, snapshot_signal
 from .strategy_breadth import chart_pattern_trades, ichimoku_trades, structure_states
 from .sweep_reclaim import detect as sweep_detect
 from .sweep_reclaim import simulate as sweep_simulate
@@ -97,6 +98,10 @@ def _norm(df):
     if type(df) is not pd.DataFrame or len(df) == 0:
         return None
     cols = list(df.columns)
+    if len(set(cols)) != len(cols):
+        # Any duplicate column makes df[col] a DataFrame in the
+        # lane pipelines (round7), not just OHLC/time.
+        return None
     if any(cols.count(c) != 1
            for c in ("open", "high", "low", "close")):
         return None
@@ -162,7 +167,16 @@ def _setup_facts(context, signal, name):
     # Plain facts: a dict/str subclass lies per read (kind
     # __eq__/__ne__ answering for this earner), and caller
     # mutation after the gate must not rewrite the setup.
-    c = _plain_copy(c)
+    # Duplicate/respelled known keys are contradictory facts:
+    # an EvilStr("direction") twin collapsing last-wins chose
+    # the trade side by insertion order (round7).
+    if not facts_keys_ok(
+            c, ("entry", "stop", "target", "direction", name)):
+        return None, "setup facts carry respelled keys"
+    try:
+        c = _plain_copy(c)
+    except Exception:  # noqa: BLE001 - duplicate keys refuse
+        return None, "setup facts unreadable"
     need = ("entry", "stop", "target", "direction", name)
     missing = [k for k in need if k not in c]
     if missing:
@@ -173,8 +187,16 @@ def _setup_facts(context, signal, name):
                       f"got {c['direction']!r}")
     prices = [_finite_number(c[k])
               for k in ("entry", "stop", "target")]
-    if any(v is None or v <= 0 for v in prices):
+    if any(v is None or v <= 0 or v > 10 ** 7 for v in prices):
         return None, "entry/stop/target must be positive numbers"
+    # Epsilon/off-scale geometry: risk/target distances at
+    # 1e-7 of a 3700 entry passed the exact-R check while
+    # sizing divides by the epsilon (round7).
+    if (prices[0] - prices[1]) * d <= prices[0] * 1e-9 \
+            or (prices[0] - prices[1]) * d > prices[0] \
+            or (prices[2] - prices[0]) * d <= prices[0] * 1e-9 \
+            or (prices[2] - prices[0]) * d > prices[0]:
+        return None, "entry/stop/target geometry degenerate"
     ev = c[name]
     if ev is None:
         ev = {}
@@ -184,20 +206,25 @@ def _setup_facts(context, signal, name):
     # it carries them: a context for this earner stapled to a
     # signal pointing the other way / another playbook's kind /
     # a moved entry is an alias, not this setup.
-    sig_dir = getattr(signal, "direction", None)
+    snap = snapshot_signal(signal) if signal is not None \
+        else None
+    if signal is not None and snap is None:
+        return None, "signal answers differently per read"
+    snap = snap or {}
+    sig_dir = snap.get("direction")
     if sig_dir is not None and _exact_direction(sig_dir) != d:
         return None, "signal direction disagrees with setup"
-    sig_kind = getattr(signal, "kind", None)
+    sig_kind = snap.get("kind")
     if sig_kind is not None and (type(sig_kind) is not str
                                  or sig_kind != name):
         return None, f"signal kind {sig_kind!r} != {name!r}"
     for attr, want in (("entry_ref", prices[0]),
                        ("invalidation", prices[1])):
-        got = _finite_number(getattr(signal, attr, None))
+        got = _finite_number(snap.get(attr))
         if got is not None and got > 0 \
                 and abs(got - want) > 1e-6 * max(1.0, abs(want)):
             return None, f"signal {attr} disagrees with setup"
-    sig_targets = getattr(signal, "targets", None)
+    sig_targets = snap.get("targets")
     if type(sig_targets) in (list, tuple) and sig_targets:
         got = _finite_number(sig_targets[0])
         if got is None or abs(got - prices[2]) > \
@@ -236,8 +263,11 @@ class _EarnerBase(Playbook):
 
     @property
     def frames_threaded(self) -> bool:
-        return all(f is not None and len(f) for f in
-                   (self._m5, self._h1, self._h4))
+        try:
+            return all(f is not None and len(f) for f in
+                       (self._m5, self._h1, self._h4))
+        except Exception:  # noqa: BLE001 - forged frame absent
+            return False
 
     # -- subclass hook: (frame, offset, [(Trigger, evidence), ...])
     def _triggers(self, frame):  # pragma: no cover - overridden
@@ -293,16 +323,29 @@ class _EarnerBase(Playbook):
             prices = [_finite_number(getattr(trig, k, None))
                       for k in ("entry", "stop", "target")]
             if idx is None or not 0 <= idx < len(scan) or d == 0 \
-                    or any(v is None or v <= 0 for v in prices) \
-                    or (prices[0] - prices[1]) * d <= 0 \
-                    or (prices[2] - prices[0]) * d <= 0 \
+                    or any(v is None or v <= 0 or v > 10 ** 7
+                           for v in prices) \
+                    or (prices[0] - prices[1]) * d \
+                    <= prices[0] * 1e-9 \
+                    or (prices[0] - prices[1]) * d > prices[0] \
+                    or (prices[2] - prices[0]) * d \
+                    <= prices[0] * 1e-9 \
+                    or (prices[2] - prices[0]) * d > prices[0] \
                     or not isinstance(evidence, dict):
                 continue
             # Plain facts only downstream: the raw trigger's
             # lying float/str fields never reach the candidate.
-            clean.append((idx, d, prices, _plain_copy(evidence),
-                          _plain_copy(getattr(trig, "kind", "")),
-                          _plain_copy(getattr(trig, "zone", None))))
+            # Duplicate-key evidence skips this trigger, never
+            # kills the earner's whole scan (round7).
+            try:
+                clean.append((idx, d, prices,
+                              _plain_copy(evidence),
+                              _plain_copy(
+                                  getattr(trig, "kind", "")),
+                              _plain_copy(
+                                  getattr(trig, "zone", None))))
+            except Exception:  # noqa: BLE001,S112
+                continue
         seen_trig = set()
         for idx, d, prices, evidence, kind, zone in sorted(
                 clean, key=lambda p: p[0]):
@@ -329,7 +372,7 @@ class _EarnerBase(Playbook):
             r_raw = _finite_number(sim.get("r"))
             if exit_raw is None \
                     or not i <= exit_raw < len(frame) \
-                    or r_raw is None \
+                    or r_raw is None or abs(r_raw) > 1e6 \
                     or type(sim.get("why")) is not str:
                 continue
             exit_idx, why = exit_raw, sim["why"]
@@ -402,6 +445,17 @@ class _EarnerBase(Playbook):
     def check_live_signal(self, signal, ctx: EngineContext,
                           context: dict | None = None
                           ) -> tuple[bool, str]:
+        # Wrong-symbol context: earners are validated on gold
+        # (XAUUSD, or the GC=F default their own live path
+        # builds); EURUSD facts verify nothing here.  ctx=None
+        # stays the pinned facts-only contract (round7).
+        instrument = getattr(ctx, "instrument", None) \
+            if ctx is not None else None
+        if ctx is not None and instrument not in (
+                "XAUUSD", "GC=F"):
+            return False, (
+                f"validated universe is gold, "
+                f"got {instrument!r}")
         facts, err = _setup_facts(context, signal, self.name)
         if facts is None:
             return False, err
@@ -740,8 +794,10 @@ class _MtfPatternBase(_EarnerBase):
     earner_key = ""
     variant = ""
     short_only = False
-    _bias_attr: ClassVar[dict] = {"M5": "_m15", "M15": "_h1",
-                  "H1": "_h4", "H4": "_d1"}
+    # Immutable: mutating the shared dict rewired every MTF
+    # earner's bias clock at once (round7).
+    _bias_attr: ClassVar = __import__("types").MappingProxyType(
+        {"M5": "_m15", "M15": "_h1", "H1": "_h4", "H4": "_d1"})
 
     @property
     def frames_threaded(self) -> bool:
@@ -1124,18 +1180,33 @@ class _RosterHierBase(_EarnerBase):
             targets = ([_finite_number(t) for t in raw_targets]
                        if type(raw_targets) in (list, tuple)
                        else [])
+            exit_i = _exact_bar_index(
+                getattr(cand.outcome, "exit_index", None))
+            r_inner = _finite_number(
+                getattr(cand.outcome, "r_net", None))
             if entry is None or stop is None or entry <= 0 \
-                    or stop <= 0 or not targets \
+                    or stop <= 0 or entry > 10 ** 7 \
+                    or not targets or len(targets) > 32 \
                     or any(t is None or t <= 0 for t in targets) \
-                    or (entry - stop) * d <= 0 \
-                    or (targets[0] - entry) * d <= 0:
+                    or (entry - stop) * d <= entry * 1e-9 \
+                    or (entry - stop) * d > entry \
+                    or any((targets[j + 1] - targets[j]) * d
+                           <= entry * 1e-9
+                           for j in range(len(targets) - 1)) \
+                    or (targets[0] - entry) * d <= entry * 1e-9 \
+                    or exit_i is None or exit_i < i \
+                    or exit_i >= len(frame) \
+                    or r_inner is None or abs(r_inner) > 1e6:
                 continue
             key = (i, d, entry, stop, targets[0])
             if key in seen_cand:
                 continue
             seen_cand.add(key)
-            context = _plain_copy(cand.context) \
-                if isinstance(cand.context, dict) else {}
+            try:
+                context = _plain_copy(cand.context) \
+                    if isinstance(cand.context, dict) else {}
+            except Exception:  # noqa: BLE001,S112
+                continue
             context.update({
                 "entry": entry, "stop": stop,
                 "target": targets[0], "targets": targets,
@@ -1162,8 +1233,7 @@ class _RosterHierBase(_EarnerBase):
             sig.live_context = _plain_copy(context)
             outcome = copy.copy(cand.outcome)
             outcome.signal = sig
-            outcome.r_net = _finite_number(
-                getattr(outcome, "r_net", None)) or 0.0
+            outcome.r_net = r_inner
             out.append(Candidate(
                 playbook=self.name, outcome=outcome,
                 base_score=SLEEVE_BASE_SCORE,

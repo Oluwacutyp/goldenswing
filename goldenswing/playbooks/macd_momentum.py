@@ -102,6 +102,7 @@ from .signal_sanity import (
     instrument_ok,
     signal_sane,
 )
+from .sweep_reversal import strict_band_ok
 
 #: Validated instrument (XAUUSD; the fixed-pips model is gold-only
 #: by construction — the Pine itself warns on non-XAUUSD symbols).
@@ -1419,6 +1420,9 @@ class MacdMomentumPlaybook(Playbook):
                 reason + " — the fixed-pips ladder is "
                 "gold-only by construction")
         ok, reason = signal_sane(signal, ctx)
+        if not ok:
+            return False, reason
+        ok, reason = strict_band_ok(signal, ctx)
         if not ok:
             return False, reason
         c = context_of(signal, context)

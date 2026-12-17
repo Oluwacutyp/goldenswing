@@ -36,33 +36,73 @@ from goldenswing.playbooks.owner_method import SPREAD_GOLD, Trigger
 STRUCT_LOOKBACK = 200
 
 
+def _exact_dir(value) -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+            value, (int, np.integer)):
+        return 0
+    return int(value) if int(value) in (1, -1) else 0
+
+
 def impulse_leg(t: Trigger) -> float:
     """Impulse leg |B-A| recovered from the trigger's stored zone.
 
     owner_method fib triggers store zone=(lvl618, lvl236) and
-    target=B, with lvl618 = B - direction*0.618*leg.
+    target=B, with lvl618 = B - direction*0.618*leg.  Junk
+    geometry is NaN, never a fabricated leg (play7b).
     """
-    lvl618 = t.zone[0]
-    return t.direction * (t.target - lvl618) / 0.618
+    d = _exact_dir(getattr(t, "direction", None))
+    target = _strict(getattr(t, "target", None))
+    try:
+        lvl618 = _strict(t.zone[0])
+    except (TypeError, IndexError, KeyError):
+        lvl618 = None
+    if d == 0 or target is None or lvl618 is None \
+            or target <= 0 or lvl618 <= 0:
+        return float("nan")
+    leg = d * (target - lvl618) / 0.618
+    return leg if math.isfinite(leg) and leg > 0 else float("nan")
 
 
 def extension_target(t: Trigger, ratio: float) -> float:
     """A + ratio*(B-A), signed: B + direction*(ratio-1)*leg."""
-    return t.target + t.direction * (ratio - 1.0) * impulse_leg(t)
+    d = _exact_dir(getattr(t, "direction", None))
+    target = _strict(getattr(t, "target", None))
+    ratio_v = _strict(ratio)
+    leg = impulse_leg(t)
+    if d == 0 or target is None or ratio_v is None \
+            or not math.isfinite(leg):
+        return float("nan")
+    out = target + d * (ratio_v - 1.0) * leg
+    return out if math.isfinite(out) and out > 0 else float("nan")
 
 
 def structural_target(t: Trigger, swing_list: list) -> float | None:
     """Nearest confirmed fractal swing beyond B in trade direction."""
+    d = _exact_dir(getattr(t, "direction", None))
+    target = _strict(getattr(t, "target", None))
+    idx_t = getattr(t, "index", None)
+    if d == 0 or target is None or isinstance(
+            idx_t, (bool, np.bool_)) or not isinstance(
+            idx_t, (int, np.integer)):
+        return None
     best = None
-    for idx, price, kind in swing_list:
-        if idx < t.index - STRUCT_LOOKBACK or idx + 2 > t.index:
+    for row in swing_list or []:
+        try:
+            idx, price, kind = row
+        except (TypeError, ValueError):
             continue
-        if kind != t.direction:
+        price = _strict(price)
+        if isinstance(idx, (bool, np.bool_)) or not isinstance(
+                idx, (int, np.integer)) or price is None \
+                or price <= 0 or _exact_dir(kind) != d:
             continue
-        beyond = (price - t.target) * t.direction
+        if idx < int(idx_t) - STRUCT_LOOKBACK \
+                or idx + 2 > int(idx_t):
+            continue
+        beyond = (price - target) * d
         if beyond <= 0:
             continue
-        if best is None or beyond < (best - t.target) * t.direction:
+        if best is None or beyond < (best - target) * d:
             best = price
     return best
 
@@ -183,17 +223,31 @@ def simulate_ladder(high, low, close, t: Trigger, t2: float,
 
 def excursions(high, low, t: Trigger, exit_idx: int) -> tuple[float, float]:
     """(MAE_R, MFE_R) magnitudes over bars entry+1..exit inclusive."""
-    risk = abs(t.entry - t.stop)
-    seg_h = high[t.index + 1:exit_idx + 1]
-    seg_l = low[t.index + 1:exit_idx + 1]
+    d = _exact_dir(getattr(t, "direction", None))
+    entry, stop = _strict(getattr(t, "entry", None)), \
+        _strict(getattr(t, "stop", None))
+    idx = getattr(t, "index", None)
+    if d == 0 or entry is None or stop is None or isinstance(
+            idx, (bool, np.bool_)) or not isinstance(
+            idx, (int, np.integer)) or isinstance(
+            exit_idx, (bool, np.bool_)) or not isinstance(
+            exit_idx, (int, np.integer)) \
+            or not 0 <= int(idx) < int(exit_idx) < len(high) \
+            or len(high) != len(low):
+        return 0.0, 0.0
+    risk = abs(entry - stop)
+    seg_h = np.asarray(high, dtype=float)[int(idx) + 1:int(exit_idx) + 1]
+    seg_l = np.asarray(low, dtype=float)[int(idx) + 1:int(exit_idx) + 1]
+    if not (np.isfinite(seg_h).all() and np.isfinite(seg_l).all()):
+        return 0.0, 0.0
     if len(seg_h) == 0 or risk <= 0:
         return 0.0, 0.0
-    if t.direction > 0:
-        mfe = (seg_h.max() - t.entry) / risk
-        mae = (t.entry - seg_l.min()) / risk
+    if d > 0:
+        mfe = (seg_h.max() - entry) / risk
+        mae = (entry - seg_l.min()) / risk
     else:
-        mfe = (t.entry - seg_l.min()) / risk
-        mae = (seg_h.max() - t.entry) / risk
+        mfe = (entry - seg_l.min()) / risk
+        mae = (seg_h.max() - entry) / risk
     return float(max(mae, 0.0)), float(max(mfe, 0.0))
 
 
@@ -201,6 +255,11 @@ def variant_stats(rows: list[dict]) -> dict:
     """rows: dicts with r, tgt_r, mae_r, mfe_r, session, in entry
     order.  H1/H2 = first/second half by count (original lane's
     definition)."""
+    rows = [x for x in (rows or []) if isinstance(x, dict)
+            and all(_strict(x.get(k)) is not None
+                    for k in ("r", "tgt_r", "mae_r", "mfe_r"))
+            and isinstance(x.get("session"), str)
+            and isinstance(x.get("why"), str)]
     if not rows:
         return {"n": 0}
     r = np.array([x["r"] for x in rows], dtype=float)

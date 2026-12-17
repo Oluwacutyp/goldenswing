@@ -20,7 +20,9 @@ floors and validated bands stay with their owners.
 from __future__ import annotations
 
 import copy
+import datetime
 import math
+import unicodedata
 from fractions import Fraction
 
 import numpy as np
@@ -37,13 +39,91 @@ _EXACT_INTS = (int, np.int8, np.int16, np.int32, np.int64,
                np.uint8, np.uint16, np.uint32, np.uint64)
 
 
+#: Homoglyphs that respell a known fact key into a second,
+#: ignored key ("directi\u043en" with a Cyrillic o describes the
+#: opposite trade while the exact key reads clean).
+_CONFUSABLES = {
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i",
+    "\u0458": "j", "\u0455": "s", "\u04bb": "h", "\u03b1": "a",
+    "\u03bf": "o", "\u03c1": "p", "\u03c4": "t", "\u03bd": "v",
+    "\u03ba": "k", "\u03b9": "i", "\u200b": "", "\u200c": "",
+    "\u200d": "", "\ufeff": "", "\u2060": "",
+}
+
+
+def normalize_key(key) -> str | None:
+    """The identity a fact key claims, respellings folded:
+    NFKC, casefold, surrounding whitespace and zero-width /
+    homoglyph characters removed.  None for non-text keys."""
+    if not isinstance(key, str):
+        return None
+    text = unicodedata.normalize("NFKC", str.__str__(key))
+    text = "".join(_CONFUSABLES.get(ch, ch) for ch in text)
+    return text.strip().casefold()
+
+
+def facts_keys_ok(context: dict, known) -> bool:
+    """No respelled/duplicate twin of a known fact key: a key
+    that normalizes to a known key but is not that exact key
+    ("Direction", "direction ", homoglyph) is a second,
+    contradictory fact the exact readers would ignore."""
+    try:
+        keys = list(context.keys())
+    except Exception:  # noqa: BLE001 - evil dict unreadable
+        return False
+    known = set(known)
+    seen = set()
+    for key in keys:
+        norm = normalize_key(key)
+        if norm is None:
+            continue
+        if norm in known and key not in known:
+            return False
+        if norm in known:
+            if norm in seen:
+                return False
+            seen.add(norm)
+    return True
+
+
+def clean_text(value, *, limit: int = 128) -> bool:
+    """Exact bounded single-line text (kind/thesis/reason are
+    journalled verbatim; a newline/control sequence injects
+    fake journal lines, whitespace-only is no identity)."""
+    return type(value) is str and bool(value.strip()) \
+        and value == value.strip() and len(value) <= limit \
+        and all(unicodedata.category(ch) not in
+                ("Cc", "Cf", "Zl", "Zp") for ch in value)
+
+
 def _plain_copy(value, _seen=frozenset()):
     if isinstance(value, dict):
         if id(value) in _seen:
             return {}
         seen = _seen | {id(value)}
-        return {_plain_copy(k, seen): _plain_copy(v, seen)
-                for k, v in value.items()}
+        out = {}
+        for k, v in value.items():
+            plain_k = _plain_copy(k, seen)
+            # Duplicate keys after plain normalization (an
+            # EvilStr("direction") twin beside "direction")
+            # collapse last-wins: the surviving fact is chosen
+            # by insertion order, not by the producer.  Refuse
+            # the whole fact set instead of picking a winner.
+            try:
+                duplicate = plain_k in out
+            except TypeError:
+                duplicate = False
+            if duplicate:
+                raise ValueError(
+                    f"duplicate fact key {plain_k!r}")
+            out[plain_k] = _plain_copy(v, seen)
+        return out
+    if isinstance(value, (set, frozenset)):
+        try:
+            return {_plain_copy(v, _seen) for v in value}
+        except TypeError:
+            return set(value)
     if isinstance(value, (list, tuple)):
         if id(value) in _seen:
             return [] if isinstance(value, list) else ()
@@ -78,10 +158,15 @@ def bar_index(value) -> int | None:
 
 
 def fin(value) -> float | None:
-    """An exact finite number (never bool/text), else None."""
+    """An exact finite number (never bool/text), else None.
+    A huge exact int/Fraction (10**400) overflows float() —
+    corrupt is absent, never a crash in the gate."""
     if type(value) not in _EXACT_NUMBERS:
         return None
-    out = float(value)
+    try:
+        out = float(value)
+    except (OverflowError, ValueError):
+        return None
     return out if math.isfinite(out) else None
 
 
@@ -92,10 +177,8 @@ def fin_pos(value) -> float | None:
 
 def direction_of(value) -> int:
     """Exactly +1/-1 (int or exact float), else 0."""
-    if type(value) not in _EXACT_NUMBERS:
-        return 0
-    out = float(value)
-    if not math.isfinite(out) or out not in (1.0, -1.0):
+    out = fin(value)
+    if out is None or out not in (1.0, -1.0):
         return 0
     return int(out)
 
@@ -105,18 +188,24 @@ def context_of(signal, context) -> dict:
     live_context, else {} — a junk shape is absent, never a
     crash and never iterated as facts."""
     # Plain unaliased facts: a dict subclass lies per read and
-    # caller mutation after the gate rewrites the setup.
-    if isinstance(context, dict) and context:
-        return _plain_copy(context)
-    live = getattr(signal, "live_context", None)
-    if isinstance(live, dict):
-        return _plain_copy(live)
-    return _plain_copy(context) if isinstance(context, dict) else {}
+    # caller mutation after the gate rewrites the setup.  An
+    # evil dict (items() raises, duplicate normalized keys) is
+    # absent facts, never a crash and never a picked winner.
+    try:
+        if isinstance(context, dict) and context:
+            return _plain_copy(context)
+        live = getattr(signal, "live_context", None)
+        if isinstance(live, dict):
+            return _plain_copy(live)
+        return _plain_copy(context) \
+            if isinstance(context, dict) else {}
+    except Exception:  # noqa: BLE001 - unreadable facts absent
+        return {}
 
 
 def instrument_ok(ctx, instruments, label: str) -> tuple[bool, str]:
     instrument = getattr(ctx, "instrument", None)
-    if type(instrument) is not str \
+    if not clean_text(instrument) \
             or type(instruments) not in (tuple, list, set,
                                          frozenset) \
             or instrument not in [x for x in instruments
@@ -126,24 +215,115 @@ def instrument_ok(ctx, instruments, label: str) -> tuple[bool, str]:
     return True, ""
 
 
+#: Signal attrs the gates read.  Read TWICE and compared: a
+#: flipping property (direction +1 on the sanity read, -1 on
+#: the band/downstream read) is a TOCTOU twin — each single
+#: read looks coherent, the composed trade is the opposite
+#: one.  Stable plain fields (every real producer) read equal.
+_SIGNAL_ATTRS = ("direction", "index", "entry_ref",
+                 "invalidation", "broker_stop", "targets",
+                 "kind", "score", "atr", "timestamp")
+_SIGNAL_DEFAULTS = {"broker_stop": 0.0, "atr": 0.0,
+                    "targets": None, "kind": None,
+                    "timestamp": None}
+
+
+def _same_value(a, b) -> bool:
+    if a is b:
+        return True
+    if type(a) in _EXACT_NUMBERS and type(b) in _EXACT_NUMBERS:
+        fa, fb = fin(a), fin(b)
+        return fa is not None and fa == fb
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(
+            _same_value(x, y) for x, y in zip(a, b))
+    try:
+        return bool(a == b)
+    except Exception:  # noqa: BLE001 - lying eq is not same
+        return False
+
+
+def snapshot_signal(signal) -> dict | None:
+    """One consistent read of a signal's gate attrs, or None
+    when the signal answers differently per read (flipping
+    property) or an attr read raises."""
+    if signal is None or isinstance(
+            signal, (str, bytes, dict, list, tuple)):
+        return None
+    snap = {}
+    try:
+        for attr in _SIGNAL_ATTRS:
+            default = _SIGNAL_DEFAULTS.get(attr)
+            first = getattr(signal, attr, default)
+            second = getattr(signal, attr, default)
+            if not _same_value(first, second):
+                return None
+            if isinstance(first, (list, tuple)):
+                first = list(first)
+            snap[attr] = first
+    except Exception:  # noqa: BLE001 - unreadable signal absent
+        return None
+    return snap
+
+
+
+def stamp_in_frame(stamp, df) -> bool:
+    """A signal stamp that names a bar inside the frame.
+
+    Cross-TF producers stamp their own clock's bar (an M15
+    signal checked against the H1 context frame), so equality
+    with df.index[index] is NOT the contract — but a junk
+    stamp, or one before the first / after the last bar, is a
+    stale or future signal wearing this geometry (round7)."""
+    if not isinstance(stamp, (datetime.datetime, datetime.date)):
+        return False
+    try:
+        index = df.index
+        first, last = index[0], index[-1]
+    except Exception:  # noqa: BLE001
+        return True
+    if not isinstance(first, (datetime.datetime, datetime.date)):
+        return True
+    try:
+        def _naive(v):
+            return v.replace(tzinfo=None) \
+                if isinstance(v, datetime.datetime) else v
+        if isinstance(stamp, datetime.datetime) \
+                and isinstance(first, datetime.datetime) \
+                and (stamp.tzinfo is None) \
+                != (first.tzinfo is None):
+            stamp, first, last = (_naive(stamp), _naive(first),
+                                  _naive(last))
+        return first <= stamp <= last
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def signal_sane(signal, ctx=None) -> tuple[bool, str]:
     """The signal itself is a tradable shape: exact direction and
     bar, finite positive entry/invalidation on opposite sides of
     the trade, targets ahead, finite score/ATR.  ``ctx`` (when it
     carries a frame) bounds the signal bar to bars that exist —
     a future index is a different signal, not this one."""
-    if signal is None or isinstance(signal, (str, bytes, dict,
-                                              list, tuple)):
+    snap = snapshot_signal(signal)
+    if snap is None:
         return False, "signal is not a signal"
-    if ctx is not None and type(
-            getattr(ctx, "instrument", None)) is not str:
+    if ctx is not None and not clean_text(
+            getattr(ctx, "instrument", None)):
         return False, "context carries no instrument"
-    d = direction_of(getattr(signal, "direction", None))
+    d = direction_of(snap["direction"])
     if d == 0:
         return False, "signal direction degenerate"
-    index = bar_index(getattr(signal, "index", None))
+    index = bar_index(snap["index"])
     if index is None:
         return False, "signal bar degenerate"
+    if snap["kind"] is not None and not clean_text(snap["kind"]):
+        # Kind absent stays readable here (older producers);
+        # the owner band requires it.  A present-but-forged
+        # kind (control/whitespace/subclass) refuses.
+        return False, "signal kind unreadable"
     df = getattr(ctx, "df", None) if ctx is not None else None
     if df is not None:
         try:
@@ -154,8 +334,19 @@ def signal_sane(signal, ctx=None) -> tuple[bool, str]:
         # admitted a future bar against no chart at all.
         if index >= n:
             return False, "signal bar beyond available chart state"
-    entry = fin_pos(getattr(signal, "entry_ref", None))
-    invalidation = fin_pos(getattr(signal, "invalidation", None))
+        stamp = snap["timestamp"]
+        if stamp is not None:
+            # The stamp must name the signal bar: a future/junk
+            # stamp stapled to an in-range index is a stale or
+            # lookahead signal wearing this bar's geometry.
+            try:
+                bar_stamp = df.index[index]
+            except Exception:  # noqa: BLE001
+                bar_stamp = None
+            if bar_stamp is not None and stamp != bar_stamp:
+                return False, "signal timestamp != signal bar"
+    entry = fin_pos(snap["entry_ref"])
+    invalidation = fin_pos(snap["invalidation"])
     if entry is None or invalidation is None:
         return False, "signal entry/invalidation unmeasured"
     risk = (entry - invalidation) * d
@@ -163,36 +354,49 @@ def signal_sane(signal, ctx=None) -> tuple[bool, str]:
         return False, "invalidation on the wrong side of entry"
     if risk <= entry * 1e-9:
         return False, "epsilon risk (degenerate geometry)"
-    broker_stop = getattr(signal, "broker_stop", 0.0)
+    if risk > entry:
+        # Scale incoherence: a stop farther than the whole
+        # entry price (short invalidation at 1e7) is a
+        # wrong-scale/wrong-symbol level, not structure.
+        return False, "signal risk beyond entry scale"
+    broker_stop = snap["broker_stop"]
     # Exact unset only: an object whose __eq__ answers True to
     # 0 skipped this check while carrying a wrong-side stop.
     if broker_stop is not None and not (
             type(broker_stop) in _EXACT_NUMBERS
-            and float(broker_stop) == 0.0):
+            and fin(broker_stop) == 0.0):
         stop = fin_pos(broker_stop)
         if stop is None or not math.isfinite((entry - stop) * d) \
-                or (entry - stop) * d <= entry * 1e-9:
+                or (entry - stop) * d <= entry * 1e-9 \
+                or (entry - stop) * d > entry:
             return False, "broker stop on the wrong side of entry"
-    targets = getattr(signal, "targets", None)
+    targets = snap["targets"]
     if targets is None:
         targets = []
-    if type(targets) not in (list, tuple):
+    if type(targets) not in (list, tuple) or len(targets) > 32:
         return False, "signal targets degenerate"
     prev = entry
     for target in targets:
         value = fin_pos(target)
         # A ladder climbs away from entry: unsorted/duplicate/
-        # epsilon rungs double-bank one level or bank nothing.
+        # epsilon rungs double-bank one level or bank nothing;
+        # a rung farther than the entry price is off-scale.
         if value is None \
                 or not math.isfinite((value - prev) * d) \
-                or (value - prev) * d <= entry * 1e-9:
+                or (value - prev) * d <= entry * 1e-9 \
+                or (value - entry) * d > entry:
             return False, "target not ahead of entry"
         prev = value
-    score = fin(getattr(signal, "score", None))
+    score = fin(snap["score"])
     if score is None or not 0 <= score <= 100:
         return False, "signal score unmeasured"
-    atr = fin(getattr(signal, "atr", 0.0))
-    if atr is None or atr < 0:
+    atr = fin(snap["atr"])
+    if atr is None or atr < 0 or atr > entry \
+            or (0 < atr <= entry * 1e-9):
+        # ATR larger than the price itself (or denormal) is a
+        # wrong-scale volatility read; every ATR band built on
+        # it is meaningless.  0 stays readable (unmeasured is
+        # the owner band's refusal, not sanity's).
         return False, "signal ATR unmeasured"
     return True, ""
 
@@ -205,7 +409,12 @@ def facts_match_signal(signal, context: dict,
     if not isinstance(context, dict) \
             or type(direction_key) is not str:
         return False, "setup facts unreadable"
-    context = _plain_copy(context)
+    if not facts_keys_ok(context, (direction_key,)):
+        return False, "setup facts carry a respelled direction"
+    try:
+        context = _plain_copy(context)
+    except Exception:  # noqa: BLE001 - duplicate keys refuse
+        return False, "setup facts unreadable"
     if direction_key in context:
         d = direction_of(context.get(direction_key))
         if d == 0 or d != direction_of(
@@ -222,7 +431,14 @@ def geometry_facts_ok(context: dict, direction: int
     clean its indices look."""
     if not isinstance(context, dict):
         return False, "setup facts unreadable"
-    context = _plain_copy(context)
+    if not facts_keys_ok(
+            context, ("entry", "stop", "invalidation",
+                      "target")):
+        return False, "setup facts carry respelled geometry"
+    try:
+        context = _plain_copy(context)
+    except Exception:  # noqa: BLE001 - duplicate keys refuse
+        return False, "setup facts unreadable"
     d = direction_of(direction)
     if d == 0:
         return False, "setup facts direction degenerate"
@@ -237,7 +453,8 @@ def geometry_facts_ok(context: dict, direction: int
                 return False, f"{key} fact degenerate"
             if entry is not None and (
                     not math.isfinite((entry - value) * d)
-                    or (entry - value) * d <= entry * 1e-9):
+                    or (entry - value) * d <= entry * 1e-9
+                    or (entry - value) * d > entry):
                 return False, f"{key} on the wrong side of entry"
     if "target" in context:
         value = fin_pos(context.get("target"))
@@ -245,7 +462,8 @@ def geometry_facts_ok(context: dict, direction: int
             return False, "target fact degenerate"
         if entry is not None and (
                 not math.isfinite((value - entry) * d)
-                or (value - entry) * d <= entry * 1e-9):
+                or (value - entry) * d <= entry * 1e-9
+                or (value - entry) * d > entry):
             return False, "target not ahead of entry"
     return True, ""
 
@@ -259,7 +477,12 @@ def append_unique_setup(out: list, setup: dict) -> bool:
     stacks duplicate live signals.  First record wins."""
     if type(out) is not list or not isinstance(setup, dict):
         return False
-    setup = _plain_copy(setup)
+    if not facts_keys_ok(setup, ("direction", "entry")):
+        return False
+    try:
+        setup = _plain_copy(setup)
+    except Exception:  # noqa: BLE001 - duplicate keys refuse
+        return False
     key = (direction_of(setup.get("direction")),
            fin_pos(setup.get("entry")))
     if key[0] == 0 or key[1] is None:
@@ -267,8 +490,13 @@ def append_unique_setup(out: list, setup: dict) -> bool:
     for existing in out:
         if not isinstance(existing, dict):
             continue
-        if (direction_of(existing.get("direction")),
-                fin_pos(existing.get("entry"))) == key:
+        try:
+            existing_key = (
+                direction_of(existing.get("direction")),
+                fin_pos(existing.get("entry")))
+        except Exception:  # noqa: BLE001 - evil record refuses
+            return False
+        if existing_key == key:
             return False
     out.append(setup)
     return True

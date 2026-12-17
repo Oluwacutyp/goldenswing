@@ -63,6 +63,12 @@ MIN_TRADES = 30
 
 
 def _float_array(values):
+    # A list/tuple of float subclasses: np.asarray calls the
+    # lying __float__ (EvilFloat(1.0) -> 9999.0) and the array
+    # reads as fabricated prices (round7).  Exact scalars only.
+    if type(values) in (list, tuple) and any(
+            type(v) not in _EXACT_NUMBERS for v in values):
+        return None
     """A real numeric 1-D price array, else None.  String /
     bool / object / complex arrays never parse into prices:
     ``np.asarray(["100"], dtype=float)`` fabricates a bar."""
@@ -87,8 +93,10 @@ def atr(high, low, close, i: int, n: int = ATR_N) -> float:
     Canonical: ``goldenswing.live.atr.atr_at``.  Convenience only —
     O(i) per call; the engines hold a :class:`FrameAtr` instead.
     """
+    if type(i) not in _EXACT_INTS or type(n) not in _EXACT_INTS:
+        return 0.0
     from ..live.atr import atr_at as _atr_canonical
-    return _atr_canonical(high, low, close, i, n)
+    return _atr_canonical(high, low, close, int(i), int(n))
 
 
 def avg_body(close, open_, i: int, n: int = 20) -> float:
@@ -156,9 +164,13 @@ def simulate_exit(direction: int, entry: float, stop: float,
         return None
     if min(entry, stop, invalidation, target) <= 0 \
             or spread < 0 or spread > 100 \
-            or (target - entry) * direction <= 0 \
-            or (entry - invalidation) * direction <= 0:
-        # An absurd spread overflows cost R to -inf.
+            or (target - entry) * direction <= entry * 1e-9 \
+            or (target - entry) * direction > entry \
+            or (entry - invalidation) * direction \
+            <= entry * 1e-9 \
+            or (entry - invalidation) * direction > entry:
+        # An absurd spread overflows cost R to -inf; epsilon /
+        # off-scale geometry books R no trade produced.
         return None
     start_f, hold_f = _plain_num(start_idx), _plain_num(max_hold)
     if start_f is None or hold_f is None \
@@ -172,15 +184,17 @@ def simulate_exit(direction: int, entry: float, stop: float,
             or not (len(o) == len(h) == len(l) == len(c)):
         return None
     risk = (entry - stop) * direction
-    if not np.isfinite(risk) or risk <= 0:
+    if not np.isfinite(risk) or risk <= entry * 1e-9 \
+            or risk > entry:
         return None
     cost_r = spread / risk
-    if not np.isfinite(cost_r):
+    if not np.isfinite(cost_r) or cost_r > 1e6:
         return None
 
     def _out(r_value, k, why):
         return (float(r_value), k, why) \
-            if np.isfinite(r_value) else None
+            if np.isfinite(r_value) and abs(r_value) <= 1e6 \
+            else None
     n = len(c)
     for k in range(start_idx + 1, min(start_idx + max_hold + 1, n)):
         # A corrupt bar in the walk voids the outcome: an inf
@@ -299,7 +313,8 @@ def confirmed_swings(high, low, up_to: int, n: int = 3,
     n, lookback, up_to = int(n), int(lookback), int(up_to)
     h, l = _float_array(high), _float_array(low)
     if h is None or l is None or len(h) != len(l) \
-            or n < 1 or lookback < 0 or up_to < 0:
+            or n < 1 or n > 1000 or lookback < 0 \
+            or lookback > 10 ** 7 or up_to < 0:
         return [], []
     lo = max(n, up_to - lookback)
     hi = min(up_to, len(h) - n - 1)
@@ -312,8 +327,10 @@ def confirmed_swings(high, low, up_to: int, n: int = 3,
     # confirmation-window bar finite positive.
     core_h = h[lo:hi + 1]
     core_l = l[lo:hi + 1]
-    hi_ok = np.isfinite(core_h) & (core_h > 0)
-    lo_ok = np.isfinite(core_l) & (core_l > 0)
+    # An impossible centre bar (high < low) mints no swing.
+    possible = core_h >= core_l
+    hi_ok = np.isfinite(core_h) & (core_h > 0) & possible
+    lo_ok = np.isfinite(core_l) & (core_l > 0) & possible
     for k in range(1, n + 1):
         hi_ok &= core_h > h[lo - k:hi + 1 - k]
         hi_ok &= core_h > h[lo + k:hi + 1 + k]
@@ -349,9 +366,19 @@ def promotion_verdict(summary: dict) -> tuple[bool, str]:
     """
     if not isinstance(summary, dict):
         return False, "no readable summary"
+    from .signal_sanity import facts_keys_ok
+    if not facts_keys_ok(
+            summary, ("trades", "total_r", "pf", "wins",
+                      "losses", "win_rate", "avg_r")):
+        return False, "summary carries respelled facts"
     try:
-        summary = {str.__str__(k) if isinstance(k, str) else k: v
-                   for k, v in summary.items()}
+        plain = {}
+        for k, v in summary.items():
+            plain_k = str.__str__(k) if isinstance(k, str) else k
+            if plain_k in plain:
+                return False, "summary carries duplicate facts"
+            plain[plain_k] = v
+        summary = plain
     except Exception:  # noqa: BLE001 - evil dict unreadable
         return False, "no readable summary"
     trades = summary.get("trades")
@@ -366,9 +393,49 @@ def promotion_verdict(summary: dict) -> tuple[bool, str]:
     trades_f, total_f, pf_f = _num(trades), _num(total_r), _num(pf)
     if trades_f is None or not np.isfinite(trades_f) \
             or int(trades_f) != trades_f or trades_f < 0 \
+            or trades_f > 10 ** 7 \
             or total_f is None or not np.isfinite(total_f) \
+            or abs(total_f) > 1e6 * max(trades_f, 1) \
             or pf_f is None or np.isnan(pf_f) or pf_f < 0:
         return False, "corrupt summary (unreadable trades/total R/PF)"
+    # Declared bookkeeping must cohere with itself: wins/losses
+    # beyond the trade count, a win_rate/avg_r contradicting
+    # the totals, or infinite PF over a book with losses is a
+    # fabricated reading, however clean PF/total look (round7).
+    wins_f = _num(summary.get("wins")) \
+        if "wins" in summary else None
+    losses_f = _num(summary.get("losses")) \
+        if "losses" in summary else None
+    for count in (wins_f, losses_f):
+        if count is not None and (
+                not np.isfinite(count) or int(count) != count
+                or count < 0 or count > trades_f):
+            return False, "corrupt summary (wins/losses)"
+    if wins_f is not None and losses_f is not None \
+            and wins_f + losses_f > trades_f:
+        return False, "corrupt summary (wins+losses > trades)"
+    if pf_f == float("inf") and losses_f:
+        return False, "corrupt summary (infinite PF with losses)"
+    if wins_f == 0 and (pf_f > 0 or total_f > 0):
+        return False, "corrupt summary (profit with no wins)"
+    if losses_f == 0 and wins_f and total_f < 0:
+        return False, "corrupt summary (loss with no losses)"
+    if pf_f == 0 and wins_f:
+        return False, "corrupt summary (zero PF with wins)"
+    if "win_rate" in summary:
+        rate_f = _num(summary.get("win_rate"))
+        if rate_f is None or not np.isfinite(rate_f) \
+                or not 0 <= rate_f <= 1 \
+                or (wins_f is not None and trades_f
+                    and abs(rate_f - wins_f / trades_f) > 1e-6):
+            return False, "corrupt summary (win_rate)"
+    if "avg_r" in summary:
+        avg_f = _num(summary.get("avg_r"))
+        if avg_f is None or not np.isfinite(avg_f) \
+                or (trades_f and abs(
+                    avg_f - total_f / trades_f)
+                    > 1e-6 * max(1.0, abs(avg_f))):
+            return False, "corrupt summary (avg_r)"
     if trades_f < MIN_TRADES:
         return False, (f"only {int(trades_f)} trades "
                        f"(historical bar >= {MIN_TRADES})")
@@ -416,14 +483,19 @@ def floor_aware_invalidation(high, low, entry: float,
         if type(v) not in _EXACT_NUMBERS \
                 and type(v) not in (Decimal, Fraction):
             return None
-        out_v = float(v)
+        try:
+            out_v = float(v)
+        except (OverflowError, ValueError):
+            # Fraction(10**400) crashed the repair path.
+            return None
         return out_v if np.isfinite(out_v) and out_v > 0 else None
 
     entry_f = _price(entry)
     atr_f = _price(atr)
     direction_f = _plain_num(direction)
     d = int(direction_f) if direction_f in (1.0, -1.0) else 0
-    if entry_f is None or atr_f is None or d == 0:
+    if entry_f is None or atr_f is None or d == 0 \
+            or atr_f > entry_f or atr_f <= entry_f * 1e-9:
         return None
     bar_f = _plain_num(entry_bar)
     if bar_f is None or int(bar_f) != bar_f or bar_f < 0:

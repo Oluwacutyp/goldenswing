@@ -133,8 +133,15 @@ def swings(high: np.ndarray, low: np.ndarray, w: int = 2):
     right bars — evaluated as shifted-array masks.  Exact float
     comparisons, no arithmetic, so the swing set is bit-identical.
     """
-    high = np.asarray(high, dtype=float)
-    low = np.asarray(low, dtype=float)
+    if isinstance(high, (str, bytes)) or isinstance(low, (str, bytes)):
+        return []
+    try:
+        high = np.asarray(high, dtype=float)
+        low = np.asarray(low, dtype=float)
+    except (TypeError, ValueError):
+        return []
+    if high.ndim != 1 or low.ndim != 1:
+        return []
     n = len(high)
     if n != len(low) or isinstance(w, bool) \
             or not isinstance(w, int) or n <= 2 * w or w < 1:
@@ -210,6 +217,8 @@ def bos_events_levels(df: pd.DataFrame):
     recent confirmed fractal swing in that direction; each
     swing breaks once.  The level is the retest-limit price
     for the entry-approach shapes."""
+    if not sound_ohlc_frame(df):
+        return []
     h = df["high"].to_numpy(float); lo = df["low"].to_numpy(float)
     c = df["close"].to_numpy(float)
     sw = swings(h, lo)
@@ -239,6 +248,8 @@ def bos_events(df: pd.DataFrame):
 
 def fvg_zones(df: pd.DataFrame):
     """3-candle FVGs: (formed_idx, direction, lo, hi)."""
+    if not sound_ohlc_frame(df):
+        return []
     h = df["high"].to_numpy(float); lo = df["low"].to_numpy(float)
     out = []
     for i in range(2, len(df)):
@@ -270,9 +281,9 @@ def simulate(df: pd.DataFrame, t: Trigger, spread: float = SPREAD_GOLD,
             or isinstance(t.index, bool) \
             or not isinstance(t.index, (int, np.integer)) \
             or isinstance(timeout, bool) \
-            or not isinstance(timeout, int) or timeout < 1 \
+            or not isinstance(timeout, (int, np.integer)) or timeout < 1 \
             or isinstance(spread, bool) \
-            or not isinstance(spread, (int, float)) \
+            or not isinstance(spread, (int, float, np.floating)) \
             or not math.isfinite(float(spread)) or spread < 0:
         return None
     t = Trigger(t.kind, int(t.index), d, entry, stop, target,
@@ -309,7 +320,9 @@ def simulate(df: pd.DataFrame, t: Trigger, spread: float = SPREAD_GOLD,
                 return {"r": (t.entry - t.target) / risk - cost_r,
                         "exit": j, "why": "target"}
     r = (c[end - 1] - t.entry) * t.direction / risk - cost_r
-    return {"r": float(r), "exit": end - 1, "why": "timeout"}
+    # Truncated horizon is unmeasured, never a timeout (play7b).
+    why = "timeout" if end >= t.index + 1 + int(timeout) else "data_end"
+    return {"r": float(r), "exit": end - 1, "why": why}
 
 
 DUR = {"M1": 1, "M5": 5, "M15": 15, "H1": 60, "H4": 240,

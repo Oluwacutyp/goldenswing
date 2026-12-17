@@ -76,6 +76,7 @@ import time
 from dataclasses import dataclass, field
 
 import numpy as np
+import pandas as pd
 
 from ..backtest.harness import Outcome
 from ..contextmap import HuntingGround
@@ -83,7 +84,7 @@ from ..golden.detector import GoldenSignal
 from ..live.atr import FrameAtr
 from ..live.atr import atr_at as _atr_canonical
 from ..live.shared_mechanisms import declare_ladder
-from .base import Candidate, EngineContext, Playbook
+from .base import Candidate, EngineContext, Playbook, sound_ohlc_frame
 from .qm_checklist import checklist_evidence, conviction_score_delta
 from .signal_sanity import (
     bar_index,
@@ -259,7 +260,10 @@ class _Triple:
                 or p0.side != -direction or p1.side != direction \
                 or p2.side != -direction \
                 or (p1.price - p0.price) * direction <= 0 \
-                or (p1.price - p2.price) * direction <= 0:
+                or (p1.price - p2.price) * direction <= 0 \
+                or (p2.price - p0.price) * direction <= 0 \
+                or (log_odds is not None
+                    and not -20.0 <= fin(log_odds) <= 20.0):
             return None
         return cls(direction=direction, p0=p0, p1=p1, p2=p2,
                    sweep_head=sweep,
@@ -311,7 +315,9 @@ class _Broken:
                 or break_index < triple.p2.index \
                 or not isinstance(displacement, bool) \
                 or bars is None \
-                or (log_odds is not None and fin(log_odds) is None):
+                or (log_odds is not None and (
+                    fin(log_odds) is None
+                    or not -20.0 <= fin(log_odds) <= 20.0)):
             return None
         return cls(triple=triple, break_index=break_index,
                    displacement=displacement,
@@ -489,6 +495,21 @@ def _simulate(touch: _Touch, o: np.ndarray, h: np.ndarray,
     never the level the market jumped over.
     """
     n = len(c)
+    # Forged touch / corrupt walk fabricates R (play7b).
+    if touch.direction not in (1, -1) \
+            or type(touch.direction) is not int \
+            or type(touch.touch_index) is not int \
+            or not 0 <= touch.touch_index < n \
+            or len(o) != n or len(h) != n or len(l) != n \
+            or fin_pos(touch.qm_level) is None \
+            or fin_pos(touch.head) is None \
+            or fin_pos(touch.neckline) is None \
+            or fin_pos(touch.atr) is None \
+            or fin(touch.min_target_r) is None \
+            or touch.min_target_r <= 0 \
+            or fin(touch.stop_buffer_atr) is None \
+            or touch.stop_buffer_atr < 0:
+        return None
     if touch.risk <= 0 or touch.target_r < touch.min_target_r:
         return None
     entry, stop, target = touch.qm_level, touch.stop, touch.neckline
@@ -514,6 +535,9 @@ def _simulate(touch: _Touch, o: np.ndarray, h: np.ndarray,
     hold_state = ValidityState(prior=0.62)
     hold_weights = EvidenceWeights()
     for k in range(touch.touch_index + 1, last + 1):
+        if not np.isfinite([o[k], h[k], l[k], c[k]]).all() \
+                or min(o[k], h[k], l[k], c[k]) <= 0:
+            return None  # corrupt bar in the walk: unmeasured
         if d == 1:
             if l[k] <= stop:
                 fill = min(float(o[k]), stop)
@@ -757,6 +781,8 @@ class _QMEngine:
             if not touched:
                 kept_b.append(br)
                 continue
+            if (float(o[t]) - tr.head) * d <= 0:
+                continue  # gapped through head: no limit fill
             touch = _Touch(
                 direction=d, touch_index=t, qm_level=tr.qm_level,
                 head=tr.head, neckline=tr.neckline,
@@ -841,6 +867,41 @@ def _to_signal(touch: _Touch, timestamp, p: QMParams,
     return sig
 
 
+
+def _prune_restored(engine, processed: int, swing_n: int) -> None:
+    """Restored state must be a state the machine could have
+    reached by ``processed`` (play7b): no future pivots, no
+    duplicates voting twice, no pending+broken twin, pivots
+    alternating in bar order."""
+    pivots, seen_idx = [], set()
+    for piv in engine.pivots:
+        if piv.index > processed or piv.index in seen_idx:
+            continue
+        if pivots and (piv.index <= pivots[-1].index
+                       or piv.side == pivots[-1].side):
+            continue
+        seen_idx.add(piv.index)
+        pivots.append(piv)
+    engine.pivots = pivots
+    pending, seen_p2 = [], set()
+    for tr in engine.pending:
+        if tr.p2.index + swing_n > processed \
+                or tr.p2.index in seen_p2:
+            continue
+        seen_p2.add(tr.p2.index)
+        pending.append(tr)
+    engine.pending = pending
+    broken = []
+    for br in engine.broken:
+        if br.break_index > processed \
+                or br.triple.p2.index + swing_n > br.break_index \
+                or br.triple.p2.index in seen_p2:
+            continue
+        seen_p2.add(br.triple.p2.index)
+        broken.append(br)
+    engine.broken = broken
+
+
 class QMPlaybookBase(Playbook):
     """One QM playbook for one timeframe.  Subclasses supply
     :attr:`params` (the timeframe's numbers), :attr:`name`,
@@ -859,8 +920,46 @@ class QMPlaybookBase(Playbook):
         self._engine = _QMEngine(self.params)
         self._processed = -1  # last bar run through the machine
 
+    def _identity_ok(self) -> bool:
+        # Mutated params/name trade another QM clock's shape
+        # under this name (play7b).
+        return bool(
+            ("params" not in self.__dict__
+             or self.__dict__["params"] == type(self).params)
+            and ("name" not in self.__dict__
+                 or self.__dict__["name"] == type(self).name)
+            and self.params.name == self.name
+            and self.params.kind == self.name)
+
+    def _frame_ok(self, df) -> bool:
+        if not self._identity_ok() or not sound_ohlc_frame(df):
+            return False
+        tf_min = {"qm_m5": 5, "qm_m15": 15, "qm_m15_daily": 15,
+                  "levels_qm": 15, "qm_d1": 1440}.get(self.name)
+        if tf_min is None:
+            return False
+        if isinstance(df.index, pd.DatetimeIndex):
+            times = df.index
+        elif "time" in df.columns:
+            try:
+                times = pd.DatetimeIndex(
+                    pd.to_datetime(df["time"], utc=True))
+            except (TypeError, ValueError):
+                return False
+        else:
+            return True  # synthetic bar-index frame
+        if times.hasnans or times.has_duplicates \
+                or not times.is_monotonic_increasing or len(times) < 3:
+            return len(times) < 3 and not times.hasnans
+        diffs = np.diff(times.asi8) / 60e9
+        return bool(0.98 * tf_min <= np.median(diffs)
+                    <= 1.02 * tf_min
+                    and diffs.min() >= 0.5 * tf_min)
+
     # ------------------------------------------------------- batch path
     def candidates(self, ctx: EngineContext) -> list[Candidate]:
+        if not self._frame_ok(ctx.df):
+            return []
         o, h, l, c = _arrays(ctx.df)
         engine = _QMEngine(self.params)
         out: list[Candidate] = []
@@ -976,8 +1075,11 @@ class QMPlaybookBase(Playbook):
         Returns the signal(s) whose QM level was touched on bar ``t``
         — the same signal the batch path books the trade from.
         """
-        if df is None or t < 0:
+        if df is None or isinstance(t, bool) \
+                or not isinstance(t, (int, np.integer)) or t < 0 \
+                or not self._frame_ok(df):
             return []
+        t = int(t)
         o, h, l, c = _arrays(df)
         if t >= len(o):
             return []
@@ -1020,6 +1122,8 @@ class QMPlaybookBase(Playbook):
                     [r for r in map(cls.from_dict, raw)
                      if r is not None]
                     if isinstance(raw, (list, tuple)) else [])
+        _prune_restored(self._engine, self._processed,
+                        self.params.swing_n)
 
 
 class QMM5Playbook(QMPlaybookBase):

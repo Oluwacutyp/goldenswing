@@ -122,6 +122,18 @@ def _frame_ok(df, tf: str) -> bool:
         return False
     try:
         times = _times(df)
+        # Two clocks that disagree are neither (play7b): a
+        # DatetimeIndex shifted against its own time column
+        # threaded HTF bars from a different day.
+        if isinstance(df.index, pd.DatetimeIndex) \
+                and "time" in df.columns:
+            col = pd.DatetimeIndex(
+                pd.to_datetime(df["time"], utc=True)) \
+                if not pd.api.types.is_datetime64_any_dtype(
+                    df["time"]) else pd.DatetimeIndex(df["time"])
+            if len(col) != len(times) or not (
+                    col.asi8 == times.asi8).all():
+                return False
     except Exception:  # noqa: BLE001 — junk frame is absent
         return False
     if times.hasnans or not times.is_monotonic_increasing \
@@ -344,6 +356,10 @@ def gen_shape_triggers(m15: pd.DataFrame) -> list[Trigger]:
     windows so a fresh live breaker is never invisible for its
     first 45 bars.  Every trigger is causal at its bar close."""
     if not sound_ohlc_frame(m15):
+        return []
+    if (isinstance(m15.index, pd.DatetimeIndex)
+            or "time" in m15.columns) \
+            and not _frame_ok(m15, "M15"):
         return []
     h = m15["high"].to_numpy(float)
     lo = m15["low"].to_numpy(float)
@@ -658,6 +674,14 @@ class OwnerShapePlaybook(Playbook):
                    (self._m5_df, self._h1_df, self._h4_df))
 
     # ------------------------------------------------------- batch path
+    def _identity_ok(self) -> bool:
+        # A registered subclass cannot relabel its direction
+        # mode; the base class keeps the named variant.
+        return bool(
+            type(self) is OwnerShapePlaybook
+            or self.direction_mode
+            == type(self).direction_mode)
+
     def candidates(self, ctx: EngineContext) -> list[Candidate]:
         """One candidate per adoptable-shape trigger, pre-simulated
         with the measured exit machinery, one active trade at a
@@ -665,7 +689,8 @@ class OwnerShapePlaybook(Playbook):
         ``open`` so a desk-native route executes a fresh signal
         promptly instead of after its simulated exit (the
         macd_momentum convention)."""
-        if self.direction_mode not in DIRECTION_MODES \
+        if not self._identity_ok() \
+                or self.direction_mode not in DIRECTION_MODES \
                 or self.confirmation_tf not in CONFIRMATION_MODES:
             return []  # respelled mode is not a measured shape
         if not self.frames_threaded:
@@ -750,7 +775,7 @@ class OwnerShapePlaybook(Playbook):
                 continue
             exit_idx = int(sim["exit"])
             exit_reason = str(sim["why"])
-            if (exit_reason == "timeout"
+            if (exit_reason in ("timeout", "data_end")
                     and exit_idx == len(m15) - 1
                     and i + 1 + _TIMEOUT_BARS > len(m15)):
                 exit_reason = "open"  # marked at frame end, not
@@ -832,6 +857,8 @@ class OwnerShapePlaybook(Playbook):
         (pairs); the desk's own symbol/spread/sizing gates apply
         downstream.  A fact that disagrees with the shape is a
         scanner regression — a system bug, never a trade."""
+        if not self._identity_ok():
+            return False, "direction mode relabelled"
         c = context or getattr(signal, "live_context", None) or {}
         if not isinstance(c, dict):
             return False, "setup facts are not a mapping"
@@ -856,6 +883,17 @@ class OwnerShapePlaybook(Playbook):
                 f"target distance {(target - entry) * d:.4f} != "
                 f"1.5R ({1.5 * risk:.4f}) — the measured shape "
                 f"has a single 1.5R target")
+        if signal is not None and (
+                getattr(signal, "kind", None) != self.name
+                or _exact_dir(getattr(signal, "direction",
+                                      None)) != d
+                or _finite_pos(getattr(signal, "entry_ref",
+                                       None)) != entry
+                or _finite_pos(getattr(signal, "invalidation",
+                                       None)) != stop
+                or not getattr(signal, "targets", None)
+                or _finite_pos(signal.targets[0]) != target):
+            return False, "signal facts != context facts"
         ev = c["owner_shape"]
         if not isinstance(ev, dict):
             return False, "owner_shape evidence is not a mapping"

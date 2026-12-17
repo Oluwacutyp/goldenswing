@@ -24,6 +24,7 @@ unmeasured — forward live-demo performance is the measurement.
 from __future__ import annotations
 
 import numpy as np
+import pandas as pd
 
 from .qm_m15 import M15_PARAMS, QMM15Playbook
 
@@ -45,6 +46,26 @@ def d1_bias_from_frame(d1_df) -> int:
     if d1_df is None or len(d1_df) < D1_EMA_LEN + D1_BIAS_DAYS + 1:
         return 0
     try:
+        # Wrong-TF frame in the D1 slot is not a daily bias
+        # (play7b): spacing must actually be daily.
+        if isinstance(d1_df.index, pd.DatetimeIndex):
+            times = d1_df.index
+        elif "time" in d1_df.columns:
+            times = pd.DatetimeIndex(
+                pd.to_datetime(d1_df["time"], utc=True))
+        else:
+            return 0
+        if times.hasnans or times.has_duplicates \
+                or not times.is_monotonic_increasing:
+            return 0
+        diffs = np.diff(times.asi8) / 60e9
+        if not (0.98 * 1440 <= np.median(diffs) <= 1.02 * 1440
+                and diffs.min() >= 720):
+            return 0
+        if pd.api.types.is_bool_dtype(d1_df["close"].dtype) \
+                or not pd.api.types.is_numeric_dtype(
+                    d1_df["close"].dtype):
+            return 0
         closes = np.asarray(d1_df["close"], dtype=float)
     except Exception:  # noqa: BLE001 - any bad frame means no bias
         return 0
@@ -123,7 +144,8 @@ class QMM15DailyPlaybook(QMM15Playbook):
             and bias in (-1, 0, 1) else 0
 
     def candidates(self, ctx):
-        if self.d1_bias == 0:
+        if type(self.d1_bias) is not int \
+                or self.d1_bias not in (-1, 1):
             # No daily bias, no trade: the bias is definitional.
             # (Without it this would be plain QM M15, which is its
             # own playbook.)
@@ -132,4 +154,5 @@ class QMM15DailyPlaybook(QMM15Playbook):
         # Candidate.direction is the signal direction (+1 long,
         # -1 short) — keep only the direction the daily bias allows.
         return [c for c in out
-                if (c.direction > 0) == (self.d1_bias > 0)]
+                if type(c.direction) is int
+                and c.direction == self.d1_bias]

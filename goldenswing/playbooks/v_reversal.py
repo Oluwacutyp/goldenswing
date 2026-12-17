@@ -55,6 +55,7 @@ from .signal_sanity import (
     bar_index, context_of, direction_of, facts_match_signal,
     fin_pos, geometry_facts_ok,
     instrument_ok, signal_sane)
+from .sweep_reversal import strict_band_ok
 
 #: Validated instruments (XAUUSD H1, like the other sleeves).
 VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
@@ -264,6 +265,9 @@ class VReversalPlaybook(Playbook):
         if not ok:
             return False, reason
         ok, reason = signal_sane(signal, ctx)
+        if not ok:
+            return False, reason
+        ok, reason = strict_band_ok(signal, ctx)
         if not ok:
             return False, reason
         c = context_of(signal, context)

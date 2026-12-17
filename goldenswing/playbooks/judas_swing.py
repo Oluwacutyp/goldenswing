@@ -132,6 +132,7 @@ from .signal_sanity import (
     instrument_ok,
     signal_sane,
 )
+from .sweep_reversal import strict_band_ok
 
 #: Validated instruments (XAUUSD H1, like the other sleeves).
 VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
@@ -247,7 +248,12 @@ class SweepRecord:
                     or (rec.entry - rec.stop) * d <= 0 \
                     or (rec.entry - rec.invalidation) * d <= 0 \
                     or (rec.target - rec.entry) * d <= 0 \
-                    or (rec.entry - rec.sweep_extreme) * d <= 0:
+                    or (rec.entry - rec.sweep_extreme) * d <= 0 \
+                    or not rec.confirm_idx <= rec.expiry_bar \
+                    <= rec.confirm_idx + ARMED_BARS \
+                    or rec.atr > rec.entry * 0.05 \
+                    or (rec.entry - rec.stop) * d \
+                    > rec.entry * 0.05:
                 raise ValueError("armed record geometry degenerate")
         return rec
 
@@ -656,6 +662,9 @@ class JudasSwingPlaybook(Playbook):
         if not ok:
             return False, reason
         ok, reason = signal_sane(signal, ctx)
+        if not ok:
+            return False, reason
+        ok, reason = strict_band_ok(signal, ctx)
         if not ok:
             return False, reason
         c = context_of(signal, context)

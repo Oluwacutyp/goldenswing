@@ -286,8 +286,12 @@ def _prep_bos_levels(f: _F):
                    lambda: bos_events_levels(f.df))
 
 
-def _frame_sound(f) -> bool:
-    """Collector input guard: finite positive possible bars."""
+def _frame_sound(f, want_tf=None) -> bool:
+    """Collector input guard: finite positive possible bars.
+    A collector labelled M15/H1 fed another TF's frame reads a
+    different clock as its setup clock (play7b)."""
+    if want_tf is not None and getattr(f, "tf", None) != want_tf:
+        return False
     try:
         o, h, lo, c = f.o, f.h, f.lo, f.c
     except AttributeError:
@@ -315,7 +319,7 @@ def _sound_setups(rows):
 
 
 def fib_setups(m15: _F):
-    if not _frame_sound(m15):
+    if not _frame_sound(m15, "M15"):
         return []
     h, lo, c = m15.h, m15.lo, m15.c
     atr = atr_series(h, lo, c)
@@ -349,7 +353,7 @@ def bpr_setups(m15: _F):
     bullish FVG overlapped within 40 FVGs by a bearish FVG (or
     reverse); setup in the second FVG direction, stop beyond
     the first zone far edge + 0.25 ATR."""
-    if not _frame_sound(m15):
+    if not _frame_sound(m15, "M15"):
         return []
     h, lo, c = m15.h, m15.lo, m15.c
     atr = atr_series(h, lo, c)
@@ -377,7 +381,7 @@ def eqraid_setups(m15: _F):
     """M15 equal highs/lows liquidity raid (SMC-depth lane):
     two fractal swings within 0.1 ATR, level swept with close
     back inside; setup against the raid."""
-    if not _frame_sound(m15):
+    if not _frame_sound(m15, "M15"):
         return []
     h, lo, c = m15.h, m15.lo, m15.c
     atr = atr_series(h, lo, c)
@@ -413,7 +417,7 @@ def eqraid_setups(m15: _F):
 
 def ifvg_setups(m15: _F):
     """M15 inversion FVG (deadcensus predeclared definition)."""
-    if not _frame_sound(m15):
+    if not _frame_sound(m15, "M15"):
         return []
     h, lo, c = m15.h, m15.lo, m15.c
     out = []
@@ -451,7 +455,7 @@ def _rsi14(c):
 
 def divergence_setups(m15: _F):
     """M15 RSI divergence at fractal swings (deadcensus)."""
-    if not _frame_sound(m15):
+    if not _frame_sound(m15, "M15"):
         return []
     h, lo, c = m15.h, m15.lo, m15.c
     r = _rsi14(c)
@@ -479,7 +483,7 @@ def divergence_setups(m15: _F):
 
 def stochrsi_setups(m15: _F):
     """M15 StochRSI cross down 80 / up 20 (deadcensus)."""
-    if not _frame_sound(m15):
+    if not _frame_sound(m15, "M15"):
         return []
     h, lo, c = m15.h, m15.lo, m15.c
     r = pd.Series(_rsi14(c))
@@ -509,7 +513,7 @@ def sweep_reversal_setups(h1: _F):
     from ..execution.geometry_floor import assess_geometry
     from ..reader.reader import MarketReader
     from .sweep_reversal import SweepReversalPlaybook
-    if not _frame_sound(h1):
+    if not _frame_sound(h1, "H1"):
         return []
     df = h1.df.set_index(pd.DatetimeIndex(h1.df["time"]))
     pb = SweepReversalPlaybook()
@@ -593,7 +597,7 @@ def _indicator_setups_uncached(m15: _F, shape: str):
     column (e.g. text tick_volume for keltner) no longer
     kills the earner."""
 
-    if not _frame_sound(m15):
+    if not _frame_sound(m15, "M15"):
         return []
     h, lo, c = m15.h, m15.lo, m15.c
     atr = atr_series(h, lo, c)
@@ -891,7 +895,7 @@ def indicator_setups(m15: _F, shape: str):
     unhashable frame computes fresh, never a shared fallback.
     Callers get a copy — mutating the returned list cannot
     poison the cache."""
-    if not _frame_sound(m15) or not isinstance(shape, str):
+    if not _frame_sound(m15, "M15") or not isinstance(shape, str):
         return []
     fk = _frame_key(m15.tf, m15.df)
     if fk is None:
@@ -1156,6 +1160,24 @@ class _HierarchyBase(Playbook):
                 return False
         return True
 
+    def _identity_ok(self) -> bool:
+        # Instance-shadowed identity trades a different measured
+        # shape under the registered name (play7b).  Class-level
+        # measurement variants stay available; a mutated instance
+        # is not one.  _scan_tail junk (0/negative/bool) silently
+        # re-windowed warmup the same way.
+        for attr in ("name", "shape", "bias_kind", "trigger_kind",
+                     "target_r", "base_cls", "base_tf", "base_route",
+                     "paul_shape", "measured", "_scan_tail"):
+            if attr in self.__dict__ and self.__dict__[attr] != \
+                    getattr(type(self), attr, None):
+                return False
+        tail = self._scan_tail
+        return bool(isinstance(tail, dict) and all(
+            k in TF_MIN and isinstance(v, int)
+            and not isinstance(v, bool) and v >= 1
+            for k, v in tail.items()))
+
     def candidates(self, ctx: EngineContext) -> list[Candidate]:
         # Entry-approach lane: m1_bos_close scans on the M1
         # clock (native_tf M1, dispatched on every M1 close)
@@ -1172,7 +1194,8 @@ class _HierarchyBase(Playbook):
                      or (self.shape.startswith(
                          ("candle:", "candleha:"))
                          and self.shape.split(":")[1] in TF_MIN)))
-        if self.trigger_kind not in _TRIGGER_KINDS \
+        if not self._identity_ok() \
+                or self.trigger_kind not in _TRIGGER_KINDS \
                 or self.bias_kind not in _BIAS_KINDS \
                 or not shape_ok \
                 or _finite_pos(self.target_r) is None:
@@ -1263,8 +1286,10 @@ class _HierarchyBase(Playbook):
                 for k in range(a, len(m5.c)):
                     if m5.end[k] > deadline:
                         return None
-                    if (m5.c[k] - stop) * d <= 0:
-                        return None
+                    if (m5.c[k] - stop) * d <= 0 or \
+                            (m5.lo[k] <= stop if d > 0
+                             else m5.h[k] >= stop):
+                        return None  # stop crossed intrabar
                     if not np.isfinite([ha_o[k], ha_h[k],
                                         ha_l[k], ha_c[k]]).all():
                         continue
@@ -1300,7 +1325,10 @@ class _HierarchyBase(Playbook):
                     a = int(np.searchsorted(m1.end, t,
                                             side="right"))
                     seg = m1.c[a:trig]
-                    if len(seg) and ((seg - stop) * d <= 0).any():
+                    seg_x = m1.lo[a:trig] if d > 0 else m1.h[a:trig]
+                    if len(seg) and (((seg - stop) * d <= 0).any()
+                                     or ((seg_x - stop) * d
+                                         <= 0).any()):
                         return None
                     self._entry_stats["filled"] += 1
                     return trig, float(m1.c[trig]), \
@@ -1322,7 +1350,8 @@ class _HierarchyBase(Playbook):
                     return None
                 place = int(np.searchsorted(
                     m5.end, m1.end[trig], side="left"))
-                if place >= len(m5.c):
+                if place >= len(m5.c) or m5.end[place] \
+                        - m1.end[trig] > np.timedelta64(5, "m"):
                     return None
                 a = int(np.searchsorted(m5.end, t, side="right"))
                 seg = m5.c[a:place]
@@ -1361,7 +1390,9 @@ class _HierarchyBase(Playbook):
                         # used a fill that had not happened.
                         fill_idx = int(np.searchsorted(
                             m5.end, m1.end[k], side="left"))
-                        if fill_idx >= len(m5.c):
+                        if fill_idx >= len(m5.c) or \
+                                m5.end[fill_idx] - m1.end[k] \
+                                > np.timedelta64(5, "m"):
                             return None
                         self._entry_stats["filled"] += 1
                         return fill_idx, float(level), \
@@ -1392,8 +1423,16 @@ class _HierarchyBase(Playbook):
                                       side="left"))
             if idx >= len(m5.c) or idx < a:
                 return None
+            # The entry bar must be the M5 bar containing the
+            # BOS: a scan gap mapping the BOS onto a close days
+            # later is a stale fill, not the measured entry.
+            if m5.end[idx] - ev_fr.end[trig] > \
+                    np.timedelta64(5, "m"):
+                return None
             seg = m5.c[a:idx]
-            if len(seg) and ((seg - stop) * d <= 0).any():
+            seg_x = m5.lo[a:idx] if d > 0 else m5.h[a:idx]
+            if len(seg) and (((seg - stop) * d <= 0).any()
+                             or ((seg_x - stop) * d <= 0).any()):
                 return None
             return idx, float(m5.c[idx]), None
 
@@ -1529,7 +1568,8 @@ class _HierarchyBase(Playbook):
             if not math.isfinite(float(sim["r"])):
                 continue
             exit_idx, why = int(sim["exit"]), str(sim["why"])
-            if why == "timeout" and exit_idx == len(sdf) - 1 \
+            if why in ("timeout", "data_end") \
+                    and exit_idx == len(sdf) - 1 \
                     and sidx + 1 + stimeout > len(sdf):
                 why = "open"
             if sim_spec is not None and scan_tf == "M5":
@@ -1600,13 +1640,15 @@ class _HierarchyBase(Playbook):
             return False, "setup evidence is not a mapping"
         if _finite_pos(self.target_r) is None:
             return False, "target_r is not a finite positive R"
+        if not self._identity_ok():
+            return False, "instance identity shadowed"
         ev = c[self.name]
         for key, want in (("trigger", self.shape),
                           ("bias", self.bias_kind),
                           ("ltf_trigger", self.trigger_kind)):
-            if key in ev and ev[key] != want:
+            if ev.get(key) != want:
                 return False, (
-                    f"evidence {key} {ev[key]!r} != {want!r}")
+                    f"evidence {key} {ev.get(key)!r} != {want!r}")
         d = _exact_dir(c["direction"])
         if d == 0:
             return False, "direction must be exactly +/-1"
@@ -1618,6 +1660,19 @@ class _HierarchyBase(Playbook):
         risk = (entry - stop) * d
         if risk <= 0:
             return False, f"stop on the wrong side (risk {risk:.4f})"
+        # The context dict cannot vouch for a different
+        # signal: stored facts must match the claimed one.
+        if signal is not None and (
+                getattr(signal, "kind", None) != self.name \
+                    or _exact_dir(getattr(signal, "direction",
+                                          None)) != d \
+                    or _finite_pos(getattr(signal, "entry_ref",
+                                           None)) != entry \
+                    or _finite_pos(getattr(signal, "invalidation",
+                                           None)) != stop \
+                    or not getattr(signal, "targets", None) \
+                    or _finite_pos(signal.targets[0]) != target):
+            return False, "signal facts != context facts"
         if self.shape == "fib":
             if (target - entry) * d <= 0:
                 return False, "ext1618 target behind entry"
