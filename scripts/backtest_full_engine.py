@@ -1267,7 +1267,12 @@ class _OnceAction(argparse.Action):
         if self.dest in seen:
             parser.error(f"{option_string} given more than once")
         seen.add(self.dest)
-        setattr(namespace, self.dest, values)
+        # nargs=0 flags (--notify-telegram): argparse passes
+        # values=[] and the const carries the meaning (the
+        # store_const contract) — storing [] read falsy and
+        # the flag silently never fired (battery46).
+        setattr(namespace, self.dest,
+                self.const if self.nargs == 0 else values)
 
 
 def _ascii_int(value):

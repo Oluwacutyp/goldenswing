@@ -126,7 +126,10 @@ def test_telegram_send_failure_reported_not_skipped(monkeypatch):
     res = mt5full.send_telegram_summary("hello", chat_id="5478650254",
                                         tg_call="/fake/tg-call")
     assert res["sent"] is False
-    assert "boom" in res["error"]
+    # Failure reported by rc, raw output withheld: a tg-call
+    # error naming the bot token must not land in results.
+    assert "rc=1" in res["error"]
+    assert "boom" not in res["error"]
 
 
 def test_script_symbol_defaults_to_xauusdm():

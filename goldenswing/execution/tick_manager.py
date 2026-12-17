@@ -2496,10 +2496,18 @@ class TickManager:
                             # before +1R — progress alone never
                             # tightens an owner's trade.
                             and _pb(st.playbook) != "manual"
-                            and st.playbook not in _playbooks(getattr(
-                                tcfg,
-                                "profit_lock_progress_excluded_playbooks",
-                                ())))
+                            # Canonical both sides (battery46):
+                            # _playbooks() separator-strips its
+                            # entries ("qm_m5" -> "qmm5"), so the
+                            # raw playbook never matched and the
+                            # step-10 exclusion silently failed
+                            # open for every excluded playbook.
+                            and _pb(st.playbook) not in _playbooks(
+                                getattr(
+                                    tcfg,
+                                    "profit_lock_progress_"
+                                    "excluded_playbooks",
+                                    ())))
                 if _pb(st.playbook) == "manual" and pos.best_r < 1.0:
                     # Size5c owner invariant: a manual trade's
                     # stop is never tightened by profit-lock

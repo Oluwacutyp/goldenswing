@@ -641,6 +641,8 @@ def _layer_num(value) -> float | None:
             return None
     except (OverflowError, ValueError, TypeError,
             ZeroDivisionError):
+        # Unreadable layer number reads absent; strict layer
+        # checks refuse named on None, never size on junk.
         return None
     return out if math.isfinite(out) else None
 
@@ -32763,6 +32765,8 @@ class MT5Runner:
             try:
                 f = float(value)
             except (OverflowError, ValueError):
+                # Huge-exponent Decimal reads absent; adoption
+                # abstains/refuses named, never widens on junk.
                 return None
             return f if math.isfinite(f) else None
         from fractions import Fraction
@@ -32770,6 +32774,8 @@ class MT5Runner:
             try:
                 f = float(value)
             except OverflowError:
+                # Overflow Fraction reads absent (see Decimal
+                # guard above): abstain named, never guess.
                 return None
             return f if math.isfinite(f) else None
         return None

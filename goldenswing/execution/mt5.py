@@ -319,14 +319,35 @@ def _symbol_of(value) -> str | None:
     return None
 
 
+def _config_int(value) -> int | None:
+    """Operator-config integer (b46b): an exact int, or an
+    integral stored float (50.0 from a JSON config is the same
+    stated deviation/magic, not junk).  This is the CONFIG
+    seam only — broker-payload identities stay exact-int via
+    ``_identity_int``/``_magic_of`` (a position magic of
+    5001.0 is still corrupt, never coerced onto a real
+    position).  Bool/str/non-integral/non-finite refuse; a
+    float subclass reads its stored value, never its hooks."""
+    exact = _integral(value)
+    if exact is not None:
+        return exact
+    if isinstance(value, float):
+        stored = float.__float__(value)
+        if math.isfinite(stored) and stored.is_integer() \
+                and abs(stored) < _MAX_ID:
+            return int(stored)
+    return None
+
+
 def sanitize_deviation(value) -> int:
     """THE deviation sanitizer (order4 audit): one value, shared
     by MT5Executor, the isolated proxy and the worker hello, so
     the parent and the worker can never disagree.  Junk (str /
     bool / non-integral / out of cap) is the default 20, never a
     raise and never an int() coercion ("30" -> 30 on one side,
-    default on the other, was the mismatch)."""
-    dev = _integral(value)
+    default on the other, was the mismatch).  An integral
+    float config value (50.0) is the stated deviation (b46b)."""
+    dev = _config_int(value)
     return dev if dev is not None \
         and 0 <= dev <= _DEVIATION_CAP else 20
 
@@ -357,9 +378,12 @@ def sanitize_magic(value) -> int:
     Junk is the default 260101; 0 is preserved — it is the
     deliberate manual/foreign identity close_all must never
     sweep, and place_order refuses an effective magic of 0
-    rather than opening under that identity."""
-    magic = _magic_of(value)
-    return magic if magic is not None else 260101
+    rather than opening under that identity.  Config seam:
+    an integral float (123.0) is the stated magic (b46b);
+    broker-row magic stays exact-int via ``_magic_of``."""
+    magic = _config_int(value)
+    return magic if magic is not None \
+        and 0 <= magic < _MAX_ID else 260101
 
 
 def _alert_id_of(comment) -> str:
@@ -2384,9 +2408,9 @@ class MT5Executor(Executor):
         $0.02 against a $0.24 median spread — a requote factory.
         Floor is the configured deviation; cap $2.00 of tolerance
         so a blown-out spread never licenses a chase."""
-        _cfg = _integral(self.deviation)
-        dev = _cfg if _cfg is not None and 0 <= _cfg <= _DEVIATION_CAP \
-            else 20
+        # Same config seam as construction (b46b): a mutated
+        # integral-float deviation reads as stated, junk as 20.
+        dev = sanitize_deviation(self.deviation)
         try:
             info = self._lib().symbol_info(symbol)
             if not _info_matches(info, symbol):

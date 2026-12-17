@@ -393,7 +393,9 @@ def test_measure_context_overall_zero_and_nonfinite():
 def test_monday_sim_empty_registry_cannot_pass(monkeypatch):
     import monday_open_sim as mod
     monkeypatch.setattr(mod, "PLAYBOOK_NAMES", [])
-    assert mod.main() == 1
+    # Explicit argv: main() reads sys.argv (pytest's own flags
+    # refuse rc2 — the argv guard working as designed).
+    assert mod.main([]) == 1
 
 
 # ------------------------------------------------- score / corrupt

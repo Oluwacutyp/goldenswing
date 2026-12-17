@@ -32,7 +32,36 @@ class _OnceAction(argparse.Action):
         if self.dest in seen:
             parser.error(f"{option_string} given more than once")
         seen.add(self.dest)
-        setattr(namespace, self.dest, values)
+        # nargs=0: values is [] — the const IS the flag;
+        # storing [] read every boolean flag as absent.
+        setattr(namespace, self.dest,
+                self.const if self.nargs == 0 else values)
+
+
+def _duplicate_flag(argv, flags) -> bool:
+    """Duplicate flag in an EXPLICIT argv (forecast6c/b46b):
+    ``main([...])`` returns 2, the validate/train contract,
+    instead of argparse raising out of a library call.
+    ``argv=None`` is the CLI path: it falls through to
+    ``_OnceAction``, whose parser.error SystemExit(2) is the
+    pinned CLI refusal (scripts7a)."""
+    if argv is None:
+        return False
+    argv = list(argv)
+    if not argv or any(t in ("-h", "--help") for t in argv):
+        return False
+    seen = set()
+    for tok in argv:
+        if tok == "--":
+            break
+        if not isinstance(tok, str):
+            continue
+        name = tok.split("=", 1)[0]
+        if name in flags:
+            if name in seen:
+                return True
+            seen.add(name)
+    return False
 
 
 def _ascii_int(value):
@@ -65,6 +94,9 @@ def _duplicate_flag(argv, flags) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if _duplicate_flag(argv, ('--refresh-data', '--out')):
+        print('duplicate flag — refusing', file=sys.stderr)
+        return 2
     ap = argparse.ArgumentParser(description="GoldenSwing horizons", allow_abbrev=False)
     if _duplicate_flag(argv, ('--out', '--refresh-data')):
         print('duplicate flag — refusing',

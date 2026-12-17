@@ -228,6 +228,12 @@ def stack_base(**over):
 def test_stacking_honest_layer_eligible_exactly_once_identity():
     out = evaluate_layer_add(**stack_base())
     assert out["eligible"] is True
+    # Decimal budget is honest dress (the pool budget IS a
+    # Decimal; order6c/7c stored-value read) — eligible at
+    # its stored value, never refused for its type.
+    out = evaluate_layer_add(
+        **stack_base(risk_budget_money=Decimal(100)))
+    assert out["eligible"] is True
     # Respelled parent/trigger is the SAME child identity, so a
     # replay under a costume dedups instead of minting a layer.
     assert child_entry_id("P-1", "pyramid", "Trig_1") == \
@@ -247,7 +253,7 @@ def test_stacking_honest_layer_eligible_exactly_once_identity():
      "existing_worst_case_risk_money": 0.0,
      "proposed_worst_case_risk_money": 1e14},    # forged budget
     {"parent_unrealized_r": 1e308},              # forged excursion
-    {"risk_budget_money": Decimal(100)},
+    {"risk_budget_money": Decimal("NaN")},  # non-finite budget
     {"proposed_worst_case_risk_money": 50.01},   # past budget
 ])
 def test_stacking_degenerate_refuses_named(over):

@@ -150,7 +150,7 @@ def test_watchdog_scan_and_verdict_junk():
             [], 0, stderr="", stdout=json.dumps([
                 {"ProcessId": "abc", "CommandLine": "x"},
                 "junk", None,
-                {"ProcessId": 5, "CommandLine": 123},
+                {"ProcessId": 5, "CommandLine": None},
                 {"ProcessId": True, "CommandLine": "python run_mt5.py"},
                 {"ProcessId": __import__("os").getpid(),
                  "CommandLine": "python autostart_watchdog.py"},
@@ -160,6 +160,15 @@ def test_watchdog_scan_and_verdict_junk():
     # Own pid present (partial-scan rule, modes4); junk dropped.
     assert procs[0] == {"pid": 5, "cmdline": "", "created": None}
     assert len(procs) == 2
+    # A valid-pid row with an unreadable (non-string) cmdline
+    # could BE the supervisor: whole scan unknown, never a
+    # blank row reading as dead (battery46 truing).
+    bad = lambda script: subprocess.CompletedProcess(
+        [], 0, stderr="", stdout=json.dumps([
+            {"ProcessId": 5, "CommandLine": 123},
+            {"ProcessId": __import__("os").getpid(),
+             "CommandLine": "python autostart_watchdog.py"}]))
+    assert aw.scan_processes(runner=bad, platform="win32") is None
     # Empty table is unknown, never proof of death.
     empty = lambda script: subprocess.CompletedProcess(
         [], 0, stdout="[]", stderr="")

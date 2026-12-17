@@ -82,7 +82,9 @@ def test_remeasure_script_variants_and_junk_argv():
         assert want in labels
     # Junk argv refuses, never measures nothing and exits 0.
     assert mod.main([]) == 2
-    assert mod.main(["--help"]) == 2
+    # --help is help (rc0, house convention), junk flags refuse.
+    assert mod.main(["--help"]) == 0
+    assert mod.main(["--bogus"]) == 2
     assert mod.main(["/nonexistent", "no_such_variant"]) == 2
 
 

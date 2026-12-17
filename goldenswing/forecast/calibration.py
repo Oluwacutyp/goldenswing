@@ -798,9 +798,15 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
     try:
         # Non-finite field values degrade to absent for the
         # field-by-field validation below (pinned semantics);
-        # duplicate keys/deep nesting still quarantine.
+        # duplicate keys/deep nesting still quarantine.  A
+        # format-char key ("live\u200b_allowed") likewise
+        # degrades to absent (b46b): it is a forged claim the
+        # self-certifying filter below drops, not a reason to
+        # quarantine the honest evidence beside it.  Strict
+        # stores keep refusing such keys whole-file.
         loaded = loads_state_json(
-            read_state_text(path), nonfinite_as_none=True)
+            read_state_text(path), nonfinite_as_none=True,
+            format_keys_as_absent=True)
         if not isinstance(loaded, dict):
             raise TypeError("state is not an object")
     except Exception:

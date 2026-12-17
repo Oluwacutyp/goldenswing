@@ -166,7 +166,15 @@ def test_gate_known_regime_and_junk_verdict_fields(tmp_path):
 
 
 def test_live_book_corrupt_candidates_never_booked(tmp_path):
-    eng, ctx = _engine(tmp_path)
+    # Real shape (b46b): a candidate carries its playbook's
+    # registered name (playbook=self.name in production), and
+    # an unregistered name gets NO live threshold (judge7c) —
+    # the fixture's "sweep_reversal" candidate under a
+    # "range_pb" engine booked nothing at all, corrupt or not.
+    class _LivePB(_PB):
+        name = "sweep_reversal"
+
+    eng, ctx = _engine(tmp_path, [_LivePB()])
     from goldenswing.confluence import EngineReport
     bad = [
         ScoredCandidate(_cand(10, score=NAN), 70.0),

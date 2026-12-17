@@ -401,9 +401,14 @@ def test_qm_nan_dup_csv_rc2(rows, tmp_path):
 def test_walkforward_zero_windows_inconclusive(monkeypatch, capsys):
     monkeypatch.setattr(wf, "load_gold_h1", lambda: _df(50))
     monkeypatch.setattr(wf, "read_and_featurize", _boom)
+    # 12mo train on a 50-bar frame: zero OOS windows.
+    # (999mo is now argv-range rc2, asserted below — the
+    # zero-window INCONCLUSIVE contract is unchanged.)
     assert wf.main(["--playbook", "sweep_reversal",
-                    "--train-months", "999"]) == 3
+                    "--train-months", "12"]) == 3
     assert "INCONCLUSIVE" in capsys.readouterr().out
+    assert wf.main(["--playbook", "sweep_reversal",
+                    "--train-months", "999"]) == 2
 
 
 def test_walkforward_bad_months_rc2_before_load(monkeypatch):

@@ -267,11 +267,48 @@ def safe_tmp_prefix(name: str) -> str:
         Path(str(name)).name, fallback="state",
         max_len=48) + "."
 
-def _reject_constant(token):
-    raise ValueError(f"non-strict JSON constant {token!r}")
+def _token_field_suffix(text: str, token: str) -> str:
+    """`` (field 'name')`` naming the object key a numeric
+    token sits under, for refusal messages (b46b): a huge-int
+    risk field quarantined the whole file under a generic
+    "integer token absurdly long" that named no field, so the
+    operator could not tell WHICH anchor/peak was corrupt.
+    The parse hooks see only the token, so the key is recovered
+    from the source text; an ambiguous token (same literal
+    under several keys) names every candidate, capped, and a
+    token in an array names none.  Naming only — the refusal
+    itself never depends on this scan."""
+    pattern = re.compile(
+        r'"((?:[^"\\]|\\.)*)"\s*:\s*' + re.escape(token)
+        + r"(?![0-9A-Za-z.+-])")
+    names: list[str] = []
+    # Bounded scan: naming must never make the refusal path
+    # itself the expensive part on a planted-bulk file.
+    for match in pattern.finditer(text[:2_000_000]):
+        raw = match.group(1)
+        try:
+            name = json.loads(f'"{raw}"')
+        except Exception:  # noqa: BLE001 - naming only
+            name = raw
+        if not isinstance(name, str):
+            continue
+        # Bounded, printable: a forged key must not bloat or
+        # invisibly respell the refusal it is named in.
+        name = "".join(
+            c if c.isprintable() and not _is_format_char(c)
+            else f"\\u{ord(c):04x}" for c in name[:64])
+        if name not in names:
+            names.append(name)
+        if len(names) >= 4:
+            break
+    if not names:
+        return ""
+    joined = ", ".join(repr(n) for n in names)
+    return f" (field {joined})" if len(names) == 1 \
+        else f" (field one of {joined})"
 
 
-def _no_duplicate_keys(pairs):
+def _no_duplicate_keys(pairs, *, format_keys_as_absent=False):
     obj = {}
     seen = set()
     for key, value in pairs:
@@ -282,6 +319,18 @@ def _no_duplicate_keys(pairs):
         # critical-field corruption.  Keys are identifiers —
         # invisible characters in one are corruption.
         if any(_is_format_char(c) for c in key):
+            if format_keys_as_absent:
+                # Opt-in degrade (b46b): the forecast
+                # calibration loader validates field by field
+                # and drops self-certifying respelled keys
+                # itself; quarantining its whole evidence file
+                # over one forged "live\u200b_allowed" claim
+                # destroyed the honest samples beside it.  The
+                # key is ABSENT, never read under either
+                # spelling.  Strict callers (risk guards: a
+                # respelled "halted" is critical corruption)
+                # keep the raise — this is never the default.
+                continue
             raise ValueError(f"JSON key has format characters {key!r}")
         folded = unicodedata.normalize("NFC", key)
         if folded in seen:
@@ -291,7 +340,8 @@ def _no_duplicate_keys(pairs):
     return obj
 
 
-def loads_state_json(text, *, nonfinite_as_none: bool = False):
+def loads_state_json(text, *, nonfinite_as_none: bool = False,
+                     format_keys_as_absent: bool = False):
     """Strict state JSON parse (win5c): bare NaN/Infinity and
     duplicate keys are corruption, never a value.  Lenient
     ``json.loads`` read ``{"halted": true, ..., "halted":
@@ -299,7 +349,14 @@ def loads_state_json(text, *, nonfinite_as_none: bool = False):
     latched halt — and NaN back as poison.  Overflow exponents
     (``1e999`` -> inf without parse_constant firing) and absurd
     nesting (RecursionError escaping typed handlers) are the
-    same corruption in respelt form (win6c)."""
+    same corruption in respelt form (win6c).
+
+    Two opt-in degrades exist for loaders that validate field
+    by field and treat a poisoned field as absent evidence
+    (forecast calibration): ``nonfinite_as_none`` and
+    ``format_keys_as_absent`` (a format-char key is dropped,
+    never read).  Neither is ever the default: strict stores
+    keep refusing the whole file, fail-closed."""
     if isinstance(text, (bytes, bytearray, memoryview)):
         text = bytes(text).decode("utf-8-sig")
     if not isinstance(text, str):
@@ -338,12 +395,16 @@ def loads_state_json(text, *, nonfinite_as_none: bool = False):
 
     def finite_float(token):
         if len(token) > 400:
-            raise ValueError("JSON float token absurdly long")
+            raise ValueError(
+                "JSON float token absurdly long"
+                + _token_field_suffix(text, token))
         value = float(token)
         if not math.isfinite(value):
             if nonfinite_as_none:
                 return None
-            raise ValueError(f"non-finite JSON number {token!r}")
+            raise ValueError(
+                f"non-finite JSON number {token!r}"
+                + _token_field_suffix(text, token))
         mantissa = token.lower().split("e", 1)[0]
         if value == 0.0 and any(c in "123456789" for c in mantissa):
             # Underflow (win7c): 1e-999 read back as exactly
@@ -351,28 +412,43 @@ def loads_state_json(text, *, nonfinite_as_none: bool = False):
             # the mirror image of the 1e999 overflow.
             if nonfinite_as_none:
                 return None
-            raise ValueError(f"JSON number underflows to zero {token!r}")
+            raise ValueError(
+                f"JSON number underflows to zero {token!r}"
+                + _token_field_suffix(text, token))
         return value
 
     def bounded_int(token):
         if len(token.lstrip("-")) > 400:
-            raise ValueError("JSON integer token absurdly long")
+            raise ValueError(
+                "JSON integer token absurdly long"
+                + _token_field_suffix(text, token))
         value = int(token)
         if value.bit_length() > 1024:
             # Past float-representable magnitude (win7c): a
             # 500-digit int loaded fine, then float() on it
             # raised OverflowError in numeric consumers.
-            raise ValueError("JSON integer past float magnitude")
+            raise ValueError(
+                "JSON integer past float magnitude"
+                + _token_field_suffix(text, token))
         return value
+
+    def reject_constant(token):
+        raise ValueError(
+            f"non-strict JSON constant {token!r}"
+            + _token_field_suffix(text, token))
 
     try:
         parsed = json.loads(
             text,
             parse_constant=(lambda token: None)
-            if nonfinite_as_none else _reject_constant,
+            if nonfinite_as_none else reject_constant,
                           parse_float=finite_float,
                           parse_int=bounded_int,
-                          object_pairs_hook=_no_duplicate_keys)
+                          object_pairs_hook=lambda pairs:
+                          _no_duplicate_keys(
+                              pairs,
+                              format_keys_as_absent=
+                              format_keys_as_absent))
     except RecursionError as exc:
         raise ValueError("state JSON nested absurdly deep") from exc
     # Lone surrogates in string values (win7c): json.loads

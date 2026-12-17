@@ -310,7 +310,18 @@ def test_except_return_census():
     # Single 84 -> 85, multi 99 -> 102, bare-raise 7 -> 8,
     # raise-ending 18 -> 19, break 0 unchanged; reason/
     # surface assertions below verify every one.
-    assert len(ending) == 206
+    # 228 on 63fcd08 (battery46): +22 net ending handlers
+    # since 10f7339 (order6c/7b/7c adoption + layer seams),
+    # every handler enumerated and read in context: singles
+    # 85 -> 97 (fail-closed absent/refusal values; the three
+    # reasonless ones — _layer_num, _adopt_number Decimal/
+    # Fraction overflow — gained reason comments this lane),
+    # multi 102 -> 111 (all surfacing; four adoption multis
+    # surface via _adopt_note, token added below), bare-
+    # raise 8 and break 0 unchanged, raise-ending 19 -> 20
+    # (report-then-raise propagation).  Reason/surface
+    # assertions below verify every one.
+    assert len(ending) == 228
     assert not [n for n in ending
                 if isinstance(n.body[-1], ast.Break)]
     bare_raise = [n for n in ending if len(n.body) == 1
@@ -363,7 +374,10 @@ def test_except_return_census():
     # 85 on 10f7339 (battery43): +1 _open_risk_state
     # tickets-unreadable single enumerated above, reasoned
     # in place (asserted below).
-    assert len(single) == 85
+    # 97 on 63fcd08 (battery46): +12 net singles enumerated
+    # above, each fail-closed/absent and reasoned in place
+    # (asserted below).
+    assert len(single) == 97
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (
@@ -400,7 +414,9 @@ def test_except_return_census():
     # 102 on 10f7339 (battery43): +3 surfacing multi handlers
     # enumerated above (unstopped count / journaled guard
     # refusal / error field), token-asserted below.
-    assert len(multi) == 102
+    # 111 on 63fcd08 (battery46): +9 net surfacing multis
+    # enumerated above, token-asserted below.
+    assert len(multi) == 111
     # Every multi-statement handler surfaces somehow: journal/log/
     # swallow-note, an UNKNOWN/error/veto value, or an emit/record.
     # "unstopped" (battery8): unreadable foreign exposure books
@@ -412,7 +428,8 @@ def test_except_return_census():
     tokens = ("log_note", "_log.", "_swallow_note", "append(",
               "_emit", "_record_blocked", "_chain", "error",
               "veto", "detail", "_note_tick_error", "_send",
-              "print(", "unstopped", "_layer_skip", "_unbooked")
+              "print(", "unstopped", "_layer_skip", "_unbooked",
+              "_adopt_note")  # battery46: adoption journal note
     for node in multi:
         body = ast.unparse(node)
         assert any(t in body for t in tokens), (

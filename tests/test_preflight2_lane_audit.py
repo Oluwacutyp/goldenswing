@@ -210,8 +210,10 @@ def test_scan_junk_tickets_are_bad_lines_never_raise(tmp_path):
     assert scan.readable
     assert scan.closed_tickets == {7}
     assert scan.open_tickets == set()
-    assert scan.closes == 5  # ticketless close still history
-    assert scan.bad_lines == 5  # abc, 1.9, true, -5, list
+    # Junk-ticket closes are bad lines, not history (exec7c):
+    # only the ticket-7 close counts; bad_lines HALTs startup.
+    assert scan.closes == 1
+    assert scan.bad_lines == 6  # abc, 1.9, true, null, -5, list
 
 
 @pytest.mark.parametrize("max_bytes", [0, -1, None, "x", math.nan])

@@ -138,7 +138,10 @@ class _OnceAction(argparse.Action):
         if self.dest in seen:
             parser.error(f"{option_string} given more than once")
         seen.add(self.dest)
-        setattr(namespace, self.dest, values)
+        # nargs=0: values is [] — the const IS the flag;
+        # storing [] read every boolean flag as absent.
+        setattr(namespace, self.dest,
+                self.const if self.nargs == 0 else values)
 
 
 def _ascii_int(value):

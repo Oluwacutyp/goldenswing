@@ -588,6 +588,13 @@ def session_multiplier(
         return 1.0
     fallback = DEFAULT_SESSION_MULTIPLIERS.get(session, 1.0)
     try:
+        # Hostile mapping protocol (size4c): a dict subclass
+        # whose __contains__ raises is unreadable as a map —
+        # its stored 0.5 for "off" must not size trades when
+        # the map itself refuses membership questions.  The
+        # probe's ANSWER is ignored (a lying False must not
+        # hide a stored entry, exec7c); only a raise counts.
+        session in table  # noqa: B015 - hostility probe
         # Stored items + canonical keys (exec7c): a respelled
         # session key or a lying mapping read as missing.
         canon_table = {_canon_text(k): v
