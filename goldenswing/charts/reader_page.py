@@ -84,6 +84,15 @@ def _symbol(value) -> str:
         r"[A-Za-z0-9][A-Za-z0-9._#+\-]{0,31}", clean) else ""
 
 
+_READER_TFS = ("D1", "H4", "H2", "H1", "M30", "M15", "M5",
+               "M3", "M1")
+
+
+def _tf(value) -> str:
+    plain = str.__str__(value) if isinstance(value, str) else ""
+    return plain if plain in _READER_TFS else ""
+
+
 def _seq(value, cap):
     if isinstance(value, list):
         return list.__getitem__(value, slice(None, cap))
@@ -138,7 +147,7 @@ def _ts_of(index_value):
             return None
     # A bar far in the future is not a live bar (2d tolerance
     # for broker clock offset, web5b).
-    return ts if 0 <= ts <= min(
+    return ts if 946_684_800 <= ts <= min(
         4_102_444_800, int(time.time()) + 2 * 86400) else None
 
 
@@ -169,12 +178,17 @@ def _clean_reader(reader):
                 ote_band = [lo, hi]
         bars_count = _get(r, "bars_count")
         rows.append({
-            "tf": _text(_get(r, "tf"), 32),
+            "tf": _tf(_get(r, "tf")),
             "state": _plain(_get(r, "state")) if _plain(
                 _get(r, "state")) in (
                 "agree", "conflict", "neutral", "missing") else "",
-            "bias_word": _text(_get(r, "bias_word"), 64),
-            "phase": _text(_get(r, "phase"), 64),
+            "bias_word": (_plain(_get(r, "bias_word"))
+                          if _plain(_get(r, "bias_word")) in (
+                              "long", "short", "flat", "no data")
+                          else ""),
+            "phase": (_plain(_get(r, "phase"))
+                      if _plain(_get(r, "phase")) in (
+                          "trend", "range", "unknown") else ""),
             "poc": _price(_get(r, "poc")),
             "ote_band": ote_band,
             "reaction": _text(_get(r, "reaction"), 128),
@@ -419,7 +433,7 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
         })
     side = {1: "+1", -1: "-1", 0: "no direction"}[direction]
     symbol = _symbol(symbol)
-    entry_clock = _text(entry_clock, 16)
+    entry_clock = _tf(entry_clock)
     title = " ".join(x for x in (
         symbol, entry_clock, "—", _text(playbook, 128), side,
         _text(alert_id, 128)) if x)[:512]
@@ -510,7 +524,7 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
         # Far-future markers/trendlines are lookahead, not live.
         return int.__int__(v) if isinstance(v, int) \
             and not isinstance(v, bool) \
-            and 0 <= int.__int__(v) <= min(
+            and 946_684_800 <= int.__int__(v) <= min(
                 4102444800, int(time.time()) + 2 * 86400) else None
     def _pt(v):
         if not isinstance(v, dict):
@@ -544,14 +558,20 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
                                "color": _color(_get(t, "color")),
                                "label": _text(_get(t, "label"), 64)})
     _levels, _seen_labels = [], set()
+    _homoglyphs = str.maketrans({
+        "\u0430": "a", "\u0435": "e", "\u043e": "o",
+        "\u0440": "p", "\u0441": "c", "\u0445": "x",
+        "\u0443": "y", "\u0456": "i"})
     for lv in _rows("levels", 50):
         if not isinstance(lv, dict) \
                 or _price(_get(lv, "price")) is None:
             continue
         _label = _text(_get(lv, "label"), 64)
-        if _label and _label in _seen_labels:
-            continue  # second "entry" at a far price: forged
-        _seen_labels.add(_label)
+        _folded = unicodedata.normalize(
+            "NFKC", _label).casefold().translate(_homoglyphs)
+        if _folded and _folded in _seen_labels:
+            continue  # respelled second "entry": forged
+        _seen_labels.add(_folded)
         _levels.append({"price": _price(_get(lv, "price")),
                         "label": _label,
                         "color": _color(_get(lv, "color"))})
@@ -592,7 +612,7 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
                 "text": _text(_get(mk, "text"), 64)})
     model = {
         "symbol": _symbol(_get(model, "symbol")),
-        "tf": _text(_get(model, "tf"), 16),
+        "tf": _tf(_get(model, "tf")),
         "title": _text(_get(model, "title"), 512),
         "note": _text(_get(model, "note"), 1024),
         "bars": _bars,
@@ -613,8 +633,8 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
                 "bcdca2a528db7c9b386918c99c544bde3eda3f0204"
                 "ec2d23a64411d4cb4686c9") or _hashlib.sha256(
                 _reader_bytes).hexdigest() != (
-                "bdd25239485bcb19dbd759f2b0139fbd533f90448f"
-                "f64b2daf36e1f930454f7c"):
+                "5cad37e62444c8ce43191b8b8452e9365e7d68bafce99468"
+                "af6ee4d5b80426e3"):
             return None
         lwc_js = _lwc_bytes.decode("utf-8")
         reader_js = _reader_bytes.decode("utf-8")

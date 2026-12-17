@@ -44,7 +44,12 @@ def _write_summary(path, summary: dict) -> None:
     """Atomic strict-JSON summary, never through a symlink
     (target or any ancestor); allow_nan=False refuses
     Infinity/NaN instead of writing invalid JSON."""
-    path = Path(path)
+    if type(path) is str:
+        path = Path(str.__str__(path))
+    elif type(path).__name__ in ("PosixPath", "WindowsPath"):
+        path = Path(os.fspath(path))
+    else:
+        raise ValueError("summary path must be a plain path")
     absolute = path if path.is_absolute() else Path.cwd() / path
     for ancestor in absolute.parents:
         if ancestor.is_symlink():
@@ -59,12 +64,55 @@ def _write_summary(path, summary: dict) -> None:
         mode = None
     if mode is not None and not stat.S_ISREG(mode):
         raise ValueError(f"refusing to replace non-regular {path}")
-    # Strict summary: default=str serialized arbitrary objects
-    # (and secret-shaped keys) into the artifact record.
+    # Strict summary: secret-shaped keys/values, huge ints
+    # (digit-limit crash), non-finite and unbounded nesting
+    # never ride the artifact record (chart7c).
     if not isinstance(summary, dict):
         raise ValueError("summary must be a dict")  # noqa: TRY004
-    summary = {str.__str__(k): v for k, v in dict.items(summary)
-               if isinstance(k, str)}
+    from goldenswing.charts.safe_json import is_secret_key, redact_secret_text
+    _budget = [10000]
+
+    def _clean(value, depth=0):
+        if _budget[0] <= 0 or depth > 8:
+            raise ValueError("summary exceeds bounds")
+        _budget[0] -= 1
+        if value is None or isinstance(value, bool):
+            return value
+        if isinstance(value, int):
+            plain = int.__int__(value)
+            if abs(plain) > 2 ** 53:
+                raise ValueError("summary integer out of range")
+            return plain
+        if isinstance(value, float):
+            plain = float.__float__(value)
+            if not math.isfinite(plain) or abs(plain) >= 1e15:
+                raise ValueError("summary number out of range")
+            return plain
+        if isinstance(value, str):
+            text = str.__str__(value)
+            if len(text) > 4096 or redact_secret_text(text) != text:
+                raise ValueError("summary text is secret-shaped")
+            return text
+        if isinstance(value, dict):
+            out = {}
+            for k, v in list(dict.items(value))[:256]:
+                if not isinstance(k, str):
+                    raise ValueError(  # noqa: TRY004
+                        "summary key must be text")
+                key = str.__str__(k)
+                if len(key) > 128 or is_secret_key(key) \
+                        or key in out:
+                    raise ValueError("summary key is secret-shaped")
+                out[key] = _clean(v, depth + 1)
+            return out
+        if isinstance(value, (list, tuple)):
+            items = list.__getitem__(value, slice(None, 1000)) \
+                if isinstance(value, list) else list(
+                    tuple.__getitem__(value, slice(None, 1000)))
+            return [_clean(v, depth + 1) for v in items]
+        raise ValueError("summary value is not strict JSON")
+
+    summary = _clean(summary)
     text = json.dumps(summary, indent=2, allow_nan=False)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_symlink():

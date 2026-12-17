@@ -189,6 +189,15 @@ def ticker_line(ticker: dict) -> str:
             ("XAU", "GOLD")) and not 50.0 <= price <= 100000.0:
         # EURUSD-scale 1.08 is not a gold quote (chart6b).
         price = None
+    if symbol == "symbol":
+        # An unattributed price is no quote (chart7b): a
+        # respelled XAUUSD rendered "symbol 1.08" bare.
+        price = None
+    if price is not None and symbol.upper() in (
+            "EURUSD", "GBPUSD", "AUDUSD", "NZDUSD",
+            "USDCAD", "USDCHF") and price > 10.0:
+        # Gold-scale under a major-FX symbol, in reverse.
+        price = None
     _state_raw = ticker.get("tick_state")
     state = str.__str__(_state_raw) if isinstance(
         _state_raw, str) and str.__str__(_state_raw) in (

@@ -54,9 +54,10 @@ _SECRET_WORDS = frozenset({
     "accesstoken", "refreshtoken", "clientsecret", "auth",
     "authkey", "accesskey", "signingkey", "jwt", "bearer",
     "otp", "totp", "otpcode", "mnemonic", "seedphrase",
-    "private"})
+    "passcode", "passphrase", "privkey", "private"})
 _SECRET_SUFFIXES = ("token", "secret", "password", "passwd",
-                    "apikey", "privatekey", "credential")
+                    "apikey", "privatekey", "credential",
+                    "passcode", "passphrase", "privkey")
 _MEASURE_SUFFIXES = ("count", "total", "usage", "limit",
                      "used", "remaining", "budget")
 _HOMOGLYPHS = str.maketrans({
@@ -115,25 +116,37 @@ def is_secret_key(key) -> bool:
     if any(word in core for word in (
             "token", "secret", "password", "passwd", "apikey",
             "privatekey", "authorization", "cookie", "bearer",
-            "credential", "mnemonic", "seedphrase")):
+            "credential", "mnemonic", "seedphrase", "passcode",
+            "passphrase", "privkey", "jwt")):
         return True
-    return core.startswith("auth") and core[4:] in (
-        "key", "token", "value", "id", "hash")
+    return (core.startswith("auth") and core[4:] in (
+        "key", "token", "value", "id", "hash")) or (
+        core.startswith("otp") and core[3:] in (
+            "key", "token", "value", "id", "hash", "code"))
 
 
 #: Credential-shaped text inside a VALUE (a label carrying
 #: "Bearer <tok>" / "token=<tok>") is redacted at this seam:
 #: whitelists clean keys, but free-text labels ride whole.
 _SECRET_VALUE_RE = re.compile(
-    r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{4,}"
-    r"|\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|"
-    r"auth[_-]?token|token|secret|password|passwd|credential|"
-    r"private[_-]?key|session[_-]?key)\s*[:=]\s*)\S+")
+    r"(?i)\b(bearer(?:\s*[:=]\s*|\s+))[A-Za-z0-9._~+/=-]{4,}"
+    r"|\b(authorization\s*[:=]\s*(?:basic|bearer|token)\s+)\S+"
+    r"|\b((?:api[ _-]?key|access[ _-]?token|refresh[ _-]?token|"
+    r"auth[ _-]?token|token|secret|password|passwd|credential|"
+    r"passcode|passphrase|privkey|private[ _-]?key|"
+    r"session[ _-]?key)\s*[:=]\s*)\S+"
+    r"|(-----BEGIN [A-Z ]*PRIVATE KEY-----\s*)\S+"
+    r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}"
+    r"\.[A-Za-z0-9_-]{4,}\b"
+    r"|\b\d{6,}:[A-Za-z0-9_-]{30,}\b")
 
 
 def redact_secret_text(text: str) -> str:
-    return _SECRET_VALUE_RE.sub(
-        lambda m: (m.group(1) or m.group(2)) + "[redacted]", text)
+    def _sub(m):
+        prefix = next((g for g in m.groups() if g), "")
+        return prefix + "[redacted]"
+
+    return _SECRET_VALUE_RE.sub(_sub, text)
 
 
 def _plain_items(obj, cap):
@@ -181,8 +194,11 @@ def _clean_json(obj, depth=0, seen=frozenset(), budget=None):
         budget[0] -= min(len(obj), 4096)
         if budget[0] < 0:
             return None
+        # Slice BEFORE sanitize: cleaning the whole string
+        # first made a 200k-char label cost O(len) at a seam
+        # whose cap is 4096 (chart7a).
         return redact_secret_text(
-            sanitize(str.__str__(obj))[:4096])
+            sanitize(str.__str__(obj)[:4096]))
     if isinstance(obj, dict):
         if id(obj) in seen:
             return None
@@ -195,7 +211,7 @@ def _clean_json(obj, depth=0, seen=frozenset(), budget=None):
                 if isinstance(k, str):
                     if is_secret_key(k):
                         continue
-                    key = sanitize(str.__str__(k))[:512]
+                    key = sanitize(str.__str__(k)[:512])[:512]
                 elif isinstance(k, bool):
                     key = "true" if k else "false"
                 elif k is None:

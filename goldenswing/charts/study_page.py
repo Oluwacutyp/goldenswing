@@ -134,6 +134,25 @@ def _text(x, cap=128) -> str:
     return redact_secret_text(" ".join(clean.split()))[:cap]
 
 
+_TF_VOCAB = ("D1", "H4", "H2", "H1", "M30", "M15", "M5",
+             "M3", "M1")
+
+
+def _symbol(x) -> str:
+    import re as _re
+    import unicodedata as _ud
+    if not isinstance(x, str):
+        return ""
+    clean = _ud.normalize("NFKC", str.__str__(x)).strip()
+    return clean if _re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9._#+\-]{0,31}", clean) else ""
+
+
+def _tf(x) -> str:
+    plain = _plain(x)
+    return plain if plain in _TF_VOCAB else ""
+
+
 def _fmt(x) -> str:
     v = _exact(x)
     return f"{v:,.1f}" if v is not None else "—"
@@ -331,8 +350,8 @@ def build_render_model(df, state, signal=None, *, style="classic",
         style = "classic"
     window = _dim(window, 120, 1, 2000)
     margin = _dim(margin, 12, 0, 100)
-    instrument = _text(instrument, 64)
-    timeframe = _text(timeframe, 16)
+    instrument = _symbol(instrument)
+    timeframe = _tf(timeframe)
     annotation_lines = [_text(x, 500)
                         for x in _seq(annotation_lines, 50)
                         if isinstance(x, str)]
@@ -407,34 +426,51 @@ def build_render_model(df, state, signal=None, *, style="classic",
         if features is not None:
             # Junk features degrade (web7c): a dict/str/feature
             # row without ichimoku crashed the whole render.
-            try:
-                fwin = features[start:sig_i + 1] if isinstance(
-                    features, (list, tuple)) else []
-                if isinstance(fwin, tuple):
-                    fwin = list(fwin)
-            except Exception:  # noqa: BLE001 — no studies
+            # Stored items only: a lying list slice invented
+            # feature rows the frame never measured.
+            if isinstance(features, list):
+                fwin = list.__getitem__(
+                    features, slice(start, sig_i + 1))
+            elif isinstance(features, tuple):
+                fwin = list(tuple.__getitem__(
+                    features, slice(start, sig_i + 1)))
+            else:
                 fwin = []
+            _feat = []
+            for f in fwin:
+                try:
+                    _feat.append((
+                        _price(f.ichimoku.cloud_top),
+                        _price(f.ichimoku.cloud_bottom),
+                        _price(f.bollinger.upper),
+                        _price(f.bollinger.mid),
+                        _price(f.bollinger.lower)))
+                except Exception:  # noqa: BLE001
+                    _feat.append((None,) * 5)
 
-            def _series(getter, color, width=1):
+            def _series(idx, color, width=1):
                 pts = []
-                for t, f in zip(times, fwin):
-                    try:
-                        v = _price(getter(f))
-                    except Exception:  # noqa: BLE001,S112
+                for t, vals in zip(times, _feat):
+                    # Incoherent bands (upper below mid, cloud
+                    # inverted) are corrupt, never drawn.
+                    if vals[0] is not None and vals[1] is not None \
+                            and vals[0] < vals[1]:
                         continue
+                    if None not in vals[2:] and not (
+                            vals[2] >= vals[3] >= vals[4]):
+                        continue
+                    v = vals[idx]
                     if t is not None and v is not None:
                         pts.append({"time": t, "value": v})
                 if len(pts) > 1:
                     cfg["lineSeries"].append(
                         {"color": color, "width": width,
                          "points": pts})
-            _series(lambda f: f.ichimoku.cloud_top,
-                    "rgba(38,166,154,0.55)")
-            _series(lambda f: f.ichimoku.cloud_bottom,
-                    "rgba(239,83,80,0.55)")
-            _series(lambda f: f.bollinger.upper, "#5b8def")
-            _series(lambda f: f.bollinger.mid, "#5b8def")
-            _series(lambda f: f.bollinger.lower, "#5b8def")
+            _series(0, "rgba(38,166,154,0.55)")
+            _series(1, "rgba(239,83,80,0.55)")
+            _series(2, "#5b8def")
+            _series(3, "#5b8def")
+            _series(4, "#5b8def")
         # Zones: nearest-first relevance caps (the drawing
         # rule).  Junk zones/pools (NaN top, negative OB, flood
         # lists, lying attrs) are absent, never drawn (web5b).
@@ -509,6 +545,10 @@ def build_render_model(df, state, signal=None, *, style="classic",
                         continue
                     if price is None:
                         continue
+                    if _close is not None and (
+                            (lab == "BSL" and price <= _close)
+                            or (lab == "SSL" and price >= _close)):
+                        continue  # pool on the wrong side
                     s_ok = isinstance(strength, int) and not \
                         isinstance(strength, bool) and \
                         0 <= int.__int__(strength) <= 10 ** 6
@@ -562,14 +602,17 @@ def build_render_model(df, state, signal=None, *, style="classic",
                 relevant, levels = False, []
             if isinstance(levels, (list, tuple)) and (
                     relevant or style == "blueprint"):
+                _seen_frac = set()
                 for item in _seq(levels, 20):
                     if not isinstance(item, (list, tuple)) \
                             or len(item) < 2:
                         continue
                     frac, price = _exact(item[0]), _price(item[1])
                     if frac is None or price is None \
-                            or not 0.0 <= frac <= 2.0:
+                            or not 0.0 <= frac <= 2.0 \
+                            or frac in _seen_frac:
                         continue
+                    _seen_frac.add(frac)
                     cfg["lines"].append(_line(
                         price, "#8d6e00", f"Fib {frac:.3f}",
                         width=1, style=_DOTTED))
@@ -617,6 +660,12 @@ def build_render_model(df, state, signal=None, *, style="classic",
         if d and entry_ref is not None:
             targets = [t for t in targets
                        if (t - entry_ref) * d > 0]
+            _ladder = []
+            for t in targets:
+                _prev = _ladder[-1] if _ladder else entry_ref
+                if (t - _prev) * d > 0:
+                    _ladder.append(t)
+            targets = _ladder
         for j, t in enumerate(targets):
             cfg["lines"].append(_line(t, "#2e7d32",
                                       f"T{j + 1} {_fmt(t)}",
@@ -640,21 +689,35 @@ def build_render_model(df, state, signal=None, *, style="classic",
         kind = getattr(signal, "kind", None)
         cfg["header"].update({
             "direction": d,
-            "score_value": _exact(getattr(signal, "score", None)),
+            "score_value": (
+                _sv if (_sv := _exact(
+                    getattr(signal, "score", None))) is not None
+                and 0 <= _sv <= 100 else None),
             "kind": _text(kind, 128),
             "is_golden": getattr(signal, "is_golden", False) is True,
             "entry": entry_ref,
             "zone": [zlo, zhi],
             "stop": invalidation,
             "targets": targets,
-            "atr": _exact(getattr(signal, "atr", None))})
+            "atr": (
+                _av if (_av := _exact(
+                    getattr(signal, "atr", None))) is not None
+                and 0 < _av <= 1e6 else None)})
     try:
         ts = getattr(state, "timestamp", None)
     except Exception:  # noqa: BLE001
         ts = None
     _stamp = ""
     if isinstance(ts, str):
-        _stamp = _text(ts, 64)
+        _candidate = _text(ts, 64)
+        # A future stamp dressed stale bars as live.
+        import re as _re_stamp
+        _m = _re_stamp.match(r"(\d{4})-", _candidate)
+        from datetime import datetime as _dt_now
+        from datetime import timezone as _tz_now
+        if _m and int(_m.group(1)) <= _dt_now.now(
+                _tz_now.utc).year + 1:
+            _stamp = _candidate
     elif hasattr(ts, "strftime"):
         try:
             _out = ts.strftime("%Y-%m-%d %H:%M UTC")
@@ -684,10 +747,12 @@ def mt5_verdict_lines(*, direction, instrument, playbook, shown_score,
     # dressed as a shown score minted a verdict (chart6c).
     import re as _re_score
     if not _re_score.fullmatch(
-            r"(Score )?-?\d+(\.\d+)?|Score unavailable", score):
+            r"(Score )?\d{1,3}(\.\d+)?|Score unavailable", score) \
+            or (score not in ("Score unavailable",)
+                and float(score.replace("Score ", "")) > 100):
         score = "Score unavailable"
     lines = [_text(
-        f"{arrow} {_text(instrument, 64)} — "
+        f"{arrow} {_symbol(instrument)} — "
         f"{_text(playbook, 128)} · {score}", 512)]
     if isinstance(verdict, dict):
         verdict = {k: _get(verdict, k) for k in (
@@ -702,7 +767,7 @@ def mt5_verdict_lines(*, direction, instrument, playbook, shown_score,
         lines.append(_text(
             f"D1 {_bias(bias_d1):+d} / H4 {_bias(bias_h4):+d}"
             + (f" / {trig}" if trig and trig != "?" else "")
-            + f" / {_text(clock, 16)}", 512))
+            + f" / {_tf(clock)}", 512))
         parts = []
         amd = _text(_get(verdict, "amd_phase"), 64)
         if amd and amd != "?":
@@ -779,7 +844,7 @@ def build_mt5_study_models(h1, *, zone, entry, stop, targets=None,
         if isinstance(targets, (list, tuple)) else []
     entry, stop = _price(entry), _price(stop)
     broker_stop, fill_price = _price(broker_stop), _price(fill_price)
-    instrument = _text(instrument, 64)
+    instrument = _symbol(instrument)
     playbook = _text(playbook, 128)
     style = _plain(style)
     style = style if style in ("classic", "blueprint") else "classic"
@@ -798,13 +863,13 @@ def build_mt5_study_models(h1, *, zone, entry, stop, targets=None,
             else abs(entry - stop)
             if entry is not None and stop is not None else 0.0)
     shown_score = score_text(decision_score, fallback=score)
-    clock = _text(entry_clock, 16) or _text(
-        (verdict or {}).get("entry_clock"), 16) or "M15"
+    clock = _tf(entry_clock) or _tf(
+        (verdict or {}).get("entry_clock")) or "M15"
     _clock_tfs = None
     if clocks is not None:
         try:
             _clock_tfs = tuple(
-                _text(getattr(clocks, a), 16) or "H1" for a in (
+                _tf(getattr(clocks, a)) or "H1" for a in (
                     "management_tf", "context_tf", "entry_tf"))
         except Exception:  # noqa: BLE001 — lying clocks object
             _clock_tfs = None
@@ -920,10 +985,12 @@ def build_mt5_study_models(h1, *, zone, entry, stop, targets=None,
                     "stroke": "#b8860b"})
                 cfg["lines"].append(_line(
                     ztop, "#b8860b",
-                    f"{panel_tfs[pi]} ZONE {_text(_get(zone, 'kind'), 32)} "
+                    f"{panel_tfs[pi]} ZONE "
+                    f"{_text(_get(zone, 'kind'), 32) if _plain(_get(zone, 'kind')) in ('demand', 'supply', 'support', 'resistance') else ''} "
                     f"{_fmt(zbot)}–{_fmt(ztop)}",
                     width=1, style=_DASHED))
                 candidates += [ztop, zbot]
+        _nearby_seen = {}
         for z in (_seq(nearby_zones, 50)
                   if isinstance(nearby_zones, (list, tuple)) else []):
             if not isinstance(z, dict):
@@ -931,11 +998,16 @@ def build_mt5_study_models(h1, *, zone, entry, stop, targets=None,
             lvl = _price(_get(z, "level"))
             if lvl is None:
                 continue
-            side = _get(z, "side", "")
-            tier = _text(_get(z, "tier"), 32)
-            col = (_UP if side == "support"
-                   else _DOWN if side == "resistance" else "#6e7686")
-            tf = _text(_get(z, "tf"), 16)
+            side = _plain(_get(z, "side", ""))
+            if side not in ("support", "resistance"):
+                continue
+            if _nearby_seen.get(lvl, side) != side:
+                continue  # conflicting side claim
+            _nearby_seen[lvl] = side
+            tier = _plain(_get(z, "tier"))
+            tier = tier if tier in ("MAJOR", "MINOR") else ""
+            col = _UP if side == "support" else _DOWN
+            tf = _tf(_get(z, "tf"))
             cfg["lines"].append(_line(
                 lvl, col,
                 f"{tf + ' ' if tf else ''}{tier} {lvl:.1f}",
@@ -956,6 +1028,7 @@ def build_mt5_study_models(h1, *, zone, entry, stop, targets=None,
                          "fill": "rgba(38,166,154,0.045)"}]
                     cfg["lines"].append(_line(
                         eq, "#6e7686", "EQ", width=1, style=_DASHED))
+            _seen_frac = set()
             for item in (_seq(fib_levels, 20)
                          if isinstance(fib_levels, (list, tuple))
                          else []):
@@ -964,8 +1037,10 @@ def build_mt5_study_models(h1, *, zone, entry, stop, targets=None,
                     continue
                 frac, price = _exact(item[0]), _price(item[1])
                 if frac is None or price is None \
-                        or not 0.0 <= frac <= 2.0:
+                        or not 0.0 <= frac <= 2.0 \
+                        or frac in _seen_frac:
                     continue
+                _seen_frac.add(frac)
                 cfg["lines"].append(_line(
                     price, "#8d6e00", f"Fib {frac:.3f}",
                     width=1, style=_DASHED))
@@ -1325,14 +1400,13 @@ def stamp(png: bytes, rung: str | None) -> bytes:
                 break
             ctype = bytes(png[pos + 4:pos + 8])
             data = bytes(png[pos + 8:pos + 8 + length])
-            keyword = data.split(b"\x00", 1)[0].strip().lower() \
-                if ctype in (b"tEXt", b"zTXt", b"iTXt") else b""
-            # A chunk whose CRC does not verify is forged
-            # provenance: dropped, never carried into the stamp.
+            # Every pre-existing text chunk is dropped: a
+            # Comment/zTXt chunk carried a credential into
+            # the stamped artifact (chart7c).
             crc_ok = _struct.unpack(
                 ">I", png[pos + 8 + length:pos + 12 + length])[0] \
                 == zlib.crc32(ctype + data) & 0xFFFFFFFF
-            if crc_ok and keyword not in (b"software", b"renderer"):
+            if crc_ok and ctype not in (b"tEXt", b"zTXt", b"iTXt"):
                 out += png[pos:pos + 12 + length]
             pos += 12 + length
             if ctype == b"IEND":
@@ -1508,6 +1582,10 @@ def build_bento_model(stats: dict, *, kind: str,
     month_pnl = _bento_fin(stats.get("month_pnl"))
     month_pct = _bento_fin(stats.get("month_pct"))
     month_label = _line(stats.get("month_label"), 32)
+    import re as _re_month
+    if not _re_month.fullmatch(
+            r"[A-Za-z]{3,9}( \d{4})?", month_label or ""):
+        month_label = ''
     if not pnl_known:
         pnl_sub = "P&L unavailable — journal read corrupt"
     elif book_unknown:
@@ -1549,7 +1627,12 @@ def build_bento_model(stats: dict, *, kind: str,
                         if isinstance(ticker_text, str)
                         and _line(ticker_text, 256)
                         and "[redacted]" not in _line(
-                            ticker_text, 256) else None),
+                            ticker_text, 256)
+                        and not any(w in _line(
+                            ticker_text, 256).upper().split()
+                            for w in ("TAKE", "LONG", "SHORT",
+                                      "BUY", "SELL"))
+                        else None),
     }
     if equity is not None and balance is not None:
         bal = f"bal {balance:,.2f}"
@@ -1839,16 +1922,30 @@ def build_bento_page(model: dict) -> str:
         "[redacted]" not in _ticker and not any(
             w in _ticker.lower() for w in (
                 "token", "secret", "password", "bearer",
-                "credential", "api key", "apikey")) else None
+                "credential", "api key", "apikey")) and not any(
+            w in _ticker.upper().split() for w in (
+                "TAKE", "LONG", "SHORT", "BUY", "SELL")) else None
     _target = _get(model, "target")
     if isinstance(_target, dict):
         _label = _text(_get(_target, "label"), 64)
-        _target["label"] = _label if _label.startswith(
-            "MONTH TARGET") else "MONTH TARGET"
+        _target["label"] = _label if _re.fullmatch(
+            r"MONTH TARGET( — [A-Z]{3,9}( \d{4})?)?",
+            _label) else "MONTH TARGET"
         _amount = _text(_get(_target, "amount_text"), 128)
-        _target["amount_text"] = _amount if _re.fullmatch(
-            r"[+-]?[\d,]+\.\d{2} of [\d,]+\.\d{2}( [A-Z]{3})?",
-            _amount) else ""
+        _amt = _re.fullmatch(
+            r"([+-]?[\d,]+\.\d{2}) of ([\d,]+\.\d{2})"
+            r"( [A-Z]{3})?", _amount)
+        _pct_v = _exact(_get(_target, "pct"))
+        _amount_ok = False
+        if _amt and _pct_v is not None:
+            _num = float(_amt.group(1).replace(",", ""))
+            _den = float(_amt.group(2).replace(",", ""))
+            _amount_ok = _den > 0 and abs(
+                _pct_v - 100.0 * _num / _den) <= 0.51
+        _target["amount_text"] = _amount if _amount_ok else ""
+        if not _amount_ok and not _target["unavailable"]:
+            _target["unavailable"] = True
+            _target["pct_text"] = ""
         model["target"] = _target
     # Free-text tiles are not a secret/verdict channel (web7c):
     # shape-checked numbers beside free text printed
@@ -1864,6 +1961,11 @@ def build_bento_page(model: dict) -> str:
         _v = _text(_get(model, _k), 200)
         model[_k] = _v if _v and "[redacted]" not in _v \
             else (_fallback if _get(model, _k) else _v)
+    if not _re.fullmatch(
+            r"(closed|nothing closed)( · \d+ open)?",
+            model["trades_sub"] or ""):
+        model["trades_sub"] = "closed" if _trades_n else \
+            "nothing closed"
     if _equity is not None and _equity < 0 \
             and model["drawdown"] is not None \
             and model["drawdown"] < _limit \

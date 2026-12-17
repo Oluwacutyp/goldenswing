@@ -176,26 +176,29 @@ def _clean_studies(raw):
     if not isinstance(raw, dict):
         return None
     signal_time = _stored_str(_dict_get(raw, "signal_time"), 64)
+    _sig_dt = _parse_iso(signal_time)
     out = {"signal": _clean_text(_dict_get(raw, "signal"), 128),
-           # A junk signal_time displayed as provenance and
-           # defeated the historical-view future check's naming.
+           # Future/ancient provenance is corrupt timing.
            "signal_time": signal_time
-           if signal_time is not None
-           and _parse_iso(signal_time) is not None else None,
+           if _sig_dt is not None and 2000 <= _sig_dt.year
+           and (_sig_dt - datetime.now(timezone.utc)
+                ).total_seconds() <= 2 * 86400 else None,
            "zone": None, "nearby": [], "fib": None}
     zone = _dict_get(raw, "zone")
     if isinstance(zone, dict):
         top, bottom = _finite_num(_dict_get(zone, "top")), \
             _finite_num(_dict_get(zone, "bottom"))
         if top is not None and bottom is not None \
-                and top >= bottom > 0:
+                and top > bottom > 0 and top <= 1e7:
             out["zone"] = {"top": top, "bottom": bottom}
     seen_nearby = set()
+    _nearby_sides = {}
+    _nearby_conflict = set()
     for z in _seq_snapshot(_dict_get(raw, "nearby"), 50) or []:
         if not isinstance(z, dict):
             continue
         level = _finite_num(_dict_get(z, "level"))
-        if level is None or level <= 0:
+        if level is None or not 0 < level <= 1e7:
             continue
         side = _stored_str(_dict_get(z, "side"))
         tier = _stored_str(_dict_get(z, "tier"))
@@ -207,10 +210,33 @@ def _clean_studies(raw):
         if key in seen_nearby:  # one level, however often repeated
             continue
         seen_nearby.add(key)
+        if row["side"] and _nearby_sides.get(
+                row["level"], row["side"]) != row["side"]:
+            # Same level claimed support AND resistance:
+            # neither claim is the measured side.
+            _nearby_conflict.add(row["level"])
+        _nearby_sides[row["level"]] = row["side"]
         out["nearby"].append(row)
+    if _nearby_conflict:
+        out["nearby"] = [r for r in out["nearby"]
+                         if r["level"] not in _nearby_conflict]
     fib = _dict_get(raw, "fib")
     if isinstance(fib, dict):
+        def _pair(v):
+            pair = _seq_snapshot(v, 2)
+            if pair is not None and len(pair) >= 2:
+                lo, hi = _finite_num(pair[0]), _finite_num(pair[1])
+                if lo is not None and hi is not None \
+                        and hi > lo > 0 and hi <= 1e7:
+                    return [lo, hi]
+            return None
+        _range = _pair(_dict_get(fib, "range"))
+        _ote = _pair(_dict_get(fib, "ote"))
+        if _range is not None and _ote is not None and not (
+                _range[0] <= _ote[0] and _ote[1] <= _range[1]):
+            _ote = None  # OTE outside its range is forged
         levels = []
+        _seen_frac = set()
         for item in _seq_snapshot(
                 _dict_get(fib, "levels"), 20) or []:
             pair = _seq_snapshot(item, 2)
@@ -218,19 +244,18 @@ def _clean_studies(raw):
                 frac, price = _finite_num(pair[0]), \
                     _finite_num(pair[1])
                 if frac is not None and price is not None \
-                        and 0.0 <= frac <= 2.0 and price > 0:
+                        and 0.0 <= frac <= 2.0 \
+                        and 0 < price <= 1e7 \
+                        and frac not in _seen_frac:
+                    if _range is not None:
+                        _span = _range[1] - _range[0]
+                        if not (_range[0] - 0.25 * _span <= price
+                                <= _range[1] + 0.25 * _span):
+                            continue
+                    _seen_frac.add(frac)
                     levels.append([frac, price])
-        def _pair(v):
-            pair = _seq_snapshot(v, 2)
-            if pair is not None and len(pair) >= 2:
-                lo, hi = _finite_num(pair[0]), _finite_num(pair[1])
-                if lo is not None and hi is not None \
-                        and hi >= lo > 0:
-                    return [lo, hi]
-            return None
         out["fib"] = {"levels": levels,
-                      "range": _pair(_dict_get(fib, "range")),
-                      "ote": _pair(_dict_get(fib, "ote"))}
+                      "range": _range, "ote": _ote}
     return out
 
 
@@ -260,6 +285,11 @@ def _sensitive_key(key: str) -> bool:
     joined = "".join(parts)
     pairs = {parts[i] + parts[i + 1]
              for i in range(len(parts) - 1)}
+    if joined in ("filepath", "pathname", "session",
+                  "directory", "logfile", "homedir") \
+            or joined.endswith("path") \
+            or "session" in joined:
+        return True
     return joined in _SENSITIVE_KEY_PARTS or any(
         part in _SENSITIVE_KEY_PARTS for part in parts) or bool(
         pairs & _SENSITIVE_KEY_PARTS)
@@ -395,6 +425,8 @@ def _clean_positions(view) -> list:
     except Exception:  # noqa: BLE001
         return []
     by_key = {}
+    _seen_bars = {}
+    _poisoned = set()
     for pos, (ts, row) in enumerate(view.iterrows()):
         try:
             iso = _ts_iso(ts)
@@ -411,11 +443,18 @@ def _clean_positions(view) -> list:
                 instant - datetime.now(timezone.utc)
                 ).total_seconds() > 2 * 86400:
             continue  # future bar is not the live edge
-        if instant is None or any(
-                v is None or v <= 0 for v in ohlc) \
+        if instant is None or instant.year < 2000 or any(
+                v is None or not 0 < v <= 1e7 for v in ohlc) \
                 or ohlc[1] < max(ohlc[0], ohlc[3]) \
                 or ohlc[2] > min(ohlc[0], ohlc[3]):
             continue
+        if instant in _poisoned:
+            continue
+        if instant in _seen_bars and _seen_bars[instant] != ohlc:
+            _poisoned.add(instant)
+            by_key.pop(instant, None)
+            continue
+        _seen_bars[instant] = ohlc
         by_key[instant] = pos
     return [by_key[k] for k in sorted(by_key)]
 
@@ -1443,9 +1482,12 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                             if _last_ts is not None
                             and _parse_iso(_last_ts) is not None
                             else None,
-                            "range_position": _finite_num(
-                                _dict_get(raw_state,
-                                          "range_position"))}
+                            "range_position": (
+                                _rp if (_rp := _finite_num(
+                                    _dict_get(raw_state,
+                                              "range_position")))
+                                is not None and 0.0 <= _rp <= 1.0
+                                else None)}
                         # Staleness proof rides the trend: a state
                         # measured on old/future/undated bars must
                         # not render as the current read.
@@ -1700,7 +1742,8 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             status = clean.get("status")
             consistent = status in ("resolved", "duplicate",
                                     "pending", "error") and (
-                (code < 300 and status in ("resolved", "duplicate"))
+                (200 <= code < 300
+                 and status in ("resolved", "duplicate"))
                 or (code >= 400 and status in ("pending", "error")))
             if "trade_id" in clean and clean["trade_id"] \
                     != body.get("trade_id"):
@@ -1755,10 +1798,12 @@ def _clean_instrument(instrument) -> str:
     stored = _stored_str(instrument, 64)
     if stored is None:
         return ""
-    clean = "".join(
+    clean = unicodedata.normalize("NFKC", "".join(
         c for c in stored
         if c.isprintable() and not 0xD800 <= ord(c) <= 0xDFFF)
-    return clean.strip()[:32]
+    ).strip()
+    return clean if re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9._#+\-]{0,31}", clean) else ''
 
 
 class _BoundedHTTPServer(ThreadingHTTPServer):

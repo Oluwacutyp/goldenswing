@@ -93,7 +93,24 @@ def _safe_text(x, cap=256):
     path / verdict-claim words in a label are disclosure or a
     forged verdict, never analysis."""
     text = _text(x, cap)
-    if not text or _SECRET_TEXT.search(text):
+    # Respelled secrets fold too (chart7b): invisible/fullwidth/
+    # p@ssword/spaced single letters are the same word, and a
+    # bot-token shape is disclosure with no keyword beside it.
+    folded = unicodedata.normalize(
+        "NFKC", text).casefold().translate(str.maketrans({
+            "\u0430": "a", "\u0435": "e", "\u043e": "o",
+            "\u0440": "p", "\u0441": "c", "\u0445": "x",
+            "\u0443": "y", "\u0456": "i", "\u0455": "s",
+            "\u04bb": "h", "\u043a": "k", "\u043c": "m",
+            "\u043d": "h", "\u0442": "t",
+            "\u0432": "b"})).replace("@", "a")
+    folded = _re.sub(r"\b(?:\w )+(\w)\b",
+                     lambda m: m.group(0).replace(" ", ""),
+                     folded)
+    if not text or _SECRET_TEXT.search(text) \
+            or _SECRET_TEXT.search(folded) \
+            or _re.search(r"(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,}",
+                          text):
         return ""
     if any(len(tok) >= 32 and tok.isalnum()
            for tok in text.split()):
@@ -159,8 +176,10 @@ def _text(x, cap=256):
         return ""
     plain = str.__str__(x)
     return "".join(
-        ch if ch.isprintable() else " " for ch in plain
-    ).strip()[:cap]
+        ch if ch.isprintable() else
+        "" if ord(ch) in (0x200b, 0x200c, 0x200d, 0xfeff,
+                          0x2060, 0x00ad) else " "
+        for ch in plain).strip()[:cap]
 
 
 def _plain_seq(values, cap=10000):
@@ -615,11 +634,15 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
     # to profit-lock from — a broker SL on the profit side.
     # With a fill, a profit-side broker SL is a lock and stays.
     if direction and entry is not None:
-        if stop is not None and (stop - entry) * direction >= 0:
+        # Epsilon distance is no plan (chart7b): a stop/target
+        # a millionth from entry rendered as geometry.
+        if stop is not None and (entry - stop) * direction <= 0.05:
             stop = None
         if broker_stop is not None and fill_price is None \
-                and (broker_stop - entry) * direction >= 0:
+                and (entry - broker_stop) * direction <= 0.05:
             broker_stop = None
+        targets = [t for t in targets
+                   if (t - entry) * direction > 0.05]
     # Wrong-symbol scale (chart6b): an EURUSD-scale 1.08 entry
     # under a gold instrument is not a gold signal, and a
     # secret/path label is not an instrument or playbook.
@@ -643,6 +666,17 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
         fill_price = _gold_price(fill_price)
         targets = [t for t in targets
                    if 50.0 <= t <= 100000.0]
+    elif _canon_inst.upper() in (
+            "EURUSD", "GBPUSD", "AUDUSD", "NZDUSD",
+            "USDCAD", "USDCHF"):
+        # Gold-scale prices under a major-FX instrument are
+        # the same wrong-symbol forgery in reverse (chart7b).
+        def _fx_price(v):
+            return v if v is not None and v <= 10.0 else None
+        entry, stop = _fx_price(entry), _fx_price(stop)
+        broker_stop = _fx_price(broker_stop)
+        fill_price = _fx_price(fill_price)
+        targets = [t for t in targets if t <= 10.0]
     verdict = verdict if isinstance(verdict, dict) else {}
     zone = zone if isinstance(zone, dict) else None
     fib_info = fib_info if isinstance(fib_info, dict) else None

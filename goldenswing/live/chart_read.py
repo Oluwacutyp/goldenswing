@@ -390,11 +390,18 @@ class ChartRead:
         fib_range = _clean_price_pair(self.fib_range)
         self.fib_range = fib_range if fib_range and \
             fib_range[0] > fib_range[1] else None
-        self.ote_band = _clean_price_pair(self.ote_band)
+        _ote = _clean_price_pair(self.ote_band)
+        # (0.618, 0.786) levels: descending on a long range,
+        # ascending on a short one — equal bounds are no band.
+        self.ote_band = _ote if _ote and _ote[0] != _ote[1] else None
         self.poc, self.vah, self.val = (
             _price(self.poc), _price(self.vah), _price(self.val))
         if self.vah is not None and self.val is not None \
                 and self.vah < self.val:
+            self.vah = self.val = None
+        if (self.vah is None) != (self.val is None):
+            # Half a value area is no value area (POC alone
+            # is an honest hand read and stays).
             self.vah = self.val = None
         self.zones = _clean_zones(self.zones)
         self.displacement = _clean_enum(
@@ -465,11 +472,22 @@ class ChartRead:
         if self.displacement == "absent":
             self.displacement_direction = 0
             self.displacement_atr = None
+        elif self.displacement in ("weak", "strong") and \
+                not self.displacement_direction:
+            # A measured reaction with no direction is corrupt.
+            self.displacement = "absent"
+            self.displacement_atr = None
         if self.acceptance == "absent":
+            self.acceptance_direction = 0
+            self.acceptance_closes = 0
+        elif not self.acceptance_direction:
+            self.acceptance = "absent"
             self.acceptance_direction = 0
             self.acceptance_closes = 0
         if self.follow_through == "absent":
             self.follow_through_direction = 0
+        elif not self.follow_through_direction:
+            self.follow_through = "absent"
 
     def to_dict(self) -> dict:
         """Plain data for the journal — re-validated first, so

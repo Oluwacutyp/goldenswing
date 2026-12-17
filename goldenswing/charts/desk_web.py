@@ -161,8 +161,15 @@ def _label(value):
     # guaranteed" as a row name forges the page's own verdict,
     # while honest identifiers (live_band, owner_method) ride.
     words = [w.casefold() for w in label.split()]
+    # Respelled verdicts fold (chart7b): fullwidth TAKE,
+    # "t a k e", "t-a-k-e" and "TAKE!" forged the verdict as
+    # a row name while the exact spelling was refused.
+    compact = re.sub(r"[^a-z0-9]", "", unicodedata.normalize(
+        "NFKC", label).casefold().translate(_HOMOGLYPHS))
     if label.upper() in ("TAKE", "LIVE", "HOLD", "EXECUTED",
-                         "GUARANTEED") or (
+                         "GUARANTEED") or compact in (
+            "take", "live", "hold", "executed", "guaranteed",
+            "token", "password", "secret") or (
             len(words) > 1 and set(words) & {
                 "take", "live", "executed", "guaranteed"}):
         return None
@@ -506,7 +513,10 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
         f"<div class='kpi'><div class='lab'>{lab}</div>"
         f"<div class='val'>{val}</div></div>"
         for lab, val in kpis)
-    tables = (
+    # Contradictory split rows are refused numbers (chart7b):
+    # they rendered as fact tables under the contradiction
+    # verdict and rode the hidden payload whole.
+    tables = "" if contradictions else (
         _split_table("Expectancy by risk class",
                      stats.get("by_risk_class") or {})
         + _split_table("Expectancy by playbook",
@@ -530,7 +540,7 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
         "closed": closed, "missed": missed,
         "justified": justified}
     for _sk in ("by_risk_class", "by_playbook"):
-        _split = stats.get(_sk) or {}
+        _split = {} if contradictions else stats.get(_sk) or {}
         _labels: dict = {}
         for _k in _split:
             _lab = _label(_k)

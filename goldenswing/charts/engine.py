@@ -60,6 +60,7 @@ import pandas as pd
 
 from ._mpl import plt as _mpl
 from ._mpl import rect as _rect
+from .safe_json import redact_secret_text
 
 from ..heikin_ashi import heikin_ashi_frame
 from ..reader import session_timeframes as sessions  # Step 3: DST-aware authority (was fixed-UTC sessions)
@@ -156,7 +157,10 @@ def _text(x, cap=256):
         ("Cc", "Cf", "Cs", "Zl", "Zp") and ord(c) != 127 else " "
         for c in clean)
     clean = clean.encode("utf-8", "replace").decode("utf-8")
-    return clean[:cap]
+    # a credential-shaped label (token=... / Bearer ...) is
+    # redacted at the same seam the page JSON uses: drawn
+    # chart text is still published text (chart7a)
+    return redact_secret_text(clean[:cap])[:cap]
 
 
 def _mpl_safe(x, cap=512):
@@ -203,7 +207,11 @@ def _ts_text(value, fmt="%Y-%m-%d %H:%M UTC"):
             ts = pd.Timestamp(value)
         except (TypeError, ValueError, OverflowError):
             return ""
-        return "" if pd.isna(ts) else ts.strftime(fmt)
+        if pd.isna(ts) or not 1970 <= ts.year <= 2100:
+            # a year-2200/1800 clock printed as the live bar
+            # time is a fabricated provenance (chart7a)
+            return ""
+        return ts.strftime(fmt)
     return _text(value, 64)
 
 
@@ -270,7 +278,9 @@ def _frame_usable(frame) -> bool:
     idx = frame.index
     if isinstance(idx, pd.DatetimeIndex) and (
             idx.isna().any() or not idx.is_monotonic_increasing
-            or idx.has_duplicates):
+            or idx.has_duplicates
+            or not 1970 <= idx[0].year <= 2100
+            or not 1970 <= idx[-1].year <= 2100):
         return False
     arrs = _ohlc(frame)
     return arrs is not None and bool(np.isfinite(arrs[3]).any())
@@ -384,7 +394,13 @@ def _swing_labels(points, kind: str) -> list[tuple[int, float, str]]:
 
 def _fmt(x: float) -> str:
     v = _fin(x)
-    return f"{v:,.1f}" if v is not None else "—"
+    if v is None:
+        return "—"
+    if v != 0 and abs(v) < 0.1:
+        # a sub-tick price formatted "0.0" claims a zero level
+        # that never existed (chart7a)
+        return f"{v:.6g}"
+    return f"{v:,.1f}"
 
 
 # ------------------------------------------------------------------- render
@@ -406,6 +422,34 @@ def _close_new_figs_on_error(fn):
             raise
     return _wrapped
 
+def _signal_snapshot(signal):
+    """One-read snapshot of the signal fields a render claims.
+
+    A flipping ``entry_ref`` property gave the drawn ENTRY
+    level one price and the annotation box another — the same
+    chart claiming two entries (chart7a). Every field is read
+    exactly once here; levels and annotation share the copy.
+    """
+    from types import SimpleNamespace as _NS
+
+    def _copy_seq(v):
+        return list(v[:1000]) if type(v) in (list, tuple) else v
+
+    zone = getattr(signal, "entry_zone", None)
+    return _NS(
+        direction=getattr(signal, "direction", None),
+        entry_ref=getattr(signal, "entry_ref", None),
+        invalidation=getattr(signal, "invalidation", None),
+        targets=_copy_seq(getattr(signal, "targets", None)),
+        entry_zone=(tuple(zone[:2])
+                    if type(zone) in (list, tuple) else zone),
+        kind=getattr(signal, "kind", ""),
+        score=getattr(signal, "score", None),
+        factors=_copy_seq(getattr(signal, "factors", None)),
+        atr=getattr(signal, "atr", None),
+        is_golden=getattr(signal, "is_golden", None))
+
+
 @_close_new_figs_on_error
 def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
            window: int = 120, margin: int = 12, features=None,
@@ -422,6 +466,8 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
     """
     if type(style) is not str or style not in STYLES:
         raise ValueError(f"unknown style {style!r}; expected one of {STYLES}")
+    if signal is not None:
+        signal = _signal_snapshot(signal)
     if style == "signal":
         return _render_signal(df, state, signal, window=window,
                              margin=margin, instrument=instrument,
@@ -842,6 +888,8 @@ def _render_signal(df: pd.DataFrame, state, signal=None, *, window: int = 64,
                    margin: int = 12, instrument: str = "XAUUSD",
                    timeframe: str = "H1", mode: str | None = None) -> bytes:
     theme = _THEMES["signal"]
+    if signal is not None:
+        signal = _signal_snapshot(signal)
     window = _window(window, 64)
     margin = _window(margin, 12, lo=0, hi=100)
     instrument = _text(instrument, 32) or "XAUUSD"
@@ -917,7 +965,7 @@ def _render_signal(df: pd.DataFrame, state, signal=None, *, window: int = 64,
         atr = _fin(getattr(signal, "atr", None))
         if atr is not None and atr > 0 and risk > 0 \
                 and math.isfinite(risk / atr) and risk / atr <= 1000:
-            risk_txt += f"    risk {risk:.1f} ({risk / atr:.2f}× ATR)"
+            risk_txt += f"    risk {_fmt(risk)} ({risk / atr:.2f}× ATR)"
         axh.text(0.015, 0.36, risk_txt,
                  transform=axh.transAxes, va="top", ha="left",
                  fontsize=17, fontweight="bold", color=theme["down"])
@@ -1052,6 +1100,7 @@ def _annotation_lines(state, signal, forecast, instrument, mode) -> list[str]:
                 (f"trend {_text(getattr(state, 'trend', ''), 64)} · "
                  f"{_text(getattr(state, 'vol_regime', ''), 64)} vol · "
                  f"{_text(getattr(state, 'session', ''), 64)}")]
+    signal = _signal_snapshot(signal)
     d = _direction(getattr(signal, "direction", None))
     arrow = "LONG ▲" if d == 1 else "SHORT ▼" if d == -1 \
         else "DIRECTION UNKNOWN"
@@ -1097,10 +1146,10 @@ def _annotation_lines(state, signal, forecast, instrument, mode) -> list[str]:
         ratio = risk / atr_v
         if math.isfinite(ratio) and ratio <= 1000:
             lines.append(
-                f"Risk dist {risk:.1f} ({ratio:.2f}x ATR)")
+                f"Risk dist {_fmt(risk)} ({ratio:.2f}x ATR)")
         else:
             # a denormal ATR minted "infx ATR" geometry
-            lines.append(f"Risk dist {risk:.1f}")
+            lines.append(f"Risk dist {_fmt(risk)}")
     lines.append("Backing:")
     raw_factors = getattr(signal, "factors", None)
     factors = raw_factors if type(
@@ -1449,13 +1498,15 @@ def _swing_ts_text(value) -> str:
             ts = pd.Timestamp(value)
         except (TypeError, ValueError, OverflowError):
             return ""
-        return "" if pd.isna(ts) else ts.isoformat()
+        return "" if pd.isna(ts) or not 1970 <= ts.year <= 2100 \
+            else ts.isoformat()
     if type(value) is str and value:
         try:
             ts = pd.Timestamp(value[:64])
         except (TypeError, ValueError, OverflowError):
             return ""
-        return "" if pd.isna(ts) else ts.isoformat()
+        return "" if pd.isna(ts) or not 1970 <= ts.year <= 2100 \
+            else ts.isoformat()
     return ""
 
 

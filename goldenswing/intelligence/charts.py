@@ -109,6 +109,16 @@ def _text_ok(v, cap: int, *, allow_empty: bool = False,
                       multiline=multiline) is not None
 
 
+def _symbol_ok(v) -> str | None:
+    import unicodedata as _ud
+    text = clean_text(v, 64)
+    if text is None:
+        return None
+    clean = _ud.normalize("NFKC", text).strip()
+    return clean if re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9._#+\-]{0,31}", clean) else None
+
+
 def _price_ok(v) -> float | None:
     f = finite_number(v)
     return f if f is not None and 0 < f <= MAX_PRICE else None
@@ -548,9 +558,9 @@ def build_chart_spec(symbol: str, timeframe: str, as_of: pd.Timestamp,
     (W1/m5 used to include future candles); forged overlays /
     swings are absent; a missing state is a named error."""
     as_of = to_utc(as_of)
-    symbol = clean_text(symbol, 64)
-    if symbol is None or not symbol.strip():
-        raise ValueError(f"symbol must be bounded clean text: {symbol!r}")
+    symbol = _symbol_ok(symbol)
+    if symbol is None:
+        raise ValueError("symbol must be a canonical instrument")
     timeframe = plain_tf(timeframe)
     if timeframe is None:
         raise ValueError(f"unknown timeframe {timeframe!r}")
@@ -957,9 +967,9 @@ def _chart_data(spec: ChartSpec, symbol: str) -> dict:
     silently drawn junk candle."""
     if type(spec) is not ChartSpec:
         raise ValueError("chart data needs a ChartSpec")
-    symbol = clean_text(symbol, 64)
-    if symbol is None or not symbol.strip():
-        raise ValueError(f"symbol must be bounded clean text: {symbol!r}")
+    symbol = _symbol_ok(symbol)
+    if symbol is None:
+        raise ValueError("symbol must be a canonical instrument")
     spec = spec._revalidated()
     has_volume = any(c["volume"] not in (None, 0.0)
                      for c in spec.candles)
@@ -1206,7 +1216,7 @@ def render_bundle_page(bundle, path: str) -> str:
     charts = plain_dict(getattr(bundle, "charts", None))
     if charts is None:
         raise ValueError("bundle charts must be a dict")
-    symbol = plain_str(getattr(bundle, "symbol", "")) or ""
+    symbol = _symbol_ok(getattr(bundle, "symbol", "")) or ""
     # A chart filed under the wrong timeframe (or an unknown
     # one, silently dropped before) is a named refusal: the
     # page must never label H1 candles as M5.
@@ -1242,39 +1252,32 @@ def render_bundle_page(bundle, path: str) -> str:
             # LONG/SHORT fact; the setup section is absent.
             setup = None
     outcome = getattr(bundle, "outcome", None)
-    # Forged outcome facts are not rendered as fills: filled
-    # must be exactly True with real prices and a known exit.
+    # Snapshot once: flipping getters passed the check with
+    # one fill and printed another (chart7c).
+    _o_filled = getattr(outcome, "filled", None)
+    _o_fill = _price_ok(getattr(outcome, "fill_price", None))
+    _o_exit_price = _price_ok(getattr(outcome, "exit_price", None))
+    _o_exit = plain_str(getattr(outcome, "exit", None))
+    _o_r_raw = getattr(outcome, "r_net", None)
+    _o_r = finite_number(_o_r_raw)
     outcome_ok = (
-        getattr(outcome, "filled", None) is True
-        and _price_ok(getattr(outcome, "fill_price", None))
-        is not None
-        and _price_ok(getattr(outcome, "exit_price", None))
-        is not None
-        and plain_str(getattr(outcome, "exit", None)) in (
-            "target", "stop", "invalidated", "expired")
-        and (getattr(outcome, "r_net", None) is None
-             or finite_number(getattr(outcome, "r_net", None))
-             is not None)
-        # Exit kind and R sign must agree: a target exit at
-        # -2R (or stop exit at +2R) is not a fill fact.
-        and not (finite_number(getattr(outcome, "r_net", None))
-                 is not None and (
-                     (plain_str(getattr(outcome, "exit", None))
-                      == "target"
-                      and finite_number(outcome.r_net) < 0)
-                     or (plain_str(getattr(outcome, "exit", None))
-                         in ("stop", "invalidated")
-                         and finite_number(outcome.r_net) > 0))))
+        _o_filled is True and _o_fill is not None
+        and _o_exit_price is not None
+        and _o_exit in ("target", "stop", "invalidated", "expired")
+        and (_o_r_raw is None or _o_r is not None)
+        and not (_o_r is not None and (
+            (_o_exit == "target" and _o_r < 0)
+            or (_o_exit in ("stop", "invalidated") and _o_r > 0))))
     if outcome_ok:
-        r = finite_number(getattr(outcome, "r_net", None))
+        r = _o_r
         outcome_text = (
-            f"filled at {_fmt(getattr(outcome, 'fill_price', None))}, "
-            f"exit {_esc(getattr(outcome, 'exit', ''))} at "
-            f"{_fmt(getattr(outcome, 'exit_price', None))}, "
+            f"filled at {_fmt(_o_fill)}, "
+            f"exit {_esc(_o_exit)} at "
+            f"{_fmt(_o_exit_price)}, "
             f"{r:+.2f}R" if r is not None else
-            f"filled at {_fmt(getattr(outcome, 'fill_price', None))}, "
-            f"exit {_esc(getattr(outcome, 'exit', ''))} at "
-            f"{_fmt(getattr(outcome, 'exit_price', None))}")
+            f"filled at {_fmt(_o_fill)}, "
+            f"exit {_esc(_o_exit)} at "
+            f"{_fmt(_o_exit_price)}")
     else:
         outcome_text = "not filled"
     sections = []
@@ -1402,6 +1405,8 @@ class VisualQAReport:
                          for f in failures]
         if self.passed and self.failures:
             raise ValueError("qa passed with failures is forged")
+        if self.passed and not self.checked:
+            raise ValueError("qa passed with no checks is forged")
 
     def as_dict(self) -> dict:
         failures = plain_list(self.failures) or []

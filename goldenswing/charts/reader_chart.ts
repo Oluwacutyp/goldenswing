@@ -87,7 +87,9 @@ function _modelPrice(v: any): boolean {
   return _finiteNum(v) && v > 0 && v <= MAX_MODEL_PRICE;
 }
 function _modelTime(v: any): boolean {
-  return Number.isInteger(v) && v >= MIN_MODEL_TIME && v <= MAX_MODEL_TIME;
+  // Future bars are not live (2d broker-clock tolerance).
+  return Number.isInteger(v) && v >= MIN_MODEL_TIME &&
+    v <= Math.min(MAX_MODEL_TIME, Date.now() / 1000 + 2 * 86400);
 }
 function _modelText(v: any, cap: number): string {
   if (typeof v !== "string") return "";
@@ -107,21 +109,32 @@ function sanitizeReaderModel(model: any): ReaderModel {
   };
   if (!model || typeof model !== "object") return empty;
   const barByTime = new Map<number, any>();
+  const poisoned = new Set<number>();
   const rawBars = Array.isArray(model.bars) ? model.bars.slice(-20000) : [];
   for (const b of rawBars) {
-    if (!b || typeof b !== "object" || !_modelTime(b.time)) continue;
-    if (!_modelPrice(b.open) || !_modelPrice(b.high) ||
-        !_modelPrice(b.low) || !_modelPrice(b.close)) continue;
-    if (b.high < Math.max(b.open, b.close) ||
-        b.low > Math.min(b.open, b.close) || b.high > b.low * 100) {
+    if (!b || typeof b !== "object") continue;
+    // Snapshot once: flipping getters must not check one
+    // bar and draw another.
+    const time = b.time, open = b.open, high = b.high;
+    const low = b.low, close = b.close, rawVol = b.volume;
+    if (!_modelTime(time) || poisoned.has(time)) continue;
+    if (!_modelPrice(open) || !_modelPrice(high) ||
+        !_modelPrice(low) || !_modelPrice(close)) continue;
+    if (high < Math.max(open, close) ||
+        low > Math.min(open, close) || high > low * 100) {
       continue;
     }
-    const volume = _finiteNum(b.volume) && b.volume >= 0 &&
-      b.volume <= 1e15 ? b.volume : 0;
-    barByTime.set(b.time, {
-      time: b.time, open: b.open, high: b.high, low: b.low,
-      close: b.close, volume,
-    });
+    const volume = _finiteNum(rawVol) && rawVol >= 0 &&
+      rawVol <= 1e15 ? rawVol : 0;
+    const prev = barByTime.get(time);
+    if (prev && (prev.open !== open || prev.high !== high ||
+        prev.low !== low || prev.close !== close)) {
+      // Conflicting duplicates: neither read is the bar.
+      barByTime.delete(time);
+      poisoned.add(time);
+      continue;
+    }
+    barByTime.set(time, { time, open, high, low, close, volume });
   }
   const bars = Array.from(barByTime.values())
     .sort((a, b) => a.time - b.time).slice(-MAX_MODEL_BARS);
@@ -138,14 +151,19 @@ function sanitizeReaderModel(model: any): ReaderModel {
   const fib = Array.from(fibByFrac.values())
     .sort((a, b) => a.frac - b.frac).slice(0, MAX_MODEL_FIB);
   const levels: any[] = [];
+  const seenLabels = new Set<string>();
   const rawLevels = Array.isArray(model.levels)
     ? model.levels.slice(0, 256) : [];
   for (const lv of rawLevels) {
     if (!lv || typeof lv !== "object" || !_modelPrice(lv.price)) {
       continue;
     }
+    const label = _modelText(lv.label, 80);
+    const folded = label.normalize("NFKC").toLowerCase();
+    if (folded && seenLabels.has(folded)) continue;
+    seenLabels.add(folded);
     levels.push({
-      price: lv.price, label: _modelText(lv.label, 80),
+      price: lv.price, label,
       color: _modelColor(lv.color, "#787b86"),
     });
     if (levels.length >= MAX_MODEL_LEVELS) break;
@@ -175,7 +193,15 @@ function sanitizeReaderModel(model: any): ReaderModel {
         !_finiteNum(p.value) || p.value < 0 || p.value > 100) {
       continue;
     }
-    rsiByTime.set(p.time, { time: p.time, value: p.value });
+    const prevRsi = rsiByTime.get(p.time);
+    if (prevRsi && prevRsi.value !== p.value) {
+      rsiByTime.delete(p.time);
+      poisoned.add(p.time);
+      continue;
+    }
+    if (!poisoned.has(p.time)) {
+      rsiByTime.set(p.time, { time: p.time, value: p.value });
+    }
   }
   const rsi = Array.from(rsiByTime.values())
     .sort((a, b) => a.time - b.time).slice(-MAX_MODEL_RSI);

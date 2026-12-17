@@ -33,7 +33,154 @@ Honesty contract (test-pinned):
 """
 from __future__ import annotations
 
+import math as _math
 import re as _re
+import time as _time
+import unicodedata as _unicodedata
+
+_HOMOGLYPHS = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u043a": "k",
+    "\u043c": "m", "\u043d": "h", "\u0442": "t",
+    "\u0432": "b", "\u0410": "A", "\u0412": "B",
+    "\u0415": "E", "\u041a": "K", "\u041c": "M",
+    "\u041d": "H", "\u041e": "O", "\u0420": "P",
+    "\u0421": "C", "\u0422": "T", "\u0425": "X",
+    "\u03bf": "o", "\u03b1": "a", "\u03b5": "e",
+    "\u03b9": "i", "\u03ba": "k", "\u03bd": "v",
+    "\u03c1": "p", "\u03c4": "t", "\u03c7": "x",
+    "@": "a", "$": "s"})
+_INVISIBLE = dict.fromkeys(
+    [0x200b, 0x200c, 0x200d, 0xfeff, 0x2060, 0x00ad,
+     0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066,
+     0x2067, 0x2068, 0x2069], None)
+
+
+def _fold(value) -> str:
+    """One spelling for a check (chart7b): NFKC, invisible
+    characters and homoglyphs fold away, so a respelled
+    judgment/source/secret word is the same word."""
+    if not isinstance(value, str):
+        return ""
+    text = _unicodedata.normalize(
+        "NFKC", str.__str__(value)[:8192])
+    return text.translate(_INVISIBLE).translate(
+        _HOMOGLYPHS).casefold()
+
+
+def _canon_word(value) -> str:
+    return "_".join(_re.sub(
+        r"[^a-z0-9]+", " ", _fold(value)).split())
+
+
+def _snapshot(obj, depth=0, budget=None):
+    """Bounded plain copy from stored data only (chart7b):
+    a lying dict/list/str subclass answers with its stored
+    value once, never a forged get()/items() per section;
+    floods and junk types are absent, never rendered."""
+    if budget is None:
+        budget = [5000]
+    if depth > 8 or budget[0] <= 0:
+        return None
+    budget[0] -= 1
+    if obj is None or type(obj) is bool:
+        return obj
+    if isinstance(obj, str):
+        return str.__str__(obj)[:4096]
+    if isinstance(obj, int):
+        v = int.__int__(obj)
+        return v if abs(v) <= 10 ** 15 else None
+    if isinstance(obj, float):
+        return float.__float__(obj)
+    if isinstance(obj, dict):
+        out = {}
+        for key, value in list(dict.items(obj))[:200]:
+            if isinstance(key, str):
+                name = str.__str__(key)[:128]
+            elif isinstance(key, int) and not isinstance(
+                    key, bool) and abs(int.__int__(key)) <= 10 ** 9:
+                name = int.__int__(key)
+            else:
+                continue
+            if name not in out:
+                out[name] = _snapshot(value, depth + 1, budget)
+        return out
+    if isinstance(obj, (list, tuple)):
+        items = (list.__getitem__(obj, slice(200))
+                 if isinstance(obj, list)
+                 else tuple.__getitem__(obj, slice(200)))
+        return [_snapshot(v, depth + 1, budget) for v in items]
+    return None
+
+
+def _get(mapping, key):
+    return dict.get(mapping, key) \
+        if isinstance(mapping, dict) else None
+
+
+_SECRET_WORDS = ("password", "passwd", "apikey", "secret",
+                 "token", "bearer", "credential", "cookie",
+                 "authorization", "privatekey")
+_SECRET_SHAPE = _re.compile(
+    r"(://|(?:^|\s)(?:/[\w.-]+){2,}|~/|\.\./"
+    r"|[A-Za-z]:\\\\|\\\\[\w.-]+\\"
+    r"|\b[\w.-]+/[\w.-]+/[\w.-]+"
+    r"|\bbasic\s+[A-Za-z0-9+/=]{8,}"
+    r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
+    r"[A-Za-z0-9_-]{4,}"
+    r"|(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,}"
+    r"|\bAKIA[0-9A-Z]{16}\b)")
+
+
+def _is_secret_text(text: str) -> bool:
+    compact = _re.sub(r"[^a-z0-9]", "", _fold(text))
+    if any(word in compact for word in _SECRET_WORDS):
+        return True
+    if _SECRET_SHAPE.search(text):
+        return True
+    return any(len(tok) >= 32 and tok.isalnum()
+               for tok in text.split())
+
+
+def _clean_text(value, fallback="not recorded", cap=256) -> str:
+    """One-line plain text or the fallback (chart7b): newline/
+    invisible characters cannot fake a verdict row, and a
+    secret-shaped value (any respelling) never renders."""
+    if not isinstance(value, str):
+        return fallback
+    raw = str.__str__(value)[:8192]
+    clean = " ".join(
+        "".join(c if c.isprintable() else " "
+                for c in raw.translate(_INVISIBLE)).split())
+    clean = clean.replace("\U0001f7e2", "")
+    clean = _re.sub(r"(?i)\bverdict\s*:", "verdict", clean)
+    if not clean or _is_secret_text(clean):
+        return fallback
+    return clean[:cap]
+
+
+def _future_stamp(value) -> bool:
+    """True when a stamp parses beyond now + 1h (chart7b):
+    a future-dated record must not read as current."""
+    if not isinstance(value, str):
+        return False
+    from datetime import datetime, timezone
+    text = str.__str__(value).strip()[:64]
+    try:
+        parsed = datetime.fromisoformat(
+            text.replace("Z", "+00:00").replace(" ", "T", 1)
+            if "T" not in text else text.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    try:
+        return parsed.timestamp() > _time.time() + 3600
+    except (OverflowError, OSError, ValueError):
+        return True
+
 
 #: Verdict words the renderer will ever print (the owner's
 #: vocabulary, funnel.ASSESSMENT_VERDICTS).  An unknown verdict
@@ -47,160 +194,186 @@ _VERDICT_EMOJI = {
 }
 
 
-def is_judgment_record(record: dict) -> bool:
-    """True when the record is a judgment verdict record
-    (type "judgment", or the legacy "judgment_shadow" type
-    from pre-rework journals) — or, for old journal lines,
-    a shadow evaluation (the evidence shadow flag, a shadow
-    decision result, or the path.shadow_route reason code).
-    Both shapes are verdict/accounting records, never
-    signals: the runner never announces them, and the render
-    says so.  Live records carry the "judgment" type; the
-    legacy markers exist only so old journals still render
-    honestly."""
-    if not isinstance(record, dict):
+
+def _is_judgment_snapshot(rec) -> bool:
+    if not isinstance(rec, dict):
         return False
-    if record.get("type") in ("judgment", "judgment_shadow"):
+    if _canon_word(_get(rec, "type")) in (
+            "judgment", "judgment_shadow"):
         return True
-    ev = record.get("evidence") or {}
-    if isinstance(ev, dict) and ev.get("shadow") is True:
+    ev = _get(rec, "evidence")
+    dec = _get(rec, "decision")
+    for block in (rec, ev, dec):
+        if isinstance(block, dict):
+            for key, value in block.items():
+                if _canon_word(key) == "shadow" and (
+                        value is True
+                        or (type(value) is int and value == 1)
+                        or _canon_word(value) in ("true", "yes")):
+                    return True
+    if isinstance(dec, dict) and _canon_word(
+            _get(dec, "result")) == "shadow":
         return True
-    dec = record.get("decision") or {}
-    if isinstance(dec, dict) and dec.get("result") == "shadow":
-        return True
-    codes = {record.get("reason_code"),
-             dec.get("reason_code") if isinstance(dec, dict)
-             else None}
-    return "path.shadow_route" in codes
+    codes = {_canon_word(_get(rec, "reason_code")),
+             _canon_word(_get(dec, "reason_code"))
+             if isinstance(dec, dict) else ""}
+    return "path_shadow_route" in codes
+
+
+def is_judgment_record(record: dict) -> bool:
+    """True for a judgment record in any respelling (chart7b):
+    stored data only, and a respelled judgment/shadow marker
+    downgrades exactly like the exact spelling — it can never
+    render as a signal by respelling itself."""
+    return _is_judgment_snapshot(_snapshot(record))
 
 
 def record_provenance(record: dict) -> dict:
-    """The candidate provenance block a record carries (evidence
-    block first, then the candidate's own — the two shapes the
-    routes emit), or {} when the record carries none."""
-    if not isinstance(record, dict):
+    """The candidate provenance block, as a plain snapshot."""
+    rec = _snapshot(record)
+    if not isinstance(rec, dict):
         return {}
-    ev = record.get("evidence") or {}
-    if isinstance(ev, dict) and isinstance(ev.get("provenance"),
-                                           dict):
-        return ev["provenance"]
-    cand = record.get("candidate") or {}
+    ev = _get(rec, "evidence")
+    if isinstance(ev, dict) and isinstance(
+            _get(ev, "provenance"), dict):
+        return _get(ev, "provenance")
+    cand = _get(rec, "candidate")
     if isinstance(cand, dict) and isinstance(
-            cand.get("provenance"), dict):
-        return cand["provenance"]
+            _get(cand, "provenance"), dict):
+        return _get(cand, "provenance")
     return {}
 
-
 #: Evaluation sources that are analytical records only (never
-#: live decisions) — the renderer banners them so a warmup or
-#: replay record can never be read as a live call.
+#: live decisions) — bannered so a warmup/replay record can
+#: never be read as a live call, in any respelling (chart7b).
 _NON_LIVE_SOURCES = ("warmup_scan", "replay", "backfill")
 
 
-def freshness_lines(record: dict) -> list[str]:
-    """Runtime Truth item 3: the per-candidate freshness facts —
-    source bar, pattern touch, creation, evaluated bar, age vs
-    the declared horizon (evidence only — owner 2026-12-12:
-    age never expires a setup; validity conviction decides),
-    and the eligibility reason
-    — rendered from the record's own provenance, never invented.
-    An EXPIRED verdict leads the section: a historical record
-    must not read as the current market assessment.
 
-    Owner 2026-10-26: the section is no longer omitted when a
-    record carries no freshness measurement — an absent
-    measurement renders as an explicit not-recorded line (with
-    the bar and timeframe it was missing for), so a reader can
-    tell "not measured" from "fresh" at a glance."""
-    rec = record or {}
+def freshness_lines(record: dict) -> list[str]:
+    """Freshness/provenance facts from stored data only
+    (chart7b): every interpolated value is one cleaned line,
+    negative age/freshness is absent data, and a future-dated
+    stamp is named future, never dressed as current."""
+    rec = _snapshot(record)
+    if not isinstance(rec, dict):
+        rec = {}
     prov = record_provenance(rec)
-    fresh = rec.get("data_freshness_s")
+    fresh = _get(rec, "data_freshness_s")
     if not prov and fresh is None \
-            and rec.get("last_bar_ts") is None:
+            and _get(rec, "last_bar_ts") is None:
         return []
-    a = rec.get("assessment") or {}
-    dec = rec.get("decision") or {}
+    a = _get(rec, "assessment")
+    a = a if isinstance(a, dict) else {}
+    dec = _get(rec, "decision")
+    dec = dec if isinstance(dec, dict) else {}
     lines = ["Freshness & provenance:"]
-    if str(a.get("verdict") or "") == "expired":
-        lines.append("  ⌛ EXPIRED — historical record; NOT a "
-                     "current actionable setup")
-    if prov.get("evaluated_bar_ts") is not None:
-        lines.append(f"  source bar (evaluated): "
-                     f"{prov['evaluated_bar_ts']}")
-    if prov.get("pattern_touch_ts") is not None:
-        bits = f"  pattern touch: {prov['pattern_touch_ts']}"
-        if prov.get("pattern_formation_ts") is not None:
-            bits += f" · formed {prov['pattern_formation_ts']}"
+    if _canon_word(_get(a, "verdict")) == "expired":
+        lines.append("  \u231b EXPIRED \u2014 historical record; "
+                     "NOT a current actionable setup")
+    for key, label in (("evaluated_bar_ts", "source bar (evaluated)"),
+                       ("pattern_touch_ts", "pattern touch")):
+        value = _get(prov, key)
+        if value is not None:
+            bits = f"  {label}: {_clean_text(value, cap=64)}"
+            if key == "pattern_touch_ts" and _get(
+                    prov, "pattern_formation_ts") is not None:
+                bits += (" \u00b7 formed " + _clean_text(
+                    _get(prov, "pattern_formation_ts"), cap=64))
+            if _future_stamp(value):
+                bits += " (future-dated \u2014 not current)"
+            lines.append(bits)
+    if _get(prov, "candidate_created_ts") is not None \
+            or _get(prov, "source") is not None:
+        bits = ("  candidate created: " + _clean_text(
+            _get(prov, "candidate_created_ts"), cap=64))
+        if _get(prov, "source") is not None:
+            bits += " \u00b7 source " + _clean_text(
+                _get(prov, "source"), cap=64)
         lines.append(bits)
-    if prov.get("candidate_created_ts") is not None \
-            or prov.get("source") is not None:
-        bits = "  candidate created: " \
-            f"{prov.get('candidate_created_ts') or 'not recorded'}"
-        if prov.get("source") is not None:
-            bits += f" · source {prov['source']}"
-        lines.append(bits)
-    age = prov.get("touch_age_bars")
-    window = prov.get("validity_window_bars")
-    if age is not None and window is not None:
-        state = ("past the declared horizon — age is evidence, "
-                 "validity conviction decides"
-                 if int(age) > int(window) else
-                 "inside the declared horizon")
-        lines.append(f"  age: touch {age} bar(s) before the "
-                     f"evaluated bar · declared horizon {window} "
-                     f"bar(s) → {state}")
+    age, window = _get(prov, "touch_age_bars"), _get(
+        prov, "validity_window_bars")
+    if type(age) is int and type(window) is int \
+            and 0 <= age <= 10 ** 6 and 0 <= window <= 10 ** 6:
+        state = ("past the declared horizon \u2014 age is "
+                 "evidence, validity conviction decides"
+                 if age > window
+                 else "inside the declared horizon")
+        lines.append(
+            f"  age: touch {age} bar(s) before the evaluated "
+            f"bar \u00b7 declared horizon {window} bar(s) "
+            f"\u2192 {state}")
     if "execution_eligible" in prov:
-        if prov.get("execution_eligible"):
+        if _get(prov, "execution_eligible") is True:
             lines.append("  execution eligibility: eligible")
         else:
-            code = prov.get("eligibility_code") or "no code"
-            reason = dec.get("reason") or ""
-            lines.append(f"  execution eligibility: REFUSED "
-                         f"({code})"
-                         + (f" — {reason}" if reason else ""))
-    if fresh is not None:
-        lines.append(f"  data freshness: {fresh}s since last "
-                     f"closed bar (bar clock, not tick age — "
-                     f"tick-age gate is separate)")
+            code = _clean_text(
+                _get(prov, "eligibility_code"), "no code", 64)
+            reason = _clean_text(_get(dec, "reason"), "", 256)
+            lines.append(
+                f"  execution eligibility: REFUSED ({code})"
+                + (f" \u2014 {reason}" if reason else ""))
+    fresh_v = fresh if type(fresh) in (int, float) \
+        and _math.isfinite(fresh) and 0 <= fresh <= 10 ** 9 \
+        else None
+    if fresh_v is not None:
+        lines.append(
+            f"  data freshness: {fresh_v}s since last closed "
+            "bar (bar clock, not tick age \u2014 tick-age gate "
+            "is separate)")
     else:
-        lines.append("  data freshness: not recorded — no "
+        lines.append("  data freshness: not recorded \u2014 no "
                      "freshness measurement on this record")
     return lines
 
 
 def trigger_decision_lines(record: dict) -> list[str]:
-    """The complete trigger account for an observed candidate
-    (evidence["trigger_decision"], journal_audit): route
-    authority, source eligibility, the scan's explicit
-    non-evaluation of the trigger path, and the detector's own
-    facts.  Absent on records that carry no such block — the
-    section never invents a trigger verdict."""
-    ev = record.get("evidence") if isinstance(record, dict) else None
-    td = ev.get("trigger_decision") if isinstance(ev, dict) else None
+    """Trigger account from stored data only (chart7b): every
+    value one cleaned line; a secret-shaped detector fact or
+    authority claim never renders."""
+    rec = _snapshot(record)
+    ev = _get(rec, "evidence") if isinstance(rec, dict) else None
+    td = _get(ev, "trigger_decision") \
+        if isinstance(ev, dict) else None
     if not isinstance(td, dict):
         return []
     lines = ["Trigger decision:"]
-    if td.get("route") is not None:
-        lines.append(f"  route: {td['route']}")
-    if td.get("order_authority") is not None:
-        lines.append(f"  order authority: {td['order_authority']}")
-    if td.get("source") is not None:
-        live = td.get("source_is_live_decision")
-        lines.append(f"  source: {td['source']}"
-                     + (" (live decision)" if live is True
-                        else " (analytical only)"
-                        if live is False else ""))
-    if td.get("source_eligibility") is not None:
-        lines.append(f"  source eligibility: "
-                     f"{td['source_eligibility']}")
-    if td.get("trigger_path_note") is not None:
-        lines.append(f"  trigger path: {td['trigger_path_note']}")
-    facts = td.get("detector_facts")
+    for key, label in (("route", "route"),
+                       ("order_authority", "order authority")):
+        if _get(td, key) is not None:
+            lines.append(f"  {label}: "
+                         + _clean_text(_get(td, key), cap=128))
+    if _get(td, "source") is not None:
+        live = _get(td, "source_is_live_decision")
+        lines.append(
+            "  source: " + _clean_text(_get(td, "source"), cap=64)
+            + (" (live decision)" if live is True
+               else " (analytical only)"
+               if live is False else ""))
+    for key, label in (("source_eligibility", "source eligibility"),
+                       ("trigger_path_note", "trigger path")):
+        if _get(td, key) is not None:
+            lines.append(f"  {label}: "
+                         + _clean_text(_get(td, key), cap=128))
+    facts = _get(td, "detector_facts")
     if isinstance(facts, dict) and facts:
         lines.append("  detector facts (the playbook's own "
                      "predicate inputs for this candidate):")
-        for key in sorted(facts):
-            lines.append(f"    {key}: {facts[key]}")
+        shown = 0
+        for key in sorted(facts, key=lambda k: str(k))[:50]:
+            if not isinstance(key, str) or _is_secret_text(key):
+                continue
+            value = facts[key]
+            rendered = (_clean_text(value, "", 128)
+                        if isinstance(value, str)
+                        else _fmt_num(value))
+            if rendered:
+                lines.append(
+                    f"    {_clean_text(key, 'fact', 64)}: "
+                    f"{rendered}")
+                shown += 1
+        if not shown:
+            lines.append("    none recorded on this candidate")
     elif isinstance(facts, dict):
         lines.append("  detector facts: none recorded on this "
                      "candidate")
@@ -208,20 +381,37 @@ def trigger_decision_lines(record: dict) -> list[str]:
 
 
 def latest_evaluations(records) -> dict:
-    """Latest playbook_eval record per playbook, in journal
-    order (later records win).  Trigger-lifecycle records are
-    not playbook assessments and are skipped."""
+    """Latest playbook_eval record per playbook identity
+    (chart7b): stored data only, a respelled/homoglyph
+    playbook is the same playbook (later wins, one entry),
+    and a respelled record type mints no evaluation."""
+    if isinstance(records, (list, tuple)):
+        items = (list.__getitem__(records, slice(100000))
+                 if isinstance(records, list)
+                 else tuple.__getitem__(records, slice(100000)))
+    else:
+        items = []
     latest: dict[str, dict] = {}
-    for r in records or []:
-        if r.get("type") != "evaluation":
+    display: dict[str, str] = {}
+    for raw in items:
+        if not isinstance(raw, dict):
             continue
-        if r.get("kind") not in (None, "playbook_eval"):
+        if dict.get(raw, "type") != "evaluation":
             continue
-        name = r.get("playbook")
-        if name:
-            latest[str(name)] = r
+        if dict.get(raw, "kind") not in (None, "playbook_eval"):
+            continue
+        name = dict.get(raw, "playbook")
+        if not isinstance(name, str):
+            continue
+        clean = _clean_text(name, "", 128)
+        identity = _canon_word(name)
+        if not clean or not identity:
+            continue
+        key = display.setdefault(identity, clean)
+        snap = _snapshot(raw)
+        if isinstance(snap, dict):
+            latest[key] = snap
     return latest
-
 
 def _fmt_num(v) -> str:
     if type(v) is bool:
@@ -247,43 +437,31 @@ _SECRET_LABEL = _re.compile(
 
 
 def _clean_label(value, fallback="not recorded") -> str:
-    """One-line plain label from stored text only (census7c):
-    newline/bidi/zero-width cannot fake a row, a secret-shaped
-    value never renders, non-text is absent data."""
-    if type(value) is not str:
-        return fallback
-    clean = " ".join(
-        "".join(c if c.isprintable() else " "
-                for c in value).split())
-    clean = _re.sub(r"(?i)\bverdict\s*:", "verdict", clean)
-    if not clean or _SECRET_LABEL.search(clean):
-        return fallback
-    return clean[:80]
+    """One-line plain label (chart7b: respelled secrets and
+    verdict forgery fold to the fallback too)."""
+    return _clean_text(value, fallback, 80)
 
 
 def _strict_num(v):
-    """Finite float; bool/string/NaN/inf are not numbers here —
-    a corrupt geometry field renders absent, never as a price."""
-    import math
+    """Finite exact number; bool/string/NaN/inf/subclass lies
+    and absurd magnitudes are absent, never a price."""
     if type(v) not in (int, float):
         return None
     try:
         f = float(v)
     except OverflowError:
         return None
-    return f if math.isfinite(f) else None
+    return f if _math.isfinite(f) and abs(f) <= 1e15 else None
 
 
 def _strict_price(v):
     f = _strict_num(v)
-    return f if f is not None and f > 0 else None
+    return f if f is not None and 0 < f <= 1e7 else None
 
 
 def _strict_direction(v):
     """Exactly +/-1 as an int; 0/2/True/"1" name no side."""
-    if isinstance(v, bool) or not isinstance(v, int):
-        return None
-    return v if v in (1, -1) else None
+    return v if type(v) is int and v in (1, -1) else None
 
 
 def _shown_targets(cand, direction, entry):
@@ -305,71 +483,78 @@ def _shown_targets(cand, direction, entry):
         raw, label = cand.get("targets"), "target"
     if not isinstance(raw, (list, tuple)):
         return []
-    rows, seen = [], set()
-    for t in raw:
+    rows, seen = [], []
+    for t in list(raw)[:100]:
         v = _strict_price(t)
-        if v is None or v in seen or (v - entry) * direction <= 0:
+        # Epsilon distance is no rung, and jitter within a
+        # tick of a kept rung is the same level respelled
+        # (chart7b): 3750 / 3750.001 / 3749.999 is one target.
+        if v is None or (v - entry) * direction <= 0.05 \
+                or any(abs(v - kept) <= 0.05 for kept in seen):
             continue
-        seen.add(v)
+        seen.append(v)
         rows.append((label if not rows
                      else f"{label} {len(rows) + 1}", v))
     return rows
 
 
+
 def _kv_lines(block: dict, skip=("status", "note")) -> list[str]:
-    """Itemized key/value lines for a context block (structure
-    read / HTF context).  Nested values render compactly; the
-    block's own facts only."""
+    """Bounded cleaned key/value lines (chart7b): a flood
+    block, a secret-shaped key/value or a newline note can
+    neither bury the card nor forge a row on it."""
     lines = []
-    for key, value in block.items():
-        if key in skip or value is None:
+    if not isinstance(block, dict):
+        return lines
+    for key, value in list(block.items())[:50]:
+        if key in skip or value is None \
+                or not isinstance(key, str) \
+                or _is_secret_text(key):
+            continue
+        name = _clean_text(key, "", 64)
+        if not name:
             continue
         if isinstance(value, dict):
-            # A nested read with its own plain-words note (the
-            # tf_agreement note: agree / conflict / no-direction
-            # — read, flat / missing — no data) renders as the
-            # note, not a k=v dump — the note IS the read, and
-            # it says plainly why a TF counts as absent.  The
-            # majority vote is not in the note, so it rides
-            # beside it (same number as before, only arranged).
-            note = value.get("note")
-            if isinstance(note, str) and note:
+            note = _get(value, "note")
+            clean_note = _clean_text(note, "", 256) \
+                if isinstance(note, str) else ""
+            if clean_note:
                 extra = ""
-                if value.get("majority") is not None:
-                    _maj = value["majority"]
-                    extra = (" · majority "
-                             + ("long" if _maj == 1 else
-                                "short" if _maj == -1 else
+                maj = _get(value, "majority")
+                if type(maj) is int and maj in (1, -1, 0):
+                    extra = (" \u00b7 majority "
+                             + ("long" if maj == 1 else
+                                "short" if maj == -1 else
                                 "none (split)"))
-                lines.append(f"  {key}: {note}{extra}")
+                lines.append(f"  {name}: {clean_note}{extra}")
                 continue
             inner = ", ".join(
-                f"{k}={_fmt_num(v)}" for k, v in value.items()
-                if v is not None)
-            lines.append(f"  {key}: {inner or '(empty)'}")
+                f"{_clean_text(k, 'fact', 64)}={_fmt_num(v)}"
+                for k, v in list(value.items())[:20]
+                if v is not None and isinstance(k, str)
+                and not _is_secret_text(k))
+            lines.append(f"  {name}: {inner or '(empty)'}")
         elif isinstance(value, (list, tuple)):
-            inner = ", ".join(_fmt_num(v) for v in value)
-            lines.append(f"  {key}: {inner}")
+            inner = ", ".join(
+                _fmt_num(v) for v in list(value)[:20])
+            lines.append(f"  {name}: {inner}")
         else:
-            lines.append(f"  {key}: {_fmt_num(value)}")
+            lines.append(f"  {name}: {_fmt_num(value)}")
     return lines
 
 
 def _context_section(title: str, block, absent_label: str) -> list[str]:
-    """One context section (structure read / HTF context): the
-    block's facts, or ONE explicit not-produced line when the
-    route produced none — a marked absence is a fact, a missing
-    section would be a silent gap."""
+    """One context section, or one explicit not-produced line;
+    the absence note is cleaned like every other line."""
     if not isinstance(block, dict) or not block:
-        return [f"{title}: not produced — {absent_label}"]
-    if block.get("status") == "absent":
-        note = block.get("note") or absent_label
-        return [f"{title}: not produced — {note}"]
+        return [f"{title}: not produced \u2014 {absent_label}"]
+    if _canon_word(_get(block, "status")) == "absent":
+        note = _clean_text(_get(block, "note"), absent_label, 256)
+        return [f"{title}: not produced \u2014 {note}"]
     lines = _kv_lines(block)
     if not lines:
-        return [f"{title}: not produced — {absent_label}"]
+        return [f"{title}: not produced \u2014 {absent_label}"]
     return [f"{title}:"] + lines
-
 
 def _census_table(record: dict) -> list[str]:
     """The wired census evidence (live/census_evidence.py) as a
@@ -386,6 +571,9 @@ def _census_table(record: dict) -> list[str]:
     card; claimed counts/directions/prices are validated
     against stored rows, never rendered as claimed."""
     from .clarity import mono_table
+    record = _snapshot(record)
+    if not isinstance(record, dict):
+        record = {}
     ev = record.get("evidence") or {}
     census = ev.get("census") if isinstance(ev, dict) else None
     if not isinstance(census, dict):
@@ -577,7 +765,7 @@ def _coverage_line(markers: dict) -> str:
         return ""
     by_label: dict[str, set] = {}
     order: list[str] = []
-    for name, text in markers.items():
+    for name, text in list(markers.items())[:100]:
         if type(name) is not str:
             continue
         canon = "_".join(
@@ -616,35 +804,60 @@ def _coverage_line(markers: dict) -> str:
     return " · ".join(bits)
 
 
+
 def _grouped_evidence_section(items: list[dict],
                               groups) -> list[str]:
-    """Evidence grouped by independent group: one heading per
-    group, items marked + (for the trade) or − (against it).
-    Items with no group go under "ungrouped".  The detector and
-    source bar ride each item (provenance, never dropped)."""
-    if not items:
-        return ["Evidence:", "  ➖ none recorded"]
+    """Evidence grouped by independent group (chart7b):
+    duplicate items are one fact, the section is bounded,
+    and every item/detector/group is one cleaned line."""
+    clean_items = []
+    seen = set()
+    for it in list(items)[:200] if isinstance(
+            items, (list, tuple)) else []:
+        if not isinstance(it, dict):
+            continue
+        item = _clean_text(_get(it, "item"), "", 256)
+        if not item:
+            continue
+        stance = _get(it, "stance")
+        stance = stance if stance in (
+            "supporting", "contradictory") else "contradictory"
+        det = _clean_text(_get(it, "detector"),
+                          "detector not recorded", 64)
+        ts = _clean_text(_get(it, "source_bar_ts"),
+                         "bar ts not recorded", 64)
+        group = _clean_text(_get(it, "evidence_group"),
+                            "ungrouped", 64)
+        identity = (item, stance, det, ts, group)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        clean_items.append((group, stance, item, det, ts))
+        if len(clean_items) >= 50:
+            break
+    if not clean_items:
+        return ["Evidence:", "  \u2796 none recorded"]
     by_group: dict = {}
-    for it in items:
-        by_group.setdefault(it.get("evidence_group"), []).append(it)
-    order = [str(g) for g in (groups or [])]
+    for group, stance, item, det, ts in clean_items:
+        by_group.setdefault(group, []).append(
+            (stance, item, det, ts))
+    order = []
+    if isinstance(groups, (list, tuple)):
+        for g in list(groups)[:50]:
+            name = _clean_text(g, "", 64)
+            if name and name not in order:
+                order.append(name)
     keys = [g for g in order if g in by_group]
-    keys += [g for g in by_group if g not in keys and g is not None]
-    if None in by_group:
-        keys.append(None)
-    lines = [("Evidence — each group is ONE event (its items do "
-              "not stack as separate confirmations). + counts for "
-              "the trade, − counts against it:")]
+    keys += [g for g in by_group if g not in keys]
+    lines = [("Evidence \u2014 each group is ONE event (its "
+              "items do not stack as separate confirmations). "
+              "+ counts for the trade, \u2212 counts against it:")]
     for key in keys:
-        lines.append(f"  {key or 'ungrouped'}:")
-        for it in by_group[key]:
-            mark = "+" if it.get("stance") == "supporting" else "−"
-            det = it.get("detector") or "detector not recorded"
-            ts = it.get("source_bar_ts") or "bar ts not recorded"
-            lines.append(f"    {mark} {it.get('item')} "
-                         f"({det}, bar {ts})")
+        lines.append(f"  {key}:")
+        for stance, item, det, ts in by_group[key]:
+            mark = "+" if stance == "supporting" else "\u2212"
+            lines.append(f"    {mark} {item} ({det}, bar {ts})")
     return lines
-
 
 def render_assessment(record: dict, *,
                       symbol: str | None = None) -> str:
@@ -652,37 +865,54 @@ def render_assessment(record: dict, *,
     plain text (Telegram-shaped, no markup beyond the house
     emoji vocabulary).  Pure: no I/O, no state, no invention —
     every line traces to a field on the record."""
-    rec = record or {}
-    playbook = rec.get("playbook") or "unknown playbook"
-    tf = rec.get("intended_tf") or rec.get("actual_input_tf") \
-        or "TF not recorded"
-    clock = rec.get("evaluation_clock") or "clock not recorded"
-    instrument = symbol or rec.get("instrument") \
-        or "instrument not recorded"
-    shadow = is_judgment_record(rec)
+    # Stored data only, snapshotted once (chart7b): a lying
+    # dict cannot forge one section and contradict another,
+    # and every interpolated field below is one cleaned line.
+    rec = _snapshot(record)
+    if not isinstance(rec, dict):
+        rec = {}
+    playbook = _clean_text(rec.get("playbook"),
+                           "unknown playbook", 64)
+    tf = _clean_text(rec.get("intended_tf")
+                     or rec.get("actual_input_tf"),
+                     "TF not recorded", 32)
+    clock = _clean_text(rec.get("evaluation_clock"),
+                        "clock not recorded", 64)
+    instrument = _clean_text(
+        symbol if isinstance(symbol, str) and symbol
+        else rec.get("instrument"),
+        "instrument not recorded", 32)
+    shadow = _is_judgment_snapshot(rec)
     lines: list[str] = []
     lines.append(f"🧭 MARKET ASSESSMENT — {instrument}")
-    route = (rec.get("evidence") or {}).get("route") \
-        if isinstance(rec.get("evidence"), dict) else None
+    route = _clean_text(
+        rec["evidence"].get("route"), "", 64) \
+        if isinstance(rec.get("evidence"), dict) else ""
     head = f"{playbook} · {tf} · {clock}"
     if route:
         head += f" · route {route}"
     lines.append(head)
     prov = record_provenance(rec)
-    ev = rec.get("evidence") or {}
-    cand = rec.get("candidate") or {}
+    ev = rec.get("evidence") if isinstance(
+        rec.get("evidence"), dict) else {}
+    cand = rec.get("candidate") if isinstance(
+        rec.get("candidate"), dict) else {}
     # Journal auditability (owner, 2026-10-26): the record's own
     # evaluation timestamp first — provenance evaluation_ts is
     # the fallback for pre-fix journal lines.  A record with
     # neither still says so, explicitly.
-    evaluated = rec.get("ts") or prov.get("evaluation_ts") \
-        or "not recorded"
-    bar_ts = rec.get("last_bar_ts") or "bar ts not recorded"
+    evaluated_raw = rec.get("ts") or prov.get("evaluation_ts")
+    evaluated = _clean_text(evaluated_raw, "not recorded", 64)
+    bar_raw = rec.get("last_bar_ts")
+    bar_ts = _clean_text(bar_raw, "bar ts not recorded", 64)
     lines.append(f"bar {bar_ts} · evaluated {evaluated}")
-    source = rec.get("evaluation_source") or prov.get("source") \
-        or "not recorded"
+    if _future_stamp(evaluated_raw) or _future_stamp(bar_raw):
+        lines.append("⚠️ FUTURE-DATED record — its stamps are "
+                     "ahead of now; not a current assessment")
+    source_raw = rec.get("evaluation_source") or prov.get("source")
+    source = _clean_text(source_raw, "not recorded", 64)
     lines.append(f"source: {source}")
-    if source in _NON_LIVE_SOURCES:
+    if _canon_word(source_raw) in _NON_LIVE_SOURCES:
         if rec.get("outcome") == "stamp_proceeding":
             # Survey 4.3-remainder: the stamp record's candidate
             # DID proceed to the order path — the blanket
@@ -707,7 +937,8 @@ def render_assessment(record: dict, *,
     lines.append("")
 
     assessment = rec.get("assessment")
-    dec = rec.get("decision") or {}
+    dec = rec.get("decision") if isinstance(
+        rec.get("decision"), dict) else {}
     if not isinstance(assessment, dict):
         # Honesty floor: a record with no assessment block (a
         # pre-Phase-2 journal line, or the funnel's assessment
@@ -718,13 +949,18 @@ def render_assessment(record: dict, *,
                      "record carries no assessment block")
         if dec:
             lines.append(
-                f"Decision on record: {dec.get('result', '?')} "
-                f"({dec.get('reason_code') or 'no code'}) — "
-                f"{dec.get('reason') or 'no reason recorded'}")
+                "Decision on record: "
+                + _clean_text(dec.get("result"), "?", 64)
+                + " (" + _clean_text(
+                    dec.get("reason_code"), "no code", 64)
+                + ") — " + _clean_text(
+                    dec.get("reason"), "no reason recorded", 512))
         elif rec.get("outcome"):
             lines.append(
-                f"Outcome on record: {rec.get('outcome')} — "
-                f"{rec.get('reason') or 'no reason recorded'}")
+                "Outcome on record: "
+                + _clean_text(rec.get("outcome"), "?", 64)
+                + " — " + _clean_text(
+                    rec.get("reason"), "no reason recorded", 512))
         return "\n".join(lines)
 
     # --- verdict + plain-language reason ----------------------
@@ -733,7 +969,22 @@ def render_assessment(record: dict, *,
     # whole decision from the first lines (clarity pass, owner
     # 2026-12-11: raw figure dumps do not read like a table).
     from .clarity import explain_code, kv_lines, plain_reason
-    verdict = str(assessment.get("verdict") or "no-setup")
+    raw_verdict = assessment.get("verdict")
+    if isinstance(raw_verdict, str) \
+            and raw_verdict in _VERDICT_EMOJI:
+        verdict = raw_verdict
+    elif _canon_word(raw_verdict) in (
+            "watch", "rejected", "expired"):
+        verdict = _canon_word(raw_verdict)
+    elif _canon_word(raw_verdict) in ("no_setup", "signal"):
+        # A respelled SIGNAL is never upgraded to the real
+        # verdict (chart7b); it reads as a watch at most.
+        verdict = "watch" if _canon_word(
+            raw_verdict) == "signal" else "no-setup"
+    elif raw_verdict is None:
+        verdict = "no-setup"
+    else:
+        verdict = "unknown"
     if shadow and verdict == "signal":
         # Belt and braces: a judgment record's derived verdict
         # is "watch" by construction; if a future record shape
@@ -742,50 +993,66 @@ def render_assessment(record: dict, *,
         verdict = "watch"
     emoji = _VERDICT_EMOJI.get(verdict, "•")
     lines.append(f"{emoji} VERDICT: {verdict.upper()}")
-    reason_text = assessment.get("reason_text") \
-        or rec.get("reason_text") or dec.get("reason") \
-        or rec.get("reason") or "no reason recorded"
+    reason_text = _clean_text(
+        assessment.get("reason_text") or rec.get("reason_text")
+        or dec.get("reason") or rec.get("reason"),
+        "no reason recorded", 512)
     lines.append(f"Reason: {reason_text}")
     reason_code = dec.get("reason_code") or rec.get("reason_code")
-    if reason_code:
-        lines.append(f"Reason code: {explain_code(reason_code)}")
+    if isinstance(reason_code, str) and reason_code:
+        lines.append("Reason code: " + _clean_text(
+            explain_code(reason_code), "not recorded", 256))
 
     # --- below-floor / hard-line verdict, with its numbers ---
     # Wherever the record carries it (top level, decision,
     # candidate or assessment), the card shows the verdict and
     # the legs against their floors — the record explains
     # itself, no prose note needed beside it.
-    _fv = (rec.get("floor_verdict") or dec.get("floor_verdict")
-           or cand.get("floor_verdict")
-           or assessment.get("floor_verdict"))
+    _fv = next((b.get("floor_verdict") for b in
+                (rec, dec, cand, assessment)
+                if isinstance(b.get("floor_verdict"), dict)
+                and b.get("floor_verdict")), None)
     if isinstance(_fv, dict) and _fv:
-        lines.append(f"Floor verdict: {_fv.get('line') or ''}")
-        _geo = _fv.get("geometry") or _fv
-        _floors = _geo.get("floors") or {}
+        floor_line = _clean_text(_fv.get("line"), "", 256)
+        if floor_line:
+            lines.append(f"Floor verdict: {floor_line}")
+        _geo = _fv.get("geometry") if isinstance(
+            _fv.get("geometry"), dict) else _fv
+        _floors = _geo.get("floors") if isinstance(
+            _geo.get("floors"), dict) else {}
         _pairs = []
         for _key, _label in (
                 ("invalidation_atr", "invalidation"),
                 ("target_atr", "target")):
-            if _geo.get(_key) is not None:
-                _floor = _floors.get(_key)
+            _val = _strict_num(_geo.get(_key))
+            if _val is not None and abs(_val) <= 1e6:
+                _floor = _strict_num(_floors.get(_key))
                 _pairs.append((
                     _label,
-                    f"{float(_geo[_key]):.2f}x ATR"
-                    + (f" (floor {float(_floor):.2f}x)"
-                       if _floor is not None else "")))
-        _asym = _fv.get("asymmetry_floor") or {}
-        if _asym.get("total") is not None:
+                    f"{_val:.2f}x ATR"
+                    + (f" (floor {_floor:.2f}x)"
+                       if _floor is not None
+                       and abs(_floor) <= 1e6 else "")))
+        _asym = _fv.get("asymmetry_floor") if isinstance(
+            _fv.get("asymmetry_floor"), dict) else {}
+        _total = _strict_num(_asym.get("total"))
+        if _total is not None and abs(_total) <= 1e6:
+            _floor_v = _strict_num(_asym.get("floor")) or 0.0
             _pairs.append((
                 "asymmetry score",
-                (f"{float(_asym['total']):.0f} vs floor "
-                 f"{float(_asym.get('floor') or 0):.0f} "
-                 f"({_asym.get('path') or '?'}) — "
-                 f"{_asym.get('verdict') or ''}")))
-        for _hl in (_fv.get("hard_lines") or []):
-            if isinstance(_hl, dict) and not _hl.get("ok", True):
+                (f"{_total:.0f} vs floor {_floor_v:.0f} "
+                 f"({_clean_text(_asym.get('path'), '?', 64)}) — "
+                 + _clean_text(_asym.get("verdict"), "", 64))))
+        _hard = _fv.get("hard_lines")
+        for _hl in list(_hard)[:20] if isinstance(
+                _hard, (list, tuple)) else []:
+            if isinstance(_hl, dict) \
+                    and _hl.get("ok") is False:
                 _pairs.append((
-                    f"hard line {_hl.get('check') or '?'}",
-                    str(_hl.get("reason") or "failed")))
+                    "hard line " + _clean_text(
+                        _hl.get("check"), "?", 64),
+                    _clean_text(_hl.get("reason"),
+                                "failed", 256)))
         if _pairs:
             lines.extend(kv_lines(_pairs))
 
@@ -798,6 +1065,13 @@ def render_assessment(record: dict, *,
         direction = _strict_direction(cand.get("direction"))
         entry = _strict_price(cand.get("entry"))
         stop = _strict_price(cand.get("stop"))
+        # Wrong-symbol scale (chart7b): EURUSD-scale geometry
+        # under a gold instrument is not a gold plan.
+        if _canon_word(instrument).startswith(("xau", "gold")):
+            if entry is not None and not 50.0 <= entry <= 100000.0:
+                entry = stop = None
+            if stop is not None and not 50.0 <= stop <= 100000.0:
+                stop = None
         pairs = []
         if direction is not None:
             pairs.append(("side",
@@ -806,7 +1080,7 @@ def render_assessment(record: dict, *,
             pairs.append(("entry", _fmt_price(entry)))
         if stop is not None and not (
                 direction is not None and entry is not None
-                and (entry - stop) * direction <= 0):
+                and (entry - stop) * direction <= 0.05):
             pairs.append(("stop (invalidation)", _fmt_price(stop)))
         for label, price in _shown_targets(cand, direction, entry):
             pairs.append((label, _fmt_price(price)))
@@ -831,44 +1105,47 @@ def render_assessment(record: dict, *,
             lines.extend(kv_lines(pairs))
 
     # --- the two verdict layers, in plain words ----------------
-    av = dec.get("analytical_verdict") or {}
-    ex = dec.get("execution") or {}
+    av = dec.get("analytical_verdict") if isinstance(
+        dec.get("analytical_verdict"), dict) else {}
+    ex = dec.get("execution") if isinstance(
+        dec.get("execution"), dict) else {}
     if av or ex:
         layer = []
         if av:
             layer.append(
-                f"strategy: {av.get('verdict', '?')}"
-                + (f" ({av['reason_code']})"
+                "strategy: " + _clean_text(
+                    av.get("verdict"), "?", 64)
+                + (" (" + _clean_text(
+                    av.get("reason_code"), "?", 64) + ")"
                    if av.get("reason_code") else ""))
         if ex:
-            outcome = str(ex.get("outcome") or "not_attempted")
+            outcome_raw = ex.get("outcome")
+            outcome = outcome_raw if isinstance(
+                outcome_raw, str) else "not_attempted"
             code = ex.get("reason_code")
-            # Order-path results that mean an order exists at the
-            # broker — re-derived locally from
-            # funnel.ORDERED_RESULTS (assessment_render stays
-            # self-contained; see audit_validation.py).
             _placed = ("filled", "placed_pending", "layer_filled",
                        "layer_pending")
             _refused = ("refused_in_order_path", "rejected")
-            if ex.get("eligible") and outcome in _placed:
+            if ex.get("eligible") is True and outcome in _placed:
                 layer.append(f"order: placed ({outcome})")
             elif outcome == "not_attempted":
                 layer.append("order: not attempted")
-            elif code:
+            elif isinstance(code, str) and code:
                 layer.append(
-                    f"order: refused — {plain_reason(code)} "
-                    f"({code})")
+                    "order: refused — " + _clean_text(
+                        plain_reason(code), "refused", 256)
+                    + " (" + _clean_text(code, "?", 64) + ")")
             elif outcome in _refused:
                 layer.append(f"order: refused ({outcome})")
             else:
-                # An outcome this renderer does not classify is
-                # printed verbatim, never claimed as a refusal.
-                layer.append(f"order: {outcome}")
+                layer.append("order: " + _clean_text(
+                    outcome, "unknown", 64))
         lines.append(" · ".join(layer))
     elif dec:
         lines.append(
-            f"Decision: {dec.get('result', '?')} · "
-            f"order result: {dec.get('order_result', 'not_attempted')}")
+            "Decision: " + _clean_text(dec.get("result"), "?", 64)
+            + " · order result: " + _clean_text(
+                dec.get("order_result"), "not_attempted", 64))
 
     # --- freshness & provenance (Runtime Truth item 3) ----------
     _fresh = freshness_lines(rec)
@@ -909,18 +1186,22 @@ def render_assessment(record: dict, *,
     # separate confirmations.  + counts for the trade, − counts
     # against it (clarity pass).
     lines.append("")
-    items = assessment.get("evidence_items") or []
-    if not items:
+    items = assessment.get("evidence_items")
+    if not isinstance(items, (list, tuple)) or not items:
         # Fall back to the flat lists (older record shapes):
         # still the record's own evidence, detector/ts marked
         # as not recorded rather than invented.
         _sup: list[dict] = []
         _con: list[dict] = []
-        for text in assessment.get("supporting_evidence") or []:
+        _sup_raw = assessment.get("supporting_evidence")
+        for text in list(_sup_raw)[:100] if isinstance(
+                _sup_raw, (list, tuple)) else []:
             _sup.append({"item": text, "stance": "supporting",
                          "detector": None, "source_bar_ts": None,
                          "evidence_group": None})
-        for text in assessment.get("contradictory_evidence") or []:
+        _con_raw = assessment.get("contradictory_evidence")
+        for text in list(_con_raw)[:100] if isinstance(
+                _con_raw, (list, tuple)) else []:
             _con.append({"item": text, "stance": "contradictory",
                          "detector": None, "source_bar_ts": None,
                          "evidence_group": None})
@@ -934,25 +1215,33 @@ def render_assessment(record: dict, *,
     from .clarity import mono_table
     lines.append("")
     scenarios = assessment.get("competing_scenarios")
-    if isinstance(scenarios, list) and scenarios:
+    if isinstance(scenarios, (list, tuple)) and scenarios:
         lines.append("Competing scenarios:")
         rows: list[list[str]] = []
         reasons: list[str] = []
-        for s in scenarios:
-            if isinstance(s, dict):
-                scen = str(s.get("scenario") or "?")
-                status = str(s.get("status") or "?")
-                head, _, tail = status.partition(" — ")
-                rows.append([scen, head.strip() or "?"])
-                if tail.strip():
-                    reasons.append(f"  ↳ {scen}: {tail.strip()}")
+        seen_scen = set()
+        for entry_s in list(scenarios)[:20]:
+            if isinstance(entry_s, dict):
+                scen = _clean_text(entry_s.get("scenario"),
+                                   "?", 128)
+                status = _clean_text(entry_s.get("status"),
+                                     "?", 256)
             else:
-                rows.append([str(s), "?"])
+                scen = _clean_text(entry_s, "?", 128)
+                status = "?"
+            if (scen, status) in seen_scen:
+                continue
+            seen_scen.add((scen, status))
+            head, _, tail = status.partition(" — ")
+            rows.append([scen, head.strip() or "?"])
+            if tail.strip():
+                reasons.append(f"  ↳ {scen}: {tail.strip()}")
         lines.extend(mono_table(["scenario", "status"], rows))
         lines.extend(reasons)
     elif isinstance(scenarios, dict):
-        note = scenarios.get("note") or \
-            "this route produces no competing scenarios"
+        note = _clean_text(
+            scenarios.get("note"),
+            "this route produces no competing scenarios", 256)
         lines.append(f"Competing scenarios: not produced — {note}")
     else:
         lines.append("Competing scenarios: not produced — "
@@ -960,13 +1249,18 @@ def render_assessment(record: dict, *,
 
     # --- selected action / rejected alternatives ------------------
     if dec.get("selected_action"):
-        lines.append(f"Selected action: {dec['selected_action']}")
-    for alt in dec.get("rejected_alternatives") or []:
-        lines.append(f"Rejected alternative: {alt}")
+        lines.append("Selected action: " + _clean_text(
+            dec["selected_action"], "not recorded", 256))
+    _alts = dec.get("rejected_alternatives")
+    for alt in list(_alts)[:20] if isinstance(
+            _alts, (list, tuple)) else []:
+        lines.append("Rejected alternative: " + _clean_text(
+            alt, "not recorded", 256))
     if dec.get("floor_authority"):
         lines.append(
             "Floors used (which score floor decided this): "
-            f"{dec['floor_authority']}")
+            + _clean_text(dec["floor_authority"],
+                          "not recorded", 256))
 
     # --- wired census evidence: a table --------------------------
     lines.append("")
@@ -977,7 +1271,8 @@ def render_assessment(record: dict, *,
     # each); a compact coverage line keeps every fact without
     # the second wall of text.
     lines.append("")
-    markers = assessment.get("capability_markers") or {}
+    markers = assessment.get("capability_markers")
+    markers = markers if isinstance(markers, dict) else {}
     if markers:
         lines.append("Coverage: " + _coverage_line(markers))
     else:

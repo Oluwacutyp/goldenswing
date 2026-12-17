@@ -43,7 +43,9 @@ def _finite_dim(x) -> float:
     if type(x) not in (int, float, Decimal, Fraction):
         # numpy scalars without importing numpy at module load
         mod = type(x).__module__
-        if mod != "numpy" or type(x).__name__ in ("bool_", "object_"):
+        if mod != "numpy" or type(x).__name__ in (
+                "bool_", "object_", "str_", "bytes_",
+                "datetime64", "timedelta64", "void"):
             raise ValueError(f"patch dimension is not a number: {x!r}")
     try:
         v = float(x)
@@ -111,16 +113,67 @@ def _check_patch_kwargs(kwargs):
             kwargs[key] = v
     for key in ("facecolor", "edgecolor", "color"):
         v = kwargs.get(key)
-        if type(v) in (list, tuple):
+        if isinstance(v, (list, tuple)):
             # an RGB(A) tuple with a NaN / out-of-range channel
-            # is an invisible or clamped patch the chart claims
-            if len(v) not in (3, 4):
+            # is an invisible or clamped patch the chart claims;
+            # a subclass reads at its STORED items (chart7a)
+            raw = (list.__getitem__(v, slice(None))
+                   if isinstance(v, list)
+                   else tuple.__getitem__(v, slice(None)))
+            if len(raw) not in (3, 4):
                 raise ValueError(f"patch {key} is not RGB(A)")
             kwargs[key] = tuple(
-                _finite_dim(c) for c in v)
+                _finite_dim(c) for c in raw)
             if any(not 0.0 <= c <= 1.0 for c in kwargs[key]):
                 raise ValueError(f"patch {key} channel outside 0-1")
+        elif type(v).__module__ == "numpy" \
+                and type(v).__name__ == "ndarray":
+            # an array colour bypassed the tuple check whole:
+            # facecolor=array([nan,0,0]) drew invisible (chart7a)
+            if getattr(v.dtype, "kind", "") not in "fiu" \
+                    or v.shape not in ((3,), (4,)):
+                raise ValueError(f"patch {key} is not RGB(A)")
+            kwargs[key] = tuple(
+                _finite_dim(c) for c in v.tolist())
+            if any(not 0.0 <= c <= 1.0 for c in kwargs[key]):
+                raise ValueError(f"patch {key} channel outside 0-1")
+    for key in ("linestyle", "dashes"):
+        if key in kwargs and kwargs[key] is not None:
+            kwargs[key] = _check_dashes(kwargs[key],
+                                        pair=key == "linestyle")
     return kwargs
+
+
+def _check_dashes(v, *, pair):
+    """A dash pattern with finite non-negative geometry: a NaN
+    dash drew an invisible edge the chart claimed (chart7a)."""
+    if pair and isinstance(v, str):
+        return str.__str__(v)
+    if not isinstance(v, (list, tuple)):
+        raise TypeError("patch linestyle is not a dash pattern")
+    raw = (list.__getitem__(v, slice(None))
+           if isinstance(v, list)
+           else tuple.__getitem__(v, slice(None)))
+    if pair:
+        if len(raw) != 2:
+            raise ValueError("patch linestyle is not a pair")
+        offset, dashes = raw
+        offset = None if offset is None else _finite_dim(offset)
+        if dashes is None:
+            return (offset, None)
+        raw = dashes
+        if not isinstance(raw, (list, tuple)):
+            raise ValueError("patch dashes are not a sequence")
+        raw = (list.__getitem__(raw, slice(None))
+               if isinstance(raw, list)
+               else tuple.__getitem__(raw, slice(None)))
+    if len(raw) > 32:
+        raise ValueError("patch dashes are unbounded")
+    clean = tuple(
+        None if d is None else _finite_dim(d) for d in raw)
+    if any(d is not None and d < 0 for d in clean):
+        raise ValueError("patch dashes must be non-negative")
+    return (offset, clean) if pair else clean
 
 
 def rect(*args, **kwargs):

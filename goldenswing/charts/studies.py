@@ -12,6 +12,9 @@ never a re-computation on the wrong clock.
 
 from __future__ import annotations
 
+import re
+import unicodedata
+
 import numpy as np
 import pandas as pd
 
@@ -254,15 +257,31 @@ def _study_series_impl(frame, kind: str, params: dict | None = None
         if not isinstance(levels, dict) or not levels:
             return None
         out = {}
+        _seen = set()
         for name, price in list(dict.items(levels))[:64]:
             p = _fin(price)
-            if p is None or p <= 0 or not isinstance(name, str):
+            if p is None or not 0 < p <= 1e7 \
+                    or not isinstance(name, str):
                 continue
-            out[str.__str__(name)[:128]] = np.full(len(frame), p)
+            # Label is a level name, not a secret/verdict
+            # channel; respelled duplicates are one level.
+            label = unicodedata.normalize(
+                "NFKC", str.__str__(name)).strip()
+            folded = label.casefold()
+            if not re.fullmatch(
+                    r"[A-Za-z][A-Za-z0-9 _\-]{0,63}", label) \
+                    or any(w in folded for w in (
+                        "bearer", "token", "secret", "password",
+                        "credential")) or folded in _seen:
+                continue
+            _seen.add(folded)
+            out[label] = np.full(len(frame), p)
         return out or None
     if kind == "ema_pair":
         fp = _period(_get(params, "fast", 9), 9)
         sp = _period(_get(params, "slow", 21), 21)
+        if fp >= sp:
+            return None  # inverted pair is not an EMA pair
         fast = close.ewm(span=fp, adjust=False,
                          min_periods=fp).mean()
         slow = close.ewm(span=sp, adjust=False,
@@ -298,7 +317,7 @@ def study_levels(frame, kind: str) -> dict | None:
         for name, key in (("POC", "poc"), ("VAH", "vah"),
                           ("VAL", "val")):
             value = _fin(_get(state, key))
-            if value is not None and value > 0:
+            if value is not None and 0 < value <= 1e7:
                 out[name] = value
         # Value area must contain its POC: an inverted / outside
         # profile is corrupt, never drawn as measured levels.
@@ -307,6 +326,8 @@ def study_levels(frame, kind: str) -> dict | None:
         if {"POC", "VAH", "VAL"} <= set(out) and not (
                 out["VAL"] <= out["POC"] <= out["VAH"]):
             return None
+        if set(out) != {"POC", "VAH", "VAL"}:
+            return None  # partial profile is not a value area
         return out or None
     return None
 

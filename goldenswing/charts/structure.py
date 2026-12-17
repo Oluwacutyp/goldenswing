@@ -33,6 +33,8 @@ from fractions import Fraction
 import numpy as np
 import pandas as pd
 
+from .safe_json import redact_secret_text
+
 __all__ = [
     "SwingPoint",
     "swing_points",
@@ -121,7 +123,7 @@ def _text(x, cap=64):
         ("Cc", "Cf", "Cs", "Zl", "Zp") and ord(c) != 127 else " "
         for c in clean)
     clean = clean.encode("utf-8", "replace").decode("utf-8")
-    return clean[:cap]
+    return redact_secret_text(clean[:cap])[:cap]
 
 
 def _exact_int(x):
@@ -264,6 +266,12 @@ def _frame(frame) -> pd.DataFrame:
             raise ValueError(f"frame is missing column {col!r}")
     if not isinstance(frame.index, pd.DatetimeIndex):
         raise ValueError("frame index is not a clock")
+    _years = frame.index.year
+    if len(_years) and (int(_years.min()) < 1970
+                        or int(_years.max()) > 2100):
+        # a year-2200/1800 frame measured as the live
+        # workspace is fabricated provenance (chart7a)
+        raise ValueError("frame clock is outside 1970..2100")
     # Positions the caller frame already carries (measure_
     # workspace re-frames its own cleaned frame per overlay):
     # re-deriving them as arange made the neighbours of a
@@ -388,7 +396,8 @@ def _iso(ts) -> str:
         ts = pd.Timestamp(ts)
     except (TypeError, ValueError, OverflowError):
         return ""
-    return "" if pd.isna(ts) else ts.isoformat()
+    return "" if pd.isna(ts) or not 1970 <= ts.year <= 2100 \
+        else ts.isoformat()
 
 
 # ------------------------------------------------------------------ swings
@@ -467,7 +476,14 @@ def label_swings(points) -> list[dict]:
             continue
         _seen.add((index, kind))
         clean.append(SwingPoint(index, ts, price, kind))
+    last_ts = None
     for p in sorted(clean, key=lambda q: q.index):
+        if last_ts is not None and p.ts <= last_ts:
+            # a later bar stamped at/before an earlier swing
+            # is a clock that contradicts the bar order; its
+            # HH/HL claim is unattested (chart7a)
+            continue
+        last_ts = p.ts
         kind = p.kind
         if kind not in prev:
             lab = "H" if kind == "high" else "L"
@@ -801,8 +817,11 @@ def volatility_regime(frame, *, period: int = 14, window: int = 50,
             return "contraction"
         return "normal"
 
-    if len(df) < 2 or not np.isfinite(atr[-1]) or atr[-1] <= 0 \
-            or not np.isfinite(med[-1]) or med[-1] <= 0:
+    _eps = max(1e-12, abs(float(close[-1])) * 1e-12) \
+        if len(close) else 1e-12
+    if len(df) < 2 or not np.isfinite(atr[-1]) \
+            or atr[-1] <= _eps \
+            or not np.isfinite(med[-1]) or med[-1] <= _eps:
         # One bar (or a flat frame) has no regime: ratio 1.0
         # against itself fabricated a "normal" read.
         last = float("nan")
@@ -984,6 +1003,22 @@ def mtf_state(frame, *, tf: str) -> dict:
     except ValueError as exc:
         return {"tf": tf, "available": False,
                 "reason": str(exc)}
+    _tf_seconds = {"M1": 60, "M5": 300, "M15": 900,
+                   "M30": 1800, "H1": 3600, "H4": 14400,
+                   "D1": 86400, "W1": 604800}
+    if tf in _tf_seconds and len(df) > 1:
+        _deltas = np.diff(df.index.asi8) / 1e9
+        _deltas = _deltas[_deltas > 0]
+        _median = float(np.median(_deltas)) if len(_deltas) \
+            else 0.0
+        if not 0.75 * _tf_seconds[tf] <= _median \
+                <= 1.33 * _tf_seconds[tf]:
+            # an H1 frame labelled M1/D1 is a forged clock:
+            # the state would be read as another timeframe's
+            # own measurement (chart7a)
+            return {"tf": tf, "available": False,
+                    "reason": f"frame bar interval "
+                              f"{_median:.0f}s is not {tf}"}
     swings = label_swings(swing_points(df))
     highs = [s for s in swings if s["kind"] == "high"]
     lows = [s for s in swings if s["kind"] == "low"]

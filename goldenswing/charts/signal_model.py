@@ -23,6 +23,7 @@ from __future__ import annotations
 import math
 import re as _re
 import time as _time
+import unicodedata as _unicodedata
 from dataclasses import dataclass, field
 
 _NATIVE_PLAYBOOKS = ("qm_m5", "qm_d1")
@@ -42,12 +43,35 @@ _SECRET_TEXT = _re.compile(
     r"|\b[\w.-]+/[\w.-]+/[\w.-]+)")
 
 
+_INVISIBLE = dict.fromkeys(
+    [0x200b, 0x200c, 0x200d, 0xfeff, 0x2060, 0x00ad,
+     0x202a, 0x202b, 0x202c, 0x202d, 0x202e], None)
+
+
+def _secret_fold(text: str) -> str:
+    """Respelled secret words fold to one spelling (chart7b):
+    invisible characters, fullwidth, p@ssword and spaced-out
+    single letters ("t o k e n") are the same word."""
+    folded = _unicodedata.normalize(
+        "NFKC", text).translate(_INVISIBLE).casefold()
+    folded = folded.translate(str.maketrans({
+        "\u0430": "a", "\u0435": "e", "\u043e": "o",
+        "\u0440": "p", "\u0441": "c", "\u0445": "x",
+        "\u0443": "y", "\u0456": "i", "\u0455": "s",
+        "\u04bb": "h", "\u043a": "k", "\u043c": "m",
+        "\u043d": "h", "\u0442": "t", "\u0432": "b"}))
+    folded = folded.replace("@", "a").replace("$", "s")
+    return _re.sub(r"\b(?:\w )+(\w)\b",
+                   lambda m: m.group(0).replace(" ", ""), folded)
+
+
 def _safe_text(x, cap=256):
     """Free text a chart may print, or "" (chart6b): a reason /
     trigger line carrying a secret word or a path is disclosure
     dressed as analysis."""
     text = _text(x)[:cap]
-    if not text or _SECRET_TEXT.search(text):
+    if not text or _SECRET_TEXT.search(text) \
+            or _SECRET_TEXT.search(_secret_fold(text)):
         return ""
     if any(len(tok) >= 32 and tok.isalnum()
            for tok in text.split()):
@@ -137,7 +161,9 @@ def _text(x):
         return ""
     plain = str.__str__(x)
     return "".join(
-        ch if ch.isprintable() else " " for ch in plain).strip()
+        ch if ch.isprintable() else
+        "" if ord(ch) in _INVISIBLE else " "
+        for ch in plain).strip()
 
 
 def _plain_seq(values, cap=10000):
@@ -444,6 +470,11 @@ def effective_r(*, entry: float, broker_stop: float | None,
     if not ahead:
         return None
     risk = abs(attainable - broker_stop)
+    # Sub-tick risk/reward is epsilon geometry, not an R
+    # (chart7b): a 0.001 stop under a 0.001 target read 1R.
+    if risk <= 0.05 or min(
+            abs(t - attainable) for t in ahead) <= 0.05:
+        return None
     r = min(abs(t - attainable) for t in ahead) / risk
     return r if math.isfinite(r) and r <= 1000.0 else None
 
@@ -1440,7 +1471,11 @@ def label_spec(value: float, text: str, color: str, *, bold: bool = False,
     # label carries: artifact/engine classify specs by their
     # " ENTRY"/" STOP"/" T" prefixes, and stripping it silently
     # dropped entry/stop/target objects from the record.
-    canon = _text(text)
+    # A label is chart text, not markup or disclosure
+    # (chart7b): "<script>token ..." rode the spec verbatim.
+    canon = _safe_text(text)
+    if "<" in canon or ">" in canon:
+        canon = ""
     return {"value": price,
             "text": (" " + canon[:255]) if canon else "",
             "color": color,

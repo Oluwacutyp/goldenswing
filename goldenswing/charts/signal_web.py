@@ -265,8 +265,11 @@ def _text(value, cap=128):
     # Cap before scanning: a 60MB free-text field was joined
     # char by char whole before its 512-char cap applied.
     raw = str.__str__(value)[:cap * 4 + 1024]
-    text = "".join(ch if ch.isprintable() else " "
-                   for ch in raw).strip()[:cap]
+    text = "".join(
+        ch if ch.isprintable() else
+        "" if ord(ch) in (0x200b, 0x200c, 0x200d, 0xfeff,
+                          0x2060, 0x00ad) else " "
+        for ch in raw).strip()[:cap]
     return text or None
 
 
@@ -330,6 +333,11 @@ def _safe_text(value, cap=512):
     if text is None or _SECRET_TEXT.search(text):
         return None
     folded = _fold_text(text)
+    # Spaced single letters are the same word (chart7b):
+    # "t a k e" / "t o k e n" rode past the word checks.
+    folded = re.sub(r"\b(?:\w )+(\w)\b",
+                    lambda m: m.group(0).replace(" ", ""),
+                    folded.replace("@", "a"))
     if re.search(r"\b(pass\s*word|passwd|pwd|api\s*key|secret|"
                  r"token|bearer|credential|cookie|"
                  r"authorization|private\s*key|auth)\b",

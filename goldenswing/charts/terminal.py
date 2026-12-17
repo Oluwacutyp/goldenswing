@@ -215,14 +215,14 @@ function draw(){if(!bars.length){ctx.clearRect(0,0,cv.clientWidth,cv.height);ret
       ctx.fillStyle='rgba(239,83,80,0.05)';ctx.fillRect(0,Y(rhi),W,Y(eq)-Y(rhi));
       ctx.fillStyle='rgba(38,166,154,0.05)';ctx.fillRect(0,Y(eq),W,Y(rlo)-Y(eq));
       ctx.strokeStyle=TXT;ctx.setLineDash([4,3]);ctx.beginPath();ctx.moveTo(0,Y(eq));ctx.lineTo(W,Y(eq));ctx.stroke();ctx.setLineDash([]);}
-    if(ov('ov-zone')&&studies.zone&&fin(studies.zone.top)&&fin(studies.zone.bottom)){ctx.fillStyle='rgba(247,185,36,0.25)';
+    if(ov('ov-zone')&&studies.zone&&fin(studies.zone.top)&&fin(studies.zone.bottom)&&studies.zone.top>studies.zone.bottom&&studies.zone.bottom>0&&studies.zone.top<=1e7){ctx.fillStyle='rgba(247,185,36,0.25)';
       ctx.fillRect(0,Y(studies.zone.top),W,Y(studies.zone.bottom)-Y(studies.zone.top));}
-    if(ov('ov-nearby')){arr(studies.nearby).forEach(z=>{if(!z||!fin(z.level))return;ctx.strokeStyle=z.side==='support'?UP:z.side==='resistance'?DN:TXT;
+    if(ov('ov-nearby')){arr(studies.nearby).forEach(z=>{if(!z||!fin(z.level)||z.level<=0||z.level>1e7)return;ctx.strokeStyle=z.side==='support'?UP:z.side==='resistance'?DN:TXT;
       ctx.lineWidth=z.tier==='MAJOR'?1.2:0.7;ctx.setLineDash(z.tier==='MAJOR'?[]:[6,3]);
       ctx.beginPath();ctx.moveTo(0,Y(z.level));ctx.lineTo(W,Y(z.level));ctx.stroke();ctx.setLineDash([]);
       ctx.fillStyle=ctx.strokeStyle;ctx.font='11px monospace';
       ctx.fillText((z.tier?z.tier+' ':'')+fmt(z.level),W-110,Y(z.level)-2);});}
-    if(ov('ov-fib')&&studies.fib){arr(studies.fib.levels).forEach(l=>{if(!Array.isArray(l)||!fin(l[0])||!fin(l[1]))return;ctx.strokeStyle='#8d6e00';ctx.lineWidth=0.7;ctx.setLineDash([4,3]);
+    if(ov('ov-fib')&&studies.fib){arr(studies.fib.levels).forEach(l=>{if(!Array.isArray(l)||!fin(l[0])||!fin(l[1])||l[0]<0||l[0]>2||l[1]<=0||l[1]>1e7)return;ctx.strokeStyle='#8d6e00';ctx.lineWidth=0.7;ctx.setLineDash([4,3]);
       ctx.beginPath();ctx.moveTo(0,Y(l[1]));ctx.lineTo(W,Y(l[1]));ctx.stroke();ctx.setLineDash([]);
       ctx.fillStyle='#8d6e00';ctx.font='11px monospace';ctx.fillText(l[0].toFixed(3),W-70,Y(l[1])-2);});
       if(Array.isArray(studies.fib.ote)&&fin(studies.fib.ote[0])&&fin(studies.fib.ote[1])){ctx.fillStyle='rgba(141,110,0,0.12)';ctx.fillRect(0,Y(studies.fib.ote[1]),W,Y(studies.fib.ote[0])-Y(studies.fib.ote[1]));}}}
@@ -510,10 +510,13 @@ def build_terminal_page(*, instrument: str = "XAUUSD") -> str:
     clean = unicodedata.normalize("NFKC", "".join(
         c for c in raw
         if c.isprintable() and not 0xD800 <= ord(c) <= 0xDFFF)
-    ).strip()[:32]
-    if not clean or any(ord(c) > 127 for c in clean) or re.search(
-            r"(?i)(password|passwd|secret|token|api[-_]?key)"
-            r"\s*[:=]", clean):
+    ).strip()
+    # Symbol-shaped only (chart7c): "TAKE NOW" / "EUR USD" /
+    # a bare credential word printed in the title as the
+    # instrument. Fullwidth canonicalizes; anything else is
+    # the default, never the claimed text.
+    if not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._#+\-]{0,31}", clean):
         clean = "XAUUSD"
     return TERMINAL_PAGE.replace(
         "__INSTRUMENT__", html.escape(clean))

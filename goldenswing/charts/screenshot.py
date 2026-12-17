@@ -34,6 +34,8 @@ import tempfile
 import zlib
 from pathlib import Path
 
+from .safe_json import is_secret_key, redact_secret_text
+
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 _SYSTEM_NAMES = ("chromium", "chromium-browser", "google-chrome",
@@ -108,11 +110,14 @@ def stamp_png_text(png: bytes, fields: dict) -> bytes:
     chunks = b""
     stamped_keys = set()
     for key, value in list(fields.items())[:_MAX_TEXT_FIELDS]:
-        if type(key) is not str:
+        if type(key) is not str or is_secret_key(key):
+            # a secret-bearing field name is never provenance:
+            # stamp_png_text({"api_key": ...}) rode the PNG
+            # metadata whole (chart7a)
             continue
         clean_key = "".join(
             ch for ch in key[:128] if 32 <= ord(ch) < 127).strip()[:64]
-        if not clean_key or clean_key in stamped_keys:
+        if not clean_key or clean_key.casefold() in stamped_keys:
             # Two raw keys cleaning to one provenance key
             # ("Chart-Record" / "Chart-Record ") stamped twice:
             # first wins here, last wins in other PNG readers —
@@ -127,6 +132,7 @@ def stamp_png_text(png: bytes, fields: dict) -> bytes:
             text = repr(value)
         else:
             continue
+        text = redact_secret_text(text)
         text = "".join(ch if 32 <= ord(ch) != 127 else " "
                        for ch in text).strip()
         if not text:
@@ -136,7 +142,7 @@ def stamp_png_text(png: bytes, fields: dict) -> bytes:
         data = (clean_key.encode("latin-1", "replace")
                 + b"\x00"
                 + text.encode("latin-1", "replace"))
-        stamped_keys.add(clean_key)
+        stamped_keys.add(clean_key.casefold())
         chunks += (struct.pack(">I", len(data)) + b"tEXt" + data
                    + struct.pack(
                        ">I",
@@ -158,7 +164,8 @@ def stamp_png_text(png: bytes, fields: dict) -> bytes:
             break
         chunk = tail[pos:pos + 12 + length]
         drop = False
-        if ctype == b"tEXt" and length <= 65792:
+        if ctype in (b"tEXt", b"zTXt", b"iTXt") \
+                and length <= 65792:
             data = bytes(tail[pos + 8:pos + 8 + length])
             crc = struct.unpack(
                 ">I", tail[pos + 8 + length:pos + 12 + length])[0]
@@ -166,7 +173,12 @@ def stamp_png_text(png: bytes, fields: dict) -> bytes:
                     and b"\x00" in data:
                 old_key = data.partition(b"\x00")[0].decode(
                     "latin-1", "replace")
-                drop = old_key in stamped_keys
+                # zTXt/iTXt carry the same keyword before the
+                # NUL: a forged compressed/international stamp
+                # under our key survived beside the real tEXt,
+                # and a case-variant key is the same provenance
+                # claim to case-folding readers (chart7a)
+                drop = old_key.casefold() in stamped_keys
         if not drop:
             kept += chunk
         pos += 12 + length
@@ -249,7 +261,8 @@ def _no_symlink_file(path) -> bool:
     pointing at an arbitrary executable is not a browser."""
     try:
         p = Path(path)
-        return p.is_file() and p.resolve() == p.absolute()
+        return p.is_file() and os.access(p, os.X_OK) \
+            and p.resolve() == p.absolute()
     except (OSError, RuntimeError):
         return False
 
@@ -264,7 +277,7 @@ def find_browser() -> tuple | None:
         if path:
             return path, "system"
     for path in _WINDOWS_KNOWN:
-        if Path(path).is_file():
+        if Path(path).is_file() and os.access(path, os.X_OK):
             return path, "system"
     for path in _provisioned_candidates():
         # A planted symlink in a tools/cache dir pointing at an

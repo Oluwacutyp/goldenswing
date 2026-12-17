@@ -41,7 +41,12 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .safe_json import clean_bar_dicts, dumps_for_html, exact_number
+from .safe_json import (
+    clean_bar_dicts,
+    dumps_for_html,
+    exact_number,
+    redact_secret_text,
+)
 from .signal_model import (
     ROLE_CONTEXT,
     ROLE_ENTRY,
@@ -161,7 +166,8 @@ def _epoch(ts):
             return None
     except Exception:  # noqa: BLE001 — junk timestamp
         return None
-    return out if 0 <= out <= min(
+    # Ancient (pre-2000) stamps are corrupt timing, not bars.
+    return out if 946_684_800 <= out <= min(
         4_102_444_800, int(time.time()) + 2 * 86400) else None
 
 
@@ -510,16 +516,30 @@ def _bars_json(view) -> list:
     except Exception:  # noqa: BLE001
         return []
     bars = []
+    seen = {}
+    poisoned = set()
     for ts, r in rows:
         t = _epoch(ts)
         vals = [_exact(r[k]) if hasattr(r, "__getitem__") else None
                 for k in ("open", "high", "low", "close")]
-        if t is None or any(v is None for v in vals):
+        if t is None or any(v is None or not 0 < v <= 1e7
+                            for v in vals):
             continue
         if vals[1] > 2.0 * vals[2]:
             continue  # corrupt span: axis-destroying bar
-        bars.append({"time": t, "open": vals[0], "high": vals[1],
-                     "low": vals[2], "close": vals[3]})
+        bar = {"time": t, "open": vals[0], "high": vals[1],
+               "low": vals[2], "close": vals[3]}
+        if t in poisoned:
+            continue
+        if t in seen and seen[t] != bar:
+            # Conflicting duplicates: neither read is the bar
+            # (chart7c; last-wins drew the forged twin).
+            poisoned.add(t)
+            bars = [b for b in bars if b["time"] != t]
+            continue
+        if t not in seen:
+            seen[t] = bar
+            bars.append(bar)
     return clean_bar_dicts(bars)
 
 
@@ -843,23 +863,32 @@ def _studies_cfg(studies, panel_frame, view, times, frames):
     sub: list = []
     ledger: list = []
     extra: list = []
-    for spec in studies or ():
-        if spec.kind in ("ema_pair", "qm"):
+    _specs = _seq(studies, 32) if isinstance(
+        studies, (list, tuple)) else []
+    _seen_specs = set()
+    for spec in _specs:
+        _kind = _plain(getattr(spec, "kind", None))
+        _clock = _plain(getattr(spec, "clock_tf", None)) or ""
+        _label = _text_cap(getattr(spec, "label", None), 64)
+        if (_kind, _clock) in _seen_specs:
+            continue  # same study twice draws two claimed series
+        _seen_specs.add((_kind, _clock))
+        if _kind in ("ema_pair", "qm"):
             continue
-        src_tf = spec.clock_tf or ""
+        src_tf = _clock
         src = None
         if frames is not None and src_tf:
             src = _get(frames, src_tf)
         if src is None and not src_tf:
             src = panel_frame
         if src is None or len(src) == 0:
-            ledger.append(f"{spec.label} · {src_tf} — frame "
+            ledger.append(f"{_label} · {src_tf} — frame "
                           f"unavailable, study not drawn")
             continue
-        if spec.kind == "volume_profile":
+        if _kind == "volume_profile":
             levels = study_levels(src, "volume_profile")
             if not levels:
-                ledger.append(f"{spec.label} · {src_tf} — no "
+                ledger.append(f"{_label} · {src_tf} — no "
                               f"value area yet")
                 continue
             for name, price in levels.items():
@@ -873,18 +902,19 @@ def _studies_cfg(studies, panel_frame, view, times, frames):
                           f"{src_tf}" if "POC" in levels
                           else f"Volume profile · {src_tf}")
             continue
-        comps = study_series(src, spec.kind, spec.params)
+        comps = study_series(src, _kind, getattr(spec, "params", None))
         if not comps:
-            ledger.append(f"{spec.label} · {src_tf} — not "
+            ledger.append(f"{_label} · {src_tf} — not "
                           f"computable on this frame")
             continue
-        if spec.pane == "sub":
-            values = asof_align(src.index, comps[spec.kind],
+        if _plain(getattr(spec, "pane", None)) == "sub":
+            values = asof_align(src.index, comps[_kind],
                                 view.index)
             pts = []
             prev = None
             for t, v in zip(times, values):
-                if not np.isfinite(v):  # not started / corrupt
+                if t is None or not np.isfinite(v) \
+                        or abs(float(v)) > 1e7:
                     continue
                 pts.append({"time": t, "value": float(v),
                             "color": "#26a69a" if prev is None
@@ -893,7 +923,7 @@ def _studies_cfg(studies, panel_frame, view, times, frames):
             sub.append({"points": pts, "color": "#26a69a",
                         "width": 2, "kind": "histogram"})
             if prev is not None:
-                ledger.append(f"{spec.label} {_fmt(prev)} · "
+                ledger.append(f"{_label} {_fmt(prev)} · "
                               f"{src_tf}")
             continue
         last_seen = None
@@ -902,18 +932,22 @@ def _studies_cfg(studies, panel_frame, view, times, frames):
                                  view.index)
             pts = [{"time": t, "value": float(v)}
                    for t, v in zip(times, aligned)
-                   if np.isfinite(v)]
+                   if t is not None and np.isfinite(v)
+                   and 0 < float(v) <= 1e7]
             if not pts:
                 continue
             aux.append({"points": pts,
                         "color": _STUDY_COLORS.get(
-                            (spec.kind, comp_name), "#5a6472"),
+                            (_kind, comp_name), "#5a6472"),
                         "width": 1 if comp_name != "vwap" else 2,
                         "stepped": False, "lastChip": True})
             last_seen = pts[-1]["value"]
         if last_seen is not None:
-            ledger.append(f"{spec.label} {_fmt(last_seen)} · "
+            ledger.append(f"{_label} {_fmt(last_seen)} · "
                           f"{src_tf}")
+        else:
+            ledger.append(f"{_label} · {src_tf} — no drawable "
+                          f"points, study not drawn")
     return aux, lines, sub, ledger, extra
 
 
@@ -1418,8 +1452,8 @@ body{width:1242px;height:1500px;overflow:hidden;display:flex;
 
 
 def _clean_ledger(lines) -> list:
-    return [str.__str__(x)[:500] for x in _seq(lines, 50)
-            if isinstance(x, str)]
+    return [redact_secret_text(str.__str__(x)[:500])
+            for x in _seq(lines, 50) if isinstance(x, str)]
 
 
 def _ledger_height(lines) -> int:
@@ -1445,9 +1479,10 @@ def _text_cap(value, cap=200):
     plain = _plain(value)
     if plain is None:
         return ""
-    return "".join(c if c.isprintable()
-                   and not 0xD800 <= ord(c) <= 0xDFFF else " "
-                   for c in plain[:cap])
+    return redact_secret_text("".join(
+        c if c.isprintable()
+        and not 0xD800 <= ord(c) <= 0xDFFF else " "
+        for c in plain[:cap]))
 
 
 def _epoch_ok(value):
@@ -1455,7 +1490,7 @@ def _epoch_ok(value):
         return None
     plain = int.__int__(value)
     # Far-future markers/bands are lookahead dressed as live.
-    return plain if 0 <= plain <= min(
+    return plain if 946_684_800 <= plain <= min(
         4_102_444_800, int(time.time()) + 2 * 86400) else None
 
 
@@ -1495,16 +1530,23 @@ def _clean_cfg(cfg: dict) -> dict:
     Only the drawn shapes ride, each field validated."""
     out = {"bars": clean_bar_dicts(_get(cfg, "bars"))}
     volume = _clean_points(_get(cfg, "volume"))
-    out["volume"] = [pt for pt in volume if pt["value"] > 0] or None
+    out["volume"] = [pt for pt in volume
+                     if 0 < pt["value"] <= 1e15] or None
     lines = []
+    _seen_titles = set()
     raw = _get(cfg, "lines")
     if isinstance(raw, (list, tuple)):
         for ln in _seq(raw, 200):
             if not isinstance(ln, dict):
                 continue
             price = _exact(_get(ln, "price"))
-            if price is None or price <= 0:
+            if price is None or not 0 < price <= 1e7:
                 continue
+            _title_key = _text_cap(
+                _get(ln, "title")).casefold()
+            if _title_key and _title_key in _seen_titles:
+                continue  # second "entry" at a far price
+            _seen_titles.add(_title_key)
             width = _get(ln, "width")
             style = _get(ln, "style")
             lines.append({
@@ -1552,7 +1594,7 @@ def _clean_cfg(cfg: dict) -> dict:
             top, bottom = _exact(_get(band, "top")), \
                 _exact(_get(band, "bottom"))
             if top is None or bottom is None \
-                    or top < bottom or bottom <= 0:
+                    or top < bottom or bottom <= 0 or top > 1e7:
                 continue
             _frm, _to = (_epoch_ok(_get(band, "from")),
                          _epoch_ok(_get(band, "to")))
@@ -1582,6 +1624,7 @@ def _clean_cfg(cfg: dict) -> dict:
                                "rgba(247,185,36,0.10)")})
     out["timeBands"] = time_bands
     markers = []
+    _seen_markers = set()
     raw = _get(cfg, "markers")
     if isinstance(raw, (list, tuple)):
         for marker in _seq(raw, 1000):
@@ -1607,8 +1650,13 @@ def _clean_cfg(cfg: dict) -> dict:
                 "size": size if size is not None
                 and 0 < size <= 5 else 1.0}
             price = _exact(_get(marker, "price"))
-            if price is not None and price > 0:
+            if price is not None and 0 < price <= 1e7:
                 clean["price"] = price
+            _mk = (clean["time"], clean["text"],
+                   clean["position"], clean["shape"])
+            if _mk in _seen_markers:
+                continue
+            _seen_markers.add(_mk)
             markers.append(clean)
     markers.sort(key=lambda m: m["time"])
     out["markers"] = markers
@@ -1621,7 +1669,7 @@ def _clean_cfg(cfg: dict) -> dict:
             price = _exact(_get(tag, "price"))
             tags.append({
                 "price": price if price is not None
-                and price > 0 else None,
+                and 0 < price <= 1e7 else None,
                 "edge": _get(tag, "edge") if _get(tag, "edge") in (
                     "top", "bottom") else "top",
                 "color": _color(_get(tag, "color")),
@@ -1715,8 +1763,9 @@ def _html_escape(text) -> str:
     # huge int / NaN dressed as a label.
     if not isinstance(text, str):
         return ""
-    clean = "".join(c if c.isprintable() else " "
-                    for c in str.__str__(text))
+    clean = redact_secret_text("".join(
+        c if c.isprintable() else " "
+        for c in str.__str__(text)))
     return (clean[:512].replace("&", "&amp;").replace("<", "&lt;")
             .replace(">", "&gt;").replace('"', "&quot;")
             .replace("'", "&#39;"))

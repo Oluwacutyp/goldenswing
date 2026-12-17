@@ -72,6 +72,7 @@ from itertools import pairwise
 import numpy as np
 import pandas as pd
 
+from .safe_json import is_secret_key, redact_secret_text
 from .screenshot import _complete_png, read_png_text, stamp_png_text
 from .signal_model import (
     admit_level_bounds,
@@ -105,7 +106,11 @@ _GEOMETRY_LOCK = threading.Lock()
 def _fmt(x: float) -> str:
     """Chart price format — identical to ``engine._fmt``."""
     v = _fin(x)
-    return f"{v:,.1f}" if v is not None else "—"
+    if v is None:
+        return "—"
+    if v != 0 and abs(v) < 0.1:
+        return f"{v:.6g}"  # sub-tick is not a zero level
+    return f"{v:,.1f}"
 
 
 def _fin(x):
@@ -162,7 +167,7 @@ def _text(x, cap=512):
         ("Cc", "Cf", "Cs", "Zl", "Zp") and ord(c) != 127 else " "
         for c in clean)
     clean = clean.encode("utf-8", "replace").decode("utf-8")
-    return clean[:cap]
+    return redact_secret_text(clean[:cap])[:cap]
 
 
 def _exact_int(x):
@@ -235,8 +240,8 @@ def bar_obs_id(tf: str, ts) -> str:
             return ""
     else:
         return ""  # a bare number is not a bar timestamp
-    if pd.isna(ts):
-        return ""
+    if pd.isna(ts) or not 1970 <= ts.year <= 2100:
+        return ""  # an implausible clock sources no bar
     if ts.tzinfo is None:
         ts = ts.tz_localize("UTC")
     return f"bar:{tf}:{ts.isoformat()}"
@@ -281,7 +286,8 @@ def _parse_bar_obs(obs_id: str):
         ts = pd.Timestamp(iso)
     except (ValueError, TypeError, OverflowError):
         return None
-    return (tf, ts) if not pd.isna(ts) else None
+    return (tf, ts) if not pd.isna(ts) \
+        and 1970 <= ts.year <= 2100 else None
 
 
 def _ts_within_ms(ts_iso, epoch) -> bool:
@@ -1445,6 +1451,11 @@ def _bounded_json(value, _depth=0, _budget=None, _seen=None):
         _seen = _seen | {id(value)}
         out = {}
         for k, val in list(value.items())[:64]:
+            if type(k) is str and is_secret_key(k):
+                # provenance {"api_key": ...} rode the record
+                # sidecar whole; a secret field is not bounded
+                # provenance, it is absent (chart7a)
+                continue
             key = _text(k, 128) if type(k) is str else ""
             if not key or key in out:
                 continue  # truncated-key collision: first wins
@@ -1575,7 +1586,9 @@ def panel_record(role: str, tf: str, ylim, height_px: float,
                 if not isinstance(v, pd.Timestamp):
                     return ""
                 ts = pd.Timestamp(v)
-                return "" if pd.isna(ts) else ts.isoformat()
+                return "" if pd.isna(ts) \
+                    or not 1970 <= ts.year <= 2100 \
+                    else ts.isoformat()
             start = _text(_iso(frame.index[0]), 64)
             end = _text(_iso(frame.index[-1]), 64)
     except Exception:
@@ -1850,8 +1863,10 @@ def review_chart(record: dict, *, frames, signal) -> dict:
                 try:
                     _fst = pd.Timestamp(_fs) if _fs else None
                     _fet = pd.Timestamp(_fe) if _fe else None
-                    if (_fst is not None and pd.isna(_fst)) \
-                            or (_fet is not None and pd.isna(_fet)) \
+                    if (_fst is not None and (pd.isna(_fst)
+                            or not 1970 <= _fst.year <= 2100)) \
+                            or (_fet is not None and (pd.isna(_fet)
+                            or not 1970 <= _fet.year <= 2100)) \
                             or (_fst is not None and _fet is not None
                                 and _fst > _fet):
                         raise ValueError("frame span inverted")
@@ -2441,6 +2456,17 @@ def review_chart(record: dict, *, frames, signal) -> dict:
                        f"stop {stop:.2f} is not on the loss side "
                        f"of entry {entry:.2f} for direction "
                        f"{direction:+d}")
+            if entry is not None and stop is not None \
+                    and direction in (1, -1) \
+                    and abs(entry - stop) <= SIGNAL_MISMATCH_TOL:
+                # epsilon risk (stop a microtick from entry,
+                # both labels printing the same price) minted
+                # a PASS for a trade with no loss distance the
+                # chart can even name (chart7a)
+                defect("signal-mismatch",
+                       f"stop {stop:.6g} is within one tick of "
+                       f"entry {entry:.6g} — epsilon risk is "
+                       f"not a trade geometry")
             _targets_raw = signal.get("targets")
             targets = []
             if _targets_raw is not None:
@@ -2463,6 +2489,14 @@ def review_chart(record: dict, *, frames, signal) -> dict:
                             targets.append(_v)
             shown, _total = chart_targets(
                 targets, entry=entry, direction=direction)
+            if entry is not None:
+                for _rank, _t in shown:
+                    if abs(_t - entry) <= SIGNAL_MISMATCH_TOL:
+                        defect("signal-mismatch",
+                               f"target-{_rank} {_t:.6g} is "
+                               f"within one tick of entry "
+                               f"{entry:.6g} — epsilon reward "
+                               f"is not a trade geometry")
             shown_ranks = {rank: t for rank, t in shown}
 
             def _check(role, expected, what):

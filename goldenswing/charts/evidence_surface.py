@@ -227,9 +227,20 @@ def _text(value) -> str:
     if not isinstance(value, str):
         return ""
     clean = "".join(
-        c if c.isprintable() else " "
-        for c in str.__str__(value))
-    if _SECRET_TEXT.search(clean):
+        c if c.isprintable() else
+        "" if ord(c) in (0x200b, 0x200c, 0x200d, 0xfeff,
+                         0x2060, 0x00ad) else " "
+        for c in str.__str__(value)[:8192])
+    # Respelled secrets fold (chart7b): "t o k e n",
+    # invisible-character and p@ssword spellings leaked.
+    folded = unicodedata.normalize(
+        "NFKC", clean).casefold().translate(
+        _CONFUSABLES).replace("@", "a")
+    folded = re.sub(r"\b(?:\w )+(\w)\b",
+                    lambda m: m.group(0).replace(" ", ""),
+                    folded)
+    if _SECRET_TEXT.search(clean) \
+            or _SECRET_TEXT.search(folded):
         return ""
     return html.escape(clean[:4096])
 
