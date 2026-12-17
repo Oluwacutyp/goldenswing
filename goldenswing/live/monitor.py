@@ -35,7 +35,7 @@ from goldenswing.live.journal_lock import (
 from enum import Enum
 from ..state_io import (atomic_write_json, loads_state_json,
                         read_state_text)
-from .preflight import _canon, _respelled_keys
+from .preflight import _canon, _contradiction_fields, _respelled_keys
 
 
 def _exact_int(value) -> int | None:
@@ -624,6 +624,44 @@ class Check:
     def worse(self): return self.live < self.baseline  # only downside matters
 
 
+_LIVE_CRITICAL = ("trades", "wins", "zones_touched",
+                  "zones_respected", "consecutive_violations",
+                  "total_r")
+
+
+def _snapshot_live(live) -> LiveStats | None:
+    """Frozen plain copy of live stats (risk7c TOCTOU): a
+    flipping property read sane in validation and corrupt in
+    the check itself.  Critical fields are read twice; any
+    disagreement, junk type or raising read is corrupt
+    evidence (None -> HALT), never a nominal judgement."""
+    try:
+        fields = {}
+        for name in _LIVE_CRITICAL:
+            first = getattr(live, name)
+            second = getattr(live, name)
+            if type(first) is not type(second) or first != second:
+                return None
+            fields[name] = first
+        for name in ("max_consecutive_violations", "gross_win_r",
+                     "gross_loss_r", "shadow_fills",
+                     "shadow_signals", "total_execution_cost_r",
+                     "trades_with_exec_data", "reconciliations"):
+            fields[name] = getattr(live, name, 0)
+        recent = getattr(live, "recent_rs", [])
+        fields["recent_rs"] = list(recent) \
+            if type(recent) is list else recent
+        records = getattr(live, "recent_records", [])
+        fields["recent_records"] = list(records) \
+            if type(records) is list else records
+        counts = getattr(live, "field_counts", {})
+        fields["field_counts"] = dict(counts) \
+            if type(counts) is dict else counts
+        return LiveStats(**fields)
+    except Exception:  # noqa: BLE001 — raising property
+        return None
+
+
 class DivergenceMonitor:
     """Compares live paper stats against backtest baselines."""
 
@@ -690,9 +728,20 @@ class DivergenceMonitor:
         return False
 
     def check(self, live: LiveStats, segment_checks: list[Check] | None = None) -> tuple[Status, list[Check]]:
-        if self._corrupt_inputs(live, segment_checks):
+        _orig = live
+        live = _snapshot_live(live)
+        if live is None or self._corrupt_inputs(
+                live, segment_checks):
             return Status.HALT, []
         checks = self._build_checks(live)
+        # Re-read the source: a property that flips after the
+        # snapshot window is corrupt evidence, not a judgement
+        # on numbers that no longer exist (risk7c TOCTOU).
+        _again = _snapshot_live(_orig)
+        if _again is None or any(
+                getattr(_again, f) != getattr(live, f)
+                for f in _LIVE_CRITICAL):
+            return Status.HALT, []
         # Graduation quarantine: resolve escalation rights for segmented
         # checks BEFORE partitioning. The streak file persists across restarts.
         streaks = self._load_segment_streaks()
@@ -1018,6 +1067,14 @@ class RecoveryState:
                 "halt_timestamps", "probation_start_trades",
                 "is_probation", "probation_snapshot")):
             raise ValueError("recovery state corrupt")
+        # Contradiction keys beside a nominal read (risk7c:
+        # needs_review/halted/paused/state="halt" in
+        # recovery.json loaded NOMINAL at full risk).
+        if [k for k in _contradiction_fields(d)
+                if k not in ("status", "halt_since")]:
+            raise ValueError("recovery contradiction corrupt")
+        if d.get("halted") is True or d.get("needs_review") is True:
+            raise ValueError("recovery contradiction corrupt")
         status_raw = d.get("status", "nominal")
         if type(status_raw) is not str \
                 or status_raw not in {s.value for s in Status}:
@@ -1038,6 +1095,11 @@ class RecoveryState:
         if type(stamps) is not list or len(stamps) > 1000 \
                 or any(_parse_stamp(t) is None for t in stamps):
             raise ValueError("halt_timestamps corrupt")
+        if status == Status.HALT and not stamps:
+            # A genuine halt always journals its stamp
+            # (_enter_halt); erased timestamps recovered to
+            # probation on zones alone (risk7c).
+            raise ValueError("halt without halt timestamps")
         probation_start = _exact_int(
             d.get("probation_start_trades", 0))
         if probation_start is None \
@@ -1127,19 +1189,41 @@ class RecoveryController:
     def evaluate(self, live: LiveStats) -> tuple[Status, str]:
         """Advance the state machine. Returns (status, reason)."""
         st = self.state
+        _now = datetime.now(timezone.utc)
+        _stamps_ok = type(st) is RecoveryState and (
+            st.halt_since is None
+            or (_parse_stamp(st.halt_since) is not None
+                and _parse_stamp(st.halt_since)
+                <= _now + timedelta(days=1))) and (
+            type(getattr(st, "halt_timestamps", None)) is list
+            and all(_parse_stamp(t) is not None
+                    and _parse_stamp(t) <= _now + timedelta(days=1)
+                    for t in st.halt_timestamps)) and (
+            type(getattr(st, "probation_snapshot", None)) is dict)
         if type(st) is not RecoveryState \
                 or st.status not in tuple(Status) \
                 or _exact_int(st.consecutive_clean) is None \
                 or not 0 <= st.consecutive_clean <= 1 \
                 or _exact_int(st.probation_start_trades) is None \
                 or st.probation_start_trades < 0 \
-                or type(st.is_probation) is not bool:
+                or type(st.is_probation) is not bool \
+                or (st.is_probation
+                    and st.status != Status.DEGRADED) \
+                or not _stamps_ok:
             # Mutated/corrupt in-memory state must not ride
-            # into NOMINAL (risk6c).
+            # into NOMINAL (risk6c; risk7c: a future/junk halt
+            # stamp beside NOMINAL evaluated full-risk).
             self.state = self._corrupt_halt()
             self._save()
             return Status.HALT, ("HALT: recovery state corrupt "
                                  "— manual review required")
+        live = _snapshot_live(live)
+        if live is None:
+            if st.status == Status.HALT:
+                return Status.HALT, ("HALT: live evidence "
+                                     "corrupt — manual review "
+                                     "required")
+            return self._enter_halt("corrupt live evidence")
         signal, checks = self.monitor.check(live)
         if signal == Status.HALT and st.status != Status.HALT \
                 and not checks:

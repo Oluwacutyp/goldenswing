@@ -31,6 +31,8 @@ import re
 import time
 import unicodedata
 from dataclasses import dataclass, field
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -151,13 +153,25 @@ def _env_flag(name: str, default: bool) -> bool:
 
 
 def _exact_int(value) -> int | None:
-    """Exact int (numpy integers included), never bool/float/str."""
-    # Exact int only (config5c lying subclass); numpy plain.
-    if type(value) is int:
-        return value
+    """Exact int in honest dress, never bool/float/str.
+
+    Risk7b: Decimal(1)/Fraction(1) max_positions read as junk
+    and loosened a tighter cap to the default 3 (same for a
+    2-loss streak -> 6); an int subclass reads its STORED value,
+    never its claimed comparisons."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return int.__int__(value)
     if isinstance(value, np.integer) \
             and not isinstance(value, np.bool_):
-        return int(value)
+        return int(value.item())
+    if isinstance(value, Decimal):
+        f = _finite_float(value)
+        return int(f) if f is not None and f == int(f) else None
+    if isinstance(value, Fraction):
+        f = _finite_float(value)
+        return int(f) if f is not None and f == int(f) else None
     return None
 
 
@@ -165,11 +179,8 @@ def _valid_score(value) -> float | None:
     """A producer score: finite number in [0, 100], else None.
     NaN/inf/huge/string/bool scores compared False against the
     floor (or raised) and emitted (order4a)."""
-    if type(value) not in (int, float) and not isinstance(
-            value, (np.integer, np.floating)):
-        return None
-    f = float(value)
-    return f if math.isfinite(f) and 0.0 <= f <= 100.0 else None
+    f = _finite_float(value)
+    return f if f is not None and 0.0 <= f <= 100.0 else None
 
 
 def _score_floor(value, default: float = 60.0) -> float:
@@ -180,15 +191,73 @@ def _score_floor(value, default: float = 60.0) -> float:
 def _finite_float(value) -> float | None:
     """Finite float or None — never bool/str, and never the
     OverflowError math.isfinite(10**400) / float(10**400)
-    raises at startup (config4c)."""
-    if type(value) not in (int, float) and not isinstance(
-            value, (np.integer, np.floating)):
+    raises at startup (config4c).  Risk7b: Decimal/Fraction
+    dress and float/int subclasses read at their STORED value
+    (Decimal("0.05") drawdown loosened to the 0.15 default; a
+    lying __float__ claimed another book)."""
+    if isinstance(value, bool) or value is None:
         return None
     try:
-        f = float(value)
-    except (OverflowError, ValueError):
+        if isinstance(value, float):
+            f = float.__float__(value)
+        elif isinstance(value, int):
+            f = float(int.__int__(value))
+        elif isinstance(value, Decimal):
+            f = float(Decimal.__str__(value))
+        elif isinstance(value, Fraction):
+            f = Fraction.__float__(value)
+        elif isinstance(value, (np.integer, np.floating)) \
+                and not isinstance(value, np.bool_):
+            f = float(value.item())
+        else:
+            return None
+    except (OverflowError, ValueError, ZeroDivisionError):
         return None
     return f if math.isfinite(f) else None
+
+
+def _acct_balance_equity(state):
+    """(balance, equity) from a dict OR object account read
+    (risk7b): a dict-shaped account read through getattr
+    booked balance 0/equity None, so the drawdown latch never
+    saw the breached book; a respelled balance/equity row
+    beside the exact one is ambiguous — unknown, never a
+    pass.  Decimal dress reads stored."""
+    if isinstance(state, dict):
+        def _norm(k):
+            if isinstance(k, (bytes, bytearray)):
+                try:
+                    k = bytes(k).decode("utf-8", "strict")
+                except (UnicodeDecodeError, ValueError):
+                    return ""
+            if not isinstance(k, str):
+                return ""
+            text = unicodedata.normalize("NFKC", str.__str__(k))
+            text = "".join(
+                c for c in text
+                if unicodedata.category(c) not in ("Cf", "Mn", "Me")
+                and c not in "_-. \t")
+            return "".join(_CONFUSABLES.get(c, c)
+                           for c in text.lower())
+        for key in dict.keys(state):
+            if type(key) is str and key in ("balance", "equity"):
+                continue
+            if _norm(key) in ("balance", "equity"):
+                return 0.0, None
+        bal = _finite_float(dict.get(state, "balance"))
+        eq = _finite_float(dict.get(state, "equity"))
+    elif state is None or isinstance(
+            state, (list, tuple, set, str, bytes, int, float,
+                    bool)):
+        return 0.0, None
+    else:
+        bal = _finite_float(getattr(state, "balance", None))
+        eq = _finite_float(getattr(state, "equity", None))
+    if bal is None or not 0.0 <= bal <= 1e12:
+        bal = 0.0
+    if eq is None or not 0.0 < eq <= 1e12:
+        eq = None
+    return bal, eq
 
 
 _SYMBOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
@@ -933,10 +1002,16 @@ class LiveRunner:
         _seen = getattr(self, "_paper_close_seen", None)
         if not isinstance(_seen, set):
             _seen = self._paper_close_seen = set()
+        # Risk7b: stored/Decimal money normalized once — the
+        # journal, the replay key and RiskGuards all read the
+        # same number (a lying __float__ / Decimal pnl booked
+        # a different outcome than it journaled).
+        _pnl = _finite_float(getattr(record, "pnl_money", None))
+        _exit = _finite_float(getattr(record, "exit_price", None))
+        _r = _finite_float(getattr(record, "r_net", None))
         _key = (getattr(record, "ticket", None),
                 _canon_word(getattr(record, "alert_id", "")),
-                _finite_float(getattr(record, "exit_price", None)),
-                _finite_float(getattr(record, "pnl_money", None)),
+                _exit, _pnl,
                 _exact_int(getattr(record, "hold_bars", None)))
         if _key in _seen:
             return
@@ -946,9 +1021,11 @@ class LiveRunner:
             _seen.add(_key)
         self.journal.log_close(
             alert_id=record.alert_id, ticket=record.ticket,
-            exit_price=record.exit_price, reason=record.reason,
-            pnl_money=record.pnl_money, r_net=record.r_net,
-            hold_bars=record.hold_bars, partial_taken=record.partial_taken)
+            exit_price=_exit if _exit is not None else 0.0,
+            reason=record.reason,
+            pnl_money=_pnl, r_net=_r if _r is not None else 0.0,
+            hold_bars=_key[4] if _key[4] is not None else 0,
+            partial_taken=record.partial_taken is True)
         # Paper closes feed the guards only when paper IS the execute
         # executor (dry mode); on the live host paper is a side book
         # and must not halt real trading.
@@ -956,15 +1033,26 @@ class LiveRunner:
             # Risk6b: book even when the account read is
             # junk/raising — the dropped outcome never tripped
             # the consecutive-loss halt.  Unknown balance books
-            # as 0.0; the streak/latch legs still run.
+            # as 0.0; the streak/latch legs still run.  Risk7b:
+            # dict-or-object account, equity rides too, and a
+            # raising record_outcome is contained + flagged,
+            # never a crash that drops the streak silently.
             try:
-                _bal = _finite_float(
-                    getattr(self.paper.account_state(),
-                            "balance", None))
+                _bal, _eq = _acct_balance_equity(
+                    self.paper.account_state())
             except Exception:  # noqa: BLE001 — book without it
-                _bal = None
-            self.guards.record_outcome(
-                record.pnl_money, _bal or 0.0)
+                _bal, _eq = 0.0, None
+            try:
+                self.guards.record_outcome(_pnl, _bal, equity=_eq)
+            except Exception as exc:  # noqa: BLE001 — flagged
+                self._risk_outcome_unbooked = (
+                    f"paper close ticket {_key[0]}: {exc}")
+                try:
+                    self.journal.log_note(
+                        "paper close outcome not booked "
+                        f"(ticket {_key[0]}): {exc}")
+                except Exception:  # noqa: BLE001,S110
+                    pass
 
     # ------------------------------------------------------------ helpers
     @staticmethod
@@ -2906,24 +2994,42 @@ class _LiveManager:
                          instrument=pos.symbol)
 
     def _journal_close(self, pos, ev, res, bar: dict) -> None:
+        # Risk7b replay guard: the same full close fed twice
+        # journaled twice and double-booked the streak (the
+        # paper seam had the guard, this one did not).
+        _seen = getattr(self, "_legacy_close_seen", None)
+        if not isinstance(_seen, set):
+            _seen = self._legacy_close_seen = set()
+        _ticket = getattr(pos, "ticket", None)
+        _alert = _canon_word(getattr(pos, "alert_id", ""))
+        if (_ticket, _alert) in _seen:
+            return
+        _seen.add((_ticket, _alert))
+        if len(_seen) > 1024:
+            _seen.clear()
+            _seen.add((_ticket, _alert))
         spec = self.runner.spec
+        # Stored/Decimal geometry only (risk7b): float() on a
+        # lying subclass / Decimal exit booked another trade.
         _rp = _finite_float(getattr(res, "price", None)) if res else None
-        _bc = _finite_float(bar.get("close")) \
-            if isinstance(bar, dict) else None
+        _bc = _finite_float(
+            dict.get(bar, "close") if isinstance(bar, dict) else None)
         exit_price = _rp if _rp is not None and _rp > 0 else (
             _bc if _bc is not None and _bc > 0 else 0.0)
         _ts = _finite_float(getattr(spec, "tick_size", None))
         _tv = _finite_float(getattr(spec, "tick_value", None))
         _vol = _finite_float(getattr(ev, "volume", None))
         _orig = _finite_float(getattr(pos, "orig_volume", None))
+        _dir = _exact_int(getattr(pos, "direction", None))
+        _entry = _finite_float(getattr(pos, "entry_price", None))
         if _vol is not None and _orig is not None:
             _vol = min(_vol, _orig)
-        final = (pos.direction * (exit_price - pos.entry_price)
+        final = (_dir * (exit_price - _entry)
                  / _ts * _tv * _vol
-                 if _ts and _ts > 0 and _tv is not None and _tv > 0
+                 if _dir in (1, -1) and _entry is not None
+                 and _ts and _ts > 0 and _tv is not None and _tv > 0
                  and _vol is not None and 0 < exit_price <= 1e7
-                 and abs(exit_price - pos.entry_price)
-                 <= pos.entry_price * 0.5
+                 and abs(exit_price - _entry) <= _entry * 0.5
                  else float("nan"))
         banked = _finite_float(self._banked.pop(pos.ticket, 0.0))
         if banked is None or abs(banked) > 1e12:
@@ -2942,33 +3048,45 @@ class _LiveManager:
         risk_money = _finite_float(risk_money)
         r_net = pnl / risk_money if pnl is not None \
             and risk_money is not None and risk_money > 0 else 0.0
-        _idx = _exact_int(bar.get("index")) \
+        _idx = _exact_int(dict.get(bar, "index")) \
             if isinstance(bar, dict) else None
         _sig = _exact_int(getattr(pos, "signal_bar", None))
         hold_bars = max(0, _idx - _sig) if _idx is not None \
             and _sig is not None else 0
         self.runner.journal.log_close(
             alert_id=pos.alert_id,
-            ticket=pos.ticket, exit_price=exit_price, reason=ev.reason,
+            ticket=pos.ticket, exit_price=exit_price,
+            reason=ev.reason,
             pnl_money=pnl,
             r_net=r_net,
             hold_bars=hold_bars,
             partial_taken=pos.partial_done is True)
         self._notify(
-            "on_close", ticket=pos.ticket, direction=pos.direction,
+            "on_close", ticket=pos.ticket, direction=_dir or 0,
             exit_price=exit_price, reason=ev.reason, pnl_money=pnl,
             r_net=r_net, hold_bars=hold_bars,
             instrument=pos.symbol)
         # Risk6b: book even when the account read is
         # junk/raising (see _on_paper_close) — never crash the
         # close path after the journal record, never drop the
-        # streak outcome.
+        # streak outcome.  Risk7b: dict-or-object account with
+        # equity (the drawdown latch leg), contained record.
         try:
-            _bal = _finite_float(
-                getattr(self.mt5.account_state(), "balance", None))
+            _bal, _eq = _acct_balance_equity(
+                self.mt5.account_state())
         except Exception:  # noqa: BLE001 — book without it
-            _bal = None
-        self.runner.guards.record_outcome(pnl, _bal or 0.0)
+            _bal, _eq = 0.0, None
+        try:
+            self.runner.guards.record_outcome(pnl, _bal, equity=_eq)
+        except Exception as exc:  # noqa: BLE001 — flagged
+            self._risk_outcome_unbooked = (
+                f"legacy close ticket {_ticket}: {exc}")
+            try:
+                self.runner.journal.log_note(
+                    "legacy close outcome not booked "
+                    f"(ticket {_ticket}): {exc}")
+            except Exception:  # noqa: BLE001,S110
+                pass
 
 
 def main(argv: list[str] | None = None) -> None:

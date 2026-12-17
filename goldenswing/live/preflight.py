@@ -153,6 +153,17 @@ def _canon(text: str) -> str:
         _HOMOGLYPHS).casefold()
 
 
+def _key_canon(text: str) -> str:
+    """Field-name identity (risk7c): separators/punctuation are
+    spelling, not identity — "halt_ed" / "halt-ed" / "halted."
+    beside halted=False read PASS, as did capital-I/digit-1
+    for l ("haIted", "ha1ted") and a str-subclass key carrying
+    the respelling.  Squash to alphanumerics after folding."""
+    folded = text.replace("I", "l").replace("1", "l") \
+        .replace("0", "o")
+    return re.sub(r"[^a-z0-9]", "", _canon(folded))
+
+
 def _respelled_keys(section, known) -> list:
     """Keys that canon-collide with a known field but are not
     spelled exactly ("hаlted"=True beside halted=False, risk6c):
@@ -160,10 +171,59 @@ def _respelled_keys(section, known) -> list:
     read alone never sees.  Shared by the halt-truth seams."""
     if type(section) is not dict:
         return []
-    known_canon = {_canon(k) for k in known}
-    return [k for k in section
-            if type(k) is str and k not in known
-            and _canon(k.strip()) in known_canon]
+    known_canon = {_key_canon(k) for k in known}
+    out = []
+    for k in section:
+        if not isinstance(k, str):
+            continue
+        stored = str.__str__(k)
+        if stored not in known \
+                and _key_canon(stored) in known_canon:
+            out.append(stored)
+    return out
+
+
+#: Contradiction fields: a second halt-truth read under another
+#: name.  Beside halted=False every one of these read PASS
+#: (risk7c: status="halt", needs_review, halt_since, paused).
+_CONTRA_FLAG_KEYS = frozenset({
+    "needsreview", "manualreview", "manualreviewrequired",
+    "reviewrequired", "paused", "blocked", "killswitch",
+    "halted", "haltlatched", "riskhalt", "entriesblocked",
+    "newriskdenied"})
+_CONTRA_STATE_KEYS = frozenset({"status", "state", "mode"})
+_CONTRA_STATE_VALUES = frozenset({
+    "halt", "halted", "haltlatch", "haltlatched", "paused",
+    "stopped", "degraded", "needsreview", "blocked",
+    "killswitch", "manualreview"})
+_CONTRA_STAMP_KEYS = frozenset({
+    "haltsince", "haltedsince", "haltedat", "haltstamp",
+    "haltlatchedat"})
+
+
+def _truthy_evidence(value) -> bool:
+    return value is not None and value is not False \
+        and value != 0 and not (
+            isinstance(value, str)
+            and not str.__str__(value).strip())
+
+
+def _contradiction_fields(section) -> list:
+    """Halt evidence under non-halted names in one section."""
+    if type(section) is not dict:
+        return []
+    out = []
+    for k, v in section.items():
+        if not isinstance(k, str):
+            continue
+        name = _key_canon(str.__str__(k))
+        if str.__str__(k) == "halted":
+            continue  # the exact field; its own seam judges it
+        if name in _CONTRA_FLAG_KEYS and _truthy_evidence(v) or name in _CONTRA_STATE_KEYS and isinstance(v, str) \
+                and _key_canon(str.__str__(v)) \
+                in _CONTRA_STATE_VALUES or name in _CONTRA_STAMP_KEYS and _truthy_evidence(v):
+            out.append(str.__str__(k))
+    return out
 
 
 _SECRET_VALUE_RE = re.compile(
@@ -472,6 +532,15 @@ def _risk_checks(snap: dict) -> list[Check]:
                            f"(limit {limit:.0%}) or at the "
                            f"trading-day roll")
         return [Check("risk halt", FAIL, detail)]
+    _contra = _contradiction_fields(risk)
+    if _contra:
+        # Halt evidence under another name beside halted=False
+        # (status="halt", needs_review, halt_since, paused —
+        # risk7c): the exact halted read alone read PASS.
+        return [Check("risk halt", FAIL,
+                      "halt evidence beside not-halted: "
+                      f"{', '.join(_contra)} — guard state "
+                      "inconsistent, halt state unproven")]
     # Current drawdown past the limit with no halt latched is
     # the streak-at-cap inconsistency in equity form: the guard
     # should have latched and did not (config4b: day start 100,
@@ -661,7 +730,28 @@ def _mirror_checks(snap: dict) -> list[Check]:
     if bad:
         return [Check("mirror scoping", FAIL,
                       f"predicate wrong on: {', '.join(bad)}")]
+    # Owner/mirror conflation (risk7c): the mirror recipient
+    # (8858363750, signals/lifecycle only) carrying owner
+    # identity, or an alert recipient that IS the owner, read
+    # PASS — owner-only surfaces then mirror to the wrong role.
+    _owner_ids = set()
+    for _k, _v in snap.items():
+        if isinstance(_k, str) and _key_canon(str.__str__(_k)) \
+                in ("ownerchatid", "ownerid", "ownertelegramid",
+                    "telegramownerid"):
+            if type(_v) is int:
+                _owner_ids.add(str(_v))
+            elif type(_v) is str:
+                _digits = re.sub(r"\D", "", _v)
+                if _digits:
+                    _owner_ids.add(str(int(_digits)))
     recipients = _str_list(snap.get("alert_recipients"))
+    _recip_ids = {r.strip() for r in recipients or []}
+    if "8858363750" in _owner_ids or _owner_ids & _recip_ids:
+        return [Check("mirror scoping", FAIL,
+                      "owner authority conflated with mirror "
+                      "recipient — mirror is signals/lifecycle "
+                      "only, never the owner")]
     if recipients is None:
         return [Check("mirror scoping", WARN,
                       "predicate ok but alert recipients "
@@ -1240,11 +1330,46 @@ _CHECKS = (
 )
 
 
+def _snapshot_snap(snap: dict) -> dict:
+    """One frozen read of the startup snapshot (risk7c TOCTOU):
+    a recipients/warm generator consumed by a later check
+    latched snap["risk"]["halted"] after the risk row had
+    already read PASS.  Consume iterables first (copying rows
+    as they yield), then copy plain sections — every mutation
+    during consumption is in the copy the checks judge."""
+    out = dict(snap)
+    for key, value in list(out.items()):
+        if type(value) in _BUILTIN_ITERS or isinstance(
+                value, types.GeneratorType):
+            items = []
+            try:
+                for item in value:
+                    items.append(dict(item)
+                                 if type(item) is dict else item)
+                    if len(items) > 10000:
+                        items = []
+                        break
+            except Exception:  # noqa: BLE001 — raising stream
+                items = []
+            out[key] = items
+    for key, value in list(out.items()):
+        if type(value) is dict:
+            out[key] = {
+                k: (dict(v) if type(v) is dict else
+                    list(v) if type(v) in (list, tuple) else v)
+                for k, v in value.items()}
+        elif type(value) in (list, tuple, set, frozenset):
+            out[key] = [dict(v) if type(v) is dict else v
+                        for v in value]
+    return out
+
+
 def run_preflight(snap: dict) -> list[Check]:
     if type(snap) is not dict:
         return [Check("preflight", FAIL,
                       "startup snapshot unreadable — no check "
                       "could run")]
+    snap = _snapshot_snap(snap)
     checks: list[Check] = []
     _resp_top = _respelled_keys(snap, (
         "expected_tfs", "frame_bars", "warm_report", "risk",
@@ -1324,23 +1449,47 @@ def render_preflight(checks, *, code_version: str = "") -> str:
                 _readable = bool(_name) and _name != "?" \
                     and type(detail) is str
                 _detail_canon = re.sub(
-                    r"\b(?:not|no|never)\s+(?:halted|halt|blocked)\b|"
-                    r"\bhalt\s+cleared\b", " ",
+                    r"\b(?:not|no|never)\s+(?:halted|halt|blocked|"
+                    r"paused|degraded)\b|"
+                    r"\bhalt\s+cleared\b|"
+                    r"\bno\s+halt\b", " ",
                     _canon(detail) if type(detail) is str else "")
+                # Separator/spaced spellings are the same claim
+                # (risk7c: "halt_active", "H A L T latched",
+                # "needs_review: t1" rendered green).
+                _spaced = re.sub(r"[^a-z0-9]+", " ",
+                                 _detail_canon)
+                _squashed = _spaced.replace(" ", "")
+                _name_squashed = re.sub(
+                    r"[^a-z0-9]", "", _canon(_name))
+                _detail_halt = bool(re.search(
+                    r"\bhalt\w*\b|\bblocked\b|\bdegraded\b|"
+                    r"\bkill switch\b|\bnot ready\b|"
+                    r"\bneeds review\b|"
+                    r"\bmanual (?:review|clearance)\b|"
+                    r"\brisk denied\b|\bentries stopped\b|"
+                    r"\btakes nothing\b|"
+                    r"\bguard state inconsistent\b|"
+                    r"\bpreflight failed\b", _spaced)) or any(
+                    w in _squashed for w in (
+                        "halt", "needsreview", "manualreview",
+                        "manualclearance", "killswitch",
+                        "notready")) or (
+                    type(detail) is str and "⛔" in detail)
+                _name_halt = _name_squashed not in (
+                    "riskhalt", "preflight") and any(
+                    w in _name_squashed for w in (
+                        "halt", "needsreview", "manualreview",
+                        "killswitch"))
                 if status == PASS and type(status) is str \
-                        and _readable and re.search(
-                            r"\bhalt(?:ed)?\b|\bblocked\b|"
-                            r"\bkill switch\b|\bnot ready\b|"
-                            r"\bengine takes nothing\b|"
-                            r"\bguard state inconsistent\b|"
-                            r"\bpreflight failed\b",
-                            _detail_canon):
-                    # A PASS row whose own detail says halted /
-                    # blocked / not ready (any respelling,
-                    # modes7c: "HALTED: drawdown" rendered
-                    # green) contradicts itself — the detail
-                    # is the evidence.  Honest negations ("not
-                    # halted, loss streak 1") are stripped first.
+                        and _readable and (_detail_halt
+                                           or _name_halt):
+                    # A PASS row whose own name/detail says
+                    # halted / blocked / needs-review (any
+                    # respelling, modes7c+risk7c) contradicts
+                    # itself — the detail is the evidence.
+                    # Honest negations ("not halted, loss
+                    # streak 1") are stripped first.
                     status = FAIL
                 rows.append(Check(
                     _name if _name else "?",
@@ -1362,8 +1511,8 @@ def render_preflight(checks, *, code_version: str = "") -> str:
         rows.append(Check("preflight", FAIL,
                           "duplicate check rows — report "
                           "unproven"))
-    _pass_names = [_canon(c.name) for c in rows
-                   if c.status == PASS]
+    _pass_names = [re.sub(r"[^a-z0-9]", "", _canon(c.name))
+                   for c in rows if c.status == PASS]
     if len(set(_pass_names)) != len(_pass_names):
         # Same check PASSing twice under distinct details is
         # copies, not checks: nine "account" PASS rows

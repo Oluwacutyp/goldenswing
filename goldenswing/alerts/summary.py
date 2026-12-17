@@ -124,6 +124,29 @@ def build_daily_summary(*, day: str | None = None,
     # Junk/absent/torn records are UNKNOWN counts, never a
     # fabricated empty day of zeros.
     records_known = True
+
+    def _snapshot_rec(rec):
+        # Stored record items win (tg6a): a dict subclass whose
+        # get claims +500 over a stored -500 close, and
+        # duplicate exact keys, make the day unknown — never a
+        # fabricated net.  Snapshot AS YIELDED (risk7c TOCTOU):
+        # a generator mutating an already-yielded close before
+        # the snapshot phase rewrote the day's net.
+        nonlocal records_known
+        if not isinstance(rec, dict):
+            return rec
+        exact_rec = exact_dict(rec)
+        if exact_rec is None:
+            records_known = False
+            exact_rec = {}
+        # Known field VALUES exact too: a type str subclass
+        # whose __eq__ claims "close" over a stored "open"
+        # must classify as stored.
+        for _field in ("type", "alert_id"):
+            if isinstance(exact_rec.get(_field), str):
+                exact_rec[_field] = exact_str(exact_rec[_field])
+        return exact_rec
+
     if records is None or isinstance(records, (str, bytes, dict)):
         record_list = []
         records_known = False
@@ -131,46 +154,27 @@ def build_daily_summary(*, day: str | None = None,
         # Stored members win (tg6a): a list subclass whose
         # __iter__ claims an empty journal over stored closes
         # fabricated a zero day.
-        record_list = exact_sequence(records)
-        if record_list is not None:
-            if len(record_list) > _MAX_RECORDS:
-                record_list = record_list[:_MAX_RECORDS + 1]
+        stored = exact_sequence(records)
+        if stored is not None:
+            if len(stored) > _MAX_RECORDS:
+                stored = stored[:_MAX_RECORDS + 1]
                 records_known = False
+            record_list = [_snapshot_rec(r) for r in stored]
         else:
             try:
                 record_list = []
                 for rec in records:
-                    record_list.append(rec)
+                    record_list.append(_snapshot_rec(rec))
                     if len(record_list) > _MAX_RECORDS:
                         records_known = False
                         break
             except Exception:  # noqa: BLE001 — torn journal
                 record_list = []
                 records_known = False
-    # Stored record items win (tg6a): a dict subclass whose get
-    # claims +500 over a stored -500 close, and duplicate exact
-    # keys, make the day unknown — never a fabricated net.
-    _snapshot = []
-    for rec in record_list:
-        if isinstance(rec, dict):
-            exact_rec = exact_dict(rec)
-            if exact_rec is None:
-                records_known = False
-                exact_rec = {}
-            # Known field VALUES exact too: a type str subclass
-            # whose __eq__ claims "close" over a stored "open"
-            # must classify as stored.
-            for _field in ("type", "alert_id"):
-                if isinstance(exact_rec.get(_field), str):
-                    exact_rec[_field] = exact_str(exact_rec[_field])
-            _snapshot.append(exact_rec)
-        else:
-            _snapshot.append(rec)
-    record_list = _snapshot
     if records_known and any(
             _respelled_keys(r, ("type", "ts", "timestamp",
                                 "alert_id", "pnl_money",
-                                "r_net"))
+                                "r_net", "needs_review"))
             for r in record_list if type(r) is dict):
         # A respelled duplicate field ("tуpe"="open" beside
         # type="close", risk6c) is a second read of the row;
@@ -197,6 +201,16 @@ def build_daily_summary(*, day: str | None = None,
                 seen_ids.add(key)
         deduped.append(r)
     todays = [r for r in deduped if _day_of(r) == day]
+    # A needs-review record today (or undated) is unresolved
+    # divergence evidence: it wore a green net + win rate
+    # beside halted=False (risk7c).  Respelled variants already
+    # made the counts unknown above.
+    needs_review = sum(
+        1 for r in deduped if type(r) is dict
+        and r.get("needs_review") is not None
+        and r.get("needs_review") is not False
+        and r.get("needs_review") != 0
+        and (_day_of(r) == day or _day_of(r) is None))
     opens = [r for r in todays if r.get("type") == "open"]
     closes = [r for r in todays if r.get("type") == "close"]
     skips = [r for r in todays if r.get("type") == "skip"]
@@ -228,6 +242,7 @@ def build_daily_summary(*, day: str | None = None,
 
     # Partial or breakeven nets never wear the green/red verdict.
     icon = ("⚪" if pnl is None or pnl == 0 or pnl_unknown
+            or needs_review
             else "🟢" if pnl > 0 else "🔴")
     net_txt = f"{pnl:+.2f}" if pnl is not None else "unknown"
     if pnl is not None and pnl_unknown:
@@ -297,6 +312,11 @@ def build_daily_summary(*, day: str | None = None,
         # halt flagged, the guard state contradicts itself.
         lines.append("⚠️ Drawdown at/over the 15% limit but "
                      "no halt flagged — halt state unproven")
+        halt_unknown = True
+    if needs_review:
+        lines.append(f"⚠️ Needs review: {needs_review} "
+                     "record(s) — unresolved divergence, "
+                     "halt state unproven")
         halt_unknown = True
     if halt_unknown:
         lines.append("Halt state: unknown")

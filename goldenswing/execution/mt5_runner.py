@@ -705,12 +705,25 @@ _KEY_CONFUSABLES = {
 def _norm_acct_key(value) -> str:
     """Account key normalized for respelling detection (risk6b):
     NFKC folds fullwidth, zero-width strips, casefolds, and
-    homoglyphs fold — judged on the STORED text."""
+    homoglyphs fold — judged on the STORED text.  Risk7b:
+    separators fold too ("trade-mode" / "trade mode" /
+    "trademode" / b"trade_mode" hid a real account behind a
+    spelling the exact-key read never saw)."""
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            value = bytes(value).decode("utf-8", "strict")
+        except (UnicodeDecodeError, ValueError):
+            return ""
     if not isinstance(value, str):
         return ""
     text = unicodedata.normalize("NFKC", str.__str__(value))
-    text = "".join(c for c in text
-                   if c not in "\u200b\u200c\u200d\ufeff")
+    # Separators stay: this normalizer is shared with slot /
+    # gate-counter keys ("next_ts", "gate_news") whose exact
+    # spelling is the field name.  Separator folding lives in
+    # _respelled_acct_keys, account fields only.
+    text = "".join(
+        c for c in text
+        if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
     return "".join(_KEY_CONFUSABLES.get(c, c)
                    for c in text.strip().lower())
 
@@ -723,13 +736,55 @@ def _respelled_acct_keys(acct, known) -> list:
     read is corrupt, never a pass.  Exact stored keys stand."""
     if not isinstance(acct, dict):
         return []
+    def _fold(k):
+        return "".join(c for c in _norm_acct_key(k)
+                       if c not in "_-. \t")
+    _known_fold = {_fold(k) for k in known}
     out = []
     for key in dict.keys(acct):
         if type(key) is str and key in known:
             continue
-        if _norm_acct_key(key) in known:
+        if _fold(key) in _known_fold:
             out.append(key)
     return out
+
+
+def _mode_proven_demo(mode) -> bool:
+    """trade_mode proven demo in honest dress (risk7b): exact
+    int 0, a stored-0 int subclass, Decimal/Fraction/numpy
+    integral 0.  Bool/float/str/junk never prove demo."""
+    if isinstance(mode, bool):
+        return False
+    if isinstance(mode, int):
+        return int.__int__(mode) == TRADE_MODE_DEMO
+    if isinstance(mode, Decimal):
+        return _layer_num(mode) == 0.0
+    if isinstance(mode, Fraction):
+        return Fraction.__float__(mode) == 0.0
+    if type(mode).__module__ == "numpy" and \
+            type(mode).__name__ in (
+                "int8", "int16", "int32", "int64", "uint8",
+                "uint16", "uint32", "uint64"):
+        return int(mode.item()) == TRADE_MODE_DEMO
+    return False
+
+
+def _acct_balance_equity(acct):
+    """(balance, equity) for outcome booking (risk7b): stored
+    rows, Decimal/numpy dress read stored, a respelled
+    balance/equity row makes the snapshot ambiguous — unknown
+    (0.0/None), never the exact row beside a costume.  Junk /
+    out-of-envelope money is unknown, never a fabricated book."""
+    if not isinstance(acct, dict) or _respelled_acct_keys(
+            acct, ("balance", "equity")):
+        return 0.0, None
+    bal = _layer_num(_stored_get(acct, "balance"))
+    eq = _layer_num(_stored_get(acct, "equity"))
+    if bal is None or not 0.0 <= bal <= 1e12:
+        bal = 0.0
+    if eq is None or not 0.0 < eq <= 1e12:
+        eq = None
+    return bal, eq
 
 
 _PB_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -11058,31 +11113,7 @@ class MT5Runner:
             # needs the warm-start H4/D1 closes, and before zones /
             # warmup / adoption so divergence is judged before
             # adoption can mask it.
-            if self.cfg.startup_gate_enabled:
-                _verdict = run_startup_gate(
-                    journal_path=self.cfg.journal_path,
-                    symbol=self.cfg.symbol,
-                    magic=self.cfg.magic,
-                    executor=executor,
-                    frames=self._stack.frames,
-                    on_alert=lambda msg: self.journal.log_note(
-                        f"mt5 startup gate alert: {msg}"))
-                self._startup_gate_block = _verdict.block_reason
-                self._startup_gate_line = _verdict.headline
-                self._send_startup_progress(_verdict.headline)
-                for _line in _verdict.lines:
-                    print(f"MT5 startup: gate: {_line}", flush=True)
-                self.journal.log_note(
-                    f"mt5 startup gate: {_verdict.headline}")
-            else:
-                self._startup_gate_block = None
-                self._startup_gate_line = (
-                    "Startup gate: OFF by config (GS_STARTUP_GATE=0) "
-                    "— journal/divergence not checked this start. "
-                    "Entries open.")
-                self._send_startup_progress(self._startup_gate_line)
-                self.journal.log_note(
-                    f"mt5 startup gate: {self._startup_gate_line}")
+            self._apply_startup_gate(executor)
             # Audit P4 — the derived owned frames: H2 from closed
             # H1, M3 from closed M1 (the slice's exact aggregation,
             # closed bars only, gaps never forward-filled).  They
@@ -13130,20 +13161,29 @@ class MT5Runner:
         (RiskGuards unknown counters, journal pnl_money null).
         Alerted here, because the caller path does not note it."""
         _dir = _strict_direction(direction)
-        _price, _entry = _strict_price(price), _strict_price(entry)
-        _vol = _strict_volume(volume)
+        # Risk7b: Decimal/numpy dress reads stored (a Decimal
+        # leg price/volume booked unknown and dropped the leg).
+        _price, _entry = _layer_num(price), _layer_num(entry)
+        _vol = _layer_num(volume)
+        if _price is not None and not 1e-4 <= _price <= 1e7:
+            _price = None
+        if _entry is not None and not 1e-4 <= _entry <= 1e7:
+            _entry = None
+        if _vol is not None and not 0.001 <= _vol <= 100.0:
+            _vol = None
         if _dir is None or _price is None or _entry is None \
                 or _vol is None:
             return None
         try:
             spec = self.executor.symbol_spec(self.cfg.symbol)
-            pnl = _finite_float(
+            pnl = _layer_num(
                 spec.money_for_move(_price - _entry, _vol))
             if pnl is None:
                 return None
-            if _dir * (_price - _entry) < 0:
-                pnl = -abs(pnl)
-            return pnl
+            # Signed spec reply (risk7b): magnitude only, the
+            # geometry owns the sign — never flip a loss to a win.
+            return -abs(pnl) if _dir * (_price - _entry) < 0 \
+                else abs(pnl)
         except Exception as exc:  # noqa: BLE001 — booked unknown
             self._swallow_note(
                 'signed_leg_pnl',
@@ -13186,17 +13226,19 @@ class MT5Runner:
                 if self.feed is not None else {}
         except Exception:  # noqa: BLE001 — book without it
             _acct = {}
+        _bal, _eq = _acct_balance_equity(_acct)
         try:
             self.guards.record_partial(
-                _finite_float(leg),
-                _finite_float(_stored_get(_acct, "balance"))
-                or 0.0,
-                equity=_finite_float(
-                    _stored_get(_acct, "equity")))
+                _layer_num(leg), _bal, equity=_eq)
         except Exception as exc:
+            # Risk7b: an unbooked partial loss never reached the
+            # drawdown latch — entries block until reconcile,
+            # never silently continue on a dropped outcome.
+            self._risk_outcome_unbooked = (
+                f"partial leg ticket {ticket}: {exc}")
             self.journal.log_note(
                 f"mt5: partial P&L not booked for ticket {ticket}: "
-                f"{exc}")
+                f"{exc} — new entries blocked")
         return leg
 
     # ------------------------------------------------ close settlement
@@ -13463,7 +13505,8 @@ class MT5Runner:
         pos = self.tick_manager.position(ticket)
         if pos is None:
             return False
-        if _strict_price(price) is None:
+        _price_num = _layer_num(price)
+        if _price_num is None or not 1e-4 <= _price_num <= 1e7:
             # Exec6b: a junk exit price (0/NaN/inf/string — the
             # Friday/timeout seams passed 0.0 with no tick) booked
             # a phantom close and dropped tracking.  Refuse named,
@@ -13473,10 +13516,19 @@ class MT5Runner:
                 f"exit price {price!r} is not a price — position "
                 "stays tracked, reconcile will price the exit")
             return False
-        price = float(price)
-        d = pos.direction
-        pnl_r = d * (price - pos.entry_price) / pos.risk_price \
-            if pos.risk_price > 0 else 0.0
+        # Risk7b: stored geometry only — float(price) on a lying
+        # float subclass booked the claimed exit (a loss read as
+        # a win, streak reset), Decimal dress refused outright.
+        price = _price_num
+        d = _strict_direction(getattr(pos, "direction", None))
+        _entry = _layer_num(getattr(pos, "entry_price", None))
+        _vol = _layer_num(getattr(pos, "volume", None))
+        _risk_price = _layer_num(getattr(pos, "risk_price", None))
+        pnl_r = d * (price - _entry) / _risk_price \
+            if d is not None and _entry is not None \
+            and _risk_price is not None and _risk_price > 0 else 0.0
+        if d is None:
+            d = 0      # display only; money above stays unknown
         # Remainder leg's money (pos.volume is the volume LEFT
         # after every partial reduced it).  The trade total adds
         # the banked legs — PNL-PARTIAL: before this fix the
@@ -13490,11 +13542,17 @@ class MT5Runner:
             # Booking the unsigned value would count every losing
             # long as a win — in the journal, the recaps, and the
             # RiskGuards outcome feed.
-            remainder_pnl = _finite_float(spec.money_for_move(
-                price - pos.entry_price, pos.volume))
-            if remainder_pnl is not None \
-                    and d * (price - pos.entry_price) < 0:
-                remainder_pnl = -remainder_pnl
+            if d is None or _entry is None or _vol is None \
+                    or not 0.001 <= _vol <= 100.0:
+                raise ValueError("close geometry unreadable")
+            remainder_pnl = _layer_num(spec.money_for_move(
+                price - _entry, _vol))
+            if remainder_pnl is not None:
+                # Magnitude only (risk7b): a signed spec reply
+                # flipped a losing close into a booked win.
+                remainder_pnl = -abs(remainder_pnl) \
+                    if d * (price - _entry) < 0 \
+                    else abs(remainder_pnl)
         except Exception as exc:  # noqa: BLE001 — booked money
             # The remainder books UNKNOWN below: the journal total
             # is null and every aggregate excludes + counts it —
@@ -13506,7 +13564,7 @@ class MT5Runner:
                 "totals and counted, never $0)",
                 exc, alert=True)
         _banked = getattr(pos, "banked_pnl", 0.0)
-        _banked_f = _finite_float(_banked)
+        _banked_f = _layer_num(_banked)
         pnl_money = (None if _banked_f is None
                      or remainder_pnl is None
                      else _banked_f + remainder_pnl)
@@ -13521,14 +13579,19 @@ class MT5Runner:
         partials: list = []
         try:
             legs = getattr(pos, "banked_legs", None) or []
-            orig = float(getattr(pos, "orig_volume", 0.0) or 0.0)
-            if orig > 0 and legs:
+            orig = _layer_num(getattr(pos, "orig_volume", None))
+            if orig is not None and orig > 0 and legs \
+                    and d is not None:
                 partials = [{
-                    "fraction": float(leg["volume"]) / float(orig),
+                    "fraction": _layer_num(
+                        _stored_get(leg, "volume")) / orig,
                     "r": float(partial_r(
-                        entry_price=float(leg["entry"]),
-                        stop=float(leg["stop"]), direction=d,
-                        exit_price=float(leg["price"])))}
+                        entry_price=_layer_num(
+                            _stored_get(leg, "entry")),
+                        stop=_layer_num(_stored_get(leg, "stop")),
+                        direction=d,
+                        exit_price=_layer_num(
+                            _stored_get(leg, "price"))))}
                     for leg in legs]
                 total_r = float(realized_r(partials, float(pnl_r)))
         except Exception:
@@ -13733,17 +13796,19 @@ class MT5Runner:
             _acct = self.feed.account_state()
         except Exception:  # noqa: BLE001 — book without it
             _acct = {}
+        _bal, _eq = _acct_balance_equity(_acct)
         try:
             self.guards.record_outcome(
-                remainder_pnl,
-                _finite_float(_stored_get(_acct, "balance"))
-                or 0.0,
-                equity=_finite_float(
-                    _stored_get(_acct, "equity")))
+                remainder_pnl, _bal, equity=_eq)
         except Exception as exc:
+            # Risk7b: the streak/DD outcome never landed — block
+            # new entries at the send gate until restart/
+            # reconcile instead of trading on a dropped loss.
+            self._risk_outcome_unbooked = (
+                f"close ticket {ticket}: {exc}")
             self.journal.log_note(
                 f"mt5: risk outcome not booked for ticket {ticket}: "
-                f"{exc}")
+                f"{exc} — new entries blocked")
         # Feed the close to the entry gates: the loss/win cooldown
         # starts at the close.  Never breaks the close path.
         # PNL-PARTIAL: the cooldown keys on the TRADE's total R,
@@ -17273,6 +17338,74 @@ class MT5Runner:
         log_feed_error(
             _log, symbol=self.cfg.symbol,
             reason=str(reason or "feed status missing/not ok"))
+
+    def _apply_startup_gate(self, executor) -> None:
+        """Run the startup gate and stamp its block (risk7b).
+
+        Only an exact False config disables it — junk
+        (0/"false"/None mutated post-validate) runs the gate,
+        never silently opens entries.  A pass is exactly
+        ready=True with block_reason=None; a junk verdict, a
+        raising gate, or unreadable verdict fields BLOCK new
+        entries (management continues) instead of crashing
+        startup or reading as a pass."""
+        if getattr(self.cfg, "startup_gate_enabled", True) is False:
+            self._startup_gate_block = None
+            self._startup_gate_line = (
+                "Startup gate: OFF by config (GS_STARTUP_GATE=0) "
+                "— journal/divergence not checked this start. "
+                "Entries open.")
+            self._send_startup_progress(self._startup_gate_line)
+            self.journal.log_note(
+                f"mt5 startup gate: {self._startup_gate_line}")
+            return
+        try:
+            _verdict = run_startup_gate(
+                journal_path=self.cfg.journal_path,
+                symbol=self.cfg.symbol,
+                magic=self.cfg.magic,
+                executor=executor,
+                frames=getattr(
+                    getattr(self, "_stack", None), "frames", {}),
+                on_alert=lambda msg: self.journal.log_note(
+                    f"mt5 startup gate alert: {msg}"))
+            _ready = getattr(_verdict, "ready", None)
+            _block = getattr(_verdict, "block_reason", None)
+            _headline = getattr(_verdict, "headline", None)
+            _lines = getattr(_verdict, "lines", None)
+        except Exception as exc:  # noqa: BLE001 — block, not crash
+            self._startup_gate_block = (
+                f"startup gate raised {type(exc).__name__}: {exc}")
+            self._startup_gate_line = (
+                "Startup gate: BLOCKED — gate itself failed "
+                f"({exc}); no new entries, management continues.")
+            self._send_startup_progress(self._startup_gate_line)
+            self.journal.log_note(
+                f"mt5 startup gate: {self._startup_gate_line}")
+            return
+        _headline = str.__str__(_headline) \
+            if isinstance(_headline, str) \
+            and str.__str__(_headline) else "Startup gate: verdict"
+        if _ready is True and _block is None:
+            self._startup_gate_block = None
+        elif isinstance(_block, str) and str.__str__(_block):
+            self._startup_gate_block = str.__str__(_block)
+        else:
+            self._startup_gate_block = (
+                "startup gate verdict unreadable "
+                f"(ready={_ready!r} block_reason={_block!r})")
+            _headline = (
+                "Startup gate: BLOCKED — verdict unreadable; "
+                "no new entries, management continues.")
+        self._startup_gate_line = _headline
+        self._send_startup_progress(_headline)
+        if type(_lines) is list:
+            for _line in _lines[:64]:
+                if isinstance(_line, str):
+                    print("MT5 startup: gate: "
+                          f"{str.__str__(_line)}", flush=True)
+        self.journal.log_note(f"mt5 startup gate: {_headline}")
+
 
     def startup_gate_line(self) -> str:
         """Startup-gate verdict for /status (verdict-first, plain
@@ -28869,7 +29002,9 @@ class MT5Runner:
         # ("1000000" equity sized a million-dollar book), True
         # lots, and NaN/500-lot sizes straight into the guard —
         # junk reads refuse named here, the last gate before send.
-        _lots = _strict_volume(lots)
+        _lots = _layer_num(lots)
+        if _lots is not None and not 0.001 <= _lots <= 100.0:
+            _lots = None
         # Risk6b: STORED account rows only — a dict subclass
         # whose get() minted $10k equity over a stored $8k
         # breached book cleared the halt at this seam; a
@@ -28877,9 +29012,9 @@ class MT5Runner:
         # exact one makes the snapshot ambiguous.  Both refuse.
         _respelled = _respelled_acct_keys(
             acct, ("balance", "equity", "free_margin"))
-        _bal = _finite_float(_stored_get(acct, "balance")) \
+        _bal = _layer_num(_stored_get(acct, "balance")) \
             if isinstance(acct, dict) and not _respelled else None
-        _eq = _finite_float(_stored_get(acct, "equity")) \
+        _eq = _layer_num(_stored_get(acct, "equity")) \
             if isinstance(acct, dict) and not _respelled else None
         _entry = _strict_price(getattr(sig, "entry_ref", None))
         _stop = _strict_price(stop0)
@@ -28953,9 +29088,9 @@ class MT5Runner:
         # the decision priced a book that no longer exists.
         if _respelled_acct_keys(
                 acct, ("balance", "equity", "free_margin")) \
-                or _finite_float(_stored_get(acct, "balance")) \
+                or _layer_num(_stored_get(acct, "balance")) \
                 != _bal \
-                or _finite_float(_stored_get(acct, "equity")) \
+                or _layer_num(_stored_get(acct, "equity")) \
                 != _eq:
             self._record_blocked(
                 "risk_guard: account snapshot changed during "
@@ -28972,7 +29107,7 @@ class MT5Runner:
         _reason = getattr(decision, "reason", "")
         _reason = str.__str__(_reason) \
             if isinstance(_reason, str) else "risk guard refused"
-        _free = _finite_float(
+        _free = _layer_num(
             _stored_get(acct, "free_margin")) or 0.0
         _nums = (
             f"balance {_bal:.2f}, equity {_eq:.2f}, "
@@ -29041,10 +29176,10 @@ class MT5Runner:
             # solvency at decision stage.
             _respelled = _respelled_acct_keys(
                 acct, ("balance", "equity", "free_margin"))
-            _eq = _finite_float(_stored_get(acct, "equity")) \
+            _eq = _layer_num(_stored_get(acct, "equity")) \
                 if isinstance(acct, dict) \
                 and not _respelled else None
-            _bal = _finite_float(_stored_get(acct, "balance")) \
+            _bal = _layer_num(_stored_get(acct, "balance")) \
                 if isinstance(acct, dict) \
                 and not _respelled else None
             if _eq is None or _bal is None \
@@ -29081,7 +29216,7 @@ class MT5Runner:
                 f"new risk {new_risk:.2f}, open risk "
                 f"{open_risk:.2f}, balance {_bal:.2f}, "
                 f"equity {_eq:.2f}, free margin "
-                f"{_finite_float(_stored_get(acct, 'free_margin')) or 0.0:.2f}, "
+                f"{_layer_num(_stored_get(acct, 'free_margin')) or 0.0:.2f}, "
                 f"open positions {self._open_slot_count()}, "
                 f"unstopped {unstopped}]")
         except NativeCallKilled:
@@ -29774,57 +29909,37 @@ class MT5Runner:
                     'desk-evaluation failure note (journal write itself failed)', exc)
             return None
 
-    def _place_order_gated(self, executor, request):
-        """Broker send under the pause gate (pause-window lane).
+    def _place_order_gated(self, executor, request,
+                           is_layer=False):
+        """Broker send under every hard gate, re-checked at send.
 
-        The scan checks cfg.paused early; evaluation then runs
-        outside _mutation_lock so commands stay live.  Without
-        a seam re-check, a Confirm-pause landing between the
-        scan check and the broker send still placed that one
-        order after the pause ack.  Here the mutation lock is
-        held ONLY across the send and paused/regime re-checked
-        inside it: pause either lands first (refused here,
-        reason_code path.paused) or waits out this one send
-        (the order legitimately preceded the pause).  Pause
-        latency is one broker send, never one scan.
-        Returns the OrderResult (refusal included).
+        Pause (pause-window lane), risk halt + kill switch
+        (risk6b), startup-gate block and unbooked-outcome block
+        (risk7b: the startup block guarded only the market path,
+        so pending/ladder rungs bypassed a journal/broker
+        divergence; a junk falsy block read as pass), demo
+        re-check, and max_positions (risk7b: validated with room,
+        dispatched at the cap — a layer rides its parent, a junk
+        layer flag counts a slot).
 
-        Order6a send identity: the request is snapshotted to
-        exact types and validated HERE (flipping properties /
-        aliased targets cannot change it between check and
-        send), its symbol/magic must be the configured ones
-        exactly (a respelled XAUUSDm/xauusd or a foreign magic
-        placed a different instrument / unadoptable position),
-        paused must be exact False, demo modes are read from
-        stored dict rows, a reentrant dispatch from inside the
-        executor callback refuses, an executor exception is a
-        named send-unknown (never a crash after a possible
-        fill), and the result is normalized exact before any
-        caller reads ok/ticket/price/volume."""
-        with _runner_lock(self, "_mutation_lock"):
+        Risk7b TOCTOU: the whole check runs BEFORE the request
+        snapshot and AGAIN after it, immediately before dispatch
+        — a flipping request property or a slow account read
+        that latched the halt / landed a pause / switched the
+        account between the first check and the send placed over
+        it.  Exact shapes only: junk/raising/absent reads are
+        UNKNOWN state and refuse, never place.  The dispatched
+        request is the exact-type snapshot; symbol/magic must be
+        the configured ones exactly; a reentrant dispatch
+        refuses; an executor exception is a named send-unknown.
+        """
+        def _refusal():
             if getattr(self.cfg, "paused", None) is not False or \
                     getattr(self, "_regime_pause", None) is not None:
                 return OrderResult(
                     False,
                     message="runner paused at broker send",
                     reason_code="path.paused")
-            # Order7a: a junk inflight flag (1/"yes") is unknown
-            # send state, not "free" — exact False only.
-            if getattr(self, "_order_send_inflight", False) is not False:
-                return OrderResult(
-                    False,
-                    message="reentrant dispatch inside a broker "
-                            "send — refused, one send in flight",
-                    reason_code="order.duplicate_inflight")
-            # Risk6b: halt re-check at broker send, inside the
-            # mutation lock — the pause-window shape applied to
-            # the risk halt.  A candidate validated pre-halt and
-            # dispatched post-halt (close recorded / drawdown
-            # latched between _check_risk_guards and send, or a
-            # ladder rung, which never re-asks the guards) placed
-            # over a latched halt.  Exact False only: a junk /
-            # raising / absent guards read is UNKNOWN risk state
-            # and refuses, never places.
             _guards = getattr(self, "guards", None)
             try:
                 _halted = getattr(_guards, "halted", None)
@@ -29841,15 +29956,30 @@ class MT5Runner:
                             f"kill_switch={_kill!r} — not proven "
                             "unhalted, refused",
                     reason_code="path.halt")
-            # Exec5: demo gate was startup-only on the feed
-            # account — account switched to real mid-run (or
-            # executor terminal != feed) still placed orders.
-            # Re-check any source that reports trade_mode.
-            # Risk6b: a source that EXISTS but raises, returns
-            # junk, or respells trade_mode is an unreadable
-            # account, not "no report" — it refuses.  Only a
-            # well-formed report with no mode row at all (the
-            # acceptance/paper shape) still skips.
+            _gate_block = getattr(
+                self, "_startup_gate_block", None)
+            if _gate_block is not None:
+                _why = str.__str__(_gate_block) \
+                    if isinstance(_gate_block, str) \
+                    and str.__str__(_gate_block) \
+                    else "startup gate state unreadable"
+                return OrderResult(
+                    False,
+                    message="startup_gate block at broker send: "
+                            f"{_why} — no new entries until the "
+                            "startup gate passes, refused",
+                    reason_code="path.startup_gate")
+            _unbooked = getattr(
+                self, "_risk_outcome_unbooked", None)
+            if _unbooked is not None:
+                return OrderResult(
+                    False,
+                    message="risk outcome unbooked at broker "
+                            f"send: {_unbooked} — a close outcome "
+                            "never reached RiskGuards, entries "
+                            "blocked until restart/reconcile, "
+                            "refused",
+                    reason_code="path.halt")
             if getattr(self.cfg, "allow_live", None) is not True:
                 _modes = []
                 _demo_unknown = False
@@ -29870,8 +30000,11 @@ class MT5Runner:
                                               float, bool)):
                         _demo_unknown = True
                         return
-                    _mode = getattr(state, "trade_mode", None)
-                    if _mode is not None:
+                    _sentinel = object()
+                    _mode = getattr(state, "trade_mode", _sentinel)
+                    if _mode is not _sentinel:
+                        # Present-but-None/junk is an unreadable
+                        # account, not "no report" (risk7b).
                         _modes.append(_mode)
 
                 _feed = getattr(self, "feed", None)
@@ -29890,51 +30023,89 @@ class MT5Runner:
                     except Exception:  # noqa: BLE001
                         _demo_unknown = True
                 if _demo_unknown or any(
-                        type(m) is not int
-                        or m != TRADE_MODE_DEMO for m in _modes):
+                        not _mode_proven_demo(m) for m in _modes):
                     return OrderResult(
                         False,
                         message="demo gate re-check at broker "
                                 f"send: trade_mode={_modes!r} "
                                 "not proven demo — refused",
                         reason_code="path.demo_gate")
+            # A partially-constructed runner with no book at
+            # all (legacy seam fixtures) has no slots to count;
+            # the live runner always builds tick_manager before
+            # any order path can run.
+            if is_layer is not True and hasattr(
+                    self, "tick_manager"):
+                try:
+                    _slots = self._open_slot_count()
+                    _cap = self._max_positions()
+                except Exception:  # noqa: BLE001 — unknown = full
+                    _slots, _cap = 999, 3
+                if type(_slots) is not int or _slots >= _cap:
+                    return OrderResult(
+                        False,
+                        message="max_positions re-check at "
+                                f"broker send: {_slots} slots "
+                                f"used of {_cap} — refused",
+                        reason_code="path.max_positions")
+            return None
+
+        with _runner_lock(self, "_mutation_lock"):
+            if getattr(self, "_order_send_inflight", False) \
+                    is not False:
+                return OrderResult(
+                    False,
+                    message="reentrant dispatch inside a broker "
+                            "send — refused, one send in flight",
+                    reason_code="order.duplicate_inflight")
+            _refused = _refusal()
+            if _refused is not None:
+                return _refused
             _snap = snapshot_order_request(request)
             if isinstance(_snap, OrderResult):
                 return _snap
-            _cfg_symbol = getattr(self.cfg, "symbol", None)
-            _cfg_symbol = str.__str__(_cfg_symbol) \
-                if isinstance(_cfg_symbol, str) else None
-            _cfg_magic = getattr(self.cfg, "magic", None)
-            if _cfg_symbol is None or _snap.symbol != _cfg_symbol \
-                    or type(_cfg_magic) is not int \
-                    or _snap.magic != _cfg_magic:
+
+            def _identity_refusal():
+                _cfg_symbol = getattr(self.cfg, "symbol", None)
+                _cfg_symbol = str.__str__(_cfg_symbol) \
+                    if isinstance(_cfg_symbol, str) else None
+                _cfg_magic = getattr(self.cfg, "magic", None)
+                if _cfg_symbol is None \
+                        or _snap.symbol != _cfg_symbol \
+                        or type(_cfg_magic) is not int \
+                        or _snap.magic != _cfg_magic:
+                    return OrderResult(
+                        False,
+                        message="order identity mismatch at "
+                                "broker send: symbol "
+                                f"{_snap.symbol!r} / magic "
+                                f"{_snap.magic!r} is not the "
+                                f"configured {_cfg_symbol!r} / "
+                                f"{_cfg_magic!r} — refused",
+                        reason_code="order.identity_mismatch")
+                return None
+
+            _refused = _identity_refusal() or _refusal() \
+                or _identity_refusal()
+            if _refused is not None:
+                return _refused
+            if getattr(self, "_order_send_inflight", False) \
+                    is not False:
                 return OrderResult(
                     False,
-                    message="order identity mismatch at broker "
-                            f"send: symbol {_snap.symbol!r} / "
-                            f"magic {_snap.magic!r} is not the "
-                            f"configured {_cfg_symbol!r} / "
-                            f"{_cfg_magic!r} — refused",
-                    reason_code="order.identity_mismatch")
+                    message="reentrant dispatch inside a broker "
+                            "send — refused, one send in flight",
+                    reason_code="order.duplicate_inflight")
             self._order_send_inflight = True
             try:
                 return normalize_order_result(
                     executor.place_order(_snap))
             except NativeCallKilled as exc:
-                # Afresh: a hard death inside place_order is a
-                # NAMED funnel refusal (reason_code
-                # native.killed), not a raise — the worker is
-                # already respawned lazily, the kill is named
-                # by the proxy, and the engine continues.
                 return OrderResult(
                     False,
                     message=f"native call killed the worker: {exc}",
                     reason_code="native.killed")
             except Exception as exc:  # noqa: BLE001 - send unknown
-                # Order6a: an executor dying mid-send may or may
-                # not have filled.  Named send-unknown, journaled
-                # for reconcile — never an unnamed crash that
-                # leaves the TAKE card / duplicate guard blind.
                 try:
                     self.journal.log_note(
                         "mt5: ORDER SEND UNKNOWN — executor raised "
@@ -30227,7 +30398,7 @@ class MT5Runner:
         # boundary, named; management of open positions is not an
         # order attempt and continues untouched.
         _gate_block = getattr(self, "_startup_gate_block", None)
-        if _gate_block:
+        if _gate_block is not None:
             self._record_blocked(
                 f"startup_gate: {_gate_block} — no new entries "
                 "until the startup gate passes",
@@ -30725,7 +30896,7 @@ class MT5Runner:
                     f"{_stop_dist:.2f} gives raw "
                     f"{result.raw_lots} lots [equity "
                     f"{_equity:.2f}, free margin "
-                    f"{_finite_float(_stored_get(acct, 'free_margin')) or 0.0:.2f}]",
+                    f"{_layer_num(_stored_get(acct, 'free_margin')) or 0.0:.2f}]",
                     pb.name)
                 self.journal.log_note(
                     f"mt5: order DECLINED {pb.name}: sizing "
@@ -31200,7 +31371,8 @@ class MT5Runner:
                 self._record_open_identity(track_request, sig)
             return
         _t0 = time.monotonic()
-        res = self._place_order_gated(executor, request)
+        res = self._place_order_gated(
+            executor, request, is_layer=is_layer)
         self._note_send_ancillary(_t0)
         if not res.ok:
             if res.reason_code == "path.paused":
@@ -31575,36 +31747,67 @@ class MT5Runner:
         fields (same direction / SL / TP / alert_id); the sig and
         verdict ride along so fill handling and reasoning see the
         originating setup.  Returns False when the playbook is gone
-        or the broker refuses — the ladder dies, no retry."""
+        or the broker refuses — the ladder dies, no retry.
+
+        Risk7b: rung shapes are strict stored values — direction
+        True/1.9/"1", lots True/"0.04", a string level or NaN
+        stop coerced through int()/float() into a real order;
+        Decimal/numpy dress reads stored and places.  The rung
+        then faces the same send gates (halt/startup/demo/cap)
+        as every order via _place_pending_order."""
         sig = getattr(state, "sig", None)
         if sig is None:
             return False
+        _dir = _strict_direction(getattr(state, "direction", None))
+        _level = _layer_num(level)
+        _lots = _layer_num(lots)
+        _sl = _layer_num(getattr(state, "sl", None))
+        _tp_raw = getattr(state, "tp", None)
+        _tp = None if _tp_raw is None else _layer_num(_tp_raw)
+        _levels = getattr(state, "ladder_levels", None)
+        _lots_list = getattr(state, "ladder_lots", None)
+        _pb_name_state = getattr(state, "playbook", None)
+        _pb_name_state = str.__str__(_pb_name_state) \
+            if isinstance(_pb_name_state, str) else None
+        if _dir is None or _level is None \
+                or not 1e-4 <= _level <= 1e7 \
+                or _lots is None or not 0.001 <= _lots <= 100.0 \
+                or _sl is None or not 1e-4 <= _sl <= 1e7 \
+                or (_tp_raw is not None and (_tp is None
+                    or not 1e-4 <= _tp <= 1e7)) \
+                or type(_levels) not in (list, tuple) \
+                or type(_lots_list) not in (list, tuple) \
+                or _pb_name_state is None:
+            self.journal.log_note(
+                "mt5: ladder rung NOT placed: rung shape "
+                f"unreadable (direction "
+                f"{getattr(state, 'direction', None)!r}, level "
+                f"{level!r}, lots {lots!r}, sl "
+                f"{getattr(state, 'sl', None)!r}) — refused")
+            return False
         playbooks = {pb.name: pb for pb in self._get_playbooks()}
-        pb = playbooks.get(state.playbook)
+        pb = playbooks.get(_pb_name_state)
         if pb is None:
             self.journal.log_note(
                 f"mt5: ladder rung NOT placed: playbook "
-                f"{state.playbook} unknown")
+                f"{_pb_name_state} unknown")
             return False
-        request = OrderRequest(
-            symbol=self.cfg.symbol, direction=int(state.direction),
-            volume=float(lots), order_kind="limit",
-            order_price=float(level), stop_loss=float(state.sl),
-            take_profit=float(state.tp) if state.tp is not None
-            else None, magic=self.cfg.magic,
-            alert_id=state.alert_id)
-        track_request = OrderRequest(
-            symbol=self.cfg.symbol, direction=int(state.direction),
-            volume=float(lots), order_kind="limit",
-            order_price=float(level), stop_loss=float(state.sl),
-            take_profit=float(state.tp) if state.tp is not None
-            else None, magic=self.cfg.magic,
-            alert_id=state.alert_id)
+
+        def _rung_request():
+            return OrderRequest(
+                symbol=self.cfg.symbol, direction=_dir,
+                volume=_lots, order_kind="limit",
+                order_price=_level, stop_loss=_sl,
+                take_profit=_tp, magic=self.cfg.magic,
+                alert_id=getattr(state, "alert_id", ""))
+
         return self._place_pending_order(
-            pb, sig, state.verdict, "limit", float(level), request,
-            track_request, stats, entry_bar, is_layer=state.is_layer,
-            ladder_levels=list(state.ladder_levels),
-            ladder_lots=list(state.ladder_lots))
+            pb, sig, getattr(state, "verdict", None), "limit",
+            _level, _rung_request(), _rung_request(), stats,
+            entry_bar,
+            is_layer=getattr(state, "is_layer", False) is True,
+            ladder_levels=list(_levels),
+            ladder_lots=list(_lots_list))
 
     def _place_pending_order(self, pb, sig, verdict, kind: str,
                              level: float, request: OrderRequest,
@@ -31687,7 +31890,8 @@ class MT5Runner:
                 "already resting — no second order placed")
             return False
         _t0 = time.monotonic()
-        res = self._place_order_gated(self.executor, request)
+        res = self._place_order_gated(
+            self.executor, request, is_layer=is_layer)
         self._note_send_ancillary(_t0)
         if not res.ok:
             if res.reason_code == "path.paused":
@@ -39585,11 +39789,11 @@ class MT5Runner:
             # latched drawdown halt at startup preflight.
             _respelled = _respelled_acct_keys(
                 acct, ("balance", "equity"))
-            _eq = _finite_float(_stored_get(acct, "equity")) \
+            _eq = _layer_num(_stored_get(acct, "equity")) \
                 if isinstance(acct, dict) \
                 and not _respelled else None
             if _eq is not None:
-                _bal = _finite_float(_stored_get(acct, "balance"))
+                _bal = _layer_num(_stored_get(acct, "balance"))
                 _cleared = self.guards.note_equity(
                     _eq, balance=_bal)
                 # Journal the clear only when THIS startup

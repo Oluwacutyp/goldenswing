@@ -16,6 +16,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from ..live.preflight import _contradiction_fields, _respelled_keys
 from .learning import TradeBookFold, TradeJournal, _join_open_close, known_pnl
 
 #: Where /report writes its document (overwritten each run).
@@ -104,6 +105,20 @@ def _dict_rows(rows) -> list[dict]:
         if id(r) not in memo:
             try:
                 plain = {}
+                if _respelled_keys(dict.copy(r), (
+                        "alert_id", "ticket", "playbook",
+                        "direction", "entry", "exit", "r_net",
+                        "pnl_money", "stop", "volume",
+                        "risk_money", "hold_bars", "reason",
+                        "opened_ts", "closed_ts", "needs_review",
+                        "symbol", "instrument")):
+                    # A respelled twin field ("r_nеt"=-5
+                    # beside r_net=+1) is a second read of the
+                    # row (risk7c): economics unknown, never
+                    # graded on the exact spelling alone.
+                    memo[id(r)] = {"needs_review": True}
+                    out.append(memo[id(r)])
+                    continue
                 for k, v in dict.copy(r).items():
                     if not isinstance(k, str):
                         continue
@@ -501,6 +516,11 @@ def _stats(rows: list[dict]) -> dict:
         "total_pnl": total_pnl,
         "pnl_unknown": pnl_unknown,
         "r_unknown": n - len(rs),
+        "needs_review": sum(
+            1 for r in rows
+            if r.get("needs_review") is not None
+            and r.get("needs_review") is not False
+            and r.get("needs_review") != 0),
     }
     if overflow:
         out["overflow"] = True
@@ -520,6 +540,7 @@ class _Agg:
         self.gross_win = 0.0; self.gross_loss = 0.0
         self.total_pnl = 0.0; self.pnl_unknown = 0
         self.r_unknown = 0; self.r_n = 0
+        self.needs_review = 0
         self.overflow = False
 
     def _add_finite(self, field: str, value: float) -> None:
@@ -532,6 +553,11 @@ class _Agg:
 
     def add(self, t: dict) -> None:
         self.n += 1
+        if isinstance(t, dict) \
+                and t.get("needs_review") is not None \
+                and t.get("needs_review") is not False \
+                and t.get("needs_review") != 0:
+            self.needs_review += 1
         r = _r_of(t)
         if r is None:
             self.r_unknown += 1
@@ -570,6 +596,7 @@ class _Agg:
                           if self.pnl_unknown < self.n else None),
             "pnl_unknown": self.pnl_unknown,
             "r_unknown": self.r_unknown,
+            "needs_review": self.needs_review,
         }
         if self.overflow:
             out["overflow"] = True
@@ -1090,6 +1117,11 @@ def render_recap_markdown(trades: list[dict], *, title: str,
         return "\n".join(lines)
     wins = sum(1 for t in trades if (_r_of(t) or 0) > 0)
     losses = sum(1 for t in trades if (_r_of(t) or 0) < 0)
+    if stats.get("needs_review"):
+        lines.append(
+            f"⚠️ Needs review: {stats['needs_review']} "
+            "trade(s) — unresolved divergence, totals unproven")
+        lines.append("")
     lines += [
         f"Trades: {stats['trades']} · Wins: {wins} · "
         f"Losses: {losses} · Win%: "
@@ -1284,19 +1316,75 @@ def daily_recap_image_stats(journal: TradeJournal, day, *,
         "drawdown_limit": 0.15,
         "halted": False,
         "halt_reason": "",
+        "needs_review": int(stats.get("needs_review", 0)),
     }
-    if isinstance(vitals, dict) and vitals.get("ok") is True:
-        out["equity"] = _bounded(vitals.get("equity"))
-        out["balance"] = _bounded(vitals.get("balance"))
-        out["currency"] = _one_line(vitals.get("currency") or "", 16)
-        out["drawdown_pct"] = _bounded(
-            vitals.get("drawdown_pct"), 0.0, 1.0)
-        _lim = _bounded(vitals.get("limit_pct"))
-        if _lim is not None and 0 < _lim <= 1.0:
-            out["drawdown_limit"] = _lim
-        out["halted"] = vitals.get("halted") is True
-        out["halt_reason"] = _one_line(
-            vitals.get("halt_reason") or "", 200)
+    if out["needs_review"]:
+        out["halted"] = True
+        out["halt_reason"] = ("halt state unproven — "
+                              "needs-review trade(s) today")
+    if isinstance(vitals, dict):
+        # Stored items win (risk7c): a lying dict whose get
+        # claimed ok/healthy over stored halted=True rendered
+        # a healthy recap; respelled/contradiction fields
+        # beside halted=False did the same.
+        plain = {}
+        _dup = False
+        for _k, _v in dict.items(vitals):
+            _key = str.__str__(_k) if isinstance(_k, str) else _k
+            if _key in plain:
+                _dup = True
+            plain[_key] = _v
+        _resp = _respelled_keys(plain, (
+            "ok", "equity", "balance", "currency",
+            "drawdown_pct", "limit_pct", "halted",
+            "halt_reason"))
+        _contra = [k for k in _contradiction_fields(plain)
+                   if k != "halted"]
+        _halt_evidence = plain.get("halted") is True \
+            or bool(_contra)
+        if plain.get("ok") is True:
+            out["equity"] = _bounded(plain.get("equity"))
+            out["balance"] = _bounded(plain.get("balance"))
+            out["currency"] = _one_line(
+                plain.get("currency") or "", 16)
+            out["drawdown_pct"] = _bounded(
+                plain.get("drawdown_pct"), 0.0, 1.0)
+            _lim = _bounded(plain.get("limit_pct"))
+            if _lim is not None and 0 < _lim <= 1.0:
+                out["drawdown_limit"] = _lim
+            # Present-but-corrupt is marked unknown, never
+            # silently omitted from the tile (risk7c).
+            for _field, _flag in (
+                    ("equity", "equity_unknown"),
+                    ("balance", "balance_unknown"),
+                    ("drawdown_pct", "drawdown_unknown")):
+                if plain.get(_field) is not None \
+                        and out[_field] is None:
+                    out[_flag] = True
+            _reason = _one_line(plain.get("halt_reason") or "", 200)
+            _junk_halt = "halted" in plain and plain.get(
+                "halted") is not True \
+                and plain.get("halted") is not False
+            _dd_over = out["drawdown_pct"] is not None \
+                and out["drawdown_pct"] >= out["drawdown_limit"] \
+                and plain.get("halted") is not True
+            if plain.get("halted") is True:
+                out["halted"] = True
+                out["halt_reason"] = _reason
+            elif _dup or _resp or _contra or _junk_halt \
+                    or _reason or _dd_over:
+                out["halted"] = True
+                out["halt_reason"] = (
+                    "halt state unproven — vitals contradict "
+                    "themselves")
+        elif _halt_evidence:
+            # A failed vitals read carrying halt evidence is
+            # still halt evidence; equity tiles stay
+            # unavailable, the badge does not vanish.
+            out["halted"] = True
+            out["halt_reason"] = _one_line(
+                plain.get("halt_reason") or "", 200) or (
+                "halt state unproven — vitals read failed")
     return out
 
 

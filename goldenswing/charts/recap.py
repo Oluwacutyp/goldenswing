@@ -41,6 +41,72 @@ from .tiles import unavailable as _unavailable
 _FIGSIZE = (12, 7)           # at 100 dpi -> 1200x700 px
 _DPI = 100
 
+_RECAP_KEYS = (
+    "day", "pnl", "r_net", "trades", "wins", "losses",
+    "win_rate", "open_positions", "equity", "balance",
+    "currency", "drawdown_pct", "drawdown_limit", "halted",
+    "halt_reason", "monthly_target", "month_pnl", "month_pct",
+    "month_label", "pnl_unknown", "needs_review",
+    "balance_unknown", "drawdown_unknown", "equity_unknown")
+
+
+def _sanitize_recap_stats(stats):
+    """(clean stats, bento model) with halt truth enforced
+    (risk7c): stored items win over a lying dict, respelled/
+    contradiction fields (needs_review, status=halt, a halt
+    reason beside halted=False, drawdown at/over the limit
+    with no halt) carry the halt badge instead of a healthy
+    card, and a present-but-corrupt balance/drawdown renders
+    explicitly unknown instead of being silently omitted."""
+    from ..live.preflight import _contradiction_fields, _respelled_keys
+    from .study_page import build_bento_model
+    plain = {}
+    dup = False
+    if isinstance(stats, dict):
+        for key, value in dict.items(stats):
+            name = str.__str__(key) if isinstance(key, str) else key
+            if name in plain:
+                dup = True
+            plain[name] = value
+    respelled = _respelled_keys(plain, _RECAP_KEYS)
+    contra = [k for k in _contradiction_fields(plain)
+              if k != "halted"]
+    clean = dict(plain)
+    reason = plain.get("halt_reason")
+    reason_text = str.__str__(reason).strip() \
+        if isinstance(reason, str) else ""
+    junk_halt = "halted" in plain and plain.get("halted") \
+        is not True and plain.get("halted") is not False
+    needs = plain.get("needs_review")
+    needs_flag = needs is not None and needs is not False \
+        and needs != 0
+    dd = plain.get("drawdown_pct")
+    limit = plain.get("drawdown_limit")
+    dd_over = type(dd) in (int, float) \
+        and type(limit) in (int, float) and limit > 0 \
+        and dd >= limit and plain.get("halted") is not True
+    if plain.get("halted") is not True and (
+            dup or respelled or contra or junk_halt
+            or needs_flag or dd_over or reason_text):
+        clean["halted"] = True
+        clean["halt_reason"] = (
+            "halt state unproven — recap stats contradict "
+            "themselves")
+    model = build_bento_model(clean, kind="recap")
+    # Corrupt-present balance: the model omits the sub-line;
+    # name it unknown instead (honest absent stays absent).
+    balance = plain.get("balance")
+    if balance is not None and model.get("balance") is None \
+            and model.get("equity") is not None or plain.get("balance_unknown") is True \
+            and model.get("equity") is not None \
+            and not model.get("equity_sub"):
+        model["equity_sub"] = "bal unknown"
+    drawdown = plain.get("drawdown_pct")
+    if drawdown is not None and model.get("drawdown") is None:
+        model["drawdown_unavailable"] = (
+            "drawdown unavailable — read corrupt")
+    return clean, model
+
 
 def _render_daily_recap_mpl(stats: dict, _model=None) -> bytes:
     """Render the bento daily-recap image from a stats dict.
@@ -65,8 +131,7 @@ def _render_daily_recap_mpl(stats: dict, _model=None) -> bytes:
     if not isinstance(stats, dict):
         stats = {}
     if _model is None:
-        from .study_page import build_bento_model
-        _model = build_bento_model(stats, kind="recap")
+        stats, _model = _sanitize_recap_stats(stats)
     day = _model["day"]
     pnl = _model["pnl"] or 0.0
     win_rate = _model["win_rate_text"]
@@ -179,7 +244,7 @@ def _render_daily_recap_mpl(stats: dict, _model=None) -> bytes:
         eq_s = _model["equity_text"]
         ax.text(0.8725, eq_val_y, eq_s, fontsize=17, fontweight="bold",
                 family=_MONO, color=_TEXT, ha="center", va="center")
-        if balance is not None:
+        if balance is not None or _model.get("equity_sub"):
             bal = _model["equity_sub"]
             ax.text(0.8725, eq_sub_y, bal, fontsize=9.5, color=_MUTED,
                     ha="center", va="center")
@@ -210,6 +275,7 @@ def _render_daily_recap_mpl(stats: dict, _model=None) -> bytes:
     _label(ax, 0.045, 0.205, _model["drawdown_label"])
     if drawdown is None:
         ax.text(0.5, 0.115,
+                _model.get("drawdown_unavailable") or
                 "drawdown unavailable — no day-start balance recorded",
                 fontsize=11.5, color=_MUTED, ha="center", va="center")
     else:
@@ -244,7 +310,7 @@ def render_daily_recap(stats: dict) -> bytes:
     (``study_page.build_bento_model``).
     """
     from . import study_page
-    model = study_page.build_bento_model(stats, kind="recap")
+    stats, model = _sanitize_recap_stats(stats)
     try:
         shot = study_page.render_bento_png(model)
         if shot is None:

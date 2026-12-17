@@ -89,10 +89,17 @@ def _snapshotted(fn):
         if self._active_cfg is not None:
             return fn(self, *args, **kwargs)
         self._active_cfg = self._cfg_fresh()
+        # One trading day governs the whole operation too
+        # (risk7a): a flipping clock answered today for the
+        # balance roll and tomorrow for the equity roll inside
+        # one check — the second roll cleared a latched
+        # drawdown halt and re-anchored at depressed equity.
+        self._active_day = self._today_raw()
         try:
             return fn(self, *args, **kwargs)
         finally:
             self._active_cfg = None
+            self._active_day = None
     return wrapper
 
 
@@ -150,21 +157,27 @@ _HOMOGLYPHS = str.maketrans({
     "\u0261": "g", "\u2113": "l", "\u03bf": "o", "\u03b1": "a",
     "\u03b5": "e", "\u03b9": "i", "\u03ba": "k", "\u03bd": "v",
     "\u03c1": "p", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
-    "\u03c9": "w"})
+    "\u03c9": "w", "\u04bb": "h", "\u04cf": "l",
+    "\u0131": "i", "\u017f": "s",
+    "0": "o", "1": "l", "3": "e", "5": "s"})
 
 
 def _norm_vocab(v) -> str:
-    """Respelling-proof vocabulary key (risk6a): NFKC (fullwidth),
-    zero-width/BOM stripped, homoglyphs folded, case/space/
-    underscore/hyphen erased — "Halted", "halted\u200b" and the
-    Cyrillic-а spelling all normalize to "halted"."""
+    """Respelling-proof vocabulary key (risk6a, widened risk7a):
+    NFKC (fullwidth), combining marks and every non-alphanumeric
+    erased (variation selectors, punctuation-dotting, zero-width
+    spellings), homoglyphs and digit lookalikes folded, case
+    erased — "Halted", "halted\u200b", "h.a.l.t.e.d", "ha1ted"
+    and the Cyrillic-а spelling all normalize to "halted".
+    Only ever compared against the critical-key set, so the
+    aggressive fold can only fail closed."""
     if not isinstance(v, str):
         return ""
     out = unicodedata.normalize("NFKC", v)
-    for zw in ("\u200b", "\u200c", "\u200d", "\ufeff"):
-        out = out.replace(zw, "")
+    out = "".join(c for c in out
+                  if unicodedata.category(c) not in ("Mn", "Me"))
     out = out.casefold().translate(_HOMOGLYPHS)
-    return "".join(c for c in out if c not in " _-\t")
+    return "".join(c for c in out if c.isalnum())
 
 
 # ------------------------------------------------------------ symbol spec
@@ -404,6 +417,26 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
 
 
 # ----------------------------------------------------------------- guards
+def _stored_fields(obj) -> dict:
+    """Stored instance fields as a plain dict, or {} (risk7a).
+
+    ``stored.get(...)`` dispatched to a lying dict subclass —
+    a config whose ``__dict__`` claimed 0.99/100/100 governed
+    at the claimed values while storing the calibrated
+    defaults; an evil str-subclass key claiming equality with
+    ``max_drawdown_pct`` did the same through plain ``get``;
+    a raising ``__dict__`` property crashed the order path.
+    Read the stored entries directly, exact-str keys only."""
+    try:
+        stored = obj.__dict__
+    except Exception:  # noqa: BLE001 - unreadable = no fields
+        return {}
+    if not isinstance(stored, dict):
+        return {}
+    return {k: v for k, v in dict.items(stored)
+            if type(k) is str}
+
+
 @dataclass
 class RiskConfig:
     # Calibrated 2026-10-11 from the anchor book's loss clusters
@@ -460,8 +493,7 @@ class RiskConfig:
         # Stored fields only (risk6a): a subclass property
         # claiming max_drawdown_pct=0.99 / max_positions=100
         # while storing nothing governed at the claimed values.
-        stored = self.__dict__ if isinstance(
-            getattr(self, "__dict__", None), dict) else {}
+        stored = _stored_fields(self)
         return RiskConfig(
             max_drawdown_pct=stored.get("max_drawdown_pct", 0.15),
             max_consecutive_losses=stored.get(
@@ -543,13 +575,28 @@ class RiskGuards:
         self.save_error: str | None = None
         self._save_failures = 0
         self._active_cfg: RiskConfig | None = None
+        self._active_day: date | None = None
+        self._human_reset_reanchor = False
         self.legacy_halt_voided: str | None = None
         self._lock = threading.RLock()
-        self._state = self._load()
-        self._roll_periods()
-        self._void_legacy_halt()
+        # One day for the whole construction (risk7a): a
+        # flipping clock answered today for the load's fresh
+        # day and tomorrow for the roll, clearing a latched
+        # drawdown halt before any check ran.
+        self._active_day = self._today_raw()
+        try:
+            self._state = self._load()
+            self._roll_periods()
+            self._void_legacy_halt()
+        finally:
+            self._active_day = None
 
     def _today(self) -> date:
+        if self._active_day is not None:
+            return self._active_day
+        return self._today_raw()
+
+    def _today_raw(self) -> date:
         """Coerce the injectable clock to the TRADING day: a
         datetime-returning clock made _day_key carry the time,
         so every call "rolled" the day — resetting the anchor
@@ -565,14 +612,36 @@ class RiskGuards:
             today = None
             self.clock_error = f"today_fn raised ({exc}); wall clock used"
         if isinstance(today, datetime):
-            day = trading_day(today)
+            # Stored fields only (risk7a): a datetime subclass
+            # claiming tomorrow via properties/astimezone
+            # steered the roll and cleared a latched halt
+            # although its stored instant never rolled.
+            try:
+                plain = datetime(
+                    datetime.year.__get__(today),
+                    datetime.month.__get__(today),
+                    datetime.day.__get__(today),
+                    datetime.hour.__get__(today),
+                    datetime.minute.__get__(today),
+                    datetime.second.__get__(today),
+                    datetime.microsecond.__get__(today),
+                    tzinfo=datetime.tzinfo.__get__(today))
+            except Exception as exc:  # noqa: BLE001 - lying attrs
+                plain = None
+                self.clock_error = (f"today_fn datetime unreadable "
+                                    f"({exc}); wall clock used")
+            day = trading_day(plain) if plain is not None else None
             if day is not None:
                 return day
         elif isinstance(today, date):
-            # Plain date (risk5a): a date subclass with lying
-            # comparisons/isoformat must not steer the roll.
+            # Stored fields only (risk5a/risk7a): a date
+            # subclass with lying properties/comparisons/
+            # isoformat must not steer the roll — descriptor
+            # reads bypass the subclass claims.
             try:
-                return date(today.year, today.month, today.day)
+                return date(date.year.__get__(today),
+                            date.month.__get__(today),
+                            date.day.__get__(today))
             except Exception as exc:  # noqa: BLE001 - lying attrs
                 self.clock_error = (f"today_fn date unreadable "
                                     f"({exc}); wall clock used")
@@ -596,8 +665,7 @@ class RiskGuards:
         # only (risk6a), then re-validated by construction.
         if not isinstance(cfg, RiskConfig):
             return RiskConfig()
-        stored = cfg.__dict__ if isinstance(
-            getattr(cfg, "__dict__", None), dict) else {}
+        stored = _stored_fields(cfg)
         return RiskConfig(
             max_drawdown_pct=stored.get("max_drawdown_pct", 0.15),
             max_consecutive_losses=stored.get(
@@ -803,11 +871,12 @@ class RiskGuards:
         if isinstance(raw.get("anchor_corrected_note"), str):
             state["anchor_corrected_note"] = \
                 raw["anchor_corrected_note"][:2000]
-        _num("day_realized")
+        book_ok = _num("day_realized")
         _num("week_realized")
         for key in ("day_pnl_unknown", "week_pnl_unknown",
                     "trades_today"):
-            _count(key)
+            if not _count(key) and key != "week_pnl_unknown":
+                book_ok = False
         if not _count("consecutive_losses"):
             critical.append("consecutive_losses")
         if "halted" in raw:
@@ -850,7 +919,7 @@ class RiskGuards:
                             "halt causes unreadable at load — "
                             "fail closed")
         if not state["halted"] \
-                and state["halt_causes"] == ["state_corrupt"]:
+                and "state_corrupt" in state["halt_causes"]:
             # A corrupt-state cause on record with the halt flag
             # off is an inconsistent file: unknown halt status
             # fails closed, never open (risk4).
@@ -871,6 +940,22 @@ class RiskGuards:
                 is_past = False
             if not is_past:
                 critical.append("day_start_balance")
+        if not book_ok:
+            # Corrupt day bookkeeping reset to zero re-enabled
+            # the bogus-anchor re-anchor that booked facts
+            # block (risk7a) — but only beside an anchor that
+            # cannot represent the day (missing / bogus
+            # magnitude).  Beside a sane anchor it stays a
+            # load_error: realised P/L alone never halts.
+            anchor = _plain_num(state.get("day_start_balance"))
+            try:
+                stored = date.fromisoformat(state["day"])
+                is_past = stored < date.fromisoformat(fresh_day)
+            except ValueError:
+                is_past = False
+            if not is_past and (anchor is None
+                                or not 1.0 <= anchor <= 1e9):
+                critical.append("day_bookkeeping")
         if critical:
             state["halted"] = True
             causes = list(state.get("halt_causes") or [])
@@ -885,7 +970,7 @@ class RiskGuards:
                     if state.get("halt_reason") else note)[:2000]
             invalid.extend(critical)
         if not state["halted"] and state["halt_causes"] \
-                and state["halt_causes"] != ["state_corrupt"]:
+                and "state_corrupt" not in state["halt_causes"]:
             # Causes/reason without a halt are stale display
             # facts from an inconsistent file, not a latch.
             state["halt_causes"] = []
@@ -934,6 +1019,26 @@ class RiskGuards:
         causes = list(st.get("halt_causes") or [])
         anchor = st.get("day_start_balance")
         plain_anchor = _plain_num(anchor)
+        if not (plain_anchor is not None and plain_anchor > 0) \
+                and "state_corrupt" not in causes \
+                and (st.get("trades_today")
+                     or st.get("day_pnl_unknown")
+                     or st.get("day_realized")):
+            # Anchorless booked day (risk7a): outcomes booked
+            # today but no day anchor on record (persisted
+            # null beside booked facts, or an outcome booked
+            # on a degenerate balance read) — the first sane
+            # balance anchored at the depressed value and the
+            # drawdown read 0% inside a -20% day.  Unknown
+            # day-start capital fails closed until a human
+            # resets it.  A fresh day (no booked facts) still
+            # anchors honestly; yesterday's booked facts roll
+            # clear before this guard runs.
+            self._latch(
+                [("day anchor missing beside booked outcomes — "
+                  "day-start capital unknown, fail closed")],
+                ["state_corrupt"])
+            causes = list(st.get("halt_causes") or [])
         if st["halted"] and "drawdown" in causes \
                 and "state_corrupt" not in causes \
                 and not (plain_anchor is not None
@@ -999,8 +1104,10 @@ class RiskGuards:
         # Same-day anchorless halt (anchor corrupt in the file,
         # no roll needed) and roll-wiped anchors alike.
         before = list(self._state.get("halt_causes") or [])
+        was_halted = self._state["halted"]
         self._guard_anchorless_halt()
-        if list(self._state.get("halt_causes") or []) != before:
+        if list(self._state.get("halt_causes") or []) != before \
+                or self._state["halted"] != was_halted:
             changed = True
         if changed:
             self._save()
@@ -1100,9 +1207,32 @@ class RiskGuards:
         # first reads, exec3 shapes) is the broken read.
         if 1.0 <= anchor <= 1e9:
             return False
-        if st["halted"] or st.get("trades_today") \
+        if self._human_reset_reanchor and not st["halted"]:
+            # The human just reset this halt in this process:
+            # the next sane read re-anchors the bogus anchor
+            # they accepted (risk7a) instead of re-latching
+            # the corrupt cause they cleared.  In-memory only
+            # — a restarted process sees the same file shape
+            # as a forged one and fails closed again.
+            self._human_reset_reanchor = False
+        elif st["halted"] or st.get("trades_today") \
                 or st.get("day_pnl_unknown") \
                 or st.get("day_realized"):
+            # Bogus-magnitude anchor beside booked facts
+            # (risk7a): re-anchoring is blocked, so the tiny/
+            # huge anchor masked the real drawdown forever
+            # (dd read hugely negative, new risk allowed).
+            # The anchor cannot represent the day — fail
+            # closed until a human resets it.  Returning
+            # True marks the state changed so callers save.
+            if "state_corrupt" not in (st.get("halt_causes")
+                                       or []):
+                self._latch(
+                    [("day anchor magnitude unreadable beside "
+                      "booked outcomes — fail closed until "
+                      "human reset")],
+                    ["state_corrupt"])
+                return True
             return False
         old = anchor
         st["day_start_balance"] = current
@@ -1123,6 +1253,7 @@ class RiskGuards:
         return True
 
     @_locked
+    @_snapshotted
     def note_balance(self, balance: float) -> None:
         """Feed the current balance: anchors the day/week starts
         (the day start is the drawdown basis) and keeps tracking
@@ -1409,6 +1540,16 @@ class RiskGuards:
         if not math.isfinite(dd):
             # A non-finite dd is unreadable, never a recovery.
             return False
+        if start is not None and start > 0 \
+                and current > 20.0 * start:
+            # Inflated recovery (risk7a): equity AND balance
+            # both unit-inflated passed the equity-vs-balance
+            # 20x rule and cleared the latch at 100x the day
+            # anchor.  The same broken-read rule against the
+            # anchor: >20x day-start capital is not a
+            # recovery read — the latch holds for a sane
+            # read, the day roll, or a human reset.
+            return False
         if dd >= self._clear_threshold():
             return False
         note = (f"drawdown halt cleared on recovery: equity "
@@ -1662,4 +1803,5 @@ class RiskGuards:
         self._state["halt_reason"] = ""
         self._state["halt_causes"] = []
         self._state["consecutive_losses"] = 0
+        self._human_reset_reanchor = True
         self._save()
