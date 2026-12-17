@@ -76,11 +76,13 @@ def _json_safe(value):
     if value is None or isinstance(value, bool):
         return value
     if isinstance(value, int):
-        return value if -2 ** 63 < value < 2 ** 63 else None
+        stored = int.__int__(value)
+        return stored if -2 ** 63 < stored < 2 ** 63 else None
     if isinstance(value, str):
-        return value[:100_000]
+        return str.__str__(value)[:100_000]
     if isinstance(value, float):
-        return value if math.isfinite(value) else None
+        stored_f = float.__float__(value)
+        return stored_f if math.isfinite(stored_f) else None
     if isinstance(value, (np.integer,)):
         return int(value)
     if isinstance(value, (np.floating,)):
@@ -91,9 +93,11 @@ def _json_safe(value):
     if isinstance(value, np.ndarray):
         return [_json_safe(v) for v in value.tolist()]
     if isinstance(value, pd.DataFrame):
+        if len(value) > 200_000 or len(value.columns) > 64:
+            return None
         return {
             "__dataframe__": True,
-            "columns": [str(c) for c in value.columns],
+            "columns": [str(c)[:64] for c in value.columns],
             "index": [_json_safe(v) for v in value.index],
             "rows": [[_json_safe(v) for v in row]
                      for row in value.itertuples(index=False,
@@ -102,9 +106,31 @@ def _json_safe(value):
     if isinstance(value, (pd.Timestamp, datetime)):
         return value.isoformat()
     if isinstance(value, dict):
-        return {str(k): _json_safe(v) for k, v in value.items()}
+        # Stored items (exec7a): a dict subclass whose items()
+        # claimed clean facts over stored junk, or died
+        # mid-iteration after an order executed.
+        try:
+            items = [(k, dict.__getitem__(value, k))
+                     for k in dict.keys(value)]
+        except Exception:  # noqa: BLE001 - corrupt container
+            return None
+        if len(items) > 100_000:
+            return None
+        out = {}
+        for key, item in items:
+            key_s = str.__str__(key) if isinstance(key, str) \
+                else str(key)[:200]
+            if key_s in out:
+                return None     # duplicate wire key: ambiguous
+            out[key_s] = _json_safe(item)
+        return out
     if isinstance(value, (list, tuple)):
-        return [_json_safe(v) for v in value]
+        items = list(list.__iter__(value)) \
+            if isinstance(value, list) \
+            else list(tuple.__iter__(value))
+        if len(items) > 1_000_000:
+            return None
+        return [_json_safe(v) for v in items]
     if is_dataclass(value):
         return _json_safe(asdict(value))
     try:
@@ -118,6 +144,19 @@ def _feed_cfg(data) -> MT5FeedConfig:
     if data is not None and not isinstance(data, dict):
         raise TypeError("feed cfg is not an object")
     d = dict(data or {})
+    # Respelled duplicate cfg keys (exec7a) are ambiguous
+    # config, never last-one-wins.
+    import unicodedata
+    seen = set()
+    for key in d:
+        if not isinstance(key, str):
+            raise TypeError("feed cfg key is not a string")
+        norm = unicodedata.normalize(
+            "NFKC", key).casefold().replace("_", "").replace(
+                "-", "").replace("\u200b", "")
+        if norm in seen:
+            raise ValueError(f"feed cfg duplicate key {key!r}")
+        seen.add(norm)
     for f in _FEED_TUPLE_FIELDS:
         if d.get(f) is not None:
             # A bare string tuple-ised into per-char TFs
@@ -133,10 +172,15 @@ def _load_mt5_module(spec, kwargs):
     """``"dotted.path:Attr"`` -> an instantiated fake module (or the
     real MetaTrader5 module when spec names a module, not a class).
     None -> None (the feed/executor lazy-import the real package)."""
-    if not spec:
+    if spec is None:
         return None
-    if not isinstance(spec, str):
+    # Junk falsy spec (exec7a: [], 0, False) silently meant
+    # the REAL MetaTrader5 package — a corrupt hello must
+    # never reach the live terminal by accident.
+    if not isinstance(spec, str) or not spec.strip():
         raise TypeError("mt5_module spec is not a string")
+    if kwargs is not None and not isinstance(kwargs, dict):
+        raise TypeError("mt5_kwargs is not an object")
     mod_name, _, attr = spec.partition(":")
     mod = importlib.import_module(mod_name)
     obj = getattr(mod, attr) if attr else mod
@@ -161,8 +205,12 @@ class _Worker:
                                args.get("mt5_kwargs") or {})
         self.feed = MT5Feed(feed_cfg, mt5_module=mt5)
         ex_kw = args.get("executor")
-        if not isinstance(ex_kw, dict):
+        if ex_kw is None:
             ex_kw = {}
+        if not isinstance(ex_kw, dict) or any(
+                key not in ("deviation", "magic", "connect")
+                for key in ex_kw):
+            raise TypeError("hello executor args corrupt")
         # Same sanitizers as the parent proxy (order4 audit):
         # int() raised on junk hello values (dead hello, no
         # executor) and coerced "30"/True to values the parent
@@ -180,8 +228,13 @@ class _Worker:
         # carried explicit ones.
         feed_ok, feed_msg = self.feed.connect()
         conn = ex_kw.get("connect")
-        if not isinstance(conn, dict):
+        if conn is None:
             conn = {}
+        if not isinstance(conn, dict) or any(
+                key not in ("path", "login", "password",
+                            "server")
+                for key in conn):
+            raise TypeError("hello connect args corrupt")
         if not conn:
             conn = {"path": feed_cfg.terminal_path,
                     "login": feed_cfg.login,
@@ -203,15 +256,26 @@ class _Worker:
         """JSON args -> the Python shapes the method expects."""
         if method == "feed.fetch_new_all":
             since = args.get("since_by_tf") or {}
+            if not isinstance(since, dict) or any(
+                    not isinstance(k, str)
+                    or not isinstance(v, str)
+                    for k, v in since.items()):
+                raise TypeError("since_by_tf is not a TF map")
             args = dict(args, since_by_tf={
                 k: pd.Timestamp(v) for k, v in since.items()})
         elif method in ("feed.ticks_range", "feed.bars_range"):
+            if not isinstance(args.get("start"), str) \
+                    or not isinstance(args.get("end"), str):
+                raise TypeError("range bounds are not ISO strings")
             args = dict(args,
                         start=datetime.fromisoformat(args["start"]),
                         end=datetime.fromisoformat(args["end"]))
         elif method == "executor.place_order":
-            args = dict(args,
-                        request=OrderRequest(**args["request"]))
+            request = args.get("request")
+            if not isinstance(request, dict):
+                raise TypeError("place_order request is not "
+                                "an object")
+            args = dict(args, request=OrderRequest(**request))
         return args
 
     def dispatch(self, method: str, args: dict) -> object:
@@ -249,7 +313,7 @@ class _Worker:
                               ("executor.", self.executor)):
             if method.startswith(prefix):
                 name = method[len(prefix):]
-                if not name.isidentifier() \
+                if not name.isascii() or not name.isidentifier() \
                         or name.startswith("_"):
                     raise RuntimeError(
                         f"unknown worker method {method!r}")
@@ -291,9 +355,28 @@ def main() -> int:
         if not line:
             continue
         try:
-            req = json.loads(line)
+            # Duplicate keys / NaN constants (exec7a):
+            # {"ticket":5001,"ticket":9999} last-won onto a
+            # position nobody named; bare NaN is not JSON.
+            def _pairs(pairs):
+                out = {}
+                for key, value in pairs:
+                    if key in out:
+                        raise ValueError(
+                            f"duplicate key {key!r}")
+                    out[key] = value
+                return out
+
+            def _constant(name):
+                raise ValueError(f"non-JSON constant {name}")
+
+            req = json.loads(line, object_pairs_hook=_pairs,
+                             parse_constant=_constant)
             if not isinstance(req, dict):
                 raise TypeError("request is not an object")
+            if any(key not in ("id", "method", "args",
+                               "feed_cfg") for key in req):
+                raise TypeError("request envelope corrupt")
         except Exception as exc:  # noqa: BLE001 - malformed line
             # A non-dict line (exec6a: [1,2]) crashed the loop
             # on req.get — the worker died on junk input.
@@ -303,7 +386,7 @@ def main() -> int:
                 break
             continue
         req_id = req.get("id")
-        if type(req_id) is not int:
+        if type(req_id) is not int or not 0 <= req_id < 2 ** 63:
             req_id = None
         method = req.get("method", "")
         args = req.get("args")
@@ -317,15 +400,23 @@ def main() -> int:
             else:
                 worker._apply_feed_cfg(req.get("feed_cfg"))
                 result = worker.dispatch(method, args)
+            symbol = worker.feed.cfg.symbol \
+                if worker.feed is not None else None
+            if not isinstance(symbol, str) \
+                    or not 1 <= len(symbol) <= 32:
+                symbol = None
             reply = {"id": req_id, "ok": True,
                      "result": _json_safe(result),
-                     "symbol": (worker.feed.cfg.symbol
-                                if worker.feed is not None else None)}
+                     "symbol": symbol}
         except Exception as exc:  # noqa: BLE001 - reply, never die
+            symbol = worker.feed.cfg.symbol \
+                if worker.feed is not None else None
+            if not isinstance(symbol, str) \
+                    or not 1 <= len(symbol) <= 32:
+                symbol = None
             reply = {"id": req_id, "ok": False,
-                     "error": f"{type(exc).__name__}: {exc}",
-                     "symbol": (worker.feed.cfg.symbol
-                                if worker.feed is not None else None)}
+                     "error": f"{type(exc).__name__}: {exc}"[:2000],
+                     "symbol": symbol}
         if not _write_line(out, json.dumps(reply)):
             break
     return 0

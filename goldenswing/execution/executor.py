@@ -68,16 +68,31 @@ def _num(value) -> float | None:
     if isinstance(value, (bool, str, bytes)):
         return None
     try:
-        # Underlying value, never the hook (size6b): a float
-        # subclass with a lying __float__ minted account money
-        # / volume its stored value never held.  float.__float__
-        # reads the stored double (numpy float64 included).
+        # Underlying value, never the hook (size6b/exec7a): a
+        # float/Decimal subclass with a lying __float__, or an
+        # arbitrary object whose __float__ claims a price it
+        # does not store, minted money/volume from the claim.
+        # Only real producer numeric types, read stored.
         if isinstance(value, float):
             v = float.__float__(value)
         elif isinstance(value, int):
             v = float(int.__int__(value))
         else:
-            v = float(value)
+            from decimal import Decimal
+            from fractions import Fraction
+            if isinstance(value, Decimal):
+                v = Decimal.__float__(value)
+            elif isinstance(value, Fraction):
+                v = Fraction.__float__(value)
+            else:
+                import numpy as np
+                if isinstance(value, np.floating):
+                    v = np.floating.__float__(value)
+                elif isinstance(value, np.integer) \
+                        and not isinstance(value, np.bool_):
+                    v = float(np.integer.__int__(value))
+                else:
+                    return None
     except Exception:  # noqa: BLE001 - unreadable number
         return None
     return v if math.isfinite(v) else None
@@ -116,10 +131,18 @@ def _integral(value) -> int | None:
     on NaN — into the order path, after the send."""
     if isinstance(value, bool):
         return None
+    # Stored value only (exec7a): an arbitrary __index__ hook
+    # claiming ticket/magic/direction 1 over stored junk is
+    # not an integer identity.  int subclasses read stored;
+    # numpy integers are real producer shapes.
+    if isinstance(value, int):
+        return int.__int__(value)
     try:
-        import operator
-        return int(operator.index(value))
-    except Exception:  # noqa: BLE001,S110 - not an exact integer
+        import numpy as np
+        if isinstance(value, np.integer) \
+                and not isinstance(value, np.bool_):
+            return int(np.integer.__int__(value))
+    except Exception:  # noqa: BLE001,S110 - no numpy claim
         pass
     v = _num(value)
     if v is None or v != int(v):
@@ -164,19 +187,32 @@ def _validate_order_request(request) -> OrderResult | None:
     Live-tick side checks stay with each executor; the
     entry-reference geometry (wrong-side / epsilon stop or TP)
     is judged here, where every executor shares it."""
-    direction = _integral(getattr(request, "direction", None))
+    # One coherent read (exec7a TOCTOU): every field is read
+    # ONCE into a local and judged from there — a flipping
+    # property validated as a long and was re-read as a short
+    # (with flipped stops) by the send path.
+    _raw = {name: getattr(request, name, default)
+            for name, default in (
+                ("symbol", None), ("direction", None),
+                ("volume", None), ("stop_loss", None),
+                ("entry_ref", 0.0), ("take_profit", None),
+                ("targets", []), ("atr", 0.0),
+                ("risk_money", 0.0), ("alert_id", ""),
+                ("bar_index", 0), ("magic", 0), ("comment", ""),
+                ("order_kind", "market"), ("order_price", 0.0),
+                ("is_scalp", False))}
+    direction = _integral(_raw["direction"])
     # Exact int only: direction=1.0 read as BUY via == and rode
     # into arithmetic as a float (size4c).
     if direction not in (1, -1) or isinstance(
-            getattr(request, "direction", None), float):
+            _raw["direction"], float):
         return OrderResult(
-            False, message="bad direction "
-                           f"{getattr(request, 'direction', None)!r}",
+            False, message=f"bad direction {_raw['direction']!r}",
             reason_code="order.invalid_request")
-    volume = _num(getattr(request, "volume", None))
+    volume = _num(_raw["volume"])
     if volume is None or not _VOLUME_MIN <= volume <= _VOLUME_MAX:
         return OrderResult(
-            False, message=f"volume {request.volume!r} outside sane "
+            False, message=f"volume {_raw['volume']!r} outside sane "
                            f"lot envelope "
                            f"[{_VOLUME_MIN}, {_VOLUME_MAX}]",
             reason_code="order.invalid_volume")
@@ -187,33 +223,33 @@ def _validate_order_request(request) -> OrderResult | None:
     # old isinstance(int/float) leg (size4c).
     for _pf in ("stop_loss", "take_profit", "entry_ref",
                 "order_price"):
-        _pv = _num(getattr(request, _pf, None))
+        _pv = _num(_raw[_pf])
         if _pv is not None and _pv > _PRICE_MAX:
             return OrderResult(
                 False, message=f"{_pf} {_pv!r} beyond sane "
                                f"price magnitude 1e7",
                 reason_code="order.invalid_price")
-    _targets = _stored_items(getattr(request, "targets", None))
+    _targets = _stored_items(_raw["targets"])
     if _targets is not None and any(
             (_num(x) or 0.0) > _PRICE_MAX for x in _targets):
         return OrderResult(
             False, message="targets beyond sane price magnitude 1e7",
             reason_code="order.invalid_price")
-    _sl = _num(getattr(request, "stop_loss", None))
+    _sl = _num(_raw["stop_loss"])
     if _sl is None or _sl < _PRICE_MIN:
         return OrderResult(
-            False, message=f"stop_loss {request.stop_loss!r} is not "
+            False, message=f"stop_loss {_raw['stop_loss']!r} is not "
                            f"a finite positive price — no naked "
                            f"positions",
             reason_code="order.invalid_stops")
-    _tp = _num(getattr(request, "take_profit", None))
-    if request.take_profit is not None and \
+    _tp = _num(_raw["take_profit"])
+    if _raw["take_profit"] is not None and \
             (_tp is None or _tp < _PRICE_MIN):
         return OrderResult(
-            False, message=f"take_profit {request.take_profit!r} "
+            False, message=f"take_profit {_raw['take_profit']!r} "
                            f"is not a finite positive price",
             reason_code="order.invalid_stops")
-    _sym = _stored_str(getattr(request, "symbol", None))
+    _sym = _stored_str(_raw["symbol"])
     if _sym is None or not 1 <= len(_sym) <= 32 \
             or not (_sym[0].isascii() and _sym[0].isalnum()) \
             or ".." in _sym or _sym[-1] in "._-" \
@@ -232,9 +268,9 @@ def _validate_order_request(request) -> OrderResult | None:
     # price (NaN/inf/negative/bool/junk) must refuse, never
     # silently substitute entry_ref and rest at a level nobody
     # chose (battery2: NaN/inf order_price placed at entry).
-    _kind0 = _stored_str(getattr(request, "order_kind", "market"))
+    _kind0 = _stored_str(_raw["order_kind"])
     if _kind0 in ("limit", "stop"):
-        order_price = getattr(request, "order_price", 0.0)
+        order_price = _raw["order_price"]
         _op = _num(order_price)
         is_fallback = order_price is None or _op == 0
         if not is_fallback and (_op is None or _op < _PRICE_MIN):
@@ -250,7 +286,7 @@ def _validate_order_request(request) -> OrderResult | None:
         # here, not die (or worse, price) downstream.  0/None
         # is absent; a finite positive is ignored by market
         # execution and stays legitimate.
-        order_price = getattr(request, "order_price", 0.0)
+        order_price = _raw["order_price"]
         _op = _num(order_price)
         if order_price is not None and (
                 _op is None or _op < 0
@@ -259,10 +295,11 @@ def _validate_order_request(request) -> OrderResult | None:
                 False, message=f"order_price {order_price!r} is "
                                f"not a finite non-negative price",
                 reason_code="order.invalid_price")
-    magic = _integral(getattr(request, "magic", 0))
-    if magic is None or magic < 0 or magic >= 2 ** 63:
+    magic = _integral(_raw["magic"])
+    if magic is None or isinstance(_raw["magic"], float) \
+            or magic < 0 or magic >= 2 ** 63:
         return OrderResult(
-            False, message=f"magic {request.magic!r} is not a "
+            False, message=f"magic {_raw['magic']!r} is not a "
                            f"non-negative integer in MT5 range",
             reason_code="order.invalid_request")
     # Exec2 lane: the aux fields rode unchecked into pending
@@ -276,7 +313,7 @@ def _validate_order_request(request) -> OrderResult | None:
     _aux_caps = {"entry_ref": _PRICE_MAX, "atr": _PRICE_MAX,
                  "risk_money": 1e12}
     for aux, cap in _aux_caps.items():
-        v = getattr(request, aux, 0.0)
+        v = _raw[aux]
         vn = _num(v)
         if vn is None or vn < 0 or vn > cap or \
                 (aux == "entry_ref" and 0 < vn < _PRICE_MIN):
@@ -291,7 +328,7 @@ def _validate_order_request(request) -> OrderResult | None:
                            f"{_kind0!r} is not "
                            f"market/limit/stop",
             reason_code="order.invalid_request")
-    targets = _stored_items(getattr(request, "targets", []))
+    targets = _stored_items(_raw["targets"])
     if targets is None or len(targets) > 64 \
             or any((_num(x) or 0.0) < _PRICE_MIN for x in targets):
         return OrderResult(
@@ -299,22 +336,23 @@ def _validate_order_request(request) -> OrderResult | None:
                            "of finite positive prices",
             reason_code="order.invalid_stops")
     for text_field in ("alert_id", "comment"):
-        v = _stored_str(getattr(request, text_field, ""))
+        v = _stored_str(_raw[text_field])
         if v is None or len(v) > 255:
             return OrderResult(
                 False, message=f"{text_field} is not a short string "
                                f"(len {len(v) if v else '-'})",
                 reason_code="order.invalid_request")
-    bar_index = _integral(getattr(request, "bar_index", 0))
-    if bar_index is None or bar_index < 0 or bar_index >= 2 ** 63:
+    bar_index = _integral(_raw["bar_index"])
+    if bar_index is None or isinstance(_raw["bar_index"], float) \
+            or bar_index < 0 or bar_index >= 2 ** 63:
         return OrderResult(
             False, message=f"bar_index "
-                           f"{request.bar_index!r} is not a "
+                           f"{_raw['bar_index']!r} is not a "
                            f"non-negative integer",
             reason_code="order.invalid_request")
-    if not isinstance(getattr(request, "is_scalp", False), bool):
+    if not isinstance(_raw["is_scalp"], bool):
         return OrderResult(
-            False, message=f"is_scalp {request.is_scalp!r} is "
+            False, message=f"is_scalp {_raw['is_scalp']!r} is "
                            f"not a bool",
             reason_code="order.invalid_request")
     # Entry-reference geometry (size4c): a wrong-side stop/TP and
@@ -325,8 +363,8 @@ def _validate_order_request(request) -> OrderResult | None:
     # breakout stop legitimately sits beyond entry_ref), else
     # entry_ref; absent both, side checks stay with the executor.
     _kind = _kind0
-    _op = _num(getattr(request, "order_price", 0.0))
-    _er = _num(getattr(request, "entry_ref", 0.0))
+    _op = _num(_raw["order_price"])
+    _er = _num(_raw["entry_ref"])
     _eff = _op if _kind in ("limit", "stop") and _op else _er
     _target_vals = [_num(x) for x in targets]
     if _kind in ("limit", "stop") and not _eff:
@@ -409,30 +447,37 @@ class OrderResult:
         # outside the trade-server range rode verbatim into
         # journals and R arithmetic.
         self.ok = self.ok is True
-        t = _integral(self.ticket)
+        # Float ticket/retcode is a coercion, not an identity
+        # (exec7a: ticket=5001.0 acted on position 5001).
+        t = None if isinstance(self.ticket, float) \
+            else _integral(self.ticket)
         self.ticket = t if t is not None and 0 < t < 2 ** 63 \
             else None
+        # Epsilon/denormal fill facts (exec7a): price 1e-300 /
+        # volume 5e-324 booked as a real fill.
         price = _num(self.price)
         self.price = price if price is not None \
-            and 0 <= price <= _PRICE_MAX else 0.0
+            and (price == 0 or _PRICE_MIN <= price <= _PRICE_MAX) \
+            else 0.0
         volume = _num(self.volume)
         self.volume = volume if volume is not None \
-            and 0 <= volume <= 10_000 else 0.0
-        rc = _integral(self.retcode)
+            and (volume == 0 or 1e-8 <= volume <= 10_000) else 0.0
+        rc = None if isinstance(self.retcode, float) \
+            else _integral(self.retcode)
         self.retcode = rc if rc is not None \
             and 0 <= rc < 2 ** 31 else None
-        if not isinstance(self.message, str):
-            self.message = ""
-        elif len(self.message) > 10_000:
-            self.message = self.message[:10_000]
-        if not isinstance(self.reason_code, (str, type(None))) \
-                or (isinstance(self.reason_code, str)
-                    and not 1 <= len(self.reason_code) <= 64):
-            self.reason_code = None
+        # Stored text only (exec7a): a str subclass claiming
+        # "ok"/len 2 over 20000 stored chars journalled the
+        # stored junk; reason_code likewise.
+        message = _stored_str(self.message)
+        self.message = message[:10_000] if message else ""
+        reason = _stored_str(self.reason_code)
+        self.reason_code = reason if reason is not None \
+            and 1 <= len(reason) <= 64 else None
         for name in ("bid", "ask"):
             v = _num(getattr(self, name))
             setattr(self, name, v if v is not None
-                    and 0 < v <= _PRICE_MAX else None)
+                    and _PRICE_MIN <= v <= _PRICE_MAX else None)
 
 
 def snapshot_order_request(request):
@@ -514,8 +559,9 @@ def normalize_order_result(res) -> OrderResult:
             reason_code="order.result_unreadable")
     try:
         ok = getattr(res, "ok", None)
-        ticket = _integral(getattr(res, "ticket", None))
-        if isinstance(getattr(res, "ticket", None), (bool, float)):
+        _ticket_raw = getattr(res, "ticket", None)
+        ticket = _integral(_ticket_raw)
+        if isinstance(_ticket_raw, (bool, float)):
             ticket = None
         price = _num(getattr(res, "price", 0.0))
         volume = _num(getattr(res, "volume", 0.0))
@@ -561,6 +607,30 @@ class Position:
     open_time: object = None
     risk_money: float = 0.0         # money lost if the stop is hit
 
+    def __post_init__(self):
+        # Plain stored facts (exec7a): a lying str/float/int
+        # subclass in a book row was judged by its claim at
+        # compare time and acted on by its stored value.
+        # Conversion only — invalid shapes stay visibly
+        # invalid for the book guards, never fabricated.
+        for name in ("ticket", "direction", "magic"):
+            v = getattr(self, name)
+            if not isinstance(v, float):
+                iv = _integral(v)
+                if iv is not None:
+                    setattr(self, name, iv)
+        for name in ("volume", "entry_price", "sl", "tp",
+                     "risk_money"):
+            v = getattr(self, name)
+            if v is not None:
+                nv = _num(v)
+                if nv is not None:
+                    setattr(self, name, nv)
+        for name in ("symbol", "alert_id"):
+            sv = _stored_str(getattr(self, name))
+            if sv is not None:
+                setattr(self, name, sv)
+
 
 @dataclass
 class PendingOrder:
@@ -584,6 +654,24 @@ class PendingOrder:
     tp: float | None = None
     magic: int = 0
     alert_id: str = ""
+
+    def __post_init__(self):
+        for name in ("ticket", "direction", "magic"):
+            v = getattr(self, name)
+            if not isinstance(v, float):
+                iv = _integral(v)
+                if iv is not None:
+                    setattr(self, name, iv)
+        for name in ("price", "volume", "sl", "tp"):
+            v = getattr(self, name)
+            if v is not None:
+                nv = _num(v)
+                if nv is not None:
+                    setattr(self, name, nv)
+        for name in ("symbol", "kind", "alert_id"):
+            sv = _stored_str(getattr(self, name))
+            if sv is not None:
+                setattr(self, name, sv)
 
 
 @dataclass
@@ -622,13 +710,13 @@ class AccountState:
         if self.free_margin > self.equity + max(
                 0.01, abs(self.equity) * 1e-9):
             self.free_margin = 0.0
-        if not (isinstance(self.currency, str)
-                and 1 <= len(self.currency) <= 8
-                and all(33 <= ord(c) <= 126
-                        for c in self.currency)):
-            self.currency = ""
+        currency = _stored_str(self.currency)
+        self.currency = currency if currency is not None \
+            and 1 <= len(currency) <= 8 \
+            and all(33 <= ord(c) <= 126 for c in currency) else ""
         self.connected = self.connected is True
-        login = _integral(self.login)
+        login = None if isinstance(self.login, float) \
+            else _integral(self.login)
         self.login = login if login is not None \
             and 0 < login < 2 ** 63 else None
         leverage = _num(self.leverage)
@@ -720,7 +808,8 @@ class Executor(ABC):
             positions = self.positions()
         except Exception:  # noqa: BLE001 - book unreadable
             return math.inf, 1
-        if not isinstance(positions, (list, tuple)):
+        positions = _stored_items(positions)
+        if positions is None:
             return math.inf, 1
         total = 0.0
         unstopped = 0
@@ -737,19 +826,21 @@ class Executor(ABC):
             entry = _num(getattr(p, "entry_price", None))
             sl = _num(sl_raw)
             volume = _num(getattr(p, "volume", None))
-            direction = _integral(getattr(p, "direction", None))
+            direction_raw = getattr(p, "direction", None)
+            direction = _integral(direction_raw)
+            symbol_raw = _stored_str(getattr(p, "symbol", None))
             if entry is None or sl is None or volume is None \
                     or not _PRICE_MIN <= entry <= _PRICE_MAX \
                     or not _PRICE_MIN <= sl <= _PRICE_MAX \
-                    or volume <= 0 or direction not in (1, -1) \
-                    or isinstance(getattr(p, "direction", None),
-                                  float):
+                    or volume <= 0 or volume > 10_000 \
+                    or direction not in (1, -1) \
+                    or isinstance(direction_raw, float):
                 unstopped += 1
                 total = math.inf
                 continue
             try:
                 sp = spec if spec is not None else \
-                    self.symbol_spec(getattr(p, "symbol", None))
+                    self.symbol_spec(symbol_raw)
                 money = _num(sp.money_for_move(
                     abs(entry - sl), volume))
             except Exception:  # noqa: BLE001 - spec unreadable

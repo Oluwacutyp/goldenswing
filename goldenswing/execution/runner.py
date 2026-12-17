@@ -65,15 +65,40 @@ _ENV_TRUE_WORDS = ("1", "true", "yes", "on")
 _ENV_FALSE_WORDS = ("0", "false", "no", "off")
 
 
+_CONFUSABLES = {
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u03bf": "o", "\u03b1": "a", "\u043d": "h",
+    "\u043a": "k", "\u043c": "m", "\u0442": "t",
+    "\u0432": "b", "\u0454": "e", "\u0455": "s",
+}
+
+
+def _canon_word(raw) -> str:
+    """One canonical word spelling (exec7c): NFKD, format/
+    combining chars stripped, homoglyphs folded, casefold.
+    "tru\\u0435" / "true\\u2060" read as junk and a gate
+    that defaulted off stayed off."""
+    if not isinstance(raw, str):
+        return ""
+    decomposed = unicodedata.normalize("NFKD", str.__str__(raw))
+    kept = []
+    for c in decomposed:
+        if unicodedata.category(c) in ("Cf", "Mn", "Me"):
+            continue
+        c = _CONFUSABLES.get(c, c)
+        if c.isspace():
+            continue
+        kept.append(c)
+    return "".join(kept).casefold()
+
+
 def _norm_word(raw) -> str:
-    """Respelled word normalized (config5c): NFKC folds
-    fullwidth, zero-width chars strip; homoglyphs stay junk."""
+    """Respelled word normalized (config5c/7c)."""
     if type(raw) is not str:
         return ""
-    text = unicodedata.normalize("NFKC", raw)
-    text = "".join(c for c in text
-                   if c not in "\u200b\u200c\u200d\ufeff")
-    return text.strip().lower()
+    return _canon_word(raw)
 
 
 def _paths_alias(a, b) -> bool:
@@ -81,8 +106,19 @@ def _paths_alias(a, b) -> bool:
     casefold-equal (Windows box), resolved-equal, hardlinked."""
     try:
         pa, pb = Path(a), Path(b)
-        if str(pa).replace("\\", "/").casefold() \
-                == str(pb).replace("\\", "/").casefold():
+
+        def _canon_path(path) -> str:
+            # Zero-width / trailing dot-space components are
+            # the same file on the Windows box (exec7c).
+            parts = []
+            for part in str(path).replace("\\", "/").split("/"):
+                part = "".join(
+                    c for c in unicodedata.normalize("NFKD", part)
+                    if unicodedata.category(c) != "Cf")
+                parts.append(part.rstrip(". ").casefold())
+            return "/".join(parts)
+
+        if _canon_path(pa) == _canon_path(pb):
             return True
         try:
             if str(pa.resolve()).casefold() \
@@ -184,23 +220,35 @@ def _pinned_absolute(path) -> Path:
 
 
 def _name_set(value) -> set:
-    """Playbook-name set (config4c): a bare string is ONE name,
-    never its characters (execute_playbooks="fvg_midline" used
-    to match no playbook and paper-trade nothing, silently);
-    junk entries drop, None is empty."""
+    """Playbook-name set (config4c/7c): a bare string is ONE
+    name; respelled names (case/fullwidth/homoglyph/zero-
+    width/separator) canonicalize to the registry spelling
+    instead of dropping silently; a container raising
+    mid-iteration is an empty set, never a crash."""
+    def _canon_name(raw) -> str | None:
+        if not isinstance(raw, str):
+            return None
+        name = _canon_word(raw).replace("-", "_")
+        return name if re.fullmatch(
+            r"[a-z][a-z0-9_]{0,63}", name) else None
+
     if value is None:
         return set()
-    if type(value) is str:
-        name = value.strip()
-        return {name} if re.fullmatch(
-            r"[a-z][a-z0-9_]{0,63}", name) else set()
+    if isinstance(value, str):
+        name = _canon_name(value)
+        return {name} if name else set()
     try:
-        items = list(value)
-    except TypeError:
+        if isinstance(value, (list, tuple, set, frozenset)):
+            items = list(value)[:256]
+        else:
+            items = []
+            for item in value:
+                items.append(item)
+                if len(items) > 256:
+                    return set()
+    except Exception:  # noqa: BLE001 - hostile container
         return set()
-    return {n.strip() for n in items
-            if type(n) is str and re.fullmatch(
-                r"[a-z][a-z0-9_]{0,63}", n.strip())}
+    return {n for n in (_canon_name(x) for x in items) if n}
 
 
 def _poll_commands_flag(value, default: bool = True) -> bool:
@@ -279,7 +327,10 @@ def _checked_senders(senders) -> list | None:
         raise TypeError(
             f"senders must be a list of senders, got "
             f"{type(senders).__name__}")
-    return list(senders)
+    items = list(list.__iter__(senders)) \
+        if isinstance(senders, list) \
+        else list(tuple.__iter__(senders))
+    return items[:64]
 
 
 def _connect_msg(result) -> str:
@@ -308,6 +359,12 @@ def _signal_ok(signal, *, bar_t: int | None = None,
         direction = _exact_int(getattr(signal, "direction", None))
         score = _valid_score(getattr(signal, "score", None))
         index = _exact_int(getattr(signal, "index", None))
+        # TOCTOU (exec7c): flipping getters answered the gate
+        # honestly and the emit path with another signal.
+        if direction != _exact_int(getattr(signal, "direction", None)) \
+                or score != _valid_score(getattr(signal, "score", None)) \
+                or index != _exact_int(getattr(signal, "index", None)):
+            return False
     except Exception:  # noqa: BLE001 - unreadable signal
         return False
     if direction not in (1, -1) or score is None or index is None:
@@ -331,7 +388,7 @@ def _dispatch_ok(result) -> bool:
     except Exception:  # noqa: BLE001 - unreadable result
         return False
     return isinstance(message, str) \
-        and message.startswith(("✅", "📄"))
+        and str.__str__(message).startswith(("✅", "📄"))
 
 
 _log = logging.getLogger(__name__)
@@ -493,7 +550,7 @@ class RunnerConfig:
         _num("paper_balance", 10_000.0, 0.0, 1e12, lo_exclusive=True)
         _num("min_score", 60.0, 0.0, 100.0)
         if self.fixed_lots is not None:
-            _num("fixed_lots", 0.01, 0.0, 100.0, lo_exclusive=True)
+            _num("fixed_lots", 0.01, 0.001, 100.0)
         _gap = _exact_int(self.min_gap_bars)
         if _gap is None or not 0 <= _gap <= 10000:
             print(f"RunnerConfig: min_gap_bars="
@@ -870,6 +927,23 @@ class LiveRunner:
         self.registry.register(self.handler)
 
     def _on_paper_close(self, record: CloseRecord) -> None:
+        # Replay guard (exec7c): the same close record fed
+        # twice journaled twice and double-booked the
+        # consecutive-loss streak.
+        _seen = getattr(self, "_paper_close_seen", None)
+        if not isinstance(_seen, set):
+            _seen = self._paper_close_seen = set()
+        _key = (getattr(record, "ticket", None),
+                _canon_word(getattr(record, "alert_id", "")),
+                _finite_float(getattr(record, "exit_price", None)),
+                _finite_float(getattr(record, "pnl_money", None)),
+                _exact_int(getattr(record, "hold_bars", None)))
+        if _key in _seen:
+            return
+        _seen.add(_key)
+        if len(_seen) > 1024:
+            _seen.clear()
+            _seen.add(_key)
         self.journal.log_close(
             alert_id=record.alert_id, ticket=record.ticket,
             exit_price=record.exit_price, reason=record.reason,
@@ -2557,33 +2631,66 @@ class _LiveManager:
                 f"position notify {method} failed: {exc}")
 
     def _adopt(self, position, bar_index: int) -> None:
-        # Size5c: re-adopting a tracked ticket overwrote its
-        # management state (partial/trail history lost).
-        if getattr(position, "ticket", None) in self.tracked:
+        # Snapshot once (exec7c): flipping position/alert
+        # getters judged one shape and booked another; a
+        # second ticket carrying the same alert identity is
+        # one exposure, never two managed books; a foreign
+        # symbol is not this runner's position.
+        try:
+            ticket = _exact_int(getattr(position, "ticket", None))
+            alert_id = getattr(position, "alert_id", None)
+            symbol = getattr(position, "symbol", None)
+            direction = getattr(position, "direction", None)
+            volume = getattr(position, "volume", None)
+            entry_price = getattr(position, "entry_price", None)
+        except Exception:  # noqa: BLE001 - unreadable row
+            return
+        if ticket is None or ticket in self.tracked:
+            return
+        _instrument = getattr(
+            getattr(self.runner, "cfg", None), "instrument",
+            "XAUUSD")
+        if not isinstance(symbol, str) or _canon_word(symbol) \
+                != _canon_word(_instrument):
+            return
+        _alert_key = _canon_word(alert_id)
+        if _alert_key and any(
+                _canon_word(getattr(p, "alert_id", ""))
+                == _alert_key for p in list(self.tracked.values())):
             return
         try:
-            alert = self.runner._alerts.get(position.alert_id)
+            alert = self.runner._alerts.get(alert_id)
         except Exception:  # noqa: BLE001 - unhashable alert id
             return
         if alert is None:
             return          # not ours to manage beyond its broker SL
-        req = OrderRequest(
-            symbol=position.symbol, direction=position.direction,
-            volume=position.volume, stop_loss=alert.invalidation,
-            entry_ref=alert.entry_ref, targets=list(alert.targets),
-            atr=alert.atr, alert_id=alert.alert_id,
-            bar_index=alert.bar_index)
+        try:
+            _targets = getattr(alert, "targets", None)
+            req = OrderRequest(
+                symbol=str.__str__(symbol), direction=direction,
+                volume=volume,
+                stop_loss=getattr(alert, "invalidation", None),
+                entry_ref=getattr(alert, "entry_ref", None),
+                targets=list(list.__iter__(_targets))
+                if isinstance(_targets, list)
+                else list(tuple.__iter__(_targets))
+                if isinstance(_targets, tuple) else [],
+                atr=getattr(alert, "atr", None),
+                alert_id=getattr(alert, "alert_id", ""),
+                bar_index=getattr(alert, "bar_index", 0))
+        except Exception:  # noqa: BLE001 - unreadable alert
+            return
         pos = self.stepper.open(
-            ticket=position.ticket, request=req,
-            fill_price=position.entry_price, entry_bar=bar_index)
+            ticket=ticket, request=req,
+            fill_price=entry_price, entry_bar=bar_index)
         if getattr(pos, "closed", True) is True or not pos.volume:
             return      # degenerate geometry: broker SL only
-        self.tracked[position.ticket] = pos
+        self.tracked[ticket] = pos
         self._notify(
-            "on_fill", ticket=position.ticket, alert_id=position.alert_id,
-            direction=position.direction, fill_price=position.entry_price,
-            volume=position.volume, stop=pos.active_stop,
-            instrument=position.symbol)
+            "on_fill", ticket=ticket, alert_id=alert_id,
+            direction=direction, fill_price=entry_price,
+            volume=volume, stop=pos.active_stop,
+            instrument=symbol)
 
     def on_bar(self, bar: dict, df: pd.DataFrame) -> None:
         # Size5c: a junk bar crashed management for every
@@ -2608,13 +2715,20 @@ class _LiveManager:
                 "positions fetch unreadable "
                 f"({type(_raw_positions).__name__}) — tracking kept")
             return
+        # Stored rows (exec7c): a list subclass whose iter
+        # lies hid the stray position / raised mid-book.
+        _rows = list(list.__iter__(_raw_positions)) \
+            if isinstance(_raw_positions, list) \
+            else list(tuple.__iter__(_raw_positions))
+        _own_magic = getattr(self.mt5, "magic", None)
         positions = {}
-        for p in _raw_positions:
+        for p in _rows[:256]:
             ticket = _exact_int(getattr(p, "ticket", None))
             _magic = getattr(p, "magic", None)
             if ticket is None or ticket <= 0 \
                     or type(_magic) is not int \
-                    or _magic != self.mt5.magic \
+                    or type(_own_magic) is not int \
+                    or _magic != _own_magic \
                     or ticket in positions:
                 # Duplicate ticket rows: first wins, never a
                 # silent overwrite of the live row.
@@ -2642,7 +2756,10 @@ class _LiveManager:
             prev_stop = pos.active_stop
             prev_trail = getattr(pos, "trail_level", None)
             for ev in self.stepper.step(pos, bar, bar_index):
-                if ev.kind == "partial":
+                _ev_kind = getattr(ev, "kind", None)
+                _ev_kind = str.__str__(_ev_kind) \
+                    if isinstance(_ev_kind, str) else ""
+                if _ev_kind == "partial":
                     res = self.mt5.close_position(ticket, ev.volume)
                     # Exec5: failed close banked/applied/notified
                     # as done — position still open, now unmanaged
@@ -2701,7 +2818,7 @@ class _LiveManager:
                         direction=pos.direction, fill_price=fill,
                         volume_closed=filled, pnl_money=pnl,
                         instrument=pos.symbol)
-                elif ev.kind == "close":
+                elif _ev_kind == "close":
                     res = self.mt5.close_position(ticket)
                     if getattr(res, "ok", None) is not True:
                         pos.closed = False
@@ -2713,6 +2830,16 @@ class _LiveManager:
                         break
                     _filled = _finite_float(
                         getattr(res, "volume", None))
+                    if _filled is not None \
+                            and _filled > ev.volume + 1e-9:
+                        # Oversize fill claim (exec7c): broker
+                        # evidence beyond the dispatched volume
+                        # is unknown, never journaled closed.
+                        pos.closed = False
+                        self.runner.journal.log_note(
+                            "full close fill OVERSIZE — tracking "
+                            "kept for reconcile", ticket=ticket)
+                        break
                     if _filled is not None and 0 < _filled \
                             < ev.volume - 1e-9:
                         # Exec6c DONE_PARTIAL on a full close:
@@ -2798,7 +2925,9 @@ class _LiveManager:
                  and abs(exit_price - pos.entry_price)
                  <= pos.entry_price * 0.5
                  else float("nan"))
-        banked = self._banked.pop(pos.ticket, 0.0)
+        banked = _finite_float(self._banked.pop(pos.ticket, 0.0))
+        if banked is None or abs(banked) > 1e12:
+            banked = float("nan")  # corrupt bank = unknown total
         pnl = banked + final
         if not math.isfinite(pnl):
             # Size5c: NaN money is UNKNOWN money — journaled as

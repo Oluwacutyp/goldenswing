@@ -60,14 +60,62 @@ class EntryGateConfig:
     fingerprint_ttl_sec: float = 3600.0
 
 
-def _finite_nonneg(value, default: float) -> float:
+# Cyrillic/Greek lookalikes folded to Latin (exec7c): a
+# homoglyph identity ("hоt_scalp", "truе") was a second
+# identity for one setup/trigger/word.
+_CONFUSABLES = {
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u03bf": "o", "\u03b1": "a", "\u043d": "h",
+    "\u043a": "k", "\u043c": "m", "\u0442": "t",
+    "\u0432": "b", "\u0454": "e", "\u0455": "s",
+    "\u0410": "a", "\u0412": "b", "\u0415": "e",
+    "\u041a": "k", "\u041c": "m", "\u041d": "h",
+    "\u041e": "o", "\u0420": "p", "\u0421": "c",
+    "\u0422": "t", "\u0425": "x",
+}
+
+
+def _canon_text(text: str) -> str:
+    """One canonical identity spelling (exec7c): NFKD, format
+    chars (zero-width, word joiner, soft hyphen, bidi
+    controls, variation selectors) and combining marks
+    stripped, homoglyphs folded, casefolded, whitespace /
+    underscore / hyphen separators removed — respellings of
+    one identity dedupe, never re-arm."""
+    decomposed = unicodedata.normalize("NFKD", str.__str__(text))
+    kept = []
+    for c in decomposed:
+        if unicodedata.category(c) in ("Cf", "Mn", "Me"):
+            continue
+        c = _CONFUSABLES.get(c, c)
+        if c.isspace() or c in "_-":
+            continue
+        kept.append(c)
+    return "".join(kept).casefold()
+
+
+def _stored_float(value) -> float | None:
+    """Stored numeric value or None (exec7c lying subclass:
+    a cap storing 1 while claiming 0 read as unlimited)."""
     if isinstance(value, (bool, str, bytes)):
-        return default
+        return None
     try:
-        v = float(value)
-    except Exception:  # noqa: BLE001 - hostile __float__
-        return default
-    return v if math.isfinite(v) and v >= 0 else default
+        if isinstance(value, float):
+            v = float.__float__(value)
+        elif isinstance(value, int):
+            v = float(int.__int__(value))
+        else:
+            return None
+    except Exception:  # noqa: BLE001 - hostile conversion
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _finite_nonneg(value, default: float) -> float:
+    v = _stored_float(value)
+    return v if v is not None and v >= 0 else default
 
 
 _MISSING = object()
@@ -95,13 +143,8 @@ def _cap_value(value) -> int:
     (object() config) keeps the unlimited default."""
     if value is _MISSING:
         return 0
-    if isinstance(value, (bool, str, bytes)):
-        return 1
-    try:
-        v = float(value)
-    except Exception:  # noqa: BLE001 - unreadable cap
-        return 1
-    if not math.isfinite(v) or v < 0:
+    v = _stored_float(value)
+    if v is None or v < 0:
         return 1
     return math.ceil(v) if v > 0 else 0
 
@@ -153,30 +196,30 @@ def _bounded_identity(text: str) -> str:
 
 
 def _identity_key(value) -> str:
-    """Setup/trigger identity as one canonical string on BOTH the
-    record and check sides: record str()-coerced trigger_key=456
-    to "456" while check looked up the raw int, so a type-mismatched
-    re-fire bypassed dedup; an unhashable fingerprint/trigger
-    raised TypeError (exec3).  Empty/None is identity-less ("").
-    No truthiness test on the raw value (size4c: a hostile
-    __bool__ raised into the order path), and stored identities
-    are length-bounded with a digest suffix so distinct huge
-    identities stay distinct without unbounded memory."""
-    if value is None or (isinstance(value, str) and not value):
+    """Setup/trigger identity as one canonical string on BOTH
+    the record and check sides.  Exec7c: homoglyph, word-
+    joiner, soft-hyphen, combining-mark, case and separator
+    respellings were fresh identities — a respelled trigger
+    re-fired the dedup and lifted the loss cooldown as a
+    "new event".  Stored text only; a non-str/non-number
+    identity is unreadable WITHOUT invoking its __str__
+    (a hostile hook mutated gate state mid-check)."""
+    if value is None:
         return ""
-    # Exec6c respelling: whitespace / zero-width / fullwidth
-    # variants of one identity bypassed dedup, and 1.0 vs 1
-    # vs "1" were three identities for one trigger.
-    if isinstance(value, float) and math.isfinite(value) \
-            and value == int(value) and abs(value) < 1e15:
-        value = int(value)
-    try:
-        text = unicodedata.normalize("NFKC", str(value))
-        text = "".join(c for c in text
-                       if c not in "\u200b\u200c\u200d\ufeff")
-        return _bounded_identity(text.strip())
-    except Exception:  # noqa: BLE001 - unreadable identity
+    if isinstance(value, bool):
+        return "<unreadable:bool>"
+    if isinstance(value, (int, float)):
+        v = _stored_float(value)
+        if v is None:
+            return f"<unreadable:{type(value).__name__}>"
+        if v == int(v) and abs(v) < 1e15:
+            return str(int(v))
+        return repr(v)
+    if not isinstance(value, str):
         return f"<unreadable:{type(value).__name__}>"
+    if not str.__str__(value):
+        return ""
+    return _bounded_identity(_canon_text(value))
 
 
 def _fingerprint_key(value) -> str:
@@ -205,12 +248,11 @@ def _valid_now(now) -> bool:
     # bool is not a clock; a finite-but-absurd epoch (1e308)
     # crashed datetime.fromtimestamp in check/record — the
     # gate's clock must be a real, representable instant.
-    if isinstance(now, bool) or not isinstance(now, (int, float)):
+    stored = _stored_float(now)
+    if stored is None:
         return False
     try:
-        if not math.isfinite(now):
-            return False
-        datetime.fromtimestamp(now, tz=timezone.utc)
+        datetime.fromtimestamp(stored, tz=timezone.utc)
     except (OverflowError, OSError, ValueError):
         return False
     return True
@@ -262,21 +304,23 @@ class EntryGate:
             wall = self._clock()
         except Exception:  # noqa: BLE001 - junk injected clock
             return False
-        return _valid_now(wall) and now > wall + 48 * 3600
+        return _valid_now(wall) and _stored_float(now) is not None \
+            and _stored_float(now) > _stored_float(wall) + 48 * 3600
 
     def _record_now(self, now) -> float:
         # Exec5: record_open/close with a NaN clock silently
         # dropped the placement/loss — same trigger re-fired.
         # Fall back to last seen / wall clock so the record lands.
         if _valid_now(now) and not self._future_poison(now):
-            return self._effective_now(now)
+            return self._effective_now(_stored_float(now))
         if self._max_seen is not None:
             return self._max_seen
         try:
             wall = self._clock()
         except Exception:  # noqa: BLE001
             wall = None
-        return self._effective_now(wall) if _valid_now(wall) else 0.0
+        return self._effective_now(_stored_float(wall)) \
+            if _valid_now(wall) else 0.0
 
     # ------------------------------------------------------------ check
     def check_new_entry(self, now: float, fingerprint: str, *,
@@ -301,16 +345,16 @@ class EntryGate:
         vetoes a revalidation claim (survey finding 1.9)."""
         if not _valid_now(now) or self._future_poison(now):
             return False, "bad_clock"
-        now = self._effective_now(now)
+        now = self._effective_now(_stored_float(now))
         # Re-sanitize at use: config mutated after construction
         # (frozen dataclass or not) must not re-open a gate.
         self.cfg = cfg = _sanitize_config(self.cfg)
         fingerprint = _fingerprint_key(fingerprint)
         setup_key = _identity_key(setup_key)
         trigger_key = _identity_key(trigger_key)
-        day = _trading_day_key(now)
-        hour = datetime.fromtimestamp(
-            now, tz=timezone.utc).strftime("%Y-%m-%dT%H")
+        day = _identity_key(_trading_day_key(now))
+        hour = _identity_key(datetime.fromtimestamp(
+            now, tz=timezone.utc).strftime("%Y-%m-%dT%H"))
         self._sanitize_state()
         self._prune(now, day, hour)
         if cfg.max_daily_trades > 0 and \
@@ -357,9 +401,9 @@ class EntryGate:
                     trigger_key: str = "") -> None:
         now = self._record_now(now)
         self.cfg = _sanitize_config(self.cfg)
-        day = _trading_day_key(now)
-        hour = datetime.fromtimestamp(
-            now, tz=timezone.utc).strftime("%Y-%m-%dT%H")
+        day = _identity_key(_trading_day_key(now))
+        hour = _identity_key(datetime.fromtimestamp(
+            now, tz=timezone.utc).strftime("%Y-%m-%dT%H"))
         self._sanitize_state()
         self._prune(now, day, hour)
         self._day_counts[day] = self._day_counts.get(day, 0) + 1
@@ -387,33 +431,63 @@ class EntryGate:
 
     # ------------------------------------------------------------ prune
     def _sanitize_state(self) -> None:
-        """Mutated gate state reads fail-closed (exec6c): a
-        negative/junk day count refunded the cap, a junk
-        fingerprint stamp crashed or never expired, a junk
-        last-close stamp crashed the cooldown read."""
+        """Mutated gate state reads fail-closed (exec6c), and
+        respelled state keys re-canonicalize (exec7c: a
+        fingerprint stored under "fp\\u2060" or a day count
+        under a respelled day key refunded the cap/dedup —
+        the record side canonicalizes, so the state must
+        too).  Hostile dict subclasses are snapshotted from
+        stored items and replaced with plain dicts."""
         for name in ("_day_counts", "_hour_counts"):
             counts = getattr(self, name, None)
             if not isinstance(counts, dict):
                 setattr(self, name, {})
                 continue
-            for key in list(counts):
-                v = counts[key]
+            clean: dict[str, int] = {}
+            for key, v in list(dict.items(counts)):
+                canon = _identity_key(key) \
+                    if isinstance(key, str) else ""
+                if not canon:
+                    continue
                 if isinstance(v, bool) or not isinstance(v, int) \
-                        or v < 0:
-                    counts[key] = 10 ** 9  # cap reached, never refunded
+                        or int.__int__(v) < 0:
+                    val = 10 ** 9  # cap reached, never refunded
+                else:
+                    val = int.__int__(v)
+                clean[canon] = max(clean.get(canon, 0), val)
+            setattr(self, name, clean)
         fps = getattr(self, "_fingerprints", None)
         if not isinstance(fps, dict):
             self._fingerprints = {}
         else:
-            for key in list(fps):
-                if not _valid_now(fps[key]):
-                    # Unreadable stamp: keep the dedup record
-                    # (never expires into a re-fire).
-                    fps[key] = float("inf")
-        if self._last_close_at is not None \
-                and not _valid_now(self._last_close_at):
-            self._last_close_at = self._max_seen
+            clean_fps: dict[tuple[str, str], float] = {}
+            for key, seen in list(dict.items(fps)):
+                if not (isinstance(key, tuple) and len(key) == 2):
+                    continue
+                canon = (_identity_key(key[0]),
+                         _identity_key(key[1]))
+                stamp = _stored_float(seen)
+                if stamp is None or not _valid_now(stamp):
+                    stamp = float("inf")  # never expires open
+                prev = clean_fps.get(canon)
+                clean_fps[canon] = stamp if prev is None \
+                    else max(prev, stamp)
+            self._fingerprints = clean_fps
+        if self._last_close_at is not None:
+            stamp = _stored_float(self._last_close_at)
+            self._last_close_at = stamp \
+                if stamp is not None and _valid_now(stamp) \
+                else self._max_seen
         self._last_close_won = self._last_close_won is True
+        self._last_close_setup_key = _identity_key(
+            self._last_close_setup_key)
+        self._last_close_trigger_key = _identity_key(
+            self._last_close_trigger_key)
+        if self._max_seen is not None:
+            seen_max = _stored_float(self._max_seen)
+            self._max_seen = seen_max \
+                if seen_max is not None and _valid_now(seen_max) \
+                else None
 
     def _prune(self, now: float, day: str, hour: str) -> None:
         for key in list(self._day_counts):
@@ -452,11 +526,12 @@ def signal_fingerprint(playbook: str, direction: int, entry_ref: float,
             return f"invalid:{type(v).__name__}:{digest}"
         if v is None:
             return "invalid:none"
-        try:
-            f = float(v)
-        except OverflowError:
-            return "invalid"  # numeric magnitude: pinned shape
-        except Exception:  # noqa: BLE001 - hostile __float__
+        f = _stored_float(v)
+        if f is None:
+            # Numeric magnitude keeps the pinned shape; a
+            # lying subclass is judged on its stored value.
+            if isinstance(v, (int, float)):
+                return "invalid"
             return f"invalid:{type(v).__name__}"
         return f"{f:.3f}" if math.isfinite(f) \
             and 1e-4 <= f <= 1e7 else "invalid"
@@ -468,9 +543,8 @@ def signal_fingerprint(playbook: str, direction: int, entry_ref: float,
         # sub-cent stop and a zero stop.  When cent rounding
         # would erase a real difference, keep full precision.
         e_lvl, i_lvl = _lvl(entry_v), _lvl(inv_v)
-        try:
-            e_f, i_f = float(entry_v), float(inv_v)
-        except Exception:  # noqa: BLE001 - hostile __float__
+        e_f, i_f = _stored_float(entry_v), _stored_float(inv_v)
+        if e_f is None or i_f is None:
             return e_lvl, i_lvl
         if e_lvl != "invalid" and i_lvl != "invalid" \
                 and e_f != i_f and f"{e_f:.3f}" == f"{i_f:.3f}":
@@ -479,22 +553,14 @@ def signal_fingerprint(playbook: str, direction: int, entry_ref: float,
     # Exact int direction (size4c: a hostile __eq__ raised on
     # `direction in (1, -1)`; 1.0 read as BUY via ==).
     d = 0
-    if not isinstance(direction, bool) \
-            and not isinstance(direction, float):
-        try:
-            import operator
-            iv = int(operator.index(direction))
-            d = iv if iv in (1, -1) else 0
-        except Exception:  # noqa: BLE001 - not an exact int
-            d = 0
+    if isinstance(direction, int) \
+            and not isinstance(direction, bool):
+        iv = int.__int__(direction)
+        d = iv if iv in (1, -1) else 0
     # Exec6c: respelled playbook (case/whitespace/zero-width/
     # fullwidth) was a second fingerprint for one setup.
-    _name = ""
-    if isinstance(playbook, str):
-        _name = unicodedata.normalize("NFKC", playbook)
-        _name = "".join(c for c in _name
-                        if c not in "\u200b\u200c\u200d\ufeff")
-        _name = _name.strip().lower()
+    _name = _canon_text(playbook) if isinstance(playbook, str) \
+        else ""
     name = _name if 0 < len(_name) <= 128 else "invalid"
     e_lvl, i_lvl = _pair(entry_ref, invalidation)
     return f"{name}:{d:+d}:{e_lvl}:{i_lvl}"
@@ -522,8 +588,13 @@ def session_multiplier(
         return 1.0
     fallback = DEFAULT_SESSION_MULTIPLIERS.get(session, 1.0)
     try:
-        present = session in table
-        raw_mult = table[session] if present else None
+        # Stored items + canonical keys (exec7c): a respelled
+        # session key or a lying mapping read as missing.
+        canon_table = {_canon_text(k): v
+                       for k, v in list(dict.items(table))
+                       if isinstance(k, str)}
+        present = _canon_text(session) in canon_table
+        raw_mult = canon_table.get(_canon_text(session))
     except Exception:  # noqa: BLE001 - hostile mapping
         return min(fallback, 1.0)
     if not present:
@@ -532,13 +603,8 @@ def session_multiplier(
         # default.  Never above 1.0 on a missing entry, never
         # above the session default when that is tighter.
         return min(fallback, 1.0)
-    if isinstance(raw_mult, (bool, str, bytes)):
-        return fallback
-    try:
-        mult = float(raw_mult)
-    except Exception:  # noqa: BLE001 - hostile __float__
-        return fallback
-    return min(mult, 2.0) if math.isfinite(mult) and mult >= 0 \
+    mult = _stored_float(raw_mult)
+    return min(mult, 2.0) if mult is not None and mult >= 0 \
         else fallback
 
 
@@ -568,15 +634,25 @@ def is_friday_close(now: datetime,
         from zoneinfo import ZoneInfo
         if not isinstance(now, datetime):
             return True
-        ts = now if now.tzinfo is not None \
-            else now.replace(tzinfo=timezone.utc)
+        # Stored fields (exec7c): a datetime subclass with
+        # lying weekday()/hour properties claimed Friday.
+        plain = datetime(
+            datetime.year.__get__(now), datetime.month.__get__(now),
+            datetime.day.__get__(now), datetime.hour.__get__(now),
+            datetime.minute.__get__(now),
+            datetime.second.__get__(now),
+            datetime.microsecond.__get__(now),
+            tzinfo=now.tzinfo)
+        ts = plain if plain.tzinfo is not None \
+            else plain.replace(tzinfo=timezone.utc)
         ts = ts.astimezone(ZoneInfo("America/New_York"))
     except Exception:  # noqa: BLE001 — degenerate clock, closed
         return True
     try:
-        hour = close_hour if isinstance(close_hour, int) \
+        hour = int.__int__(close_hour) \
+            if isinstance(close_hour, int) \
             and not isinstance(close_hour, bool) \
-            and 0 <= close_hour <= 23 \
+            and 0 <= int.__int__(close_hour) <= 23 \
             else DEFAULT_FRIDAY_CLOSE_HOUR
     except Exception:  # noqa: BLE001 - hostile int subclass
         hour = DEFAULT_FRIDAY_CLOSE_HOUR

@@ -33,6 +33,7 @@ import json
 import math
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -51,10 +52,10 @@ from .executor import (
     OrderResult,
     PendingOrder,
     Position,
-    _finite_positive,
     _integral,
     _num,
-    validate_order_request,
+    _stored_str,
+    snapshot_order_request,
 )
 from .mt5 import sanitize_deviation, sanitize_magic
 from .risk import SymbolSpec
@@ -97,6 +98,75 @@ class NativeCallKilled(RuntimeError):
         super().__init__(
             f"native call {method}({args!r}) killed the worker "
             f"(pid {pid}): {reason}")
+
+
+class _DuplicateKeyError(ValueError):
+    pass
+
+
+def _strict_json_loads(line):
+    """JSON with duplicate keys and NaN/Infinity refused
+    (exec7a): Python's json last-wins duplicates and accepts
+    bare NaN/Infinity constants — both forged wire facts."""
+    def _pairs(pairs):
+        out = {}
+        for key, value in pairs:
+            if key in out:
+                raise _DuplicateKeyError(key)
+            out[key] = value
+        return out
+
+    def _constant(name):
+        raise ValueError(f"non-JSON constant {name}")
+
+    return json.loads(line, object_pairs_hook=_pairs,
+                      parse_constant=_constant)
+
+
+def _key_norm(key) -> str:
+    """Respelled-key normal form (exec7a): NFKC (fullwidth),
+    casefold, zero-width/combining stripped, separators
+    removed, common homoglyphs folded — free_m\u0430rgin,
+    \uff46ree_margin, free_margin\u200b, free-margin and
+    freeMargin all normalise onto free_margin."""
+    import unicodedata
+    text = unicodedata.normalize("NFKC", key).casefold()
+    homoglyphs = {"\u0430": "a", "\u0435": "e", "\u043e": "o",
+                  "\u0440": "p", "\u0441": "c", "\u0445": "x",
+                  "\u0443": "y", "\u0456": "i", "\u0458": "j",
+                  "\u0455": "s", "\u04bb": "h", "\u043c": "m",
+                  "\u043d": "h", "\u0442": "t", "\u0432": "b",
+                  "\u043a": "k"}
+    out = []
+    for ch in text:
+        if unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+            continue
+        if ch in "_- .":
+            continue
+        out.append(homoglyphs.get(ch, ch))
+    return "".join(out)
+
+
+def _plain_dict(value) -> dict | None:
+    """Stored-items plain dict snapshot, else None."""
+    if not isinstance(value, dict):
+        return None
+    try:
+        return {k: dict.__getitem__(value, k)
+                for k in dict.keys(value)}
+    except Exception:  # noqa: BLE001 - corrupt container
+        return None
+
+
+def _ticket_int(value) -> int | None:
+    """Exact ticket identity (exec7a): 5001.0/Decimal coerced
+    onto a real position on the wire seam too."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        stored = int.__int__(value)
+        return stored if 0 < stored < 2 ** 63 else None
+    return None
 
 
 class _WorkerClient:
@@ -295,9 +365,19 @@ class _WorkerClient:
                     method, args, pid,
                     "worker died (EOF) — no reply")
             try:
-                reply = json.loads(line)
+                reply = _strict_json_loads(line)
+            except _DuplicateKeyError as exc:
+                # Duplicate keys (exec7a): {"id":999,"id":1,
+                # "ok":false,"ok":true} last-won into a forged
+                # success for this request.  Corrupt, loud —
+                # never success, never a silent timeout.
+                raise RuntimeError(
+                    f"worker reply corrupt in {method}: "
+                    f"duplicate key {exc}") from exc
             except Exception:  # noqa: BLE001, S112 - a stray line
-                # is not our reply; keep waiting for it.
+                # is not our reply; keep waiting for it.  (NaN /
+                # Infinity constants land here too: not JSON,
+                # never a result.)
                 continue
             # Exact reply identity (exec6a): id=True / 1.0 ==
             # req_id 1 matched a forged/stray reply, and
@@ -450,7 +530,8 @@ class _WorkerClient:
 
 # ------------------------------------------------------------ wire types
 def _frame_from_wire(data) -> pd.DataFrame:
-    if isinstance(data, dict) and data.get("__dataframe__") is True:
+    data = _plain_dict(data)
+    if data is not None and data.get("__dataframe__") is True:
         rows = data.get("rows")
         columns = data.get("columns")
         index = data.get("index")
@@ -458,16 +539,70 @@ def _frame_from_wire(data) -> pd.DataFrame:
                 or not isinstance(columns, list) \
                 or not isinstance(index, list) \
                 or len(rows) != len(index) \
+                or len(rows) > 200_000 or len(columns) > 64 \
                 or any(not isinstance(r, list)
                        or len(r) != len(columns) for r in rows) \
-                or any(not isinstance(c, str) for c in columns):
+                or any(not isinstance(c, str) or not c
+                       or len(c) > 64 for c in columns) \
+                or len({_key_norm(c) for c in columns}) \
+                != len(columns):
             raise RuntimeError(
                 "worker dataframe reply corrupt — bars unknown, "
                 "never fabricated")
-        idx = pd.DatetimeIndex(
-            [pd.Timestamp(v) if v is not None else pd.NaT
-             for v in index])
-        return pd.DataFrame(rows, columns=columns, index=idx)
+        try:
+            idx = pd.DatetimeIndex(
+                [pd.Timestamp(v) if v is not None else pd.NaT
+                 for v in index])
+        except Exception as exc:
+            raise RuntimeError(
+                "worker dataframe index corrupt — bars unknown"
+            ) from exc
+        # Coherent bars (exec7a): duplicate/out-of-order/NaT
+        # stamps, NaN/negative/incoherent OHLC and negative
+        # volume rode into indicators as market history.
+        if idx.hasnans or not idx.is_monotonic_increasing \
+                or idx.has_duplicates:
+            raise RuntimeError(
+                "worker dataframe index incoherent — bars "
+                "unknown, never fabricated")
+        frame = pd.DataFrame(rows, columns=columns, index=idx)
+        for col in frame.columns:
+            if col in ("open", "high", "low", "close",
+                       "volume", "real_volume", "spread",
+                       "bid", "ask", "tick_volume"):
+                values = [_num(v) for v in frame[col].tolist()]
+                if any(v is None for v in values):
+                    raise RuntimeError(
+                        f"worker dataframe {col} corrupt — "
+                        "bars unknown")
+                frame[col] = values
+        if {"open", "high", "low", "close"} <= set(columns):
+            ohlc = frame[["open", "high", "low", "close"]]
+            if bool((ohlc < 1e-4).any().any()) \
+                    or bool((ohlc > 1e7).any().any()) \
+                    or bool((frame["high"] < frame["low"]).any()) \
+                    or bool((frame["high"]
+                             < frame[["open", "close"]]
+                             .max(axis=1)).any()) \
+                    or bool((frame["low"]
+                             > frame[["open", "close"]]
+                             .min(axis=1)).any()):
+                raise RuntimeError(
+                    "worker dataframe OHLC incoherent — bars "
+                    "unknown, never fabricated")
+        for col in ("volume", "real_volume", "tick_volume",
+                    "spread"):
+            if col in columns and bool((frame[col] < 0).any()):
+                raise RuntimeError(
+                    f"worker dataframe {col} negative — bars "
+                    "unknown")
+        if {"bid", "ask"} <= set(columns) and (
+                bool((frame["bid"] < 1e-4).any())
+                or bool((frame["ask"] < frame["bid"]).any())):
+            raise RuntimeError(
+                "worker dataframe bid/ask incoherent — ticks "
+                "unknown")
+        return frame
     if data is None or (isinstance(data, list) and not data):
         return pd.DataFrame()
     raise RuntimeError(
@@ -476,32 +611,65 @@ def _frame_from_wire(data) -> pd.DataFrame:
 
 
 def _frames_from_wire(data) -> dict:
-    if not isinstance(data, dict):
+    plain = _plain_dict(data)
+    if plain is None:
         raise TypeError(
             f"worker frames reply unreadable "
             f"({type(data).__name__})")
-    return {k: _frame_from_wire(v) for k, v in data.items()
-            if isinstance(k, str)}
+    out = {}
+    seen = set()
+    for key, value in plain.items():
+        # Respelled/duplicate TF keys (exec7a): "m1" beside
+        # "M1" made which frame the engine traded on a
+        # dict-order coin flip.
+        if not isinstance(key, str) \
+                or not re.fullmatch(r"[A-Z][A-Z0-9]{0,7}", key) \
+                or _key_norm(key) in seen:
+            raise TypeError(
+                f"worker frames reply corrupt TF key {key!r}")
+        seen.add(_key_norm(key))
+        out[key] = _frame_from_wire(value)
+    return out
 
 
 def _tick_from_wire(data):
     # Junk tick (exec6a): bid="x"/ask=None/time="not-a-date"
     # raised or rode into pricing.  No sane tick is None.
-    if not isinstance(data, dict):
+    plain = _plain_dict(data)
+    if plain is None or _respelled_keys(
+            plain, ("bid", "ask", "time", "tick_volume",
+                    "real_volume", "symbol")):
         return None
-    bid, ask = _num(data.get("bid")), _num(data.get("ask"))
-    if bid is None or ask is None or bid <= 0 or ask < bid \
-            or ask > 1e7:
+    bid, ask = _num(plain.get("bid")), _num(plain.get("ask"))
+    # Spread/age bounds mirror the direct executor (exec7a):
+    # a 5% spread or a 2020 tick priced management here while
+    # the direct path refused both.
+    if bid is None or ask is None or bid < 1e-4 or ask < bid \
+            or ask > 1e7 or ask - bid > 0.02 * bid:
         return None
-    tick = dict(data, bid=bid, ask=ask)
+    tick = dict(plain, bid=bid, ask=ask)
+    for vol_key in ("tick_volume", "real_volume"):
+        if vol_key in tick:
+            vol = _num(tick[vol_key])
+            if vol is None or not 0 <= vol <= 1e15:
+                return None
+            tick[vol_key] = vol
     when = tick.get("time")
     if when is not None:
         if not isinstance(when, str):
             return None
         try:
-            tick["time"] = datetime.fromisoformat(when)
+            parsed = datetime.fromisoformat(
+                when.replace("Z", "+00:00"))
         except ValueError:
             return None
+        from datetime import timezone as _tz
+        now = datetime.now(_tz.utc) if parsed.tzinfo \
+            else datetime.now()
+        age = (now - parsed).total_seconds()
+        if age > 7 * 86400 or age < -2 * 86400:
+            return None
+        tick["time"] = parsed
     return tick
 
 
@@ -515,9 +683,13 @@ def _as_tuple(result, length: int = 2) -> tuple:
 
 
 def _wire_symbol(value) -> str | None:
-    if isinstance(value, str) and 1 <= len(value) <= 32 \
-            and all(33 <= ord(c) <= 126 for c in value):
-        return value
+    stored = _stored_str(value)
+    if stored is not None and 1 <= len(stored) <= 32 \
+            and stored[0].isascii() and stored[0].isalnum() \
+            and stored[-1].isascii() and stored[-1].isalnum() \
+            and all(c.isascii() and (c.isalnum() or c in "._-")
+                    for c in stored):
+        return stored
     return None
 
 
@@ -539,9 +711,9 @@ def _respelled_keys(result: dict, known) -> bool:
     (size6b) — corrupt, never last-one-wins.  (Exact
     duplicate keys cannot survive JSON parsing parent-side;
     the worker emits one spelling.)"""
-    lowered = {k.lower() for k in known}
+    normalised = {_key_norm(k) for k in known}
     return any(isinstance(k, str) and k not in known
-               and k.lower() in lowered for k in result)
+               and _key_norm(k) in normalised for k in result)
 
 
 # ------------------------------------------------------------------- feed
@@ -605,19 +777,39 @@ class IsolatedMT5Feed:
             pass
         self._connected = False
 
+    @staticmethod
+    def _bars_args(tf, count, warn_short):
+        # Coercions refused (exec7a): count="10"/True/1.9 and
+        # tf="m1" were int()/bool()-converted into a fetch
+        # nobody asked for.
+        if not isinstance(tf, str) \
+                or not re.fullmatch(r"[A-Z][A-Z0-9]{0,7}", tf):
+            raise TypeError(f"tf {tf!r} is not a timeframe")
+        if type(count) is not int or not 0 < count <= 200_000:
+            raise TypeError(f"count {count!r} is not sane")
+        if not isinstance(warn_short, bool):
+            raise TypeError("warn_short is not a bool")
+        return tf, count, warn_short
+
     def bars_for(self, symbol: str, tf: str, count: int, *,
                  warn_short: bool = True) -> pd.DataFrame:
+        tf, count, warn_short = self._bars_args(
+            tf, count, warn_short)
+        if _wire_symbol(symbol) is None:
+            raise TypeError(f"symbol {symbol!r} is not a name")
         return _frame_from_wire(self._call(
             "feed.bars_for",
-            {"symbol": symbol, "tf": tf, "count": int(count),
-             "warn_short": bool(warn_short)}))
+            {"symbol": _wire_symbol(symbol), "tf": tf,
+             "count": count, "warn_short": warn_short}))
 
     def bars(self, tf: str, count: int, *,
              warn_short: bool = True) -> pd.DataFrame:
+        tf, count, warn_short = self._bars_args(
+            tf, count, warn_short)
         return _frame_from_wire(self._call(
             "feed.bars",
-            {"tf": tf, "count": int(count),
-             "warn_short": bool(warn_short)}))
+            {"tf": tf, "count": count,
+             "warn_short": warn_short}))
 
     def bars_range(self, tf: str, start, end) -> pd.DataFrame:
         return _frame_from_wire(self._call(
@@ -634,11 +826,19 @@ class IsolatedMT5Feed:
         returns, via the worker.  The runner loops this list and
         warms one TF at a time with progress."""
         result = self._call("feed.warm_tfs")
-        if not isinstance(result, (list, tuple)) or any(
-                not isinstance(tf, str) for tf in result):
+        items = None
+        if isinstance(result, list):
+            items = list(list.__iter__(result))
+        elif isinstance(result, tuple):
+            items = list(tuple.__iter__(result))
+        if items is None or len(items) > 64 or any(
+                not isinstance(tf, str)
+                or not re.fullmatch(r"[A-Z][A-Z0-9]{0,7}", tf)
+                for tf in items) \
+                or len(set(items)) != len(items):
             raise RuntimeError(
                 f"worker warm_tfs reply unreadable ({result!r})")
-        return tuple(result)
+        return tuple(items)
 
     def warm_one(self, tf: str) -> pd.DataFrame:
         """One TF's warmup bars (closed-only), via the worker — the
@@ -756,9 +956,8 @@ class IsolatedMT5Feed:
                 and 1 <= len(currency) <= 8
                 and all(33 <= ord(c) <= 126 for c in currency)):
             acct["currency"] = ""
-        login = _integral(acct.get("login"))
-        acct["login"] = login if login is not None \
-            and 0 < login < 2 ** 63 else 0
+        login = _ticket_int(acct.get("login"))
+        acct["login"] = login if login is not None else 0
         leverage = _num(acct.get("leverage"))
         acct["leverage"] = leverage if leverage is not None \
             and 0 < leverage <= 1_000_000 else 0
@@ -772,76 +971,77 @@ class IsolatedMT5Feed:
     def open_positions(self, symbol: str | None = None) -> list[dict]:
         result = self._call("feed.open_positions",
                             {"symbol": symbol})
-        if not isinstance(result, list) or any(
-                not isinstance(d, dict) for d in result):
-            raise RuntimeError(
+        if not isinstance(result, list):
+            raise RuntimeError(  # noqa: TRY004 - book-unknown contract
                 f"worker open_positions reply unreadable "
                 f"({result!r}) — book unknown, never empty")
-        return result
+        # Row facts validated (exec7a): a single junk row
+        # ({"ticket": "x", "volume": -5}) was served verbatim
+        # as the book; round6 only caught non-dict rows.
+        out = []
+        seen = set()
+        for raw in list(list.__iter__(result)):
+            d = _plain_dict(raw)
+            if d is None:
+                raise RuntimeError(
+                    "worker open_positions row unreadable — "
+                    "book unknown, never empty")
+            ticket = _ticket_int(d.get("ticket"))
+            psymbol = _wire_symbol(d.get("symbol"))
+            direction = d.get("direction")
+            volume = _num(d.get("volume"))
+            entry = _wire_price(d.get("entry_price"))
+            sl = _wire_opt_price(d.get("sl"))
+            tp = _wire_opt_price(d.get("tp"))
+            magic = _integral(d.get("magic", 0))
+            comment = _stored_str(d.get("comment", ""))
+            if ticket is None or ticket in seen \
+                    or psymbol is None \
+                    or (symbol is not None and psymbol != symbol) \
+                    or type(direction) is not int \
+                    or direction not in (1, -1) \
+                    or volume is None or not 0 < volume <= 10_000 \
+                    or entry is None \
+                    or (d.get("sl") not in (None, 0) and sl is None) \
+                    or (d.get("tp") not in (None, 0) and tp is None) \
+                    or (tp is not None
+                        and (tp - entry) * direction <= 0) \
+                    or magic is None or not 0 <= magic < 2 ** 63 \
+                    or comment is None or len(comment) > 258 \
+                    or _respelled_keys(d, (
+                        "ticket", "symbol", "direction", "volume",
+                        "entry_price", "sl", "tp", "magic",
+                        "comment", "open_time")):
+                raise RuntimeError(
+                    f"worker open_positions row corrupt ({d!r}) "
+                    "— book unknown, never fabricated")
+            seen.add(ticket)
+            out.append({
+                "ticket": ticket, "symbol": psymbol,
+                "direction": direction, "volume": volume,
+                "entry_price": entry, "sl": sl, "tp": tp,
+                "magic": magic, "comment": comment,
+                "open_time": d.get("open_time")})
+        return out
 
 
 def _wire_order_request(request):
     """OrderRequest -> JSON-wire-safe OrderRequest, or a named
-    OrderResult refusal (order4 audit).  Decimal / numpy scalar
-    fields are real producer shapes the shared validator accepts
-    but json.dumps raised TypeError on — into the caller, before
-    any send.  They convert to plain float/int here; junk that
-    cannot convert (bytes, NaN Decimal, fractional magic) keeps
-    its shape for validate_order_request to refuse by name.
-    Total: a forged/raising request is a refusal, never a raise."""
-    def num(value):
-        if value is None or isinstance(value, (bool, str, bytes)):
-            return value
-        try:
-            return float(value)
-        except Exception:  # noqa: BLE001 — validator refuses it
-            return value
-
-    def integer(value):
-        converted = _integral(value)
-        return converted if converted is not None else value
-
+    OrderResult refusal.  Snapshot first (exec7a): stored
+    values judged and sent — a lying float volume claimed
+    5.0 over stored 0.01 (and vice versa) converted by
+    float() hook into the wire request nobody sized."""
+    snap = snapshot_order_request(request)
+    if isinstance(snap, OrderResult):
+        return snap
     try:
-        targets = getattr(request, "targets", [])
-        if type(targets).__name__ == "ndarray":
-            targets = list(targets)
-        if isinstance(targets, (list, tuple)):
-            targets = [num(t) for t in targets]
-        is_scalp = getattr(request, "is_scalp", False)
-        if type(is_scalp).__name__ == "bool_":
-            is_scalp = bool(is_scalp)
-        clean = OrderRequest(
-            symbol=getattr(request, "symbol", None),
-            direction=integer(getattr(request, "direction", None)),
-            volume=num(getattr(request, "volume", None)),
-            stop_loss=num(getattr(request, "stop_loss", None)),
-            entry_ref=num(getattr(request, "entry_ref", 0.0)),
-            take_profit=num(getattr(request, "take_profit", None)),
-            targets=targets,
-            atr=num(getattr(request, "atr", 0.0)),
-            risk_money=num(getattr(request, "risk_money", 0.0)),
-            alert_id=getattr(request, "alert_id", ""),
-            bar_index=integer(getattr(request, "bar_index", 0)),
-            magic=integer(getattr(request, "magic", 0)),
-            comment=getattr(request, "comment", ""),
-            order_kind=getattr(request, "order_kind", "market"),
-            order_price=num(getattr(request, "order_price", 0.0)),
-            is_scalp=is_scalp)
-    except Exception:  # noqa: BLE001 — unreadable request shape
-        return OrderResult(
-            False, message="order request unreadable — refused",
-            reason_code="order.invalid_request")
-    refusal = validate_order_request(clean)
-    if refusal is not None:
-        return refusal
-    try:
-        json.dumps(asdict(clean))
+        json.dumps(asdict(snap))
     except Exception:  # noqa: BLE001 — still not wire-safe
         return OrderResult(
             False,
             message="order request is not JSON-wire-safe — refused",
             reason_code="order.invalid_request")
-    return clean
+    return snap
 
 
 # --------------------------------------------------------------- executor
@@ -894,10 +1094,13 @@ class IsolatedMT5Executor:
         # fill price / zero or over-requested volume / a
         # failure retcode / another ticket's identity booked
         # as done.  Success must carry its facts.
+        plain = _plain_dict(result)
         try:
-            if not isinstance(result, dict):
-                raise TypeError("not a dict")
-            res = OrderResult(**result)
+            if plain is None or _respelled_keys(plain, (
+                    "ok", "ticket", "price", "volume", "message",
+                    "retcode", "reason_code", "bid", "ask")):
+                raise TypeError("not a plain result dict")
+            res = OrderResult(**plain)
         except Exception:  # noqa: BLE001
             return cls._unknown(
                 what, f"reply unreadable ({result!r})", ticket)
@@ -939,12 +1142,17 @@ class IsolatedMT5Executor:
     @staticmethod
     def _wire_rows(result, what: str) -> list:
         # None reply read as empty book: foreign risk invisible.
-        if not isinstance(result, list) or any(
-                not isinstance(d, dict) for d in result):
+        if not isinstance(result, list):
+            raise RuntimeError(  # noqa: TRY004 - book-unknown contract
+                f"worker {what} reply unreadable ({result!r}) — "
+                "book unknown, never empty")
+        rows = [_plain_dict(d)
+                for d in list(list.__iter__(result))]
+        if any(d is None for d in rows) or len(rows) > 100_000:
             raise RuntimeError(
                 f"worker {what} reply unreadable ({result!r}) — "
                 "book unknown, never empty")
-        return result
+        return rows
 
     def connect(self, *, path: str | None = None,
                 login: int | None = None, password: str | None = None,
@@ -1092,7 +1300,7 @@ class IsolatedMT5Executor:
         sl = _wire_opt_price(d.get("sl"))
         tp = _wire_opt_price(d.get("tp"))
         magic = _integral(d.get("magic", 0))
-        alert_id = d.get("alert_id", "")
+        alert_id = _stored_str(d.get("alert_id", ""))
         open_time = d.get("open_time")
         risk = _num(d.get("risk_money", 0.0))
         if ticket is None or not 0 < ticket < 2 ** 63 \
@@ -1104,13 +1312,23 @@ class IsolatedMT5Executor:
                 or entry is None \
                 or (d.get("sl") not in (None, 0) and sl is None) \
                 or (d.get("tp") not in (None, 0) and tp is None) \
-                or magic is None or magic < 0 \
+                or (tp is not None
+                    and (tp - entry) * direction <= 0) \
+                or magic is None or not 0 <= magic < 2 ** 63 \
                 or not isinstance(alert_id, str) \
                 or len(alert_id) > 255 \
+                or any(not (c.isascii() and (c.isalnum()
+                            or c in "_-:."))
+                       for c in alert_id) \
                 or (open_time is not None
                     and (type(open_time) is not int
-                         or open_time < 0)) \
-                or risk is None or not 0 <= risk <= 1e15:
+                         or not 0 <= open_time
+                         <= time.time() + 2 * 86400)) \
+                or risk is None or not 0 <= risk <= 1e15 \
+                or _respelled_keys(d, (
+                    "ticket", "symbol", "direction", "volume",
+                    "entry_price", "sl", "tp", "magic",
+                    "alert_id", "open_time", "risk_money")):
             raise RuntimeError(
                 f"worker positions row corrupt ({d!r}) — book "
                 "unknown, never fabricated")
@@ -1136,11 +1354,31 @@ class IsolatedMT5Executor:
         wire = _wire_order_request(request)
         if isinstance(wire, OrderResult):
             return wire
-        return self._send_call(
+        # Kind-vs-retcode identity (exec7a): a market DEAL
+        # answered PLACED (10008) and a pending answered DONE
+        # (10009) both booked ok on the wire — phantom fill /
+        # filled-unknown tracked as resting.
+        if wire.order_kind in ("limit", "stop"):
+            done = (10008,)
+            placed_price = wire.order_price or wire.entry_ref
+        else:
+            done = (10009, 10010)
+            placed_price = None
+        res = self._send_call(
             "executor.place_order", {"request": asdict(wire)},
             "place_order", need_fill=True,
             max_volume=float(wire.volume),
-            done_retcodes=(10008, 10009, 10010))
+            done_retcodes=done)
+        if res.ok and placed_price is not None and (
+                abs(res.price - placed_price)
+                > max(1e-6, placed_price * 1e-9)
+                or abs(res.volume - float(wire.volume)) > 1e-9):
+            return self._unknown(
+                "place_order",
+                f"placed facts mismatch ({res.price}/"
+                f"{res.volume} vs {placed_price}/"
+                f"{wire.volume})", res.ticket)
+        return res
 
     def pending_orders(self, symbol: str | None = None
                        ) -> list[PendingOrder]:
@@ -1159,7 +1397,7 @@ class IsolatedMT5Executor:
             sl = _wire_opt_price(d.get("sl"))
             tp = _wire_opt_price(d.get("tp"))
             magic = _integral(d.get("magic", 0))
-            alert_id = d.get("alert_id", "")
+            alert_id = _stored_str(d.get("alert_id", ""))
             if ticket is None or not 0 < ticket < 2 ** 63 \
                     or ticket in seen or osymbol is None \
                     or (symbol is not None and osymbol != symbol) \
@@ -1170,9 +1408,19 @@ class IsolatedMT5Executor:
                     or not 0 < volume <= 10_000 \
                     or (d.get("sl") not in (None, 0) and sl is None) \
                     or (d.get("tp") not in (None, 0) and tp is None) \
-                    or magic is None or magic < 0 \
-                    or not isinstance(alert_id, str) \
-                    or len(alert_id) > 255:
+                    or (sl is not None
+                        and (sl - price) * direction >= 0) \
+                    or (tp is not None
+                        and (tp - price) * direction <= 0) \
+                    or magic is None or not 0 <= magic < 2 ** 63 \
+                    or alert_id is None or len(alert_id) > 255 \
+                    or any(not (c.isascii() and (c.isalnum()
+                                or c in "_-:."))
+                           for c in alert_id) \
+                    or _respelled_keys(d, (
+                        "ticket", "symbol", "kind", "direction",
+                        "price", "volume", "sl", "tp", "magic",
+                        "alert_id")):
                 raise RuntimeError(
                     f"worker pending_orders row corrupt ({d!r}) "
                     "— book unknown, never fabricated")
@@ -1184,8 +1432,8 @@ class IsolatedMT5Executor:
         return out
 
     def cancel_pending(self, ticket: int) -> OrderResult:
-        ticket_i = _integral(ticket)
-        if ticket_i is None or ticket_i <= 0:
+        ticket_i = _ticket_int(ticket)
+        if ticket_i is None:
             return OrderResult(
                 False, message=f"cancel refused: ticket {ticket!r} "
                                f"is not a positive integer",
@@ -1197,14 +1445,17 @@ class IsolatedMT5Executor:
 
     def modify_sl(self, ticket: int, sl: float,
                   tp: float | None = None) -> OrderResult:
-        ticket_i = _integral(ticket)
-        if ticket_i is None or ticket_i <= 0:
+        ticket_i = _ticket_int(ticket)
+        if ticket_i is None:
             return OrderResult(
                 False, message=f"modify_sl refused: ticket "
                                f"{ticket!r} is not a positive integer",
                 reason_code="order.invalid_request")
-        if not _finite_positive(sl) or (
-                tp is not None and not _finite_positive(tp)):
+        sl_v = _num(sl)
+        tp_v = _num(tp) if tp is not None else None
+        if sl_v is None or not 1e-4 <= sl_v <= 1e7 or (
+                tp is not None
+                and (tp_v is None or not 1e-4 <= tp_v <= 1e7)):
             return OrderResult(
                 False, ticket=ticket_i,
                 message=f"modify_sl refused: sl {sl!r} / tp {tp!r} "
@@ -1212,8 +1463,7 @@ class IsolatedMT5Executor:
                 reason_code="order.invalid_stops")
         return self._send_call(
             "executor.modify_sl",
-            {"ticket": ticket_i, "sl": float(sl),
-             "tp": float(tp) if tp is not None else None},
+            {"ticket": ticket_i, "sl": sl_v, "tp": tp_v},
             "modify_sl", ticket=ticket_i,
             done_retcodes=(10009,))
 
@@ -1222,7 +1472,10 @@ class IsolatedMT5Executor:
                             {"symbol": symbol})
         # Junk constraints (exec6a) rode into stop-distance
         # arithmetic; corrupt is None (spread-margin fallback).
-        if not isinstance(result, dict):
+        result = _plain_dict(result)
+        if result is None or _respelled_keys(result, (
+                "stops_level_points", "freeze_level_points",
+                "point")):
             return None
         stops = _integral(result.get("stops_level_points"))
         freeze = _integral(result.get("freeze_level_points"))
@@ -1236,13 +1489,15 @@ class IsolatedMT5Executor:
 
     def close_position(self, ticket: int,
                        volume: float | None = None) -> OrderResult:
-        ticket_i = _integral(ticket)
-        if ticket_i is None or ticket_i <= 0:
+        ticket_i = _ticket_int(ticket)
+        if ticket_i is None:
             return OrderResult(
                 False, message=f"close refused: ticket {ticket!r} "
                                f"is not a positive integer",
                 reason_code="order.invalid_request")
-        if volume is not None and not _finite_positive(volume):
+        volume_v = _num(volume) if volume is not None else None
+        if volume is not None and (volume_v is None
+                                   or not 0 < volume_v <= 10_000):
             return OrderResult(
                 False, ticket=ticket_i,
                 message=f"close volume {volume!r} is not a finite "
@@ -1250,10 +1505,9 @@ class IsolatedMT5Executor:
                 reason_code="order.invalid_close_volume")
         return self._send_call(
             "executor.close_position",
-            {"ticket": ticket_i,
-             "volume": float(volume) if volume is not None else None},
+            {"ticket": ticket_i, "volume": volume_v},
             "close_position", ticket=ticket_i, need_fill=True,
-            max_volume=float(volume) if volume is not None else None,
+            max_volume=volume_v,
             done_retcodes=(10009, 10010))
 
     def close_all(self, symbol: str | None = None
@@ -1268,19 +1522,29 @@ class IsolatedMT5Executor:
             return [self._unknown(
                 "close_all",
                 f"call raised {type(exc).__name__}: {exc}")]
-        return [self._wire_result(
+        out = [self._wire_result(
                     d, "close_all", need_fill=True,
                     done_retcodes=(10009, 10010))
                 for d in rows]
+        tickets = [r.ticket for r in out if r.ok]
+        if len(set(tickets)) != len(tickets):
+            # Duplicate success rows (exec7a) double-booked
+            # one close as two.
+            return [self._unknown(
+                "close_all", "duplicate success tickets")
+                for _ in out]
+        return out
 
     def closing_deal(self, ticket: int) -> dict | None:
-        ticket_i = _integral(ticket)
-        if ticket_i is None or ticket_i <= 0:
+        ticket_i = _ticket_int(ticket)
+        if ticket_i is None:
             return None
         result = self._call("executor.closing_deal",
                             {"ticket": ticket_i})
         # Junk exit facts (exec6a) priced the journal exit.
-        if not isinstance(result, dict):
+        result = _plain_dict(result)
+        if result is None or _respelled_keys(
+                result, ("price", "profit", "reason", "time")):
             return None
         price = _wire_price(result.get("price"))
         profit = _num(result.get("profit"))
@@ -1290,7 +1554,8 @@ class IsolatedMT5Executor:
                 or reason not in ("client", "mobile", "web",
                                   "expert", "sl", "tp", "rollover",
                                   "vmargin", "split", "other") \
-                or type(when) is not int or when < 0:
+                or type(when) is not int or when < 0 \
+                or when > time.time() + 2 * 86400:
             return None
         return {"price": price, "profit": profit,
                 "reason": reason, "time": when}

@@ -25,26 +25,44 @@ from __future__ import annotations
 import math
 import numbers
 from dataclasses import dataclass, field
+from fractions import Fraction
 
 from ..backtest.harness import ExitConfig
 from .executor import OrderRequest
 
 
 def _fin(value) -> float | None:
-    """Finite float or None — bool/str/bytes/None/NaN/inf are
-    absent, never coerced into geometry (mirror of
-    executor._finite_positive: a numeric string is a corrupt
-    shape, not a producer price — _fin("95") used to return 95.0
-    despite this docstring, exec3 audit).  Exec6c: only a real
-    number counts — Decimal and a hostile ``__float__`` object
-    coerced here while the friction gate refused both; the
-    hostile hook is never invoked."""
+    """Finite float or None, judged on the STORED value (exec7c).
+
+    Bool/str/bytes/None/NaN/inf are absent, never coerced into
+    geometry.  A float/int subclass with a lying ``__float__``
+    claimed a tame volume/price/ATR while storing another —
+    float(value) read the claim and every downstream book
+    (margin, partial, equity) judged fiction.  Base-class
+    conversion reads the stored double/int; a custom
+    ``numbers.Real`` registration has no stored value and is
+    refused, as are Decimal and hostile ``__float__`` objects
+    (the hook is never invoked)."""
     if isinstance(value, bool) \
             or not isinstance(value, numbers.Real):
         return None
     try:
-        out = float(value)
-    except (TypeError, ValueError, OverflowError):
+        if isinstance(value, float):
+            out = float.__float__(value)
+        elif isinstance(value, int):
+            out = float(int.__int__(value))
+        elif isinstance(value, Fraction):
+            out = Fraction.__float__(value)
+        else:
+            out = None
+            for base in type(value).__mro__[1:]:
+                if base.__module__ == "numpy" \
+                        and base.__name__ == "generic":
+                    out = base.__dict__["__float__"](value)
+                    break
+            if out is None:
+                return None
+    except Exception:  # noqa: BLE001 - hostile conversion
         return None
     return out if math.isfinite(out) else None
 
@@ -55,16 +73,19 @@ def _pos_fin(value) -> float | None:
 
 
 def _integral(value) -> int | None:
-    """Exact int or None — bool/str/NaN/inf/non-integral floats
-    are not integers here (int() coercion turned True into
-    ticket 1 and raised outright on NaN/inf)."""
+    """Exact int or None, judged on the STORED value (exec7c:
+    an int subclass storing 2 while claiming 1 via
+    ``__float__``/``__index__`` read as direction +1 and rode
+    into arithmetic as 2).  Bool/str/NaN/inf/non-integral
+    floats are not integers here."""
     if isinstance(value, bool):
         return None
-    if type(value) is int:
-        return value
-    if isinstance(value, numbers.Integral) \
-            and not isinstance(value, int):
-        return int(value)  # numpy integer: normalize, never alias
+    if isinstance(value, int):
+        return int.__int__(value)
+    if isinstance(value, numbers.Integral):
+        # numpy integer: normalize through its stored value.
+        out = _fin(value)
+        return int(out) if out is not None else None
     out = _fin(value)
     if out is None or out != int(out):
         return None
@@ -96,9 +117,14 @@ def _cfg_num(obj, name: str, default: float,
 def _clean_targets(raw) -> tuple[float, ...]:
     if not isinstance(raw, (list, tuple)):
         return ()
+    # Exec7c: stored elements only — a list subclass whose
+    # __iter__ yields one clean target then raises crashed the
+    # open path mid-book; the stored book is the truth.
+    items = list(list.__iter__(raw)) if isinstance(raw, list) \
+        else list(tuple.__iter__(raw))
     # Exec6c: price envelope too — a 1e12 target rode into the
     # close classifier / profit-lock progress as a real pool.
-    return tuple(t for t in (_pos_fin(x) for x in raw)
+    return tuple(t for t in (_pos_fin(x) for x in items[:64])
                  if t is not None and 1e-4 <= t <= 1e7)
 
 
@@ -287,6 +313,8 @@ class ExitStepper:
         frac = _fin(getattr(ex, "partial_frac", None))
         if frac is not None and frac > 0:
             min_r = _cfg_num(ex, "partial_min_r", 1.0, lo=0.0)
+            if min_r > 10.0:
+                min_r = 1.0  # mutated magnitude disables no bank
             ahead = sorted(
                 (p for p in targets
                  if (p - fill) * d >= min_r * risk),
@@ -343,10 +371,13 @@ class ExitStepper:
         orig = min(orig, 100.0)
         if not isinstance(bar, dict):
             return []
-        o = _pos_fin(bar.get("open"))
-        h = _pos_fin(bar.get("high"))
-        l = _pos_fin(bar.get("low"))
-        c = _pos_fin(bar.get("close"))
+        # Stored bar fields (exec7c): a dict subclass whose
+        # get() flips between the validity read and the stop
+        # read judged one bar and dispatched on another.
+        o = _pos_fin(dict.get(bar, "open"))
+        h = _pos_fin(dict.get(bar, "high"))
+        l = _pos_fin(dict.get(bar, "low"))
+        c = _pos_fin(dict.get(bar, "close"))
         bar_ok = None not in (o, h, l, c) and h >= l \
             and max(o, h, l, c) <= 1e7 \
             and min(o, h, l, c) >= 1e-4 and l <= o <= h \
@@ -404,6 +435,14 @@ class ExitStepper:
         pos.entry_price, pos.risk_price = entry, risk
         pos.invalidation, pos.stop0 = invalidation, stop0
 
+        # Exec7c risk coherence: a stored risk_price far below
+        # the true stop distance (0.02 against a 5.0 stop)
+        # minted best_r=50 and a trail glued to price off a
+        # 0.5% move.  R is denominated on the stop that
+        # exists; an incoherent denominator turns R-rules off
+        # (protective stop / time stop below still govern).
+        _stop_dist = abs(entry - stop0)
+        risk_coherent = risk >= _stop_dist * (1.0 - 1e-6)
         adverse = l if d == 1 else h
         if bar_ok and ((d == 1 and l < invalidation)
                        or (d == -1 and h > invalidation)):
@@ -413,13 +452,20 @@ class ExitStepper:
         #    set from bars BEFORE this one.  Reads the adverse
         #    extreme alone (exec6c): a corrupt favourable leg
         #    never vetoes protection.
-        stop = pos.active_stop
+        # Captured stop (exec7c): pos.active_stop re-reads
+        # flipping subclass fields after validation.
+        stop = stop0
+        _is_trail = False
+        if _trail is not None and ((d == 1 and _trail > stop)
+                                   or (d == -1 and _trail < stop)):
+            stop = _trail
+            _is_trail = True
         if adverse is not None and 1e-4 <= adverse <= 1e7 \
                 and stop > 0 and ((d == 1 and adverse <= stop)
                                   or (d == -1 and adverse >= stop)):
             pos.closed = True
             return [ExitEvent(
-                "close", "trail" if pos.stop_is_trail else "stop",
+                "close", "trail" if _is_trail else "stop",
                 volume, stop, pos.wicked_inv)]
         if not bar_ok:
             return []
@@ -428,7 +474,7 @@ class ExitStepper:
         # to price off a 0.1% move.  R-rules (partial/trail)
         # stay off; the stop above and the time stop below —
         # the protective legs — still govern.
-        risk_ok = entry * 1e-5 < risk <= entry * 0.5
+        risk_ok = risk_coherent and entry * 1e-5 < risk <= entry * 0.5
 
         events: list[ExitEvent] = []
         remaining = volume
@@ -468,9 +514,12 @@ class ExitStepper:
         if excursion is not None:
             pos.best_r = min(max(pos.best_r, excursion), 1e6)
         _trig = _fin(getattr(ex, "trail_trigger_r", None))
-        trigger = _trig if _trig is not None and _trig > 0 else 1.5
+        trigger = _trig if _trig is not None \
+            and 0 < _trig <= 10.0 else 1.5
         if risk_ok and pos.best_r >= trigger:
             dist = _cfg_num(ex, "trail_dist_r", 1.0, lo=0.0)
+            if dist > 10.0:
+                dist = 1.0
             lvl = _pos_fin(entry + d * (pos.best_r - dist) * risk)
             if lvl is not None and (pos.trail_level is None
                                     or (d == 1 and lvl > pos.trail_level)
@@ -500,6 +549,8 @@ class ExitStepper:
     def apply(pos: TrackedPosition, event: ExitEvent) -> None:
         """Reduce the tracked volume after an event was executed."""
         kind = getattr(event, "kind", None)
+        if isinstance(kind, str):
+            kind = str.__str__(kind)
         if not isinstance(kind, str):
             # Exec6c: a lying-__eq__ kind object equalled both
             # "partial" and "close" and drained the book.
@@ -558,7 +609,10 @@ class ExitStepper:
             # the book; the stepper's reasons are a closed set.
             # (Junk volume still closes — protective bookkeeping
             # pinned by exec3 — the reason names the mechanism.)
-            if getattr(event, "reason", None) not in (
+            _reason = getattr(event, "reason", None)
+            if isinstance(_reason, str):
+                _reason = str.__str__(_reason)
+            if _reason not in (
                     "stop", "trail", "timeout", "partial", "manual"):
                 return
             pos.volume = 0.0

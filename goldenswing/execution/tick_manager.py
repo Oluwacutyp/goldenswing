@@ -54,6 +54,7 @@ import functools
 import math
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from decimal import ROUND_FLOOR, Decimal
 
@@ -77,14 +78,45 @@ def _ticket(value) -> int | None:
     return out if out is not None and out > 0 else None
 
 
+_CONFUSABLES = {
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u03bf": "o", "\u03b1": "a", "\u043d": "h",
+    "\u043a": "k", "\u043c": "m", "\u0442": "t",
+    "\u0432": "b", "\u0454": "e", "\u0455": "s",
+}
+
+
+def _canon(value, *, separators: bool = True) -> str:
+    """One canonical identity spelling (exec7c): NFKD,
+    format/combining chars stripped, homoglyphs folded,
+    casefolded; separators removed unless kept.  Stored
+    text only — a str subclass whose strip()/lower() lies
+    cannot mint a new identity."""
+    if not isinstance(value, str):
+        return ""
+    decomposed = unicodedata.normalize(
+        "NFKD", str.__str__(value))
+    kept = []
+    for c in decomposed:
+        if unicodedata.category(c) in ("Cf", "Mn", "Me"):
+            continue
+        c = _CONFUSABLES.get(c, c)
+        if c.isspace() or (separators and c in "_-"):
+            continue
+        kept.append(c)
+    return "".join(kept).casefold()
+
+
 def _flag(value, default: bool = True) -> bool:
     if isinstance(value, bool):
         return value
-    # Exec6c: "false" spelled as a string re-enabled a
-    # disabled profit-lock/panic/chandelier (junk read as the
-    # True default).  False words mean themselves.
+    # Exec6c/7c: "false" respelled (homoglyph / word-joiner
+    # / fullwidth) re-enabled a disabled profit-lock/panic/
+    # chandelier.  False words mean themselves, any spelling.
     if isinstance(value, str):
-        word = value.strip().lower()
+        word = _canon(value)
         if word in ("0", "false", "no", "off"):
             return False
         if word in ("1", "true", "yes", "on"):
@@ -93,13 +125,11 @@ def _flag(value, default: bool = True) -> bool:
 
 
 def _pb(value) -> str:
-    """Playbook identity normalized (exec6c): whitespace /
-    zero-width / case respellings bypassed the earned-lock,
-    progress-exclusion and fixed-bracket lists."""
-    if not isinstance(value, str):
-        return ""
-    return "".join(c for c in value.strip().lower()
-                   if c not in "\u200b\u200c\u200d\ufeff")
+    """Playbook identity normalized (exec6c/7c): whitespace /
+    zero-width / case / homoglyph / fullwidth / separator
+    respellings bypassed the earned-lock, progress-exclusion
+    and fixed-bracket lists."""
+    return _canon(value)
 
 
 def _is_true(value) -> bool:
@@ -111,25 +141,22 @@ def _is_true(value) -> bool:
 
 
 def layer_identity(value) -> str:
-    """Canonical layer/trigger/funding identity (order6c).
+    """Canonical layer/trigger/funding identity (order6c/7c).
 
-    Respellings of one identity — surrounding/internal
-    whitespace, zero-width characters, case, an integral float
-    bar index ("100.0" for 100) — re-armed a consumed trigger,
-    re-funded a funding event and double-booked a layer fill
-    under a fresh-looking alert id.  Stored text only: a str
-    subclass whose strip()/lower() lies cannot mint a new
-    identity.  Non-str reads as no identity."""
+    Respellings of one identity — whitespace, zero-width /
+    word-joiner characters, case, homoglyphs, fullwidth, an
+    integral float bar index ("100.0" for 100) — re-armed a
+    consumed trigger and double-booked a layer fill.  The
+    hyphen structure is kept (it separates id parts); every
+    other respelling folds.  Non-str reads as no identity."""
     if not isinstance(value, str):
         return ""
-    text = "".join(
-        c for c in str.__str__(value)
-        if c not in "\u200b\u200c\u200d\ufeff"
-        and not c.isspace()).lower()
+    text = _canon(value, separators=False).replace("_", "-")
     parts = text.split("-")
     return "-".join(
         part[:-2] if part.endswith(".0")
-        and part[:-2].isdigit() else part
+        and part[:-2].isdigit()
+        and all(c in "0123456789" for c in part[:-2]) else part
         for part in parts)
 
 
@@ -186,7 +213,11 @@ def _playbooks(value) -> tuple:
     if isinstance(value, str):
         return (_pb(value),)
     if isinstance(value, (list, tuple)):
-        return tuple(_pb(x) for x in value if isinstance(x, str))
+        items = list(list.__iter__(value)) \
+            if isinstance(value, list) \
+            else list(tuple.__iter__(value))
+        return tuple(_pb(x) for x in items[:64]
+                     if isinstance(x, str))
     return ()
 
 
@@ -194,19 +225,41 @@ def _clean_tiers(raw) -> tuple:
     """(trigger_R, fraction) tiers, degenerate entries absent:
     trigger finite >= 0, fraction in (0, 1], ascending trigger."""
     tiers = []
+    # Exec7c: a container raising mid-iteration crashed the
+    # tick; an unreadable schedule is no schedule (protective
+    # stop still governs), never a partial one.
     try:
-        items = list(raw or ())
-    except TypeError:
+        if isinstance(raw, (list, tuple)):
+            items = list(list.__iter__(raw)) \
+                if isinstance(raw, list) \
+                else list(tuple.__iter__(raw))
+        elif raw is None:
+            items = []
+        else:
+            items = []
+            for item in raw:
+                items.append(item)
+                if len(items) > 32:
+                    return ()
+    except Exception:  # noqa: BLE001 - hostile container
         return ()
-    for item in items:
+    for item in items[:32]:
         try:
-            trig_raw, frac_raw = item
-        except (TypeError, ValueError):
+            if isinstance(item, (list, tuple)):
+                pair = list(list.__iter__(item)) \
+                    if isinstance(item, list) \
+                    else list(tuple.__iter__(item))
+                trig_raw, frac_raw = pair
+            else:
+                trig_raw, frac_raw = item
+        except Exception:  # noqa: BLE001,S112 - hostile pair
             continue
         trig, frac = _fin(trig_raw), _fin(frac_raw)
-        # Size5c: a 0R tier banks at entry before any excursion.
-        if trig is None or trig <= 0 or frac is None \
-                or not 0 < frac <= 1:
+        # Size5c/7c: a 0R/epsilon tier banks at entry before
+        # any excursion; a 1e308 trigger is a disabled tier
+        # wearing a schedule; denormal fractions bank dust.
+        if trig is None or not 0.1 <= trig <= 10.0 \
+                or frac is None or not 0.001 <= frac <= 1:
             continue
         tiers.append((trig, frac))
     # Exec6c: fractions are of ORIG volume — a ladder summing
@@ -435,15 +488,15 @@ class TickConfig:
         num("profit_lock_zone_buffer_r", 0.05, lo=0.0, hi=1.0)
         num("profit_lock_backstop_r", 2.0, lo=0.0, hi=10.0,
             lo_exclusive=True)
-        num("chandelier_atr_mult", 3.0, lo=0.0)
-        num("chandelier_activation_r", 1.5, lo=0.0)
-        num("panic_mult", 3.0)
+        num("chandelier_atr_mult", 3.0, lo=0.0, hi=100.0)
+        num("chandelier_activation_r", 1.5, lo=0.0, hi=10.0)
+        num("panic_mult", 3.0, hi=100.0)
         if self.panic_mult <= 0:
             object.__setattr__(self, "panic_mult", 3.0)
-        num("panic_severity", 1.5)
+        num("panic_severity", 1.5, hi=100.0)
         if self.panic_severity <= 0:
             object.__setattr__(self, "panic_severity", 1.5)
-        num("scalp_cap_minutes", 15.0)
+        num("scalp_cap_minutes", 15.0, hi=10080.0)
         if self.scalp_cap_minutes <= 0:
             object.__setattr__(self, "scalp_cap_minutes", 15.0)
         for name in ("profit_lock_enabled", "chandelier_enabled",
@@ -451,8 +504,11 @@ class TickConfig:
             v = getattr(self, name)
             object.__setattr__(self, name,
                                v if isinstance(v, bool) else True)
-        if self.breakeven_mode not in ("touch", "earned"):
-            object.__setattr__(self, "breakeven_mode", "touch")
+        _mode = _canon(self.breakeven_mode) \
+            if isinstance(self.breakeven_mode, str) else ""
+        object.__setattr__(
+            self, "breakeven_mode",
+            _mode if _mode in ("touch", "earned") else "touch")
         object.__setattr__(self, "partial_tiers",
                            _clean_tiers(self.partial_tiers))
         for name in ("profit_lock_progress_excluded_playbooks",
@@ -461,16 +517,25 @@ class TickConfig:
             v = getattr(self, name)
             if isinstance(v, str):
                 v = (v,)
-            try:
-                v = tuple(x for x in v if isinstance(x, str))
-            except TypeError:
+            if isinstance(v, (list, tuple)):
+                _items = list(list.__iter__(v)) \
+                    if isinstance(v, list) \
+                    else list(tuple.__iter__(v))
+                v = tuple(str.__str__(x) for x in _items[:64]
+                          if isinstance(x, str))
+            else:
                 v = ()
             object.__setattr__(self, name, v)
         tem = self.time_exit_bars
         if isinstance(tem, dict):
-            tem = {k: v for k, v in tem.items()
+            # Canonical regime keys, capped horizons (exec7c:
+            # a respelled "choppy" key / 1e9-bar value disabled
+            # the regime time exit).
+            tem = {_canon(k): min(int.__int__(v), 10000)
+                   for k, v in list(dict.items(tem))
                    if isinstance(k, str) and isinstance(v, int)
-                   and not isinstance(v, bool) and v >= 1}
+                   and not isinstance(v, bool)
+                   and int.__int__(v) >= 1}
             object.__setattr__(self, "time_exit_bars", tem or None)
         elif tem is not None:
             object.__setattr__(self, "time_exit_bars", None)
@@ -483,7 +548,9 @@ class TickConfig:
         read from the LIVE config, never copied constants that
         could drift apart.  Read-only view; changes nothing."""
         return {
-            "breakeven_mode": self.breakeven_mode,
+            "breakeven_mode": _canon(self.breakeven_mode)
+            if _canon(self.breakeven_mode) in ("touch", "earned")
+            else "touch",
             "breakeven_trigger_r": self.breakeven_trigger_r,
             "breakeven_backstop_r": self.breakeven_backstop_r,
             "partial_tiers": [list(t) for t in self.partial_tiers],
@@ -756,6 +823,18 @@ def _locked(fn):
     return wrapper
 
 
+def _plan_get(plan, canon_key: str, default=None):
+    """Narrative-plan field by canonical key (exec7c): a
+    respelled key in a mutated plan read as absent and the
+    defaults governed; stored items only."""
+    if not isinstance(plan, dict):
+        return default
+    for k, v in list(dict.items(plan)):
+        if isinstance(k, str) and _canon(k) == canon_key:
+            return v
+    return default
+
+
 class TickManager:
     """Per-tick exit management for live MT5 positions."""
 
@@ -884,6 +963,29 @@ class TickManager:
                 "reason": "duplicate open refused: ticket already "
                           "tracked, live management kept"}
             return self._states[tkt].pos
+        # Snapshot (exec7c): flipping request getters judged
+        # one shape in the stepper and booked another here.
+        try:
+            _targets = getattr(request, "targets", None)
+            request = OrderRequest(
+                symbol=getattr(request, "symbol", None),
+                direction=getattr(request, "direction", None),
+                volume=getattr(request, "volume", None),
+                stop_loss=getattr(request, "stop_loss", None),
+                entry_ref=_fin(getattr(request, "entry_ref", 0.0))
+                or 0.0,
+                targets=list(list.__iter__(_targets))
+                if isinstance(_targets, list)
+                else list(tuple.__iter__(_targets))
+                if isinstance(_targets, tuple) else [],
+                atr=getattr(request, "atr", 0.0),
+                alert_id=getattr(request, "alert_id", ""),
+                bar_index=getattr(request, "bar_index", 0),
+                is_scalp=getattr(request, "is_scalp", False)
+                is True)
+            _req_playbook = getattr(request, "playbook", "")
+        except Exception:  # noqa: BLE001 - unreadable request
+            _req_playbook = ""
         pos = self._stepper.open(ticket=ticket, request=request,
                                  fill_price=fill_price,
                                  entry_bar=entry_bar)
@@ -949,15 +1051,22 @@ class TickManager:
         pos.management_policy_id = management_policy_id \
             if isinstance(management_policy_id, str) else ""
         zone = None
-        if isinstance(entry_zone, (list, tuple)) and len(entry_zone) >= 2:
-            _zlo, _zhi = _price(entry_zone[0]), _price(entry_zone[1])
+        if isinstance(entry_zone, (list, tuple)):
+            _zone_items = list(list.__iter__(entry_zone)) \
+                if isinstance(entry_zone, list) \
+                else list(tuple.__iter__(entry_zone))
+        else:
+            _zone_items = []
+        if len(_zone_items) >= 2:
+            _zlo, _zhi = _price(_zone_items[0]), _price(_zone_items[1])
             if _zlo is not None and _zhi is not None and _zhi > _zlo:
                 zone = (_zlo, _zhi)
         alert_id = getattr(request, "alert_id", "")
-        req_playbook = getattr(request, "playbook", "")
+        req_playbook = _req_playbook
         _st = _TickState(
             pos=pos, broker_sl=broker,
-            playbook=playbook if isinstance(playbook, str) else "",
+            playbook=str.__str__(playbook)
+            if isinstance(playbook, str) else "",
             entry_zone=zone,
             ladder_tiers=(_clean_tiers(ladder_tiers)
                           or (((1e18, 0.0),) if ladder_tiers else ())),
@@ -1004,7 +1113,39 @@ class TickManager:
             return False
         if not isinstance(plan, dict):
             return False
-        st.narrative_plan = dict(plan)
+        # Deep copy + canonical keys (exec7c): the shallow
+        # copy aliased nested plan dicts — caller mutation
+        # after attach rewrote breakeven/tiers mid-trade; a
+        # respelled duplicate key shadowed the real one.
+        def _deep(value, depth=0):
+            if depth > 6:
+                return None
+            if isinstance(value, dict):
+                out = {}
+                for k, v in list(dict.items(value))[:128]:
+                    if not isinstance(k, str):
+                        continue
+                    canon = _canon(k)
+                    if any(_canon(existing) == canon
+                           for existing in out):
+                        return None  # ambiguous duplicate
+                    out[str.__str__(k)] = _deep(v, depth + 1)
+                return out
+            if isinstance(value, (list, tuple)):
+                items = list(list.__iter__(value)) \
+                    if isinstance(value, list) \
+                    else list(tuple.__iter__(value))
+                return [_deep(v, depth + 1) for v in items[:128]]
+            if isinstance(value, str):
+                return str.__str__(value)
+            num = _fin(value)
+            return num if num is not None else value \
+                if value is None or isinstance(value, bool) else None
+
+        copied = _deep(plan)
+        if copied is None:
+            return False
+        st.narrative_plan = copied
         st.narrative_atr = _price(atr) or 0.0
         # FVG shape is validated at attach (geo4b): a junk dict
         # stored as-is read as "an FVG exists" at check time
@@ -1016,11 +1157,12 @@ class TickManager:
         if fvg is None:
             fvg_rec = None
         elif isinstance(fvg, dict) \
-                and _price(fvg.get("top")) is not None \
-                and _price(fvg.get("bottom")) is not None \
-                and _price(fvg.get("top")) > _price(fvg.get("bottom")):
-            fvg_rec = {"top": _price(fvg.get("top")),
-                       "bottom": _price(fvg.get("bottom"))}
+                and _price(dict.get(fvg, "top")) is not None \
+                and _price(dict.get(fvg, "bottom")) is not None \
+                and _price(dict.get(fvg, "top")) \
+                > _price(dict.get(fvg, "bottom")):
+            fvg_rec = {"top": _price(dict.get(fvg, "top")),
+                       "bottom": _price(dict.get(fvg, "bottom"))}
         else:
             fvg_rec = {"invalid": True}
         st.narrative_context = {
@@ -1033,8 +1175,22 @@ class TickManager:
         """The narrative management plan attached to a position
         (copy), or None when the position runs on TickConfig."""
         st = self._state(ticket)
-        return dict(st.narrative_plan) \
-            if st is not None and st.narrative_plan is not None else None
+        if st is None or not isinstance(st.narrative_plan, dict):
+            return None
+        # Deep copy out (exec7c aliasing, mirror of attach).
+        def _deep_out(value, depth=0):
+            if depth > 6:
+                return None
+            if isinstance(value, dict):
+                return {k: _deep_out(v, depth + 1)
+                        for k, v in list(dict.items(value))[:128]
+                        if isinstance(k, str)}
+            if isinstance(value, list):
+                return [_deep_out(v, depth + 1)
+                        for v in list(list.__iter__(value))[:128]]
+            return value
+
+        return _deep_out(st.narrative_plan)
 
     @_locked
     def ladder_tiers(self, ticket: int) -> tuple:
@@ -1181,12 +1337,13 @@ class TickManager:
         if st is None or _is_true(st.pos.closed) or None in (vol, px, ent, stp):
             return False
         orig = _pos_fin(st.pos.orig_volume)
+        _legs = list(list.__iter__(st.pos.banked_legs)) \
+            if isinstance(st.pos.banked_legs, list) else []
         banked_vol = sum(
-            v for v in (_pos_fin(leg.get("volume"))
-                        for leg in st.pos.banked_legs
+            v for v in (_pos_fin(dict.get(leg, "volume"))
+                        for leg in _legs
                         if isinstance(leg, dict))
-            if v is not None) if isinstance(
-                st.pos.banked_legs, list) else 0.0
+            if v is not None)
         if orig is not None and banked_vol + vol > orig + 1e-12:
             # Size5c: banked legs can never exceed the position
             # that existed (a 99-lot leg on 0.10 lots booked).
@@ -1194,6 +1351,12 @@ class TickManager:
         pnl = _fin(pnl_money)  # inf/NaN money = unknown, never summed
         if pnl is not None and abs(pnl) > 1e15:
             pnl = None      # magnitude-corrupt money is unknown
+        # Exec7c geometry cap: $1e12 banked on a 0.01-lot leg
+        # that moved $1.  Money beyond a 50%-of-entry move on
+        # the leg (100 oz/lot, generous) is unknown, never
+        # summed into the close total.
+        if pnl is not None and abs(pnl) > vol * 100.0 * ent * 0.5:
+            pnl = None
         if not isinstance(st.pos.banked_legs, list):
             st.pos.banked_legs = []
         if not isinstance(st.events, list):
@@ -1272,8 +1435,10 @@ class TickManager:
         per TP with a price and a positive fraction.  TP3 None
         (opposing GREEN, exit all at TP2) is skipped — the TP2
         fraction already includes the runner there."""
+        if not isinstance(plan, dict):
+            return ()
         return _clean_tiers(
-            (plan.get(f"{key}_r"), plan.get(f"{key}_pct"))
+            (_plan_get(plan, f"{key}r"), _plan_get(plan, f"{key}pct"))
             for key in ("tp1", "tp2", "tp3"))
 
     @_locked
@@ -1363,8 +1528,12 @@ class TickManager:
         if tp is not None and direction * (tp - entry_price) \
                 > entry_price * _EPS_REL:
             targets = (tp,)
-        alert_id = alert_id if isinstance(alert_id, str) else ""
-        playbook = playbook if isinstance(playbook, str) else ""
+        alert_id = str.__str__(alert_id) \
+            if isinstance(alert_id, str) else ""
+        playbook = str.__str__(playbook) \
+            if isinstance(playbook, str) else ""
+        direction = _direction(direction)
+        symbol = str.__str__(symbol)
         # Epsilon stop distance (geo4b): the broker stop still
         # safety-nets, but it is no R denominator — risk 0
         # keeps R-rules off instead of inflating them ~1e8x.
@@ -1561,21 +1730,42 @@ class TickManager:
             return False
         if not isinstance(st.sl_failures, dict):
             st.sl_failures = {}
-        key = (reason if isinstance(reason, str) else "", lvl)
-        count = _integral(st.sl_failures.get(key))
+        self._recanon_sl_failures(st)
+        # Canonical reason (exec7c): a respelled reason opened
+        # a fresh failure window — unbounded invalid-stops spam.
+        key = (_canon(reason), lvl)
+        count = _integral(dict.get(st.sl_failures, key))
         st.sl_failures[key] = (count if count is not None
                                and count >= 0 else 0) + 1
         return st.sl_failures[key] >= SL_MAX_FAILURES_PER_WINDOW
+
+    @staticmethod
+    def _recanon_sl_failures(st) -> None:
+        if not isinstance(st.sl_failures, dict):
+            st.sl_failures = {}
+            return
+        clean = {}
+        for key, v in list(dict.items(st.sl_failures)):
+            if not (isinstance(key, tuple) and len(key) == 2):
+                continue
+            lvl = _pos_fin(key[1])
+            if lvl is None:
+                continue
+            canon = (_canon(key[0]), lvl)
+            count = _integral(v)
+            val = count if count is not None and count >= 0 else 0
+            clean[canon] = max(clean.get(canon, 0), val)
+        st.sl_failures = clean
 
     def _sl_blocked(self, ticket: int, reason: str,
                     level: float) -> bool:
         st = self._state(ticket)
         lvl = _pos_fin(level)
-        if st is None or lvl is None \
-                or not isinstance(st.sl_failures, dict):
+        if st is None or lvl is None:
             return False
-        count = _integral(st.sl_failures.get(
-            (reason if isinstance(reason, str) else "", lvl)))
+        self._recanon_sl_failures(st)
+        count = _integral(dict.get(
+            st.sl_failures, (_canon(reason), lvl)))
         return count is not None and count >= SL_MAX_FAILURES_PER_WINDOW
 
     @_locked
@@ -1593,10 +1783,9 @@ class TickManager:
         with a fresh failure budget."""
         st = self._state(ticket)
         lvl = _pos_fin(level)
-        if st is not None and lvl is not None \
-                and isinstance(st.sl_failures, dict):
-            st.sl_failures.pop(
-                (reason if isinstance(reason, str) else "", lvl), None)
+        if st is not None and lvl is not None:
+            self._recanon_sl_failures(st)
+            st.sl_failures.pop((_canon(reason), lvl), None)
 
     @_locked
     def tickets(self) -> list[int]:
@@ -1921,9 +2110,20 @@ class TickManager:
         st.pl_earned = _is_true(st.pl_earned)
         risk = _pos_fin(pos.risk_price)
         if risk is not None and (risk <= entry * _EPS_REL
-                                 or risk > entry):
-            # Epsilon/magnitude R basis (geo4b): R-rules off,
-            # broker net above already governed.
+                                 or risk > entry
+                                 or risk < abs(entry - _price(
+                                     pos.stop0) or entry)
+                                 * (1.0 - 1e-6)):
+            # Epsilon/magnitude/incoherent R basis (geo4b/
+            # exec7c: risk 0.02 against a 5.0 stop minted
+            # best_r=25 and a trail off a 0.5% move): R-rules
+            # off, broker net above already governed.  The
+            # structural stop still nets below.
+            if (d == 1 and price <= stop) \
+                    or (d == -1 and price >= stop):
+                _net_vol = min(volume, orig, _VOLUME_MAX)
+                return [TickAction("stop_hit", level=stop,
+                                   volume=_net_vol, reason="stop")]
             risk = None
         if risk is None:
             # Zero/unknown risk basis (adopted naked, or SL
@@ -1975,8 +2175,9 @@ class TickManager:
         # proxy here: level above mid is certainly above bid for
         # a long; the runner's margin-precise check still gates
         # every actual submission.)
+        self._recanon_sl_failures(st)
         if isinstance(st.sl_failures, dict):
-            for _key in list(st.sl_failures):
+            for _key in list(dict.keys(st.sl_failures)):
                 if not (isinstance(_key, tuple) and len(_key) == 2
                         and _pos_fin(_key[1]) is not None):
                     st.sl_failures.pop(_key, None)
@@ -2045,7 +2246,8 @@ class TickManager:
         # The base layer's stop is the broker SL (handled above).
         # A corrupt layer (str/NaN sl or volume) is skipped, never
         # a crash or a fabricated close volume.
-        layers = st.layers if isinstance(st.layers, list) else []
+        layers = list(list.__iter__(st.layers))[:64] \
+            if isinstance(st.layers, list) else []
         _layer_left = volume
         for layer in layers[1:]:
             layer_sl = _price(getattr(layer, "sl", None))
@@ -2180,7 +2382,7 @@ class TickManager:
             # trailing stays in live/management.py on bar
             # closes; this tick trailing is its best-excursion
             # equivalent.
-            be_trig = _fin(plan.get("breakeven_at_r", 1.0))
+            be_trig = _fin(_plan_get(plan, "breakevenatr", 1.0))
             be_trig = be_trig if be_trig is not None \
                 and 0 <= be_trig <= 10.0 else 1.0
             # P3: the plan's be_mode governs.  "earned" (clean
@@ -2188,8 +2390,8 @@ class TickManager:
             # breakeven by itself — an earning event (funding /
             # TP1) or the backstop excursion does.  "touch" (late
             # profile): the threshold arms it, as before.
-            if _pb(plan.get("be_mode", "touch")) == "earned":
-                backstop = _fin(plan.get("be_backstop_r"))
+            if _pb(_plan_get(plan, "bemode", "touch")) == "earned":
+                backstop = _fin(_plan_get(plan, "bebackstopr"))
                 backstop = backstop if backstop is not None \
                     and 0 <= backstop <= 10.0 else _cfg_num(
                         tcfg, "breakeven_backstop_r", 2.0, lo=0.0)
@@ -2201,10 +2403,10 @@ class TickManager:
             narrative_atr = _price(st.narrative_atr) or 0.0
             if narrative_atr > 0:
                 best_price = entry + d * pos.best_r * risk
-                step = _fin(plan.get("trail_step_atr", 0.5))
+                step = _fin(_plan_get(plan, "trailstepatr", 0.5))
                 step = step if step is not None and 0 <= step <= 3.0 else 0.5
                 cand = best_price - d * step * narrative_atr
-                cap = _price(plan.get("trail_cap_price"))
+                cap = _price(_plan_get(plan, "trailcapprice"))
                 if cap is not None:
                     if d == 1 and cap >= stop:
                         cand = min(cand, cap)
@@ -2423,9 +2625,18 @@ class TickManager:
         kind = getattr(action, "kind", None)
         if not isinstance(kind, str):
             return  # lying-__eq__ kind (exec6c)
+        kind = str.__str__(kind)
         reason = getattr(action, "reason", "")
-        reason = reason if isinstance(reason, str) else ""
+        reason = str.__str__(reason) \
+            if isinstance(reason, str) else ""
         if kind == "modify_sl":
+            # Known mechanisms only (exec7c): a junk/respelled
+            # reason booked a fabricated 140 stop past every
+            # coherence check keyed on the reason name.
+            if reason not in ("breakeven", "trail", "profit_lock",
+                              "chandelier", "narrative_trail",
+                              "external"):
+                return
             level = _price(getattr(action, "level", None))
             d = _direction(pos.direction)
             stop = _price(st.effective_stop)
@@ -2451,7 +2662,9 @@ class TickManager:
             if _entry is not None and (level - _entry) * d \
                     > _entry * _STOP_DIST_MAX_REL:
                 return
-            if reason in ("trail", "chandelier", "profit_lock") \
+            if reason in ("trail", "chandelier", "profit_lock",
+                          "narrative_trail", "external",
+                          "breakeven") \
                     and _entry is not None and _risk is not None \
                     and not (reason == "profit_lock"
                              and _is_true(st.pl_earned)) \
@@ -2526,12 +2739,13 @@ class TickManager:
                 # moves and no partial/be-earned is fabricated,
                 # but the tier never retries every tick.
                 _suffix = reason.rsplit("_", 1)[-1]
-                if not _suffix.isdigit() or int(_suffix) < 1:
+                if not _suffix or not all(
+                        c in "0123456789" for c in _suffix) \
+                        or int(_suffix[:6]) < 1:
                     return
                 done = _integral(pos.tiers_done)
                 base = done if done is not None and done >= 0 else 0
-                if int(_suffix) > base:
-                    pos.tiers_done = base + 1
+                pos.tiers_done = base + 1
                 return
             # Exec6c: level required, volume may not exceed
             # what the position holds (capping a forged
@@ -2551,9 +2765,14 @@ class TickManager:
                 return
             if reason.startswith("partial_tier_"):
                 _suffix = reason.rsplit("_", 1)[-1]
-                if not _suffix.isdigit() or int(_suffix) < 1:
+                if not _suffix or not all(
+                        c in "0123456789" for c in _suffix) \
+                        or int(_suffix[:6]) < 1:
                     return  # malformed tier reason never banks
-                tier_no = _integral(int(_suffix))
+                # Huge tier number: beyond every schedule, banks
+                # as the one partial actually booked (book4b).
+                tier_no = int(_suffix) if len(_suffix) <= 6 \
+                    else 10 ** 9
                 done = _integral(pos.tiers_done)
                 base = done if done is not None and done >= 0 else 0
                 if tier_no is not None and tier_no <= base:
@@ -2590,15 +2809,17 @@ class TickManager:
             # a layer is uniquely identified by (volume, sl) within
             # a position; the base layer is never emitted here).
             act_vol = _volume(getattr(action, "volume", None))
-            act_level = getattr(action, "level", None)
+            _raw_level = getattr(action, "level", None)
+            act_level = _price(_raw_level) \
+                if _raw_level is not None else None
             current = _pos_fin(pos.volume)
             book = self._layer_book_sum(st)
             if act_vol is None or current is None \
                     or book is None \
                     or abs(book - current) > 1e-6 \
                     or act_vol >= current \
-                    or (act_level is not None
-                        and _price(act_level) is None) \
+                    or (_raw_level is not None
+                        and act_level is None) \
                     or not isinstance(st.layers, list):
                 return
             matched_index = None
@@ -2690,7 +2911,7 @@ class TickManager:
         plan = st.narrative_plan \
             if isinstance(st.narrative_plan, dict) else None
         if plan is not None:
-            ts = _integral(plan.get("time_stop_h1"))
+            ts = _integral(_plan_get(plan, "timestoph1"))
             if ts is not None and 1 <= ts <= 10000:
                 horizon = ts
         else:
@@ -2699,7 +2920,11 @@ class TickManager:
             # the map lookup; only a string structure can match.
             if isinstance(time_map, dict) \
                     and isinstance(regime_structure, str):
-                mapped = _integral(time_map.get(regime_structure))
+                _canon_map = {_canon(k): v for k, v
+                              in list(dict.items(time_map))
+                              if isinstance(k, str)}
+                mapped = _integral(
+                    _canon_map.get(_canon(regime_structure)))
                 if mapped is not None and 1 <= mapped <= 10000:
                     horizon = mapped
         bars_held = _integral(pos.bars_held)

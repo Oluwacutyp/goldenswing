@@ -17,6 +17,7 @@ as one everywhere it surfaces.
 from __future__ import annotations
 
 import math
+import unicodedata
 from dataclasses import dataclass
 from dataclasses import fields as _dc_fields
 
@@ -75,6 +76,89 @@ def _ticket(value) -> int | None:
     return out if out is not None and out > 0 else None
 
 
+_CONFUSABLES = {
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u03bf": "o", "\u03b1": "a", "\u043d": "h",
+    "\u043a": "k", "\u043c": "m", "\u0442": "t",
+    "\u0432": "b", "\u0454": "e", "\u0455": "s",
+}
+
+
+def _alert_identity(value) -> str:
+    """Candidate identity canonicalized (exec7c): case /
+    fullwidth / homoglyph / zero-width / word-joiner /
+    combining respellings of one alert_id queued a second
+    exposure past the duplicate guard."""
+    if not isinstance(value, str):
+        return ""
+    decomposed = unicodedata.normalize(
+        "NFKD", str.__str__(value))
+    kept = []
+    for c in decomposed:
+        if unicodedata.category(c) in ("Cf", "Mn", "Me"):
+            continue
+        kept.append(_CONFUSABLES.get(c, c))
+    return "".join(kept).strip().casefold()
+
+
+def _snapshot_request(request) -> OrderRequest | None:
+    """The validated shape, captured once (exec7c TOCTOU):
+    a request subclass whose volume property claimed 0.01
+    while __dict__ stored 100 validated at 0.01 and booked
+    100 lots through the __dict__ copy.  Every field is read
+    exactly once into a plain OrderRequest; that snapshot is
+    what gets validated, margined and booked."""
+    try:
+        def _field(name, default=None):
+            return getattr(request, name, default)
+
+        def _num_or_raw(name):
+            raw = _field(name)
+            num = _pos_fin(raw)
+            return num if num is not None else raw
+
+        targets_raw = _field("targets")
+        if isinstance(targets_raw, list):
+            targets = list(list.__iter__(targets_raw))[:64]
+        elif isinstance(targets_raw, tuple):
+            targets = list(tuple.__iter__(targets_raw))[:64]
+        else:
+            targets = []
+        symbol = _field("symbol")
+        alert = _field("alert_id", "")
+        comment = _field("comment", "")
+        kind = _field("order_kind", "market")
+        direction_raw = _field("direction")
+        return OrderRequest(
+            symbol=str.__str__(symbol)
+            if isinstance(symbol, str) else symbol,
+            direction=_direction(direction_raw)
+            if _direction(direction_raw) is not None
+            else direction_raw,
+            volume=_num_or_raw("volume"),
+            stop_loss=_num_or_raw("stop_loss"),
+            entry_ref=_fin(_field("entry_ref", 0.0)) or 0.0,
+            take_profit=_pos_fin(_field("take_profit")),
+            targets=[_pos_fin(t) if _pos_fin(t) is not None else t
+                     for t in targets],
+            atr=_fin(_field("atr", 0.0)) or 0.0,
+            risk_money=_fin(_field("risk_money", 0.0)) or 0.0,
+            alert_id=str.__str__(alert)
+            if isinstance(alert, str) else "",
+            bar_index=_integral(_field("bar_index", 0)) or 0,
+            magic=_integral(_field("magic", 0)) or 0,
+            comment=str.__str__(comment)
+            if isinstance(comment, str) else "",
+            order_kind=str.__str__(kind)
+            if isinstance(kind, str) else "market",
+            order_price=_fin(_field("order_price", 0.0)) or 0.0,
+            is_scalp=_field("is_scalp", False) is True)
+    except Exception:  # noqa: BLE001 - unreadable request shape
+        return None
+
+
 def _valid_bar(bar) -> tuple[int, float, float, float, float] | None:
     """(index, open, high, low, close) for a sane bar, else None.
 
@@ -85,8 +169,8 @@ def _valid_bar(bar) -> tuple[int, float, float, float, float] | None:
     """
     if not isinstance(bar, dict):
         return None
-    idx = _integral(bar.get("index"))
-    o, h, l, c = (_pos_fin(bar.get(k))
+    idx = _integral(dict.get(bar, "index"))
+    o, h, l, c = (_pos_fin(dict.get(bar, k))
                   for k in ("open", "high", "low", "close"))
     # Exec6c coherence: open/close outside [low, high] or
     # outside the price envelope filled/closed at fabricated
@@ -190,14 +274,26 @@ class PaperExecutor(Executor):
         balance = _fin(self._balance)
         balance = balance if balance is not None else 0.0
         floating = 0.0
-        for pos in self._tracked.values():
+        try:
+            tracked = list(dict.values(self._tracked)) \
+                if isinstance(self._tracked, dict) else []
+        except Exception:  # noqa: BLE001 - unreadable book
+            tracked = []
+        for pos in tracked:
             d = _direction(getattr(pos, "direction", None))
             entry = _pos_fin(getattr(pos, "entry_price", None))
             volume = _pos_fin(getattr(pos, "volume", None))
             if d is None or entry is None or volume is None:
                 continue
-            last = _pos_fin(self._last_close.get(
-                getattr(pos, "symbol", ""), entry)) or entry
+            # Exec7c: a mutated 1000-lot volume minted floating
+            # equity; the book caps at orig / envelope.
+            _orig = _pos_fin(getattr(pos, "orig_volume", None))
+            volume = min(volume, _orig if _orig is not None
+                         else 100.0, 100.0)
+            _sym = getattr(pos, "symbol", "")
+            last = _pos_fin(dict.get(self._last_close, _sym, entry)
+                            if isinstance(self._last_close, dict)
+                            else entry) or entry
             # Exec6c: a mutated/imported last_close at 1e12
             # minted floating equity from nothing.
             if last > 1e7 or abs(last - entry) > entry * 0.5:
@@ -219,16 +315,31 @@ class PaperExecutor(Executor):
 
     def positions(self, symbol: str | None = None) -> list[Position]:
         out = []
-        for ticket, pos in self._tracked.items():
-            if symbol is not None and pos.symbol != symbol:
+        _seen_pos: set[int] = set()
+        _items = list(dict.items(self._tracked)) \
+            if isinstance(self._tracked, dict) else []
+        for ticket, pos in _items:
+            # Exec7c: junk ticket keys / the same position
+            # object aliased under two tickets double-counted
+            # the book.
+            if type(ticket) is not int or ticket <= 0 \
+                    or id(pos) in _seen_pos:
                 continue
-            meta = self._meta.get(ticket) or _Meta()
+            _seen_pos.add(id(pos))
+            _pos_sym = getattr(pos, "symbol", None)
+            if isinstance(_pos_sym, str):
+                _pos_sym = str.__str__(_pos_sym)
+            if symbol is not None and _pos_sym != symbol:
+                continue
+            meta = dict.get(self._meta, ticket) \
+                if isinstance(self._meta, dict) else None
+            meta = meta or _Meta()
             entry = _pos_fin(getattr(pos, "entry_price", None)) or 0.0
             volume = min(_pos_fin(getattr(pos, "volume", None))
                          or 0.0, 100.0)
             stop = pos.active_stop
             out.append(Position(
-                ticket=ticket, symbol=pos.symbol,
+                ticket=ticket, symbol=_pos_sym,
                 direction=_direction(pos.direction) or 0,
                 volume=volume, entry_price=entry,
                 sl=stop, magic=meta.magic,
@@ -238,6 +349,12 @@ class PaperExecutor(Executor):
 
     def place_order(self, request: OrderRequest) -> OrderResult:
         if not isinstance(request, OrderRequest):
+            return OrderResult(False, message="not an OrderRequest",
+                               reason_code="order.invalid_request")
+        # Snapshot once (exec7c): validate/margin/book all
+        # judge the same captured shape.
+        request = _snapshot_request(request)
+        if request is None:
             return OrderResult(False, message="not an OrderRequest",
                                reason_code="order.invalid_request")
         refusal = validate_order_request(request)
@@ -257,12 +374,17 @@ class PaperExecutor(Executor):
         # duplicate alert_id already pending or open refuses
         # named instead of doubling the position (the live path
         # dedups by fingerprint; paper must not be softer).
-        alert = request.alert_id
-        if isinstance(alert, str) and alert and (
-                any(r.alert_id == alert
-                    for _t, r in self._pending_orders) or any(
-                    (self._meta.get(t) or _Meta()).alert_id == alert
-                    for t in self._tracked)):
+        alert = _alert_identity(request.alert_id)
+        if alert and (
+                any(_alert_identity(getattr(r, "alert_id", ""))
+                    == alert
+                    for _t, r in list(self._pending_orders)) or any(
+                    _alert_identity(
+                        (dict.get(self._meta, t) or _Meta()).alert_id)
+                    == alert
+                    for t in list(dict.keys(self._tracked))
+                    if isinstance(self._meta, dict)
+                    and isinstance(self._tracked, dict))):
                 return OrderResult(
                     False, message=f"duplicate candidate {alert!r} "
                     "already pending/open — one exposure per alert",
@@ -278,10 +400,8 @@ class PaperExecutor(Executor):
         while ticket in taken:
             ticket += 1
         self._next_ticket = ticket + 1
-        # Copy; caller keeps theirs (targets list copied too, so a
-        # later caller mutation cannot rewrite the pending order).
-        request = OrderRequest(**{**request.__dict__,
-                                  "targets": list(request.targets or [])})
+        # The snapshot is already a plain copy; a later caller
+        # mutation cannot rewrite the pending order.
         self._pending_orders.append((ticket, request))
         return OrderResult(True, ticket=ticket, volume=request.volume,
                            message="queued — fills at next bar open (paper)")
@@ -306,10 +426,11 @@ class PaperExecutor(Executor):
             return OrderResult(False, message=f"no open position {tkt}")
         d = _direction(pos.direction)
         entry = _pos_fin(pos.entry_price)
-        if d is None or entry is None or pos.closed:
+        if d is None or entry is None \
+                or getattr(pos, "closed", False) is True:
             return OrderResult(False, ticket=tkt,
                                message="position geometry is degenerate")
-        new_sl = float(sl)
+        new_sl = _pos_fin(sl)
         # Never widen against the ACTIVE stop (trail included):
         # 89.5 -> 50 rewrote risk 107 -> 502, and 95 under a 105
         # trail returned ok while the stop never moved (a lie).
@@ -323,14 +444,16 @@ class PaperExecutor(Executor):
                 reason_code="order.invalid_stops")
         # Wrong side of the market: a long stop at/above the last
         # close (entry when no close is known) is not protection.
-        ref = _pos_fin(self._last_close.get(pos.symbol)) or entry
+        ref = _pos_fin(dict.get(self._last_close, pos.symbol)
+                       if isinstance(self._last_close, dict)
+                       else None) or entry
         if (d == 1 and new_sl >= ref) or (d == -1 and new_sl <= ref):
             return OrderResult(
                 False, ticket=tkt,
                 message=f"modify_sl refused: {new_sl} is on the "
                         f"wrong side of {ref}",
                 reason_code="order.invalid_stops")
-        if tp is not None and (float(tp) - ref) * d <= 0:
+        if tp is not None and (_pos_fin(tp) - ref) * d <= 0:
             return OrderResult(
                 False, ticket=tkt,
                 message=f"modify_sl refused: tp {tp} is on the "
@@ -341,7 +464,7 @@ class PaperExecutor(Executor):
             # Exec6c: the TP leg was validated then silently
             # dropped — ok=True with no target booked.  It
             # rides as the position's target book.
-            pos.targets = (float(tp),)
+            pos.targets = (_pos_fin(tp),)
         return OrderResult(True, ticket=tkt,
                            message="stop updated (paper)")
 
@@ -365,10 +488,13 @@ class PaperExecutor(Executor):
             return OrderResult(False, ticket=tkt,
                                message="position volume degenerate")
         claimed = 0.0
-        for _t, _v in self._pending_closes:
+        for _t, _v in list(self._pending_closes):
             if _t == tkt:
-                claimed += _v if _v is not None else current
-        want = float(volume) if volume is not None else current
+                _cv = _pos_fin(_v) if _v is not None else current
+                # Exec7c: a mutated negative claim refunded the
+                # close budget and queued an oversize close.
+                claimed += _cv if _cv is not None else current
+        want = _pos_fin(volume) if volume is not None else current
         if claimed + want > current + 1e-9:
             return OrderResult(
                 False, ticket=tkt,
@@ -376,7 +502,7 @@ class PaperExecutor(Executor):
                         f"{max(0.0, current - claimed)} lots",
                 reason_code="order.invalid_close_volume")
         self._pending_closes.append(
-            (tkt, float(volume) if volume is not None else None))
+            (tkt, want if volume is not None else None))
         return OrderResult(True, ticket=tkt,
                            message="queued — closes at next bar open (paper)")
 
@@ -423,7 +549,8 @@ class PaperExecutor(Executor):
             self._fill(ticket, req, bar, idx, o, events)
 
         # 3. manage open positions through this bar
-        for ticket in list(self._tracked):
+        for ticket in list(dict.keys(self._tracked)) \
+                if isinstance(self._tracked, dict) else []:
             pos = self._tracked.get(ticket)
             if pos is None:
                 continue
@@ -444,8 +571,9 @@ class PaperExecutor(Executor):
         events: list[dict] = []
         if not isinstance(bar, dict):
             return events
-        idx = _integral(bar.get("index"))
-        for ticket in list(self._tracked):
+        idx = _integral(dict.get(bar, "index"))
+        for ticket in list(dict.keys(self._tracked)) \
+                if isinstance(self._tracked, dict) else []:
             pos = self._tracked.get(ticket)
             if pos is None:
                 continue
@@ -473,10 +601,24 @@ class PaperExecutor(Executor):
     def _fill(self, ticket: int, req: OrderRequest, bar: dict,
               idx: int, o: float, events: list[dict]) -> None:
         # Re-validate at fill: a pending request mutated (or
-        # imported) into junk never books.
-        if not isinstance(req, OrderRequest) \
+        # imported) into junk never books.  Snapshot first
+        # (exec7c): the stepper re-read flipping fields after
+        # validation judged them.
+        if not isinstance(req, OrderRequest):
+            return
+        req = _snapshot_request(req)
+        if req is None \
                 or validate_order_request(req) is not None \
                 or ticket in self._tracked:
+            return
+        # Exec7c: a pending fill on a blown/NaN book booked
+        # new risk the place-order gate would have refused
+        # (imported queue, balance since blown).
+        _bal = _fin(self._balance)
+        if _bal is None or _bal <= 0:
+            events.append({"kind": "fill_refused",
+                           "ticket": ticket, "price": o,
+                           "reason": "account blown at fill"})
             return
         d = req.direction
         fill = _pos_fin(o + d * self._half_spread)
@@ -501,17 +643,18 @@ class PaperExecutor(Executor):
         pos = self._stepper.open(ticket=ticket, request=req,
                                  fill_price=fill, entry_bar=idx)
         events.append({"kind": "fill", "ticket": ticket,
-                       "price": fill, "volume": float(req.volume)})
+                       "price": fill,
+                       "volume": _pos_fin(req.volume) or 0.0})
         if pos.closed:
             # Fill through the stop (or degenerate geometry): the
             # position is unmanageable — close it immediately at
             # the fill instead of booking it naked forever.
             exit_price = self._exit_price(fill, d)
-            pnl = self._pnl(d, fill, exit_price, float(req.volume))
+            pnl = self._pnl(d, fill, exit_price, _pos_fin(req.volume))
             pnl = pnl if pnl is not None else 0.0
             self._balance = (_fin(self._balance) or 0.0) + pnl
             risk_money = self._money(abs(fill - req.stop_loss),
-                                     float(req.volume))
+                                     _pos_fin(req.volume))
             record = CloseRecord(
                 ticket=ticket, alert_id=req.alert_id,
                 symbol=req.symbol, direction=d, entry_price=fill,
@@ -522,14 +665,16 @@ class PaperExecutor(Executor):
             self.closed.append(record)
             events.append({"kind": "close", "ticket": ticket,
                            "price": exit_price,
-                           "volume": float(req.volume), "pnl": pnl,
+                           "volume": _pos_fin(req.volume) or 0.0,
+                           "pnl": pnl,
                            "reason": "stop"})
             self._fire(self.on_close, record)
             return
         self._tracked[ticket] = pos
         self._meta[ticket] = _Meta(
             alert_id=req.alert_id, magic=req.magic,
-            open_time=bar.get("time"),
+            open_time=dict.get(bar, "time")
+            if isinstance(bar, dict) else None,
             initial_risk_money=self._money(pos.risk_price, pos.volume))
         filled = [p for p in self.positions() if p.ticket == ticket]
         if filled:
@@ -547,9 +692,14 @@ class PaperExecutor(Executor):
         volume = _pos_fin(ev.volume)
         if d is None or entry is None or volume is None:
             return
-        if not isinstance(getattr(ev, "kind", None), str):
+        _kind = getattr(ev, "kind", None)
+        if not isinstance(_kind, str):
             return  # lying-__eq__ kind (exec6c)
-        if ev.kind == "partial":
+        _kind = str.__str__(_kind)
+        _reason = getattr(ev, "reason", None)
+        if isinstance(_reason, str):
+            _reason = str.__str__(_reason)
+        if _kind == "partial":
             level = _pos_fin(ev.level)
             # Exec6c: partial volume capped at what the
             # position holds (a 100-lot partial on 0.10 lots
@@ -557,6 +707,19 @@ class PaperExecutor(Executor):
             current = _pos_fin(pos.volume)
             if level is None or current is None \
                     or (level - entry) * d <= 0:
+                return
+            # Exec7c conservation: a replayed/distinct second
+            # partial credited the bank again while apply()
+            # refused the volume drain — money minted per
+            # replay.  One partial banks once.
+            if getattr(pos, "_partial_applied", False) is True \
+                    or getattr(pos, "_paper_partial_banked",
+                               False) is True:
+                return
+            # Exec7c bar coherence: a partial level beyond the
+            # bar's favourable extreme (149 on a 111-high bar)
+            # banked at a price that never printed.
+            if (d == 1 and level > _h) or (d == -1 and level < _l):
                 return
             volume = min(volume, current)
             raw = level
@@ -566,6 +729,7 @@ class PaperExecutor(Executor):
             pnl = self._pnl(d, entry, price, volume)
             if pnl is None:
                 return
+            pos._paper_partial_banked = True
             meta = self._meta_for(pos.ticket)
             meta.banked_pnl = (_fin(meta.banked_pnl) or 0.0) + pnl
             self._balance = (_fin(self._balance) or 0.0) + pnl
@@ -573,7 +737,12 @@ class PaperExecutor(Executor):
             events.append({"kind": "partial", "ticket": pos.ticket,
                            "price": price, "volume": volume, "pnl": pnl})
             return
-        if ev.kind != "close":
+        if _kind != "close":
+            return
+        # Unknown/respelled close reasons never dispatch
+        # (exec7c); the stepper's reasons are a closed set.
+        if _reason not in ("stop", "trail", "timeout", "partial",
+                           "manual", "stop_out_blowup"):
             return
         # close
         if ev.level is None:
@@ -582,12 +751,18 @@ class PaperExecutor(Executor):
             level = _pos_fin(ev.level)
             if level is None:
                 return
+            # Bar coherence (exec7c): a close level the bar
+            # never reached (and the open did not gap through)
+            # priced the exit at a fabricated level.
+            if (d == 1 and level < _l and o >= level) \
+                    or (d == -1 and level > _h and o <= level):
+                return
             raw = level
             if (d == 1 and o < level) or (d == -1 and o > level):
                 raw = o                      # gapped through the stop
         price = self._exit_price(raw, d)
-        self._close_volume(pos, None, price, ev.reason, idx,
-                           events, wicked=ev.wicked_inv)
+        self._close_volume(pos, None, price, _reason, idx,
+                           events, wicked=ev.wicked_inv is True)
 
     def _close_volume(self, pos: TrackedPosition, volume: float | None,
                       price: float, reason: str, bar_index: int,
@@ -679,14 +854,19 @@ class PaperExecutor(Executor):
         can never collide with a live/pending ticket.  A non-dict
         state changes nothing.
         """
-        if not state or not isinstance(state, dict):
+        if not isinstance(state, dict) or not dict.__len__(state):
             return
+        # Stored snapshot (exec7c): a dict subclass whose
+        # get()/items() flip or raise mid-import.
+        state = dict(dict.items(state))
         tracked: dict[int, TrackedPosition] = {}
         raw_tracked = state.get("tracked")
         if isinstance(raw_tracked, dict):
-            for key, raw in raw_tracked.items():
+            for key, raw in list(dict.items(raw_tracked)):
                 tkt = _ticket(_integral(key) if not isinstance(key, str)
                               else _parse_ticket_key(key))
+                if tkt is not None and tkt in tracked:
+                    continue  # duplicate/respelled key: first wins
                 pos = self._sanitize_tracked(tkt, raw) \
                     if tkt is not None else None
                 if pos is not None:
@@ -694,10 +874,11 @@ class PaperExecutor(Executor):
         meta: dict[int, _Meta] = {}
         raw_meta = state.get("meta")
         if isinstance(raw_meta, dict):
-            for key, raw in raw_meta.items():
+            for key, raw in list(dict.items(raw_meta)):
                 tkt = _parse_ticket_key(key) if isinstance(key, str) \
                     else _ticket(key)
                 if tkt is not None and tkt in tracked \
+                        and tkt not in meta \
                         and isinstance(raw, dict):
                     meta[tkt] = _sanitize_meta(raw)
         for tkt, _pos in tracked.items():
@@ -718,7 +899,13 @@ class PaperExecutor(Executor):
         pending_orders: list[tuple[int, OrderRequest]] = []
         raw_orders = state.get("pending_orders")
         if isinstance(raw_orders, (list, tuple)):
-            for item in raw_orders:
+            _items = list(list.__iter__(raw_orders)) \
+                if isinstance(raw_orders, list) \
+                else list(tuple.__iter__(raw_orders))
+            _seen_alerts = {
+                _alert_identity(m.alert_id)
+                for m in meta.values() if _alert_identity(m.alert_id)}
+            for item in _items[:256]:
                 parsed = _sanitize_pending_order(item)
                 if parsed is None:
                     continue
@@ -726,12 +913,23 @@ class PaperExecutor(Executor):
                 if tkt in tracked or any(t == tkt
                                          for t, _ in pending_orders):
                     continue
+                # Exec7c: imported duplicate/respelled alert
+                # ids filled twice past the place-order guard.
+                _aid = _alert_identity(request.alert_id)
+                if _aid and _aid in _seen_alerts:
+                    continue
+                if _aid:
+                    _seen_alerts.add(_aid)
                 pending_orders.append((tkt, request))
 
         pending_closes: list[tuple[int, float | None]] = []
         raw_closes = state.get("pending_closes")
         if isinstance(raw_closes, (list, tuple)):
-            for item in raw_closes:
+            _close_items = list(list.__iter__(raw_closes)) \
+                if isinstance(raw_closes, list) \
+                else list(tuple.__iter__(raw_closes))
+            _claimed: dict[int, float] = {}
+            for item in _close_items[:256]:
                 if not isinstance(item, (list, tuple)) or len(item) != 2:
                     continue
                 tkt = _ticket(item[0])
@@ -744,6 +942,13 @@ class PaperExecutor(Executor):
                         # Negative/NaN/str close volume grew the
                         # position and credited the balance.
                         continue
+                # Exec7c: duplicate pending closes may not
+                # claim more than the position holds.
+                _held = _pos_fin(tracked[tkt].volume) or 0.0
+                _want = volume if volume is not None else _held
+                if _claimed.get(tkt, 0.0) + _want > _held + 1e-9:
+                    continue
+                _claimed[tkt] = _claimed.get(tkt, 0.0) + _want
                 pending_closes.append((tkt, volume))
 
         balance = _fin(state.get("balance"))
@@ -762,11 +967,14 @@ class PaperExecutor(Executor):
         last_close: dict[str, float] = {}
         raw_last = state.get("last_close")
         if isinstance(raw_last, dict):
-            for symbol, value in raw_last.items():
+            for symbol, value in list(dict.items(raw_last)):
                 px = _pos_fin(value)
+                # Respelled symbol keys canonicalize to the
+                # traded instrument only (exec7c).
                 if isinstance(symbol, str) and px is not None \
-                        and px <= 1e7:
-                    last_close[symbol] = px
+                        and px <= 1e7 and _alert_identity(symbol) \
+                        == _alert_identity(self._spec.name):
+                    last_close[self._spec.name] = px
         if "last_close" in state:
             self._last_close = last_close
         existing = list(self._tracked) + [t for t, _ in self._pending_orders]
@@ -778,6 +986,7 @@ class PaperExecutor(Executor):
     def _sanitize_tracked(self, tkt: int, raw) -> TrackedPosition | None:
         if not isinstance(raw, dict):
             return None
+        raw = dict(dict.items(raw))
         d = _direction(raw.get("direction"))
         volume = _pos_fin(raw.get("volume"))
         orig = _pos_fin(raw.get("orig_volume")) or volume
@@ -794,12 +1003,15 @@ class PaperExecutor(Executor):
                 or (entry - invalidation) * d < 0:
             return None
         risk = _pos_fin(raw.get("risk_price"))
-        if risk is None:
-            risk = _pos_fin(abs(entry - stop0))
-            if risk is None:
-                return None
+        # Exec7c coherence: an imported risk below the true
+        # stop distance denominated R on fiction.
+        risk = max(risk or 0.0, abs(entry - stop0))
+        if _pos_fin(risk) is None:
+            return None
         symbol = raw.get("symbol")
-        if not isinstance(symbol, str) or not symbol.strip():
+        if not isinstance(symbol, str) \
+                or _alert_identity(symbol) \
+                != _alert_identity(self._spec.name):
             symbol = self._spec.name
         # Exec6c: wrong-side targets are not targets; a
         # partial price that is not one of the declared pools
@@ -865,7 +1077,12 @@ class PaperExecutor(Executor):
                         and abs(_fin(banked)) <= self._money(
                             entry * 0.5, max(orig, volume))
                         else None),
-            banked_legs=[leg for leg in legs if isinstance(leg, dict)]
+            # Copied legs (exec7c): imported dicts aliased the
+            # caller's objects — later mutation rewrote the
+            # audit trail.
+            banked_legs=[dict(dict.items(leg))
+                         for leg in list(list.__iter__(legs))[:64]
+                         if isinstance(leg, dict)]
             if isinstance(legs, list) else [],
             management_horizon=raw.get("management_horizon")
             if isinstance(raw.get("management_horizon"), str) else "",
@@ -882,7 +1099,7 @@ class PaperExecutor(Executor):
         used to kill the time stop silently.
         """
         shift = _integral(delta)
-        if not shift:
+        if not shift or abs(shift) > 10_000_000:
             return
         for pos in self._tracked.values():
             for name in ("signal_bar", "entry_bar"):
@@ -898,12 +1115,19 @@ class PaperExecutor(Executor):
 def _parse_ticket_key(key) -> int | None:
     """JSON object keys arrive as digit strings; anything else is
     not a ticket (\"1.5\"/\"x\"/\"-3\" never parse into one)."""
-    if isinstance(key, str) and key.isdigit():
-        return _ticket(int(key))
+    if isinstance(key, str):
+        # ASCII digits only (exec7c): superscript "²" crashed
+        # int(), fullwidth/Arabic digits aliased ticket 1.
+        text = str.__str__(key)
+        if text and all(c in "0123456789" for c in text) \
+                and len(text) <= 18:
+            return _ticket(int(text))
+        return None
     return _ticket(key)
 
 
 def _sanitize_meta(raw: dict) -> _Meta:
+    raw = dict(dict.items(raw))
     alert_id = raw.get("alert_id")
     magic = _integral(raw.get("magic"))
     banked = _fin(raw.get("banked_pnl"))
@@ -930,7 +1154,8 @@ def _sanitize_pending_order(item) -> tuple[int, OrderRequest] | None:
     if tkt is None or not isinstance(raw, dict):
         return None
     known = {f.name for f in _dc_fields(OrderRequest)}
-    kwargs = {k: v for k, v in raw.items() if k in known}
+    kwargs = {k: v for k, v in list(dict.items(raw))
+              if k in known}
     if not {"symbol", "direction", "volume", "stop_loss"} <= set(kwargs):
         return None
     try:

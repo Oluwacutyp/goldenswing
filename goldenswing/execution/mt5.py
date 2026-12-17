@@ -38,7 +38,8 @@ from .executor import (
     _finite_positive,
     _integral,
     _num,
-    validate_order_request,
+    _stored_str,
+    snapshot_order_request,
 )
 from .risk import SymbolSpec
 
@@ -181,7 +182,8 @@ def safe_order_comment(raw) -> str:
     the full alert_id mapping)."""
     # A non-string comment (bytes/dict/…) is a corrupt shape, not
     # text to stringify into the broker request.
-    if not isinstance(raw, str) or not raw:
+    raw = _stored_str(raw)
+    if not raw:
         return "GS"
     cleaned = "".join(
         ch if ch.isascii() and (ch.isalnum() or ch == "_")
@@ -226,8 +228,26 @@ def _retcode_of(res) -> int | None:
     return code if code is not None and 0 <= code < 2 ** 31 else None
 
 
+def _identity_int(value) -> int | None:
+    """Exact identity int (exec7a): ticket/magic 5001.0 and
+    Decimal(5001) coerced onto a real position; only a real
+    int (stored value) or numpy integer is an identity."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return int.__int__(value)
+    try:
+        import numpy as np
+        if isinstance(value, np.integer) \
+                and not isinstance(value, np.bool_):
+            return int(np.integer.__int__(value))
+    except Exception:  # noqa: BLE001,S110 - no numpy claim
+        pass
+    return None
+
+
 def _ticket_of(value) -> int | None:
-    ticket = _integral(value)
+    ticket = _identity_int(value)
     return ticket if ticket is not None and 0 < ticket < _MAX_ID \
         else None
 
@@ -267,14 +287,19 @@ def _num_or_zero(value) -> float:
 def _exact_int(value) -> int | None:
     """Exact int type only (deal entry/reason/position_id/time):
     1.9 truncating to OUT and 5.0 reading as TP-reason were
-    coercions of corrupt shapes, not broker facts."""
+    coercions of corrupt shapes, not broker facts.  Plain
+    stored int returned (exec7a): the subclass object itself
+    carried a lying __eq__ — entry stored 0 claiming OUT(1)
+    and position_id stored 9999 claiming the ticket priced a
+    foreign deal as this position's exit."""
     if isinstance(value, bool) or not isinstance(value, int):
         return None
-    return value if -_MAX_ID < value < _MAX_ID else None
+    stored = int.__int__(value)
+    return stored if -_MAX_ID < stored < _MAX_ID else None
 
 
 def _magic_of(value) -> int | None:
-    magic = _integral(value)
+    magic = _identity_int(value)
     return magic if magic is not None and 0 <= magic < _MAX_ID \
         else None
 
@@ -285,9 +310,10 @@ def _symbol_of(value) -> str | None:
     or a 5000-char string rode into broker dicts (close/modify
     symbol shape, order4 audit); broker symbols never look like
     that, so the shape itself is corrupt."""
-    if isinstance(value, str) and 1 <= len(value) <= 32 \
-            and all(33 <= ord(ch) <= 126 for ch in value):
-        return value
+    stored = _stored_str(value)
+    if stored is not None and 1 <= len(stored) <= 32 \
+            and all(33 <= ord(ch) <= 126 for ch in stored):
+        return stored
     return None
 
 
@@ -303,19 +329,25 @@ def sanitize_deviation(value) -> int:
         and 0 <= dev <= _DEVIATION_CAP else 20
 
 
-def _coherent_point(info) -> float | None:
-    """symbol_info point iff it coheres with digits
-    (point == 10^-digits, tight relative tolerance), else None.
-    Points-denominated math (deviation, stops level, tick grid)
-    on an incoherent point is wrong by the mismatch factor."""
-    point = _strict_num(getattr(info, "point", None))
-    digits = _integral(getattr(info, "digits", None))
+def _coherent_point_values(point_raw, digits_raw) -> float | None:
+    point = _strict_num(point_raw)
+    digits = _exact_int(digits_raw)
     if point is None or point <= 0 or digits is None \
             or not 0 <= digits <= 8:
         return None
     expected = 10.0 ** (-digits)
     return point if abs(point - expected) <= expected * 1e-6 \
         else None
+
+
+def _coherent_point(info) -> float | None:
+    """symbol_info point iff it coheres with digits
+    (point == 10^-digits, tight relative tolerance), else None.
+    Points-denominated math (deviation, stops level, tick grid)
+    on an incoherent point is wrong by the mismatch factor."""
+    return _coherent_point_values(
+        getattr(info, "point", None),
+        getattr(info, "digits", None))
 
 
 def sanitize_magic(value) -> int:
@@ -334,9 +366,16 @@ def _alert_id_of(comment) -> str:
     the identity is absent, never decoded/stringified into a
     guess.  An unbounded identity (exec6a: a 5000-char comment
     tail) is likewise absent, never journalled verbatim."""
-    if isinstance(comment, str) and comment[:3] in ("GS:", "GS_") \
-            and len(comment) <= 258:
-        return comment[3:]
+    stored = _stored_str(comment)
+    if stored is not None and stored[:3] in ("GS:", "GS_") \
+            and len(stored) <= 258:
+        tail = stored[3:]
+        # Identity charset (exec7a): control/newline, zero-
+        # width and homoglyph tails journalled verbatim and
+        # never matched a real alert_id — identity absent.
+        if tail and all(ch.isascii() and (ch.isalnum()
+                        or ch in "_-:.") for ch in tail):
+            return tail
     return ""
 
 
@@ -346,7 +385,10 @@ def _info_matches(info, symbol: str) -> bool:
     (EURUSD spec pricing XAUUSD) is corrupt.  Absent name (old
     fakes) is no claim either way."""
     name = getattr(info, "name", None)
-    return name is None or name == symbol
+    if name is None:
+        return True
+    stored = _stored_str(name)
+    return stored is not None and stored == _stored_str(symbol)
 
 
 def _done_names_other(res, ticket_i: int) -> bool:
@@ -356,8 +398,13 @@ def _done_names_other(res, ticket_i: int) -> bool:
     unmoved while the book believes otherwise.  order 0/None
     makes no identity claim (some terminals leave it empty on
     SLTP/remove) and is not a mismatch."""
-    named = _ticket_of(getattr(res, "order", None))
-    return named is not None and named != ticket_i
+    raw = getattr(res, "order", None)
+    named = _ticket_of(raw)
+    if named is not None:
+        return named != ticket_i
+    # Present-but-corrupt identity (exec7a) proves nothing
+    # about which order was acted on — unknown, not success.
+    return raw is not None and raw != 0
 
 
 #: Local-validation field -> stable reason code (orderpath2
@@ -385,13 +432,19 @@ def _invalid_argument_error(mt5) -> tuple[str, str] | None:
         err = mt5.last_error()
     except Exception:  # noqa: BLE001 — diagnostic only
         return None
-    if isinstance(err, (tuple, list)) and len(err) >= 2 \
-            and type(err[0]) is int and err[0] == -2 \
-            and isinstance(err[1], str):
-        import re
-        m = re.search(r'Invalid "([A-Za-z_]+)" argument', err[1])
-        if m:
-            return m.group(1), str(err)
+    if isinstance(err, (tuple, list)):
+        items = list(tuple.__iter__(err)) \
+            if isinstance(err, tuple) \
+            else list(list.__iter__(err))
+        if len(items) >= 2 and type(items[0]) is int \
+                and items[0] == -2:
+            text = _stored_str(items[1])
+            if text is not None:
+                import re
+                m = re.search(
+                    r'Invalid "([A-Za-z_]+)" argument', text)
+                if m:
+                    return m.group(1), text[:500]
     return None
 
 
@@ -420,15 +473,28 @@ def _local_invalid_reason(field: str) -> str:
 
 
 def _res_comment(res) -> str:
-    comment = getattr(res, "comment", "")
-    return comment if isinstance(comment, str) else ""
+    comment = _stored_str(getattr(res, "comment", ""))
+    return comment[:500] if comment else ""
 
 
 def _last_error(mt5) -> str:
     """last_error() itself can raise / be missing — after a send
     that must never turn an unknown outcome into a raise."""
     try:
-        return str(mt5.last_error())
+        err = mt5.last_error()
+        if isinstance(err, (tuple, list)):
+            items = list(tuple.__iter__(err)) \
+                if isinstance(err, tuple) \
+                else list(list.__iter__(err))
+            parts = []
+            for item in items[:4]:
+                text = _stored_str(item)
+                parts.append(text[:200] if text is not None
+                             else repr(item)[:200])
+            return "(" + ", ".join(parts) + ")"
+        text = _stored_str(err)
+        return text[:500] if text is not None \
+            else repr(err)[:500]
     except Exception:  # noqa: BLE001 — diagnostic only
         return "last_error unavailable"
 
@@ -443,7 +509,20 @@ def _rows_of(raw, what: str) -> list:
     if not isinstance(raw, (list, tuple)):
         raise MT5Unavailable(
             f"{what} returned {type(raw).__name__}, not rows")
-    return list(raw)
+    # Stored elements (exec7a): a list subclass whose
+    # __iter__ claimed one clean row over a stored foreign
+    # book, or died mid-iteration as a bare RuntimeError.
+    try:
+        rows = list(list.__iter__(raw)) \
+            if isinstance(raw, list) \
+            else list(tuple.__iter__(raw))
+    except Exception as exc:
+        raise MT5Unavailable(
+            f"{what} rows unreadable: {exc}") from exc
+    if len(rows) > 100_000:
+        raise MT5Unavailable(
+            f"{what} returned {len(rows)} rows — absurd book")
+    return rows
 
 #: "At the level" tolerance for order selection, as a fraction of ATR:
 #: price within this of the entry level counts as AT the level.
@@ -901,19 +980,25 @@ def build_ladder(*, direction: int, entry_ref: float,
     the runner); on fill the remaining rungs are discarded (further
     entries go through the layer mechanism, not the ladder).
     """
-    rungs_i = _integral(rungs)
-    if isinstance(direction, bool) or direction not in (1, -1) \
-            or zone is None or rungs_i is None or rungs_i < 2 \
-            or not _finite_positive(lots) \
-            or not _finite_positive(entry_ref):
+    # Stored snapshot (exec7a): direction stored 999 claiming
+    # +1, a zone dict whose .get claimed a sane band over a
+    # stored failed band, and lots/entry_ref float hooks all
+    # built ladder rungs from the claim.
+    dir_v = _chase_direction(direction)
+    lots_v = _chase_num(lots)
+    entry_v = _chase_num(entry_ref)
+    rungs_i = _identity_int(rungs)
+    if dir_v is None or zone is None or rungs_i is None \
+            or rungs_i < 2 or lots_v is None or lots_v <= 0 \
+            or entry_v is None or entry_v <= 0:
         return []
+    direction, lots, entry_ref = dir_v, lots_v, entry_v
     rungs = min(rungs_i, 20)
-    if not isinstance(zone, dict):
+    zone_s = _stored_dict(zone)
+    if zone_s is None:
         return []
-    # Strict: float("1980") / float(10**400) zone edges coerced or
-    # crashed (OverflowError) into ladder levels nobody chose.
-    bottom = _strict_num(zone.get("bottom"))
-    top = _strict_num(zone.get("top"))
+    bottom = _chase_num(zone_s.get("bottom"))
+    top = _chase_num(zone_s.get("top"))
     if bottom is None or top is None \
             or not (_finite_positive(bottom)
                     and _finite_positive(top)) \
@@ -936,7 +1021,10 @@ def build_ladder(*, direction: int, entry_ref: float,
         return []
     if not isinstance(split, (list, tuple)):
         return []
-    weights = [_strict_num(w) for w in list(split)[:len(levels)]]
+    split_items = list(list.__iter__(split)) \
+        if isinstance(split, list) \
+        else list(tuple.__iter__(split))
+    weights = [_chase_num(w) for w in split_items[:len(levels)]]
     if any(w is None for w in weights):
         return []
     # A NaN/negative weight minted NaN/negative-lot rungs.
@@ -954,8 +1042,8 @@ def build_ladder(*, direction: int, entry_ref: float,
     # whenever the opt-in ladder was enabled.  Floor each rung
     # to the step, drop sub-minimum rungs; fewer than 2 viable
     # rungs = no ladder (single pending at full lots).
-    step = _strict_num(volume_step)
-    vmin = _strict_num(volume_min)
+    step = _chase_num(volume_step)
+    vmin = _chase_num(volume_min)
     if step is not None and step > 0:
         dstep = Decimal(str(step))
         floor_min = vmin if vmin is not None and vmin > 0 else step
@@ -1021,23 +1109,27 @@ class MT5Executor(Executor):
         # Junk connect args (exec6a: path=123, password=dict,
         # server=list) rode into initialize() — refuse named,
         # never hand the terminal a shape it must guess at.
-        if path is not None and not (isinstance(path, str)
-                                     and path.strip()):
-            return False, f"path {path!r} is not a terminal path"
+        if path is not None:
+            path = _stored_str(path)
+            if path is None:
+                return False, "path is not a terminal path"
+        if path is not None and not path.strip():
+            return False, "path is not a terminal path"
         kwargs = {}
         if path:
             kwargs["path"] = path
         if login is not None:
             login_i = _ticket_of(login)
+            password_s = _stored_str(password)
+            server_s = _stored_str(server)
             if login_i is None:
                 return False, f"login {login!r} is not an integer"
-            if not isinstance(password, str) \
-                    or not isinstance(server, str) \
-                    or not server.strip():
+            if password_s is None or server_s is None \
+                    or not server_s.strip():
                 return False, ("login connect needs string "
                                "password and server")
-            kwargs.update(login=login_i, password=password,
-                          server=server)
+            kwargs.update(login=login_i, password=password_s,
+                          server=server_s)
         try:
             started = mt5.initialize(**kwargs)
         except Exception as exc:  # noqa: BLE001 — connect is total
@@ -1053,7 +1145,12 @@ class MT5Executor(Executor):
                            f"{type(exc).__name__}: {exc}")
         if info is None or getattr(info, "connected", False) is not True:
             return False, "terminal is not connected to a broker server"
-        return True, f"connected (terminal build {getattr(info, 'build', '?')})"
+        build = getattr(info, "build", "?")
+        build_s = _stored_str(build)
+        if build_s is None:
+            build_i = _identity_int(build)
+            build_s = str(build_i) if build_i is not None else "?"
+        return True, f"connected (terminal build {build_s[:32]})"
 
     def shutdown(self) -> None:
         if self._mt5 is not None and self._injected is None:
@@ -1085,7 +1182,7 @@ class MT5Executor(Executor):
         mt5 = self._lib()
         if _symbol_of(symbol) is None:
             raise MT5Unavailable(f"symbol {symbol!r} is not a name")
-        count_i = _integral(count)
+        count_i = _identity_int(count)
         # Count cap (exec6a): 10**9 reached the terminal as an
         # allocation request.  H1 history beyond ~11 years of
         # bars is not a live-path read.
@@ -1111,6 +1208,19 @@ class MT5Executor(Executor):
         # bare ValueError/KeyError out of DataFrame construction.
         # The real API returns a structured array with named
         # fields; anything else is unavailable, named.
+        # Masked arrays (exec7a): masked OHLC cells are
+        # missing bars wearing numbers — unavailable, never
+        # DataFrame-filled.
+        try:
+            import numpy as _np
+            if _np.ma.isMaskedArray(rates):
+                raise MT5Unavailable(
+                    f"copy_rates_from_pos({symbol}) returned "
+                    "masked bars")
+        except MT5Unavailable:
+            raise
+        except Exception:  # noqa: BLE001,S110 - shape judged below
+            pass
         names = getattr(getattr(rates, "dtype", None), "names",
                         None)
         required = {"time", "open", "high", "low", "close",
@@ -1125,15 +1235,45 @@ class MT5Executor(Executor):
                 f"{type(rates).__name__} without rate fields")
         try:
             df = pd.DataFrame(rates)
-            for col in ("time", "open", "high", "low", "close"):
+            for col in ("time", "open", "high", "low", "close",
+                        "tick_volume"):
+                # String/bool cells are corrupt shapes, not
+                # numbers to coerce (exec7a).
+                if df[col].dtype == object or \
+                        str(df[col].dtype) == "bool":
+                    raise MT5Unavailable(
+                        f"copy_rates_from_pos({symbol}) returned "
+                        f"non-numeric {col}")
                 df[col] = pd.to_numeric(df[col], errors="raise")
             import math as _math
-            if not all(_math.isfinite(v) for v in
-                       df[["open", "high", "low", "close"]]
-                       .to_numpy().ravel()):
+            import time as _time
+            ohlc = df[["open", "high", "low", "close"]] \
+                .to_numpy(dtype=float)
+            times = df["time"].to_numpy(dtype=float)
+            volumes = df["tick_volume"].to_numpy(dtype=float)
+            # Coherent bars (exec7a): negative/epsilon prices,
+            # high<low, inverted open/close vs range, negative
+            # volume, duplicate/out-of-order/future stamps all
+            # rode into indicators as market history.
+            coherent = (
+                all(_math.isfinite(v) for v in ohlc.ravel())
+                and bool((ohlc >= 1e-4).all())
+                and bool((ohlc <= 1e7).all())
+                and bool((df["high"] >= df["low"]).all())
+                and bool((df["high"] >= df[["open", "close"]]
+                          .max(axis=1)).all())
+                and bool((df["low"] <= df[["open", "close"]]
+                          .min(axis=1)).all())
+                and bool((volumes >= 0).all())
+                and bool((volumes <= 1e15).all())
+                and all(_math.isfinite(t) for t in times)
+                and bool((times > 0).all())
+                and bool((times <= _time.time() + 2 * 86400).all())
+                and all(b > a for a, b in __import__('itertools').pairwise(times)))
+            if not coherent:
                 raise MT5Unavailable(
                     f"copy_rates_from_pos({symbol}) returned "
-                    "non-finite OHLC")
+                    "incoherent OHLC/time/volume")
             df["time"] = pd.to_datetime(df["time"], unit="s",
                                         utc=True)
         except MT5Unavailable:
@@ -1160,7 +1300,7 @@ class MT5Executor(Executor):
         if info is None or not _info_matches(info, symbol):
             raise MT5Unavailable(f"symbol_info({symbol}) returned nothing — "
                                  "symbol unknown to the terminal")
-        digits = _integral(getattr(info, "digits", None))
+        digits = _exact_int(getattr(info, "digits", None))
         spec = SymbolSpec(
             name=symbol,
             tick_value=_num_or_zero(getattr(info, "trade_tick_value", None)),
@@ -1425,7 +1565,7 @@ class MT5Executor(Executor):
                 info = None
         except Exception:  # noqa: BLE001 — mask unreadable:
             info = None     # RETURN only, never a raise pre-send
-        mask = _integral(getattr(info, "filling_mode", None)) \
+        mask = _exact_int(getattr(info, "filling_mode", None)) \
             if info else None
         mask = mask if mask is not None and 0 <= mask < _MAX_ID else 0
         modes: list[int] = []
@@ -1471,7 +1611,7 @@ class MT5Executor(Executor):
         margin_raw = getattr(info, "margin", None)
         margin = _strict_num(margin_raw) \
             if margin_raw is not None else None
-        currency = getattr(info, "currency", None)
+        currency = _stored_str(getattr(info, "currency", None))
         # Impossible money (exec6a): 1e308 magnitudes sized
         # against, margin_free above equity (free = equity -
         # margin, margin >= 0) licensed oversizing, and a
@@ -1487,7 +1627,7 @@ class MT5Executor(Executor):
                          or margin > 1e15
                          or abs(equity - free_margin - margin)
                          > _tol)) \
-                or not (isinstance(currency, str)
+                or not (currency is not None
                         and 1 <= len(currency) <= 8
                         and all(33 <= ord(c) <= 126
                                 for c in currency)):
@@ -1546,7 +1686,7 @@ class MT5Executor(Executor):
             # ALL account positions are returned: exposure accounting in
             # the guards must see foreign risk too.  close_all() is the
             # operation that filters to our own magic.
-            ptype = _integral(getattr(p, "type", None))
+            ptype = _exact_int(getattr(p, "type", None))
             ticket = _ticket_of(getattr(p, "ticket", None))
             psymbol = _symbol_of(getattr(p, "symbol", None))
             magic = _magic_of(getattr(p, "magic", None))
@@ -1554,6 +1694,8 @@ class MT5Executor(Executor):
             entry = _strict_num(getattr(p, "price_open", None))
             sl = _strict_num(getattr(p, "sl", None))
             tp = _strict_num(getattr(p, "tp", None))
+            comment_raw = getattr(p, "comment", "")
+            time_raw = getattr(p, "time", None)
             # Envelope (exec6a): entry/volume/sl/tp at 1e308 and
             # a long TP below entry (a limit that would already
             # have filled) were booked as a live book.
@@ -1581,13 +1723,9 @@ class MT5Executor(Executor):
                 # closed it.
                 raise MT5Unavailable(
                     f"positions_get corrupt row: ticket "
-                    f"{getattr(p, 'ticket', None)!r}, type "
-                    f"{getattr(p, 'type', None)!r}, symbol "
-                    f"{getattr(p, 'symbol', None)!r}, magic "
-                    f"{getattr(p, 'magic', None)!r}, volume "
-                    f"{getattr(p, 'volume', None)!r}, sl "
-                    f"{getattr(p, 'sl', None)!r}, tp "
-                    f"{getattr(p, 'tp', None)!r}")
+                    f"{ticket!r}, type {ptype!r}, symbol "
+                    f"{psymbol!r}, magic {magic!r}, volume "
+                    f"{volume!r}, sl {sl!r}, tp {tp!r}")
             seen.add(ticket)
             risk = 0.0
             if sl > 0:
@@ -1602,9 +1740,13 @@ class MT5Executor(Executor):
                 except MT5Unavailable:
                     risk = _RISK_UNKNOWN
                 import math
-                if not math.isfinite(risk) or risk > _RISK_UNKNOWN:
+                # money_for_move unreadable/overflow reads 0.0
+                # (exec7a): a real stop distance at real volume
+                # never risks 0 — cap it, never understate.
+                if not math.isfinite(risk) or risk > _RISK_UNKNOWN \
+                        or (risk == 0 and entry != sl):
                     risk = _RISK_UNKNOWN
-            open_time = _exact_int(getattr(p, "time", None))
+            open_time = _exact_int(time_raw)
             import time as _time
             if open_time is not None \
                     and open_time > _time.time() + 2 * 86400:
@@ -1616,7 +1758,7 @@ class MT5Executor(Executor):
                 sl=sl if sl > 0 else None,
                 tp=tp if tp > 0 else None,
                 magic=magic,
-                alert_id=_alert_id_of(getattr(p, "comment", "")),
+                alert_id=_alert_id_of(comment_raw),
                 open_time=open_time
                 if open_time is not None and open_time >= 0 else None,
                 risk_money=risk))
@@ -1635,10 +1777,12 @@ class MT5Executor(Executor):
             info = self._lib().symbol_info(request.get("symbol"))
             if not _info_matches(info, request.get("symbol")):
                 info = None
-            digits = _integral(getattr(info, "digits", None))
+            digits_raw = getattr(info, "digits", None)
+            point_raw = getattr(info, "point", None)
+            digits = _exact_int(digits_raw)
             tick_size = _strict_num(
                 getattr(info, "trade_tick_size", None))
-            point = _coherent_point(info)
+            point = _coherent_point_values(point_raw, digits_raw)
             if tick_size is not None and tick_size > 0:
                 # A corrupt tick grid must not mangle prices:
                 # only a whole number of coherent points rounds.
@@ -1655,9 +1799,9 @@ class MT5Executor(Executor):
             return request
         out = dict(request)
         for field in ("price", "sl", "tp", "stoplimit"):
-            value = out.get(field)
-            if _finite_positive(value):
-                v = float(value)
+            value = _strict_num(out.get(field))
+            if value is not None and value > 0:
+                v = value
                 # Tick-size grid (orderpath2): digits rounding
                 # alone left prices off the trade_tick_size
                 # grid (0.05 tick, 2000.123 sent) — a stricter
@@ -1706,6 +1850,32 @@ class MT5Executor(Executor):
                 res = mt5.order_send(current)
             except Exception as exc:  # noqa: BLE001 — caller shapes it
                 return None, "; ".join(notes), exc
+            if res is not None:
+                # Snapshot fill facts ONCE (exec7a TOCTOU): a
+                # flipping result validated DONE/7001/2000.3
+                # and booked 9999/1500.0 on the re-reads.
+                from types import SimpleNamespace as _NS
+                def _snap_id(name, _res=res):
+                    raw_id = getattr(_res, name, None)
+                    ident = _identity_int(raw_id)
+                    if ident is not None:
+                        return ident
+                    # Present-but-corrupt id stays corrupt
+                    # (sentinel), never absent-with-fallback.
+                    return None if raw_id is None else -1
+                res = _NS(
+                    retcode=_retcode_of(res),
+                    order=_snap_id("order"),
+                    deal=_snap_id("deal"),
+                    price=_strict_num(getattr(res, "price", None)),
+                    volume=_strict_num(
+                        getattr(res, "volume", None)),
+                    comment=_res_comment(res))
+                # A corrupt raw retcode must stay distinguishable
+                # from a proven local rejection (res None):
+                # snapshot keeps retcode None on a non-None res,
+                # and _local_invalid requires res is None.
+                return res, "; ".join(notes), None
             if _retcode_of(res) is not None:
                 return res, "; ".join(notes), None
             # Resend ONLY on a proven local rejection (res None
@@ -2014,7 +2184,7 @@ class MT5Executor(Executor):
                 info = None
         except Exception:  # noqa: BLE001
             return None
-        mode = _integral(getattr(info, "trade_mode", None)) \
+        mode = _exact_int(getattr(info, "trade_mode", None)) \
             if info is not None else None
         if mode is None or mode == 4:      # FULL / unknown
             return None
@@ -2042,16 +2212,17 @@ class MT5Executor(Executor):
         named with numbers.  Owner bpr case (1.481 adverse on
         9.467 risk = 15.6%) still places."""
         entry = _strict_num(getattr(request, "entry_ref", None))
-        stop = _strict_num(request.stop_loss)
+        stop = _strict_num(getattr(request, "stop_loss", None))
         if entry is None or entry <= 0 or stop is None:
             return None
-        direction = 1 if request.direction == 1 else -1
+        direction = 1 if _identity_int(
+            getattr(request, "direction", None)) == 1 else -1
         risk_dist = abs(entry - stop)
         adverse = direction * (price - entry)
         atr = _strict_num(getattr(request, "atr", None))
         stop_dist = abs(price - stop)
-        tp = _strict_num(request.take_profit) \
-            if request.take_profit else None
+        tp_raw = getattr(request, "take_profit", None)
+        tp = _strict_num(tp_raw) if tp_raw else None
         tp_dist = abs(tp - price) if tp else None
         why = None
         if risk_dist > 0 and adverse > 0.5 * risk_dist:
@@ -2143,27 +2314,31 @@ class MT5Executor(Executor):
         # covers a long market closure.  Absurd relative spread
         # likewise: >2% of bid is a degenerate quote (gold's
         # blown-out spread is ~0.1%), never a price to send on.
+        # Snapshot once (exec7a TOCTOU): bid/ask/time read a
+        # single time into plain values, judged, and THAT
+        # snapshot prices the send — a flipping tick property
+        # validated 2000.0 and priced the close at 1900.0.
+        bid = _strict_num(getattr(tick, "bid", None)) \
+            if tick is not None else None
+        ask = _strict_num(getattr(tick, "ask", None)) \
+            if tick is not None else None
         tick_time = _exact_int(getattr(tick, "time", None)) \
             if tick is not None else None
         import time as _time
         _now = _time.time()
-        if tick is None or not _finite_positive(
-                getattr(tick, "bid", None)) or not _finite_positive(
-                getattr(tick, "ask", None)) \
-                or float(tick.ask) < float(tick.bid) \
-                or float(tick.ask) > 1e7 \
-                or float(tick.ask) - float(tick.bid) \
-                > 0.02 * float(tick.bid) \
+        if tick is None or bid is None or bid < 1e-4 \
+                or ask is None or ask < bid or ask > 1e7 \
+                or ask - bid > 0.02 * bid \
                 or tick_time is None \
                 or not _now - 7 * 86400 <= tick_time \
                 <= _now + 2 * 86400:
             return None, OrderResult(
                 False, message=f"no sane tick for {symbol} "
-                               f"(bid {getattr(tick, 'bid', None)!r}, "
-                               f"ask {getattr(tick, 'ask', None)!r}, "
-                               f"time {getattr(tick, 'time', None)!r})",
+                               f"(bid {bid!r}, ask {ask!r}, "
+                               f"time {tick_time!r})",
                 reason_code="order.no_tick")
-        return tick, None
+        from types import SimpleNamespace as _NS
+        return _NS(bid=bid, ask=ask, time=tick_time), None
 
     def _effective_magic(self, request) -> int | None:
         """The magic an open will carry: the request's own, else
@@ -2205,9 +2380,14 @@ class MT5Executor(Executor):
         the broker — the broker would reject it anyway, and a
         refusal here is a clean error, not a broker rejection.
         """
-        refusal = validate_order_request(request)
-        if refusal is not None:
-            return refusal
+        # Snapshot first (exec7a): validate + send judge the
+        # SAME exact-type copy — a flipping/lying request
+        # validated long/XAUUSD/stored-stop and sent
+        # short/EURUSD/claimed-stop on the re-reads.
+        snap = snapshot_order_request(request)
+        if isinstance(snap, OrderResult):
+            return snap
+        request = snap
         refusal = self._magic_refusal(request)
         if refusal is not None:
             return refusal
@@ -2477,15 +2657,13 @@ class MT5Executor(Executor):
         out: list[PendingOrder] = []
         seen: set[int] = set()
         for o in _rows_of(raw, "orders_get"):
-            t = _integral(getattr(o, "type", None))
+            t = _exact_int(getattr(o, "type", None))
             if t not in kinds:
                 # Unknown type (stop-limit 6, 99, market 0/1) was
                 # silently dropped / mapped "market": a resting
                 # order the book cannot see is unaccounted risk.
                 raise MT5Unavailable(
-                    f"orders_get corrupt row: ticket "
-                    f"{getattr(o, 'ticket', None)!r}, type "
-                    f"{getattr(o, 'type', None)!r}")
+                    f"orders_get corrupt row: type {t!r}")
             kind, direction = kinds[t]
             ticket = _ticket_of(getattr(o, "ticket", None))
             osymbol = _symbol_of(getattr(o, "symbol", None))
@@ -2494,6 +2672,7 @@ class MT5Executor(Executor):
             volume = _strict_num(getattr(o, "volume_current", None))
             sl = _strict_num(getattr(o, "sl", None))
             tp = _strict_num(getattr(o, "tp", None))
+            comment_raw = getattr(o, "comment", "")
             # Envelope + stop/target side vs the resting price
             # (exec6a): 1e308 price/volume and a buy-limit whose
             # SL sits above its price were booked as resting risk.
@@ -2511,13 +2690,9 @@ class MT5Executor(Executor):
                     or (tp > 0 and (tp - price) * direction <= 0):
                 raise MT5Unavailable(
                     f"orders_get corrupt row: ticket "
-                    f"{getattr(o, 'ticket', None)!r}, symbol "
-                    f"{getattr(o, 'symbol', None)!r}, magic "
-                    f"{getattr(o, 'magic', None)!r}, price "
-                    f"{getattr(o, 'price_open', None)!r}, volume "
-                    f"{getattr(o, 'volume_current', None)!r}, sl "
-                    f"{getattr(o, 'sl', None)!r}, tp "
-                    f"{getattr(o, 'tp', None)!r}")
+                    f"{ticket!r}, symbol {osymbol!r}, magic "
+                    f"{magic!r}, price {price!r}, volume "
+                    f"{volume!r}, sl {sl!r}, tp {tp!r}")
             seen.add(ticket)
             out.append(PendingOrder(
                 ticket=ticket, symbol=osymbol, kind=kind,
@@ -2525,7 +2700,7 @@ class MT5Executor(Executor):
                 sl=sl if sl > 0 else None,
                 tp=tp if tp > 0 else None,
                 magic=magic,
-                alert_id=_alert_id_of(getattr(o, "comment", ""))))
+                alert_id=_alert_id_of(comment_raw)))
         return out
 
     def _position_row(self, ticket_i: int):
@@ -2548,21 +2723,35 @@ class MT5Executor(Executor):
         matches = [p for p in rows
                    if _ticket_of(getattr(p, "ticket", None))
                    == ticket_i]
+        # (ticket read once per row above; identity is the
+        # plain int, never a lying __eq__ claim)
         if len(matches) != 1:
             return None, OrderResult(
                 False, ticket=ticket_i,
                 message=f"positions_get identity mismatch for "
-                        f"{ticket_i}: tickets "
-                        f"{[getattr(p, 'ticket', None) for p in rows]!r}",
+                        f"{ticket_i}: {len(rows)} row(s)",
                 reason_code="order.invalid_request")
         p = matches[0]
-        if _symbol_of(getattr(p, "symbol", None)) is None:
+        # Snapshot the row ONCE (exec7a TOCTOU): type/symbol/
+        # volume/magic/stops flipped between the identity
+        # check and the close/modify send built from re-reads.
+        from types import SimpleNamespace as _NS
+        snap = _NS(
+            ticket=ticket_i,
+            type=getattr(p, "type", None),
+            symbol=_symbol_of(getattr(p, "symbol", None)),
+            magic=getattr(p, "magic", None),
+            volume=getattr(p, "volume", None),
+            price_open=getattr(p, "price_open", None),
+            sl=getattr(p, "sl", None),
+            tp=getattr(p, "tp", None),
+            comment=getattr(p, "comment", ""))
+        if snap.symbol is None:
             return None, OrderResult(
                 False, ticket=ticket_i,
-                message=f"position {ticket_i} symbol "
-                        f"{getattr(p, 'symbol', None)!r} is not a name",
+                message=f"position {ticket_i} symbol is not a name",
                 reason_code="order.invalid_request")
-        return p, None
+        return snap, None
 
     def cancel_pending(self, ticket: int) -> OrderResult:
         """Cancel one pending order (TRADE_ACTION_REMOVE).  A ticket
@@ -2635,15 +2824,17 @@ class MT5Executor(Executor):
                 False, message=f"modify_sl refused: ticket "
                                f"{ticket!r} is not a positive integer",
                 reason_code="order.invalid_request")
-        if not _finite_positive(sl) or float(sl) > 1e7:
+        sl_v = _num(sl)
+        tp_v = _num(tp) if tp is not None else None
+        if sl_v is None or not 1e-4 <= sl_v <= 1e7:
             return OrderResult(
                 False, ticket=ticket_i,
                 message=f"modify_sl refused: sl {sl!r} is not a "
                         f"finite positive price (0 would remove "
                         f"the stop)",
                 reason_code="order.invalid_stops")
-        if tp is not None and (not _finite_positive(tp)
-                               or float(tp) > 1e7):
+        if tp is not None and (tp_v is None
+                               or not 1e-4 <= tp_v <= 1e7):
             return OrderResult(
                 False, ticket=ticket_i,
                 message=f"modify_sl refused: tp {tp!r} is not a "
@@ -2656,12 +2847,12 @@ class MT5Executor(Executor):
             return refusal
         buy = self._const(mt5, "POSITION_TYPE_BUY")
         sell = self._const(mt5, "POSITION_TYPE_SELL")
-        ptype = _integral(getattr(p, "type", None))
+        ptype = _exact_int(getattr(p, "type", None))
         if ptype not in (buy, sell):
             return OrderResult(
                 False, ticket=ticket_i,
                 message=f"modify_sl refused: position type "
-                        f"{getattr(p, 'type', None)!r} is not "
+                        f"{ptype!r} is not "
                         f"BUY/SELL — side unknown",
                 reason_code="order.invalid_request")
         # Corrupt existing stops refuse, never silently rewrite:
@@ -2690,8 +2881,8 @@ class MT5Executor(Executor):
             "action": self._const(mt5, "TRADE_ACTION_SLTP"),
             "position": ticket_i,
             "symbol": p.symbol,
-            "sl": float(sl),
-            "tp": float(tp) if tp is not None else existing_tp,
+            "sl": sl_v,
+            "tp": tp_v if tp_v is not None else existing_tp,
         }
         rounded = self._round_prices(request)
         refusal = self._rounded_zero_refusal(request, rounded)
@@ -2824,6 +3015,8 @@ class MT5Executor(Executor):
                     == ticket_i]
 
         deals = _fetch(position=ticket_i)
+        if deals is not None and len(deals) > 10_000:
+            return None
         if not deals:
             import datetime as _dt
             _to = _dt.datetime.now() + _dt.timedelta(days=1)
@@ -2881,6 +3074,10 @@ class MT5Executor(Executor):
                         return None
                     continue
                 _seen_deals[_dt] = row
+            elif row in outs:
+                # Identical ticketless duplicate (exec7a)
+                # double-counted profit.
+                continue
             outs.append(row)
         if not outs:
             return None
@@ -2920,8 +3117,9 @@ class MT5Executor(Executor):
         if info is None or not _info_matches(info, symbol):
             return None
         point = _coherent_point(info)
-        stops = _integral(getattr(info, "trade_stops_level", None))
-        freeze = _integral(getattr(info, "trade_freeze_level", None))
+        stops = _exact_int(getattr(info, "trade_stops_level", None))
+        freeze = _exact_int(
+            getattr(info, "trade_freeze_level", None))
         if point is None or point <= 0 \
                 or stops is None or not 0 <= stops <= _LEVEL_CAP \
                 or freeze is None or not 0 <= freeze <= _LEVEL_CAP:
@@ -2947,14 +3145,14 @@ class MT5Executor(Executor):
             return refusal
         buy = self._const(mt5, "POSITION_TYPE_BUY")
         sell = self._const(mt5, "POSITION_TYPE_SELL")
-        ptype = _integral(getattr(p, "type", None))
+        ptype = _exact_int(getattr(p, "type", None))
         if ptype not in (buy, sell):
             # Junk type read as SHORT: the close went out as a
             # BUY against a position of unknown side.
             return OrderResult(
                 False, ticket=ticket_i,
                 message=f"close refused: position type "
-                        f"{getattr(p, 'type', None)!r} is not "
+                        f"{ptype!r} is not "
                         f"BUY/SELL — side unknown",
                 reason_code="order.invalid_request")
         # Magic is identity: -5/huge rode verbatim and a corrupt
@@ -2968,20 +3166,22 @@ class MT5Executor(Executor):
                         f"{getattr(p, 'magic', None)!r} corrupt",
                 reason_code="order.invalid_request")
         held = _strict_num(getattr(p, "volume", None))
-        if held is None or held <= 0:
+        if held is None or not 0 < held <= 10_000:
             return OrderResult(
                 False, ticket=ticket_i,
                 message=f"close refused: held volume "
                         f"{getattr(p, 'volume', None)!r} is not a "
                         f"finite positive lot size",
                 reason_code="order.invalid_close_volume")
-        if volume is not None and not _finite_positive(volume):
+        volume_v = _num(volume) if volume is not None else None
+        if volume is not None and (volume_v is None
+                                   or volume_v <= 0):
             return OrderResult(
                 False, ticket=ticket_i,
                 message=f"close volume {volume!r} is not a finite "
                         f"positive lot size",
                 reason_code="order.invalid_close_volume")
-        vol = float(volume) if volume is not None else held
+        vol = volume_v if volume_v is not None else held
         if vol > held + 1e-12:
             return OrderResult(
                 False, ticket=ticket_i,
@@ -3072,7 +3272,11 @@ class MT5Executor(Executor):
         # filter (a mismatch raises before anything closes); the
         # symbol check here is the second lock — close_all must
         # never close another symbol's position (order4 audit).
+        symbol_s = _symbol_of(symbol) if symbol is not None \
+            else None
+        if symbol is not None and symbol_s is None:
+            return []
         return [self.close_position(p.ticket)
-                for p in self.positions(symbol)
+                for p in self.positions(symbol_s)
                 if p.magic == magic
-                and (symbol is None or p.symbol == symbol)]
+                and (symbol_s is None or p.symbol == symbol_s)]

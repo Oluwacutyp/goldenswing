@@ -99,14 +99,46 @@ class GateVerdict:
         # Exact types (risk6b): a str/list subclass whose
         # format/iter lie rendered a PASS headline over a
         # blocked gate.
-        if type(self.headline) is not str:
-            self.headline = ""
-        if type(self.lines) is not list:
-            self.lines = []
-        if self.ready is not True or self.block_reason:
-            self.ready = False
-            if not self.block_reason:
-                self.block_reason = "startup gate not ready"
+        stored = object.__getattribute__(self, "__dict__")
+        if type(stored.get("headline")) is not str:
+            stored["headline"] = ""
+        lines = stored.get("lines")
+        stored["lines"] = [str.__str__(x) for x in
+                           list(list.__iter__(lines))[:64]
+                           if isinstance(x, str)] \
+            if type(lines) is list else []
+        reason = stored.get("block_reason")
+        stored["block_reason"] = str.__str__(reason) \
+            if isinstance(reason, str) and str.__str__(reason) \
+            else None
+        if stored.get("ready") is not True \
+                or stored["block_reason"]:
+            stored["ready"] = False
+            if not stored["block_reason"]:
+                stored["block_reason"] = "startup gate not ready"
+
+    def __getattribute__(self, name):
+        # Exec7c mutation: v.ready = True after construction
+        # (or a block_reason stamped onto a pass) read as
+        # ready at every consumer.  The verdict reads as
+        # stored + consistent, like FrictionAssessment.
+        if name in ("ready", "headline", "lines",
+                    "block_reason"):
+            stored = object.__getattribute__(self, "__dict__")
+            if name == "ready":
+                return stored.get("ready") is True \
+                    and not stored.get("block_reason")
+            if name == "headline":
+                headline = stored.get("headline")
+                return headline if type(headline) is str else ""
+            if name == "lines":
+                lines = stored.get("lines")
+                return list(lines) if type(lines) is list else []
+            reason = stored.get("block_reason")
+            return str.__str__(reason) \
+                if isinstance(reason, str) \
+                and str.__str__(reason) else None
+        return object.__getattribute__(self, name)
 
 
 @dataclass
@@ -128,11 +160,9 @@ def _exact_ticket(value) -> int | None:
     never a truncated float/string).  Anything else is a
     corrupt record — counted bad, never matched against a
     broker ticket it does not name."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value if value > 0 else None
-    if isinstance(value, float) and value.is_integer() \
+    if type(value) is int:
+        return value if 0 < value < 2 ** 63 else None
+    if type(value) is float and value.is_integer() \
             and 0 < value < 2 ** 63:
         return int(value)
     return None
@@ -149,48 +179,69 @@ _CONFUSABLES = {
 
 
 def _norm_token(value) -> str:
-    """Respelled token normalized (exec6c): NFKC, zero-width
-    strip, casefold, Cyrillic/Greek homoglyphs folded — a
-    "cl\u200bose" type or "Ticket" key is the same word
-    wearing a costume, never a different record."""
+    """Respelled token normalized (exec6c/7c): NFKD, format/
+    combining chars stripped, homoglyphs folded, casefold,
+    separators removed — "cl\\u2060ose", "clo\\u0301se" and
+    "cl_ose" are the same word wearing a costume, never a
+    different record."""
     if not isinstance(value, str):
         return ""
-    text = unicodedata.normalize("NFKC", value)
-    text = "".join(c for c in text
-                   if c not in "\u200b\u200c\u200d\ufeff")
-    return "".join(_CONFUSABLES.get(c, c)
-                   for c in text.strip().lower())
+    decomposed = unicodedata.normalize(
+        "NFKD", str.__str__(value))
+    kept = []
+    for c in decomposed:
+        if unicodedata.category(c) in ("Cf", "Mn", "Me"):
+            continue
+        c = _CONFUSABLES.get(c, c)
+        if c.isspace() or c in "_-.":
+            continue
+        kept.append(c)
+    return "".join(kept).casefold()
 
 
 def _scan_journal_tail(path: Path,
                        max_bytes: int = JOURNAL_TAIL_BYTES) -> _JournalScan:
     if isinstance(max_bytes, bool) \
-            or not isinstance(max_bytes, int) or max_bytes <= 0:
+            or not isinstance(max_bytes, int) \
+            or int.__int__(max_bytes) <= 0:
         max_bytes = JOURNAL_TAIL_BYTES
+    else:
+        max_bytes = min(int.__int__(max_bytes), 256 * 1024 * 1024)
     scan = _JournalScan()
+    # Exec7c TOCTOU: stat-then-open let a FIFO swapped in
+    # between block the gate forever.  One fd, nonblocking,
+    # fstat on the opened file itself.
     try:
-        _st = path.stat()
+        fd = os.open(os.fspath(path),
+                     os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except (OSError, TypeError, ValueError) as exc:
+        scan.error = str(exc)
+        return scan
+    try:
+        _st = os.fstat(fd)
         size = _st.st_size
+        scan.exists = True
+        if not _stat.S_ISREG(_st.st_mode):
+            scan.error = "journal path is not a regular file"
+            return scan
+        start = max(0, size - max_bytes)
+        scan.truncated = start > 0
+        scan.window_mb = (size - start) / (1024 * 1024)
+        os.lseek(fd, start, os.SEEK_SET)
+        chunks = []
+        remaining = size - start
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, 1024 * 1024))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
     except OSError as exc:
         scan.error = str(exc)
         return scan
-    scan.exists = True
-    if not _stat.S_ISREG(_st.st_mode):
-        # Exec6c: a FIFO/device squatting on the journal path
-        # blocked the gate forever on open; exists-but-not-a-
-        # file is unreadable, HALT-shaped.
-        scan.error = "journal path is not a regular file"
-        return scan
-    start = max(0, size - max_bytes)
-    scan.truncated = start > 0
-    scan.window_mb = (size - start) / (1024 * 1024)
-    try:
-        with path.open("rb") as fh:
-            fh.seek(start)
-            raw = fh.read()
-    except OSError as exc:
-        scan.error = str(exc)
-        return scan
+    finally:
+        os.close(fd)
     scan.readable = True
     if raw and not raw.endswith(b"\n"):
         scan.torn_tail = True
@@ -228,7 +279,11 @@ def _scan_journal_tail(path: Path,
 
         def _pairs(pairs, _dup_keys=_dup_keys):
             keys = [k for k, _v in pairs]
-            if len(keys) != len(set(keys)):
+            # Respelled duplicates too (exec7c): {"type":
+            # "close", "type\\u2060": "note"} shadowed truth.
+            canon = [_norm_token(k) for k in keys]
+            if len(keys) != len(set(keys)) \
+                    or len(canon) != len(set(canon)):
                 _dup_keys.append(True)
             return dict(pairs)
         try:
@@ -254,7 +309,9 @@ def _scan_journal_tail(path: Path,
         # "cl\u200bose" is close truth in costume; counting
         # it as a note PASSed a broker-open divergence.
         _near = [k for k in rec
-                 if _norm_token(k) in ("type", "ticket")
+                 if (_norm_token(k) in ("type", "ticket")
+                     or _norm_token(k).startswith("ticket")
+                     or _norm_token(k).startswith("type"))
                  and k not in ("type", "ticket")]
         _type_raw = rec.get("type")
         _type = _norm_token(_type_raw) \
@@ -264,10 +321,21 @@ def _scan_journal_tail(path: Path,
             scan.bad_lines += 1
             continue
         if _type not in ("open", "close"):
+            # Exec7c: a non-string type, or an unknown type
+            # naming open/close ("closed", "reopen"), beside
+            # a ticket is close truth the scan cannot read —
+            # counting it as a note PASSed a divergence.
+            if "type" in rec and (not isinstance(_type_raw, str)
+                                  or "close" in _type
+                                  or "open" in _type):
+                scan.bad_lines += 1
             continue
         ticket = _exact_ticket(rec.get("ticket"))
-        if rec.get("ticket") is not None and ticket is None:
+        if ticket is None:
+            # Ticketless/junk-ticket open/close (exec7c):
+            # counted as a close with no ticket truth.
             scan.bad_lines += 1
+            continue
         # Sequence truth (exec6c): the LAST record per ticket
         # governs — a close followed by a re-open (ticket
         # reuse) is open, not a divergence.
@@ -375,7 +443,7 @@ def _latest_close(frames: dict, tf: str) -> datetime | None:
         if frame is None or len(frame) == 0:
             return None
         last_open = frame.index[-1]
-    except (TypeError, AttributeError, IndexError, KeyError):
+    except Exception:  # noqa: BLE001 - unreadable frame clock
         return None
     if hasattr(last_open, "to_pydatetime"):
         try:
@@ -386,7 +454,17 @@ def _latest_close(frames: dict, tf: str) -> datetime | None:
             or last_open != last_open:  # noqa: PLR0124 - NaT self-unequal
         return None
     try:
-        ts = last_open + timedelta(minutes=_TF_MINUTES[tf])
+        # Stored fields (exec7c lying datetime subclass).
+        plain = datetime(
+            datetime.year.__get__(last_open),
+            datetime.month.__get__(last_open),
+            datetime.day.__get__(last_open),
+            datetime.hour.__get__(last_open),
+            datetime.minute.__get__(last_open),
+            datetime.second.__get__(last_open),
+            datetime.microsecond.__get__(last_open),
+            tzinfo=last_open.tzinfo)
+        ts = plain + timedelta(minutes=_TF_MINUTES[tf])
     except OverflowError:
         return None
     if ts.tzinfo is None:
@@ -402,8 +480,15 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
     never silent, never a fake pass."""
     if not isinstance(now, datetime):
         now = datetime.now(timezone.utc)
-    elif now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
+    else:
+        now = datetime(
+            datetime.year.__get__(now), datetime.month.__get__(now),
+            datetime.day.__get__(now), datetime.hour.__get__(now),
+            datetime.minute.__get__(now),
+            datetime.second.__get__(now),
+            datetime.microsecond.__get__(now), tzinfo=now.tzinfo)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
     try:
         journal_path = Path(journal_path)
         # Caller-shape validation: a junk magic filters every
@@ -511,6 +596,9 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                     raise TypeError(
                         f"broker symbol unreadable: {_sym!r}")
             broker_tickets = {int(row[2]) for row in positions}
+            if len(broker_tickets) != len(positions):
+                raise TypeError(
+                    "broker positions carry duplicate tickets")
             unresolved = _unresolved_divergences(str(gate_journal))
             divergent = []
             for _pos, _m, _ticket, _vol, _sym in positions:
@@ -567,9 +655,13 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                     except ValueError:
                         continue
                     if isinstance(event, dict) \
-                            and event.get("kind") == "ended" \
+                            and _norm_token(event.get("kind")) \
+                            == "ended" \
                             and isinstance(event.get("started_at"), str) \
-                            and event.get("started_at"):
+                            and event.get("started_at") \
+                            and all(e["started_at"]
+                                    != event["started_at"]
+                                    for e in ended):
                         ended.append(event)
             for event in sorted(ended, key=lambda e: e["started_at"]):
                 gap_start = event["started_at"]
