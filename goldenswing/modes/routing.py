@@ -24,7 +24,8 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from numbers import Real
+from decimal import Decimal
+from fractions import Fraction
 
 from ..golden.detector import PLAYBOOKS, playbook_of
 
@@ -50,16 +51,40 @@ PHASE_GROUPS = ("accumulation", "distribution", "consolidation",
                 "manipulation", "expansion", "trend", "unknown")
 
 
+_NUMPY_SCALARS = frozenset({
+    "float16", "float32", "float64", "longdouble",
+    "int8", "int16", "int32", "int64",
+    "uint8", "uint16", "uint32", "uint64"})
+_NUMPY_INTS = frozenset({
+    "int8", "int16", "int32", "int64",
+    "uint8", "uint16", "uint32", "uint64"})
+
+
 def _finite(v) -> float | None:
     """Finite float or None — a huge int (10**400) is corrupt,
     not an OverflowError escaping math.isfinite.  Stored value,
     never a lying subclass's __float__: a winner avg_r stored
-    +5.0 with __float__ -5.0 muted its cell (modes6a)."""
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
+    +5.0 with __float__ -5.0 muted its cell (modes6a).  Exact
+    Decimal/Fraction/numpy scalars are honest numeric dress: a
+    measured loser in Decimal dress escaped muting entirely
+    (modes7a).  Masked constants and subclasses of the exact
+    types stay absent."""
+    if isinstance(v, bool):
         return None
     try:
-        f = float.__float__(v) if isinstance(v, float) \
-            else float(int.__int__(v))
+        if isinstance(v, float):
+            f = float.__float__(v)
+        elif isinstance(v, int):
+            f = float(int.__int__(v))
+        elif type(v) in (Decimal, Fraction):
+            if type(v) is Decimal and not v.is_finite():
+                return None
+            f = float(v)
+        elif type(v).__module__ == "numpy" \
+                and type(v).__name__ in _NUMPY_SCALARS:
+            f = float(v)
+        else:
+            return None
     except (OverflowError, ValueError):
         return None
     return f if math.isfinite(f) else None
@@ -70,8 +95,17 @@ def _plain_str(v):
 
 
 def _plain_int(v):
-    return int.__int__(v) if isinstance(v, int) \
-        and not isinstance(v, bool) else None
+    if isinstance(v, int) and not isinstance(v, bool):
+        return int.__int__(v)
+    if (type(v) is Decimal and v.is_finite()
+            and v == v.to_integral_value()
+            or type(v) is Fraction and v.denominator == 1) \
+            and abs(v) <= 10 ** 15:
+        return int(v)
+    if type(v).__module__ == "numpy" \
+            and type(v).__name__ in _NUMPY_INTS:
+        return int(v)
+    return None
 
 
 def _plain_dict(v):
@@ -115,6 +149,46 @@ class CellStats:
     total_r: float = 0.0
 
 
+def _snapshot_cell(c) -> CellStats:
+    """Plain copy of an evaluated cell: mutating the caller's
+    CellStats (object.__setattr__ past frozen) must not rewrite
+    the table/matrix record it was evaluated into (modes7a).
+    Each field is read exactly once."""
+    n = _plain_int(getattr(c, "n", None))
+    win = _finite(getattr(c, "win_rate", None))
+    avg = _finite(getattr(c, "avg_r", None))
+    total = _finite(getattr(c, "total_r", None))
+    return CellStats(n=n if n is not None else 0,
+                     win_rate=win if win is not None else 0.0,
+                     avg_r=avg if avg is not None else 0.0,
+                     total_r=total if total is not None else 0.0)
+
+
+def _cell_consistent(n: int, win, avg: float, total) -> bool:
+    """Aggregates that contradict each other are corrupt
+    evidence, never a muted cell: 100% wins averaging negative
+    R, a win% that is not a count of wins, or a total_r whose
+    sign/magnitude belies avg_r x n (modes7a).  A zero total_r
+    is the hand-built-cell default (absent), not a claim."""
+    if win is not None:
+        if not 0.0 <= win <= 100.0:
+            return False
+        if win == 100.0 and avg < 0.0:
+            return False
+        wins = win * n / 100.0
+        if abs(wins - round(wins)) > n * 0.0005 + 1e-9:
+            return False
+    if total:
+        if (total < 0.0) != (avg < 0.0):
+            return False
+        expected = avg * n
+        if math.isfinite(expected) and abs(total) < 1.7e308 \
+                and abs(total - expected) > max(
+                    0.01 * n, 0.01 * abs(expected)):
+            return False
+    return True
+
+
 def build_matrix(outcomes, states) -> dict[tuple[str, str], CellStats]:
     """Slice shadow-book outcomes by (phase group × playbook).
 
@@ -148,33 +222,34 @@ def build_matrix(outcomes, states) -> dict[tuple[str, str], CellStats]:
         # a measured losing cell.
         # Stored index: a lying __index__ pointing at slot 0 must
         # not attribute an out-of-range outcome to that state.
-        idx = _plain_int(getattr(getattr(o, "signal", None),
-                                 "index", None))
+        # Snapshot once: a flipping signal/phase property must
+        # not validate one object and attribute another (modes7a).
+        sig = getattr(o, "signal", None)
+        idx = _plain_int(getattr(sig, "index", None))
         if idx is None or not 0 <= idx < len(states):
             continue
         st = states[idx]
         if st is None:
             continue
-        r = getattr(o, "r_net", None)
-        if isinstance(r, bool) or not isinstance(r, Real):
-            # A string R ("-1.5") was coerced into the matrix and
-            # muted cells on fabricated stats.
-            continue
-        r = _finite(r)
+        # A string R ("-1.5") was coerced into the matrix and
+        # muted cells on fabricated stats; exact Decimal/
+        # Fraction/numpy R is measured dress, masked is absent.
+        r = _finite(getattr(o, "r_net", None))
         if r is None:
             continue
-        kind = _plain_str(getattr(o.signal, "kind", None))
+        kind = _plain_str(getattr(sig, "kind", None))
         if not isinstance(kind, str) or not kind:
             continue
         features = getattr(st, "features", None)
         if features is None:
             raw = None
-        elif not hasattr(getattr(features, "phase", None), "phase"):
-            # A corrupt feature read is absent, not "unknown"
-            # phase evidence (features=None is the honest absent).
-            continue
         else:
-            raw = features.phase.phase
+            phase_obj = getattr(features, "phase", None)
+            if not hasattr(phase_obj, "phase"):
+                # A corrupt feature read is absent, not "unknown"
+                # phase evidence (features=None is honest absent).
+                continue
+            raw = phase_obj.phase
         try:
             playbook = playbook_of(st, kind)
         except (AttributeError, TypeError, ValueError):
@@ -231,11 +306,12 @@ class RouteTable:
         thr = _finite(self.golden_threshold)
         object.__setattr__(
             self, "golden_threshold",
-            thr if thr is not None and thr > 0 else 60.0)
+            thr if thr is not None and thr >= 0.001 else 60.0)
         cap = _finite(self.cap)
         object.__setattr__(
             self, "cap",
-            cap if cap is not None and 0 < cap < self.golden_threshold
+            cap if cap is not None and 1e-9 <= cap
+            < self.golden_threshold
             else _cap_below(self.golden_threshold))
         min_n = _plain_int(self.min_n)
         object.__setattr__(
@@ -244,7 +320,9 @@ class RouteTable:
         # Stored entries: dict.copy/list.copy bypass a lying
         # subclass's items()/__iter__; plain str entries bypass
         # lying __eq__/__hash__ vocabulary matches (modes6a).
-        object.__setattr__(self, "cells", _plain_dict(self.cells))
+        object.__setattr__(self, "cells", {
+            k: _snapshot_cell(v) if isinstance(v, CellStats) else v
+            for k, v in _plain_dict(self.cells).items()})
         muted = self.muted
         if isinstance(muted, (str, bytes, dict)):
             muted = ()
@@ -273,9 +351,9 @@ class RouteTable:
             # Re-validate at call time: a forged cap (object
             # __setattr__ past the frozen gate) must not un-mute.
             thr = _finite(self.golden_threshold)
-            thr = thr if thr is not None and thr > 0 else 60.0
+            thr = thr if thr is not None and thr >= 0.001 else 60.0
             cap = _finite(self.cap)
-            if cap is None or not 0 < cap < thr:
+            if cap is None or not 1e-9 <= cap < thr:
                 cap = _cap_below(thr)
             return cap
         return None
@@ -290,20 +368,38 @@ def derive_route_table(cells: dict[tuple[str, str], CellStats],
     min_n = plain_min if plain_min is not None and plain_min >= 1 \
         else MUTE_MIN_N
     thr = _finite(golden_threshold)
-    golden_threshold = thr if thr is not None and thr > 0 else 60.0
+    golden_threshold = thr if thr is not None and thr >= 0.001 else 60.0
     cells = _plain_dict(cells)
     muted = set()
+    seen: set = set()
+    ambiguous: set = set()
     for key, c in cells.items():
         pair = _plain_seq(key) if isinstance(key, tuple) else None
         if pair is None or len(pair) != 2:
             continue
         phase = _plain_str(pair[0])
         playbook = _plain_str(pair[1])
+        if phase not in PHASE_GROUPS \
+                or not isinstance(playbook, str) or not playbook:
+            continue
+        plain_key = (phase, playbook)
+        if plain_key in seen:
+            # Two entries for one plain cell (lying-hash key):
+            # which aggregate is measured is ambiguous — the
+            # loser must not win by insertion order (modes7a).
+            ambiguous.add(plain_key)
+            continue
+        seen.add(plain_key)
+        # Snapshot each field once (flipping properties).
         n = _plain_int(getattr(c, "n", None))
-        if phase in PHASE_GROUPS and isinstance(playbook, str) \
-                and playbook and n is not None and n >= min_n \
-                and (_finite(getattr(c, "avg_r", None)) or 0.0) < 0.0:
-            muted.add((phase, playbook))
+        avg = _finite(getattr(c, "avg_r", None))
+        win = _finite(getattr(c, "win_rate", None))
+        total = _finite(getattr(c, "total_r", None))
+        if n is not None and n >= min_n and avg is not None \
+                and avg < 0.0 \
+                and _cell_consistent(n, win, avg, total):
+            muted.add(plain_key)
+    muted -= ambiguous
     muted = frozenset(muted)
     cap = _cap_below(golden_threshold)
     return RouteTable(cells=dict(cells), muted=muted, min_n=min_n,
@@ -316,4 +412,6 @@ def matrix_rows(cells: dict[tuple[str, str], CellStats]):
     cells = _plain_dict(cells)
     for ph in PHASE_GROUPS:
         for pb in PLAYBOOKS:
-            yield ph, pb, cells.get((ph, pb), CellStats())
+            cell = cells.get((ph, pb))
+            yield ph, pb, (_snapshot_cell(cell)
+                           if cell is not None else CellStats())

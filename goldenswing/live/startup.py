@@ -58,7 +58,9 @@ from __future__ import annotations
 import functools
 import logging
 import os
+import re
 import time
+import unicodedata
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -106,6 +108,53 @@ class InitReport:
     ready: bool = False
     ready_reason: str = ""
     error: str | None = None
+
+
+_SECRET_RE = re.compile(
+    r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|"
+    r"bot[_-]?token|token|password|passwd|secret|authorization|"
+    r"private[_-]?key|credential\w*)\b\s*[:=]\s*\S+"
+    r"|\bbearer\s+\S+"
+    r"|\b[0-9]{8,12}:[A-Za-z0-9_-]{30,}\b")
+
+
+def _redact(text) -> str:
+    """Secrets never ride a startup report/alert (modes7c):
+    a halt reason or exception carrying token=... reached
+    the gate headline verbatim."""
+    try:
+        plain = str.__str__(text) if isinstance(text, str) \
+            else str(text)
+    except Exception:  # noqa: BLE001 — evil __str__
+        return "?"
+    return _SECRET_RE.sub("<redacted>", plain)
+
+
+_HOMOGLYPHS = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "х": "x",
+    "у": "y", "і": "i", "ј": "j", "ѕ": "s", "һ": "h",
+    "А": "A", "В": "B", "Е": "E", "К": "K", "М": "M", "Н": "H",
+    "О": "O", "Р": "P", "С": "C", "Т": "T", "Х": "X",
+    "α": "a", "ε": "e", "ι": "i", "κ": "k", "ν": "v", "ο": "o",
+    "ρ": "p", "τ": "t", "χ": "x",
+})
+
+
+def _canon_token(text: str) -> str:
+    folded = unicodedata.normalize("NFKD", str.__str__(text))
+    folded = "".join(
+        ch for ch in folded
+        if not unicodedata.category(ch).startswith("M")
+        and unicodedata.category(ch) != "Cf")
+    return re.sub(r"[\s\-.]+", "_",
+                  folded.translate(_HOMOGLYPHS).casefold())
+
+
+def _safe_str(value) -> str:
+    try:
+        return str(value)
+    except Exception:  # noqa: BLE001 — evil __str__
+        return ""
 
 
 def _raw_open_gap(gap_tracker):
@@ -291,6 +340,7 @@ def initialize_engine(*, journal_path: str,
         return _wrapper
 
     def _alert(msg: str) -> None:
+        msg = _redact(msg)
         log.warning(msg)
         if on_alert is not None:
             try:
@@ -302,9 +352,10 @@ def initialize_engine(*, journal_path: str,
         # Pathological, not routine: the network is effectively down. Page
         # the operator; the next scheduled run retries from the journal.
         _alert(f"startup: init budget exhausted: {exc}")
-        report.error = str(exc)
+        report.error = _redact(exc)
         report.ready = False
-        report.ready_reason = f"init budget exhausted: {exc}; next run retries"
+        report.ready_reason = _redact(
+            f"init budget exhausted: {exc}; next run retries")
         return report
 
     try:
@@ -318,11 +369,11 @@ def initialize_engine(*, journal_path: str,
             except Exception as e:  # fail-closed on unexpected failure
                 log.exception("startup_check raised")
                 report.startup_status = "HALT"
-                report.startup_reason = f"startup_check raised: {e}"
+                report.startup_reason = _redact(f"startup_check raised: {e}")
                 report.ready = False
                 report.ready_reason = ("startup_check raised; "
                                        "manual review required")
-                report.error = str(e)
+                report.error = _redact(e)
                 return report
             _check_deadline("startup-check")
             # Case/whitespace-insensitive: a "halt" name read
@@ -332,15 +383,42 @@ def initialize_engine(*, journal_path: str,
             # name="NOMINAL" started the engine (modes6c).
             if isinstance(status, str):
                 raw_name = str.__str__(status)
+                _claims = {
+                    w for w in re.split(
+                        r"[^a-z]+", _canon_token(raw_name))
+                    if w in ("nominal", "watch", "degraded",
+                             "ok", "halt")}
             else:
                 raw_name = getattr(status, "name", status)
                 if isinstance(raw_name, str):
                     raw_name = str.__str__(raw_name)
+                # Stored-vs-claimed (modes7c): an object with
+                # name="NOMINAL" whose str()/value says HALT
+                # started the engine.  Every claim the object
+                # makes must agree; any HALT claim halts.
+                _claims = set()
+                for _claim in (raw_name,
+                               getattr(status, "value", None),
+                               _safe_str(status)):
+                    if isinstance(_claim, str):
+                        _claims.update(
+                            w for w in re.split(
+                                r"[^a-z]+",
+                                _canon_token(_claim))
+                            if w in ("nominal", "watch",
+                                     "degraded", "ok", "halt"))
+            if "halt" in _claims:
+                raw_name = "HALT"
+            elif len(_claims) > 1:
+                raw_name = "UNKNOWN"
+            elif _claims:
+                raw_name = next(iter(_claims)).upper()
             status_name = (str(raw_name).strip().upper()
                            if raw_name is not None else "UNKNOWN")
             report.startup_status = status_name or "UNKNOWN"
-            report.startup_reason = (reason if isinstance(reason, str)
-                                     else str(reason))
+            report.startup_reason = _redact(
+                reason if isinstance(reason, str)
+                else _safe_str(reason))
             if status_name == "HALT":
                 report.ready = False
                 report.ready_reason = (
@@ -479,7 +557,7 @@ def initialize_engine(*, journal_path: str,
                     now=now)
             for gs, _status, rep in recovered:
                 _closed = getattr(rep, "trades_closed", None)
-                if not isinstance(_closed, (list, tuple)):
+                if type(_closed) not in (list, tuple):
                     # A string trades_closed list()ed into
                     # characters and read recovered (modes5c).
                     raise TypeError(
@@ -498,9 +576,11 @@ def initialize_engine(*, journal_path: str,
             report.blocking_divergences = [
                 tid for tid, ev in report.needs_review.items()
                 if isinstance(ev, str)
-                # Stored text: a str subclass lying in strip()
-                # must not respell a divergence away.
-                and str.__str__(ev).strip().lower() == DIVERGENCE
+                # Stored text, canonically (modes7c): a
+                # homoglyph/separator respelling of the
+                # divergence event read ready with the
+                # divergence merely alerted.
+                and _canon_token(ev) == DIVERGENCE
             ]
             if report.needs_review:
                 _alert(f"startup: {len(report.needs_review)} unresolved "
@@ -520,7 +600,8 @@ def initialize_engine(*, journal_path: str,
         return _abort_budget(e)
     except Exception as e:
         log.exception("initialize_engine failed")
-        report.error = str(e)
+        report.error = _redact(e)
         report.ready = False
-        report.ready_reason = f"initialization raised: {e}; next run retries"
+        report.ready_reason = _redact(
+            f"initialization raised: {e}; next run retries")
         return report

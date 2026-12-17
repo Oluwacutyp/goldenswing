@@ -180,10 +180,17 @@ def _numeric_ohlcv(df: pd.DataFrame) -> bool:
         return False
     cols = {str.__str__(c).lower(): c for c in df.columns
             if isinstance(c, str)}
-    return all(c in cols and df[cols[c]].dtype.kind in "fiu"
+    def _plain_numeric(col) -> bool:
+        dtype = df[cols[col]].dtype
+        # Masked/nullable extension dtypes (Float64 with pd.NA)
+        # report kind "f" while dressing absence as a price
+        # column clean_bars would coerce (modes7a).
+        return dtype.kind in "fiu" and not \
+            pd.api.types.is_extension_array_dtype(dtype)
+
+    return all(c in cols and _plain_numeric(c)
                for c in ("open", "high", "low", "close")) and all(
-        df[cols[c]].dtype.kind in "fiu"
-        for c in ("volume",) if c in cols)
+        _plain_numeric(c) for c in ("volume",) if c in cols)
 
 
 def _spacing_proves_interval(df: pd.DataFrame,
@@ -396,6 +403,10 @@ def load_mode_universe(interval: str, period: str,
         # overlap (one shared bar of hundreds) is the same lie
         # with a fig leaf: at least half of gold's bars must
         # have a peer bar inside gold's window (data7b).
+        if peer is gold:
+            # The gold frame itself served as its own peer is
+            # fabricated RS evidence (modes7a).
+            peer = None
         if peer is not None and len(peer) and len(gold) \
                 and type(peer.index) is pd.DatetimeIndex \
                 and type(gold.index) is pd.DatetimeIndex:

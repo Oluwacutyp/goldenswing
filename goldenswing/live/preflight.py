@@ -166,7 +166,29 @@ def _respelled_keys(section, known) -> list:
             and _canon(k.strip()) in known_canon]
 
 
+_SECRET_VALUE_RE = re.compile(
+    r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|"
+    r"bot[_-]?token|token|password|passwd|secret|authorization|"
+    r"private[_-]?key|credential\w*)\b\s*[:=]\s*\S+")
+_BEARER_RE = re.compile(r"(?i)\bbearer\s+\S+")
+_BOT_TOKEN_RE = re.compile(r"\b[0-9]{8,12}:[A-Za-z0-9_-]{30,}\b")
+
+
+def _redact(text: str) -> str:
+    """Secrets never ride a rendered verdict (modes7c): a
+    token in an autostart line / halt reason / code version
+    rendered verbatim to Telegram.  Homoglyph/fullwidth key
+    respellings fold before the scan."""
+    folded = unicodedata.normalize("NFKC", text).translate(
+        _HOMOGLYPHS)
+    folded = _BOT_TOKEN_RE.sub("<redacted>", folded)
+    folded = _SECRET_VALUE_RE.sub(r"\1=<redacted>", folded)
+    return _BEARER_RE.sub("Bearer <redacted>", folded)
+
+
 def _section(snap: dict, key: str) -> dict | None:
+    if _respelled_keys(snap, (key,)):
+        return None  # respelled twin section (modes7c)
     value = snap.get(key)
     if value is None:
         return {}
@@ -274,6 +296,10 @@ def _tf_checks(snap: dict) -> list[Check]:
 
 
 def _warmup_checks(snap: dict) -> list[Check]:
+    if _respelled_keys(snap, ("warm_report",)):
+        return [Check("warmup", FAIL,
+                      "respelled duplicate warm_report key — "
+                      "roster warm state unproven")]
     report = snap.get("warm_report")
     if report is None:
         return [Check("warmup", WARN, "no warm report recorded")]
@@ -305,8 +331,20 @@ def _warmup_checks(snap: dict) -> list[Check]:
         _err = row.get("error") if type(row) is dict else None
         _status = row.get("status") if type(row) is dict else None
         _ok = row.get("ok") if type(row) is dict else None
+        _resp_row = _respelled_keys(row, (
+            "playbook", "warmed", "bars", "signals", "reason",
+            "clock", "formation_tf", "error", "status", "ok",
+            "failed", "halted", "blocked")) \
+            if type(row) is dict else []
+        _bad_keys = any(
+            type(row) is dict and row.get(k) is not None
+            and row.get(k) is not False and row.get(k) != 0
+            and not (type(row.get(k)) is str
+                     and not row.get(k).strip())
+            for k in ("failed", "halted", "blocked"))
         _contradicts = (
-            (_err is not None
+            bool(_resp_row) or _bad_keys
+            or (_err is not None
              and not (type(_err) is str and not _err.strip()))
             or (_status is not None
                 and not (type(_status) is str
@@ -722,6 +760,11 @@ def _autostart_checks(snap: dict) -> list[Check]:
         return [Check("autostart", FAIL,
                       "autostart state unreadable — survival "
                       "cannot be proven")]
+    if _respelled_keys(auto, ("opted_out", "applicable",
+                              "log_present", "last_line")):
+        return [Check("autostart", FAIL,
+                      "respelled duplicate autostart key(s) — "
+                      "survival state contradicts itself")]
     if auto.get("opted_out") is True:
         return [Check("autostart", WARN,
                       "GS_AUTOSTART_SELF_INSTALL=0 — restart/RDP "
@@ -772,7 +815,11 @@ def _autostart_checks(snap: dict) -> list[Check]:
                  r"deregistered|uninstalled|removed|deleted|"
                  r"gone|down|off|unreachable|hung|frozen|"
                  r"silent|stale|expired|unresponsive|stuck|"
-                 r"wedged|zombie|defunct)\b|\bnever\s+"
+                 r"wedged|zombie|defunct|paused|halted|suspended|"
+                 r"asleep|sleeping|broken|vanished|disappeared|"
+                 r"inoperable|deadlocked)\b|"
+                 r"\bheartbeat\s+lost\b|\blost\s+heartbeat\b|"
+                 r"\bnot\s+working\b|\bnever\s+"
                  r"(started|ran|running|present|alive)\b|"
                  r"\bno\s+longer\b|\bisn'?t\b|\bain'?t\b|"
                  r"\bnot\s+(responding|found)\b|"
@@ -850,6 +897,12 @@ def _autostart_checks(snap: dict) -> list[Check]:
 
 def _export_fx_checks(snap: dict) -> list[Check]:
     fx = _section(snap, "export_fx")
+    if fx is not None and _respelled_keys(
+            fx, ("registered", "parse_ok", "parse_error",
+                 "symbols")):
+        return [Check("export_fx", FAIL,
+                      "respelled duplicate export_fx key(s) — "
+                      "registration state contradicts itself")]
     if fx is None or fx.get("registered") is not True:
         return [Check("export_fx", FAIL, "/export_fx not registered")]
     if fx.get("parse_ok") is not True:
@@ -883,6 +936,11 @@ def _export_fx_checks(snap: dict) -> list[Check]:
 
 def _registry_checks(snap: dict) -> list[Check]:
     reg = _section(snap, "registry")
+    if reg is not None and _respelled_keys(
+            reg, ("total", "executing", "disabled")):
+        return [Check("registry", FAIL,
+                      "respelled duplicate registry key(s) — "
+                      "roster truth unproven")]
     if reg is None:
         return [Check("registry", WARN, "registry counts unreadable")]
     total = _exact_int(reg.get("total"))
@@ -1041,7 +1099,7 @@ def _account_checks(snap: dict) -> list[Check]:
                              "read unproven"))
     if "leverage" in acct and acct.get("leverage") is not None:
         _lev = _finite(acct.get("leverage"))
-        if _lev is None or not 0 < _lev <= 1_000_000:
+        if _lev is None or not 1 <= _lev <= 1_000_000:
             out.append(Check("account", WARN,
                              "leverage unreadable/corrupt — "
                              "account read unproven"))
@@ -1086,7 +1144,12 @@ def _config_checks(snap: dict) -> list[Check]:
                       "config snapshot unreadable — authority "
                       "state cannot be proven")]
     secret_keys = [k for k in cfg if type(k) is str
-                   and _canon(k.strip()) in _CONFIG_SECRET_KEYS]
+                   and (_canon(k.strip()) in _CONFIG_SECRET_KEYS
+                        or re.search(
+                            r"token|secret|password|passwd|"
+                            r"api[_-]?key|private[_-]?key|"
+                            r"credential|authorization",
+                            _canon(k.strip())))]
     if secret_keys:
         # Name the key, never the value.
         return [Check("config", FAIL,
@@ -1145,12 +1208,12 @@ def _config_checks(snap: dict) -> list[Check]:
                        ("hierarchy_required", "hierarchy")):
         if not cfg[key]:
             warns.append(f"{label} OFF")
-    if cfg["margin_shield_pct"] <= 0:
-        warns.append("margin_shield_pct=0 — margin shield "
-                     "disabled")
-    if cfg["margin_buffer_pct"] <= 0:
-        warns.append("margin_buffer_pct=0 — margin buffer "
-                     "disabled")
+    if cfg["margin_shield_pct"] < 0.01:
+        warns.append("margin_shield_pct ~0 — margin shield "
+                     "effectively disabled")
+    if cfg["margin_buffer_pct"] < 0.01:
+        warns.append("margin_buffer_pct ~0 — margin buffer "
+                     "effectively disabled")
     if risk > 0.05:
         warns.append(f"risk_pct {risk:.1%} above half the "
                      "10% cap")
@@ -1183,6 +1246,17 @@ def run_preflight(snap: dict) -> list[Check]:
                       "startup snapshot unreadable — no check "
                       "could run")]
     checks: list[Check] = []
+    _resp_top = _respelled_keys(snap, (
+        "expected_tfs", "frame_bars", "warm_report", "risk",
+        "alert_recipients", "sender_modes", "owner_gate_set",
+        "config", "autostart", "export_fx", "registry",
+        "account", "now_iso"))
+    if _resp_top:
+        checks.append(Check(
+            "preflight", FAIL,
+            "respelled duplicate snapshot key(s): "
+            f"{', '.join(_resp_top)} — startup state "
+            "contradicts itself"))
     for name, fn in _CHECKS:
         try:
             checks.extend(fn(snap))
@@ -1208,51 +1282,78 @@ def _clean_text(value, cap: int = 300) -> str:
     text = re.sub(
         r"[\x00-\x1f\x7f\u0085\u2028\u2029\u202a-\u202e"
         r"\u2066-\u2069\u200b-\u200f\ufeff]+", " ", text).strip()
-    return text[:cap]
+    return _redact(text)[:cap]
 
 
 def render_preflight(checks, *, code_version: str = "") -> str:
     rows: list[Check] = []
-    materialized = _materialize(checks)
+    # Stream iterators row by row (modes7c TOCTOU): collecting
+    # a generator first let it mutate an already-yielded row
+    # FAIL->PASS before the verdict read it.
+    if type(checks) in _BUILTIN_ITERS or isinstance(
+            checks, types.GeneratorType):
+        def _stream():
+            for count, item in enumerate(checks, 1):
+                if count > 10000:
+                    raise ValueError("check stream too long")
+                yield item
+        materialized = _stream()
+    else:
+        materialized = _materialize(checks)
     if materialized is not None:
-        for c in materialized:
-            try:
-                name = getattr(c, "name", None)
-                status = getattr(c, "status", None)
-                detail = getattr(c, "detail", "")
-            except Exception:  # noqa: BLE001 — raising property
-                rows.append(Check("?", FAIL,
-                                  "check row unreadable"))
-                continue
-            _name = (_clean_text(name, 80)
-                     if type(name) is str else "")
-            # A PASS row whose name/detail is unreadable
-            # (subclass liar, junk detail, "?") proves no
-            # check ran — it must not count green (c5b2).
-            _readable = bool(_name) and _name != "?" \
-                and type(detail) is str
-            if status == PASS and type(status) is str \
-                    and _readable and re.search(
-                        r"\bhalt(?:ed)?\s+(?:latched|active)\b|"
-                        r"\bengine takes nothing\b|"
-                        r"\bguard state inconsistent\b|"
-                        r"\bpreflight failed\b",
-                        _canon(f"{_name} {detail}")):
-                # A PASS row whose own text says the halt is
-                # latched (any respelling, risk6c) contradicts
-                # itself — the detail is the evidence, never a
-                # green headline beside it.  Honest PASS text
-                # ("not halted, loss streak 1") does not match.
-                status = FAIL
-            rows.append(Check(
-                _name if _name else "?",
-                # Exact str only: an object whose __eq__ claims
-                # "PASS" forged a green headline (config4b).
-                status if type(status) is str
-                and status in (PASS, WARN, FAIL)
-                and _readable else FAIL,
-                _clean_text(detail)
-                if type(detail) is str else "?"))
+        try:
+            _iter_rows = iter(materialized)
+            while True:
+                try:
+                    c = next(_iter_rows)
+                except StopIteration:
+                    break
+                try:
+                    name = getattr(c, "name", None)
+                    status = getattr(c, "status", None)
+                    detail = getattr(c, "detail", "")
+                except Exception:  # noqa: BLE001 — raising property
+                    rows.append(Check("?", FAIL,
+                                      "check row unreadable"))
+                    continue
+                _name = (_clean_text(name, 80)
+                         if type(name) is str else "")
+                # A PASS row whose name/detail is unreadable
+                # (subclass liar, junk detail, "?") proves no
+                # check ran — it must not count green (c5b2).
+                _readable = bool(_name) and _name != "?" \
+                    and type(detail) is str
+                _detail_canon = re.sub(
+                    r"\b(?:not|no|never)\s+(?:halted|halt|blocked)\b|"
+                    r"\bhalt\s+cleared\b", " ",
+                    _canon(detail) if type(detail) is str else "")
+                if status == PASS and type(status) is str \
+                        and _readable and re.search(
+                            r"\bhalt(?:ed)?\b|\bblocked\b|"
+                            r"\bkill switch\b|\bnot ready\b|"
+                            r"\bengine takes nothing\b|"
+                            r"\bguard state inconsistent\b|"
+                            r"\bpreflight failed\b",
+                            _detail_canon):
+                    # A PASS row whose own detail says halted /
+                    # blocked / not ready (any respelling,
+                    # modes7c: "HALTED: drawdown" rendered
+                    # green) contradicts itself — the detail
+                    # is the evidence.  Honest negations ("not
+                    # halted, loss streak 1") are stripped first.
+                    status = FAIL
+                rows.append(Check(
+                    _name if _name else "?",
+                    # Exact str only: an object whose __eq__ claims
+                    # "PASS" forged a green headline (config4b).
+                    status if type(status) is str
+                    and status in (PASS, WARN, FAIL)
+                    and _readable else FAIL,
+                    _clean_text(detail)
+                    if type(detail) is str else "?"))
+        except Exception:  # noqa: BLE001 — raising stream
+            rows.append(Check("?", FAIL,
+                              "check stream unreadable"))
     if len({(c.name, c.status, c.detail) for c in rows}) \
             != len(rows):
         # Exact-duplicate rows are copies, not checks: nine

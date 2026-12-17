@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from decimal import Decimal
+from fractions import Fraction
 
 import pandas as pd
 
@@ -47,6 +49,20 @@ class ScalpOutcome(Outcome):
     target_r: float = 0.0   # reward-to-risk of the pool target
 
 
+def _exact_num(v):
+    """Exact Decimal/Fraction dress -> plain float/int; every
+    other shape passes through to the harness seams unchanged
+    (they already judge numpy scalars and lying subclasses)."""
+    if type(v) is Decimal:
+        return float(v) if v.is_finite() else None
+    if type(v) is Fraction:
+        try:
+            return float(v)
+        except OverflowError:
+            return None
+    return v
+
+
 def _fin_pos(v) -> float | None:
     # Real numbers only: a string target ("102.0") or bool is corrupt
     # geometry, never coerced into a price.
@@ -64,19 +80,44 @@ def simulate_scalp(df: pd.DataFrame, sig: GoldenSignal, horizon: int = 8,
     # gaps and lying subclasses.  One seam, same law as swing.
     if type(df) is not pd.DataFrame \
             or type(df.index) is not pd.DatetimeIndex \
-            or df.index.tz is None:
+            or df.index.tz is None or df.index.hasnans:
         # The clock is part of the geometry: a naive/RangeIndex
         # clock is fabricated.  Absent, never simulated.
+        return None
+    if len(df) and df.index.max() > pd.Timestamp.now(tz="UTC"):
+        # Future-stamped bars are lookahead however they got
+        # here; the data layer drops them, the simulator must
+        # not mint outcomes from them directly (modes7a).
+        return None
+    try:
+        _masked = any(
+            c in df.columns
+            and pd.api.types.is_extension_array_dtype(df[c].dtype)
+            for c in ("open", "high", "low", "close"))
+    except (AttributeError, TypeError, ValueError):
+        _masked = True
+    if _masked:
+        # Masked/nullable extension columns dress pd.NA as a
+        # price column (modes7a).
         return None
     arrs = _frame_arrays(df)
     t = _int_ok(getattr(sig, "index", None))
     d_raw = getattr(sig, "direction", None)
-    hz = _int_ok(horizon)
-    cost_f = _fin(cost)
-    buffer_atr = _fin(stop_buffer_atr)
+    hz_raw = _exact_num(horizon)
+    if isinstance(hz_raw, float) and hz_raw.is_integer() \
+            and type(horizon) in (Decimal, Fraction):
+        hz_raw = int(hz_raw)
+    hz = _int_ok(hz_raw)
+    cost_f = _fin(_exact_num(cost))
+    buffer_atr = _fin(_exact_num(stop_buffer_atr))
     if arrs is None or t is None or hz is None or hz < 1 \
+            or hz > 1_000_000 \
             or not _dir_ok(d_raw) or cost_f is None or cost_f < 0 \
-            or buffer_atr is None or buffer_atr < 0:
+            or buffer_atr is None or buffer_atr < 0 \
+            or 0.0 < cost_f < 1e-12 \
+            or 0.0 < buffer_atr < 1e-12:
+        # Epsilon cost/buffer underflows to a zero-cost outcome
+        # reading as real-cost (modes7a); exact 0 is honest.
         return None
     d = _int_ok(d_raw)
     n = len(df)

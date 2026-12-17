@@ -30,6 +30,23 @@ from ..golden.detector import DetectorConfig
 #: was built at this gate).
 GOLDEN_THRESHOLD = 60.0
 
+_SECRET_ASSIGN_RE = re.compile(
+    r"(?i)\b(token|secret|password|passwd|pwd|api[_-]?key|"
+    r"private[_-]?key|credential|authorization|bearer)"
+    r"\s*[:=]\s*\S+")
+
+
+def _safe_repr(v) -> str:
+    """Bounded, redacted repr for refusal messages: a forged
+    field carrying 'token=...' or 100k chars must not leak or
+    flood through the error that refused it (modes7a)."""
+    try:
+        text = repr(v)
+    except Exception:  # noqa: BLE001 - refusal path
+        text = f"<{type(v).__name__}>"
+    text = _SECRET_ASSIGN_RE.sub(r"\1=<redacted>", text)
+    return text if len(text) <= 80 else text[:77] + "..."
+
 
 @dataclass(frozen=True)
 class ModeConfig:
@@ -82,19 +99,24 @@ class ModeConfig:
                     or any(not ch.isprintable() for ch in v) \
                     or not re.fullmatch(_vocab[name], v):
                 raise ValueError(f"ModeConfig.{name} must be a "
-                                 f"non-empty unpadded str, got {v!r}")
-        _exit = str.__str__(self.exit_style) if isinstance(
-            self.exit_style, str) else self.exit_style
+                                 f"non-empty unpadded str, got "
+                                 f"{_safe_repr(v)}")
+        # Snapshot each field once: a flipping property must
+        # not validate one value and store another (modes7a).
+        _exit_raw = self.exit_style
+        _exit = str.__str__(_exit_raw) if isinstance(
+            _exit_raw, str) else _exit_raw
         object.__setattr__(self, "exit_style", _exit)
         if _exit not in ("swing_v2", "nearest_pool"):
             raise ValueError(f"ModeConfig.exit_style unknown: "
-                             f"{self.exit_style!r}")
-        if not isinstance(self.killzone_only, bool):
+                             f"{_safe_repr(_exit_raw)}")
+        _killzone = self.killzone_only
+        if not isinstance(_killzone, bool):
             # 1 / "true" used to coerce to False, silently turning
             # the killzone filter OFF — refuse, never re-shape.
             raise ValueError(  # noqa: TRY004 - config refusal shape
                 f"ModeConfig.killzone_only must be bool, "
-                f"got {self.killzone_only!r}")
+                f"got {_safe_repr(_killzone)}")
         kinds = self.allowed_kinds
         if isinstance(kinds, str):
             kinds = frozenset({str.__str__(kinds)})
@@ -132,14 +154,16 @@ class ModeConfig:
                        or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", k)
                        for k in kinds)):
             raise ValueError("ModeConfig.allowed_kinds entries must "
-                             f"be non-empty kind names, got {kinds!r}")
+                             f"be non-empty kind names, got "
+                             f"{_safe_repr(kinds)}")
         object.__setattr__(self, "allowed_kinds", kinds)
-        _horizon = int.__int__(self.horizon) if isinstance(
-            self.horizon, int) and not isinstance(
-                self.horizon, bool) else None
+        _horizon_raw = self.horizon
+        _horizon = int.__int__(_horizon_raw) if isinstance(
+            _horizon_raw, int) and not isinstance(
+                _horizon_raw, bool) else None
         if _horizon is None or not 1 <= _horizon <= 1_000_000:
             raise ValueError(f"ModeConfig.horizon must be int >= 1, "
-                             f"got {self.horizon!r}")
+                             f"got {_safe_repr(_horizon_raw)}")
         object.__setattr__(self, "horizon", _horizon)
         # Upper bounds too: scores cap at 100 in the detector, so
         # threshold=1e308 is a no-trade mode reading as configured;
@@ -164,15 +188,21 @@ class ModeConfig:
             if isinstance(v, bool) or not isinstance(
                     v, (int, float)):
                 raise ValueError(  # noqa: TRY004 - config refusal shape
-                    f"ModeConfig.{name} degenerate: {v!r}")
+                    f"ModeConfig.{name} degenerate: "
+                    f"{_safe_repr(v)}")
             try:
                 plain = float.__float__(v) if isinstance(
                     v, float) else float(int.__int__(v))
             except OverflowError:
                 plain = math.inf
+            # Epsilon floor: a denormal cost/displacement/buffer
+            # is zero in every measured/rendered sense while
+            # reading as configured (modes7a); exact 0 is honest.
             if not math.isfinite(plain) or plain > hi or (
-                    plain <= lo if strict else plain < lo):
-                raise ValueError(f"ModeConfig.{name} degenerate: {v!r}")
+                    plain <= lo if strict else plain < lo) or (
+                    name != "threshold" and 0.0 < plain < 1e-9):
+                raise ValueError(f"ModeConfig.{name} degenerate: "
+                                 f"{_safe_repr(v)}")
             object.__setattr__(self, name, plain)
 
     def __setstate__(self, state):
@@ -222,7 +252,8 @@ class ModeConfig:
             # crash (or worse, be ignored) at cap time, far from
             # the seam that accepted it.
             raise ValueError("route_table must be None or carry a "
-                             f"callable cap_for, got {route_table!r}")
+                             f"callable cap_for, got "
+                             f"{_safe_repr(route_table)}")
         return DetectorConfig(
             emit_floor=35.0, golden_threshold=mode.threshold,
             feature_families=COMBO_A, route_table=route_table,

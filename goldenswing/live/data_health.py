@@ -19,6 +19,7 @@ import json
 import math
 import os
 import re
+import stat as _stat
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -403,18 +404,49 @@ def _stored_dict(value) -> dict | None:
     return out
 
 
+_HOMOGLYPHS = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "х": "x",
+    "у": "y", "і": "i", "ј": "j", "ѕ": "s", "һ": "h",
+    "А": "A", "В": "B", "Е": "E", "К": "K", "М": "M", "Н": "H",
+    "О": "O", "Р": "P", "С": "C", "Т": "T", "Х": "X",
+    "α": "a", "ε": "e", "ι": "i", "κ": "k", "ν": "v", "ο": "o",
+    "ρ": "p", "τ": "t", "χ": "x",
+})
+
+
+def _canon_key(key: str) -> str:
+    folded = unicodedata.normalize("NFKD", str.__str__(key))
+    folded = "".join(
+        ch for ch in folded
+        if not unicodedata.category(ch).startswith("M")
+        and unicodedata.category(ch) != "Cf")
+    return re.sub(r"[\s\-.]+", "_",
+                  folded.translate(_HOMOGLYPHS).casefold())
+
+
+def _respelled(section: dict, known) -> bool:
+    known_canon = {_canon_key(k) for k in known}
+    return any(k not in known
+               and _canon_key(k.strip()) in known_canon
+               for k in section)
+
+
 def _valid_gap_state(raw) -> dict | None:
     """Total validation of the persisted gap state.  A partial
     open_gap is repaired field-by-field (the gap itself is
     real); a non-dict / unparseable-start shape is corrupt."""
     raw = _stored_dict(raw)
-    if raw is None:
+    if raw is None or _respelled(raw, ("open_gap",)):
+        # A respelled duplicate ("open_gаp" beside open_gap)
+        # is a second read of the gap state (modes7c).
         return None
     gap = raw.get("open_gap")
     if gap is None:
         return {"open_gap": None}
     gap = _stored_dict(gap)
-    if gap is None:
+    if gap is None or _respelled(gap, (
+            "started_at", "h4_gap_bars", "heat_at_start_pct",
+            "alerted")):
         return None
     started = _canonical_dt(gap.get("started_at"))
     if started is None or not 2000 <= started.year <= 2100:
@@ -482,13 +514,48 @@ class GapTracker:
     def _load(self) -> dict:
         if os.path.exists(self.state_path):
             try:
-                if not os.path.isfile(self.state_path) \
-                        or os.path.getsize(self.state_path) \
-                        > 1_000_000:
-                    raise OSError("gap state not a sane file")
-                with open(self.state_path, encoding="utf-8-sig") as f:
-                    raw = json.load(f)
-            except (json.JSONDecodeError, ValueError, OSError):
+                # One nonblocking fd, fstat on the opened file
+                # (modes7c TOCTOU): stat-then-open let a FIFO
+                # swapped in between block the cycle forever.
+                fd = os.open(self.state_path,
+                             os.O_RDONLY
+                             | getattr(os, "O_NONBLOCK", 0))
+                try:
+                    _st = os.fstat(fd)
+                    if not _stat.S_ISREG(_st.st_mode) \
+                            or _st.st_size > 1_000_000:
+                        raise OSError("gap state not a sane file")
+                    chunks = []
+                    remaining = _st.st_size
+                    while remaining > 0:
+                        chunk = os.read(
+                            fd, min(remaining, 65536))
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        remaining -= len(chunk)
+                    text = b"".join(chunks).decode(
+                        "utf-8-sig")
+                finally:
+                    os.close(fd)
+                _dup = []
+
+                def _pairs(pairs):
+                    keys = [k for k, _v in pairs]
+                    canon = [_canon_key(k) for k in keys]
+                    if len(keys) != len(set(keys)) \
+                            or len(canon) != len(set(canon)):
+                        _dup.append(True)
+                    return dict(pairs)
+
+                raw = json.loads(text, object_pairs_hook=_pairs)
+                if _dup:
+                    # Duplicate keys parsed last-wins: an
+                    # open_gap shadowed by a trailing null
+                    # vanished (modes7c).  Corrupt, quarantine.
+                    raw = None
+            except (json.JSONDecodeError, ValueError, OSError,
+                    UnicodeDecodeError):
                 raw = None
             state = _valid_gap_state(raw)
             if state is not None:

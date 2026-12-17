@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from decimal import Decimal
+from fractions import Fraction
 
 import numpy as np
 import pandas as pd
@@ -25,30 +27,71 @@ from ..backtest.harness import (ExitConfig, book_metrics, build_book,
 from ..features.engine import read_and_featurize
 from ..golden.detector import GoldenSignal, GoldenSwingDetector
 from ..reader.state import MarketState
-from .config import SWING, ModeConfig
+from .config import SWING, ModeConfig, _safe_repr
 from .data import load_mode_universe
 from .routing import RouteTable, build_matrix, derive_route_table
 from .simulate import simulate_scalp
+
+
+_NUMPY_SCALARS = frozenset({
+    "float16", "float32", "float64", "longdouble",
+    "int8", "int16", "int32", "int64",
+    "uint8", "uint16", "uint32", "uint64"})
+_NUMPY_INTS = frozenset({
+    "int8", "int16", "int32", "int64",
+    "uint8", "uint16", "uint32", "uint64"})
 
 
 def _finite(v) -> float | None:
     # Stored value, never a lying subclass's __float__: cost
     # stored 0.45 with __float__ 0.0 booked a zero-cost book as
     # real-cost, score stored 10 with __float__ 99 cleared the
-    # >=60 shadow grade (modes6a).
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
+    # >=60 shadow grade (modes6a).  Exact Decimal/Fraction/
+    # numpy scalars are honest dress (modes7a); masked and
+    # subclass shapes stay absent.
+    if isinstance(v, bool):
         return None
     try:
-        f = float.__float__(v) if isinstance(v, float) \
-            else float(int.__int__(v))
+        if isinstance(v, float):
+            f = float.__float__(v)
+        elif isinstance(v, int):
+            f = float(int.__int__(v))
+        elif type(v) in (Decimal, Fraction):
+            if type(v) is Decimal and not v.is_finite():
+                return None
+            f = float(v)
+        elif type(v).__module__ == "numpy" \
+                and type(v).__name__ in _NUMPY_SCALARS:
+            f = float(v)
+        else:
+            return None
     except (OverflowError, ValueError):
         return None
     return f if math.isfinite(f) else None
 
 
 def _plain_int(v):
-    return int.__int__(v) if isinstance(v, int) \
-        and not isinstance(v, bool) else None
+    if isinstance(v, int) and not isinstance(v, bool):
+        return int.__int__(v)
+    if (type(v) is Decimal and v.is_finite()
+            and v == v.to_integral_value()
+            or type(v) is Fraction and v.denominator == 1) \
+            and abs(v) <= 10 ** 15:
+        return int(v)
+    if type(v).__module__ == "numpy" \
+            and type(v).__name__ in _NUMPY_INTS:
+        return int(v)
+    return None
+
+
+def _plain_bool(v):
+    """Exact bool dress: Python bool or numpy bool_ scalar."""
+    if isinstance(v, bool):
+        return v
+    if type(v).__module__ == "numpy" \
+            and type(v).__name__ == "bool_":
+        return bool(v)
+    return None
 
 
 def _score_at_least(outcome, threshold) -> bool:
@@ -91,11 +134,12 @@ def signal_passes_mode(mode: ModeConfig, state: MarketState,
         # Junk kind (list/123/None) must fail closed, not raise on
         # an unhashable membership test or pass when unrestricted.
         return False
-    killzone_only = getattr(mode, "killzone_only", None)
-    if not isinstance(killzone_only, bool):
+    killzone_only = _plain_bool(getattr(mode, "killzone_only", None))
+    if killzone_only is None:
         # 1 / "true" on a duck-typed mode switched the filter OFF.
         return False
-    if killzone_only and getattr(state, "killzone", None) is not True:
+    if killzone_only and _plain_bool(
+            getattr(state, "killzone", None)) is not True:
         return False
     kinds = getattr(mode, "allowed_kinds", None)
     if isinstance(kinds, str):
@@ -139,10 +183,12 @@ def _years(df: pd.DataFrame) -> float:
                 or not isinstance(df.index, pd.DatetimeIndex) \
                 or df.index.tz is None or df.index.hasnans \
                 or not df.index.is_monotonic_increasing \
-                or df.index.duplicated().any():
+                or df.index.duplicated().any() \
+                or df.index[-1] > pd.Timestamp.now(tz="UTC"):
             # A naive clock has no honest span either (data.py
             # refuses to localize one by guess); duplicate stamps
-            # invent bars at one instant.
+            # invent bars at one instant; a future end stamp is
+            # lookahead evidence, not a measured span (modes7a).
             return 0.0
         span_days = (df.index[-1] - df.index[0]).total_seconds() / 86400.0
     except (TypeError, ValueError, AttributeError):
@@ -154,24 +200,29 @@ def _years(df: pd.DataFrame) -> float:
 def _simulate(mode: ModeConfig, df: pd.DataFrame, signals, cost: float):
     cost_f = _finite(cost)
     if cost_f is None or cost_f < 0:
-        raise ValueError(f"cost must be finite and >= 0, got {cost!r}")
+        raise ValueError(f"cost must be finite and >= 0, got "
+                         f"{_safe_repr(cost)}")
     # Stored exit_style: a lying __eq__ rerouted nearest_pool
     # signals into the swing simulator (modes6a).
     exit_style = getattr(mode, "exit_style", None)
     exit_style = str.__str__(exit_style) \
         if isinstance(exit_style, str) else exit_style
     if exit_style not in ("swing_v2", "nearest_pool"):
-        raise ValueError(f"unknown exit_style {exit_style!r} "
+        raise ValueError(f"unknown exit_style "
+                         f"{_safe_repr(exit_style)} "
                          f"— refusing to guess a simulator")
+    # Snapshot once: a flipping horizon/buffer property must
+    # not re-plan later signals in the same book (modes7a).
+    horizon = getattr(mode, "horizon", None)
+    stop_buffer = getattr(mode, "stop_buffer_atr", None)
     out = []
     for sig in signals:
         if exit_style == "swing_v2":
             o = simulate_signal_v2(df, sig, ExitConfig(cost=cost_f))
         else:
             o = simulate_scalp(
-                df, sig, horizon=getattr(mode, "horizon", None),
-                cost=cost_f,
-                stop_buffer_atr=getattr(mode, "stop_buffer_atr", None))
+                df, sig, horizon=horizon,
+                cost=cost_f, stop_buffer_atr=stop_buffer)
         if o is not None:
             out.append(o)
     return out
@@ -201,11 +252,11 @@ class ModeRun:
 def run_mode(mode: ModeConfig, refresh: bool = False) -> ModeRun:
     if not isinstance(mode, ModeConfig):
         raise ValueError(  # noqa: TRY004 - refusal shape
-            f"mode must be a ModeConfig, got {mode!r}")
+            f"mode must be a ModeConfig, got {_safe_repr(mode)}")
     mode = mode.validated()   # forged fields refused, not run
     if not isinstance(refresh, bool):
         raise ValueError(  # noqa: TRY004 - refusal shape
-            f"refresh must be bool, got {refresh!r}")
+            f"refresh must be bool, got {_safe_repr(refresh)}")
     if mode.interval == "1h":
         df = load_gold_h1(refresh=refresh)
         peers = load_peers(refresh=refresh)
@@ -219,11 +270,20 @@ def run_mode(mode: ModeConfig, refresh: bool = False) -> ModeRun:
     states = read_and_featurize(df, peers)
     detector = GoldenSwingDetector(mode.detector_config())
     scanned = detector.scan(states)
-    signals = [s for s in scanned
-               if (_plain_int(getattr(s, "index", None)) is not None
-                   and 0 <= _plain_int(s.index) < len(states)
-                   and signal_passes_mode(
-                       mode, states[_plain_int(s.index)], s))]
+    if isinstance(scanned, list):
+        scanned = list.copy(scanned)
+    elif isinstance(scanned, tuple):
+        scanned = tuple.__getitem__(scanned, slice(None))
+    else:
+        scanned = list(scanned)
+    signals = []
+    for s in scanned:
+        # One index read per signal: a flipping index property
+        # must not validate one bar and filter on another.
+        idx = _plain_int(getattr(s, "index", None))
+        if idx is not None and 0 <= idx < len(states) \
+                and signal_passes_mode(mode, states[idx], s):
+            signals.append(s)
 
     outcomes = _simulate(mode, df, signals, mode.cost_per_oz)
     outcomes0 = _simulate(mode, df, signals, 0.0)
@@ -233,7 +293,7 @@ def run_mode(mode: ModeConfig, refresh: bool = False) -> ModeRun:
         end=str(df.index[-1]), years=years,
         peers_available={
             k: bool(isinstance(v, pd.DataFrame) and len(v) > 100)
-            for k, v in (peers.items()
+            for k, v in (dict.copy(peers).items()
                          if isinstance(peers, dict) else [])},
         n_scanned=len(scanned), n_filtered=len(signals),
         n_simulated=len(outcomes),
@@ -253,7 +313,9 @@ def run_mode(mode: ModeConfig, refresh: bool = False) -> ModeRun:
         run.cost_r_p90 = float(np.percentile(crs, 90))
         book = build_book(outcomes, mode.threshold)
         if book:
-            breasons = [o.exit_reason for o in book]
+            breasons = [str.__str__(r) if isinstance(r, str) else r
+                        for r in (getattr(o, "exit_reason", None)
+                                  for o in book)]
             run.exit_mix = {r: 100.0 * breasons.count(r) / len(breasons)
                             for r in ("target", "stop", "timeout")
                             if breasons.count(r)}
@@ -284,7 +346,7 @@ def run_swing_routing(refresh: bool = False) -> RoutingStudy:
     route table → ON run (fresh read, same config + table)."""
     if not isinstance(refresh, bool):
         raise ValueError(  # noqa: TRY004 - refusal shape
-            f"refresh must be bool, got {refresh!r}")
+            f"refresh must be bool, got {_safe_repr(refresh)}")
     df = load_gold_h1(refresh=refresh)
     peers = load_peers(refresh=refresh)
     if df is None or len(df) == 0:

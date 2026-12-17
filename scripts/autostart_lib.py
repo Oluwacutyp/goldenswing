@@ -78,10 +78,9 @@ def venv_python(repo: Path) -> Path:
     # is_file, not exists: a directory named python.exe (torn
     # venv, placeholder) registered as the task action would
     # never run and never repair.
-    try:
-        repo = Path(repo)
-    except (TypeError, ValueError):
+    if type(repo) not in (Path, PosixPath, WindowsPath):
         return Path(sys.executable)
+    repo = Path(repo)
     for cand in (repo / ".venv" / "Scripts" / "python.exe",
                  repo / ".venv" / "bin" / "python"):
         try:
@@ -102,7 +101,9 @@ def _valid_task_user(value) -> str | None:
     no whitespace/control, no empty side, no UPN/extra slash.
     A junk principal registered S4U fails (or worse, resolves
     to someone else) at every boot, silently."""
-    if not isinstance(value, str):
+    if type(value) is not str:
+        # A str subclass whose strip() claims another user
+        # substituted the principal that got registered.
         return None
     user = value.strip()
     if not user or user in (".", ".."):
@@ -480,6 +481,8 @@ def append_regular(path: Path, text: str) -> bool:
     Returns False instead of raising."""
     import stat as _stat
 
+    if type(text) is not str:
+        return False
     try:
         if type(path) is not str and type(path) not in (
                 Path, PosixPath, WindowsPath):
@@ -620,6 +623,8 @@ def _normalize_action_line(line: str, spec=None) -> str:
     trigger stops repeating) stays distinct drift.  Without
     this, a task whose repetition expired in a day read as
     conforming forever, and an equivalent spelling churned."""
+    if type(line) is not str or len(line) > 16384:
+        return line if type(line) is str else ""
     def sub(m):
         days = _duration_days(m.group(1))
         if days is not None and days >= 3650:
@@ -680,6 +685,45 @@ def _normalize_action_line(line: str, spec=None) -> str:
         return m.group(0)
 
     line = re.sub(r"\|timestart=([^|]*)\|", _timestart, line)
+    # Trigger storage order and equivalent duration spellings
+    # (PT60S delay, PT300S interval, PT0S random delay) are the
+    # same healthy shape: reading them as drift re-registered
+    # and failed verify on a conforming task every start.
+    def _trigger_canon(m):
+        entries = []
+        for entry in m.group(1).split(","):
+            fields = entry.split(":")
+            if len(fields) == 7:
+                if fields[1].lower() in ("true", "false"):
+                    fields[1] = fields[1].capitalize()
+                for idx in (3, 5, 6):
+                    if fields[idx]:
+                        days = _duration_days(fields[idx])
+                        if days is not None:
+                            secs = days * 86400
+                            if abs(secs) < 1:
+                                fields[idx] = ""
+                            elif abs(secs - 60) < 1:
+                                fields[idx] = "PT1M"
+                            elif abs(secs - WATCHDOG_MINUTES * 60) < 1:
+                                fields[idx] = f"PT{WATCHDOG_MINUTES}M"
+                entry = ":".join(fields)
+            entries.append(entry)
+        return "|triggertypes=" + ",".join(sorted(entries)) + "|"
+
+    line = re.sub(r"\|triggertypes=([^|]*)\|",
+                  _trigger_canon, line)
+    line = re.sub(r"\|restartcount=0*([0-9]{1,9})\|",
+                  r"|restartcount=\1|", line)
+    # Principal stored computer-qualified for THIS box is the
+    # same principal; another qualifier stays drift.
+    _user0 = getattr(spec, "user", None)
+    _computer = os.environ.get("COMPUTERNAME", "")
+    if type(_user0) is str and _user0 and _computer:
+        line = re.sub(
+            r"\|user=" + re.escape(_computer) + r"\\"
+            + re.escape(_user0) + r"\|",
+            f"|user={_user0}|", line, flags=re.IGNORECASE)
     # Principal/enum/bool spellings are case-insensitive on
     # Windows; the stored case is not drift.
     for field in ("user", "logon", "runlevel", "instances",
@@ -711,8 +755,13 @@ def _normalize_action_line(line: str, spec=None) -> str:
     if isinstance(user, str) and user:
         # -AtLogOn may store the registering user or empty (any
         # user): both fire for the owner; another user is drift.
+        _qual = ""
+        _computer = os.environ.get("COMPUTERNAME", "")
+        if _computer:
+            _qual = "(?:" + re.escape(_computer) + r"\\)?"
         line = re.sub(
-            r"(MSFT_TaskLogonTrigger:True:)" + re.escape(user)
+            r"(MSFT_TaskLogonTrigger:True:)" + _qual
+            + re.escape(user)
             + r"(:)", r"\g<1>\g<2>", line, flags=re.IGNORECASE)
     return line
 
@@ -849,6 +898,13 @@ def ensure_installed(spec: TaskSpec, journal_dir: Path, *,
     """
     if (platform or sys.platform) != "win32":
         return "skipped-nonwindows"
+    if type(spec) is TaskSpec:
+        # Snapshot once: a spec mutated between the ghost
+        # check and registration (another thread, frozen
+        # bypass) registered a principal/path never checked.
+        spec = TaskSpec(spec.name, spec.python, spec.arguments,
+                        spec.working_dir, spec.user,
+                        spec.description)
     ghost = _ghost_reason(spec)
     if ghost is not None:
         journal(journal_dir,
@@ -858,19 +914,35 @@ def ensure_installed(spec: TaskSpec, journal_dir: Path, *,
         return "failed"
     try:
         res = runner(query_ps(spec))
-        if _result_rc(res) != 0:
+        rc = _result_rc(res)
+        if rc != 0:
             # Query failure is UNKNOWN, not drift: registering
             # blind on a broken CIM/task service fabricates an
             # install that may never have happened.
             journal(journal_dir,
                     f"{spec.name}: query FAILED "
-                    f"(exit {_result_rc(res)}): "
+                    f"(exit {rc}): "
                     f"{_result_text(res, 'stderr').strip()[:300]} "
                     f"— task state unknown, not registering")
             return "failed"
         current = _clean_line(_result_text(res, "stdout"))
+        if len(current) > 8192:
+            journal(journal_dir,
+                    f"{spec.name}: query returned oversized "
+                    f"output — task state unknown, "
+                    f"not registering")
+            return "failed"
         if _normalize_action_line(current, spec) == \
                 _normalize_action_line(expected_action_line(spec), spec):
+            # TOCTOU: the python/script deleted during the
+            # query leaves a conforming-looking ghost task.
+            ghost = _ghost_reason(spec)
+            if ghost is not None:
+                journal(journal_dir,
+                        f"{spec.name}: task conforms but spec "
+                        f"became a ghost ({ghost}) — not "
+                        f"blessing a task that can never run")
+                return "failed"
             return "present"
         if not current:
             journal(journal_dir,
@@ -878,10 +950,11 @@ def ensure_installed(spec: TaskSpec, journal_dir: Path, *,
                     f"task state unknown, not registering")
             return "failed"
         res = runner(register_ps(spec))
-        if _result_rc(res) != 0:
+        rc = _result_rc(res)
+        if rc != 0:
             journal(journal_dir,
                     f"{spec.name}: register FAILED "
-                    f"(exit {_result_rc(res)}): "
+                    f"(exit {rc}): "
                     f"{_result_text(res, 'stderr').strip()[:300]}")
             return "failed"
         # Verify, never trust the register exit code alone: a
@@ -889,14 +962,23 @@ def ensure_installed(spec: TaskSpec, journal_dir: Path, *,
         # NOT installed, whatever Register-ScheduledTask said.
         verify = runner(query_ps(spec))
         verified = _clean_line(_result_text(verify, "stdout"))
-        if _result_rc(verify) != 0 \
+        verify_rc = _result_rc(verify)
+        if verify_rc != 0 or len(verified) > 8192 \
                 or _normalize_action_line(verified, spec) != \
                 _normalize_action_line(expected_action_line(spec), spec):
             journal(journal_dir,
                     f"{spec.name}: register unverified — "
                     f"re-query exit "
-                    f"{_result_rc(verify)}, "
+                    f"{verify_rc}, "
                     f"task reads {verified[:160] or 'unreadable'}")
+            return "failed"
+        ghost = _ghost_reason(spec)
+        if ghost is not None:
+            # Deleted during register/verify: string-perfect
+            # task, nothing for it to run.
+            journal(journal_dir,
+                    f"{spec.name}: registered task is a ghost "
+                    f"({ghost}) — not installed")
             return "failed"
         state = "installed" if current == "MISSING" else "repaired"
         journal(journal_dir,
@@ -915,16 +997,7 @@ OPT_IN_VALUES = ("", "1", "true", "yes", "on", "enable",
                  "enabled")
 
 
-def opted_out(env: dict | None = None) -> bool:
-    env = os.environ if env is None else env
-    if type(env) is not dict and not hasattr(env, "get"):
-        return True  # unreadable env: fail closed, do not install
-    if isinstance(env, dict) and type(env) is not dict:
-        return True  # a dict subclass lies through get()
-    try:
-        value = env.get("GS_AUTOSTART_SELF_INSTALL", "")
-    except Exception:  # noqa: BLE001 - unreadable env, fail closed
-        return True
+def _value_opted_out(value) -> bool:
     if type(value) is bytes:
         value = value.decode("utf-8", errors="replace")
     if type(value) is bool:
@@ -937,6 +1010,44 @@ def opted_out(env: dict | None = None) -> bool:
     # wrote "none"/"never"/"stop" (or any junk) meant off, and
     # reading unknown values as ON installed against that stop.
     return str(value).strip().lower() not in OPT_IN_VALUES
+
+
+def opted_out(env: dict | None = None) -> bool:
+    env = os.environ if env is None else env
+    if type(env) is not dict and not hasattr(env, "get"):
+        return True  # unreadable env: fail closed, do not install
+    if isinstance(env, dict) and type(env) is not dict:
+        return True  # a dict subclass lies through get()
+    # Windows env names are case-insensitive and a padded /
+    # respelled key carrying the owner's stop is still the
+    # stop: reading only the exact key invented ON.  Any
+    # respelling that reads opted-out wins over an exact ON.
+    values = []
+    try:
+        keys = list(env.keys()) if hasattr(env, "keys") else []
+    except Exception:  # noqa: BLE001 - unreadable env
+        return True
+    for key in keys:
+        if type(key) is bytes:
+            key_text = key.decode("utf-8", errors="replace")
+        elif type(key) is str:
+            key_text = key
+        else:
+            continue
+        norm = "".join(
+            ch for ch in key_text.strip().casefold()
+            if unicodedata.category(ch) != "Cf")
+        if norm == "gs_autostart_self_install":
+            try:
+                values.append(env.get(key, ""))
+            except Exception:  # noqa: BLE001 - fail closed
+                return True
+    if not values:
+        try:
+            values = [env.get("GS_AUTOSTART_SELF_INSTALL", "")]
+        except Exception:  # noqa: BLE001 - fail closed
+            return True
+    return any(_value_opted_out(v) for v in values)
 
 
 def self_install(journal_dir: Path, *, runner=run_ps,

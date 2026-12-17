@@ -146,7 +146,11 @@ def _read_regular_capped(path, cap: int = 65536) -> str | None:
                      | getattr(os, "O_NOFOLLOW", 0)
                      | getattr(os, "O_NONBLOCK", 0))
         try:
-            if not _stat.S_ISREG(os.fstat(fd).st_mode):
+            info = os.fstat(fd)
+            if not _stat.S_ISREG(info.st_mode) \
+                    or info.st_nlink > 1:
+                # A hardlinked record is its victim's other
+                # name: its content is not identity evidence.
                 return None
             data = os.read(fd, cap + 1)
         finally:
@@ -229,7 +233,8 @@ def _norm(cmdline: str) -> str:
 
 
 _PYTHON_EXE = re.compile(
-    r"(?:pythonw?|pyw?)(?:\d+(?:\.\d+)?(?:t|_d)?|_d)?(?:\.exe)?")
+    r"(?:pythonw?|pyw?)(?:\d+(?:\.\d+)?(?:td|t|_d|d)?|_d)?"
+    r"(?:\.exe)?")
 
 
 def _base(token: str) -> str:
@@ -345,8 +350,16 @@ def _gs_executed(cmdline) -> tuple[str, list[str]] | None:
         return None
     for arg in args:
         low = _arg_norm(arg)
+        stem = low.split("=", 1)[0]
         if low in ("--help", "-h") or low == "--engine-child" \
-                or low.startswith("--engine-child="):
+                or low.startswith("--engine-child=") \
+                or (len(stem) >= 4 and stem.startswith("--he")
+                    and "--help".startswith(stem)) \
+                or (stem.startswith("--engine")
+                    and "--engine-child".startswith(stem)):
+            # Abbreviated fate flags (--hel, --engine-chil)
+            # exit in argparse / are the child shape, never a
+            # live supervisor blocking restart forever.
             return None
     return script, args
 
@@ -509,12 +522,11 @@ def scan_processes(runner=lib.run_ps,
             res = runner(script)
         except Exception:  # noqa: BLE001 - scan unknown
             return None
-        stdout = getattr(res, "stdout", "")
-        if type(stdout) is bytes:
-            stdout = stdout.decode("utf-8-sig", errors="replace")
-        if type(getattr(res, "returncode", 1)) is not int \
-                or getattr(res, "returncode", 1) != 0 \
-                or type(stdout) is not str \
+        # Read once: a returncode flipping 1 -> 0 between the
+        # type check and the value check read a failed scan
+        # as a dead table.
+        stdout = lib._result_text(res, "stdout")
+        if lib._result_rc(res) != 0 \
                 or not stdout.strip() or len(stdout) > 64_000_000:
             return None
         try:
@@ -523,7 +535,7 @@ def scan_processes(runner=lib.run_ps,
             return None
         if type(rows) is dict:
             rows = [rows]
-        if type(rows) is not list:
+        if type(rows) is not list or len(rows) > 200_000:
             return None
         procs = []
         for r in rows:
@@ -533,6 +545,10 @@ def scan_processes(runner=lib.run_ps,
             if not _valid_pid(pid):
                 continue
             cmdline = r.get("CommandLine")
+            if cmdline is not None and type(cmdline) is not str:
+                # Unreadable identity in the table: unknown,
+                # never a blank row reading as dead.
+                return None
             created = r.get("CreationDate")
             procs.append({
                 "pid": pid,
@@ -652,7 +668,7 @@ def _clean_procs(procs) -> list[dict] | None:
     """Sanitized process rows, or None when the scan shape is
     unreadable (unknown — never dead).  Junk rows are dropped,
     never a KeyError out of the watchdog tick."""
-    if type(procs) is not list:
+    if type(procs) is not list or len(procs) > 200_000:
         return None
     clean = []
     seen: dict[int, dict] = {}
@@ -663,10 +679,17 @@ def _clean_procs(procs) -> list[dict] | None:
         if not _valid_pid(pid):
             continue
         cmdline = row.get("cmdline")
+        if cmdline is not None and type(cmdline) is not str:
+            # Lying/non-string cmdline is unreadable identity:
+            # the whole scan is unknown, never blank-and-dead
+            # (a duplicate start beside the live supervisor).
+            return None
+        created = row.get("created")
         entry = {
             "pid": pid,
             "cmdline": cmdline if type(cmdline) is str else "",
-            "created": row.get("created")}
+            "created": created if type(created) is str
+                       else None}
         prior = seen.get(pid)
         if prior is None:
             seen[pid] = entry
@@ -686,7 +709,13 @@ def _clean_pid_file(pid_file) -> dict | None:
     pid = pid_file.get("pid")
     if not _valid_pid(pid):
         return None
-    return pid_file
+    # Snapshot exact fields: a record mutated mid-verdict
+    # must not flip the incarnation cross-check.
+    def _cap(value):
+        return value[:64] if type(value) is str else None
+    return {"pid": pid,
+            "started_at": _cap(pid_file.get("started_at")),
+            "run_id": _cap(pid_file.get("run_id"))}
 
 
 def gs_verdict(procs: list[dict] | None,
@@ -1023,6 +1052,12 @@ def spawn_detached(argv: list[str], cwd: Path,
             or not all(type(a) is str and a for a in argv):
         raise ValueError(f"unreadable argv: {argv!r:.120}")
     argv = list(argv)
+    if type(cwd) is not str and type(cwd) not in (
+            Path, PosixPath, WindowsPath):
+        raise ValueError(f"unreadable cwd: {cwd!r:.80}")
+    if type(log_path) is not str and type(log_path) not in (
+            Path, PosixPath, WindowsPath):
+        raise ValueError(f"unreadable log path: {log_path!r:.80}")
     env = dict(os.environ)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8:replace"
@@ -1083,6 +1118,10 @@ def check_and_start(name: str, alive, argv: list[str],
         return "unknown"
     name = name.strip() if isinstance(name, str) \
         and name.strip() else "System"
+    if type(argv) in (list, tuple):
+        # Snapshot at entry: argv mutated by the liveness
+        # callable / another thread must not flip what spawns.
+        argv = list(argv)
     evidence = " ".join(str(evidence).splitlines())[:2000]
     evidence = evidence.replace("\r", " ").replace("\n", " ")
     if type(journal_dir) is str and journal_dir.strip():
@@ -1095,6 +1134,7 @@ def check_and_start(name: str, alive, argv: list[str],
                         f"{name}: tick locked by another "
                         f"watchdog run — not starting")
             return "locked"
+        alive_fn = alive if callable(alive) else None
         if callable(alive):
             try:
                 verdict = alive()
@@ -1202,6 +1242,45 @@ def check_and_start(name: str, alive, argv: list[str],
                         f"with no crash-loop record) "
                         f"[evidence: {evidence}]")
             return "unknown"
+        # Pre-spawn recheck, narrowing the check-then-act
+        # window: a kill switch landing while backoff saved,
+        # or a supervisor starting manually after the dead
+        # verdict, must not be overridden by this tick.
+        if re.sub(r"[^a-z0-9]+", "", _arg_norm(name)) \
+                == "goldenswing" and os.path.lexists(
+                Path(journal_dir) / "mt5_KILL"):
+            lib.journal(journal_dir,
+                        f"{name}: kill switch present "
+                        f"(mt5_KILL) at spawn — owner stop "
+                        f"is sticky, not starting")
+            return "stopped"
+        if alive_fn is not None:
+            try:
+                verdict = alive_fn()
+                v_alive = getattr(verdict, "alive", None)
+                v_evidence = " ".join(
+                    str(getattr(verdict, "evidence", "")
+                        ).splitlines())[:2000]
+            except Exception as exc:  # noqa: BLE001 - unknown
+                lib.journal(journal_dir,
+                            f"{name}: pre-spawn liveness "
+                            f"recheck raised "
+                            f"{type(exc).__name__}: {exc} — "
+                            f"refusing to start")
+                return "unknown"
+            if not isinstance(v_alive, bool) \
+                    or v_evidence.startswith("scan FAILED"):
+                lib.journal(journal_dir,
+                            f"{name}: pre-spawn liveness "
+                            f"unknown ({v_evidence}) — "
+                            f"refusing to start")
+                return "unknown"
+            if v_alive:
+                lib.journal(journal_dir,
+                            f"{name}: alive at spawn recheck "
+                            f"— {v_evidence}")
+                return "alive"
+            evidence = v_evidence or evidence
         try:
             pid = spawner(list(argv), cwd,
                           journal_dir / "autostart_spawn.log")
@@ -1232,7 +1311,9 @@ def check_and_start(name: str, alive, argv: list[str],
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
+    # allow_abbrev off: --g/--d silently dispatched a system.
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 allow_abbrev=False)
     group = ap.add_mutually_exclusive_group(required=True)
     group.add_argument("--gs", action="store_true")
     group.add_argument("--devon", action="store_true")

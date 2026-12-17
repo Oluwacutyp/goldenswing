@@ -40,6 +40,7 @@ difference is surfaced, never silently resolved.
 from __future__ import annotations
 
 import math
+import re
 from collections import deque
 from datetime import date as _date
 from datetime import datetime, timezone
@@ -131,16 +132,25 @@ def _parse_stamp(value) -> datetime | None:
         return None
     if isinstance(value, _date) and not isinstance(value, datetime):
         return None  # date-only: midnight is a guess
-    if isinstance(value, str) and not (
-            len(value.strip()) >= 16
-            and value.strip()[4] == "-"
-            and value.strip()[7] == "-"
-            and value.strip()[:4].isdigit()
-            and ":" in value):
-        # Time-only "12:00:00" parsed as TODAY in pandas and
-        # read live (modes6c); a stamp string is ISO with a
-        # date, never a bare clock time guessing the day.
-        return None
+    if isinstance(value, str):
+        # ASCII ISO only (modes7c): pandas read a fullwidth
+        # stamp and an invalid +00:60 offset (shifted +1h)
+        # as a live tick.  Time-only "12:00:00" parsed as
+        # TODAY (modes6c) — never a bare clock guessing.
+        text = str.__str__(value).strip()
+        m = re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}"
+            r"(:[0-9]{2}(\.[0-9]{1,9})?)?"
+            r"\s*(Z|(?P<off>[+-][0-9]{2}:?[0-9]{2}))?", text)
+        if not m:
+            return None
+        off = m.group("off")
+        if off:
+            digits = off[1:].replace(":", "")
+            oh, om = int(digits[:2]), int(digits[2:])
+            if om > 59 or oh * 60 + om > 14 * 60:
+                return None
+        value = text
     try:
         ts = pd.Timestamp(value)
         if pd.isna(ts):
@@ -447,7 +457,20 @@ class HealthMonitor:
         if not isinstance(raw, (list, tuple, set, frozenset, deque)):
             return out
         cap = 3600.0 if nonneg else 1000.0
-        for v in list(raw)[:10000]:
+        # Stored items only (modes7c): a list/deque subclass
+        # whose __iter__ yields calm samples over stored
+        # breaches silenced latency/slippage.
+        if isinstance(raw, deque):
+            stored = list(deque.__iter__(raw))
+        elif isinstance(raw, list):
+            stored = list(list.__iter__(raw))
+        elif isinstance(raw, tuple):
+            stored = list(tuple.__iter__(raw))
+        elif isinstance(raw, frozenset):
+            stored = list(frozenset.__iter__(raw))
+        else:
+            stored = list(set.__iter__(raw))
+        for v in stored[:10000]:
             f = _num(v)
             if f is None:
                 continue

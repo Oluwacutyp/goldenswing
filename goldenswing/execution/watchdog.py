@@ -26,7 +26,7 @@ import os
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PosixPath, WindowsPath
 
 from ..state_io import safe_tmp_prefix, validate_state_path
 
@@ -51,11 +51,15 @@ def _positive_finite(value, default):
     default.  A NaN staleness limit compared False against every
     age — the halt silently never fired (fail-open); a zero or
     negative limit halted entries forever on a healthy feed."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if type(value) not in (int, float):
+        # Exact types only: a float subclass lying through
+        # __le__ smuggled a 1e308 limit past validation.
         return default
     # Bound BEFORE isfinite: math.isfinite(10**400) raises
     # OverflowError, crashing config construction on junk.
-    if not 0 < value <= 1e7 or not math.isfinite(value):
+    # Denormal/tiny values are junk too, not a ~zero limit
+    # halting a healthy feed forever.
+    if not 1e-9 <= value <= 1e7 or not math.isfinite(value):
         # Exec5: 1e308 config -> inf limit / timedelta overflow.
         return default
     return value
@@ -64,7 +68,10 @@ def _positive_finite(value, default):
 def _path_or_none(value):
     if value is None:
         return None
-    if isinstance(value, (str, os.PathLike)):
+    if type(value) is str or type(value) in (
+            Path, PosixPath, WindowsPath):
+        # Exact types only: a str/Path subclass lying through
+        # __str__ flips the path between check and write.
         text = str(value).strip()
         return Path(text) if text else None
     return None
@@ -100,7 +107,11 @@ def _read_regular_capped(path, cap: int = 65536) -> str | None:
                      | getattr(os, "O_NOFOLLOW", 0)
                      | getattr(os, "O_NONBLOCK", 0))
         try:
-            if not _stat.S_ISREG(os.fstat(fd).st_mode):
+            info = os.fstat(fd)
+            if not _stat.S_ISREG(info.st_mode) \
+                    or info.st_nlink > 1:
+                # Hardlinked heartbeat/marker is its victim's
+                # other name, not this loop's evidence.
                 return None
             data = os.read(fd, cap + 1)
         finally:
@@ -118,6 +129,8 @@ def _append_regular(path, text: str) -> bool:
     A missing file is created; anything else is refused."""
     import stat as _stat
 
+    if type(text) is not str:
+        return False
     try:
         if _under_symlinked_ancestor(path):
             return False
@@ -150,6 +163,8 @@ def _write_regular(path, text: str) -> bool:
     as _append_regular: symlink/FIFO/device never written)."""
     import stat as _stat
 
+    if type(text) is not str:
+        return False
     try:
         if _under_symlinked_ancestor(path):
             return False
@@ -186,10 +201,16 @@ def _coerce_dt(value):
     if not isinstance(value, datetime):
         return None
     try:
-        if value.tzinfo is None:
-            return value.replace(tzinfo=timezone.utc)
-        return value.astimezone(timezone.utc)
-    except (ValueError, OverflowError, OSError):
+        # Rebuild an exact datetime from fields read once: a
+        # subclass with lying tzinfo/comparisons must not
+        # crash or poison the loop it watches.
+        exact = datetime(value.year, value.month, value.day,
+                         value.hour, value.minute, value.second,
+                         value.microsecond, tzinfo=value.tzinfo)
+        if exact.tzinfo is None:
+            return exact.replace(tzinfo=timezone.utc)
+        return exact.astimezone(timezone.utc)
+    except Exception:  # noqa: BLE001 - junk stamp is absent
         return None
 
 
@@ -219,8 +240,9 @@ class WatchdogConfig:
     def staleness_limit_s(self) -> float:
         # Re-validated at use: a mutated config must not re-arm
         # the NaN-limit fail-open after construction.
-        return (_positive_finite(self.staleness_bars, 3)
-                * _positive_finite(self.timeframe_seconds, 3600))
+        limit = (_positive_finite(self.staleness_bars, 3)
+                 * _positive_finite(self.timeframe_seconds, 3600))
+        return limit if limit >= 1e-6 else 3 * 3600.0
 
 
 class FeedWatchdog:
@@ -286,13 +308,15 @@ class FeedWatchdog:
     def check_staleness(self, now: datetime | None = None) -> bool:
         """True if entries are allowed.  Halts + alerts on staleness."""
         now = _coerce_dt(now) or datetime.now(timezone.utc)
-        self.checks += 1
+        self.checks = self.checks + 1 \
+            if type(self.checks) is int else 1
         # Exec5: poison halt aged out into entries-allowed on a
         # dead feed; it clears only on a sane bar (note_bar).
         if self._future_poison_at is not None:
             if not self.stale_halted:
                 self.stale_halted = True
-                self.stale_trips += 1
+                self.stale_trips = self.stale_trips + 1 \
+                    if type(self.stale_trips) is int else 1
                 self._alert(
                     "FEED STALE: bars stamped implausibly in "
                     "the future (clock poison) — new entries "
@@ -312,14 +336,16 @@ class FeedWatchdog:
         if (age_s > limit_s or future_poison) \
                 and not self.stale_halted:
             self.stale_halted = True
-            self.stale_trips += 1
+            self.stale_trips = self.stale_trips + 1 \
+                if type(self.stale_trips) is int else 1
             detail = (f"last bar stamped {-age_s/3600:.1f}h in "
                       f"the future (clock poison)"
                       if future_poison else
                       f"no new bar for {age_s/3600:.1f}h")
             self._alert(
                 f"FEED STALE: {detail} "
-                f"(limit {self.cfg.staleness_bars}x timeframe) — "
+                f"(limit {_positive_finite(self.cfg.staleness_bars, 3)}x "
+                f"timeframe) — "
                 f"new entries HALTED")
             return False
         return not self.stale_halted
@@ -393,8 +419,8 @@ class FeedWatchdog:
         if outbox is None:
             return
         marker = _creatable(Path(str(outbox) + ".armed"))
-        if marker is None:
-            return
+        if marker is None or _under_symlinked_ancestor(marker):
+            return  # never mkdir through a link into its target
         try:
             marker.parent.mkdir(parents=True, exist_ok=True)
             _write_regular(
@@ -444,7 +470,8 @@ class FeedWatchdog:
                 pass
         # outbox fallback: the alert must survive sender failure
         outbox = _creatable(_path_or_none(self.cfg.deadman_outbox))
-        if outbox is not None:
+        if outbox is not None \
+                and not _under_symlinked_ancestor(outbox):
             try:
                 p = outbox
                 p.parent.mkdir(parents=True, exist_ok=True)

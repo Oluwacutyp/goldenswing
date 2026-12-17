@@ -91,9 +91,10 @@ def uninstall() -> int:
         verify = lib.run_ps(lib.query_ps(spec))
         current = lib._clean_line(lib._result_text(verify,
                                                    "stdout"))
-        if lib._result_rc(verify) != 0:
+        verify_rc = lib._result_rc(verify)
+        if verify_rc != 0:
             print(f"{spec.name}: verify FAILED "
-                  f"(exit {lib._result_rc(verify)}): "
+                  f"(exit {verify_rc}): "
                   f"{lib._result_text(verify, 'stderr').strip()[:200]}")
             failed = True
         elif current == "MISSING":
@@ -125,9 +126,10 @@ def status() -> int:
     bad = False
     for spec in _specs():
         res = lib.run_ps(lib.query_ps(spec))
-        if lib._result_rc(res) != 0:
+        rc = lib._result_rc(res)
+        if rc != 0:
             print(f"{spec.name}: query FAILED "
-                  f"(exit {lib._result_rc(res)}): "
+                  f"(exit {rc}): "
                   f"{lib._result_text(res, 'stderr').strip()[:200]}")
             bad = True
             continue
@@ -151,7 +153,9 @@ def status() -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
+    # allow_abbrev off: --un silently UNINSTALLED autostart.
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 allow_abbrev=False)
     group = ap.add_mutually_exclusive_group()
     group.add_argument("--uninstall", action="store_true")
     group.add_argument("--status", action="store_true")

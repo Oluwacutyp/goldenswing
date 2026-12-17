@@ -48,6 +48,7 @@ import json
 import logging
 import math
 import os
+import re
 import stat as _stat
 import unicodedata
 from dataclasses import dataclass, field
@@ -83,6 +84,20 @@ JOURNAL_TAIL_BYTES = 32 * 1024 * 1024
 _TF_MINUTES = {"H4": 240, "D1": 1440}
 
 
+_SECRET_RE = re.compile(
+    r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|"
+    r"bot[_-]?token|token|password|passwd|secret|authorization|"
+    r"private[_-]?key|credential\w*)\b\s*[:=]\s*\S+"
+    r"|\bbearer\s+\S+"
+    r"|\b[0-9]{8,12}:[A-Za-z0-9_-]{30,}\b")
+
+
+def _redact(text: str) -> str:
+    """Secrets never ride a gate verdict (modes7c): a broker
+    exception carrying token=... reached the headline."""
+    return _SECRET_RE.sub("<redacted>", text)
+
+
 @dataclass
 class GateVerdict:
     ready: bool
@@ -102,13 +117,14 @@ class GateVerdict:
         stored = object.__getattribute__(self, "__dict__")
         if type(stored.get("headline")) is not str:
             stored["headline"] = ""
+        stored["headline"] = _redact(stored["headline"])
         lines = stored.get("lines")
-        stored["lines"] = [str.__str__(x) for x in
+        stored["lines"] = [_redact(str.__str__(x)) for x in
                            list(list.__iter__(lines))[:64]
                            if isinstance(x, str)] \
             if type(lines) is list else []
         reason = stored.get("block_reason")
-        stored["block_reason"] = str.__str__(reason) \
+        stored["block_reason"] = _redact(str.__str__(reason)) \
             if isinstance(reason, str) and str.__str__(reason) \
             else None
         if stored.get("ready") is not True \
@@ -130,12 +146,15 @@ class GateVerdict:
                     and not stored.get("block_reason")
             if name == "headline":
                 headline = stored.get("headline")
-                return headline if type(headline) is str else ""
+                return _redact(headline) \
+                    if type(headline) is str else ""
             if name == "lines":
                 lines = stored.get("lines")
-                return list(lines) if type(lines) is list else []
+                return [_redact(x) for x in lines
+                        if type(x) is str] \
+                    if type(lines) is list else []
             reason = stored.get("block_reason")
-            return str.__str__(reason) \
+            return _redact(str.__str__(reason)) \
                 if isinstance(reason, str) \
                 and str.__str__(reason) else None
         return object.__getattribute__(self, name)
@@ -363,12 +382,43 @@ class _RunnerRecovery:
         self.adopted = False
 
     def _gate_journal_records(self) -> int:
+        # Nonblocking fd + fstat (modes7c): a FIFO at the
+        # gate-journal path blocked startup_check forever.
+        # Unreadable-but-present reads as history present
+        # (HALT paths), never as a first run.
         try:
-            with self._gate_journal.open(
-                    encoding="utf-8", errors="ignore") as fh:
-                return sum(1 for line in fh if line.strip())
-        except OSError:
+            fd = os.open(os.fspath(self._gate_journal),
+                         os.O_RDONLY
+                         | getattr(os, "O_NONBLOCK", 0))
+        except FileNotFoundError:
             return 0
+        except OSError:
+            return 1
+        try:
+            _st = os.fstat(fd)
+            if not _stat.S_ISREG(_st.st_mode):
+                return 1
+            start = max(0, _st.st_size - JOURNAL_TAIL_BYTES)
+            os.lseek(fd, start, os.SEEK_SET)
+            count = 0
+            remaining = _st.st_size - start
+            tail = b""
+            while remaining > 0:
+                chunk = os.read(fd, min(remaining, 1024 * 1024))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                data = tail + chunk
+                lines = data.split(b"\n")
+                tail = lines.pop()
+                count += sum(1 for line in lines if line.strip())
+            if tail.strip():
+                count += 1
+            return count
+        except OSError:
+            return 1
+        finally:
+            os.close(fd)
 
     def startup_check(self, journal_path: str) -> tuple[Status, str]:
         scan = self._scan
@@ -469,6 +519,21 @@ def _latest_close(frames: dict, tf: str) -> datetime | None:
         return None
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=timezone.utc)
+    return ts
+
+
+def _parse_gap_stamp(value, now: datetime) -> datetime | None:
+    if type(value) is not str or not value.strip():
+        return None
+    try:
+        ts = datetime.fromisoformat(
+            value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    if ts.year < 2025 or ts > now + timedelta(seconds=300):
+        return None
     return ts
 
 
@@ -646,23 +711,95 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
             gaps_path = gate_dir / "data_gaps.jsonl"
             ended = []
             if gaps_path.exists():
-                for line in gaps_path.read_text(encoding="utf-8-sig").splitlines():
+                # Bounded nonblocking read (modes7c): a FIFO
+                # at data_gaps.jsonl hung the gate inside the
+                # init lock forever; duplicate keys forged an
+                # "ended" event and committed a recovery
+                # marker for a gap that never ended.
+                try:
+                    _gfd = os.open(
+                        os.fspath(gaps_path),
+                        os.O_RDONLY
+                        | getattr(os, "O_NONBLOCK", 0))
+                except OSError as exc:
+                    raise TypeError(
+                        f"data gaps log unreadable: {exc}")
+                try:
+                    _gst = os.fstat(_gfd)
+                    if not _stat.S_ISREG(_gst.st_mode):
+                        raise TypeError(
+                            "data gaps log is not a regular file")
+                    _gstart = max(
+                        0, _gst.st_size - JOURNAL_TAIL_BYTES)
+                    os.lseek(_gfd, _gstart, os.SEEK_SET)
+                    _chunks = []
+                    _remaining = _gst.st_size - _gstart
+                    while _remaining > 0:
+                        _chunk = os.read(
+                            _gfd, min(_remaining, 1024 * 1024))
+                        if not _chunk:
+                            break
+                        _chunks.append(_chunk)
+                        _remaining -= len(_chunk)
+                    _gtext = b"".join(_chunks).decode(
+                        "utf-8-sig", errors="ignore")
+                finally:
+                    os.close(_gfd)
+                _glines = _gtext.splitlines()
+                if _gstart > 0 and _glines:
+                    _glines = _glines[1:]
+                for line in _glines:
                     line = line.strip()
                     if not line:
                         continue
+                    _dup = []
+
+                    def _pairs(pairs, _dup=_dup):
+                        keys = [k for k, _v in pairs]
+                        canon = [_norm_token(k) for k in keys]
+                        if len(keys) != len(set(keys)) \
+                                or len(canon) != len(set(canon)):
+                            _dup.append(True)
+                        return dict(pairs)
+
                     try:
-                        event = json.loads(line)
+                        event = json.loads(
+                            line, object_pairs_hook=_pairs)
                     except ValueError:
+                        continue  # torn tail line: no marker
+                    if _dup:
+                        raise TypeError(
+                            "data gaps log carries duplicate "
+                            "keys — gap history unproven")
+                    if not isinstance(event, dict):
                         continue
-                    if isinstance(event, dict) \
-                            and _norm_token(event.get("kind")) \
-                            == "ended" \
-                            and isinstance(event.get("started_at"), str) \
-                            and event.get("started_at") \
-                            and all(e["started_at"]
-                                    != event["started_at"]
-                                    for e in ended):
-                        ended.append(event)
+                    _near = [k for k in event
+                             if _norm_token(k) in (
+                                 "kind", "startedat", "endedat")
+                             and k not in ("kind", "started_at",
+                                           "ended_at")]
+                    if _near:
+                        raise TypeError(
+                            "data gaps log carries respelled "
+                            "keys — gap history unproven")
+                    if _norm_token(event.get("kind")) == "ended":
+                        _started = _parse_gap_stamp(
+                            event.get("started_at"), now)
+                        _ended_at = _parse_gap_stamp(
+                            event.get("ended_at"), now)
+                        if _started is None or (
+                                event.get("ended_at") is not None
+                                and (_ended_at is None
+                                     or _ended_at < _started)):
+                            raise TypeError(
+                                "data gaps log ended event "
+                                "carries an unreadable/future/"
+                                "ancient stamp — gap history "
+                                "unproven")
+                        if all(e["started_at"]
+                               != event["started_at"]
+                               for e in ended):
+                            ended.append(event)
             for event in sorted(ended, key=lambda e: e["started_at"]):
                 gap_start = event["started_at"]
                 if _has_reconnection_marker(str(gate_journal),
