@@ -55,6 +55,7 @@ on peers.
 """
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
 import os
@@ -4562,6 +4563,9 @@ class MT5Runner:
         self._spread_samples: list[float] = []
         self._spread_sample_times: list = []
         self._spread_ratio: float | None = None
+        # perf18 aged-median cache (see tick handler).
+        self._spread_sorted_key = None
+        self._spread_aged_cache = None
         # Per-signal decision context (alert_id -> ctx) captured
         # at acceptance, consumed at fill into the per-position
         # management context (ticket -> ctx).
@@ -11904,14 +11908,80 @@ class MT5Runner:
                             self._spread_samples[-7200:]
                         self._spread_sample_times = _times = \
                             _times[-7200:]
-                    _aged = [v for v, tt in zip(
-                        self._spread_samples, _times)
-                        if tt <= _t - pd.Timedelta(minutes=5)]
-                    if len(_aged) >= 20:
-                        srt = sorted(_aged)
-                        med = srt[len(srt) // 2]
+                    # perf18: the aged-median scan built a
+                    # Timedelta + Timestamp subtraction PER
+                    # SAMPLE per tick — ~50ms CPU/tick at a
+                    # full 7200-sample book, for a median
+                    # that changes ~1/sec.  Sample times
+                    # append in increasing order, so the
+                    # aged set is a prefix: bisect it, and
+                    # cache the median keyed by the aged
+                    # prefix identity (list ids, aged count,
+                    # front stamp).  A book whose times are
+                    # not verified monotonic/sound (foreign
+                    # replacement) takes the original filter
+                    # verbatim — never a bisected guess.
+                    _cutoff = _t - pd.Timedelta(minutes=5)
+                    _samples = self._spread_samples
+                    _med = None
+                    _aged_n = 0
+                    if len(_samples) == len(_times):
+                        _vkey = (id(_times), len(_times),
+                                 _times[0] if _times else None,
+                                 _times[-1] if _times else None)
+                        _verified = getattr(
+                            self, "_spread_sorted_key", None)
+                        if _verified != _vkey:
+                            _ok = True
+                            _prev = None
+                            for _tt in _times:
+                                if _tt is None or pd.isna(_tt) \
+                                        or (_prev is not None
+                                            and _tt < _prev):
+                                    _ok = False
+                                    break
+                                _prev = _tt
+                            self._spread_sorted_key = \
+                                _vkey if _ok else None
+                            _verified = \
+                                self._spread_sorted_key
+                        if _verified == _vkey:
+                            _aged_n = bisect.bisect_right(
+                                _times, _cutoff)
+                            _ckey = (id(_samples), id(_times),
+                                     _aged_n,
+                                     _times[0] if _aged_n
+                                     else None)
+                            _cache = getattr(
+                                self, "_spread_aged_cache",
+                                None)
+                            if _cache is not None \
+                                    and _cache[0] == _ckey:
+                                _med = _cache[1]
+                            elif _aged_n >= 20:
+                                _srt = sorted(
+                                    _samples[:_aged_n])
+                                _med = _srt[_aged_n // 2]
+                                self._spread_aged_cache = \
+                                    (_ckey, _med)
+                    # Unverified/foreign book: the original
+                    # filter verbatim.  (A verified book with
+                    # aged prefix <20 needs no filter — the
+                    # prefix IS the aged set.)
+                    if _med is None and _aged_n < 20 and (
+                            getattr(self, "_spread_sorted_key",
+                                    None) is None
+                            or len(_samples) != len(_times)):
+                        _aged = [v for v, tt in zip(
+                            _samples, _times)
+                            if tt <= _cutoff]
+                        _aged_n = len(_aged)
+                        if _aged_n >= 20:
+                            _srt = sorted(_aged)
+                            _med = _srt[_aged_n // 2]
+                    if _aged_n >= 20 and _med is not None:
                         self._spread_ratio = \
-                            sp / med if med > 0 else None
+                            sp / _med if _med > 0 else None
                     else:
                         self._spread_ratio = None
             except Exception as exc:

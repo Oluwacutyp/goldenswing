@@ -41,6 +41,7 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from fractions import Fraction
+from functools import lru_cache
 from pathlib import Path
 
 import pandas as pd
@@ -184,7 +185,19 @@ def _norm_key(name) -> str:
     """Respelled-name key (feed8b audit, poll parity):
     fullwidth/homoglyph/zero-width/separator/case variants of
     one name collide."""
-    plain = str.__str__(name) if isinstance(name, str) else str(name)
+    if isinstance(name, str):
+        # perf18: the extracted plain spelling is the cache
+        # key — _respelled_keys re-normalized the constant
+        # vocabulary on every candle (~28k calls/2600).
+        return _norm_key_plain(str.__str__(name))
+    plain = str(name)
+    if type(plain) is not str:
+        plain = str.__str__(plain)
+    return _norm_key_plain(plain)
+
+
+@lru_cache(maxsize=4096)
+def _norm_key_plain(plain: str) -> str:
     s = unicodedata.normalize("NFKC", plain)
     s = "".join(c for c in s
                 if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
@@ -781,7 +794,9 @@ def normalize_oanda_candles(payload: dict,
     # Divergent duplicate stamp: neither print is trustworthy
     # (data5a loader parity); a small revision keeps the last.
     divergent = set()
-    for ts, grp in df.groupby(level=0):
+    # perf18: group only the duplicated stamps (poll parity).
+    for ts, grp in df[df.index.duplicated(
+            keep=False)].groupby(level=0):
         # OHLC-wide (feed6r audit): prints agreeing on close
         # but diverging on high kept the poison high.
         if len(grp) > 1 and (any(

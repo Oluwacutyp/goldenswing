@@ -193,6 +193,19 @@ def _sane_limit(limit, default: int = MESSAGE_LIMIT,
 def escape_html(text: str) -> str:
     """Escape the three characters Telegram HTML cares about."""
     cleaned = _clean_text(text)
+    return _escape_cleaned(cleaned)
+
+
+def _escape_cleaned(cleaned: str) -> str:
+    """Escape text that is ALREADY _clean_text output
+    (perf18): render_messages cleans once, then every
+    line/segment re-ran the two cleaning regex scans.
+    A substring of cleaned text is clean — unclean chars
+    are absent, and a joiner-invisible between two alnums
+    in a substring was between the same alnums in the
+    whole, where cleaning already spaced it — so the
+    internal render path escapes directly.  Public
+    escape_html still cleans."""
     if "&" not in cleaned and "<" not in cleaned \
             and ">" not in cleaned:
         return cleaned
@@ -284,17 +297,17 @@ def _render_line(line: str, *, header: bool) -> str:
     parts: list[str] = []
     pos = 0
     for match in _SPAN_RE.finditer(line):
-        parts.append(escape_html(line[pos:match.start()]))
+        parts.append(_escape_cleaned(line[pos:match.start()]))
         if match.group(1) is not None:
             # A header is already bold: a nested <b> inside <b>
             # is invalid Telegram HTML, so the span stays plain.
-            parts.append(escape_html(match.group(1)) if header
-                         else f"<b>{escape_html(match.group(1))}</b>")
+            parts.append(_escape_cleaned(match.group(1)) if header
+                         else f"<b>{_escape_cleaned(match.group(1))}</b>")
         else:
             parts.append(
-                f"<code>{escape_html(match.group(2))}</code>")
+                f"<code>{_escape_cleaned(match.group(2))}</code>")
         pos = match.end()
-    parts.append(escape_html(line[pos:]))
+    parts.append(_escape_cleaned(line[pos:]))
     out = "".join(parts)
     if header:
         out = f"<b>{out}</b>"
@@ -306,7 +319,7 @@ def _escaped_len(text: str) -> int:
     (``&`` -> ``&amp;`` is 5x), so wrapping must measure the
     ESCAPED form — a 4,000-ampersand line once rendered to a
     single 20,000-char part Telegram refuses whole."""
-    return len(escape_html(text))
+    return len(_escape_cleaned(text))
 
 
 def _char_cost(ch: str) -> int:

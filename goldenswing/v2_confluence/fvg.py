@@ -41,6 +41,51 @@ def _exact_int(value):
 
 
 def _sound_zone(z) -> bool:
+    # perf18 exact-type fast path: the tracker re-judges
+    # every accumulated zone twice per bar (84k calls in
+    # one H1 inversion scan, ABC isinstance dominating).
+    # Exact FVGZone/float/int/bool/str fields take the
+    # identical inequalities inline; ANY non-exact field
+    # (numpy scalar, subclass, bool-as-number) falls
+    # through to the full check below — never a verdict
+    # the full check would not give.
+    if type(z) is FVGZone:
+        top, bottom, mid = z.top, z.bottom, z.mid
+        formed, anchor = z.formed_idx, z.anchor_idx
+        if type(top) is float and type(bottom) is float \
+                and type(mid) is float \
+                and type(formed) is int \
+                and type(anchor) is int \
+                and type(z.direction) is int \
+                and type(z.status) is str \
+                and type(z.suspect) is bool:
+            if not (math.isfinite(top)
+                    and math.isfinite(bottom)
+                    and math.isfinite(mid)):
+                return False
+            if not (top > bottom > 0 and formed >= 2
+                    and anchor == formed - 1
+                    and abs(mid - (top + bottom) / 2.0)
+                    <= 1e-9 * max(1.0, top)):
+                return False
+            if z.direction not in (1, -1):
+                return False
+            if z.status not in ("ACTIVE", "MITIGATED",
+                                "FILLED"):
+                return False
+            mitigated = z.mitigated_idx
+            if z.status == "ACTIVE":
+                return mitigated is None
+            if type(mitigated) is int:
+                return mitigated > formed
+            if mitigated is None:
+                return False
+            # numpy int etc.: the full check accepts it.
+            return _sound_zone_slow(z)
+    return _sound_zone_slow(z)
+
+
+def _sound_zone_slow(z) -> bool:
     if not isinstance(z, FVGZone):
         return False
     top, bottom, mid = _finite(z.top), _finite(z.bottom), _finite(z.mid)

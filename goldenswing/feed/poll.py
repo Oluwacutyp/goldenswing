@@ -492,7 +492,11 @@ def normalize_bars(raw: pd.DataFrame) -> pd.DataFrame:
     # Divergent duplicate stamp absent whole (data5a parity);
     # a small revision keeps the last print.
     divergent = set()
-    for ts, grp in df.groupby(level=0):
+    # perf18: group only the duplicated stamps — iterating
+    # every group cost ~100ms on a clean 2600-bar frame to
+    # find the (usually zero) len>1 groups.
+    for ts, grp in df[df.index.duplicated(
+            keep=False)].groupby(level=0):
         # OHLC-wide (feed6r audit): same-close divergent-high
         # prints kept the poison high.
         if len(grp) > 1 and (any(

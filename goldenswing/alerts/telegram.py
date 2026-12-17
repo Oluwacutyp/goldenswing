@@ -204,34 +204,46 @@ def _redact(text, token=None) -> str:
     if exact_token:
         out = out.replace(exact_token, "<redacted>")
     if exact_token and len(exact_token) >= 8:
-        # tg8b: punctuation threading (``1.2.3.…:S.E.C…``) is
-        # the token to a reader too, not only format chars.
-        sep = (r"[\s.\-_/\\|·•\u00ad\u034f\u061c\u180e"
-               r"\u200b-\u200f\u202a-\u202e\u2060-\u2064"
-               r"\u2066-\u206f\ufeff]{0,3}")
-        pattern = sep.join(re.escape(ch) for ch in exact_token)
+        # perf18: patterns/blobs are a pure function of the
+        # exact token, rebuilt on every redact before.
+        pattern, pct, blobs = _redact_forms(exact_token)
         out = re.sub(pattern, "<redacted>", out)
-        # Fully percent-encoded respelling (tg7b): every char
-        # may ride as %XX, not only the colon.
-        pct = sep.join(
-            f"(?:{re.escape(ch)}|%{ord(ch):02X}|%{ord(ch):02x})"
-            for ch in exact_token)
         out = re.sub(pct, "<redacted>", out)
-        # Encoded respellings (config7c): base64 (padded,
-        # unpadded, urlsafe), hex either case and fully
-        # percent-quoted are the token to any reader.
-        _raw = exact_token.encode("utf-8", "replace")
-        for _blob in (base64.b64encode(_raw),
-                      base64.urlsafe_b64encode(_raw)):
-            _text = _blob.decode("ascii")
+        for _text in blobs:
             out = out.replace(_text, "<redacted>")
-            out = out.replace(_text.rstrip("="), "<redacted>")
-        out = out.replace(_raw.hex(), "<redacted>")
-        out = out.replace(_raw.hex().upper(), "<redacted>")
-        out = out.replace(
-            urllib.parse.quote(exact_token, safe=""),
-            "<redacted>")
     return out
+
+
+@functools.lru_cache(maxsize=8)
+def _redact_forms(exact_token: str):
+    """Threaded/percent patterns + encoded blobs for one
+    exact token (tg8b/tg7b/config7c forms, unchanged)."""
+    # Punctuation threading (``1.2.3.…:S.E.C…``) is the
+    # token to a reader too, not only format chars.
+    sep = (r"[\s.\-_/\\|·•\u00ad\u034f\u061c\u180e"
+           r"\u200b-\u200f\u202a-\u202e\u2060-\u2064"
+           r"\u2066-\u206f\ufeff]{0,3}")
+    pattern = sep.join(re.escape(ch) for ch in exact_token)
+    # Fully percent-encoded respelling: every char may
+    # ride as %XX, not only the colon.
+    pct = sep.join(
+        f"(?:{re.escape(ch)}|%{ord(ch):02X}|%{ord(ch):02x})"
+        for ch in exact_token)
+    # Encoded respellings: base64 (padded, unpadded,
+    # urlsafe), hex either case and fully percent-quoted
+    # are the token to any reader.  Replacement order is
+    # the historical order.
+    _raw = exact_token.encode("utf-8", "replace")
+    blobs = []
+    for _blob in (base64.b64encode(_raw),
+                  base64.urlsafe_b64encode(_raw)):
+        _text = _blob.decode("ascii")
+        blobs.append(_text)
+        blobs.append(_text.rstrip("="))
+    blobs.append(_raw.hex())
+    blobs.append(_raw.hex().upper())
+    blobs.append(urllib.parse.quote(exact_token, safe=""))
+    return pattern, pct, tuple(blobs)
 
 
 _FORMAT_CHARS_RE = re.compile(
@@ -244,6 +256,16 @@ def _secret_variants(secret: str) -> tuple:
     urlsafe padded+unpadded, hex either case, fully percent-
     or entity-encoded, and reversed — each is the bearer
     secret to any reader who copies it out."""
+    # perf18: pure function of the exact secret, recomputed
+    # on every send/recipient/caption before.  Only an
+    # exact str keys the bounded cache.
+    if type(secret) is str:
+        return _secret_variants_exact(secret)
+    return _secret_variants_exact(str.__str__(secret))
+
+
+@functools.lru_cache(maxsize=8)
+def _secret_variants_exact(secret: str) -> tuple:
     raw = secret.encode("utf-8", "replace")
     variants = {secret, secret[::-1], raw.hex(),
                 raw.hex().upper(),
@@ -264,14 +286,34 @@ def _secret_variants(secret: str) -> tuple:
     return tuple(v for v in variants if len(v) >= 4)
 
 
+@functools.lru_cache(maxsize=8)
+def _secret_skeletons(secret: str):
+    """(secret skeleton, variant skeletons >=8) — pure
+    function of the exact secret (perf18)."""
+    secret_skeleton = re.sub(
+        r"[^a-z0-9]", "", secret.casefold())
+    variant_skeletons = tuple(
+        v_skel for v in _secret_variants_exact(secret)
+        if len(v_skel := re.sub(
+            r"[^a-z0-9]", "", v.casefold())) >= 8)
+    return secret_skeleton, variant_skeletons
+
+
 def _fold_secret_text(text: str) -> str:
     """Text as a secret-reader sees it: NFKD (fullwidth token
     spellings fold to ASCII), combining marks dropped,
     confusables folded, casefolded."""
+    # perf18: exact ASCII — NFKD identity, no M-category
+    # chars, confusable keys all non-ASCII, casefold=lower.
+    if type(text) is str and text.isascii():
+        return text.lower()
     folded = unicodedata.normalize("NFKD", text)
-    folded = "".join(
-        ch for ch in folded
-        if not unicodedata.category(ch).startswith("M"))
+    # Drop marks via a distinct-char translate table
+    # instead of a per-char category genexpr.
+    marks = {ord(ch): None for ch in set(folded)
+             if unicodedata.category(ch).startswith("M")}
+    if marks:
+        folded = folded.translate(marks)
     return folded.casefold().translate(_CONFUSABLES)
 
 
@@ -322,14 +364,12 @@ def _contains_secret(text, token) -> bool:
     # HTML tags threaded through the token render away.
     folded = re.sub(r"<[^>]{0,64}>", "", folded)
     skeleton = re.sub(r"[^a-z0-9]", "", folded)
-    secret_skeleton = re.sub(
-        r"[^a-z0-9]", "", secret.casefold())
+    secret_skeleton, variant_skeletons = \
+        _secret_skeletons(secret)
     if secret_skeleton and secret_skeleton in skeleton:
         return True
-    return any(
-        (v_skel := re.sub(r"[^a-z0-9]", "", v.casefold()))
-        and len(v_skel) >= 8 and v_skel in skeleton
-        for v in variants)
+    return any(v_skel in skeleton
+               for v_skel in variant_skeletons)
 
 
 _NON_ALNUM_BYTES = bytes(

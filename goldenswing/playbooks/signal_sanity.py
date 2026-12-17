@@ -58,6 +58,13 @@ def normalize_key(key) -> str | None:
     homoglyph characters removed.  None for non-text keys."""
     if not isinstance(key, str):
         return None
+    # perf18: exact ASCII keys — NFKC/NFKD, the confusable
+    # map (all non-ASCII keys) and Mn/Cf stripping are
+    # identity on ASCII, and casefold == lower there.
+    # facts_keys_ok runs this per candidate per scan.
+    plain = str.__str__(key)
+    if plain.isascii():
+        return plain.lower().strip()
     # Casefold FIRST: the confusable map is lowercase, so a
     # capital Cyrillic/Greek homoglyph ("directi\u041en")
     # casefolded after mapping stayed Cyrillic and slipped

@@ -330,6 +330,20 @@ class _F:
 # ever read by the setup collectors.
 _PREP_CACHE: dict = {}
 _PREP_CACHE_MAX = 32
+# perf18: per-kind budgets.  One shared pool of 32 thrashed
+# inside a single scan (~54 distinct keys: F x6, bos x2,
+# atr, ind x23, candle x17) — a same-frames rescan
+# recomputed ind 23/23 and candle 17/17, and every M5
+# close's new F/bos/atr keys evicted the M15/H1 collector
+# entries that should live 15-60min.  Frame preps are the
+# large entries (~1MB M5) and stay tight; setup lists are
+# small and get room.  Unknown kinds keep the old pool
+# size.  Exact-content keys: retaining a hit cannot
+# change an output.
+_PREP_CACHE_BUDGETS = {
+    "F": 16, "bos": 16, "bos_levels": 16, "atr": 16,
+    "ind": 128, "candle": 128,
+}
 
 
 def _frame_key(tf, df):
@@ -360,8 +374,14 @@ def _cached(key, build):
         # on the M1 clock, where each close mints new keys).
         _PREP_CACHE[key] = _PREP_CACHE.pop(key)
         return hit
-    if len(_PREP_CACHE) >= _PREP_CACHE_MAX:
-        _PREP_CACHE.pop(next(iter(_PREP_CACHE)))
+    # Evict the oldest entry OF THE SAME KIND only
+    # (perf18 budgets above); other kinds' warm entries
+    # are not this kind's to spend.
+    kind = key[0]
+    budget = _PREP_CACHE_BUDGETS.get(kind, _PREP_CACHE_MAX)
+    same = [k for k in _PREP_CACHE if k[0] == kind]
+    while len(same) >= budget:
+        _PREP_CACHE.pop(same.pop(0))
     val = build()
     _PREP_CACHE[key] = val
     return val
@@ -898,9 +918,16 @@ def _indicator_setups_uncached(m15: _F, shape: str):
     if shape == "aroon_cross":
         aroon_up = np.full(len(c), np.nan)
         aroon_dn = np.full(len(c), np.nan)
-        for i in range(25, len(c)):
-            aroon_up[i] = 100 * (25 - (25 - np.argmax(h[i - 25:i + 1]))) / 25
-            aroon_dn[i] = 100 * (25 - (25 - np.argmin(lo[i - 25:i + 1]))) / 25
+        if len(c) > 25:
+            # perf18: sliding-window argmax/argmin — the
+            # per-bar loop was 93ms on a 10k frame.  Same
+            # windows, same first-index tie/NaN semantics;
+            # 100*k/25 is exact in float.
+            _win = np.lib.stride_tricks.sliding_window_view
+            aroon_up[25:] = 100 * np.argmax(
+                _win(h, 26), axis=1) / 25
+            aroon_dn[25:] = 100 * np.argmin(
+                _win(lo, 26), axis=1) / 25
     if shape == "sar_flip":
         sar = np.full(len(c), np.nan)
         sar_dir = np.ones(len(c), dtype=int)

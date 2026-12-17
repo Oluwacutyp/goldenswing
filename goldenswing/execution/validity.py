@@ -70,6 +70,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from decimal import Decimal
 from fractions import Fraction
+from functools import lru_cache
 from itertools import islice
 
 #: Conviction below this = the setup is dead.  Doctrine, not a
@@ -322,6 +323,10 @@ def _clean_text(v: str) -> str:
     """Journal text with no lone surrogates: a surrogate
     detail crashed the first strict utf-8 encode downstream
     (console/Telegram/report) — degrade at the seam."""
+    # perf18: exact ASCII text carries no surrogates; the
+    # per-char ord scan ran ~1M times in one QM scan.
+    if type(v) is str and v.isascii():
+        return v
     if not any(0xD800 <= ord(c) <= 0xDFFF for c in v):
         return v
     from ..finite import _clean_str
@@ -340,6 +345,9 @@ _CONFUSABLES = str.maketrans({
 })
 
 
+_SNAKE_NAME_RE = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)*\Z")
+
+
 def _canonical_name(v) -> str:
     """One producer, one name: case/whitespace/separator
     variants are the same voice (" Age " argued with a
@@ -353,9 +361,40 @@ def _canonical_name(v) -> str:
     names are "unknown", never a fresh identity per forgery.
     Producer names are ASCII snake_case by contract."""
     if isinstance(v, str):
-        v = str.__str__(v)  # stored spelling, never claimed
+        # Stored spelling, never claimed.  The extracted
+        # plain str is the cache key (perf18): a lying
+        # subclass __eq__/__hash__ never touches the cache,
+        # and the producer vocabulary is a few dozen names
+        # re-canonicalized ~600k times in one QM scan.
+        return _canonical_name_plain(str.__str__(v))
+    return "unknown"
+
+
+@lru_cache(maxsize=8192)
+def _canonical_name_plain(v: str) -> str:
+    # perf18 fast path: exact snake_case is already the
+    # canonical form — NFD/NFKC/lower/confusable-fold and
+    # the separator collapse are all identity on it (no
+    # leading/trailing/double underscore to collapse).
+    # The age-voice checks below still run.
+    if len(v) <= _MAX_NAME and _SNAKE_NAME_RE.match(v):
+        name = v
     else:
-        return "unknown"
+        name = _canonical_name_slow(v)
+        if name is None:
+            return "unknown"
+    if name in _AGE_NAMES:
+        return "age"
+    tokens = [t.rstrip("0123456789") for t in name.split("_")]
+    if any(t in _AGE_TOKENS for t in tokens):
+        return "age"
+    return name
+
+
+def _canonical_name_slow(v: str):
+    """Full respelling fold; None = the "unknown" voice
+    (the age checks live in the caller, shared with the
+    fast path)."""
     # NFD first: NFKC composes "a"+combining-grave into the
     # single non-ASCII "à" before marks can strip (geo6c).
     text = unicodedata.normalize("NFD", _clean_text(v))
@@ -370,18 +409,14 @@ def _canonical_name(v) -> str:
     # non-ASCII name is the single "unknown" voice.
     text = text.lower().translate(_CONFUSABLES)
     if not text.isascii():
-        return "unknown"
+        return None
     name = re.sub(r"[^a-z0-9]+", "_", text).strip("_")
     if not name or len(name) > _MAX_NAME:
-        return "unknown"
+        return None
     # Age synonyms are the same clock voice (geo7c):
     # "age_bars"/"ttl"/"expiry" argued with force as fresh
     # producers; time never argues however it is named.
-    if name in _AGE_NAMES:
-        return "age"
-    tokens = [t.rstrip("0123456789") for t in name.split("_")]
-    if any(t in _AGE_TOKENS for t in tokens):
-        return "age"
+    # (Checked by the caller, shared with the fast path.)
     return name
 
 

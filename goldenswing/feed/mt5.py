@@ -1737,7 +1737,10 @@ class MT5Feed:
         # still wins below.
         if df.index.has_duplicates:
             divergent = set()
-            for ts, grp in df.groupby(level=0):
+            # perf18: group only the duplicated stamps —
+            # one dup stamp otherwise grouped all 10k bars.
+            for ts, grp in df[df.index.duplicated(
+                    keep=False)].groupby(level=0):
                 # Any OHLC field divergent (feed6r audit): a
                 # same-close duplicate carrying a poison wick
                 # high kept the wick as zone-book truth.
@@ -3575,15 +3578,33 @@ class MT5Feed:
                 pending = []
         df = df.iloc[keep].reset_index(drop=True)
         if df["time"].duplicated().any():
-            divergent = set()
-            for ts, grp in df.groupby("time"):
-                # Bid or ask divergent (feed6r audit).
-                if len(grp) > 1 and any(
-                        grp[col].max() - grp[col].min() > max(
-                            1.0,
-                            0.0025 * abs(grp["bid"].iloc[0]))
-                        for col in ("bid", "ask")):
-                    divergent.add(ts)
+            # perf18: same-second ticks are routine, so the
+            # per-group Python loop grouped ~100k ticks
+            # (~7s); one Cython agg computes the identical
+            # max/min per stamp.  The threshold anchor is
+            # the group's FIRST bid print (iloc[0], NaN
+            # included — groupby.first would skip a NaN
+            # anchor and change the bound), taken via
+            # drop_duplicates alignment.
+            _agg = df.groupby("time").agg(
+                _bid_max=("bid", "max"),
+                _bid_min=("bid", "min"),
+                _ask_max=("ask", "max"),
+                _ask_min=("ask", "min"),
+                _n=("bid", "size"))
+            _first_bid = df.drop_duplicates(
+                "time", keep="first").set_index("time")["bid"]
+            # max(1.0, NaN) is 1.0 in the loop form, so a
+            # NaN anchor still judges at the 1.0 floor.
+            _bound = (0.0025 * _first_bid.abs()).clip(
+                lower=1.0).fillna(1.0)
+            # Bid or ask divergent (feed6r audit).  NaN
+            # diffs compare False, as in the loop.
+            _bad = (_agg["_n"] > 1) & (
+                ((_agg["_bid_max"] - _agg["_bid_min"]) > _bound)
+                | ((_agg["_ask_max"] - _agg["_ask_min"])
+                   > _bound))
+            divergent = set(_agg.index[_bad])
             if divergent:
                 df = df[~df["time"].isin(divergent)] \
                     .reset_index(drop=True)
