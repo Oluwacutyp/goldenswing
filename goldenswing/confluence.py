@@ -327,16 +327,22 @@ def _map_bonus_total(pb, ctx, signal_index, direction):
         return 0.0, []
     total = 0.0
     notes: list[str] = []
-    for key, bonus in bonuses.items():
+    seen_dims: set[str] = set()
+    # Stored entries, one bonus per dimension: respelled /
+    # lying-str duplicate dims each re-added their bonus
+    # (judge7c).
+    for key, bonus in list(dict.items(bonuses))[:256]:
         if not (isinstance(key, tuple) and len(key) == 2):
             continue
         dim, level = key
-        if not isinstance(dim, str) or not isinstance(level, str):
+        if type(dim) is not str or type(level) is not str \
+                or dim in seen_dims:
             continue
         bonus = _finite(bonus)
         if bonus is None or abs(bonus) > 100.0:
             continue
-        if levels.get(dim) == level:
+        if dict.get(levels, dim) == level:
+            seen_dims.add(dim)
             total += bonus
             notes.append(f"+{bonus:g} proven {dim}={level} (context map)")
     return (total if math.isfinite(total) else 0.0), notes
@@ -452,13 +458,32 @@ def forecast_agreement(signal_index: int, direction: int, table,
         return 0, []
     n = 0
     seen_horizons: set[int] = set()
+    seen_tags: set = set()
+    # Stored entries only, exact-int horizon keys: a lying
+    # dict's get() / a 24.0 respelled key minted horizons
+    # the table never held (judge7c).
+    stored = {k: v for k, v in list(dict.items(scores))[:64]
+              if type(k) is int}
     for h in _FORECAST_HORIZONS:
-        hs = scores.get(h)
+        hs = stored.get(h)
         if hs is None or id(hs) in seen_horizons:
             # The same horizon object aliased under both
             # 24 and 72 counted as 1d+3d agreement (judge6c).
             continue
         seen_horizons.add(id(hs))
+        _declared = _get(hs, "horizon", None)
+        if _declared is not None and (
+                type(_declared) is not int
+                or _declared != h):
+            continue  # a 1d table relabelled as 3d
+        _tag = _get(hs, "tag", None)
+        if isinstance(_tag, str) and _tag.strip():
+            _tag_key = _tag.strip().lower()
+            if _tag_key in seen_tags:
+                # Distinct wrappers, one forecaster tag:
+                # one voice, not 1d+3d agreement (judge7c).
+                continue
+            seen_tags.add(_tag_key)
         try:
             rank = hs.rank(_dir(direction), int(signal_index))
         except Exception:  # noqa: BLE001,S112 - unmeasured horizon
@@ -614,7 +639,11 @@ def cost_gate_ok(signal, entry_price: float, cfg: ConfluenceConfig,
         kind = _get(signal, "kind", "")
         if not isinstance(kind, str):
             kind = ""
-        is_fvg = (playbook == "fvg_midline") or ("choch_fvg" in kind)
+        # Exact kind identity: substring matching let
+        # "not_choch_fvg_fake" mint the 2R fallback
+        # (judge7c).  The sleeve's kind is sleeve_choch_fvg.
+        is_fvg = (playbook == "fvg_midline") or kind in (
+            "choch_fvg", "sleeve_choch_fvg")
         tp1_r = 2.0 if is_fvg else 1.5
         tp1_src = ("fvg-fixed-2R-fallback" if is_fvg
                    else "pine-tp1RR-default")
@@ -1232,12 +1261,24 @@ class ConfluenceEngine:
         # The identical outcome object twice is one trade,
         # never two fills (judge5a).
         seen_ids = set()
+        seen_trades: set[tuple] = set()
         sound = []
         for o in outcomes:
             if id(o) in seen_ids:
                 continue
             seen_ids.add(id(o))
             if _sound_outcome(o):
+                # A copied outcome (distinct object, same
+                # bar/entry/exit/direction) is one trade:
+                # exit==index copies booked twice (judge7c).
+                _sig = o.signal
+                _trade = (int(_sig.index), int(o.entry_index),
+                          int(o.exit_index),
+                          _dir(_sig.direction),
+                          float(o.r_net))
+                if _trade in seen_trades:
+                    continue
+                seen_trades.add(_trade)
                 sound.append(o)
         book: list[Outcome] = []
         free_from = -1
@@ -1340,7 +1381,10 @@ class ConfluenceEngine:
         for pb in self.playbooks:
             if getattr(pb, "name", None) == playbook_name:
                 return _finite(getattr(pb, "live_threshold", None))
-        return 60.0
+        # Unknown/respelled playbook: no threshold, no book.
+        # The old 60.0 default funded a forged candidate
+        # under a name the engine never registered (judge7c).
+        return None
 
     # ------------------------------------------------------------ journal
     @staticmethod

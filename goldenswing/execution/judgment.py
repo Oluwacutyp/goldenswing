@@ -203,15 +203,90 @@ def _bias(value):
     return d if d else None
 
 
+_DROP_KEY = object()
+
+
+def _plain_key(key):
+    """A dict key's stored identity, or _DROP_KEY: a str
+    subclass key whose __hash__/__eq__ claim "direction"
+    while its stored text is "xirection" funded a take on
+    a field the record never carried (judge7a evil keys).
+    Non-scalar keys (a tuple subclass claiming a string
+    identity) are dropped outright."""
+    if isinstance(key, str):
+        return str.__str__(key)
+    if isinstance(key, bool) or key is None:
+        return key
+    if isinstance(key, int):
+        return int.__int__(key)
+    if isinstance(key, float):
+        return float.__float__(key)
+    return _DROP_KEY
+
+
 def _dict(value) -> dict:
     # Plain copy of the underlying storage: a dict subclass
     # whose get() forges candidate/evidence fields is read
     # as what it actually holds (intel6c lying-dict take).
+    # Keys are normalised to their stored text and the
+    # first voice wins a normalised collision — a second
+    # stored "direction" (hash-forged twin) never silently
+    # overwrites the first (judge7a duplicate keys).
     # An oversized mapping is absent, never a truncated read
     # that could drop a dissent.
     if not isinstance(value, dict) or dict.__len__(value) > 10000:
         return {}
-    return dict(dict.items(value))
+    out = {}
+    for key, item in dict.items(value):
+        plain = _plain_key(key)
+        if plain is not _DROP_KEY and plain not in out:
+            out[plain] = item
+    return out
+
+
+def _snapshot_plain(value, _depth=0, _stack=None):
+    """Deep plain snapshot of an input record, taken before
+    any foreign callback (frame tail/iterrows, chart-read
+    to_dict) runs: those callbacks mutated the caller's
+    reader/evidence dicts mid-measurement and the verdict
+    read the mutation as evidence (judge7a TOCTOU).
+    Scalars keep their stored values, containers become
+    plain dicts/lists with normalised first-wins keys,
+    unknown objects are absent."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return str.__str__(value)
+    if isinstance(value, int):
+        return int.__int__(value)
+    if isinstance(value, float):
+        return float.__float__(value)
+    if _depth > 32:
+        return None
+    _stack = set() if _stack is None else _stack
+    if id(value) in _stack:
+        return None
+    if isinstance(value, dict):
+        if dict.__len__(value) > 10000:
+            return {}
+        _stack = _stack | {id(value)}
+        out = {}
+        for key, item in dict.items(value):
+            plain = _plain_key(key)
+            if plain is not _DROP_KEY and plain not in out:
+                out[plain] = _snapshot_plain(
+                    item, _depth + 1, _stack)
+        return out
+    rows = None
+    if isinstance(value, (list, tuple)):
+        rows = _seq_items(value, 10000)
+    elif isinstance(value, (set, frozenset)):
+        rows = list(value) if len(value) <= 10000 else None
+    if rows is not None:
+        _stack = _stack | {id(value)}
+        return [_snapshot_plain(item, _depth + 1, _stack)
+                for item in rows]
+    return None
 
 
 #: Cyrillic/Greek/Armenian/small-cap glyphs that render as
@@ -264,6 +339,31 @@ _CONFUSABLES = str.maketrans({
     "\u0581": "c", "\u0582": "u", "\u0583": "p", "\u0586": "f",
     "\u13a0": "d", "\u13a2": "i", "\u13aa": "a", "\u13b3": "w",
     "\u13bb": "h", "\u13cd": "s", "\u13d2": "r",
+    "\u0142": "l", "\u0111": "d", "\u0167": "t", "\u00f8": "o",
+    "\u00e6": "ae", "\u0153": "oe", "\u00f0": "d", "\u00fe": "p",
+    "\u00df": "s", "\u0127": "h", "\u0131": "i", "\u0192": "f",
+    "\u0196": "i", "\u019a": "l", "\u01ad": "t", "\u01b0": "u",
+    "\u01b1": "u", "\u01b2": "v", "\u01b3": "y", "\u01b4": "y",
+    "\u01b5": "z", "\u01b6": "z", "\u01bd": "t", "\u01be": "t",
+    "\u01bf": "w", "\u026b": "l", "\u026c": "l", "\u026d": "l",
+    "\u026e": "l", "\u026f": "w", "\u0270": "w", "\u0273": "n",
+    "\u0275": "o", "\u0276": "oe", "\u0277": "w", "\u0278": "f",
+    "\u0279": "r", "\u027a": "r", "\u027b": "r", "\u027c": "r",
+    "\u027d": "r", "\u027f": "r", "\u0283": "s", "\u0284": "j",
+    "\u0285": "s", "\u0286": "s", "\u0287": "t", "\u0289": "u",
+    "\u028b": "v", "\u028d": "w", "\u028e": "y", "\u0291": "z",
+    "\u0292": "z", "\u0293": "z", "\u0295": "r", "\u0296": "c",
+    "\u0297": "c", "\u0298": "o", "\u029a": "e", "\u029d": "j",
+    "\u029e": "k", "\u02a0": "q", "\u02a1": "g", "\u02a2": "g",
+    "\u0141": "L", "\u0110": "D", "\u0166": "T", "\u00d8": "O",
+    "\u00c6": "AE", "\u0152": "OE", "\u00d0": "D", "\u00de": "P",
+    "\u0126": "H", "\u0191": "F", "\u0197": "I", "\u0198": "K",
+    "\u019c": "M", "\u019d": "N", "\u019f": "O", "\u01a0": "O",
+    "\u01a2": "OI", "\u01a4": "P", "\u01a6": "R", "\u01a9": "S",
+    "\u01ac": "T", "\u01ae": "T", "\u01af": "U", "\u01b7": "Z",
+    "\u01bc": "T",
+    # judge7a: Latin/IPA lookalikes still missing ("fo\u0142low"
+    # dissent dropped, "đown" bypassed thesis invalidation).
 })
 
 #: Leet digit spellings of letters, for WORD identities only
@@ -302,8 +402,17 @@ def _canon_label(value) -> str:
     punctuation/spacing dropped.  A variant spelling is the
     same piece/TF/read — never a second vote (intel5c)."""
     value = _exact_str(value)
-    if value is None or len(value) > 4096:
+    if value is None:
         return ""
+    if len(value) > 4096:
+        # Padding is not identity: a dissent name padded
+        # past the cap dropped out of the vote while the
+        # short support reads took (judge7a).  Compact to
+        # the alphanumeric core; a core still oversized is
+        # no identity at all.
+        value = "".join(ch for ch in value if ch.isalnum())
+        if len(value) > 4096:
+            return ""
     text = unicodedata.normalize("NFKD", value).translate(
         _CONFUSABLES)
     text = "".join(
@@ -442,7 +551,11 @@ def _clean_chart_reads(chart_reads) -> dict:
     whose to_dict raises / returns junk is absent evidence,
     never a crash and never an unjournalable record."""
     out = {}
-    for tf, read in _islice(_dict(chart_reads).items(), 64):
+    # Snapshot the entries before any to_dict callback:
+    # a forged read mutating the container mid-scan must
+    # not rewrite which reads journal (judge7a).
+    entries = list(_islice(_dict(chart_reads).items(), 64))
+    for tf, read in entries:
         tf = _exact_str(tf)
         if tf is None or not tf.strip():
             continue
@@ -672,6 +785,55 @@ def _confluence_votes(confluence, direction: int) -> int:
 CHART_BARS = 12
 
 
+def _clean_bars(bars) -> list[dict]:
+    """Chart bars as journalable evidence only: envelope
+    prices forming a possible candle (low <= open/close
+    <= high), one stamp type, stamps strictly increasing,
+    at most the presentation window.  A hand-built
+    structure journaled 1e308/-5/NaN bars and an impossible
+    high<low candle rode the measured chart (judge7a)."""
+    rows = _seq_items(bars, 1000) if isinstance(
+        bars, (list, tuple)) else None
+    if rows is None:
+        return []
+    out = []
+    stamp_type = None
+    last_stamp = None
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        row = _dict(row)
+        stamp = row.get("t")
+        if isinstance(stamp, bool) or not isinstance(
+                stamp, (str, int)):
+            continue
+        if isinstance(stamp, str):
+            stamp = str.__str__(stamp)[:64]
+            if not stamp:
+                continue
+        else:
+            stamp = int.__int__(stamp)
+        prices = [_price_f(row.get(k)) for k in "ohlc"]
+        if any(v is None for v in prices):
+            continue
+        open_, high, low, close = prices
+        # Rounding to cents in _chart_bars can push open/
+        # close a cent outside the rounded range.
+        if not (low - 0.011 <= open_ <= high + 0.011
+                and low - 0.011 <= close <= high + 0.011
+                and low <= high + 0.011):
+            continue
+        if stamp_type is None:
+            stamp_type = type(stamp)
+        elif type(stamp) is not stamp_type \
+                or stamp <= last_stamp:
+            continue
+        last_stamp = stamp
+        out.append({"t": stamp, "o": open_, "h": high,
+                    "l": low, "c": close})
+    return out[-CHART_BARS:]
+
+
 def _chart_bars(frame) -> list[dict]:
     """The entry-clock frame's recent candles as plain data
     (most recent last): time, open, high, low, close.  The
@@ -692,10 +854,17 @@ def _chart_bars(frame) -> list[dict]:
                 stamp = pos
             # A poison candle (inf / 1e308 / NaN / negative)
             # is no chart evidence: dropped, never journaled
-            # (judge6a).
+            # (judge6a).  A dict row reads its storage, and
+            # an impossible candle (high < low, close
+            # outside the range) is dropped too (judge7a).
+            if isinstance(row, dict):
+                row = _dict(row)
             prices = [_price_f(row[k]) for k in
                       ("open", "high", "low", "close")]
             if any(v is None for v in prices):
+                continue
+            if not (prices[2] <= prices[0] <= prices[1]
+                    and prices[2] <= prices[3] <= prices[1]):
                 continue
             out.append({
                 "t": stamp[:64] if isinstance(stamp, str)
@@ -705,7 +874,7 @@ def _chart_bars(frame) -> list[dict]:
                 "l": round(prices[2], 2),
                 "c": round(prices[3], 2),
             })
-        return out
+        return _clean_bars(out)
     except Exception:  # noqa: BLE001 - a frame that cannot be
         # read as candles is no chart, never a crash: the
         # reaction reads are absent with it, and the chart
@@ -841,6 +1010,29 @@ class DecisionStructure:
             return DecisionStructure.to_dict(
                 _snapshot_structure(self))
         _closes = _exact_f(self.acceptance_closes)
+        # Every plain field is materialised BEFORE the
+        # chart-read to_dict callbacks run: a forged chart
+        # read mutated tf_agreement mid-journal and the
+        # record contradicted the verdict's evidence
+        # (judge7a callback TOCTOU).
+        _bars = _clean_bars(self.bars)
+        _reads = [{"name": r[0], "direction": r[1],
+                   "note": r[2]}
+                  for r in _clean_reads(self.reads)]
+        _tf_agreement = _deep(_dict(self.tf_agreement))
+        _confluence = _deep(_dict(self.confluence))
+        _anchor = _deep(self.anchor) \
+            if isinstance(self.anchor, dict) else None
+        _situation = _deep(self.situation) \
+            if isinstance(self.situation, dict) \
+            and self.situation else None
+        _market_context = _deep(self.market_context) \
+            if isinstance(self.market_context, dict) \
+            and self.market_context else None
+        _census = _deep(self.census) \
+            if isinstance(self.census, dict) \
+            and self.census else None
+        _chart_reads = _clean_chart_reads(self.chart_reads)
         out = {
             "displacement": _enum(self.displacement, _DISP,
                                   "absent"),
@@ -874,25 +1066,19 @@ class DecisionStructure:
             "stop_level": _price_f(self.stop_level),
             "target_level": _price_f(self.target_level),
             "chart": {"tf": _word_or_none(self.chart_tf),
-                      "bars": _deep(self.bars)
-                      if isinstance(self.bars, list) else []},
-            "reads": [{"name": r[0], "direction": r[1],
-                       "note": r[2]}
-                      for r in _clean_reads(self.reads)],
-            "chart_reads": _clean_chart_reads(
-                self.chart_reads),
-            "tf_agreement": _deep(_dict(self.tf_agreement)),
-            "confluence": _deep(_dict(self.confluence)),
-            "anchor": _deep(self.anchor)
-            if isinstance(self.anchor, dict) else None,
+                      "bars": _bars},
+            "reads": _reads,
+            "chart_reads": _chart_reads,
+            "tf_agreement": _tf_agreement,
+            "confluence": _confluence,
+            "anchor": _anchor,
         }
-        if isinstance(self.situation, dict) and self.situation:
-            out["situation"] = _deep(self.situation)
-        if isinstance(self.market_context, dict) \
-                and self.market_context:
-            out["market_context"] = _deep(self.market_context)
-        if isinstance(self.census, dict) and self.census:
-            out["census"] = _deep(self.census)
+        if _situation is not None:
+            out["situation"] = _situation
+        if _market_context is not None:
+            out["market_context"] = _market_context
+        if _census is not None:
+            out["census"] = _census
         return out
 
 
@@ -932,9 +1118,22 @@ def measure_decision_structure(*, candidate: dict,
     veto.  The per-TF reads ride the structure for the
     journal; the verdict's reaction stays the entry-TF one.
     """
-    candidate = _dict(candidate)
-    evidence = _dict(evidence)
-    context = _dict(context)
+    # Plain snapshots before any foreign callback (frame,
+    # chart-read to_dict) can mutate the caller's records
+    # mid-measurement (judge7a).  Chart-read objects ride
+    # through by reference — they are journal evidence,
+    # captured in a normalised container first.
+    _chart_reads_raw = _dict(_dict(reader).get("chart_reads"))
+    candidate = _snapshot_plain(candidate)
+    candidate = candidate if isinstance(candidate, dict) else {}
+    evidence = _snapshot_plain(evidence)
+    evidence = evidence if isinstance(evidence, dict) else {}
+    context = _snapshot_plain(context)
+    context = context if isinstance(context, dict) else {}
+    decision = _snapshot_plain(decision)
+    reader = _snapshot_plain(reader)
+    reader = reader if isinstance(reader, dict) else {}
+    reader["chart_reads"] = _chart_reads_raw
     observed = _dict(evidence.get("observed"))
     inferred = _dict(evidence.get("inferred"))
     direction = _direction(candidate.get("direction"))
@@ -1359,7 +1558,8 @@ def verdict_from_structure(structure: DecisionStructure,
     supported scenario — a report for the audit's
     calibration, never a verdict input.  It decides nothing.
     """
-    candidate = _dict(candidate)
+    candidate = _snapshot_plain(candidate)
+    candidate = candidate if isinstance(candidate, dict) else {}
     if not isinstance(structure, DecisionStructure):
         # A forged structure object is no measurement at all:
         # abstain on an empty structure, never crash/take.
@@ -1382,6 +1582,68 @@ def verdict_from_structure(structure: DecisionStructure,
         stop_dist = abs(entry - stop)
     else:
         stop_dist = None
+
+    # A read contradicting its own aggregate/field is no
+    # evidence (judge7a): an htf_bias read against both
+    # stored biases, a tf_agreement/confluence read its
+    # aggregate votes the other way, or a reaction read
+    # the measured field denies all voted a take while the
+    # journaled structure said the opposite.  Absent
+    # aggregates keep the hand-built-reads contract; the
+    # filtered list replaces structure.reads so the
+    # journal is exactly what the verdict counted.
+    def _consistent(read):
+        name, d, _note = read
+        if name == "displacement":
+            state = _enum(structure.displacement, _DISP,
+                          "absent")
+            if state == "none":
+                return False
+            if state in ("weak", "strong") and _direction(
+                    structure.displacement_direction) != d:
+                return False
+        elif name == "acceptance":
+            state = _enum(structure.acceptance, _ACC, "absent")
+            if state in ("accepted", "forming") and _direction(
+                    structure.acceptance_direction) != d:
+                return False
+            if state == "rejected" and _direction(
+                    structure.displacement_direction) != -d:
+                return False
+        elif name == "follow_through":
+            state = _enum(structure.follow_through, _FT,
+                          "absent")
+            if state == "held" and _direction(
+                    structure.follow_through_direction) != d:
+                return False
+            if state == "failed" and _direction(
+                    structure.follow_through_direction) != -d:
+                return False
+            if state == "returned":
+                return False
+        elif name == "htf_bias":
+            biases = [b for b in (_bias(structure.bias_d1),
+                                  _bias(structure.bias_h4))
+                      if b is not None]
+            if biases and any(b != d for b in biases):
+                return False
+        elif name == "tf_agreement":
+            agg = _dict(structure.tf_agreement)
+            if agg:
+                majority = _direction(agg.get("majority"))
+                if majority != d or not _tf_agreement_votes(
+                        agg, majority, direction or d):
+                    return False
+        elif name == "confluence":
+            conf = _dict(structure.confluence)
+            if conf and _confluence_votes(
+                    conf, direction or d) != d:
+                return False
+        return True
+
+    counted_reads = [r for r in _clean_reads(structure.reads)
+                     if _consistent(r)]
+    structure.reads = counted_reads
 
     market_state = {
         "structure": _enum(structure.phase, _PHASES, "unknown"),
@@ -1521,7 +1783,7 @@ def verdict_from_structure(structure: DecisionStructure,
     # Correlated evidence counts once: a duplicated read name
     # is one vote, and a zero-direction read is no evidence —
     # neither inflates support nor the count floor.
-    counted_reads = _clean_reads(structure.reads)
+    # (counted_reads was consistency-filtered above.)
     voting_reads = [r for r in counted_reads if _voting(r)]
     long_support = len([r for r in voting_reads if r[1] == 1])
     short_support = len([r for r in voting_reads if r[1] == -1])

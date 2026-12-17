@@ -406,10 +406,15 @@ def episode_key(pair: dict) -> str:
         for prefix in ("situation", "sit"):
             if canon.startswith(prefix):
                 rest = canon[len(prefix):].lstrip("_-.")
-                if rest.isdigit():
+                if rest.replace("_", "").isdigit():
                     canon = rest
                     break
-        if canon.isdigit():
+        # Underscore-grouped digits are the same id:
+        # "1_000" manufactured a second episode beside
+        # situation 1000 (judge7b holdout leakage shape).
+        if canon.replace("_", "").isdigit() \
+                and canon[0].isdigit():
+            canon = canon.replace("_", "")
             canon = str(int(canon)) if len(canon) <= 18 \
                 else canon
             return f"sit:{sign}{canon}"
@@ -1216,17 +1221,25 @@ def _valid_compact_pair(pair) -> bool:
     minimal dicts) manufactured a calibration + a
     measured_wins verdict from nothing — the fold drops
     anything the journal join could not have produced."""
-    if not isinstance(pair, dict) \
-            or set(pair) != _COMPACT_KEYS:
+    # Stored body only (judge7b): a lying dict subclass
+    # whose get() claims a consistent pair while storing a
+    # different one, and a lying float whose __float__
+    # claims an in-range expected_r, manufactured evidence.
+    if not isinstance(pair, dict):
+        return False
+    pair = _dict(pair)
+    if set(pair) != _COMPACT_KEYS:
         return False
     if not _word(pair.get("ts"), 64) \
             or not _canon_label(pair.get("playbook")):
         return False
     direction = pair.get("direction")
-    if direction is not None and (
-            isinstance(direction, bool)
-            or direction not in (1, -1)):
-        return False
+    if direction is not None:
+        if isinstance(direction, bool) \
+                or not isinstance(direction, int) \
+                or int.__int__(direction) not in (1, -1):
+            return False
+        direction = int.__int__(direction)
     if _canon_label(pair.get("structure")) not in _STRUCTURES:
         return False
     if _exact_str(pair.get("rel_dir")) not in _REL_DIRS:
@@ -1248,14 +1261,14 @@ def _valid_compact_pair(pair) -> bool:
     if pair.get("confidence") is not None \
             and _prob(pair.get("confidence")) is None:
         return False
+    expected_f = _fin(pair.get("expected_r"))
     if pair.get("expected_r") is not None and (
-            _fin(pair.get("expected_r")) is None
-            or not 0 <= float(pair["expected_r"]) <= _R_MAX):
+            expected_f is None
+            or not 0 <= expected_f <= _R_MAX):
         return False
-    realized = pair.get("realized_r")
-    if realized is not None and (
-            _fin(realized) is None
-            or abs(float(realized)) > _R_MAX):
+    realized = _fin(pair.get("realized_r"))
+    if pair.get("realized_r") is not None and (
+            realized is None or abs(realized) > _R_MAX):
         return False
     if pair.get("r_excluded") is not None and (
             not isinstance(pair.get("r_excluded"), str)
@@ -1272,7 +1285,7 @@ def _valid_compact_pair(pair) -> bool:
     if realized is None:
         if hit is not None:
             return False
-    elif hit is not (float(realized) > 0):
+    elif hit is not (realized > 0):
         return False
     scenarios = pair.get("scenarios")
     if not isinstance(scenarios, dict) or (
@@ -1282,20 +1295,22 @@ def _valid_compact_pair(pair) -> bool:
     if sit is not None and (
             isinstance(sit, bool)
             or not isinstance(sit, (str, int))
-            or (isinstance(sit, str) and len(sit) > 128)
-            or (isinstance(sit, int) and abs(sit) > 10 ** 18)):
+            or (isinstance(sit, str)
+                and len(str.__str__(sit)) > 128)
+            or (isinstance(sit, int)
+                and abs(int.__int__(sit)) > 10 ** 18)):
         return False
     for key in ("intended_tf", "regime_direction", "volatility",
                 "mode", "authority"):
         if pair.get(key) is not None and (
                 not isinstance(pair.get(key), str)
-                or len(pair[key]) > 128
+                or len(str.__str__(pair[key])) > 128
                 or not _word(pair.get(key), 128)):
             return False
     if not isinstance(pair.get("ts"), str) \
-            or len(pair["ts"]) > 64 \
+            or len(str.__str__(pair["ts"])) > 64 \
             or not isinstance(pair.get("playbook"), str) \
-            or len(pair["playbook"]) > 256:
+            or len(str.__str__(pair["playbook"])) > 256:
         return False
     # shadow_only is derived from mode/authority in
     # _compact_pair; a stored pair contradicting its own
@@ -1321,10 +1336,18 @@ def _fold_key(ts, playbook) -> str:
 def _fold(state: dict, records: list[dict]) -> None:
     records = [_dict(r) for r in _seq(records, 1_000_000) or []
                if isinstance(r, dict)]
-    if not isinstance(state.get("shadows"), dict):
-        state["shadows"] = {}
-    if not isinstance(state.get("pairs"), list):
-        state["pairs"] = []
+    # Stored state bodies only (judge7b): a lying
+    # dict/list subclass in the standing state must not
+    # invent shadows/pairs through items()/__iter__.
+    raw_shadows = dict.get(state, "shadows")
+    raw_pairs = dict.get(state, "pairs")
+    dict.__setitem__(state, "shadows",
+                     _dict(raw_shadows)
+                     if isinstance(raw_shadows, dict) else {})
+    dict.__setitem__(state, "pairs",
+                     _seq(raw_pairs, 1_000_000)
+                     if isinstance(raw_pairs, (list, tuple))
+                     else [])
     state["pairs"] = [p for p in state["pairs"]
                       if _valid_compact_pair(p)]
     shadows = state["shadows"]
@@ -1411,12 +1434,14 @@ def _prune(state: dict, now) -> None:
         stale = now_inst - timedelta(hours=_SHADOW_STALE_HOURS)
     except (TypeError, AttributeError, OverflowError):
         return
+    raw_pairs = dict.get(state, "pairs")
+    raw_shadows = dict.get(state, "shadows")
     state["pairs"] = [
-        p for p in state["pairs"]
+        p for p in (_seq(raw_pairs, 1_000_000) or [])
         if (inst := _instant(_dict(p).get("ts"))) is not None
         and cutoff <= inst <= now_inst]
     state["shadows"] = {
-        key: row for key, row in state["shadows"].items()
+        key: row for key, row in _dict(raw_shadows).items()
         if isinstance(row, dict)
         and (inst := _instant(_dict(row).get("ts"))) is not None
         and stale <= inst <= now_inst}

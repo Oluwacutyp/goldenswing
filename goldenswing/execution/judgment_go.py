@@ -362,9 +362,20 @@ def evaluate_judgment_go(*, candidate, decision, evidence,
             f"{proc.stderr.decode('utf-8', 'replace').strip()}")
     if len(proc.stdout) > 4_000_000:
         raise JudgmentGoError("Go rung output oversized")
+    def _no_dup_keys(pairs):
+        # Duplicate JSON keys are a parser differential
+        # (judge7b): first-voice and last-voice readers
+        # disagree on the verdict — a rung failure.
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError("duplicate JSON key")
+            obj[key] = value
+        return obj
     try:
         verdict = json.loads(
             proc.stdout.decode("utf-8"),
+            object_pairs_hook=_no_dup_keys,
             parse_constant=_reject_constant)
     except (ValueError, RecursionError) as exc:
         raise JudgmentGoError(
@@ -506,6 +517,11 @@ def _validate_go_verdict(verdict, candidate_direction=None) -> None:
         seen = set()
         for raw_read in raw_reads:
             read = _dict(raw_read)
+            _canon_keys = [
+                "".join(ch for ch in (_exact_str(k) or "").lower()
+                        if ch.isalnum()) for k in read]
+            if len(_canon_keys) != len(set(_canon_keys)):
+                bad("structure.reads entry")
             name = _exact_str(read.get("name"))
             read_dir_f = _fin(read.get("direction"))
             note = _exact_str(read.get("note"))
@@ -545,8 +561,7 @@ def _validate_go_verdict(verdict, candidate_direction=None) -> None:
                              "follow_through") and d == direction
                        for n, d in reads):
                 bad("take reaction read")
-        elif present and direction != supported and not (
-                direction == 0 and supported == 0):
+        elif direction != supported:
             # Abstain direction is the supported side (0 on a
             # split/no reads) in the Python verdict shape.
             # Reversal abstains can name supported != candidate,

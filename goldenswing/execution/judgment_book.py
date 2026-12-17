@@ -201,6 +201,19 @@ def _canon_tf(value):
     return word if word in _TF_ORDER else None
 
 
+def _canon_dup(body, names) -> bool:
+    """A respelled duplicate of a load-bearing key
+    ({"s1": take, "S1": abstain}) is ambiguous evidence:
+    which voice judged is unreadable, so it never takes
+    (judge7b)."""
+    counts = {}
+    for key in _dict(body):
+        canon = _canon_word(key)
+        if canon in names:
+            counts[canon] = counts.get(canon, 0) + 1
+    return any(n > 1 for n in counts.values())
+
+
 def _validated_fields(min_expected_r, min_confidence,
                       pair_epsilon, coverage_window) -> dict:
     er = _exact_f(min_expected_r)
@@ -249,9 +262,13 @@ def _s1_view(scenario: dict) -> dict | None:
     NaN/inf/bool/string expected_r or confidence is absent
     evidence, never coerced — a NaN expected_r compared
     False against every bar and won pairs."""
-    if not isinstance(scenario, dict):
+    if not isinstance(scenario, dict) \
+            or _canon_dup(scenario, {"s1"}):
         return None
     s1 = _dict(_dict(scenario).get("s1"))
+    if _canon_dup(s1, {"decision", "expected_r",
+                       "confidence"}):
+        return None
     if not s1:
         return None
     confidence = _exact_f(s1.get("confidence"))
@@ -398,6 +415,10 @@ def _unjudgeable(scenario) -> str | None:
     recorded thesis invalidation.  Weakened stands, per the
     book's discipline; absent standing is absent."""
     scenario = _dict(scenario)
+    if _canon_dup(scenario, {"state", "direction",
+                             "standing", "scenario_id",
+                             "thesis_invalidated"}):
+        return "respelled duplicate load-bearing key"
     if _exact_f(scenario.get("direction")) not in (1.0, -1.0):
         return "direction is not exactly +/-1"
     standing = _standing_of(scenario)
@@ -815,9 +836,12 @@ def configuration_covered(config: dict, live: list[dict]
         scenario = _dict(raw_scenario)
         if not scenario:
             continue
-        if "state" in scenario and _canon_word(
-                scenario.get("state")) not in _LIVE_STATES:
-            continue  # a dead scenario proposes into nothing
+        if _canon_word(scenario.get("state")) \
+                not in _LIVE_STATES:
+            continue  # dead/stateless proposes into nothing
+        if _exact_f(scenario.get("direction")) \
+                not in (1.0, -1.0):
+            continue  # no direction, no proposal (judge7b)
         clocks = _dict(scenario.get("clocks"))
         if kind == "tf":
             if _canon_tf(config.get("tf")) is None or \
@@ -826,8 +850,7 @@ def configuration_covered(config: dict, live: list[dict]
                         _canon_tf(clocks.get("trigger_tf"))):
                 continue
             d = _exact_f(scenario.get("direction"))
-            if bias == 0 or (d in (1.0, -1.0)
-                             and int(d) == int(bias)):
+            if bias == 0 or int(d) == int(bias):
                 return True
         else:
             if _canon_tf(clocks.get("formation_tf")) is None \
@@ -913,6 +936,7 @@ class CoverageTracker:
     def __init__(self):
         self._state: dict[str, dict] = {}
         self._last_cycle = None
+        self._seen_cycles: dict = {}
 
     def _strongest(self):
         state = getattr(self, "_state", None)
@@ -994,8 +1018,19 @@ class CoverageTracker:
             # junk cycles (judge5b fabricated a gap from
             # three ts=None/situation_id=None observes).
             return [], self._strongest()
-        if cycle_key == self._last_cycle:
+        # Alternating replay (1,2,1,2) is two cycles, not
+        # persistence: every seen cycle identity is one
+        # observation forever (judge7b), bounded oldest-out.
+        seen = getattr(self, "_seen_cycles", None)
+        if not isinstance(seen, dict):
+            seen = {}
+        if cycle_key in seen:
+            self._seen_cycles = seen
             return [], self._strongest()
+        seen[cycle_key] = True
+        while len(seen) > 10000:
+            seen.pop(next(iter(seen)), None)
+        self._seen_cycles = seen
         self._last_cycle = cycle_key
         configs = configurations_of(situation)
         present: dict[str, dict] = {}
@@ -1128,20 +1163,34 @@ def evaluate_book(book, *, ts, situation_id=None,
     rels = _dict(rels)
     for key in sorted(rels, key=lambda k: _exact_str(k) or ""):
         rel = _dict(dict.get(rels, key))
-        if not rel or _canon_word(rel.get("kind")) != "competing":
-            # A respelled competing kind is still competing:
-            # it must never fall through to two lone takes
-            # (judge6b).
+        # Respelled kinds and endpoint keys are the same
+        # pairing (judge7b): "competing_pair" / "conflicting"
+        # (opposite directions, shared region) / a duplicate
+        # "Kind": "competing" beside "kind": "independent",
+        # and {"A": .., "B": ..} / {"a_id": ..} endpoints
+        # must never fall through to two lone takes.
+        kinds = {_canon_word(v) for k, v in rel.items()
+                 if _canon_word(k) == "kind"}
+        if not rel or not kinds.intersection(
+                {"competing", "competing_pair", "conflicting"}):
             continue
-        a = by_id.get(_identity_key(rel.get("a")))
-        b = by_id.get(_identity_key(rel.get("b")))
+        sides = []
+        ambiguous = []
+        for names in ({"a", "a_id", "scenario_a", "first"},
+                      {"b", "b_id", "scenario_b", "second"}):
+            values = [v for k, v in rel.items()
+                      if _canon_word(k) in names]
+            identities = {_identity_key(v) for v in values}
+            identities.discard(None)
+            ambiguous.extend(identities)
+            sides.append(values[0] if len(identities) == 1
+                         else None)
+        a = by_id.get(_identity_key(sides[0]))
+        b = by_id.get(_identity_key(sides[1]))
         if a is None or b is None:
-            # Ambiguous/missing partner: the surviving side
+            # Ambiguous/missing partner: every named side
             # was in a competing pair — never lone-taken.
-            for side in (rel.get("a"), rel.get("b")):
-                canon = _identity_key(side)
-                if canon is not None:
-                    paired_ids.add(canon)
+            paired_ids.update(ambiguous)
             continue
         pair_key = frozenset((_sid_key(a), _sid_key(b)))
         if len(pair_key) < 2 or pair_key in seen_pairs:

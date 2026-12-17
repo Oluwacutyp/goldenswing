@@ -79,19 +79,43 @@ def deduplicate_evidence(pieces: list[str]) -> list[EvidenceGroup]:
     # bounded names counts.
     if not isinstance(pieces, (list, tuple)):
         return []
-    # One identity per piece (judge6c): respellings
-    # ("Trendline", " trendline", zero-width, "fib-flip",
-    # "fresh zone") each minted their own "other" group
-    # beside the directional group — the same evidence
-    # voting again under a new spelling.
-    def _canon(p: str) -> str:
-        text = "".join(c for c in p.strip().lower()
-                       if c not in "\u200b\u200c\u200d\ufeff")
-        return "_".join(text.replace("-", " ").split())
+    # One identity per piece (judge6c, deepened judge7c):
+    # respellings ("Trendline", zero-width, "fib-flip",
+    # "trend_line", soft-hyphen, fullwidth, "fibflip",
+    # "freshzone", "volumespike") each minted their own
+    # "other" group beside the directional/pressure group
+    # — the same evidence voting again under a new
+    # spelling.  Identity is the compact alphanumeric
+    # form; known pieces display under their canonical
+    # name, unknown pieces under their first spelling's
+    # underscore form.
+    import unicodedata
 
-    pieces = [_canon(p) for p in pieces[:256]
-              if isinstance(p, str) and 0 < len(p) <= 128]
-    pieces = [p for p in pieces if p]
+    _known = {name.replace("_", ""): name for name in
+              DIRECTIONAL_GROUP + PRESSURE_PIECES}
+
+    def _canon(p: str) -> str:
+        text = unicodedata.normalize(
+            "NFKC", str.__str__(p)).strip().lower()
+        text = "".join(
+            c for c in text
+            if unicodedata.category(c) not in ("Cf", "Mn"))
+        display = "_".join(
+            "".join(c if c.isalnum() else " " for c in text)
+            .split())
+        compact = display.replace("_", "")
+        return _known.get(compact, display)
+
+    _raw = (list.__getitem__(pieces, slice(256))
+            if isinstance(pieces, list)
+            else tuple.__getitem__(pieces, slice(256)))
+    _seen: dict[str, str] = {}
+    for p in _raw:
+        if isinstance(p, str) and 0 < len(p) <= 128:
+            canon = _canon(p)
+            if canon:
+                _seen.setdefault(canon.replace("_", ""), canon)
+    pieces = list(_seen.values())
     groups: list[EvidenceGroup] = []
     directional = sorted(set(pieces) & set(DIRECTIONAL_GROUP))
     if directional:
@@ -253,6 +277,15 @@ def assess_opportunity(*, playbook: str, direction: int,
     if d and targets_f:
         targets_f = sorted(set(targets_f),
                            key=lambda t: (t - entry_f) * d)
+        # Epsilon-apart rungs are one rung: [101, 101+1e-9]
+        # double-counted a ladder step (judge7c).
+        _ladder: list[float] = []
+        for t in targets_f:
+            if _ladder and abs(t - _ladder[-1]) \
+                    <= entry_f * 1e-5:
+                continue
+            _ladder.append(t)
+        targets_f = _ladder
     for flag_name, flag in (
             ("first_touch_declared", first_touch_declared),
             ("lower_tf_confirmed", lower_tf_confirmed),
@@ -278,7 +311,13 @@ def assess_opportunity(*, playbook: str, direction: int,
         survivors, merged = dedupe_cross_category(factors)
     except Exception:  # noqa: BLE001 - junk factors, no evidence
         survivors, merged = [], []
-    merged = [str(m)[:500] for m in merged[:64]] \
+    def _note(m):
+        try:
+            return str(m)[:500]
+        except Exception:  # noqa: BLE001 - lying __str__
+            return ""
+    merged = [_note(m) for m in merged[:64]
+              if isinstance(m, str)] \
         if isinstance(merged, (list, tuple)) else []
 
     # Risk: the desk's classifier, from the grounded factors —

@@ -121,7 +121,7 @@ def _dir(value) -> int:
     if isinstance(value, bool):
         return 0
     if isinstance(value, int) and value in (1, -1):
-        return value
+        return int(value)
     if isinstance(value, float) and value in (1.0, -1.0):
         return int(value)
     return 0
@@ -269,7 +269,7 @@ def role_tfs(role_map: dict | None) -> set[str]:
         value = dict.get(role_map, key)
         if not isinstance(value, str):
             continue
-        for tf in value.split(","):
+        for tf in str.__str__(value).split(","):
             tf = tf.strip()
             if tf in _ROLE_TFS:
                 out.add(tf)
@@ -318,13 +318,13 @@ def _iso_ts(value):
 def _bias_of(digest) -> int | None:
     if not isinstance(digest, dict):
         return None
-    return _dir(digest.get("bias")) or None
+    return _dir(dict.get(digest, "bias")) or None
 
 
 def _word(value):
     if isinstance(value, str) and 0 < len(value) <= 256 \
             and not any(ord(c) < 32 for c in value):
-        return value
+        return str.__str__(value)
     return None
 
 
@@ -401,7 +401,7 @@ def _snapshot_tf_agreement(per_tf: dict,
     direction = _dir(direction)
     votes = {1: 0, -1: 0}
     for tf in SITUATION_TFS:
-        digest = per_tf.get(tf)
+        digest = dict.get(per_tf, tf)
         bias = _bias_of(digest)
         if bias is None:
             if digest is None:
@@ -452,14 +452,24 @@ def _relationship_bearing(rel: dict, direction) -> int | None:
     at all.  The bearing is the MARKET direction, not
     with/against the candidate: the caller compares it to the
     candidate's direction."""
-    kind = (rel or {}).get("kind")
-    if kind not in DIRECTIONAL_KINDS:
+    if not isinstance(rel, dict):
         return None
-    ev = rel.get("evidence") or {}
+    kind = dict.get(rel, "kind")
+    if type(kind) is not str or kind not in DIRECTIONAL_KINDS:
+        return None
+    # The htf must actually be the slower clock: a reversed
+    # pair (M5 dressed as htf over D1) voted the fast clock
+    # as the "slower trend" over the HTF anchor (judge7c).
+    htf, ltf = dict.get(rel, "htf"), dict.get(rel, "ltf")
+    if type(htf) is not str or type(ltf) is not str \
+            or htf not in _REL_TFS or ltf not in _REL_TFS \
+            or _REL_TFS.index(htf) >= _REL_TFS.index(ltf):
+        return None
+    ev = dict.get(rel, "evidence") or {}
     if not isinstance(ev, dict):
         return None
-    bias_h = ev.get("bias_h")
-    bias_l = ev.get("bias_l")
+    bias_h = dict.get(ev, "bias_h")
+    bias_l = dict.get(ev, "bias_l")
     if kind == "aligned":
         bh, bl = _dir(bias_h), _dir(bias_l)
         return bh if bh and bh == bl else None
@@ -502,8 +512,9 @@ def _snapshot_confluence(relationships: list, *,
         if not isinstance(rel, dict):
             continue
         htf, ltf = dict.get(rel, "htf"), dict.get(rel, "ltf")
-        if htf not in _REL_TFS or ltf not in _REL_TFS \
-                or htf == ltf \
+        if type(htf) is not str or type(ltf) is not str \
+                or htf not in _REL_TFS or ltf not in _REL_TFS \
+                or _REL_TFS.index(htf) >= _REL_TFS.index(ltf) \
                 or frozenset((htf, ltf)) in seen_pairs:
             continue
         seen_pairs.add(frozenset((htf, ltf)))
@@ -512,8 +523,7 @@ def _snapshot_confluence(relationships: list, *,
         bearing = _relationship_bearing(rel, direction)
         if bearing is None:
             continue
-        name = (f"rel:{rel.get('htf')}->{rel.get('ltf')}:"
-                f"{rel.get('kind')}")
+        name = f"rel:{htf}->{ltf}:{dict.get(rel, 'kind')}"
         if bearing == 0:
             contested.append(name)
         elif direction and bearing == direction:
@@ -583,10 +593,14 @@ def _clean_relationships(raw, per_tf: dict,
             continue
         htf, ltf = dict.get(rel, "htf"), dict.get(rel, "ltf")
         kind = dict.get(rel, "kind")
-        if htf not in _REL_TFS or ltf not in _REL_TFS \
-                or htf == ltf:
+        if type(htf) is not str or type(ltf) is not str \
+                or htf not in _REL_TFS or ltf not in _REL_TFS \
+                or _REL_TFS.index(htf) >= _REL_TFS.index(ltf):
+            # Reversed pair: the fast clock dressed as the
+            # slower trend outvoted the HTF anchor (judge7c).
             continue
-        if kind is not None and kind not in _REL_KINDS:
+        if kind is not None and (type(kind) is not str
+                                 or kind not in _REL_KINDS):
             continue
         pair = frozenset((htf, ltf))
         if pair in seen:
@@ -597,7 +611,7 @@ def _clean_relationships(raw, per_tf: dict,
             # (partial stack) is the producer's own record
             # and still carries (judgment2 contract).
             continue
-        digest_h, digest_l = per_tf.get(htf), per_tf.get(ltf)
+        digest_h, digest_l = dict.get(per_tf, htf), dict.get(per_tf, ltf)
         ev = dict.get(rel, "evidence")
         if not isinstance(ev, dict):
             ev = {}
@@ -609,13 +623,16 @@ def _clean_relationships(raw, per_tf: dict,
             return _dir(v) or (0 if type(v) in (int, float)
                                and v == 0 else None)
 
-        if digest_h is not None \
-                and digest_h.get("bias") is not None \
-                and _ev_bias(bias_h) != digest_h["bias"]:
+        # A present-but-unmeasured bias (digest bias None)
+        # is a measured absence: evidence claiming a bias
+        # for it is forged, exactly like a contradicting
+        # one (judge7c).  Only a wholly absent TF state
+        # (partial stack) carries the producer's record.
+        if digest_h is not None and _ev_bias(bias_h) \
+                != dict.get(digest_h, "bias"):
             continue
-        if digest_l is not None \
-                and digest_l.get("bias") is not None \
-                and _ev_bias(bias_l) != digest_l["bias"]:
+        if digest_l is not None and _ev_bias(bias_l) \
+                != dict.get(digest_l, "bias"):
             continue
         seen.add(pair)
         clean_ev = {}
@@ -685,7 +702,7 @@ def build_market_context_snapshot(situation, *, as_of,
     max_bar_dt = None
     max_bar_ts = None
     for tf in SITUATION_TFS:
-        digest = _tf_digest(per_tf_in.get(tf))
+        digest = _tf_digest(dict.get(per_tf_in, tf))
         if digest is not None and as_of_dt is None:
             # Unparseable as_of proves nothing closed by then:
             # every TF is excluded, never future bars served.
@@ -798,9 +815,12 @@ def classify_context_use(snapshot, *, role_map, direction,
         kind = dict.get(rel, "kind")
         # Unhashable/junk identity is ignored, never a crash
         # and never "used" (judge6c); one pair, one record.
-        if htf not in _REL_TFS or ltf not in _REL_TFS \
-                or htf == ltf or (kind is not None
-                                  and kind not in _REL_KINDS) \
+        if type(htf) is not str or type(ltf) is not str \
+                or htf not in _REL_TFS or ltf not in _REL_TFS \
+                or _REL_TFS.index(htf) >= _REL_TFS.index(ltf) \
+                or (kind is not None
+                    and (type(kind) is not str
+                         or kind not in _REL_KINDS)) \
                 or frozenset((htf, ltf)) in seen_pairs:
             out.append({
                 "htf": htf if isinstance(htf, str) else None,

@@ -374,6 +374,31 @@ _CONFUSABLES = str.maketrans({
     "\u1d0d": "m", "\u1d0f": "o", "\u1d18": "p", "\u1d1b": "t",
     "\u1d1c": "u", "\u1d20": "v", "\u1d21": "w", "\u1d22": "z",
     "\u028f": "y", "\u029c": "h", "\u0262": "g", "\u029f": "l",
+    "\u0142": "l", "\u0111": "d", "\u0167": "t", "\u00f8": "o",
+    "\u00e6": "ae", "\u0153": "oe", "\u00f0": "d", "\u00fe": "p",
+    "\u00df": "s", "\u0127": "h", "\u0131": "i", "\u0192": "f",
+    "\u0196": "i", "\u019a": "l", "\u01ad": "t", "\u01b0": "u",
+    "\u01b1": "u", "\u01b2": "v", "\u01b3": "y", "\u01b4": "y",
+    "\u01b5": "z", "\u01b6": "z", "\u01bd": "t", "\u01be": "t",
+    "\u01bf": "w", "\u026b": "l", "\u026c": "l", "\u026d": "l",
+    "\u026e": "l", "\u026f": "w", "\u0270": "w", "\u0273": "n",
+    "\u0275": "o", "\u0276": "oe", "\u0277": "w", "\u0278": "f",
+    "\u0279": "r", "\u027a": "r", "\u027b": "r", "\u027c": "r",
+    "\u027d": "r", "\u027f": "r", "\u0283": "s", "\u0284": "j",
+    "\u0285": "s", "\u0286": "s", "\u0287": "t", "\u0289": "u",
+    "\u028b": "v", "\u028d": "w", "\u028e": "y", "\u0291": "z",
+    "\u0292": "z", "\u0293": "z", "\u0295": "r", "\u0296": "c",
+    "\u0297": "c", "\u0298": "o", "\u029a": "e", "\u029d": "j",
+    "\u029e": "k", "\u02a0": "q", "\u02a1": "g", "\u02a2": "g",
+    "\u0141": "l", "\u0110": "d", "\u0166": "t", "\u00d8": "o",
+    "\u00c6": "ae", "\u0152": "oe", "\u00d0": "d", "\u00de": "p",
+    "\u0126": "h", "\u0191": "f", "\u0197": "i", "\u0198": "k",
+    "\u019c": "m", "\u019d": "n", "\u019f": "o", "\u01a0": "o",
+    "\u01a2": "oi", "\u01a4": "p", "\u01a6": "r", "\u01a9": "s",
+    "\u01ac": "t", "\u01ae": "t", "\u01af": "u", "\u01b7": "z",
+    "\u01bc": "t",
+    # judge7a: latin/ipa lookalikes still missing ("fo\u0142low"
+    # dissent dropped, "đown" bypassed thesis invalidation).
 })
 
 
@@ -415,10 +440,33 @@ def _exact_str(v):
     return str.__str__(v) if isinstance(v, str) else None
 
 
+_DROP_KEY = object()
+
+
+def _plain_key(key):
+    """Stored key identity or _DROP_KEY (judge7a evil keys:
+    a str subclass claiming "regime" while storing
+    "xegime" funded the assessment)."""
+    if isinstance(key, str):
+        return str.__str__(key)
+    if isinstance(key, bool) or key is None:
+        return key
+    if isinstance(key, int):
+        return int.__int__(key)
+    if isinstance(key, float):
+        return float.__float__(key)
+    return _DROP_KEY
+
+
 def _dict(v):
     if not isinstance(v, dict) or dict.__len__(v) > 10000:
         return {}
-    return dict(dict.items(v))
+    out = {}
+    for key, item in dict.items(v):
+        plain = _plain_key(key)
+        if plain is not _DROP_KEY and plain not in out:
+            out[plain] = item
+    return out
 
 
 def _seq(v, cap):
@@ -449,9 +497,13 @@ def _plain(v, _depth=0):
     if isinstance(v, dict):
         if dict.__len__(v) > 10000:
             return {}
-        return {str.__str__(k): _plain(val, _depth + 1)
-                for k, val in dict.items(v)
-                if isinstance(k, str)}
+        out = {}
+        for k, val in dict.items(v):
+            if isinstance(k, str):
+                plain = str.__str__(k)
+                if plain not in out:  # first voice wins
+                    out[plain] = _plain(val, _depth + 1)
+        return out
     rows = _seq(v, 10000)
     if rows is not None:
         return [_plain(x, _depth + 1) for x in rows]
@@ -498,10 +550,17 @@ def _plain_state(v, _depth=0, _stack=None):
         if dict.__len__(v) > 200000:
             return None
         _stack = _stack | {id(v)}
-        return {str.__str__(k): _plain_state(val, _depth + 1,
-                                              _stack)
-                for k, val in dict.items(v)
-                if isinstance(k, str)}
+        out = {}
+        for k, val in dict.items(v):
+            if isinstance(k, str):
+                plain = str.__str__(k)
+                # First voice wins a normalised collision:
+                # a hash-forged twin "winner" key silently
+                # overwrote the stored winner (judge7a).
+                if plain not in out:
+                    out[plain] = _plain_state(
+                        val, _depth + 1, _stack)
+        return out
     rows = _seq(v, 200000)
     if rows is not None:
         _stack = _stack | {id(v)}
@@ -538,22 +597,34 @@ def assess_market(*, context: dict | None,
        "qualified_long": n, "qualified_short": n}`` — the desk's
     own engines voting with their feet.  Absent inputs abstain.
     """
-    context = dict(dict.items(context)) \
-        if isinstance(context, dict) else {}
-    flow = dict(dict.items(flow)) \
-        if isinstance(flow, dict) else {}
+    context = _plain_state(context)
+    context = context if isinstance(context, dict) else {}
+    flow = _plain_state(flow)
+    flow = flow if isinstance(flow, dict) else {}
     regime = _parse_regime_label(context.get("regime"))
     direction_word = regime.get("direction")
     regime_dir = {"up": 1, "down": -1}.get(direction_word or "")
     structure = regime.get("structure") or ""
     phase = regime.get("phase") or ""
     volatility = regime.get("volatility") or ""
-    posture = (_word(context.get("posture")) or "").lower()
+    # Oversized free text is absent, never truncated into
+    # evidence: "divergence <filler> absent" funded on the
+    # 128-char truncation that cut the negation (judge7a).
+    # Inputs journal None for it so the recompute validator
+    # reproduces this assessment exactly.
+    def _bounded_input(key):
+        raw = _exact_str(context.get(key))
+        if raw is not None and len(raw.strip()) > 128:
+            return None, ""
+        return _word(context.get(key)), \
+            (_word(context.get(key)) or "").lower()
+
+    posture_input, posture = _bounded_input("posture")
     adr_state = _vocab(context.get("adr_state"))
     _adr = _fin(context.get("adr_pct"))
     adr_pct = _adr if _adr is not None and 0 <= _adr <= 1000 else None
-    smt = (_word(context.get("smt")) or "").lower()
-    smt_vocab = _vocab(context.get("smt"))
+    smt_input, smt = _bounded_input("smt")
+    smt_vocab = _vocab(smt) if smt else ""
 
     scores = {name: 0.0 for name in SCENARIOS}
     why: dict[str, list[str]] = {name: [] for name in SCENARIOS}
@@ -631,18 +702,24 @@ def assess_market(*, context: dict | None,
         "questionable", "false", "fake", "invalid", "gone",
         "vanished", "disappeared", "cleared", "resolved",
         "ended", "over", "free", "denied", "ruled", "cannot",
-        "cant", "wont", "hardly", "barely"}
+        "cant", "wont", "hardly", "barely", "zero", "nil",
+        "null", "void", "devoid", "empty", "scarcely",
+        "lacks", "lacked"}
     _NEG_AFTER = {
         "absent", "missing", "none", "ruled", "denied",
         "lacking", "not", "never", "isnt", "fails", "failed",
         "no", "unlikely", "doubtful", "questionable", "false",
         "fake", "invalid", "gone", "vanished", "disappeared",
         "cleared", "resolved", "ended", "over", "free",
-        "absence", "anti"}
+        "absence", "anti", "zero", "nil", "null", "lacks",
+        "lacked"}
     _NEG_ANSWER = {
         "no", "none", "not", "never", "absent", "missing",
         "denied", "unlikely", "doubtful", "vanished", "gone",
-        "free", "longer", "way"}
+        "free", "longer", "way", "zero", "nil", "null",
+        "whatsoever", "whatever", "absolutely", "definitely",
+        "certainly", "really", "truly", "at", "all", "any",
+        "more"}
 
     def _funded(text, stems):
         """The first un-negated needle stem in text, or None.
@@ -683,12 +760,19 @@ def assess_market(*, context: dict | None,
                                and after[j + 1] in (
                                    "way", "longer")
                                for j, t in enumerate(after)))
+                    # A pure negation-answer clause negates
+                    # across ANY separator (judge7a:
+                    # "divergence. No.", "divergence,
+                    # however, no", "No. Divergence" all
+                    # funded); a ?/: answer opening with a
+                    # strong negation negates too.
                     if not negated and ci + 1 < len(clauses):
                         nxt = clauses[ci + 1]
                         sep = seps[ci] if ci < len(seps) else ""
-                        if sep in ("?", ":", ";") and nxt and (
-                                all(t in _NEG_ANSWER
-                                    for t in nxt[:4])
+                        if nxt and (
+                                (len(nxt) <= 6 and all(
+                                    t in _NEG_ANSWER
+                                    for t in nxt))
                                 or (sep in ("?", ":")
                                     and nxt[0] in (
                                         "no", "none", "not",
@@ -696,11 +780,9 @@ def assess_market(*, context: dict | None,
                             negated = True
                     if not negated and ci > 0:
                         prev = clauses[ci - 1]
-                        sep = seps[ci - 1] \
-                            if ci - 1 < len(seps) else ""
-                        if sep in ("?", ":") and prev and all(
+                        if prev and len(prev) <= 6 and all(
                                 t in _NEG_ANSWER
-                                for t in prev[:4]):
+                                for t in prev):
                             negated = True
                     if not negated:
                         return stem
@@ -814,11 +896,11 @@ def assess_market(*, context: dict | None,
         "evidence_quality": round(quality, 4),
         "inputs": {
             "regime": _word(context.get("regime"), 256),
-            "posture": _word(context.get("posture")),
+            "posture": posture_input,
             "day_type": _word(context.get("day_type")),
             "adr_pct": adr_pct,
             "adr_state": _word(context.get("adr_state")),
-            "smt": _word(context.get("smt")),
+            "smt": smt_input,
             "flow": counts,
         },
     }
@@ -1302,6 +1384,33 @@ class ThesisKeeper:
     store: ThesisStateStore | None = field(
         default=None, repr=False, compare=False)
 
+    _KEEPER_FIELDS = ("config", "active", "history", "_seq",
+                      "_last_emit", "_range_challenges",
+                      "_last_orphans", "_orphan_close",
+                      "_pending_supersedes", "store")
+
+    def _plain_clone(self):
+        """A plain ThesisKeeper carrying this keeper's
+        STORED fields, or None when already plain.  A
+        subclass property flipping/ignoring ``active``
+        lost the thesis it had just created and restored
+        into nothing while claiming success (judge7a
+        stored-vs-claimed): public methods delegate to
+        the clone and absorb its stored fields back."""
+        if type(self) is ThesisKeeper:
+            return None
+        clone = ThesisKeeper()
+        stored = vars(self)
+        for name in self._KEEPER_FIELDS:
+            if name in stored:
+                vars(clone)[name] = stored[name]
+        return clone
+
+    def _absorb(self, clone) -> None:
+        for name in self._KEEPER_FIELDS:
+            if name in vars(clone):
+                vars(self)[name] = vars(clone)[name]
+
     # -- persistence (WS4 residual #1) --------------------------
 
     def snapshot(self) -> dict:
@@ -1311,6 +1420,9 @@ class ThesisKeeper:
         history, and the orphan set + close record the order
         boundary recognises.  Everything gate_check, child_link
         and status can answer is derivable from this alone."""
+        clone = self._plain_clone()
+        if clone is not None:
+            return clone.snapshot()
         return {
             "kind": STATE_KIND,
             "version": STATE_VERSION,
@@ -1348,7 +1460,12 @@ class ThesisKeeper:
                 gap(f"{where} is not a record")
             if child.get("thesis_id") != parent_id:
                 gap(f"{where} does not carry its parent link")
-            if not _name(child.get("playbook")):
+            if not _name(child.get("playbook")) \
+                    or _name(child.get("playbook")) \
+                    != child.get("playbook"):
+                # Respelled/padded child identity restored
+                # as a duplicate the gate could not match
+                # honestly (judge7a).
                 gap(f"{where} playbook is unreadable")
             if _direction(child.get("direction")) != parent_dir \
                     or parent_dir == 0:
@@ -1381,7 +1498,10 @@ class ThesisKeeper:
                 and tid.startswith("thesis-") else ""
             if not _digits.isdigit() or len(_digits) > 7 \
                     or _count(int(_digits)) is None \
-                    or int(_digits) < 1:
+                    or int(_digits) < 1 \
+                    or str(int(_digits)) != _digits:
+                # "thesis-001" is a second identity for
+                # thesis-1 (judge7a leading-zero lineage).
                 gap(f"{where} id is unreadable")
             if t.get("status") not in statuses:
                 gap(f"{where} status is {t.get('status')!r}")
@@ -1467,6 +1587,37 @@ class ThesisKeeper:
                     or not plan["basis"].strip() \
                     or len(plan["basis"]) > 1024:
                 gap(f"{where} plan basis is unreadable")
+            # The plan is canonical or it is forged
+            # (judge7a): entry conditions / invalidation
+            # are the scenario's own, basis names its
+            # seeding, and a scenario-only plan carries no
+            # playbook/method/ladder it never seeded.
+            if plan.get("entry_conditions") != \
+                    _ENTRY_CONDITIONS.get(scenario):
+                gap(f"{where} plan entry_conditions forged")
+            if plan.get("invalidation") != [
+                    c["text"] for c in
+                    _invalidation_for(scenario, direction)]:
+                gap(f"{where} plan invalidation forged")
+            if plan.get("entry") is not None:
+                if plan["basis"] != (
+                        "aligned candidate "
+                        f"{plan.get('playbook') or 'unnamed'}"):
+                    gap(f"{where} plan basis forged")
+                _horizon = "ladder_v1" \
+                    if plan.get("playbook") == "qm_m5" \
+                    else "standard_v1"
+                if plan.get("management_horizon") != _horizon:
+                    gap(f"{where} plan horizon forged")
+            elif plan.get("playbook") != "" \
+                    or plan.get("execution_method") \
+                    != "per playbook intent" \
+                    or plan.get("management_horizon") \
+                    != "standard_v1" \
+                    or plan["basis"] != (
+                        "scenario only — no aligned "
+                        "candidate this cycle"):
+                gap(f"{where} scenario-only plan forged")
             if plan.get("entry") is not None:
                 stop = plan.get("invalidation_price")
                 if stop is None or (plan["entry"] - stop) \
@@ -1527,6 +1678,18 @@ class ThesisKeeper:
                            for r in revisions):
                 gap(f"{where} revisions contradict the "
                     "thesis lifecycle")
+            # Version is 1 + weakened revisions, and state
+            # is the last revision's kind (judge7a: version
+            # 999 / weakened with no revision restored).
+            _weakened = sum(1 for r in revisions
+                            if r["kind"] == "weakened")
+            if t["version"] != 1 + _weakened:
+                gap(f"{where} version contradicts revisions")
+            _expect_state = "weakened" if revisions and \
+                revisions[-1]["kind"] == "weakened" \
+                else "intact"
+            if t.get("state") != _expect_state:
+                gap(f"{where} state contradicts revisions")
             standing = t.get("standing")
             if not isinstance(standing, dict):
                 gap(f"{where} 'standing' is not a record")
@@ -1535,6 +1698,11 @@ class ThesisKeeper:
                     or any(k not in SCENARIOS or _prob(v) is None
                            for k, v in scen.items())):
                 gap(f"{where} standing scenarios are unreadable")
+            if isinstance(scen, dict) and scen \
+                    and len(scen) != len(SCENARIOS):
+                # A partial standing distribution quoted a
+                # forged before-picture (judge7a).
+                gap(f"{where} standing scenarios partial")
             if isinstance(scen, dict) and scen and (
                     len(scen) == len(SCENARIOS)
                     and abs(sum(scen.values()) - 1.0) > 0.01):
@@ -1577,7 +1745,8 @@ class ThesisKeeper:
             if _sup is not None and not (
                     isinstance(_sup, str)
                     and _sup.startswith("thesis-")
-                    and _sup[7:].isdigit()):
+                    and _sup[7:].isdigit()
+                    and str(int(_sup[7:])) == _sup[7:]):
                 gap(f"{where} supersedes is unreadable")
             if _sup is not None and _sup == tid:
                 gap(f"{where} supersedes itself")
@@ -1669,6 +1838,21 @@ class ThesisKeeper:
                 _stamps += [_epoch(_t.get("created_ts")),
                             _epoch(_t.get("updated_ts")),
                             _epoch(_t.get("closed_ts"))]
+                # Nested stamps too (judge7a: an active
+                # child registered after the snapshot was
+                # saved restored as registered evidence).
+                _stamps += [
+                    _epoch(c.get("registered_ts"))
+                    for c in _t.get("children") or []
+                    if isinstance(c, dict)]
+                _stamps += [
+                    _epoch(r.get("ts"))
+                    for r in _t.get("revisions") or []
+                    if isinstance(r, dict)]
+            _stamps += [
+                _epoch(o.get("registered_ts"))
+                for o in state.get("last_orphans") or []
+                if isinstance(o, dict)]
             if any(ts is not None and ts > _epoch(_saved) + 300.0
                    for ts in _stamps):
                 gap("thesis timestamps after saved_ts")
@@ -1691,7 +1875,8 @@ class ThesisKeeper:
             _ctid = close.get("thesis_id")
             if not (isinstance(_ctid, str)
                     and _ctid.startswith("thesis-")
-                    and _ctid[7:].isdigit()):
+                    and _ctid[7:].isdigit()
+                    and str(int(_ctid[7:])) == _ctid[7:]):
                 gap("orphan_close.thesis_id is unreadable")
             if close.get("status") not in CLOSED_THESIS_STATUSES:
                 gap("orphan_close.status is unreadable")
@@ -1732,7 +1917,8 @@ class ThesisKeeper:
         if pending is not None and not (
                 isinstance(pending, str)
                 and pending.startswith("thesis-")
-                and pending[7:].isdigit()):
+                and pending[7:].isdigit()
+                and str(int(pending[7:])) == pending[7:]):
             gap(f"'pending_supersedes' is {pending!r}")
 
     def restore(self, state: dict) -> dict:
@@ -1743,6 +1929,11 @@ class ThesisKeeper:
         the active thesis — and the orphan set restores with
         it, so the order boundary keeps journaling its children
         as evidence inside the window."""
+        clone = self._plain_clone()
+        if clone is not None:
+            summary = clone.restore(state)
+            self._absorb(clone)
+            return summary
         state = _plain_state(state)
         self._validate_state(state)
         self._seq = int(state["seq"])
@@ -1995,6 +2186,11 @@ class ThesisKeeper:
         birth — a later cycle re-registration of the same child
         is the silent refresh, exactly as before, so the event
         is journaled exactly once either way."""
+        clone = self._plain_clone()
+        if clone is not None:
+            event = clone.adopt_child(candidate, playbook, ts)
+            self._absorb(clone)
+            return event
         child, is_new = self._register_child(candidate, playbook,
                                              ts)
         if child is None or not is_new or self.active is None:
@@ -2015,6 +2211,11 @@ class ThesisKeeper:
         ``_register_child`` dedupes on (playbook, direction,
         entry, stop).  Returns {"thesis_id", "thesis_version"}
         or None.  Read-only: this never registers anything."""
+        clone = self._plain_clone()
+        if clone is not None:
+            return clone.child_link(
+                playbook=playbook, direction=direction,
+                entry=entry, stop=stop)
         active = _plain_state(self.active)
         if not _active_ok(active):
             return None
@@ -2244,13 +2445,21 @@ class ThesisKeeper:
         - ``independent``: never parented by a thesis — the
           lifecycle abstains; the desk's own path decides.
         """
+        clone = self._plain_clone()
+        if clone is not None:
+            return clone.gate_check(
+                playbook=playbook, direction=direction,
+                entry=entry, atr=atr, ts=ts)
         direction = _direction(direction)
         active = _plain_state(self.active)
         if _active_ok(active) and direction:
             child = self._match_child(
                 active.get("children") or [], playbook,
                 direction, entry, atr)
-            if child is not None:
+            _reg = _epoch(child.get("registered_ts")) \
+                if child is not None else None
+            if child is not None and _reg is not None and (
+                    _epoch(ts) is None or _reg <= ts):
                 return {"verdict": "child",
                         "thesis_id": active["id"],
                         "version": active.get("version"),
@@ -2271,7 +2480,10 @@ class ThesisKeeper:
                 child = self._match_child(
                     orphans, playbook, direction,
                     entry, atr)
-                if child is not None:
+                _reg = _epoch(child.get("registered_ts")) \
+                    if child is not None else None
+                if child is not None and _reg is not None \
+                        and _reg <= ts:
                     return {"verdict": "orphaned",
                             "thesis_id": close.get("thesis_id"),
                             "close_status": close.get("status"),
@@ -2297,6 +2509,13 @@ class ThesisKeeper:
         store is attached — created, weakened, invalidated and
         maintained are all state changes, and a restart must
         find the latest of them, not the last graceful exit."""
+        clone = self._plain_clone()
+        if clone is not None:
+            events = clone.update(
+                assessment, ts=ts, candidate=candidate,
+                playbook=playbook, price=price)
+            self._absorb(clone)
+            return events
         # Stored storage only (judge6a): a lying assessment /
         # candidate dict claimed a winner/geometry its
         # storage contradicted.
@@ -2490,6 +2709,9 @@ class ThesisKeeper:
         return events
 
     def status(self) -> dict:
+        clone = self._plain_clone()
+        if clone is not None:
+            return clone.status()
         active = _plain_state(self.active)
         if not _active_ok(active):
             return {"active": False,

@@ -291,6 +291,15 @@ def read_journal(path: str | Path) -> tuple[list[dict], int]:
     return records, malformed
 
 
+def _skeleton(v) -> str:
+    """Alphanumeric skeleton of a vocabulary word: every
+    separator spelling ("gate.friction" / "gate_friction" /
+    "gate:friction" / "layer_max_positions" for
+    "layer.max_positions") is one word (judge7b)."""
+    return "".join(ch for ch in _canon_label(v)
+                   if ch.isalnum())
+
+
 def _category_of(shadow: dict) -> int | None:
     if not isinstance(shadow, dict):
         return None
@@ -321,14 +330,15 @@ def _category_of(shadow: dict) -> int | None:
                     "+", "").replace("-", "").replace(
                     ".", "").replace("e", "").isdigit():
             return int(num)
-        # Code separator spellings are one code:
-        # "gate_friction" / "Gate/Friction" is gate.friction.
-        canon_code = ".".join(
-            part for part in text.replace("_", ".").replace(
-                "-", ".").replace("/", ".").replace(
-                " ", ".").split(".") if part)
+        # Code separator spellings are one code, by
+        # skeleton: "gate_friction" / "Gate/Friction" is
+        # gate.friction, and "layer_max_positions" is
+        # layer.max_positions — the old dot-join turned the
+        # second into layer.max.positions and demoted a
+        # hard-risk refusal to executed (judge7b).
+        skeleton = _skeleton(code)
         for raw_code, category in _CODE_TO_CATEGORY.items():
-            if canon_code == raw_code:
+            if skeleton == _skeleton(raw_code):
                 return category
         return _CODE_TO_CATEGORY.get(code)
     return None
@@ -339,31 +349,58 @@ def gate_class(shadow: dict) -> str:
     if not isinstance(shadow, dict):
         return GATE_UNCLASSIFIED
     shadow = _dict(shadow)
-    order = _canon_label(
-        shadow.get("gate_order_result")).replace(
-            "-", "_").replace(" ", "_").replace(".", "_")
-    category = _category_of(shadow)
-    # Contradictory record (filled + hard-risk code): hard
-    # risk wins — never scored as an executed decision.
-    if category == CATEGORY_HARD_RISK \
-            or order in TERMINAL_ORDER_REFUSALS:
+    # Every respelled duplicate voice counts (judge7b):
+    # {"gate_reason_code": 5, "Gate_Reason_Code": 8} carries
+    # a hard-risk refusal whatever the first voice says.
+    def _voices(name):
+        return [v for k, v in shadow.items()
+                if _skeleton(k) == name]
+    orders = {_skeleton(v)
+              for v in _voices("gateorderresult")}
+    categories = {_category_of({"gate_reason_code": v})
+                  for v in _voices("gatereasoncode")}
+    categories.discard(None)
+    results = {_skeleton(v) for v in _voices("gateresult")}
+    category = (CATEGORY_HARD_RISK
+                if CATEGORY_HARD_RISK in categories else
+                next(iter(categories)) if len(categories) == 1
+                else None)
+    # Contradictory record (filled + hard-risk code, a
+    # terminal refusal respelled with slashes/punctuation):
+    # hard risk wins — never scored as an executed decision.
+    if CATEGORY_HARD_RISK in categories or orders.intersection(
+            {_skeleton(v) for v in TERMINAL_ORDER_REFUSALS}):
         return GATE_REFUSED_HARD
-    if order in ORDERED_RESULTS:
+    refused_result = bool(results.intersection(
+        {"refused", "rejected", "denied", "blocked"}))
+    if orders.intersection(
+            {_skeleton(v) for v in ORDERED_RESULTS}):
+        # Filled beside an execution/invalid/not-evaluated
+        # category or a refused result is a contradictory
+        # record, never an executed decision (judge7b).
+        if refused_result:
+            return GATE_REFUSED_WEIGHED
+        if CATEGORY_EXECUTION in categories:
+            return GATE_EXECUTION_FAILED
+        if categories.intersection(
+                {CATEGORY_INVALID_GEOMETRY,
+                 CATEGORY_NOT_EVALUATED, 2}):
+            return GATE_NOT_A_DECISION
         return GATE_EXECUTED
     if category == CATEGORY_EXECUTION:
         return GATE_EXECUTION_FAILED
     if category in (CATEGORY_INVALID_GEOMETRY,
                     CATEGORY_NOT_EVALUATED):
         return GATE_NOT_A_DECISION
-    if category == CATEGORY_ACCEPTED:
+    if category == CATEGORY_ACCEPTED and not refused_result:
         return GATE_EXECUTED
     if category is not None:
         return GATE_REFUSED_WEIGHED
-    result = _canon_label(shadow.get("gate_result")).replace(
-        "-", "_").replace(" ", "_")
-    if result in ("accepted", "promoted", "executed", "filled"):
+    if results.intersection(
+            {"accepted", "promoted", "executed", "filled"}) \
+            and not refused_result:
         return GATE_EXECUTED
-    if result:
+    if results:
         return GATE_REFUSED_WEIGHED
     return GATE_UNCLASSIFIED
 

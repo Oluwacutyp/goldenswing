@@ -79,6 +79,7 @@ from __future__ import annotations
 import hashlib
 import math
 import unicodedata
+import weakref
 from dataclasses import dataclass, field
 
 #: Minimum samples for a cell to stand on its own; below this the
@@ -147,6 +148,31 @@ _CONFUSABLES = str.maketrans({
     "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
     "\u03bd": "v", "\u03b5": "e", "\u0280": "r", "\u1d07": "e",
     "\u1d05": "d", "\u1d0f": "o", "\u1d0d": "m", "\u1d18": "p",
+    "\u0142": "l", "\u0111": "d", "\u0167": "t", "\u00f8": "o",
+    "\u00e6": "ae", "\u0153": "oe", "\u00f0": "d", "\u00fe": "p",
+    "\u00df": "s", "\u0127": "h", "\u0131": "i", "\u0192": "f",
+    "\u0196": "i", "\u019a": "l", "\u01ad": "t", "\u01b0": "u",
+    "\u01b1": "u", "\u01b2": "v", "\u01b3": "y", "\u01b4": "y",
+    "\u01b5": "z", "\u01b6": "z", "\u01bd": "t", "\u01be": "t",
+    "\u01bf": "w", "\u026b": "l", "\u026c": "l", "\u026d": "l",
+    "\u026e": "l", "\u026f": "w", "\u0270": "w", "\u0273": "n",
+    "\u0275": "o", "\u0276": "oe", "\u0277": "w", "\u0278": "f",
+    "\u0279": "r", "\u027a": "r", "\u027b": "r", "\u027c": "r",
+    "\u027d": "r", "\u027f": "r", "\u0283": "s", "\u0284": "j",
+    "\u0285": "s", "\u0286": "s", "\u0287": "t", "\u0289": "u",
+    "\u028b": "v", "\u028d": "w", "\u028e": "y", "\u0291": "z",
+    "\u0292": "z", "\u0293": "z", "\u0295": "r", "\u0296": "c",
+    "\u0297": "c", "\u0298": "o", "\u029a": "e", "\u029d": "j",
+    "\u029e": "k", "\u02a0": "q", "\u02a1": "g", "\u02a2": "g",
+    "\u0141": "L", "\u0110": "D", "\u0166": "T", "\u00d8": "O",
+    "\u00c6": "AE", "\u0152": "OE", "\u00d0": "D", "\u00de": "P",
+    "\u0126": "H", "\u0191": "F", "\u0197": "I", "\u0198": "K",
+    "\u019c": "M", "\u019d": "N", "\u019f": "O", "\u01a0": "O",
+    "\u01a2": "OI", "\u01a4": "P", "\u01a6": "R", "\u01a9": "S",
+    "\u01ac": "T", "\u01ae": "T", "\u01af": "U", "\u01b7": "Z",
+    "\u01bc": "T",
+    # judge7a: Latin/IPA lookalikes still missing ("fo\u0142low"
+    # dissent dropped, "đown" bypassed thesis invalidation).
 })
 
 
@@ -165,10 +191,40 @@ def _identity(v) -> str | None:
     for ch in text:
         if ch.isalnum():
             out.append(ch)
-        elif ch in "_- " and out and out[-1] != "_":
+        elif out and out[-1] != "_":
+            # Any separator spelling is the same identity:
+            # "order.block" / "order/block" / "order\tblock"
+            # are order_block (judge7a).
             out.append("_")
     ident = "".join(out).strip("_")
     return ident or None
+
+
+_LEET = str.maketrans({
+    "0": "o", "1": "l", "3": "e", "4": "a", "5": "s",
+    "7": "t", "8": "b", "2": "z"})
+
+
+def _canon_identity(v) -> str | None:
+    """Leet-folded identity for matching against the known
+    table keys, folded on BOTH sides: "inversi0n" is
+    inversion and "dl_up" is d1_up, while digit-bearing
+    names (qm_m15) still resolve to themselves because
+    their stored key folds identically (judge7a)."""
+    ident = _identity(v)
+    return ident.translate(_LEET) if ident else None
+
+
+def _resolve_key(mapping, wanted) -> str | None:
+    """The stored key whose canonical identity matches
+    ``wanted`` (already canonical), first voice wins."""
+    if not isinstance(mapping, dict) or not wanted:
+        return None
+    for key in dict.keys(mapping):
+        if type(key) is str \
+                and _canon_identity(key) == wanted:
+            return key
+    return None
 
 
 def _stored_get(mapping, key, default=None):
@@ -255,6 +311,10 @@ def conviction_for(playbook: str, session: str,
         return None  # runtime-forged table: no measurement
     if not isinstance(CALIBRATION, dict):
         return None
+    # Respelled identity resolves to the stored key it
+    # spells (leet/separator/homoglyph — judge7a).
+    playbook = _resolve_key(
+        CALIBRATION, _canon_identity(playbook)) or playbook
     entry = _stored_seq(_stored_get(CALIBRATION, playbook))
     if entry is None or len(entry) != 3:
         return None
@@ -262,6 +322,19 @@ def conviction_for(playbook: str, session: str,
     if not isinstance(cells, dict) \
             or not isinstance(session_marg, dict):
         return None
+    session = _resolve_key(
+        session_marg, _canon_identity(session)) or session
+    for key in dict.keys(cells):
+        pair = _stored_seq(key)
+        if pair is not None and len(pair) == 2 \
+                and type(pair[0]) is str \
+                and type(pair[1]) is str:
+            if _canon_identity(pair[0]) \
+                    == _canon_identity(session):
+                session = pair[0]
+            if _canon_identity(pair[1]) \
+                    == _canon_identity(regime):
+                regime = pair[1]
     cell = (session, regime)
     overall_row = _cell_row(overall)
     rows = (("measured", _stored_get(cells, cell)),
@@ -617,16 +690,19 @@ class ConvictionResult:
                 f.get("playbook"), f.get("score"),
                 f.get("conviction"), f.get("multiplier"),
                 f.get("bin_label"), f.get("n"), f.get("status"))
-            minted = f.get("_minted")
         except Exception:  # noqa: BLE001 — unreadable = neutral
             sound = ConvictionResult(
                 "unknown", 0.0, 0.0, 1.0, "unmeasured", 0,
                 "unmeasured")
-            minted = None
         issued = (sound.playbook, sound.score, sound.conviction,
                   sound.multiplier, sound.bin_label, sound.n,
                   sound.status)
-        if minted != issued and sound.status.strip().lower() \
+        # The mint is the module's issuance registry, not
+        # the _minted field: forging that field directly
+        # journaled a calibrated claim never issued
+        # (judge7a).  A copy is not the issued object.
+        if _ISSUED.get(id(self)) != issued \
+                and sound.status.strip().lower() \
                 .startswith(("calibrated", "flat", "uncalibrated")):
             # Claims a measured calibration it was never
             # issued: journal the fixed passthrough instead.
@@ -770,13 +846,21 @@ def _measured_row_inner(table, score: float):
     return label, n, conv, mult, status.strip(), overall_win
 
 
+#: Issuance registry (judge7a): id(result) -> issued field
+#: tuple, cleaned by weakref.  as_dict trusts only this —
+#: the _minted field alone was forgeable.
+_ISSUED: dict = {}
+
+
 def _issued(result: ConvictionResult) -> ConvictionResult:
     """Bind a result to the exact fields this module issued
     (see ConvictionResult._minted)."""
-    object.__setattr__(result, "_minted", (
-        result.playbook, result.score, result.conviction,
-        result.multiplier, result.bin_label, result.n,
-        result.status))
+    issued = (result.playbook, result.score, result.conviction,
+              result.multiplier, result.bin_label, result.n,
+              result.status)
+    object.__setattr__(result, "_minted", issued)
+    _ISSUED[id(result)] = issued
+    weakref.finalize(result, _ISSUED.pop, id(result), None)
     return result
 
 
@@ -813,6 +897,10 @@ def calibrated_conviction(playbook: str, score: float | None, *,
     if score is None:
         return None
     calibrated = type(mode) is str and mode == "calibrated"
+    if isinstance(MEASURED_TABLES, dict):
+        playbook = _resolve_key(
+            MEASURED_TABLES,
+            _canon_identity(playbook)) or playbook
     table = _stored_get(MEASURED_TABLES, playbook)
     parsed = _measured_row(table, score) \
         if _tables_intact() else None

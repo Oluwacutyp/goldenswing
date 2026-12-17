@@ -272,11 +272,21 @@ def targets_as_prices(targets) -> list[float]:
     if targets is None:
         return []
     if isinstance(targets, dict):
+        # Canonical rung keys only, in rung order: keys were
+        # ignored entirely, so {"tp2":105,"TP1":101,
+        # "junk":999} minted a 3-rung ladder with TP1 the
+        # far rung (judge7c duplicate/respelled kind keys).
+        # runner/plan_kind are markers; any other key is
+        # not a rung and mints nothing.
+        stored = {k: v for k, v in list(dict.items(targets))[:64]
+                  if type(k) is str}
         prices = []
-        for raw in list(dict.values(targets))[:64]:
-            if isinstance(raw, bool) or raw is None \
-                    or isinstance(raw, (str, bytes)):
-                continue  # staged-table markers
+        for rung in ("tp1", "tp2", "tp3", "planned_objective"):
+            if rung not in stored:
+                continue
+            raw = stored[rung]
+            if raw is None or isinstance(raw, (str, bytes)):
+                continue  # staged-table marker / absent rung
             value = _one(raw)
             if value is None:
                 # A numeric corrupt rung (NaN/inf/huge) is
@@ -497,7 +507,14 @@ _RESERVED_SCENARIO_KEYS = frozenset({
     "thesis_id", "thesis_version", "management",
     "management_context", "thesis_invalidated", "ticket",
     "alert_id", "setup_stage", "standing", "version",
-    "history", "relationships", "created_ts", "updated_ts"})
+    "history", "relationships", "created_ts", "updated_ts",
+    # Judgment/evidence/score are minted by note_judgment /
+    # the funnel tap, never by proposal extras (judge7c:
+    # extras={"s1": {"decision": "take"}} forged the S1
+    # verdict and evidence groups at birth and on refresh).
+    "s1", "evidence_groups", "counter_evidence_groups",
+    "score", "thesis_scenario", "formed_situation_id",
+    "closed_ts"})
 
 _CLOSE_REASONS = frozenset({
     "rejected", "expired", "invalidated", "filled",
@@ -518,6 +535,19 @@ def _exact_int(value) -> int | None:
 def _clean_ticket(value) -> int | None:
     ticket = _exact_int(value)
     return ticket if ticket is not None and ticket > 0 else None
+
+
+def _identity_key(value) -> str:
+    """Compact identity for an evidence group: separator /
+    invisible / fullwidth respellings ("structure.group",
+    "structure/group", "STRUCTURE_GROUP", soft-hyphen) are
+    one group, never two votes (judge7c)."""
+    import unicodedata
+    if not isinstance(value, str):
+        return ""
+    text = unicodedata.normalize(
+        "NFKC", str.__str__(value)).strip().lower()
+    return "".join(c for c in text if c.isalnum())
 
 
 def _prob_or_none(value):
@@ -657,6 +687,58 @@ class ScenarioBook:
                 gap(f"scenario {sid!r} score is corrupt")
             if type(sc.get("direction")) is not int:
                 gap(f"scenario {sid!r} direction is corrupt")
+            # Forged restore beyond judge6c: entered WITH a
+            # ticket but insane geometry, peak below p,
+            # junk standing state, respelled clock roles,
+            # duplicate/both-sides evidence groups and a
+            # self-parent all restored as fact (judge7c).
+            if sc.get("state") in POSITION_STATES:
+                geo = sc.get("geometry") or {}
+                if scenario_geometry_reason(
+                        entry=geo.get("entry"),
+                        stop=geo.get("stop"),
+                        targets=geo.get("targets"),
+                        direction=sc.get("direction")) \
+                        is not None:
+                    gap(f"scenario {sid!r} is a position "
+                        "with insane geometry")
+            _p = _prob_or_none(standing.get("p"))
+            _peak = _prob_or_none(standing.get("peak_p"))
+            if _p is not None and _peak is not None \
+                    and _peak < _p:
+                gap(f"scenario {sid!r} standing peak < p")
+            if standing.get("state") not in (
+                    None, "intact", "weakened"):
+                gap(f"scenario {sid!r} standing state "
+                    "is corrupt")
+            if any(k not in ("context_tf", "formation_tf",
+                             "refinement_tf", "trigger_tf",
+                             "entry_tf", "management_tf",
+                             "invalidation_tf")
+                   for k in (sc.get("clocks") or {})):
+                gap(f"scenario {sid!r} clock roles "
+                    "are corrupt")
+            if sc.get("parent_scenario_id") == sid:
+                gap(f"scenario {sid!r} parents itself")
+            def _group_keys(raw, _sid=sid):
+                if raw is None:
+                    return set()
+                if not isinstance(raw, list) or any(
+                        not isinstance(g, str) for g in raw):
+                    gap(f"scenario {_sid!r} evidence groups "
+                        "are corrupt")
+                keys = [_identity_key(g) for g in raw]
+                if len(set(keys)) != len(keys):
+                    gap(f"scenario {_sid!r} evidence groups "
+                        "carry duplicate identities")
+                return set(keys)
+
+            _for = _group_keys(sc.get("evidence_groups"))
+            _against = _group_keys(
+                sc.get("counter_evidence_groups"))
+            if _for & _against:
+                gap(f"scenario {sid!r} evidence group "
+                    "funds both sides")
         tickets = [_clean_ticket(sc.get("ticket"))
                    for sc in scenarios.values()
                    if sc.get("ticket") is not None]
@@ -1049,6 +1131,14 @@ class ScenarioBook:
                 self._persist()
                 return records
         target = STAGE_TO_STATE.get(stage)
+        _order = {name: i for i, name in enumerate(
+            SCENARIO_STATES)}
+        if target is not None and _order.get(target, -1) \
+                < _order.get(scenario["state"], 99):
+            # Forward only (sync_scenario's rule): an
+            # entered/managing position regressed to armed
+            # on a stale stage replay (judge7c).
+            return records
         if target is not None and target != scenario["state"]:
             from_state = scenario["state"]
             scenario["state"] = target
@@ -1190,11 +1280,16 @@ class ScenarioBook:
                     or len(k) > 128:
                 return False
             # Respelled reserved keys ("state ", "State",
-            # zero-width) rode beside the real field.
-            canon = "".join(
-                c for c in k.strip().lower()
-                if c not in "\u200b\u200c\u200d\ufeff")
-            return canon not in _RESERVED_SCENARIO_KEYS
+            # zero-width, soft-hyphen, fullwidth,
+            # "management-context") rode beside the real
+            # field: identity is compact alphanumeric.
+            import unicodedata
+            text = unicodedata.normalize(
+                "NFKC", str.__str__(k)).strip().lower()
+            canon = "".join(c for c in text if c.isalnum())
+            reserved = {"".join(c for c in name if c.isalnum())
+                        for name in _RESERVED_SCENARIO_KEYS}
+            return canon not in reserved
 
         clean_extras = {
             k: v for k, v in dict.items(extras or {})
@@ -1252,6 +1347,7 @@ class ScenarioBook:
                       if not isinstance(score, bool)
                       and isinstance(score, (int, float))
                       and math.isfinite(float(score))
+                      and abs(float(score)) <= 1000.0
                       else 0.0),
             "standing": {"p": None, "peak_p": None,
                          "state": "intact"},
@@ -1456,6 +1552,19 @@ class ScenarioBook:
                 and _clean_ticket(scenario.get("ticket")) \
                 is not None:
             return []
+        if scenario["state"] in ("proposed", "forming",
+                                 "armed", "triggered"):
+            geo = scenario.get("geometry") or {}
+            if scenario_geometry_reason(
+                    entry=geo.get("entry"),
+                    stop=geo.get("stop"),
+                    targets=geo.get("targets"),
+                    direction=scenario.get("direction")) \
+                    is not None:
+                # A ticket cannot mint a position over
+                # insane geometry (judge7c restored /
+                # hand-edited book).
+                return []
         scenario["ticket"] = ticket
         if scenario["state"] in ("proposed", "forming",
                                  "armed", "triggered"):
@@ -1507,12 +1616,9 @@ class ScenarioBook:
                     continue
                 # One identity per correlation group:
                 # respellings are one vote, first spelling
-                # displayed (the summary's rule, at intake).
-                key = "_".join(
-                    "".join(c for c in g.strip().lower()
-                            if c not in
-                            "\u200b\u200c\u200d\ufeff")
-                    .replace("-", " ").split())
+                # displayed (the summary's rule, at intake;
+                # compact identity judge7c).
+                key = _identity_key(g)
                 if key and key not in seen:
                     seen.add(key)
                     out.append(g.strip())
@@ -1524,12 +1630,10 @@ class ScenarioBook:
             return []
         # A group cannot fund both sides of one scenario.
         if clean_for is not None and clean_against is not None:
-            for_keys = {"_".join(g.lower().replace("-", " ")
-                                 .split()) for g in clean_for}
+            for_keys = {_identity_key(g) for g in clean_for}
             clean_against = [
                 g for g in clean_against
-                if "_".join(g.lower().replace("-", " ")
-                            .split()) not in for_keys]
+                if _identity_key(g) not in for_keys]
         if s1 is not None:
             scenario["s1"] = copy.deepcopy(s1)
         if clean_for is not None:
@@ -2001,7 +2105,6 @@ class ScenarioBook:
                     # must not count "Structure Group" and
                     # "structure_group" as two votes.  First
                     # spelling is the displayed name.
-                    from .judgment_book import _identity_key
                     key = _identity_key(group)
                     name = group_names.setdefault(
                         key or group, group)

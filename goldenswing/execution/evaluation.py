@@ -138,7 +138,16 @@ def _ts(value) -> Any:
         import pandas as pd
 
         ts = pd.Timestamp(value)
-        return None if pd.isna(ts) else ts
+        if pd.isna(ts):
+            return None
+        # Naive and aware stamps compared raw raised
+        # TypeError into accumulate (judge7c): one clock,
+        # UTC, naive read as UTC like everywhere else.
+        if ts.tzinfo is None:
+            ts = ts.tz_localize(timezone.utc)
+        else:
+            ts = ts.tz_convert(timezone.utc)
+        return ts
     except Exception:  # noqa: BLE001 - unreadable clock
         # Unparseable clock: a missing fact, never a guessed one.
         return None
@@ -196,7 +205,7 @@ def _finite_rs(r_values) -> list[float]:
     return out
 
 
-def _arm(r_values: list, hits: int) -> dict:
+def _arm(r_values: list, hits: int, *, _raw: bool = False) -> dict:
     values = _finite_rs(r_values)
     n = len(values)
     # Hit is R > 0 by construction (build_pairs): derive it
@@ -204,13 +213,24 @@ def _arm(r_values: list, hits: int) -> dict:
     # stale after the R cap trimmed values without trimming
     # hits) minted hit rates the outcomes never had.
     hits = sum(1 for v in values if v > 0)
-    return {
+    out = {
         "paired": n,
         "hits": hits,
         "hit_rate": (round(hits / n, 4) if n else None),
         "median_r": (round(float(statistics.median(values)), 4)
                      if n else None),
+        # Unrounded, for verdict comparisons only: rounding
+        # first made a -1e-9 median read 0.00 / ready and
+        # hid an abstain median a hair above the take's
+        # (judge7c).  Stripped before snapshot output.
+        "_median_raw": (float(statistics.median(values))
+                        if n else None),
+        "_hit_rate_raw": (hits / n if n else None),
     }
+    if not _raw:
+        out.pop("_median_raw")
+        out.pop("_hit_rate_raw")
+    return out
 
 
 def _r(value) -> str:
@@ -233,16 +253,19 @@ def verdict_for(slot: dict, *, family: str = "§G"
     are the whole surface."""
     if not isinstance(slot, dict):
         slot = {}
-    evaluated = _count(slot.get("evaluated"))
+    evaluated = _count(dict.get(slot, "evaluated"))
     if evaluated == 0:
         return VERDICT_INSUFFICIENT, (
             f"no candidates observed — the {family} route has "
             "journaled no core-evaluated candidates since the "
             "evaluation window opened")
-    take = _arm(slot.get("take_r") or [],
-                slot.get("take_hits") or 0)
-    abstain = _arm(slot.get("abstain_r") or [],
-                   slot.get("abstain_hits") or 0)
+    # Stored values only: a lying dict subclass minted a
+    # ready verdict over an empty slot (judge7c).
+    take = _arm(dict.get(slot, "take_r") or [],
+                dict.get(slot, "take_hits") or 0, _raw=True)
+    abstain = _arm(dict.get(slot, "abstain_r") or [],
+                   dict.get(slot, "abstain_hits") or 0,
+                   _raw=True)
     if evaluated < take["paired"] + abstain["paired"]:
         return VERDICT_INSUFFICIENT, (
             "accumulated arms exceed the evaluated count — "
@@ -255,8 +278,8 @@ def verdict_for(slot: dict, *, family: str = "§G"
             f"{take['paired']}/{floor}, would-abstains "
             f"{abstain['paired']}/{floor} (degenerate-R pairs "
             f"excluded, outcomes still landing are not counted)")
-    take_med = float(take["median_r"])
-    abstain_med = float(abstain["median_r"])
+    take_med = float(take["_median_raw"])
+    abstain_med = float(abstain["_median_raw"])
     if take_med < 0:
         return VERDICT_NOT_READY, (
             f"measured and failing: would-take median "
@@ -264,7 +287,8 @@ def verdict_for(slot: dict, *, family: str = "§G"
             f"{take['paired']} paired outcomes — the core's "
             f"takes on this route lose on the typical outcome")
     inverted = abstain_med > take_med \
-        or float(abstain["hit_rate"]) > float(take["hit_rate"])
+        or float(abstain["_hit_rate_raw"]) \
+        > float(take["_hit_rate_raw"])
     if inverted:
         return VERDICT_NOT_READY, (
             f"measured and failing: INVERTED discrimination — "
@@ -463,18 +487,27 @@ def accumulate(state: dict, records: list[dict], *,
         state["routes"] = {}
     raw_pending = state.get("pending")
     pending = []
+    _pending_seen: set[str] = set()
     for e in raw_pending if isinstance(
             raw_pending, (list, tuple)) else []:
         # Carried pending is trusted state: a forged entry
         # for an unregistered playbook graded into a slot
         # the map never named (judge6c).
         if not isinstance(e, dict) \
-                or e.get("playbook") not in clean_map:
+                or dict.get(e, "playbook") not in clean_map:
             continue
-        judged = _ts(e.get("ts"))
+        judged = _ts(dict.get(e, "ts"))
         if judged is None or (now_ts is not None
                               and judged > now_ts):
             continue
+        # One candidate, one pending entry: a duplicated
+        # carried entry graded the same outcome twice
+        # (judge7c restored-state double grade).
+        _pkey = _key(str(dict.get(e, "ts") or ""),
+                     str(dict.get(e, "playbook") or ""))
+        if _pkey in _pending_seen:
+            continue
+        _pending_seen.add(_pkey)
         pending.append(e)
     pending_keys = {_key(str(e.get("ts") or ""),
                          str(e.get("playbook") or ""))
@@ -580,9 +613,13 @@ def accumulate(state: dict, records: list[dict], *,
                                  "decision")}
 
     still_pending: list[dict] = []
+    _graded_keys: set[str] = set()
     for entry in pending + fresh:
         key = _key(str(entry.get("ts") or ""),
                    str(entry.get("playbook") or ""))
+        if key in _graded_keys:
+            continue  # one outcome grades one candidate
+        _graded_keys.add(key)
         playbook = str(entry.get("playbook") or "")
         slot = _route_slot(state, playbook)
         pair = resolved.get(key)

@@ -501,7 +501,8 @@ def test_avoidability_forged_outcome_and_respelled_reason():
     cf = Counterfactual(outcome="win_minted")
     assert classify_avoidability(
         reason_code="desk.x", counterfactual=cf)[0] == "pending"
-    cf = Counterfactual(outcome="tp1_hit")
+    cf = Counterfactual(outcome="tp1_hit", tp1_hit=True,
+                        entry_filled=True)  # judge7c pin true
     assert classify_avoidability(
         reason_code="market_closed ",
         counterfactual=cf)[0] == "unavoidable"

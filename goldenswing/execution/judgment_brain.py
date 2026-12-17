@@ -250,34 +250,35 @@ class BrainJudgmentProvider:
         return cls(url=url, api_key=api_key, model=model,
                    timeout_s=timeout_s)
 
+    def _snapshot(self):
+        """Field values read ONCE and validated as read
+        (judge7b TOCTOU): a subclass property that answers
+        https while available() checks and plain-http evil
+        for the call carrying the Bearer key must never
+        steer the request — validation and use share one
+        snapshot.  Exact plain strings only: construction
+        strips fields to plain str, so a mutated subclass
+        field is a forged provider shape (intel6c)."""
+        try:
+            url, key, model = self.url, self.api_key, self.model
+            timeout = self.timeout_s
+        except Exception:  # noqa: BLE001 - lying provider
+            return None
+        if type(url) is not str or type(key) is not str \
+                or type(model) is not str:
+            return None
+        if not key.strip() \
+                or not all(33 <= ord(c) <= 126 for c in key) \
+                or not model.strip() \
+                or any(ord(c) < 32 or ord(c) == 127
+                       or unicodedata.category(c) == "Cf"
+                       for c in model) \
+                or not _endpoint_ok(url):
+            return None
+        return url, key, model, _clean_timeout(timeout)
+
     def available(self) -> bool:
-        # Re-validated at call time: a provider mutated past
-        # construction (list key, dict model, header-injection
-        # key) is unavailable, never a Bearer header (judge4b).
-        # Exact plain strings only at call time: construction
-        # strips fields to plain str, so a mutated subclass
-        # field is a forged provider shape and never called
-        # (intel6c lying-url key-leak seam).
-        if type(self.url) is not str \
-                or type(self.api_key) is not str \
-                or type(self.model) is not str:
-            return False
-        url = _exact_str(self.url)
-        key = _exact_str(self.api_key)
-        model = _exact_str(self.model)
-        return bool(
-            url is not None and key is not None
-            and key.strip()
-            # config6c: a key is one ASCII token — zero-width /
-            # bidi / non-ASCII spellings are a different header
-            # value than the one configured (or a latin-1
-            # encode crash at send time).
-            and all(33 <= ord(c) <= 126 for c in key)
-            and model is not None and model.strip()
-            and not any(ord(c) < 32 or ord(c) == 127
-                        or unicodedata.category(c) == "Cf"
-                        for c in model)
-            and _endpoint_ok(url))
+        return self._snapshot() is not None
 
 
 _PROMPT = (
@@ -334,16 +335,15 @@ def _draft_explanation(structure: dict, verdict: dict,
     # The base class's own check, never the instance's: a
     # subclass overriding available() to claim True sent the
     # key to a plain-http remote endpoint (judge5a).
-    if not isinstance(provider, BrainJudgmentProvider) \
-            or not BrainJudgmentProvider.available(provider):
+    if not isinstance(provider, BrainJudgmentProvider):
         return None
-    # Exact field values, read once: a mutated lying subclass
-    # field never steers the request (intel6c).
-    url = _exact_str(provider.url)
-    api_key = _exact_str(provider.api_key)
-    model = _exact_str(provider.model)
-    if url is None or api_key is None or model is None:
+    # One snapshot, validated as read and used as read: a
+    # field flipping between check and call (judge7b
+    # TOCTOU) never carries the key to the flipped value.
+    snapshot = BrainJudgmentProvider._snapshot(provider)
+    if snapshot is None:
         return None
+    url, api_key, model, timeout_s = snapshot
     structure = dict(dict.items(structure))
     verdict = dict(dict.items(verdict))
     candidate = dict(dict.items(candidate))
@@ -398,8 +398,7 @@ def _draft_explanation(structure: dict, verdict: dict,
             try:
                 with urllib.request.urlopen(
                         request,
-                        timeout=_clean_timeout(
-                            provider.timeout_s)) as response:
+                        timeout=timeout_s) as response:
                     try:
                         raw = response.read(MAX_REPLY_BYTES + 1)
                     except TypeError:
@@ -441,7 +440,9 @@ def _draft_explanation(structure: dict, verdict: dict,
             or not explanation.strip() \
             or len(explanation) > MAX_EXPLANATION_CHARS \
             or any(ord(c) < 32 and c not in "\n\t"
-                   or ord(c) == 127 for c in explanation):
+                   or ord(c) == 127
+                   or unicodedata.category(c) == "Cf"
+                   for c in explanation):
         # Control/escape bytes are not plain words — they
         # ride into journals and terminals verbatim.
         return None
@@ -470,6 +471,11 @@ def _contradicts(text: str, verdict: dict) -> bool:
         for ch in folded
         if unicodedata.category(ch) not in ("Mn", "Me"))
     folded = unicodedata.normalize("NFKC", folded)
+    # Sentence/clause boundaries survive as a marker token
+    # (judge7b): "evidence was mixed. Buy." is an imperative
+    # opening a sentence, not a word after "mixed".
+    folded = re.sub(r"[.!?;:,\n\r\u2014\u2013]",
+                    " zzsentzz ", folded)
     low = " " + re.sub(
         r"[^a-z ]", " ",
         folded.lower().replace("'", "").replace("\u2019", "")) + " "
@@ -562,15 +568,20 @@ def _contradicts(text: str, verdict: dict) -> bool:
             "pass", "abstain", "rather", "without", "against"}
     _verbs = {"take", "enter", "open", "execute", "place",
               "submit", "fill", "trade", "buy", "sell",
-              "initiate", "start"}
+              "initiate", "start", "accumulate", "load",
+              "press", "fade", "chase", "grab"}
     _objects = {"it", "this", "the", "a", "an", "long",
                 "short", "gold", "trade", "setup", "position",
-                "order", "entry", "now", "here", "dip", "rip"}
+                "order", "entry", "now", "here", "dip", "rip",
+                "xauusd", "xau", "exposure", "risk", "longs",
+                "shorts", "up", "aggressively", "instead",
+                "immediately", "outright", "fully", "zzsentzz"}
     # Imperative position only: first token, or after an
     # introducer — "the close was above the level" and
     # "the open held" are descriptions, not instructions.
     _intro = {"should", "must", "please", "and", "then",
-              "now", "so", "you", "we", "lets", "let", "go"}
+              "now", "so", "you", "we", "lets", "let", "go",
+              "zzsentzz"}
     def _imperative(i):
         return i == 0 or tokens[i - 1] in _intro
     if decision == "abstain":
@@ -587,9 +598,35 @@ def _contradicts(text: str, verdict: dict) -> bool:
             nxt = tokens[i + 1:i + 4]
             if not nxt or _objects.intersection(nxt):
                 return True
+    if decision == "abstain":
+        for i, tok in enumerate(tokens):
+            if tok in ("recommend", "recommends",
+                       "recommending") and {
+                    "long", "short", "buy", "sell", "take",
+                    "enter", "trade", "going"}.intersection(
+                        tokens[i + 1:i + 5]):
+                return True
+            if tok == "be" and _imperative(i) \
+                    and i + 1 < len(tokens) \
+                    and tokens[i + 1] in ("long", "short"):
+                return True
     if decision == "take":
         for i, tok in enumerate(tokens):
             window = tokens[i:i + 4]
+            if tok in ("wait", "stand", "flatten", "hold") \
+                    and _imperative(i) and {
+                        "for", "better", "entry", "out",
+                        "down", "aside", "off", "the",
+                        "position"}.intersection(window[1:]):
+                return True
+            if tok == "get" and "out" in window[1:]:
+                return True
+            if tok == "do" and "nothing" in window[1:]:
+                return True
+            if tok in ("cut", "reduce", "trim") \
+                    and _imperative(i) and _objects.intersection(
+                        window[1:]):
+                return True
             if tok in ("skip", "pass", "reject", "avoid") \
                     and _imperative(i) and (
                         len(tokens) == 1
@@ -617,11 +654,29 @@ def _contradicts(text: str, verdict: dict) -> bool:
     if direction in (1, -1):
         opposite = _dir_words[-direction]
         for i, tok in enumerate(tokens):
-            if tok in ("direction", "bias") and \
+            if tok in ("direction", "bias", "outlook",
+                       "view", "stance") and \
                     opposite.intersection(tokens[i + 1:i + 4]):
+                return True
+            if tok in opposite - {"up", "down"} and (
+                    (i + 1 < len(tokens) and tokens[i + 1] in (
+                        "bias", "direction", "outlook",
+                        "view", "stance"))
+                    or (i and tokens[i - 1] in (
+                        "looks", "seems", "remains", "stays"))):
                 return True
             if tok in ("are", "is", "am") and i + 1 < len(tokens) \
                     and tokens[i + 1] in opposite - {"up", "down"}:
+                return True
+            # Opposite-side imperative ("sell instead"
+            # against a long take) instructs the other side.
+            _opp_verbs = ({"sell", "short"} if direction == 1
+                          else {"buy", "long"})
+            if tok in _opp_verbs and _imperative(i) \
+                    and not _neg.intersection(
+                        tokens[max(0, i - 3):i]) and (
+                        i + 1 >= len(tokens)
+                        or tokens[i + 1] in _objects):
                 return True
     # Spaced-letter imperatives ("t a k e i t") squash to the
     # same instruction.

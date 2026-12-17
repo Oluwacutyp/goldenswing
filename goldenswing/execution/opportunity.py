@@ -143,7 +143,10 @@ def _key(value) -> str | None:
     """Tracker key: a bounded non-empty string, else None.
     Unhashable/junk keys raised TypeError into the order path
     (order4a) — they are simply unknown identities here."""
-    return _name(value)
+    name = _name(value)
+    # Outer respelling is one identity: "k" and "k " were
+    # two live opportunities for one setup (judge7c).
+    return name.strip() if name is not None else None
 
 
 def _sound_conviction(validity) -> float | None:
@@ -288,7 +291,8 @@ class OpportunityTracker:
             for t in targets:
                 tf = _price(t)
                 if tf is None or (d and entry_f is not None
-                                  and (tf - entry_f) * d <= 0):
+                                  and (tf - entry_f) * d
+                                  <= entry_f * 1e-5):
                     targets_ok = False
                     break
                 targets_f.append(tf)
@@ -296,6 +300,12 @@ class OpportunityTracker:
         setup_s = _name(setup_key) if setup_key is not None else None
         trigger_s = _name(trigger_tf) \
             if trigger_tf is not None else None
+        if trigger_s is not None and trigger_s not in (
+                "M1", "M3", "M5", "M15", "M30", "H1", "H2",
+                "H4", "D1", "W1", "MN1"):
+            # A fake clock ("X9") awaited re-evaluation on
+            # a timeframe nothing dispatches on (judge7c).
+            trigger_s = None
         order_s = _name(order_type, allow_empty=True)
         age_f = _finite(age_s) if age_s is not None else None
         if age_s is not None and (age_f is None or age_f < 0):
@@ -314,8 +324,11 @@ class OpportunityTracker:
         if inv_f is None:
             problems.append("invalidation is not a finite price")
         if d and entry_f is not None and inv_f is not None \
-                and (entry_f - inv_f) * d <= 0:
-            problems.append("invalidation wrong side of entry")
+                and (entry_f - inv_f) * d <= entry_f * 1e-5:
+            # Epsilon-close invalidation/targets assessed
+            # awaiting+valid (judge7c).
+            problems.append("invalidation wrong side of / "
+                            "epsilon-close to entry")
         if not atr_ok:
             problems.append("atr is not a finite non-negative number")
         if not targets_ok:
@@ -655,9 +668,13 @@ def evaluate_counterfactual(*, direction: int, entry: float,
     if entry_f is None or (stop is not None and stop_f is None):
         return Counterfactual(outcome=CF_UNRESOLVED,
                               note="entry/stop not a price")
-    if stop_f is not None and (entry_f - stop_f) * d <= 0:
-        return Counterfactual(outcome=CF_UNRESOLVED,
-                              note="stop wrong side of entry")
+    if stop_f is not None and (entry_f - stop_f) * d \
+            <= entry_f * 1e-5:
+        # Epsilon stop minted billion-R wins (judge7c:
+        # risk 1e-9, TP1 read +1.76e9R).
+        return Counterfactual(
+            outcome=CF_UNRESOLVED,
+            note="stop wrong side of / epsilon-close to entry")
     tgts = []
     if targets is not None and not isinstance(targets, (list, tuple)):
         return Counterfactual(outcome=CF_UNRESOLVED,
@@ -735,8 +752,13 @@ def evaluate_counterfactual(*, direction: int, entry: float,
         seen_ts.add(bar["ts"])
         deduped.append(bar)
     usable = deduped
-    _hor = horizon_bars if type(horizon_bars) is int \
-        and 0 < horizon_bars <= 100000 else MISS_HORIZON_BARS
+    if type(horizon_bars) is not int \
+            or not 0 < horizon_bars <= 100000:
+        # Junk horizon silently defaulted to 16 and judged
+        # on a window nobody declared (judge7c).
+        return Counterfactual(outcome=CF_UNRESOLVED,
+                              note="horizon is not a bar count")
+    _hor = horizon_bars
     usable = usable[:_hor]
     if not usable:
         return Counterfactual(
@@ -961,7 +983,8 @@ def classify_avoidability(*, reason_code: str,
       or a definition failed on an instance that then won.
     """
     outcome = getattr(counterfactual, "outcome", None)
-    if counterfactual is None or outcome not in (
+    if counterfactual is None or type(outcome) is not str \
+            or outcome not in (
             CF_TP1_HIT, CF_TP2_HIT, CF_STOP_HIT, CF_NO_ENTRY,
             CF_AMBIGUOUS, CF_UNRESOLVED):
         # A forged outcome ("win_minted") fell through to
@@ -969,6 +992,15 @@ def classify_avoidability(*, reason_code: str,
         return (MISS_PENDING,
                 ("counterfactual outcome unreadable — "
                  "nothing to judge yet"))
+    if outcome in (CF_TP1_HIT, CF_TP2_HIT) and (
+            getattr(counterfactual, "tp1_hit", None) is not True
+            or getattr(counterfactual, "entry_filled", None)
+            is not True):
+        # Outcome claims a win its own fields deny
+        # (judge7c forged CF read avoidable at -5R).
+        return (MISS_PENDING,
+                ("counterfactual fields contradict its "
+                 "outcome — nothing to judge yet"))
     if outcome in (CF_UNRESOLVED, CF_AMBIGUOUS):
         return (MISS_PENDING,
                 ("not enough bars — or bars that cannot say — "
@@ -982,16 +1014,49 @@ def classify_avoidability(*, reason_code: str,
                 ("the stop would have been hit first — the "
                 "refusal saved a loss"))
     # The trade would have won (TP1 or TP2 hit).
-    # Respelled known codes ("market_closed ") evaded their
-    # verdict; legs are exact bounded numbers or absent
-    # (NaN legs rendered "nanx" in the reason).
-    reason_code = reason_code.strip().lower() \
-        if isinstance(reason_code, str) \
-        and len(reason_code) <= 128 else ""
-    inv_x = inv_x if _finite(inv_x) is not None \
-        and 0.0 <= _finite(inv_x) <= 100.0 else None
-    tgt_x = tgt_x if _finite(tgt_x) is not None \
-        and 0.0 <= _finite(tgt_x) <= 100.0 else None
+    # Respelled known codes evaded their verdict
+    # ("market-closed", "path.market_closed", zero-width,
+    # "risk_geometry" — judge7c, beyond judge6c's trailing
+    # space): one canonical identity per code.  Legs are
+    # converted once (a lying __float__ was read 3x and
+    # the original object retained).
+    if isinstance(reason_code, str) \
+            and len(reason_code) <= 128:
+        import unicodedata
+        _canon = unicodedata.normalize(
+            "NFKC", str.__str__(reason_code)).strip().lower()
+        _canon = "".join(
+            c for c in _canon
+            if unicodedata.category(c) not in ("Cf", "Mn"))
+        _canon = "_".join(
+            _canon.replace("-", " ").replace(".", " ")
+            .replace("/", " ").split())
+        _known = {
+            "market_closed": "market_closed",
+            "path_market_closed": "market_closed",
+            "risk_geometry": "risk.geometry",
+            "order_wrong_sided_price":
+                "order.wrong_sided_price",
+            "route_no_signal": "route.no_signal",
+            "risk_friction": "risk_friction",
+            "cost_gate": "cost_gate",
+        }
+        if _canon in _known:
+            reason_code = _known[_canon]
+        elif _canon.startswith("desk_") or _canon == "desk":
+            reason_code = "desk." + _canon[5:]
+        elif _canon.startswith("feed_") or _canon == "feed":
+            reason_code = "feed:" + _canon[5:]
+        else:
+            reason_code = _canon
+    else:
+        reason_code = ""
+    _inv = _finite(inv_x)
+    inv_x = _inv if _inv is not None \
+        and 0.0 <= _inv <= 100.0 else None
+    _tgt = _finite(tgt_x)
+    tgt_x = _tgt if _tgt is not None \
+        and 0.0 <= _tgt <= 100.0 else None
     if reason_code == "market_closed":
         return (MISS_UNAVOIDABLE,
                 ("the market was closed — the trade could not "
@@ -1281,13 +1346,17 @@ class MissedTracker:
                        key=_sort_key, reverse=True)
         cost_r = 0.0
         for m in items:
-            realized = getattr(m.counterfactual,
-                               "realized_r", None)
-            if (m.avoidability == MISS_AVOIDABLE
-                    and _finite(realized) is not None
-                    and abs(_finite(realized)) <= 1e4):
-                # A forged 1e308 R minted the avoidable cost.
-                cost_r += _finite(realized)
+            realized = _finite(getattr(
+                m.counterfactual, "realized_r", None))
+            if (type(m.avoidability) is str
+                    and m.avoidability == MISS_AVOIDABLE
+                    and realized is not None
+                    and abs(realized) <= 1e4):
+                # A forged 1e308 R minted the avoidable
+                # cost; _finite was read 3x, so a lying
+                # __float__ passed the bound then added
+                # 1e308 (judge7c TOCTOU).
+                cost_r += realized
         return {
             "total": len(items),
             "avoidable": sum(1 for m in items
