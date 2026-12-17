@@ -565,8 +565,12 @@ class _ReplayFeed:
         return dict(self._warm)
 
     def account_state(self) -> dict:
+        # Honest demo identity (exec8c): the broker-send demo
+        # gate refuses an account read that does not prove
+        # demo — a mode-less replay account placed nothing.
         return {"equity": 10000.0, "balance": 10000.0,
-                "free_margin": 10000.0}
+                "free_margin": 10000.0, "trade_mode": 0,
+                "login": 123456, "connected": True}
 
     def order_margin(self, *, volume, price, direction):
         # Strict replay margin (size7b): float() coercion

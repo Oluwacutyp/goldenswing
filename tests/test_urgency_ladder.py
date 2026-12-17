@@ -188,7 +188,8 @@ class _Exec:
 
     def account_state(self):
         return {"balance": 10000.0, "equity": 10000.0,
-                "margin": 0.0, "free_margin": 10000.0}
+                "margin": 0.0, "free_margin": 10000.0,
+                "trade_mode": 0}
 
     def positions(self, symbol=None):
         return []

@@ -60,7 +60,7 @@ class LiveFeed:
 
     def account_state(self):
         return {"equity": EQUITY, "balance": EQUITY,
-                "free_margin": EQUITY}
+                "free_margin": EQUITY, "trade_mode": 0}
 
     def order_margin(self, *, volume, price, direction):
         return float(volume) * 100.0 * float(price) / self.leverage

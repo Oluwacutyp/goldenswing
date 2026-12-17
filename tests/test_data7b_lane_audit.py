@@ -28,9 +28,15 @@ from goldenswing.live.data_health import (
 )
 from goldenswing.modes import data as mdata
 
-NOW = datetime.now(timezone.utc)
-FRESH_H4 = NOW - timedelta(hours=1)
-FRESH_D1 = NOW - timedelta(hours=2)
+# Pinned Wednesday daytime (battery49): wall-clock NOW made
+# FRESH_H4 = NOW-1h predate the overdue H4 boundary whenever
+# the suite ran 30-60min past a boundary (and nulled on
+# weekends) — a clock-flaky fixture, not a health verdict.
+# 15:00Z Wed: last H4 close 14:00Z (09:00 ET grid), last D1
+# close Tue 22:00Z (17:00 ET).
+NOW = datetime(2026, 12, 16, 15, 0, tzinfo=timezone.utc)
+FRESH_H4 = datetime(2026, 12, 16, 14, 0, tzinfo=timezone.utc)
+FRESH_D1 = datetime(2026, 12, 15, 22, 0, tzinfo=timezone.utc)
 ANCIENT = datetime(2020, 1, 1, tzinfo=timezone.utc)
 TOK = "ZZSECRETZZ123456"
 

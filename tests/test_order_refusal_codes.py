@@ -221,8 +221,10 @@ class FakeFeed:
                                    else "weekend")
 
     def account_state(self):
+        # Proven demo (exec8c): unknown account refuses at send.
         return {"equity": 10000.0, "balance": 10000.0,
-                "free_margin": 10000.0}
+                "free_margin": 10000.0, "trade_mode": 0,
+                "login": 123456, "connected": True}
 
     def order_margin(self, *, volume, price, direction):
         if self._margin_raises:

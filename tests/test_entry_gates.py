@@ -178,7 +178,7 @@ def test_runner_gate_refuses_duplicate_and_cooldown(tmp_path):
     class FakeFeed:
         def account_state(self):
             return {"equity": 10000.0, "balance": 10000.0,
-                    "free_margin": 10000.0}
+                    "free_margin": 10000.0, "trade_mode": 0}
 
     class FakeExecutor:
         def __init__(self):
@@ -265,19 +265,26 @@ def _session_runner(tmp_path, **cfg_kw):
     class FakeFeed:
         def account_state(self):
             return {"equity": 10000.0, "balance": 10000.0,
-                    "free_margin": 10000.0}
+                    "free_margin": 10000.0, "trade_mode": 0}
 
     class FakeExecutor:
         def __init__(self):
             self.placed: list = []
             self.closed: list = []
+            self._ticket = 9
 
         def symbol_spec(self, symbol):
             return gold_spec()
 
         def place_order(self, req):
             self.placed.append(req)
-            return SimpleNamespace(ok=True, ticket=9, price=2005.0)
+            # Distinct tickets per placement: a second order
+            # reusing ticket 9 collides with the first fill's
+            # tracking and reads as an unknown outcome.
+            ticket = self._ticket
+            self._ticket += 1
+            return SimpleNamespace(ok=True, ticket=ticket,
+                                   price=2005.0)
 
         def close_position(self, ticket, volume=None):
             self.closed.append(ticket)

@@ -346,7 +346,7 @@ _E2E_ZONE = {"bottom": 2000.0, "top": 2010.0, "kind": "support",
 class _E2EFeed:
     def account_state(self):
         return {"equity": 10000.0, "balance": 10000.0,
-                "free_margin": 10000.0}
+                "free_margin": 10000.0, "trade_mode": 0}
 
     def order_margin(self, *, volume, price, direction):
         return float(volume) * 100.0 * float(price) / 500.0

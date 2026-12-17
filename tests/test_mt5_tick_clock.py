@@ -128,6 +128,12 @@ class FakeExecutor:
     def connect(self, **kw):
         return True, "fake connected"
 
+    def account_state(self):
+        # Proven demo (Exec8c): an executor read with no
+        # trade_mode proves nothing at broker send.
+        return {"equity": 10000.0, "balance": 10000.0,
+                "free_margin": 10000.0, "trade_mode": 0}
+
     def symbol_spec(self, symbol):
         from goldenswing.execution.risk import gold_spec
         return gold_spec()
@@ -1063,7 +1069,8 @@ def test_runner_full_live_path_places_order(tmp_path):
     # _place_live_order reads the account for sizing.
     runner.feed = SimpleNamespace(
         account_state=lambda: {"equity": 10000.0, "balance": 10000.0,
-                               "free_margin": 10000.0},
+                               "free_margin": 10000.0,
+                               "trade_mode": 0},
         order_margin=lambda *, volume, price, direction:
             float(volume) * 100.0 * float(price) / 500.0)
 
@@ -1178,7 +1185,8 @@ class _StubPlaybook:
 def _order_feed(runner):
     runner.feed = SimpleNamespace(
         account_state=lambda: {"equity": 10000.0, "balance": 10000.0,
-                               "free_margin": 10000.0},
+                               "free_margin": 10000.0,
+                               "trade_mode": 0},
         order_margin=lambda *, volume, price, direction:
             float(volume) * 100.0 * float(price) / 500.0)
 

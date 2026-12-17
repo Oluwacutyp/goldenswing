@@ -118,7 +118,9 @@ def _runner(tmp_path, **cfg_kw):
         news_pause_enabled=False, **cfg_kw)
     feed = SimpleNamespace(
         account_state=lambda: {"equity": 67500.0, "balance": 67500.0,
-                               "free_margin": 67500.0},
+                               "free_margin": 67500.0,
+                               "trade_mode": 0, "login": 123456,
+                               "connected": True},
         order_margin=lambda *, volume, price, direction:
             float(volume) * 100.0 * float(price) / 500.0)
     r = MT5Runner(cfg, feed=feed, executor=StrictBroker())

@@ -128,7 +128,8 @@ def _runner(tmp_path, *, equity=1100.0):
         news_pause_enabled=False, hot_scalp_live_enabled=True)
     feed = SimpleNamespace(
         account_state=lambda: {"equity": equity, "balance": equity,
-                               "free_margin": equity},
+                               "free_margin": equity,
+                               "trade_mode": 0},
         order_margin=lambda *, volume, price, direction:
             float(volume) * 100.0 * float(price) / 500.0)
     runner = MT5Runner(cfg, feed=feed, executor=_MarketExec())

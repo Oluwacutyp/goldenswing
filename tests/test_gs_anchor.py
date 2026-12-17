@@ -276,6 +276,11 @@ def test_snapshot_carries_anchor_independent_from_the_registry(
         def candidates(self, ctx):
             return []
 
+        def check_live_signal(self, signal, ctx, context=None):
+            # Declared gate (round8: the inherited base pass
+            # registers nothing) — a probe never trades.
+            return False, "anchor probe: no live gate facts"
+
     spec = reg.PlaybookSpec(
         name="sweep_test", playbook_class=_Dummy, native_tf="M5",
         route="native", anchor_independent=True)

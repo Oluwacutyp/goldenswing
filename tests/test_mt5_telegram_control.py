@@ -59,7 +59,7 @@ class FakeExecutor:
                 if symbol is None or p.symbol == symbol]
 
     def account_state(self):
-        return {"equity": 10000.0}
+        return {"equity": 10000.0, "trade_mode": 0}
 
     def place_order(self, request):
         self._ticket += 1
@@ -118,7 +118,8 @@ def _runner(tmp_path, *, executor=None, **cfg_kw):
     runner = MT5Runner(cfg, executor=executor or FakeExecutor())
     runner.feed = SimpleNamespace(
         account_state=lambda: {"equity": 10000.0, "balance": 10000.0,
-                               "free_margin": 10000.0},
+                               "free_margin": 10000.0,
+                               "trade_mode": 0},
         order_margin=lambda *, volume, price, direction:
             float(volume) * 100.0 * float(price) / 500.0,
         poll_status=lambda: {"ok": True})

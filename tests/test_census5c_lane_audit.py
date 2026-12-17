@@ -22,7 +22,11 @@ def _pb(name="probe_pb", **attrs):
     base = {"name": name, "live": True,
             "description": "probe playbook",
             "context_description": "probe context",
-            "candidates": lambda self, ctx: []}
+            "candidates": lambda self, ctx: [],
+            # Declared gate (round8: the inherited base pass
+            # registers nothing) — a probe never trades.
+            "check_live_signal": lambda self, signal, ctx,
+            context=None: (False, "probe: no live gate facts")}
     base.update(attrs)
     return type("ProbePB", (Playbook,), base)
 

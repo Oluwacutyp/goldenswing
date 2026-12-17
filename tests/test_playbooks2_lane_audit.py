@@ -238,9 +238,13 @@ def test_evaluate_found_wrong_direction_is_absent(direction):
 def test_evaluate_all_never_aborts_roster():
     # Distinct names: two instances of one named playbook are
     # one vote (play6a dedupe), so the trailing probe carries
-    # its own name to prove the roster reaches it.
-    tail = _Probe(dict(GOOD))
-    tail.name = "probe_tail"
+    # its own name to prove the roster reaches it.  The name
+    # is declared on the class: an instance shadowing its
+    # class identity is invalid (round8), not a second vote.
+    class _ProbeTail(_Probe):
+        name = "probe_tail"
+
+    tail = _ProbeTail(dict(GOOD))
     verdicts = evaluate_all_playbooks(
         [_Probe(dict(GOOD)), "junk", None, tail],
         DF, {"direction": 1})

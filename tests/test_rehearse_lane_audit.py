@@ -217,7 +217,8 @@ def test_refusal_names_exact_guard_with_numbers(tmp_path):
     class BrokeFeed(FakeFeed):
         def account_state(self):
             return {"equity": 100.0, "balance": 100.0,
-                    "free_margin": 1.0}
+                    "free_margin": 1.0, "trade_mode": 0,
+                    "login": 123456, "connected": True}
 
         def order_margin(self, *, volume, price, direction):
             return 50.0

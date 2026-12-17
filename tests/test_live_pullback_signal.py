@@ -195,7 +195,7 @@ class FakeFeed:
 
     def account_state(self):
         return {"balance": 10000.0, "equity": 10000.0,
-                "free_margin": 10000.0}
+                "free_margin": 10000.0, "trade_mode": 0}
 
     def order_margin(self, *, volume, price, direction):
         return 2.0

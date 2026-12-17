@@ -229,13 +229,17 @@ def test_except_pass_census_is_the_benign_set_only():
     # journal itself is down.  Handler-by-handler vs fd96e7c:
     # this is the sole new except-pass site, reason-carrying
     # (asserted below).
+    # 51 on b60b86d (battery49): +1 numeric-ts ISO conversion
+    # guard in the thesis-event journal writer — an unparseable
+    # epoch falls through and the journal restamps it; evidence
+    # annotation only, reason-carrying (asserted below).
     # 50 on 63fcd08 (battery46): +2 _adopt_note/_adopt_alert
     # last-resort guards (order7b) — _swallow_note already
     # surfaced the journal/alert failure (log stands); the
     # pass drops only a failure OF the surfacing itself so
     # protection still runs.  All 50 re-read: observation/
     # render/evidence/best-effort only, reasoned below.
-    assert len(sites) == 50
+    assert len(sites) == 51
     for node in sites:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (

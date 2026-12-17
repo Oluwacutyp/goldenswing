@@ -147,7 +147,7 @@ def test_news_pause_blocks_base_order_not_layer(tmp_path):
     class FakeFeed:
         def account_state(self):
             return {"equity": 10000.0, "balance": 10000.0,
-                    "free_margin": 10000.0}
+                    "free_margin": 10000.0, "trade_mode": 0}
 
     class FakeExecutor:
         def symbol_spec(self, symbol):

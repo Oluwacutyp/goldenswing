@@ -334,7 +334,12 @@ def test_except_return_census():
     # via _swallow_note, alert when untracked, returns taken
     # so no second pending is placed).  Reason/surface
     # assertions below verify every handler.
-    assert len(ending) == 230
+    # 231 on b60b86d (battery49, census red on pristine): +1
+    # net ending handler since e06eb77 = single 98 -> 99;
+    # multi (112), bare-raise (8), raise-ending (20) and
+    # break (0) unchanged.  Reason/surface assertions below
+    # verify every handler.
+    assert len(ending) == 231
     assert not [n for n in ending
                 if isinstance(n.body[-1], ast.Break)]
     bare_raise = [n for n in ending if len(n.body) == 1
@@ -392,7 +397,10 @@ def test_except_return_census():
     # (asserted below).
     # 98 on e06eb77 (battery47): +1 net single, enumerated
     # above, reasoned in place (asserted below).
-    assert len(single) == 98
+    # 99 on b60b86d (battery49): +1 net single, enumerated
+    # in the census note above, reasoned in place (asserted
+    # below).
+    assert len(single) == 99
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (

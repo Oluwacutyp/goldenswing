@@ -146,7 +146,7 @@ def test_unstamped_close_records_no_claimable_identity():
 class _FakeFeed:
     def account_state(self):
         return {"equity": 10000.0, "balance": 10000.0,
-                "free_margin": 10000.0}
+                "free_margin": 10000.0, "trade_mode": 0}
 
 
 class _FakeExecutor:

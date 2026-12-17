@@ -260,7 +260,9 @@ def test_m5_margin_refusal_is_solvency(tmp_path):
         MT5Runner, MT5RunnerConfig)
     broke_feed = SimpleNamespace(
         account_state=lambda: {"equity": 12.0, "balance": 12.0,
-                               "free_margin": 0.01},
+                               "free_margin": 0.01,
+                               "trade_mode": 0, "login": 123456,
+                               "connected": True},
         order_margin=lambda *, volume, price, direction:
             float(volume) * 100.0 * float(price) / 500.0)
     cfg = MT5RunnerConfig(

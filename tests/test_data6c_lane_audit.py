@@ -147,7 +147,13 @@ def test_export_fx_subpoint_prices_refuse(tmp_path):
     assert not list((tmp_path / "out").glob("*.zip"))
 
 
-def test_export_fx_lying_frame_writes_validated_snapshot(tmp_path):
+def test_export_fx_lying_frame_refuses_no_zip(tmp_path):
+    # A DataFrame subclass can lie per read (getitem/index/
+    # reset_index), so _closed_only now serves it as empty
+    # (feed6r parity) and the export refuses with no bars —
+    # the lying "=cmd" frame never reaches a CSV or a zip.
+    # Plain-frame snapshot validation is pinned by the
+    # offgrid/subpoint/corrupt export tests around this one.
     class Lying(pd.DataFrame):
         _metadata = ()  # type: ignore[assignment]
 
@@ -168,19 +174,11 @@ def test_export_fx_lying_frame_writes_validated_snapshot(tmp_path):
             df = _bars(tf, s, e)
             return Lying(df.to_dict("list"), index=df.index)
 
-    zip_path, manifest = build_export_fx(
-        Feed(), tmp_path / "out", months=1,
-        symbols=("EURUSD",), now=NOW)
-    with zipfile.ZipFile(zip_path) as zf:
-        csv_name = next(n for n in zf.namelist()
-                        if n.endswith(".csv"))
-        text = zf.read(csv_name).decode()
-        inner = json.loads(zf.read("manifest.json"))
-    assert "=cmd" not in text and "1e+308" not in text
-    detail = manifest["symbols"]["EURUSD"]["bars"]["M5"]
-    assert detail["count"] == len(text.splitlines()) - 1
-    assert detail["file"] in zip_path.name or detail["file"]
-    assert inner["zip_name"] == zip_path.name
+    with pytest.raises(ExportAllError, match="no bars"):
+        build_export_fx(
+            Feed(), tmp_path / "out", months=1,
+            symbols=("EURUSD",), now=NOW)
+    assert not list((tmp_path / "out").glob("*.zip"))
 
 
 def test_export_tick_row_cap_refuses_before_normalize(

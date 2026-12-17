@@ -675,7 +675,8 @@ def _small_account_runner(tmp_path, feed_kw=None, **cfg_kw):
         MT5Runner, MT5RunnerConfig)
     feed = SimpleNamespace(
         account_state=lambda: {"equity": 12.0, "balance": 12.0,
-                               "free_margin": 12.0},
+                               "free_margin": 12.0,
+                               "trade_mode": 0},
         order_margin=lambda *, volume, price, direction: 2.7)
     cfg = MT5RunnerConfig(
         journal_path=tmp_path / "j.jsonl",
@@ -837,7 +838,8 @@ def _equity_runner(tmp_path, monkeypatch, equity, stop=100.34):
                         lambda: _SizedQM(stop))
     feed = SimpleNamespace(
         account_state=lambda: {"equity": equity, "balance": equity,
-                               "free_margin": equity},
+                               "free_margin": equity,
+                               "trade_mode": 0},
         order_margin=lambda *, volume, price, direction: 1.0)
     cfg = MT5RunnerConfig(
         journal_path=tmp_path / "j.jsonl",

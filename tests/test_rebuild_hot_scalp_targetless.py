@@ -137,7 +137,8 @@ def test_targetless_judgment_reports_no_payoff_instead_of_inventing_one():
 def _wire_feed(runner):
     runner.feed = SimpleNamespace(
         account_state=lambda: {"equity": 10000.0, "balance": 10000.0,
-                               "free_margin": 10000.0},
+                               "free_margin": 10000.0,
+                               "trade_mode": 0},
         order_margin=lambda *, volume, price, direction:
             float(volume) * 100.0 * float(price) / 500.0)
 

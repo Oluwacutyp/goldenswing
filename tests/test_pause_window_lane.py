@@ -41,6 +41,15 @@ def _runner(executor):
     runner.guards = SimpleNamespace(
         halted=False, kill_switch_active=lambda: False)
     runner.executor = executor
+    # Proven demo account read (exec8c): with no account read
+    # at all the send seam refuses before the executor, so
+    # the in-flight send this lane pauses around never starts.
+    runner.feed = SimpleNamespace(
+        account_state=lambda: {"equity": 10000.0,
+                               "balance": 10000.0,
+                               "free_margin": 10000.0,
+                               "trade_mode": 0, "login": 123456,
+                               "connected": True})
     runner.journal = _Journal()
     runner._health = SimpleNamespace(
         note_order=lambda dt: None)

@@ -720,7 +720,12 @@ def _tick_from_wire(data, symbol=None):
     tick = {k: plain[k] for k in
             ("bid", "ask", "time", "tick_volume",
              "real_volume", "symbol") if k in plain}
-    tick.update(bid=bid, ask=ask)
+    # Derived, never trusted from the wire: the direct feed
+    # carries mid/spread and the runner refuses a tick with
+    # no sound mid — dropping them here left the isolated
+    # engine LIVE with every tick unsound (0 ticks counted).
+    tick.update(bid=bid, ask=ask,
+                mid=bid + (ask - bid) / 2.0, spread=ask - bid)
     for vol_key in ("tick_volume", "real_volume"):
         if vol_key in tick:
             vol = _num(tick[vol_key])

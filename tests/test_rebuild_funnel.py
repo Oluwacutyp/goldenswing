@@ -119,7 +119,9 @@ def _zone_d(**over):
 def _wire_feed(runner):
     runner.feed = SimpleNamespace(
         account_state=lambda: {"equity": 10000.0, "balance": 10000.0,
-                               "free_margin": 10000.0},
+                               "free_margin": 10000.0,
+                               "trade_mode": 0, "login": 123456,
+                               "connected": True},
         order_margin=lambda *, volume, price, direction:
             float(volume) * 100.0 * float(price) / 500.0)
 

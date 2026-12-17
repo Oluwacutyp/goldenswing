@@ -247,8 +247,10 @@ def test_executor_pending_orders_and_cancel():
 # ---------------------------------------------------------------- runner
 class FakeFeed:
     def account_state(self):
+        # Proven demo (exec8c): unknown account refuses at send.
         return {"equity": 10000.0, "balance": 10000.0,
-                "free_margin": 10000.0}
+                "free_margin": 10000.0, "trade_mode": 0,
+                "login": 123456, "connected": True}
 
     def order_margin(self, *, volume, price, direction):
         # Healthy account: margin is small vs free margin.
@@ -542,7 +544,8 @@ def _bar_feed(m15_bar):
     class BarFeed:
         def account_state(self):
             return {"equity": 10000.0, "balance": 10000.0,
-                    "free_margin": 10000.0}
+                    "free_margin": 10000.0, "trade_mode": 0,
+                    "login": 123456, "connected": True}
 
         def order_margin(self, *, volume, price, direction):
             return float(volume) * 100.0 * float(price) / 500.0

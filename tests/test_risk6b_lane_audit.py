@@ -235,14 +235,17 @@ def test_b2_raising_demo_read_refuses(tmp_path):
     assert res2.ok is False and ex.orders == []
 
 
-def test_b2_absent_mode_report_still_sends(tmp_path):
-    # Acceptance/paper shape: no source reports a mode at all —
-    # honest behaviour unchanged (startup gate proved the account).
+def test_b2_absent_mode_report_refuses_unknown_account(tmp_path):
+    # Exec8c supersedes the old acceptance/paper shape: a
+    # mode-less account read is UNKNOWN, not "no report" —
+    # startup authority does not carry to broker send.  Unknown
+    # account refuses; only a proven demo read sends.
     r = _runner(tmp_path)
     r.feed = NS(account_state=lambda: {"equity": 10000.0,
                                        "balance": 10000.0})
     res = r._place_order_gated(r.executor, _req())
-    assert res.ok is True and len(r.executor.orders) == 1
+    assert res.ok is False and r.executor.orders == []
+    assert res.reason_code == "path.demo_gate"
 
 
 # -------------------------------------- B3 lying account dict reads

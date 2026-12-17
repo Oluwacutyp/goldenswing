@@ -9,7 +9,6 @@ every 15 minutes.  Parity: same formulas, same setups; the
 cache key is exact frame content (tick_volume included)."""
 import numpy as np
 import pandas as pd
-import pytest
 
 from goldenswing.playbooks import hierarchy as H
 
@@ -66,9 +65,12 @@ def test_indicator_lazy_junk_volume_and_unknown_shape():
     # shape-irrelevant junk column no longer kills the earner
     assert H.indicator_setups(fj, "keltner_break") == base
     assert H.indicator_setups(fj, "no_such_shape") == []
-    # volume-reading shapes still fail closed on junk volume
-    with pytest.raises((TypeError, ValueError)):
-        H.indicator_setups(fj, "vwap_reclaim")
+    # Volume-reading shapes fail closed on junk volume:
+    # round8 made junk volume absent (no setups, no crash,
+    # never fabricated unit volume) instead of raising out
+    # of the collector.
+    for shape in ("vwap_reclaim", "poc_reclaim", "obv_ema"):
+        assert H.indicator_setups(fj, shape) == [], shape
 
 
 def test_indicator_cache_hit_mutation_and_revision(monkeypatch):
