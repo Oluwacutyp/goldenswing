@@ -95,6 +95,18 @@ def _wilder_from_tr(tr: np.ndarray, n: int = ATR_N) -> np.ndarray:
     # recursion, the last honest ATR carries.  Seeding waits for
     # the first ``n`` finite true ranges.
     finite = np.isfinite(tr)
+    if finite.all():
+        # perf17b clean-frame path: identical seed/recursion
+        # values, no finite-mask indexing copies.  A corrupt
+        # bar takes the original path below unchanged.
+        seed_idx = n - 1
+        seed = float(tr[:n].mean())
+        x = tr[seed_idx:].astype(float, copy=True)
+        x[0] = seed
+        out[seed_idx:] = pd.Series(x).ewm(
+            alpha=1.0 / n, adjust=False,
+            ignore_na=True).mean().to_numpy()
+        return out
     if finite.sum() < n:
         return out
     seed_idx = int(np.flatnonzero(finite)[n - 1])

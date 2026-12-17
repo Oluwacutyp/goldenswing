@@ -36,9 +36,10 @@ def _update(h, label: str, data) -> None:
     # hashlib reads the buffer in place, so the digest is
     # byte-identical to the old .tobytes() construction while
     # skipping a full copy of every column per hash.
-    h.update(label.encode("utf-8"))
     size = data.nbytes if isinstance(data, memoryview) else len(data)
-    h.update(size.to_bytes(8, "little"))
+    # perf17b: one header update instead of two; the byte
+    # stream (and therefore the digest) is unchanged.
+    h.update(label.encode("utf-8") + size.to_bytes(8, "little"))
     h.update(data)
 
 
@@ -51,12 +52,34 @@ def _buf(arr):
 
 def _series_bytes(series: pd.Series):
     dtype = series.dtype
+    # perf17b exact-plain fast paths (digest byte-identical,
+    # pinned against the reference construction): plain numpy
+    # numeric/bool/complex columns hash their raw buffer, an
+    # ns clock hashes its asi8 directly — no DatetimeIndex
+    # rebuild per column per close.  Anything else (extension
+    # dtypes, non-ns resolutions, object/text) falls through
+    # to the original construction below.
+    if isinstance(dtype, np.dtype):
+        if dtype.kind in "fiubc":
+            return _buf(series.to_numpy())
+        if dtype == np.dtype("datetime64[ns]"):
+            return _buf(series.to_numpy().view(np.int64))
+    elif isinstance(dtype, pd.DatetimeTZDtype) \
+            and getattr(dtype, "unit", None) == "ns":
+        return _buf(series.array.asi8)
     if isinstance(dtype, pd.DatetimeTZDtype) or \
             pd.api.types.is_datetime64_any_dtype(dtype):
         return _buf(pd.DatetimeIndex(series).as_unit("ns").asi8)
-    if pd.api.types.is_numeric_dtype(dtype) or \
-            pd.api.types.is_bool_dtype(dtype):
+    if isinstance(dtype, np.dtype) and (
+            pd.api.types.is_numeric_dtype(dtype)
+            or pd.api.types.is_bool_dtype(dtype)):
         return _buf(series.to_numpy())
+    # Extension dtypes (Int64/Float64/boolean) land here:
+    # their to_numpy() is an object array, and hashing its
+    # buffer hashed pointers — a different digest every
+    # call.  hash_pandas_object is the deterministic
+    # content hash (cache keys for such frames were never
+    # stable enough to persist).
     return _buf(pd.util.hash_pandas_object(
         series, index=False).to_numpy())
 
@@ -73,6 +96,9 @@ _RANGE_HASH_MAX_LEN = 100_000
 
 def _index_bytes(index):
     if isinstance(index, pd.DatetimeIndex):
+        if getattr(index.dtype, "unit", None) == "ns" \
+                or index.dtype == np.dtype("datetime64[ns]"):
+            return _buf(index.asi8)
         return _buf(index.as_unit("ns").asi8)
     if type(index) is pd.RangeIndex \
             and len(index) <= _RANGE_HASH_MAX_LEN:
@@ -108,11 +134,20 @@ def frame_content_key(frame, columns=None) -> str | None:
         _update(h, "index-dtype", str(index.dtype).encode("utf-8"))
         _update(h, "index", _index_bytes(index))
         seen = set()
+        # perf17b: iloc[:, pos] per column was a dominant
+        # cost; with unique columns df[col] is the same
+        # series.  Duplicate columns keep the positional read
+        # (df[col] would be a frame, not a series).
+        try:
+            unique_cols = bool(frame.columns.is_unique)
+        except Exception:  # noqa: BLE001 - positional fallback
+            unique_cols = False
         for pos, col in enumerate(frame.columns):
             if wanted is not None and col not in wanted:
                 continue
             seen.add(col)
-            series = frame.iloc[:, pos]
+            series = frame[col] if unique_cols \
+                else frame.iloc[:, pos]
             _update(h, f"col:{col!r}", str(series.dtype).encode("utf-8"))
             _update(h, f"val:{col!r}", _series_bytes(series))
         if wanted is not None and not wanted <= seen:

@@ -47,7 +47,6 @@ for _stream in (_sys.stdout, _sys.stderr):
 
 import argparse
 import contextlib
-import inspect
 import json
 import math
 import os
@@ -57,7 +56,6 @@ import subprocess
 import sys
 import time
 import unicodedata
-import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -3774,6 +3772,12 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
     --supervisor-token flags in the argv (an old autostart line)
     are stripped before the child spawns, so they never reach
     the engine child's argparse."""
+    # perf17: inspect/uuid are supervisor-only; importing them
+    # here keeps the engine child (and plain entry import) from
+    # paying inspect's dis/ast/tokenize chain at cold start.
+    import inspect
+    import uuid
+
     # The supervisor names its own code first — including the
     # resolved script path, so a second copy of the checkout is
     # named, not just its HEAD (2026-12-07 round 3: the box ran

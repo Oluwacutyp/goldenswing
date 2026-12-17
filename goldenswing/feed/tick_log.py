@@ -40,6 +40,7 @@ metals) — callers must check, never assume.
 from __future__ import annotations
 
 import csv
+import functools
 import io
 import logging
 import math
@@ -113,9 +114,19 @@ def _clean_symbol(value) -> str:
     strip() claimed "XAUUSD" for an underlying "=cmd|evil" /
     "EURUSD" label and the foreign/injected series was stamped
     as the logger's own."""
+    if type(value) is str:
+        return _clean_symbol_str(value)
     if not isinstance(value, str):
         return ""
     label = str.__str__(value).strip()
+    return label if _SYMBOL_RE.match(label) else ""
+
+
+@functools.lru_cache(maxsize=64)
+def _clean_symbol_str(value: str) -> str:
+    # Cached (perf17c): the logger revalidates its own label
+    # on every tick; the clean is pure for an exact str.
+    label = value.strip()
     return label if _SYMBOL_RE.match(label) else ""
 
 
@@ -143,6 +154,8 @@ _STORED_VOLUME_RE = re.compile(r"^[0-9]+$")
 def _plain_str(value) -> str:
     """Underlying string value; a lying str subclass's
     reflected comparisons/format never decide a span/label."""
+    if type(value) is str:
+        return value
     return str.__str__(value) if isinstance(value, str) \
         else str(value)
 
@@ -165,8 +178,19 @@ def _dir_under_symlink(directory) -> bool:
         path = Path(directory)
         absolute = path if path.is_absolute() \
             else Path.cwd() / path
-        return any(p.is_symlink()
-                   for p in (absolute, *absolute.parents))
+        # perf17c: walk ancestor spellings as strings with
+        # os.path.islink instead of materializing a Path per
+        # parent per tick (twice per tick).  The checked set
+        # is the same ancestors Path.parents names; dirname
+        # stops at the root/drive/UNC share.
+        current = str(absolute)
+        while True:
+            if os.path.islink(current):
+                return True
+            parent = os.path.dirname(current)
+            if not parent or parent == current:
+                return False
+            current = parent
     except (OSError, ValueError):
         return True
 
@@ -841,12 +865,11 @@ class TickLogger:
                 # is not a timestamp (feed6r-c).
                 self.dropped_corrupt += 1
                 return False
-            if key0 > datetime.now(timezone.utc) \
-                    + timedelta(seconds=60):
+            now = datetime.now(timezone.utc)
+            if key0 > now + timedelta(seconds=60):
                 self.dropped_future += 1
                 return False
-            if key0 < datetime.now(timezone.utc) - timedelta(
-                    days=MAX_TICK_AGE_DAYS):
+            if key0 < now - timedelta(days=MAX_TICK_AGE_DAYS):
                 # Ancient print minting an ancient day file
                 # (feed4a audit): the live warehouse never
                 # backfills years-old prints.
@@ -964,7 +987,12 @@ class TickLogger:
                 return int(v)
             tvol = _vol("tick_volume", "volume")
             rvol = _vol("real_volume", "volume_real")
-            key = _tick_ts_key(ts, ts_txt)
+            # perf17c: key0 IS this tick's instant — it was
+            # parsed from ts (datetime) or from the string ts
+            # whose isoformat is ts_txt, so re-parsing ts_txt
+            # could only reproduce it (or, for a lying datetime
+            # subclass, disagree with the row being stored).
+            key = key0
             exact = (key, bid, ask, tvol, rvol)
             if key is not None and tail["key"] is not None:
                 if key < tail["key"]:
@@ -1022,18 +1050,28 @@ class TickLogger:
                     tail["jump_anchor"] = None
                     tail["jump_count"] = 0
                     tail["jump_seen"] = set()
-            values = {
-                "symbol": symbol,
-                "time": ts_txt,
-                "bid": f"{bid:.5f}",
-                "ask": f"{ask:.5f}",
-                "tick_volume": tvol,
-                "real_volume": rvol,
-                "spread": f"{spread:.5f}",
-            }
+            # perf17c: the standard layout (every fresh day
+            # file) writes the row directly; a legacy layout
+            # still maps through the values dict by column.
+            cols = tail["cols"]
+            if cols == TICK_CSV_COLUMNS or \
+                    cols == list(TICK_CSV_COLUMNS):
+                row = [symbol, ts_txt, f"{bid:.5f}",
+                       f"{ask:.5f}", tvol, rvol,
+                       f"{spread:.5f}"]
+            else:
+                values = {
+                    "symbol": symbol,
+                    "time": ts_txt,
+                    "bid": f"{bid:.5f}",
+                    "ask": f"{ask:.5f}",
+                    "tick_volume": tvol,
+                    "real_volume": rvol,
+                    "spread": f"{spread:.5f}",
+                }
+                row = [values.get(col, "") for col in cols]
             try:
-                self._writer.writerow(
-                    [values.get(col, "") for col in tail["cols"]])
+                self._writer.writerow(row)
                 self._fh.flush()
             except Exception:
                 # A dead handle (disk full / closed under us)

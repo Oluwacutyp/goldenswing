@@ -134,6 +134,10 @@ def _exact_dir(value) -> int:
     # subclass stored negative whose __float__ answers
     # 4000 minted a price (census7a).  Decimal/Fraction
     # dress is not a declared side/price either.
+    if type(value) is int:
+        return value if value in (1, -1) else 0
+    if type(value) is float:
+        return int(value) if value in (1.0, -1.0) else 0
     if type(value) not in _EXACT_NUMBERS:
         return 0
     out = float(value)
@@ -141,6 +145,11 @@ def _exact_dir(value) -> int:
 
 
 def _finite_pos(value) -> float | None:
+    if type(value) is float:
+        return value if math.isfinite(value) and value > 0 \
+            else None
+    if type(value) is int:
+        return float(value) if value > 0 else None
     if type(value) not in _EXACT_NUMBERS:
         return None
     out = float(value)
@@ -194,7 +203,7 @@ def _norm(df):
     return out
 
 
-def _spacing_ok(tf: str, df) -> bool:
+def _spacing_ok(tf: str, df, end_ns=None) -> bool:
     """The frame's bar spacing must actually BE ``tf``: a D1
     frame threaded as H4 is read as closed 20h before it closes
     (lookahead), an M5 frame as H4 makes EMA200 a 1000-minute
@@ -204,17 +213,40 @@ def _spacing_ok(tf: str, df) -> bool:
     if type(tf) is not str or tf not in TF_MIN \
             or df is None or len(df) < 3:
         return False
-    times = pd.DatetimeIndex(df["time"])
-    diffs = np.diff(times.asi8) / 60e9  # minutes
+    # perf17b: a prepped frame's end_ns diffs are its time
+    # diffs (the TF offset cancels); median computed once.
+    if end_ns is not None and len(end_ns) == len(df):
+        diffs = np.diff(end_ns) / 60e9  # minutes
+    else:
+        times = pd.DatetimeIndex(df["time"])
+        diffs = np.diff(times.asi8) / 60e9  # minutes
     want = float(TF_MIN[tf])
-    return bool(np.median(diffs) >= 0.98 * want
-                and np.median(diffs) <= 1.02 * want
+    med = np.median(diffs)
+    return bool(med >= 0.98 * want and med <= 1.02 * want
                 and diffs.min() >= 0.5 * want)
 
 
 #: A bias bar older than its TF + a long weekend/holiday is a
 #: dead feed, not a bias: refuse rather than trade on it.
 _STALE_EXTRA = np.timedelta64(96, "h")
+
+
+def _stamp_ns(t):
+    """(ns instant, aware) for an exact Timestamp/datetime64,
+    else None — the caller keeps the original object-clock
+    path for anything else.  Aware stamps read as UTC ns,
+    naive as wall ns; mixing the two is never converted here,
+    callers compare awareness first (mixed clocks refuse
+    upstream, exactly as the object comparisons raised)."""
+    if type(t) is pd.Timestamp:
+        return t.value, t.tzinfo is not None
+    if type(t) is np.datetime64:
+        try:
+            return int(np.datetime64(t, "ns").astype(np.int64)), \
+                False
+        except (ValueError, OverflowError):
+            return None
+    return None
 
 
 class _F:
@@ -226,6 +258,38 @@ class _F:
         self.end = (df["time"]
                     + pd.Timedelta(minutes=TF_MIN[tf])).to_numpy(
                         copy=True)
+        # perf17b: bar ends also as int64 ns.  A tz-aware
+        # frame's ``end`` is an object array of Timestamps, so
+        # every per-setup searchsorted/fresh check paid object
+        # comparisons (the _bias_ok residual); the int64 clock
+        # orders identically.  Only an aware datetime clock
+        # earns it — object/text/NaT clocks keep end_ns None
+        # and every reader falls back to ``end``.  Naive
+        # frames keep the old path whole: their datetime64
+        # ``end`` searchsorted against a Timestamp raises
+        # (fail-closed upstream), and quietly making naive
+        # scans produce candidates would be a behaviour
+        # change, not a perf fix.
+        self.end_ns = None
+        self.end_aware = None
+        self._key = None
+        try:
+            dtype = df["time"].dtype
+            if pd.api.types.is_datetime64_any_dtype(dtype):
+                if getattr(dtype, "unit", None) == "ns" or \
+                        dtype == np.dtype("datetime64[ns]"):
+                    asi8 = df["time"].array.asi8
+                else:
+                    asi8 = pd.DatetimeIndex(
+                        df["time"]).as_unit("ns").asi8
+                if getattr(dtype, "tz", None) is not None \
+                        and not (asi8
+                                 == np.iinfo(np.int64).min).any():
+                    self.end_ns = asi8 + TF_MIN[tf] * 60_000_000_000
+                    self.end_aware = True
+        except Exception:  # noqa: BLE001 - object clock stays
+            self.end_ns = None
+            self.end_aware = None
         # Copies, never views: the prep is cached and shared
         # across earners, so a later in-place edit of the source
         # frame must not rewrite cached bars under a stale
@@ -238,6 +302,11 @@ class _F:
         self.ha = heikin_ashi(df)
 
     def closed_idx(self, t):
+        stamp = _stamp_ns(t)
+        if stamp is not None and self.end_ns is not None \
+                and stamp[1] == self.end_aware:
+            return int(np.searchsorted(
+                self.end_ns, stamp[0], side="right")) - 1
         return int(np.searchsorted(self.end, t, side="right")) - 1
 
 
@@ -290,16 +359,30 @@ def _cached(key, build):
 
 
 def _prep_frame(tf, df):
-    return _cached(("F", _frame_key(tf, df)), lambda: _F(tf, df))
+    fk = _frame_key(tf, df)
+    f = _cached(("F", fk), lambda: _F(tf, df))
+    if fk is not None:
+        # perf17b: the content key rides the prep, so the
+        # BOS/ATR caches below key off it instead of
+        # re-hashing the whole frame per earner per close.
+        f._key = fk
+    return f
 
 
-def _prep_bos(f: _F):
-    return _cached(("bos", _frame_key(f.tf, f.df)),
-                   lambda: bos_events(f.df))
+def _prep_bos(f: _F, fk=None):
+    # fk is only passed by candidates() for a frame it has
+    # just prepped in the same call (no mutation window);
+    # a bare call re-hashes, so a df mutated after prep
+    # still keys as its mutated content (cache-identity).
+    if fk is None:
+        fk = _frame_key(f.tf, f.df)
+    return _cached(("bos", fk), lambda: bos_events(f.df))
 
 
-def _prep_bos_levels(f: _F):
-    return _cached(("bos_levels", _frame_key(f.tf, f.df)),
+def _prep_bos_levels(f: _F, fk=None):
+    if fk is None:
+        fk = _frame_key(f.tf, f.df)
+    return _cached(("bos_levels", fk),
                    lambda: bos_events_levels(f.df))
 
 
@@ -319,12 +402,18 @@ def _frame_sound(f, want_tf=None) -> bool:
                for a in (o, h, lo, c)) \
             or not len(o) == len(h) == len(lo) == len(c):
         return False
-    return bool(len(c) and np.isfinite(o).all()
-                and np.isfinite(h).all() and np.isfinite(lo).all()
-                and np.isfinite(c).all() and (c > 0).all()
-                and (h >= lo).all()
-                and (o >= lo).all() and (o <= h).all()
-                and (c >= lo).all() and (c <= h).all())
+    if not len(c):
+        return False
+    # perf17b: combined min/max carry the finite verdicts
+    # (NaN makes the min NaN, +inf the max); the possible-bar
+    # comparisons are identical, reduced once.
+    lowest = np.minimum(np.minimum(o, h), np.minimum(lo, c))
+    highest = np.maximum(np.maximum(o, h), np.maximum(lo, c))
+    return bool(np.isfinite(lowest.min())
+                and np.isfinite(highest.max())
+                and c.min() > 0
+                and ((h >= lo) & (o >= lo) & (o <= h)
+                     & (c >= lo) & (c <= h)).all())
 
 
 def _sound_setups(rows):
@@ -962,7 +1051,11 @@ def _candle_setups_uncached(f: _F, pattern: str,
                 for name, d in patterns_at(
                     o, h, lo, c, float(atr[i]), i)]
 
-    _fk = _frame_key(f.tf, f.df)
+    # perf17b: the taxonomy scan reads only the _F snapshot
+    # arrays, so the prep content key identifies it exactly;
+    # re-hashing f.df per scan bought nothing.  A hand-built
+    # _F (no prep key) hashes as before.
+    _fk = getattr(f, "_key", None) or _frame_key(f.tf, f.df)
     hits = _cached(("candle", _fk, bool(ha_candles))
                    if _fk is not None else None, _scan)
     out = []
@@ -1152,22 +1245,47 @@ class _HierarchyBase(Playbook):
         False) and an ancient bar from a dead feed voted
         forever; both refuse now (play5b audit)."""
         d = _exact_dir(d)
-        if d == 0 or t is None or pd.isna(t):
+        if d == 0 or t is None:
+            return False
+        if type(t) is pd.Timestamp:
+            if t.value == np.iinfo(np.int64).min:
+                return False  # NaT
+        elif pd.isna(t):
             return False
         if self.bias_kind not in ("ema", "ha", "ema_counter",
                                   "h4_ema"):
             return False
 
+        stamp = _stamp_ns(t)
+
+        def _closed(f):
+            end_ns = getattr(f, "end_ns", None)
+            if stamp is not None and end_ns is not None \
+                    and stamp[1] == f.end_aware:
+                return int(np.searchsorted(
+                    end_ns, stamp[0], side="right")) - 1
+            return f.closed_idx(t)
+
         def fresh(tf, f, i):
-            return i >= 200 and \
-                np.timedelta64(0, "ns") <= (t - f.end[i]) \
+            if i < 200:
+                return False
+            # perf17b: int64 clock when both sides carry one
+            # (identical ordering/freshness); object-clock
+            # fallback for anything else, mixed awareness
+            # included — it raises/refuses as before.
+            end_ns = getattr(f, "end_ns", None)
+            if stamp is not None and end_ns is not None \
+                    and stamp[1] == f.end_aware:
+                return 0 <= stamp[0] - int(end_ns[i]) <= \
+                    TF_MIN[tf] * 60_000_000_000 + 96 * 3_600_000_000_000
+            return np.timedelta64(0, "ns") <= (t - f.end[i]) \
                 <= np.timedelta64(TF_MIN[tf], "m") + _STALE_EXTRA
 
         if self.bias_kind == "ha":
             f = fr.get("H4")
             if f is None:
                 return False
-            i = f.closed_idx(t)
+            i = _closed(f)
             if not fresh("H4", f, i):
                 return False
             ha_o, _h, _l, ha_c = f.ha
@@ -1185,7 +1303,7 @@ class _HierarchyBase(Playbook):
             f = fr.get(tf)
             if f is None:
                 return False
-            i = f.closed_idx(t)
+            i = _closed(f)
             if not fresh(tf, f, i) \
                     or not np.isfinite(f.c[i]) \
                     or not np.isfinite(f.ema200[i]) \
@@ -1300,37 +1418,81 @@ class _HierarchyBase(Playbook):
                 df = df.iloc[-tail[tf]:].reset_index(drop=True)
             fr[tf] = _prep_frame(tf, df)
         m5 = fr["M5"]
-        bos1 = _prep_bos(fr["M1"]) if "M1" in fr else []
+        # perf17b: frames were just prepped above, so their
+        # content keys ride into the BOS caches (no re-hash,
+        # no mutation window), and BOS event times read off
+        # the int64 clock when the frame carries one.
+        bos1 = _prep_bos(fr["M1"], fk=fr["M1"]._key) \
+            if "M1" in fr else []
+        bos1_t_ns = fr["M1"].end_ns[[i for i, _ in bos1]] \
+            if "M1" in fr and fr["M1"].end_ns is not None \
+            else None
         bos1_t = np.array([fr["M1"].end[i] for i, _ in bos1]) \
-            if bos1 else np.array([], dtype="datetime64[ns]")
-        bos5 = _prep_bos(m5) \
+            if bos1 and bos1_t_ns is None \
+            else np.array([], dtype="datetime64[ns]")
+        bos5 = _prep_bos(m5, fk=m5._key) \
             if self.trigger_kind == "m5_bos" else []
+        bos5_t_ns = m5.end_ns[[i for i, _ in bos5]] \
+            if m5.end_ns is not None else None
         bos5_t = np.array([m5.end[i] for i, _ in bos5]) \
-            if bos5 else np.array([], dtype="datetime64[ns]")
-        bos1_lv = _prep_bos_levels(fr["M1"]) \
+            if bos5 and bos5_t_ns is None \
+            else np.array([], dtype="datetime64[ns]")
+        bos1_lv = _prep_bos_levels(fr["M1"], fk=fr["M1"]._key) \
             if self.trigger_kind == "m1_bos_retest" \
             and "M1" in fr else []
         ha_o, ha_h, ha_l, ha_c = m5.ha
 
+        def _ss(f, value, side):
+            """searchsorted(f.end, value) on the int64 clock
+            when both sides carry one; object clock else."""
+            stamp = _stamp_ns(value)
+            end_ns = getattr(f, "end_ns", None)
+            if stamp is not None and end_ns is not None \
+                    and stamp[1] == f.end_aware:
+                return int(np.searchsorted(
+                    end_ns, stamp[0], side=side))
+            return int(np.searchsorted(f.end, value, side=side))
+
+        def _late(f, i, value, limit_ns, limit_td):
+            """f.end[i] - value > limit, either clock."""
+            stamp = _stamp_ns(value)
+            end_ns = getattr(f, "end_ns", None)
+            if stamp is not None and end_ns is not None \
+                    and stamp[1] == f.end_aware:
+                return int(end_ns[i]) - stamp[0] > limit_ns
+            return f.end[i] - value > limit_td
+
         def trigger(t, d, stop):
             deadline = t + np.timedelta64(4, "h")
+            stamp = _stamp_ns(t)
+            deadline_ns = stamp[0] + 4 * 3_600_000_000_000 \
+                if stamp is not None else None
             if self.trigger_kind == "setup_close":
                 # Paul setups lane: measured solo entry — first
                 # M5 close at/after the setup close (fresh HTF
                 # level rejection is its own trigger).
-                i = int(np.searchsorted(m5.end, t, side="left"))
-                if i >= len(m5.c) or m5.end[i] - t > \
-                        np.timedelta64(4, "h") + _STALE_EXTRA:
+                i = _ss(m5, t, "left")
+                if i >= len(m5.c) or _late(
+                        m5, i, t,
+                        4 * 3_600_000_000_000
+                        + 96 * 3_600_000_000_000,
+                        np.timedelta64(4, "h") + _STALE_EXTRA):
                     return None  # stale setup, dead-feed gap
-                a = int(np.searchsorted(m5.end, t, side="right"))
+                a = _ss(m5, t, "right")
                 seg = m5.c[a:i]
                 if len(seg) and ((seg - stop) * d <= 0).any():
                     return None
                 return i, float(m5.c[i]), None
             if self.trigger_kind == "ha_m5":
-                a = int(np.searchsorted(m5.end, t, side="right"))
+                a = _ss(m5, t, "right")
+                m5_ns = m5.end_ns if stamp is not None \
+                    and m5.end_ns is not None \
+                    and stamp[1] == m5.end_aware else None
                 for k in range(a, len(m5.c)):
-                    if m5.end[k] > deadline:
+                    if m5_ns is not None:
+                        if m5_ns[k] > deadline_ns:
+                            return None
+                    elif m5.end[k] > deadline:
                         return None
                     if (m5.c[k] - stop) * d <= 0 or \
                             (m5.lo[k] <= stop if d > 0
@@ -1353,9 +1515,17 @@ class _HierarchyBase(Playbook):
                 # the setup within 4h, opposite BOS first
                 # kills); only the ENTRY differs.
                 m1 = fr["M1"]
-                j = int(np.searchsorted(bos1_t, t, side="right"))
+                if bos1_t_ns is not None and stamp is not None \
+                        and stamp[1] == m1.end_aware:
+                    j = int(np.searchsorted(
+                        bos1_t_ns, stamp[0], side="right"))
+                    ev_t, ev_deadline = bos1_t_ns, deadline_ns
+                else:
+                    j = int(np.searchsorted(
+                        bos1_t, t, side="right"))
+                    ev_t, ev_deadline = bos1_t, deadline
                 trig = None
-                while j < len(bos1) and bos1_t[j] <= deadline:
+                while j < len(bos1) and ev_t[j] <= ev_deadline:
                     if bos1[j][1] != d:
                         return None
                     trig = bos1[j][0]
@@ -1368,8 +1538,7 @@ class _HierarchyBase(Playbook):
                     # M1 scan clock.  A close beyond the stop
                     # between setup and BOS kills, same as the
                     # M5-close form's segment check.
-                    a = int(np.searchsorted(m1.end, t,
-                                            side="right"))
+                    a = _ss(m1, t, "right")
                     seg = m1.c[a:trig]
                     seg_x = m1.lo[a:trig] if d > 0 else m1.h[a:trig]
                     if len(seg) and (((seg - stop) * d <= 0).any()
@@ -1394,28 +1563,33 @@ class _HierarchyBase(Playbook):
                 if level is None or not math.isfinite(level) \
                         or (level - stop) * d <= 0:
                     return None
-                place = int(np.searchsorted(
-                    m5.end, m1.end[trig], side="left"))
-                if place >= len(m5.c) or m5.end[place] \
-                        - m1.end[trig] > np.timedelta64(5, "m"):
+                place = _ss(m5, m1.end[trig], "left")
+                if place >= len(m5.c) or _late(
+                        m5, place, m1.end[trig],
+                        5 * 60_000_000_000,
+                        np.timedelta64(5, "m")):
                     return None
-                a = int(np.searchsorted(m5.end, t, side="right"))
+                a = _ss(m5, t, "right")
                 seg = m5.c[a:place]
                 if len(seg) and ((seg - stop) * d <= 0).any():
                     return None
                 # M1 closes beyond the stop between setup and
                 # BOS kill too (the M1-close form already did;
                 # the retest form only read M5 closes).
-                a1 = int(np.searchsorted(m1.end, t, side="right"))
+                a1 = _ss(m1, t, "right")
                 seg1 = m1.c[a1:trig]
                 if len(seg1) and ((seg1 - stop) * d <= 0).any():
                     return None
                 fill_deadline = m1.end[trig] \
                     + np.timedelta64(4, "h")
-                k = int(np.searchsorted(m1.end, m5.end[place],
-                                        side="right"))
-                while k < len(m1.c) \
-                        and m1.end[k] <= fill_deadline:
+                fill_ns = int(m1.end_ns[trig]) \
+                    + 4 * 3_600_000_000_000 \
+                    if m1.end_ns is not None else None
+                k = _ss(m1, m5.end[place], "right")
+                while k < len(m1.c) and (
+                        m1.end_ns[k] <= fill_ns
+                        if fill_ns is not None
+                        else m1.end[k] <= fill_deadline):
                     if (m1.c[k] - stop) * d <= 0:
                         return None  # stop close cancels
                     touched = m1.lo[k] <= level if d > 0 \
@@ -1434,11 +1608,11 @@ class _HierarchyBase(Playbook):
                         # the scan end is future knowledge:
                         # the candidate minted at placement
                         # used a fill that had not happened.
-                        fill_idx = int(np.searchsorted(
-                            m5.end, m1.end[k], side="left"))
-                        if fill_idx >= len(m5.c) or \
-                                m5.end[fill_idx] - m1.end[k] \
-                                > np.timedelta64(5, "m"):
+                        fill_idx = _ss(m5, m1.end[k], "left")
+                        if fill_idx >= len(m5.c) or _late(
+                                m5, fill_idx, m1.end[k],
+                                5 * 60_000_000_000,
+                                np.timedelta64(5, "m")):
                             return None
                         self._entry_stats["filled"] += 1
                         return fill_idx, float(level), \
@@ -1447,33 +1621,43 @@ class _HierarchyBase(Playbook):
                 return None  # unfilled: no candidate
             if self.trigger_kind == "m5_bos":
                 events, times_ev, ev_fr = bos5, bos5_t, m5
+                times_ns = bos5_t_ns
             else:
                 events, times_ev, ev_fr = bos1, bos1_t, fr["M1"]
-            j = int(np.searchsorted(times_ev, t, side="right"))
+                times_ns = bos1_t_ns
+            if times_ns is not None and stamp is not None \
+                    and stamp[1] == ev_fr.end_aware:
+                j = int(np.searchsorted(
+                    times_ns, stamp[0], side="right"))
+                ev_t, ev_deadline = times_ns, deadline_ns
+            else:
+                j = int(np.searchsorted(
+                    times_ev, t, side="right"))
+                ev_t, ev_deadline = times_ev, deadline
             trig = None
-            while j < len(events) and times_ev[j] <= deadline:
+            while j < len(events) and ev_t[j] <= ev_deadline:
                 if events[j][1] != d:
                     return None
                 trig = events[j][0]
                 break
             if trig is None:
                 return None
-            a = int(np.searchsorted(m5.end, t, side="right"))
+            a = _ss(m5, t, "right")
             # Entry is the first M5 close AT/AFTER the BOS bar
             # ends.  The old closed_idx mapping entered at the
             # M5 bar that closed BEFORE an intra-bar M1 BOS —
             # a stale fill known before the trigger existed,
             # and a future setup/BOS mapped back onto the last
             # M5 bar as a live candidate (play5b audit).
-            idx = int(np.searchsorted(m5.end, ev_fr.end[trig],
-                                      side="left"))
+            idx = _ss(m5, ev_fr.end[trig], "left")
             if idx >= len(m5.c) or idx < a:
                 return None
             # The entry bar must be the M5 bar containing the
             # BOS: a scan gap mapping the BOS onto a close days
             # later is a stale fill, not the measured entry.
-            if m5.end[idx] - ev_fr.end[trig] > \
-                    np.timedelta64(5, "m"):
+            if _late(m5, idx, ev_fr.end[trig],
+                     5 * 60_000_000_000,
+                     np.timedelta64(5, "m")):
                 return None
             seg = m5.c[a:idx]
             seg_x = m5.lo[a:idx] if d > 0 else m5.h[a:idx]
@@ -1511,12 +1695,18 @@ class _HierarchyBase(Playbook):
         if getattr(self, "paul_shape", "") == "fresh":
             relevant |= {"H4", "D1"}
         bad_tf = [tf for tf in relevant
-                  if tf in fr and not _spacing_ok(tf, fr[tf].df)]
+                  if tf in fr and not _spacing_ok(
+                      tf, fr[tf].df, end_ns=fr[tf].end_ns)]
         if bad_tf:
             self.last_error = (f"mislabelled frame spacing: "
                                f"{bad_tf}")
             return []
         setups, seen_setups = [], set()
+        # perf17b: scan-clock facts hoisted out of the
+        # per-setup loop (rebuilt per setup before).
+        scan_end = fr[scan_tf].end[-1]
+        scan_tz = pd.Timestamp(scan_end).tzinfo
+        scan_aware = scan_tz is not None
         for setup in raw_setups or []:
             try:
                 t, d_raw, stop_raw = setup[0], setup[1], setup[2]
@@ -1530,21 +1720,18 @@ class _HierarchyBase(Playbook):
             # clock: a string/int crashed the scan, a naive
             # stamp against an aware clock is unorderable.
             try:
-                t = pd.Timestamp(t) if isinstance(
-                    t, (pd.Timestamp, np.datetime64)) or \
-                    hasattr(t, "tzinfo") else None
+                if type(t) is not pd.Timestamp:
+                    t = pd.Timestamp(t) if isinstance(
+                        t, (pd.Timestamp, np.datetime64)) or \
+                        hasattr(t, "tzinfo") else None
             except (TypeError, ValueError, OverflowError):
                 t = None
-            scan_end = fr[scan_tf].end[-1]
             if t is not None and not pd.isna(t):
                 t_aware = t.tzinfo is not None
-                scan_aware = pd.Timestamp(scan_end).tzinfo \
-                    is not None
                 if t_aware != scan_aware:
                     t = None
-                elif t_aware:
-                    t = t.tz_convert(
-                        pd.Timestamp(scan_end).tzinfo)
+                elif t_aware and t.tzinfo is not scan_tz:
+                    t = t.tz_convert(scan_tz)
             price_v = _finite_pos(price) \
                 if price is not None else None
             tgt_v = _finite_pos(tgt) if tgt is not None else None
@@ -1564,7 +1751,13 @@ class _HierarchyBase(Playbook):
             seen_setups.add(key)
             setups.append((t, d, stop, price, tgt))
         setups.sort(key=lambda r: r[0])
-        atr = atr_series(m5.h, m5.lo, m5.c)
+        # perf17b: M5 ATR cached by the frame's content key —
+        # every earner on the same close recomputed the same
+        # 10k-bar Wilder series.  Read-only below.
+        atr = _cached(("atr", m5._key),
+                      lambda: atr_series(m5.h, m5.lo, m5.c)) \
+            if m5._key is not None \
+            else atr_series(m5.h, m5.lo, m5.c)
         times = pd.DatetimeIndex(scandf["time"])
         out: list[Candidate] = []
         active_until = -1
@@ -1622,12 +1815,10 @@ class _HierarchyBase(Playbook):
                 # retest: exit was simulated on M1 bars; map
                 # back to the M5 scan clock for non-overlap
                 exit_idx = min(
-                    int(np.searchsorted(
-                        m5.end, fr["M1"].end[exit_idx],
-                        side="left")), len(scandf) - 1)
+                    _ss(m5, fr["M1"].end[exit_idx], "left"),
+                    len(scandf) - 1)
             atr_idx = i if scan_tf == "M5" else min(
-                int(np.searchsorted(m5.end, fr["M1"].end[i],
-                                    side="left")),
+                _ss(m5, fr["M1"].end[i], "left"),
                 len(m5.c) - 1)
             atr_i = float(atr[atr_idx])
             if not math.isfinite(atr_i) or atr_i <= 0:

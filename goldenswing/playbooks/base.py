@@ -46,6 +46,10 @@ def _plain_copy(value, _seen=frozenset()):
     emission — or a lying container — can never rewrite a
     candidate's facts, a trigger snapshot or a verdict's costs.
     Cycles read as empty containers, never a recursion crash."""
+    # perf17b: exact plain scalars are immutable — the copy
+    # is the value.  Subclasses fall through to plain-ifying.
+    if type(value) in (str, int, float, bool) or value is None:
+        return value
     if isinstance(value, dict):
         if id(value) in _seen:
             return {}
@@ -186,11 +190,20 @@ def sound_ohlc_frame(df) -> bool:
         # Any duplicate column makes df[col] a DataFrame for
         # some consumer (volume/tick_volume included).
         return False
+    # perf17b: fetch each column once (df[col] per check was
+    # repeated below for the arrays); plain numpy dtypes
+    # verdict by kind, extension dtypes keep the pandas
+    # checks.  Verdicts identical either way.
+    series = {}
     for col in ("open", "high", "low", "close"):
         if cols.count(col) != 1:
             return False
-        dtype = df[col].dtype
-        if pd.api.types.is_bool_dtype(dtype) \
+        series[col] = df[col]
+        dtype = series[col].dtype
+        if isinstance(dtype, np.dtype):
+            if dtype.kind not in "fiu":
+                return False
+        elif pd.api.types.is_bool_dtype(dtype) \
                 or pd.api.types.is_complex_dtype(dtype) \
                 or not pd.api.types.is_numeric_dtype(dtype):
             return False
@@ -202,21 +215,29 @@ def sound_ohlc_frame(df) -> bool:
             df.index.hasnans
             or not df.index.is_monotonic_increasing):
         return False
-    if list(df.columns).count("time") > 1:
+    if cols.count("time") > 1:
         # Duplicate time columns made df["time"] a DataFrame and
         # skipped the clock check whole (round7).
         return False
-    if list(df.columns).count("time") == 1:
+    if cols.count("time") == 1:
         # A time column is a clock claim: descending time
         # strings, epoch ints, or a stale column disagreeing
         # with the index make every time-reading consumer
         # (asof bias, session) read a different bar than the
         # prices belong to — lookahead/stale by construction.
         raw_time = df["time"]
-        if pd.api.types.is_datetime64_any_dtype(raw_time):
+        if isinstance(raw_time.dtype, pd.DatetimeTZDtype) \
+                or (isinstance(raw_time.dtype, np.dtype)
+                    and raw_time.dtype.kind == "M"):
             # perf16: asi8 checks, no DatetimeIndex rebuild —
             # identical verdicts (NaT is iNaT, duplicates stay
             # readable, aware asi8 is already UTC-based).
+            asi8 = raw_time.array.asi8
+            tz = getattr(raw_time.dtype, "tz", None)
+        elif isinstance(raw_time.dtype, np.dtype) \
+                and raw_time.dtype.kind in "fiub":
+            return False
+        elif pd.api.types.is_datetime64_any_dtype(raw_time):
             asi8 = raw_time.array.asi8
             tz = getattr(raw_time.dtype, "tz", None)
         elif pd.api.types.is_numeric_dtype(raw_time) \
@@ -243,25 +264,30 @@ def sound_ohlc_frame(df) -> bool:
     if len(df) == 0:
         return True
     try:
-        o = df["open"].to_numpy(dtype=float)
-        h = df["high"].to_numpy(dtype=float)
-        lo = df["low"].to_numpy(dtype=float)
-        c = df["close"].to_numpy(dtype=float)
+        o = series["open"].to_numpy(dtype=float)
+        h = series["high"].to_numpy(dtype=float)
+        lo = series["low"].to_numpy(dtype=float)
+        c = series["close"].to_numpy(dtype=float)
     except (TypeError, ValueError, OverflowError):
         return False
-    if not all(math.isfinite(float(x.max()))
-               and math.isfinite(float(x.min()))
-               for x in (o, h, lo, c)):
+    # perf17b: same verdicts, fewer passes.  The combined
+    # min > 1e-12 is every bar finite-or-+inf and above the
+    # denormal floor (a NaN anywhere makes the min NaN);
+    # the combined max finite then excludes +inf.  The
+    # possible-bar comparisons are the identical elementwise
+    # expressions, reduced once instead of five times.
+    # Denormal prices (5e-324) are positive yet every
+    # ratio/ATR built on them is meaningless (round7).
+    lowest = np.minimum(np.minimum(o, h), np.minimum(lo, c))
+    if not lowest.min() > 1e-12:
+        return False
+    highest = np.maximum(np.maximum(o, h), np.maximum(lo, c))
+    if not math.isfinite(float(highest.max())):
         return False
     tol = 1e-6 * h
-    return bool(
-        # Denormal prices (5e-324) are positive yet every
-        # ratio/ATR built on them is meaningless (round7).
-        (o > 1e-12).all() and (h > 1e-12).all()
-        and (lo > 1e-12).all() and (c > 1e-12).all()
-        and (h >= lo - tol).all()
-        and (o >= lo - tol).all() and (o <= h + tol).all()
-        and (c >= lo - tol).all() and (c <= h + tol).all())
+    lo_tol, h_tol = lo - tol, h + tol
+    return bool(((h >= lo_tol) & (o >= lo_tol) & (o <= h_tol)
+                 & (c >= lo_tol) & (c <= h_tol)).all())
 
 
 @dataclass

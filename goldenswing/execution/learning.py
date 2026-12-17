@@ -21,6 +21,7 @@ is JSONL: one object per line, append-only, human-readable.
 from __future__ import annotations
 
 import copy
+import functools
 import hashlib
 import json
 import math
@@ -192,6 +193,10 @@ def _check_str_keys(value, _seen=None) -> None:
     (journal4a, same rule as the deterministic journal)."""
     if _seen is None:
         _seen = set()
+    # perf17c: exact scalars carry no keys; only containers
+    # need the cycle seen-set.
+    if type(value) in (str, int, float, bool, type(None)):
+        return
     if id(value) in _seen:
         return
     if isinstance(value, dict):
@@ -233,13 +238,38 @@ def _plain(value) -> dict:
 def _canon_key(key) -> str:
     if type(key) is not str:
         return ""
+    return _canon_key_str(key)
+
+
+@functools.lru_cache(maxsize=1024)
+def _canon_key_str(key: str) -> str:
+    # Cached (perf17c): field names repeat on every record of
+    # a multi-GB replay/append stream; the fold is pure.
     # Fast path: an already-canonical ASCII key (the journal's
-    # own spelling) needs no normalization pass — this runs
-    # per record on multi-GB replays.
+    # own spelling) needs no normalization pass.
     if key.isascii() and key == key.lower() \
             and key == key.strip():
         return key
     return _canonical_text(key).casefold()
+
+
+def _first_ambiguous(rec: dict, names) -> str | None:
+    """First name in ``names`` with >1 respelled keys in rec.
+
+    One pass (perf17c) instead of one full key scan per name
+    on every journal append; the verdict and the name order
+    are identical to checking ``_field(rec, name)[1]`` for
+    each name in order."""
+    wanted = frozenset(names)
+    counts: dict[str, int] = {}
+    for key in rec:
+        canon = _canon_key(key)
+        if canon in wanted:
+            counts[canon] = counts.get(canon, 0) + 1
+    for name in names:
+        if counts.get(name, 0) > 1:
+            return name
+    return None
 
 
 def _field(rec: dict, name: str):
@@ -248,13 +278,15 @@ def _field(rec: dict, name: str):
     evidence — the caller reads it unknown, never picks the
     flattering spelling (journal7c).  A single respelled key
     is the same field (a "Close" loss still grades)."""
-    found = []
+    found = None
+    seen = False
     for key, value in rec.items():
         if _canon_key(key) == name:
-            found.append(value)
-    if len(found) > 1:
-        return None, True
-    return (found[0] if found else None), False
+            if seen:
+                return None, True
+            seen = True
+            found = value
+    return found, False
 
 
 def _type_word(rec: dict) -> str | None:
@@ -540,8 +572,10 @@ def _chain_fingerprint(path: Path):
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
-def _chain_lock_for(path: Path) -> threading.Lock:
-    key = _chain_key(path)
+def _chain_lock_for(path: Path,
+                    key: str | None = None) -> threading.Lock:
+    if key is None:
+        key = _chain_key(path)
     with _CHAIN_GUARD:
         lock = _CHAIN_LOCKS.get(key)
         if lock is None:
@@ -661,12 +695,13 @@ class TradeJournal:
         # ambiguous evidence every reader resolves differently
         # (journal7c): refuse the write, named.
         plain = _plain(record)
-        for name in ("type", "ts", "ch", "alert_id", "r_net",
-                     "pnl_money"):
-            if _field(plain, name)[1]:
-                raise ValueError(
-                    f"journal record carries ambiguous "
-                    f"respelled {name!r} keys")
+        ambiguous = _first_ambiguous(
+            plain, ("type", "ts", "ch", "alert_id", "r_net",
+                    "pnl_money"))
+        if ambiguous is not None:
+            raise ValueError(
+                f"journal record carries ambiguous "
+                f"respelled {ambiguous!r} keys")
         # A caller ts that is unparseable or far-future is not
         # the record's instant (journal7c): restamp to now
         # rather than journaling a 9999 fact that sorts latest
@@ -694,11 +729,16 @@ class TradeJournal:
         # this process cannot fork the chain.  The tail cache
         # is size-checked — an external append (another
         # process) invalidates it and the tail is re-read.
-        with _chain_lock_for(self.path):
-            return self._append_chained(record)
-
-    def _chain_prev(self) -> str:
+        # One resolve() per append (perf17c), threaded through
+        # the chain lock, tail cache and state_io lock key
+        # instead of re-resolving at each seam.
         key = _chain_key(self.path)
+        with _chain_lock_for(self.path, key):
+            return self._append_chained(record, key)
+
+    def _chain_prev(self, key: str | None = None) -> str:
+        if key is None:
+            key = _chain_key(self.path)
         # Fingerprint, not size alone (conc4a): a same-size
         # external replacement (quarantine+recreate, restore)
         # kept the stale prev and forked the chain.
@@ -761,8 +801,11 @@ class TradeJournal:
                 end = start
         return b""
 
-    def _append_chained(self, record: dict) -> dict:
-        prev = self._chain_prev()
+    def _append_chained(self, record: dict,
+                        key: str | None = None) -> dict:
+        if key is None:
+            key = _chain_key(self.path)
+        prev = self._chain_prev(key)
         record = {**record, "ch": _chain_hash(prev, record)}
         try:
             # One seam for durability (state_io.append_jsonl):
@@ -776,14 +819,15 @@ class TradeJournal:
             append_jsonl(
                 self.path, record, default=str,
                 fsync=record.get("type") in (
-                    "open", "close", "skip"))
+                    "open", "close", "skip"),
+                _resolved=key)
         except Exception as exc:
             self.write_failures += 1
             self.last_write_error = (
                 f"{type(exc).__name__}: {exc}")
-            _CHAIN_TAILS.pop(_chain_key(self.path), None)
+            _CHAIN_TAILS.pop(key, None)
             raise
-        _CHAIN_TAILS[_chain_key(self.path)] = (
+        _CHAIN_TAILS[key] = (
             _chain_fingerprint(self.path), record["ch"])
         return record
 

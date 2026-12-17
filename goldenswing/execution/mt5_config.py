@@ -130,6 +130,10 @@ _CONFUSABLES = str.maketrans({
     "\u03bd": "v", "\u03ba": "k", "\u03b9": "i"})
 _INVISIBLE = dict.fromkeys(
     map(ord, "\u200b\u200c\u200d\ufeff\u00ad\u2060"), None)
+# perf17c: ASCII control chars are the only Mn/Me/Cf/Cc/Cs
+# members in ASCII text; one C regex replaces the per-char
+# category scan in canonical_token/_echo_key/_safe_repr.
+_ASCII_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def _plain_str(value):
@@ -227,6 +231,10 @@ def canonical_token(value) -> str:
     text = _plain_str(value)
     if text is None:
         return ""
+    if text.isascii():
+        # NFKD/invisible/confusable folds are the identity on
+        # ASCII; only Cc controls drop (perf17c).
+        return _ASCII_CONTROL_RE.sub("", text.lower()).strip()
     # NFKD, not NFKC: composition fused ``l`` + combining
     # acute into a single letter (ĺ) no mark-drop could undo.
     text = unicodedata.normalize("NFKD", text).lower()
@@ -241,12 +249,16 @@ def canonical_token(value) -> str:
     return text.strip()
 
 
+def _squash_canon(canon: str) -> str:
+    squashed = re.sub(r"[._\- \t]+", "", canon)
+    return squashed.strip("0123456789")
+
+
 def _squash(text: str) -> str:
     """Separator/affix-insensitive form: ``paused.``,
     ``p.a.u.s.e.d``, ``max-layers``, ``_paused`` and
     ``paused1`` all squash to the key they respell."""
-    squashed = re.sub(r"[._\- \t]+", "", canonical_token(text))
-    return squashed.strip("0123456789")
+    return _squash_canon(canonical_token(text))
 
 
 def _edit_distance(a: str, b: str, cap: int) -> int:
@@ -319,9 +331,12 @@ def _safe_repr(value, limit: int = 80) -> str:
     # Format/control/surrogate chars escape (config7a): a
     # bidi override or lone surrogate in an echoed key/entry
     # must not reach the journal raw (unencodable / spoofed).
-    text = "".join(
-        ch if unicodedata.category(ch) not in ("Cf", "Cc", "Cs")
-        else f"\\u{ord(ch):04x}" for ch in text)
+    if not (text.isascii()
+            and _ASCII_CONTROL_RE.search(text) is None):
+        text = "".join(
+            ch if unicodedata.category(ch)
+            not in ("Cf", "Cc", "Cs")
+            else f"\\u{ord(ch):04x}" for ch in text)
     if len(text) > limit:
         text = text[:limit] + f"…<{len(text)} chars>"
     return text
@@ -333,9 +348,12 @@ def _echo_key(key) -> str:
     text = _plain_str(key)
     if text is None:
         return _safe_repr(key)
-    text = "".join(
-        ch if unicodedata.category(ch) not in ("Cf", "Cc", "Cs")
-        else f"\\u{ord(ch):04x}" for ch in text)
+    if not (text.isascii()
+            and _ASCII_CONTROL_RE.search(text) is None):
+        text = "".join(
+            ch if unicodedata.category(ch)
+            not in ("Cf", "Cc", "Cs")
+            else f"\\u{ord(ch):04x}" for ch in text)
     return text[:80] + (f"…<{len(text)} chars>"
                         if len(text) > 80 else "")
 
@@ -395,7 +413,9 @@ def _bad_keys(values) -> list[str]:
         if text is None:
             return True
         canon = canonical_token(text)
-        squashed = _squash(text)
+        # _squash(text) is _squash_canon(canonical_token(text))
+        # by definition — reuse the canon just computed.
+        squashed = _squash_canon(canon)
         if _safety_bad(squashed, value):
             return True
         if squashed in _HALT_SQUASH \

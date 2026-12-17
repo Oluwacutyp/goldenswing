@@ -87,6 +87,14 @@ def _clean_str(text: str) -> str:
     round-trips through ensure_ascii JSON and crashes the
     first strict utf-8 encode downstream (console, Telegram,
     report file) — the record must degrade at the seam."""
+    # perf17c: surrogates are non-ASCII by definition, so an
+    # ASCII string (the journal/chart overwhelming case) is
+    # already clean — one C scan instead of a per-char Python
+    # genexpr on every key and string value, three times per
+    # journal append.  Unbound str.isascii reads the stored
+    # characters, never a subclass override.
+    if str.isascii(text):
+        return text
     if not any(0xD800 <= ord(c) <= 0xDFFF for c in text):
         return text
     combined = text.encode(
@@ -109,7 +117,17 @@ def sanitize_finite(obj, _depth: int = 0, _seen: frozenset = frozenset()):
     only moved the crash into ``json.dumps`` at the surface,
     where one exotic value blanked the whole page/response.
     """
-    if obj is None or isinstance(obj, bool):
+    # perf17c exact-type fast paths first (the journal/chart
+    # payload shape); subclasses fall through to the original
+    # isinstance chain with identical verdicts.
+    kind = type(obj)
+    if kind is str:
+        return _clean_str(obj)
+    if kind is float:
+        return obj if math.isfinite(obj) else None
+    if kind is int or obj is None or kind is bool:
+        return obj
+    if isinstance(obj, bool):
         return obj
     if isinstance(obj, str):
         return _clean_str(obj)

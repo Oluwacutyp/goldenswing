@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import functools
 import html as _html
 import inspect
 import itertools
@@ -51,7 +52,7 @@ from types import MappingProxyType
 
 from . import outbox
 from .callbacks import AlertAction, _redact_text, make_callback_data
-from .markup import _exact_text
+from .markup import _clean_text, _exact_text, caption_parts, render_messages
 from .model import Alert, SendResult, direction_value
 
 _API_PHOTO = "https://api.telegram.org/bot{token}/sendPhoto"
@@ -578,6 +579,42 @@ _CONFUSABLES = str.maketrans({
 #: ``unkn0wn``): folded only inside mixed alpha/digit tokens.
 _LEET = str.maketrans({"0": "o", "3": "e", "4": "a", "5": "s",
                        "7": "t", "8": "b"})
+# perf17c: "any blocked word is a substring" as one C regex
+# scan instead of 38 Python substring checks per token (the
+# mirror caption check ran ~10ms on a signal caption).  The
+# joined form additionally requires len(variant)-len(word)
+# <= 6, so its patterns are precomputed per variant length
+# over exactly the eligible words — same verdicts.
+_BLOCKED_RE = re.compile("|".join(
+    re.escape(word) for word in sorted(
+        _MIRROR_BLOCKED_WORDS, key=len, reverse=True)))
+_BLOCKED_MAX_LEN = max(len(w) for w in _MIRROR_BLOCKED_WORDS)
+_JOINED_RES = {
+    length: (re.compile("|".join(
+        re.escape(word) for word in sorted(
+            (w for w in _MIRROR_BLOCKED_WORDS
+             if length - 6 <= len(w) <= length),
+            key=len, reverse=True)))
+        if any(length - 6 <= len(w) <= length
+               for w in _MIRROR_BLOCKED_WORDS) else None)
+    for length in range(_BLOCKED_MAX_LEN + 7)}
+
+
+def _leet_variants(token: str):
+    """(token, leet folds...) — folds only for mixed
+    alpha/digit tokens, exactly as the inline checks did."""
+    if token.isalpha() or token.isdigit():
+        mixed = False
+    elif token.isascii() and token.isalnum():
+        mixed = True
+    else:
+        mixed = any(ch.isdigit() for ch in token) and \
+            any(ch.isalpha() for ch in token)
+    if not mixed:
+        return (token,)
+    folded = token.translate(_LEET)
+    return (token, folded.replace("1", "i"),
+            folded.replace("1", "l"))
 
 
 def _fold_headline(head: str) -> str:
@@ -588,8 +625,12 @@ def _fold_headline(head: str) -> str:
     and combining marks dropped — ``S\u0301tatus`` is status),
     casefolded BEFORE confusable folding, variation selectors
     dropped."""
-    from .markup import _clean_text
-    folded = unicodedata.normalize("NFKD", _clean_text(head))
+    cleaned = _clean_text(head)
+    # perf17c: NFKD/mark-drop/casefold/confusable/VS-drop are
+    # all the identity-or-lower on ASCII text.
+    if cleaned.isascii():
+        return cleaned.lower()
+    folded = unicodedata.normalize("NFKD", cleaned)
     folded = "".join(
         ch for ch in folded
         if not unicodedata.category(ch).startswith("M"))
@@ -597,19 +638,15 @@ def _fold_headline(head: str) -> str:
         "\ufe0f", "")
 
 
+@functools.lru_cache(maxsize=8192)
 def _blocked_token(token: str) -> bool:
     """One folded token announces owner-only content: the word
     itself, a glued compound containing it (``dailyrecap``,
-    ``statusreport``, ``recap2026``), or a leet respelling."""
-    variants = {token}
-    if any(ch.isdigit() for ch in token) and \
-            any(ch.isalpha() for ch in token):
-        folded = token.translate(_LEET)
-        variants.add(folded.replace("1", "i"))
-        variants.add(folded.replace("1", "l"))
-    return any(word in variant
-               for variant in variants
-               for word in _MIRROR_BLOCKED_WORDS)
+    ``statusreport``, ``recap2026``), or a leet respelling.
+    Cached (perf17c): caption vocabulary repeats per alert;
+    the verdict is pure."""
+    return any(_BLOCKED_RE.search(variant)
+               for variant in _leet_variants(token))
 
 
 def _joined_blocked(tokens, start: int = 0) -> bool:
@@ -620,23 +657,21 @@ def _joined_blocked(tokens, start: int = 0) -> bool:
     joined = ""
     for token in tokens[start:start + 10]:
         joined += token
-        if len(joined) > 24:
+        # Compound with a short affix only: ``targetsunknown``
+        # (a thesis field + value) is not a respelled headline,
+        # ``dailyrecap`` / ``statusreport`` are.  A variant
+        # longer than the longest blocked word + 6 can never
+        # satisfy len(variant)-len(word) <= 6 (perf17c: this
+        # bound replaces the looser 24 with identical verdicts,
+        # and joined only grows from here).
+        if len(joined) > _BLOCKED_MAX_LEN + 6:
             break
         if len(joined) <= len(tokens[start]):
             continue
-        # Compound with a short affix only: ``targetsunknown``
-        # (a thesis field + value) is not a respelled headline,
-        # ``dailyrecap`` / ``statusreport`` are.
-        variants = {joined}
-        if any(ch.isdigit() for ch in joined) and \
-                any(ch.isalpha() for ch in joined):
-            folded = joined.translate(_LEET)
-            variants.add(folded.replace("1", "i"))
-            variants.add(folded.replace("1", "l"))
-        if any(word in variant
-               and len(variant) - len(word) <= 6
-               for variant in variants
-               for word in _MIRROR_BLOCKED_WORDS):
+        pattern = _JOINED_RES.get(len(joined))
+        if pattern is not None and any(
+                pattern.search(variant)
+                for variant in _leet_variants(joined)):
             return True
     return False
 
@@ -819,10 +854,9 @@ def _markup_json(reply_markup) -> str | None:
     clean: dict = {}
     placeholder = top.get("input_field_placeholder")
     if placeholder is not None:
-        from .markup import _clean_text as _ct
         placeholder = _exact_text(placeholder)
         if placeholder is None or len(placeholder) > 64 \
-                or _ct(placeholder) != placeholder \
+                or _clean_text(placeholder) != placeholder \
                 or _redact_text(placeholder) != placeholder:
             return None
         clean["input_field_placeholder"] = placeholder
@@ -862,8 +896,7 @@ def _markup_json(reply_markup) -> str | None:
                 text.encode("utf-8")
             except UnicodeEncodeError:
                 return None
-            from .markup import _clean_text as _ct2
-            if _ct2(text) != text or _redact_text(text) != text:
+            if _clean_text(text) != text or _redact_text(text) != text:
                 return None
             clean_btn["text"] = text
             if "style" in btn:
@@ -892,8 +925,7 @@ def _markup_json(reply_markup) -> str | None:
                     return None
                 if not data or size > 64:
                     return None
-                from .markup import _clean_text as _ct3
-                if _ct3(data) != data \
+                if _clean_text(data) != data \
                         or any(c in data for c in "\n\r\t") \
                         or _redact_text(data) != data:
                     return None
@@ -2298,7 +2330,6 @@ class TelegramSender:
         _markup_dict, _markup_serialized = \
             self._markup_for_target(chat_id, reply_markup)
         _target = self._target_chat(chat_id)
-        from .markup import _clean_text, render_messages
         if text is None or not _clean_text(text).strip():
             # Empty text once rode to the API and came back a fatal
             # 400 (or, in fakes, "delivered"); refuse honestly here.
@@ -2454,7 +2485,6 @@ class TelegramSender:
                 "telegram", False, "live",
                 f"{display} is {size_mb:.1f}MB — over Telegram's "
                 f"{_DOCUMENT_LIMIT_MB}MB bot document limit")
-        from .markup import caption_parts
         cap_html, cap_overflow = caption_parts(caption or "")
         data: dict = {"chat_id": _target,
                       "disable_notification": True}
@@ -2585,7 +2615,6 @@ class TelegramSender:
                 "telegram", False, "outbox",
                 "no GS_TELEGRAM_BOT_TOKEN/GS_TELEGRAM_CHAT_ID — "
                 "photo not queued (outbox is for chart alerts)")
-        from .markup import caption_parts
         cap_html, cap_overflow = caption_parts(caption or "")
         data: dict = {"chat_id": _target,
                       "caption": cap_html}
@@ -2717,7 +2746,6 @@ class TelegramSender:
                 "telegram", False, "outbox",
                 "no GS_TELEGRAM_BOT_TOKEN/GS_TELEGRAM_CHAT_ID — wrote "
                 + ", ".join(names))
-        from .markup import caption_parts
         chart = _snap_chart
         from types import SimpleNamespace as _NS
         _kb = inline_keyboard(_NS(alert_id=_snap_id))

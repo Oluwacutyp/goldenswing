@@ -228,10 +228,8 @@ def _detail_child_flags(lines: list[str]) -> list[bool]:
     i = 0
     while i < len(lines):
         stripped = lines[i].strip()
-        is_header_detail = any(stripped.startswith(p)
-                               for p in _DETAIL_HEADERS)
-        is_line_detail = any(stripped.startswith(p)
-                             for p in _DETAIL_LINES)
+        is_header_detail = stripped.startswith(_DETAIL_HEADERS)
+        is_line_detail = stripped.startswith(_DETAIL_LINES)
         if not (is_header_detail or is_line_detail):
             i += 1
             continue
@@ -539,8 +537,9 @@ def render_messages(text: str, limit: int = MESSAGE_LIMIT) -> list[str]:
         quote_open = ln.in_run and not closes
 
     for sec in sections:
-        if packed_len(sec) <= limit:
-            need = packed_len(sec) + (1 if cur else 0)
+        sec_len = packed_len(sec)
+        if sec_len <= limit:
+            need = sec_len + (1 if cur else 0)
             if quote_open:
                 need += len(_QUOTE_CLOSE)
             if cur and cur_len + need > limit:

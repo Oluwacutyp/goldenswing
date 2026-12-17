@@ -17,6 +17,7 @@ payload string can never break out of its ``<script>`` block.
 """
 from __future__ import annotations
 
+import functools
 import json
 import math
 import numbers
@@ -81,11 +82,24 @@ def _fold_key(key) -> str:
     """One spelling for a key: NFKC, homoglyphs, leetspeak and
     separators all fold away (chart6c: t0ken / passw0rd /
     token2 / access_token_value rode the page whole)."""
+    if type(key) is str:
+        return _fold_key_str(key)
     if not isinstance(key, str):
         return ""
-    folded = unicodedata.normalize(
-        "NFKC", str.__str__(key)).casefold().translate(
-            _HOMOGLYPHS).translate(_LEET)
+    return _fold_key_str(str.__str__(key))
+
+
+@functools.lru_cache(maxsize=2048)
+def _fold_key_str(key: str) -> str:
+    # Cached (perf17c): bar/model keys repeat per bar dict;
+    # the fold is pure.  ASCII fast path: NFKC/casefold/
+    # homoglyphs are identity-or-lower, leet still applies.
+    if key.isascii():
+        folded = key.lower().translate(_LEET)
+    else:
+        folded = unicodedata.normalize(
+            "NFKC", key).casefold().translate(
+                _HOMOGLYPHS).translate(_LEET)
     return "".join(ch for ch in folded if ch.isalnum())
 
 
@@ -101,9 +115,38 @@ _LEGIT_WORDS = frozenset({
     "secretary", "secretaries", "secretarial"})
 
 
+# perf17c: substring vocabularies as one C regex scan each.
+_SECRET_SUBSTR_RE = re.compile(
+    "token|secret|password|passwd|apikey|privatekey|"
+    "authorization|cookie|bearer|credential|mnemonic|"
+    "seedphrase|passcode|passphrase|privkey|jwt")
+_MEASURE_SECRET_RE = re.compile(
+    "token|secret|password|credential|apikey")
+# Every _SECRET_VALUE_RE alternative needs one of these
+# triggers (case-insensitively) or a colon; absent all, the
+# substitution is provably the identity.
+_REDACT_TRIGGERS = (
+    "bearer", "authorization", "token", "secret", "password",
+    "passwd", "credential", "passcode", "passphrase",
+    "privkey", "private", "session", "api", "auth", "begin",
+    "eyj", ":")
+
+
 def is_secret_key(key) -> bool:
     """True when a mapping key names a secret, any spelling."""
+    if type(key) is str:
+        return _is_secret_key_str(key)
     folded = _fold_key(key)
+    return _is_secret_folded(folded)
+
+
+@functools.lru_cache(maxsize=2048)
+def _is_secret_key_str(key: str) -> bool:
+    # Cached (perf17c): model/bar keys repeat per dict.
+    return _is_secret_folded(_fold_key_str(key))
+
+
+def _is_secret_folded(folded: str) -> bool:
     if not folded or folded.endswith(_MEASURE_SUFFIXES):
         return False
     # Trailing digits are a respelling (token2, bearer2), never
@@ -113,11 +156,7 @@ def is_secret_key(key) -> bool:
         return False
     if core in _SECRET_WORDS or core.endswith(_SECRET_SUFFIXES):
         return True
-    if any(word in core for word in (
-            "token", "secret", "password", "passwd", "apikey",
-            "privatekey", "authorization", "cookie", "bearer",
-            "credential", "mnemonic", "seedphrase", "passcode",
-            "passphrase", "privkey", "jwt")):
+    if _SECRET_SUBSTR_RE.search(core):
         return True
     return (core.startswith("auth") and core[4:] in (
         "key", "token", "value", "id", "hash")) or (
@@ -142,6 +181,11 @@ _SECRET_VALUE_RE = re.compile(
 
 
 def redact_secret_text(text: str) -> str:
+    lowered = str.lower(text)
+    if not any(trigger in lowered
+               for trigger in _REDACT_TRIGGERS):
+        return text
+
     def _sub(m):
         prefix = next((g for g in m.groups() if g), "")
         return prefix + "[redacted]"
@@ -177,6 +221,19 @@ def _clean_json(obj, depth=0, seen=frozenset(), budget=None):
     if depth > 32 or budget[0] <= 0:
         return None
     budget[0] -= 1
+    # perf17c exact-type fast paths; subclasses fall through
+    # to the original isinstance chain unchanged.
+    kind = type(obj)
+    if kind is float:
+        return obj if math.isfinite(obj) \
+            and abs(obj) < 1e15 else None
+    if kind is int:
+        return obj if abs(obj) <= _MAX_SAFE_INT else None
+    if kind is str:
+        budget[0] -= min(len(obj), 4096)
+        if budget[0] < 0:
+            return None
+        return redact_secret_text(sanitize(obj[:4096]))
     if obj is None or isinstance(obj, bool):
         return obj
     if isinstance(obj, int):
@@ -236,10 +293,9 @@ def _clean_json(obj, depth=0, seen=frozenset(), budget=None):
                 # A count OF tokens is a measurement only as a
                 # number: a string under token_count is a secret
                 # wearing a measure's name.
-                if folded.endswith(_MEASURE_SUFFIXES) and any(
-                        word in folded for word in (
-                            "token", "secret", "password",
-                            "credential", "apikey")) and not (
+                if folded.endswith(_MEASURE_SUFFIXES) and \
+                        _MEASURE_SECRET_RE.search(folded) \
+                        and not (
                         isinstance(v, (int, float))
                         and not isinstance(v, bool)):
                     continue
@@ -336,6 +392,17 @@ def exact_number(value) -> float | None:
 def _finite(value) -> float | None:
     """Exact finite number or None: bool/str/bytes, 10**400
     (float() OverflowError) and absurd magnitudes are absent."""
+    # perf17c: bar OHLC values are exact floats/ints.
+    kind = type(value)
+    if kind is float:
+        return value if math.isfinite(value) \
+            and abs(value) < 1e15 else None
+    if kind is int:
+        try:
+            v = float(value)
+        except OverflowError:
+            return None
+        return v if math.isfinite(v) and abs(v) < 1e15 else None
     if isinstance(value, bool) \
             or not isinstance(value, numbers.Real):
         return None
@@ -362,14 +429,21 @@ def _ohlc(bar_get) -> list | None:
     """Possible OHLC or None: finite positive, high covers both
     open and close, low under both — an impossible bar (high
     below its own close) is corrupt, never drawn."""
-    ohlc = [_finite(bar_get(k))
-            for k in ("open", "high", "low", "close")]
-    if any(v is None or v <= 0 for v in ohlc):
+    return _ohlc_values(bar_get("open"), bar_get("high"),
+                        bar_get("low"), bar_get("close"))
+
+
+def _ohlc_values(open_, high, low, close) -> list | None:
+    o = _finite(open_)
+    h = _finite(high)
+    lo = _finite(low)
+    c = _finite(close)
+    if o is None or h is None or lo is None or c is None \
+            or o <= 0 or h <= 0 or lo <= 0 or c <= 0:
         return None
-    o, h, lo, c = ohlc
     if h < max(o, c) or lo > min(o, c):
         return None
-    return ohlc
+    return [o, h, lo, c]
 
 
 def _instant(t) -> float | None:
@@ -410,6 +484,13 @@ def _instant(t) -> float | None:
 
 def _epoch_time(t):
     """LWC dict-bar time: int epoch or YYYY-MM-DD day, in range."""
+    parsed = _epoch_time_instant(t)
+    return parsed[0] if parsed is not None else None
+
+
+def _epoch_time_instant(t):
+    """(epoch_time, instant) or None — perf17c: clean_bar_dicts
+    needs both and used to parse the day string twice."""
     if isinstance(t, bool):
         return None
     if isinstance(t, numbers.Integral):
@@ -419,19 +500,30 @@ def _epoch_time(t):
             t = int(t)
         else:
             return None
-        return t if _EPOCH_MIN <= t <= _EPOCH_MAX else None
-    if isinstance(t, str) and _DAY_RE.match(str.__str__(t)) \
-            and _instant(t) is not None:
-        return str.__str__(t)
+        if _EPOCH_MIN <= t <= _EPOCH_MAX:
+            return t, float(t)
+        return None
+    if isinstance(t, str) and _DAY_RE.match(str.__str__(t)):
+        instant = _instant(t)
+        if instant is not None:
+            return str.__str__(t), instant
     return None
 
 
 def _row_time(t):
     """Row-bar time: ISO date/datetime string or int epoch."""
-    if _instant(t) is None:
+    parsed = _row_time_instant(t)
+    return parsed[0] if parsed is not None else None
+
+
+def _row_time_instant(t):
+    """(row_time, instant) or None (perf17c, as above)."""
+    instant = _instant(t)
+    if instant is None:
         return None
-    return str.__str__(t) if isinstance(t, str) else int.__int__(t) \
-        if isinstance(t, int) else int(t)
+    row_t = str.__str__(t) if isinstance(t, str) \
+        else int.__int__(t) if isinstance(t, int) else int(t)
+    return row_t, instant
 
 
 def clean_bar_dicts(bars) -> list:
@@ -447,13 +539,19 @@ def clean_bar_dicts(bars) -> list:
     by_time = {}
     if not isinstance(bars, (list, tuple)):
         return []
+    # One future bound for the whole series (perf17c).
+    future_bound = time.time() + 2 * 86400
     for bar in _plain_seq(bars, 100_000):
         if not isinstance(bar, dict):
             continue
-        t = _epoch_time(dict.get(bar, "time"))
-        if t is None:
+        parsed = _epoch_time_instant(dict.get(bar, "time"))
+        if parsed is None:
             continue
-        ohlc = _ohlc(lambda k, _b=bar: dict.get(_b, k))
+        t, instant = parsed
+        ohlc = _ohlc_values(dict.get(bar, "open"),
+                            dict.get(bar, "high"),
+                            dict.get(bar, "low"),
+                            dict.get(bar, "close"))
         if ohlc is None:
             continue
         clean = {"time": t}
@@ -461,11 +559,10 @@ def clean_bar_dicts(bars) -> list:
         if dict.__contains__(bar, "volume"):
             vol = _finite(dict.get(bar, "volume"))
             clean["volume"] = vol if vol is not None and 0 < vol <= 1e12 else 0.0
-        instant = _instant(t)
         # A bar dated far in the future is not a live bar
         # (2d broker-clock tolerance, as reader_page): drawing
         # it presents a fabricated future as the live edge.
-        if instant is None or instant > time.time() + 2 * 86400:
+        if instant > future_bound:
             continue
         by_time[instant] = clean
     return [by_time[t] for t in sorted(by_time)]
@@ -477,25 +574,25 @@ def clean_bar_rows(rows) -> list:
     by_time = {}
     if not isinstance(rows, (list, tuple)):
         return []
+    future_bound = time.time() + 2 * 86400
     for row in _plain_seq(rows, 100_000):
         if not isinstance(row, (list, tuple)):
             continue
         row = _plain_seq(row, 6)
         if len(row) < 5:
             continue
-        t = _row_time(row[0])
-        if t is None:
+        parsed = _row_time_instant(row[0])
+        if parsed is None:
             continue
-        vals = dict(zip(("open", "high", "low", "close"), row[1:5]))
-        ohlc = _ohlc(vals.get)
+        t, instant = parsed
+        ohlc = _ohlc_values(row[1], row[2], row[3], row[4])
         if ohlc is None:
             continue
         clean = [t, *ohlc]
         if len(row) > 5:
             vol = _finite(row[5])
             clean.append(vol if vol is not None and 0 < vol <= 1e12 else None)
-        instant = _instant(t)
-        if instant is None or instant > time.time() + 2 * 86400:
+        if instant > future_bound:
             continue
         by_time[instant] = clean
     return [by_time[t] for t in sorted(by_time)]
