@@ -83,26 +83,18 @@ from math import isfinite as _isfinite
 def _finite_rs(rs):
     """(clean, nonfinite, censored): finite numeric R only.
 
-    bool/str/NaN/inf are dropped and counted, never coerced into
-    expectancy or PF; None (invalid/timeout simulate) is censored,
-    counted, never silently vanished from the denominator story.
+    bool/str/NaN/inf/lying subclasses are dropped and counted,
+    never coerced into expectancy or PF; None (invalid/timeout
+    simulate) is censored, counted, never silently vanished
+    from the denominator story.  |R|>1e6 is corrupt.
     """
     clean, nonfinite, censored = [], 0, 0
     for r in rs or []:
         if r is None:
             censored += 1
             continue
-        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
-            nonfinite += 1
-            continue
-        try:
-            v = float(r)
-        except (TypeError, ValueError):
-            nonfinite += 1
-            continue
-        if not _isfinite(v) or abs(v) > 1e6:
-            # |R|>1e6 is corrupt, not expectancy; it also
-            # overflowed total/PF to inf in JSON reports.
+        v = _fin(r)
+        if v is None or abs(v) > 1e6:
             nonfinite += 1
             continue
         clean.append(v)
@@ -110,22 +102,27 @@ def _finite_rs(rs):
 
 
 def _fin(x):
-    """Finite float or None; bool/str never coerced."""
-    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+    """Finite float or None; exact plain/numpy numbers only — a
+    float subclass lies through __float__ (stored -5 claims
+    +999) and can flip between check and use (scripts7c)."""
+    if type(x).__module__ not in ("builtins", "numpy") \
+            or type(x).__name__ not in (
+                "int", "float", "int64", "int32",
+                "float64", "float32"):
         return None
     try:
         v = float(x)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return v if _isfinite(v) else None
 
 
 def _dir_ok(d):
-    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+    return (type(d).__module__ in ("builtins", "numpy") and type(d).__name__ in ("int", "int64", "int32")) and int(d) in (1, -1)
 
 
 def _idx_ok(i, n):
-    return (type(i).__name__ in ("int", "int64", "int32")
+    return ((type(i).__module__ in ("builtins", "numpy") and type(i).__name__ in ("int", "int64", "int32"))
             and 0 <= int(i) < n)
 
 class _ReplayFeed:
@@ -181,10 +178,49 @@ def _journal_notes(journal):
             yield str(r.get("text") or r.get("message") or ""), r
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--days", type=int, default=7)
-    ap.add_argument("--frame-bars", type=int, default=400)
+
+
+def _ascii_int(text):
+    """CLI int, ASCII spelling only: int() also accepts unicode
+    digits and underscores (scripts7c)."""
+    body = text[1:] if text[:1] in ("+", "-") else text
+    if not body or len(body) > 18 or not all(
+            "0" <= c <= "9" for c in body):
+        raise argparse.ArgumentTypeError(
+            f"not an ASCII integer: {text!r}")
+    return int(text)
+
+
+def _duplicate_flag(argv, flags):
+    """Duplicate flags refuse: argparse last-wins silently
+    replaced the first stated value (scripts7c).  argv=None
+    means the real CLI argv, exactly as parse_args sees it."""
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(t in ("-h", "--help") for t in toks
+           if type(t) is str):
+        return None
+    seen = set()
+    for tok in toks:
+        if type(tok) is not str:
+            return "non-text"
+        if tok == "--":
+            break
+        name = tok.split("=", 1)[0]
+        if name in flags:
+            if name in seen:
+                return name
+            seen.add(name)
+    return None
+
+
+def main(argv=None) -> int:
+    if _duplicate_flag(argv, ('--days', '--frame-bars', '--start', '--tmpdir')):
+        print('duplicate flag — refusing',
+              file=sys.stderr)
+        return 2
+    ap = argparse.ArgumentParser(allow_abbrev=False)
+    ap.add_argument("--days", type=_ascii_int, default=7)
+    ap.add_argument("--frame-bars", type=_ascii_int, default=400)
     ap.add_argument("--start", default=None,
                     help="window start YYYY-MM-DD (default: the last "
                     "--days of data)")
@@ -195,7 +231,15 @@ def main() -> int:
                     "beside a running one — the replay wipes its "
                     "state dir at startup, so two runs MUST NOT "
                     "share one.")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    for _flag, _val in (("--start", args.start),
+                        ("--tmpdir", args.tmpdir)):
+        if _val is not None and not _val.strip():
+            # Blank fell back to the default window /
+            # default state dir (which the replay wipes).
+            print(f"{_flag} must not be blank",
+                  file=sys.stderr)
+            return 2
     if args.days <= 0 or args.days > 3660 \
             or args.frame_bars < 200 or args.frame_bars > 20000:
         print("error: --days in (0, 3660] and --frame-bars "
@@ -462,7 +506,8 @@ def main() -> int:
     print(json.dumps({k: v for k, v in out.items()
                       if k != "rows"}, indent=2, allow_nan=False))
     fout = tmp / "store_trigger_counts.json"
-    if fout.is_symlink() or (fout.exists() and not fout.is_file()):
+    if fout.is_symlink() or (fout.exists() and (not fout.is_file()
+            or fout.stat().st_nlink > 1)):
         raise SystemExit(f"refusing symlinked report path: {fout}")
     fout.write_text(json.dumps(out, indent=2, allow_nan=False))
     print(f"wrote {fout}")

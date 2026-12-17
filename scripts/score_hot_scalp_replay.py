@@ -47,12 +47,65 @@ import pandas as pd
 
 
 def _num(v) -> float | None:
-    """Finite real number or None — strings/bools are corrupt, never
-    coerced into prices."""
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
+    """Finite real number or None — strings/bools/lying float
+    subclasses are corrupt, never coerced into prices."""
+    if type(v).__module__ not in ("builtins", "numpy") \
+            or type(v).__name__ not in (
+                "int", "float", "int64", "int32",
+                "float64", "float32"):
         return None
-    f = float(v)
+    try:
+        f = float(v)
+    except OverflowError:
+        return None
     return f if math.isfinite(f) else None
+
+
+def _clean_label(v) -> str:
+    """Strategy label safe to print: exact str, one line, no
+    ANSI/control/bidi, capped, secret-shaped redacted."""
+    if type(v) is not str or not v.strip():
+        return "unknown"
+    lowered = v.lower()
+    if any(w in lowered for w in (
+            "token", "password", "secret", "api_key", "apikey",
+            "bearer", "cookie", "session")):
+        return "redacted"
+    cleaned = "".join(
+        c if c.isprintable() and c not in "\u202a\u202b\u202c"
+        "\u202d\u202e\u2066\u2067\u2068\u2069\ufeff"
+        else "?" for c in v.strip())
+    return cleaned[:64] or "unknown"
+
+
+def _strict_loads(line: str):
+    """JSON with duplicate keys / NaN / 1e999 / huge ints refused:
+    json.loads last-wins a respelled duplicate direction and
+    mints inf from 1e999 without spelling Infinity."""
+    def no_dupes(pairs):
+        obj = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"duplicate key {k!r}")
+            obj[k] = v
+        return obj
+
+    def bounded_float(text):
+        v = float(text)
+        if not math.isfinite(v):
+            raise ValueError(f"non-finite number {text!r}")
+        return v
+
+    def bounded_int(text):
+        if len(text.lstrip("-")) > 18:
+            raise ValueError("integer too large")
+        return int(text)
+
+    return json.loads(
+        line, object_pairs_hook=no_dupes,
+        parse_float=bounded_float, parse_int=bounded_int,
+        parse_constant=lambda c: (_ for _ in ()).throw(
+            ValueError(f"non-finite constant {c!r}")))
 
 
 def _ts(v):
@@ -85,6 +138,12 @@ def score_candidates(candidates, ticks: pd.DataFrame,
             or not isinstance(ticks.index, pd.DatetimeIndex):
         raise ValueError("ticks must be a DataFrame with a "
                          "DatetimeIndex and bid/ask columns")
+    if ticks.columns.duplicated().any():
+        raise ValueError("ticks carry duplicate columns")
+    if ticks.index.has_duplicates:
+        # Divergent quotes at one instant: first-touch order is
+        # arbitrary, so the outcome would be minted by sort luck.
+        raise ValueError("ticks carry duplicate timestamps")
     ticks = ticks.sort_index()
     # Corrupt ticks are absent: an inf bid used to mint a win, a
     # negative quote is not a market.
@@ -119,8 +178,10 @@ def score_candidates(candidates, ticks: pd.DataFrame,
             bucket["invalid_entry"] += 1
 
     for cand in candidates or []:
-        if not isinstance(cand, dict):
-            cand = {"_corrupt": repr(cand)}
+        if type(cand) is not dict:
+            # A dict subclass can lie through .get between the
+            # dedupe key and the scored fields.
+            cand = {"_corrupt": type(cand).__name__}
         # Exact duplicate emissions count once: replaying the
         # same candidate 30x must not mint n=30 expectancy.
         try:
@@ -132,7 +193,7 @@ def score_candidates(candidates, ticks: pd.DataFrame,
             duplicates += 1
             continue
         _seen.add(_key)
-        strategy = str(cand.get("strategy") or "unknown")
+        strategy = _clean_label(cand.get("strategy"))
         bucket = per_strategy.setdefault(
             strategy, {"candidates": 0, "wins": 0, "losses": 0,
                        "open": 0, "invalid_entry": 0, "resolved": 0,
@@ -173,6 +234,9 @@ def score_candidates(candidates, ticks: pd.DataFrame,
                 # candidate over the full horizon it never had.
                 _invalid()
                 continue
+            if expiry <= trigger:
+                _invalid()
+                continue
             try:
                 horizon_end = min(horizon_end, expiry)
             except TypeError:
@@ -189,7 +253,10 @@ def score_candidates(candidates, ticks: pd.DataFrame,
             continue
         risk = abs(eff_entry - stop)
         reward = abs(target - eff_entry)
-        if risk < 1e-6 or not math.isfinite(reward / risk):
+        if risk < 1e-6 or not math.isfinite(reward / risk) \
+                or reward / risk > 1e6:
+            # A sub-micro risk mints a million-R win from one
+            # tick: corrupt geometry, not expectancy.
             _invalid()
             continue
         try:
@@ -249,18 +316,67 @@ def score_candidates(candidates, ticks: pd.DataFrame,
     }
 
 
+
+
+def _ascii_float(text):
+    """CLI float, ASCII spelling only: float() also accepts
+    unicode digits, underscores and nan/inf words (scripts7c)."""
+    if not text.isascii() or "_" in text \
+            or text.strip() != text or not text:
+        raise argparse.ArgumentTypeError(
+            f"not an ASCII number: {text!r}")
+    try:
+        return float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"not an ASCII number: {text!r}") from None
+
+
+def _duplicate_flag(argv, flags):
+    """Duplicate flags refuse: argparse last-wins silently
+    replaced the first stated value (scripts7c).  argv=None
+    means the real CLI argv, exactly as parse_args sees it."""
+    toks = list(_sys.argv[1:] if argv is None else argv)
+    if any(t in ("-h", "--help") for t in toks
+           if type(t) is str):
+        return None
+    seen = set()
+    for tok in toks:
+        if type(tok) is not str:
+            return "non-text"
+        if tok == "--":
+            break
+        name = tok.split("=", 1)[0]
+        if name in flags:
+            if name in seen:
+                return name
+            seen.add(name)
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
+    if _duplicate_flag(argv, ('--horizon-minutes',)):
+        print('duplicate flag — refusing',
+              file=_sys.stderr)
+        return 2
     parser = argparse.ArgumentParser(
-        description="Score Hot Scalp replay candidates cost-inclusively.")
+        description="Score Hot Scalp replay candidates cost-inclusively.",
+        allow_abbrev=False)
     parser.add_argument("replay_jsonl", type=Path)
     parser.add_argument("ticks_csv", type=Path)
-    parser.add_argument("--horizon-minutes", type=float, default=120.0)
+    parser.add_argument("--horizon-minutes", type=_ascii_float, default=120.0)
     args = parser.parse_args(argv)
     if _num(args.horizon_minutes) is None \
             or not 0 < args.horizon_minutes <= 60 * 24 * 30:
         print("--horizon-minutes must be finite in (0, 43200], "
               f"got {args.horizon_minutes!r}")
         return 2
+    for _path, _what in ((args.replay_jsonl, "replay file"),
+                         (args.ticks_csv, "ticks file")):
+        if _path.is_symlink() or (_path.exists()
+                                  and not _path.is_file()):
+            print(f"{_what} is not a regular file: {_path}")
+            return 2
     candidates = []
     try:
         lines = args.replay_jsonl.read_text().splitlines()
@@ -271,7 +387,7 @@ def main(argv: list[str] | None = None) -> int:
         if not line.strip():
             continue
         try:
-            row = json.loads(line)
+            row = _strict_loads(line)
         except ValueError:
             # A corrupt line used to be silently dropped — it
             # could be exactly the losing candidate.
@@ -285,6 +401,14 @@ def main(argv: list[str] | None = None) -> int:
         print("no candidate_shadow events to score")
         return 2
     try:
+        _header = args.ticks_csv.read_text(
+            errors="replace").splitlines()
+        if _header:
+            _cols = [c.strip().lower()
+                     for c in _header[0].split(",")]
+            if len(_cols) != len(set(_cols)):
+                print("ticks CSV carries duplicate columns")
+                return 2
         ticks = pd.read_csv(args.ticks_csv, parse_dates=["time"])
         ticks = ticks.set_index("time").sort_index()
         result = score_candidates(candidates, ticks,

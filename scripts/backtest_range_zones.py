@@ -46,6 +46,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 import time
 from collections import Counter, defaultdict
@@ -63,16 +64,20 @@ bt_full = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(bt_full)
 
 from goldenswing.live.hierarchy import evaluate_hierarchy  # noqa: E402
-from goldenswing.live.range import (  # noqa: E402
-    BoundaryTracker, detect_range)
+from goldenswing.live.range import BoundaryTracker, detect_range  # noqa: E402
 from goldenswing.live.regime_state import (  # noqa: E402
-    RegimeState, load_regime_state, save_regime_state)
+    RegimeState,
+    load_regime_state,
+    save_regime_state,
+)
 from goldenswing.live.zones import ZoneStore  # noqa: E402
 from goldenswing.playbooks.base import EngineContext  # noqa: E402
 from goldenswing.playbooks.range_regime import (  # noqa: E402
-    RangeCompressionBreakoutPlaybook, RangeMeanReversionPlaybook,
-    RangeQMPlaybook, RangeSweepReclaimPlaybook)
-
+    RangeCompressionBreakoutPlaybook,
+    RangeMeanReversionPlaybook,
+    RangeQMPlaybook,
+    RangeSweepReclaimPlaybook,
+)
 
 # Resampled frames are OPEN-stamped (floor of the open).  Passing
 # stamps="close" told evaluate_hierarchy the forming HTF bar had
@@ -120,10 +125,70 @@ def _r_stats(rs: list[float]) -> dict:
     }
 
 
+class _OnceAction(argparse.Action):
+    """Duplicate flag refusal (scripts7a): argparse last-wins
+    silently replaced the first stated destination/window, and
+    a duplicated store_true hid a doubled dispatch."""
+
+    def __call__(self, parser, namespace, values,
+                 option_string=None):
+        seen = getattr(namespace, "_once_seen", None)
+        if seen is None:
+            seen = namespace._once_seen = set()
+        if self.dest in seen:
+            parser.error(f"{option_string} given more than once")
+        seen.add(self.dest)
+        setattr(namespace, self.dest, values)
+
+
+def _ascii_int(value):
+    """ASCII integer only: int() accepts 1_0, +3, 010 and
+    unicode digits — a respelled window is not the typed one."""
+    if (type(value) is not str or not value or len(value) > 100
+            or not re.fullmatch(r"-?(0|[1-9][0-9]*)", value)):
+        raise argparse.ArgumentTypeError(
+            f"must be an ASCII integer, got {value!r}")
+    return int(value)
+
+
+def _write_report(path, text) -> bool:
+    """Report write that cannot write through an alias
+    (scripts7a): the pre-compute symlink check left hardlink
+    truncation, ancestor-symlink and swap-to-symlink during
+    the long measurement open.  O_NOFOLLOW + fstat nlink on
+    the OPEN fd closes all three; False = refused, victim
+    untouched."""
+    import os as _os
+    import stat as _stat
+    p = Path(path)
+    try:
+        absolute = p if p.is_absolute() else Path.cwd() / p
+        if p.is_symlink() or any(
+                a.is_symlink() for a in absolute.parents):
+            return False
+        fd = _os.open(p, _os.O_WRONLY | _os.O_CREAT
+                      | getattr(_os, "O_NOFOLLOW", 0) | getattr(_os, "O_NONBLOCK", 0), 0o644)
+    except OSError:
+        return False
+    try:
+        st = _os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            return False
+        _os.ftruncate(fd, 0)
+        view = memoryview(text.encode())
+        while view:
+            view = view[_os.write(fd, view):]
+        return True
+    except OSError:
+        return False
+    finally:
+        _os.close(fd)
+
+
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--out", default=None)
-    ap.add_argument("--max-bars", type=int, default=None,
+    ap = argparse.ArgumentParser(allow_abbrev=False, description=__doc__)
+    ap.add_argument("--out", action=_OnceAction, default=None)
+    ap.add_argument("--max-bars", action=_OnceAction, type=_ascii_int, default=None,
                     help="limit H1 bars walked (debug only)")
     args = ap.parse_args(argv)
     if args.max_bars is not None and args.max_bars <= 0:
@@ -481,15 +546,18 @@ def main(argv=None) -> int:
                          "footprint score", "STATE 6 management"],
         "elapsed_s": round(time.monotonic() - t0, 1),
     }
-    (out / "results.json").write_text(json.dumps(
-        report, indent=2, default=str, allow_nan=False))
+    if n_h1 and regime_counts.get("evaluate_error", 0) >= n_h1:
+        print("INCONCLUSIVE: evaluate_hierarchy errored on "
+              "every walked bar — no regime was measured; "
+              "report not overwritten.")
+        return 3
+    if not _write_report(out / "results.json", json.dumps(
+            report, indent=2, default=str, allow_nan=False)):
+        print("results.json aliased — refusing", file=sys.stderr)
+        return 2
     print(json.dumps(report, indent=2, default=str,
                      allow_nan=False)[:4000], flush=True)
     print(f"report: {out / 'results.json'}", flush=True)
-    if n_h1 and regime_counts.get("evaluate_error", 0) >= n_h1:
-        print("INCONCLUSIVE: evaluate_hierarchy errored on "
-              "every walked bar — no regime was measured.")
-        return 3
     return 0
 
 

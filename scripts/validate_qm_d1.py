@@ -339,13 +339,45 @@ def replay_oct14(d1: pd.DataFrame) -> None:
               f"R={c.outcome.r_net:+.2f} exit={c.outcome.exit_reason}")
 
 
+
+def _duplicate_flag(argv, flags):
+    """Duplicate flags refuse: argparse last-wins silently
+    replaced the first stated value (scripts7c).  argv=None
+    means the real CLI argv, exactly as parse_args sees it."""
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(t in ("-h", "--help") for t in toks
+           if type(t) is str):
+        return None
+    seen = set()
+    for tok in toks:
+        if type(tok) is not str:
+            return "non-text"
+        if tok == "--":
+            break
+        name = tok.split("=", 1)[0]
+        if name in flags:
+            if name in seen:
+                return name
+            seen.add(name)
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--csv", type=Path, default=None,
+    if _duplicate_flag(argv, ('--csv', '--replay-oct14')):
+        print('duplicate flag — refusing',
+              file=sys.stderr)
+        return 2
+    ap = argparse.ArgumentParser(allow_abbrev=False)
+    ap.add_argument("--csv", default=None,
                     help="native MT5 D1 CSV (skips H1 resampling)")
     ap.add_argument("--replay-oct14", action="store_true",
                     help="attempt the Oct 14 2026 setup replay")
     args = ap.parse_args(argv)
+    if args.csv is not None and not str(args.csv).strip():
+        print('--csv must not be blank', file=sys.stderr)
+        return 2
+    if args.csv is not None:
+        args.csv = Path(args.csv)
     if args.replay_oct14 and args.csv is None:
         # The replay is defined on the native file; without --csv
         # it was silently ignored and the resampled run exited 0.

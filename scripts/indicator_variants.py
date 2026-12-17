@@ -19,6 +19,7 @@ stoch_cross, cci_cross.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -36,6 +37,57 @@ from goldenswing.playbooks.owner_method import bos_events
 
 REVERSAL = {"rsi_cross", "stoch_cross", "cci_cross"}
 
+
+def _argv_guard(parser, argv):
+    """Duplicate flags (argparse last-wins) and --help-plus-junk
+    (help swallows the rest) silently changed the run; refuse.
+    Abbreviation is off at the parser (allow_abbrev=False)."""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    seen = set()
+    for tok in tokens:
+        if tok == "--":
+            break
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen:
+                parser.error(f"duplicate flag --{name}")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error(f"unknown flag {tok}")
+            if "h" in seen:
+                parser.error("duplicate flag -h")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
+def _out_refusal(path):
+    """Symlink/ancestor/non-regular/hardlink report destinations
+    refuse: write_text truncates through every one of them."""
+    path = Path(path)
+    if not str(path).strip():
+        return "refusing blank report path"
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    if any(a.is_symlink() for a in absolute.parents):
+        return f"refusing symlinked ancestor for report path {path}"
+    if path.is_symlink():
+        return f"refusing symlinked report path {path}"
+    if path.exists():
+        if not path.is_file():
+            return f"refusing non-regular report path {path}"
+        try:
+            if path.stat().st_nlink > 1:
+                return f"refusing hardlinked report path {path}"
+        except OSError:
+            return f"refusing unstatable report path {path}"
+    return None
+
+
 def setups(fr):
     m = fr["M15"]; h, lo, c = m.h, m.lo, m.c
     atr = atr_series(h, lo, c); r = rsi14(c)
@@ -44,9 +96,15 @@ def setups(fr):
         "bb_squeeze_break","supertrend_flip","donchian_break",
         "adx_trend_pullback")}
     def add(name, i, d, stop=None):
-        out[name].append((m.end[i], d,
-            float(stop if stop is not None else c[i]-d*atr[i]),
-            float(c[i])))
+        # Last bar may still be forming: its close is future
+        # information at setup time, never a setup.
+        if type(i) is not int or not 0 <= i < len(c) - 1 \
+                or d not in (1, -1):
+            return
+        _stop = float(stop if stop is not None else c[i]-d*atr[i])
+        if not np.isfinite(_stop) or not np.isfinite(c[i]):
+            return
+        out[name].append((m.end[i], d, _stop, float(c[i])))
     # stochastic 14,3
     hh = pd.Series(h).rolling(14).max(); ll = pd.Series(lo).rolling(14).min()
     stoch = ((pd.Series(c)-ll)/(hh-ll).replace(0,np.nan)*100).rolling(3).mean().to_numpy()
@@ -55,6 +113,8 @@ def setups(fr):
     cci = ((pd.Series(tp)-sma_tp)/(0.015*md.replace(0,np.nan))).to_numpy()
     # daily VWAP (tick volume if present else equal)
     vol = m.df["tick_volume"].to_numpy(float) if "tick_volume" in m.df else np.ones(len(c))
+    if not np.isfinite(vol).all() or (vol < 0).any():
+        raise ValueError("corrupt tick_volume values")
     day = pd.DatetimeIndex(m.df["time"]).floor("D")
     vwap = pd.Series(tp*vol).groupby(day).cumsum().to_numpy() / \
         pd.Series(vol).groupby(day).cumsum().to_numpy()
@@ -121,10 +181,18 @@ def setups(fr):
     for i in range(201, len(c)):
         if c[i-1]<=poc[i-1] and c[i]>poc[i]: add("poc_reclaim", i, 1, poc[i]-0.5*atr[i])
         if c[i-1]>=poc[i-1] and c[i]<poc[i]: add("poc_reclaim", i, -1, poc[i]+0.5*atr[i])
-    for rows in out.values(): rows.sort(key=lambda x: x[0])
+    for rows in out.values():
+        rows[:] = sorted(set(rows), key=lambda x: x[0])
     return out
 
-def main():
+def main(argv=None):
+    _ap = argparse.ArgumentParser(allow_abbrev=False)
+    _ap.parse_args(_argv_guard(_ap, argv))
+    dest = Path("/home/hatch/workspace/gs-indicators-verify")
+    _refusal = _out_refusal(dest / "indicators.json")
+    if _refusal is not None:
+        print(_refusal, file=sys.stderr)
+        return 2
     fr = {tf: Frame(tf) for tf in ("M1","M5","M15","H4","D1")}
     shapes = setups(fr)
     bos1 = bos_events(fr["M1"].df)
@@ -202,11 +270,4 @@ def main():
 
 
 if __name__ == "__main__":
-    import sys as _sys
-    if _sys.argv[1:] in (["-h"], ["--help"]):
-        print("usage: indicator_variants.py (no arguments)")
-        raise SystemExit(0)
-    if len(_sys.argv) > 1:
-        print("usage: indicator_variants.py (no arguments)", file=_sys.stderr)
-        raise SystemExit(2)
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

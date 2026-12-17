@@ -13,9 +13,13 @@ Intrabar stop-first. Policies:
  H ladder_earlytp: 50%@0.75R+BE, 30%@1.5R, 20%@2R (late plan)
 Wire rule: variant beats B both halves, n>=100.
 """
+import argparse
 import csv
+import itertools
 import json
 import math
+import re as _re
+import sys
 from pathlib import Path
 
 POLICIES = "ABCDEFGHI"
@@ -24,26 +28,117 @@ SRC = ("/home/hatch/workspace/gs-mt5-export-20261211/"
 DEST = Path("/home/hatch/workspace/gs-management-verify")
 
 
+
+def _argv_guard(parser, argv):
+    """Duplicate flags (argparse last-wins) and --help-plus-junk
+    (help swallows the rest) silently changed the run; refuse.
+    Abbreviation is off at the parser (allow_abbrev=False)."""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    seen = set()
+    for tok in tokens:
+        if tok == "--":
+            break
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen:
+                parser.error(f"duplicate flag --{name}")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error(f"unknown flag {tok}")
+            if "h" in seen:
+                parser.error("duplicate flag -h")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
+def _out_refusal(path):
+    """Symlink/ancestor/non-regular/hardlink report destinations
+    refuse: write_text truncates through every one of them."""
+    path = Path(path)
+    if not str(path).strip():
+        return "refusing blank report path"
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    if any(a.is_symlink() for a in absolute.parents):
+        return f"refusing symlinked ancestor for report path {path}"
+    if path.is_symlink():
+        return f"refusing symlinked report path {path}"
+    if path.exists():
+        if not path.is_file():
+            return f"refusing non-regular report path {path}"
+        try:
+            if path.stat().st_nlink > 1:
+                return f"refusing hardlinked report path {path}"
+        except OSError:
+            return f"refusing unstatable report path {path}"
+    return None
+
+
 def col(r, names):
+    present = [n for n in names if n in r]
+    if len(present) > 1:
+        # Respelled duplicate columns (high + High) are ambiguous.
+        raise ValueError(f"duplicate columns {present}")
     for n in names:
         if n in r:
-            return float(r[n])
+            text = r[n]
+            if type(text) is not str or not _re.fullmatch(
+                    r"[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)"
+                    r"([eE][+-]?[0-9]{1,3})?", text.strip()):
+                raise ValueError(f"respelled number {text!r}")
+            return float(text)
     raise KeyError(names)
 
 
 def load_rows(path=SRC):
     """Validated OHLC arrays.  NaN/inf/impossible prints used to
     load as bars and mint NaN expectancy in the JSON report."""
+    _path = Path(path)
+    if _path.is_symlink() or (_path.exists()
+                              and not _path.is_file()):
+        raise ValueError(f"{path}: symlinked/non-regular input")
     with open(path) as fh:
-        rows = list(csv.DictReader(fh))
+        reader = csv.DictReader(fh)
+        fields = reader.fieldnames or []
+        if len(fields) != len(set(fields)):
+            raise ValueError(f"{path}: duplicate columns {fields}")
+        rows = list(reader)
     if not rows:
         raise ValueError(f"{path}: no bars")
+    if "time" in fields:
+        # Shuffled/duplicate/future stamps are lookahead, not bars.
+        from datetime import datetime, timedelta, timezone
+        stamps = []
+        for r in rows:
+            try:
+                stamp = datetime.fromisoformat(
+                    str(r["time"]).replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise ValueError(
+                    f"{path}: bad timestamp {r['time']!r}") from exc
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            stamps.append(stamp)
+        if any(b <= a for a, b in itertools.pairwise(stamps)):
+            raise ValueError(f"{path}: time not strictly increasing")
+        if stamps[-1] > datetime.now(timezone.utc) \
+                + timedelta(days=1):
+            raise ValueError(f"{path}: future-stamped bars")
     H = [col(r, ("high", "High")) for r in rows]
     L = [col(r, ("low", "Low")) for r in rows]
     C = [col(r, ("close", "Close")) for r in rows]
+    O = [col(r, ("open", "Open")) for r in rows] \
+        if any(k in rows[0] for k in ("open", "Open")) else None
     for i, (h, lo, c) in enumerate(zip(H, L, C)):
-        if not all(math.isfinite(v) and v > 0 for v in (h, lo, c)) \
-                or h < lo or not lo <= c <= h:
+        if not all(math.isfinite(v) and 0 < v <= 1e12
+                   for v in (h, lo, c)) \
+                or h < lo or not lo <= c <= h \
+                or (O is not None and not lo <= O[i] <= h):
             raise ValueError(f"{path} row {i + 2}: corrupt OHLC "
                              f"{h}/{lo}/{c}")
     return H, L, C
@@ -68,7 +163,7 @@ def _entries(H, L, C, atr):
     n = len(C)
     entries = []
     for i in range(30, n - 200):
-        if math.isnan(atr[i]) or atr[i] <= 0:
+        if not math.isfinite(atr[i]) or atr[i] <= 0:
             continue
         if C[i] > max(H[i - 20:i]):
             entries.append((i, 1))
@@ -99,10 +194,20 @@ def swings_upto(H, L, i):
 
 
 def simulate(policy, entries, H, L, C, atr):
-    if policy not in POLICIES:
-        # An unknown policy used to fall through every branch and
-        # exit at the horizon — a fabricated variant reading.
+    if type(policy) is not str or policy not in tuple(POLICIES):
+        # "AB"/"" are substrings of POLICIES and used to fall
+        # through every branch to a fabricated horizon exit.
         raise ValueError(f"unknown policy {policy!r}")
+    if not (len(H) == len(L) == len(C) == len(atr)):
+        raise ValueError("bar arrays disagree in length")
+    for _i, _d in entries:
+        if type(_i) is not int or not 0 <= _i < len(C) \
+                or type(_d) is not int or _d not in (1, -1) \
+                or type(atr[_i]).__name__ not in (
+                    "int", "float", "float64") \
+                or not math.isfinite(float(atr[_i])) \
+                or float(atr[_i]) <= 0:
+            raise ValueError(f"forged entry {(_i, _d)!r}")
     n = len(C)
     out=[]
     for i,d in entries:
@@ -157,30 +262,54 @@ def _summarize(v):
     vals = []
     invalid = 0
     for x in v:
-        if isinstance(x, bool) or not isinstance(x, (int, float)) \
-                or not math.isfinite(float(x)):
+        if type(x).__name__ not in ("int", "float", "int64",
+                                    "int32", "float64", "float32"):
+            invalid += 1
+            continue
+        try:
+            value = float(x)
+        except (TypeError, ValueError, OverflowError):
+            invalid += 1
+            continue
+        if not math.isfinite(value) or abs(value) > 1e6:
             invalid += 1
         else:
-            vals.append(float(x))
+            vals.append(value)
     if not vals:
         out = {"n": 0, "exp": None, "total": None,
                "h1": None, "h2": None}
     else:
         h = len(vals) // 2
-        out = {"n": len(vals),
-               "exp": round(sum(vals) / len(vals), 4),
-               "total": round(sum(vals), 1),
-               "h1": round(sum(vals[:h]) / h, 4) if h else None,
-               "h2": round(sum(vals[h:]) / (len(vals) - h), 4)}
+
+        def _mean(part):
+            if not part:
+                return None
+            try:
+                v = math.fsum(part) / len(part)
+            except OverflowError:
+                return None
+            return round(v, 4) if math.isfinite(v) else None
+
+        try:
+            _total = math.fsum(vals)
+        except OverflowError:
+            _total = math.inf
+        out = {"n": len(vals), "exp": _mean(vals),
+               "total": round(_total, 1)
+               if math.isfinite(_total) else None,
+               "h1": _mean(vals[:h]), "h2": _mean(vals[h:])}
     if invalid:
         out["invalid"] = invalid
     return out
 
 
-def main() -> int:
+def main(argv=None) -> int:
+    _ap = argparse.ArgumentParser(allow_abbrev=False)
+    _ap.parse_args(_argv_guard(_ap, argv))
     dest_file = DEST / "variants.json"
-    if DEST.is_symlink() or dest_file.is_symlink() or (dest_file.exists() and not dest_file.is_file()):
-        print(f"refusing to write through symlink: {dest_file}")
+    _refusal = _out_refusal(dest_file)
+    if _refusal is not None:
+        print(_refusal, file=sys.stderr)
         return 2
     H, L, C = load_rows()
     atr = _atr(H, L, C)
@@ -192,17 +321,14 @@ def main() -> int:
     res = {p: _summarize(simulate(p, entries, H, L, C, atr))
            for p in POLICIES}
     print(json.dumps(res, indent=1, allow_nan=False))
-    DEST.mkdir(exist_ok=True)
+    _refusal = _out_refusal(dest_file)
+    if _refusal is not None:
+        print(_refusal, file=sys.stderr)
+        return 2
+    DEST.mkdir(parents=True, exist_ok=True)
     dest_file.write_text(json.dumps(res, indent=1, allow_nan=False))
     return 0
 
 
 if __name__ == "__main__":
-    import sys as _sys
-    if _sys.argv[1:] in (["-h"], ["--help"]):
-        print("usage: management_variants.py (no arguments)")
-        raise SystemExit(0)
-    if len(_sys.argv) > 1:
-        print("usage: management_variants.py (no arguments)", file=_sys.stderr)
-        raise SystemExit(2)
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

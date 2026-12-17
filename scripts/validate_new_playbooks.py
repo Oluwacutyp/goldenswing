@@ -108,7 +108,7 @@ def load() -> pd.DataFrame:
 def main(argv: list[str] | None = None) -> int:
     # argv used to be ignored entirely: --help started the full
     # measurement.  argparse owns it now (unknown -> rc2).
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.parse_args(argv)
     try:
         df = load()

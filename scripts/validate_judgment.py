@@ -41,11 +41,50 @@ def _same_path(a: str, b: str) -> bool:
         return False
 
 
+
+
+def _ascii_int(text):
+    """CLI int, ASCII spelling only: int() also accepts unicode
+    digits and underscores (scripts7c)."""
+    body = text[1:] if text[:1] in ("+", "-") else text
+    if not body or len(body) > 18 or not all(
+            "0" <= c <= "9" for c in body):
+        raise argparse.ArgumentTypeError(
+            f"not an ASCII integer: {text!r}")
+    return int(text)
+
+
+def _duplicate_flag(argv, flags):
+    """Duplicate flags refuse: argparse last-wins silently
+    replaced the first stated value (scripts7c).  argv=None
+    means the real CLI argv, exactly as parse_args sees it."""
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(t in ("-h", "--help") for t in toks
+           if type(t) is str):
+        return None
+    seen = set()
+    for tok in toks:
+        if type(tok) is not str:
+            return "non-text"
+        if tok == "--":
+            break
+        name = tok.split("=", 1)[0]
+        if name in flags:
+            if name in seen:
+                return name
+            seen.add(name)
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    if _duplicate_flag(argv, ('--journal', '--horizon', '--out', '--json')):
+        print('duplicate flag — refusing',
+              file=sys.stderr)
+        return 2
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--journal", required=True,
                         help="path to mt5_journal.jsonl")
-    parser.add_argument("--horizon", type=int, default=4,
+    parser.add_argument("--horizon", type=_ascii_int, default=4,
                         choices=(1, 4),
                         help="reconciliation horizon in hours")
     parser.add_argument("--out", default=None,
@@ -65,9 +104,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.out is not None and (Path(args.out).is_symlink()
                                   or any(p.is_symlink() for p in
-                                         Path(args.out).parents)
+                                         (Path(args.out) if Path(args.out).is_absolute()
+                                          else Path.cwd() / args.out).parents)
                                   or (Path(args.out).exists()
-                                      and not Path(args.out).is_file())):
+                                      and (not Path(args.out).is_file()
+                                           or Path(args.out).stat().st_nlink > 1))):
         print("--out is a symlink/FIFO (or under a symlinked "
               "directory) — refusing", file=sys.stderr)
         return 2
@@ -103,6 +144,19 @@ def main(argv: list[str] | None = None) -> int:
         report = render_markdown(result)
         print(report)
         if args.out:
+            # Re-check at write time: a flip to symlink/hardlink
+            # during validation must not redirect the report.
+            _out = Path(args.out)
+            _abs = _out if _out.is_absolute() else Path.cwd() / _out
+            if _out.is_symlink() or any(
+                    p.is_symlink() for p in _abs.parents) or (
+                    _out.exists() and (not _out.is_file()
+                                       or _out.stat().st_nlink > 1)) \
+                    or _same_path(args.out, args.journal):
+                print("--out flipped to symlink/hardlink/journal "
+                      "during validation — refusing",
+                      file=sys.stderr)
+                return 2
             try:
                 Path(args.out).write_text(report + "\n",
                                           encoding="utf-8")

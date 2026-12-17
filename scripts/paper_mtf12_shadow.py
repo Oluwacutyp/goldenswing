@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import re as _re
 import sys
 from pathlib import Path
 
@@ -32,6 +33,82 @@ from goldenswing.live.journal_lock import append_journal_record  # noqa: E402
 from goldenswing.live.multitf import PAPER_START_BALANCE_12, PRESETS  # noqa: E402
 
 
+def _argv_guard(parser, argv):
+    """Duplicate flags (argparse last-wins) and --help-plus-junk
+    (help swallows the rest) silently changed the run; refuse.
+    Abbreviation is off at the parser (allow_abbrev=False)."""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    seen = set()
+    for tok in tokens:
+        if tok == "--":
+            break
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen:
+                parser.error(f"duplicate flag --{name}")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error(f"unknown flag {tok}")
+            if "h" in seen:
+                parser.error("duplicate flag -h")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
+def _out_refusal(path):
+    """Symlink/ancestor/non-regular/hardlink report destinations
+    refuse: write_text truncates through every one of them."""
+    path = Path(path)
+    if not str(path).strip():
+        return "refusing blank report path"
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    if any(a.is_symlink() for a in absolute.parents):
+        return f"refusing symlinked ancestor for report path {path}"
+    if path.is_symlink():
+        return f"refusing symlinked report path {path}"
+    if path.exists():
+        if not path.is_file():
+            return f"refusing non-regular report path {path}"
+        try:
+            if path.stat().st_nlink > 1:
+                return f"refusing hardlinked report path {path}"
+        except OSError:
+            return f"refusing unstatable report path {path}"
+    return None
+
+
+def _strict_int(text):
+    """Plain ASCII int only: int() also accepts 1_0 and unicode
+    digits, respellings a shell history should not mint."""
+    if type(text) is not str or not _re.fullmatch(
+            r"[+-]?[0-9]{1,18}", text):
+        raise argparse.ArgumentTypeError(
+            f"not a plain integer: {text!r}")
+    return int(text)
+
+
+def _strict_float(text):
+    """Plain ASCII decimal only: float() also accepts nan/inf
+    words, 1_0 and unicode digits; 1e999 overflows to inf."""
+    if type(text) is not str or not _re.fullmatch(
+            r"[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)"
+            r"([eE][+-]?[0-9]{1,3})?", text):
+        raise argparse.ArgumentTypeError(
+            f"not a plain number: {text!r}")
+    value = float(text)
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError(
+            f"not a finite number: {text!r}")
+    return value
+
+
+
 def run_shadow(*, csv_path: str | Path, preset: str = "swing",
                balance: float = PAPER_START_BALANCE_12,
                journal_path: str | Path) -> dict:
@@ -42,15 +119,35 @@ def run_shadow(*, csv_path: str | Path, preset: str = "swing",
     $12 risk budget, so a reader can never mistake fractional
     measurement for OANDA-executable money.
     """
-    if preset not in PRESETS:
+    if type(preset) is not str or preset not in PRESETS:
         raise ValueError(f"unknown preset {preset!r}, choose from {sorted(PRESETS)}")
-    if isinstance(balance, bool) \
-            or not isinstance(balance, (int, float)) \
-            or not math.isfinite(balance) or balance <= 0:
-        # NaN balance passed `<= 0` as False and ran the shadow
-        # book on fabricated money.
+    if type(balance).__name__ not in ("int", "float"):
         raise ValueError(
             f"balance must be finite and positive (got {balance!r})")
+    try:
+        balance = float(balance)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            f"balance must be finite and positive (got {balance!r})"
+        ) from exc
+    if not math.isfinite(balance) or not 0 < balance <= 1e9:
+        # NaN/huge/lying balance ran the shadow book on
+        # fabricated money; 1e308 risk_money overflowed.
+        raise ValueError(
+            f"balance must be finite in (0, 1e9] (got {balance!r})")
+    _journal = Path(journal_path)
+    _refusal = _out_refusal(_journal)
+    if _refusal is not None:
+        raise ValueError(_refusal)
+    _csv = Path(csv_path)
+    if _csv.is_symlink() or (_csv.exists() and not _csv.is_file()):
+        raise ValueError(f"{csv_path}: symlinked/non-regular input")
+    try:
+        if _journal.exists() and _csv.exists() \
+                and _journal.samefile(_csv):
+            raise ValueError("journal aliases the input CSV")
+    except OSError:
+        pass
     df = load_ohlc_csv(csv_path)
     from goldenswing.backtest.mtf12 import infer_tf
     frames = build_tf_frames({infer_tf(df): df}, PRESETS[preset])
@@ -90,12 +187,14 @@ def run_shadow(*, csv_path: str | Path, preset: str = "swing",
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="MTF12 $12 paper-shadow replay")
+    ap = argparse.ArgumentParser(
+        description="MTF12 $12 paper-shadow replay",
+        allow_abbrev=False)
     ap.add_argument("--csv", required=True)
     ap.add_argument("--preset", default="swing", choices=sorted(PRESETS))
-    ap.add_argument("--balance", type=float, default=PAPER_START_BALANCE_12)
+    ap.add_argument("--balance", type=_strict_float, default=PAPER_START_BALANCE_12)
     ap.add_argument("--journal", default="data/mtf12_shadow_journal.jsonl")
-    args = ap.parse_args(argv)
+    args = ap.parse_args(_argv_guard(ap, argv))
     try:
         summary = run_shadow(csv_path=args.csv, preset=args.preset,
                              balance=args.balance,
@@ -105,6 +204,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     for k, v in summary.items():
         print(f"{k}: {v}")
+    if not summary.get("trades"):
+        print("INCONCLUSIVE: zero shadow trades")
+        return 3
     return 0
 
 

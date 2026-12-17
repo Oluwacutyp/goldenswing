@@ -125,10 +125,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 from goldenswing.execution.executor import (  # noqa: E402
-    AccountState, OrderResult, PendingOrder, Position)
-from goldenswing.execution.mt5_runner import (  # noqa: E402
-    MT5Runner, MT5RunnerConfig)
+    AccountState,
+    OrderResult,
+    PendingOrder,
+    Position,
+)
 from goldenswing.execution.mt5_config import EXECUTE_PLAYBOOK_NAMES
+from goldenswing.execution.mt5_runner import MT5Runner, MT5RunnerConfig  # noqa: E402
 from goldenswing.execution.risk import gold_spec  # noqa: E402
 from goldenswing.live.macrotrend import compute_macrotrend  # noqa: E402
 from goldenswing.live.news import NewsCalendar  # noqa: E402
@@ -341,6 +344,34 @@ def format_notify_message(report: dict | None, out_dir, *, error=None,
     return "\n".join(lines)
 
 
+def _strict_json_obj(raw: bytes) -> dict:
+    """Bot API reply, strict (scripts7a): duplicate keys
+    ({"ok": false, "ok": true}) read last-wins as sent, and
+    NaN/1e999 constants parsed as measurements."""
+    def _no_dup(pairs):
+        obj = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(k)
+            obj[k] = v
+        return obj
+
+    def _reject(token):
+        raise ValueError(token)
+
+    def _bounded(token):
+        v = float(token)
+        if not math.isfinite(v):
+            raise ValueError(token)
+        return v
+
+    parsed = json.loads(raw.decode("utf-8") or "{}",
+                        object_pairs_hook=_no_dup,
+                        parse_constant=_reject,
+                        parse_float=_bounded)
+    return parsed if type(parsed) is dict else {}
+
+
 def _telegram_post(token: str, method: str, *, json_payload: dict | None = None,
                    raw_body: bytes | None = None,
                    content_type: str | None = None,
@@ -358,23 +389,31 @@ def _telegram_post(token: str, method: str, *, json_payload: dict | None = None,
                                  headers={"Content-Type": ctype},
                                  method="POST")
     opener = opener or urllib.request.build_opener()
+    def _clean(text) -> str:
+        # The token lives in the URL: an error echoing it (or
+        # the API description naming it) must not log it.
+        out = str(text)[:200]
+        return out.replace(token, "[redacted]") if token else out
+
     try:
         with opener.open(req, timeout=timeout) as resp:
-            parsed = json.loads(resp.read().decode("utf-8") or "{}")
+            parsed = _strict_json_obj(resp.read())
     except urllib.error.HTTPError as exc:
         try:
-            parsed = json.loads(exc.read().decode("utf-8") or "{}")
+            parsed = _strict_json_obj(exc.read())
         except Exception:
             parsed = {}
         return False, (f"Telegram API {exc.code}: "
-                       f"{str(parsed.get('description', ''))[:200]}")
+                       f"{_clean(parsed.get('description', ''))}")
     except Exception as exc:  # noqa: BLE001 — network down, timeout, DNS
-        return False, f"{type(exc).__name__}: {exc}"
-    if parsed.get("ok"):
-        mid = (parsed.get("result") or {}).get("message_id")
+        return False, _clean(f"{type(exc).__name__}: {exc}")
+    if parsed.get("ok") is True:
+        result = parsed.get("result")
+        mid = result.get("message_id") \
+            if type(result) is dict else None
         return True, f"ok, message_id={mid}"
     return False, (f"Telegram API: "
-                   f"{str(parsed.get('description', ''))[:200]}")
+                   f"{_clean(parsed.get('description', ''))}")
 
 
 def send_telegram_text(token: str, chat_id, text: str, *,
@@ -1003,18 +1042,52 @@ def _no_network(url, timeout):  # noqa: D103 - proves no news fetch
         "backtest must not touch the network (news fetch attempted)")
 
 
+def _write_report(path, text) -> bool:
+    """Report write that cannot write through an alias
+    (scripts7a): the pre-compute symlink check left hardlink
+    truncation, ancestor-symlink and swap-to-symlink during
+    the long measurement open.  O_NOFOLLOW + fstat nlink on
+    the OPEN fd closes all three; False = refused, victim
+    untouched."""
+    import os as _os
+    import stat as _stat
+    p = Path(path)
+    try:
+        absolute = p if p.is_absolute() else Path.cwd() / p
+        if p.is_symlink() or any(
+                a.is_symlink() for a in absolute.parents):
+            return False
+        fd = _os.open(p, _os.O_WRONLY | _os.O_CREAT
+                      | getattr(_os, "O_NOFOLLOW", 0) | getattr(_os, "O_NONBLOCK", 0), 0o644)
+    except OSError:
+        return False
+    try:
+        st = _os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            return False
+        _os.ftruncate(fd, 0)
+        view = memoryview(text.encode())
+        while view:
+            view = view[_os.write(fd, view):]
+        return True
+    except OSError:
+        return False
+    finally:
+        _os.close(fd)
+
+
 def _main_impl(argv: list[str] | None = None) -> int:
     _LAST_NOTIFY.clear()
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--max-ticks", type=int, default=None)
-    ap.add_argument("--out", type=str, default=None,
+    ap = argparse.ArgumentParser(allow_abbrev=False, description=__doc__)
+    ap.add_argument("--max-ticks", action=_OnceAction, type=_ascii_int, default=None)
+    ap.add_argument("--out", action=_OnceAction, type=str, default=None,
                     help="output dir (default: fresh temp dir)")
-    ap.add_argument("--days", type=int, default=None,
+    ap.add_argument("--days", action=_OnceAction, type=_ascii_int, default=None,
                     help="backtest only the most recent N days "
                          "(warmup bars still served)")
-    ap.add_argument("--only-playbook", type=str, default=None,
+    ap.add_argument("--only-playbook", action=_OnceAction, type=str, default=None,
                     help="run with only this executing playbook enabled")
-    ap.add_argument("--notify-telegram", action="store_true",
+    ap.add_argument("--notify-telegram", action=_OnceAction, nargs=0, const=True,
                     help="send the Septorch-style summary + results.json "
                          "to Telegram on completion (success or failure) "
                          "via GS_TELEGRAM_BOT_TOKEN / GS_TELEGRAM_CHAT_ID. "
@@ -1170,12 +1243,41 @@ def _main_impl(argv: list[str] | None = None) -> int:
         "reconcile_every_ticks": 1,
         "ladder": False, "scalp_cap": "off (no scalp playbook)",
     }
-    (out / "results.json").write_text(json.dumps(
-        _json_safe(report), indent=2, default=str, allow_nan=False))
+    if not _write_report(out / "results.json", json.dumps(
+            _json_safe(report), indent=2, default=str,
+            allow_nan=False)):
+        print("results.json aliased — refusing", file=sys.stderr)
+        return 2
     print_report(report)
     if args.notify_telegram:
         print(notify_telegram(report, out))
     return 0
+
+
+class _OnceAction(argparse.Action):
+    """Duplicate flag refusal (scripts7a): argparse last-wins
+    silently replaced the first stated destination/window, and
+    a duplicated store_true hid a doubled dispatch."""
+
+    def __call__(self, parser, namespace, values,
+                 option_string=None):
+        seen = getattr(namespace, "_once_seen", None)
+        if seen is None:
+            seen = namespace._once_seen = set()
+        if self.dest in seen:
+            parser.error(f"{option_string} given more than once")
+        seen.add(self.dest)
+        setattr(namespace, self.dest, values)
+
+
+def _ascii_int(value):
+    """ASCII integer only: int() accepts 1_0, +3, 010 and
+    unicode digits — a respelled window is not the typed one."""
+    if (type(value) is not str or not value or len(value) > 100
+            or not re.fullmatch(r"-?(0|[1-9][0-9]*)", value)):
+        raise argparse.ArgumentTypeError(
+            f"must be an ASCII integer, got {value!r}")
+    return int(value)
 
 
 def main(argv: list[str] | None = None) -> int:

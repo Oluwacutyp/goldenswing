@@ -18,6 +18,7 @@ import argparse
 import json
 import math
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -153,6 +154,32 @@ def _fail(message: str) -> int:
     return 1
 
 
+class _OnceAction(argparse.Action):
+    """Duplicate flag refusal (scripts7a): argparse last-wins
+    silently replaced the first stated destination/window, and
+    a duplicated store_true hid a doubled dispatch."""
+
+    def __call__(self, parser, namespace, values,
+                 option_string=None):
+        seen = getattr(namespace, "_once_seen", None)
+        if seen is None:
+            seen = namespace._once_seen = set()
+        if self.dest in seen:
+            parser.error(f"{option_string} given more than once")
+        seen.add(self.dest)
+        setattr(namespace, self.dest, values)
+
+
+def _ascii_int(value):
+    """ASCII integer only: int() accepts 1_0, +3, 010 and
+    unicode digits — a respelled window is not the typed one."""
+    if (type(value) is not str or not value or len(value) > 100
+            or not re.fullmatch(r"-?(0|[1-9][0-9]*)", value)):
+        raise argparse.ArgumentTypeError(
+            f"must be an ASCII integer, got {value!r}")
+    return int(value)
+
+
 def main(argv: list[str] | None = None) -> int:
     import shutil  # noqa: F401  (kept for the work-dir clear below)
     # allow_abbrev=False: --o/--m dispatched to --out/--m1-dir
@@ -165,9 +192,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="P3 chart-artifact demo on the real cycle.",
         allow_abbrev=False)
-    parser.add_argument("--out", type=_path_arg, default=OUT,
+    parser.add_argument("--out", action=_OnceAction, type=_path_arg, default=OUT,
                         help="demo output dir")
-    parser.add_argument("--m1-dir", type=_path_arg, default=M1_DIR,
+    parser.add_argument("--m1-dir", action=_OnceAction, type=_path_arg, default=M1_DIR,
                         help="real Dukascopy M1 data dir "
                              "(default: $GS_M1_DATA_DIR or "
                              "<tree>/data/m1)")

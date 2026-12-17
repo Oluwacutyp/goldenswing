@@ -58,7 +58,15 @@ def d1_swings(h, l, i, lookback=20):
             (min(wl), i-lookback+wl.index(min(wl)))]
 
 
-def main():
+def main(argv=None):
+    argv = list([] if argv is None else argv)
+    if argv in (['-h'], ['--help']):
+        print('usage: test_tier1_veto.py (no arguments)')
+        return 0
+    if argv:
+        print('usage: test_tier1_veto.py (no arguments)',
+              file=sys.stderr)
+        return 2
     ts, o, h, l, c = load_h1('data/OANDA_XAU_USD_H1_20241001_20261012.csv')
     _, o4, h4, l4, c4 = resample(ts, o, h, l, c, 4)
     _, od, hd, ld, cd = resample(ts, o, h, l, c, 24)
@@ -128,9 +136,19 @@ def main():
         else:
             holds_i, viol_i = (holds_i+1, viol_i) if respected else (holds_i, viol_i+1)
     ta, ti = holds_a+viol_a, holds_i+viol_i
-    print(f"Daily-aligned: {ta} zones, respect {100*holds_a/ta:.1f}%")
-    print(f"Isolated 4H:   {ti} zones, respect {100*holds_i/ti:.1f}%")
+    if ta:
+        print(f"Daily-aligned: {ta} zones, respect {100*holds_a/ta:.1f}%")
+    else:
+        print("Daily-aligned: 0 zones, INCONCLUSIVE")
+    if ti:
+        print(f"Isolated 4H:   {ti} zones, respect {100*holds_i/ti:.1f}%")
+    else:
+        print("Isolated 4H:   0 zones, INCONCLUSIVE")
+    if not zones or not (ta or ti):
+        print("INCONCLUSIVE: zero resolved FVG zones")
+        return 3
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main(sys.argv[1:]))

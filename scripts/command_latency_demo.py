@@ -237,7 +237,7 @@ def main(wait_s: float = 15.0, argv=None) -> int:
     after the work, and an ``acked_then_answered`` record.
     Anything missing is a failed demo, exit 1 — never a
     green print over zero evidence."""
-    argparse.ArgumentParser(
+    argparse.ArgumentParser(allow_abbrev=False, 
         description="Command latency + ack demo.").parse_args(argv if argv is not None else [])
     if type(wait_s) not in (int, float) \
             or not 0 < wait_s <= 120 \

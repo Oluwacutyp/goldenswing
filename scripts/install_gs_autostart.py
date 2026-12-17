@@ -50,6 +50,35 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import autostart_lib as lib
 
 
+def _argv_guard(parser, argv):
+    """Duplicate flags (argparse last-wins) and --help-plus-junk
+    (help swallows the rest) silently changed the run; refuse.
+    Abbreviation is off at the parser (allow_abbrev=False)."""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    seen = set()
+    for tok in tokens:
+        if tok == "--":
+            break
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen:
+                parser.error(f"duplicate flag --{name}")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error(f"unknown flag {tok}")
+            if "h" in seen:
+                parser.error("duplicate flag -h")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
+
 def _specs() -> list[lib.TaskSpec]:
     return [lib.gs_spec(), lib.devon_spec()]
 
@@ -68,7 +97,15 @@ def install() -> int:
         print("GS_AUTOSTART_SELF_INSTALL opt-out overridden "
               "by explicit install")
     results = lib.self_install(journal_dir, force=True)
+    if type(results) is not dict or not results:
+        print("self-install returned no verifiable results",
+              file=sys.stderr)
+        return 1
     for name, state in results.items():
+        if type(name) is not str or type(state) is not str:
+            print("self-install returned forged results",
+                  file=sys.stderr)
+            return 1
         print(f"{name}: {state}")
     return 1 if "failed" in results.values() else 0
 
@@ -93,9 +130,8 @@ def uninstall() -> int:
                                                    "stdout"))
         verify_rc = lib._result_rc(verify)
         if verify_rc != 0:
-            print(f"{spec.name}: verify FAILED "
-                  f"(exit {verify_rc}): "
-                  f"{lib._result_text(verify, 'stderr').strip()[:200]}")
+            # PS stderr can carry credentials; never echo it.
+            print(f"{spec.name}: verify FAILED (exit {verify_rc})")
             failed = True
         elif current == "MISSING":
             state = ("already absent"
@@ -103,8 +139,7 @@ def uninstall() -> int:
                      else "uninstalled")
             print(f"{spec.name}: {state} (verified missing)")
         else:
-            print(f"{spec.name}: still present after "
-                  f"uninstall: {current[:160]}")
+            print(f"{spec.name}: still present after uninstall")
             failed = True
     if not failed:
         print("Note: the supervisor self-installs on its next "
@@ -128,9 +163,7 @@ def status() -> int:
         res = lib.run_ps(lib.query_ps(spec))
         rc = lib._result_rc(res)
         if rc != 0:
-            print(f"{spec.name}: query FAILED "
-                  f"(exit {rc}): "
-                  f"{lib._result_text(res, 'stderr').strip()[:200]}")
+            print(f"{spec.name}: query FAILED (exit {rc})")
             bad = True
             continue
         current = lib._clean_line(lib._result_text(res, "stdout"))
@@ -146,8 +179,7 @@ def status() -> int:
             # self_install refuses — never "ok".
             print("Devon: absent (not on this box) — ok")
         else:
-            print(f"{spec.name}: drifted/missing: "
-                  f"{current[:160]}")
+            print(f"{spec.name}: drifted/missing")
             bad = True
     return 1 if bad else 0
 
@@ -159,7 +191,7 @@ def main(argv: list[str] | None = None) -> int:
     group = ap.add_mutually_exclusive_group()
     group.add_argument("--uninstall", action="store_true")
     group.add_argument("--status", action="store_true")
-    args = ap.parse_args(argv)
+    args = ap.parse_args(_argv_guard(ap, argv))
     if args.uninstall:
         return uninstall()
     if args.status:

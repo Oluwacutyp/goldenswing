@@ -38,6 +38,7 @@ Wilder ATR(14) via live/atr.py — the repo's one ruler.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from dataclasses import dataclass
@@ -60,6 +61,57 @@ TARGET_R = 1.5
 MAX_HOLD = 64
 STALE_BARS = 500
 EXPORT = Path.home() / "workspace/gs-mt5-export-20261211"
+
+
+def _argv_guard(parser, argv):
+    """Duplicate flags (argparse last-wins) and --help-plus-junk
+    (help swallows the rest) silently changed the run; refuse.
+    Abbreviation is off at the parser (allow_abbrev=False)."""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    seen = set()
+    for tok in tokens:
+        if tok == "--":
+            break
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen:
+                parser.error(f"duplicate flag --{name}")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error(f"unknown flag {tok}")
+            if "h" in seen:
+                parser.error("duplicate flag -h")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
+def _out_refusal(path):
+    """Symlink/ancestor/non-regular/hardlink report destinations
+    refuse: write_text truncates through every one of them."""
+    path = Path(path)
+    if not str(path).strip():
+        return "refusing blank report path"
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    if any(a.is_symlink() for a in absolute.parents):
+        return f"refusing symlinked ancestor for report path {path}"
+    if path.is_symlink():
+        return f"refusing symlinked report path {path}"
+    if path.exists():
+        if not path.is_file():
+            return f"refusing non-regular report path {path}"
+        try:
+            if path.stat().st_nlink > 1:
+                return f"refusing hardlinked report path {path}"
+        except OSError:
+            return f"refusing unstatable report path {path}"
+    return None
+
 
 
 @dataclass
@@ -88,15 +140,21 @@ def _finite_rs(rs):
         if r is None:
             censored += 1
             continue
-        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+        # Exact plain numbers: a lying float subclass minted
+        # via __float__ (stored -100, claimed +5), Decimal/str
+        # coerced, huge ints crashed float() with OverflowError.
+        if type(r).__name__ not in ("int", "float", "int64",
+                                    "int32", "float64", "float32"):
             nonfinite += 1
             continue
         try:
             v = float(r)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             nonfinite += 1
             continue
-        if not _isfinite(v):
+        if not _isfinite(v) or abs(v) > 1e6:
+            # |R|>1e6 is corrupt; uncapped 1e308s overflowed
+            # exp/PF to inf in the JSON report.
             nonfinite += 1
             continue
         clean.append(v)
@@ -105,13 +163,14 @@ def _finite_rs(rs):
 
 def _fin(x):
     """Finite float or None; bool/str never coerced."""
-    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+    if type(x).__name__ not in ("int", "float", "int64", "int32",
+                                "float64", "float32"):
         return None
     try:
         v = float(x)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return v if _isfinite(v) else None
+    return v if _isfinite(v) and abs(v) <= 1e12 else None
 
 
 def _dir_ok(d):
@@ -132,7 +191,17 @@ def simulate(o, h, l, c, atr, entry_bar, direction, entry, stop,
     direction = int(direction)
     entry, stop, target = float(entry), float(stop), float(target)
     risk = (entry - stop) * direction
-    if not risk > 0 or (target - entry) * direction <= 0:
+    if not risk > 0 or not _isfinite(risk) \
+            or SPREAD / risk > 1e6 \
+            or (target - entry) * direction <= 0:
+        return None
+    try:
+        _arrays = [np.asarray(x, dtype=float)
+                   for x in (o, h, l, c)]
+    except (TypeError, ValueError):
+        return None
+    if not all(np.isfinite(a).all() for a in _arrays):
+        # NaN bars read as a timeout exit at a NaN close.
         return None
     mfe = mae = 0.0
     end = min(entry_bar + MAX_HOLD, len(c) - 1)
@@ -164,14 +233,23 @@ def simulate(o, h, l, c, atr, entry_bar, direction, entry, stop,
 
 def zone_test(o, h, l, c, atr, zone: Zone):
     """Departure -> first return -> trade. None if never tested."""
-    d, top, bottom = zone.direction, zone.top, zone.bottom
+    if not _dir_ok(zone.direction) or _fin(zone.top) is None \
+            or _fin(zone.bottom) is None \
+            or float(zone.top) < float(zone.bottom) \
+            or type(zone.valid_from) is not int \
+            or not 0 <= zone.valid_from < len(c) \
+            or type(zone.kind) is not str \
+            or zone.kind not in ("ob", "breaker"):
+        return {"tested": False, "why": "forged_zone"}
+    d, top, bottom = (int(zone.direction), float(zone.top),
+                      float(zone.bottom))
     near = top if d > 0 else bottom      # edge price returns to
     far = bottom if d > 0 else top
     start = zone.valid_from + 1
     limit = min(start + STALE_BARS, len(c))
     departed = None
     for i in range(start, limit):
-        if atr[i] <= 0:
+        if _fin(atr[i]) is None or atr[i] <= 0:
             continue
         if d * (c[i] - near) >= DEPART_ATR * atr[i]:
             departed = i
@@ -212,13 +290,15 @@ def smc_zones(o, h, l, c):
         d = 1 if bull else -1
         top, bottom = float(res.ob_high[a]), float(res.ob_low[a])
         v = int(res.validated_index[a])
-        if v < 0 or not np.isfinite(top):
+        if v < 0 or v >= len(c) or not np.isfinite(top) \
+                or not np.isfinite(bottom) or top < bottom:
             continue
         obs.append(Zone(d, top, bottom, v, "ob", a))
         if res.is_breaker[a]:
-            breakers.append(Zone(-d, top, bottom,
-                                 int(res.breaker_index[a]),
-                                 "breaker", a))
+            _bi = int(res.breaker_index[a])
+            if 0 <= _bi < len(c):
+                breakers.append(Zone(-d, top, bottom, _bi,
+                                     "breaker", a))
     return obs, breakers
 
 
@@ -228,7 +308,7 @@ def census_zones(o, h, l, c):
     breakers_corrected)."""
     bodies = np.abs(c - o)
     obs, brk_coded, brk_corr = [], [], []
-    for i in range(21, len(c)):
+    for i in range(21, len(c) - 1):
         mean_body = bodies[i - 20:i].mean()
         if bodies[i] <= 1.5 * mean_body or bodies[i] <= 0:
             continue
@@ -255,17 +335,32 @@ def census_zones(o, h, l, c):
 
 
 def summarize(rows, times):
-    tested = [r for r in rows if r.get("tested")]
+    _seen, _uniq = set(), []
+    for r in rows:
+        if id(r) in _seen:
+            continue
+        _seen.add(id(r))
+        _uniq.append(r)
+    rows = _uniq
+    tested = [r for r in rows if r.get("tested") is True
+              and type(r.get("entry_bar")) is int
+              and 0 <= r["entry_bar"] < len(times)
+              and r.get("outcome") in ("target", "stop", "timeout")
+              and _dir_ok(r.get("direction"))]
     out = {"formed": len(rows), "tested": len(tested),
            "untested_why": {}}
     for r in rows:
-        if not r.get("tested"):
-            out["untested_why"][r["why"]] = \
-                out["untested_why"].get(r["why"], 0) + 1
+        if r not in tested:
+            _why = r.get("why")
+            _why = _why if type(_why) is str else "invalid_row"
+            out["untested_why"][_why] = \
+                out["untested_why"].get(_why, 0) + 1
     if not tested:
         return out
     _clean, _nf, _cen = _finite_rs([r.get("r_net") for r in tested])
-    tested = [r for r in tested if _fin(r.get("r_net")) is not None]
+    tested = [r for r in tested
+              if _fin(r.get("r_net")) is not None
+              and abs(float(r["r_net"])) <= 1e6]
     if not tested:
         out["nonfinite"] = _nf
         out["censored"] = _cen
@@ -277,9 +372,11 @@ def summarize(rows, times):
                               if times[r["entry_bar"]] < mid]),
                       ("h2", [r for r in tested
                               if times[r["entry_bar"]] >= mid])):
-        hr = np.array([r["r_net"] for r in sel])
+        hr = np.array([float(r["r_net"]) for r in sel])
+        _exp = float(hr.mean()) if len(hr) else None
         halves[name] = {"n": len(sel),
-                        "exp": float(hr.mean()) if len(hr) else None}
+                        "exp": _exp if _exp is not None
+                        and _isfinite(_exp) else None}
     wins, losses = rs[rs > 0], rs[rs < 0]
     out.update({
         "nonfinite": _nf, "censored": _cen,
@@ -312,10 +409,11 @@ def summarize(rows, times):
             str(d): {
                 "n": len([r for r in tested
                           if r["direction"] == d]),
-                "exp": float(np.mean([r["r_net"] for r in tested
-                                      if r["direction"] == d]))
-                if any(r["direction"] == d for r in tested)
-                else None,
+                "exp": (float(np.mean(
+                    [float(r["r_net"]) for r in tested
+                     if r["direction"] == d]))
+                    if any(r["direction"] == d for r in tested)
+                    else None),
                 "hold": float(np.mean(
                     [r["outcome"] == "target" for r in tested
                      if r["direction"] == d]))
@@ -327,8 +425,27 @@ def summarize(rows, times):
 
 
 def run_tf(tf):
-    df = pd.read_csv(EXPORT / f"mt5-{tf}-20251201-20261211.csv",
-                     parse_dates=["time"])
+    if type(tf) is not str or tf not in ("M15", "H1", "H4"):
+        raise ValueError(f"unknown timeframe {tf!r}")
+    _path = EXPORT / f"mt5-{tf}-20251201-20261211.csv"
+    if _path.is_symlink() or (_path.exists()
+                              and not _path.is_file()):
+        raise ValueError(f"{_path}: symlinked/non-regular input")
+    df = pd.read_csv(_path, parse_dates=["time"])
+    _times = pd.DatetimeIndex(df["time"])
+    if not len(df) or _times.has_duplicates \
+            or not _times.is_monotonic_increasing:
+        raise ValueError(f"{_path}: time not strictly increasing")
+    for _col in ("open", "high", "low", "close"):
+        _vals = df[_col].to_numpy(float)
+        if not np.isfinite(_vals).all() or (_vals <= 0).any():
+            raise ValueError(f"{_path}: corrupt {_col} values")
+    if (df["high"] < df["low"]).any() \
+            or (df["close"] > df["high"]).any() \
+            or (df["close"] < df["low"]).any() \
+            or (df["open"] > df["high"]).any() \
+            or (df["open"] < df["low"]).any():
+        raise ValueError(f"{_path}: impossible OHLC")
     o, h, l, c = (df[k].to_numpy(float)
                   for k in ("open", "high", "low", "close"))
     atr = atr_series(h, l, c)
@@ -437,14 +554,31 @@ def run_tf(tf):
     return result
 
 
-def main():
+def main(argv=None) -> int:
+    _ap = argparse.ArgumentParser(allow_abbrev=False)
+    _ap.parse_args(_argv_guard(_ap, argv))
+    dest = Path.home() / "workspace/gs-ob-breaker-verify/results.json"
+    _refusal = _out_refusal(dest)
+    if _refusal is not None:
+        print(_refusal, file=sys.stderr)
+        return 2
     out = [run_tf(tf) for tf in ("M15", "H1", "H4")]
     print(json.dumps(out, indent=1, default=str, allow_nan=False))
-    dest = Path.home() / "workspace/gs-ob-breaker-verify/results.json"
-    if dest.is_symlink() or dest.parent.is_symlink():
-        raise SystemExit(f"refusing symlinked report path: {dest}")
+    _tested = sum(v.get("tested", 0) for row in out
+                  if type(row) is dict
+                  for v in row.values() if type(v) is dict)
+    if not _tested:
+        print("INCONCLUSIVE: zero tested zones — report not "
+              "overwritten", file=sys.stderr)
+        return 3
+    _refusal = _out_refusal(dest)
+    if _refusal is not None:
+        print(_refusal, file=sys.stderr)
+        return 2
+    dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(json.dumps(out, indent=1, default=str, allow_nan=False))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main(sys.argv[1:]))

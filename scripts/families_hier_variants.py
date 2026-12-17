@@ -47,26 +47,17 @@ from goldenswing.playbooks.base import EngineContext
 def _finite_rs(rs):
     """(clean, nonfinite, censored): finite numeric R only.
 
-    bool/str/NaN/inf are dropped and counted, never coerced into
-    expectancy or PF; None (invalid/timeout simulate) is censored,
-    counted, never silently vanished from the denominator story.
+    bool/str/NaN/inf/lying-subclass are dropped and counted,
+    never coerced into expectancy or PF; None is censored,
+    counted, never silently vanished.  |R| > 1e6 is corrupt.
     """
     clean, nonfinite, censored = [], 0, 0
     for r in rs or []:
         if r is None:
             censored += 1
             continue
-        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
-            nonfinite += 1
-            continue
-        try:
-            v = float(r)
-        except (TypeError, ValueError):
-            nonfinite += 1
-            continue
-        if not _isfinite(v) or abs(v) > 1e6:
-            # |R|>1e6 is corrupt, not expectancy; it also
-            # overflowed total/PF to inf in JSON reports.
+        v = _fin(r)
+        if v is None or abs(v) > 1e6:
             nonfinite += 1
             continue
         clean.append(v)
@@ -74,23 +65,44 @@ def _finite_rs(rs):
 
 
 def _fin(x):
-    """Finite float or None; bool/str never coerced."""
-    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
-        return None
-    try:
+    """Finite float or None; exact stored types only
+    (scripts7a: float() read a lying subclass/__float__/
+    Decimal claim as the measurement, and float(10**400)
+    crashed with OverflowError)."""
+    if type(x) is float:
+        v = x
+    elif type(x) is int:
+        if abs(x) > 10 ** 18:
+            return None
         v = float(x)
-    except (TypeError, ValueError):
+    elif (type(x).__module__ == "numpy"
+            and type(x).__name__ in (
+                "float64", "float32", "int64", "int32")):
+        v = float(x.item())
+    else:
         return None
     return v if _isfinite(v) else None
 
 
 def _dir_ok(d):
-    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+    # Exact types: a class NAMED int64 with a lying __int__
+    # passed the old type-name check (scripts7a).
+    if type(d) is int:
+        return d in (1, -1)
+    return (type(d).__module__ == "numpy"
+            and type(d).__name__ in ("int64", "int32")
+            and int(d.item()) in (1, -1))
 
 
 def _idx_ok(i, n):
-    return (type(i).__name__ in ("int", "int64", "int32")
-            and 0 <= int(i) < n)
+    if type(i) is int:
+        v = i
+    elif (type(i).__module__ == "numpy"
+            and type(i).__name__ in ("int64", "int32")):
+        v = int(i.item())
+    else:
+        return False
+    return type(n) is int and 0 <= v < n
 
 def summ(rs):
     rs, _nf, _cen = _finite_rs(rs)
@@ -122,6 +134,40 @@ def bias_series(frames, ha=False):
         # CLOSED HTF bar, never the forming bar's future close.
         out[tf] = b.shift(1)
     return out["D1"], out["H4"]
+
+
+def _write_report(path, text) -> bool:
+    """Report write that cannot write through an alias
+    (scripts7a): the pre-compute symlink check left hardlink
+    truncation, ancestor-symlink and swap-to-symlink during
+    the long measurement open.  O_NOFOLLOW + fstat nlink on
+    the OPEN fd closes all three; False = refused, victim
+    untouched."""
+    import os as _os
+    import stat as _stat
+    p = Path(path)
+    try:
+        absolute = p if p.is_absolute() else Path.cwd() / p
+        if p.is_symlink() or any(
+                a.is_symlink() for a in absolute.parents):
+            return False
+        fd = _os.open(p, _os.O_WRONLY | _os.O_CREAT
+                      | getattr(_os, "O_NOFOLLOW", 0) | getattr(_os, "O_NONBLOCK", 0), 0o644)
+    except OSError:
+        return False
+    try:
+        st = _os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            return False
+        _os.ftruncate(fd, 0)
+        view = memoryview(text.encode())
+        while view:
+            view = view[_os.write(fd, view):]
+        return True
+    except OSError:
+        return False
+    finally:
+        _os.close(fd)
 
 
 def main():
@@ -190,7 +236,9 @@ def main():
                 "families_hier.json")
     if dest.is_symlink() or dest.parent.is_symlink() or (dest.exists() and not dest.is_file()):
         raise SystemExit(f"refusing symlinked report path: {dest}")
-    dest.write_text(json.dumps(results, indent=1, allow_nan=False))
+    if not _write_report(dest, json.dumps(
+            results, indent=1, allow_nan=False)):
+        raise SystemExit(f"refusing aliased report: {dest}")
     return 0
 
 

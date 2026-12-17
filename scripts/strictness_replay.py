@@ -256,16 +256,68 @@ def bos_variants(raw, months):
     return out
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--out", default="")
-    args = ap.parse_args()
-    if args.out and (Path(args.out).is_symlink()
-                     or (Path(args.out).exists() and not Path(args.out).is_file())):
+
+
+def _out_refusal(out) -> str | None:
+    """Why this report path must not be written, or None.
+
+    Symlink (final or any ancestor), FIFO/device, and hardlink
+    destinations all write through to a victim the operator
+    never named (scripts7c).  Checked before compute AND again
+    immediately before the write (TOCTOU flip)."""
+    out = Path(out)
+    absolute = out if out.is_absolute() else Path.cwd() / out
+    if out.is_symlink() or any(p.is_symlink()
+                               for p in absolute.parents):
+        return f"--out {out} is a symlink or under a symlinked directory"
+    if out.exists():
+        if not out.is_file():
+            return f"--out {out} exists and is not a regular file"
+        if out.stat().st_nlink > 1:
+            return f"--out {out} is a hardlink"
+    return None
+
+
+def _duplicate_flag(argv, flags):
+    """Duplicate flags refuse: argparse last-wins silently
+    replaced the first stated value (scripts7c).  argv=None
+    means the real CLI argv, exactly as parse_args sees it."""
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(t in ("-h", "--help") for t in toks
+           if type(t) is str):
+        return None
+    seen = set()
+    for tok in toks:
+        if type(tok) is not str:
+            return "non-text"
+        if tok == "--":
+            break
+        name = tok.split("=", 1)[0]
+        if name in flags:
+            if name in seen:
+                return name
+            seen.add(name)
+    return None
+
+
+def main(argv=None) -> int:
+    if _duplicate_flag(argv, ('--out',)):
+        print('duplicate flag — refusing',
+              file=sys.stderr)
+        return 2
+    ap = argparse.ArgumentParser(allow_abbrev=False)
+    ap.add_argument("--out", default=None)
+    args = ap.parse_args(argv)
+    if args.out is not None and not args.out.strip():
+        print("--out must not be blank", file=sys.stderr)
+        return 2
+    if args.out:
         # Refuse before compute: write_text would follow the link
         # and overwrite the victim after a long measurement.
-        print(f"--out {args.out} is a symlink/directory — refusing")
-        return 2
+        refusal = _out_refusal(args.out)
+        if refusal is not None:
+            print(refusal + " — refusing", file=sys.stderr)
+            return 2
     raw = {tf: obd.load(tf)
            for tf in ("M5", "M15", "H1", "H4", "D1")}
     span_days = (raw["M15"]["time"].iloc[-1]
@@ -280,6 +332,10 @@ def main() -> int:
         "bos_variants": bos_variants(raw, months),
     }
     if args.out:
+        refusal = _out_refusal(args.out)
+        if refusal is not None:
+            print(refusal + " — refusing", file=sys.stderr)
+            return 2
         Path(args.out).write_text(json.dumps(result, indent=1,
                                              default=str, allow_nan=False))
         print("wrote", args.out)

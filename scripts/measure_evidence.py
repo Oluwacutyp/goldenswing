@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re as _re
 import sys
 import tempfile
 from pathlib import Path
@@ -37,6 +38,82 @@ import pandas as pd
 from goldenswing.execution.mt5_runner import MT5Runner, MT5RunnerConfig
 from goldenswing.execution.risk import gold_spec
 from goldenswing.live.hierarchy import TimeframeStack
+
+
+def _argv_guard(parser, argv):
+    """Duplicate flags (argparse last-wins) and --help-plus-junk
+    (help swallows the rest) silently changed the run; refuse.
+    Abbreviation is off at the parser (allow_abbrev=False)."""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    seen = set()
+    for tok in tokens:
+        if tok == "--":
+            break
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen:
+                parser.error(f"duplicate flag --{name}")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error(f"unknown flag {tok}")
+            if "h" in seen:
+                parser.error("duplicate flag -h")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
+def _out_refusal(path):
+    """Symlink/ancestor/non-regular/hardlink report destinations
+    refuse: write_text truncates through every one of them."""
+    path = Path(path)
+    if not str(path).strip():
+        return "refusing blank report path"
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    if any(a.is_symlink() for a in absolute.parents):
+        return f"refusing symlinked ancestor for report path {path}"
+    if path.is_symlink():
+        return f"refusing symlinked report path {path}"
+    if path.exists():
+        if not path.is_file():
+            return f"refusing non-regular report path {path}"
+        try:
+            if path.stat().st_nlink > 1:
+                return f"refusing hardlinked report path {path}"
+        except OSError:
+            return f"refusing unstatable report path {path}"
+    return None
+
+
+def _strict_int(text):
+    """Plain ASCII int only: int() also accepts 1_0 and unicode
+    digits, respellings a shell history should not mint."""
+    if type(text) is not str or not _re.fullmatch(
+            r"[+-]?[0-9]{1,18}", text):
+        raise argparse.ArgumentTypeError(
+            f"not a plain integer: {text!r}")
+    return int(text)
+
+
+def _strict_float(text):
+    """Plain ASCII decimal only: float() also accepts nan/inf
+    words, 1_0 and unicode digits; 1e999 overflows to inf."""
+    if type(text) is not str or not _re.fullmatch(
+            r"[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)"
+            r"([eE][+-]?[0-9]{1,3})?", text):
+        raise argparse.ArgumentTypeError(
+            f"not a plain number: {text!r}")
+    value = float(text)
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError(
+            f"not a finite number: {text!r}")
+    return value
+
 
 
 class _NoOrderExec:
@@ -59,6 +136,15 @@ class _NoOrderExec:
 
 
 def _load(path: Path) -> pd.DataFrame:
+    path = Path(path)
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError(f"{path}: symlinked/non-regular input")
+    with open(path, encoding="utf-8") as _fh:
+        _header = _fh.readline().strip().split(",")
+    if len(_header) != len(set(_header)):
+        # read_csv mangles duplicate columns to open.1 and the
+        # first silently wins — ambiguous evidence.
+        raise ValueError(f"{path}: duplicate columns {_header}")
     df = pd.read_csv(path, parse_dates=["ts"])
     for col in ("open", "high", "low", "close"):
         if col not in df.columns:
@@ -66,17 +152,25 @@ def _load(path: Path) -> pd.DataFrame:
         vals = pd.to_numeric(df[col], errors="coerce")
         if len(df) and (vals.isna().any()
                         or not vals.map(math.isfinite).all()
-                        or (vals <= 0).any()):
+                        or (vals <= 0).any() or (vals > 1e12).any()):
             raise ValueError(f"{path}: corrupt {col} values")
         df[col] = vals
     if len(df) and ((df["high"] < df["low"]).any()
                     or (df["close"] > df["high"]).any()
-                    or (df["close"] < df["low"]).any()):
+                    or (df["close"] < df["low"]).any()
+                    or (df["open"] > df["high"]).any()
+                    or (df["open"] < df["low"]).any()):
         raise ValueError(f"{path}: impossible OHLC")
     df["ts"] = pd.to_datetime(df["ts"], utc=True, errors="coerce")
     if df["ts"].isna().any() or df["ts"].duplicated().any():
         raise ValueError(f"{path}: duplicate/empty timestamps")
-    df = df.set_index("ts").sort_index()
+    if len(df) and not df["ts"].is_monotonic_increasing:
+        # Sorting a shuffled export is lookahead with extra steps.
+        raise ValueError(f"{path}: time not strictly increasing")
+    if len(df) and df["ts"].iloc[-1] > pd.Timestamp.now(tz="UTC") \
+            + pd.Timedelta(days=1):
+        raise ValueError(f"{path}: future-stamped bars")
+    df = df.set_index("ts")
     if not isinstance(df.index, pd.DatetimeIndex) \
             or df.index.tz is None:
         df.index = pd.DatetimeIndex(df.index, tz="UTC")
@@ -106,6 +200,13 @@ def _closed_asof(frame: pd.DataFrame, minutes: int,
 
 def measure(m5: pd.DataFrame, m15: pd.DataFrame, *, window: int,
             step: int, horizon_bars: int, spread: float) -> dict:
+    if type(window) is not int or type(step) is not int \
+            or type(horizon_bars) is not int \
+            or type(spread).__name__ not in ("int", "float"):
+        raise ValueError(
+            "window/step/horizon_bars must be plain ints and "
+            f"spread a plain number, got {window!r}/{step!r}/"
+            f"{horizon_bars!r}/{spread!r}")
     if window <= 0 or step <= 0 or horizon_bars <= 0:
         raise ValueError(
             f"window/step/horizon_bars must be positive, got "
@@ -248,20 +349,38 @@ def measure(m5: pd.DataFrame, m15: pd.DataFrame, *, window: int,
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Measure the shared evidence builder on history.")
+        description="Measure the shared evidence builder on history.",
+        allow_abbrev=False)
     parser.add_argument("--m5", type=Path, required=True)
     parser.add_argument("--m15", type=Path, required=True)
-    parser.add_argument("--window", type=int, default=2000)
-    parser.add_argument("--step", type=int, default=12)
-    parser.add_argument("--horizon-bars", type=int, default=48)
-    parser.add_argument("--spread", type=float, default=0.30)
+    parser.add_argument("--window", type=_strict_int, default=2000)
+    parser.add_argument("--step", type=_strict_int, default=12)
+    parser.add_argument("--horizon-bars", type=_strict_int,
+                        default=48)
+    parser.add_argument("--spread", type=_strict_float, default=0.30)
     parser.add_argument("--out", type=Path, default=None)
-    args = parser.parse_args(argv)
-    if args.out is not None and (args.out.is_symlink()
-                                 or (args.out.exists() and not args.out.is_file())):
-        print(f"--out {args.out} is a symlink/directory — refusing",
-              file=sys.stderr)
-        return 2
+    try:
+        args = parser.parse_args(_argv_guard(parser, argv))
+    except SystemExit as exc:
+        # Degenerate values return 2 here (neighbour contract);
+        # --help still exits 0.
+        if exc.code == 2:
+            return 2
+        raise
+    if args.out is not None:
+        _refusal = _out_refusal(args.out)
+        if _refusal is not None:
+            print(_refusal, file=sys.stderr)
+            return 2
+        for _src in (args.m5, args.m15):
+            try:
+                if args.out.exists() and _src.exists() \
+                        and args.out.samefile(_src):
+                    print("--out aliases an input — refusing",
+                          file=sys.stderr)
+                    return 2
+            except OSError:
+                pass
     try:
         result = measure(_load(args.m5), _load(args.m15),
                          window=args.window, step=args.step,
@@ -273,17 +392,22 @@ def main(argv: list[str] | None = None) -> int:
     summary = {k: v for k, v in result.items() if k != "rows"}
     print(json.dumps(summary, indent=2, sort_keys=True, default=str,
                      allow_nan=False))
-    if args.out is not None:
-        args.out.write_text(json.dumps(
-            result, indent=2, sort_keys=True, default=str,
-            allow_nan=False))
     resolved = sum(v["wins"] + v["losses"]
                    for v in result["per_direction"].values())
     if not result["samples"] or not resolved:
-        # Zero evidence used to exit 0 like a measurement.
+        # Zero evidence: rc3 and the prior report stays intact
+        # (it used to be overwritten, then rc3).
         print("INCONCLUSIVE: no resolved evidence samples",
               file=sys.stderr)
         return 3
+    if args.out is not None:
+        _refusal = _out_refusal(args.out)
+        if _refusal is not None:
+            print(_refusal, file=sys.stderr)
+            return 2
+        args.out.write_text(json.dumps(
+            result, indent=2, sort_keys=True, default=str,
+            allow_nan=False))
     return 0
 
 

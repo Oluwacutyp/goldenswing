@@ -77,6 +77,10 @@ def run(tf_name, o, h, l, c, buf_mults=(0.25, 0.5, 0.75, 1.0)):
                 if l[k] <= z.bottom - 0.5*a:
                     holds += 1; break
     tot = holds + breaks
+    if not tot:
+        print(f"\n=== {tf_name}: {len(events)} touches, "
+              f"INCONCLUSIVE (0 resolved) ===")
+        return 0
     print(f"\n=== {tf_name}: {len(events)} touches, "
           f"respect {100*holds/tot:.1f}% ({holds}/{tot}) ===")
 
@@ -124,16 +128,30 @@ def run(tf_name, o, h, l, c, buf_mults=(0.25, 0.5, 0.75, 1.0)):
             pf = sum(r for r in rs if r > 0) / (-sum(r for r in rs if r <= 0) or 1e-9)
             print(f"  buf {bm:.2f} ATR: {ntr} trades | {tot_r:+.1f}R | "
                   f"win {100*wins/ntr:.1f}% | PF {pf:.2f} | avg {tot_r/ntr:+.3f}R")
+    return tot
 
 
-def main():
+def main(argv=None):
+    argv = list([] if argv is None else argv)
+    if argv in (['-h'], ['--help']):
+        print('usage: test_fvg_htf.py (no arguments)')
+        return 0
+    if argv:
+        print('usage: test_fvg_htf.py (no arguments)',
+              file=sys.stderr)
+        return 2
     ts, o, h, l, c = load_h1('data/OANDA_XAU_USD_H1_20241001_20261012.csv')
     print(f"H1 bars: {len(c)}")
+    resolved = 0
     for name, nb in (("H4", 4), ("D1", 24)):
         ts2, o2, h2, l2, c2 = resample(ts, o, h, l, c, nb)
         print(f"{name} bars: {len(c2)}")
-        run(name, o2, h2, l2, c2)
+        resolved += run(name, o2, h2, l2, c2) or 0
+    if not resolved:
+        print("INCONCLUSIVE: zero resolved FVG touches")
+        return 3
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main(sys.argv[1:]))

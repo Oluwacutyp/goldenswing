@@ -97,7 +97,12 @@ def measure(frames, label, overrides):
 
 
 def main(argv) -> int:
-    if len(argv) < 1 or argv[0].startswith("-"):
+    if list(argv) in (["-h"], ["--help"]):
+        print("usage: remeasure_fresh_level.py <export_dir> "
+              "[variant ...]")
+        return 0
+    if len(argv) < 1 or not str(argv[0]).strip() \
+            or argv[0].startswith("-"):
         print("usage: remeasure_fresh_level.py <export_dir> "
               "[variant ...]", file=sys.stderr)
         return 2

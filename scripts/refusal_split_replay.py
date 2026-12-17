@@ -93,10 +93,49 @@ def _fire_setup_id(reason: str) -> str:
     return reason.split(" setup ", 1)[1].rsplit(" (", 1)[0]
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--days", type=int, default=10)
-    ap.add_argument("--frame-bars", type=int, default=400)
+
+
+def _ascii_int(text):
+    """CLI int, ASCII spelling only: int() also accepts unicode
+    digits and underscores (scripts7c)."""
+    body = text[1:] if text[:1] in ("+", "-") else text
+    if not body or len(body) > 18 or not all(
+            "0" <= c <= "9" for c in body):
+        raise argparse.ArgumentTypeError(
+            f"not an ASCII integer: {text!r}")
+    return int(text)
+
+
+def _duplicate_flag(argv, flags):
+    """Duplicate flags refuse: argparse last-wins silently
+    replaced the first stated value (scripts7c).  argv=None
+    means the real CLI argv, exactly as parse_args sees it."""
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(t in ("-h", "--help") for t in toks
+           if type(t) is str):
+        return None
+    seen = set()
+    for tok in toks:
+        if type(tok) is not str:
+            return "non-text"
+        if tok == "--":
+            break
+        name = tok.split("=", 1)[0]
+        if name in flags:
+            if name in seen:
+                return name
+            seen.add(name)
+    return None
+
+
+def main(argv=None) -> int:
+    if _duplicate_flag(argv, ('--days', '--frame-bars', '--start', '--tmpdir', '--no-reader')):
+        print('duplicate flag — refusing',
+              file=sys.stderr)
+        return 2
+    ap = argparse.ArgumentParser(allow_abbrev=False)
+    ap.add_argument("--days", type=_ascii_int, default=10)
+    ap.add_argument("--frame-bars", type=_ascii_int, default=400)
     ap.add_argument("--start", default=None,
                     help="window start YYYY-MM-DD (default: the last "
                     "--days of data)")
@@ -108,7 +147,15 @@ def main() -> int:
                     "code, reader disabled (the M30 seed stays, so "
                     "the seed's own effect is separated from the "
                     "reader's)")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    for _flag, _val in (("--start", args.start),
+                        ("--tmpdir", args.tmpdir)):
+        if _val is not None and not _val.strip():
+            # Blank fell back to the default window /
+            # default state dir (which the replay wipes).
+            print(f"{_flag} must not be blank",
+                  file=sys.stderr)
+            return 2
     if args.days <= 0 or args.days > 3660 \
             or args.frame_bars < 200 or args.frame_bars > 20000:
         print("error: --days in (0, 3660] and --frame-bars "
@@ -534,7 +581,8 @@ def main() -> int:
     print(json.dumps({k: v for k, v in out.items()
                       if k != "exemplars"}, indent=2, allow_nan=False))
     fout = tmp / "refusal_split_counts.json"
-    if fout.is_symlink() or (fout.exists() and not fout.is_file()):
+    if fout.is_symlink() or (fout.exists() and (not fout.is_file()
+            or fout.stat().st_nlink > 1)):
         raise SystemExit(f"refusing symlinked report path: {fout}")
     fout.write_text(json.dumps(out, indent=2, allow_nan=False))
     print(f"wrote {fout}")
@@ -543,7 +591,8 @@ def main() -> int:
     # journal's takes (one alert per take, naming TAKE; none
     # for an abstain / refusal).
     afout = tmp / "alerts.json"
-    if afout.is_symlink() or (afout.exists() and not afout.is_file()):
+    if afout.is_symlink() or (afout.exists() and (not afout.is_file()
+            or afout.stat().st_nlink > 1)):
         raise SystemExit(f"refusing symlinked report path: {afout}")
     afout.write_text(json.dumps(sent_alerts, indent=2, allow_nan=False))
     print(f"wrote {afout} ({len(sent_alerts)} alerts)")

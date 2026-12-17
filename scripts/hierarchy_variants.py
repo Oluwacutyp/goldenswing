@@ -53,6 +53,7 @@ Wire rule: expectancy > 0 AND both halves > 0 AND n >= 30.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -70,8 +71,7 @@ from goldenswing.playbooks.base import EngineContext
 from goldenswing.playbooks.macd_momentum import MacdMomentumPlaybook
 from goldenswing.playbooks.market_maker import gen_triggers
 from goldenswing.playbooks.owner_method import bos_events, swings
-from goldenswing.playbooks.strategy_breadth import (
-    chart_pattern_trades, ichimoku_trades)
+from goldenswing.playbooks.strategy_breadth import chart_pattern_trades, ichimoku_trades
 from goldenswing.reader.reader import MarketReader
 
 SPREAD = 0.24
@@ -83,7 +83,58 @@ VARIANTS = ("solo", "bias_only", "trig_only", "hier", "hier_pd",
 
 
 
+from math import fsum as _fsum
 from math import isfinite as _isfinite
+
+
+def _argv_guard(parser, argv):
+    """Duplicate flags (argparse last-wins) and --help-plus-junk
+    (help swallows the rest) silently changed the run; refuse.
+    Abbreviation is off at the parser (allow_abbrev=False)."""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    seen = set()
+    for tok in tokens:
+        if tok == "--":
+            break
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen:
+                parser.error(f"duplicate flag --{name}")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error(f"unknown flag {tok}")
+            if "h" in seen:
+                parser.error("duplicate flag -h")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
+def _out_refusal(path):
+    """Symlink/ancestor/non-regular/hardlink report destinations
+    refuse: write_text truncates through every one of them."""
+    path = Path(path)
+    if not str(path).strip():
+        return "refusing blank report path"
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    if any(a.is_symlink() for a in absolute.parents):
+        return f"refusing symlinked ancestor for report path {path}"
+    if path.is_symlink():
+        return f"refusing symlinked report path {path}"
+    if path.exists():
+        if not path.is_file():
+            return f"refusing non-regular report path {path}"
+        try:
+            if path.stat().st_nlink > 1:
+                return f"refusing hardlinked report path {path}"
+        except OSError:
+            return f"refusing unstatable report path {path}"
+    return None
 
 
 def _finite_rs(rs):
@@ -98,12 +149,16 @@ def _finite_rs(rs):
         if r is None:
             censored += 1
             continue
-        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+        # Exact plain numbers: a lying float subclass minted
+        # via __float__ (stored -100, claimed +5), Decimal/str
+        # coerced, huge ints crashed float() with OverflowError.
+        if type(r).__name__ not in ("int", "float", "int64",
+                                    "int32", "float64", "float32"):
             nonfinite += 1
             continue
         try:
             v = float(r)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             nonfinite += 1
             continue
         if not _isfinite(v) or abs(v) > 1e6:
@@ -117,13 +172,14 @@ def _finite_rs(rs):
 
 def _fin(x):
     """Finite float or None; bool/str never coerced."""
-    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+    if type(x).__name__ not in ("int", "float", "int64", "int32",
+                                "float64", "float32"):
         return None
     try:
         v = float(x)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return v if _isfinite(v) else None
+    return v if _isfinite(v) and abs(v) <= 1e12 else None
 
 
 def _dir_ok(d):
@@ -139,13 +195,32 @@ def summ(rs):
     if not rs:
         return {"n": 0, "nonfinite": _nf, "censored": _cen}
     h = len(rs) // 2
-    wins = sum(r for r in rs if r > 0)
-    losses = -sum(r for r in rs if r < 0)
-    return {"n": len(rs), "nonfinite": _nf, "censored": _cen, "exp": round(float(np.mean(rs)), 4),
-            "pf": round(wins / losses, 2) if losses else None,
-            "total": round(float(np.sum(rs)), 2),
-            "h1": round(float(np.mean(rs[:h])), 4) if h else None,
-            "h2": round(float(np.mean(rs[h:])), 4) if h else None}
+
+    def _mean(vals):
+        if not vals:
+            return None
+        try:
+            v = _fsum(vals) / len(vals)
+        except OverflowError:
+            return None
+        return round(v, 4) if _isfinite(v) else None
+
+    def _total(vals):
+        try:
+            v = _fsum(vals)
+        except OverflowError:
+            return None
+        return round(v, 2) if _isfinite(v) else None
+
+    wins = _total([r for r in rs if r > 0]) or 0.0
+    losses = -(_total([r for r in rs if r < 0]) or 0.0)
+    pf = wins / losses if losses else None
+    return {"n": len(rs), "nonfinite": _nf, "censored": _cen,
+            "exp": _mean(rs),
+            "pf": round(pf, 2) if pf is not None
+            and _isfinite(pf) else None,
+            "total": _total(rs),
+            "h1": _mean(rs[:h]), "h2": _mean(rs[h:])}
 
 
 def heikin_ashi(df):
@@ -163,8 +238,25 @@ def heikin_ashi(df):
 
 class Frame:
     def __init__(self, tf):
+        if type(tf) is not str or tf not in TF_MIN:
+            raise ValueError(f"unknown timeframe {tf!r}")
         self.tf = tf
         self.df = obd.load(tf)
+        _times = pd.DatetimeIndex(self.df["time"])
+        if not len(self.df) or _times.has_duplicates \
+                or not _times.is_monotonic_increasing:
+            raise ValueError(
+                f"{tf}: export time not strictly increasing")
+        for _col in ("open", "high", "low", "close"):
+            _vals = self.df[_col].to_numpy(float)
+            if not np.isfinite(_vals).all() or (_vals <= 0).any():
+                raise ValueError(f"{tf}: corrupt {_col} values")
+        if (self.df["high"] < self.df["low"]).any() \
+                or (self.df["close"] > self.df["high"]).any() \
+                or (self.df["close"] < self.df["low"]).any() \
+                or (self.df["open"] > self.df["high"]).any() \
+                or (self.df["open"] < self.df["low"]).any():
+            raise ValueError(f"{tf}: impossible OHLC")
         self.end = (self.df["time"]
                     + pd.Timedelta(minutes=TF_MIN[tf])).to_numpy()
         self.o, self.h, self.lo, self.c = [
@@ -226,14 +318,24 @@ def collect_setups(fr):
         ctx = EngineContext(df=df, states=states, years=months / 12,
                             instrument="XAUUSD")
         rows = []
+        _seen_cands = set()
         for cand in pb.candidates(ctx):
+            if id(cand) in _seen_cands:
+                continue  # same candidate object double-counts
+            _seen_cands.add(id(cand))
             sig = cand.outcome.signal
             try:
                 ok, _ = pb.check_context(cand, ctx)
             except Exception:  # noqa: BLE001
                 ok = False
+            if not _idx_ok(cand.entry_index, len(h1.c)) \
+                    or not _dir_ok(sig.direction) \
+                    or _fin(cand.base_score) is None \
+                    or _fin(pb.live_threshold) is None:
+                continue
             entry = sig.entry_ref or (
-                sum(sig.entry_zone) / 2 if sig.entry_zone else 0)
+                sum(sig.entry_zone) / 2 if sig.entry_zone
+                and len(sig.entry_zone) == 2 else 0)
             geo = assess_geometry(
                 entry=entry, invalidation=sig.invalidation,
                 targets=sig.targets, direction=sig.direction,
@@ -257,9 +359,16 @@ def collect_setups(fr):
     ctx = EngineContext(df=df1, states=[], years=months / 12,
                         instrument="XAUUSD")
     rows = []
+    _seen_cands = set()
     for cand in pb.candidates(ctx):
+        if id(cand) in _seen_cands:
+            continue
+        _seen_cands.add(id(cand))
         sig = cand.outcome.signal
         i = cand.entry_index
+        if not _idx_ok(i, len(m1.c)) or not _dir_ok(sig.direction) \
+                or _fin(sig.invalidation) is None:
+            continue
         rows.append((m1.end[i], int(sig.direction),
                      float(sig.invalidation), float(m1.c[i])))
     setups["macd_momentum"] = rows
@@ -267,7 +376,10 @@ def collect_setups(fr):
     m15 = fr["M15"]
     for tr in gen_triggers(m15.df):
         if tr.kind in ("cisd", "two_touch", "reaction",
-                       "ob_retest"):
+                       "ob_retest") \
+                and _idx_ok(tr.index, len(m15.c)) \
+                and _dir_ok(tr.direction) \
+                and _fin(tr.stop) is not None:
             setups.setdefault(tr.kind, []).append(
                 (m15.end[tr.index], int(tr.direction),
                  float(tr.stop), float(m15.c[tr.index])))
@@ -276,16 +388,20 @@ def collect_setups(fr):
     rows = []
     for name in ("wedge_break_up", "wedge_break_dn"):
         for (i, d, stop, _n) in pats.get(name, []):
-            rows.append((h1.end[i], int(d), float(stop),
-                         float(h1.c[i])))
+            if _idx_ok(i, len(h1.c)) and _dir_ok(d) \
+                    and _fin(stop) is not None:
+                rows.append((h1.end[i], int(d), float(stop),
+                             float(h1.c[i])))
     setups["wedge"] = rows
     ich = ichimoku_trades(m15.df, fr["H1"].df, fr["H4"].df)
     setups["cloud_break"] = [
         (m15.end[i], int(d), float(stop), float(m15.c[i]))
-        for (i, d, stop, _n) in ich.get("cloud_break_nobias", [])]
+        for (i, d, stop, _n) in ich.get("cloud_break_nobias", [])
+        if _idx_ok(i, len(m15.c)) and _dir_ok(d)
+        and _fin(stop) is not None]
     setups["fib_continuation"] = fib_setups(m15)
     for k in setups:
-        setups[k].sort(key=lambda r: r[0])
+        setups[k] = sorted(set(setups[k]), key=lambda r: r[0])
     return setups
 
 
@@ -296,7 +412,21 @@ def simulate_m5(fr, entry_idx, d, entry, stop):
         return None, None
     entry, stop, d = float(entry), float(stop), int(d)
     risk = (entry - stop) * d
-    if not risk > 0 or SPREAD / risk > 0.10:
+    if not risk > 0 or not _isfinite(risk) or SPREAD / risk > 0.10:
+        return None, None
+    if entry_idx >= len(m5.c) - 1:
+        # Entry on the last (forming) bar minted a timeout R
+        # marked at the same bar's close from zero forward bars.
+        return None, None
+    try:
+        _bars = np.asarray(m5.c, dtype=float)
+        _hi = np.asarray(m5.h, dtype=float)
+        _lo = np.asarray(m5.lo, dtype=float)
+    except (TypeError, ValueError):
+        return None, None
+    if not (np.isfinite(_bars).all() and np.isfinite(_hi).all()
+            and np.isfinite(_lo).all()):
+        # NaN bars: every comparison False read as a timeout.
         return None, None
     target = entry + d * 1.5 * risk
     end = min(entry_idx + 288, len(m5.c) - 1)
@@ -314,7 +444,14 @@ def simulate_m5(fr, entry_idx, d, entry, stop):
     return (m5.c[end] - entry) * d / risk - SPREAD / risk, m5.end[end]
 
 
-def main():
+def main(argv=None):
+    _ap = argparse.ArgumentParser(allow_abbrev=False)
+    _ap.parse_args(_argv_guard(_ap, argv))
+    dest = Path("/home/hatch/workspace/gs-hierarchy-verify")
+    _refusal = _out_refusal(dest / "hierarchy.json")
+    if _refusal is not None:
+        print(_refusal, file=sys.stderr)
+        return 2
     fr = {tf: Frame(tf) for tf in
           ("M1", "M5", "M15", "H1", "H4", "D1")}
     setups = collect_setups(fr)
@@ -450,20 +587,14 @@ def main():
         print("INCONCLUSIVE: zero setups — report not "
               "overwritten")
         return 3
-    dest = Path("/home/hatch/workspace/gs-hierarchy-verify")
-    if dest.is_symlink() or (dest / "hierarchy.json").is_symlink() or ((dest / "hierarchy.json").exists() and not (dest / "hierarchy.json").is_file()):
-        raise SystemExit(f"refusing symlinked dest dir: {dest}")
+    _refusal = _out_refusal(dest / "hierarchy.json")
+    if _refusal is not None:
+        print(_refusal, file=sys.stderr)
+        return 2
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "hierarchy.json").write_text(json.dumps(out, indent=2, allow_nan=False))
     return 0
 
 
 if __name__ == "__main__":
-    import sys as _sys
-    if _sys.argv[1:] in (["-h"], ["--help"]):
-        print("usage: hierarchy_variants.py (no arguments)")
-        raise SystemExit(0)
-    if len(_sys.argv) > 1:
-        print("usage: hierarchy_variants.py (no arguments)", file=_sys.stderr)
-        raise SystemExit(2)
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

@@ -31,7 +31,13 @@ from goldenswing.playbooks.base import EngineContext
 
 
 def _fin(x):
-    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+    """Finite float or None; exact plain/numpy numbers only — a
+    float subclass lies through __float__ (stored -5 claims
+    +999) and can flip between check and use (scripts7c)."""
+    if type(x).__module__ not in ("builtins", "numpy") \
+            or type(x).__name__ not in (
+                "int", "float", "int64", "int32",
+                "float64", "float32"):
         return None
     try:
         v = float(x)
@@ -47,8 +53,8 @@ MIN_CALIBRATION_TRADES = 30
 
 def main(argv: list[str] | None = None) -> int:
     argparse.ArgumentParser(
-        description="Risk calibration from the anchor book."
-    ).parse_args(argv if argv is not None else [])
+        description="Risk calibration from the anchor book.",
+        allow_abbrev=False).parse_args(argv)
     df = load_gold_h1()
     if df is None or len(df) < 2 \
             or not df.index.is_monotonic_increasing:

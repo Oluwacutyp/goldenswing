@@ -67,8 +67,35 @@ def _ancestor_symlink(path: Path) -> Path | None:
     return None
 
 
+
+def _duplicate_flag(argv, flags):
+    """Duplicate flags refuse: argparse last-wins silently
+    replaced the first stated value (scripts7c).  argv=None
+    means the real CLI argv, exactly as parse_args sees it."""
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(t in ("-h", "--help") for t in toks
+           if type(t) is str):
+        return None
+    seen = set()
+    for tok in toks:
+        if type(tok) is not str:
+            return "non-text"
+        if tok == "--":
+            break
+        name = tok.split("=", 1)[0]
+        if name in flags:
+            if name in seen:
+                return name
+            seen.add(name)
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
+    if _duplicate_flag(argv, ('--reason', '--state', '--journal', '--kill-switch', '--kill-path')):
+        print('duplicate flag — refusing',
+              file=sys.stderr)
+        return 2
+    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--reason", required=True,
                     help="why the halt is being cleared (journaled)")
     ap.add_argument("--state", default=None,

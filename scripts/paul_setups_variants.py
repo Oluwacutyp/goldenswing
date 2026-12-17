@@ -33,6 +33,7 @@ M1 frame starts 2026-09-01: m1 variants cover that window only.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -55,12 +56,65 @@ from goldenswing.playbooks.qm_m5 import M5_PARAMS, QMParams, QMPlaybookBase
 from goldenswing.playbooks.qm_m15 import QMM15Playbook
 from goldenswing.playbooks.qm_m15_daily import d1_bias_from_frame
 
+
+def _argv_guard(parser, argv):
+    """Duplicate flags (argparse last-wins) and --help-plus-junk
+    (help swallows the rest) silently changed the run; refuse.
+    Abbreviation is off at the parser (allow_abbrev=False)."""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    seen = set()
+    for tok in tokens:
+        if tok == "--":
+            break
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen:
+                parser.error(f"duplicate flag --{name}")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error(f"unknown flag {tok}")
+            if "h" in seen:
+                parser.error("duplicate flag -h")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
+def _out_refusal(path):
+    """Symlink/ancestor/non-regular/hardlink report destinations
+    refuse: write_text truncates through every one of them."""
+    path = Path(path)
+    if not str(path).strip():
+        return "refusing blank report path"
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    if any(a.is_symlink() for a in absolute.parents):
+        return f"refusing symlinked ancestor for report path {path}"
+    if path.is_symlink():
+        return f"refusing symlinked report path {path}"
+    if path.exists():
+        if not path.is_file():
+            return f"refusing non-regular report path {path}"
+        try:
+            if path.stat().st_nlink > 1:
+                return f"refusing hardlinked report path {path}"
+        except OSError:
+            return f"refusing unstatable report path {path}"
+    return None
+
+
+
 SPREAD = 0.24
 VARIANTS = ("solo", "bias_h4", "bias_ema", "hier_h4_m1",
             "hier_m1", "hier_m5", "hier_ha", "counter_m1")
 
 
 
+from math import fsum as _fsum
 from math import isfinite as _isfinite
 
 
@@ -76,12 +130,16 @@ def _finite_rs(rs):
         if r is None:
             censored += 1
             continue
-        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+        # Exact plain numbers: a lying float subclass minted
+        # via __float__ (stored -100, claimed +5), Decimal/str
+        # coerced, huge ints crashed float() with OverflowError.
+        if type(r).__name__ not in ("int", "float", "int64",
+                                    "int32", "float64", "float32"):
             nonfinite += 1
             continue
         try:
             v = float(r)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             nonfinite += 1
             continue
         if not _isfinite(v) or abs(v) > 1e6:
@@ -95,13 +153,14 @@ def _finite_rs(rs):
 
 def _fin(x):
     """Finite float or None; bool/str never coerced."""
-    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+    if type(x).__name__ not in ("int", "float", "int64", "int32",
+                                "float64", "float32"):
         return None
     try:
         v = float(x)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return v if _isfinite(v) else None
+    return v if _isfinite(v) and abs(v) <= 1e12 else None
 
 
 def _dir_ok(d):
@@ -117,16 +176,38 @@ def summ(rs):
     if not rs:
         return {"n": 0, "nonfinite": _nf, "censored": _cen}
     h = len(rs) // 2
-    wins = sum(r for r in rs if r > 0)
-    losses = -sum(r for r in rs if r < 0)
-    return {"n": len(rs), "nonfinite": _nf, "censored": _cen, "exp": round(float(np.mean(rs)), 4),
-            "pf": round(wins / losses, 2) if losses else None,
-            "total": round(float(np.sum(rs)), 2),
-            "h1": round(float(np.mean(rs[:h])), 4) if h else None,
-            "h2": round(float(np.mean(rs[h:])), 4) if h else None}
+
+    def _mean(vals):
+        if not vals:
+            return None
+        try:
+            v = _fsum(vals) / len(vals)
+        except OverflowError:
+            return None
+        return round(v, 4) if _isfinite(v) else None
+
+    def _total(vals):
+        try:
+            v = _fsum(vals)
+        except OverflowError:
+            return None
+        return round(v, 2) if _isfinite(v) else None
+
+    wins = _total([r for r in rs if r > 0]) or 0.0
+    losses = -(_total([r for r in rs if r < 0]) or 0.0)
+    pf = wins / losses if losses else None
+    return {"n": len(rs), "nonfinite": _nf, "censored": _cen,
+            "exp": _mean(rs),
+            "pf": round(pf, 2) if pf is not None
+            and _isfinite(pf) else None,
+            "total": _total(rs),
+            "h1": _mean(rs[:h]), "h2": _mean(rs[h:])}
 
 
-def main():
+def main(argv=None):
+    _ap = argparse.ArgumentParser(allow_abbrev=False)
+    _ap.parse_args(_argv_guard(
+        _ap, argv))
     fr = {}
     for tf in ("M1", "M5", "M15", "H1", "H4", "D1"):
         fr[tf] = _F(tf, _norm(obd.load(tf)))
@@ -210,7 +291,12 @@ def main():
         for var in VARIANTS:
             bk, tk = spec[var]
             rs, active_until = [], -1
-            for setup in sorted(setups, key=lambda r: r[0]):
+            for setup in sorted(set(setups), key=lambda r: r[0]):
+                # int(True)==1 laundered a bool direction; check
+                # the stored type before converting anything.
+                if not _dir_ok(setup[1]) \
+                        or _fin(setup[2]) is None:
+                    continue
                 t, d, stop = setup[0], int(setup[1]), float(setup[2])
                 if not bias_ok(bk, t, d):
                     continue
@@ -291,6 +377,13 @@ def main():
                          ("qm_h4", QMH4(), "H4"),
                          ("qm_d1", QMD1Playbook(), "D1")):
         cands = qm_candidates(pb, tf)
+        _seen, _uniq = set(), []
+        for _c in cands:
+            if id(_c) in _seen:
+                continue
+            _seen.add(id(_c))
+            _uniq.append(_c)
+        cands = _uniq
         rs = [c.outcome.r_net for c in cands]
         # causal daily-bias subset: bias from D1 bars completed
         # before candidate entry time
@@ -302,21 +395,26 @@ def main():
                 continue
             sub = d1df[pd.DatetimeIndex(d1df["time"])
                        + pd.Timedelta(days=1) <= pd.Timestamp(t)]
-            if d1_bias_from_frame(sub) == int(
-                    c.outcome.signal.direction):
+            if _dir_ok(c.outcome.signal.direction) \
+                    and d1_bias_from_frame(sub) == int(
+                        c.outcome.signal.direction):
                 rs_daily.append(c.outcome.r_net)
         results[name] = {"candidates": len(cands),
                          "base": summ(rs),
                          "daily_bias": summ(rs_daily)}
     print(json.dumps(results, indent=1, default=str, allow_nan=False))
+    return results
+
+
+def _exit_code(results) -> int:
+    total = 0
+    for row in results.values():
+        if type(row) is not dict:
+            continue
+        total += row.get("setups", 0) or 0
+        total += row.get("candidates", 0) or 0
+    return 0 if total else 3
 
 
 if __name__ == "__main__":
-    import sys as _sys
-    if _sys.argv[1:] in (["-h"], ["--help"]):
-        print("usage: paul_setups_variants.py (no arguments)")
-        raise SystemExit(0)
-    if len(_sys.argv) > 1:
-        print("usage: paul_setups_variants.py (no arguments)", file=_sys.stderr)
-        raise SystemExit(2)
-    main()
+    raise SystemExit(_exit_code(main(sys.argv[1:])))

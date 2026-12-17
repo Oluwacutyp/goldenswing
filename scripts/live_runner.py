@@ -23,4 +23,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from goldenswing.execution.runner import main  # noqa: E402
 
 if __name__ == "__main__":
-    main()
+    _rc = main()
+    # A nonzero runner verdict used to exit 0.
+    raise SystemExit(_rc if type(_rc) is int else 0)

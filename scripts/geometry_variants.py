@@ -20,6 +20,7 @@ import argparse
 import inspect
 import json
 import os
+import re
 import stat
 import sys
 from fractions import Fraction
@@ -216,7 +217,7 @@ def _write_out(out: str, text: str) -> bool:
     """Write via fd with O_NOFOLLOW and an nlink check on
     the OPEN file, so a swap between guard and write cannot
     redirect the truncation (geo6c TOCTOU)."""
-    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(out, flags, 0o644)
     except OSError:
@@ -232,15 +233,44 @@ def _write_out(out: str, text: str) -> bool:
         os.close(fd)
 
 
+class _OnceAction(argparse.Action):
+    """Duplicate flag refusal (scripts7a): argparse last-wins
+    silently replaced the first stated destination/window, and
+    a duplicated store_true hid a doubled dispatch."""
+
+    def __call__(self, parser, namespace, values,
+                 option_string=None):
+        seen = getattr(namespace, "_once_seen", None)
+        if seen is None:
+            seen = namespace._once_seen = set()
+        if self.dest in seen:
+            parser.error(f"{option_string} given more than once")
+        seen.add(self.dest)
+        setattr(namespace, self.dest, values)
+
+
+def _ascii_int(value):
+    """ASCII integer only: int() accepts 1_0, +3, 010 and
+    unicode digits — a respelled window is not the typed one."""
+    if (type(value) is not str or not value or len(value) > 100
+            or not re.fullmatch(r"-?(0|[1-9][0-9]*)", value)):
+        raise argparse.ArgumentTypeError(
+            f"must be an ASCII integer, got {value!r}")
+    return int(value)
+
+
 def main(argv=None) -> int:
     # allow_abbrev off (geo6c): "--o" silently meant --out;
     # junk argv returns 2, never runs the measurement.
     ap = argparse.ArgumentParser(allow_abbrev=False)
-    ap.add_argument("--out", default="")
+    ap.add_argument("--out", action=_OnceAction, default=None)
     try:
         args = ap.parse_args(argv)
     except SystemExit as exc:
         return int(exc.code or 0)
+    if args.out is not None and not args.out.strip():
+        print("--out must not be blank")
+        return 2
     if args.out and _out_refused(args.out):
         # Refuse before compute: write_text would follow the link
         # and overwrite the victim after a long measurement.

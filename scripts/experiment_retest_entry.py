@@ -18,23 +18,36 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from goldenswing.backtest.data import load_gold_h1
-from goldenswing.backtest.harness import (book_metrics, build_book,
-                                          slice_stats)
-from goldenswing.experiments.retest_entry import (ENTRY_EDGE, ENTRY_MID,
-                                                  FIXED_TP_R, find_fill,
-                                                  run_sleeve, scan_setups,
-                                                  select_pool_target,
-                                                  simulate_trade)
+from goldenswing.backtest.harness import book_metrics, build_book, slice_stats
+from goldenswing.experiments.retest_entry import (
+    ENTRY_EDGE,
+    ENTRY_MID,
+    FIXED_TP_R,
+    find_fill,
+    run_sleeve,
+    scan_setups,
+    select_pool_target,
+    simulate_trade,
+)
 from goldenswing.features.engine import read_and_featurize
 
 
 def _fin(x):
-    """Finite float or None; bool/str/None never coerced."""
-    if isinstance(x, bool) or x is None:
-        return None
-    try:
+    """Finite float or None; exact stored types only
+    (scripts7a: float() read a lying subclass/__float__/
+    Decimal claim as the measurement, and float(10**400)
+    crashed with OverflowError)."""
+    if type(x) is float:
+        v = x
+    elif type(x) is int:
+        if abs(x) > 10 ** 18:
+            return None
         v = float(x)
-    except (TypeError, ValueError):
+    elif (type(x).__module__ == "numpy"
+            and type(x).__name__ in (
+                "float64", "float32", "int64", "int32")):
+        v = float(x.item())
+    else:
         return None
     return v if math.isfinite(v) else None
 
@@ -86,6 +99,40 @@ def _fmt_shadow(name, s):
         return guard
     return (f"| {name} | {s['n']} | {s['win_rate']:.1f} | {_pf(s['pf'])} | "
             f"{s['avg_r']:+.3f} |")
+
+
+def _write_report(path, text) -> bool:
+    """Report write that cannot write through an alias
+    (scripts7a): the pre-compute symlink check left hardlink
+    truncation, ancestor-symlink and swap-to-symlink during
+    the long measurement open.  O_NOFOLLOW + fstat nlink on
+    the OPEN fd closes all three; False = refused, victim
+    untouched."""
+    import os as _os
+    import stat as _stat
+    p = Path(path)
+    try:
+        absolute = p if p.is_absolute() else Path.cwd() / p
+        if p.is_symlink() or any(
+                a.is_symlink() for a in absolute.parents):
+            return False
+        fd = _os.open(p, _os.O_WRONLY | _os.O_CREAT
+                      | getattr(_os, "O_NOFOLLOW", 0) | getattr(_os, "O_NONBLOCK", 0), 0o644)
+    except OSError:
+        return False
+    try:
+        st = _os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            return False
+        _os.ftruncate(fd, 0)
+        view = memoryview(text.encode())
+        while view:
+            view = view[_os.write(fd, view):]
+        return True
+    except OSError:
+        return False
+    finally:
+        _os.close(fd)
 
 
 def main() -> int:
@@ -230,7 +277,8 @@ def main() -> int:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if out_path.is_symlink() or (out_path.exists() and not out_path.is_file()):
         raise SystemExit(f"refusing symlinked report path: {out_path}")
-    out_path.write_text("\n".join(lines))
+    if not _write_report(out_path, "\n".join(lines)):
+        raise SystemExit(f"refusing aliased report: {out_path}")
     print(f"wrote {out_path}")
     return 0
 

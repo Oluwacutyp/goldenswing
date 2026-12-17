@@ -53,18 +53,21 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
+# Reuse the single source of truth for the machinery canary.
+from run_confluence_book import MACHINERY_COUNTS
+
 from goldenswing.backtest.data import load_gold_h1, load_peers
 from goldenswing.backtest.harness import book_metrics, build_book
 from goldenswing.confluence import ConfluenceEngine
 from goldenswing.execution.learning import TradeJournal
 from goldenswing.execution.risk import RiskGuards
 from goldenswing.features.engine import read_and_featurize
-from goldenswing.playbooks import (FVGMidlinePlaybook, SweepReversalPlaybook,
-                                   TrendlineRetestPlaybook)
+from goldenswing.playbooks import (
+    FVGMidlinePlaybook,
+    SweepReversalPlaybook,
+    TrendlineRetestPlaybook,
+)
 from goldenswing.playbooks.base import Candidate, EngineContext, Playbook
-
-# Reuse the single source of truth for the machinery canary.
-from run_confluence_book import MACHINERY_COUNTS
 
 #: Trap-feature column contract.  The second workstream produces this
 #: frame; the harness validates presence (fail fast, loud) but never
@@ -159,26 +162,17 @@ from math import isfinite as _isfinite
 def _finite_rs(rs):
     """(clean, nonfinite, censored): finite numeric R only.
 
-    bool/str/NaN/inf are dropped and counted, never coerced into
-    expectancy or PF; None (invalid/timeout simulate) is censored,
-    counted, never silently vanished from the denominator story.
+    bool/str/NaN/inf/lying-subclass are dropped and counted,
+    never coerced into expectancy or PF; None is censored,
+    counted, never silently vanished.  |R| > 1e6 is corrupt.
     """
     clean, nonfinite, censored = [], 0, 0
     for r in rs or []:
         if r is None:
             censored += 1
             continue
-        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
-            nonfinite += 1
-            continue
-        try:
-            v = float(r)
-        except (TypeError, ValueError):
-            nonfinite += 1
-            continue
-        if not _isfinite(v) or abs(v) > 1e6:
-            # |R|>1e6 is corrupt, not expectancy; it also
-            # overflowed total/PF to inf in JSON reports.
+        v = _fin(r)
+        if v is None or abs(v) > 1e6:
             nonfinite += 1
             continue
         clean.append(v)
@@ -186,23 +180,44 @@ def _finite_rs(rs):
 
 
 def _fin(x):
-    """Finite float or None; bool/str never coerced."""
-    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
-        return None
-    try:
+    """Finite float or None; exact stored types only
+    (scripts7a: float() read a lying subclass/__float__/
+    Decimal claim as the measurement, and float(10**400)
+    crashed with OverflowError)."""
+    if type(x) is float:
+        v = x
+    elif type(x) is int:
+        if abs(x) > 10 ** 18:
+            return None
         v = float(x)
-    except (TypeError, ValueError):
+    elif (type(x).__module__ == "numpy"
+            and type(x).__name__ in (
+                "float64", "float32", "int64", "int32")):
+        v = float(x.item())
+    else:
         return None
     return v if _isfinite(v) else None
 
 
 def _dir_ok(d):
-    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+    # Exact types: a class NAMED int64 with a lying __int__
+    # passed the old type-name check (scripts7a).
+    if type(d) is int:
+        return d in (1, -1)
+    return (type(d).__module__ == "numpy"
+            and type(d).__name__ in ("int64", "int32")
+            and int(d.item()) in (1, -1))
 
 
 def _idx_ok(i, n):
-    return (type(i).__name__ in ("int", "int64", "int32")
-            and 0 <= int(i) < n)
+    if type(i) is int:
+        v = i
+    elif (type(i).__module__ == "numpy"
+            and type(i).__name__ in ("int64", "int32")):
+        v = int(i.item())
+    else:
+        return False
+    return type(n) is int and 0 <= v < n
 
 def cut_profile(cut: list[Candidate]) -> dict:
     """What did the filter remove?  r_net distribution of the cut
@@ -318,6 +333,8 @@ def main(argv: list[str] | None = None) -> dict:
     experiments/COSTGATE.md); this demo must print the same numbers —
     the two paths agree by construction (same keep_fn, same harness).
     """
+    if argv is None:
+        argv = sys.argv[1:]
     if argv:
         if list(argv) in (["-h"], ["--help"]):
             print("usage: experiment_salvage.py (no arguments)")
@@ -353,4 +370,5 @@ def main(argv: list[str] | None = None) -> dict:
 
 
 if __name__ == "__main__":
-    main()
+    _r = main(sys.argv[1:])
+    raise SystemExit(_r if type(_r) is int else 0)

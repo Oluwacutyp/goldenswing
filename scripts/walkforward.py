@@ -234,15 +234,55 @@ def walkforward(pb: Playbook, ctx: EngineContext,
     return rows
 
 
+
+
+def _ascii_int(text):
+    """CLI int, ASCII spelling only: int() also accepts unicode
+    digits and underscores (scripts7c)."""
+    body = text[1:] if text[:1] in ("+", "-") else text
+    if not body or len(body) > 18 or not all(
+            "0" <= c <= "9" for c in body):
+        raise argparse.ArgumentTypeError(
+            f"not an ASCII integer: {text!r}")
+    return int(text)
+
+
+def _duplicate_flag(argv, flags):
+    """Duplicate flags refuse: argparse last-wins silently
+    replaced the first stated value (scripts7c).  argv=None
+    means the real CLI argv, exactly as parse_args sees it."""
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(t in ("-h", "--help") for t in toks
+           if type(t) is str):
+        return None
+    seen = set()
+    for tok in toks:
+        if type(tok) is not str:
+            return "non-text"
+        if tok == "--":
+            break
+        name = tok.split("=", 1)[0]
+        if name in flags:
+            if name in seen:
+                return name
+            seen.add(name)
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="walk-forward OOS harness")
+    if _duplicate_flag(argv, ('--playbook', '--train-months', '--step-months')):
+        print('duplicate flag — refusing',
+              file=sys.stderr)
+        return 2
+    ap = argparse.ArgumentParser(description="walk-forward OOS harness", allow_abbrev=False)
     ap.add_argument("--playbook", type=str, default="all",
                     choices=list(PLAYBOOKS) + ["all"])
-    ap.add_argument("--train-months", type=int, default=12)
-    ap.add_argument("--step-months", type=int, default=3)
+    ap.add_argument("--train-months", type=_ascii_int, default=12)
+    ap.add_argument("--step-months", type=_ascii_int, default=3)
     args = ap.parse_args(argv)
-    if args.train_months <= 0 or args.step_months <= 0:
-        print("--train-months/--step-months must be positive",
+    if not 0 < args.train_months <= 600 \
+            or not 0 < args.step_months <= 600:
+        print("--train-months/--step-months must be in (0, 600]",
               file=sys.stderr)
         return 2
 

@@ -29,6 +29,7 @@ wire rule exp>0, both halves>0, n>=30):
 """
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -60,6 +61,58 @@ from goldenswing.playbooks.owner_shape import (
     gen_shape_triggers,
 )
 
+
+def _argv_guard(parser, argv):
+    """Duplicate flags (argparse last-wins) and --help-plus-junk
+    (help swallows the rest) silently changed the run; refuse.
+    Abbreviation is off at the parser (allow_abbrev=False)."""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    seen = set()
+    for tok in tokens:
+        if tok == "--":
+            break
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen:
+                parser.error(f"duplicate flag --{name}")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error(f"unknown flag {tok}")
+            if "h" in seen:
+                parser.error("duplicate flag -h")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
+def _out_refusal(path):
+    """Symlink/ancestor/non-regular/hardlink report destinations
+    refuse: write_text truncates through every one of them."""
+    path = Path(path)
+    if not str(path).strip():
+        return "refusing blank report path"
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    if any(a.is_symlink() for a in absolute.parents):
+        return f"refusing symlinked ancestor for report path {path}"
+    if path.is_symlink():
+        return f"refusing symlinked report path {path}"
+    if path.exists():
+        if not path.is_file():
+            return f"refusing non-regular report path {path}"
+        try:
+            if path.stat().st_nlink > 1:
+                return f"refusing hardlinked report path {path}"
+        except OSError:
+            return f"refusing unstatable report path {path}"
+    return None
+
+
+
 SPREAD = 0.24
 
 
@@ -79,12 +132,16 @@ def _finite_rs(rs):
         if r is None:
             censored += 1
             continue
-        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+        # Exact plain numbers: a lying float subclass minted
+        # via __float__ (stored -100, claimed +5), Decimal/str
+        # coerced, huge ints crashed float() with OverflowError.
+        if type(r).__name__ not in ("int", "float", "int64",
+                                    "int32", "float64", "float32"):
             nonfinite += 1
             continue
         try:
             v = float(r)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             nonfinite += 1
             continue
         if not _isfinite(v) or abs(v) > 1e6:
@@ -98,13 +155,14 @@ def _finite_rs(rs):
 
 def _fin(x):
     """Finite float or None; bool/str never coerced."""
-    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+    if type(x).__name__ not in ("int", "float", "int64", "int32",
+                                "float64", "float32"):
         return None
     try:
         v = float(x)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return v if _isfinite(v) else None
+    return v if _isfinite(v) and abs(v) <= 1e12 else None
 
 
 def _dir_ok(d):
@@ -117,9 +175,18 @@ def _idx_ok(i, n):
 
 def stats(rows):
     """rows: list of (entry_time, r)."""
-    _clean, _nf, _cen = _finite_rs([r for _t, r in rows or []])
-    rows = [(t, _fin(r)) for t, r in rows or []
-            if _fin(r) is not None]
+    _seen, _uniq = set(), []
+    for _row in rows or []:
+        if id(_row) in _seen:
+            continue
+        _seen.add(id(_row))
+        _uniq.append(_row)
+    rows = _uniq
+    _clean, _nf, _cen = _finite_rs([r for _t, r in rows])
+    # Book exactly the capped sample _finite_rs counted: the
+    # old _fin filter re-admitted 1e308s it had counted invalid.
+    rows = [(t, float(r)) for t, r in rows
+            if _fin(r) is not None and abs(float(r)) <= 1e6]
     if not rows:
         return {"n": 0, "nonfinite": _nf, "censored": _cen}
     rows = sorted(rows)
@@ -127,15 +194,22 @@ def stats(rows):
     h1 = [r for t, r in rows if t < mid]
     h2 = [r for t, r in rows if t >= mid]
     rs = np.array([r for _, r in rows])
+
+    def _stat(v, digits):
+        return round(float(v), digits) if _isfinite(float(v)) \
+            else None
+
     wins = rs[rs > 0].sum()
     losses = -rs[rs < 0].sum()
+    _pf = float(wins / losses) if losses else None
     return {
-        "n": len(rs), "nonfinite": _nf, "censored": _cen, "exp": round(float(rs.mean()), 4),
-        "total": round(float(rs.sum()), 1),
-        "pf": round(float(wins / losses), 3) if losses else None,
-        "h1": round(float(np.mean(h1)), 4) if h1 else None,
+        "n": len(rs), "nonfinite": _nf, "censored": _cen,
+        "exp": _stat(rs.mean(), 4),
+        "total": _stat(rs.sum(), 1),
+        "pf": _stat(_pf, 3) if _pf is not None else None,
+        "h1": _stat(np.mean(h1), 4) if h1 else None,
         "n1": len(h1),
-        "h2": round(float(np.mean(h2)), 4) if h2 else None,
+        "h2": _stat(np.mean(h2), 4) if h2 else None,
         "n2": len(h2),
         "long_n": None,
     }
@@ -151,8 +225,14 @@ def macd_rows(pb, m1, h1, m15, bias=True):
     ctx = EngineContext(df=indexed(m1), states=[], years=1.0,
                         instrument="XAUUSD")
     out = []
+    _seen = set()
     for cand in pb.candidates(ctx):
+        if id(cand) in _seen:
+            continue
+        _seen.add(id(cand))
         if cand.outcome.exit_reason == "open":
+            continue
+        if not _idx_ok(cand.entry_index, len(m1)):
             continue
         out.append((m1["time"].iloc[cand.entry_index],
                     cand.r_net, cand))
@@ -172,7 +252,10 @@ def ha_close(df):
     return ha_o, ha_c
 
 
-def main():
+def main(argv=None):
+    _ap = argparse.ArgumentParser(allow_abbrev=False)
+    _ap.parse_args(_argv_guard(
+        _ap, argv))
     m1, m5, m15, h1, h4 = (load(t) for t in
                            ("M1", "M5", "M15", "H1", "H4"))
     res = {}
@@ -357,12 +440,11 @@ def main():
     return res
 
 
+def _exit_code(res) -> int:
+    total = sum(v.get("n", 0) for v in res.values()
+                if type(v) is dict)
+    return 0 if total else 3
+
+
 if __name__ == "__main__":
-    import sys as _sys
-    if _sys.argv[1:] in (["-h"], ["--help"]):
-        print("usage: owner_method_variants.py (no arguments)")
-        raise SystemExit(0)
-    if len(_sys.argv) > 1:
-        print("usage: owner_method_variants.py (no arguments)", file=_sys.stderr)
-        raise SystemExit(2)
-    main()
+    raise SystemExit(_exit_code(main(sys.argv[1:])))

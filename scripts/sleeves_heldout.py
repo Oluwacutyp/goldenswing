@@ -51,7 +51,10 @@ def load_csv(path: Path) -> pd.DataFrame:
         raise ValueError(f"{path.name}: unparseable timestamps")
     if df.index.has_duplicates:
         raise ValueError(f"{path.name}: duplicate timestamps")
-    df = df.sort_index()
+    if not df.index.is_monotonic_increasing:
+        raise ValueError(f"{path.name}: timestamps "
+                         "not increasing (shuffled "
+                         "export is lookahead)")
     cols = ["open", "high", "low", "close", "volume"]
     missing = [c for c in cols if c not in df.columns]
     if missing:
@@ -64,7 +67,11 @@ def load_csv(path: Path) -> pd.DataFrame:
         raise ValueError(f"{path.name}: non-finite OHLCV values")
     if (df[["open", "high", "low", "close"]] <= 0).any().any():
         raise ValueError(f"{path.name}: non-positive prices")
-    if (df["high"] < df["low"]).any() or (df["volume"] < 0).any():
+    if df.columns.duplicated().any():
+        raise ValueError(f"{path.name}: duplicate columns")
+    if (df["high"] < df[["open", "close", "low"]].max(axis=1)).any() \
+            or (df["low"] > df[["open", "close", "high"]].min(axis=1)).any() \
+            or (df["volume"] < 0).any():
         raise ValueError(f"{path.name}: high<low or negative volume")
     return df
 
@@ -134,24 +141,18 @@ from math import isfinite as _isfinite
 def _finite_rs(rs):
     """(clean, nonfinite, censored): finite numeric R only.
 
-    bool/str/NaN/inf are dropped and counted, never coerced into
-    expectancy or PF; None (invalid/timeout simulate) is censored,
-    counted, never silently vanished from the denominator story.
+    bool/str/NaN/inf/lying subclasses are dropped and counted,
+    never coerced into expectancy or PF; None (invalid/timeout
+    simulate) is censored, counted, never silently vanished
+    from the denominator story.  |R|>1e6 is corrupt.
     """
     clean, nonfinite, censored = [], 0, 0
     for r in rs or []:
         if r is None:
             censored += 1
             continue
-        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
-            nonfinite += 1
-            continue
-        try:
-            v = float(r)
-        except (TypeError, ValueError):
-            nonfinite += 1
-            continue
-        if not _isfinite(v):
+        v = _fin(r)
+        if v is None or abs(v) > 1e6:
             nonfinite += 1
             continue
         clean.append(v)
@@ -159,22 +160,27 @@ def _finite_rs(rs):
 
 
 def _fin(x):
-    """Finite float or None; bool/str never coerced."""
-    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+    """Finite float or None; exact plain/numpy numbers only — a
+    float subclass lies through __float__ (stored -5 claims
+    +999) and can flip between check and use (scripts7c)."""
+    if type(x).__module__ not in ("builtins", "numpy") \
+            or type(x).__name__ not in (
+                "int", "float", "int64", "int32",
+                "float64", "float32"):
         return None
     try:
         v = float(x)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return v if _isfinite(v) else None
 
 
 def _dir_ok(d):
-    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+    return (type(d).__module__ in ("builtins", "numpy") and type(d).__name__ in ("int", "int64", "int32")) and int(d) in (1, -1)
 
 
 def _idx_ok(i, n):
-    return (type(i).__name__ in ("int", "int64", "int32")
+    return ((type(i).__module__ in ("builtins", "numpy") and type(i).__name__ in ("int", "int64", "int32"))
             and 0 <= int(i) < n)
 
 
@@ -243,18 +249,91 @@ def table(fr: pd.DataFrame, col: str) -> list[str]:
 MIN_HELDOUT_BARS = 1000
 
 
+
+
+def _out_refusal(out) -> str | None:
+    """Why this report path must not be written, or None.
+
+    Symlink (final or any ancestor), FIFO/device, and hardlink
+    destinations all write through to a victim the operator
+    never named (scripts7c).  Checked before compute AND again
+    immediately before the write (TOCTOU flip)."""
+    out = Path(out)
+    absolute = out if out.is_absolute() else Path.cwd() / out
+    if out.is_symlink() or any(p.is_symlink()
+                               for p in absolute.parents):
+        return f"--out {out} is a symlink or under a symlinked directory"
+    if out.exists():
+        if not out.is_file():
+            return f"--out {out} exists and is not a regular file"
+        if out.stat().st_nlink > 1:
+            return f"--out {out} is a hardlink"
+    return None
+
+
+
+def _write_report(out, text, *, measured) -> int:
+    """Write only a measured report; a zero/thin sample must
+    not overwrite the previous report (scripts7c)."""
+    if not measured:
+        print("INCONCLUSIVE: below the measured-sample bar — "
+              "report not overwritten")
+        return 3
+    refusal = _out_refusal(out)
+    if refusal is not None:
+        print(refusal + " — refusing", file=sys.stderr)
+        return 2
+    out.parent.mkdir(parents=True, exist_ok=True)
+    refusal = _out_refusal(out)
+    if refusal is not None:
+        print(refusal + " — refusing", file=sys.stderr)
+        return 2
+    out.write_text(text)
+    print(f"wrote {out}", flush=True)
+    return 0
+
+
+def _duplicate_flag(argv, flags):
+    """Duplicate flags refuse: argparse last-wins silently
+    replaced the first stated value (scripts7c).  argv=None
+    means the real CLI argv, exactly as parse_args sees it."""
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(t in ("-h", "--help") for t in toks
+           if type(t) is str):
+        return None
+    seen = set()
+    for tok in toks:
+        if type(tok) is not str:
+            return "non-text"
+        if tok == "--":
+            break
+        name = tok.split("=", 1)[0]
+        if name in flags:
+            if name in seen:
+                return name
+            seen.add(name)
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
+    if _duplicate_flag(argv, ('--out',)):
+        print('duplicate flag — refusing',
+              file=sys.stderr)
+        return 2
     # argv used to be ignored: --help ran the full held-out
     # measurement and overwrote SLEEVES_HELDOUT.md.
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--out", type=Path, default=OUT,
+    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    ap.add_argument("--out", default=str(OUT),
                     help="report path (default: "
                          "experiments/SLEEVES_HELDOUT.md)")
     args = ap.parse_args(argv)
-    out = args.out
-    if out.is_symlink() or out.is_dir() or out.parent.is_symlink():
-        print(f"--out {out} is a symlink/directory (or under a "
-              "symlinked directory) — refusing", file=sys.stderr)
+    if not str(args.out).strip():
+        print("--out must not be blank", file=sys.stderr)
+        return 2
+    out = Path(args.out)
+    refusal = _out_refusal(out)
+    if refusal is not None:
+        print(refusal + " — refusing", file=sys.stderr)
         return 2
     try:
         df = load_csv(REPO / "data" / "XAU_H1_2022_2024.csv")
@@ -417,12 +496,10 @@ def main(argv: list[str] | None = None) -> int:
       "are the documented deviations from the development setup. The "
       "paper loop is unaffected by these verdicts — it keeps earning "
       "live OOS evidence either way.")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text("\n".join(lines) + "\n")
-    print(f"wrote {out}", flush=True)
     measured = any(results[n]["m"]["trades"] >= 50
                    for n in ("fvg_midline", "trendline_retest"))
-    return 0 if measured else 3
+    return _write_report(out, "\n".join(lines) + "\n",
+                         measured=measured)
 
 
 if __name__ == "__main__":

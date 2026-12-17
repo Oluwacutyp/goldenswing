@@ -335,10 +335,38 @@ def render(snapshot: dict, *, journal: str, records: int,
     return "\n".join(lines)
 
 
+
+def _duplicate_flag(argv, flags):
+    """Duplicate flags refuse: argparse last-wins silently
+    replaced the first stated value (scripts7c).  argv=None
+    means the real CLI argv, exactly as parse_args sees it."""
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(t in ("-h", "--help") for t in toks
+           if type(t) is str):
+        return None
+    seen = set()
+    for tok in toks:
+        if type(tok) is not str:
+            return "non-text"
+        if tok == "--":
+            break
+        name = tok.split("=", 1)[0]
+        if name in flags:
+            if name in seen:
+                return name
+            seen.add(name)
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
+    if _duplicate_flag(argv, ('--json',)):
+        print('duplicate flag — refusing',
+              file=sys.stderr)
+        return 2
     parser = argparse.ArgumentParser(
         description="§G range-family promotion evaluation "
-                    "over an exported journal")
+                    "over an exported journal",
+                    allow_abbrev=False)
     parser.add_argument("journal", help="path to mt5_journal.jsonl")
     parser.add_argument("--json", default=None,
                         help="also write the snapshot JSON here")
@@ -349,6 +377,10 @@ def main(argv: list[str] | None = None) -> int:
         print("--json path must not be blank")
         return 1
     journal_path = Path(args.journal)
+    if journal_path.is_symlink():
+        print(f"cannot read journal {_one_line(args.journal)}: "
+              "symlink — refusing", file=sys.stderr)
+        return 2
     if not journal_path.is_file():
         # Missing, a directory, or a FIFO (open would block
         # forever): none of them is a journal to evaluate.

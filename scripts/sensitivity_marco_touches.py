@@ -17,7 +17,16 @@ from goldenswing.golden.detector import (DetectorConfig,  # noqa: E402
                                          GoldenSwingDetector)
 
 
-def main() -> int:
+def main(argv=None) -> int:
+    argv = list([] if argv is None else argv)
+    if argv in (["-h"], ["--help"]):
+        print('usage: sensitivity_marco_touches.py '
+              '(no arguments)')
+        return 0
+    if argv:
+        print('usage: sensitivity_marco_touches.py '
+              '(no arguments)', file=sys.stderr)
+        return 2
     df = load_gold_h1()
     if not len(df):
         print("INCONCLUSIVE: 0 bars — no sensitivity measurement")
@@ -28,12 +37,15 @@ def main() -> int:
     yrs = _years(df)
     n = len(df)
     print(f"bars={n}")
+    measured = 0
     for mt in (2, 3, 4, 5, 6):
         hits = M.scan_variant(df, states, det, "B", min_touches=mt)
         outcomes = M.simulate_hits(df, hits, "B")
         book = build_book(outcomes, 0.0)
         bm = book_metrics(book, yrs)
         sh = slice_stats(outcomes)
+        if sh["n"] or bm["trades"]:
+            measured += 1
         if not sh["n"] and not bm["trades"]:
             print(f"min_touches={mt}: hits={len(hits)} "
                   f"INCONCLUSIVE (no sample)")
@@ -45,9 +57,12 @@ def main() -> int:
               f"book_trades={bm['trades']} ret={bm['return_pct']:+.2f}% "
               f"pf={pf} wr={bm['win_rate']:.1f}%")
 
-
+    if not measured:
+        print('INCONCLUSIVE: no min_touches cell '
+              'measured a sample')
+        return 3
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

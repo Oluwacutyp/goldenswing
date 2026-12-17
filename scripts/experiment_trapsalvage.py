@@ -26,12 +26,12 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-
 from experiment_salvage import (
     engine_gated_candidates,
     load_ctx_and_candidates,
     run_filter_experiment,
 )
+
 from goldenswing.backtest.harness import book_metrics, build_book
 from goldenswing.features.traps import compute_trap_features
 
@@ -52,26 +52,17 @@ from math import isfinite as _isfinite
 def _finite_rs(rs):
     """(clean, nonfinite, censored): finite numeric R only.
 
-    bool/str/NaN/inf are dropped and counted, never coerced into
-    expectancy or PF; None (invalid/timeout simulate) is censored,
-    counted, never silently vanished from the denominator story.
+    bool/str/NaN/inf/lying-subclass are dropped and counted,
+    never coerced into expectancy or PF; None is censored,
+    counted, never silently vanished.  |R| > 1e6 is corrupt.
     """
     clean, nonfinite, censored = [], 0, 0
     for r in rs or []:
         if r is None:
             censored += 1
             continue
-        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
-            nonfinite += 1
-            continue
-        try:
-            v = float(r)
-        except (TypeError, ValueError):
-            nonfinite += 1
-            continue
-        if not _isfinite(v) or abs(v) > 1e6:
-            # |R|>1e6 is corrupt, not expectancy; it also
-            # overflowed total/PF to inf in JSON reports.
+        v = _fin(r)
+        if v is None or abs(v) > 1e6:
             nonfinite += 1
             continue
         clean.append(v)
@@ -79,23 +70,44 @@ def _finite_rs(rs):
 
 
 def _fin(x):
-    """Finite float or None; bool/str never coerced."""
-    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
-        return None
-    try:
+    """Finite float or None; exact stored types only
+    (scripts7a: float() read a lying subclass/__float__/
+    Decimal claim as the measurement, and float(10**400)
+    crashed with OverflowError)."""
+    if type(x) is float:
+        v = x
+    elif type(x) is int:
+        if abs(x) > 10 ** 18:
+            return None
         v = float(x)
-    except (TypeError, ValueError):
+    elif (type(x).__module__ == "numpy"
+            and type(x).__name__ in (
+                "float64", "float32", "int64", "int32")):
+        v = float(x.item())
+    else:
         return None
     return v if _isfinite(v) else None
 
 
 def _dir_ok(d):
-    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+    # Exact types: a class NAMED int64 with a lying __int__
+    # passed the old type-name check (scripts7a).
+    if type(d) is int:
+        return d in (1, -1)
+    return (type(d).__module__ == "numpy"
+            and type(d).__name__ in ("int64", "int32")
+            and int(d.item()) in (1, -1))
 
 
 def _idx_ok(i, n):
-    return (type(i).__name__ in ("int", "int64", "int32")
-            and 0 <= int(i) < n)
+    if type(i) is int:
+        v = i
+    elif (type(i).__module__ == "numpy"
+            and type(i).__name__ in ("int64", "int32")):
+        v = int(i.item())
+    else:
+        return False
+    return type(n) is int and 0 <= v < n
 
 
 def _flag(v):
@@ -229,8 +241,12 @@ def run_all(trap_df=None) -> dict:
     return results
 
 
-def main() -> dict:
+def main():
     results = run_all()
+    if not sum(res["n_candidates"]
+               for res in results.values()):
+        print("INCONCLUSIVE: zero candidates measured")
+        return 3
     for name, res in results.items():
         b = res["baseline"]
         print(f"\n{'=' * 72}\n{name}  (candidates: {res['n_candidates']}, "
@@ -262,4 +278,5 @@ if __name__ == "__main__":
     if len(_sys.argv) > 1:
         print("usage: experiment_trapsalvage.py (no arguments)", file=_sys.stderr)
         raise SystemExit(2)
-    main()
+    _r = main()
+    raise SystemExit(_r if type(_r) is int else 0)

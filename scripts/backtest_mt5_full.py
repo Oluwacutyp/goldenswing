@@ -72,6 +72,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 import time
 from pathlib import Path
@@ -82,17 +83,27 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
-from goldenswing.backtest.mt5_fetch import (  # noqa: E402
-    DEFAULT_CACHE_DIR, DEFAULT_SYMBOL, MT5Unavailable, _cache_covers,
-    _cache_covers_tick_window, default_window, ensure_mt5_native)
-from goldenswing.backtest.mt5_native_data import (  # noqa: E402
-    MissingNativeData, coverage_report,
-    load_native_frames, load_native_ticks, ticks_from_m1)
-from goldenswing.execution.executor import AccountState  # noqa: E402,F401
-from goldenswing.execution.mt5_runner import (  # noqa: E402
-    MT5Runner, MT5RunnerConfig)
-from goldenswing.live.news import NewsCalendar  # noqa: E402
 import backtest_full_engine as bfe  # noqa: E402
+
+from goldenswing.backtest.mt5_fetch import (  # noqa: E402
+    DEFAULT_CACHE_DIR,
+    DEFAULT_SYMBOL,
+    MT5Unavailable,
+    _cache_covers,
+    _cache_covers_tick_window,
+    default_window,
+    ensure_mt5_native,
+)
+from goldenswing.backtest.mt5_native_data import (  # noqa: E402
+    MissingNativeData,
+    coverage_report,
+    load_native_frames,
+    load_native_ticks,
+    ticks_from_m1,
+)
+from goldenswing.execution.executor import AccountState  # noqa: E402,F401
+from goldenswing.execution.mt5_runner import MT5Runner, MT5RunnerConfig  # noqa: E402
+from goldenswing.live.news import NewsCalendar  # noqa: E402
 
 
 def _resolve_window(args) -> tuple[pd.Timestamp, pd.Timestamp]:
@@ -370,15 +381,17 @@ def send_telegram_summary(text: str, chat_id: str | None = None,
     except Exception as exc:  # noqa: BLE001 - reported, not raised
         return {"sent": False, "error": f"tg-call failed: {exc}"}
     try:
-        payload = json.loads(proc.stdout or "{}")
-    except json.JSONDecodeError:
+        payload = bfe._strict_json_obj(
+            (proc.stdout or "{}").encode())
+    except (ValueError, UnicodeDecodeError):
         payload = {}
     if proc.returncode == 0 and payload.get("ok") is True:
         return {"sent": True, "error": None}
+    # Never echo raw stdout/stderr: a tg-call error naming
+    # the bot token would land in results.json/Telegram.
     return {"sent": False,
             "error": f"tg-call rc={proc.returncode} "
-                     f"stdout={proc.stdout[:300]!r} "
-                     f"stderr={proc.stderr[:300]!r}"}
+                     f"(output withheld)"}
 
 
 def write_data_report(report: dict, out: Path) -> dict:
@@ -402,19 +415,23 @@ def write_data_report(report: dict, out: Path) -> dict:
         if _p.is_symlink() or (_p.exists() and not _p.is_file()):
             raise ValueError(f"{_p} is a symlink/FIFO — refusing "
                              "to write through it")
-    json_path.write_text(json.dumps(bfe._json_safe(report), indent=2,
-                                    default=str, allow_nan=False))
-    md_path.write_text(
+    if not _write_report(json_path, json.dumps(
+            bfe._json_safe(report), indent=2, default=str,
+            allow_nan=False)):
+        raise ValueError(f"{json_path} aliased — refusing")
+    if not _write_report(md_path,
         "# GoldenSwing full-engine backtest\n\n"
         "Full engine, full window, full ticks. Live code as-is: "
         "all playbooks, all gates, nothing disabled, nothing tuned. "
         "Resampling: NONE.\n\n"
         "```\n" + build_telegram_summary(report) + "\n```\n\n"
         "## Full report (JSON)\n\n"
-        "See `" + json_path.name + "` in the same directory.\n")
-    (out / "results.json").write_text(json.dumps(
-        bfe._json_safe(report), indent=2, default=str,
-        allow_nan=False))
+        "See `" + json_path.name + "` in the same directory.\n"):
+        raise ValueError(f"{md_path} aliased — refusing")
+    if not _write_report(out / "results.json", json.dumps(
+            bfe._json_safe(report), indent=2, default=str,
+            allow_nan=False)):
+        raise ValueError("results.json aliased — refusing")
     return {"json": str(json_path), "md": str(md_path)}
 
 
@@ -543,53 +560,113 @@ def _check_tick_window(provenance: dict, manifest: dict,
     )
 
 
+class _OnceAction(argparse.Action):
+    """Duplicate flag refusal (scripts7a): argparse last-wins
+    silently replaced the first stated destination/window, and
+    a duplicated store_true hid a doubled dispatch."""
+
+    def __call__(self, parser, namespace, values,
+                 option_string=None):
+        seen = getattr(namespace, "_once_seen", None)
+        if seen is None:
+            seen = namespace._once_seen = set()
+        if self.dest in seen:
+            parser.error(f"{option_string} given more than once")
+        seen.add(self.dest)
+        setattr(namespace, self.dest, values)
+
+
+def _ascii_int(value):
+    """ASCII integer only: int() accepts 1_0, +3, 010 and
+    unicode digits — a respelled window is not the typed one."""
+    if (type(value) is not str or not value or len(value) > 100
+            or not re.fullmatch(r"-?(0|[1-9][0-9]*)", value)):
+        raise argparse.ArgumentTypeError(
+            f"must be an ASCII integer, got {value!r}")
+    return int(value)
+
+
+def _write_report(path, text) -> bool:
+    """Report write that cannot write through an alias
+    (scripts7a): the pre-compute symlink check left hardlink
+    truncation, ancestor-symlink and swap-to-symlink during
+    the long measurement open.  O_NOFOLLOW + fstat nlink on
+    the OPEN fd closes all three; False = refused, victim
+    untouched."""
+    import os as _os
+    import stat as _stat
+    p = Path(path)
+    try:
+        absolute = p if p.is_absolute() else Path.cwd() / p
+        if p.is_symlink() or any(
+                a.is_symlink() for a in absolute.parents):
+            return False
+        fd = _os.open(p, _os.O_WRONLY | _os.O_CREAT
+                      | getattr(_os, "O_NOFOLLOW", 0) | getattr(_os, "O_NONBLOCK", 0), 0o644)
+    except OSError:
+        return False
+    try:
+        st = _os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            return False
+        _os.ftruncate(fd, 0)
+        view = memoryview(text.encode())
+        while view:
+            view = view[_os.write(fd, view):]
+        return True
+    except OSError:
+        return False
+    finally:
+        _os.close(fd)
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--coverage", action="store_true",
+    ap = argparse.ArgumentParser(allow_abbrev=False, description=__doc__)
+    ap.add_argument("--coverage", action=_OnceAction, nargs=0, const=True,
                     help="auto-fetch from MT5, report native per-TF "
                          "coverage and exit")
-    ap.add_argument("--out", type=str, default=None)
+    ap.add_argument("--out", action=_OnceAction, type=str, default=None)
     # NO --days / --max-bars / --only-playbook on this path (owner
     # addendum: full window, full engine, all playbooks as-is).
-    ap.add_argument("--allow-m1-proxy", action="store_true",
+    ap.add_argument("--allow-m1-proxy", action=_OnceAction, nargs=0, const=True,
                     help="smoke-run on labelled M1 tick approximation "
                          "when no real MT5 tick file exists")
-    ap.add_argument("--allow-short-tick-window", action="store_true",
+    ap.add_argument("--allow-short-tick-window", action=_OnceAction, nargs=0, const=True,
                     help="run even when the terminal returned <30 days "
                          "of ticks, loudly labelled SHORT (report tagged "
                          "short_tick_window). Default: block — a 1-day "
                          "run must never be reported as a 3y backtest.")
-    ap.add_argument("--symbol", type=str, default=DEFAULT_SYMBOL,
+    ap.add_argument("--symbol", action=_OnceAction, type=str, default=DEFAULT_SYMBOL,
                     help="MT5 broker symbol to fetch data for "
                          "(default: XAUUSDm — the owner's Exness "
                          "terminal lists gold as XAUUSDm, not XAUUSD)")
-    ap.add_argument("--start", type=str, default=None,
+    ap.add_argument("--start", action=_OnceAction, type=str, default=None,
                     help="fetch window start (ISO, with --end)")
-    ap.add_argument("--end", type=str, default=None,
+    ap.add_argument("--end", action=_OnceAction, type=str, default=None,
                     help="fetch window end (ISO, with --start)")
-    ap.add_argument("--years", type=int, default=None,
+    ap.add_argument("--years", action=_OnceAction, type=_ascii_int, default=None,
                     help="fetch window length when --start/--end "
                          "are not given (default: 3)")
-    ap.add_argument("--cache-dir", type=str, default=None,
+    ap.add_argument("--cache-dir", action=_OnceAction, type=str, default=None,
                     help="native cache dir (default: data/mt5_native)")
-    ap.add_argument("--no-fetch", action="store_true",
+    ap.add_argument("--no-fetch", action=_OnceAction, nargs=0, const=True,
                     help="cache-only: never contact the MT5 terminal; "
                          "fail if the cache does not cover the window")
-    ap.add_argument("--force-fetch", action="store_true",
+    ap.add_argument("--force-fetch", action=_OnceAction, nargs=0, const=True,
                     help="re-fetch from MT5 even if the cache covers "
                          "the window")
-    ap.add_argument("--fetch-only", action="store_true",
+    ap.add_argument("--fetch-only", action=_OnceAction, nargs=0, const=True,
                     help="fetch from MT5 into the cache and exit")
-    ap.add_argument("--no-telegram", action="store_true",
+    ap.add_argument("--no-telegram", action=_OnceAction, nargs=0, const=True,
                     help="do not export the summary to Telegram "
                          "(tests / local runs only — real runs send)")
-    ap.add_argument("--terminal-path", type=str, default=None,
+    ap.add_argument("--terminal-path", action=_OnceAction, type=str, default=None,
                     help="pin MT5 initialize(path=...) to the RUNNING "
                          "terminal's terminal64.exe (default: "
                          "$MT5_TERMINAL_PATH, else bare initialize() — "
                          "which can attach to the wrong terminal and "
                          "return 0 bars despite the chart showing data)")
-    ap.add_argument("--telegram-chat", type=str, default=None,
+    ap.add_argument("--telegram-chat", action=_OnceAction, type=str, default=None,
                     help="Telegram chat id (default: "
                          "$GS_TELEGRAM_CHAT_ID or 5478650254)")
     args = ap.parse_args(argv)
@@ -604,6 +681,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.cache_dir is not None and not args.cache_dir.strip():
         print("--cache-dir must not be empty", file=sys.stderr)
         return 2
+    for _flag, _val in (("--terminal-path", args.terminal_path),
+                        ("--start", args.start),
+                        ("--end", args.end)):
+        if _val is not None and not _val.strip():
+            # Blank silently meant default terminal / window.
+            print(f"{_flag} must not be empty", file=sys.stderr)
+            return 2
     # Flag conflicts were silently resolved by precedence: e.g.
     # --coverage --fetch-only ran coverage and never fetched,
     # --fetch-only --no-fetch fetched nothing and exited 0.

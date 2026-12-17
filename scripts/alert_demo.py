@@ -36,9 +36,9 @@ import pandas as pd  # noqa: E402
 
 from goldenswing import charts  # noqa: E402
 from goldenswing.alerts import AlertService, EmailSender, TelegramSender  # noqa: E402
+from goldenswing.backtest.ablation import P2_FLAGS  # noqa: E402
 from goldenswing.backtest.data import load_gold_h1, load_peers  # noqa: E402
 from goldenswing.backtest.validation import COMBO_A  # noqa: E402
-from goldenswing.backtest.ablation import P2_FLAGS  # noqa: E402
 from goldenswing.features.engine import FeatureEngine  # noqa: E402
 from goldenswing.golden.detector import DetectorConfig, GoldenSwingDetector  # noqa: E402
 from goldenswing.reader.reader import MarketReader  # noqa: E402
@@ -104,7 +104,7 @@ def forecast_note_for(signal, probs: pd.DataFrame | None) -> charts.ForecastNote
 
 
 def main(argv: list[str] | None = None) -> int:
-    argparse.ArgumentParser(
+    argparse.ArgumentParser(allow_abbrev=False, 
         description="Phase-7 alert demo (offline outbox)."
     ).parse_args(argv if argv is not None else [])
     saved = {var: os.environ.pop(var, None)

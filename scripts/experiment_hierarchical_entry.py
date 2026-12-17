@@ -127,6 +127,40 @@ def simulate_hierarchical(sig, df_h1) -> object | None:
     return simulate_signal_v2(m5, sig2)
 
 
+def _write_report(path, text) -> bool:
+    """Report write that cannot write through an alias
+    (scripts7a): the pre-compute symlink check left hardlink
+    truncation, ancestor-symlink and swap-to-symlink during
+    the long measurement open.  O_NOFOLLOW + fstat nlink on
+    the OPEN fd closes all three; False = refused, victim
+    untouched."""
+    import os as _os
+    import stat as _stat
+    p = Path(path)
+    try:
+        absolute = p if p.is_absolute() else Path.cwd() / p
+        if p.is_symlink() or any(
+                a.is_symlink() for a in absolute.parents):
+            return False
+        fd = _os.open(p, _os.O_WRONLY | _os.O_CREAT
+                      | getattr(_os, "O_NOFOLLOW", 0) | getattr(_os, "O_NONBLOCK", 0), 0o644)
+    except OSError:
+        return False
+    try:
+        st = _os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            return False
+        _os.ftruncate(fd, 0)
+        view = memoryview(text.encode())
+        while view:
+            view = view[_os.write(fd, view):]
+        return True
+    except OSError:
+        return False
+    finally:
+        _os.close(fd)
+
+
 def main() -> int:
     pkl = REPO / "experiments" / "hierarchical_outcomes.pkl"
     for dest in (OUT, pkl):
@@ -217,7 +251,8 @@ touched the zone (no trade — by design).
 """
     if OUT.is_symlink() or (OUT.exists() and not OUT.is_file()):
         raise SystemExit(f"refusing symlinked report path: {OUT}")
-    OUT.write_text(md)
+    if not _write_report(OUT, md):
+        raise SystemExit(f"refusing aliased report: {OUT}")
     print(md)
     print(f"wrote {OUT}")
     return 0

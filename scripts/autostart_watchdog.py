@@ -1310,13 +1310,39 @@ def check_and_start(name: str, alive, argv: list[str],
         return "started"
 
 
+class _OnceAction(argparse.Action):
+    """Duplicate flag refusal (scripts7a): argparse last-wins
+    silently replaced the first stated destination/window, and
+    a duplicated store_true hid a doubled dispatch."""
+
+    def __call__(self, parser, namespace, values,
+                 option_string=None):
+        seen = getattr(namespace, "_once_seen", None)
+        if seen is None:
+            seen = namespace._once_seen = set()
+        if self.dest in seen:
+            parser.error(f"{option_string} given more than once")
+        seen.add(self.dest)
+        setattr(namespace, self.dest, values)
+
+
+def _ascii_int(value):
+    """ASCII integer only: int() accepts 1_0, +3, 010 and
+    unicode digits — a respelled window is not the typed one."""
+    if (type(value) is not str or not value or len(value) > 100
+            or not re.fullmatch(r"-?(0|[1-9][0-9]*)", value)):
+        raise argparse.ArgumentTypeError(
+            f"must be an ASCII integer, got {value!r}")
+    return int(value)
+
+
 def main(argv: list[str] | None = None) -> int:
     # allow_abbrev off: --g/--d silently dispatched a system.
     ap = argparse.ArgumentParser(description=__doc__,
                                  allow_abbrev=False)
     group = ap.add_mutually_exclusive_group(required=True)
-    group.add_argument("--gs", action="store_true")
-    group.add_argument("--devon", action="store_true")
+    group.add_argument("--gs", action=_OnceAction, nargs=0, const=True)
+    group.add_argument("--devon", action=_OnceAction, nargs=0, const=True)
     args = ap.parse_args(argv)
     repo = lib.repo_root()
     journal_dir = repo / "data"

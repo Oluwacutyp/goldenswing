@@ -29,15 +29,16 @@ def stat(x):
     vals = []
     invalid = 0
     for v in list(x.r) if len(x) and "r" in x else []:
-        if isinstance(v, bool):
+        # Exact plain/numpy numbers only: a float subclass lies
+        # through __float__; |R|>1e6 overflowed the sum to inf.
+        if type(v).__module__ not in ("builtins", "numpy") \
+                or type(v).__name__ not in (
+                    "int", "float", "int64", "int32",
+                    "float64", "float32"):
             invalid += 1
             continue
-        try:
-            f = float(v)
-        except (TypeError, ValueError):
-            invalid += 1
-            continue
-        if math.isfinite(f):
+        f = float(v)
+        if math.isfinite(f) and abs(f) <= 1e6:
             vals.append(f)
         else:
             invalid += 1

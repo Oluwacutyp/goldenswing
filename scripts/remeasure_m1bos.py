@@ -196,7 +196,12 @@ def measure(spec, frames, trigger=None):
 
 
 def main(argv) -> int:
-    if len(argv) < 2 or argv[1].startswith("-"):
+    if list(argv[1:]) in (["-h"], ["--help"]):
+        print("usage: remeasure_m1bos.py <export_dir> "
+              "[--trigger=KIND] [name ...]")
+        return 0
+    if len(argv) < 2 or not str(argv[1]).strip() \
+            or argv[1].startswith("-"):
         print("usage: remeasure_m1bos.py <export_dir> "
               "[--trigger=KIND] [name ...]", file=sys.stderr)
         return 2

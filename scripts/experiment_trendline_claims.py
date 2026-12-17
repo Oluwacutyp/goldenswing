@@ -11,12 +11,21 @@ from goldenswing.experiments import trendline_claims as T
 
 
 def _fin(x):
-    """Finite float or None; bool/str/None never coerced."""
-    if isinstance(x, bool) or x is None:
-        return None
-    try:
+    """Finite float or None; exact stored types only
+    (scripts7a: float() read a lying subclass/__float__/
+    Decimal claim as the measurement, and float(10**400)
+    crashed with OverflowError)."""
+    if type(x) is float:
+        v = x
+    elif type(x) is int:
+        if abs(x) > 10 ** 18:
+            return None
         v = float(x)
-    except (TypeError, ValueError):
+    elif (type(x).__module__ == "numpy"
+            and type(x).__name__ in (
+                "float64", "float32", "int64", "int32")):
+        v = float(x.item())
+    else:
         return None
     return v if math.isfinite(v) else None
 

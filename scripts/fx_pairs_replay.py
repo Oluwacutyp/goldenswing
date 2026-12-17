@@ -7,34 +7,107 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import sys
 from pathlib import Path
 
 from goldenswing.backtest.fx_pairs import measure_export
 
 
+class _OnceAction(argparse.Action):
+    """Duplicate flag refusal (scripts7a): argparse last-wins
+    silently replaced the first stated destination/window, and
+    a duplicated store_true hid a doubled dispatch."""
+
+    def __call__(self, parser, namespace, values,
+                 option_string=None):
+        seen = getattr(namespace, "_once_seen", None)
+        if seen is None:
+            seen = namespace._once_seen = set()
+        if self.dest in seen:
+            parser.error(f"{option_string} given more than once")
+        seen.add(self.dest)
+        setattr(namespace, self.dest, values)
+
+
+def _ascii_int(value):
+    """ASCII integer only: int() accepts 1_0, +3, 010 and
+    unicode digits — a respelled window is not the typed one."""
+    if (type(value) is not str or not value or len(value) > 100
+            or not re.fullmatch(r"-?(0|[1-9][0-9]*)", value)):
+        raise argparse.ArgumentTypeError(
+            f"must be an ASCII integer, got {value!r}")
+    return int(value)
+
+
+def _write_report(path, text) -> bool:
+    """Report write that cannot write through an alias
+    (scripts7a): the pre-compute symlink check left hardlink
+    truncation, ancestor-symlink and swap-to-symlink during
+    the long measurement open.  O_NOFOLLOW + fstat nlink on
+    the OPEN fd closes all three; False = refused, victim
+    untouched."""
+    import os as _os
+    import stat as _stat
+    p = Path(path)
+    try:
+        absolute = p if p.is_absolute() else Path.cwd() / p
+        if p.is_symlink() or any(
+                a.is_symlink() for a in absolute.parents):
+            return False
+        fd = _os.open(p, _os.O_WRONLY | _os.O_CREAT
+                      | getattr(_os, "O_NOFOLLOW", 0) | getattr(_os, "O_NONBLOCK", 0), 0o644)
+    except OSError:
+        return False
+    try:
+        st = _os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            return False
+        _os.ftruncate(fd, 0)
+        view = memoryview(text.encode())
+        while view:
+            view = view[_os.write(fd, view):]
+        return True
+    except OSError:
+        return False
+    finally:
+        _os.close(fd)
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(allow_abbrev=False)
     ap.add_argument("path")
-    ap.add_argument("--out", default="")
+    ap.add_argument("--out", action=_OnceAction, default=None)
     args = ap.parse_args()
+    if args.out is not None and not args.out.strip():
+        # Explicit blank --out silently meant "no report".
+        print("--out must not be blank", file=sys.stderr)
+        return 2
     if args.out and (Path(args.out).is_symlink()
                      or (Path(args.out).exists() and not Path(args.out).is_file())):
         print(f"--out {args.out} is a symlink/directory — refusing")
         return 2
     result = measure_export(args.path)
+    symbols = result.get("symbols") if type(result) is dict \
+        else None
+    if (type(symbols) is not dict or not symbols
+            or not all(type(k) is str and type(v) is dict
+                       for k, v in symbols.items())):
+        # Zero/forged symbols used to overwrite --out, then
+        # return 3 over the destroyed previous report; a
+        # truthy string "symbols" returned 0.
+        print("INCONCLUSIVE: export carried no measured symbols")
+        return 3
     try:
-        text = json.dumps(result, indent=1, default=str,
-                          allow_nan=False)
-    except ValueError:
+        text = json.dumps(result, indent=1, allow_nan=False)
+    except (ValueError, TypeError):
         print("result contains non-finite values — refusing to "
               "print/write fabricated JSON")
         return 2
     print(text)
-    if args.out:
-        Path(args.out).write_text(text, encoding="utf-8")
-    if not result.get("symbols"):
-        print("INCONCLUSIVE: export carried no symbols")
-        return 3
+    if args.out and not _write_report(args.out, text):
+        print(f"--out {args.out} aliased — refusing")
+        return 2
     return 0
 
 

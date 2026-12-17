@@ -130,24 +130,18 @@ from math import isfinite as _isfinite
 def _finite_rs(rs):
     """(clean, nonfinite, censored): finite numeric R only.
 
-    bool/str/NaN/inf are dropped and counted, never coerced into
-    expectancy or PF; None (invalid/timeout simulate) is censored,
-    counted, never silently vanished from the denominator story.
+    bool/str/NaN/inf/lying subclasses are dropped and counted,
+    never coerced into expectancy or PF; None (invalid/timeout
+    simulate) is censored, counted, never silently vanished
+    from the denominator story.  |R|>1e6 is corrupt.
     """
     clean, nonfinite, censored = [], 0, 0
     for r in rs or []:
         if r is None:
             censored += 1
             continue
-        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
-            nonfinite += 1
-            continue
-        try:
-            v = float(r)
-        except (TypeError, ValueError, OverflowError):
-            nonfinite += 1
-            continue
-        if not _isfinite(v):
+        v = _fin(r)
+        if v is None or abs(v) > 1e6:
             nonfinite += 1
             continue
         clean.append(v)
@@ -155,8 +149,13 @@ def _finite_rs(rs):
 
 
 def _fin(x):
-    """Finite float or None; bool/str never coerced."""
-    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+    """Finite float or None; exact plain/numpy numbers only — a
+    float subclass lies through __float__ (stored -5 claims
+    +999) and can flip between check and use (scripts7c)."""
+    if type(x).__module__ not in ("builtins", "numpy") \
+            or type(x).__name__ not in (
+                "int", "float", "int64", "int32",
+                "float64", "float32"):
         return None
     try:
         v = float(x)
@@ -166,11 +165,11 @@ def _fin(x):
 
 
 def _dir_ok(d):
-    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+    return (type(d).__module__ in ("builtins", "numpy") and type(d).__name__ in ("int", "int64", "int32")) and int(d) in (1, -1)
 
 
 def _idx_ok(i, n):
-    return (type(i).__name__ in ("int", "int64", "int32")
+    return ((type(i).__module__ in ("builtins", "numpy") and type(i).__name__ in ("int", "int64", "int32"))
             and 0 <= int(i) < n)
 
 def kelly_fast(hist,mult=0.25):
@@ -213,19 +212,47 @@ def frac(variant,hist,equity,peak,streak):
             or float(equity)<0.925*float(peak)):
         f*=0.5
     if variant=="streak_throttle":
-        if type(streak).__name__ not in ("int","int64","int32") \
+        if not (type(streak).__module__ in ("builtins", "numpy") and type(streak).__name__ in ("int", "int64", "int32")) \
                 or int(streak)<0:
             raise ValueError(f"bad streak {streak!r}")
         if streak>=3: f*=0.5
     return f
 
+
+def _duplicate_flag(argv, flags):
+    """Duplicate flags refuse: argparse last-wins silently
+    replaced the first stated value (scripts7c).  argv=None
+    means the real CLI argv, exactly as parse_args sees it."""
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(t in ("-h", "--help") for t in toks
+           if type(t) is str):
+        return None
+    seen = set()
+    for tok in toks:
+        if type(tok) is not str:
+            return "non-text"
+        if tok == "--":
+            break
+        name = tok.split("=", 1)[0]
+        if name in flags:
+            if name in seen:
+                return name
+            seen.add(name)
+    return None
+
+
 def main(argv=None):
+    if _duplicate_flag(argv, ('--export',)):
+        print('duplicate flag — refusing',
+              file=sys.stderr)
+        return 2
     ap = argparse.ArgumentParser(
-        description="Predeclared sizing-policy simulation.")
+        description="Predeclared sizing-policy simulation.",
+        allow_abbrev=False)
     ap.add_argument("--export", default=None,
                     help="MT5 M15 export CSV "
                          f"(default: {EXP})")
-    args = ap.parse_args(argv if argv is not None else [])
+    args = ap.parse_args(argv)
     if args.export is not None and not args.export.strip():
         print("--export must not be blank")
         return 2

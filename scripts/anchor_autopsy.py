@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from goldenswing.backtest.data import load_gold_h1, load_peers
 from goldenswing.backtest.harness import book_metrics
 from goldenswing.confluence import ConfluenceEngine
-from goldenswing.contextmap import context_levels, DIMENSIONS
+from goldenswing.contextmap import DIMENSIONS, context_levels
 from goldenswing.features.engine import read_and_featurize
 from goldenswing.features.traps import compute_trap_features
 from goldenswing.playbooks import SweepReversalPlaybook
@@ -51,24 +51,17 @@ def _exact_number(x) -> bool:
 def _finite_rs(rs):
     """(clean, nonfinite, censored): finite numeric R only.
 
-    bool/str/NaN/inf are dropped and counted, never coerced into
-    expectancy or PF; None (invalid/timeout simulate) is censored,
-    counted, never silently vanished from the denominator story.
+    bool/str/NaN/inf/lying-subclass are dropped and counted,
+    never coerced into expectancy or PF; None is censored,
+    counted, never silently vanished.  |R| > 1e6 is corrupt.
     """
     clean, nonfinite, censored = [], 0, 0
     for r in rs or []:
         if r is None:
             censored += 1
             continue
-        if not _exact_number(r):
-            nonfinite += 1
-            continue
-        try:
-            v = float(r)
-        except (TypeError, ValueError, OverflowError):
-            nonfinite += 1
-            continue
-        if not _isfinite(v):
+        v = _fin(r)
+        if v is None or abs(v) > 1e6:
             nonfinite += 1
             continue
         clean.append(v)
@@ -76,23 +69,44 @@ def _finite_rs(rs):
 
 
 def _fin(x):
-    """Finite float or None; bool/str/subclass never coerced."""
-    if not _exact_number(x):
-        return None
-    try:
+    """Finite float or None; exact stored types only
+    (scripts7a: float() read a lying subclass/__float__/
+    Decimal claim as the measurement, and float(10**400)
+    crashed with OverflowError)."""
+    if type(x) is float:
+        v = x
+    elif type(x) is int:
+        if abs(x) > 10 ** 18:
+            return None
         v = float(x)
-    except (TypeError, ValueError, OverflowError):
+    elif (type(x).__module__ == "numpy"
+            and type(x).__name__ in (
+                "float64", "float32", "int64", "int32")):
+        v = float(x.item())
+    else:
         return None
     return v if _isfinite(v) else None
 
 
 def _dir_ok(d):
-    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+    # Exact types: a class NAMED int64 with a lying __int__
+    # passed the old type-name check (scripts7a).
+    if type(d) is int:
+        return d in (1, -1)
+    return (type(d).__module__ == "numpy"
+            and type(d).__name__ in ("int64", "int32")
+            and int(d.item()) in (1, -1))
 
 
 def _idx_ok(i, n):
-    return (type(i).__name__ in ("int", "int64", "int32")
-            and 0 <= int(i) < n)
+    if type(i) is int:
+        v = i
+    elif (type(i).__module__ == "numpy"
+            and type(i).__name__ in ("int64", "int32")):
+        v = int(i.item())
+    else:
+        return False
+    return type(n) is int and 0 <= v < n
 
 def _avg(values) -> str:
     """Mean R of a possibly-empty group: n/a, never nan."""
@@ -171,7 +185,7 @@ def _write_out(path, text: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    argparse.ArgumentParser(
+    argparse.ArgumentParser(allow_abbrev=False, 
         description="Anchor autopsy (diagnosis only).").parse_args(argv if argv is not None else [])
     df = load_gold_h1()
     try:

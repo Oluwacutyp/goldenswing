@@ -17,16 +17,87 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from goldenswing.smc_reference.crosscheck import crosscheck, load_bars
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
+def _out_refusal(out) -> str | None:
+    """Why this report path must not be written, or None.
+
+    Symlink (final or any ancestor), FIFO/device, and hardlink
+    destinations all write through to a victim the operator
+    never named (scripts7c).  Checked before compute AND again
+    immediately before the write (TOCTOU flip)."""
+    out = Path(out)
+    absolute = out if out.is_absolute() else Path.cwd() / out
+    if out.is_symlink() or any(p.is_symlink()
+                               for p in absolute.parents):
+        return f"--json {out} is a symlink or under a symlinked directory"
+    if out.exists():
+        if not out.is_file():
+            return f"--json {out} exists and is not a regular file"
+        if out.stat().st_nlink > 1:
+            return f"--json {out} is a hardlink"
+    return None
+
+
+def _duplicate_flag(argv, flags):
+    """Duplicate flags refuse: argparse last-wins silently
+    replaced the first stated value (scripts7c).  argv=None
+    means the real CLI argv, exactly as parse_args sees it."""
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(t in ("-h", "--help") for t in toks
+           if type(t) is str):
+        return None
+    seen = set()
+    for tok in toks:
+        if type(tok) is not str:
+            return "non-text"
+        if tok == "--":
+            break
+        name = tok.split("=", 1)[0]
+        if name in flags:
+            if name in seen:
+                return name
+            seen.add(name)
+    return None
+
+
+def main(argv=None) -> int:
+    if _duplicate_flag(argv, ('--json',)):
+        print('duplicate flag — refusing',
+              file=sys.stderr)
+        return 2
+    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("csv", nargs="+")
     ap.add_argument("--json", default=None)
-    args = ap.parse_args()
-    if args.json and (Path(args.json).is_symlink()
-                      or Path(args.json).is_dir()):
-        print(f"--json {args.json} is a symlink/directory — "
-              f"refusing", file=sys.stderr)
+    args = ap.parse_args(argv)
+    if args.json is not None and not args.json.strip():
+        print("--json must not be blank", file=sys.stderr)
         return 2
+    if args.json:
+        refusal = _out_refusal(args.json)
+        if refusal is not None:
+            print(refusal + " — refusing", file=sys.stderr)
+            return 2
+    seen_csv = set()
+    for csv_path in args.csv:
+        if not csv_path.strip():
+            print("csv path must not be blank", file=sys.stderr)
+            return 2
+        key = str(Path(csv_path).resolve())
+        try:
+            st = Path(csv_path).stat()
+            key = (st.st_dev, st.st_ino)
+        except OSError:
+            pass
+        if key in seen_csv:
+            print(f"duplicate csv {csv_path} — refusing",
+                  file=sys.stderr)
+            return 2
+        seen_csv.add(key)
+        if Path(csv_path).is_symlink() or (
+                Path(csv_path).exists()
+                and not Path(csv_path).is_file()):
+            print(f"csv {csv_path} is not a regular file",
+                  file=sys.stderr)
+            return 2
     results = []
     for path in args.csv:
         r = crosscheck(load_bars(path))
@@ -56,7 +127,14 @@ def main() -> int:
               f"ref_bear={ob['reference_bearish_ob']} "
               f"gs_setups={ob['gs_retested_setups']} "
               f"gs_in_ref={ob['gs_ob_in_reference_same_direction']}")
+    if not results or not any(r.get("bars") for r in results):
+        print("INCONCLUSIVE: zero bars cross-checked")
+        return 3
     if args.json:
+        refusal = _out_refusal(args.json)
+        if refusal is not None:
+            print(refusal + " — refusing", file=sys.stderr)
+            return 2
         Path(args.json).write_text(
             json.dumps(results, indent=1, allow_nan=False))
         print(f"\nwrote {args.json}")

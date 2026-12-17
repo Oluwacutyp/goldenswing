@@ -16,12 +16,21 @@ from goldenswing.experiments import bodybreak_confirm as E  # noqa: E402
 
 
 def _fin(x):
-    """Finite float or None; bool/str/None never coerced."""
-    if isinstance(x, bool) or x is None:
-        return None
-    try:
+    """Finite float or None; exact stored types only
+    (scripts7a: float() read a lying subclass/__float__/
+    Decimal claim as the measurement, and float(10**400)
+    crashed with OverflowError)."""
+    if type(x) is float:
+        v = x
+    elif type(x) is int:
+        if abs(x) > 10 ** 18:
+            return None
         v = float(x)
-    except (TypeError, ValueError):
+    elif (type(x).__module__ == "numpy"
+            and type(x).__name__ in (
+                "float64", "float32", "int64", "int32")):
+        v = float(x.item())
+    else:
         return None
     return v if math.isfinite(v) else None
 
@@ -71,6 +80,40 @@ def _shadow_row(name: str, s: dict) -> str:
         return guard
     return (f"| {name} | {s['n']} | {s['win_rate']:.1f}% | "
             f"{_pf(s['pf'])} | {s['avg_r']:+.3f} |")
+
+
+def _write_report(path, text) -> bool:
+    """Report write that cannot write through an alias
+    (scripts7a): the pre-compute symlink check left hardlink
+    truncation, ancestor-symlink and swap-to-symlink during
+    the long measurement open.  O_NOFOLLOW + fstat nlink on
+    the OPEN fd closes all three; False = refused, victim
+    untouched."""
+    import os as _os
+    import stat as _stat
+    p = Path(path)
+    try:
+        absolute = p if p.is_absolute() else Path.cwd() / p
+        if p.is_symlink() or any(
+                a.is_symlink() for a in absolute.parents):
+            return False
+        fd = _os.open(p, _os.O_WRONLY | _os.O_CREAT
+                      | getattr(_os, "O_NOFOLLOW", 0) | getattr(_os, "O_NONBLOCK", 0), 0o644)
+    except OSError:
+        return False
+    try:
+        st = _os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            return False
+        _os.ftruncate(fd, 0)
+        view = memoryview(text.encode())
+        while view:
+            view = view[_os.write(fd, view):]
+        return True
+    except OSError:
+        return False
+    finally:
+        _os.close(fd)
 
 
 def main() -> int:
@@ -191,7 +234,8 @@ def main() -> int:
     out = REPO / "experiments" / "BODYBREAK_CONFIRM.md"
     if out.is_symlink() or (out.exists() and not out.is_file()):
         raise SystemExit(f"refusing symlinked report path: {out}")
-    out.write_text("\n".join(L) + "\n")
+    if not _write_report(out, "\n".join(L) + "\n"):
+        raise SystemExit(f"refusing aliased report: {out}")
     print(f"wrote {out}")
     return 0
 

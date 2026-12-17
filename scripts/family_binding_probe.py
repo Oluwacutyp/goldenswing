@@ -68,12 +68,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pandas as pd
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -132,24 +134,17 @@ from math import isfinite as _isfinite
 def _finite_rs(rs):
     """(clean, nonfinite, censored): finite numeric R only.
 
-    bool/str/NaN/inf are dropped and counted, never coerced into
-    expectancy or PF; None (invalid/timeout simulate) is censored,
-    counted, never silently vanished from the denominator story.
+    bool/str/NaN/inf/lying-subclass are dropped and counted,
+    never coerced into expectancy or PF; None is censored,
+    counted, never silently vanished.  |R| > 1e6 is corrupt.
     """
     clean, nonfinite, censored = [], 0, 0
     for r in rs or []:
         if r is None:
             censored += 1
             continue
-        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
-            nonfinite += 1
-            continue
-        try:
-            v = float(r)
-        except (TypeError, ValueError):
-            nonfinite += 1
-            continue
-        if not _isfinite(v):
+        v = _fin(r)
+        if v is None or abs(v) > 1e6:
             nonfinite += 1
             continue
         clean.append(v)
@@ -157,23 +152,44 @@ def _finite_rs(rs):
 
 
 def _fin(x):
-    """Finite float or None; bool/str never coerced."""
-    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
-        return None
-    try:
+    """Finite float or None; exact stored types only
+    (scripts7a: float() read a lying subclass/__float__/
+    Decimal claim as the measurement, and float(10**400)
+    crashed with OverflowError)."""
+    if type(x) is float:
+        v = x
+    elif type(x) is int:
+        if abs(x) > 10 ** 18:
+            return None
         v = float(x)
-    except (TypeError, ValueError):
+    elif (type(x).__module__ == "numpy"
+            and type(x).__name__ in (
+                "float64", "float32", "int64", "int32")):
+        v = float(x.item())
+    else:
         return None
     return v if _isfinite(v) else None
 
 
 def _dir_ok(d):
-    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+    # Exact types: a class NAMED int64 with a lying __int__
+    # passed the old type-name check (scripts7a).
+    if type(d) is int:
+        return d in (1, -1)
+    return (type(d).__module__ == "numpy"
+            and type(d).__name__ in ("int64", "int32")
+            and int(d.item()) in (1, -1))
 
 
 def _idx_ok(i, n):
-    return (type(i).__name__ in ("int", "int64", "int32")
-            and 0 <= int(i) < n)
+    if type(i) is int:
+        v = i
+    elif (type(i).__module__ == "numpy"
+            and type(i).__name__ in ("int64", "int32")):
+        v = int(i.item())
+    else:
+        return False
+    return type(n) is int and 0 <= v < n
 
 class _FakeExecutor:
     """A broker simulator (fill-funnel lane 2026-11-27).
@@ -373,18 +389,53 @@ def _feed():
 def _order_margin(*, volume, price, direction):
     """Margin, or inf (unaffordable) for degenerate inputs --
     never negative/NaN margin that reads as free."""
-    if (_fin(volume) is None or not float(volume) > 0
-            or _fin(price) is None or not float(price) > 0
+    volume, price = _fin(volume), _fin(price)
+    if (volume is None or not volume > 0
+            or price is None or not price > 0
             or not _dir_ok(direction)):
         return float("inf")
-    return float(volume) * 100.0 * float(price) / 500.0
+    return volume * 100.0 * price / 500.0
 
 
 def _load(path: str) -> pd.DataFrame:
-    df = pd.read_csv(REPO_ROOT / "data" / path)
+    """Feed CSV, validated (scripts7a): a symlinked/FIFO feed,
+    duplicate/unsorted stamps (sort_index silently hid them),
+    non-finite or impossible OHLC and negative volume are not
+    bars to replay a verdict from."""
+    import stat as _stat
+    src = REPO_ROOT / "data" / path
+    if src.is_symlink() or not _stat.S_ISREG(
+            src.lstat().st_mode):
+        raise ValueError(f"{path}: not a regular feed file")
+    df = pd.read_csv(src)
+    if df.columns.duplicated().any() or not {
+            "ts", "open", "high", "low", "close",
+            "volume"} <= set(df.columns):
+        raise ValueError(f"{path}: missing/duplicate columns")
     df["ts"] = pd.to_datetime(df["ts"], utc=True)
-    df = df.set_index("ts").sort_index()
-    return df[["open", "high", "low", "close", "volume"]]
+    df = df.set_index("ts")
+    if (not len(df) or df.index.has_duplicates
+            or not df.index.is_monotonic_increasing
+            or df.index.isna().any()):
+        raise ValueError(f"{path}: duplicate/unsorted stamps")
+    cols = df[["open", "high", "low", "close", "volume"]]
+    vals = cols.to_numpy(dtype=float)
+    if (not np.isfinite(vals).all()
+            or (vals[:, :4] <= 0).any()
+            or (vals[:, 4] < 0).any()
+            or (vals[:, 1] < vals[:, [0, 2, 3]].max(axis=1)).any()
+            or (vals[:, 2] > vals[:, [0, 1, 3]].min(axis=1)).any()):
+        raise ValueError(f"{path}: impossible OHLCV")
+    return cols
+
+
+def _closed_bars(df, decision, fb, minutes):
+    """Last fb bars CLOSED by decision (scripts7a): the stack
+    held the forming H4/D1 bar — its final close is future
+    data at every M15 step inside it."""
+    n = int(df.index.searchsorted(
+        decision - pd.Timedelta(minutes=minutes), side="right"))
+    return df.iloc[max(0, n - fb):n]
 
 
 def _resample(df: pd.DataFrame, rule: str) -> pd.DataFrame:
@@ -444,11 +495,71 @@ def _clean_state(tmp: Path) -> None:
             pass
 
 
+class _OnceAction(argparse.Action):
+    """Duplicate flag refusal (scripts7a): argparse last-wins
+    silently replaced the first stated destination/window, and
+    a duplicated store_true hid a doubled dispatch."""
+
+    def __call__(self, parser, namespace, values,
+                 option_string=None):
+        seen = getattr(namespace, "_once_seen", None)
+        if seen is None:
+            seen = namespace._once_seen = set()
+        if self.dest in seen:
+            parser.error(f"{option_string} given more than once")
+        seen.add(self.dest)
+        setattr(namespace, self.dest, values)
+
+
+def _ascii_int(value):
+    """ASCII integer only: int() accepts 1_0, +3, 010 and
+    unicode digits — a respelled window is not the typed one."""
+    if (type(value) is not str or not value or len(value) > 100
+            or not re.fullmatch(r"-?(0|[1-9][0-9]*)", value)):
+        raise argparse.ArgumentTypeError(
+            f"must be an ASCII integer, got {value!r}")
+    return int(value)
+
+
+def _write_report(path, text) -> bool:
+    """Report write that cannot write through an alias
+    (scripts7a): the pre-compute symlink check left hardlink
+    truncation, ancestor-symlink and swap-to-symlink during
+    the long measurement open.  O_NOFOLLOW + fstat nlink on
+    the OPEN fd closes all three; False = refused, victim
+    untouched."""
+    import os as _os
+    import stat as _stat
+    p = Path(path)
+    try:
+        absolute = p if p.is_absolute() else Path.cwd() / p
+        if p.is_symlink() or any(
+                a.is_symlink() for a in absolute.parents):
+            return False
+        fd = _os.open(p, _os.O_WRONLY | _os.O_CREAT
+                      | getattr(_os, "O_NOFOLLOW", 0) | getattr(_os, "O_NONBLOCK", 0), 0o644)
+    except OSError:
+        return False
+    try:
+        st = _os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            return False
+        _os.ftruncate(fd, 0)
+        view = memoryview(text.encode())
+        while view:
+            view = view[_os.write(fd, view):]
+        return True
+    except OSError:
+        return False
+    finally:
+        _os.close(fd)
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--days", type=int, default=30)
-    ap.add_argument("--frame-bars", type=int, default=400)
-    ap.add_argument("--tmpdir", default=None,
+    ap = argparse.ArgumentParser(allow_abbrev=False)
+    ap.add_argument("--days", action=_OnceAction, type=_ascii_int, default=30)
+    ap.add_argument("--frame-bars", action=_OnceAction, type=_ascii_int, default=400)
+    ap.add_argument("--tmpdir", action=_OnceAction, default=None,
                     help="probe state dir (default: "
                     "tmp/family_binding_probe under the repo root); "
                     "pass a separate dir to run a second replay "
@@ -456,6 +567,10 @@ def main() -> int:
                     "state dir at startup, so two runs MUST NOT "
                     "share one.")
     args = ap.parse_args()
+    if args.tmpdir is not None and not args.tmpdir.strip():
+        # Blank --tmpdir silently wiped the DEFAULT state dir.
+        print("error: --tmpdir must not be blank", flush=True)
+        return 2
     if args.days <= 0 or args.days > 3660 \
             or args.frame_bars < 200 or args.frame_bars > 20000:
         print("error: --days in (0, 3660] and --frame-bars "
@@ -552,11 +667,6 @@ def main() -> int:
     h1_closes = 0
     t0 = time.time()
 
-    h1_idx = h1.index
-    h4_idx = h4.index
-    d1_idx = d1.index
-    m5_idx = m5.index
-    m15_base = int(m15.index.searchsorted(start))
     fb = args.frame_bars
 
     def _count_orders(before: int, counter: Counter) -> None:
@@ -568,18 +678,16 @@ def main() -> int:
                 counter[pb] += 1
 
     for i, ts in enumerate(steps.index):
-        # Frames end at the last closed bar of each clock.
-        h1_n = int(h1_idx.searchsorted(ts, side="right"))
-        h4_n = int(h4_idx.searchsorted(ts, side="right"))
-        d1_n = int(d1_idx.searchsorted(ts, side="right"))
-        m5_n = int(m5_idx.searchsorted(ts, side="right"))
-        m15_pos = m15_base + i
-        m15_frame = m15.iloc[max(0, m15_pos - fb + 1):m15_pos + 1]
-        m5_frame = m5.iloc[max(0, m5_n - fb):m5_n]
-        d1_frame = d1.iloc[max(0, d1_n - fb):d1_n]
+        # Decision instant is the M15 bar's CLOSE; every frame
+        # ends at its last bar closed by then (scripts7a: the
+        # forming H4/D1 bar leaked its final close).
+        decision = ts + pd.Timedelta(minutes=15)
+        m15_frame = _closed_bars(m15, decision, fb, 15)
+        m5_frame = _closed_bars(m5, decision, fb, 5)
+        d1_frame = _closed_bars(d1, decision, fb, 1440)
         runner._stack = TimeframeStack.from_frames({
-            "H1": h1.iloc[max(0, h1_n - fb):h1_n],
-            "H4": h4.iloc[max(0, h4_n - fb):h4_n],
+            "H1": _closed_bars(h1, decision, fb, 60),
+            "H4": _closed_bars(h4, decision, fb, 240),
             "D1": d1_frame,
             "M15": m15_frame,
             "M5": m5_frame})
@@ -887,7 +995,9 @@ def main() -> int:
     out = tmp / "binding_counts.json"
     if out.is_symlink():
         raise SystemExit(f"refusing symlinked report path: {out}")
-    out.write_text(json.dumps(rows, indent=2, allow_nan=False))
+    if not _write_report(out, json.dumps(
+            rows, indent=2, allow_nan=False)):
+        raise SystemExit(f"refusing aliased report: {out}")
     print(f"wrote {out}")
     # FULL FUNNEL (fill-funnel lane 2026-11-27).
     kind_counts: Counter = Counter()
@@ -931,7 +1041,9 @@ def main() -> int:
     fout = tmp / "funnel_counts.json"
     if fout.is_symlink():
         raise SystemExit(f"refusing symlinked report path: {fout}")
-    fout.write_text(json.dumps(funnel_doc, indent=2, allow_nan=False))
+    if not _write_report(fout, json.dumps(
+            funnel_doc, indent=2, allow_nan=False)):
+        raise SystemExit(f"refusing aliased report: {fout}")
     print(f"wrote {fout}")
     return 0
 

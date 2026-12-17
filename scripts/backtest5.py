@@ -14,8 +14,9 @@ OUT = Path(__file__).resolve().parents[1] / "MODES.md"
 
 def _main(argv: list[str] | None = None) -> int:
     if OUT.is_symlink() or OUT.is_dir() \
-            or (OUT.exists() and not OUT.is_file()):
-        print(f"{OUT} is a symlink/directory/FIFO — refusing",
+            or (OUT.exists() and not OUT.is_file()) \
+            or (OUT.exists() and OUT.stat().st_nlink > 1):
+        print(f"{OUT} is a symlink/directory/FIFO/hardlink — refusing",
               file=sys.stderr)
         return 2
     _delegate(sys.argv[1:] if argv is None else argv)

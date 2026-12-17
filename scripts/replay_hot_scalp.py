@@ -114,6 +114,21 @@ class _RecordingExecutor:
                            volume=request.volume)
 
 
+def _output_refusal(store_path: Path, output_path: Path) -> None:
+    for path, what in ((store_path, "store"), (output_path, "out")):
+        absolute = path if path.is_absolute() \
+            else Path.cwd() / path
+        if path.is_symlink() or any(p.is_symlink()
+                                    for p in absolute.parents):
+            raise ValueError(f"--{what} {path} is/under a symlink")
+        if path.exists() and (not path.is_file()
+                              or path.stat().st_nlink > 1):
+            raise ValueError(f"--{what} {path} is not a plain "
+                             "regular file (FIFO/hardlink)")
+    if store_path.resolve() == output_path.resolve():
+        raise ValueError("--store and --out must differ")
+
+
 def replay_live_path(*, symbol: str, ticks: pd.DataFrame,
                      frames: dict[str, pd.DataFrame],
                      store_path: Path, output_path: Path,
@@ -128,6 +143,16 @@ def replay_live_path(*, symbol: str, ticks: pd.DataFrame,
     output JSONL.
     """
     _check_max_ticks(max_ticks)
+    _output_refusal(store_path, output_path)
+    if workdir.is_symlink() or (workdir.exists()
+                                and not workdir.is_dir()):
+        raise ValueError(f"--workdir {workdir} refused")
+    if not len(ticks):
+        raise ValueError("no ticks in window — nothing replayed")
+    _future_cutoff = pd.Timestamp.now(tz="UTC") \
+        + pd.Timedelta(minutes=5)
+    if len(ticks[ticks["time"] > _future_cutoff]):
+        raise ValueError("future-dated ticks cannot be history")
     from goldenswing.execution.mt5_runner import MT5Runner, MT5RunnerConfig
     from goldenswing.live.hierarchy import TimeframeStack
     from goldenswing.live.hot_scalp import HotScalpConfig, HotScalpResearchEngine
@@ -208,8 +233,20 @@ def replay_live_path(*, symbol: str, ticks: pd.DataFrame,
             "store_path": str(store_path)}
 
 
+def _input_refusal(path: Path) -> None:
+    if path.is_symlink() or (path.exists()
+                             and not path.is_file()):
+        raise ValueError(f"{path}: not a regular file "
+                         "(symlink/FIFO refused)")
+
+
 def _time_column(columns) -> str:
     aliases = ("timestamp", "time", "datetime", "date", "ts")
+    names = [str(c).strip().lower() for c in columns]
+    if len(names) != len(set(names)):
+        # Respelled duplicate columns (open/Open): last-wins
+        # silently chose one series over the other.
+        raise ValueError("duplicate/respelled columns")
     lowered = {str(c).strip().lower(): str(c) for c in columns}
     for name in aliases:
         if name in lowered:
@@ -218,6 +255,7 @@ def _time_column(columns) -> str:
 
 
 def _read_frame(path: Path, tf: str) -> pd.DataFrame:
+    _input_refusal(path)
     if not path.is_file():
         raise FileNotFoundError(path)
     df = pd.read_csv(path)
@@ -234,10 +272,24 @@ def _read_frame(path: Path, tf: str) -> pd.DataFrame:
         df["volume"] = 0.0
     for col in ("open", "high", "low", "close", "volume"):
         df[col] = pd.to_numeric(df[col], errors="raise")
-    df = df.sort_index()
-    df = df[~df.index.duplicated(keep="last")]
+    if df.index.has_duplicates:
+        raise ValueError(f"{path}: duplicate timestamps")
+    if not df.index.is_monotonic_increasing:
+        raise ValueError(f"{path}: timestamps not increasing "
+                         "(shuffled export is lookahead)")
     if not len(df):
         raise ValueError(f"{path}: contains no candles")
+    import math as _math
+    for col in ("open", "high", "low", "close", "volume"):
+        vals = df[col]
+        if not vals.map(lambda v: type(v).__module__ in
+                        ("builtins", "numpy")
+                        and _math.isfinite(float(v))).all():
+            raise ValueError(f"{path}: non-finite {col} values")
+    if (df[["open", "high", "low", "close"]] <= 0).any().any() \
+            or (df["volume"] < 0).any():
+        raise ValueError(f"{path}: non-positive price / "
+                         "negative volume")
     # Explicitly reject impossible or malformed bars instead of training on them.
     if ((df["high"] < df[["open", "close", "low"]].max(axis=1)) |
             (df["low"] > df[["open", "close", "high"]].min(axis=1))).any():
@@ -246,6 +298,7 @@ def _read_frame(path: Path, tf: str) -> pd.DataFrame:
 
 
 def _read_ticks(path: Path) -> pd.DataFrame:
+    _input_refusal(path)
     if not path.is_file():
         raise FileNotFoundError(path)
     df = pd.read_csv(path)
@@ -258,8 +311,20 @@ def _read_ticks(path: Path) -> pd.DataFrame:
                                 format="mixed")
     df["bid"] = pd.to_numeric(df[lower["bid"]], errors="raise")
     df["ask"] = pd.to_numeric(df[lower["ask"]], errors="raise")
-    df = df.sort_values("time", kind="stable")
-    df = df[(df["bid"] > 0) & (df["ask"] >= df["bid"])]
+    if df["time"].duplicated().any():
+        raise ValueError(f"{path}: duplicate tick timestamps")
+    if not df["time"].is_monotonic_increasing:
+        raise ValueError(f"{path}: tick timestamps not increasing")
+    import math as _math
+    sound = df["bid"].map(_math.isfinite) \
+        & df["ask"].map(_math.isfinite) \
+        & (df["bid"] > 0) & (df["ask"] >= df["bid"])
+    if not sound.all():
+        # Censoring corrupt rows silently rewrites the tick
+        # history the replay claims to have consumed.
+        raise ValueError(
+            f"{path}: {int((~sound).sum())} corrupt tick row(s) "
+            "(non-finite / non-positive / crossed)")
     if not len(df):
         raise ValueError(f"{path}: no valid bid/ask ticks")
     return df[["time", "bid", "ask"]].reset_index(drop=True)
@@ -276,6 +341,9 @@ def _closed_asof(frame: pd.DataFrame, tf: str, now: pd.Timestamp,
 def replay(*, symbol: str, ticks: pd.DataFrame, frames: dict[str, pd.DataFrame],
            store_path: Path, output_path: Path, max_ticks: int | None = None) -> dict:
     _check_max_ticks(max_ticks)
+    _output_refusal(store_path, output_path)
+    if not len(ticks):
+        raise ValueError("no ticks in window — nothing replayed")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     store_path.parent.mkdir(parents=True, exist_ok=True)
     # Step 3 (clock provenance): ticks stamped in the future are
@@ -325,8 +393,47 @@ def replay(*, symbol: str, ticks: pd.DataFrame, frames: dict[str, pd.DataFrame],
                           if len(ticks) else None)}
 
 
+
+
+def _ascii_int(text):
+    """CLI int, ASCII spelling only: int() also accepts unicode
+    digits and underscores (scripts7c)."""
+    body = text[1:] if text[:1] in ("+", "-") else text
+    if not body or len(body) > 18 or not all(
+            "0" <= c <= "9" for c in body):
+        raise argparse.ArgumentTypeError(
+            f"not an ASCII integer: {text!r}")
+    return int(text)
+
+
+def _duplicate_flag(argv, flags):
+    """Duplicate flags refuse: argparse last-wins silently
+    replaced the first stated value (scripts7c).  argv=None
+    means the real CLI argv, exactly as parse_args sees it."""
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(t in ("-h", "--help") for t in toks
+           if type(t) is str):
+        return None
+    seen = set()
+    for tok in toks:
+        if type(tok) is not str:
+            return "non-text"
+        if tok == "--":
+            break
+        name = tok.split("=", 1)[0]
+        if name in flags:
+            if name in seen:
+                return name
+            seen.add(name)
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    if _duplicate_flag(argv, ('--symbol', '--m1', '--m5', '--m15', '--h1', '--ticks', '--store', '--out', '--workdir', '--live-path', '--tick-start', '--tick-end', '--max-ticks')):
+        print('duplicate flag — refusing',
+              file=sys.stderr)
+        return 2
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--symbol", default="XAUUSD")
     parser.add_argument("--m1", type=Path, required=True)
     parser.add_argument("--m5", type=Path, required=True)
@@ -351,8 +458,24 @@ def main(argv: list[str] | None = None) -> int:
                         help="only ticks at/after this UTC timestamp")
     parser.add_argument("--tick-end", type=str,
                         help="only ticks before this UTC timestamp")
-    parser.add_argument("--max-ticks", type=int)
+    parser.add_argument("--max-ticks", type=_ascii_int)
     args = parser.parse_args(argv)
+    if type(args.symbol) is not str or not args.symbol.strip() \
+            or not args.symbol.isascii() \
+            or not all(c.isalnum() or c in "._-" for c in args.symbol):
+        print("--symbol must be a plain ASCII symbol",
+              file=sys.stderr)
+        return 2
+    for _flag, _val in (("--tick-start", args.tick_start),
+                        ("--tick-end", args.tick_end)):
+        if _val is not None and not _val.strip():
+            print(f"{_flag} must not be blank", file=sys.stderr)
+            return 2
+    if not args.live_path and (args.h1 is not None
+                               or args.workdir is not None):
+        print("--h1/--workdir without --live-path do nothing; "
+              "refusing", file=sys.stderr)
+        return 2
     try:
         _check_max_ticks(args.max_ticks)
     except ValueError as exc:
@@ -369,7 +492,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.tick_end:
             end = pd.Timestamp(args.tick_end, tz="UTC")
             ticks = ticks[ticks["time"] < end]
+        if args.tick_start and args.tick_end \
+                and pd.Timestamp(args.tick_start, tz="UTC") \
+                >= pd.Timestamp(args.tick_end, tz="UTC"):
+            print("--tick-start must be before --tick-end",
+                  file=sys.stderr)
+            return 2
         ticks = ticks.reset_index(drop=True)
+        if not len(ticks):
+            print("INCONCLUSIVE: tick window selects zero ticks")
+            return 3
         if args.live_path:
             if args.h1 is None or args.workdir is None:
                 raise ValueError(

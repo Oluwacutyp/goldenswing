@@ -46,12 +46,18 @@ EXPORT = str(Path.home() / "workspace/gs-mt5-export-20261211")
 
 def main(argv: list[str] | None = None) -> int:
     # --help used to be taken as the export directory name.
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("export_dir", nargs="?", default=EXPORT,
                     help="MT5 export directory")
     args = ap.parse_args(argv)
-    if Path(args.export_dir).is_symlink() \
-            or not Path(args.export_dir).is_dir():
+    if not str(args.export_dir).strip():
+        print("export_dir must not be blank", file=sys.stderr)
+        return 2
+    _exp = Path(args.export_dir)
+    _abs = _exp if _exp.is_absolute() else Path.cwd() / _exp
+    if _exp.is_symlink() or any(p.is_symlink()
+                                for p in _abs.parents) \
+            or not _exp.is_dir():
         print(f"export dir {args.export_dir} not found",
               file=sys.stderr)
         return 2

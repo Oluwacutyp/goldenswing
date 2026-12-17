@@ -40,8 +40,35 @@ DEFAULT_AS_OF = "2026-09-16T08:15:00Z"
 SYMBOL = "XAUUSD"
 
 
+
+def _duplicate_flag(argv, flags):
+    """Duplicate flags refuse: argparse last-wins silently
+    replaced the first stated value (scripts7c).  argv=None
+    means the real CLI argv, exactly as parse_args sees it."""
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(t in ("-h", "--help") for t in toks
+           if type(t) is str):
+        return None
+    seen = set()
+    for tok in toks:
+        if type(tok) is not str:
+            return "non-text"
+        if tok == "--":
+            break
+        name = tok.split("=", 1)[0]
+        if name in flags:
+            if name in seen:
+                return name
+            seen.add(name)
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
+    if _duplicate_flag(argv, ('--as-of', '--out-dir', '--m1-dir')):
+        print('duplicate flag — refusing',
+              file=sys.stderr)
+        return 2
+    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--as-of", default=DEFAULT_AS_OF,
                     help="decision instant (UTC, ISO 8601)")
     ap.add_argument("--out-dir", default=None,
@@ -54,18 +81,26 @@ def main(argv: list[str] | None = None) -> int:
         if value is not None and not value.strip():
             print(f"{flag} must not be blank", file=sys.stderr)
             return 2
-    if args.m1_dir is not None and not Path(args.m1_dir).is_dir():
+    if args.m1_dir is not None and (
+            Path(args.m1_dir).is_symlink()
+            or any(p.is_symlink() for p in
+                   (Path(args.m1_dir) if Path(args.m1_dir).is_absolute()
+                    else Path.cwd() / args.m1_dir).parents)
+            or not Path(args.m1_dir).is_dir()):
         print(f"--m1-dir is not a directory: {args.m1_dir}",
               file=sys.stderr)
         return 2
     if args.out_dir is not None:
         out_path = Path(args.out_dir)
-        if out_path.is_symlink() or (out_path.exists()
-                                     and not out_path.is_dir()):
+        _abs_out = out_path if out_path.is_absolute() \
+            else Path.cwd() / out_path
+        if out_path.is_symlink() or any(
+                p.is_symlink() for p in _abs_out.parents) or (
+                out_path.exists() and not out_path.is_dir()):
             print(f"--out-dir refused (symlink or not a "
                   f"directory): {args.out_dir}", file=sys.stderr)
             return 2
-    if not re.match(r"^\d{4}-\d{2}-\d{2}([T ].*)?$",
+    if not re.match(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}([T ].*)?$",
                     args.as_of.strip()):
         # "now"/"2026" parse into instants the operator never
         # named; the decision instant must be spelled out.

@@ -5,9 +5,8 @@ Usage: python scripts/breadth_replay.py [--out PATH]
 import argparse
 import json
 import math
-import os
+import re
 import sys
-import tempfile
 from pathlib import Path
 
 # Repo root, never the cwd: sys.path "." let whatever directory
@@ -25,32 +24,140 @@ from goldenswing.playbooks.strategy_breadth import (
 )
 
 
-def _json_safe(obj):
-    if isinstance(obj, float):
+def _json_safe(obj, _seen=None, _depth=0):
+    """Strict-JSON copy (scripts7a): exact stored types only —
+    a lying float/dict, Decimal, huge int, cycle or int/str
+    key collision (1 vs "1" mints duplicate JSON keys) becomes
+    None / first-wins, never a fabricated measurement."""
+    if _depth > 50:
+        return None
+    if type(obj) is bool or obj is None or type(obj) is str:
+        return obj
+    if type(obj) is int:
+        return obj if abs(obj) <= 10 ** 15 else None
+    if type(obj) is float:
         return obj if math.isfinite(obj) else None
-    if isinstance(obj, dict):
-        return {k: _json_safe(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_json_safe(v) for v in obj]
-    return obj
+    if type(obj).__module__ == "numpy" and type(obj).__name__ in (
+            "float64", "float32", "int64", "int32"):
+        v = obj.item()
+        return _json_safe(v, _seen, _depth + 1)
+    if type(obj) is dict:
+        _seen = set() if _seen is None else _seen
+        if id(obj) in _seen:
+            return None
+        _seen.add(id(obj))
+        out = {}
+        for k, v in obj.items():
+            key = k if type(k) is str else (
+                str(k) if type(k) is int else None)
+            if key is None or key in out:
+                continue
+            out[key] = _json_safe(v, _seen, _depth + 1)
+        _seen.discard(id(obj))
+        return out
+    if type(obj) in (list, tuple):
+        _seen = set() if _seen is None else _seen
+        if id(obj) in _seen:
+            return None
+        _seen.add(id(obj))
+        out = [_json_safe(v, _seen, _depth + 1) for v in obj]
+        _seen.discard(id(obj))
+        return out
+    return None
 
 
 def show(title, rows):
     print(f"\n== {title}")
     for name, s in rows:
-        if s.get("n"):
-            print(f"{name:28s} n={s['n']:4d} exp={s['exp']:+.3f} "
-                  f"pf={s['pf']} total={s['total']:+.1f} "
-                  f"h1={s['h1']} (n{s['n1']}) h2={s['h2']} (n{s['n2']})")
+        if type(s) is not dict:
+            print(f"{name:28s} n/a")
+            continue
+        n, n1, n2 = s.get("n"), s.get("n1"), s.get("n2")
+        exp, total = s.get("exp"), s.get("total")
+        ok = (type(n) is int and type(n1) is int
+              and type(n2) is int and 0 <= n1 and 0 <= n2
+              and n1 + n2 == n
+              and type(exp) in (int, float)
+              and math.isfinite(exp) and abs(exp) <= 1e6
+              and type(total) in (int, float)
+              and math.isfinite(total) and abs(total) <= 1e9)
+        if not ok:
+            # Impossible/lying row: never minted as measured.
+            print(f"{name:28s} n/a")
+        elif n:
+            print(f"{name:28s} n={n:4d} exp={exp:+.3f} "
+                  f"pf={s.get('pf')} total={total:+.1f} "
+                  f"h1={s.get('h1')} (n{n1}) "
+                  f"h2={s.get('h2')} (n{n2})")
         else:
             print(f"{name:28s} n=0")
+
+
+class _OnceAction(argparse.Action):
+    """Duplicate flag refusal (scripts7a): argparse last-wins
+    silently replaced the first stated destination/window, and
+    a duplicated store_true hid a doubled dispatch."""
+
+    def __call__(self, parser, namespace, values,
+                 option_string=None):
+        seen = getattr(namespace, "_once_seen", None)
+        if seen is None:
+            seen = namespace._once_seen = set()
+        if self.dest in seen:
+            parser.error(f"{option_string} given more than once")
+        seen.add(self.dest)
+        setattr(namespace, self.dest, values)
+
+
+def _ascii_int(value):
+    """ASCII integer only: int() accepts 1_0, +3, 010 and
+    unicode digits — a respelled window is not the typed one."""
+    if (type(value) is not str or not value or len(value) > 100
+            or not re.fullmatch(r"-?(0|[1-9][0-9]*)", value)):
+        raise argparse.ArgumentTypeError(
+            f"must be an ASCII integer, got {value!r}")
+    return int(value)
+
+
+def _write_report(path, text) -> bool:
+    """Report write that cannot write through an alias
+    (scripts7a): the pre-compute symlink check left hardlink
+    truncation, ancestor-symlink and swap-to-symlink during
+    the long measurement open.  O_NOFOLLOW + fstat nlink on
+    the OPEN fd closes all three; False = refused, victim
+    untouched."""
+    import os as _os
+    import stat as _stat
+    p = Path(path)
+    try:
+        absolute = p if p.is_absolute() else Path.cwd() / p
+        if p.is_symlink() or any(
+                a.is_symlink() for a in absolute.parents):
+            return False
+        fd = _os.open(p, _os.O_WRONLY | _os.O_CREAT
+                      | getattr(_os, "O_NOFOLLOW", 0) | getattr(_os, "O_NONBLOCK", 0), 0o644)
+    except OSError:
+        return False
+    try:
+        st = _os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            return False
+        _os.ftruncate(fd, 0)
+        view = memoryview(text.encode())
+        while view:
+            view = view[_os.write(fd, view):]
+        return True
+    except OSError:
+        return False
+    finally:
+        _os.close(fd)
 
 
 def main(argv: list[str] | None = None) -> int:
     # argv used to be ignored: --help started the replay and
     # wrote through a fixed /tmp path (symlink-followed).
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--out", type=Path,
+    ap = argparse.ArgumentParser(allow_abbrev=False, description=__doc__)
+    ap.add_argument("--out", action=_OnceAction, type=Path,
                     default=Path("/tmp/breadth_results.json"),
                     help="JSON results path")
     args = ap.parse_args(argv)
@@ -126,18 +233,11 @@ def main(argv: list[str] | None = None) -> int:
           ("GATE_none_all", "GATE_aligned_only")])
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=str(args.out.parent), prefix=args.out.name + ".",
-        suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(_json_safe(results), f, indent=1,
-                      default=str,
-                      allow_nan=False)
-        os.replace(tmp_name, args.out)
-    except BaseException:
-        Path(tmp_name).unlink(missing_ok=True)
-        raise
+    if not _write_report(args.out, json.dumps(
+            _json_safe(results), indent=1, allow_nan=False)):
+        print(f"--out {args.out} aliased — refusing",
+              file=sys.stderr)
+        return 2
     print(f"\nJSON {args.out}")
     return 0
 

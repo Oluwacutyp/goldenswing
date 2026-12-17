@@ -17,12 +17,21 @@ from goldenswing.experiments.ote_entry import FIB_LEVELS, run_ote
 
 
 def _fin(x):
-    """Finite float or None; bool/str/None never coerced."""
-    if isinstance(x, bool) or x is None:
-        return None
-    try:
+    """Finite float or None; exact stored types only
+    (scripts7a: float() read a lying subclass/__float__/
+    Decimal claim as the measurement, and float(10**400)
+    crashed with OverflowError)."""
+    if type(x) is float:
+        v = x
+    elif type(x) is int:
+        if abs(x) > 10 ** 18:
+            return None
         v = float(x)
-    except (TypeError, ValueError):
+    elif (type(x).__module__ == "numpy"
+            and type(x).__name__ in (
+                "float64", "float32", "int64", "int32")):
+        v = float(x.item())
+    else:
         return None
     return v if math.isfinite(v) else None
 
@@ -91,7 +100,41 @@ def _halves(name, outcomes, mid_bar, years_half):
     return _half(f"{name} H1", b1) + "\n" + _half(f"{name} H2", b2)
 
 
-def main() -> None:
+def _write_report(path, text) -> bool:
+    """Report write that cannot write through an alias
+    (scripts7a): the pre-compute symlink check left hardlink
+    truncation, ancestor-symlink and swap-to-symlink during
+    the long measurement open.  O_NOFOLLOW + fstat nlink on
+    the OPEN fd closes all three; False = refused, victim
+    untouched."""
+    import os as _os
+    import stat as _stat
+    p = Path(path)
+    try:
+        absolute = p if p.is_absolute() else Path.cwd() / p
+        if p.is_symlink() or any(
+                a.is_symlink() for a in absolute.parents):
+            return False
+        fd = _os.open(p, _os.O_WRONLY | _os.O_CREAT
+                      | getattr(_os, "O_NOFOLLOW", 0) | getattr(_os, "O_NONBLOCK", 0), 0o644)
+    except OSError:
+        return False
+    try:
+        st = _os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            return False
+        _os.ftruncate(fd, 0)
+        view = memoryview(text.encode())
+        while view:
+            view = view[_os.write(fd, view):]
+        return True
+    except OSError:
+        return False
+    finally:
+        _os.close(fd)
+
+
+def main() -> int:
     res = run_ote()
     mid_bar = res.bars // 2
     years_half = res.years / 2.0
@@ -102,6 +145,11 @@ def main() -> None:
     anchor_same = [o for o in res.anchor_outcomes
                    if o.signal.index in setup_idx]
     anchor_same_book = book_metrics(build_book(anchor_same, 60.0), res.years)
+    if not res.n_setups or not anchor_same_book.get("trades"):
+        # Zero sample overwrote the report and exited 0.
+        print("INCONCLUSIVE: no OTE setups / anchor trades; "
+              "report not overwritten")
+        return 3
 
     lines = []
     A = lines.append
@@ -209,10 +257,12 @@ def main() -> None:
     out = Path(__file__).resolve().parents[1] / "experiments" / "OTE_ENTRY.md"
     if out.is_symlink() or (out.exists() and not out.is_file()):
         raise SystemExit(f"refusing symlinked report path: {out}")
-    out.write_text("\n".join(lines) + "\n")
+    if not _write_report(out, "\n".join(lines) + "\n"):
+        raise SystemExit(f"refusing aliased report: {out}")
     print(f"wrote {out}")
     print()
     print("\n".join(lines))
+    return 0
 
 
 if __name__ == "__main__":
@@ -223,4 +273,4 @@ if __name__ == "__main__":
     if len(_sys.argv) > 1:
         print("usage: experiment_ote_entry.py (no arguments)", file=_sys.stderr)
         raise SystemExit(2)
-    main()
+    raise SystemExit(main())

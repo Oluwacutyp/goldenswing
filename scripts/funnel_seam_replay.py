@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import re
 import sys
 import time
 from collections import Counter, defaultdict
@@ -47,16 +48,95 @@ from goldenswing.execution.mt5_runner import MT5Runner, MT5RunnerConfig
 from goldenswing.live.hierarchy import TF_MINUTES, TimeframeStack
 
 
+class _OnceAction(argparse.Action):
+    """Duplicate flag refusal (scripts7a): argparse last-wins
+    silently replaced the first stated destination/window, and
+    a duplicated store_true hid a doubled dispatch."""
+
+    def __call__(self, parser, namespace, values,
+                 option_string=None):
+        seen = getattr(namespace, "_once_seen", None)
+        if seen is None:
+            seen = namespace._once_seen = set()
+        if self.dest in seen:
+            parser.error(f"{option_string} given more than once")
+        seen.add(self.dest)
+        setattr(namespace, self.dest, values)
+
+
+def _ascii_int(value):
+    """ASCII integer only: int() accepts 1_0, +3, 010 and
+    unicode digits — a respelled window is not the typed one."""
+    if (type(value) is not str or not value or len(value) > 100
+            or not re.fullmatch(r"-?(0|[1-9][0-9]*)", value)):
+        raise argparse.ArgumentTypeError(
+            f"must be an ASCII integer, got {value!r}")
+    return int(value)
+
+
+def _write_report(path, text) -> bool:
+    """Report write that cannot write through an alias
+    (scripts7a): the pre-compute symlink check left hardlink
+    truncation, ancestor-symlink and swap-to-symlink during
+    the long measurement open.  O_NOFOLLOW + fstat nlink on
+    the OPEN fd closes all three; False = refused, victim
+    untouched."""
+    import os as _os
+    import stat as _stat
+    p = Path(path)
+    try:
+        absolute = p if p.is_absolute() else Path.cwd() / p
+        if p.is_symlink() or any(
+                a.is_symlink() for a in absolute.parents):
+            return False
+        fd = _os.open(p, _os.O_WRONLY | _os.O_CREAT
+                      | getattr(_os, "O_NOFOLLOW", 0) | getattr(_os, "O_NONBLOCK", 0), 0o644)
+    except OSError:
+        return False
+    try:
+        st = _os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            return False
+        _os.ftruncate(fd, 0)
+        view = memoryview(text.encode())
+        while view:
+            view = view[_os.write(fd, view):]
+        return True
+    except OSError:
+        return False
+    finally:
+        _os.close(fd)
+
+
+def _seed_frames(full, start, fb):
+    """Seed stack closed by start (scripts7a): seeding with
+    the forming H4/D1 bar both leaked its final close and
+    pinned the stack cursor, so the real closed bar was
+    later rejected as a duplicate."""
+    seed = {}
+    for tf, frame in full.items():
+        n = int(frame.index.searchsorted(
+            start - pd.Timedelta(minutes=TF_MINUTES[tf]),
+            side="right"))
+        seed[tf] = frame.iloc[max(0, n - fb):n]
+    return seed
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--days", type=int, default=30)
-    ap.add_argument("--frame-bars", type=int, default=400)
-    ap.add_argument("--start", default=None)
-    ap.add_argument("--tmpdir", required=True)
-    ap.add_argument("--out", required=True)
-    ap.add_argument("--max-steps", type=int, default=0,
+    ap = argparse.ArgumentParser(allow_abbrev=False)
+    ap.add_argument("--days", action=_OnceAction, type=_ascii_int, default=30)
+    ap.add_argument("--frame-bars", action=_OnceAction, type=_ascii_int, default=400)
+    ap.add_argument("--start", action=_OnceAction, default=None)
+    ap.add_argument("--tmpdir", action=_OnceAction, required=True)
+    ap.add_argument("--out", action=_OnceAction, required=True)
+    ap.add_argument("--max-steps", action=_OnceAction, type=_ascii_int, default=0,
                     help="cap M15 steps (0 = whole window)")
     args = ap.parse_args()
+    if not args.tmpdir.strip() or not args.out.strip() \
+            or (args.start is not None and not args.start.strip()):
+        print("error: --tmpdir/--out/--start must not be blank",
+              flush=True)
+        return 2
     if Path(args.out).is_symlink() or (Path(args.out).exists() and not Path(args.out).is_file()):
         print(f"--out {args.out} is a symlink/directory — refusing",
               flush=True)
@@ -100,12 +180,10 @@ def main() -> int:
     else:
         start = end - pd.Timedelta(days=args.days)
     fb = args.frame_bars
-    seed = {}
-    for tf, full in (("H1", h1_all), ("H4", h4_all),
-                     ("D1", d1_all), ("M15", m15_all),
-                     ("M30", m30_all), ("M5", m5_all)):
-        n = int(full.index.searchsorted(start, side="left"))
-        seed[tf] = full.iloc[max(0, n - fb):n]
+    seed = _seed_frames(
+        {"H1": h1_all, "H4": h4_all, "D1": d1_all,
+         "M15": m15_all, "M30": m30_all, "M5": m5_all},
+        start, fb)
     steps = m15_all.loc[start:end]
     if args.max_steps:
         steps = steps.iloc[:args.max_steps]
@@ -398,7 +476,11 @@ def main() -> int:
         "journal_records": len(records),
         "warmup": warm_report,
     }
-    Path(args.out).write_text(json.dumps(out, indent=2, allow_nan=False))
+    if not _write_report(args.out, json.dumps(
+            out, indent=2, allow_nan=False)):
+        print(f"--out {args.out} aliased — refusing",
+              flush=True)
+        return 2
     print(json.dumps({k: out[k] for k in (
         "window", "fires_total", "fires_while_holding",
         "fires_at_max_positions", "terminal_counts",

@@ -35,6 +35,58 @@ from goldenswing.playbooks import ob_definitions as obd
 from goldenswing.playbooks.base import EngineContext
 from goldenswing.reader.reader import MarketReader
 
+
+def _argv_guard(parser, argv):
+    """Duplicate flags (argparse last-wins) and --help-plus-junk
+    (help swallows the rest) silently changed the run; refuse.
+    Abbreviation is off at the parser (allow_abbrev=False)."""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    seen = set()
+    for tok in tokens:
+        if tok == "--":
+            break
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen:
+                parser.error(f"duplicate flag --{name}")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error(f"unknown flag {tok}")
+            if "h" in seen:
+                parser.error("duplicate flag -h")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
+
+def _out_refusal(path):
+    """Symlink/ancestor/non-regular/hardlink report destinations
+    refuse: write_text truncates through every one of them."""
+    path = Path(path)
+    if not str(path).strip():
+        return "refusing blank report path"
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    if any(a.is_symlink() for a in absolute.parents):
+        return f"refusing symlinked ancestor for report path {path}"
+    if path.is_symlink():
+        return f"refusing symlinked report path {path}"
+    if path.exists():
+        if not path.is_file():
+            return f"refusing non-regular report path {path}"
+        try:
+            if path.stat().st_nlink > 1:
+                return f"refusing hardlinked report path {path}"
+        except OSError:
+            return f"refusing unstatable report path {path}"
+    return None
+
+
 SPREAD = 0.24
 NAMES = None
 
@@ -190,18 +242,25 @@ def _one_line(value) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Playbook quality audit over the MT5 export.")
+        description="Playbook quality audit over the MT5 export.",
+        allow_abbrev=False)
     ap.add_argument("--out", default=None)
-    args = ap.parse_args(argv if argv is not None else [])
+    # main() used to parse [] and silently ignore real argv.
+    args = ap.parse_args(_argv_guard(ap, argv))
     if args.out is not None and not args.out.strip():
         print("--out must not be blank (blank once meant: "
               "silently write nothing and exit 0)")
         return 2
+    if args.out:
+        _refusal = _out_refusal(args.out)
+        if _refusal is not None:
+            print(_refusal, file=sys.stderr)
+            return 2
     try:
         raw = {tf: obd.load(tf)
                for tf in ("M5", "M15", "H1", "H4", "D1")}
     except Exception as exc:  # noqa: BLE001 - named, not a crash
-        print(f"export frames not loaded: {_one_line(exc)}")
+        print(f"export frames not loaded: {type(exc).__name__}")
         return 1
     for tf, df in raw.items():
         if df is None or len(df) == 0 or "time" not in df.columns:
@@ -244,8 +303,8 @@ def main(argv: list[str] | None = None) -> int:
         try:
             row = _audit_one(spec, frames, states, months)
         except Exception as exc:  # noqa: BLE001 - per-playbook row
-            row = {"error": f"{type(exc).__name__}: "
-                            f"{_one_line(exc)}"[:160]}
+            # Exception text can carry credentials; name only.
+            row = {"error": type(exc).__name__}
         if "error" in row:
             errors += 1
         total_candidates += row.get("candidates", 0) or 0
@@ -256,7 +315,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             _write_out(args.out, out)
         except (ValueError, OSError) as exc:
-            print(f"audit not written: {_one_line(exc)}")
+            print(f"audit not written: {type(exc).__name__}")
             return 1
         print("wrote", args.out)
     if errors:

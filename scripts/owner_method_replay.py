@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -23,25 +24,100 @@ from goldenswing.playbooks.owner_method import (
     stats,
 )
 
+
+def _argv_guard(parser, argv):
+    """Duplicate flags (argparse last-wins) and --help-plus-junk
+    (help swallows the rest) silently changed the run; refuse.
+    Abbreviation is off at the parser (allow_abbrev=False)."""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    seen = set()
+    for tok in tokens:
+        if tok == "--":
+            break
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen:
+                parser.error(f"duplicate flag --{name}")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error(f"unknown flag {tok}")
+            if "h" in seen:
+                parser.error("duplicate flag -h")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
+def _out_refusal(path):
+    """Symlink/ancestor/non-regular/hardlink report destinations
+    refuse: write_text truncates through every one of them."""
+    path = Path(path)
+    if not str(path).strip():
+        return "refusing blank report path"
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    if any(a.is_symlink() for a in absolute.parents):
+        return f"refusing symlinked ancestor for report path {path}"
+    if path.is_symlink():
+        return f"refusing symlinked report path {path}"
+    if path.exists():
+        if not path.is_file():
+            return f"refusing non-regular report path {path}"
+        try:
+            if path.stat().st_nlink > 1:
+                return f"refusing hardlinked report path {path}"
+        except OSError:
+            return f"refusing unstatable report path {path}"
+    return None
+
+
+
 EXP = Path.home() / "workspace/gs-mt5-export-20261211"
 
 
+_TFS = ("M1", "M5", "M15", "H1", "H4", "D1")
+
+
 def load(tf: str) -> pd.DataFrame:
-    df = pd.read_csv(EXP / f"mt5-{tf}-20251201-20261211.csv",
-                     parse_dates=["time"])
-    return df.sort_values("time").reset_index(drop=True)
+    if type(tf) is not str or tf not in _TFS:
+        # tf was interpolated into a path: traversal read any
+        # mt5-<tf>-*.csv-shaped file on disk.
+        raise ValueError(f"unknown timeframe {tf!r}")
+    path = EXP / f"mt5-{tf}-20251201-20261211.csv"
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError(f"{path}: symlinked/non-regular input")
+    df = pd.read_csv(path, parse_dates=["time"])
+    times = pd.DatetimeIndex(df["time"])
+    if not len(df) or times.has_duplicates \
+            or not times.is_monotonic_increasing:
+        # Sorting a shuffled export is lookahead with extra steps.
+        raise ValueError(f"{path}: time not strictly increasing")
+    for col in ("open", "high", "low", "close"):
+        vals = df[col].to_numpy(float)
+        if not np.isfinite(vals).all() or (vals <= 0).any():
+            raise ValueError(f"{path}: corrupt {col} values")
+    if (df["high"] < df["low"]).any() \
+            or (df["close"] > df["high"]).any() \
+            or (df["close"] < df["low"]).any() \
+            or (df["open"] > df["high"]).any() \
+            or (df["open"] < df["low"]).any():
+        raise ValueError(f"{path}: impossible OHLC")
+    return df.reset_index(drop=True)
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(allow_abbrev=False)
     ap.add_argument("--out", default="")
-    args = ap.parse_args()
-    if args.out and (Path(args.out).is_symlink()
-                     or (Path(args.out).exists() and not Path(args.out).is_file())):
-        # Refuse before compute: write_text would follow the link
-        # and overwrite the victim after a long measurement.
-        print(f"--out {args.out} is a symlink/directory — refusing")
-        return 2
+    args = ap.parse_args(_argv_guard(ap, argv))
+    if args.out:
+        _refusal = _out_refusal(args.out)
+        if _refusal is not None:
+            print(_refusal, file=sys.stderr)
+            return 2
     m15, m5, h1, h4 = load("M15"), load("M5"), load("H1"), load("H4")
     trig, bos_by_m15 = gen_triggers(m15, m5)
     d_h4 = asof_dir(h4, direction_series(h4), "H4", m15["time"])
@@ -50,7 +126,16 @@ def main() -> int:
     at_key = key_level(h4, m15["time"], m15["close"].to_numpy(float))
 
     rows = []
+    _seen_trig = set()
     for t in trig:
+        if id(t) in _seen_trig:
+            continue
+        _seen_trig.add(id(t))
+        if type(t.index) is not int \
+                or not 0 <= t.index < len(m15) \
+                or type(t.direction) is not int \
+                or t.direction not in (1, -1):
+            continue
         sim = simulate(m15, t)
         if sim is None:
             continue
@@ -73,7 +158,9 @@ def main() -> int:
             "struct": struct, "h4": int(d_h4[i]), "h1": int(d_h1[i]),
             "m15d": int(d_m15[i]), "key": bool(at_key[i]),
             "risk": abs(t.entry - t.stop),
-            "tgt_r": abs(t.target - t.entry) / abs(t.entry - t.stop),
+            "tgt_r": (abs(t.target - t.entry)
+                      / abs(t.entry - t.stop)
+                      if t.entry != t.stop else None),
         })
     rows.sort(key=lambda x: x["idx"])
 
@@ -130,7 +217,9 @@ def main() -> int:
         "sessions": {s: stats([r for r in fib if r["session"] == s])
                      for s in ["asia", "london", "overlap", "newyork"]},
         "median_tgt_r": round(float(np.median(
-            [r["tgt_r"] for r in fib])), 2) if fib else None,
+            [r["tgt_r"] for r in fib
+             if r["tgt_r"] is not None])), 2)
+        if any(r["tgt_r"] is not None for r in fib) else None,
         "why": {w: sum(1 for r in fib if r["why"] == w)
                 for w in ["target", "stop", "timeout"]},
     }
@@ -151,11 +240,19 @@ def main() -> int:
         k: nonoverlap([r for r in rows if r["kind"] == k])
         for k in kinds}
     print(json.dumps(out, indent=1, allow_nan=False))
+    if not rows:
+        print("INCONCLUSIVE: zero triggers — report not "
+              "overwritten", file=sys.stderr)
+        return 3
     if args.out:
-        Path(args.out).write_text(json.dumps(out, indent=1, allow_nan=False))
-
+        _refusal = _out_refusal(args.out)
+        if _refusal is not None:
+            print(_refusal, file=sys.stderr)
+            return 2
+        Path(args.out).write_text(
+            json.dumps(out, indent=1, allow_nan=False))
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

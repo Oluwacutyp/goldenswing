@@ -35,21 +35,32 @@ DEFAULT_M1_DIR = Path(
 
 
 _SECRET_VALUE_RE = re.compile(
-    r"(?i)\b(token|secret|password|passwd|passphrase|pwd|"
-    r"api[-_ ]?key|access[-_ ]?key|private[-_ ]?key|"
-    r"authorization|auth|credential|cookie|session|jwt|"
-    r"signature|otp)\b\s*[:=]\s*\S+"
-    r"|\bBearer\s+\S+")
+    r"(?i)[A-Za-z0-9_-]*?(?:token|secret|password|passwd|"
+    r"passphrase|pwd|api[-_]?key|access[-_]?key|"
+    r"private[-_]?key|authorization|auth|credential|cookie|"
+    r"session|jwt|signature|otp)[A-Za-z0-9_-]*"
+    r"\s*[\"']?\s*[:=]\s*[\"']?(?:(?:Basic|Bearer)\s+)?[^\s\"',}]+"
+    r"|\b(?:Bearer|Basic)\s+\S+"
+    r"|\bbot\d{5,}:[A-Za-z0-9_-]{10,}"
+    r"|\b\d{5,}:[A-Za-z0-9_-]{20,}")
 
 
 def _redact_secret_values(text: str) -> str:
-    """A secret in a VALUE (detail/run_id/commit text) leaks
-    exactly like a secret-named key — redact both."""
+    """A secret in a VALUE leaks exactly like a secret-named
+    key — redact both, under respellings too (scripts7a:
+    quoted JSON keys, access_token=/api_key= prefixes,
+    homoglyph/fullwidth names, Basic auth and bare bot
+    tokens all leaked verbatim)."""
+    text = unicodedata.normalize("NFKC", text)
+    text = text.translate(_HOMOGLYPHS)
     return _SECRET_VALUE_RE.sub("[redacted]", text)
 
 
 def _one_line(value) -> str:
-    text = _redact_secret_values(str(value))
+    # Stored string, never a lying subclass's claimed __str__.
+    raw = str.__str__(value) if isinstance(value, str) \
+        else str(value)
+    text = _redact_secret_values(raw)
     text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text)
     text = re.sub(r"\x1b.", "", text)
     text = "".join(
@@ -83,7 +94,8 @@ _CANONICAL_KEYS = {"verdict": "verdict", "checks": "checks",
 
 
 def _norm_key(key) -> str:
-    text = unicodedata.normalize("NFKC", str(key))
+    stored = str.__str__(key) if isinstance(key, str) else str(key)
+    text = unicodedata.normalize("NFKC", stored)
     text = text.translate(_HOMOGLYPHS).casefold()
     return "".join(ch for ch in text if ch.isalnum())
 
@@ -115,7 +127,8 @@ def _secret_key(key) -> bool:
     separators, camelCase and homoglyphs all normalize away
     before the substring check (api-key / privateKey /
     \uff54\uff4f\uff4b\uff45\uff4e leaked verbatim before)."""
-    text = unicodedata.normalize("NFKC", str(key))
+    stored = str.__str__(key) if isinstance(key, str) else str(key)
+    text = unicodedata.normalize("NFKC", stored)
     text = text.translate(_HOMOGLYPHS).casefold()
     text = "".join(ch for ch in text if ch.isalnum())
     return any(part in text for part in _SECRET_KEY_PARTS)
@@ -136,10 +149,12 @@ def _redact(value, depth=0):
             if norm in seen:
                 continue  # duplicate/respelled key: first wins
             seen.add(norm)
+            stored_k = str.__str__(k) if isinstance(k, str) \
+                else str(k)
             if norm in _CANONICAL_KEYS \
-                    and str(k) != _CANONICAL_KEYS[norm]:
+                    and stored_k != _CANONICAL_KEYS[norm]:
                 continue  # respelled canonical key: dropped
-            out[str(k)] = ("[redacted]" if _secret_key(k)
+            out[stored_k] = ("[redacted]" if _secret_key(k)
                            else _redact(v, depth + 1))
         return out
     if type(value) in (list, tuple):

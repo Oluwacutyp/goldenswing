@@ -31,14 +31,41 @@ KINDS = ["ob_retest", "reaction", "cisd", "two_touch",
 
 
 def load(tf):
-    df = pd.read_csv(EXP / f"mt5-{tf}-20251201-20261211.csv",
-                     parse_dates=["time"])
-    return df.sort_values("time").reset_index(drop=True)
+    """Export frame, validated (scripts7a): duplicate/unsorted
+    stamps were silently sorted, non-finite/impossible OHLC
+    and future (forming) bars measured as history."""
+    import stat as _stat
+    src = EXP / f"mt5-{tf}-20251201-20261211.csv"
+    if src.is_symlink() or not _stat.S_ISREG(src.lstat().st_mode):
+        raise ValueError(f"{tf}: not a regular export file")
+    df = pd.read_csv(src, parse_dates=["time"])
+    if df.columns.duplicated().any() or not {
+            "time", "open", "high", "low", "close"} <= set(
+            df.columns):
+        raise ValueError(f"{tf}: missing/duplicate columns")
+    times = pd.DatetimeIndex(df["time"])
+    if times.tz is None:
+        times = times.tz_localize("UTC")
+    if (not len(df) or times.has_duplicates
+            or not times.is_monotonic_increasing
+            or times.isna().any()
+            or times.max() > pd.Timestamp.now(tz="UTC")):
+        raise ValueError(f"{tf}: duplicate/unsorted/future stamps")
+    vals = df[["open", "high", "low", "close"]].to_numpy(
+        dtype=float)
+    import math as _math
+    if (not all(_math.isfinite(v) for v in vals.ravel())
+            or (vals <= 0).any()
+            or (vals[:, 1] < vals[:, [0, 2, 3]].max(axis=1)).any()
+            or (vals[:, 2] > vals[:, [0, 1, 3]].min(axis=1)).any()):
+        raise ValueError(f"{tf}: impossible OHLC")
+    df = df.assign(time=times)
+    return df.reset_index(drop=True)
 
 
-def main():
+def main() -> int:
     # argv used to be ignored: --help/junk started a full replay.
-    argparse.ArgumentParser(description=__doc__).parse_args()
+    argparse.ArgumentParser(allow_abbrev=False, description=__doc__).parse_args()
     m15, m5, h1, h4, d1 = (load(t) for t in
                            ("M15", "M5", "H1", "H4", "D1"))
     ctx = build_context(m15, m5, h1, h4)
@@ -122,7 +149,11 @@ def main():
     ts = mm_triggers(m15, ctx, swing_pools, "any_swing_pool")
     out["part2"]["any_swing_pool"] = run_cell(m15, ts)[0]
     print(json.dumps(out, indent=1, default=str, allow_nan=False))
+    if not trig:
+        print("INCONCLUSIVE: zero triggers measured")
+        return 3
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

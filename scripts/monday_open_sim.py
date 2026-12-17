@@ -7,6 +7,7 @@ liveness verdicts.  Prints verdict-first; exit 1 on any FAIL.
 """
 from __future__ import annotations
 
+import argparse
 import os
 import sys
 import tempfile
@@ -26,11 +27,41 @@ from goldenswing.live.health import HealthMonitor
 from goldenswing.live.market_hours import seconds_since_market_open, xauusd_market_open
 
 
+def _argv_guard(parser, argv):
+    """Duplicate flags (argparse last-wins) and --help-plus-junk
+    (help swallows the rest) silently changed the run; refuse.
+    Abbreviation is off at the parser (allow_abbrev=False)."""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    seen = set()
+    for tok in tokens:
+        if tok == "--":
+            break
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen:
+                parser.error(f"duplicate flag --{name}")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error(f"unknown flag {tok}")
+            if "h" in seen:
+                parser.error("duplicate flag -h")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
 def _dt(s: str) -> datetime:
     return datetime.fromisoformat(s).replace(tzinfo=timezone.utc)
 
 
-def main() -> int:
+def main(argv=None) -> int:
+    _ap = argparse.ArgumentParser(allow_abbrev=False)
+    _ap.parse_args(_argv_guard(_ap, argv))
     fails = []
     # Calendar: Sat closed, Sun 22:59Z closed, 23:00Z open (winter).
     for stamp, want in [("2026-12-12T12:00", False),
@@ -86,24 +117,28 @@ def main() -> int:
                             RiskConfig(), today_fn=lambda: clock[0])
         guards.note_balance(10_000.0)
         guards.record_outcome(-1_600.0, 8_400.0)
-        if not guards.halted:
+        if guards.halted is not True:
             fails.append("Sunday-evening -16% did not halt")
         clock[0] = _dt("2026-12-14T00:30")
         guards.note_balance(8_400.0)
-        if not guards.halted:
+        if guards.halted is not True:
             fails.append("drawdown halt cleared at UTC midnight "
                          "mid-session")
         clock[0] = _dt("2026-12-14T23:30")
         guards.note_balance(8_400.0)
-        if guards.halted:
+        if guards.halted is not False:
             fails.append("drawdown halt survived into Tuesday session")
     since = seconds_since_market_open(_dt("2026-12-13T23:01"))
     print(f"registry {len(PLAYBOOK_NAMES)} playbooks; "
           f"since_open@23:01Z={since}")
-    if not PLAYBOOK_NAMES:
-        fails.append("playbook registry is empty — PASS on zero "
-                     "evidence")
-    if since != 60:
+    if type(PLAYBOOK_NAMES) not in (list, tuple) \
+            or not PLAYBOOK_NAMES \
+            or any(type(n) is not str or not n
+                   for n in PLAYBOOK_NAMES) \
+            or len(set(PLAYBOOK_NAMES)) != len(PLAYBOOK_NAMES):
+        fails.append("playbook registry is empty/duplicated — "
+                     "PASS on zero evidence")
+    if type(since) is not int or since != 60:
         fails.append(f"seconds_since_market_open@23:01Z={since} "
                      f"!= 60")
     if fails:
@@ -116,11 +151,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    import sys as _sys
-    if _sys.argv[1:] in (["-h"], ["--help"]):
-        print("usage: monday_open_sim.py (no arguments)")
-        raise SystemExit(0)
-    if len(_sys.argv) > 1:
-        print("usage: monday_open_sim.py (no arguments)", file=_sys.stderr)
-        raise SystemExit(2)
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

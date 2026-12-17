@@ -46,8 +46,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from goldenswing.execution.evaluation import (
-    HORIZON_H, MIN_PAIRED_PER_ARM, RANGE_PLAYBOOKS,
-    evaluate_records)
+    HORIZON_H,
+    MIN_PAIRED_PER_ARM,
+    RANGE_PLAYBOOKS,
+    evaluate_records,
+)
 
 
 def _one_line(value) -> str:
@@ -332,12 +335,38 @@ def render(snapshot: dict, *, journal: str, records: int,
     return "\n".join(lines)
 
 
+class _OnceAction(argparse.Action):
+    """Duplicate flag refusal (scripts7a): argparse last-wins
+    silently replaced the first stated destination/window, and
+    a duplicated store_true hid a doubled dispatch."""
+
+    def __call__(self, parser, namespace, values,
+                 option_string=None):
+        seen = getattr(namespace, "_once_seen", None)
+        if seen is None:
+            seen = namespace._once_seen = set()
+        if self.dest in seen:
+            parser.error(f"{option_string} given more than once")
+        seen.add(self.dest)
+        setattr(namespace, self.dest, values)
+
+
+def _ascii_int(value):
+    """ASCII integer only: int() accepts 1_0, +3, 010 and
+    unicode digits — a respelled window is not the typed one."""
+    if (type(value) is not str or not value or len(value) > 100
+            or not re.fullmatch(r"-?(0|[1-9][0-9]*)", value)):
+        raise argparse.ArgumentTypeError(
+            f"must be an ASCII integer, got {value!r}")
+    return int(value)
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
+    parser = argparse.ArgumentParser(allow_abbrev=False, 
         description="§G range-family evaluation "
                     "over an exported journal")
     parser.add_argument("journal", help="path to mt5_journal.jsonl")
-    parser.add_argument("--json", default=None,
+    parser.add_argument("--json", action=_OnceAction, default=None,
                         help="also write the snapshot JSON here")
     args = parser.parse_args(argv)
     if args.json is not None and not args.json.strip():

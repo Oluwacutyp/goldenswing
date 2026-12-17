@@ -24,17 +24,50 @@ from goldenswing.execution.reporting import (  # noqa: E402
     _fmt, _md, _pf_fmt, open_positions, paper_book_stats)
 
 
+def _argv_guard(parser, argv):
+    """Duplicate flags (argparse last-wins) and --help-plus-junk
+    (help swallows the rest) silently changed the run; refuse.
+    Abbreviation is off at the parser (allow_abbrev=False)."""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    seen = set()
+    for tok in tokens:
+        if tok == "--":
+            break
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen:
+                parser.error(f"duplicate flag --{name}")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error(f"unknown flag {tok}")
+            if "h" in seen:
+                parser.error("duplicate flag -h")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Paper OOS report from the paper trade journal.")
+        description="Paper OOS report from the paper trade journal.",
+        allow_abbrev=False)
     parser.add_argument("journal", nargs="?", default=None,
                         help="journal path (default: "
                              "data/trade_journal.jsonl)")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(_argv_guard(parser, argv))
     if args.journal is not None and not args.journal.strip():
         parser.error("journal path must not be blank")
     path = Path(args.journal) if args.journal else \
         REPO_ROOT / "data" / "trade_journal.jsonl"
+    if path.is_symlink():
+        print(f"paper journal is a symlink — refusing: {_md(path)}")
+        return 1
     if not path.is_file():
         # A missing journal is an error, never a reason to create
         # its parent dirs (TradeJournal would) and report on air.

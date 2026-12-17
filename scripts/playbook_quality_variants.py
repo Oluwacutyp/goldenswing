@@ -25,6 +25,36 @@ from goldenswing.playbooks import ob_definitions as obd
 from goldenswing.playbooks.base import EngineContext
 from goldenswing.reader.reader import MarketReader
 
+
+def _argv_guard(parser, argv):
+    """Duplicate flags (argparse last-wins) and --help-plus-junk
+    (help swallows the rest) silently changed the run; refuse.
+    Abbreviation is off at the parser (allow_abbrev=False)."""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    seen = set()
+    for tok in tokens:
+        if tok == "--":
+            break
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen:
+                parser.error(f"duplicate flag --{name}")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error(f"unknown flag {tok}")
+            if "h" in seen:
+                parser.error("duplicate flag -h")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
+
 SPREAD=0.24
 NAMES={"order_block"}
 OUT=Path("/home/hatch/workspace/gs-playbook-quality-verify/variants.json")
@@ -154,14 +184,21 @@ def _out_refusal(path) -> str | None:
         return f"refusing symlinked report path {path}"
     if path.exists() and not path.is_file():
         return f"refusing non-regular report path {path}"
+    if path.exists():
+        try:
+            if path.stat().st_nlink > 1:
+                return f"refusing hardlinked report path {path}"
+        except OSError:
+            return f"refusing unstatable report path {path}"
     return None
 
 
 def main(argv=None) -> int:
     # --help used to run the full replay and overwrite the report.
     ap = argparse.ArgumentParser(
-        description="Predeclared variant replay (quality lane).")
-    ap.parse_args(argv)
+        description="Predeclared variant replay (quality lane).",
+        allow_abbrev=False)
+    ap.parse_args(_argv_guard(ap, argv))
     refusal = _out_refusal(OUT)
     if refusal is not None:
         print(refusal, file=sys.stderr)

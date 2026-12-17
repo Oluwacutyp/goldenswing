@@ -45,19 +45,85 @@ from goldenswing.playbooks.owner_method import (
 from goldenswing.playbooks.owner_shape import OwnerShapePlaybook
 
 
+def _argv_guard(parser, argv):
+    """Duplicate flags (argparse last-wins) and --help-plus-junk
+    (help swallows the rest) silently changed the run; refuse.
+    Abbreviation is off at the parser (allow_abbrev=False)."""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    seen = set()
+    for tok in tokens:
+        if tok == "--":
+            break
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen:
+                parser.error(f"duplicate flag --{name}")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error(f"unknown flag {tok}")
+            if "h" in seen:
+                parser.error("duplicate flag -h")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
+def _out_refusal(path):
+    """Symlink/ancestor/non-regular/hardlink report destinations
+    refuse: write_text truncates through every one of them."""
+    path = Path(path)
+    if not str(path).strip():
+        return "refusing blank report path"
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    if any(a.is_symlink() for a in absolute.parents):
+        return f"refusing symlinked ancestor for report path {path}"
+    if path.is_symlink():
+        return f"refusing symlinked report path {path}"
+    if path.exists():
+        if not path.is_file():
+            return f"refusing non-regular report path {path}"
+        try:
+            if path.stat().st_nlink > 1:
+                return f"refusing hardlinked report path {path}"
+        except OSError:
+            return f"refusing unstatable report path {path}"
+    return None
+
+
+
 def _indexed(df: pd.DataFrame) -> pd.DataFrame:
     return df.set_index(pd.DatetimeIndex(df["time"]))
 
 
 def _cand_rows(cands) -> list[dict]:
-    return [{"r": c.r_net, "idx": c.signal_index,
-             "exit": c.exit_index, "kind": c.context["owner_shape"]
-             ["trigger"], "why": c.outcome.exit_reason,
-             "floor_passed": c.context["floor_passed"]}
-            for c in cands]
+    rows, seen = [], set()
+    for c in cands:
+        if id(c) in seen:
+            continue  # same candidate object double-counts
+        seen.add(id(c))
+        if type(c.signal_index) is not int or c.signal_index < 0 \
+                or type(c.exit_index) is not int \
+                or c.exit_index < c.signal_index \
+                or type(c.context) is not dict \
+                or type(c.context.get("floor_passed")) is not bool:
+            continue
+        rows.append({"r": c.r_net, "idx": c.signal_index,
+                     "exit": c.exit_index,
+                     "kind": c.context["owner_shape"]["trigger"],
+                     "why": c.outcome.exit_reason,
+                     "floor_passed": c.context["floor_passed"]})
+    return rows
 
 
 def _nonoverlap(rows: list[dict]) -> dict:
+    rows = [r for r in rows if type(r.get("idx")) is int
+            and r["idx"] >= 0 and type(r.get("exit")) is int
+            and r["exit"] >= r["idx"]]
     taken, until = [], -1
     for r in sorted(rows, key=lambda x: x["idx"]):
         if r["idx"] > until:
@@ -66,16 +132,15 @@ def _nonoverlap(rows: list[dict]) -> dict:
     return stats(taken)
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(allow_abbrev=False)
     ap.add_argument("--out", default="")
-    args = ap.parse_args()
-    if args.out and (Path(args.out).is_symlink()
-                     or (Path(args.out).exists() and not Path(args.out).is_file())):
-        # Refuse before compute: write_text would follow the link
-        # and overwrite the victim after a long measurement.
-        print(f"--out {args.out} is a symlink/directory — refusing")
-        return 2
+    args = ap.parse_args(_argv_guard(ap, argv))
+    if args.out:
+        _refusal = _out_refusal(args.out)
+        if _refusal is not None:
+            print(_refusal, file=sys.stderr)
+            return 2
     m15, m5, h1, h4 = load("M15"), load("M5"), load("H1"), load("H4")
 
     # ---- 1. lane anchor: all-align, all kinds, non-overlap ----
@@ -84,7 +149,16 @@ def main() -> int:
     d_h1 = asof_dir(h1, direction_series(h1), "H1", m15["time"])
     d_m15 = direction_series(m15)
     anchor_rows = []
+    _seen_trig = set()
     for t in trig:
+        if id(t) in _seen_trig:
+            continue
+        _seen_trig.add(id(t))
+        if type(t.index) is not int \
+                or not 0 <= t.index < len(m15) \
+                or type(t.direction) is not int \
+                or t.direction not in (1, -1):
+            continue
         sim = simulate(m15, t)
         if sim is None:
             continue
@@ -146,11 +220,19 @@ def main() -> int:
             for p in ("engulfing", "pin", "inside_break")},
     }
     print(json.dumps(out, indent=1, allow_nan=False))
+    if not anchor_rows and not rows:
+        print("INCONCLUSIVE: zero anchor/producer rows — report "
+              "not overwritten", file=sys.stderr)
+        return 3
     if args.out:
-        Path(args.out).write_text(json.dumps(out, indent=1, allow_nan=False))
-
+        _refusal = _out_refusal(args.out)
+        if _refusal is not None:
+            print(_refusal, file=sys.stderr)
+            return 2
+        Path(args.out).write_text(
+            json.dumps(out, indent=1, allow_nan=False))
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

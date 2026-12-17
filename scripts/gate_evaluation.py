@@ -46,6 +46,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import stat as _stat
 import sys
 import tempfile
@@ -143,24 +144,17 @@ def _exact_number(x) -> bool:
 def _finite_rs(rs):
     """(clean, nonfinite, censored): finite numeric R only.
 
-    bool/str/NaN/inf are dropped and counted, never coerced into
-    expectancy or PF; None (invalid/timeout simulate) is censored,
-    counted, never silently vanished from the denominator story.
+    bool/str/NaN/inf/lying-subclass are dropped and counted,
+    never coerced into expectancy or PF; None is censored,
+    counted, never silently vanished.  |R| > 1e6 is corrupt.
     """
     clean, nonfinite, censored = [], 0, 0
     for r in rs or []:
         if r is None:
             censored += 1
             continue
-        if not _exact_number(r):
-            nonfinite += 1
-            continue
-        try:
-            v = float(r)
-        except (TypeError, ValueError, OverflowError):
-            nonfinite += 1
-            continue
-        if not _isfinite(v):
+        v = _fin(r)
+        if v is None or abs(v) > 1e6:
             nonfinite += 1
             continue
         clean.append(v)
@@ -168,25 +162,44 @@ def _finite_rs(rs):
 
 
 def _fin(x):
-    """Finite float or None; bool/str/subclass never coerced."""
-    if not _exact_number(x):
-        return None
-    try:
+    """Finite float or None; exact stored types only
+    (scripts7a: float() read a lying subclass/__float__/
+    Decimal claim as the measurement, and float(10**400)
+    crashed with OverflowError)."""
+    if type(x) is float:
+        v = x
+    elif type(x) is int:
+        if abs(x) > 10 ** 18:
+            return None
         v = float(x)
-    except (TypeError, ValueError, OverflowError):
-        # A huge int crashed the guard instead of reading
-        # as absent.
+    elif (type(x).__module__ == "numpy"
+            and type(x).__name__ in (
+                "float64", "float32", "int64", "int32")):
+        v = float(x.item())
+    else:
         return None
     return v if _isfinite(v) else None
 
 
 def _dir_ok(d):
-    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+    # Exact types: a class NAMED int64 with a lying __int__
+    # passed the old type-name check (scripts7a).
+    if type(d) is int:
+        return d in (1, -1)
+    return (type(d).__module__ == "numpy"
+            and type(d).__name__ in ("int64", "int32")
+            and int(d.item()) in (1, -1))
 
 
 def _idx_ok(i, n):
-    return (type(i).__name__ in ("int", "int64", "int32")
-            and 0 <= int(i) < n)
+    if type(i) is int:
+        v = i
+    elif (type(i).__module__ == "numpy"
+            and type(i).__name__ in ("int64", "int32")):
+        v = int(i.item())
+    else:
+        return False
+    return type(n) is int and 0 <= v < n
 
 def _ece(probs: np.ndarray, labels: np.ndarray, n_bins: int = 10
          ) -> float | None:
@@ -323,8 +336,8 @@ def _path_arg(value: str) -> Path:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--m1-dir", type=_path_arg,
+    ap = argparse.ArgumentParser(allow_abbrev=False, description=__doc__)
+    ap.add_argument("--m1-dir", action=_OnceAction, type=_path_arg,
                     default=M1_DIR_DEFAULT)
     # default=None + resolve in main: action="append" with a
     # list default ADDED operator files to the defaults, so
@@ -332,9 +345,9 @@ def _build_parser() -> argparse.ArgumentParser:
     # harvest file.
     ap.add_argument("--tick-file", type=_path_arg, action="append",
                     default=None)
-    ap.add_argument("--bar-spread-file", type=_path_arg,
+    ap.add_argument("--bar-spread-file", action=_OnceAction, type=_path_arg,
                     default=BAR_SPREAD_DEFAULT)
-    ap.add_argument("--out", type=_path_arg, default=OUT_DEFAULT)
+    ap.add_argument("--out", action=_OnceAction, type=_path_arg, default=OUT_DEFAULT)
     return ap
 
 
@@ -392,10 +405,51 @@ def _write_verdict(out: Path, verdict) -> None:
         raise
 
 
+class _OnceAction(argparse.Action):
+    """Duplicate flag refusal (scripts7a): argparse last-wins
+    silently replaced the first stated destination/window, and
+    a duplicated store_true hid a doubled dispatch."""
+
+    def __call__(self, parser, namespace, values,
+                 option_string=None):
+        seen = getattr(namespace, "_once_seen", None)
+        if seen is None:
+            seen = namespace._once_seen = set()
+        if self.dest in seen:
+            parser.error(f"{option_string} given more than once")
+        seen.add(self.dest)
+        setattr(namespace, self.dest, values)
+
+
+def _ascii_int(value):
+    """ASCII integer only: int() accepts 1_0, +3, 010 and
+    unicode digits — a respelled window is not the typed one."""
+    if (type(value) is not str or not value or len(value) > 100
+            or not re.fullmatch(r"-?(0|[1-9][0-9]*)", value)):
+        raise argparse.ArgumentTypeError(
+            f"must be an ASCII integer, got {value!r}")
+    return int(value)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.tick_file is None:
         args.tick_file = list(TICK_FILES_DEFAULT)
+    _inputs = [*args.tick_file, args.bar_spread_file]
+    for _i, _a in enumerate(_inputs):
+        for _b in _inputs[_i + 1:]:
+            try:
+                _dup = _a.resolve() == _b.resolve() or (
+                    _a.exists() and _b.exists()
+                    and os.path.samefile(_a, _b))
+            except OSError:
+                _dup = False
+            if _dup:
+                # Same tick file twice (respelled/hardlinked)
+                # double-counts its spreads in the gate sample.
+                print(f"duplicate input file {_a} / {_b} — "
+                      f"refusing", file=sys.stderr)
+                return 2
     if _out_refused(args.out,
                     [*args.tick_file, args.bar_spread_file]):
         print(f"--out {args.out} is a symlink/directory/input "

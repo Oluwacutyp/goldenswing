@@ -83,17 +83,31 @@ def _earns(solo: dict, s: dict) -> bool:
     import math as _math
 
     def _fin(x):
-        if isinstance(x, (bool, str)) or x is None:
-            return None
-        try:
+        """Finite float or None; exact stored types only
+        (scripts7a: float() read a lying subclass/__float__/
+        Decimal claim as the measurement, and float(10**400)
+        crashed with OverflowError)."""
+        if type(x) is float:
+            v = x
+        elif type(x) is int:
+            if abs(x) > 10 ** 18:
+                return None
             v = float(x)
-        except (TypeError, ValueError):
+        elif (type(x).__module__ == "numpy"
+                and type(x).__name__ in (
+                    "float64", "float32", "int64", "int32")):
+            v = float(x.item())
+        else:
             return None
         return v if _math.isfinite(v) else None
 
     def _n(x):
-        return (int(x) if type(x).__name__ in
-                ("int", "int64", "int32") else None)
+        if type(x) is int:
+            return x
+        if (type(x).__module__ == "numpy"
+                and type(x).__name__ in ("int64", "int32")):
+            return int(x.item())
+        return None
     solo_exp = _fin(solo.get("exp"))
     solo_n = _n(solo.get("n"))
     exp, h1, h2 = _fin(s.get("exp")), _fin(s.get("h1")), _fin(s.get("h2"))
@@ -164,6 +178,40 @@ def collect(fr):
     for rows in setups.values():
         rows.sort(key=lambda r: r[0])
     return setups
+
+
+def _write_report(path, text) -> bool:
+    """Report write that cannot write through an alias
+    (scripts7a): the pre-compute symlink check left hardlink
+    truncation, ancestor-symlink and swap-to-symlink during
+    the long measurement open.  O_NOFOLLOW + fstat nlink on
+    the OPEN fd closes all three; False = refused, victim
+    untouched."""
+    import os as _os
+    import stat as _stat
+    p = Path(path)
+    try:
+        absolute = p if p.is_absolute() else Path.cwd() / p
+        if p.is_symlink() or any(
+                a.is_symlink() for a in absolute.parents):
+            return False
+        fd = _os.open(p, _os.O_WRONLY | _os.O_CREAT
+                      | getattr(_os, "O_NOFOLLOW", 0) | getattr(_os, "O_NONBLOCK", 0), 0o644)
+    except OSError:
+        return False
+    try:
+        st = _os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            return False
+        _os.ftruncate(fd, 0)
+        view = memoryview(text.encode())
+        while view:
+            view = view[_os.write(fd, view):]
+        return True
+    except OSError:
+        return False
+    finally:
+        _os.close(fd)
 
 
 def main():
@@ -295,7 +343,10 @@ def main():
     if dest.is_symlink() or (dest / "candle_hier.json").is_symlink() or ((dest / "candle_hier.json").exists() and not (dest / "candle_hier.json").is_file()):
         raise SystemExit(f"refusing symlinked dest dir: {dest}")
     dest.mkdir(parents=True, exist_ok=True)
-    (dest / "candle_hier.json").write_text(json.dumps(out, indent=2, allow_nan=False))
+    if not _write_report(dest / "candle_hier.json",
+                         json.dumps(out, indent=2,
+                                    allow_nan=False)):
+        raise SystemExit(f"refusing aliased report: {dest}")
     wireable = ("hier", "hier_m1", "hier_ha_both",
                 "hier_ha_bias", "hier_ha_trig")
     for shape, r in sorted(out.items()):

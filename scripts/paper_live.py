@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import re as _re
 import sys
 from pathlib import Path
 
@@ -36,25 +37,89 @@ from goldenswing.execution.runner import LiveRunner, RunnerConfig
 from goldenswing.feed import MultiOandaFeed, MultiOandaFeedConfig
 
 
+def _argv_guard(parser, argv):
+    """Duplicate flags (argparse last-wins) and --help-plus-junk
+    (help swallows the rest) silently changed the run; refuse.
+    Abbreviation is off at the parser (allow_abbrev=False)."""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    seen = set()
+    for tok in tokens:
+        if tok == "--":
+            break
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen:
+                parser.error(f"duplicate flag --{name}")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error(f"unknown flag {tok}")
+            if "h" in seen:
+                parser.error("duplicate flag -h")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
+def _strict_int(text):
+    """Plain ASCII int only: int() also accepts 1_0 and unicode
+    digits, respellings a shell history should not mint."""
+    if type(text) is not str or not _re.fullmatch(
+            r"[+-]?[0-9]{1,18}", text):
+        raise argparse.ArgumentTypeError(
+            f"not a plain integer: {text!r}")
+    return int(text)
+
+
+def _strict_float(text):
+    """Plain ASCII decimal only: float() also accepts nan/inf
+    words, 1_0 and unicode digits; 1e999 overflows to inf."""
+    if type(text) is not str or not _re.fullmatch(
+            r"[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)"
+            r"([eE][+-]?[0-9]{1,3})?", text):
+        raise argparse.ArgumentTypeError(
+            f"not a plain number: {text!r}")
+    value = float(text)
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError(
+            f"not a finite number: {text!r}")
+    return value
+
+
+
 def main(argv: list[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(description="GoldenSwing paper loop (live)")
-    ap.add_argument("--max-bars", type=int, default=None,
+    ap = argparse.ArgumentParser(
+        description="GoldenSwing paper loop (live)",
+        allow_abbrev=False)
+    ap.add_argument("--max-bars", type=_strict_int,
+                    default=None,
                     help="stop after N new bars (default: run forever)")
-    ap.add_argument("--balance", type=float, default=None,
+    ap.add_argument("--balance", type=_strict_float,
+                    default=None,
                     help="paper starting balance")
-    ap.add_argument("--poll-seconds", type=float, default=300.0,
+    ap.add_argument("--poll-seconds", type=_strict_float,
+                    default=300.0,
                     help="seconds between feed polls")
     ap.add_argument("--once", action="store_true",
                     help="process new closed bars since the last tick, "
                          "then exit (cron mode; state in data/paper_state/)")
-    args = ap.parse_args(argv)
+    args = ap.parse_args(_argv_guard(ap, argv))
 
-    if args.max_bars is not None and args.max_bars <= 0:
-        ap.error("--max-bars must be positive")
-    if not math.isfinite(args.poll_seconds) or args.poll_seconds <= 0:
+    if args.max_bars is not None and not 0 < args.max_bars <= 1_000_000:
+        ap.error("--max-bars must be in (0, 1000000]")
+    if args.balance is not None and not 0 < args.balance <= 1e9:
+        # NaN/negative/1e999 balance ran the paper book on
+        # fabricated money.
+        ap.error("--balance must be finite in (0, 1e9]")
+    if not math.isfinite(args.poll_seconds) \
+            or not 0.05 <= args.poll_seconds <= 86400:
         # NaN/negative poll = busy-loop hammering the feed (or a
         # sleep that never ends); refuse at the console.
-        ap.error("--poll-seconds must be a positive finite number")
+        ap.error("--poll-seconds must be finite in [0.05, 86400]")
     overrides = {}
     if args.balance is not None:
         overrides["paper_balance"] = args.balance

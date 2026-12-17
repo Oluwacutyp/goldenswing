@@ -69,6 +69,15 @@ def _journal_refusal(journal: Path, force: bool) -> str | None:
     """
     if journal.is_dir():
         return f"--journal {journal} is a directory"
+    absolute = journal if journal.is_absolute() \
+        else Path.cwd() / journal
+    if journal.is_symlink() or any(p.is_symlink()
+                                   for p in absolute.parents):
+        # Even --force must not unlink through a link into a
+        # directory the operator never named (scripts7c).
+        return f"--journal {journal} is/under a symlink"
+    if journal.exists() and not journal.is_file():
+        return f"--journal {journal} is not a regular file"
     if force:
         return None
     data_dir = (REPO_ROOT / "data").resolve()
@@ -82,14 +91,45 @@ def _journal_refusal(journal: Path, force: bool) -> str | None:
     return None
 
 
+
+def _duplicate_flag(argv, flags):
+    """Duplicate flags refuse: argparse last-wins silently
+    replaced the first stated value (scripts7c).  argv=None
+    means the real CLI argv, exactly as parse_args sees it."""
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(t in ("-h", "--help") for t in toks
+           if type(t) is str):
+        return None
+    seen = set()
+    for tok in toks:
+        if type(tok) is not str:
+            return "non-text"
+        if tok == "--":
+            break
+        name = tok.split("=", 1)[0]
+        if name in flags:
+            if name in seen:
+                return name
+            seen.add(name)
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Phase-9 confluence book")
+    if _duplicate_flag(argv, ('--journal', '--force')):
+        print('duplicate flag — refusing',
+              file=sys.stderr)
+        return 2
+    ap = argparse.ArgumentParser(description="Phase-9 confluence book", allow_abbrev=False)
     ap.add_argument("--journal", type=str,
                     default=str(REPO_ROOT / "data" / "confluence_journal.jsonl"))
     ap.add_argument("--force", action="store_true",
                     help="replace an existing non-empty journal / a "
                          "journal outside the repo data dir")
     args = ap.parse_args(argv)
+    if not args.journal.strip():
+        print('--journal must not be blank',
+              file=sys.stderr)
+        return 2
     journal_path = Path(args.journal)
     refusal = _journal_refusal(journal_path, args.force)
     if refusal is not None:
@@ -123,6 +163,10 @@ def main(argv: list[str] | None = None) -> int:
             print(line, file=sys.stderr)
         return 1
 
+    refusal = _journal_refusal(journal_path, args.force)
+    if refusal is not None:
+        print(refusal, file=sys.stderr)
+        return 2
     journal_path.unlink(missing_ok=True)
     journal = TradeJournal(journal_path)
     # Backtest risk state lives in /tmp — production state is untouched.

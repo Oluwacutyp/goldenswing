@@ -45,9 +45,9 @@ def cell(m15, triggers):
     return s
 
 
-def main():
+def main(argv=None):
     # argv used to be ignored: --help/junk started a full replay.
-    argparse.ArgumentParser(description=__doc__).parse_args()
+    argparse.ArgumentParser(description=__doc__, allow_abbrev=False).parse_args(argv)
     m15, m5, h1, h4, d1 = (load(t) for t in
                            ("M15", "M5", "H1", "H4", "D1"))
     ctx = build_context(m15, m5, h1, h4)
@@ -96,7 +96,11 @@ def main():
                               entry_mode="displacement")
     out["mm2"]["displacement_no_confirm_struct"] = cell(m15, ts)
     print(json.dumps(out, indent=1, default=str, allow_nan=False))
+    if not trig:
+        print("INCONCLUSIVE: zero triggers")
+        return 3
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

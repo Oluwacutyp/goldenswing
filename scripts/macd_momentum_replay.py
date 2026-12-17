@@ -40,12 +40,92 @@ EXPORT = Path("~/workspace/gs-mt5-export-20261211").expanduser()
 OUT = None
 
 
+def _argv_guard(parser, argv):
+    """Duplicate flags (argparse last-wins) and --help-plus-junk
+    (help swallows the rest) silently changed the run; refuse.
+    Abbreviation is off at the parser (allow_abbrev=False)."""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    seen = set()
+    for tok in tokens:
+        if tok == "--":
+            break
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen:
+                parser.error(f"duplicate flag --{name}")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error(f"unknown flag {tok}")
+            if "h" in seen:
+                parser.error("duplicate flag -h")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
+def _out_refusal(path):
+    """Symlink/ancestor/non-regular/hardlink report destinations
+    refuse: write_text truncates through every one of them."""
+    path = Path(path)
+    if not str(path).strip():
+        return "refusing blank report path"
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    if any(a.is_symlink() for a in absolute.parents):
+        return f"refusing symlinked ancestor for report path {path}"
+    if path.is_symlink():
+        return f"refusing symlinked report path {path}"
+    if path.exists():
+        if not path.is_file():
+            return f"refusing non-regular report path {path}"
+        try:
+            if path.stat().st_nlink > 1:
+                return f"refusing hardlinked report path {path}"
+        except OSError:
+            return f"refusing unstatable report path {path}"
+    return None
+
+
+
+_TFS = ("M1", "M5", "M15", "H1", "H4", "D1")
+
+
 def load(tf: str) -> pd.DataFrame:
-    df = pd.read_csv(EXPORT / f"mt5-{tf}-20251201-20261211.csv",
-                     parse_dates=["time"])
-    df = df.set_index("time").sort_index()
-    # 11 duplicated M1 timestamps in the export; keep the last.
-    return df[~df.index.duplicated(keep="last")]
+    if type(tf) is not str or tf not in _TFS:
+        raise ValueError(f"unknown timeframe {tf!r}")
+    path = EXPORT / f"mt5-{tf}-20251201-20261211.csv"
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError(f"{path}: symlinked/non-regular input")
+    df = pd.read_csv(path, parse_dates=["time"])
+    times = pd.DatetimeIndex(df["time"])
+    if not len(df) or not times.is_monotonic_increasing:
+        # Sorting a shuffled export is lookahead with extra steps.
+        raise ValueError(f"{path}: time not increasing")
+    if times.has_duplicates:
+        # Exact duplicate rows are export repeats; divergent
+        # rows at one instant are ambiguous — keep neither story.
+        dup = df[times.duplicated(keep=False)]
+        if dup.drop_duplicates().shape[0] != \
+                dup["time"].nunique():
+            raise ValueError(
+                f"{path}: divergent duplicate timestamps")
+        df = df[~times.duplicated(keep="last")]
+        times = pd.DatetimeIndex(df["time"])
+    for col in ("open", "high", "low", "close"):
+        vals = df[col].to_numpy(float)
+        if not np.isfinite(vals).all() or (vals <= 0).any():
+            raise ValueError(f"{path}: corrupt {col} values")
+    if (df["high"] < df["low"]).any() \
+            or (df["close"] > df["high"]).any() \
+            or (df["close"] < df["low"]).any() \
+            or (df["open"] > df["high"]).any() \
+            or (df["open"] < df["low"]).any():
+        raise ValueError(f"{path}: impossible OHLC")
+    return df.set_index("time")
 
 
 
@@ -64,12 +144,16 @@ def _finite_rs(rs):
         if r is None:
             censored += 1
             continue
-        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+        # Exact plain numbers: a lying float subclass minted
+        # via __float__ (stored -100, claimed +5), Decimal/str
+        # coerced, huge ints crashed float() with OverflowError.
+        if type(r).__name__ not in ("int", "float", "int64",
+                                    "int32", "float64", "float32"):
             nonfinite += 1
             continue
         try:
             v = float(r)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             nonfinite += 1
             continue
         if not _isfinite(v) or abs(v) > 1e6:
@@ -83,13 +167,14 @@ def _finite_rs(rs):
 
 def _fin(x):
     """Finite float or None; bool/str never coerced."""
-    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+    if type(x).__name__ not in ("int", "float", "int64", "int32",
+                                "float64", "float32"):
         return None
     try:
         v = float(x)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return v if _isfinite(v) else None
+    return v if _isfinite(v) and abs(v) <= 1e12 else None
 
 
 def _dir_ok(d):
@@ -101,8 +186,15 @@ def _idx_ok(i, n):
             and 0 <= int(i) < n)
 
 def cells(trades: list[dict]) -> dict:
+    _seen, _uniq = set(), []
+    for _t in trades or []:
+        if id(_t) in _seen:
+            continue  # same trade object counted thrice before
+        _seen.add(id(_t))
+        _uniq.append(_t)
+    trades = _uniq
     _clean, _nf, _cen = _finite_rs(
-        [t.get("r_net") for t in trades or []])
+        [t.get("r_net") for t in trades])
     n = len(_clean)
     if not n:
         return {"n": 0, "nonfinite": _nf, "censored": _cen}
@@ -112,15 +204,22 @@ def cells(trades: list[dict]) -> dict:
     curve = np.cumsum(r)
     dd = float(np.max(np.maximum.accumulate(curve) - curve)) \
         if n else 0.0
+
+    def _stat(v, digits):
+        return round(float(v), digits) if _isfinite(float(v)) \
+            else None
+
+    _pf = (float(wins.sum() / abs(losses.sum()))
+           if len(losses) and losses.sum() else None)
     return {
-        "n": n, "nonfinite": _nf, "censored": _cen, "win_rate": round(len(wins) / n, 3),
-        "total_r": round(float(r.sum()), 2),
-        "expectancy": round(float(r.mean()), 3),
-        "pf": round(float(wins.sum() / abs(losses.sum())), 2)
-        if len(losses) and losses.sum() else None,
-        "max_dd_r": round(dd, 2),
-        "avg_win": round(float(wins.mean()), 3) if len(wins) else None,
-        "avg_loss": round(float(losses.mean()), 3)
+        "n": n, "nonfinite": _nf, "censored": _cen,
+        "win_rate": round(len(wins) / n, 3),
+        "total_r": _stat(r.sum(), 2),
+        "expectancy": _stat(r.mean(), 3),
+        "pf": _stat(_pf, 2) if _pf is not None else None,
+        "max_dd_r": _stat(dd, 2),
+        "avg_win": _stat(wins.mean(), 3) if len(wins) else None,
+        "avg_loss": _stat(losses.mean(), 3)
         if len(losses) else None,
     }
 
@@ -155,18 +254,34 @@ def main(argv=None) -> int:
     global EXPORT, OUT
     import argparse
     ap = argparse.ArgumentParser(
-        description="MACD momentum replay [export_dir] [out_json]")
+        description="MACD momentum replay [export_dir] [out_json]",
+        allow_abbrev=False)
     ap.add_argument("export_dir", nargs="?", type=Path,
-                    default=EXPORT)
+                    default=Path(
+                        "~/workspace/gs-mt5-export-20261211"
+                    ).expanduser())
     ap.add_argument("out_json", nargs="?", type=Path, default=None)
-    args = ap.parse_args(argv)
-    if args.out_json is not None and (
-            args.out_json.is_symlink()
-            or (args.out_json.exists()
-                and not args.out_json.is_file())):
-        print(f"out {args.out_json} is a symlink/non-regular "
-              "file — refusing", file=sys.stderr)
+    args = ap.parse_args(_argv_guard(ap, argv))
+    if not str(args.export_dir).strip():
+        print("export_dir must not be blank", file=sys.stderr)
         return 2
+    if args.out_json is not None:
+        _refusal = _out_refusal(args.out_json)
+        if _refusal is not None:
+            print(_refusal, file=sys.stderr)
+            return 2
+        # --out aliasing an export CSV destroys the evidence.
+        for _tf in _TFS:
+            _src = args.export_dir / \
+                f"mt5-{_tf}-20251201-20261211.csv"
+            try:
+                if args.out_json.exists() and _src.exists() \
+                        and args.out_json.samefile(_src):
+                    print("out aliases an export input — refusing",
+                          file=sys.stderr)
+                    return 2
+            except OSError:
+                pass
     EXPORT, OUT = args.export_dir, args.out_json
     frames = {tf: load(tf) for tf in ("M1", "M5", "M15", "H1")}
     if any(not len(df) for df in frames.values()):
@@ -187,7 +302,13 @@ def main(argv=None) -> int:
         res = run_config(frames[tf], h1, m15,
                          entry_minutes=minutes, **kw)
         trades = res["trades"]
-        floor_pass = [t for t in trades if t["atr"] > 0
+        floor_pass = [t for t in trades
+                      if _fin(t.get("atr")) is not None
+                      and t["atr"] > 0
+                      and _fin(t.get("stop_dist")) is not None
+                      and _fin(t.get("entry")) is not None
+                      and t.get("targets")
+                      and _fin(t["targets"][0]) is not None
                       and t["stop_dist"] / t["atr"] >= 0.5
                       and abs(t["targets"][0] - t["entry"])
                       / t["atr"] >= 1.0]
@@ -253,7 +374,12 @@ def main(argv=None) -> int:
             "75-85" if t["score"] >= 75 else "<75"),
     }
     # Geometry-floor admission on the primary (inv>=0.5x, TP1>=1x).
-    floor_pass = [t for t in trades if t["atr"] > 0
+    floor_pass = [t for t in trades
+                  if _fin(t.get("atr")) is not None and t["atr"] > 0
+                  and _fin(t.get("stop_dist")) is not None
+                  and _fin(t.get("entry")) is not None
+                  and t.get("targets")
+                  and _fin(t["targets"][0]) is not None
                   and t["stop_dist"] / t["atr"] >= 0.5
                   and abs(t["targets"][0] - t["entry"]) / t["atr"]
                   >= 1.0]
@@ -283,9 +409,15 @@ def main(argv=None) -> int:
     print(json.dumps(report["primary_splits"], indent=1, allow_nan=False))
     print("floor:", report["primary_floor"])
     print("character:", report["primary_character"])
+    if not trades:
+        print("INCONCLUSIVE: zero primary trades — report not "
+              "overwritten", file=sys.stderr)
+        return 3
     if OUT:
-        if OUT.is_symlink() or (OUT.exists() and not OUT.is_file()):
-            raise SystemExit(f"refusing symlinked report path: {OUT}")
+        _refusal = _out_refusal(OUT)
+        if _refusal is not None:
+            print(_refusal, file=sys.stderr)
+            return 2
         OUT.write_text(json.dumps(report, indent=1, default=str, allow_nan=False))
         print("wrote", OUT)
     return 0

@@ -111,7 +111,7 @@ def _row(label: str, s: dict) -> str:
 def main(argv: list[str] | None = None) -> int:
     # argv used to be ignored entirely: --help started the full
     # backtest.  argparse owns it now (unknown -> rc2).
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.parse_args(argv)
     try:
         h1 = load(H1)

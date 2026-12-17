@@ -4,6 +4,7 @@
 Usage: python3 scripts/forecast.py [--refresh-data] [--out PATH]
 """
 import argparse
+import re
 import sys
 from pathlib import Path
 
@@ -12,31 +13,35 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from goldenswing.forecast.run import build_report, run  # noqa: E402
 
 
-def _duplicate_flag(argv, flags) -> bool:
-    """Duplicate value flags: argparse last-wins silently
-    overwrote the first stated destination (intel6c)."""
-    if not argv or any(t in ("-h", "--help") for t in argv):
-        return False
-    seen = set()
-    for tok in argv:
-        if tok == "--":
-            break
-        name = tok.split("=", 1)[0]
-        if name in flags:
-            if name in seen:
-                return True
-            seen.add(name)
-    return False
+class _OnceAction(argparse.Action):
+    """Duplicate flag refusal (scripts7a): argparse last-wins
+    silently replaced the first stated destination/window, and
+    a duplicated store_true hid a doubled dispatch."""
 
+    def __call__(self, parser, namespace, values,
+                 option_string=None):
+        seen = getattr(namespace, "_once_seen", None)
+        if seen is None:
+            seen = namespace._once_seen = set()
+        if self.dest in seen:
+            parser.error(f"{option_string} given more than once")
+        seen.add(self.dest)
+        setattr(namespace, self.dest, values)
+
+
+def _ascii_int(value):
+    """ASCII integer only: int() accepts 1_0, +3, 010 and
+    unicode digits — a respelled window is not the typed one."""
+    if (type(value) is not str or not value or len(value) > 100
+            or not re.fullmatch(r"-?(0|[1-9][0-9]*)", value)):
+        raise argparse.ArgumentTypeError(
+            f"must be an ASCII integer, got {value!r}")
+    return int(value)
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="GoldenSwing forecaster", allow_abbrev=False)
-    if _duplicate_flag(argv, ('--out', '--refresh-data')):
-        print('duplicate flag — refusing',
-              file=sys.stderr)
-        return 2
-    ap.add_argument("--refresh-data", action="store_true")
-    ap.add_argument("--out", type=Path, default=None,
+    ap.add_argument("--refresh-data", action=_OnceAction, nargs=0, const=True)
+    ap.add_argument("--out", action=_OnceAction, type=Path, default=None,
                     help="report path (default: repo FORECAST.md)")
     args = ap.parse_args(argv)
     out = args.out if args.out is not None else (

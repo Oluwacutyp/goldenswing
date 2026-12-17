@@ -12,6 +12,7 @@ missing.  Prints the rehearsal report.
 """
 from __future__ import annotations
 
+import argparse
 import sys
 import tempfile
 from pathlib import Path
@@ -24,11 +25,43 @@ from goldenswing.backtest.data import load_gold_h1
 from goldenswing.execution.runner import LiveRunner, RunnerConfig
 from goldenswing.feed import ReplayFeed
 
+
+def _argv_guard(parser, argv):
+    """Duplicate flags (argparse last-wins) and --help-plus-junk
+    (help swallows the rest) silently changed the run; refuse.
+    Abbreviation is off at the parser (allow_abbrev=False)."""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    seen = set()
+    for tok in tokens:
+        if tok == "--":
+            break
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen:
+                parser.error(f"duplicate flag --{name}")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error(f"unknown flag {tok}")
+            if "h" in seen:
+                parser.error("duplicate flag -h")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
+
 WARM_BARS = 600
 REPLAY_BARS = 500
 
 
-def main() -> int:
+def main(argv=None) -> int:
+    _ap = argparse.ArgumentParser(allow_abbrev=False)
+    _ap.parse_args(_argv_guard(_ap, argv))
     tmp = Path(tempfile.mkdtemp(prefix="paper_rehearsal_"))
     outbox = tmp / "outbox"
     journal = tmp / "journal.jsonl"
@@ -93,7 +126,9 @@ def main() -> int:
         failures.append(f"only {summary['bars']}/{REPLAY_BARS} bars processed")
     if summary["signals"] == 0:
         failures.append("no signals fired — loop is deaf")
-    if summary["alerts"] == 0:
+    if type(summary) is not dict \
+            or type(summary.get("alerts")) is not int \
+            or summary["alerts"] == 0:
         failures.append("no alerts emitted")
     if not outbox_files:
         failures.append("no alert renders in the outbox")
@@ -106,7 +141,9 @@ def main() -> int:
            for r in opens):
         failures.append("a fill was journaled for an unexpected playbook "
                         f"{sorted({r.get('playbook') for r in opens})}")
-    if perf["trades"] == 0:
+    if type(perf) is not dict \
+            or type(perf.get("trades")) is not int \
+            or perf["trades"] == 0:
         failures.append("performance book is empty — OOS growth unproven")
 
     print()
@@ -121,4 +158,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

@@ -45,6 +45,7 @@ def _same_path(a: str, b: str) -> bool:
 def _duplicate_flag(argv, flags) -> bool:
     """Duplicate value flags: argparse last-wins silently
     overwrote the first stated destination (intel6c)."""
+    argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or any(t in ("-h", "--help") for t in argv):
         return False
     seen = set()

@@ -52,6 +52,7 @@ already run; a duplicate that earns less is not wired).
 """
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -79,6 +80,57 @@ HIER5 = {"macd_hier_m1", "cisd_ha_hier", "cloud_hier_m1",
 THIN = ("retracement_trap", "v_reversal", "two_touch", "ob_retest")
 
 
+
+def _argv_guard(parser, argv):
+    """Duplicate flags (argparse last-wins) and --help-plus-junk
+    (help swallows the rest) silently changed the run; refuse.
+    Abbreviation is off at the parser (allow_abbrev=False)."""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    seen = set()
+    for tok in tokens:
+        if tok == "--":
+            break
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen:
+                parser.error(f"duplicate flag --{name}")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error(f"unknown flag {tok}")
+            if "h" in seen:
+                parser.error("duplicate flag -h")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
+def _out_refusal(path):
+    """Symlink/ancestor/non-regular/hardlink report destinations
+    refuse: write_text truncates through every one of them."""
+    path = Path(path)
+    if not str(path).strip():
+        return "refusing blank report path"
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    if any(a.is_symlink() for a in absolute.parents):
+        return f"refusing symlinked ancestor for report path {path}"
+    if path.is_symlink():
+        return f"refusing symlinked report path {path}"
+    if path.exists():
+        if not path.is_file():
+            return f"refusing non-regular report path {path}"
+        try:
+            if path.stat().st_nlink > 1:
+                return f"refusing hardlinked report path {path}"
+        except OSError:
+            return f"refusing unstatable report path {path}"
+    return None
+
+
 def collect_registry(fr):
     """shape -> [(close_time, dir, stop, price)] section A."""
     raw = {tf: obd.load(tf) for tf in
@@ -90,6 +142,8 @@ def collect_registry(fr):
             if tf in ("H1", "H4", "D1") else []
     out = {}
     for spec in PLAYBOOK_REGISTRY:
+        if type(spec.name) is not str or spec.name in out:
+            continue  # duplicate registry name overwrote a shape
         if spec.name in HIER5 or spec.name in THIN[:2] \
                 or spec.name == "fvg_limit" \
                 or getattr(spec, "trigger_tf", None):
@@ -109,12 +163,23 @@ def collect_registry(fr):
         try:
             cands = pb.candidates(ctx)
         except Exception as exc:  # noqa: BLE001
+            # Exception text can carry credentials; name only.
             print("collect ERR", spec.name, type(exc).__name__,
-                  str(exc)[:120], flush=True)
+                  flush=True)
             out[spec.name] = rows
             continue
+        _seen_cands = set()
         for cand in cands:
+            if id(cand) in _seen_cands:
+                continue
+            _seen_cands.add(id(cand))
             sig = cand.outcome.signal
+            if type(cand.base_score).__name__ not in (
+                    "int", "float", "int64", "int32", "float64",
+                    "float32") or type(pb.live_threshold).__name__ \
+                    not in ("int", "float", "int64", "int32",
+                            "float64", "float32"):
+                continue
             if cand.base_score < pb.live_threshold:
                 continue
             if spec.route == "h1_roster":
@@ -125,8 +190,15 @@ def collect_registry(fr):
                 if not ok:
                     continue
             entry = sig.entry_ref or (
-                sum(sig.entry_zone) / 2 if sig.entry_zone else 0)
-            stop = float(sig.broker_stop or sig.invalidation)
+                sum(sig.entry_zone) / 2 if sig.entry_zone
+                and len(sig.entry_zone) == 2 else 0)
+            _stop = sig.broker_stop or sig.invalidation
+            if type(_stop).__name__ not in (
+                    "int", "float", "int64", "int32", "float64",
+                    "float32") or not np.isfinite(float(_stop)) \
+                    or abs(float(_stop)) > 1e12:
+                continue
+            stop = float(_stop)
             geo = assess_geometry(
                 entry=entry, invalidation=sig.invalidation,
                 targets=sig.targets, direction=sig.direction,
@@ -136,11 +208,15 @@ def collect_registry(fr):
             if geo.refused or getattr(fric, "refused", False):
                 continue
             i = cand.entry_index
-            if i < 0 or i >= len(f.c):
+            if type(i).__name__ not in ("int", "int64", "int32") \
+                    or i < 0 or i >= len(f.c) \
+                    or type(sig.direction).__name__ not in (
+                        "int", "int64", "int32") \
+                    or int(sig.direction) not in (1, -1):
                 continue
             rows.append((f.end[i], int(sig.direction), stop,
                          float(f.c[i])))
-        rows.sort(key=lambda r: r[0])
+        rows = sorted(set(rows), key=lambda r: r[0])
         out[spec.name] = rows
         print("setups", spec.name, tf, len(rows), flush=True)
     return out
@@ -153,25 +229,34 @@ def _earners(shape_out, variants):
     import math as _math
 
     def _fin(x):
-        if isinstance(x, (bool, str)) or x is None:
+        if type(x).__name__ not in ("int", "float", "int64",
+                                    "int32", "float64", "float32"):
             return None
         try:
             v = float(x)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
-        return v if _math.isfinite(v) else None
+        return v if _math.isfinite(v) and abs(v) <= 1e6 else None
 
     def _n(x):
-        return (int(x) if type(x).__name__ in
-                ("int", "int64", "int32") else None)
+        if type(x).__name__ not in ("int", "int64", "int32"):
+            return None
+        v = int(x)
+        return v if 0 <= v <= 10_000_000 else None
 
+    if type(shape_out) is not dict:
+        return []
     solo = shape_out.get("solo") or {}
+    if type(solo) is not dict:
+        return []
     solo_exp, solo_n = _fin(solo.get("exp")), _n(solo.get("n"))
     if solo_exp is None or solo_n is None or solo_n < 30:
         return []
     out = []
     for v in variants[1:]:
         s = shape_out.get(v) or {}
+        if type(s) is not dict:
+            continue
         exp, h1, h2, n = (_fin(s.get("exp")), _fin(s.get("h1")),
                           _fin(s.get("h2")), _n(s.get("n")))
         if (n is not None and n >= 30 and exp is not None
@@ -182,7 +267,14 @@ def _earners(shape_out, variants):
     return out
 
 
-def main():
+def main(argv=None):
+    _ap = argparse.ArgumentParser(allow_abbrev=False)
+    _ap.parse_args(_argv_guard(_ap, argv))
+    dest = Path("/home/hatch/workspace/gs-hierarchy2-verify")
+    _refusal = _out_refusal(dest / "hierarchy2.json")
+    if _refusal is not None:
+        print(_refusal, file=sys.stderr)
+        return 2
     fr = {tf: Frame(tf) for tf in
           ("M1", "M5", "M15", "H1", "H4", "D1")}
     setups = collect_registry(fr)
@@ -324,9 +416,10 @@ def main():
         print("INCONCLUSIVE: zero setups — report not "
               "overwritten")
         return 3
-    dest = Path("/home/hatch/workspace/gs-hierarchy2-verify")
-    if dest.is_symlink() or (dest / "hierarchy2.json").is_symlink() or ((dest / "hierarchy2.json").exists() and not (dest / "hierarchy2.json").is_file()):
-        raise SystemExit(f"refusing symlinked dest dir: {dest}")
+    _refusal = _out_refusal(dest / "hierarchy2.json")
+    if _refusal is not None:
+        print(_refusal, file=sys.stderr)
+        return 2
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "hierarchy2.json").write_text(json.dumps(out, indent=2, allow_nan=False))
     print("WROTE", dest / "hierarchy2.json")
@@ -334,11 +427,4 @@ def main():
 
 
 if __name__ == "__main__":
-    import sys as _sys
-    if _sys.argv[1:] in (["-h"], ["--help"]):
-        print("usage: hierarchy2_variants.py (no arguments)")
-        raise SystemExit(0)
-    if len(_sys.argv) > 1:
-        print("usage: hierarchy2_variants.py (no arguments)", file=_sys.stderr)
-        raise SystemExit(2)
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))
