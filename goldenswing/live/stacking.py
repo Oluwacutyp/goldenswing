@@ -17,11 +17,48 @@ new identity for the same trigger.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from hashlib import sha256
 import math
 import unicodedata
+from dataclasses import dataclass
+from decimal import Decimal
+from fractions import Fraction
+from hashlib import sha256
 from typing import Any
+
+_NUMPY_NUM = ("float16", "float32", "float64", "int8",
+              "int16", "int32", "int64", "uint8", "uint16",
+              "uint32", "uint64")
+
+
+def _stored_num(value) -> float | None:
+    """Stored numeric value as a plain float, or None.
+
+    Order6c/7c: subclasses read at their STORED value (a float
+    subclass storing $1 whose __float__ claims $1e12 minted
+    that budget through float(value)); honest Decimal/Fraction/
+    numpy dress reads as itself instead of refusing — the pool
+    budget IS a Decimal, and a gate that refuses its own
+    ledger's number type fails closed on real evidence.
+    Bool/str/arbitrary __float__ objects are absent."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        if isinstance(value, float):
+            out = float.__float__(value)
+        elif isinstance(value, int):
+            out = float(int.__int__(value))
+        elif isinstance(value, Decimal):
+            out = float(Decimal.__str__(value))
+        elif isinstance(value, Fraction):
+            out = Fraction.__float__(value)
+        elif type(value).__module__ == "numpy" \
+                and type(value).__name__ in _NUMPY_NUM:
+            out = float(value.item())
+        else:
+            return None
+    except (OverflowError, ValueError, ZeroDivisionError):
+        return None
+    return out if math.isfinite(out) else None
 
 
 def _strict_int(value) -> int | None:
@@ -29,26 +66,35 @@ def _strict_int(value) -> int | None:
     shapes, never coerced (True was one layer, 1.5 layers passed
     the ceiling, NaN crashed the decision).
 
-    Order6c: exact type only — an int subclass whose __index__
-    claims 1 while storing 3 read as one active layer at a
-    3-layer ceiling (operator.index dispatched to the lie)."""
-    return value if type(value) is int else None
+    Order6c: an int subclass whose __index__ claims 1 while
+    storing 3 read as one active layer at a 3-layer ceiling —
+    stored value governs.  Order7c: Decimal/Fraction/numpy
+    integral dress reads stored too; a float count (even 1.0)
+    stays refused."""
+    if isinstance(value, (bool, float)):
+        return None
+    if isinstance(value, int):
+        return int.__int__(value)
+    out = _stored_num(value)
+    if out is None or out != int(out) or abs(out) > 2 ** 53:
+        return None
+    return int(out)
 
 
 def _strict_num(value) -> float | None:
     """Finite float or None: bool/str/NaN/inf are absent, never
     coerced (parent_r=True read as +1R, a string budget parsed)."""
-    # Order6c: exact types, stored value — a float subclass
-    # storing $1 whose __float__ claims $1e12 minted that
-    # budget through float(value).
-    if type(value) not in (int, float):
-        return None
-    try:
-        out = float.__float__(value) if type(value) is float \
-            else float(value)
-    except (OverflowError, ValueError):
-        return None
-    return out if math.isfinite(out) else None
+    return _stored_num(value)
+
+
+def _strict_flag(value) -> bool | None:
+    """Real bool or numpy bool_ dress, else None."""
+    if isinstance(value, bool):
+        return value
+    if type(value).__module__ == "numpy" \
+            and type(value).__name__ == "bool_":
+        return bool(value.item())
+    return None
 
 
 _ID_CONFUSABLES = {
@@ -207,12 +253,16 @@ def evaluate_layer_add(*, parent_setup_id: str, mode: str,
     if active is None or ceiling_arg is None:
         return no("stack.input_invalid",
                   "layer counts are not integers")
-    flags = (parent_open, parent_thesis_valid, trigger_fresh,
-             trigger_independent, trigger_already_used,
-             broker_stop_verified)
-    if any(not isinstance(flag, bool) for flag in flags):
+    flags = tuple(_strict_flag(flag) for flag in (
+        parent_open, parent_thesis_valid, trigger_fresh,
+        trigger_independent, trigger_already_used,
+        broker_stop_verified))
+    if any(flag is None for flag in flags):
         return no("stack.input_invalid",
                   "stacking flags are not booleans")
+    (parent_open, parent_thesis_valid, trigger_fresh,
+     trigger_independent, trigger_already_used,
+     broker_stop_verified) = flags
     if not parent_open:
         return no("stack.parent_not_open", "additional layers require an open parent position")
     if not parent_thesis_valid:
@@ -268,7 +318,7 @@ def evaluate_layer_add(*, parent_setup_id: str, mode: str,
         return no("stack.risk_invalid", "risk budget must be positive and layer risks valid")
     combined = existing + proposed
     if not math.isfinite(combined) \
-            or combined > budget + 1e-6:
+            or combined > budget + max(1e-9, budget * 1e-12):
         return no("stack.parent_budget_exceeded",
                   f"combined worst-case risk {combined:.2f} exceeds shared budget {budget:.2f}")
 

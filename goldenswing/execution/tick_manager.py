@@ -1692,7 +1692,7 @@ class TickManager:
         if trail is None or (d == 1 and new_sl > trail) \
                 or (d == -1 and new_sl < trail):
             pos.trail_level = new_sl
-        if isinstance(st.layers, list) and st.layers:
+        if type(st.layers) is list and st.layers:
             # Only the BASE layer's stop is the broker SL; added
             # layers keep their own engine-side stops (order4c:
             # overwriting every layer destroyed their stops).
@@ -1889,15 +1889,24 @@ class TickManager:
         caller mutating a returned layer rewrote live stops) —
         mutate via add_layer / apply only."""
         st = self._state(ticket)
-        if st is None or not isinstance(st.layers, list):
+        # Order7c: exact list only — a list subclass dying
+        # mid-iteration crashed the layer decision unnamed;
+        # a corrupt container reads as no book, and the
+        # volume-sum checks downstream name the disagreement.
+        if st is None or type(st.layers) is not list:
             return []
         out = []
-        for layer in st.layers:
+        for layer in list(st.layers):
             if isinstance(layer, Layer):
-                out.append(Layer(entry=layer.entry,
-                                 volume=layer.volume, sl=layer.sl,
-                                 alert_id=layer.alert_id,
-                                 playbook=layer.playbook))
+                try:
+                    out.append(Layer(
+                        entry=layer.entry, volume=layer.volume,
+                        sl=layer.sl, alert_id=layer.alert_id,
+                        playbook=layer.playbook))
+                except Exception:  # noqa: BLE001,S112 - dying leg
+                    # Order7c: a leg whose fields raise reads
+                    # absent; the sum checks name the gap.
+                    continue
             # Order5c: a non-Layer entry is a corrupt book, not a
             # leg — returning it shared let callers mutate/trim
             # volume nobody booked.  It reads absent; the volume
@@ -1910,17 +1919,23 @@ class TickManager:
         (order5c): non-Layer legs, junk entry/stop/volume, or a
         zero-volume added leg.  The base leg may sit at zero
         after banking; added legs may not."""
-        if not isinstance(st.layers, list) or not st.layers:
+        if not type(st.layers) is list or not st.layers:
             return None
         total = 0.0
-        for i, layer in enumerate(st.layers):
-            if not isinstance(layer, Layer) \
-                    or _price(layer.entry) is None \
-                    or _price(layer.sl) is None \
-                    or not isinstance(layer.alert_id, str) \
-                    or not isinstance(layer.playbook, str):
+        for i, layer in enumerate(list(st.layers)):
+            try:
+                fields = (layer.entry, layer.sl, layer.alert_id,
+                          layer.playbook, layer.volume) \
+                    if isinstance(layer, Layer) else None
+            except Exception:  # noqa: BLE001 - dying leg
                 return None
-            vol = _fin(layer.volume)
+            if fields is None \
+                    or _price(fields[0]) is None \
+                    or _price(fields[1]) is None \
+                    or not isinstance(fields[2], str) \
+                    or not isinstance(fields[3], str):
+                return None
+            vol = _fin(fields[4])
             if vol is None or vol < 0 or vol > _VOLUME_MAX \
                     or (i > 0 and vol <= 0):
                 return None
@@ -1934,7 +1949,7 @@ class TickManager:
         volume the position no longer held).  LIFO: the newest
         leg banks first, the base leg (identity/entry/risk
         anchor) shrinks last.  Sum of layers tracks pos.volume."""
-        if not isinstance(st.layers, list):
+        if not type(st.layers) is list:
             return
         # Order5c: junk cut volume never wipes the book — NaN
         # made min(vol, NaN) return vol for every leg, True cut
@@ -2035,7 +2050,7 @@ class TickManager:
         (``apply`` commits it).  None when there is no added layer."""
         st = self._state(ticket)
         if st is None or _is_true(st.pos.closed) \
-                or not isinstance(st.layers, list) \
+                or not type(st.layers) is list \
                 or len(st.layers) <= 1:
             return None
         top = st.layers[-1]
@@ -2259,7 +2274,7 @@ class TickManager:
         # A corrupt layer (str/NaN sl or volume) is skipped, never
         # a crash or a fabricated close volume.
         layers = list(list.__iter__(st.layers))[:64] \
-            if isinstance(st.layers, list) else []
+            if type(st.layers) is list else []
         _layer_left = volume
         for layer in layers[1:]:
             layer_sl = _price(getattr(layer, "sl", None))
@@ -2854,7 +2869,7 @@ class TickManager:
                     or act_vol >= current \
                     or (_raw_level is not None
                         and act_level is None) \
-                    or not isinstance(st.layers, list):
+                    or not type(st.layers) is list:
                 return
             matched_index = None
             matched_vol = None
@@ -2879,7 +2894,7 @@ class TickManager:
         elif kind == "trim":
             # Manual trim: drop the top (most recent) added layer
             # and book ITS volume, never the action's claim.
-            if not isinstance(st.layers, list) or len(st.layers) <= 1:
+            if not type(st.layers) is list or len(st.layers) <= 1:
                 return
             top_vol = _volume(getattr(st.layers[-1], "volume", None)) \
                 if isinstance(st.layers[-1], Layer) else None

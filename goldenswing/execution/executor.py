@@ -144,10 +144,13 @@ def _integral(value) -> int | None:
             return int(np.integer.__int__(value))
     except Exception:  # noqa: BLE001,S110 - no numpy claim
         pass
-    v = _num(value)
-    if v is None or v != int(v):
-        return None
-    return int(v)
+    # Order7a: Decimal/Fraction/numpy-float dress is a coercion,
+    # not an identity — Decimal(7001)/Fraction(7001)/
+    # np.float32(7001) minted ticket/magic/direction identities
+    # the float leg already refused (the mt5 _identity_int
+    # precedent).  Prices in that dress stay honest (_num);
+    # identities do not.
+    return None
 
 
 # Sane volume envelope for the shared guard (size4c): the broker
@@ -335,9 +338,31 @@ def _validate_order_request(request) -> OrderResult | None:
             False, message="targets is not a short list "
                            "of finite positive prices",
             reason_code="order.invalid_stops")
+    # Target ladder order (order7a): management reads
+    # targets[0] as the nearest pool — a duplicate, unsorted or
+    # epsilon-spaced rung booked exits against a ladder nobody
+    # planned.  Strictly direction-monotonic, spacing beyond
+    # the same relative epsilon floor as stop/TP geometry.
+    _tvals = [_num(x) for x in targets]
+    for _i in range(len(_tvals) - 1):
+        _a, _b = _tvals[_i], _tvals[_i + 1]
+        if (_b - _a) * direction <= max(_a, _b) * 1e-5:
+            return OrderResult(
+                False, message=f"targets {_tvals} not a strictly "
+                               f"ordered ladder for direction "
+                               f"{direction}",
+                reason_code="order.invalid_stops")
     for text_field in ("alert_id", "comment"):
         v = _stored_str(_raw[text_field])
-        if v is None or len(v) > 255:
+        # Identity text (order7a): control/format/surrogate
+        # characters in alert_id/comment injected fake TAKE
+        # lines into alerts/journals and collided in the
+        # broker-comment hash (surrogates encode-replace to
+        # one identity).  Printable text only.
+        import unicodedata as _ud
+        if v is None or len(v) > 255 or any(
+                _ud.category(c) in ("Cc", "Cf", "Cs", "Zl", "Zp")
+                for c in v):
             return OrderResult(
                 False, message=f"{text_field} is not a short string "
                                f"(len {len(v) if v else '-'})",
@@ -478,6 +503,23 @@ class OrderResult:
             v = _num(getattr(self, name))
             setattr(self, name, v if v is not None
                     and _PRICE_MIN <= v <= _PRICE_MAX else None)
+        # Contradictory result (order7a): ok=True riding a
+        # reject retcode (10006/10016/...) or a refusal
+        # reason_code booked a phantom tracked fill.  The two
+        # claims cannot both stand — outcome unknown, ticket
+        # kept for reconcile, never a clean TAKE.  DONE
+        # retcodes (10008 placed / 10009 / 10010 partial) and
+        # the legacy absent/0 retcode stay ok.
+        if self.ok and (self.reason_code is not None
+                        or self.retcode not in
+                        (None, 0, 10008, 10009, 10010)):
+            self.ok = False
+            self.message = (
+                f"contradictory result: ok with retcode "
+                f"{self.retcode} / reason {self.reason_code} "
+                f"— outcome unknown, reconcile "
+                f"({self.message})")[:10_000]
+            self.reason_code = "order.unknown_broker"
 
 
 def snapshot_order_request(request):

@@ -749,22 +749,100 @@ class _PoolLayer:
         return lots * (dist / tick_size) * tick_value
 
 
-def _layer_key(layer_id) -> str:
-    """Stored text of a str layer id (size6a): a str subclass
-    whose __str__ claims another id booked under a key the honest
-    id could never move/remove.  Non-str ids keep str() coercion
-    (alert ids arrive as ints from some callers).
+_KEY_CONFUSABLES = {
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u03bf": "o", "\u03b1": "a", "\u043d": "h",
+    "\u043a": "k", "\u043c": "m", "\u0442": "t",
+    "\u0432": "b", "\u0454": "e", "\u0455": "s",
+}
 
-    Order6c: whitespace / zero-width respellings are the SAME
-    identity — " base " and "base" booked two legs for one fill,
-    and a heal that stored " base " could never be synced or
-    trim-released by the honest "base" key.  Case is preserved:
-    alert ids are case-sensitive system ids."""
-    text = str.__str__(layer_id) if isinstance(layer_id, str) \
-        else str(layer_id)
-    return "".join(
-        c for c in text.strip()
-        if c not in "\u200b\u200c\u200d\ufeff").strip()
+
+def _layer_key(layer_id) -> str:
+    """Canonical pool identity (size6a, order6c/7c).
+
+    Stored text only — a str subclass whose __str__ claims
+    another id booked under a key the honest id could never
+    move/remove.  Non-str ids keep str() coercion (alert ids
+    arrive as ints from some callers).
+
+    Order7c: the pool folds EVERY respelling the tick book /
+    trigger ledger fold (layer_identity) — case, homoglyph,
+    fullwidth, separator, word-joiner/soft-hyphen and integral
+    ".0" spellings booked a SECOND pool leg for one fill while
+    the tick book deduped it, and the honest key could never
+    release the respelled leg."""
+    if isinstance(layer_id, str):
+        text = str.__str__(layer_id)
+    elif isinstance(layer_id, bool) or layer_id is None:
+        text = ""
+    elif isinstance(layer_id, int):
+        text = str(int.__int__(layer_id))
+    else:
+        text = str(layer_id)
+    decomposed = unicodedata.normalize("NFKD", text)
+    kept = []
+    for c in decomposed:
+        if unicodedata.category(c) in ("Cf", "Mn", "Me"):
+            continue
+        c = _KEY_CONFUSABLES.get(c, c)
+        if c.isspace():
+            continue
+        kept.append("-" if c == "_" else c)
+    parts = "".join(kept).casefold().split("-")
+    return "-".join(
+        part[:-2] if part.endswith(".0")
+        and part[:-2].isdigit() else part
+        for part in parts)
+
+
+def _pool_direction(value) -> int | None:
+    """Exact +/-1 direction, dress read at its stored value
+    (order7c): Decimal/Fraction/numpy-integer directions
+    refused while the same values in lots/entry booked, and a
+    float direction stays refused (1.0/1.9 are not a side)."""
+    if isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, int):
+            out = int.__int__(value)
+        elif isinstance(value, Decimal):
+            dec = Decimal(Decimal.__str__(value))
+            out = int(dec) if dec == int(dec) else None
+        elif type(value) is Fraction:
+            out = value.numerator // value.denominator \
+                if value.denominator == 1 else None
+        elif type(value).__module__ == "numpy" and \
+                type(value).__name__ in (
+                    "int8", "int16", "int32", "int64",
+                    "uint8", "uint16", "uint32", "uint64"):
+            out = int(value.item())
+        else:
+            return None
+    except (ValueError, OverflowError, ZeroDivisionError):
+        return None
+    return out if out in (1, -1) else None
+
+
+def _pool_geometry_ok(lots_d, entry_d, stop_d, direction,
+                      tick_size) -> bool:
+    """Layer geometry envelope (order7c): a sub-tick epsilon
+    stop booked a leg at ~zero risk, a far profit-side stop
+    booked zero consumption at full headroom, and denormal
+    lots/prices occupied a leg identity nobody could trim.
+    The runner seams already refuse these shapes; the ledger
+    itself now does too.  A profit-locked stop inside 50% of
+    entry still books at zero raw risk, by design."""
+    if lots_d < _VOL_MIN_FLOOR or lots_d > _VOL_CEIL \
+            or entry_d < Decimal("1e-4") \
+            or entry_d > _MONEY_MAX \
+            or stop_d < Decimal("1e-4") \
+            or stop_d > _MONEY_MAX \
+            or abs(entry_d - stop_d) > entry_d / 2:
+        return False
+    adverse = (entry_d - stop_d) * direction
+    return adverse <= 0 or adverse >= tick_size
 
 
 _POOL_LOCK_GUARD = threading.Lock()
@@ -950,9 +1028,8 @@ class RiskPool:
         # int(True) booked as one.  Entry/stop must be positive
         # prices; a stop already in profit (trailed/adopted) still
         # books at zero raw risk — that is the ledger's design.
-        if isinstance(direction, bool) \
-                or not isinstance(direction, int) \
-                or int.__int__(direction) not in (1, -1):
+        direction_v = _pool_direction(direction)
+        if direction_v is None:
             return False
         try:
             lots_d, entry_d, stop_d = D(lots), D(entry), D(stop)
@@ -960,19 +1037,32 @@ class RiskPool:
             tick_value = _read_twice(lambda: spec.tick_value)
         except Exception:  # noqa: BLE001 - unreadable layer books nothing
             return False
-        if lots_d <= 0 or lots_d > _VOL_CEIL or entry_d <= 0 \
-                or entry_d > _MONEY_MAX or stop_d <= 0 \
-                or stop_d > _MONEY_MAX \
-                or not _tick_ok(tick_size, tick_value):
+        if not _tick_ok(tick_size, tick_value) \
+                or not _pool_geometry_ok(
+                    lots_d, entry_d, stop_d, direction_v,
+                    tick_size):
             return False
         layer = _PoolLayer(lots=lots_d, entry=entry_d, stop=stop_d,
-                           direction=int.__int__(direction),
+                           direction=direction_v,
                            tick_size=tick_size,
                            tick_value=tick_value,
                            accounted=Decimal(0))
         layer.accounted = layer.raw_risk()
-        if self._consumption_locked() + layer.accounted \
-                > self._sane_budget():
+        # Order7c reentrancy: a spec getter reentering the pool
+        # booked the real leg under this key while it was being
+        # priced, and the outer setitem overwrote it with the
+        # smaller leg (consumption 1250 -> 12.5).  Re-validate
+        # the ledger AFTER every external read and after the
+        # consumption sum; a changed ledger refuses, never
+        # overwrites or double-books past the ceiling.
+        before = {k: id(v) for k, v in dict.items(sane)}
+        consumption = self._consumption_locked()
+        sane_now = self._sane_layers()
+        if sane_now is not sane or dict.__contains__(sane, key) \
+                or {k: id(v) for k, v in dict.items(sane)} \
+                != before:
+            return False
+        if consumption + layer.accounted > self._sane_budget():
             return False
         dict.__setitem__(sane, key, layer)
         return True
@@ -1000,9 +1090,8 @@ class RiskPool:
                 return False
         except Exception:  # noqa: BLE001 - unreadable id/container
             return False
-        if isinstance(direction, bool) \
-                or not isinstance(direction, int) \
-                or int.__int__(direction) not in (1, -1):
+        direction_v = _pool_direction(direction)
+        if direction_v is None:
             return False
         try:
             lots_d, entry_d, stop_d = D(lots), D(entry), D(stop)
@@ -1010,17 +1099,22 @@ class RiskPool:
             tick_value = _read_twice(lambda: spec.tick_value)
         except Exception:  # noqa: BLE001 - unreadable layer
             return False
-        if lots_d <= 0 or lots_d > _VOL_CEIL or entry_d <= 0 \
-                or entry_d > _MONEY_MAX or stop_d <= 0 \
-                or stop_d > _MONEY_MAX \
-                or not _tick_ok(tick_size, tick_value):
+        if not _tick_ok(tick_size, tick_value) \
+                or not _pool_geometry_ok(
+                    lots_d, entry_d, stop_d, direction_v,
+                    tick_size):
             return False
         layer = _PoolLayer(lots=lots_d, entry=entry_d, stop=stop_d,
-                           direction=int.__int__(direction),
+                           direction=direction_v,
                            tick_size=tick_size,
                            tick_value=tick_value,
                            accounted=Decimal(0))
         layer.accounted = layer.raw_risk()
+        # Order7c reentrancy, authorize shape: never overwrite
+        # a leg a spec getter booked under this key mid-pricing.
+        sane_now = self._sane_layers()
+        if sane_now is not sane or dict.__contains__(sane, key):
+            return False
         dict.__setitem__(sane, key, layer)
         return True
 
@@ -1039,13 +1133,22 @@ class RiskPool:
                 f"unreadable pool ledger for layer {layer_id}")
         layer = dict.__getitem__(sane, _layer_key(layer_id))
         new_stop_d = D(new_stop)  # junk stop: ValueError, by contract
-        if new_stop_d <= 0:
+        if new_stop_d < Decimal("1e-4"):
             # A zero/negative stop is not a price: for a short it
             # read as risk fully released and refunded the pool
             # (risk/sizing lane 2026-12-13).  authorize() already
             # required stop > 0; the move must too.
             raise ValueError(
                 f"non-positive stop for layer {layer_id}: {new_stop}")
+        # Order7c: a far profit-side stop (long entry 2000,
+        # stop 10000) refunded the whole leg on corrupt
+        # geometry; book_external_stop already envelopes at
+        # 50% of entry, the engine move now does too.
+        _entry_d = D(layer.entry)
+        if abs(_entry_d - new_stop_d) > _entry_d / 2:
+            raise ValueError(
+                f"implausible stop for layer {layer_id}: "
+                f"{new_stop} vs entry {_entry_d}")
         old_stop = layer.stop
         # Unreadable/mutated layer fields raise ValueError (the
         # move_stop contract), never crash arithmetic or refund

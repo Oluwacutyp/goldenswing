@@ -202,10 +202,12 @@ def safe_order_comment(raw) -> str:
     if len(cleaned) <= _COMMENT_MAX and not lossy:
         return cleaned
     if lossy and len(cleaned) <= _COMMENT_MAX - 7:
+        # surrogatepass (order7a): "replace" folded distinct
+        # surrogate identities onto one comment hash.
         digest = hashlib.sha1(
-            raw.encode("utf-8", "replace")).hexdigest()
+            raw.encode("utf-8", "surrogatepass")).hexdigest()
         return f"{cleaned}_{digest[:6]}" 
-    digest = hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()
+    digest = hashlib.sha1(raw.encode("utf-8", "surrogatepass")).hexdigest()
     return f"{cleaned[:17].rstrip('_')}_{digest[:6]}"
 
 

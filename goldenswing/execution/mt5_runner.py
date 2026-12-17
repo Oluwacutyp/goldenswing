@@ -69,6 +69,7 @@ import time
 import uuid
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
+from fractions import Fraction
 from types import SimpleNamespace
 import logging
 from datetime import datetime, timezone
@@ -318,6 +319,7 @@ DATA_DIR = REPO_ROOT / "data"
 # within this of the pending volume counts as full — float dust
 # must not manufacture a phantom partial fill.
 _VOL_EPS = 1e-9
+_DYING = object()  # unreadable-field sentinel (order7c)
 
 # Price tolerance for reconcile drift comparisons: a broker SL/TP
 # or pending price within this of the tracked value is the same
@@ -592,11 +594,55 @@ def _finite_float(value) -> float | None:
         return None
     try:
         # Stored value, not a lying subclass's __float__.
-        f = float.__float__(value) if isinstance(value, float) \
-            else float(int.__int__(value))
-    except (OverflowError, ValueError):
+        # Order7c: admitted numpy integers/float32 crashed here
+        # (int.__int__ on a non-int) — a numpy-typed ATR/volume
+        # killed the layer decision unnamed instead of reading
+        # its stored value.
+        if type(value).__module__ == "numpy":
+            f = float(value.item())
+        elif isinstance(value, float):
+            f = float.__float__(value)
+        else:
+            f = float(int.__int__(value))
+    except (OverflowError, ValueError, TypeError):
         return None  # unconvertible config number: absent, fail closed
     return f if math.isfinite(f) else None
+
+
+def _layer_num(value) -> float | None:
+    """Layer-seam number in honest dress (order7c).
+
+    Decimal/Fraction/numpy and int/float subclasses read at
+    their STORED value at layer/pool/trim seams: a Decimal
+    trim reply read unreadable after the broker close landed
+    (retry closed into the base), and Decimal(1) max_positions
+    read as the default 3, loosening a tighter cap.  Bool/str/
+    arbitrary __float__ objects stay absent.  Layer seams
+    only — the shared _finite_float contract is unchanged
+    apart from its numpy crash."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        if isinstance(value, float):
+            out = float.__float__(value)
+        elif isinstance(value, int):
+            out = float(int.__int__(value))
+        elif isinstance(value, Decimal):
+            out = float(Decimal.__str__(value))
+        elif isinstance(value, Fraction):
+            out = Fraction.__float__(value)
+        elif type(value).__module__ == "numpy" and \
+                type(value).__name__ in (
+                    "float16", "float32", "float64", "int8",
+                    "int16", "int32", "int64", "uint8",
+                    "uint16", "uint32", "uint64"):
+            out = float(value.item())
+        else:
+            return None
+    except (OverflowError, ValueError, TypeError,
+            ZeroDivisionError):
+        return None
+    return out if math.isfinite(out) else None
 
 
 def _exact_direction(value) -> int | None:
@@ -4297,6 +4343,9 @@ class MT5Runner:
         self._tg_poll_lock = threading.Lock()
         self._command_rw_lock = _CommandRWLock()
         self._mutation_lock = threading.RLock()
+        # Order7c: trim/record mutual-reentrancy guard (the
+        # RLock alone lets same-thread callbacks interleave).
+        self._layer_mutation_active = False
         self._tg_poller_thread = None
         self._tg_watchdog_thread = None
         # Warmup watchdog: the main thread records a heartbeat
@@ -12182,11 +12231,21 @@ class MT5Runner:
                                     dict) else None
                             if _pool is not None and layer is not None:
                                 _alert = getattr(layer, "alert_id", "")
-                                _keys = [k for k in _pool.layer_ids()
-                                         if k == _alert
-                                         or k.startswith(
-                                             str(_alert) + "#dup")] \
-                                    if isinstance(_alert, str) else []
+                                # Order7c: pool keys are
+                                # canonical identities; match
+                                # by identity, never exact
+                                # spelling (trim shape).
+                                _alert_id = _layer_identity(
+                                    _alert) \
+                                    if isinstance(_alert, str) \
+                                    else ""
+                                _keys = [
+                                    k for k in _pool.layer_ids()
+                                    if _layer_identity(k)
+                                    == _alert_id
+                                    or _layer_identity(k).startswith(
+                                        _alert_id + "#dup")] \
+                                    if _alert_id else []
                                 if _keys:
                                     _pool.remove(_keys[-1])
                                 else:
@@ -12414,17 +12473,63 @@ class MT5Runner:
         if isinstance(_rows, (str, bytes, dict)):
             raise TypeError("positions reply is not a row list")
         for p in _rows if _rows is not None else []:
-            ticket = getattr(p, "ticket", None)
-            if type(ticket) is not int or not 0 < ticket < 2 ** 63:
-                self.journal.log_note(
+            # Order7b: dressed (numpy/Decimal) tickets read as
+            # junk and the position vanished from reconcile —
+            # tracked as broker-closed, never protected.
+            ticket = self._adopt_ticket(getattr(p, "ticket", None))
+            if ticket is None:
+                self._adopt_note(
                     "mt5 reconcile: broker row REFUSED ticket "
-                    f"{ticket!r} is not a ticket — row skipped")
+                    f"{getattr(p, 'ticket', None)!r} is not a "
+                    "ticket — row skipped")
                 continue
             if ticket in live:
-                self.journal.log_note(
+                # Order7b: a CONFLICTING duplicate (identity
+                # differs) is owner-visible, alerted once per
+                # signature; an identical duplicate is a note.
+                try:
+                    _sig = (
+                        self._norm_symbol(
+                            getattr(p, "symbol", None)),
+                        self._adopt_direction(
+                            getattr(p, "direction", None)),
+                        self._valid_level(
+                            getattr(p, "entry_price", None)),
+                        self._valid_level(getattr(p, "sl", None)),
+                        self._valid_level(getattr(p, "tp", None)))
+                    _kept = live[ticket]
+                    _ksig = (
+                        self._norm_symbol(
+                            getattr(_kept, "symbol", None)),
+                        self._adopt_direction(
+                            getattr(_kept, "direction", None)),
+                        self._valid_level(
+                            getattr(_kept, "entry_price", None)),
+                        self._valid_level(
+                            getattr(_kept, "sl", None)),
+                        self._valid_level(
+                            getattr(_kept, "tp", None)))
+                except Exception:  # noqa: BLE001 — unreadable dup
+                    _sig = _ksig = None
+                self._adopt_note(
                     f"mt5 reconcile: duplicate broker row for "
                     f"ticket {ticket} — first row kept, duplicate "
-                    "ignored (never last-wins)")
+                    "ignored (never last-wins)"
+                    + (" — CONFLICTING identity" if _sig != _ksig
+                       else ""))
+                if _sig != _ksig:
+                    noted = getattr(
+                        self, "_live_dup_noted", None)
+                    if type(noted) is not set:
+                        noted = self._live_dup_noted = set()
+                    _dkey = (ticket, _ksig, _sig)
+                    if _dkey not in noted:
+                        noted.add(_dkey)
+                        self._adopt_alert(
+                            "⚠️ MT5 adoption conflict ticket "
+                            f"{ticket} — duplicate broker rows "
+                            "disagree in reconcile; first row "
+                            "kept, conflict row not modified")
                 continue
             live[ticket] = p
         return live
@@ -13117,8 +13222,12 @@ class MT5Runner:
         Volume 0/absent is the paper/legacy full-fill shape, never
         a partial; a ticket-mismatched reply is unknown, handled
         by the caller before this is consulted."""
-        req = _finite_float(requested)
-        filled = _finite_float(getattr(res, "volume", None))
+        req = _layer_num(requested)
+        try:
+            _filled_raw = getattr(res, "volume", None)
+        except Exception:  # noqa: BLE001 - dying reply
+            return None
+        filled = _layer_num(_filled_raw)
         if req is None or req <= 0 or filled is None \
                 or filled <= 0 or filled >= req - _VOL_EPS:
             return None
@@ -24242,27 +24351,42 @@ class MT5Runner:
             return None
         legs = []
         total_volume = 0.0
-        for i, ly in enumerate(layers):
-            entry_v = _strict_price(getattr(ly, "entry", None))
-            stop_v = _strict_price(getattr(ly, "sl", None))
-            volume_v = _strict_volume(getattr(ly, "volume", None))
-            alert = getattr(ly, "alert_id", None)
+        for i, ly in enumerate(list(layers)):
+            # Order7c: a dying layer getter crashed the heal
+            # (and the layer decision above it) unnamed; an
+            # unreadable leg refuses the heal, no pool stored.
+            try:
+                _entry_raw = getattr(ly, "entry", None)
+                _stop_raw = getattr(ly, "sl", None)
+                _volume_raw = getattr(ly, "volume", None)
+                alert = getattr(ly, "alert_id", None)
+            except Exception:  # noqa: BLE001 - dying layer
+                _entry_raw = _stop_raw = _volume_raw = None
+                alert = None
+            _entry_num = _layer_num(_entry_raw)
+            entry_v = _entry_num if _entry_num is not None \
+                and 1e-4 <= _entry_num <= 1e7 else None
+            _stop_num = _layer_num(_stop_raw)
+            stop_v = _stop_num if _stop_num is not None \
+                and 1e-4 <= _stop_num <= 1e7 else None
+            _volume_num = _layer_num(_volume_raw)
+            volume_v = _volume_num if _volume_num is not None \
+                and 0.001 <= _volume_num <= 100.0 else None
             if entry_v is None or stop_v is None \
                     or volume_v is None \
                     or not isinstance(alert, str):
                 self.journal.log_note(
                     f"mt5 pool: heal refused for ticket {tkt} — "
                     f"layer {i} degenerate entry="
-                    f"{getattr(ly, 'entry', None)!r} volume="
-                    f"{getattr(ly, 'volume', None)!r} sl="
-                    f"{getattr(ly, 'sl', None)!r}")
+                    f"{_entry_raw!r} volume="
+                    f"{_volume_raw!r} sl={_stop_raw!r}")
                 return None
             adverse = direction_v * (entry_v - stop_v)
             if i == 0:
                 # Base may be naked (sl == entry) or
                 # profit-locked; epsilon/far adverse is corrupt.
                 if 0 < adverse <= entry_v * 1e-5 \
-                        or adverse > entry_v * 0.5:
+                        or abs(adverse) > entry_v * 0.5:
                     self.journal.log_note(
                         f"mt5 pool: heal refused for ticket "
                         f"{tkt} — base stop {stop_v} epsilon/"
@@ -26398,6 +26522,25 @@ class MT5Runner:
         # negative hedge never net exposure back to tracked).
         def _malformed(why):
             return None, f"broker snapshot malformed: {why}"
+
+        def _row(obj, name, default=None):
+            # Order7c: a broker row whose field getter raises
+            # crashed the layer decision unnamed; unreadable
+            # broker evidence is malformed, named, fail-closed.
+            try:
+                return getattr(obj, name, default)
+            except Exception:  # noqa: BLE001 - dying broker row
+                return _DYING
+
+        def _vol(value):
+            out = _layer_num(value)
+            return out if out is not None \
+                and 0.001 <= out <= 100.0 else None
+
+        def _price(value):
+            out = _layer_num(value)
+            return out if out is not None \
+                and 1e-4 <= out <= 1e7 else None
         if type(live) not in (list, tuple):
             return _malformed("positions is not a list")
         if magic_cfg <= 0:
@@ -26417,47 +26560,53 @@ class MT5Runner:
         parent_entry = parent_sl = None
         broker_volume = 0.0
         _seen_tickets = set()
-        for p in live:
-            _raw_ticket = getattr(p, "ticket", None)
+        for p in list(live):
+            _raw_ticket = _row(p, "ticket")
+            if _raw_ticket is _DYING:
+                return _malformed("broker row ticket unreadable")
             if type(_raw_ticket) is int:
                 if _raw_ticket in _seen_tickets:
                     return _malformed(
                         f"duplicate broker ticket {_raw_ticket}")
                 _seen_tickets.add(_raw_ticket)
             p_ticket = _strict_ticket(_raw_ticket)
+            _p_alert = _row(p, "alert_id", "")
+            _p_magic_raw = _row(p, "magic")
             if p_ticket is not None and p_ticket != tkt and not (
                     alert
-                    and getattr(p, "alert_id", None) == alert
-                    and getattr(p, "magic", None) == magic_cfg):
+                    and isinstance(_p_alert, str)
+                    and str.__str__(_p_alert) == alert
+                    and type(_p_magic_raw) is int
+                    and _p_magic_raw == magic_cfg):
                 # Unrelated broker row (other symbol/manual):
                 # its geometry is not this layer's evidence.
                 continue
-            p_magic = getattr(p, "magic", None)
-            p_direction = _strict_direction(
-                getattr(p, "direction", None))
-            p_volume = _strict_volume(getattr(p, "volume", None))
-            p_entry = _strict_price(
-                getattr(p, "entry_price", None))
-            p_sl_raw = getattr(p, "sl", None)
+            p_magic = _p_magic_raw
+            _p_direction_raw = _row(p, "direction")
+            p_direction = _strict_direction(_p_direction_raw)
+            _p_volume_raw = _row(p, "volume")
+            p_volume = _vol(_p_volume_raw)
+            _p_entry_raw = _row(p, "entry_price")
+            p_entry = _price(_p_entry_raw)
+            p_sl_raw = _row(p, "sl")
+            _sl_num = _layer_num(p_sl_raw)
             # Broker SL 0/None is "no stop", not a price.
-            p_sl = None if p_sl_raw is None or p_sl_raw == 0 \
-                else _strict_price(p_sl_raw)
+            p_sl = None if p_sl_raw is None or _sl_num == 0 \
+                else _price(p_sl_raw)
+            _p_symbol = _row(p, "symbol")
             if p_ticket is None or type(p_magic) is not int \
                     or p_direction is None or p_volume is None \
                     or p_entry is None \
-                    or (p_sl_raw is not None and p_sl_raw != 0
+                    or (p_sl_raw is not None and _sl_num != 0
                         and p_sl is None) \
-                    or not isinstance(
-                        getattr(p, "symbol", None), str) \
-                    or not isinstance(
-                        getattr(p, "alert_id", ""), str):
+                    or not isinstance(_p_symbol, str) \
+                    or not isinstance(_p_alert, str):
                 return _malformed(
                     "degenerate position row ticket="
                     f"{_raw_ticket!r} magic={p_magic!r} direction="
-                    f"{getattr(p, 'direction', None)!r} volume="
-                    f"{getattr(p, 'volume', None)!r} entry="
-                    f"{getattr(p, 'entry_price', None)!r} sl="
-                    f"{p_sl_raw!r}")
+                    f"{_p_direction_raw!r} volume="
+                    f"{_p_volume_raw!r} entry="
+                    f"{_p_entry_raw!r} sl={p_sl_raw!r}")
             if p_ticket == tkt:
                 if p_magic != magic_cfg and not manual_parent:
                     continue
@@ -26469,28 +26618,32 @@ class MT5Runner:
                         f"broker parent direction {p_direction} "
                         f"!= tracked {direction_v} for ticket "
                         f"{tkt} — layer refused")
-                if p.symbol != _pos_symbol:
+                if str.__str__(_p_symbol) != _pos_symbol:
                     return None, (
-                        f"broker parent symbol {p.symbol!r} != "
+                        f"broker parent symbol {_p_symbol!r} != "
                         f"{_pos_symbol!r} for ticket {tkt}")
                 parent = p
                 parent_entry, parent_sl = p_entry, p_sl
                 broker_volume = p_volume
         if parent is not None and alert:
-            for p in live:
-                if p is parent \
-                        or getattr(p, "ticket", None) == tkt:
+            for p in list(live):
+                if p is parent or _row(p, "ticket") == tkt:
                     continue
-                if type(getattr(p, "magic", None)) is not int \
-                        or p.magic != magic_cfg \
-                        or getattr(p, "alert_id", None) != alert \
-                        or getattr(p, "symbol", None) \
+                _h_magic = _row(p, "magic")
+                _h_alert = _row(p, "alert_id")
+                _h_symbol = _row(p, "symbol")
+                if type(_h_magic) is not int \
+                        or _h_magic != magic_cfg \
+                        or not isinstance(_h_alert, str) \
+                        or str.__str__(_h_alert) != alert \
+                        or not isinstance(_h_symbol, str) \
+                        or str.__str__(_h_symbol) \
                         != _pos_symbol \
                         or _strict_direction(
-                            getattr(p, "direction", None)) \
+                            _row(p, "direction")) \
                         != direction_v:
                     continue
-                _hv = _strict_volume(getattr(p, "volume", None))
+                _hv = _vol(_row(p, "volume"))
                 if _hv is None:
                     return _malformed(
                         "same-alert hedging volume unreadable")
@@ -26553,15 +26706,25 @@ class MT5Runner:
             except Exception:  # noqa: BLE001 - unreadable field
                 return None
 
+        def _gvol(value):
+            out = _layer_num(value)
+            return out if out is not None \
+                and 0.001 <= out <= 100.0 else None
+
+        def _gprice(value):
+            out = _layer_num(value)
+            return out if out is not None \
+                and 1e-4 <= out <= 1e7 else None
+
         tkt = _strict_ticket(ticket)
         pos_direction = _strict_direction(_field(pos, "direction"))
         sig_direction = _strict_direction(_field(sig, "direction"))
-        pos_volume = _strict_volume(_field(pos, "volume"))
-        mid_v = _strict_price(mid)
-        lots_v = _strict_volume(lots)
-        stop_v = _strict_price(stop0)
-        sig_entry = _strict_price(_field(sig, "entry_ref"))
-        budget_v = _finite_float(budget)
+        pos_volume = _gvol(_field(pos, "volume"))
+        mid_v = _gprice(mid)
+        lots_v = _gvol(lots)
+        stop_v = _gprice(stop0)
+        sig_entry = _gprice(_field(sig, "entry_ref"))
+        budget_v = _layer_num(budget)
         mode_v = str.__str__(mode).strip().lower() \
             if isinstance(mode, str) else None
         trigger_v = str.__str__(trigger_key) \
@@ -26599,10 +26762,10 @@ class MT5Runner:
                 f"vs entry {sig_entry}")
         parent = dict.get(snapshot, "parent")
         _broker_sl_raw = dict.get(snapshot, "broker_sl")
-        broker_sl = _strict_price(_broker_sl_raw)
-        broker_entry = _strict_price(
+        broker_sl = _gprice(_broker_sl_raw)
+        broker_entry = _gprice(
             dict.get(snapshot, "broker_entry"))
-        broker_volume = _finite_float(
+        broker_volume = _layer_num(
             dict.get(snapshot, "broker_volume"))
         if parent is not None and (
                 broker_entry is None or broker_volume is None
@@ -26614,31 +26777,31 @@ class MT5Runner:
                 "broker snapshot geometry degenerate "
                 f"entry={broker_entry!r} sl={_broker_sl_raw!r} "
                 f"volume={broker_volume!r}")
-        _parent_volume = _strict_volume(_field(parent, "volume")) \
+        _parent_volume = _gvol(_field(parent, "volume")) \
             if parent is not None else None
         # Double-read consistency (order6c): a parent row whose
         # fields change between reads is a mutating/lying row,
         # never broker evidence — the old gate crashed on the
         # second volume read instead of refusing.
         _parent_consistent = parent is None or (
-            _strict_volume(_field(parent, "volume"))
+            _gvol(_field(parent, "volume"))
             == _parent_volume
             and _strict_ticket(_field(parent, "ticket")) == tkt
             and _strict_direction(_field(parent, "direction"))
             == pos_direction
-            and _strict_price(_field(parent, "entry_price"))
+            and _gprice(_field(parent, "entry_price"))
             == broker_entry)
         if parent is not None and (
                 not _parent_consistent
                 or _strict_ticket(_field(parent, "ticket")) != tkt
                 or _strict_direction(_field(parent, "direction"))
                 != pos_direction
-                or _strict_price(_field(parent, "entry_price"))
+                or _gprice(_field(parent, "entry_price"))
                 != broker_entry
                 or _parent_volume is None
                 or _parent_volume > broker_volume
                 or (broker_sl is not None
-                    and _strict_price(_field(parent, "sl"))
+                    and _gprice(_field(parent, "sl"))
                     != broker_sl)):
             # A forged/stale snapshot whose parent row disagrees
             # with its own summary fields never gates a layer.
@@ -26665,8 +26828,7 @@ class MT5Runner:
                     f"vs entry {broker_entry} mid {mid_v}")
             dist = abs(broker_entry - broker_sl)
             if dist <= 0:
-                risk_price = _strict_price(
-                    getattr(pos, "risk_price", None))
+                risk_price = _gprice(_field(pos, "risk_price"))
                 dist = risk_price if risk_price is not None \
                     and risk_price > broker_entry * 1e-5 else 0.0
             unreal_r = (pos_direction * (mid_v - broker_entry)
@@ -26702,9 +26864,9 @@ class MT5Runner:
         legs = []
         total_volume = 0.0
         for i, ly in enumerate(layers):
-            entry_v = _strict_price(_field(ly, "entry"))
-            leg_sl = _strict_price(_field(ly, "sl"))
-            leg_volume = _finite_float(_field(ly, "volume"))
+            entry_v = _gprice(_field(ly, "entry"))
+            leg_sl = _gprice(_field(ly, "sl"))
+            leg_volume = _layer_num(_field(ly, "volume"))
             if entry_v is None or leg_sl is None \
                     or leg_volume is None or leg_volume < 0 \
                     or leg_volume > 100.0 \
@@ -26728,24 +26890,58 @@ class MT5Runner:
                 "layer.layer_book",
                 f"layer volumes sum {total_volume:.4f} != "
                 f"tracked position volume {pos_volume:.4f}")
-        tick_size = _finite_float(getattr(spec, "tick_size", None))
-        tick_value = _finite_float(
-            getattr(spec, "tick_value", None))
-        if tick_size is None or tick_size <= 0 \
-                or tick_value is None or tick_value <= 0 \
-                or not hasattr(spec, "money_for_move"):
+        # Order7c spec freeze: tick economics snapshotted
+        # (read-twice) before any leg is priced, and re-read
+        # after every money_for_move call — a spec flipping
+        # tick_value after the existing leg priced the
+        # proposed leg at 1/1000 of its real risk and gated
+        # it under the budget.
+        def _spec_tick():
+            try:
+                size_a = _layer_num(getattr(spec, "tick_size", None))
+                size_b = _layer_num(getattr(spec, "tick_size", None))
+                value_a = _layer_num(
+                    getattr(spec, "tick_value", None))
+                value_b = _layer_num(
+                    getattr(spec, "tick_value", None))
+            except Exception:  # noqa: BLE001 - dying spec
+                return None
+            if size_a is None or size_a != size_b \
+                    or value_a is None or value_a != value_b \
+                    or size_a <= 0 or value_a <= 0:
+                return None
+            return size_a, value_a
+
+        _tick = _spec_tick()
+        if _tick is None \
+                or not callable(getattr(spec, "money_for_move",
+                                        None)):
             return _refuse("layer.spec_unreadable",
                            "symbol spec tick geometry degenerate")
+        tick_size, tick_value = _tick
 
         def _money(distance: float, volume: float):
             # Cross-checked tick arithmetic (order6c): a lying
             # money_for_move read $1250 of existing risk as
             # $0.01 and gated the layer under a $10 budget.
-            out = _spec_money(spec, distance, volume)
-            if out is None or out < 0 \
-                    or (distance > 0 and volume > 0 and out <= 0):
+            computed = abs(distance) / tick_size \
+                * tick_value * volume
+            if not math.isfinite(computed):
                 return None
-            return out
+            try:
+                claimed = _layer_num(
+                    spec.money_for_move(abs(distance), volume))
+            except Exception:  # noqa: BLE001 - unpriceable spec
+                return None
+            if _spec_tick() != _tick:
+                return None
+            if claimed is None or claimed < 0 \
+                    or abs(claimed - computed) > max(
+                        1e-6, computed * 1e-6) \
+                    or (distance > 0 and volume > 0
+                        and computed <= 0):
+                return None
+            return computed
 
         existing = 0.0
         if sl_verified:
@@ -26870,9 +27066,17 @@ class MT5Runner:
         (str/NaN/bool) reads as the standing default 3, a real
         number clamps to the owner's 1..3 invariant — never a
         crash, never an unbounded cap."""
-        raw = _finite_float(getattr(
-            getattr(self.guards, "cfg", None),
-            "max_positions", None))
+        # Order7c dress: Decimal(1)/Fraction(1)/stored-1
+        # subclass read as junk -> default 3, loosening a
+        # tighter cap; honest dress reads stored, junk keeps
+        # the documented default.
+        try:
+            _raw_value = getattr(
+                getattr(self.guards, "cfg", None),
+                "max_positions", None)
+        except Exception:  # noqa: BLE001 - dying config
+            _raw_value = None
+        raw = _layer_num(_raw_value)
         if raw is None or raw != int(raw):
             return 3
         return max(1, min(3, int(raw)))
@@ -27317,6 +27521,30 @@ class MT5Runner:
                 f"headroom exhausted (consumed "
                 f"{pool.consumption()} of {pool.budget})")
             return
+        # Order7c composed TOCTOU: spec economics snapshotted
+        # before sizing and verified after the policy gate —
+        # a spec flipping tick_value between the two sized
+        # lots on one economics and gated them on another.
+        def _spec_snapshot():
+            try:
+                values = tuple(
+                    _layer_num(getattr(spec, name, None))
+                    for name in ("tick_size", "tick_value",
+                                 "volume_min", "volume_max",
+                                 "volume_step"))
+                again = tuple(
+                    _layer_num(getattr(spec, name, None))
+                    for name in ("tick_size", "tick_value",
+                                 "volume_min", "volume_max",
+                                 "volume_step"))
+            except Exception:  # noqa: BLE001 - dying spec
+                return None
+            if values != again or any(
+                    v is None or v <= 0 for v in values):
+                return None
+            return values
+
+        _spec_before = _spec_snapshot()
         result = size_for_risk(
             headroom, abs(sig_entry - stop0), spec)
         if result.min_override:
@@ -27390,9 +27618,7 @@ class MT5Runner:
         # Step 5: stacking-policy gate on broker-reconciled
         # state (shared budget = pool budget, fixed at open).
         try:
-            _budget_f = float(Decimal.__str__(pool.budget)) \
-                if isinstance(pool.budget, Decimal) \
-                else _finite_float(pool.budget)
+            _budget_f = _layer_num(pool.budget)
             if _budget_f is None:
                 _budget_f = float("nan")
         except Exception:  # noqa: BLE001 — gate refuses junk
@@ -27406,14 +27632,22 @@ class MT5Runner:
                 trigger_independent=trigger_independent,
                 max_layers=max_layers,
                 budget=_budget_f
-                if type(pool.budget) in (int, float, Decimal)
-                else None,
+                if math.isfinite(_budget_f) else None,
                 spec=spec, pb=pb, sig=sig, stats=stats):
             if not getattr(self, "_last_layer_refusal", None):
                 self._last_layer_refusal = {
                     "code": "layer.policy_gate",
                     "reason": "stacking policy gate refused the "
                               "layer (journaled at the gate)"}
+            return
+        if _spec_before is not None \
+                and _spec_snapshot() != _spec_before:
+            self._layer_skip(
+                "layer.spec_changed",
+                f"mt5: layer skipped {pb_name}: symbol spec "
+                "economics changed between sizing and the "
+                "policy gate — layer refused, re-evaluate on "
+                "fresh spec")
             return
         self._place_live_order(
             pb, sig, stats, verdict=verdict,
@@ -27434,9 +27668,37 @@ class MT5Runner:
         # already serialises on _mutation_lock; the fill does
         # too (RLock: tick management may already hold it).
         with _runner_lock(self, "_mutation_lock"):
-            return self._record_layer_fill_locked(
-                pb_name, sig, fill=fill, lots=lots, stop0=stop0,
-                stats=stats, funding_events=funding_events)
+            # Order7c mutual reentrancy: the mutation lock is
+            # an RLock, so a spec/executor callback reentering
+            # trim (or a second fill booking) on the SAME
+            # thread interleaved inside this booking — trim
+            # closed the half-booked leg, then the pool leg
+            # landed anyway as phantom consumption.  One
+            # layer mutation at a time, same thread included;
+            # no legitimate path nests trim/record inside
+            # either (fill booking runs under _try_layer /
+            # place-order, never under trim).
+            if getattr(self, "_layer_mutation_active", False):
+                self.journal.log_note(
+                    f"mt5 layer: fill booking for {pb_name!r} "
+                    "refused — a layer mutation is already in "
+                    "progress (reentrant callback); fill "
+                    "tracked unbooked for reconcile")
+                if type(stats) is dict:
+                    dict.__setitem__(
+                        stats, "layer_fill_unbooked",
+                        (_counter_value(dict.get(
+                            stats, "layer_fill_unbooked", 0))
+                         or 0) + 1)
+                return None
+            self._layer_mutation_active = True
+            try:
+                return self._record_layer_fill_locked(
+                    pb_name, sig, fill=fill, lots=lots,
+                    stop0=stop0, stats=stats,
+                    funding_events=funding_events)
+            finally:
+                self._layer_mutation_active = False
 
     def _record_layer_fill_locked(
             self, pb_name: str, sig, *, fill: float,
@@ -27560,9 +27822,16 @@ class MT5Runner:
                 f"books layer {len(layers_before) + 1} beyond "
                 "the 3-layer ceiling — filled volume booked, "
                 "no further layer can fund")
+        # Order7c dress: Decimal/Fraction fill geometry read
+        # junk at add_layer and the real filled leg went
+        # unbooked; normalize stored values before booking.
+        fill = _layer_num(fill)
+        lots = _layer_num(lots)
+        stop0 = _layer_num(stop0)
         layer = self.tick_manager.add_layer(
             ticket, entry=fill, volume=lots, sl=stop0,
-            alert_id=_layer_alert, playbook=pb_name)
+            alert_id=_layer_alert, playbook=pb_name) \
+            if None not in (fill, lots, stop0) else None
         if layer is None:
             _unbooked(
                 f"add_layer refused entry={fill!r} lots={lots!r} "
@@ -27728,16 +27997,36 @@ class MT5Runner:
             f"({len(layers)} layers)"
             + (f" broker SL -> {roll_note} {level:.2f}"
                if moved else ""))
-        self._send_alert(
-            f"MT5 LAYER {pb_name} {'+' if d > 0 else '-'}1 "
-            f"{lots_v} lots @ {fill_v:.2f} SL {stop_v:.2f} "
-            f"({len(layers)} layers, ticket {ticket})"
-            + (f" — broker SL -> {roll_note} {level:.2f}"
-               if moved else ""))
+        try:
+            self._send_alert(
+                f"MT5 LAYER {pb_name} {'+' if d > 0 else '-'}1 "
+                f"{lots_v} lots @ {fill_v:.2f} SL {stop_v:.2f} "
+                f"({len(layers)} layers, ticket {ticket})"
+                + (f" — broker SL -> {roll_note} {level:.2f}"
+                   if moved else ""))
+        except Exception as exc:  # noqa: BLE001 - booked already
+            # Order7c: an alert failure after booking must not
+            # propagate as a failed fill (retry double-books
+            # against the dedupe) — booking stands, named.
+            self._swallow_note(
+                "record_layer_fill",
+                f"layer fill alert for ticket {ticket} "
+                "(layer booked, alert unsent)", exc)
 
     def trim_top_layer(self):
         with _runner_lock(self, "_mutation_lock"):
-            return self._trim_top_layer_locked()
+            if getattr(self, "_layer_mutation_active", False):
+                self.journal.log_note(
+                    "mt5 trim: refused — a layer mutation is "
+                    "already in progress (reentrant callback); "
+                    "nothing closed")
+                return ("trim refused: layer mutation already "
+                        "in progress — nothing closed")
+            self._layer_mutation_active = True
+            try:
+                return self._trim_top_layer_locked()
+            finally:
+                self._layer_mutation_active = False
 
     def _trim_top_layer_locked(self) -> str:
         """Manual trim (/trim): close the top (most recent) added
@@ -27852,18 +28141,31 @@ class MT5Runner:
                 f"{type(exc).__name__}: {exc} — outcome unknown, "
                 "book unchanged, reconcile before retrying")
             return f"trim FAILED: close raised {exc} — reconcile"
-        if getattr(res, "ok", None) is not True \
+        try:
+            _res_ok = getattr(res, "ok", None)
+            _reply_raw = getattr(res, "volume", None)
+            _res_retcode = getattr(res, "retcode", None)
+            _res_message = getattr(res, "message", res)
+        except Exception:  # noqa: BLE001 - dying reply
+            _res_ok = _reply_raw = _res_retcode = None
+            _res_message = "reply unreadable"
+        if _res_ok is not True \
                 or _reject_retcode(res) \
                 or self._result_ticket_mismatch(res, ticket):
             self._journal_close_failure(ticket, "trim", res)
-            return (f"trim FAILED: "
-                    f"{getattr(res, 'message', res)} — retry /trim")
-        _reply_raw = getattr(res, "volume", None)
-        _reply_vol = 0.0 if type(_reply_raw) in (int, float) \
-            and _finite_float(_reply_raw) == 0.0 \
-            else _finite_float(_reply_raw)
+            return f"trim FAILED: {_res_message} — retry /trim"
+        # Order7c dress + contradiction: Decimal/Fraction
+        # reply volume read unreadable after the close landed
+        # (retry closed into the base); a DONE_PARTIAL reply
+        # filling zero/denormal dust popped the whole layer
+        # nobody closed.  Legacy volume-0 full-fill stands
+        # only without the partial retcode.
+        _reply_vol = _layer_num(_reply_raw)
         if _reply_vol is None or _reply_vol < 0 \
-                or _reply_vol > pos_volume + 1e-6:
+                or _reply_vol > pos_volume + 1e-6 \
+                or (_res_retcode == 10010
+                    and _reply_vol < 0.001) \
+                or (0 < _reply_vol < 0.001):
             # A junk/impossible filled volume is an unknown
             # outcome (order6c): booking the top leg popped
             # would phantom-book a close nobody proved.
@@ -28526,12 +28828,18 @@ class MT5Runner:
                 or type(foreign) not in (list, tuple, set,
                                          frozenset):
             return 999
-        return len(tickets) + sum(
-            1 for s in dict.values(pendings)
-            # Exact True only: is_layer="false"/1 is junk, and
-            # junk counts a slot (never a free layer ride).
-            if getattr(s, "is_layer", False) is not True) \
-            + len(foreign)
+        try:
+            _pending_slots = sum(
+                1 for s in dict.values(pendings)
+                # Exact True only: is_layer="false"/1 is junk,
+                # and junk counts a slot (never a free layer
+                # ride).  Order7c: a dying is_layer getter
+                # crashed dispatch unnamed; unreadable slot
+                # state reads FULL, like every shape above.
+                if getattr(s, "is_layer", False) is not True)
+        except Exception:  # noqa: BLE001 - dying pending row
+            return 999
+        return len(tickets) + _pending_slots + len(foreign)
 
     def _check_risk_guards(self, pb, sig, lots: float, stop0: float,
                            acct: dict, is_layer: bool = False) -> bool:
@@ -29500,7 +29808,9 @@ class MT5Runner:
                     False,
                     message="runner paused at broker send",
                     reason_code="path.paused")
-            if getattr(self, "_order_send_inflight", False) is True:
+            # Order7a: a junk inflight flag (1/"yes") is unknown
+            # send state, not "free" — exact False only.
+            if getattr(self, "_order_send_inflight", False) is not False:
                 return OrderResult(
                     False,
                     message="reentrant dispatch inside a broker "
@@ -29644,6 +29954,87 @@ class MT5Runner:
                     reason_code="order.send_unknown")
             finally:
                 self._order_send_inflight = False
+
+    def _note_send_ancillary(self, t0) -> None:
+        """Health/breach bookkeeping AFTER a send (order7a): an
+        ancillary raise here crashed the fill booking unnamed —
+        the order may be live while stats/TAKE stayed blind.
+        Each leg swallows named; booking proceeds."""
+        try:
+            self._health.note_order(time.monotonic() - t0)
+        except Exception as exc:  # noqa: BLE001 — post-send
+            self._swallow_note(
+                "order_health_note",
+                "health note_order after broker send", exc)
+        try:
+            self._journal_new_breaches()
+        except Exception as exc:  # noqa: BLE001 — post-send
+            self._swallow_note(
+                "order_breach_journal",
+                "breach journal after broker send", exc)
+
+    def _book_unknown_send(self, stats, pb_name, res, *,
+                           is_layer=False, fingerprint=None,
+                           trigger_key=None) -> bool:
+        """Unknown-outcome send booking (order7a): a send whose
+        outcome is unknown (unknown_broker / send_unknown /
+        result_unreadable / native.killed), a not-ok reply
+        carrying a ticket, or a DONE retcode wearing a refusal
+        may hold a LIVE fill/pending.  Booking it as a clean
+        broker refusal announced NOT TAKEN and re-armed a
+        duplicate against it.  Book taken-unknown instead:
+        executed/layer_fills (the ticketless-ok precedent) plus
+        the distinguishing order_unknown counter, fingerprint
+        recorded, critical journal + alert.  Returns False for
+        a clean refusal (no ticket, no DONE, named reason)."""
+        _code = _reason_code(getattr(res, "reason_code", None))
+        _ticket = _strict_ticket(getattr(res, "ticket", None))
+        _rc = getattr(res, "retcode", None)
+        if _code not in ("order.unknown_broker",
+                         "order.send_unknown",
+                         "order.result_unreadable",
+                         "native.killed") \
+                and _ticket is None \
+                and _rc not in (10008, 10009, 10010):
+            return False
+
+        def _bump(key):
+            stats[key] = (_counter_value(stats.get(key, 0))
+                          or 0) + 1
+
+        _bump("order_unknown")
+        _bump("layer_fills" if is_layer else "executed")
+        if fingerprint and not is_layer:
+            try:
+                self.entry_gate.record_open(
+                    self._evaluation_now().timestamp(),
+                    fingerprint, trigger_key=trigger_key)
+            except Exception as exc:  # noqa: BLE001 — post-send
+                self._swallow_note(
+                    "unknown_send_fingerprint",
+                    "duplicate-guard fingerprint on unknown "
+                    "send", exc, alert=True)
+        try:
+            self.journal.log_note(
+                f"mt5: CRITICAL order outcome unknown {pb_name}: "
+                f"code {_code} retcode {_rc} ticket {_ticket} "
+                f"— a fill/pending may be live untracked; "
+                f"reconcile/adopt before any new order on this "
+                f"setup ({getattr(res, 'message', '')})")
+        except Exception as exc:  # noqa: BLE001 — post-send
+            self._swallow_note(
+                "unknown_send_journal",
+                "critical journal on unknown send", exc,
+                alert=True)
+        try:
+            self._send_alert(
+                f"MT5 CRITICAL {pb_name}: order outcome unknown "
+                f"({_code or _rc}) — reconcile the book now")
+        except Exception as exc:  # noqa: BLE001 — post-send
+            self._swallow_note(
+                "unknown_send_alert",
+                "critical alert on unknown send", exc)
+        return True
 
     def _place_live_order(self, pb, sig, stats: dict, **kwargs) -> None:
         """Order placement + desk-active hygiene (funnel seam lane).
@@ -30810,8 +31201,7 @@ class MT5Runner:
             return
         _t0 = time.monotonic()
         res = self._place_order_gated(executor, request)
-        self._health.note_order(time.monotonic() - _t0)
-        self._journal_new_breaches()
+        self._note_send_ancillary(_t0)
         if not res.ok:
             if res.reason_code == "path.paused":
                 stats["paused_at_send"] = stats.get(
@@ -30822,6 +31212,11 @@ class MT5Runner:
                 self.journal.log_note(
                     f"mt5: order refused {pb.name}: runner "
                     f"paused at broker send — no order placed")
+                return
+            if self._book_unknown_send(
+                    stats, pb.name, res, is_layer=is_layer,
+                    fingerprint=fingerprint,
+                    trigger_key=trigger_key):
                 return
             # Lane 29: the broker's reason (retcode + message)
             # was dropped here — the outcome classified as an
@@ -30890,9 +31285,14 @@ class MT5Runner:
             track_request.volume = _filled_vol
         # Slippage: adverse fill vs the tick mid the order aimed at
         # (long filled above the aim, short below it), in ATR units.
-        self._health.note_fill(
-            int(sig.direction) * (float(fill) - float(price)),
-            float(sig.atr))
+        try:
+            self._health.note_fill(
+                int(sig.direction) * (float(fill) - float(price)),
+                float(sig.atr))
+        except Exception as exc:  # noqa: BLE001 — post-fill
+            self._swallow_note(
+                "fill_health_note",
+                "health note_fill after broker fill", exc)
         if is_layer:
             self._record_layer_fill(pb.name, sig, fill=fill, lots=lots,
                                     stop0=stop0, stats=stats,
@@ -30903,26 +31303,40 @@ class MT5Runner:
                 self._evaluation_now().timestamp(), fingerprint,
                 trigger_key=trigger_key)
             self._record_open_identity(track_request, sig)
-        _narr_state, _narr_kwargs = self._narrative_fill_plan(sig, fill)
-        h1 = self._stack.frames["H1"]
-        _mgmt = getattr(sig, "management", None) or {}
-        self.tick_manager.open(ticket=int(res.ticket),
-                               request=track_request, fill_price=fill,
-                               entry_bar=len(h1) - 1 if entry_bar is None
-                               else entry_bar, broker_sl=stop0,
-                               playbook=pb.name,
-                               entry_zone=getattr(sig, "entry_zone",
-                                                  None),
-                               management_horizon=str(
-                                   _mgmt.get("management_horizon")
-                                   or ""),
-                               management_policy_id=str(
-                                   _mgmt.get("management_policy_id")
-                                   or ""),
-                               ladder_tiers=self._ladder_tiers_for(
-                                   request.alert_id,
-                                   fallback=_mgmt.get("ladder")),
-                               **_narr_kwargs)
+        # Order7a: the fill is booked BEFORE ancillary
+        # tracking/journal/chart work — an ancillary raise
+        # after the broker fill must never leave stats/TAKE
+        # blind (NOT TAKEN + duplicate against a live fill).
+        stats["executed"] = (_counter_value(
+            stats.get("executed", 0)) or 0) + 1
+        _narr_state = None
+        try:
+            _narr_state, _narr_kwargs = self._narrative_fill_plan(sig, fill)
+            h1 = self._stack.frames["H1"]
+            _mgmt = getattr(sig, "management", None) or {}
+            self.tick_manager.open(ticket=int(res.ticket),
+                                   request=track_request, fill_price=fill,
+                                   entry_bar=len(h1) - 1 if entry_bar is None
+                                   else entry_bar, broker_sl=stop0,
+                                   playbook=pb.name,
+                                   entry_zone=getattr(sig, "entry_zone",
+                                                      None),
+                                   management_horizon=str(
+                                       _mgmt.get("management_horizon")
+                                       or ""),
+                                   management_policy_id=str(
+                                       _mgmt.get("management_policy_id")
+                                       or ""),
+                                   ladder_tiers=self._ladder_tiers_for(
+                                       request.alert_id,
+                                       fallback=_mgmt.get("ladder")),
+                                   **_narr_kwargs)
+        except Exception as exc:  # noqa: BLE001 — post-fill
+            _narr_state = None
+            self._swallow_note(
+                'fill_tracking_open',
+                'tick-manager open after broker fill (position may be live untracked; reconcile/adopt)',
+                exc, alert=True)
         # Consolidated desk: the fill ACTIVATES the trade —
         # the lifecycle's third step, and the alert that
         # says the trade is live.
@@ -30949,12 +31363,17 @@ class MT5Runner:
         # manager all measure on the broker stop, and booking the
         # tighter structural stop understated true exposure
         # (2026-10-26: pool booked 2.28, broker exposure 3.27).
-        self._pool_for_open(
-            int(res.ticket), lots=float(lots), entry=float(fill),
-            stop=float(stop0),
-            direction=int(sig.direction),
-            alert_id=request.alert_id)
-        stats["executed"] = stats.get("executed", 0) + 1
+        try:
+            self._pool_for_open(
+                int(res.ticket), lots=float(lots), entry=float(fill),
+                stop=float(stop0),
+                direction=int(sig.direction),
+                alert_id=request.alert_id)
+        except Exception as exc:  # noqa: BLE001 — post-fill
+            self._swallow_note(
+                'fill_pool_open',
+                'risk-pool open after broker fill', exc,
+                alert=True)
         # Open record: without it, /trades /report /harvest cannot see
         # this fill (they join close -> open by alert_id).  Two stops
         # ride the record, each under its own name: ``stop`` is the
@@ -30966,59 +31385,70 @@ class MT5Runner:
                 abs(fill - float(stop0)), lots)
         except Exception:
             risk_money = 0.0
-        self.journal.log_open(
-            alert_id=request.alert_id, instrument=self.cfg.symbol,
-            mode="MT5", playbook=pb.name, phase="live",
-            direction=int(sig.direction),
-            score=(float(score.total)
-                   if score is not None else float(sig.score)),
-            source="mt5", ticket=int(res.ticket), entry=float(fill),
-            stop=float(sig.invalidation), broker_sl=float(stop0),
-            volume=float(lots),
-            risk_money=float(risk_money),
-            factors=list(getattr(sig, "factors", []) or []),
-            intended_entry=float(sig.entry_ref),
-            slippage=(int(sig.direction)
-                      * (float(fill) - float(sig.entry_ref))))
-        self.journal.log_note(
-            f"mt5 fill: ticket {res.ticket} {pb.name} "
-            f"{'+' if sig.direction > 0 else '-'}1 {lots} lots @ {fill:.2f} "
-            f"SL {stop0:.2f}")
-        _sd = self._sizing_detail.get(request.alert_id)
-        if _sd is not None:
-            _pool = self._pools.get(int(res.ticket))
+        try:
+            self.journal.log_open(
+                alert_id=request.alert_id, instrument=self.cfg.symbol,
+                mode="MT5", playbook=pb.name, phase="live",
+                direction=int(sig.direction),
+                score=(float(score.total)
+                       if score is not None else float(sig.score)),
+                source="mt5", ticket=int(res.ticket), entry=float(fill),
+                stop=float(sig.invalidation), broker_sl=float(stop0),
+                volume=float(lots),
+                risk_money=float(risk_money),
+                factors=list(getattr(sig, "factors", []) or []),
+                intended_entry=float(sig.entry_ref),
+                slippage=(int(sig.direction)
+                          * (float(fill) - float(sig.entry_ref))))
             self.journal.log_note(
-                f"mt5 sizing: {pb.name} authorized risk "
-                f"${_sd['authorized_risk']:.2f} -> estimated stop "
-                f"exposure "
-                f"${_sd.get('estimated_stop_exposure', _sd['realized_risk']):.2f} "
-                f"(quantization drag "
-                f"${_sd['drag']:.2f}, raw {_sd['raw_lots']:.4f} "
-                f"lots"
-                f"{' · MIN-LOT FLOOR' if _sd.get('min_override') else ''}) · pool "
-                f"{_pool.state() if _pool is not None else 'n/a'}")
+                f"mt5 fill: ticket {res.ticket} {pb.name} "
+                f"{'+' if sig.direction > 0 else '-'}1 {lots} lots @ {fill:.2f} "
+                f"SL {stop0:.2f}")
+            _sd = self._sizing_detail.get(request.alert_id)
+            if _sd is not None:
+                _pool = self._pools.get(int(res.ticket))
+                self.journal.log_note(
+                    f"mt5 sizing: {pb.name} authorized risk "
+                    f"${_sd['authorized_risk']:.2f} -> estimated stop "
+                    f"exposure "
+                    f"${_sd.get('estimated_stop_exposure', _sd['realized_risk']):.2f} "
+                    f"(quantization drag "
+                    f"${_sd['drag']:.2f}, raw {_sd['raw_lots']:.4f} "
+                    f"lots"
+                    f"{' · MIN-LOT FLOOR' if _sd.get('min_override') else ''}) · pool "
+                    f"{_pool.state() if _pool is not None else 'n/a'}")
+        except Exception as exc:  # noqa: BLE001 — post-fill
+            self._swallow_note(
+                'fill_journal_open',
+                'open-record journal after broker fill',
+                exc, alert=True)
         # Fill chart: same levels + the actual fill price, saved
         # alongside the signal chart and attached to the fill alert.
         # Step 7: decision score + broker stop mirror the fill record
         # logged just above (score.total or sig.score; stop0).
-        pngs, _paths = self._build_chart(
-            sig, verdict, alert_id=request.alert_id, playbook=pb.name,
-            fill_price=fill, suffix="-fill",
-            decision_score=(float(score.total)
-                            if score is not None else float(sig.score)),
-            broker_stop=float(stop0), ticket=int(res.ticket))
-        _, view_path = self._build_signal_view(
-            sig, verdict, alert_id=request.alert_id, playbook=pb.name,
-            fill_price=fill, suffix="-fill",
-            decision_score=(float(score.total)
-                            if score is not None else float(sig.score)),
-            broker_stop=float(stop0), ticket=int(res.ticket))
-        self._send_alert(
-            f"MT5 FILL {pb.name} {'+' if sig.direction > 0 else '-'}1 "
-            f"{lots} lots @ {fill:.2f} SL {stop0:.2f} "
-            f"(ticket {res.ticket})",
-            chart_pngs=pngs, html_path=view_path)
+        try:
+            pngs, _paths = self._build_chart(
+                sig, verdict, alert_id=request.alert_id, playbook=pb.name,
+                fill_price=fill, suffix="-fill",
+                decision_score=(float(score.total)
+                                if score is not None else float(sig.score)),
+                broker_stop=float(stop0), ticket=int(res.ticket))
+            _, view_path = self._build_signal_view(
+                sig, verdict, alert_id=request.alert_id, playbook=pb.name,
+                fill_price=fill, suffix="-fill",
+                decision_score=(float(score.total)
+                                if score is not None else float(sig.score)),
+                broker_stop=float(stop0), ticket=int(res.ticket))
+            self._send_alert(
+                f"MT5 FILL {pb.name} {'+' if sig.direction > 0 else '-'}1 "
+                f"{lots} lots @ {fill:.2f} SL {stop0:.2f} "
+                f"(ticket {res.ticket})",
+                chart_pngs=pngs, html_path=view_path)
 
+        except Exception as exc:  # noqa: BLE001 — post-fill
+            self._swallow_note(
+                'fill_chart_alert',
+                'fill chart/alert after broker fill', exc)
     # ------------------------------------------------------- pending orders
     # A pending LIMIT / STOP is a broker order waiting for the market:
     # the market comes to it (limit) or breaks through it (stop).
@@ -31258,8 +31688,7 @@ class MT5Runner:
             return False
         _t0 = time.monotonic()
         res = self._place_order_gated(self.executor, request)
-        self._health.note_order(time.monotonic() - _t0)
-        self._journal_new_breaches()
+        self._note_send_ancillary(_t0)
         if not res.ok:
             if res.reason_code == "path.paused":
                 stats["paused_at_send"] = stats.get(
@@ -31280,6 +31709,9 @@ class MT5Runner:
             # candidate — and the P0 evidence (order type, age,
             # validity) rides the refusal record.  No order-type
             # change happens here, ever.
+            if self._book_unknown_send(
+                    stats, pb.name, res, is_layer=is_layer):
+                return True
             _opp = None
             if res.reason_code == "order.wrong_sided_price":
                 _opp = self._transition_refused_opportunity(
@@ -31315,61 +31747,88 @@ class MT5Runner:
                 f"MT5 CRITICAL {pb.name}: pending reported ok "
                 "with no ticket — reconcile the book now")
             return True
-        placed_bar = entry_bar if entry_bar is not None \
-            else self._current_h1_bar()
-        order = PendingOrder(
-            ticket=int(res.ticket), symbol=self.cfg.symbol, kind=kind,
-            direction=int(sig.direction), price=float(level),
-            volume=float(request.volume), sl=float(request.stop_loss),
-            tp=float(request.take_profit)
-            if request.take_profit else None,
-            magic=self.cfg.magic, alert_id=request.alert_id)
-        state = self._track_pending_order(
-            order, playbook=pb.name, zone=(verdict or {}).get("zone"),
-            invalidation=float(sig.invalidation),
-            placed_bar=placed_bar, sig=sig, verdict=verdict,
-            track_request=track_request, is_layer=is_layer,
-            ladder_levels=ladder_levels, ladder_lots=ladder_lots,
-            decision_score=(float(score.total)
-                            if score is not None else None))
-        if is_layer and funding_events:
-            self._pending_funding[state.ticket] = list(funding_events)
-        stats["pending"] = stats.get("pending", 0) + 1
-        self.journal.log_note(
-            f"mt5 pending: {kind.upper()} {pb.name} "
-            f"{'+' if sig.direction > 0 else '-'}1 "
-            f"{request.volume} lots @ {level:.2f} "
-            f"(ticket {res.ticket}) SL {request.stop_loss:.2f} "
-            f"validity conviction "
-            f"{state.validity.conviction:.2f} prior, re-judged "
-            f"every {state.entry_clock} close — no bar expiry")
+        try:
+            placed_bar = entry_bar if entry_bar is not None \
+                else self._current_h1_bar()
+            order = PendingOrder(
+                ticket=int(res.ticket), symbol=self.cfg.symbol, kind=kind,
+                direction=int(sig.direction), price=float(level),
+                volume=float(request.volume), sl=float(request.stop_loss),
+                tp=float(request.take_profit)
+                if request.take_profit else None,
+                magic=self.cfg.magic, alert_id=request.alert_id)
+            state = self._track_pending_order(
+                order, playbook=pb.name, zone=(verdict or {}).get("zone"),
+                invalidation=float(sig.invalidation),
+                placed_bar=placed_bar, sig=sig, verdict=verdict,
+                track_request=track_request, is_layer=is_layer,
+                ladder_levels=ladder_levels, ladder_lots=ladder_lots,
+                decision_score=(float(score.total)
+                                if score is not None else None))
+            if is_layer and funding_events:
+                self._pending_funding[state.ticket] = list(funding_events)
+            stats["pending"] = stats.get("pending", 0) + 1
+            self.journal.log_note(
+                f"mt5 pending: {kind.upper()} {pb.name} "
+                f"{'+' if sig.direction > 0 else '-'}1 "
+                f"{request.volume} lots @ {level:.2f} "
+                f"(ticket {res.ticket}) SL {request.stop_loss:.2f} "
+                f"validity conviction "
+                f"{state.validity.conviction:.2f} prior, re-judged "
+                f"every {state.entry_clock} close — no bar expiry")
+        except Exception as exc:  # noqa: BLE001 — post-accept
+            # Order7a: the broker accepted the pending; a
+            # tracking/journal raise must not crash into
+            # NOT TAKEN + a second pending.  Tracked: swallow
+            # named.  Untracked: taken-unknown booking.
+            if int(res.ticket) in dict.keys(
+                    getattr(self, '_pending_orders', {}) or {}):
+                self._swallow_note(
+                    'pending_track_journal',
+                    'pending journal after acceptance', exc)
+            else:
+                stats['order_unknown'] = (_counter_value(
+                    stats.get('order_unknown', 0)) or 0) + 1
+                stats['executed'] = (_counter_value(
+                    stats.get('executed', 0)) or 0) + 1
+                self._swallow_note(
+                    'pending_tracking_open',
+                    'pending tracking after broker acceptance (resting order may be live untracked; reconcile/adopt)',
+                    exc, alert=True)
+            return True
         # Pending chart + alert, marked PENDING: the entry line IS
         # the pending level (sig.entry_ref), the fill line comes
         # only when the market reaches it.
         # Step 7: decision score + broker stop mirror the pending
         # record (score.total or None; the pending order's stop).
-        pngs, _paths = self._build_chart(
-            sig, verdict, alert_id=request.alert_id, playbook=pb.name,
-            suffix="-pending",
-            decision_score=(float(score.total)
-                            if score is not None else None),
-            broker_stop=float(request.stop_loss),
-            ticket=int(res.ticket))
-        _, view_path = self._build_signal_view(
-            sig, verdict, alert_id=request.alert_id, playbook=pb.name,
-            suffix="-pending",
-            decision_score=(float(score.total)
-                            if score is not None else None),
-            broker_stop=float(request.stop_loss),
-            ticket=int(res.ticket))
-        self._send_alert(
-            f"MT5 PENDING {kind.upper()} {pb.name} "
-            f"{'+' if sig.direction > 0 else '-'}1 "
-            f"{request.volume} lots @ {level:.2f} "
-            f"SL {request.stop_loss:.2f} (ticket {res.ticket})",
-            chart_pngs=pngs, html_path=view_path)
-        return True
+        try:
+            pngs, _paths = self._build_chart(
+                sig, verdict, alert_id=request.alert_id, playbook=pb.name,
+                suffix="-pending",
+                decision_score=(float(score.total)
+                                if score is not None else None),
+                broker_stop=float(request.stop_loss),
+                ticket=int(res.ticket))
+            _, view_path = self._build_signal_view(
+                sig, verdict, alert_id=request.alert_id, playbook=pb.name,
+                suffix="-pending",
+                decision_score=(float(score.total)
+                                if score is not None else None),
+                broker_stop=float(request.stop_loss),
+                ticket=int(res.ticket))
+            self._send_alert(
+                f"MT5 PENDING {kind.upper()} {pb.name} "
+                f"{'+' if sig.direction > 0 else '-'}1 "
+                f"{request.volume} lots @ {level:.2f} "
+                f"SL {request.stop_loss:.2f} (ticket {res.ticket})",
+                chart_pngs=pngs, html_path=view_path)
+            return True
 
+        except Exception as exc:  # noqa: BLE001 — post-accept
+            self._swallow_note(
+                'pending_chart_alert',
+                'pending chart/alert after acceptance', exc)
+        return True
     def _cancel_pending(self, ticket: int, reason: str,
                         stats: dict):
         with _runner_lock(self, "_mutation_lock"):
@@ -32083,6 +32542,108 @@ class MT5Runner:
         norm = text.strip().upper()
         return norm or None
 
+    @staticmethod
+    def _adopt_number(value) -> float | None:
+        """Exact numeric dress (order7b): Decimal/Fraction broker
+        legs read as absent — a Decimal owner SL was replaced
+        (widened when tight), a Decimal entry orphaned the
+        position, a Decimal ATR abstained forever.  Exact types
+        only; subclasses/strings/bools stay junk, huge exponents
+        refuse instead of overflowing."""
+        v = _finite_float(value)
+        if v is not None:
+            return v
+        if type(value) is Decimal:
+            if not value.is_finite():
+                return None
+            try:
+                f = float(value)
+            except (OverflowError, ValueError):
+                return None
+            return f if math.isfinite(f) else None
+        from fractions import Fraction
+        if type(value) is Fraction:
+            try:
+                f = float(value)
+            except OverflowError:
+                return None
+            return f if math.isfinite(f) else None
+        return None
+
+    @staticmethod
+    def _adopt_int(value) -> int | None:
+        """Exact integral dress (order7b): numpy/Decimal/Fraction
+        ticket, direction, magic and retcode read as junk — the
+        position orphaned, manual TP never installed, a placed
+        modify booked rejected and retried.  Bounded <2**63;
+        bool/float/str stay junk."""
+        if type(value) is int:
+            return value if abs(value) < 2 ** 63 else None
+        if type(value).__module__ == "numpy" and \
+                type(value).__name__ in (
+                    "int8", "int16", "int32", "int64", "uint8",
+                    "uint16", "uint32", "uint64"):
+            v = int(value)
+            return v if abs(v) < 2 ** 63 else None
+        if type(value) is Decimal and value.is_finite() \
+                and value == value.to_integral_value() \
+                and abs(value) < 2 ** 63:
+            return int(value)
+        from fractions import Fraction
+        if type(value) is Fraction and value.denominator == 1 \
+                and abs(value) < 2 ** 63:
+            return int(value)
+        return None
+
+    @classmethod
+    def _adopt_direction(cls, value) -> int | None:
+        v = cls._adopt_int(value)
+        return v if v in (1, -1) else None
+
+    @classmethod
+    def _adopt_ticket(cls, value) -> int | None:
+        v = cls._adopt_int(value)
+        return v if v is not None and 0 < v < 2 ** 63 else None
+
+    def _adopt_note(self, msg) -> None:
+        """Journal note that never escapes the adoption seam
+        (order7b: a journal raise after tick-adopt left the
+        tracked position naked — protection never ran)."""
+        try:
+            self.journal.log_note(msg)
+        except Exception as exc:  # noqa: BLE001 — named, guarded
+            try:
+                self._swallow_note("adopt_note", "adoption journal "
+                                   "note", exc)
+            except Exception:  # noqa: BLE001,S110 — log stands
+                pass
+
+    def _adopt_alert(self, msg) -> None:
+        """Owner alert that never escapes the seam (order7b: an
+        alert raise after a placed modify booked failure to the
+        caller and killed the reconcile pass)."""
+        try:
+            self._send_alert(msg)
+        except Exception as exc:  # noqa: BLE001 — named, guarded
+            try:
+                self._swallow_note("adopt_alert", "adoption owner "
+                                   "alert", exc)
+            except Exception:  # noqa: BLE001,S110 — log stands
+                pass
+
+    def _adopt_ref(self, price) -> float | None:
+        """Live ref price or last-tick mid, container-safe
+        (order7b: a lying _last_tick dict raised out of adoption
+        before protection)."""
+        ref = self._valid_level(price)
+        if ref is not None:
+            return ref
+        try:
+            tick = getattr(self, "_last_tick", None)
+            return self._valid_level(_stored_get(tick, "mid"))
+        except Exception:  # noqa: BLE001 — no ref, abstain named
+            return None
+
     def _known_manual(self, magic) -> bool:
         """Known-manual = a real int magic that is not ours
         (terminal hand-trades carry 0).  Junk magic (string/None/
@@ -32090,8 +32651,14 @@ class MT5Runner:
         stringified engine magic installed a TP on a trend
         position that deliberately runs no-TP."""
         cfg_magic = getattr(getattr(self, "cfg", None), "magic", None)
-        return type(magic) is int and type(cfg_magic) is int \
-            and magic != cfg_magic
+        if type(magic) is int:
+            # A huge exact-int magic is still a known foreign
+            # identity; only equality with ours matters.
+            return type(cfg_magic) is int and magic != cfg_magic
+        magic_v = self._adopt_int(magic)
+        cfg_v = self._adopt_int(cfg_magic)
+        return magic_v is not None and cfg_v is not None \
+            and magic_v != cfg_v
 
     @staticmethod
     def _protect_slot(raw) -> dict | None:
@@ -32101,15 +32668,27 @@ class MT5Runner:
         retry path, leaving the position naked unalerted)."""
         if not isinstance(raw, dict):
             return None
-        attempts = _stored_get(raw, "attempts", 0)
-        if type(attempts) is not int or attempts < 0:
-            attempts = 0
-        next_ts = _finite_float(_stored_get(raw, "next_ts", 0.0))
-        if next_ts is None:
-            next_ts = 0.0
-        return {"attempts": min(attempts, 10 ** 6),
-                "next_ts": next_ts,
-                "alerted": _stored_get(raw, "alerted") is True}
+        # Order7b: respelled slot keys ("Next_Ts"/"Alerted")
+        # bypassed backoff and re-alerted every reconcile — a
+        # respelling is the same field wearing a costume.
+        # Exact + respelled duplicates resolve conservatively
+        # (max attempts / latest next_ts / alerted if any says
+        # so); corrupt values still read absent (order6b).
+        attempts, next_ts, alerted = 0, 0.0, False
+        for key, val in _stored_items(raw):
+            field = _norm_acct_key(key)
+            if field == "attempts":
+                v = MT5Runner._adopt_int(val)
+                if v is not None and v > attempts:
+                    attempts = v
+            elif field == "next_ts":
+                v = MT5Runner._adopt_number(val)
+                if v is not None and v > next_ts:
+                    next_ts = v
+            elif field == "alerted" and val is True:
+                alerted = True
+        return {"attempts": min(max(attempts, 0), 10 ** 6),
+                "next_ts": next_ts, "alerted": alerted}
 
     @staticmethod
     def _protect_backoff(attempts: int) -> float:
@@ -32117,24 +32696,38 @@ class MT5Runner:
                    900.0)
 
     def _adopt_rows(self, live, label):
-        """Yield broker rows; a container dying mid-iteration is
-        a named failure, never a startup crash (order6b: the
-        for-loop raised past row isolation and killed adoption
-        of every later row — and startup itself)."""
+        """Snapshot broker rows BEFORE any adoption side effect
+        (order7b: the aliased broker list was mutated by a
+        modify/track callback mid-iteration and later rows were
+        silently skipped — never adopted, never protected).
+        A container dying mid-iteration is a named failure,
+        never a startup crash (order6b); rows already read
+        stand.  The snapshot is capped: an unbounded row stream
+        is a corrupt reply, named and truncated."""
+        rows = []
         iterator = iter(live)
         while True:
             try:
-                yield next(iterator)
+                row = next(iterator)
             except StopIteration:
-                # Normal exhaustion of the broker row stream,
-                # not a failure — rows already read stand.
-                return
+                return rows
             except Exception as exc:  # noqa: BLE001 — named
-                self.journal.log_note(
+                self._adopt_note(
                     f"mt5: startup {label} failed: row stream "
                     f"died mid-iteration ({type(exc).__name__}: "
                     f"{exc}) — rows already read stand")
-                return
+                return rows
+            rows.append(row)
+            if len(rows) >= 10000:
+                self._adopt_note(
+                    f"mt5: startup {label} failed: row stream "
+                    "exceeds 10000 rows — snapshot truncated, "
+                    "excess rows not adopted this pass")
+                self._adopt_alert(
+                    f"⚠️ MT5 startup {label} reply exceeds 10000 "
+                    "rows — excess broker rows not adopted; "
+                    "check the terminal")
+                return rows
 
     def _adopt_existing_pending(self, executor: MT5Executor) -> None:
         """Adopt broker pending orders with our magic (restart sync).
@@ -32158,11 +32751,11 @@ class MT5Runner:
         try:
             live = executor.pending_orders(self.cfg.symbol)
         except Exception as exc:
-            self.journal.log_note(
+            self._adopt_note(
                 f"mt5: startup pending orders failed: {exc}")
             return
         if not isinstance(live, (list, tuple)):
-            self.journal.log_note(
+            self._adopt_note(
                 "mt5: startup pending orders failed: executor "
                 f"returned {type(live).__name__}, not a list")
             return
@@ -32171,16 +32764,41 @@ class MT5Runner:
             try:
                 self._adopt_one_pending(order, seen)
             except Exception as exc:  # noqa: BLE001 — row isolation
-                self.journal.log_note(
+                self._adopt_note(
                     "mt5: adopted pending REFUSED ticket "
                     f"{getattr(order, 'ticket', None)!r}: row "
                     f"unreadable ({type(exc).__name__}: {exc})")
 
     def _adopt_one_pending(self, order, seen: dict | None = None
                            ) -> None:
+        # Reentrancy (order7b): a track callback re-entering
+        # adoption of the same pending ticket double-tracked /
+        # recursed; the in-flight ticket stands, nested is named.
+        _tkt = self._adopt_ticket(getattr(order, "ticket", None))
+        inflight = getattr(self, "_pending_adopt_inflight", None)
+        if type(inflight) is not set:
+            inflight = self._pending_adopt_inflight = set()
+        if _tkt is not None and _tkt in inflight:
+            self._adopt_note(
+                f"mt5: adopted pending REFUSED ticket {_tkt}: "
+                "reentrant adoption while the first is in flight "
+                "— first stands, never double-tracked")
+            return
+        if _tkt is not None:
+            inflight.add(_tkt)
+        try:
+            # The wrapper's ticket read IS the validated read —
+            # the body never re-reads it (lying-row flip).
+            self._adopt_one_pending_body(order, seen, _tkt)
+        finally:
+            if _tkt is not None:
+                inflight.discard(_tkt)
+
+    def _adopt_one_pending_body(self, order,
+                                seen: dict | None = None,
+                                ticket=None) -> None:
         # Snapshot once: every later read is the validated value.
-        magic = getattr(order, "magic", None)
-        ticket = getattr(order, "ticket", None)
+        magic = self._adopt_int(getattr(order, "magic", None))
         direction = getattr(order, "direction", None)
         price_raw = getattr(order, "price", None)
         volume_raw = getattr(order, "volume", None)
@@ -32197,13 +32815,12 @@ class MT5Runner:
         # Broker zero legs are absent legs (executor maps 0->None;
         # a raw 0 tracked as state.sl=0.0 / tp=0.0 otherwise).
         def _absent_leg(raw):
-            return raw is None or (type(raw) in (int, float)
-                                   and _finite_float(raw) == 0.0)
+            return raw is None or self._adopt_number(raw) == 0.0
         sl = None if _absent_leg(sl_raw) else self._valid_level(sl_raw)
         tp = None if _absent_leg(tp_raw) else self._valid_level(tp_raw)
         _kind_text = _stored_str(kind_raw)
         kind = _kind_text.strip().lower() if _kind_text else None
-        direction = _strict_direction(direction)
+        direction = self._adopt_direction(direction)
         legs_ok = price is not None and direction is not None
         if legs_ok and not _absent_leg(sl_raw):
             legs_ok = sl is not None and price * 1e-5 \
@@ -32211,36 +32828,45 @@ class MT5Runner:
         if legs_ok and not _absent_leg(tp_raw):
             legs_ok = tp is not None and price * 1e-5 \
                 < direction * (tp - price) <= price * 0.5
-        if type(ticket) is not int or not 0 < ticket < 2 ** 63 \
+        if ticket is None \
                 or self._norm_symbol(symbol_raw) \
                 != self._norm_symbol(self.cfg.symbol) \
                 or kind not in ("limit", "stop") \
                 or not legs_ok \
                 or price is None or price < 1e-4 \
                 or volume is None or not 0.001 <= volume <= 100.0:
-            self.journal.log_note(
+            self._adopt_note(
                 f"mt5: adopted pending REFUSED ticket {ticket!r}: "
                 "degenerate broker row "
                 f"(symbol={symbol_raw!r} kind={kind_raw!r} "
                 f"direction={direction!r} price={price_raw!r} "
                 f"volume={volume_raw!r} sl={sl_raw!r} tp={tp_raw!r})")
             return
-        signature = (kind, direction, price, volume, sl, tp)
+        signature = (kind, direction, price, volume, sl, tp,
+                     _stored_str(alert_raw) or "")
         if seen is not None:
             prior = seen.get(ticket)
             if prior is not None:
                 if prior != signature:
-                    self.journal.log_note(
+                    self._adopt_note(
                         f"mt5: adopted pending ticket {ticket} "
                         "duplicate conflict in one broker snapshot "
                         f"(kept {prior}, refused {signature}) — "
                         "first row stands, conflict named")
                 return
             seen[ticket] = signature
-        tracked_pos = self.tick_manager.position(ticket)
+        try:
+            tracked_pos = self.tick_manager.position(ticket)
+        except Exception as exc:  # noqa: BLE001 — named, guarded
+            self._adopt_note(
+                f"mt5: adopted pending ticket {ticket}: tracked-"
+                f"position read failed ({type(exc).__name__}: "
+                f"{exc}) — pending adoption continues, fill "
+                "reconciliation still guards double-tracking")
+            tracked_pos = None
         if tracked_pos is not None \
                 and not getattr(tracked_pos, "closed", False):
-            self.journal.log_note(
+            self._adopt_note(
                 f"mt5: adopted pending REFUSED ticket {ticket}: "
                 "ticket already tracked as a live position "
                 "(fill transition) — never double-tracked")
@@ -32249,7 +32875,7 @@ class MT5Runner:
             getattr(self, "_pending_orders", None), ticket)
         if state is not None:
             if state.direction != direction or state.kind != kind:
-                self.journal.log_note(
+                self._adopt_note(
                     f"mt5: adopted pending ticket {ticket} "
                     "identity conflict vs tracked pending "
                     f"(tracked {state.kind} dir {state.direction}, "
@@ -32259,15 +32885,22 @@ class MT5Runner:
             new_sl = sl if sl is not None else price
             if (state.level, state.volume, state.sl, state.tp) \
                     != (price, volume, new_sl, tp):
-                self.journal.log_note(
+                self._adopt_note(
                     f"mt5: adopted pending ticket {ticket} broker "
                     f"legs followed (@{price:.2f} SL {sl} TP {tp} "
                     f"vol {volume}) — tracked state was stale")
-                state.level = price
-                state.volume = volume
-                state.sl = new_sl
-                state.tp = tp
-                state.invalidation = sl or price
+                try:
+                    state.level = price
+                    state.volume = volume
+                    state.sl = new_sl
+                    state.tp = tp
+                    state.invalidation = sl or price
+                except Exception as exc:  # noqa: BLE001 — named
+                    self._adopt_note(
+                        f"mt5: adopted pending ticket {ticket} "
+                        "broker legs could not be booked onto "
+                        f"tracked state ({type(exc).__name__}: "
+                        f"{exc}) — tracked state may be stale")
             return
         alert_id = _stored_str(alert_raw) or ""
         # Recover the playbook from the alert_id (longest
@@ -32275,17 +32908,35 @@ class MT5Runner:
         # dashes, so rsplit parsing lies): validity must
         # judge the adopted pending on the clock it fired
         # on, not H1 by default (resume lane).
-        playbook = self._registered_playbook_of(alert_id)
+        try:
+            playbook = self._registered_playbook_of(alert_id)
+        except Exception:  # noqa: BLE001 — identity unknown
+            playbook = ""
         clean = PendingOrder(
             ticket=ticket, symbol=self.cfg.symbol, kind=kind,
             direction=direction, price=price, volume=volume,
             sl=sl, tp=tp, magic=magic, alert_id=alert_id)
-        self._track_pending_order(
-            clean, playbook=playbook, zone=None,
-            invalidation=sl or price,
-            placed_bar=self._current_h1_bar(),
-            sig=None, verdict=None, track_request=None)
-        self.journal.log_note(
+        try:
+            placed_bar = self._current_h1_bar()
+        except Exception:  # noqa: BLE001 — age unknown, bar 0
+            placed_bar = 0
+        try:
+            self._track_pending_order(
+                clean, playbook=playbook, zone=None,
+                invalidation=sl or price,
+                placed_bar=placed_bar,
+                sig=None, verdict=None, track_request=None)
+        except Exception as exc:  # partial track?
+            if _stored_get(getattr(self, "_pending_orders", None),
+                           ticket) is not None:
+                self._adopt_note(
+                    f"mt5: adopted pending ticket {ticket} "
+                    "tracked, then tracking raised "
+                    f"({type(exc).__name__}: {exc}) — tracked "
+                    "state stands, never double-tracked")
+                return
+            raise
+        self._adopt_note(
             f"mt5: adopted pending {kind} ticket "
             f"{ticket} (@{price:.2f} "
             f"SL {sl}) playbook={playbook or 'unknown'}")
@@ -32295,7 +32946,7 @@ class MT5Runner:
         # Exec7b: exact stored number only — a lying float/int
         # subclass claimed a sane level over stored junk and
         # tracked/protected at the claimed geometry.
-        v = _finite_float(value)
+        v = MT5Runner._adopt_number(value)
         return v if v is not None and 0 < v <= 1e7 else None
 
     def _position_needs_protection(self, pos, price=None) -> bool:
@@ -32318,8 +32969,8 @@ class MT5Runner:
         if sl is None:
             return True
         entry = self._valid_level(getattr(pos, "entry_price", None))
-        direction = getattr(pos, "direction", None)
-        direction = _strict_direction(direction)
+        direction = self._adopt_direction(
+            getattr(pos, "direction", None))
         if entry is not None and direction is not None:
             if direction * (entry - sl) > entry * 0.5:
                 return True
@@ -32489,13 +33140,35 @@ class MT5Runner:
         when the owner SL is live only the TP leg is missing —
         the alert says so, never UNPROTECTED."""
         _ticket_raw = getattr(pos, "ticket", None)
-        if type(_ticket_raw) is not int \
-                or not 0 < _ticket_raw < 2 ** 63:
-            self.journal.log_note(
+        ticket = self._adopt_ticket(_ticket_raw)
+        if ticket is None:
+            self._adopt_note(
                 f"mt5 {source}: protect REFUSED ticket "
                 f"{_ticket_raw!r} is not a ticket — no modify sent")
             return False
-        ticket = _ticket_raw
+        # Reentrancy (order7b): a modify/alert callback
+        # re-entering protection for the same ticket sent a
+        # second modify + alert per nesting level — the
+        # in-flight modify stands, nested calls are named.
+        inflight = getattr(self, "_protect_inflight", None)
+        if type(inflight) is not set:
+            inflight = self._protect_inflight = set()
+        if ticket in inflight:
+            self._adopt_note(
+                f"mt5 {source}: protect ticket {ticket} already "
+                "in flight — reentrant call refused, first "
+                "modify stands")
+            return False
+        inflight.add(ticket)
+        try:
+            return self._protect_broker_position_body(
+                pos, price, source, ticket)
+        finally:
+            inflight.discard(ticket)
+
+    def _protect_broker_position_body(self, pos, price,
+                                      source: str,
+                                      ticket: int) -> bool:
         state = getattr(self, "_protect_state", None)
         if type(state) is not dict:
             # Exec7b: a dict subclass whose get/set lie silenced
@@ -32503,7 +33176,7 @@ class MT5Runner:
             state = self._protect_state = dict(_stored_items(state))
         now = time.monotonic()
         entry = self._valid_level(getattr(pos, "entry_price", None))
-        direction = _strict_direction(
+        direction = self._adopt_direction(
             getattr(pos, "direction", None)) or 0
         magic = getattr(pos, "magic", None)
         sl_raw = getattr(pos, "sl", None)
@@ -32518,7 +33191,7 @@ class MT5Runner:
         if not _symbol \
                 or _volume is None \
                 or not 0.001 <= _volume <= 100.0:
-            self.journal.log_note(
+            self._adopt_note(
                 f"mt5 {source}: protect REFUSED ticket {ticket}: "
                 f"symbol/volume corrupt (symbol={_symbol_raw!r} "
                 f"volume={getattr(pos, 'volume', None)!r}) "
@@ -32536,7 +33209,7 @@ class MT5Runner:
             ref = entry
             ref_substituted = True
         if entry is None or entry < 1e-4 or direction not in (1, -1):
-            self.journal.log_note(
+            self._adopt_note(
                 f"mt5 {source}: protect REFUSED ticket {ticket}: "
                 f"entry/direction corrupt (entry={entry!r} "
                 f"direction={getattr(pos, 'direction', None)!r}) "
@@ -32561,14 +33234,14 @@ class MT5Runner:
             if slot is None or not slot["alerted"]:
                 state[_pkey] = {"attempts": 0, "next_ts": 0.0,
                                  "alerted": True}
-                self.journal.log_note(
+                self._adopt_note(
                     f"mt5 {source}: ticket {ticket} {_symbol} "
                     + ("UNPROTECTED — no live price yet, "
                        "protective SL/TP pending first tick"
                        if sl_have is None else
                        f"owner SL {sl_have:.2f} live, TP "
                        "placement pending first tick"))
-                self._send_alert(
+                self._adopt_alert(
                     f"⚠️ MT5 {'UNPROTECTED position' if sl_have is None else 'TP pending on position'} "
                     f"ticket {ticket} {_symbol} — "
                     + ("SL/TP pending first live price; "
@@ -32588,7 +33261,7 @@ class MT5Runner:
                 direction * (entry - sl_have) > entry * 0.5
                 or (not ref_substituted
                     and direction * (ref - sl_have) <= 0)):
-            self.journal.log_note(
+            self._adopt_note(
                 f"mt5 {source}: ticket {ticket} {_symbol} "
                 f"existing SL {sl_have:.2f} is wrong-side of "
                 f"price {ref:.2f} — never sent; placing "
@@ -32599,7 +33272,7 @@ class MT5Runner:
                 < direction * (tp_have - entry) <= entry * 0.5
                 or (not ref_substituted
                     and direction * (tp_have - ref) <= 0)):
-            self.journal.log_note(
+            self._adopt_note(
                 f"mt5 {source}: ticket {ticket} {_symbol} "
                 f"existing TP {tp_have:.2f} is wrong-side "
                 f"(entry {entry:.2f} price {ref:.2f}) — it "
@@ -32615,7 +33288,7 @@ class MT5Runner:
             # boundary is respected at this seam too, not only
             # at the needs-protection gate (order6b).
             dict.pop(state, _pkey, None)
-            self.journal.log_note(
+            self._adopt_note(
                 f"mt5 {source}: ticket {ticket} {_symbol} owner "
                 f"SL {sl_have:.2f} live, no TP placed — "
                 + ("engine position runs no-TP by design"
@@ -32625,7 +33298,16 @@ class MT5Runner:
             return True
         if slot is not None and now < slot["next_ts"]:
             return False
-        atr = _finite_float(self._adoption_atr(_symbol)) or 0.0
+        try:
+            atr = self._adopt_number(
+                self._adoption_atr(_symbol)) or 0.0
+        except Exception as exc:  # noqa: BLE001 — abstain named
+            self._adopt_note(
+                f"mt5 {source}: protect ticket {ticket} "
+                f"{_symbol} ATR read raised "
+                f"({type(exc).__name__}: {exc}) — abstaining, "
+                "retrying with backoff")
+            atr = 0.0
         if atr <= entry * 1e-5 or atr > entry * 0.5:
             # Order5b: epsilon ATR placed an epsilon SL/TP pair
             # (instant stop); corrupt-scale ATR placed a >50%
@@ -32634,7 +33316,7 @@ class MT5Runner:
             if slot is None or not slot["alerted"]:
                 state[_pkey] = {"attempts": 0, "next_ts": now + 30.0,
                                  "alerted": True}
-                self.journal.log_note(
+                self._adopt_note(
                     f"mt5 {source}: protect REFUSED ticket {ticket} "
                     f"{_symbol} "
                     + ("UNPROTECTED" if naked else
@@ -32642,7 +33324,7 @@ class MT5Runner:
                     + f" — no usable ATR ({atr!r}) to build "
                     "geometry, retrying; set SL/TP manually or "
                     "wait for bars")
-                self._send_alert(
+                self._adopt_alert(
                     f"⚠️ MT5 {'UNPROTECTED position' if naked else 'TP pending on position'} "
                     f"ticket {ticket} {_symbol} — "
                     + ("no SL/TP and no ATR yet; engine retrying"
@@ -32660,8 +33342,19 @@ class MT5Runner:
             if risk <= 0:
                 risk = atr
         else:
-            dist, stop_src = self._adoption_stop_distance(
-                entry, d, atr, symbol=_symbol)
+            try:
+                dist, stop_src = self._adoption_stop_distance(
+                    entry, d, atr, symbol=_symbol)
+                dist = self._adopt_number(dist)
+                if dist is None or dist <= 0:
+                    raise ValueError("unusable stop distance")
+            except Exception as exc:  # noqa: BLE001 — floor stands
+                self._adopt_note(
+                    f"mt5 {source}: protect ticket {ticket} "
+                    f"{_symbol} structure distance unreadable "
+                    f"({type(exc).__name__}: {exc}) — 1.5xATR "
+                    "floor geometry stands")
+                dist, stop_src = 1.5 * atr, "1.5xATR floor"
             sl = entry - d * dist
             if d * (ref - sl) < 0.5 * atr:
                 # Price already adverse: keep the full structure
@@ -32674,9 +33367,16 @@ class MT5Runner:
             tp = entry + d * max(1.5 * risk, atr)
             if d * (tp - ref) < 0.5 * atr:
                 tp = ref + d * 0.5 * atr
-        if not (math.isfinite(sl) and sl > 0
-                and math.isfinite(tp) and tp > 0
-                and d * (tp - entry) > 0
+        # Order7b envelope coherence: geometry outside the
+        # needs-protection envelope (adverse SL or TP beyond
+        # 50% of entry, legs beyond the valid-level cap) was
+        # installed, then read back as corrupt — re-modify +
+        # re-alert every reconcile forever.  Abstain named
+        # with backoff instead; owner SL stays live meanwhile.
+        if not (math.isfinite(sl) and 0 < sl <= 1e7
+                and math.isfinite(tp) and 0 < tp <= 1e7
+                and d * (entry - sl) <= entry * 0.5
+                and entry * 1e-5 < d * (tp - entry) <= entry * 0.5
                 and (d * (ref - sl) > 0
                      or (ref_substituted
                          and d * (sl - entry) > 0))
@@ -32688,7 +33388,7 @@ class MT5Runner:
                 "next_ts": now + self._protect_backoff(_attempts),
                 "alerted": True}
             if not _alerted:
-                self._send_alert(
+                self._adopt_alert(
                     f"⚠️ MT5 {'UNPROTECTED position' if naked else 'TP pending on position'} "
                     f"ticket {ticket} {_symbol} — protective "
                     "geometry not placeable; engine retrying "
@@ -32696,7 +33396,7 @@ class MT5Runner:
                     "persists"
                     + ("" if naked else
                        f" (owner SL {sl_have:.2f} is live)"))
-            self.journal.log_note(
+            self._adopt_note(
                 f"mt5 {source}: protect REFUSED ticket {ticket} "
                 f"{_symbol}: computed geometry sl={sl!r} "
                 f"tp={tp!r} entry={entry:.2f} price={ref:.2f} "
@@ -32710,7 +33410,7 @@ class MT5Runner:
                                              float(tp))
         except Exception as exc:  # noqa: BLE001 — retry w/ backoff
             result = None
-            self.journal.log_note(
+            self._adopt_note(
                 f"mt5 {source}: protect modify ticket {ticket} "
                 f"raised {type(exc).__name__}: {exc} — retrying")
         # Snapshot the reply once (order6b): ok/message/retcode
@@ -32724,35 +33424,48 @@ class MT5Runner:
             except Exception:  # noqa: BLE001 — unreadable reply
                 res_ok = False
             try:
-                res_ticket = getattr(result, "ticket", None)
-                if res_ticket is not None and type(res_ticket) is not int:
+                _rt = getattr(result, "ticket", None)
+                res_ticket = None if _rt is None else \
+                    self._adopt_int(_rt)
+                if _rt is not None and res_ticket is None:
                     res_ticket = "unreadable"
             except Exception:  # noqa: BLE001
                 res_ticket = "unreadable"
             try:
-                res_retcode = getattr(result, "retcode", None)
+                _rc = getattr(result, "retcode", None)
+                # Order7b: snapshot judged ONCE (a lying retcode
+                # flipped reject->done on the _reject_retcode
+                # re-read and booked protection), dressed
+                # retcodes canonicalised (numpy 10009 booked
+                # rejected and retried a placed modify).
+                res_retcode = None if _rc is None else \
+                    self._adopt_int(_rc)
+                if _rc is not None and res_retcode is None:
+                    res_retcode = "unreadable"
             except Exception:  # noqa: BLE001
                 res_retcode = "unreadable"
             try:
                 _msg = getattr(result, "message", "")
-                res_message = _msg if isinstance(_msg, str) \
-                    else repr(_msg)
+                res_message = _stored_str(_msg)
+                if res_message is None:
+                    res_message = repr(_msg)
             except Exception:  # noqa: BLE001
                 res_message = "unreadable reply"
         if res_ok and res_ticket is not None \
                 and res_ticket != ticket:
-            self.journal.log_note(
+            self._adopt_note(
                 f"mt5 {source}: protect modify ticket {ticket} "
                 f"reply mismatch (reply ticket={res_ticket!r}) "
                 "— outcome unknown, position NOT booked protected")
             res_ok = False
             res_message = "reply ticket mismatch"
-        if res_ok and _reject_retcode(result):
+        if res_ok and res_retcode is not None \
+                and res_retcode not in (0, 10008, 10009, 10010):
             # Order6b: ok=True riding a reject retcode (10016
             # invalid stops…) booked protected while the broker
             # held no stop.  Only placed/done/done-partial (or a
             # legacy absent/0 retcode) book protection.
-            self.journal.log_note(
+            self._adopt_note(
                 f"mt5 {source}: protect modify ticket {ticket} "
                 f"ok reply carries reject retcode "
                 f"{res_retcode!r} ({res_message}) — outcome "
@@ -32771,25 +33484,34 @@ class MT5Runner:
                 pos.tp = float(tp)
             except (AttributeError, TypeError):
                 pass  # frozen row: retry loop re-reads broker
-            if not self.tick_manager.set_protection(
-                    ticket, sl=float(sl), tp=float(tp)):
-                self.journal.log_note(
+            try:
+                _booked = self.tick_manager.set_protection(
+                    ticket, sl=float(sl), tp=float(tp))
+                _refusal = self.tick_manager.protection_refusal(
+                    ticket)
+            except Exception as exc:  # noqa: BLE001 — broker truth
+                # Order7b: a tick-booking raise escaped after the
+                # broker modify landed — caller booked failure,
+                # reconcile died.  Broker protection stands.
+                _booked, _refusal = False, (
+                    f"set_protection raised "
+                    f"{type(exc).__name__}: {exc}")
+            if not _booked:
+                self._adopt_note(
                     f"mt5 {source}: ticket {ticket} broker "
                     "protection placed but tick set_protection "
-                    "REFUSED booking it: "
-                    f"{self.tick_manager.protection_refusal(ticket)}"
+                    f"REFUSED booking it: {_refusal}"
                     " — tick state keeps its prior stop")
-            elif self.tick_manager.protection_refusal(ticket):
-                self.journal.log_note(
-                    f"mt5 {source}: ticket {ticket} "
-                    f"{self.tick_manager.protection_refusal(ticket)}")
-            self.journal.log_note(
+            elif _refusal:
+                self._adopt_note(
+                    f"mt5 {source}: ticket {ticket} {_refusal}")
+            self._adopt_note(
                 f"mt5 {source}: PROTECTED ticket {ticket} "
                 f"{_symbol} SL {sl:.2f} TP {tp:.2f} "
                 f"(ATR {atr:.2f}, risk {risk:.2f}, stop {stop_src}, "
                 f"target {abs(tp - entry) / risk:.2f}R) — "
                 "adopted into management")
-            self._send_alert(
+            self._adopt_alert(
                 f"🛡️ MT5 adopted + protected ticket {ticket} "
                 f"{_symbol} {'LONG' if d > 0 else 'SHORT'} "
                 f"@{entry:.2f} SL {sl:.2f} TP {tp:.2f} — "
@@ -32801,14 +33523,14 @@ class MT5Runner:
         state[_pkey] = {"attempts": attempts,
                          "next_ts": now + backoff,
                          "alerted": True}
-        self.journal.log_note(
+        self._adopt_note(
             f"mt5 {source}: protect modify ticket {ticket} "
             f"REJECTED ({res_message}) attempt {attempts}, retry "
             f"in {backoff:.0f}s — "
             + ("position UNPROTECTED until then" if naked else
                f"owner SL {sl_have:.2f} stays live, TP pending"))
         if not alerted:
-            self._send_alert(
+            self._adopt_alert(
                 f"⚠️ MT5 {'UNPROTECTED position' if naked else 'TP placement rejected on position'} "
                 f"ticket {ticket} {_symbol} — "
                 + (f"SL/TP modify rejected ({res_message}); "
@@ -32819,8 +33541,76 @@ class MT5Runner:
                    "with backoff"))
         return False
 
+    def _snapshot_broker_position(self, pos):
+        """One-read clean copy of a broker row (order7b: the
+        startup duplicate signature read every field, then
+        adoption re-read them — a flipping row was signed as
+        one identity and tracked as another).  Dressed
+        Decimal/numpy/Fraction values canonicalise here; junk
+        stays visibly junk (None) for the refusal paths."""
+        ticket = self._adopt_ticket(getattr(pos, "ticket", None))
+        symbol_raw = getattr(pos, "symbol", None)
+        direction = self._adopt_direction(
+            getattr(pos, "direction", None))
+        volume = self._valid_level(getattr(pos, "volume", None))
+        if volume is not None and not 0.001 <= volume <= 100.0:
+            volume = None
+        entry = self._valid_level(
+            getattr(pos, "entry_price", None))
+        magic_raw = getattr(pos, "magic", None)
+        magic = magic_raw if type(magic_raw) is int \
+            else self._adopt_int(magic_raw)
+
+        def _leg(raw):
+            if raw is None or self._adopt_number(raw) == 0.0:
+                return None
+            return self._valid_level(raw)
+
+        _symbol_text = _stored_str(symbol_raw)
+        return SimpleNamespace(
+            ticket=ticket,
+            symbol=_symbol_text.strip() if _symbol_text
+            else symbol_raw,
+            direction=direction, volume=volume,
+            entry_price=entry,
+            sl=_leg(getattr(pos, "sl", None)),
+            tp=_leg(getattr(pos, "tp", None)),
+            magic=magic,
+            alert_id=_stored_str(
+                getattr(pos, "alert_id", None)) or "")
+
     def _adopt_broker_position(self, pos, source: str,
                                price=None) -> bool:
+        # Reentrancy (order7b): a modify/journal callback
+        # re-entering adoption of the same ticket recursed and
+        # double-modified; the in-flight adoption stands.
+        try:
+            # Snapshot once here; the body judges this clean
+            # copy, never a second read of a flipping row.
+            pos = self._snapshot_broker_position(pos)
+            _tkt = pos.ticket
+        except Exception:  # noqa: BLE001 — body names the row
+            _tkt = None
+        inflight = getattr(self, "_adopt_inflight", None)
+        if type(inflight) is not set:
+            inflight = self._adopt_inflight = set()
+        if _tkt is not None and _tkt in inflight:
+            self._adopt_note(
+                f"mt5 {source}: adoption ticket {_tkt} already "
+                "in flight — reentrant call refused, first "
+                "adoption stands")
+            return False
+        if _tkt is not None:
+            inflight.add(_tkt)
+        try:
+            return self._adopt_broker_position_body(
+                pos, source, price=price)
+        finally:
+            if _tkt is not None:
+                inflight.discard(_tkt)
+
+    def _adopt_broker_position_body(self, pos, source: str,
+                                    price=None) -> bool:
         """Adopt one broker position (startup + reconcile share
         this seam — adoption lane; manual lane 2026-12-13).
 
@@ -32849,66 +33639,55 @@ class MT5Runner:
         context from a dead position on a reused ticket is
         re-registered, never inherited."""
         try:
-            ticket = getattr(pos, "ticket", None)
-            symbol_raw = getattr(pos, "symbol", None)
-            direction = getattr(pos, "direction", None)
-            volume = getattr(pos, "volume", None)
-            entry_raw = getattr(pos, "entry_price", None)
-            sl_raw = getattr(pos, "sl", None)
-            tp_raw = getattr(pos, "tp", None)
-            magic = getattr(pos, "magic", None)
-            alert_raw = getattr(pos, "alert_id", None)
+            clean = self._snapshot_broker_position(pos)
         except Exception as exc:  # noqa: BLE001 — unreadable row
-            self.journal.log_note(
+            self._adopt_note(
                 f"mt5 {source}: adoption REFUSED: row unreadable "
                 f"({type(exc).__name__}: {exc})")
             return False
-        if type(ticket) is not int or not 0 < ticket < 2 ** 63:
-            self.journal.log_note(
+        ticket = clean.ticket
+        if ticket is None:
+            self._adopt_note(
                 f"mt5 {source}: adoption REFUSED ticket "
-                f"{ticket!r} is not a ticket")
+                f"{getattr(pos, 'ticket', None)!r} is not a ticket")
             return False
+        magic = clean.magic
         manual = self._known_manual(magic)
-        alert_id = _stored_str(alert_raw) or ""
-        _symbol_text = _stored_str(symbol_raw)
-        symbol = _symbol_text.strip() if _symbol_text else symbol_raw
-        # Exec7b: the clean copy carries EXACT snapshotted values
-        # only — lying subclasses in the broker row claimed a
-        # sane entry/volume/stop over stored junk and were
-        # tracked/protected at the claimed geometry.
-        direction = _strict_direction(direction)
-        _entry_clean = self._valid_level(entry_raw)
-        _vol_clean = _strict_volume(volume)
-        def _leg_clean(raw):
-            if raw is None or (type(raw) in (int, float)
-                               and _finite_float(raw) == 0.0):
-                return None
-            return self._valid_level(raw)
-        clean = SimpleNamespace(
-            ticket=ticket, symbol=symbol, direction=direction,
-            volume=_vol_clean, entry_price=_entry_clean,
-            sl=_leg_clean(sl_raw), tp=_leg_clean(tp_raw),
-            magic=magic if type(magic) is int else None,
-            alert_id=alert_id)
-        entry_raw, volume = _entry_clean, _vol_clean
+        alert_id = clean.alert_id
+        symbol_raw = clean.symbol
+        direction = clean.direction
+        entry_raw, volume = clean.entry_price, clean.volume
         sl_raw, tp_raw = clean.sl, clean.tp
         if self._norm_symbol(symbol_raw) \
                 != self._norm_symbol(self.cfg.symbol):
-            if self._position_needs_protection(clean):
-                # Foreign price unknown to the gold tick: anchor
-                # geometry on entry (ref=entry is side-valid by
-                # construction) unless a real ref was passed.
-                self._protect_broker_position(
-                    clean, entry_raw, source)
+            try:
+                if self._position_needs_protection(clean):
+                    # Foreign price unknown to the gold tick:
+                    # anchor geometry on entry (ref=entry is
+                    # side-valid by construction).
+                    self._protect_broker_position(
+                        clean, entry_raw, source)
+            except Exception as exc:  # noqa: BLE001 — named
+                self._adopt_note(
+                    f"mt5 {source}: foreign protect ticket "
+                    f"{ticket} raised ({type(exc).__name__}: "
+                    f"{exc}) — retrying next reconcile")
             noted = getattr(self, "_foreign_magic_noted", None)
-            if not isinstance(noted, set):
-                noted = self._foreign_magic_noted = set()
+            if type(noted) is not set:
+                # Order7b: a set subclass whose __contains__
+                # raised escaped adoption after protection.
+                try:
+                    noted = set(noted) if isinstance(
+                        noted, (set, frozenset)) else set()
+                except Exception:  # noqa: BLE001 — fresh noted set
+                    noted = set()
+                self._foreign_magic_noted = noted
             entry = self._valid_level(entry_raw)
             _fkey = (ticket, self._norm_symbol(symbol_raw),
                      round(entry, 6) if entry is not None else None)
             if _fkey not in noted:
                 noted.add(_fkey)
-                self.journal.log_note(
+                self._adopt_note(
                     f"mt5 {source}: position ticket {ticket} "
                     f"on {symbol_raw!r} "
                     "protect-only (engine symbol "
@@ -32916,7 +33695,15 @@ class MT5Runner:
                     "tick-managed against gold prices, exposure "
                     "guards still see it")
             return False
-        tracked = self.tick_manager.position(ticket)
+        try:
+            tracked = self.tick_manager.position(ticket)
+        except Exception as exc:  # noqa: BLE001 — named, guarded
+            self._adopt_note(
+                f"mt5 {source}: adoption ticket {ticket} "
+                f"tracked-position read failed "
+                f"({type(exc).__name__}: {exc}) — adoption "
+                "continues, tick adopt refuses duplicates")
+            tracked = None
         if tracked is not None \
                 and not getattr(tracked, "closed", False):
             entry = self._valid_level(entry_raw)
@@ -32929,14 +33716,19 @@ class MT5Runner:
                     > max(1e-6, tracked_entry * 1e-6)))
             if conflict:
                 noted = getattr(self, "_adopt_conflict_noted", None)
-                if not isinstance(noted, set):
-                    noted = self._adopt_conflict_noted = set()
+                if type(noted) is not set:
+                    try:
+                        noted = set(noted) if isinstance(
+                            noted, (set, frozenset)) else set()
+                    except Exception:  # noqa: BLE001 — fresh set
+                        noted = set()
+                    self._adopt_conflict_noted = noted
                 _ckey = (ticket, direction,
                          round(entry, 6) if entry is not None
                          else None)
                 if _ckey not in noted:
                     noted.add(_ckey)
-                    self.journal.log_note(
+                    self._adopt_note(
                         f"mt5 {source}: adoption conflict ticket "
                         f"{ticket}: broker row dir {direction!r} "
                         f"entry {entry_raw!r} vs tracked dir "
@@ -32944,7 +33736,7 @@ class MT5Runner:
                         f"entry {tracked_entry!r} — tracked "
                         "management kept, row never modified "
                         "(ticket reuse is reconcile's to resolve)")
-                    self._send_alert(
+                    self._adopt_alert(
                         f"⚠️ MT5 adoption conflict ticket {ticket} "
                         f"{self.cfg.symbol} — broker row identity "
                         "differs from tracked position; tracked "
@@ -32953,16 +33745,21 @@ class MT5Runner:
             # Idempotent re-adoption still retries protection:
             # a naked tracked position whose first protect failed
             # (no ATR / rejected) was never re-attempted here.
-            ref = self._valid_level(price)
-            if ref is None:
-                ref = self._valid_level(
-                    (self._last_tick or {}).get("mid"))
-            if self._position_needs_protection(clean, price=ref):
-                self._protect_broker_position(clean, ref, source)
+            ref = self._adopt_ref(price)
+            try:
+                if self._position_needs_protection(clean,
+                                                   price=ref):
+                    self._protect_broker_position(
+                        clean, ref, source)
+            except Exception as exc:  # noqa: BLE001 — named
+                self._adopt_note(
+                    f"mt5 {source}: re-adoption protect ticket "
+                    f"{ticket} raised ({type(exc).__name__}: "
+                    f"{exc}) — retrying next reconcile")
             return False
         if direction is None or entry_raw is None \
                 or entry_raw < 1e-4 or volume is None:
-            self.journal.log_note(
+            self._adopt_note(
                 f"mt5 {source}: adoption REFUSED ticket {ticket}: "
                 f"direction/entry/volume corrupt "
                 f"(direction={direction!r} entry={entry_raw!r} "
@@ -32975,26 +33772,28 @@ class MT5Runner:
         # Position) is a foreign-scale/corrupt row — tracking
         # it mints fiction R/P&L.  Same 0.2-5 scale band the
         # protect seam uses; no live ref, no verdict.
-        _ref = self._valid_level(price)
-        if _ref is None:
-            _ref = self._valid_level(
-                (self._last_tick or {}).get("mid")
-                if isinstance(getattr(self, "_last_tick", None),
-                              dict) else None)
+        _ref = self._adopt_ref(price)
         if _ref is not None \
                 and not 0.2 <= _ref / entry_raw <= 5.0:
-            self.journal.log_note(
+            self._adopt_note(
                 f"mt5 {source}: adoption REFUSED ticket {ticket}: "
                 f"entry {entry_raw!r} incoherent with live price "
                 f"{_ref!r} (foreign scale) — row never tracked "
                 "or modified")
             return False
-        playbook = self._registered_playbook_of(alert_id)
+        try:
+            playbook = self._registered_playbook_of(alert_id)
+        except Exception:  # noqa: BLE001 — identity unknown
+            playbook = ""
         if manual and not playbook:
             playbook = "manual"
-        h1 = (self._stack.frames.get("H1")
-              if self._stack is not None else None)
-        entry_bar = len(h1) - 1 if h1 is not None and len(h1) else None
+        try:
+            h1 = (self._stack.frames.get("H1")
+                  if self._stack is not None else None)
+            entry_bar = len(h1) - 1 if h1 is not None \
+                and len(h1) else None
+        except Exception:  # noqa: BLE001 — age unknown (order7b:
+            entry_bar = None  # frames raise orphaned the row)
         try:
             self.tick_manager.adopt(
                 ticket=ticket, symbol=self.cfg.symbol,
@@ -33002,16 +33801,35 @@ class MT5Runner:
                 entry_price=entry_raw, sl=sl_raw,
                 entry_bar=entry_bar, alert_id=alert_id,
                 tp=tp_raw, playbook=playbook)
-        except ValueError as exc:
-            self.journal.log_note(
-                f"mt5 {source}: adoption REFUSED: {exc}")
-            return False
+        except Exception as exc:  # noqa: BLE001 — partial adopt?
+            # Order7b: only ValueError was caught — a runtime
+            # raise escaped, and a raise AFTER tracking left
+            # the position tracked naked with protection never
+            # attempted.  Partial tracking stands and the
+            # protection path below still runs.
+            try:
+                _partial = self.tick_manager.position(ticket)
+            except Exception:  # noqa: BLE001 — unreadable book
+                _partial = None
+            if _partial is None or getattr(
+                    _partial, "closed", False):
+                self._adopt_note(
+                    f"mt5 {source}: adoption REFUSED ticket "
+                    f"{ticket}: tick adopt raised "
+                    f"({type(exc).__name__}: {exc}) — row not "
+                    "tracked, retrying next reconcile")
+                return False
+            self._adopt_note(
+                f"mt5 {source}: adoption ticket {ticket} tick "
+                f"adopt raised after tracking "
+                f"({type(exc).__name__}: {exc}) — tracked "
+                "state stands, protection still attempted")
         entry = self._valid_level(entry_raw)
         sl_level = self._valid_level(sl_raw)
         naked = sl_level is None
         label = "manual" if manual else (
             "engine" if type(magic) is int else "unknown-magic")
-        self.journal.log_note(
+        self._adopt_note(
             f"mt5 {source}: adopted ticket {ticket} "
             f"({label} "
             f"{'+' if direction > 0 else '-'}1 "
@@ -33047,7 +33865,7 @@ class MT5Runner:
                      is True) != manual))
         if ctx_existing is None or ctx_stale:
             if ctx_stale:
-                self.journal.log_note(
+                self._adopt_note(
                     f"mt5 {source}: ticket {ticket} stale "
                     "management context from a prior position "
                     "on this ticket — re-registering for the "
@@ -33076,20 +33894,33 @@ class MT5Runner:
                     f"{ticket}", exc)
         # Pool gate: adoption bypasses _pool_for_open, so heal
         # the ledger from the tracked layer now.
-        _apos = self.tick_manager.position(ticket)
-        if _apos is not None:
-            self._heal_pool(
-                ticket, _apos,
-                self.tick_manager.layers(ticket))
+        try:
+            _apos = self.tick_manager.position(ticket)
+            if _apos is not None:
+                self._heal_pool(
+                    ticket, _apos,
+                    self.tick_manager.layers(ticket))
+        except Exception as exc:  # noqa: BLE001 — named (order7b:
+            self._adopt_note(  # heal raise left it naked)
+                f"mt5 {source}: adoption ticket {ticket} pool "
+                f"heal raised ({type(exc).__name__}: {exc}) — "
+                "protection still attempted")
         # Protective geometry NOW (not next reconcile): missing
         # SL/TP placed from live ATR; failure retries in
         # _reconcile with backoff + owner alert.
-        ref = self._valid_level(price)
-        if ref is None:
-            ref = self._valid_level(
-                (self._last_tick or {}).get("mid"))
-        if self._position_needs_protection(clean, price=ref):
-            self._protect_broker_position(clean, ref, source)
+        ref = self._adopt_ref(price)
+        try:
+            if self._position_needs_protection(clean, price=ref):
+                self._protect_broker_position(clean, ref, source)
+        except Exception as exc:  # noqa: BLE001 — named, retrying
+            self._adopt_note(
+                f"mt5 {source}: adoption protect ticket {ticket} "
+                f"raised ({type(exc).__name__}: {exc}) — "
+                "retrying next reconcile")
+            self._adopt_alert(
+                f"⚠️ MT5 UNPROTECTED position ticket {ticket} "
+                f"{self.cfg.symbol} — protection raised; engine "
+                "retrying, set SL/TP manually if it persists")
         return True
 
     def _adopt_existing(self, executor: MT5Executor) -> None:
@@ -33103,49 +33934,57 @@ class MT5Runner:
         try:
             live = executor.positions()
         except Exception as exc:
-            self.journal.log_note(f"mt5: startup positions failed: {exc}")
+            self._adopt_note(f"mt5: startup positions failed: {exc}")
             return
         if not isinstance(live, (list, tuple)):
-            self.journal.log_note(
+            self._adopt_note(
                 "mt5: startup positions failed: executor returned "
                 f"{type(live).__name__}, not a list")
             return
         seen: dict = {}
         for pos in self._adopt_rows(live, "positions"):
             try:
-                ticket = getattr(pos, "ticket", None)
-                if type(ticket) is int and 0 < ticket < 2 ** 63:
+                # Order7b: snapshot ONCE — the signature and the
+                # adoption judge the same clean copy (a flipping
+                # row was signed long@100, tracked short@200).
+                clean = self._snapshot_broker_position(pos)
+                ticket = clean.ticket
+                if ticket is not None:
                     signature = (
-                        self._norm_symbol(
-                            getattr(pos, "symbol", None)),
-                        _strict_direction(
-                            getattr(pos, "direction", None)),
-                        self._valid_level(
-                            getattr(pos, "entry_price", None)),
-                        self._valid_level(
-                            getattr(pos, "volume", None)),
-                        self._valid_level(getattr(pos, "sl", None)),
-                        self._valid_level(getattr(pos, "tp", None)))
+                        self._norm_symbol(clean.symbol),
+                        clean.direction, clean.entry_price,
+                        clean.volume, clean.sl, clean.tp,
+                        clean.magic, clean.alert_id)
                     prior = seen.get(ticket)
                     if prior is not None:
                         if prior != signature:
-                            self.journal.log_note(
+                            self._adopt_note(
                                 "mt5 startup: adoption conflict "
                                 f"ticket {ticket}: duplicate "
                                 f"broker rows disagree (kept "
                                 f"{prior}, refused {signature}) "
                                 "— first row stands, conflict "
                                 "row never modified")
-                            self._send_alert(
+                            self._adopt_alert(
                                 "⚠️ MT5 adoption conflict ticket "
                                 f"{ticket} — duplicate broker "
                                 "rows disagree; first row kept, "
                                 "conflict row not modified")
                         continue
-                    seen[ticket] = signature
-                self._adopt_broker_position(pos, "startup")
+                    # Order7b: a junk first row (bad direction /
+                    # entry / volume) never blocks the valid
+                    # duplicate behind it — only an adoptable
+                    # identity claims the ticket in this snapshot.
+                    if clean.direction is not None \
+                            and clean.entry_price is not None \
+                            and clean.entry_price >= 1e-4 \
+                            and clean.volume is not None \
+                            and self._norm_symbol(
+                                clean.symbol) is not None:
+                        seen[ticket] = signature
+                self._adopt_broker_position(clean, "startup")
             except Exception as exc:  # noqa: BLE001 — row isolation
-                self.journal.log_note(
+                self._adopt_note(
                     "mt5 startup: adoption REFUSED ticket "
                     f"{getattr(pos, 'ticket', None)!r}: row "
                     f"unreadable ({type(exc).__name__}: {exc})")
@@ -34083,23 +34922,28 @@ class MT5Runner:
             # homoglyph/case).  A respelled GATE key still names
             # its refusal; a respelled taken-evidence key
             # (executed/layer_fills/...) is corrupt, never a TAKE.
-            if not dict.__contains__(stats, key):
-                _respelled = [
-                    v for k, v in _stored_items(stats)
-                    if isinstance(k, str)
-                    and _norm_acct_key(k) == _norm_acct_key(key)]
-                if _respelled:
-                    if key.startswith(("gate_", "ineligible::")):
-                        cur = _counter_value(_respelled[0])
-                        base = _counter_value(before)
-                        if cur is None or base is None:
-                            _invalid = True
-                            return 0
-                        return max(0, cur - base)
-                    _invalid = True
-                    return 0
+            # Order7a: respelled duplicates BESIDE the exact key
+            # were ignored (exact 0 + respelled executed=1 read
+            # unclassified, hiding the corrupt counter).  Gate
+            # duplicates take the larger reading; a respelled
+            # taken/refusal counter is corrupt (invalid) while
+            # an exact fill delta still outranks it as TAKE.
+            _respelled = [
+                v for k, v in _stored_items(stats)
+                if isinstance(k, str) and k != key
+                and _norm_acct_key(k) == _norm_acct_key(key)]
             cur = _counter_value(_stored_get(stats, key, 0))
             base = _counter_value(before)
+            if _respelled and key.startswith(
+                    ("gate_", "ineligible::")):
+                _vals = [_counter_value(v) for v in _respelled]
+                if cur is None or base is None \
+                        or any(v is None for v in _vals):
+                    _invalid = True
+                    return 0
+                return max(0, max([cur] + _vals) - base)
+            if _respelled:
+                _invalid = True
             if cur is None or base is None:
                 _invalid = True
                 return 0
@@ -34268,15 +35112,26 @@ class MT5Runner:
         if not isinstance(stats, dict):
             stats = {}
         # Order6a: stored rows (see _order_outcome).
-        gates = {_norm_acct_key(k): _counter_value(v)
-                 for k, v in _stored_items(stats)
-                 if isinstance(k, str)
-                 and _norm_acct_key(k).startswith("gate_")}
-        gates["__ineligible__"] = {
-            _norm_acct_key(k): _counter_value(v)
-            for k, v in _stored_items(stats)
-            if isinstance(k, str)
-            and _norm_acct_key(k).startswith("ineligible::")}
+        # Order7a: duplicated gate keys (exact + respelled)
+        # snapshot at the larger reading — dict-comprehension
+        # last-wins invented a counter_reset delta from an
+        # unchanged stats dict.
+        def _gate_snapshot(prefix):
+            out = {}
+            for k, v in _stored_items(stats):
+                if not isinstance(k, str):
+                    continue
+                nk = _norm_acct_key(k)
+                if not nk.startswith(prefix):
+                    continue
+                cv = _counter_value(v)
+                if nk not in out or cv is None \
+                        or (out[nk] is not None and cv > out[nk]):
+                    out[nk] = cv
+            return out
+
+        gates = _gate_snapshot("gate_")
+        gates["__ineligible__"] = _gate_snapshot("ineligible::")
         pendings = getattr(self, "_pending_orders", None)
         legs = getattr(self, "_blocked_leg_counts", None)
         return (_counter_value(_stored_get(stats, "executed", 0)),
