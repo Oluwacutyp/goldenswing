@@ -44,85 +44,103 @@ class SimulatedOutcome:
     bars_held: int = 0
 
     def __post_init__(self):
-        self.exit = plain_str(self.exit)
-        if not isinstance(self.filled, bool) or self.exit not in _EXITS:
-            raise ValueError("outcome filled/exit malformed")
+        # Capture each field ONCE and validate the captures: a
+        # flipping property must not validate as one outcome
+        # and store another (intel7a TOCTOU).
+        filled = self.filled
+        exit_ = plain_str(self.exit)
+        prices = {}
         for name in ("fill_price", "exit_price"):
             v = getattr(self, name)
-            if v is not None:
-                f = finite_number(v)
-                if f is None or not 0 < f <= MAX_PRICE:
-                    raise ValueError(f"outcome {name} malformed")
-                setattr(self, name, f)
+            if v is None:
+                prices[name] = None
+                continue
+            f = finite_number(v)
+            if f is None or not 0 < f <= MAX_PRICE:
+                raise ValueError(f"outcome {name} malformed")
+            prices[name] = f
+        stamps = {}
         for name in ("fill_ts", "exit_ts"):
             v = getattr(self, name)
-            if v is not None:
-                setattr(self, name, to_utc(v))
-        if self.r_net is not None:
-            r = finite_number(self.r_net)
-            if r is None:
-                raise ValueError("outcome r_net must be finite or None")
-            self.r_net = r
-        if exact_int(self.bars_held, 0, 100000) is None:
+            stamps[name] = to_utc(v) if v is not None else None
+        r_raw = self.r_net
+        r_net = finite_number(r_raw) if r_raw is not None else None
+        if r_raw is not None and r_net is None:
+            raise ValueError("outcome r_net must be finite or None")
+        bars_held = exact_int(self.bars_held, 0, 100000)
+        if bars_held is None:
             raise ValueError("outcome bars_held must be an exact count")
-        if self.r_net is not None and abs(self.r_net) > 1000:
+        if not isinstance(filled, bool) or exit_ not in _EXITS:
+            raise ValueError("outcome filled/exit malformed")
+        if r_net is not None and abs(r_net) > 1000:
             raise ValueError("outcome r_net beyond magnitude cap")
-        if not self.filled:
+        fill_price, exit_price = prices["fill_price"], prices["exit_price"]
+        fill_ts, exit_ts = stamps["fill_ts"], stamps["exit_ts"]
+        if not filled:
             # Unfilled is exactly one shape: expired, no facts.
-            if self.exit != "expired" or any(
+            if exit_ != "expired" or any(
                     v is not None for v in (
-                        self.fill_price, self.fill_ts,
-                        self.exit_price, self.exit_ts, self.r_net)) \
-                    or self.bars_held != 0:
+                        fill_price, fill_ts,
+                        exit_price, exit_ts, r_net)) \
+                    or bars_held != 0:
                 raise ValueError(
                     "unfilled outcome carries fill/exit facts")
-            return
-        if self.fill_price is None or self.fill_ts is None:
-            raise ValueError("filled outcome lacks fill facts")
-        if self.exit in ("target", "stop", "invalidated"):
-            if self.exit_price is None or self.exit_ts is None \
-                    or self.r_net is None:
+        else:
+            if fill_price is None or fill_ts is None:
+                raise ValueError("filled outcome lacks fill facts")
+            if exit_ in ("target", "stop", "invalidated"):
+                if exit_price is None or exit_ts is None \
+                        or r_net is None:
+                    raise ValueError(
+                        f"{exit_} outcome lacks exit facts")
+            elif exit_price is not None or r_net is not None:
+                raise ValueError("expired outcome carries exit price/R")
+            if exit_ts is not None and exit_ts < fill_ts:
+                raise ValueError("outcome exit precedes its fill")
+            if exit_ts is not None and (
+                    (exit_ts > fill_ts) != (bars_held > 0)):
+                # Held bars are the fill->exit bar span: a later
+                # exit held >= 1 bar, a same-stamp exit held 0.
+                # Either mismatch is forged coherence.
                 raise ValueError(
-                    f"{self.exit} outcome lacks exit facts")
-        elif self.exit_price is not None or self.r_net is not None:
-            raise ValueError("expired outcome carries exit price/R")
-        if self.exit_ts is not None and self.exit_ts < self.fill_ts:
-            raise ValueError("outcome exit precedes its fill")
-        if self.exit_ts is not None \
-                and self.exit_ts > self.fill_ts \
-                and self.bars_held == 0:
-            # A later exit bar was held at least one bar; zero
-            # held with a later exit stamp is forged coherence.
-            raise ValueError(
-                "outcome bars_held incoherent with exit_ts")
-        if self.exit == "stop" and self.r_net is not None \
-                and self.r_net > 0:
-            raise ValueError("stop outcome cannot pay positive R")
-        if self.exit == "target" and self.r_net is not None \
-                and self.r_net < 0:
-            raise ValueError("target outcome cannot pay negative R")
-        if self.exit == "invalidated" and self.r_net is not None \
-                and self.r_net > 0:
-            # Invalidation is a close through the stop: loss side.
-            raise ValueError(
-                "invalidated outcome cannot pay positive R")
+                    "outcome bars_held incoherent with exit_ts")
+            if exit_ == "stop" and r_net is not None and r_net > 0:
+                raise ValueError("stop outcome cannot pay positive R")
+            if exit_ == "target" and r_net is not None and r_net < 0:
+                raise ValueError("target outcome cannot pay negative R")
+            if exit_ == "invalidated" and r_net is not None \
+                    and r_net > 0:
+                # Invalidation is a close through the stop: loss side.
+                raise ValueError(
+                    "invalidated outcome cannot pay positive R")
+        # Store the validated captures, plain.
+        self.filled = filled
+        self.exit = exit_
+        self.fill_price = fill_price
+        self.exit_price = exit_price
+        self.fill_ts = fill_ts
+        self.exit_ts = exit_ts
+        self.r_net = r_net
+        self.bars_held = bars_held
 
     def as_dict(self) -> dict:
-        # Re-validate: forged fields are refused, not serialized.
-        SimulatedOutcome(**{k: getattr(self, k) for k in (
+        # Re-validate AND serialize the clean copy: forged or
+        # flipping fields are refused / read underlying, never
+        # serialized as the claim (intel7a).
+        clean = SimulatedOutcome(**{k: getattr(self, k) for k in (
             "filled", "fill_price", "fill_ts", "exit", "exit_price",
             "exit_ts", "r_net", "bars_held")})
         return {
-            "filled": self.filled,
-            "fill_price": finite_number(self.fill_price),
-            "fill_ts": (to_utc(self.fill_ts).isoformat()
-                        if self.fill_ts is not None else None),
-            "exit": plain_str(self.exit),
-            "exit_price": finite_number(self.exit_price),
-            "exit_ts": (to_utc(self.exit_ts).isoformat()
-                        if self.exit_ts is not None else None),
-            "r_net": finite_number(self.r_net),
-            "bars_held": exact_int(self.bars_held, 0, 100000),
+            "filled": clean.filled,
+            "fill_price": clean.fill_price,
+            "fill_ts": (clean.fill_ts.isoformat()
+                        if clean.fill_ts is not None else None),
+            "exit": clean.exit,
+            "exit_price": clean.exit_price,
+            "exit_ts": (clean.exit_ts.isoformat()
+                        if clean.exit_ts is not None else None),
+            "r_net": clean.r_net,
+            "bars_held": clean.bars_held,
         }
 
 
@@ -156,7 +174,31 @@ def simulate_setup(setup: Setup, as_of: pd.Timestamp,
     non-finite R is absent — nothing is fabricated to fill the
     record."""
     as_of = to_utc(as_of)
+
+    def _snapshot():
+        # The facts the simulation will use, captured plain.
+        role_map = setup.role_map
+        return (plain_str(setup.state),
+                plain_tf(getattr(role_map, "entry_tf", None)),
+                to_utc(setup.formed_ts),
+                _validate_geometry(setup.direction, setup.entry,
+                                   setup.stop, setup.targets))
+
+    # Snapshot-compare around validation: a flipping property
+    # (entry validates at 4000, simulates at 3995) is refused,
+    # and the simulation below uses only the captured facts,
+    # never a later re-read (intel7a TOCTOU).
+    try:
+        before = _snapshot()
+    except Exception:  # noqa: BLE001 - validate names it
+        before = None
     validate_setup(setup)  # None/forged/True-direction/NaN stop
+    after = _snapshot()
+    if before is None or before != after:
+        raise ValueError(
+            "setup facts changed during validation; refusing "
+            "to simulate a flipping setup")
+    state, entry_tf, formed, geometry = after
     bars = exact_int(max_bars, 1, 100000)
     if bars is None:
         raise ValueError("max_bars must be an exact count 1..100000")
@@ -164,16 +206,13 @@ def simulate_setup(setup: Setup, as_of: pd.Timestamp,
     frames = plain_dict(frames)
     if frames is None:
         raise ValueError("frames must be a dict of timeframe frames")
-    entry_tf = plain_tf(setup.role_map.entry_tf)
     if entry_tf is None:
-        raise ValueError(
-            f"unknown entry timeframe {setup.role_map.entry_tf!r}")
-    if setup.state in ("rejected", "invalidated", "expired"):
+        raise ValueError("unknown entry timeframe")
+    if state in ("rejected", "invalidated", "expired"):
         # A dead setup has no execution to simulate; recording
         # an "expired, unfilled" outcome for it fabricates one.
         raise ValueError(
-            f"setup is {setup.state}; nothing to simulate")
-    formed = to_utc(setup.formed_ts)
+            f"setup is {state}; nothing to simulate")
     if formed > as_of:
         # A setup formed after the decision instant cannot be
         # simulated from it — that is lookahead, not a replay.
@@ -269,8 +308,7 @@ def simulate_setup(setup: Setup, as_of: pd.Timestamp,
             f"corrupt {entry_tf} bar(s) dropped in the replay "
             f"window at {corrupt[0]} — time compressed, outcome "
             "cannot be recorded honestly")
-    direction, entry, stop, targets = _validate_geometry(
-        setup.direction, setup.entry, setup.stop, setup.targets)
+    direction, entry, stop, targets = geometry
     # A setup may carry no targets (some detector signals have no
     # pools ahead) — then the exit can only be the stop or expiry;
     # the simulation records that honestly instead of crashing.

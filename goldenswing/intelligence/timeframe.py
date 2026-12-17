@@ -28,6 +28,7 @@ from .data import (
     clean_text,
     closed_bars,
     dropped_closed,
+    exact_frame,
     exact_int,
     finite_number,
     grid_defects,
@@ -159,6 +160,17 @@ class TimeframeState:
                 if ts > self.as_of:
                     raise ValueError(
                         f"state {name} ts after as_of (lookahead)")
+                if ts > self.last_close_ts:
+                    # After the last closed bar: future evidence
+                    # wearing a closed read's label (intel7b).
+                    raise ValueError(
+                        f"state {name} ts after last_close_ts")
+                if any(c["ts"] == ts
+                       and c["kind"] == item["kind"]
+                       for c in cleaned):
+                    raise ValueError(
+                        f"state {name} duplicate/conflicting "
+                        "entry at one stamp")
                 cleaned.append({"ts": ts, "price": price,
                                 "kind": item["kind"]})
             # Normalized copies: caller mutation must not
@@ -175,7 +187,10 @@ class TimeframeState:
         # Re-validate: forged fields are refused by name, and
         # a last close after as_of is future evidence, never
         # summarized as a read.
-        TimeframeState(
+        # Read once into a normalized copy: a forged flip
+        # subclass must not validate as one fact and summarize
+        # as another (intel7b).
+        clean = TimeframeState(
             symbol=self.symbol, timeframe=self.timeframe,
             as_of=self.as_of, last_close_ts=self.last_close_ts,
             last_close=self.last_close, structure=self.structure,
@@ -183,27 +198,32 @@ class TimeframeState:
             levels=self.levels, n_bars=self.n_bars,
             data_quality=self.data_quality, source=self.source,
             provenance=self.provenance)
-        if to_utc(self.last_close_ts) > to_utc(self.as_of):
+        if clean.last_close_ts > clean.as_of:
             raise ValueError(
                 "state last_close_ts after as_of (future evidence)")
-        last = finite_number(self.last_close)
+        last = finite_number(clean.last_close)
         if last is None:
-            return (f"{plain_tf(self.timeframe)}: "
-                    f"{plain_str(self.data_quality)} — "
+            return (f"{clean.timeframe}: "
+                    f"{clean.data_quality} — "
                     "no sound closed bars")
-        return (f"{plain_tf(self.timeframe)}: "
-                f"{plain_str(self.structure)}/"
-                f"{plain_str(self.regime)}, "
-                f"last {last:.2f} @ {self.last_close_ts}, "
-                f"ATR {finite_number(self.atr):.2f}, "
-                f"{len(self.swings)} swings")
+        return (f"{clean.timeframe}: "
+                f"{clean.structure}/"
+                f"{clean.regime}, "
+                f"last {last:.2f} @ {clean.last_close_ts}, "
+                f"ATR {clean.atr:.2f}, "
+                f"{len(clean.swings)} swings")
 
 
 def _atr(frame: pd.DataFrame, n: int = 14, _clean: bool = False,
          dropped=None) -> float:
     n = exact_int(n, 1, 10000)
+    if dropped is not None \
+            and type(dropped) is not pd.DatetimeIndex:
+        return 0.0
     if not _clean:
         frame = sound_bars(frame)
+    elif not exact_frame(frame):
+        return 0.0
     if not len(frame) or n is None:
         return 0.0
     high, low, close = frame["high"], frame["low"], frame["close"]
@@ -245,8 +265,13 @@ def _swings(frame: pd.DataFrame, window: int = 3,
     must not compress its neighbours into adjacency."""
     window = exact_int(window, 1, 1000)
     limit = exact_int(limit, 1, 1000)
+    if dropped is not None \
+            and type(dropped) is not pd.DatetimeIndex:
+        return []
     if not _clean:
         frame = sound_bars(frame)
+    elif not exact_frame(frame):
+        return []
     if window is None or limit is None or len(frame) < 2 * window + 1:
         return []
     from numpy.lib.stride_tricks import sliding_window_view
@@ -292,7 +317,8 @@ def _structure(frame: pd.DataFrame, swings: list[dict],
     + rising swing lows = uptrend; falling = downtrend; else range
     or unclear."""
     clean = []
-    seen = set()
+    seen = {}
+    conflicted = set()
     for raw in plain_list(swings) or []:
         s = plain_dict(raw)
         if s is None or plain_str(s.get("kind")) not in (
@@ -307,10 +333,18 @@ def _structure(frame: pd.DataFrame, swings: list[dict],
             continue
         key = (plain_str(s["kind"]), ts)
         if ts is not None and key in seen:
-            continue  # duplicate/conflicting swing at one bar
-        seen.add(key)
+            if seen[key] != price:
+                # Conflicting duplicates at one bar: both are
+                # absent — list order must not decide the read
+                # (intel7b).
+                conflicted.add(key)
+            continue
+        seen[key] = price
         clean.append({"kind": plain_str(s["kind"]),
                       "price": price, "ts": ts})
+    if conflicted:
+        clean = [c for c in clean
+                 if (c["kind"], c["ts"]) not in conflicted]
     if clean and all(s["ts"] is not None for s in clean):
         # Order is time, not list position: chronological input
         # read inverted (rising swings called downtrend) when
@@ -331,6 +365,8 @@ def _structure(frame: pd.DataFrame, swings: list[dict],
     # Fall back to the slope of recent closes.
     if not _clean:
         frame = sound_bars(frame)
+    elif not exact_frame(frame):
+        return "unclear"
     closes = frame["close"].tail(20) if len(frame) else frame.get("close", [])
     if len(closes) >= 10:
         slope = float(np.polyfit(np.arange(len(closes)), closes, 1)[0])
@@ -349,6 +385,8 @@ def _regime(frame: pd.DataFrame, atr: float, structure: str,
     """Regime from the timeframe's OWN volatility + displacement."""
     if not _clean:
         frame = sound_bars(frame)
+    elif not exact_frame(frame):
+        return "unclear"
     atr_f = finite_number(atr)
     structure = plain_str(structure)
     if not len(frame) or atr_f is None or atr_f <= 0 \
@@ -372,6 +410,8 @@ def _regime(frame: pd.DataFrame, atr: float, structure: str,
 
 def _levels(swings: list[dict]) -> list[dict]:
     levels: list[dict] = []
+    seen = {}
+    conflicted = set()
     for raw in plain_list(swings) or []:
         s = plain_dict(raw)
         if s is None or plain_str(s.get("kind")) not in (
@@ -381,10 +421,21 @@ def _levels(swings: list[dict]) -> list[dict]:
         if price is None or not 0 < price <= MAX_PRICE \
                 or "ts" not in s:
             continue
+        try:
+            ts = to_utc(s["ts"])
+        except ValueError:
+            continue  # junk ts never rides downstream
         kind = ("resistance" if plain_str(s["kind"]) == "high"
                 else "support")
-        levels.append({"price": price, "kind": kind, "ts": s["ts"]})
-    return levels
+        key = (kind, ts)
+        if key in seen:
+            if seen[key] != price:
+                conflicted.add(key)
+            continue
+        seen[key] = price
+        levels.append({"price": price, "kind": kind, "ts": ts})
+    return [lv for lv in levels
+            if (lv["kind"], lv["ts"]) not in conflicted]
 
 
 def _dropped_closed(raw, frame: pd.DataFrame, timeframe: str,
@@ -513,11 +564,14 @@ def get_timeframe_chart_spec(
     spec is built from the same canonical snapshot the reader
     produced — the renderer never invents a fact."""
     from .charts import build_chart_spec
+    if frames is None:
+        # Load once: state and frame from two loads could be
+        # two different data versions (TOCTOU, intel7b).
+        from .data import load_frames
+        frames = load_frames(to_utc(as_of), data_dir=data_dir,
+                             m1_dir=m1_dir)
     state = get_timeframe_snapshot(symbol, timeframe, as_of, frames,
                                    data_dir, m1_dir)
-    if frames is None:
-        from .data import load_frames
-        frames = load_frames(as_of, data_dir=data_dir, m1_dir=m1_dir)
     plain_frames = plain_dict(frames)
     timeframe = plain_tf(timeframe)
     frame = plain_frames.get(timeframe) \

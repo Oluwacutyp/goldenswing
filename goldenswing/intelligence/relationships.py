@@ -35,10 +35,8 @@ from dataclasses import dataclass, field
 import pandas as pd
 
 from .data import (
-    MAX_PRICE,
     TF_MINUTES,
     clean_text,
-    exact_int,
     finite_number,
     is_stale,
     plain_dict,
@@ -47,7 +45,7 @@ from .data import (
     plain_tf,
     to_utc,
 )
-from .timeframe import REGIMES, STRUCTURES, TimeframeState
+from .timeframe import STRUCTURES, TimeframeState
 
 KINDS = ("alignment", "pullback", "conflict", "reversal_attempt",
          "sweep_confirmation", "sequence", "range_test",
@@ -97,21 +95,24 @@ class Relationship:
     def as_dict(self) -> dict:
         # Re-validate: a forged kind/confidence is refused,
         # not serialized into the record.
-        Relationship(
+        # Read once into a normalized copy: a forged flip
+        # subclass must not validate as one confidence and
+        # serialize as another (intel7b).
+        clean = Relationship(
             kind=self.kind, from_tf=self.from_tf, to_tf=self.to_tf,
             description=self.description, evidence=self.evidence,
             confidence=self.confidence, timestamp=self.timestamp,
             expiry=self.expiry)
         return {
-            "kind": plain_str(self.kind),
-            "from_tf": plain_tf(self.from_tf),
-            "to_tf": plain_tf(self.to_tf),
-            "description": plain_str(self.description),
-            "evidence": plain_str(self.evidence),
-            "confidence": finite_number(self.confidence),
-            "timestamp": pd.Timestamp(self.timestamp).isoformat(),
-            "expiry": (pd.Timestamp(self.expiry).isoformat()
-                       if self.expiry is not None else None),
+            "kind": clean.kind,
+            "from_tf": clean.from_tf,
+            "to_tf": clean.to_tf,
+            "description": clean.description,
+            "evidence": clean.evidence,
+            "confidence": clean.confidence,
+            "timestamp": clean.timestamp.isoformat(),
+            "expiry": (clean.expiry.isoformat()
+                       if clean.expiry is not None else None),
         }
 
 
@@ -133,6 +134,16 @@ class RelationshipExplanation:
                 "kind", "from_tf", "to_tf", "description",
                 "evidence", "confidence", "timestamp",
                 "expiry")}) for r in rels]
+        seen = set()
+        for r in self.relationships:
+            key = (r.from_tf, r.to_tf, r.kind)
+            if key in seen:
+                # Duplicate/conflicting claims for one pair
+                # inflate the record (intel7b).
+                raise ValueError(
+                    "explanation duplicate relationship "
+                    f"{key}")
+            seen.add(key)
         plain = clean_text(self.plain_language, 20000,
                            allow_empty=True, multiline=True)
         if plain is None:
@@ -154,40 +165,44 @@ class RelationshipExplanation:
 
 
 def _valid_state(tf, state):
-    """A state that may ground a claim for ``tf``, or None.
-    Forged structure/regime/quality/clock/numbers (mutated past
-    the frozen dataclass) is an absent read, never a conflict.
-    A last close after its own as_of is future evidence."""
-    if not isinstance(state, TimeframeState) \
-            or plain_tf(state.timeframe) != plain_tf(tf) \
-            or clean_text(state.symbol, 64) is None \
-            or not clean_text(state.symbol, 64).strip() \
-            or plain_str(state.structure) not in STRUCTURES \
-            or plain_str(state.regime) not in REGIMES \
-            or plain_str(state.data_quality) not in (
-                "ok", "stale", "missing", "gap"):
+    """A normalized state that may ground a claim for ``tf``,
+    or None.  Fields are read ONCE into a plain copy (a forged
+    flip subclass cannot validate as one fact and claim
+    another, intel7b).  Forged structure/regime/quality/clock/
+    numbers is an absent read, never a conflict.  A future
+    last close, a coverage-impossible claim (trend regime on
+    3 bars,
+    uptrend with ATR 0), or a "missing" state carrying a read
+    grounds nothing."""
+    if not isinstance(state, TimeframeState):
         return None
     try:
-        as_of = to_utc(state.as_of)
-        last = to_utc(state.last_close_ts)
-    except (ValueError, TypeError):
+        clean = TimeframeState(
+            symbol=state.symbol, timeframe=state.timeframe,
+            as_of=state.as_of, last_close_ts=state.last_close_ts,
+            last_close=state.last_close,
+            structure=state.structure, regime=state.regime,
+            atr=state.atr, swings=state.swings,
+            levels=state.levels, n_bars=state.n_bars,
+            data_quality=state.data_quality, source=state.source,
+            provenance=state.provenance)
+    except (ValueError, TypeError, AttributeError):
         return None
-    if last > as_of:
+    if clean.timeframe != plain_tf(tf):
         return None
-    lc = finite_number(state.last_close)
-    if state.data_quality == "missing":
-        if lc is not None and not 0 < lc <= MAX_PRICE:
-            return None
-    elif lc is None or not 0 < lc <= MAX_PRICE:
-        return None
-    atr = finite_number(state.atr)
-    if atr is None or not 0 <= atr <= MAX_PRICE:
-        return None
-    if exact_int(state.n_bars, 0, 10**9) is None:
-        return None
-    if state.data_quality == "ok" and state.n_bars == 0:
-        return None
-    return state
+    if clean.data_quality == "missing":
+        # Constructor already enforces the missing shape.
+        return clean
+    if clean.last_close_ts > clean.as_of:
+        return None  # future evidence (last_close_ts is the
+        # close instant; == as_of is a just-closed bar)
+    if clean.structure != "unclear" and clean.n_bars < 7:
+        return None  # reader cannot mint structure under 7 bars
+    if clean.regime != "unclear" and clean.n_bars < 30:
+        return None  # regime reader needs 30 closes
+    if clean.structure != "unclear" and clean.atr == 0:
+        return None  # flat frame has no structure claim
+    return clean
 
 
 def _coherent(hi, lo) -> bool:
@@ -312,25 +327,39 @@ def explain_relationships(
     valid = {tf: _valid_state(tf, states.get(tf))
              for tf in {t for pair in pairs for t in pair}}
     used = [st for st in valid.values() if st is not None]
-    if not used:
-        return RelationshipExplanation(
-            relationships=[],
-            plain_language="No valid timeframe states — no "
-                           "relationship is claimed from absent "
-                           "reads.")
-    as_of = max(to_utc(st.as_of) for st in used)
+    # Per-pair timestamps (intel7b): an unrelated valid/forged
+    # state at a far-future as_of must not poison every
+    # relationship's timestamp.  A coherent pair shares one
+    # decision instant; an absent pair is stamped at the
+    # earlier valid side (never the later).
+    def readable_as_of(st):
+        try:
+            return to_utc(st.as_of)
+        except Exception:  # noqa: BLE001 - junk is absent
+            return None
+
+    stamps = [st.as_of for st in used] + [
+        t for t in (readable_as_of(states.get(tf))
+                    for tf in states) if t is not None]
+    fallback = min(stamps) if stamps else None
+
+    def pair_ts(hi, lo):
+        sides = [st.as_of for st in (hi, lo) if st is not None]
+        return min(sides) if sides else fallback
+
     rels: list[Relationship] = []
     for hi_tf, lo_tf in pairs:
         if hi_tf not in states and lo_tf not in states:
             continue
         hi, lo = valid.get(hi_tf), valid.get(lo_tf)
         if hi is None or lo is None or not _coherent(hi, lo):
-            if hi_tf in states and lo_tf in states:
+            if hi_tf in states and lo_tf in states \
+                    and pair_ts(hi, lo) is not None:
                 rels.append(_absent_pair(
-                    hi_tf, lo_tf, as_of,
+                    hi_tf, lo_tf, pair_ts(hi, lo),
                     "stale/missing/invalid/incoherent"))
             continue
-        rels.append(_pair_relation(hi, lo, as_of))
+        rels.append(_pair_relation(hi, lo, hi.as_of))
     # Sequence: H4 formation -> M5 trigger (the slice's own
     # thesis) — only from two present, ok, clear, coherent
     # reads whose shapes actually sequence: the lower clock
@@ -357,7 +386,7 @@ def explain_relationships(
                       f"{plain_str(h4.regime)}; M5 "
                       f"{plain_str(m5.structure)}/"
                       f"{plain_str(m5.regime)}"),
-            confidence=0.7, timestamp=as_of))
+            confidence=0.7, timestamp=h4.as_of))
     elif "H4" in states and "M5" in states and not any(
             r.from_tf == "H4" and r.to_tf == "M5" for r in rels):
         # Both clocks present but no sequence shape: name the
@@ -367,9 +396,10 @@ def explain_relationships(
         # trends are information, not silence.
         if h4 is not None and m5 is not None \
                 and _coherent(h4, m5):
-            rels.append(_pair_relation(h4, m5, as_of))
-        elif not rels:
-            rels.append(_absent_pair("H4", "M5", as_of,
+            rels.append(_pair_relation(h4, m5, h4.as_of))
+        elif not rels and pair_ts(h4, m5) is not None:
+            rels.append(_absent_pair("H4", "M5",
+                                     pair_ts(h4, m5),
                                      "stale/missing/invalid/"
                                      "incoherent"))
     if not rels:

@@ -37,35 +37,48 @@ class TimeframeRoleMap:
     expected_horizon: str
 
     def __post_init__(self):
-        # Exact clocks only, stored plain: a list/W1 entry_tf
-        # crashed or silently disabled closed-bar filtering, and
-        # a lying str subclass claiming "M5" over another value
-        # serialized as that other clock (intel6a).
+        # Capture each field ONCE: a flipping property must not
+        # validate as one clock and store/cohere as another
+        # (intel7a TOCTOU).  Exact clocks only, stored plain: a
+        # list/W1 entry_tf crashed or silently disabled
+        # closed-bar filtering, and a lying str subclass
+        # claiming "M5" over another value serialized as that
+        # other clock (intel6a).
+        raw = {name: getattr(self, name) for name in (
+            "context_tf", "formation_tf", "refinement_tf",
+            "trigger_tf", "entry_tf", "management_tf",
+            "invalidation_tf", "expected_horizon")}
+        clocks = {}
         for name in ("context_tf", "formation_tf", "trigger_tf",
                      "entry_tf", "management_tf"):
-            plain = plain_tf(getattr(self, name))
+            plain = plain_tf(raw[name])
             if plain is None:
                 raise ValueError(
                     f"role map {name} must be a known timeframe, "
-                    f"got {getattr(self, name)!r}")
+                    f"got {raw[name]!r}")
+            clocks[name] = plain
             object.__setattr__(self, name, plain)
-        if self.refinement_tf is not None:
-            plain = plain_tf(self.refinement_tf)
-            if plain is None:
+        refinement = None
+        if raw["refinement_tf"] is not None:
+            refinement = plain_tf(raw["refinement_tf"])
+            if refinement is None:
                 raise ValueError(
-                    f"role map refinement_tf {self.refinement_tf!r}")
-            object.__setattr__(self, "refinement_tf", plain)
-        inv = plain_str(self.invalidation_tf)
+                    f"role map refinement_tf {raw['refinement_tf']!r}")
+            object.__setattr__(self, "refinement_tf", refinement)
+        inv = plain_str(raw["invalidation_tf"])
         parts = [p.strip() for p in inv.split(",")] \
             if inv is not None else []
         if not parts or not all(plain_tf(p) for p in parts) \
                 or len(set(parts)) != len(parts):
             raise ValueError(f"role map invalidation_tf {inv!r}")
         object.__setattr__(self, "invalidation_tf", ",".join(parts))
-        horizon = clean_text(self.expected_horizon, 128)
+        horizon = clean_text(raw["expected_horizon"], 128)
         if horizon is None or not horizon.strip():
             raise ValueError(
                 "role map expected_horizon must be bounded text")
+        # Canonical: a respelled " 30m " is the same horizon,
+        # not a second identity.
+        horizon = horizon.strip()
         object.__setattr__(self, "expected_horizon", horizon)
         # Clock coherence (every registered map satisfies it):
         # context is the broadest clock, formation inside it,
@@ -75,27 +88,30 @@ class TimeframeRoleMap:
         # M1-context/D1-formation/D1-entry map is incoherent,
         # not a strategy.
         m = TF_MINUTES
-        if not (m[self.context_tf] >= m[self.formation_tf]
-                >= m[self.trigger_tf]
-                and self.entry_tf == self.trigger_tf
-                and self.management_tf == self.formation_tf
-                and all(m[self.entry_tf] <= m[p]
-                        <= m[self.context_tf] for p in parts)):
+        if not (m[clocks["context_tf"]] >= m[clocks["formation_tf"]]
+                >= m[clocks["trigger_tf"]]
+                and clocks["entry_tf"] == clocks["trigger_tf"]
+                and clocks["management_tf"] == clocks["formation_tf"]
+                and all(m[clocks["entry_tf"]] <= m[p]
+                        <= m[clocks["context_tf"]] for p in parts)):
             raise ValueError(
                 "role map clocks incoherent: "
-                f"{self.context_tf}/{self.formation_tf}/"
-                f"{self.trigger_tf}/{self.entry_tf}/"
-                f"{self.management_tf}/{inv}")
-        if self.refinement_tf is not None and not (
-                m[self.trigger_tf] <= m[self.refinement_tf]
-                <= m[self.context_tf]):
+                f"{clocks['context_tf']}/{clocks['formation_tf']}/"
+                f"{clocks['trigger_tf']}/{clocks['entry_tf']}/"
+                f"{clocks['management_tf']}/{inv}")
+        if refinement is not None and not (
+                m[clocks["trigger_tf"]] <= m[refinement]
+                <= m[clocks["context_tf"]]):
             raise ValueError(
                 "role map refinement_tf outside trigger..context")
 
     def as_dict(self) -> dict:
-        # Re-validate: fields forged past frozen=True are
-        # refused, not serialized.
-        TimeframeRoleMap(
+        # Re-validate AND serialize the clean copy: fields
+        # forged past frozen=True (lying subclasses claiming
+        # another clock/horizon) read as their underlying plain
+        # values, and a flipping property cannot validate as
+        # one map and serialize as another (intel7a).
+        clean = TimeframeRoleMap(
             context_tf=self.context_tf,
             formation_tf=self.formation_tf,
             refinement_tf=self.refinement_tf,
@@ -104,12 +120,12 @@ class TimeframeRoleMap:
             invalidation_tf=self.invalidation_tf,
             expected_horizon=self.expected_horizon)
         return {
-            "context_tf": self.context_tf,
-            "formation_tf": self.formation_tf,
-            "refinement_tf": self.refinement_tf,
-            "trigger_tf": self.trigger_tf,
-            "entry_tf": self.entry_tf,
-            "management_tf": self.management_tf,
-            "invalidation_tf": self.invalidation_tf,
-            "expected_horizon": self.expected_horizon,
+            "context_tf": clean.context_tf,
+            "formation_tf": clean.formation_tf,
+            "refinement_tf": clean.refinement_tf,
+            "trigger_tf": clean.trigger_tf,
+            "entry_tf": clean.entry_tf,
+            "management_tf": clean.management_tf,
+            "invalidation_tf": clean.invalidation_tf,
+            "expected_horizon": clean.expected_horizon,
         }

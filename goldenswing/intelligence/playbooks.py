@@ -58,6 +58,7 @@ from dataclasses import dataclass, field
 
 import pandas as pd
 
+from ..charts.safe_json import redact_secret_text
 from ..execution.playbook_registry import PLAYBOOK_NAMES, spec_for, trigger_tf_of
 from .data import (
     ABOVE_TF,
@@ -77,7 +78,7 @@ from .data import (
     to_utc,
 )
 from .roles import TimeframeRoleMap
-from .setup import Setup, validate_setup
+from .setup import Setup, copy_setup, validate_setup
 from .situation import situation_from_slice
 
 #: Playbooks whose scan path requires featurized MarketState
@@ -93,6 +94,10 @@ STATES_GATED: tuple[str, ...] = (
 VOL_CLOCKS: tuple[str, ...] = ("H4", "H1", "M15")
 VOL_PLAYBOOKS: tuple[str, ...] = (
     "vol_expansion_escape", "vol_failed_expansion")
+#: The vol coil-sequence phase vocabulary (live.vol_expansion);
+#: a homoglyph/unknown phase key is a fabricated count.
+VOL_PHASES: tuple[str, ...] = (
+    "coil", "triggered", "accepted", "rejected")
 
 #: Cache for featurized formation frames, keyed by (clock,
 #: content hash) so the three gated playbooks share one
@@ -290,7 +295,7 @@ def _clean_thesis(v) -> str:
     bounded clean text (the bundle Thesis cap), never a
     megabyte/control-bearing string from a candidate object."""
     plain = clean_text(v, 4000, allow_empty=True, multiline=True)
-    return plain if plain is not None else ""
+    return redact_secret_text(plain) if plain is not None else ""
 
 
 def _clean_reason(v) -> str:
@@ -310,6 +315,7 @@ def _clean_reason(v) -> str:
         c if clean_text(c, 1, allow_empty=True,
                         multiline=True) is not None else " "
         for c in cleaned)
+    cleaned = redact_secret_text(cleaned)
     if len(cleaned) > 20000:
         cleaned = cleaned[:20000] + "…[truncated]"
     return cleaned
@@ -329,6 +335,9 @@ class PlaybookResult:
     # records {role_map, status, n_candidates, setup, phases, reason}
 
     def __post_init__(self):
+        if type(self) is not PlaybookResult:
+            raise ValueError(
+                f"not a PlaybookResult: {type(self).__name__}")
         self.name = clean_text(self.name, 128)
         if self.name is None or not self.name:
             raise ValueError("result name must be non-empty text")
@@ -337,12 +346,17 @@ class PlaybookResult:
                                "error"):
             raise ValueError(f"unknown result status {self.status!r}")
         if self.role_map is not None:
-            if not isinstance(self.role_map, TimeframeRoleMap):
+            if type(self.role_map) is not TimeframeRoleMap:
                 raise ValueError("result role_map malformed")
-            # Forged fields past frozen=True are malformed.
-            TimeframeRoleMap(**self.role_map.as_dict())
+            # Owned copy: forging/mutating the caller's map
+            # afterwards must not rewrite this record.
+            self.role_map = TimeframeRoleMap(
+                **self.role_map.as_dict())
         if self.setup is not None:
-            validate_setup(self.setup)
+            # Owned copy, same reason: a caller mutating its
+            # setup to different valid geometry after
+            # evaluation rewrote the evaluated record.
+            self.setup = copy_setup(self.setup)
         if self.status == "evaluated":
             if self.setup is None:
                 raise ValueError("evaluated result must carry a setup")
@@ -370,36 +384,45 @@ class PlaybookResult:
         if thesis is None:
             raise ValueError(
                 "result thesis must be bounded clean text")
-        self.thesis = thesis
+        self.thesis = redact_secret_text(thesis)
         # Per-clock records are validated like the top level: a
         # fabricated evaluated clock (junk setup, invented
         # count/phases) is not a vol record (intel6a).
         clocks = plain_dict(self.clocks)
         if clocks is None:
             raise ValueError("result clocks must be a dict")
+        if clocks and self.name not in VOL_PLAYBOOKS:
+            raise ValueError(
+                "result clocks are vol-only records")
         clean_clocks = {}
         for clock, raw_rec in clocks.items():
             clock = plain_tf(clock)
             rec = plain_dict(raw_rec)
-            if clock is None or rec is None or set(rec) != {
-                    "role_map", "status", "n_candidates", "setup",
-                    "phases", "reason"}:
+            if clock not in VOL_CLOCKS or rec is None \
+                    or set(rec) != {
+                        "role_map", "status", "n_candidates",
+                        "setup", "phases", "reason"}:
                 raise ValueError("result clock record malformed")
             status = plain_str(rec["status"])
             if status not in ("evaluated", "no_signal", "blocked",
                               "error"):
                 raise ValueError("result clock status malformed")
             role_map = rec["role_map"]
-            if role_map is not None:
-                if not isinstance(role_map, TimeframeRoleMap):
-                    raise ValueError("result clock role_map malformed")
-                TimeframeRoleMap(**role_map.as_dict())
+            if type(role_map) is not TimeframeRoleMap:
+                raise ValueError("result clock role_map malformed")
+            role_map = TimeframeRoleMap(**role_map.as_dict())
+            if role_map.formation_tf != clock:
+                raise ValueError(
+                    "result clock role_map formation != clock")
             setup = rec["setup"]
             if setup is not None:
-                validate_setup(setup)
+                setup = copy_setup(setup)
                 if plain_str(setup.playbook) != self.name:
                     raise ValueError(
                         "result clock setup playbook != name")
+                if setup.role_map.formation_tf != clock:
+                    raise ValueError(
+                        "result clock setup formation != clock")
             count = exact_int(rec["n_candidates"], 0, 10**9)
             if count is None:
                 raise ValueError("result clock count malformed")
@@ -414,7 +437,7 @@ class PlaybookResult:
                     f"{status} clock carries a setup")
             phases = plain_dict(rec["phases"])
             if phases is None or any(
-                    clean_text(k, 64) is None
+                    plain_str(k) not in VOL_PHASES
                     or exact_int(v, 0, 10**9) is None
                     for k, v in phases.items()):
                 raise ValueError("result clock phases malformed")
@@ -452,7 +475,7 @@ class PlaybookResult:
                 return {}
             return {plain_str(k): exact_int(val, 0, 10**9)
                     for k, val in plain.items()
-                    if clean_text(k, 64) is not None
+                    if plain_str(k) in VOL_PHASES
                     and exact_int(val, 0, 10**9) is not None}
         def _count(v):
             n = exact_int(v, 0, 10**9)
@@ -474,7 +497,7 @@ class PlaybookResult:
         for clock, raw_rec in clocks.items():
             clock = plain_tf(clock)
             rec = plain_dict(raw_rec)
-            if clock is None or rec is None:
+            if clock not in VOL_CLOCKS or rec is None:
                 continue
             rec_status = plain_str(rec.get("status"))
             rec_setup = _setup(rec.get("setup"))
@@ -495,7 +518,8 @@ class PlaybookResult:
                 "phases": _phases(rec.get("phases")),
                 "reason": _clean_reason(rec.get("reason"))}
         return {
-            "playbook": plain_str(self.name) or repr(self.name),
+            "playbook": redact_secret_text(
+                plain_str(self.name) or repr(self.name)),
             "status": status,
             "role_map": _role(self.role_map),
             "setup": _setup(self.setup)
@@ -557,6 +581,12 @@ def _fresh_candidate(ts, frame, as_of, tf=None) -> bool:
     likewise was never in the scan — its bar had not closed
     into the frame (intel6a forming-bar candidate)."""
     if not len(frame) or not frame.index[0] <= ts <= as_of:
+        return False
+    # Bar opens are minute-aligned (M1 is the finest clock);
+    # a sub-minute signal time is intrabar/fabricated, never
+    # a bar the scan produced.
+    if getattr(ts, "second", 1) or getattr(ts, "microsecond", 1) \
+            or getattr(ts, "nanosecond", 0):
         return False
     tf = plain_tf(tf)
     if tf is not None:
@@ -778,6 +808,7 @@ def _evaluate_vol(name: str, frames: dict[str, pd.DataFrame],
             clocks=clocks)
     if latest is not None:
         latest_ts, latest_cand, latest_clock = latest
+        thesis = _clean_thesis(getattr(latest_cand, "thesis", ""))
         setup = clocks[latest_clock]["setup"]
         return PlaybookResult(
             name=name, status="evaluated", role_map=role_map,
@@ -785,8 +816,7 @@ def _evaluate_vol(name: str, frames: dict[str, pd.DataFrame],
             reason=(f"latest candidate formed {latest_ts} on "
                     f"{latest_clock} ({total_cands} across "
                     f"H4/H1/M15)"),
-            thesis=_clean_thesis(
-                getattr(latest_cand, "thesis", "")),
+            thesis=thesis,
             clocks=clocks)
     return PlaybookResult(
         name=name, status="no_signal", role_map=role_map,
@@ -955,6 +985,7 @@ def evaluate_playbook(name: str, frames: dict[str, pd.DataFrame],
                     "stale candidates are not current setups)"))
     at_or_before.sort(key=lambda pair: pair[0])
     latest_ts, latest = at_or_before[-1]
+    thesis = _clean_thesis(getattr(latest, "thesis", ""))
     try:
         setup = _candidate_to_setup(name, latest, trig_frame, as_of)
     except ValueError as e:
@@ -978,7 +1009,7 @@ def evaluate_playbook(name: str, frames: dict[str, pd.DataFrame],
         n_candidates=len(cands),
         reason=(f"latest candidate formed {latest_ts} "
                 f"({len(cands)} in the frame)"),
-        thesis=_clean_thesis(getattr(latest, "thesis", "")))
+        thesis=thesis)
 
 
 def evaluate_all(frames: dict[str, pd.DataFrame], states: dict,
@@ -1018,13 +1049,12 @@ def migration_status(results: dict[str, PlaybookResult]) -> dict:
         # different playbook, a terminal setup, an evaluated
         # count of zero, or a forged/non-canonical role map
         # for a registered playbook.
-        honest = isinstance(result, PlaybookResult) \
+        honest = type(result) is PlaybookResult \
             and plain_str(result.name) == key \
-            and isinstance(
-                getattr(result, "role_map", None),
-                TimeframeRoleMap) and (
+            and type(getattr(result, "role_map", None)) \
+            is TimeframeRoleMap and (
                 (status == "evaluated"
-                 and isinstance(setup, Setup)
+                 and type(setup) is Setup
                  and plain_str(setup.playbook) == key
                  and plain_str(setup.state) not in (
                      "closed", "invalidated", "expired",

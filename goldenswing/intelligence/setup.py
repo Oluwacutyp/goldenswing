@@ -13,9 +13,11 @@ The setup carries its own immutable timeframe-role map (see
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from itertools import pairwise
 
 import pandas as pd
 
+from ..charts.safe_json import redact_secret_text
 from .data import (
     MAX_PRICE,
     clean_text,
@@ -81,7 +83,7 @@ def _validate_geometry(direction, entry, stop, targets):
     for t in raw_targets:
         ft = finite_number(t)
         if ft is None or not 0 < ft <= MAX_PRICE \
-                or (ft - e) * d <= 0 \
+                or (ft - e) * d < e * 1e-6 \
                 or abs(ft - e) > 200 * risk \
                 or abs(ft - e) > 2 * e:
             raise ValueError(
@@ -91,14 +93,25 @@ def _validate_geometry(direction, entry, stop, targets):
     if len(set(ts)) != len(ts):
         raise ValueError("setup targets must not repeat")
     ts.sort(reverse=d < 0)  # nearest first, either direction
+    # Epsilon-spaced rungs are one rung stated twice (the
+    # distance floor above is the risk floor, applied to
+    # targets: a target nearer than it books an instant
+    # fabricated hit, not a reward).
+    if any(abs(b - a) < e * 1e-6
+           for a, b in pairwise(ts)):
+        raise ValueError("setup target rungs must not repeat "
+                         "within epsilon")
     return d, e, st, ts
 
 
 def validate_setup(setup) -> None:
     """Re-validate a Setup's fields (post-construction mutation is
     forgery, not a new setup).  Raises ValueError named."""
-    if not isinstance(setup, Setup):
-        raise ValueError(f"not a Setup: {type(setup).__name__}")  # noqa: TRY004
+    if type(setup) is not Setup:
+        # A subclass property can claim one entry while the
+        # stored field holds another (stored-vs-claimed);
+        # only the exact record validates.
+        raise ValueError(f"not a Setup: {type(setup).__name__}")
     for name in ("setup_id", "playbook", "playbook_version"):
         v = clean_text(getattr(setup, name), 128)
         if v is None or not v.strip():
@@ -106,8 +119,8 @@ def validate_setup(setup) -> None:
                 f"setup {name} must be bounded clean text")
     _validate_geometry(setup.direction, setup.entry, setup.stop,
                        setup.targets)
-    if not isinstance(setup.role_map, TimeframeRoleMap):
-        raise ValueError("setup role_map must be a TimeframeRoleMap")  # noqa: TRY004
+    if type(setup.role_map) is not TimeframeRoleMap:
+        raise ValueError("setup role_map must be a TimeframeRoleMap")
     # Role map fields may have been forged past frozen=True.
     TimeframeRoleMap(**setup.role_map.as_dict())
     if not isinstance(setup.formed_ts, pd.Timestamp) \
@@ -177,6 +190,9 @@ class Setup:
     history: list = field(default_factory=list)
 
     def __post_init__(self):
+        if type(self) is not Setup:
+            raise ValueError(
+                f"not a Setup: {type(self).__name__}")
         # A setup is born observed; a filled/closed initial state
         # (or junk history) is forgery, not a lifecycle.
         if plain_str(self.state) != "observed":
@@ -196,13 +212,14 @@ class Setup:
         # rewrite the setup's auditable lifecycle.
         self.history = [
             ({"state": plain_str(h.get("state")), "ts": h.get("ts"),
-              "reason": clean_text(h.get("reason"), 1024)}
+              "reason": redact_secret_text(
+                  clean_text(h.get("reason"), 1024) or "") or None}
              if (h := plain_dict(raw)) is not None else raw)
             for raw in raw_history]
         (self.direction, self.entry, self.stop,
          self.targets) = _validate_geometry(
             self.direction, self.entry, self.stop, self.targets)
-        if isinstance(self.role_map, TimeframeRoleMap):
+        if type(self.role_map) is TimeframeRoleMap:
             # Own copy: forging the caller's map afterwards
             # must not rewrite this setup's clocks.
             self.role_map = TimeframeRoleMap(
@@ -227,6 +244,8 @@ class Setup:
         if new_state not in LIFECYCLE:
             raise ValueError(f"unknown lifecycle state {new_state!r}")
         reason = clean_text(reason, 1024)
+        if reason is not None:
+            reason = redact_secret_text(reason)
         if reason is None or not reason.strip():
             raise ValueError(
                 "transition reason must be bounded non-empty text")
@@ -257,26 +276,56 @@ class Setup:
         self.state = new_state
 
     def as_dict(self) -> dict:
-        validate_setup(self)
-        _d, _e, _st, _ts = _validate_geometry(
-            self.direction, self.entry, self.stop, self.targets)
+        # Serialize ONE validated snapshot: fields re-read
+        # between validation and serialization (mutation /
+        # TOCTOU) must not serialize a different setup than
+        # the one that validated.  Free text is redacted at
+        # this seam like the HTML seam (a secret-shaped id /
+        # history reason must not ride bundle JSON).
+        snap = copy_setup(self)
+        role = snap.role_map.as_dict()
+        role["expected_horizon"] = redact_secret_text(
+            role["expected_horizon"])
         return {
-            "setup_id": plain_str(self.setup_id),
-            "playbook": plain_str(self.playbook),
-            "playbook_version": plain_str(self.playbook_version),
-            "direction": _d,
-            "entry": _e,
-            "stop": _st,
-            "targets": _ts,
-            "role_map": self.role_map.as_dict(),
-            "formed_ts": to_utc(self.formed_ts).isoformat(),
-            "state": plain_str(self.state),
+            "setup_id": redact_secret_text(snap.setup_id),
+            "playbook": redact_secret_text(snap.playbook),
+            "playbook_version": redact_secret_text(
+                snap.playbook_version),
+            "direction": snap.direction,
+            "entry": snap.entry,
+            "stop": snap.stop,
+            "targets": list(snap.targets),
+            "role_map": role,
+            "formed_ts": snap.formed_ts.isoformat(),
+            "state": snap.state,
             "history": [
-                {"state": plain_str(h["state"]),
-                 "ts": plain_str(h["ts"])
-                 if isinstance(h["ts"], str)
+                {"state": h["state"],
+                 "ts": h["ts"] if isinstance(h["ts"], str)
                  else to_utc(h["ts"]).isoformat(),
-                 "reason": clean_text(h["reason"], 1024)}
-                for h in (plain_dict(x) for x in
-                          plain_list(self.history))],
+                 "reason": redact_secret_text(h["reason"])}
+                for h in snap.history],
         }
+
+
+def copy_setup(setup) -> Setup:
+    """An owned, validated copy of ``setup`` (state and
+    history preserved).  Callers holding the original must
+    not be able to rewrite a record that already evaluated
+    it by mutating the object they passed in."""
+    validate_setup(setup)
+    history = [
+        {"state": plain_str(h["state"]), "ts": h["ts"],
+         "reason": redact_secret_text(
+             clean_text(h["reason"], 1024) or "")}
+        for h in (plain_dict(x) for x in plain_list(setup.history))]
+    snap = Setup(
+        setup_id=plain_str(setup.setup_id),
+        playbook=plain_str(setup.playbook),
+        playbook_version=plain_str(setup.playbook_version),
+        direction=setup.direction, entry=setup.entry,
+        stop=setup.stop, targets=plain_list(setup.targets),
+        role_map=setup.role_map, formed_ts=setup.formed_ts)
+    snap.history = history
+    snap.state = plain_str(setup.state)
+    validate_setup(snap)
+    return snap

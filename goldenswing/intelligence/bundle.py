@@ -31,6 +31,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 
@@ -120,8 +121,8 @@ def _present_bars(frame_index, fill_ts, exit_ts):
         exit_pos = idx.get_loc(exit_)
     except (KeyError, TypeError, ValueError):
         return None
-    if not isinstance(fill_pos, int) \
-            or not isinstance(exit_pos, int) \
+    if type(fill_pos) is not int \
+            or type(exit_pos) is not int \
             or exit_pos < fill_pos:
         return None
     return exit_pos - fill_pos
@@ -134,43 +135,55 @@ def _outcome_coherence(direction, entry, stop, targets, outcome,
     the entry, exit on the claimed side of stop/target, R the
     geometry's own arithmetic, bars_held the fill->exit span
     on the entry clock.  A fabricated R beside a real setup
-    is refused, never serialized (intel6a)."""
+    is refused, never serialized (intel6a).  Tolerances are
+    float-exactness only: a simulated fill IS the entry and a
+    target/stop exit IS at-or-beyond its level — a 0.01 epsilon
+    booked exits that never reached the level (intel7a)."""
+    # Clean capture once: flipping/lying outcome fields are
+    # validated and read as one outcome.
+    outcome = SimulatedOutcome(**{k: getattr(outcome, k) for k in (
+        "filled", "fill_price", "fill_ts", "exit", "exit_price",
+        "exit_ts", "r_net", "bars_held")})
     if not outcome.filled:
         return
     risk = abs(entry - stop)
-    if abs(finite_number(outcome.fill_price) - entry) > 0.01:
+
+    def _tol(price):
+        return max(1e-9, abs(price) * 1e-12)
+
+    if abs(outcome.fill_price - entry) > _tol(entry):
         raise ValueError(
             "bundle outcome fill_price != setup entry")
-    if formed_ts is not None and to_utc(outcome.fill_ts) \
-            < to_utc(formed_ts):
+    if formed_ts is not None and outcome.fill_ts < to_utc(formed_ts):
         raise ValueError("bundle outcome fill precedes formation")
-    exit_price = finite_number(outcome.exit_price)
+    exit_price = outcome.exit_price
     if outcome.exit == "target" and not targets:
         raise ValueError(
             "bundle outcome target exit, setup has no target")
     target = targets[0] if targets else None
     if outcome.exit == "target" and (
-            direction > 0 and exit_price < target - 0.01
-            or direction < 0 and exit_price > target + 0.01):
+            direction > 0 and exit_price < target - _tol(target)
+            or direction < 0 and exit_price > target + _tol(target)):
         raise ValueError(
             "bundle outcome target exit before the target")
     if outcome.exit in ("stop", "invalidated") and (
-            direction > 0 and exit_price > stop + 0.01
-            or direction < 0 and exit_price < stop - 0.01):
+            direction > 0 and exit_price > stop + _tol(stop)
+            or direction < 0 and exit_price < stop - _tol(stop)):
         raise ValueError(
             "bundle outcome stop exit before the stop")
     if outcome.r_net is not None and exit_price is not None:
         want = round(direction * (exit_price - entry) / risk, 2)
-        if abs(finite_number(outcome.r_net) - want) > 0.011:
+        # R is recorded rounded to cents; half a cent of
+        # rounding is honest, a full cent-R is fabrication.
+        if abs(outcome.r_net - want) > 0.0051:
             raise ValueError(
                 f"bundle outcome r_net {outcome.r_net} != "
                 f"geometry R {want}")
     tf = plain_tf(entry_tf)
     if tf is not None and outcome.exit_ts is not None:
-        span = (to_utc(outcome.exit_ts)
-                - to_utc(outcome.fill_ts)).total_seconds()
+        span = (outcome.exit_ts - outcome.fill_ts).total_seconds()
         step = TF_MINUTES[tf] * 60
-        held = exact_int(outcome.bars_held, 0, 100000)
+        held = outcome.bars_held
         # bars_held counts bars actually examined (simulate's
         # contract: exit index - fill index on the replay
         # stream), NOT wall-clock steps: the daily break and
@@ -195,6 +208,69 @@ def _outcome_coherence(direction, entry, stop, targets, outcome,
 
 
 
+def _clean_record_value(value, depth=0, budget=None):
+    """A relationships record as plain JSON facts or None:
+    finite numbers, bounded clean text, plain containers with
+    no respelled duplicate keys.  NaN/inf confidence, lying
+    scalars and junk objects are absent, never serialized
+    into the run record (intel7a forged calibration)."""
+    if budget is None:
+        budget = [10000]
+    budget[0] -= 1
+    if budget[0] < 0 or depth > 8:
+        return None
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return clean_text(value, 20000, allow_empty=True,
+                          multiline=True)
+    if isinstance(value, int):
+        n = int.__int__(value)
+        return n if abs(n) <= 10 ** 15 else None
+    if isinstance(value, float):
+        return finite_number(value)
+    if isinstance(value, dict):
+        raw = plain_dict(value)
+        if raw is None or len(raw) > 512:
+            return None
+        out = {}
+        for k, v in raw.items():
+            key = clean_text(k, 256, allow_empty=True) \
+                if isinstance(k, str) else None
+            if key is None or key in out:
+                return None
+            clean = _clean_record_value(v, depth + 1, budget)
+            if clean is None and v is not None:
+                return None
+            out[key] = clean
+        return out
+    if isinstance(value, (list, tuple)):
+        raw = plain_list(value)
+        if raw is None or len(raw) > 512:
+            return None
+        out = []
+        for v in raw:
+            clean = _clean_record_value(v, depth + 1, budget)
+            if clean is None and v is not None:
+                return None
+            out.append(clean)
+        return out
+    return None
+
+
+def _clean_state(st) -> TimeframeState:
+    """One state captured once and re-validated plain: a
+    flipping/forged field cannot validate as one state and
+    record as another (intel7a)."""
+    return TimeframeState(
+        symbol=st.symbol, timeframe=st.timeframe, as_of=st.as_of,
+        last_close_ts=st.last_close_ts, last_close=st.last_close,
+        structure=st.structure, regime=st.regime, atr=st.atr,
+        swings=st.swings, levels=st.levels, n_bars=st.n_bars,
+        data_quality=st.data_quality, source=st.source,
+        provenance=st.provenance)
+
+
 @dataclass
 class Bundle:
     symbol: str
@@ -215,108 +291,142 @@ class Bundle:
     setups: list = field(default_factory=list)
 
     def __post_init__(self):
-        self._validate()
-        # Own copies of everything mutable: caller mutation
-        # (swapping a state, junking a frame, forging the
-        # setup/role map) must not rewrite the record.
-        self.as_of = to_utc(self.as_of)
-        self.charts = copy.deepcopy(self.charts)
-        self.states = copy.deepcopy(self.states)
-        self.frames = {tf: df.copy(deep=True)
-                       for tf, df in self.frames.items()}
-        self.thesis = Thesis(**self.thesis.as_dict())
-        self.role_map = TimeframeRoleMap(**self.role_map.as_dict())
-        self.setup = copy.deepcopy(self.setup)
+        snap = self._validate()
+        # Own copies of everything mutable, from the validated
+        # snapshot: caller mutation (swapping a state, junking
+        # a frame, forging the setup/role map) or a flipping
+        # property must not rewrite the record (intel7a).
+        self.as_of = snap["as_of"]
+        self.charts = copy.deepcopy(snap["charts"])
+        self.states = copy.deepcopy(snap["states"])
+        self.frames = {tf: pd.DataFrame(df.copy(deep=True))
+                       for tf, df in snap["frames"].items()}
+        self.thesis = Thesis(**snap["thesis"])
+        self.role_map = TimeframeRoleMap(**snap["role_map"])
+        setup_copy = copy.deepcopy(self.setup)
+        if setup_copy.as_dict() != snap["setup"]:
+            raise ValueError(
+                "bundle setup changed during validation; "
+                "refusing a flipping setup")
+        self.setup = setup_copy
         self.relationships = copy.deepcopy(self.relationships)
-        self.outcome = SimulatedOutcome(**{
-            k: getattr(self.outcome, k) for k in (
-                "filled", "fill_price", "fill_ts", "exit",
-                "exit_price", "exit_ts", "r_net", "bars_held")})
-        self.setups = copy.deepcopy(self.setups)
+        self.outcome = SimulatedOutcome(**snap["outcome"])
+        self.setups = copy.deepcopy(snap["setups"])
 
-    def _validate(self) -> None:
+    def _validate(self) -> dict:
         """Every field is the type it claims — junk symbol /
         snapshot id / strategy version / states / relationships
         is refused by name, never serialized into the record.
         Re-run by run_record: post-construction forgery too.
         Containers/text are canonicalized to underlying plain
-        values (intel6a lying subclasses/containers)."""
+        values (intel6a lying subclasses/containers).
+
+        Returns the validated SNAPSHOT: every fact captured
+        once, plain.  run_record serializes the snapshot only,
+        so a flipping property cannot validate as one bundle
+        and record as another (intel7a TOCTOU)."""
+        snap = {}
         for name in ("symbol", "feed_snapshot_id",
                      "strategy_version"):
             v = clean_text(getattr(self, name), 256)
             if v is None or not v.strip():
                 raise ValueError(
                     f"bundle {name} must be bounded clean text")
+            snap[name] = v
             setattr(self, name, v)
         as_of = to_utc(self.as_of)
-        self.charts = plain_dict(self.charts)
-        self.states = plain_dict(self.states)
-        self.frames = plain_dict(self.frames)
-        if self.charts is None or self.states is None \
-                or self.frames is None:
+        snap["as_of"] = as_of
+        self.as_of = as_of
+        charts = plain_dict(self.charts)
+        states = plain_dict(self.states)
+        frames = plain_dict(self.frames)
+        if charts is None or states is None or frames is None:
             raise ValueError("bundle charts/states/frames must be dicts")
-        for tf, spec in self.charts.items():
-            if plain_tf(tf) is None or not isinstance(spec, ChartSpec) \
-                    or plain_tf(spec.timeframe) != tf:
+        clean_charts = {}
+        for tf, spec in charts.items():
+            if plain_tf(tf) is None \
+                    or not isinstance(spec, ChartSpec):
                 raise ValueError(f"bundle chart {tf!r} mismatched")
-            spec._revalidated()
-            if to_utc(spec.as_of) != as_of:
+            clean_spec = spec._revalidated()
+            if plain_tf(clean_spec.timeframe) != tf:
+                raise ValueError(f"bundle chart {tf!r} mismatched")
+            if to_utc(clean_spec.as_of) != as_of:
                 raise ValueError(
                     f"bundle chart {tf} as_of != bundle as_of")
-        if not isinstance(self.thesis, Thesis):
+            clean_charts[tf] = clean_spec
+        self.charts = clean_charts
+        snap["charts"] = clean_charts
+        thesis = self.thesis
+        if not isinstance(thesis, Thesis):
             raise ValueError("bundle thesis must be a Thesis")  # noqa: TRY004
-        self.thesis.as_dict()
-        if not isinstance(self.role_map, TimeframeRoleMap):
+        snap["thesis"] = thesis.as_dict()
+        self.thesis = Thesis(**snap["thesis"])
+        role_map = self.role_map
+        if not isinstance(role_map, TimeframeRoleMap):
             raise ValueError("bundle role_map malformed")  # noqa: TRY004
-        TimeframeRoleMap(**self.role_map.as_dict())
-        validate_setup(self.setup)
-        if to_utc(self.setup.formed_ts) > as_of:
+        snap["role_map"] = role_map.as_dict()
+        self.role_map = TimeframeRoleMap(**snap["role_map"])
+        setup = self.setup
+        validate_setup(setup)
+        # The setup's facts from ONE validated capture.
+        setup_dict = setup.as_dict()
+        snap["setup"] = setup_dict
+        if to_utc(setup_dict["formed_ts"]) > as_of:
             raise ValueError(
                 "bundle setup formed after as_of (lookahead)")
-        if TimeframeRoleMap(**self.role_map.as_dict()) != \
-                TimeframeRoleMap(**self.setup.role_map.as_dict()):
+        if snap["role_map"] != setup_dict["role_map"]:
             raise ValueError(
                 "bundle role_map != setup role_map (the setup "
                 "carries its own clocks; the bundle must not "
                 "claim different ones)")
-        if not callable(getattr(self.relationships, "as_dict",
-                                None)) or plain_dict(
-                self.relationships.as_dict()) is None:
-            raise ValueError("bundle relationships malformed")
-        for tf, df in self.frames.items():
+        relationships = self.relationships
+        if not callable(getattr(relationships, "as_dict", None)):
+            raise ValueError(  # noqa: TRY004 - named refusal
+                "bundle relationships malformed")
+        rel_clean = _clean_record_value(relationships.as_dict())
+        if not isinstance(rel_clean, dict):
+            raise ValueError(  # noqa: TRY004 - named refusal
+                "bundle relationships malformed")
+        snap["relationships"] = rel_clean
+        for tf, df in frames.items():
             if plain_tf(tf) is None \
                     or not isinstance(df, pd.DataFrame):
                 raise ValueError(f"bundle frame {tf!r} mismatched")
-        for tf, st in self.states.items():
+        self.frames = frames
+        snap["frames"] = frames
+        clean_states = {}
+        for tf, st in states.items():
             if plain_tf(tf) is None or not isinstance(
-                    st, TimeframeState) \
-                    or plain_tf(st.timeframe) != tf:
+                    st, TimeframeState):
                 raise ValueError(f"bundle state {tf!r} mismatched")
-            if to_utc(st.as_of) != as_of:
+            clean_st = _clean_state(st)
+            if plain_tf(clean_st.timeframe) != tf:
+                raise ValueError(f"bundle state {tf!r} mismatched")
+            if to_utc(clean_st.as_of) != as_of:
                 raise ValueError(
                     f"bundle state {tf} as_of != bundle as_of")
-            # Re-validate forged numeric/clock fields.
-            TimeframeState(
-                symbol=st.symbol, timeframe=st.timeframe,
-                as_of=st.as_of, last_close_ts=st.last_close_ts,
-                last_close=st.last_close, structure=st.structure,
-                regime=st.regime, atr=st.atr, swings=st.swings,
-                levels=st.levels, n_bars=st.n_bars,
-                data_quality=st.data_quality, source=st.source,
-                provenance=st.provenance)
-        if not isinstance(self.outcome, SimulatedOutcome):
+            clean_states[tf] = clean_st
+        self.states = clean_states
+        snap["states"] = clean_states
+        outcome = self.outcome
+        if not isinstance(outcome, SimulatedOutcome):
             raise ValueError("bundle outcome malformed")  # noqa: TRY004
-        self.outcome.as_dict()
+        clean_outcome = SimulatedOutcome(**{
+            k: getattr(outcome, k) for k in (
+                "filled", "fill_price", "fill_ts", "exit",
+                "exit_price", "exit_ts", "r_net", "bars_held")})
+        self.outcome = clean_outcome
+        snap["outcome"] = clean_outcome.as_dict()
         direction, entry, stop, targets = _validate_geometry(
-            self.setup.direction, self.setup.entry,
-            self.setup.stop, self.setup.targets)
-        _lead_tf = plain_tf(self.setup.role_map.entry_tf)
-        _lead_frame = self.frames.get(_lead_tf) \
+            setup_dict["direction"], setup_dict["entry"],
+            setup_dict["stop"], setup_dict["targets"])
+        _lead_tf = plain_tf(setup_dict["role_map"]["entry_tf"])
+        _lead_frame = frames.get(_lead_tf) \
             if _lead_tf is not None else None
         _outcome_coherence(
-            direction, entry, stop, targets, self.outcome,
-            formed_ts=self.setup.formed_ts,
-            entry_tf=self.setup.role_map.entry_tf,
+            direction, entry, stop, targets, clean_outcome,
+            formed_ts=setup_dict["formed_ts"],
+            entry_tf=_lead_tf,
             frame_index=_lead_frame.index
             if isinstance(_lead_frame, pd.DataFrame) else None)
         setups = plain_list(self.setups)
@@ -326,6 +436,7 @@ class Bundle:
                       "stop", "targets", "formed_ts", "role_map",
                       "outcome", "page", "r_net"}
         seen_playbooks = set()
+        seen_setup_ids = set()
         clean_setups = []
         for raw_rec in setups:
             rec = plain_dict(raw_rec)
@@ -333,7 +444,10 @@ class Bundle:
                 raise ValueError(
                     "bundle setup record keys malformed/extra")
             name = clean_text(rec.get("playbook"), 128)
-            if name is None or not name.strip():
+            # The name becomes a page filename: a traversal /
+            # respelled name is refused, never a path.
+            if name is None or not re.fullmatch(
+                    r"[A-Za-z0-9_.-]+", name) or ".." in name:
                 raise ValueError("bundle setup record playbook")
             if name in seen_playbooks:
                 raise ValueError(
@@ -344,13 +458,17 @@ class Bundle:
                 sid = clean_text(rec["setup_id"], 128)
                 if sid is None or not sid.strip():
                     raise ValueError("bundle setup record setup_id")
+                if sid in seen_setup_ids:
+                    raise ValueError(
+                        f"bundle setup record duplicate id {sid!r}")
+                seen_setup_ids.add(sid)
                 rec["setup_id"] = sid
             if "formed_ts" in rec:
-                rec["formed_ts"] = to_utc(
-                    rec["formed_ts"]).isoformat()
-                if to_utc(rec["formed_ts"]) > as_of:
+                formed = to_utc(rec["formed_ts"])
+                if formed > as_of:
                     raise ValueError(
                         "bundle setup record formed after as_of")
+                rec["formed_ts"] = formed.isoformat()
             for key in ("entry", "stop"):
                 if key in rec:
                     v = finite_number(rec[key])
@@ -379,12 +497,35 @@ class Bundle:
                     raise ValueError(
                         "bundle setup record targets")
                 rec["targets"] = [finite_number(t) for t in tg]
-            # Geometry the record claims must cohere.
-            if {"direction", "entry", "stop"} <= set(rec):
-                _validate_geometry(
+            # Geometry is all-or-none: a partial claim (entry
+            # without direction, targets alone) is unverifiable
+            # and refused, never recorded as fact (intel7a).
+            geometry_keys = {"direction", "entry", "stop",
+                             "targets"} & set(rec)
+            if geometry_keys and not {
+                    "direction", "entry", "stop"} <= set(rec):
+                raise ValueError(
+                    "bundle setup record geometry partial")
+            if geometry_keys:
+                _d, _e, _st, clean_targets = _validate_geometry(
                     rec["direction"], rec["entry"], rec["stop"],
                     rec.get("targets", []))
-            outcome = None
+                if "targets" in rec:
+                    rec["targets"] = clean_targets
+            if "role_map" in rec:
+                rm = plain_dict(rec["role_map"])
+                if rm is None or set(rm) != {
+                        "context_tf", "formation_tf",
+                        "refinement_tf", "trigger_tf", "entry_tf",
+                        "management_tf", "invalidation_tf",
+                        "expected_horizon"}:
+                    raise ValueError(
+                        "bundle setup record role_map keys")
+                rec["role_map"] = TimeframeRoleMap(**rm).as_dict()
+            if "r_net" in rec and "outcome" not in rec:
+                # An R with no outcome behind it is fabricated.
+                raise ValueError(
+                    "bundle setup record r_net without outcome")
             if "outcome" in rec:
                 out = plain_dict(rec["outcome"])
                 if out is None or set(out) != {
@@ -399,12 +540,21 @@ class Bundle:
                         finite_number(outcome.r_net):
                     raise ValueError(
                         "bundle setup record r_net != outcome R")
-                if {"direction", "entry", "stop"} <= set(rec):
+                if outcome.filled and not (
+                        geometry_keys
+                        and "formed_ts" in rec
+                        and "role_map" in rec):
+                    # A filled outcome with no geometry /
+                    # formation / clocks behind it cannot be
+                    # checked — unverifiable R is refused.
+                    raise ValueError(
+                        "bundle setup record filled outcome "
+                        "without geometry/formed_ts/role_map")
+                if geometry_keys:
                     _rec_tf = plain_tf(
-                        (plain_dict(rec["role_map"])
-                         or {}).get("entry_tf")
+                        rec["role_map"]["entry_tf"]
                         if "role_map" in rec else None)
-                    _rec_frame = self.frames.get(_rec_tf) \
+                    _rec_frame = frames.get(_rec_tf) \
                         if _rec_tf is not None else None
                     _outcome_coherence(
                         rec["direction"], rec["entry"],
@@ -417,16 +567,6 @@ class Bundle:
                         frame_index=_rec_frame.index
                         if isinstance(_rec_frame, pd.DataFrame)
                         else None)
-            if "role_map" in rec:
-                rm = plain_dict(rec["role_map"])
-                if rm is None or set(rm) != {
-                        "context_tf", "formation_tf",
-                        "refinement_tf", "trigger_tf", "entry_tf",
-                        "management_tf", "invalidation_tf",
-                        "expected_horizon"}:
-                    raise ValueError(
-                        "bundle setup record role_map keys")
-                rec["role_map"] = TimeframeRoleMap(**rm).as_dict()
             if "page" in rec and plain_str(rec["page"]) != \
                     f"setup_{name}.html":
                 raise ValueError("bundle setup record page")
@@ -434,19 +574,24 @@ class Bundle:
                 rec["page"] = plain_str(rec["page"])
             clean_setups.append(rec)
         self.setups = clean_setups
+        snap["setups"] = clean_setups
         out_dir = clean_text(self.out_dir, 4096, allow_empty=True)
         if out_dir is None:
             raise ValueError("bundle out_dir must be text")
         self.out_dir = out_dir
+        snap["out_dir"] = out_dir
+        return snap
 
     def run_record(self) -> dict:
-        """The whole run, reproducible from data source + as_of."""
-        self._validate()
+        """The whole run, reproducible from data source + as_of.
+        Serializes the validated snapshot only (intel7a)."""
+        snap = self._validate()
+        setup = snap["setup"]
         return {
-            "symbol": plain_str(self.symbol),
-            "as_of": to_utc(self.as_of).isoformat(),
-            "feed_snapshot_id": plain_str(self.feed_snapshot_id),
-            "strategy_version": plain_str(self.strategy_version),
+            "symbol": snap["symbol"],
+            "as_of": snap["as_of"].isoformat(),
+            "feed_snapshot_id": snap["feed_snapshot_id"],
+            "strategy_version": snap["strategy_version"],
             "timeframes": {
                 tf: {
                     "structure": plain_str(st.structure),
@@ -459,25 +604,22 @@ class Bundle:
                         st.last_close_ts).isoformat(),
                     "source": plain_str(st.source),
                     "provenance": plain_str(st.provenance),
-                } for tf, st in self.states.items()},
-            "relationships": plain_dict(
-                self.relationships.as_dict()),
-            "setup": self.setup.as_dict(),
+                } for tf, st in snap["states"].items()},
+            "relationships": copy.deepcopy(snap["relationships"]),
+            "setup": copy.deepcopy(setup),
             "signal": {
-                "playbook": plain_str(self.setup.playbook),
-                "direction": exact_int(
-                    self.setup.direction, -1, 1),
-                "entry": finite_number(self.setup.entry),
-                "stop": finite_number(self.setup.stop),
-                "targets": [finite_number(t) for t in
-                            plain_list(self.setup.targets)],
+                "playbook": setup["playbook"],
+                "direction": setup["direction"],
+                "entry": setup["entry"],
+                "stop": setup["stop"],
+                "targets": list(setup["targets"]),
             },
-            "thesis": self.thesis.as_dict(),
-            "simulated_outcome": self.outcome.as_dict(),
+            "thesis": dict(snap["thesis"]),
+            "simulated_outcome": dict(snap["outcome"]),
             "charts": {tf: plain_str(spec.image_path)
-                       for tf, spec in self.charts.items()},
-            "setups": copy.deepcopy(self.setups),
-            "n_setups": len(self.setups),
+                       for tf, spec in snap["charts"].items()},
+            "setups": copy.deepcopy(snap["setups"]),
+            "n_setups": len(snap["setups"]),
         }
 
 
@@ -499,30 +641,46 @@ def _find_qm_setup(m5_frame: pd.DataFrame, as_of: pd.Timestamp) -> Setup:
     pb = QMM5Playbook()
     ctx = EngineContext(df=m5_frame, states=[], years=1.0,
                         instrument="XAUUSD")
-    cands = pb.candidates(ctx)
-    if not isinstance(cands, (list, tuple)) or not cands:
-        raise ValueError("no QM M5 touch in the M5 frame")
-    def _idx(c):
-        return exact_int(getattr(c, "signal_index", None),
-                         0, len(m5_frame) - 1)
-    # Latest touch at or before as_of; junk/wrapped indexes absent.
-    cands = [c for c in cands if _idx(c) is not None
-             and m5_frame.index[_idx(c)] <= as_of]
+    cands = plain_list(pb.candidates(ctx))
     if not cands:
+        raise ValueError("no QM M5 touch in the M5 frame")
+    # Capture each candidate ONCE (playbook, index, signal):
+    # a flipping candidate must not filter as one touch and
+    # build the setup from another signal (intel7a TOCTOU),
+    # and a candidate filed under another playbook is not
+    # the QM touch.
+    captured = []
+    for cand in cands:
+        if plain_str(getattr(cand, "playbook", None)) != "qm_m5":
+            continue
+        idx = exact_int(getattr(cand, "signal_index", None),
+                        0, len(m5_frame) - 1)
+        if idx is None or m5_frame.index[idx] > as_of:
+            continue
+        outcome = getattr(cand, "outcome", None)
+        sig = getattr(outcome, "signal", None)
+        if sig is None:
+            continue
+        captured.append((idx, sig))
+    if not captured:
         raise ValueError("no QM M5 touch at or before as_of")
-    best = max(cands, key=_idx)
-    sig = best.outcome.signal
+    # Latest touch at or before as_of.
+    best_idx, sig = max(captured, key=lambda pair: pair[0])
     sig_idx = exact_int(getattr(sig, "index", None),
                         0, len(m5_frame) - 1)
-    if sig_idx is None:
+    if sig_idx is None or sig_idx != best_idx:
         raise ValueError("QM signal index is not an exact bar index")
     touch_ts = m5_frame.index[sig_idx]
+    if touch_ts > as_of:
+        raise ValueError("QM touch after as_of (lookahead)")
     direction = exact_int(getattr(sig, "direction", None), -1, 1)
     if direction not in (1, -1):
-        raise ValueError(f"QM signal direction {sig.direction!r}")
-    sig_targets = plain_list(sig.targets)
+        raise ValueError("QM signal direction malformed")
+    sig_targets = plain_list(getattr(sig, "targets", None))
     if sig_targets is None:
         raise ValueError("QM signal targets must be a list")
+    entry_ref = getattr(sig, "entry_ref", None)
+    invalidation = getattr(sig, "invalidation", None)
     def _price(v):
         f = finite_number(v)
         if f is None:
@@ -536,8 +694,8 @@ def _find_qm_setup(m5_frame: pd.DataFrame, as_of: pd.Timestamp) -> Setup:
         setup_id=(f"qm_m5-{touch_ts.strftime('%Y%m%d-%H%M')}-"
                   f"{'long' if direction > 0 else 'short'}"),
         playbook="qm_m5", playbook_version=PLAYBOOK_VERSION,
-        direction=direction, entry=_price(sig.entry_ref),
-        stop=_price(sig.invalidation),
+        direction=direction, entry=_price(entry_ref),
+        stop=_price(invalidation),
         targets=[_price(t) for t in sig_targets],
         role_map=role_map, formed_ts=touch_ts)
     setup.transition("formed", "QM touch confirmed on M5", touch_ts)
@@ -602,18 +760,30 @@ def _setup_charts(symbol: str, setup: Setup, as_of: pd.Timestamp,
     if missing:
         raise ValueError(f"setup charts missing timeframes {missing}")
     setup_overlays = _setup_overlays(setup)
+    setup_dict = setup.as_dict()
     _direction, _entry, setup_stop, targets = _validate_geometry(
-        setup.direction, setup.entry, setup.stop, setup.targets)
+        setup_dict["direction"], setup_dict["entry"],
+        setup_dict["stop"], setup_dict["targets"])
     # Span is direction-free: the distance between stop and target.
     setup_span = (abs(targets[0] - setup_stop) if targets else None)
     charts = {}
     for tf in SLICE_TFS:
         if not isinstance(states[tf], TimeframeState):
             raise ValueError(f"setup charts state {tf} is not a state")  # noqa: TRY004
-        # Keep-range from CLOSED bars only: the tail used to read
-        # future bars and keep overlays the closed chart could
-        # not contain (lookahead in the keep decision).
-        view = closed_bars(frames.get(tf), tf, as_of).tail(60)
+        # Clean capture: a forged/flipping state is refused,
+        # never charted under a sanitized label (intel7a).
+        clean_state = _clean_state(states[tf])
+        if plain_tf(clean_state.timeframe) != tf \
+                or to_utc(clean_state.as_of) != as_of:
+            raise ValueError(f"setup charts state {tf} mismatched")
+        # One closed-bar snapshot for keep-range AND spec: a
+        # flipping frame cannot keep overlays from one data
+        # set and chart another (intel7a aliasing).  Keep-range
+        # from CLOSED bars only: the tail used to read future
+        # bars and keep overlays the closed chart could not
+        # contain (lookahead in the keep decision).
+        frame_snap = closed_bars(frames.get(tf), tf, as_of)
+        view = frame_snap.tail(60)
         lo = float(view["low"].min()) if len(view) else 0.0
         hi = float(view["high"].max()) if len(view) else 0.0
         keep = [ov for ov in setup_overlays
@@ -630,13 +800,15 @@ def _setup_charts(symbol: str, setup: Setup, as_of: pd.Timestamp,
             z_lo = min(setup_stop, targets[0])
             z_hi = max(setup_stop, targets[0])
             keep.append(Overlay(
-                kind="zone", timestamp=to_utc(setup.formed_ts),
+                kind="zone",
+                timestamp=to_utc(setup_dict["formed_ts"]),
                 price=z_lo, price_end=z_hi,
-                label=(f"{plain_tf(setup.role_map.entry_tf)} setup zone "
-                       f"{z_lo:.2f}-{z_hi:.2f}"),
-                source=f"{plain_str(setup.playbook)} setup geometry"))
+                label=(f"{setup_dict['role_map']['entry_tf']} "
+                       f"setup zone {z_lo:.2f}-{z_hi:.2f}"),
+                source=f"{setup_dict['playbook']} setup geometry"))
         charts[tf] = build_chart_spec(
-            symbol, tf, as_of, frames[tf], states[tf], overlays=keep)
+            symbol, tf, as_of, frame_snap, clean_state,
+            overlays=keep)
     return charts
 
 
@@ -648,6 +820,7 @@ def _setup_thesis(setup: Setup, states: dict,
     playbook, its formation clock, and its level from the setup's
     own facts — never invented."""
     validate_setup(setup)
+    setup_dict = setup.as_dict()
     if thesis_text is not None:
         thesis_text = clean_text(thesis_text, 4000,
                                  allow_empty=True, multiline=True)
@@ -661,27 +834,34 @@ def _setup_thesis(setup: Setup, states: dict,
                if not isinstance(states.get(tf), TimeframeState)]
     if missing:
         raise ValueError(f"setup thesis missing states {missing}")
-    d1, h4, h2, h1, m30, m15, m5, m3 = (states[tf] for tf in need)
+    # Clean captures: forged structure/regime text must not
+    # embed in the thesis as market fact (intel7a).
+    clean = {tf: _clean_state(states[tf]) for tf in need}
+    for tf in need:
+        if plain_tf(clean[tf].timeframe) != tf:
+            raise ValueError(f"setup thesis state {tf} mismatched")
+    d1, h4, h2, h1, m30, m15, m5, m3 = (clean[tf] for tf in need)
     formed = thesis_text or (
-        f"{plain_str(setup.playbook)} pattern formed on "
-        f"{plain_tf(setup.role_map.formation_tf)}: entry {finite_number(setup.entry):.2f}, "
-        f"touch at {to_utc(setup.formed_ts).strftime('%H:%M')} UTC")
+        f"{setup_dict['playbook']} pattern formed on "
+        f"{setup_dict['role_map']['formation_tf']}: "
+        f"entry {setup_dict['entry']:.2f}, "
+        f"touch at {to_utc(setup_dict['formed_ts']).strftime('%H:%M')} UTC")
     return Thesis(
         formed=formed,
-        triggered=(f"Price reached the {plain_str(setup.playbook)} level "
-                   f"{finite_number(setup.entry):.2f} on "
-                   f"{plain_tf(setup.role_map.entry_tf)} at "
-                   f"{to_utc(setup.formed_ts)}"),
+        triggered=(f"Price reached the {setup_dict['playbook']} level "
+                   f"{setup_dict['entry']:.2f} on "
+                   f"{setup_dict['role_map']['entry_tf']} at "
+                   f"{to_utc(setup_dict['formed_ts'])}"),
         confirms=(f"D1 {plain_str(d1.structure)}/{plain_str(d1.regime)} context; H4 "
                   f"{plain_str(h4.structure)}/{plain_str(h4.regime)}; H2 {plain_str(h2.structure)}/"
                   f"{plain_str(h2.regime)}; H1 {plain_str(h1.structure)}/{plain_str(h1.regime)}; M30 "
                   f"{plain_str(m30.structure)}/{plain_str(m30.regime)}; M15 {plain_str(m15.structure)}/"
                   f"{plain_str(m15.regime)}; M5 {plain_str(m5.structure)}/{plain_str(m5.regime)}; M3 "
                   f"{plain_str(m3.structure)}/{plain_str(m3.regime)}"),
-        invalidates=(f"A close through the stop {finite_number(setup.stop):.2f} "
+        invalidates=(f"A close through the stop {setup_dict['stop']:.2f} "
                      f"invalidates the thesis; the setup expires if "
                      f"the entry is not reached within the expected "
-                     f"horizon ({plain_str(setup.role_map.expected_horizon)})"))
+                     f"horizon ({setup_dict['role_map']['expected_horizon']})"))
 
 
 def _forward_hours(entry_tf: str) -> float:
@@ -703,10 +883,19 @@ def _simulate_and_walk(setup: Setup, as_of: pd.Timestamp,
     separately so the decision never reads it — only the outcome
     tracking does."""
     from .data import load_forward
+    as_of = to_utc(as_of)
+    entry_tf = plain_tf(setup.role_map.entry_tf)
     forward = load_forward(
-        as_of, setup.role_map.entry_tf,
-        hours=_forward_hours(setup.role_map.entry_tf), m1_dir=m1_dir)
-    outcome = simulate_setup(setup, as_of, frames, forward=forward)
+        as_of, entry_tf, hours=_forward_hours(entry_tf),
+        m1_dir=m1_dir)
+    raw_outcome = simulate_setup(setup, as_of, frames,
+                                 forward=forward)
+    # Clean capture once: the lifecycle walks the validated
+    # outcome, never flipping fields (intel7a).
+    outcome = SimulatedOutcome(**{
+        k: getattr(raw_outcome, k) for k in (
+            "filled", "fill_price", "fill_ts", "exit",
+            "exit_price", "exit_ts", "r_net", "bars_held")})
     setup.transition("approved", "candidate approved for simulation",
                      as_of)
     setup.transition("order_pending", "simulated order placed", as_of)
@@ -714,7 +903,11 @@ def _simulate_and_walk(setup: Setup, as_of: pd.Timestamp,
         setup.transition("filled", f"simulated fill at {outcome.fill_price}",
                          outcome.fill_ts)
         setup.transition("managed", "simulated management", outcome.fill_ts)
-        exit_ts = outcome.exit_ts or as_of
+        # An expiry the data never reached has exit_ts None;
+        # its lifecycle stamp is never BEFORE the fill (a
+        # forward fill expires after it filled, not at the
+        # decision instant — intel7a lookahead stamp).
+        exit_ts = outcome.exit_ts or max(as_of, outcome.fill_ts)
         if outcome.exit == "target":
             setup.transition("closed", f"target hit at {outcome.exit_price}",
                              exit_ts)
@@ -787,9 +980,12 @@ def _canonical_out_dir(value, what: str = "out_dir") -> Path:
     if not isinstance(value, (str, Path)):
         raise ValueError(  # noqa: TRY004 - named refusal
             f"{what} must be a path: {value!r}")
+    # Underlying path only: a Path subclass whose __fspath__
+    # claims another directory is checked AND used as the
+    # path it actually stores (intel7a stored-vs-claimed).
     raw = plain_str(value) if isinstance(value, str) \
-        else os.fspath(value)
-    if not isinstance(raw, str) or not raw or "\x00" in raw:
+        else plain_str(Path.__fspath__(value))
+    if raw is None or not raw or "\x00" in raw:
         raise ValueError(f"{what} must be a path: {value!r}")
     out = Path(raw)
     probe = out.absolute()
@@ -822,13 +1018,24 @@ def _render_index(out_dir: Path, bundle: Bundle, results: dict,
             continue
         out = plain_dict(rec.get("outcome")) or {}
         r = finite_number(out.get("r_net"))
+        if r is not None and abs(r) > 1000:
+            r = None
         r_txt = f"{r:+.2f}R" if r is not None else "—"
+        # Only a bundle setup page is a link: a forged
+        # javascript:/traversal page renders as no link.
+        page = plain_str(rec.get("page"))
+        playbook = plain_str(rec.get("playbook"))
+        if page is None or playbook is None or page != \
+                f"setup_{playbook}.html" or not re.fullmatch(
+                    r"[A-Za-z0-9_.-]+", playbook) \
+                or ".." in playbook:
+            page = ""
         targets = plain_list(rec.get("targets"))
         target_text = ", ".join(
             _fmt(t) for t in targets) if targets else "—"
         direction = exact_int(rec.get("direction"), -1, 1)
         rows.append(
-            f'<tr><td><a href="{_esc(rec.get("page", ""))}">'
+            f'<tr><td><a href="{_esc(page)}">'
             f'{_esc(rec.get("playbook", ""))}</a></td>'
             f'<td>{"LONG" if direction == 1 else "SHORT" if direction == -1 else "n/a"}</td>'
             f'<td>{_fmt(rec.get("entry"))}</td>'
@@ -897,6 +1104,9 @@ the same simulated execution. Times in UTC.</p>
     except OSError as exc:
         raise ValueError(
             f"index out_dir {out_dir} unusable: {exc}") from exc
+    # Re-check after creation: a component swapped for a
+    # symlink during rendering is refused before the write.
+    out_dir = _canonical_out_dir(out_dir)
     if not out_dir.is_dir():
         raise ValueError(f"index out_dir {out_dir} not a directory")
     path = out_dir / "index.html"
@@ -951,6 +1161,13 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
                if not isinstance(frames.get(tf), pd.DataFrame)]
     if missing:
         raise ValueError(f"bundle frames missing/invalid {missing}")
+    # One plain snapshot of the nine frames for states /
+    # charts / simulation / record: caller mutation or a
+    # flipping DataFrame subclass cannot make the state read
+    # one data set and the outcome another (intel7a aliasing).
+    frames = {**frames, **{
+        tf: pd.DataFrame(frames[tf].copy(deep=True))
+        for tf in SLICE_TFS}}
     if results is not None:
         results = plain_dict(results)
         if results is None:
@@ -962,9 +1179,8 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
         if not isinstance(m1_dir, (str, Path)):
             raise ValueError(f"m1_dir must be a path: {m1_dir!r}")
         raw_m1 = plain_str(m1_dir) if isinstance(m1_dir, str) \
-            else os.fspath(m1_dir)
-        if not isinstance(raw_m1, str) or not raw_m1 \
-                or "\x00" in raw_m1:
+            else plain_str(Path.__fspath__(m1_dir))
+        if raw_m1 is None or not raw_m1 or "\x00" in raw_m1:
             raise ValueError(f"m1_dir must be a path: {m1_dir!r}")
         m1_dir = Path(raw_m1)
     # Validate the results record BEFORE any file is written:
@@ -973,35 +1189,56 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
     # thesis is refused here — never discovered halfway
     # through rendering, leaving a partial bundle behind.
     evaluated = []
+    index_results = {}
     if results is not None:
         for name in sorted(results,
                            key=lambda n: plain_str(n) or ""):
             r = results[name]
-            if plain_str(getattr(r, "status", None)) != "evaluated":
+            # Capture status/reason once for the index: a
+            # flipping result cannot validate as one status
+            # and render as another (intel7a TOCTOU).
+            status = plain_str(getattr(r, "status", None))
+            reason = clean_text(getattr(r, "reason", ""), 4000,
+                                allow_empty=True, multiline=True)
+            index_results[plain_str(name) or ""] = SimpleNamespace(
+                status=status, reason=reason or "")
+            if status != "evaluated":
                 continue
             if not isinstance(name, str) or not re.fullmatch(
                     r"[A-Za-z0-9_.-]+", plain_str(name)) \
                     or ".." in plain_str(name):
                 raise ValueError(f"unsafe setup page name {name!r}")
+            name = plain_str(name)
             setup_r = getattr(r, "setup", None)
             if setup_r is None:
                 raise ValueError(
                     f"evaluated result {name} carries no setup")
             validate_setup(setup_r)
-            if plain_str(setup_r.playbook) != plain_str(name):
+            # Capture the setup + thesis NOW, validated as
+            # captured: later flips of the result object
+            # cannot swap in another playbook's setup.
+            setup_copy = copy.deepcopy(setup_r)
+            validate_setup(setup_copy)
+            setup_dict_r = setup_copy.as_dict()
+            if setup_dict_r["playbook"] != name:
                 raise ValueError(
                     f"result filed as {name!r} carries a "
-                    f"{setup_r.playbook!r} setup")
-            if plain_str(setup_r.state) != "candidate":
+                    f"{setup_dict_r['playbook']!r} setup")
+            if setup_dict_r["state"] != "candidate":
                 raise ValueError(
                     f"evaluated result {name} setup is "
-                    f"{setup_r.state}, not a candidate")
-            if clean_text(getattr(r, "thesis", ""), 4000,
-                          allow_empty=True,
-                          multiline=True) is None:
+                    f"{setup_dict_r['state']}, not a candidate")
+            if to_utc(setup_dict_r["formed_ts"]) > as_of:
+                raise ValueError(
+                    f"evaluated result {name} formed after "
+                    "as_of (lookahead)")
+            thesis_r = clean_text(getattr(r, "thesis", ""), 4000,
+                                  allow_empty=True,
+                                  multiline=True)
+            if thesis_r is None:
                 raise ValueError(
                     f"result thesis for {name} not bounded text")
-            evaluated.append((name, r))
+            evaluated.append((name, setup_copy, thesis_r))
 
     states = {tf: get_timeframe_snapshot(symbol, tf, as_of, frames)
               for tf in SLICE_TFS}
@@ -1012,12 +1249,13 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
     d1, h4, h2, h1, m30, m15, m5, m3 = (
         states["D1"], states["H4"], states["H2"], states["H1"],
         states["M30"], states["M15"], states["M5"], states["M3"])
+    setup_dict = setup.as_dict()
     thesis = Thesis(
         formed=(f"QM pattern on M5: head, neckline break, retracement "
-                f"to the QM level {finite_number(setup.entry):.2f}, touch at "
-                f"{to_utc(setup.formed_ts).strftime('%H:%M')} UTC"),
-        triggered=(f"Price touched the QM level {finite_number(setup.entry):.2f} on "
-                   f"M5 at {to_utc(setup.formed_ts)}; "
+                f"to the QM level {setup_dict['entry']:.2f}, touch at "
+                f"{to_utc(setup_dict['formed_ts']).strftime('%H:%M')} UTC"),
+        triggered=(f"Price touched the QM level {setup_dict['entry']:.2f} on "
+                   f"M5 at {to_utc(setup_dict['formed_ts'])}; "
                    f"displacement through the neckline preceded it"),
         confirms=(f"D1 {plain_str(d1.structure)}/{plain_str(d1.regime)} context; H4 "
                   f"{plain_str(h4.structure)}/{plain_str(h4.regime)}; H2 {plain_str(h2.structure)}/"
@@ -1025,10 +1263,10 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
                   f"{plain_str(m30.structure)}/{plain_str(m30.regime)}; M15 {plain_str(m15.structure)}/"
                   f"{plain_str(m15.regime)}; M5 {plain_str(m5.structure)}/{plain_str(m5.regime)}; M3 "
                   f"{plain_str(m3.structure)}/{plain_str(m3.regime)}"),
-        invalidates=(f"A close through the stop {finite_number(setup.stop):.2f} "
+        invalidates=(f"A close through the stop {setup_dict['stop']:.2f} "
                      f"invalidates the thesis; the setup expires if "
                      f"the entry is not reached within the expected "
-                     f"horizon ({plain_str(setup.role_map.expected_horizon)})"))
+                     f"horizon ({setup_dict['role_map']['expected_horizon']})"))
 
     charts = _setup_charts(symbol, setup, as_of, frames, states)
 
@@ -1056,26 +1294,30 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
     # bundle (computed fully before anything is written).
     setup_bundles = []
     setup_records: list[dict] = []
-    for name, r in evaluated:
-        # Work on a copy so the caller's results stay pristine
+    for name, setup_copy, thesis_r in evaluated:
+        # The captured copy: caller's results stay pristine
         # and the bundle is rebuildable from the same record.
-        s = copy.deepcopy(r.setup)
+        s = setup_copy
         sb = _build_setup_bundle(
             symbol, as_of, frames, states, relationships, s,
-            _setup_thesis(s, states, r.thesis or None),
-            bundle.feed_snapshot_id, s.playbook_version, m1_dir)
+            _setup_thesis(s, states, thesis_r or None),
+            bundle.feed_snapshot_id,
+            s.as_dict()["playbook_version"], m1_dir)
         setup_bundles.append((name, sb))
-        walked = sb.setup
+        walked = sb.setup.as_dict()
+        if walked["playbook"] != name:
+            raise ValueError(
+                f"evaluated setup {name} walked as "
+                f"{walked['playbook']!r}")
         setup_records.append({
-            "playbook": plain_str(name),
-            "setup_id": plain_str(walked.setup_id),
-            "direction": exact_int(walked.direction, -1, 1),
-            "entry": finite_number(walked.entry),
-            "stop": finite_number(walked.stop),
-            "targets": [finite_number(t) for t in
-                        plain_list(walked.targets)],
-            "formed_ts": to_utc(walked.formed_ts).isoformat(),
-            "role_map": walked.role_map.as_dict(),
+            "playbook": name,
+            "setup_id": walked["setup_id"],
+            "direction": walked["direction"],
+            "entry": walked["entry"],
+            "stop": walked["stop"],
+            "targets": list(walked["targets"]),
+            "formed_ts": walked["formed_ts"],
+            "role_map": walked["role_map"],
             "outcome": sb.outcome.as_dict(),
             "page": f"setup_{name}.html"})
     bundle.setups = setup_records
@@ -1127,12 +1369,24 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
         for name, sb in setup_bundles:
             render_bundle_page(sb, str(stage / f"setup_{name}.html"))
         if results is not None:
-            _render_index(stage, bundle, results, setup_records)
+            _render_index(stage, bundle, index_results,
+                          setup_records)
         record = bundle.run_record()
-        (stage / "run_record.json").write_text(
-            dumps_strict(record, indent=2, sort_keys=True),
-            encoding="utf-8")
-        (stage / "bundle.json").write_text(
+
+        def _write_stage(fname, text):
+            # Exclusive create: a symlink planted in staging
+            # during rendering is never written through.
+            fd = os.open(stage / fname,
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                         0o644)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
+
+        _write_stage(
+            "run_record.json",
+            dumps_strict(record, indent=2, sort_keys=True))
+        _write_stage(
+            "bundle.json",
             dumps_strict({
                 "symbol": symbol,
                 "as_of": to_utc(as_of).isoformat(),
@@ -1142,7 +1396,7 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
                 "role_map": bundle.setup.role_map.as_dict(),
                 "charts": {tf: spec.as_dict() for tf, spec
                            in bundle.charts.items()},
-            }, indent=2, sort_keys=True), encoding="utf-8")
+            }, indent=2, sort_keys=True))
         copy_library(stage)
         render_bundle_page(bundle, str(stage / "bundle.html"))
         try:
@@ -1151,14 +1405,27 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
             raise ValueError(
                 f"bundle out_dir {out_dir} unusable: {exc}"
             ) from exc
-        for path in sorted(stage.iterdir()):
+        # Re-check the whole path after rendering: a
+        # component swapped for a symlink mid-render, or a
+        # staged entry swapped for a symlink/non-file, is
+        # refused before anything publishes (intel7a).
+        out_dir = _canonical_out_dir(out_dir)
+        if stage.is_symlink() or not stage.is_dir():
+            raise ValueError("bundle staging dir changed; refusing")
+        staged = sorted(stage.iterdir())
+        for path in staged:
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(
+                    f"bundle staged entry {path} is not a "
+                    "regular file; refusing")
             dest = out_dir / path.name
             if dest.is_symlink() or (dest.exists()
                                      and not dest.is_file()):
                 raise ValueError(
                     f"bundle publish target {dest} changed "
                     "during render; refusing")
-            os.replace(path, dest)
+        for path in staged:
+            os.replace(path, out_dir / path.name)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
     return bundle

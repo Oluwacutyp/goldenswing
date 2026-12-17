@@ -33,6 +33,7 @@ from .data import (
     grid_defects,
     is_stale,
     plain_dict,
+    plain_str,
     plain_tf,
     to_utc,
 )
@@ -96,20 +97,37 @@ def situation_from_slice(states: dict, frames: dict[str, pd.DataFrame],
             baseline = atr = None
         atr_state = None
         ratio = None
-        if baseline is not None and baseline > 0 and atr is not None:
+        if baseline is not None and baseline > 0 \
+                and atr is not None and atr >= 0:
             verdict = atr_regime(atr, baseline)
-            ratio = finite_number(verdict.get("ratio")) \
+            # The ratio is atr/baseline arithmetic, never the
+            # verdict's claim: a forged/flipping verdict ratio
+            # (-5, inf) minted "contracting" from nothing, and
+            # an arbitrary regime string serialized as a state
+            # (intel7a).  The verdict only names the regime
+            # band, from its exact vocabulary; its unmeasured
+            # shape (ratio None) stays absent.
+            claimed = finite_number(verdict.get("ratio")) \
                 if isinstance(verdict, dict) else None
+            if claimed is not None:
+                ratio = finite_number(atr / baseline)
             if ratio is not None and ratio < ATR_CONTRACTING:
                 atr_state = "contracting"
             elif ratio is not None:
-                regime = verdict.get("regime")
-                atr_state = (regime.lower() if isinstance(regime, str)
-                             and regime else None)
+                regime = plain_str(verdict.get("regime")) \
+                    if isinstance(verdict, dict) else None
+                regime = regime.lower() if regime else None
+                atr_state = regime if regime in (
+                    "normal", "elevated", "high", "extreme") else None
+                if atr_state is None:
+                    ratio = None
+                    atr = None
             else:
                 atr = None
         try:
-            phase = classify_regime(frame).structure
+            # Plain underlying: a lying str claiming another
+            # phase serializes as what it is (intel7a).
+            phase = plain_str(classify_regime(frame).structure)
         except Exception:  # noqa: BLE001
             phase = None
         if phase not in ("uptrend", "downtrend", "range", "unclear"):

@@ -54,6 +54,7 @@ from .data import (
     sound_bars,
     to_utc,
 )
+from .setup import validate_setup
 from .timeframe import TimeframeState
 
 OVERLAY_KINDS = ("swing_high", "swing_low", "level", "entry", "stop",
@@ -251,12 +252,16 @@ def _clean_overlay(o, as_of=None):
     price_end = getattr(o, "price_end", None)
     if kind == "zone":
         price_end = _price_ok(price_end)
-        if price_end is None or price_end <= price:
+        if price_end is None or price_end - price < price * 1e-6:
             return None
     elif price_end is not None:
         return None
-    return Overlay(kind=kind, timestamp=ts, price=price, label=label,
-                   source=source, price_end=price_end)
+    try:
+        return Overlay(kind=kind, timestamp=ts, price=price,
+                       label=label, source=source,
+                       price_end=price_end)
+    except ValueError:
+        return None
 
 
 def _candle_ts(c):
@@ -350,6 +355,9 @@ class Overlay:
     price_end: float | None = None
 
     def __post_init__(self):
+        if type(self) is not Overlay:
+            raise ValueError(
+                f"not an Overlay: {type(self).__name__}")
         self.kind = plain_str(self.kind)
         if self.kind not in OVERLAY_KINDS:
             raise ValueError(f"unknown overlay kind {self.kind!r}")
@@ -362,15 +370,21 @@ class Overlay:
             raise ValueError(
                 f"overlay price must be finite in (0, {MAX_PRICE:g}]")
         self.price = price
-        self.label = clean_text(self.label, MAX_LABEL_CHARS)
-        self.source = clean_text(self.source, MAX_LABEL_CHARS)
+        label = clean_text(self.label, MAX_LABEL_CHARS)
+        source = clean_text(self.source, MAX_LABEL_CHARS)
+        self.label = redact_secret_text(label) \
+            if label is not None else None
+        self.source = redact_secret_text(source) \
+            if source is not None else None
         if self.label is None or self.source is None:
             raise ValueError(
                 "overlay label/source must be bounded clean text")
         if self.kind == "zone":
             end = _price_ok(self.price_end)
-            if end is None or end <= price:
-                raise ValueError("zone bounds must be ordered finite")
+            if end is None or end - price < price * 1e-6:
+                raise ValueError(
+                    "zone bounds must be ordered finite, "
+                    "wider than epsilon")
             self.price_end = end
         elif self.price_end is not None:
             raise ValueError("only a zone overlay carries price_end")
@@ -407,6 +421,9 @@ class ChartSpec:
     stale: bool = False
 
     def __post_init__(self):
+        if type(self) is not ChartSpec:
+            raise ValueError(
+                f"not a ChartSpec: {type(self).__name__}")
         self.timeframe = plain_tf(self.timeframe)
         if self.timeframe is None:
             raise ValueError(f"unknown timeframe {self.timeframe!r}")
@@ -449,22 +466,43 @@ class ChartSpec:
                     f"{median_gap:.0f}s)")
         self.candles = normalized
         cleaned = []
+        seen_ov = set()
+        singleton_kinds = set()
         for o in self.overlays:
             clean = _clean_overlay(o, self.as_of)
             if clean is None:
                 raise ValueError("spec overlay invalid/forged")
+            key = (clean.kind, clean.timestamp, clean.price,
+                   clean.price_end)
+            if key in seen_ov:
+                raise ValueError("spec overlay duplicate")
+            seen_ov.add(key)
+            if clean.kind in ("entry", "stop", "target", "zone"):
+                # Two ENTRY lines at different prices are two
+                # claimed geometries on one chart (visual QA
+                # already fails them; construction must too).
+                if clean.kind in singleton_kinds:
+                    raise ValueError(
+                        f"spec duplicate {clean.kind} line")
+                singleton_kinds.add(clean.kind)
             cleaned.append(clean)
         self.overlays = cleaned
-        self.title = clean_text(self.title, MAX_TITLE_CHARS,
-                                allow_empty=True)
-        self.provenance = clean_text(
+        title = clean_text(self.title, MAX_TITLE_CHARS,
+                           allow_empty=True)
+        provenance = clean_text(
             self.provenance, MAX_PROVENANCE_CHARS,
             allow_empty=True, multiline=True)
+        self.title = redact_secret_text(title) \
+            if title is not None else None
+        self.provenance = redact_secret_text(provenance) \
+            if provenance is not None else None
         if self.title is None or self.provenance is None:
             raise ValueError(
                 "spec title/provenance must be bounded clean text")
         if self.image_path is not None:
-            self.image_path = clean_text(self.image_path, 4096)
+            image_path = clean_text(self.image_path, 4096)
+            self.image_path = redact_secret_text(image_path) \
+                if image_path is not None else None
             if self.image_path is None:
                 raise ValueError(
                     "spec image_path must be text or None")
@@ -558,6 +596,7 @@ def build_chart_spec(symbol: str, timeframe: str, as_of: pd.Timestamp,
     vis_hi = max((c["high"] for c in candles), default=None)
     ovs: list[Overlay] = []
     seen_ov: set = set()
+    singleton_kinds: set = set()
 
     def _add(clean) -> bool:
         if clean is None or len(ovs) >= MAX_OVERLAYS:
@@ -566,7 +605,11 @@ def build_chart_spec(symbol: str, timeframe: str, as_of: pd.Timestamp,
                clean.price_end)
         if key in seen_ov:
             return False
+        if clean.kind in ("entry", "stop", "target", "zone") \
+                and clean.kind in singleton_kinds:
+            return False  # second claimed geometry: absent
         seen_ov.add(key)
+        singleton_kinds.add(clean.kind)
         ovs.append(clean)
         return True
 
@@ -703,9 +746,15 @@ def _fmt(v) -> str:
 
 def session_markers(spec: ChartSpec) -> list[dict]:
     """Session-open markers for an intraday chart (bar time + label)."""
-    if plain_tf(getattr(spec, "timeframe", None)) not in SESSION_TFS:
+    if type(spec) is not ChartSpec:
         return []
-    candles = plain_list(getattr(spec, "candles", None)) or []
+    try:
+        spec = spec._revalidated()
+    except (ValueError, TypeError, AttributeError):
+        return []
+    if spec.timeframe not in SESSION_TFS:
+        return []
+    candles = spec.candles
     out = []
     seen = set()
     for c in candles[:MAX_CANDLES]:
@@ -906,8 +955,8 @@ def _chart_data(spec: ChartSpec, symbol: str) -> dict:
     session markers, header facts) — all from the spec.  A forged
     spec is a named ValueError, never a KeyError crash or a
     silently drawn junk candle."""
-    if not isinstance(spec, ChartSpec):
-        raise ValueError("chart data needs a ChartSpec")  # noqa: TRY004
+    if type(spec) is not ChartSpec:
+        raise ValueError("chart data needs a ChartSpec")
     symbol = clean_text(symbol, 64)
     if symbol is None or not symbol.strip():
         raise ValueError(f"symbol must be bounded clean text: {symbol!r}")
@@ -918,7 +967,7 @@ def _chart_data(spec: ChartSpec, symbol: str) -> dict:
     if spec.stale and "[STALE]" not in title:
         title = f"{title} [STALE]".strip()
     return {
-        "symbol": symbol,
+        "symbol": redact_secret_text(symbol),
         "timeframe": spec.timeframe,
         "title": title,
         "stale": spec.stale,
@@ -1184,6 +1233,14 @@ def render_bundle_page(bundle, path: str) -> str:
                     f"as_of {bundle_as_of} (stale/mismatched spec)")
             datas[tf] = _chart_data(spec, symbol)
     setup = getattr(bundle, "setup", None)
+    if setup is not None:
+        try:
+            validate_setup(setup)
+        except (ValueError, TypeError, AttributeError):
+            # Incoherent/forged geometry (stop on the profit
+            # side, target behind entry) is not rendered as a
+            # LONG/SHORT fact; the setup section is absent.
+            setup = None
     outcome = getattr(bundle, "outcome", None)
     # Forged outcome facts are not rendered as fills: filled
     # must be exactly True with real prices and a known exit.
@@ -1323,6 +1380,29 @@ class VisualQAReport:
     checked: int
     failures: list = field(default_factory=list)
 
+    def __post_init__(self):
+        # A forged report (passed="yes", passed with failures)
+        # must not read as a pass to a consumer checking
+        # .passed directly; as_dict sanitizing alone left the
+        # attribute lying.
+        if type(self) is not VisualQAReport:
+            raise ValueError(
+                f"not a VisualQAReport: {type(self).__name__}")
+        if type(self.passed) is not bool:
+            raise ValueError("qa passed must be exact bool")
+        checked = exact_int(self.checked, 0, 10**9)
+        if checked is None:
+            raise ValueError("qa checked must be exact count")
+        self.checked = checked
+        failures = plain_list(self.failures)
+        if failures is None or len(failures) > 10000 or any(
+                clean_text(f, 2000) is None for f in failures):
+            raise ValueError("qa failures must be bounded text list")
+        self.failures = [redact_secret_text(clean_text(f, 2000))
+                         for f in failures]
+        if self.passed and self.failures:
+            raise ValueError("qa passed with failures is forged")
+
     def as_dict(self) -> dict:
         failures = plain_list(self.failures) or []
         return {"passed": self.passed is True and not failures,
@@ -1371,6 +1451,12 @@ def visual_qa(bundle) -> VisualQAReport:
     if frames is None:
         frames = {}
     setup = getattr(bundle, "setup", None)
+    if setup is not None:
+        try:
+            validate_setup(setup)
+        except (ValueError, TypeError, AttributeError) as exc:
+            failures.append(
+                f"setup invalid/forged: {exc}")
     for tf, spec in list(charts.items())[:32]:
         tf = plain_tf(tf)
         if tf is None:

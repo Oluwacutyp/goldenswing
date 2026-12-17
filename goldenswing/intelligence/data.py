@@ -26,6 +26,7 @@ import datetime as _dt
 import math
 import os
 import re
+import stat
 import unicodedata
 from pathlib import Path
 
@@ -65,7 +66,8 @@ def clean_text(v, cap: int, *, allow_empty: bool = False,
     (Cf) or surrogate characters — a label that renders as a
     different label is a fabricated label."""
     plain = plain_str(v)
-    if plain is None or len(plain) > cap:
+    cap = exact_int(cap, 0, 10**7)
+    if plain is None or cap is None or len(plain) > cap:
         return None
     if not allow_empty and not plain:
         return None
@@ -78,17 +80,51 @@ def clean_text(v, cap: int, *, allow_empty: bool = False,
     return plain
 
 
+def _plain_key(k):
+    """(ok, canonical key): a lying key subclass (eq/hash
+    claiming another key) is read as its stored value, never
+    allowed to overwrite/collide with the real key (intel7b)."""
+    if isinstance(k, str):
+        return True, plain_str(k)
+    if isinstance(k, bool):
+        return True, bool(k)
+    if isinstance(k, int):
+        return True, int.__int__(k)
+    if isinstance(k, float):
+        f = float.__float__(k)
+        return math.isfinite(f), f
+    if isinstance(k, tuple):
+        parts = [_plain_key(x)
+                 for x in tuple.__getitem__(k, slice(None))]
+        if not all(ok for ok, _ in parts):
+            return False, None
+        return True, tuple(v for _, v in parts)
+    if isinstance(k, frozenset):
+        parts = [_plain_key(x) for x in frozenset.__iter__(k)]
+        if not all(ok for ok, _ in parts):
+            return False, None
+        return True, frozenset(v for _, v in parts)
+    if k is None or type(k) in (bytes,):
+        return True, k
+    # An exact-type immutable (Timestamp, date) is honest; an
+    # unknown subclass may lie about eq/hash.
+    mod = type(k).__module__
+    return mod.startswith(("pandas", "datetime")), k
+
+
 def plain_dict(v) -> dict | None:
-    """Underlying dict with plain-str keys, or None.  A dict
-    subclass whose get/items/contains invent content reads as
-    its underlying storage; duplicate keys after plain-str
+    """Underlying dict with canonical plain keys, or None.  A
+    dict subclass whose get/items/contains invent content reads
+    as its underlying storage; duplicate keys after
     canonicalization (respelled duplicates) are absent, never
     last-wins."""
     if not isinstance(v, dict):
         return None
     out: dict = {}
     for k, val in dict.items(v):
-        pk = plain_str(k) if isinstance(k, str) else k
+        ok, pk = _plain_key(k)
+        if not ok:
+            return None
         try:
             if pk in out:
                 return None
@@ -114,7 +150,9 @@ def plain_seq(v) -> list | None:
     out = plain_list(v)
     if out is not None:
         return out
-    if isinstance(v, (set, frozenset)):
+    if isinstance(v, frozenset):
+        return list(frozenset.__iter__(v))
+    if isinstance(v, set):
         return list(set.__iter__(v))
     return None
 
@@ -159,7 +197,10 @@ def finite_number(v) -> float | None:
         elif isinstance(v, float):
             f = float.__float__(v)
         elif isinstance(v, (np.integer, np.floating)):
-            f = float(v.item())
+            # Stored value via a 0-d array: a scalar subclass
+            # whose item()/__float__ claim another number is
+            # read as what it IS (intel7b).
+            f = float(np.asarray(v).item())
         else:
             return None
     except (OverflowError, ValueError):
@@ -179,7 +220,7 @@ def exact_int(v, lo: int, hi: int) -> int | None:
     if isinstance(v, int):
         n = int.__int__(v)
     elif isinstance(v, np.integer):
-        n = int(v.item())
+        n = int(np.asarray(v).item())
     else:
         return None
     return n if lo <= n <= hi else None
@@ -190,7 +231,7 @@ def exact_int(v, lo: int, hi: int) -> int | None:
 _INSTANT_RE = re.compile(
     r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}"
     r"(:[0-9]{2}(\.[0-9]{1,9})?)?"
-    r"\s*(Z|[+-][0-9]{2}:?[0-9]{2}(:?[0-9]{2})?)?$")
+    r"\s*(Z|(?P<off>[+-][0-9]{2}:?[0-9]{2}))?$")
 
 
 def to_utc(ts) -> pd.Timestamp:
@@ -203,8 +244,18 @@ def to_utc(ts) -> pd.Timestamp:
     datetime) is a decision instant."""
     if isinstance(ts, str):
         ts = plain_str(ts)
-        if not _INSTANT_RE.match(ts.strip()):
+        m = _INSTANT_RE.match(ts.strip())
+        if not m:
             raise ValueError(f"unusable timestamp {ts!r}")
+        off = m.group("off")
+        if off:
+            # A respelled offset is not an instant: +00:60
+            # normalized to +01:00 and +14:01 is outside the
+            # real UTC-offset band (intel7b).
+            digits = off[1:].replace(":", "")
+            oh, om = int(digits[:2]), int(digits[2:])
+            if om > 59 or oh * 60 + om > 14 * 60:
+                raise ValueError(f"unusable timestamp {ts!r}")
     elif not isinstance(ts, _dt.datetime):
         # date objects included: midnight is a guess.
         raise ValueError(f"unusable timestamp {ts!r}")  # noqa: TRY004
@@ -243,6 +294,17 @@ def is_stale(last_ts, tf, as_of) -> bool:
     return age > pd.Timedelta(minutes=3 * TF_MINUTES[tf])
 
 
+def exact_frame(frame) -> bool:
+    """A real DataFrame on a real DatetimeIndex with a real
+    columns Index.  A subclass whose index/asi8/monotonic
+    properties claim a clean clock over a reversed, duplicated
+    or off-grid stored clock is absent, never read as claimed
+    (intel7b)."""
+    return type(frame) is pd.DataFrame \
+        and type(frame.index) is pd.DatetimeIndex \
+        and type(frame.columns) is pd.Index
+
+
 def grid_defects(frame, tf) -> int:
     """Off-grid + overlapping bars in a sound frame for ``tf``:
     a bar opening off its timeframe grid, or closer than one
@@ -251,8 +313,7 @@ def grid_defects(frame, tf) -> int:
     if not isinstance(frame, pd.DataFrame) or not len(frame):
         return 0
     tf = plain_tf(tf)
-    if tf is None \
-            or not isinstance(frame.index, pd.DatetimeIndex) \
+    if tf is None or not exact_frame(frame) \
             or frame.index.tz is None or frame.index.hasnans:
         # An unsound clock is never a clean clock (0 defects).
         return len(frame)
@@ -301,9 +362,9 @@ def dropped_closed(raw, frame, timeframe, as_of):
     break / weekend without a market calendar)."""
     empty = pd.DatetimeIndex([], tz="UTC")
     timeframe = plain_tf(timeframe)
-    if timeframe is None or not isinstance(raw, pd.DataFrame) \
+    if timeframe is None or not exact_frame(raw) \
             or not len(raw) \
-            or not isinstance(raw.index, pd.DatetimeIndex) \
+            or not exact_frame(frame) \
             or raw.index.tz is None \
             or not raw.index.is_monotonic_increasing \
             or raw.index.has_duplicates or raw.index.isna().any():
@@ -335,7 +396,7 @@ def sound_bars(frame) -> pd.DataFrame:
     position-order guessed.  Clean frames pass through unchanged
     in values."""
     cols = ["open", "high", "low", "close"]
-    if not isinstance(frame, pd.DataFrame) or not len(frame):
+    if not exact_frame(frame) or not len(frame):
         return pd.DataFrame(columns=cols + ["volume"])
     # A naive clock is absent, never localized by guess: consumers
     # comparing it to an aware as_of crashed (or worse, guessed).
@@ -445,6 +506,28 @@ def _regular_csv(path: Path) -> None:
         raise ValueError(f"{path}: not a regular csv file")
 
 
+def _open_csv(path: Path):
+    """Open the checked csv itself (TOCTOU, intel7b): the fd is
+    opened O_NOFOLLOW|O_NONBLOCK and fstat-verified regular, so
+    a symlink/FIFO swapped in after any path check is never
+    read through or hung on.  Missing stays FileNotFoundError."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW
+                     | os.O_NONBLOCK)
+    except FileNotFoundError:
+        raise
+    except OSError as e:
+        raise ValueError(f"{path}: csv refused ({e.strerror})") \
+            from e
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"{path}: not a regular csv file")
+    except BaseException:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, "rb")
+
+
 def _dedupe_divergent(frame: pd.DataFrame) -> pd.DataFrame:
     """Sorted frame, duplicate stamps resolved: a later print
     divergent from the first at its stamp is corrupt and
@@ -489,9 +572,9 @@ def _dedupe_divergent(frame: pd.DataFrame) -> pd.DataFrame:
 
 def _load_oanda(path: Path) -> pd.DataFrame:
     path = _path_or_error(path, "oanda csv path")
-    _regular_csv(path)
     try:
-        df = pd.read_csv(path)
+        with _open_csv(path) as fh:
+            df = pd.read_csv(fh)
     except pd.errors.EmptyDataError as e:
         raise ValueError(f"{path}: empty csv") from e
     need = ["ts", "open", "high", "low", "close", "volume"]
@@ -546,10 +629,10 @@ def _load_m1(m1_dir: Path, start: pd.Timestamp,
     last = pd.Timestamp(end.year, end.month, 1, tz="UTC")
     while month <= last:
         path = m1_dir / f"xauusd_bid_m1_{month.year}_{month.month:02d}.csv"
-        _regular_csv(path)
-        if path.exists():
+        if path.exists() or path.is_symlink():
             try:
-                d = pd.read_csv(path)
+                with _open_csv(path) as fh:
+                    d = pd.read_csv(fh)
             except pd.errors.EmptyDataError as e:
                 raise ValueError(f"{path}: empty csv") from e
             need = ["timestamp", "open", "high", "low", "close"]
@@ -590,7 +673,8 @@ def _load_m1(m1_dir: Path, start: pd.Timestamp,
 
 
 def _aggregate(lower: pd.DataFrame, rule: str, minutes: int,
-                as_of: pd.Timestamp | None = None) -> pd.DataFrame:
+                as_of: pd.Timestamp | None = None,
+                lower_minutes: int | None = None) -> pd.DataFrame:
     """Aggregate a higher timeframe from a lower frame's bars.
 
     ``rule`` is the pandas resample rule (``"24h"`` / ``"4h"`` /
@@ -619,6 +703,14 @@ def _aggregate(lower: pd.DataFrame, rule: str, minutes: int,
             or allowed.get(rule) != mins:
         raise ValueError(f"unusable aggregate rule/minutes: "
                          f"{rule!r}/{minutes!r}")
+    declared = None
+    if lower_minutes is not None:
+        declared = exact_int(lower_minutes, 1, 1440)
+        if declared is None or declared >= mins \
+                or mins % declared != 0:
+            raise ValueError(
+                f"unusable lower clock {lower_minutes!r} "
+                f"for {rule!r}")
     if as_of is not None:
         as_of = to_utc(as_of)
     lower = sound_bars(lower)
@@ -646,7 +738,21 @@ def _aggregate(lower: pd.DataFrame, rule: str, minutes: int,
         # hours (the daily break eats the midnight/last H1).
         epoch = lower.index.asi8.astype("int64")
         diffs = np.diff(epoch)
-        step = int(diffs.min()) if len(diffs) else None
+        if declared is not None:
+            # The declared lower clock is the coverage clock:
+            # spacing inference let 12 morning H1 bars pose as
+            # H2-spaced coverage and an off-grid :30 bar's high
+            # leak into the D1 (intel7b).  Every lower bar sits
+            # on the declared grid or the derived bar is absent.
+            step = declared * 60 * 10**9
+        else:
+            step = int(diffs.min()) if len(diffs) else None
+            # Undeclared: the inferred step must itself be a
+            # real timeframe clock — two bars 12h apart do not
+            # mint a D1 (intel7b).
+            if step is not None and step // (60 * 10**9) \
+                    not in TF_MINUTES.values():
+                step = None
         if step is None or step <= 0 or step >= mins * 60 * 10**9 \
                 or (mins * 60 * 10**9) % step != 0 \
                 or bool((epoch % step != 0).any()):
@@ -679,7 +785,8 @@ def _aggregate(lower: pd.DataFrame, rule: str, minutes: int,
 def _h4_from_h1(h1_closed: pd.DataFrame,
                 as_of: pd.Timestamp) -> pd.DataFrame:
     """H4 bars from closed H1 bars, aligned to UTC day start."""
-    return _aggregate(h1_closed, "4h", 240, as_of)
+    return _aggregate(h1_closed, "4h", 240, as_of,
+                      lower_minutes=60)
 
 
 def load_frames(as_of: pd.Timestamp, data_dir: Path | str | None = None,
@@ -713,11 +820,11 @@ def load_frames(as_of: pd.Timestamp, data_dir: Path | str | None = None,
                  as_of, "M5")
     m1_start = as_of - pd.Timedelta(days=lookback)
     m1 = _closed(_load_m1(m1_dir, m1_start, as_of), as_of, "M1")
-    d1 = _aggregate(h1, "24h", 1440, as_of)
+    d1 = _aggregate(h1, "24h", 1440, as_of, lower_minutes=60)
     h4 = _h4_from_h1(h1, as_of)
-    h2 = _aggregate(h1, "2h", 120, as_of)
-    m30 = _aggregate(m15, "30min", 30, as_of)
-    m3 = _aggregate(m1, "3min", 3, as_of)
+    h2 = _aggregate(h1, "2h", 120, as_of, lower_minutes=60)
+    m30 = _aggregate(m15, "30min", 30, as_of, lower_minutes=15)
+    m3 = _aggregate(m1, "3min", 3, as_of, lower_minutes=1)
 
     # Keep a bounded history per timeframe (enough for structure/ATR).
     # H1 is kept long enough to cover the D1 window (60 D1 bars =
@@ -796,7 +903,10 @@ def load_forward(as_of: pd.Timestamp, tf: str,
             rule = {"D1": "24h", "H4": "4h", "H2": "2h"}[tf]
         lower = lower[(lower.index >= as_of)
                       & (lower.index < end)]
-        frame = _aggregate(lower, rule, TF_MINUTES[tf])
+        frame = _aggregate(
+            lower, rule, TF_MINUTES[tf],
+            lower_minutes={"D1": 60, "H4": 60, "H2": 60,
+                           "M30": 15, "M3": 1}[tf])
         if not len(frame):
             return frame
         return frame[(frame.index >= as_of)
@@ -804,8 +914,12 @@ def load_forward(as_of: pd.Timestamp, tf: str,
                          minutes=TF_MINUTES[tf]) <= end)].copy()
     else:
         raise ValueError(f"no forward loader for {tf}")
+    # Complete inside the horizon, native too: a bar opening
+    # inside a sub-bar horizon carries data from after the
+    # horizon end (intel7b).
     return frame[(frame.index >= as_of)
-                 & (frame.index < end)].copy()
+                 & (frame.index + pd.Timedelta(
+                     minutes=TF_MINUTES[tf]) <= end)].copy()
 
 
 def feed_snapshot_id(as_of: pd.Timestamp) -> str:
