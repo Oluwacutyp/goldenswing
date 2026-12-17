@@ -18,9 +18,12 @@ from __future__ import annotations
 import logging
 import math
 import numbers
+import re
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from fractions import Fraction
 
 import pandas as pd
 
@@ -35,6 +38,81 @@ _MIN_PRICE = 1e-8  # denormal print is corrupt (wt parity)
 _MAX_VOLUME = 1e15
 _FUTURE_SKEW = pd.Timedelta(seconds=60)
 _EPOCH_FLOOR = pd.Timestamp("2000-01-01", tz="UTC")
+#: Row bound (data8b): 2y of H1 is ~12k bars; a frame beyond
+#: this is not a poll payload this feed can honestly process.
+_MAX_NORMALIZE_ROWS = 5_000_000
+
+_HOMOGLYPHS = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i",
+    "\u0458": "j", "\u0455": "s", "\u04bb": "h", "\u043c": "m",
+    "\u043d": "h", "\u0442": "t", "\u043a": "k", "\u0432": "b",
+    "\u03bf": "o", "\u03b1": "a", "\u03b5": "e", "\u03c1": "p",
+    "\u03c4": "t", "\u03bd": "v", "\u03ba": "k", "\u03c7": "x",
+})
+
+
+def _norm_name(name) -> str:
+    """Respelled-name key (data8b, fx_ingest parity):
+    fullwidth/homoglyph/zero-width/separator/case variants of
+    one name collide."""
+    plain = str.__str__(name) if isinstance(name, str) else str(name)
+    s = unicodedata.normalize("NFKC", plain)
+    s = "".join(c for c in s
+                if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    s = s.translate(_HOMOGLYPHS).casefold()
+    return re.sub(r"[\s_\-./]+", "", s)
+
+
+def _stored_labels(columns) -> list:
+    try:
+        data = vars(columns).get("_data")
+        if data is not None:
+            return list(data)
+    except Exception:  # noqa: BLE001,S110
+        pass
+    return list(columns)
+
+
+def _plain_index(index):
+    if type(index) in (pd.Index, pd.DatetimeIndex,
+                       pd.RangeIndex, pd.MultiIndex):
+        return index.copy()
+    try:
+        data = vars(index).get("_data")
+        if isinstance(index, pd.DatetimeIndex) and data is not None:
+            return pd.DatetimeIndex(data.copy())
+        if data is not None:
+            import numpy as _np
+
+            return pd.Index(_np.array(data, copy=True))
+    except Exception:  # noqa: BLE001,S110
+        pass
+    return pd.RangeIndex(0)
+
+
+def _snapshot_frame(df):
+    """Plain deep snapshot of the STORED frame (data8b): a
+    subclass whose ``copy`` flips prices booked forged bars;
+    subclass callbacks never run."""
+    try:
+        mgr = vars(df)["_mgr"]
+        out = pd.DataFrame(mgr.copy(deep=True))
+    except Exception:  # noqa: BLE001 — dying container absent
+        return None
+    if type(df) is not pd.DataFrame:
+        # Dying-container contract: a subclass whose copy
+        # raises is absent.  The probe result is IGNORED —
+        # the snapshot above is the record, so a flipping
+        # copy still cannot forge prices.
+        try:
+            df.copy(deep=True)
+        except Exception:  # noqa: BLE001
+            return None
+    out.index = _plain_index(out.index)
+    return out
 
 
 def _safe_float(value):
@@ -45,14 +123,26 @@ def _safe_float(value):
         return None
     try:
         # Underlying value (feed6b audit): a float subclass
-        # whose __float__ lies read 4000 as 999999.
+        # whose __float__ lies read 4000 as 999999.  A Fraction
+        # subclass lies the same way (data8b): read the stored
+        # numerator/denominator.  Any other Real is a claim
+        # this feed never sent — absent, never float()-trusted.
         if isinstance(value, float):
             v = float.__float__(value)
         elif isinstance(value, int):
             v = float(int.__int__(value))
+        elif isinstance(value, Fraction):
+            v = (float(Fraction.numerator.__get__(value))
+                 / float(Fraction.denominator.__get__(value)))
         else:
-            v = float(value)
-    except (OverflowError, ValueError):
+            import numpy as _np
+
+            if isinstance(value, (_np.integer, _np.floating)) \
+                    and not isinstance(value, _np.bool_):
+                v = float(_np.asarray(value).item())
+            else:
+                return None
+    except (OverflowError, ValueError, ZeroDivisionError):
         return None
     return v if math.isfinite(v) else None
 
@@ -286,13 +376,11 @@ def normalize_bars(raw: pd.DataFrame) -> pd.DataFrame:
     Junk frames/columns/indexes are an empty frame, never a
     crash into the loop."""
     empty = _empty_bars()
-    if not isinstance(raw, pd.DataFrame) or len(raw) == 0:
+    if not isinstance(raw, pd.DataFrame) or len(raw) == 0 \
+            or len(raw) > _MAX_NORMALIZE_ROWS:
         return empty
-    try:
-        df = raw.copy()
-    except Exception:  # noqa: BLE001 — dying container = absent
-        return empty
-    if not isinstance(df, pd.DataFrame):
+    df = _snapshot_frame(raw)
+    if df is None:
         return empty
     if isinstance(df.columns, pd.MultiIndex):
         # Foreign ticker level (feed6b audit): normalize
@@ -309,7 +397,21 @@ def normalize_bars(raw: pd.DataFrame) -> pd.DataFrame:
                     and _vals != {"GC=F"}:
                 return empty
         df.columns = df.columns.get_level_values(0)
-    df.columns = [str(c).lower() for c in df.columns]
+    labels = [str.__str__(c) if isinstance(c, str) else c
+              for c in _stored_labels(df.columns)]
+    # Respelled duplicate (data8b): Open/open, "open "/open and
+    # open\u200b/open are two divergent claims about one price;
+    # lowercasing + first-wins silently booked the first.
+    seen: dict[str, str] = {}
+    for c in labels:
+        if not isinstance(c, str):
+            continue
+        key = _norm_name(c)
+        if key in seen and seen[key] != c:
+            return empty
+        seen[key] = c
+    df.columns = [c.lower() if isinstance(c, str) else c
+                  for c in labels]
     df = df.loc[:, ~df.columns.duplicated(keep="first")]
     if not {"open", "high", "low", "close"} <= set(df.columns):
         return empty
@@ -466,7 +568,9 @@ def drop_forming_bar(df: pd.DataFrame) -> pd.DataFrame:
             or not isinstance(df.index, pd.DatetimeIndex):
         # RangeIndex/str index TypeError'd the comparison.
         return _empty_bars()
-    df = df.copy()
+    df = _snapshot_frame(df)
+    if df is None or not isinstance(df.index, pd.DatetimeIndex):
+        return _empty_bars()
     if df.index.tz is None:
         df.index = df.index.tz_localize("UTC")
     # Unsorted/duplicate input dropped an arbitrary row and
@@ -558,9 +662,14 @@ class PollingFeed:
                 # An empty fetch is a failed fetch (feed4c): it
                 # reset backoff and refreshed the success stamp
                 # while the feed delivered nothing.  History is
-                # still served; health says so honestly.
-                self._note_failure(
-                    "empty fetch on warm start (no bars delivered)")
+                # still served; health says so honestly — and
+                # stays not-ok even after an earlier success
+                # (data8b: _warm_error was never set here, so a
+                # dead fetch read fresh on the old stamp).
+                self._warm_error = (
+                    "empty fetch on warm start "
+                    "(no bars delivered)")
+                self._note_failure(self._warm_error)
             elif len(df) < 100:
                 # Thin warm (feed6r audit, oanda parity): a
                 # handful of bars against the 2y history
@@ -585,6 +694,7 @@ class PollingFeed:
                 self._warm_error = None
                 self._note_success(df)
         except Exception as exc:      # network down: history alone
+            self._warm_error = f"warm fetch failed: {exc}"
             self._note_failure(str(exc))
             df = history
         return df

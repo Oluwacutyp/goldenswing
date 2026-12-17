@@ -45,9 +45,11 @@ class DataHealth:
         # A self-contradictory record (healthy with missing
         # bars / a stale D1) is forged or corrupt, never a
         # fresh verdict (data7b).
-        return self.healthy is True \
-            and _stored_number(self.h4_gap_bars) == 0 \
-            and self.d1_stale is False
+        healthy, gap, stale = (self.healthy, self.h4_gap_bars,
+                               self.d1_stale)
+        return healthy is True \
+            and _stored_number(gap) == 0 \
+            and stale is False
 
 
 def _aware(dt: datetime) -> datetime:
@@ -219,6 +221,15 @@ def check_data_health(latest_h4_close: datetime | None,
         close = last_market_close(now)
         if close is not None:
             now = close
+            # A bar stamped after the last market close (a
+            # fabricated Saturday bar) is not a closed bar:
+            # it masked a missing Friday all weekend (data8c).
+            if latest_h4_close is not None and \
+                    latest_h4_close - now > H4_TOLERANCE:
+                latest_h4_close = None
+            if latest_d1_close is not None and \
+                    latest_d1_close - now > H4_TOLERANCE:
+                latest_d1_close = None
 
     # --- H4: every completed 4h window must have its bar ---
     expected_h4 = _floor_4h(now)  # last completed window closed here
@@ -344,7 +355,13 @@ def _heat_or_holding(value) -> float:
     v = _stored_number(value)
     if v is None:
         return 1.0
-    return min(v, 10000.0) if math.isfinite(v) and v >= 0 else 1.0
+    if not math.isfinite(v) or v < 0:
+        return 1.0
+    # Denormal/epsilon heat is degenerate, not a measured
+    # flat book: assume holding (data8c).
+    if 0 < v < 1e-9:
+        return 1.0
+    return min(v, 10000.0)
 
 
 def _gap_bars(value) -> int:
@@ -358,13 +375,14 @@ def _gap_bars(value) -> int:
     # int(inf) raises OverflowError; NaN/inf bars are absent.
     if not math.isfinite(v):
         return 0
-    return max(0, min(int(v), MAX_GAP_BARS))
+    return max(0, min(math.ceil(v), MAX_GAP_BARS))
 
 
 _SECRET_RE = re.compile(
-    r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|token"
-    r"|password|passwd|secret|authorization|bearer)\b"
-    r"\s*[:=]?\s*\S+")
+    r"(?i)([\"']?(?:api[._\- ]?key|private[._\- ]?key|"
+    r"pass[._\- ]?word|access[._\- ]?token|auth[._\- ]?token|"
+    r"token|secret|password|passwd|authorization|bearer|"
+    r"credential)[\"']?\s*[:=]\s*|\bbearer\s+)\S+")
 
 
 def _clean_reason(value) -> str:
@@ -375,14 +393,20 @@ def _clean_reason(value) -> str:
     respellings of the key name evaded naive redaction, so the
     text is NFKC-folded and format chars stripped first
     (data7b)."""
-    try:
-        text = str(value or "health unknown")
-    except Exception:  # noqa: BLE001 — evil __str__
-        text = "health unknown"
-    text = unicodedata.normalize("NFKC", text)
+    # Stored text only: an evil str subclass's __str__ (or a
+    # non-str object's) claims a different reason — secret-
+    # bearing or huge — than the record holds (data8c).
+    text = str.__str__(value) if isinstance(value, str) \
+        and value else "health unknown"
+    text = unicodedata.normalize("NFKC", text[:10000])
     text = "".join(c for c in text
                    if unicodedata.category(c) not in ("Cf", "Cs"))
-    text = _SECRET_RE.sub(r"\1=<redacted>", text)
+    text = text.translate(_HOMOGLYPHS)
+    text = _SECRET_RE.sub(
+        lambda m: "Bearer <redacted>"
+        if "=" not in m.group(0) and ":" not in m.group(0)
+        else m.group(0).split("=")[0].split(":")[0]
+        + "=<redacted>", text)
     return " ".join(text.split())[:300] or "health unknown"
 
 
@@ -494,14 +518,25 @@ class GapTracker:
                                      "data_gaps.jsonl")
         self.state_path = os.path.join(self.state_dir,
                                        "gap_state.json")
+        if not self.disabled and os.path.islink(self.state_dir):
+            # Gap state must land where named, not where a
+            # planted link points (data8c).
+            self.disabled = True
+            self.state_error = "state_dir is a symlink"
         if not self.disabled:
             try:
                 os.makedirs(self.state_dir, exist_ok=True)
-                if not os.path.isdir(self.state_dir):
+                if os.path.islink(self.state_dir) \
+                        or not os.path.isdir(self.state_dir):
                     raise NotADirectoryError(self.state_dir)
             except OSError as exc:
                 self.disabled = True
                 self.state_error = f"state_dir unusable: {exc}"
+        if not self.disabled and (
+                os.path.islink(self.state_path)
+                or os.path.islink(self.gap_path)):
+            self.disabled = True
+            self.state_error = "gap state file is a symlink"
         self._state = {"open_gap": None} if self.disabled \
             else self._load()
         if not self.disabled and not os.path.exists(self.state_path):
@@ -519,6 +554,7 @@ class GapTracker:
                 # swapped in between block the cycle forever.
                 fd = os.open(self.state_path,
                              os.O_RDONLY
+                             | getattr(os, "O_NOFOLLOW", 0)
                              | getattr(os, "O_NONBLOCK", 0))
                 try:
                     _st = os.fstat(fd)
@@ -581,6 +617,9 @@ class GapTracker:
     def _save(self):
         if self.disabled:
             return
+        if os.path.islink(self.state_path):
+            self.state_error = "gap state file is a symlink"
+            return
         try:
             from ..state_io import atomic_write_json
             atomic_write_json(self.state_path, self._state)
@@ -589,6 +628,9 @@ class GapTracker:
 
     def _log(self, event: GapEvent):
         if self.disabled:
+            return
+        if os.path.islink(self.gap_path):
+            self.state_error = "gap log file is a symlink"
             return
         try:
             self._log_inner(event)
@@ -637,9 +679,17 @@ class GapTracker:
         # forged record self-certifying health — unhealthy
         # unknown, never a fabricated recovery (data7b).
         if type(health) is DataHealth:
-            healthy = bool(health)
-            reason = _clean_reason(health.reason)
-            gap_bars = _gap_bars(health.h4_gap_bars)
+            # Snapshot once: fields flipping between the
+            # verdict read and the gap/reason read must not
+            # split the record (data8c aliasing).
+            _healthy, _reason, _gap, _stale = (
+                health.healthy, health.reason,
+                health.h4_gap_bars, health.d1_stale)
+            healthy = _healthy is True \
+                and _stored_number(_gap) == 0 \
+                and _stale is False
+            reason = _clean_reason(_reason)
+            gap_bars = _gap_bars(_gap)
         else:
             healthy = False
             reason = "health unknown"
@@ -650,6 +700,18 @@ class GapTracker:
         # the escalation itself firing.
         earliest = now - timedelta(days=366)
 
+        if open_gap is not None:
+            _started = _aware(datetime.fromisoformat(
+                open_gap["started_at"]))
+            if now < _started and _started - now \
+                    <= timedelta(days=30):
+                # Clock went backwards: a verdict stamped
+                # before the gap began cannot end it, and the
+                # start never moves forward to meet the clock
+                # (that delayed escalation on every flip).
+                # A start >30d in the future is a corrupt
+                # sidecar and keeps the clamp below (data8c).
+                return None
         if healthy:
             if open_gap is None:
                 return None
@@ -700,10 +762,11 @@ class GapTracker:
         if started < earliest:
             started = earliest
             open_gap["started_at"] = started.isoformat()
-        if started > now:
-            # Persisted future start (corrupt sidecar/clock
-            # jump): clamp + persist, else duration reads 0
-            # and escalation never fires.
+        if started > now + timedelta(days=30):
+            # Persisted far-future start (corrupt sidecar):
+            # clamp + persist, else duration reads 0 and
+            # escalation never fires.  A near-future start is
+            # a backwards clock, handled above (data8c).
             started = now
             open_gap["started_at"] = now_iso
         duration = max(timedelta(0), now - started)

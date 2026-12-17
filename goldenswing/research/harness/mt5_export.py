@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import csv
 import math
+import os
 import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
@@ -39,9 +40,42 @@ _TIMEFRAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 _REQUIRED = ("time", "open", "high", "low", "close", "volume",
              "real_volume", "spread")
 _GOLD_TOKENS = {"XAUUSD", "XAUUSDM", "GOLD", "XAU"}
+_HOMOGLYPHS = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "х": "x",
+    "у": "y", "і": "i", "ј": "j", "ѕ": "s", "һ": "h",
+    "А": "A", "В": "B", "Е": "E", "К": "K", "М": "M", "Н": "H",
+    "О": "O", "Р": "P", "С": "C", "Т": "T", "Х": "X",
+})
 _SECRET_TEXT_RE = re.compile(
-    r"(?i)\b(token|secret|password|passwd|api[_-]?key|"
-    r"authorization|bearer)\s*[:=]\s*\S+")
+    r"(?i)([\"']?(?:api[._\- ]?key|private[._\- ]?key|"
+    r"pass[._\- ]?word|access[._\- ]?token|auth[._\- ]?token|"
+    r"token|secret|password|passwd|authorization|bearer|"
+    r"credential)[\"']?\s*[:=]\s*|\bbearer\s+)\S+")
+
+
+def _redact_secrets(text: str) -> str:
+    folded = unicodedata.normalize("NFKC", text)
+    folded = "".join(
+        ch for ch in folded
+        if unicodedata.category(ch) not in ("Cf", "Cs"))
+    return _SECRET_TEXT_RE.sub(
+        lambda m: "Bearer <redacted>"
+        if "=" not in m.group(0) and ":" not in m.group(0)
+        else m.group(0).split("=")[0].split(":")[0]
+        + "=<redacted>", folded.translate(_HOMOGLYPHS))
+
+
+def _one_line(value) -> str:
+    """Stored text as one bounded, secret-free, injection-safe
+    line: newline/bidi/format chars fold to spaces and a
+    formula-leading field is quoted (data8c)."""
+    text = _redact_secrets(str.__str__(value))
+    text = " ".join("".join(
+        ch if ch.isprintable() and ch not in "\u2028\u2029"
+        else " " for ch in text).split())[:200]
+    if text[:1] in ("=", "+", "-", "@", "#"):
+        text = "'" + text
+    return text
 
 
 def _canon_label(value: str) -> str:
@@ -91,6 +125,11 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
                          f"{timeframe!r}")
     if not isinstance(export_dir, (str, Path)):
         raise ValueError("export_dir must be a path")  # noqa: TRY004 - domain validation
+    if isinstance(export_dir, Path) \
+            and type(export_dir) is not type(Path()):
+        # A Path subclass's __fspath__/parts can claim a
+        # directory its stored path never named (data8c).
+        raise ValueError("export_dir must be a plain path")
     timeframe = str.__str__(timeframe)
     export_dir = Path(str.__str__(export_dir)) \
         if isinstance(export_dir, str) else Path(export_dir)
@@ -106,38 +145,76 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
             "to read through it")
     if not export_dir.is_dir():
         raise FileNotFoundError(f"export dir {export_dir} not found")
-    matches = sorted(
-        f for f in export_dir.glob(f"mt5-{timeframe}-*.csv")
-        if f.is_file() and not f.is_symlink())
-    if not matches:
-        raise FileNotFoundError(
-            f"no mt5-{timeframe}-*.csv in {export_dir}")
-    # A foreign-symbol file in the export dir is not gold
-    # history relabelled by the harness; a date tag (the
-    # /export_all shape) carries no symbol claim.  Hardlinked
-    # members pack whatever inode was linked into the slot.
-    gold_matches = []
-    for f in matches:
-        token = f.name[len(f"mt5-{timeframe}-"):-len(".csv")]
-        head = token.split("-")[0]
-        if head.isalpha() and len(head) >= 6 \
-                and head.upper() not in _GOLD_TOKENS:
+    # Pin the directory by fd and open the member O_NOFOLLOW
+    # (data8c TOCTOU): a member swapped for a symlink/hardlink
+    # between glob and open is refused on the opened inode,
+    # and the header/body are read from that one fd.
+    dir_fd = os.open(export_dir, os.O_RDONLY
+                     | getattr(os, "O_DIRECTORY", 0)
+                     | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        prefix = f"mt5-{timeframe}-"
+        names = sorted(
+            name for name in os.listdir(dir_fd)
+            if name.startswith(prefix)
+            and name.endswith(".csv")
+            and "/" not in name)
+        if not names:
+            raise FileNotFoundError(
+                f"no mt5-{timeframe}-*.csv in {export_dir}")
+        for name in names:
+            token = name[len(prefix):-len(".csv")]
+            # Any letters in the tag are a symbol claim: a
+            # short foreign symbol (USTEC/BTC) or a secret-
+            # shaped tag is not a date tag relabelled gold.
+            letters = "".join(
+                ch for ch in token if ch.isalpha()).upper()
+            if len(letters) >= 3 and letters not in _GOLD_TOKENS:
+                raise ValueError(
+                    f"{name}: foreign symbol {letters} in a "
+                    "gold export dir; refusing to relabel it")
+        path = export_dir / names[-1]
+        try:
+            fd = os.open(names[-1],
+                         os.O_RDONLY
+                         | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_NONBLOCK", 0),
+                         dir_fd=dir_fd)
+        except OSError as exc:
             raise ValueError(
-                f"{f.name}: foreign symbol {head} in a gold "
-                "export dir; refusing to relabel it")
-        if f.stat().st_nlink > 1:
-            raise ValueError(
-                f"{f.name}: hardlinked export file; refusing")
-        gold_matches.append(f)
-    path = gold_matches[-1]
-    with path.open(newline="", encoding="utf-8") as fh:
-        header = next(csv.reader(fh), [])
-    if len(header) != len(set(header)) or len(
-            {_canon_label(h) for h in header}) != len(header):
-        raise ValueError(f"{path.name}: duplicate columns {header}")
-    missing = [c for c in _REQUIRED if c not in header]
-    if missing:
-        raise ValueError(f"{path.name}: missing columns {missing}")
+                f"{names[-1]}: export member unreadable/"
+                "symlinked; refusing") from exc
+        try:
+            st = os.fstat(fd)
+            import stat as _stat
+            if not _stat.S_ISREG(st.st_mode) \
+                    or st.st_nlink > 1:
+                raise ValueError(
+                    f"{path.name}: hardlinked/not-regular "
+                    "export file; refusing")
+            if st.st_size > 512 * 1024 * 1024:
+                raise ValueError(
+                    f"{path.name}: export file too large")
+            with os.fdopen(os.dup(fd), newline="",
+                           encoding="utf-8") as fh:
+                header = next(csv.reader(fh), [])
+            if len(header) != len(set(header)) or len(
+                    {_canon_label(h) for h in header}) \
+                    != len(header):
+                raise ValueError(
+                    f"{path.name}: duplicate columns {header}")
+            missing = [c for c in _REQUIRED if c not in header]
+            if missing:
+                raise ValueError(
+                    f"{path.name}: missing columns {missing}")
+            os.lseek(fd, 0, os.SEEK_SET)
+            with os.fdopen(os.dup(fd), newline="",
+                           encoding="utf-8") as fh:
+                df = pd.read_csv(fh, dtype={"time": str})
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dir_fd)
     df = pd.read_csv(path, dtype={"time": str})
     if df.empty:
         raise ValueError(f"{path.name}: no bars")
@@ -167,7 +244,7 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
         if series.dtype == bool \
                 or not pd.api.types.is_numeric_dtype(series):
             raise ValueError(f"{path.name}: {col} must be numeric")
-        values = series.to_numpy(dtype=float)
+        values = series.to_numpy(dtype=float, copy=True)
         if not np.all(np.isfinite(values)):
             raise ValueError(f"{path.name}: {col} not finite")
         if col in ("open", "high", "low", "close") \
@@ -188,7 +265,7 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
         if col == "spread" and (np.any(values < 0)
                                 or np.any(values > 1e6)):
             raise ValueError(f"{path.name}: {col} out of band")
-    o, h, lo, c = (df[k].to_numpy(dtype=float)
+    o, h, lo, c = (df[k].to_numpy(dtype=float, copy=True)
                    for k in ("open", "high", "low", "close"))
     if np.any(h < lo) or np.any(o < lo) or np.any(o > h) \
             or np.any(c < lo) or np.any(c > h):
@@ -196,10 +273,11 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
     df = df.rename(columns={"volume": "tick_volume"})
     df.index = index
     df = df.drop(columns=["time"])
-    df["spread_usd"] = df["spread"] * XAUUSD_POINT_USD
+    df = df.assign(
+        spread_usd=df["spread"] * XAUUSD_POINT_USD)
     if not np.all(np.isfinite(df["spread_usd"].to_numpy(dtype=float))):
         raise ValueError(f"{path.name}: spread_usd not finite")
-    df.attrs["source"] = str(path)
+    df.attrs["source"] = _redact_secrets(str(path))
     df.attrs["timeframe"] = timeframe
     df.attrs["symbol"] = "XAUUSD"
     return df
@@ -215,8 +293,8 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
     candidate never aborts the batch, a negative index never
     wraps to the last bar, and a negative measured spread
     never fabricates a profitable r_net."""
-    if not isinstance(bars, pd.DataFrame) \
-            or not isinstance(bars.index, pd.DatetimeIndex) \
+    if type(bars) is not pd.DataFrame \
+            or type(bars.index) is not pd.DatetimeIndex \
             or bars.index.tz is None or bars.index.hasnans \
             or bars.index.has_duplicates \
             or not bars.index.is_monotonic_increasing \
@@ -231,6 +309,22 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
             "bars must be a DataFrame with a valid DatetimeIndex")
     if not isinstance(candidates, (list, tuple)):
         raise ValueError("candidates must be a list")  # noqa: TRY004 - domain validation
+    # Stored entries only (an evil list subclass's iterator
+    # mints candidates never stored), bounded (data8c).
+    candidates = list.copy(candidates) \
+        if isinstance(candidates, list) \
+        else list(tuple.__getitem__(candidates, slice(None)))
+    if len(candidates) > 1_000_000:
+        raise ValueError("too many candidates")
+    # Snapshot index/spread BEFORE any candidate property
+    # runs: a candidate mutating bars mid-scan (aliasing)
+    # cannot rewrite the decision time or measured spread
+    # of its own sample.  Copies, never in-place writes
+    # into possibly read-only CoW arrays.
+    stamps = tuple(bars.index)
+    spread_values = bars["spread_usd"].to_numpy(
+        dtype=object, copy=True) \
+        if "spread_usd" in bars.columns else None
     _sym = bars.attrs.get("symbol") if hasattr(bars, "attrs") \
         else None
     foreign = _sym is not None and (
@@ -240,7 +334,7 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
     samples: list[TradeSample] = []
     skipped = 0
     seen_ids: set[str] = set()
-    has_spread = "spread_usd" in bars.columns
+    has_spread = spread_values is not None
     for cand in candidates:
         try:
             outcome = cand.outcome
@@ -258,15 +352,17 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
                     or not (0 <= entry_i <= exit_i < len(bars)) \
                     or direction not in (1, -1) \
                     or entry_ref is None \
-                    or not 0 < entry_ref <= 1e7 \
+                    or not 1e-4 <= entry_ref <= 1e7 \
                     or invalidation is None \
-                    or not 0 < invalidation <= 1e7 \
+                    or not 1e-4 <= invalidation <= 1e7 \
                     or r_gross is None or abs(r_gross) > 1e6 \
+                    or (r_gross != 0 and abs(r_gross) < 1e-12) \
                     or not isinstance(playbook, str) \
                     or not playbook.strip() \
                     or len(playbook) > 200 \
+                    or playbook[:1] in "=+-@#|<>()[]`" \
                     or any(not ch.isprintable()
-                           or ch in "\u2028\u2029"
+                           or ch in "\u2028\u2029|<>()[]`"
                            for ch in playbook):
                 skipped += 1
                 continue
@@ -299,11 +395,13 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
                 decision_i = sig_i
             spread = None
             if has_spread:
-                spread = _plain_number(
-                    bars["spread_usd"].iloc[entry_i])
+                spread = _plain_number(spread_values[entry_i])
                 if spread is None or not 0 <= spread <= 1e7:
                     skipped += 1
                     continue
+            # Read once: a flipping property must not validate
+            # one reason and export another (data8c).
+            exit_reason_raw = outcome.exit_reason
             sample_id = f"{_canon_label(playbook)}-{entry_i}"
             if sample_id in seen_ids:
                 skipped += 1
@@ -312,16 +410,14 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
                 sample_id=sample_id,
                 playbook=playbook,
                 direction=direction,
-                decision_ts=bars.index[decision_i].to_pydatetime(),
-                outcome_ts=bars.index[exit_i].to_pydatetime(),
+                decision_ts=stamps[decision_i].to_pydatetime(),
+                outcome_ts=stamps[exit_i].to_pydatetime(),
                 r_gross=r_gross,
                 risk_usd=risk,
                 entry_index=entry_i,
                 exit_index=exit_i,
-                exit_reason=_SECRET_TEXT_RE.sub(
-                    r"\1=<redacted>",
-                    str.__str__(outcome.exit_reason))[:200]
-                if isinstance(outcome.exit_reason, str) else "",
+                exit_reason=_one_line(exit_reason_raw)
+                if isinstance(exit_reason_raw, str) else "",
                 spread_usd=spread)
         except Exception:  # noqa: BLE001 - junk candidate = skip
             skipped += 1

@@ -100,6 +100,11 @@ _NUMERIC_STR = re.compile(r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$")
 #: candidate patterns load another symbol's files or escape the
 #: data directory.
 _SYMBOL_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._#+-]*$")
+#: Ingest bounds (data8b): native bar CSVs are tens of MB; tick
+#: CSVs are larger but still bounded before parsing.
+_MAX_BAR_CSV_BYTES = 256 * 1024 * 1024
+_MAX_TICK_CSV_BYTES = 1024 * 1024 * 1024
+_MAX_FRAME_ROWS = 20_000_000
 
 
 def _validate_symbol(symbol: str) -> str:
@@ -157,14 +162,87 @@ def _respelled_dup(columns) -> bool:
     return False
 
 
-def _plain_columns(df: pd.DataFrame) -> pd.DataFrame:
-    """Copy with column labels read as their stored plain str:
-    a lying str subclass whose eq/hash claim ``open`` while it
-    stores ``evil`` must not mint an open column."""
-    out = df.copy(deep=True)
-    out.columns = [str.__str__(c) if isinstance(c, str) else c
-                   for c in df.columns]
+def _stored_labels(columns) -> list:
+    """Column labels from stored storage, never a subclass
+    ``__iter__``/``columns`` claim (data8b)."""
+    try:
+        data = vars(columns).get("_data")
+        if data is not None:
+            return list(data)
+    except Exception:  # noqa: BLE001,S110 — fall back
+        pass
+    return list(columns)
+
+
+def _plain_index(index):
+    """Plain index over stored data: an evil DatetimeIndex
+    subclass whose ``asi8`` lies must not re-stamp bars
+    (data8b)."""
+    if type(index) in (pd.Index, pd.DatetimeIndex,
+                       pd.RangeIndex, pd.MultiIndex):
+        return index.copy()
+    try:
+        data = vars(index).get("_data")
+        if isinstance(index, pd.DatetimeIndex) and data is not None:
+            return pd.DatetimeIndex(data.copy())
+        if data is not None:
+            return pd.Index(np.array(data, copy=True))
+    except Exception:  # noqa: BLE001,S110 — unreadable clock
+        pass
+    return pd.RangeIndex(0)
+
+
+def _snapshot_frame(df):
+    """Plain-DataFrame deep snapshot of the STORED frame
+    (data8b): a DataFrame subclass whose ``copy`` flips prices
+    booked forged bars.  The stored block manager is the
+    record; subclass callbacks never run."""
+    try:
+        mgr = vars(df)["_mgr"]
+        out = pd.DataFrame(mgr.copy(deep=True))
+    except Exception:  # noqa: BLE001 — dying container absent
+        return None
+    if type(df) is not pd.DataFrame:
+        # Dying-container contract: a subclass whose copy
+        # raises is absent.  The probe result is IGNORED —
+        # the snapshot above is the record, so a flipping
+        # copy still cannot forge prices.
+        try:
+            df.copy(deep=True)
+        except Exception:  # noqa: BLE001
+            return None
+    out.index = _plain_index(out.index)
     return out
+
+
+def _plain_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Snapshot with column labels read as their stored plain
+    str: a lying str subclass whose eq/hash claim ``open``
+    while it stores ``evil`` must not mint an open column, and
+    a flipping ``copy`` must not forge prices (data8b)."""
+    out = _snapshot_frame(df)
+    if out is None:
+        return pd.DataFrame()
+    out.columns = [str.__str__(c) if isinstance(c, str) else c
+                   for c in _stored_labels(out.columns)]
+    return out
+
+
+def _read_csv_bytes(path: Path, what: str, cap: int) -> bytes:
+    """ONE bounded read (data8b): header-check-then-reopen was
+    a TOCTOU (checked file != parsed file), and pandas parsed
+    ``4000\\x00x`` as 4000.  Judged bytes are parsed bytes."""
+    if path.stat().st_size > cap:
+        raise ValueError(
+            f"{what} {path}: size exceeds {cap} byte bound")
+    with path.open("rb") as fh:
+        raw = fh.read(cap + 1)
+    if len(raw) > cap:
+        raise ValueError(
+            f"{what} {path}: size exceeds {cap} byte bound")
+    if b"\x00" in raw:
+        raise ValueError(f"{what} {path}: NUL byte in CSV refused")
+    return raw
 
 
 def _plain_path(path) -> Path:
@@ -255,8 +333,16 @@ def _parse_times(values) -> pd.Series:
     seq = list(values)
     masked = []
     for v in seq:
+        # An exact ISO calendar date is a D1 open (midnight is
+        # its definition, and spacing must still prove the TF
+        # downstream); a PARTIAL date ("2024-01") or control
+        # characters minting a stamp are corrupt (data8b).
         if type(v) in (pd.Timestamp, _dt.datetime, _dt.date) or (
-                type(v) is str and v.isascii() and v.strip()
+                type(v) is str and v.isascii()
+                and (":" in v or re.fullmatch(
+                    r"\d{4}-\d{2}-\d{2}", v.strip()))
+                and not any(ord(c) < 32 or ord(c) == 127
+                            for c in v)
                 and not _NUMERIC_STR.match(v.strip())):
             masked.append(v)
         else:
@@ -311,8 +397,12 @@ def dedupe_ticks(ticks_df: pd.DataFrame) -> pd.DataFrame:
         raise TypeError(
             f"dedupe_ticks needs a DataFrame, got "
             f"{type(ticks_df).__name__}")
+    if len(ticks_df) > _MAX_FRAME_ROWS:
+        raise ValueError("ticks: frame exceeds row bound")
     if len(ticks_df) == 0:
-        return ticks_df
+        # Snapshot, never the source alias (data8b): mutating
+        # the caller's empty frame mutated the booked one.
+        return _plain_columns(ticks_df)
     if _respelled_dup(ticks_df.columns):
         raise ValueError("ticks: duplicate/respelled columns")
     df = _dedupe_columns(_plain_columns(ticks_df))
@@ -376,6 +466,8 @@ def build_bars_from_ticks(ticks_df: pd.DataFrame, tf: str,
             or not math.isfinite(server_utc_offset_hours):
         raise ValueError("server_utc_offset_hours must be finite, "
                          "within a day")
+    if len(ticks_df) > _MAX_FRAME_ROWS:
+        raise ValueError("ticks: frame exceeds row bound")
     if _respelled_dup(ticks_df.columns):
         raise ValueError("ticks: duplicate/respelled columns")
     df = _dedupe_columns(_plain_columns(ticks_df))
@@ -435,6 +527,13 @@ def build_bars_from_ticks(ticks_df: pd.DataFrame, tf: str,
     bars.index.name = "timestamp"
     bars = bars[["open", "high", "low", "close", "volume",
                  "real_volume", "spread"]].sort_index()
+    # Forming bucket dropped (data8b): aggregating the current
+    # partial bucket booked a still-moving close as a native
+    # bar.  MN1/W1 buckets close at their period end.
+    if len(bars):
+        _close = bars.index + pd.Timedelta(
+            minutes=TF_MINUTES[tf])
+        bars = bars[_close <= pd.Timestamp.now(tz="UTC")]
     # Summed volume can overflow to inf from finite ticks; an
     # impossible total is unknown (NaN), never an inf bar field.
     for c in ("volume", "real_volume"):
@@ -746,16 +845,25 @@ def coverage_report(data_dir: Path | None = None,
             # only). An empty/junk file marks the TF missing
             # (next candidate may still serve), never a crash.
             try:
+                import io as _io
+
+                frames = []
                 for p in matches:
-                    with p.open(newline="", encoding="utf-8-sig",
-                                errors="replace") as fh:
-                        header = next(_csv_header(fh), [])
+                    # One bounded read: header judged on the
+                    # bytes parsed (data8b TOCTOU/NUL).
+                    raw = _read_csv_bytes(
+                        p, p.name, _MAX_BAR_CSV_BYTES)
+                    first = raw.splitlines()[0].decode(
+                        "utf-8-sig", "replace") \
+                        if raw.splitlines() else ""
+                    header = next(_csv_header(
+                        _io.StringIO(first)), [])
                     if len(set(header)) != len(header) \
                             or _respelled_dup(header):
                         raise ValueError(
                             f"{p.name}: duplicate columns {header}")
-                frames = [_normalize_bars(pd.read_csv(p), p.name)
-                          for p in matches]
+                    frames.append(_normalize_bars(
+                        pd.read_csv(_io.BytesIO(raw)), p.name))
             except (ValueError, OSError, KeyError, TypeError) as exc:
                 cov.error = f"{pattern}: {exc}"
                 continue
@@ -1115,11 +1223,16 @@ def load_native_ticks(data_dir: Path | None = None,
             and q.resolve().parent == base.resolve())
         if not matches:
             continue
+        import io as _io
+
         frames = []
         for q in matches:
-            with q.open(newline="", encoding="utf-8-sig",
-                        errors="replace") as fh:
-                header = next(_csv.reader(fh), [])
+            # One bounded read: header judged on the bytes
+            # parsed (data8b TOCTOU/NUL).
+            raw = _read_csv_bytes(q, q.name, _MAX_TICK_CSV_BYTES)
+            first = raw.splitlines()[0].decode(
+                "utf-8-sig", "replace") if raw.splitlines() else ""
+            header = next(_csv.reader(_io.StringIO(first)), [])
             dup = sorted({c for c in header if header.count(c) > 1})
             if dup or _respelled_dup(header):
                 raise ValueError(
@@ -1130,18 +1243,30 @@ def load_native_ticks(data_dir: Path | None = None,
                 raise ValueError(
                     f"{q.name}: tick file missing columns {missing} "
                     f"(have {header})")
-            frames.append(pd.read_csv(q))
+            frames.append(pd.read_csv(_io.BytesIO(raw)))
         df = pd.concat(frames, ignore_index=True)
         df["time"] = _parse_times(df["time"])
-        for c in ("bid", "ask", "volume", "real_volume"):
+        for c in ("bid", "ask", "volume", "real_volume",
+                  "tick_volume", "volume_real"):
             if c in df.columns:
                 df[c] = _clean_numeric(_csv_numeric(df[c]))
+        # Volume aliases are claims about the same count
+        # (data8b): honoured when the canonical name is absent,
+        # absent (0) when the two claims diverge — and a file
+        # with no volume column fabricates no 1.0 per tick.
+        for canon, alias in (("volume", "tick_volume"),
+                             ("real_volume", "volume_real")):
+            if canon in df.columns and alias in df.columns:
+                df[canon] = df[canon].where(
+                    df[canon] == df[alias], 0.0)
+            elif alias in df.columns:
+                df[canon] = df[alias]
         df = dedupe_ticks(df)
         ticks = []
         for row in df.itertuples(index=False):
             d = row._asdict()
             bid, ask = d["bid"], d["ask"]
-            vol = d.get("volume", 1.0)
+            vol = d.get("volume", 0.0)
             real_vol = d.get("real_volume", 0.0)
             if pd.isna(d["time"]) \
                     or d["time"] > pd.Timestamp.now(tz="UTC") \
@@ -1218,6 +1343,11 @@ def ticks_from_m1(m1: pd.DataFrame) -> list[dict]:
         if ts.second != 0 or ts.microsecond != 0:
             continue  # off-minute stamp is not an M1 open
         if pd.isna(ts) or ts < floor or ts > ceil:
+            continue
+        if ts + pd.Timedelta(minutes=1) > ceil:
+            # Forming minute (data8b): its close is unknown
+            # and its +45s proxy tick is future-stamped for
+            # most of the minute — mints nothing.
             continue
         raw = [row.get(c) for c in ("open", "high", "low", "close")]
         if any(isinstance(v, (bool, np.bool_, str, bytes,

@@ -61,6 +61,11 @@ _MIN_PRICE = 1e-7
 _MAX_VOLUME = 1e15
 _TIME_CEIL = pd.Timestamp("2100-12-31", tz="UTC")
 _NUMERIC_STR = re.compile(r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$")
+#: Ingest bounds (data8b): a CSV beyond this is not an MT5 export
+#: (years of M1 is tens of MB); an in-memory frame beyond this is
+#: not a bar frame this ingest can honestly process.
+_MAX_CSV_BYTES = 256 * 1024 * 1024
+_MAX_FRAME_ROWS = 20_000_000
 
 _HOMOGLYPHS = str.maketrans({
     "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
@@ -109,13 +114,69 @@ def _respelled_dup(columns) -> bool:
     return False
 
 
+def _stored_labels(columns) -> list:
+    """Column labels from stored storage, never a subclass
+    ``__iter__``/``columns`` claim (data8b)."""
+    try:
+        data = vars(columns).get("_data")
+        if data is not None:
+            return list(data)
+    except Exception:  # noqa: BLE001,S110 — fall back
+        pass
+    return list(columns)
+
+
+def _plain_index(index):
+    """Plain index over stored data: an evil DatetimeIndex
+    subclass whose ``asi8`` lies must not re-stamp bars
+    (data8b)."""
+    if type(index) in (pd.Index, pd.DatetimeIndex,
+                       pd.RangeIndex, pd.MultiIndex):
+        return index.copy()
+    try:
+        data = vars(index).get("_data")
+        if isinstance(index, pd.DatetimeIndex) and data is not None:
+            return pd.DatetimeIndex(data.copy())
+        if data is not None:
+            return pd.Index(np.array(data, copy=True))
+    except Exception:  # noqa: BLE001,S110 — unreadable clock
+        pass
+    return pd.RangeIndex(0)
+
+
+def _snapshot_frame(df):
+    """Plain-DataFrame deep snapshot of the STORED frame
+    (data8b): a DataFrame subclass whose ``copy`` flips prices
+    booked forged bars that never traded.  The stored block
+    manager is the record; subclass callbacks never run."""
+    try:
+        mgr = vars(df)["_mgr"]
+        out = pd.DataFrame(mgr.copy(deep=True))
+    except Exception:  # noqa: BLE001 — dying container absent
+        return None
+    if type(df) is not pd.DataFrame:
+        # Dying-container contract: a subclass whose copy
+        # raises is absent.  The probe result is IGNORED —
+        # the snapshot above is the record, so a flipping
+        # copy still cannot forge prices.
+        try:
+            df.copy(deep=True)
+        except Exception:  # noqa: BLE001
+            return None
+    out.index = _plain_index(out.index)
+    return out
+
+
 def _plain_columns(df: pd.DataFrame) -> pd.DataFrame:
-    """Copy with column labels read as their stored plain str:
-    a lying str subclass whose eq/hash claim ``open`` while it
-    stores ``evil`` must not mint an open column."""
-    out = df.copy(deep=True)
+    """Snapshot with column labels read as their stored plain
+    str: a lying str subclass whose eq/hash claim ``open``
+    while it stores ``evil`` must not mint an open column, and
+    a flipping ``copy`` must not forge prices (data8b)."""
+    out = _snapshot_frame(df)
+    if out is None:
+        return pd.DataFrame()
     out.columns = [str.__str__(c) if isinstance(c, str) else c
-                   for c in df.columns]
+                   for c in _stored_labels(out.columns)]
     return out
 
 
@@ -178,7 +239,7 @@ def _parse_times(values) -> pd.DatetimeIndex:
     strings) and bools are NOT times — they parse to NaT (absent)
     instead of fabricating 1970 bars."""
     if isinstance(values, pd.DatetimeIndex):
-        idx = values
+        idx = _plain_index(values)
         if idx.tz is None:
             idx = idx.tz_localize("UTC")
         else:
@@ -187,8 +248,15 @@ def _parse_times(values) -> pd.DatetimeIndex:
     seq = list(values)
     masked = []
     for v in seq:
-        if type(v) in (pd.Timestamp, _dt.datetime, _dt.date) or (
-                type(v) is str and v.isascii() and v.strip()
+        # A date (object or date-only/partial string) is not an
+        # instant: midnight is never guessed (data8b — a
+        # date-only MT5 row minted a midnight bar).  Control
+        # characters (embedded newline/NUL) are corrupt tape,
+        # never a stamp separator.
+        if type(v) in (pd.Timestamp, _dt.datetime) or (
+                type(v) is str and v.isascii() and ":" in v
+                and not any(ord(c) < 32 or ord(c) == 127
+                            for c in v)
                 and not _NUMERIC_STR.match(v.strip())):
             masked.append(v)
         else:
@@ -233,7 +301,8 @@ def _canonical(df: pd.DataFrame) -> pd.DataFrame:
     (unknown — never 0, negative or inf, which would fake or
     explode trade cost); spread_points finite non-negative or NaN.
     Extra columns (source_bars) ride along."""
-    if not isinstance(df, pd.DataFrame) or not len(df):
+    if not isinstance(df, pd.DataFrame) or not len(df) \
+            or len(df) > _MAX_FRAME_ROWS:
         out = pd.DataFrame(columns=CANONICAL_COLUMNS)
         out.index = pd.DatetimeIndex([], tz="UTC")
         return out
@@ -243,6 +312,15 @@ def _canonical(df: pd.DataFrame) -> pd.DataFrame:
         out.index = pd.DatetimeIndex([], tz="UTC")
         return out
     df = _dedupe_columns(df)
+    # Extra columns never ride along (data8b): an object column
+    # of lists aliased the source into the booked frame, and a
+    # claimed source_bars dressed junk as composition proof.
+    # (After the respelled check: a respelled claim refuses,
+    # it is never silently dropped as an extra.)
+    keep = [c for c in df.columns
+            if c in CANONICAL_COLUMNS
+            or c in ("spread_points", "source_bars")]
+    df = df.loc[:, keep]
     df.index = _parse_times(df.index)
     # A bar whose open is in the future cannot exist yet:
     # poisoned ingest is lookahead, absent per bar.
@@ -293,6 +371,11 @@ def _canonical(df: pd.DataFrame) -> pd.DataFrame:
         df["spread_points"] = pts.where(
             pts.map(lambda v: pd.notna(v) and math.isfinite(v)
                     and 0 <= v <= _MAX_VOLUME))
+    if "source_bars" in df.columns:
+        sb = _clean_numeric(df["source_bars"])
+        df["source_bars"] = sb.where(
+            sb.map(lambda v: pd.notna(v) and math.isfinite(v)
+                   and 1 <= v <= 1440 and v == int(v)))
     return df.copy(deep=True)
 
 
@@ -307,24 +390,48 @@ def _regular_path(path, what: str) -> Path:
     return p
 
 
-def _refuse_duplicate_header(path, what: str) -> None:
+def _read_csv_bytes(source, what: str) -> bytes:
+    """ONE bounded read of a CSV source (data8b).
+
+    Header-check-then-reopen was a TOCTOU: the checked file and
+    the parsed file could differ (swapped path, flipping
+    stream whose readline lied).  The bytes judged are the
+    bytes parsed.  NUL bytes are corrupt tape (pandas parsed
+    ``4000\\x00x`` as 4000); size is bounded before parsing."""
+    if hasattr(source, "read"):
+        raw = source.read(_MAX_CSV_BYTES + 1)
+        if isinstance(raw, str):
+            raw = raw.encode("utf-8", "surrogatepass")
+        elif isinstance(raw, (bytearray, memoryview)):
+            raw = bytes(raw)
+        if not isinstance(raw, bytes):
+            raise ValueError(f"{what}: unreadable stream")
+    else:
+        path = _regular_path(source, what)
+        if path.stat().st_size > _MAX_CSV_BYTES:
+            raise ValueError(
+                f"{what} {path}: size exceeds "
+                f"{_MAX_CSV_BYTES} byte bound")
+        with path.open("rb") as fh:
+            raw = fh.read(_MAX_CSV_BYTES + 1)
+    if len(raw) > _MAX_CSV_BYTES:
+        raise ValueError(
+            f"{what}: size exceeds {_MAX_CSV_BYTES} byte bound")
+    if b"\x00" in raw:
+        raise ValueError(f"{what}: NUL byte in CSV refused")
+    return raw
+
+
+def _refuse_duplicate_header(raw: bytes, what: str) -> None:
     """Duplicate / case-variant duplicate CSV header is
     ambiguous tape: pandas mangles it (open.1) and a loader
-    would silently serve the first print."""
+    would silently serve the first print.  Judged on the same
+    bytes that will be parsed (data8b)."""
     import csv as _csv
     import io as _io
 
-    if hasattr(path, "read"):
-        pos = path.tell() if hasattr(path, "tell") else None
-        first = path.readline()
-        if pos is not None:
-            path.seek(pos)
-        text = first.decode("utf-8-sig", "replace") \
-            if isinstance(first, (bytes, bytearray)) else first
-    else:
-        with _plain_path(path).open(newline="", encoding="utf-8-sig",
-                             errors="replace") as fh:
-            text = fh.readline()
+    text = raw.splitlines()[0].decode("utf-8-sig", "replace") \
+        if raw.splitlines() else ""
     header = next(_csv.reader(_io.StringIO(text)), [])
     if len(set(header)) != len(header) or _respelled_dup(header):
         raise ValueError(f"{what}: duplicate columns {header}")
@@ -347,10 +454,11 @@ def load_mt5_export_csv(path, *,
         # real spread points into a fake near-free spread.
         raise ValueError(
             "point must be a measured increment in [1e-7, 1]")
-    if not hasattr(path, "read"):
-        path = _regular_path(path, "MT5 export CSV")
-    _refuse_duplicate_header(path, "MT5 export CSV")
-    raw = pd.read_csv(path)
+    import io as _io
+
+    raw_bytes = _read_csv_bytes(path, "MT5 export CSV")
+    _refuse_duplicate_header(raw_bytes, "MT5 export CSV")
+    raw = pd.read_csv(_io.BytesIO(raw_bytes))
     need = ("time", "open", "high", "low", "close", "volume")
     missing = [c for c in need if c not in raw.columns]
     if missing:
@@ -378,9 +486,12 @@ def load_histdata_m1(path: str | Path) -> pd.DataFrame:
     FAQ — converted to UTC here.  No spread in M1 files:
     spread_price is NaN, honestly unknown."""
     path = _regular_path(path, "HistData M1")
+    import io as _io
+
+    raw_bytes = _read_csv_bytes(path, "HistData M1")
     try:
         raw = pd.read_csv(
-            path, sep=";", header=None,
+            _io.BytesIO(raw_bytes), sep=";", header=None,
             names=["ts", "open", "high", "low", "close", "volume"],
             dtype={"ts": str})
     except (pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
@@ -468,6 +579,10 @@ def bars_from_ticks(ticks: pd.DataFrame, tf: str) -> pd.DataFrame:
         "spread_price": spread.resample(
             rule, origin="start_day").median(),
     }).dropna(subset=["open"])
+    # Forming bucket is lookahead dressed as a closed bar
+    # (data8b): its close is still moving.
+    out = out[out.index + pd.Timedelta(minutes=TF_MINUTES[tf])
+              <= pd.Timestamp.now(tz="UTC")]
     return _canonical(out)
 
 
@@ -475,8 +590,11 @@ def load_histdata_ticks(path: str | Path, tf: str = "M5") -> pd.DataFrame:
     """HistData tick ASCII: ``YYYYMMDD HHMMSSmmm,Bid,Ask,Volume``,
     fixed EST -> UTC, then bars_from_ticks (real spread)."""
     path = _regular_path(path, "HistData ticks")
+    import io as _io
+
+    raw_bytes = _read_csv_bytes(path, "HistData ticks")
     try:
-        raw = pd.read_csv(path, header=None,
+        raw = pd.read_csv(_io.BytesIO(raw_bytes), header=None,
                           names=["ts", "bid", "ask", "volume"],
                           dtype={"ts": str})
     except (pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
@@ -577,6 +695,11 @@ def resample_bars(df: pd.DataFrame, tf: str) -> pd.DataFrame:
         "spread_price": g["spread_price"].median(),
         "source_bars": g["close"].count(),
     }).dropna(subset=["open"])
+    # Forming bucket dropped (data8b): composing the current
+    # partial bucket booked a still-moving close as history.
+    # A thin HISTORICAL bucket stays, visible via source_bars.
+    out = out[out.index + pd.Timedelta(minutes=TF_MINUTES[tf])
+              <= pd.Timestamp.now(tz="UTC")]
     return _canonical(out)
 
 
@@ -650,6 +773,11 @@ def validate_frame(df: pd.DataFrame, tf: str) -> dict:
         reasons.append(f"index tz {idx.tz} is not UTC")
     elif len(idx) and idx.max() > pd.Timestamp.now(tz="UTC"):
         reasons.append("future bars (open not yet reached)")
+    elif len(idx) and idx.max() + pd.Timedelta(
+            minutes=minutes) > pd.Timestamp.now(tz="UTC"):
+        # Last bar still forming (data8b): its close is not
+        # history yet, however sound its geometry.
+        reasons.append("last bar still forming (not closed)")
     # Canonical shape: volume/spread_price columns are part of
     # the contract — absent columns are not 0% coverage on an
     # otherwise ok frame.

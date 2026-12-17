@@ -23,6 +23,7 @@ from pathlib import Path
 import pandas as pd
 
 from ..feed.oanda import _get, normalize_oanda_candles, to_oanda_granularity
+from ..intelligence.data import plain_tz
 from .data import _read_cache_csv, _write_cache, clean_bars
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -61,6 +62,9 @@ def _spacing_proves(df: pd.DataFrame, granularity: str) -> bool:
     cached for an H1 request are a mismatch served as requested."""
     if len(df) < 2:
         return True  # too few bars to prove or disprove
+    if type(df.index) is not pd.DatetimeIndex \
+            or not plain_tz(df.index.tz):
+        return False  # claimed clock proves no granularity
     minutes = _GRAN_MINUTES[granularity]
     # Sub-hourly/hourly bars sit on the epoch grid; H4 bars are
     # hour-aligned (OANDA H4 opens 01/05/09Z, not 00/04Z).
@@ -102,6 +106,10 @@ def _strict_ts(value, what: str) -> pd.Timestamp:
     except Exception as e:
         raise ValueError(f"unusable {what}") from e
     if pd.isna(ts):
+        raise ValueError(f"unusable {what}")
+    if ts.tzinfo is not None and not plain_tz(ts.tzinfo):
+        # Unproven tzinfo claiming UTC while shifting the
+        # bound: absent, never converted by claim (data8a).
         raise ValueError(f"unusable {what}")
     ts = ts.tz_localize("UTC") if ts.tzinfo is None \
         else ts.tz_convert("UTC")
@@ -156,6 +164,22 @@ def fetch_oanda_range(instrument: str = INSTRUMENT,
             params["from"] = cursor
         payload = _get(f"/v3/instruments/{instrument}/candles", params)
         df = normalize_oanda_candles(payload)
+        # Page shape proven before its len/index drive the
+        # cursor: an evil subclass claiming 5000 rows over 60
+        # stored, or an unsorted page whose last stamp is not
+        # its max, paginates a partial tape as complete
+        # (data8a).  An empty exact frame ends the walk.
+        if type(df) is not pd.DataFrame \
+                or type(df.columns) is not pd.Index \
+                or len(df) > MAX_PER_REQUEST \
+                or (len(df) and (
+                    type(df.index) is not pd.DatetimeIndex
+                    or not plain_tz(df.index.tz)
+                    or df.index.hasnans
+                    or not df.index.is_monotonic_increasing
+                    or df.index.has_duplicates)):
+            raise ValueError(
+                "OANDA page shape unproven — degenerate feed")
         if len(df) == 0:
             break
         if end_ts is not None:

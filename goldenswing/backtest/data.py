@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import csv as _csv
 import datetime as _dt
+import io
 import logging
 import os
 import re
+import stat
 import tempfile
 import unicodedata
 from pathlib import Path
@@ -25,7 +27,15 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from ..intelligence.data import sound_bars
+from ..intelligence.data import (
+    MAX_CSV_BYTES,
+    MAX_CSV_COLUMNS,
+    MAX_CSV_LINE,
+    MAX_FRAME_COLUMNS,
+    plain_numeric_dtype,
+    plain_tz,
+    sound_bars,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -114,10 +124,13 @@ def _strict_numeric(series: pd.Series) -> pd.Series:
     string ("100" -> price), complex and oversized ints are absent,
     never coerced into bars (the sound_bars doctrine, applied
     BEFORE conversion instead of after it)."""
-    kind = getattr(series.dtype, "kind", "O")
-    if kind in "fiu":
+    # Plain numeric dtype only: kind alone let category/
+    # sparse/custom-extension dress (and float16/longdouble
+    # re-pricing) claim values over stored junk (data8a).
+    if plain_numeric_dtype(series.dtype):
         return pd.to_numeric(series, errors="coerce").astype(float)
-    if kind in "bc":
+    if not (isinstance(series.dtype, np.dtype)
+            and series.dtype.kind == "O"):
         return pd.Series(np.nan, index=series.index, dtype=float)
 
     def _one(v):
@@ -142,14 +155,30 @@ def _strict_times(index) -> pd.DatetimeIndex:
     index values (RangeIndex, epoch-ns ints) and bools are NOT
     times — pd.to_datetime would fabricate 1970/2026 bars from
     them; they parse to NaT (absent) instead."""
-    if isinstance(index, pd.DatetimeIndex):
+    if type(index) is pd.DatetimeIndex:
         idx = index
-        return idx.tz_localize("UTC") if idx.tz is None \
-            else idx.tz_convert("UTC")
+        if idx.tz is None:
+            return idx.tz_localize("UTC")
+        if not plain_tz(idx.tz):
+            # Unproven tzinfo claiming UTC while shifting:
+            # every stamp is absent, never converted by claim.
+            return pd.DatetimeIndex(
+                [pd.NaT] * len(idx), tz="UTC")
+        return idx.tz_convert("UTC")
+    if type(index) is not pd.Index:
+        # Index subclass: flipping __iter__/tz/asi8 getters
+        # are claimed clocks, absent whole (data8a).
+        return pd.DatetimeIndex(
+            [pd.NaT] * len(index), tz="UTC")
     masked = []
     for v in index:
-        if type(v) in (pd.Timestamp, _dt.datetime, _dt.date) or (
-                type(v) is str and v.isascii() and v.strip()
+        tz = getattr(v, "tzinfo", None) \
+            if type(v) in (pd.Timestamp, _dt.datetime) else None
+        if tz is not None and not plain_tz(tz):
+            masked.append(None)
+        elif type(v) in (pd.Timestamp, _dt.datetime, _dt.date) or (
+                type(v) is str and len(v) <= 64 and v.isascii()
+                and v.strip()
                 and not _NUMERIC_STR.match(v.strip())):
             masked.append(v)
         else:
@@ -195,7 +224,8 @@ def _h1_spacing(df: pd.DataFrame) -> bool:
     bars, or hourly bars stamped :30 — in an H1 cache/fetch is
     a granularity mismatch served as requested, never H1
     history."""
-    if len(df) < 2 or not isinstance(df.index, pd.DatetimeIndex):
+    if len(df) < 2 or type(df.index) is not pd.DatetimeIndex \
+            or not plain_tz(df.index.tz):
         return False
     if (df.index.minute != 0).any() \
             or (df.index.second != 0).any() \
@@ -222,7 +252,8 @@ def _h1_bars(df: pd.DataFrame) -> pd.DataFrame:
     per bar, they do not nuke the whole H1 history; a frame
     that is uniformly :30-shifted still fails _h1_spacing
     on the empty remainder."""
-    if not isinstance(df.index, pd.DatetimeIndex):
+    if type(df.index) is not pd.DatetimeIndex \
+            or not plain_tz(df.index.tz):
         return df.iloc[0:0]
     return df[(df.index.minute == 0) & (df.index.second == 0)
               & (df.index.microsecond == 0)
@@ -237,34 +268,64 @@ def _write_cache(df: pd.DataFrame, cache_path: Path) -> None:
     name. Unpredictable temp + atomic replace (modes/data
     shape): replace breaks a hardlink instead of truncating
     through it, and a partial write never replaces a complete
-    cache. The fetched bars are still returned by the caller."""
+    cache. The fetched bars are still returned by the caller.
+    An evil frame subclass whose to_csv writes claimed bars,
+    a non-regular existing path (FIFO/dir/device — replace
+    would silently swap its identity), and any write-side
+    OSError (parent is a file, disk full) all degrade to
+    no-cache-written, never claimed bars on disk and never a
+    crash losing the fetched bars (data8a)."""
     cache_path = _plain_path(cache_path)
-    if cache_path.is_symlink() or _symlink_ancestor(cache_path):
+    if type(df) is not pd.DataFrame \
+            or type(df.columns) is not pd.Index \
+            or type(df.index) is not pd.DatetimeIndex \
+            or not plain_tz(df.index.tz) \
+            or len(df.columns) > MAX_FRAME_COLUMNS \
+            or not all(plain_numeric_dtype(df.iloc[:, i].dtype)
+                       for i in range(len(df.columns))):
+        logger.warning("refusing to cache unproven frame %s",
+                       cache_path)
+        return
+    if cache_path.is_symlink() or _symlink_ancestor(cache_path) \
+            or (cache_path.exists()
+                and not cache_path.is_file()):
         logger.warning("refusing to write cache through symlink %s",
                        cache_path)
         return
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    if cache_path.is_symlink() or _symlink_ancestor(cache_path):
-        logger.warning("refusing to write cache through symlink %s",
-                       cache_path)
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        if cache_path.is_symlink() or _symlink_ancestor(cache_path) \
+                or (cache_path.exists()
+                    and not cache_path.is_file()):
+            logger.warning(
+                "refusing to write cache through symlink %s",
+                cache_path)
+            return
+        fd, tmp = tempfile.mkstemp(dir=cache_path.parent,
+                                   prefix=cache_path.name + ".",
+                                   suffix=".tmp")
+    except OSError as exc:
+        logger.warning("cache write degraded (%s)", exc)
         return
-    fd, tmp = tempfile.mkstemp(dir=cache_path.parent,
-                               prefix=cache_path.name + ".",
-                               suffix=".tmp")
     try:
         os.close(fd)
-        df.to_csv(tmp)
+        # Snapshot copy: the caller's frame mutating mid-write
+        # (or sharing read-only backing under CoW) must not
+        # change what lands on disk.
+        df.copy(deep=True).to_csv(tmp)
         if cache_path.is_symlink() \
-                or _symlink_ancestor(cache_path):
+                or _symlink_ancestor(cache_path) \
+                or (cache_path.exists()
+                    and not cache_path.is_file()):
             os.unlink(tmp)
             return
         os.replace(tmp, cache_path)
-    except BaseException:
+    except OSError as exc:
+        logger.warning("cache write degraded (%s)", exc)
         try:
             os.unlink(tmp)
         except OSError:
             pass
-        raise
 
 
 def _read_cache_csv(cache_path: Path) -> pd.DataFrame:
@@ -275,18 +336,47 @@ def _read_cache_csv(cache_path: Path) -> pd.DataFrame:
     header (``open,Open``) is ambiguous tape — pandas would
     mangle it to ``open.1`` and the loader would silently
     serve the first print — so it raises for the caller to
-    fall through to fetch/fallback."""
+    fall through to fetch/fallback.  The read itself is
+    fd-based (O_NOFOLLOW|O_NONBLOCK, fstat-verified): a
+    symlink/FIFO swapped in after the path check is never
+    read through or hung on, and the bytes are bounded and
+    scanned — oversize, a NUL inside a field, a huge line or
+    hundreds of junk columns is corrupt tape (data8a)."""
     cache_path = _plain_path(cache_path)
-    if cache_path.is_symlink() or _symlink_ancestor(cache_path) \
-            or not cache_path.is_file() or _hardlinked(cache_path):
+    if cache_path.is_symlink() or _symlink_ancestor(cache_path):
         raise ValueError(f"cache {cache_path} is not a regular file")
-    with cache_path.open(newline="", encoding="utf-8-sig",
-                         errors="replace") as fh:
-        header = next(_csv.reader(fh), [])
+    try:
+        fd = os.open(cache_path, os.O_RDONLY | os.O_NOFOLLOW
+                     | os.O_NONBLOCK)
+    except OSError as exc:
+        raise ValueError(
+            f"cache {cache_path} is not a regular file") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1 \
+                or info.st_size > MAX_CSV_BYTES:
+            raise ValueError(
+                f"cache {cache_path} is not a regular file")
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read(MAX_CSV_BYTES + 1)
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    if len(raw) > MAX_CSV_BYTES or b"\x00" in raw or any(
+            len(line) > MAX_CSV_LINE
+            for line in raw.split(b"\n")):
+        raise ValueError(f"cache {cache_path}: corrupt csv bytes")
+    text = raw.decode("utf-8-sig", errors="replace")
+    header = next(_csv.reader(io.StringIO(text)), [])
+    if len(header) > MAX_CSV_COLUMNS:
+        raise ValueError(f"cache {cache_path}: too many columns")
     if _respelled_dup(header):
         raise ValueError(
             f"cache {cache_path}: duplicate columns {header}")
-    return pd.read_csv(cache_path, index_col=0)
+    return pd.read_csv(io.BytesIO(raw), index_col=0)
 
 
 def clean_bars(df) -> pd.DataFrame:
@@ -299,7 +389,16 @@ def clean_bars(df) -> pd.DataFrame:
     Missing OHLC columns or a non-frame read is an absent frame,
     never a wrong-shaped frame handed downstream."""
     empty = pd.DataFrame(columns=OHLCV)
-    if not isinstance(df, pd.DataFrame) or not len(df) \
+    # Exact frame/columns/index types only: a subclass whose
+    # __getitem__/columns/index getters claim sound bars over
+    # stored junk (or flip between the check and the read, or
+    # crash on a setter) is absent, never read as claimed —
+    # the sound_bars/modes doctrine (data8a).
+    if type(df) is not pd.DataFrame or not len(df) \
+            or type(df.columns) is not pd.Index \
+            or type(df.index) not in (pd.Index, pd.DatetimeIndex,
+                                       pd.RangeIndex) \
+            or len(df.columns) > MAX_FRAME_COLUMNS \
             or df.columns.duplicated().any():
         return empty
     df = _plain_columns(df)
@@ -344,7 +443,11 @@ def _clean_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
     identical values.  Raises ValueError when the shape is unusable
     so callers fall back instead of simulating on junk."""
     cols = ["open", "high", "low", "close"]
-    if not isinstance(df, pd.DataFrame) \
+    if type(df) is not pd.DataFrame \
+            or type(df.columns) is not pd.Index \
+            or type(df.index) not in (pd.Index, pd.DatetimeIndex,
+                                       pd.RangeIndex) \
+            or len(df.columns) > MAX_FRAME_COLUMNS \
             or df.columns.duplicated().any():
         raise ValueError("frame lacks usable OHLC columns")
     df = _plain_columns(df)
@@ -374,7 +477,9 @@ def _clean_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
             vol, np.nan)
     out = _drop_divergent_dupes(out.sort_index())
     keep = cols + (["volume"] if "volume" in out.columns else [])
-    return out[keep]
+    out = out[keep].copy(deep=True)
+    out.attrs = {}  # forged attrs never ride through (data8a)
+    return out
 
 
 def _load_oanda_h1() -> pd.DataFrame:
@@ -400,7 +505,9 @@ def fetch_gold_h1(cache_path: Path = DEFAULT_CACHE) -> pd.DataFrame:
         "GC=F", period="2y", interval="1h",
         auto_adjust=False, progress=False, threads=False,
     )
-    if raw is None or len(raw) == 0:
+    if type(raw) is not pd.DataFrame or len(raw) == 0:
+        # Evil subclass getters are claimed bars, absent —
+        # checked before touching columns/index (data8a).
         raise RuntimeError("yfinance returned no GC=F data")
     if isinstance(raw.columns, pd.MultiIndex):
         raw.columns = raw.columns.get_level_values(0)
@@ -478,7 +585,7 @@ def fetch_series_h1(symbol: str, cache_path: Path) -> pd.DataFrame | None:
 
         raw = yf.download(symbol, period="2y", interval="1h",
                           auto_adjust=False, progress=False, threads=False)
-        if raw is None or len(raw) == 0:
+        if type(raw) is not pd.DataFrame or len(raw) == 0:
             return None
         if isinstance(raw.columns, pd.MultiIndex):
             raw.columns = raw.columns.get_level_values(0)

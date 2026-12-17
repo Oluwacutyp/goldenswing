@@ -23,6 +23,7 @@ forward-filled).
 from __future__ import annotations
 
 import datetime as _dt
+import io
 import math
 import os
 import re
@@ -49,6 +50,77 @@ ABOVE_TF = {"H4": "D1", "H2": "H4", "H1": "H2", "M30": "H1",
 # arithmetic on it overflows into fabricated R/ATR values.
 MAX_PRICE = 1e7
 MAX_VOLUME = 1e15
+#: Below the smallest measured point (1e-7) a price/spread is
+#: an epsilon/denormal fabrication, not a measurement
+#: (backtest.data._MIN_PRICE doctrine, data8a: sound_bars
+#: served a 1e-320 bar whose geometry was internally ok).
+MIN_PRICE = 1e-7
+#: A bar frame / csv wider than this is poison, not tape:
+#: honest frames carry OHLCV + a handful of extras.
+MAX_FRAME_COLUMNS = 256
+MAX_CSV_COLUMNS = 64
+#: Loader csv byte/line caps: honest multi-year M1/H1 csvs are
+#: single-digit MB with <200-char rows; an unbounded read is a
+#: hang/OOM vector, a huge field is corrupt tape (data8a).
+MAX_CSV_BYTES = 256 * 1024 * 1024
+MAX_CSV_LINE = 8192
+
+_NULLABLE_NUMERIC = {
+    "Float32", "Float64",
+    "Int8", "Int16", "Int32", "Int64",
+    "UInt8", "UInt16", "UInt32", "UInt64"}
+
+
+def plain_numeric_dtype(dtype, *, nullable: bool = True) -> bool:
+    """A dtype whose stored values ARE the measurement: plain
+    numpy int/uint/float32/float64, or (optionally) pandas'
+    own nullable numeric dtypes verified against the canonical
+    dtype object.  Category/sparse/custom-extension dtypes
+    dress claimed values over stored junk (an evil array's
+    __array__ minting 2000 over a stored 10), float16 silently
+    re-prices at integer spacing near gold, and longdouble
+    claims precision the float64 conversion then destroys —
+    all absent, never coerced (data8a)."""
+    try:
+        if isinstance(dtype, np.dtype):
+            if dtype.kind == "f":
+                return dtype.itemsize in (4, 8)
+            return dtype.kind in "iu" and dtype.itemsize <= 8
+        if not nullable:
+            return False
+        name = dtype.name
+        if name not in _NULLABLE_NUMERIC:
+            return False
+        canonical = pd.api.types.pandas_dtype(name)
+        return type(dtype) is type(canonical) and dtype == canonical
+    except Exception:  # noqa: BLE001 - lying dtype attrs are absent
+        return False
+
+
+def plain_tz(tz) -> bool:
+    """A timezone whose offset identity is proven: exact
+    ``datetime.timezone`` / ``ZoneInfo``, or a pytz zone that
+    is the canonical object for its name.  A tzinfo subclass
+    claiming "UTC" while shifting +14 (or flipping its offset
+    between the check and the conversion) is a forged clock
+    (data8a); a spoofed ``__module__``/``zone`` cannot pass
+    the identity check."""
+    if tz is None:
+        return False
+    if type(tz) is _dt.timezone:
+        return True
+    try:
+        from zoneinfo import ZoneInfo
+        if type(tz) is ZoneInfo:
+            return ZoneInfo(tz.key) is tz
+    except Exception:  # noqa: BLE001
+        return False
+    try:
+        import pytz
+        zone = tz.zone
+        return type(zone) is str and pytz.timezone(zone) is tz
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def plain_str(v) -> str | None:
@@ -414,7 +486,8 @@ def grid_defects(frame, tf) -> int:
         return 0
     tf = plain_tf(tf)
     if tf is None or not exact_frame(frame) \
-            or frame.index.tz is None or frame.index.hasnans:
+            or not plain_tz(frame.index.tz) \
+            or frame.index.hasnans:
         # An unsound clock is never a clean clock (0 defects).
         return len(frame)
     # Nanosecond epoch: second-truncation let subsecond bars
@@ -471,7 +544,8 @@ def dropped_closed(raw, frame, timeframe, as_of):
             or not len(raw):
         return empty, 0
     if not exact_frame(raw) or not exact_frame(frame) \
-            or raw.index.tz is None \
+            or not plain_tz(raw.index.tz) \
+            or not plain_tz(frame.index.tz) \
             or not raw.index.is_monotonic_increasing \
             or raw.index.has_duplicates or raw.index.isna().any():
         # An unsound raw clock poisons the read; reporting
@@ -504,12 +578,14 @@ def sound_bars(frame) -> pd.DataFrame:
     position-order guessed.  Clean frames pass through unchanged
     in values."""
     cols = ["open", "high", "low", "close"]
-    if not exact_frame(frame) or not len(frame):
+    if not exact_frame(frame) or not len(frame) \
+            or len(frame.columns) > MAX_FRAME_COLUMNS:
         return pd.DataFrame(columns=cols + ["volume"])
     # A naive clock is absent, never localized by guess: consumers
     # comparing it to an aware as_of crashed (or worse, guessed).
+    # An unproven tzinfo (claims UTC, shifts +14) likewise.
     if not isinstance(frame.index, pd.DatetimeIndex) \
-            or frame.index.tz is None \
+            or not plain_tz(frame.index.tz) \
             or not frame.index.is_monotonic_increasing \
             or frame.index.has_duplicates or frame.index.isna().any():
         return pd.DataFrame(columns=cols + ["volume"])
@@ -524,11 +600,12 @@ def sound_bars(frame) -> pd.DataFrame:
         return pd.DataFrame(columns=cols + ["volume"])
     # Bool/str/object/complex OHLCV is corrupt, not a price:
     # to_numeric coerced True->1.0 and "5"->5.0, fabricating bars,
-    # and math.isfinite(complex) crashed.  Only a real int/float
-    # dtype kind is a measurement.
+    # and math.isfinite(complex) crashed.  Only a plain numeric
+    # dtype is a measurement — kind alone let category/sparse/
+    # custom-extension dress claim values over stored junk.
     for c in cols + (["volume"] if "volume" in plain_cols else []):
-        if frame.iloc[:, plain_cols.index(c)].dtype.kind \
-                not in "fiu":
+        if not plain_numeric_dtype(
+                frame.iloc[:, plain_cols.index(c)].dtype):
             return pd.DataFrame(columns=cols + ["volume"])
     # Explicit UTC: a non-UTC aware clock was accepted as-is,
     # and _aggregate's start_day resample then aligned D1 to
@@ -545,9 +622,13 @@ def sound_bars(frame) -> pd.DataFrame:
     # extra is dropped, never handed downstream.
     keep = cols + [c for c in ("volume", "real_volume", "spread")
                    if c in plain_cols
-                   and frame.iloc[:, plain_cols.index(c)]
-                   .dtype.kind in "fiu"]
+                   and plain_numeric_dtype(
+                       frame.iloc[:, plain_cols.index(c)].dtype)]
     out = frame.iloc[:, [plain_cols.index(c) for c in keep]].copy()
+    # Forged attrs (feed="gcf_yfinance", a nested dict the
+    # caller keeps mutating) are claimed state, never proven
+    # state riding through the gate (data8a).
+    out.attrs = {}
     out.columns = keep
     out.index = index
     try:
@@ -565,7 +646,7 @@ def sound_bars(frame) -> pd.DataFrame:
     vals = {c: out[c].to_numpy(dtype="float64") for c in keep}
     ok = np.ones(len(out), dtype=bool)
     for c in cols:
-        ok &= np.isfinite(vals[c]) & (vals[c] > 0) \
+        ok &= np.isfinite(vals[c]) & (vals[c] >= MIN_PRICE) \
             & (vals[c] <= MAX_PRICE)
     ok &= vals["high"] >= vals["low"]
     ok &= (vals["open"] >= vals["low"]) & (vals["open"] <= vals["high"])
@@ -578,9 +659,12 @@ def sound_bars(frame) -> pd.DataFrame:
     for c in ("real_volume", "spread"):
         if c in out.columns:
             v = vals[c][ok]
+            # A denormal spread is not a measured spread.
             if not (np.isfinite(v) & (v >= 0)
-                    & (v <= MAX_VOLUME)).all():
+                    & (v <= MAX_VOLUME)
+                    & ((v == 0) | (v >= MIN_PRICE))).all():
                 out = out.drop(columns=[c])
+    out.attrs = {}
     return out
 
 
@@ -618,7 +702,16 @@ def _open_csv(path: Path):
     """Open the checked csv itself (TOCTOU, intel7b): the fd is
     opened O_NOFOLLOW|O_NONBLOCK and fstat-verified regular, so
     a symlink/FIFO swapped in after any path check is never
-    read through or hung on.  Missing stays FileNotFoundError."""
+    read through or hung on.  Missing stays FileNotFoundError.
+    A symlinked ancestor redirects exactly as a symlinked file
+    does (data8a — the backtest/modes loaders already refused
+    it, intel csv did not), and the bytes are bounded and
+    scanned: oversize, a NUL inside a field ("2000\\x00" parsed
+    as the price 2000) or a huge line is corrupt tape, refused
+    by name instead of parsed into bars."""
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    if any(parent.is_symlink() for parent in absolute.parents):
+        raise ValueError(f"{path}: symlink csv refused")
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW
                      | os.O_NONBLOCK)
@@ -628,12 +721,24 @@ def _open_csv(path: Path):
         raise ValueError(f"{path}: csv refused ({e.strerror})") \
             from e
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"{path}: not a regular csv file")
+        if info.st_size > MAX_CSV_BYTES:
+            raise ValueError(f"{path}: csv too large")
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read(MAX_CSV_BYTES + 1)
     except BaseException:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
         raise
-    return os.fdopen(fd, "rb")
+    if len(raw) > MAX_CSV_BYTES or b"\x00" in raw or any(
+            len(line) > MAX_CSV_LINE
+            for line in raw.split(b"\n")):
+        raise ValueError(f"{path}: corrupt csv bytes")
+    return io.BytesIO(raw)
 
 
 def _dedupe_divergent(frame: pd.DataFrame) -> pd.DataFrame:
@@ -704,6 +809,8 @@ def _check_csv_headers(df, need, path) -> None:
     headers folding to one identity, or a header folding to a
     needed name without being it, is a poisoned csv."""
     headers = list(df.columns)
+    if len(headers) > MAX_CSV_COLUMNS:
+        raise ValueError(f"{path}: too many csv columns")
     folded = [_fold_header(h) for h in headers]
     if len(set(folded)) != len(folded) or any(
             f in need and h not in need
@@ -1000,11 +1107,14 @@ def load_frames(as_of: pd.Timestamp, data_dir: Path | str | None = None,
     # cover the M30 window (400 M30 bars = 800 M15 bars).
     keep = {"D1": 60, "H4": 300, "H2": 300, "H1": 1500, "M30": 400,
             "M15": 900, "M5": 1200, "M3": 1200, "M1": 8000}
-    frames = {"D1": d1.tail(keep["D1"]), "H4": h4.tail(keep["H4"]),
-              "H2": h2.tail(keep["H2"]), "H1": h1.tail(keep["H1"]),
-              "M30": m30.tail(keep["M30"]),
-              "M15": m15.tail(keep["M15"]), "M5": m5.tail(keep["M5"]),
-              "M3": m3.tail(keep["M3"]), "M1": m1.tail(keep["M1"])}
+    # Deep copies: a tail view shares blocks with the full
+    # internal frame, so a consumer's in-place write (CoW off)
+    # would rewrite bars other frames were derived from.
+    frames = {tf: src.tail(keep[tf]).copy(deep=True)
+              for tf, src in (("D1", d1), ("H4", h4), ("H2", h2),
+                              ("H1", h1), ("M30", m30),
+                              ("M15", m15), ("M5", m5),
+                              ("M3", m3), ("M1", m1))}
     for tf, df in frames.items():
         if len(df) == 0:
             raise ValueError(f"no closed {tf} bars at or before {as_of}")

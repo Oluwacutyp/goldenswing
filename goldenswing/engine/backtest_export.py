@@ -18,7 +18,7 @@ import json
 import math
 import os
 import re
-import tempfile
+import stat as _stat
 import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -31,12 +31,59 @@ _MAX_ABS = 1e15
 _MAX_COUNT = 10 ** 12
 
 
-_SECRET_KEY_RE = re.compile(
-    r"token|secret|password|passwd|api_?key|private_?key|"
-    r"credential|authorization|bearer|session|cookie", re.IGNORECASE)
+# Separator/homoglyph respellings are the same secret name:
+# api.key / pass_word / t o k e n / Cyrillic-аpi_key must not
+# walk past a regex written for api_key (data8c).
+_HOMOGLYPHS = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "х": "x",
+    "у": "y", "і": "i", "ј": "j", "ѕ": "s", "һ": "h",
+    "А": "A", "В": "B", "Е": "E", "К": "K", "М": "M", "Н": "H",
+    "О": "O", "Р": "P", "С": "C", "Т": "T", "Х": "X",
+    "α": "a", "ε": "e", "ι": "i", "κ": "k", "ν": "v", "ο": "o",
+    "ρ": "p", "τ": "t", "χ": "x",
+})
+_SECRET_COMPACT_RE = re.compile(
+    r"token|secret|password|passwd|apikey|privatekey|"
+    r"credential|authorization|bearer|session|cookie")
 _SECRET_TEXT_RE = re.compile(
-    r"(?i)\b(token|secret|password|passwd|api[_-]?key|"
-    r"authorization|bearer)\s*[:=]\s*\S+")
+    r"(?i)([\"']?(?:api[._\- ]?key|private[._\- ]?key|"
+    r"pass[._\- ]?word|access[._\- ]?token|auth[._\- ]?token|"
+    r"token|secret|password|passwd|authorization|bearer|"
+    r"credential)[\"']?\s*[:=]\s*|\bbearer\s+)"
+    r"\S+")
+
+
+def _fold_secret_text(text: str) -> str:
+    folded = unicodedata.normalize("NFKC", text)
+    folded = "".join(
+        ch for ch in folded
+        if unicodedata.category(ch) not in ("Cf", "Cs"))
+    return folded.translate(_HOMOGLYPHS)
+
+
+_SECRET_SPACE_RE = re.compile(
+    r"(?i)\b(token|secret|password|passwd)\s+(\S+)")
+
+
+def _redact_secrets(text: str) -> str:
+    text = _SECRET_SPACE_RE.sub(
+        lambda m: f"{m.group(1)}=<redacted>"
+        if len(m.group(2)) >= 8 and (
+            any(c.isdigit() for c in m.group(2))
+            or (any(c.islower() for c in m.group(2))
+                and any(c.isupper() for c in m.group(2))))
+        else m.group(0), text)
+    return _SECRET_TEXT_RE.sub(
+        lambda m: m.group(0).split("=")[0].split(":")[0]
+        + "=<redacted>" if "=" in m.group(0) or ":" in m.group(0)
+        else "Bearer <redacted>",
+        _fold_secret_text(text))
+
+
+def _is_secret_key(canon: str) -> bool:
+    compact = re.sub(r"[^a-z0-9]", "", _fold_secret_text(canon)
+                     .casefold())
+    return bool(_SECRET_COMPACT_RE.search(compact))
 _GOLD_SYMBOLS = {"XAUUSD", "XAUUSDM", "GOLD", "GC=F", "XAU"}
 _EPSILON = 1e-12
 
@@ -85,11 +132,19 @@ def _one_line(v) -> str:
     a label into the report, a token-shaped label never leaks,
     and a 100k label never floods it.  Stored text only."""
     raw = str.__str__(v) if isinstance(v, str) else str(v)
-    raw = _SECRET_TEXT_RE.sub(r"\1=<redacted>", raw)
+    raw = _redact_secrets(raw)
+    # Markdown/CSV injection (data8c): link/HTML/table syntax
+    # never rides a label into the report, and a formula-shaped
+    # label (=,+,-,@ leading) is quoted so a spreadsheet cell
+    # can never execute it.
     text = "".join(
-        ch if ch.isprintable() and ch not in "\u2028\u2029`"
+        ch if ch.isprintable()
+        and ch not in "\u2028\u2029`|<>()[]"
         else " " for ch in raw)
-    return " ".join(text.split())[:200]
+    text = " ".join(text.split())[:200]
+    if text[:1] in ("=", "+", "-", "@", "#"):
+        text = "'" + text
+    return text
 
 
 def _refuse_symlinked_ancestors(path: Path) -> None:
@@ -119,7 +174,7 @@ def _plain_snapshot(value, depth: int = 0, _seen=None):
         text = str.__str__(value)
         if len(text) > 10000:
             raise ValueError("trade row string too long")
-        return _SECRET_TEXT_RE.sub(r"\1=<redacted>", text)
+        return _redact_secrets(text)
     if isinstance(value, (int, float)):
         return _finite(value, "trade row value") \
             if isinstance(value, float) else _plain_int(value)
@@ -127,11 +182,14 @@ def _plain_snapshot(value, depth: int = 0, _seen=None):
         seen = set() if _seen is None else _seen
         if id(value) in seen:
             raise ValueError("trade row is circular")
+        if len(value) > 1024:
+            raise ValueError("trade row dict too large")
         seen.add(id(value))
         try:
             out = {}
             canon_seen: set = set()
-            for k, sub in dict.copy(value).items():
+            # Stored items only: dict.copy rehashes evil keys.
+            for k, sub in list(dict.items(value)):
                 if not isinstance(k, str):
                     raise ValueError(  # noqa: TRY004
                         f"trade row keys must be str, got {k!r}")
@@ -141,7 +199,7 @@ def _plain_snapshot(value, depth: int = 0, _seen=None):
                     raise ValueError(
                         f"trade row key {key!r} respells another key")
                 canon_seen.add(canon)
-                if _SECRET_KEY_RE.search(canon):
+                if _is_secret_key(canon):
                     raise ValueError(
                         f"trade row carries secret-named key "
                         f"{key!r}; refusing to export it")
@@ -174,25 +232,67 @@ def _plain_int(v) -> int:
     return plain
 
 
+_SYMBOL_KEYS = {"symbol", "instrument", "ticker", "pair"}
+_DATE_KEYS = {"closed_ts", "opened_ts", "ts", "exit_ts",
+              "close_time", "exit_time", "entry_time",
+              "open_time", "timestamp", "date", "time",
+              "closed_at", "opened_at", "entry_ts",
+              "close_ts", "open_ts"}
+
+
 def _check_row_truth(row: dict) -> None:
-    """A future-dated or foreign-symbol row is not gold history."""
-    for key in ("symbol", "instrument"):
-        sym = row.get(key)
-        if sym is not None and (
-                not isinstance(sym, str)
-                or _canon_key(sym).upper().replace(" ", "")
-                not in _GOLD_SYMBOLS):
-            raise ValueError(
-                f"trade row {key} {sym!r} is not gold; "
-                "refusing to export it as gold history")
+    """A future-dated or foreign-symbol row is not gold
+    history — under any key spelling, nested included
+    (data8c: close_time/pair/meta.symbol walked past the
+    top-level closed_ts/symbol check, an unparseable
+    2099-13-45 stamp and an epoch int were ignored)."""
     horizon = datetime.now(timezone.utc) + timedelta(days=1)
-    for key in ("closed_ts", "opened_ts", "ts", "exit_ts"):
-        raw = row.get(key)
-        if isinstance(raw, str) and raw.strip():
-            try:
-                ts = datetime.fromisoformat(
-                    raw.strip().replace("Z", "+00:00"))
-            except ValueError:
+    stack = [row]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, list):
+            stack.extend(node)
+            continue
+        if not isinstance(node, dict):
+            continue
+        for key, raw in node.items():
+            canon = _canon_key(key).replace(" ", "_")
+            if isinstance(raw, (dict, list)):
+                stack.append(raw)
+            if canon in _SYMBOL_KEYS and raw is not None and (
+                    not isinstance(raw, str)
+                    or _canon_key(raw).upper().replace(" ", "")
+                    not in _GOLD_SYMBOLS):
+                raise ValueError(
+                    f"trade row {key} {raw!r} is not gold; "
+                    "refusing to export it as gold history")
+            if canon not in _DATE_KEYS or raw is None:
+                continue
+            ts = None
+            if isinstance(raw, str) and raw.strip():
+                text = raw.strip()
+                try:
+                    ts = datetime.fromisoformat(
+                        text.replace("Z", "+00:00"))
+                except ValueError:
+                    if re.match(r"^[0-9]{4}[-/]", text):
+                        raise ValueError(
+                            f"trade row {key} {raw!r} is not "
+                            "a real instant") from None
+                    continue
+            elif isinstance(raw, (int, float)) \
+                    and not isinstance(raw, bool):
+                epoch = float(raw)
+                if epoch > 1e11:  # milliseconds
+                    epoch /= 1000.0
+                try:
+                    ts = datetime.fromtimestamp(
+                        epoch, tz=timezone.utc)
+                except (OverflowError, OSError, ValueError):
+                    raise ValueError(
+                        f"trade row {key} {raw!r} is not "
+                        "history") from None
+            if ts is None:
                 continue
             if ts.tzinfo is None:
                 ts = ts.replace(tzinfo=timezone.utc)
@@ -206,6 +306,8 @@ def _rows(trades) -> list[dict]:
         raise ValueError("trades must be a list of trade rows")  # noqa: TRY004
     items = list.copy(trades) if isinstance(trades, list) \
         else tuple.__getitem__(trades, slice(None))
+    if len(items) > 100_000:
+        raise ValueError("too many trade rows to export")
     rows = []
     seen_ids: set = set()
     for t in items:
@@ -247,6 +349,12 @@ def summarize(trades: list[dict], *, period: str = "",
     if not isinstance(period, str):
         raise ValueError("period must be a string")  # noqa: TRY004 - domain validation
     period = str.__str__(period)
+    if len(period) > 1000:
+        raise ValueError("period too long")
+    # The summary (and the report's raw JSON) carries the
+    # period verbatim: a token-shaped period leaked there
+    # while the rendered line was redacted (data8c).
+    period = _redact_secrets(period)
     if d1_bars is not None:
         if isinstance(d1_bars, bool) \
                 or not isinstance(d1_bars, int):
@@ -314,7 +422,9 @@ def format_summary(summary: dict) -> str:
     that are not counts) is corrupt, never rendered as fact."""
     if not isinstance(summary, dict):
         raise ValueError("summary must be a dict")  # noqa: TRY004 - domain validation
-    summary = dict.copy(summary)  # stored entries, never claimed
+    summary = {str.__str__(k): v
+               for k, v in list(dict.items(summary))
+               if isinstance(k, str)}  # stored, never claimed
     values = {k: _finite(summary.get(k), k) for k in
               ("win_rate_pct", "total_r", "avg_r",
                "max_drawdown_r", "total_pnl")}
@@ -343,6 +453,9 @@ def format_summary(summary: dict) -> str:
     period = summary.get("period") or ""
     if isinstance(period, str):
         period = str.__str__(period)
+        if len(period) > 1000:
+            raise ValueError("period too long")
+        period = _redact_secrets(period)
     if not isinstance(period, str):
         raise ValueError("summary period must be a string")  # noqa: TRY004 - domain validation
     d1_bars = summary.get("d1_bars")
@@ -460,6 +573,9 @@ def write_report(trades: list[dict], path: str | Path, *,
         raise ValueError(f"report path must be a path, got {path!r}")
     path = Path(str.__str__(path)) if isinstance(path, str) \
         else Path(path)
+    if _is_secret_key(path.name) and (
+            "=" in path.name or ":" in path.name):
+        raise ValueError("report filename carries a secret")
     _refuse_symlinked_ancestors(path)
     if path.is_symlink() or path.is_dir() or (
             path.exists() and (not path.is_file()
@@ -498,24 +614,48 @@ def write_report(trades: list[dict], path: str | Path, *,
                          indent=2, default=str, allow_nan=False),
               "```", ""]
     text = "\n".join(lines)
-    fd, tmp = tempfile.mkstemp(dir=path.parent,
-                               prefix=path.name + ".", suffix=".tmp")
+    # Pin the parent directory by fd (data8c TOCTOU): an
+    # ancestor swapped for a symlink after the checks above
+    # cannot redirect the temp write or the replace.
+    dir_fd = os.open(path.parent,
+                     os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                     | getattr(os, "O_NOFOLLOW", 0))
+    tmp = None
     try:
+        for _attempt in range(100):
+            tmp = f".{path.name}.{os.urandom(8).hex()}.tmp"
+            try:
+                fd = os.open(
+                    tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                    | getattr(os, "O_NOFOLLOW", 0), 0o600,
+                    dir_fd=dir_fd)
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise ValueError("cannot create report temp file")
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        _refuse_symlinked_ancestors(path)
-        if path.is_symlink() or (path.exists() and (
-                not path.is_file() or path.stat().st_nlink > 1)):
-            raise ValueError(f"report path {path} is a symlink")
-        os.replace(tmp, path)
-    except BaseException:
         try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+            st = os.stat(path.name, dir_fd=dir_fd,
+                         follow_symlinks=False)
+        except FileNotFoundError:
+            st = None
+        if st is not None and (
+                not _stat.S_ISREG(st.st_mode) or st.st_nlink > 1):
+            raise ValueError(f"report path {path} is a symlink")
+        os.replace(tmp, path.name, src_dir_fd=dir_fd,
+                   dst_dir_fd=dir_fd)
+        tmp = None
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp, dir_fd=dir_fd)
+            except OSError:
+                pass
+        os.close(dir_fd)
     return path, summary
 
 

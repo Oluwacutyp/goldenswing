@@ -49,7 +49,9 @@ import os
 import re
 import stat
 import threading
+import unicodedata
 from datetime import date, datetime, timedelta, timezone
+from fractions import Fraction
 from pathlib import Path
 from typing import Iterable
 
@@ -140,6 +142,35 @@ _KNOWN_TICK_KEYS = frozenset({
     "tick_volume", "real_volume", "volume", "volume_real",
     "flags",
 })
+
+_HOMOGLYPHS = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i",
+    "\u0458": "j", "\u0455": "s", "\u04bb": "h", "\u043c": "m",
+    "\u043d": "h", "\u0442": "t", "\u043a": "k", "\u0432": "b",
+    "\u03bf": "o", "\u03b1": "a", "\u03b5": "e", "\u03c1": "p",
+    "\u03c4": "t", "\u03bd": "v", "\u03ba": "k", "\u03c7": "x",
+})
+
+
+def _norm_name(name) -> str:
+    """Respelled-name key (data8b, fx_ingest parity):
+    fullwidth/homoglyph/zero-width/separator/case variants of
+    one tick field collide — ``bid\\u200b`` beside ``bid`` is a
+    second price claim, never an ignorable extra."""
+    plain = str.__str__(name) if isinstance(name, str) else str(name)
+    s = unicodedata.normalize("NFKC", plain)
+    s = "".join(c for c in s
+                if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    s = s.translate(_HOMOGLYPHS).casefold()
+    return re.sub(r"[\s_\-./]+", "", s)
+
+
+_KNOWN_TICK_NORM = frozenset(_norm_name(k) for k in _KNOWN_TICK_KEYS)
+#: Row bound (data8b) for normalize_tick_frame.
+_MAX_NORMALIZE_ROWS = 20_000_000
 
 #: Stored-row canonical shapes: the logger writes prices and
 #: spread at exactly 5dp, volumes as whole counts, stamps as
@@ -360,6 +391,17 @@ class TickLogger:
         # retain_days=0 is explicit (today only, pinned);
         # negative/junk crashed init or wiped by guess.
         self.retain_days = _clean_retain(retain_days)
+        # Warehouse inode pinned at init (data8b): a directory
+        # swapped under the logger (rename + recreate) wrote
+        # into the old tree / a foreign tree while reporting
+        # success.  A changed inode refuses, never writes.
+        self._dir_sig = None
+        if not self._disabled:
+            try:
+                info = self.directory.lstat()
+                self._dir_sig = (info.st_dev, info.st_ino)
+            except OSError:
+                self._disabled = True
         self._day: str | None = None
         self._fh = None
         self._writer = None
@@ -719,10 +761,22 @@ class TickLogger:
         if self._day == day and self._fh is not None \
                 and not self._fh.closed:
             try:
-                size = os.fstat(self._fh.fileno()).st_size
+                opened = os.fstat(self._fh.fileno())
+                size = opened.st_size
+                # Inode identity (data8b): a same-size swapped
+                # day file passed the size check and the next
+                # append inverted against its newer tail / wrote
+                # into the unlinked inode reporting success.
+                path_info = (self.directory
+                             / tick_csv_name(day)).lstat()
+                same_inode = (opened.st_dev, opened.st_ino) == \
+                    (path_info.st_dev, path_info.st_ino) \
+                    and not stat.S_ISLNK(path_info.st_mode)
             except (OSError, ValueError):
                 size = None
-            if size is not None and size == self._expected_size:
+                same_inode = False
+            if size is not None and size == self._expected_size \
+                    and same_inode:
                 return True
             # Another writer appended/truncated under our open
             # handle (feed6r-c): fall through, re-seed, and let
@@ -809,11 +863,23 @@ class TickLogger:
         with self._lock:
             return self._log_locked(tick)
 
+    def _dir_intact(self) -> bool:
+        if self._dir_sig is None:
+            return False
+        try:
+            info = self.directory.lstat()
+        except OSError:
+            return False
+        return not stat.S_ISLNK(info.st_mode) \
+            and stat.S_ISDIR(info.st_mode) \
+            and (info.st_dev, info.st_ino) == self._dir_sig \
+            and not _dir_under_symlink(self.directory)
+
     def _log_locked(self, tick: dict) -> bool:
         try:
             if self._disabled or not isinstance(tick, dict):
                 return False
-            if _dir_under_symlink(self.directory) \
+            if not self._dir_intact() \
                     or _clean_symbol(self.symbol) != self.symbol:
                 # Mutated warehouse dir/label (feed6b audit):
                 # a symlinked dir wrote through, an injected
@@ -833,8 +899,7 @@ class TickLogger:
                 if isinstance(key_name, str):
                     plain = _plain_str(key_name)
                     if plain not in _KNOWN_TICK_KEYS and \
-                            plain.strip().casefold() \
-                            in _KNOWN_TICK_KEYS:
+                            _norm_name(plain) in _KNOWN_TICK_NORM:
                         self.dropped_corrupt += 1
                         return False
             ts = tick.get("time")
@@ -886,13 +951,28 @@ class TickLogger:
                 try:
                     # Underlying value (feed6b): lying
                     # __float__ subclass read 4000 as 999999.
+                    # Fraction subclass lies the same (data8b):
+                    # stored numerator/denominator.  Any other
+                    # Real is absent, never float()-trusted.
                     if isinstance(v, float):
                         f = float.__float__(v)
                     elif isinstance(v, int):
                         f = float(int.__int__(v))
+                    elif isinstance(v, Fraction):
+                        f = (float(Fraction.numerator.__get__(v))
+                             / float(
+                                 Fraction.denominator.__get__(v)))
                     else:
-                        f = float(v)
-                except (OverflowError, ValueError):
+                        import numpy as _np
+
+                        if isinstance(v, (_np.integer,
+                                          _np.floating)) \
+                                and not isinstance(v, _np.bool_):
+                            f = float(_np.asarray(v).item())
+                        else:
+                            return None
+                except (OverflowError, ValueError,
+                        ZeroDivisionError):
                     return None  # 10**400 counted corrupt below
                 return f if math.isfinite(f) else None
             bid, ask = _num("bid"), _num("ask")
@@ -941,10 +1021,36 @@ class TickLogger:
                 # foreign print.
                 self.dropped_foreign += 1
                 return False
+            def _vol(name, alias):
+                # Fractional volume is absent volume (0):
+                # MT5 counts are whole (feed4a audit).  The
+                # terminal alias (volume/volume_real) is a
+                # claim about the same count (feed7c): used
+                # when the canonical key is absent, absent
+                # when the two claims diverge — never a
+                # silent pick between claimed and stored.
+                # Read BEFORE the day file opens (data8b): a
+                # tick.get callback mutating logger symbol/dir
+                # during the volume read stamped/wrote through
+                # state the entry checks never judged.
+                present = [n for n in (name, alias)
+                           if dict.__contains__(tick, n)]
+                if not present:
+                    return 0
+                vals = [_num(n) for n in present]
+                if len(set(vals)) > 1:
+                    return 0
+                v = vals[0]
+                if v is None or v < 0 or v > MAX_VOLUME \
+                        or v % 1 != 0:
+                    return 0
+                return int(v)
+            tvol = _vol("tick_volume", "volume")
+            rvol = _vol("real_volume", "volume_real")
             if _plain_str(self.symbol) != symbol \
                     or Path(_plain_str(
                         os.fspath(self.directory))) != directory \
-                    or _dir_under_symlink(directory):
+                    or not self._dir_intact():
                 # Callback mutation/swap during tick reads
                 # (feed7c): never stamp or write through it.
                 self.dropped_corrupt += 1
@@ -965,28 +1071,6 @@ class TickLogger:
             self._note_floor(self._tails[day].get("key"))
             assert self._writer is not None
             tail = self._tails[day]
-            def _vol(name, alias):
-                # Fractional volume is absent volume (0):
-                # MT5 counts are whole (feed4a audit).  The
-                # terminal alias (volume/volume_real) is a
-                # claim about the same count (feed7c): used
-                # when the canonical key is absent, absent
-                # when the two claims diverge — never a
-                # silent pick between claimed and stored.
-                present = [n for n in (name, alias)
-                           if dict.__contains__(tick, n)]
-                if not present:
-                    return 0
-                vals = [_num(n) for n in present]
-                if len(set(vals)) > 1:
-                    return 0
-                v = vals[0]
-                if v is None or v < 0 or v > MAX_VOLUME \
-                        or v % 1 != 0:
-                    return 0
-                return int(v)
-            tvol = _vol("tick_volume", "volume")
-            rvol = _vol("real_volume", "volume_real")
             # perf17c: key0 IS this tick's instant — it was
             # parsed from ts (datetime) or from the string ts
             # whose isoformat is ts_txt, so re-parsing ts_txt
@@ -1137,8 +1221,7 @@ class TickLogger:
     def _prune_locked(self, *, keep_since_day=None,
                       today=None) -> list[str]:
         try:
-            if self._disabled \
-                    or _dir_under_symlink(self.directory):
+            if self._disabled or not self._dir_intact():
                 return []
             retain = _clean_retain(self.retain_days)
             if today is None:
@@ -1253,13 +1336,21 @@ def _clean_numeric(series):
         if isinstance(v, bool) or not isinstance(v, numbers.Real):
             return np.nan
         try:
+            # Underlying only (data8b): Fraction subclass
+            # __float__ lies; other Reals are absent.
             if isinstance(v, float):
                 f = float.__float__(v)
             elif isinstance(v, int):
                 f = float(int.__int__(v))
+            elif isinstance(v, Fraction):
+                f = (float(Fraction.numerator.__get__(v))
+                     / float(Fraction.denominator.__get__(v)))
+            elif isinstance(v, (np.integer, np.floating)) \
+                    and not isinstance(v, np.bool_):
+                f = float(np.asarray(v).item())
             else:
-                f = float(v)
-        except (OverflowError, ValueError):
+                return np.nan
+        except (OverflowError, ValueError, ZeroDivisionError):
             return np.nan
         return f if math.isfinite(f) else np.nan
     return series.map(_one).astype("float64")
@@ -1345,7 +1436,22 @@ def normalize_tick_frame(df, symbol: str = ""):
 
     empty = pd.DataFrame(columns=list(TICK_CSV_COLUMNS))
     if not isinstance(df, pd.DataFrame) or len(df) == 0 \
-            or df.columns.has_duplicates \
+            or len(df) > _MAX_NORMALIZE_ROWS:
+        return empty
+    # Stored-frame snapshot (data8b): a subclass whose copy /
+    # __getitem__ flips prices exported forged ticks.
+    try:
+        mgr = vars(df)["_mgr"]
+        _snap = pd.DataFrame(mgr.copy(deep=True))
+        if type(df) is not pd.DataFrame:
+            df.copy(deep=True)  # dying container = absent
+        df = _snap
+        df.columns = [str.__str__(c) if isinstance(c, str) else c
+                      for c in list(vars(df.columns).get(
+                          "_data", df.columns))]
+    except Exception:  # noqa: BLE001 — dying container absent
+        return empty
+    if df.columns.has_duplicates \
             or not {"time", "bid", "ask"} <= set(df.columns):
         return empty
     if isinstance(symbol, str) and _plain_str(symbol).strip() \
@@ -1364,7 +1470,7 @@ def normalize_tick_frame(df, symbol: str = ""):
         if isinstance(col_name, str):
             plain = _plain_str(col_name)
             if plain not in _KNOWN_TICK_KEYS and \
-                    plain.strip().casefold() in _KNOWN_TICK_KEYS:
+                    _norm_name(plain) in _KNOWN_TICK_NORM:
                 _log.warning(
                     "normalize_tick_frame: respelled column %r "
                     "— empty export", col_name)

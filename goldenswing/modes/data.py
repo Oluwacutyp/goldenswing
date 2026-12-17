@@ -28,6 +28,7 @@ from ..backtest.data import (
     _read_cache_csv,
     clean_bars,
 )
+from ..intelligence.data import plain_numeric_dtype, plain_tz
 
 GOLD_SYMBOL = "GC=F"
 
@@ -36,9 +37,11 @@ def _no_future(df: pd.DataFrame) -> pd.DataFrame:
     """Drop bars stamped after now — a future-stamped bar in a
     backtest frame is lookahead however it got there (vendor clock
     skew, poisoned cache)."""
-    if not len(df) or not isinstance(df.index, pd.DatetimeIndex):
+    if not len(df):
         return df
-    if df.index.tz is None or df.index.hasnans:
+    if type(df.index) is not pd.DatetimeIndex:
+        return df.iloc[0:0]
+    if not plain_tz(df.index.tz) or df.index.hasnans:
         # A naive clock is absent, never localized by guess.
         return df.iloc[0:0]
     now = pd.Timestamp.now(tz="UTC")
@@ -71,7 +74,7 @@ def _has_tz_clock(index) -> bool:
     naive cache/fetch stamps as UTC bars — a fabricated clock.
     The raw index is judged here, before any cleaning."""
     if type(index) is pd.DatetimeIndex:
-        return index.tz is not None and not index.hasnans
+        return plain_tz(index.tz) and not index.hasnans
     if isinstance(index, pd.DatetimeIndex):
         return False  # subclass clock properties may lie
     try:
@@ -100,9 +103,11 @@ def _drop_forming(df: pd.DataFrame, interval: str) -> pd.DataFrame:
     lookahead until start + interval has passed — its close is
     not a close yet.  An interval whose length cannot be known
     has no honest forming-bar boundary: absent frame."""
-    m = _INTERVAL_RE.match(interval) if isinstance(interval, str) \
+    m = _INTERVAL_RE.match(interval) if type(interval) is str \
         else None
-    if m is None or not len(df):
+    if m is None or not len(df) \
+            or type(df.index) is not pd.DatetimeIndex \
+            or not plain_tz(df.index.tz):
         return df.iloc[0:0]
     unit = {"m": "minutes", "h": "hours", "d": "days"}[m.group(2)]
     step = timedelta(**{unit: int(m.group(1))})
@@ -181,12 +186,13 @@ def _numeric_ohlcv(df: pd.DataFrame) -> bool:
     cols = {str.__str__(c).lower(): c for c in df.columns
             if isinstance(c, str)}
     def _plain_numeric(col) -> bool:
-        dtype = df[cols[col]].dtype
-        # Masked/nullable extension dtypes (Float64 with pd.NA)
-        # report kind "f" while dressing absence as a price
-        # column clean_bars would coerce (modes7a).
-        return dtype.kind in "fiu" and not \
-            pd.api.types.is_extension_array_dtype(dtype)
+        # Plain numpy numeric only: masked/nullable extension
+        # dtypes (Float64 with pd.NA) report kind "f" while
+        # dressing absence as a price column (modes7a), and
+        # float16/longdouble/category/sparse/custom dress
+        # re-prices or claims values (data8a).
+        return plain_numeric_dtype(
+            df[cols[col]].dtype, nullable=False)
 
     return all(c in cols and _plain_numeric(c)
                for c in ("open", "high", "low", "close")) and all(
@@ -202,7 +208,8 @@ def _spacing_proves_interval(df: pd.DataFrame,
     m = _INTERVAL_RE.match(interval) if type(interval) is str \
         else None
     if m is None or len(df) < 2 \
-            or not isinstance(df.index, pd.DatetimeIndex):
+            or type(df.index) is not pd.DatetimeIndex \
+            or not plain_tz(df.index.tz):
         return False
     minutes = int(m.group(1)) * {"m": 1, "h": 60, "d": 1440}[
         m.group(2)]
