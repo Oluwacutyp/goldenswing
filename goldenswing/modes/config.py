@@ -70,9 +70,13 @@ class ModeConfig:
             # different window, and a homoglyph/uppercase name
             # ("sw\u0456ng", "SWING") is a second identity for
             # one mode in reports/JSON (modes6a).
-            _vocab = {"name": r"[a-z][a-z0-9_]*",
-                      "interval": r"[1-9][0-9]*(?:m|h|d)",
-                      "period": r"(?:[1-9][0-9]*(?:d|mo|y)|ytd|max)"}
+            # Bounded vocab: a 100k-char name flooded reports,
+            # interval="999999h" / period="999999y" fetched a
+            # nonsense window reading as configured (config6a).
+            _vocab = {"name": r"[a-z][a-z0-9_]{0,63}",
+                      "interval": r"[1-9][0-9]{0,3}(?:m|h|d)",
+                      "period": r"(?:[1-9][0-9]{0,3}(?:d|mo|y)"
+                                r"|ytd|max)"}
             if not isinstance(v, str) or not v.strip() \
                     or v != v.strip() \
                     or any(not ch.isprintable() for ch in v) \
@@ -123,10 +127,10 @@ class ModeConfig:
             except TypeError:
                 raise ValueError("ModeConfig.allowed_kinds entries "
                                  "must be kind names")
-        if kinds is not None and (not kinds or any(
-                not isinstance(k, str)
-                or not re.fullmatch(r"[a-z][a-z0-9_]*", k)
-                for k in kinds)):
+        if kinds is not None and (not kinds or len(kinds) > 256
+                or any(not isinstance(k, str)
+                       or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", k)
+                       for k in kinds)):
             raise ValueError("ModeConfig.allowed_kinds entries must "
                              f"be non-empty kind names, got {kinds!r}")
         object.__setattr__(self, "allowed_kinds", kinds)
@@ -140,7 +144,10 @@ class ModeConfig:
         # Upper bounds too: scores cap at 100 in the detector, so
         # threshold=1e308 is a no-trade mode reading as configured;
         # a 1e308 cost/displacement/buffer likewise (modes6a).
-        for name, lo, strict, hi in (("threshold", 0.0, True, 100.0),
+        # Threshold floor 1.0: a denormal/0.001 threshold
+        # passed the old >0 check and traded every emitted
+        # signal (scores are 0-100, emit floor 35).
+        for name, lo, strict, hi in (("threshold", 1.0, False, 100.0),
                                      ("min_displacement", 0.0, False,
                                       100.0),
                                      ("stop_buffer_atr", 0.0, False,
@@ -167,6 +174,26 @@ class ModeConfig:
                     plain <= lo if strict else plain < lo):
                 raise ValueError(f"ModeConfig.{name} degenerate: {v!r}")
             object.__setattr__(self, name, plain)
+
+    def __setstate__(self, state):
+        # Pickle/copy bypass the frozen gate + __post_init__:
+        # a forged NaN-threshold mode revived silently.
+        # Rebuild through the constructor; junk refuses
+        # (config6a).
+        if not isinstance(state, dict):
+            raise ValueError(  # noqa: TRY004 - refusal shape
+                "ModeConfig state must be a dict")
+        fields = ("name", "interval", "period", "threshold",
+                  "killzone_only", "allowed_kinds",
+                  "min_displacement", "exit_style", "horizon",
+                  "stop_buffer_atr", "cost_per_oz")
+        if set(state) != set(fields):
+            raise ValueError(
+                f"ModeConfig state fields degenerate: "
+                f"{sorted(map(str, state))[:12]}")
+        rebuilt = ModeConfig(**{k: state[k] for k in fields})
+        for key in fields:
+            object.__setattr__(self, key, getattr(rebuilt, key))
 
     def validated(self) -> ModeConfig:
         """Rebuild from stored fields: a forged field

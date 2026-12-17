@@ -127,7 +127,45 @@ class FeatureConfig:
     div_min_drsi: float = 2.0      # min |RSI_b - RSI_a| in RSI points
     div_max_age: int = 30          # bars a confirmed divergence stays live
 
+    def __setattr__(self, name, value):
+        # Post-construction mutation sanitizes like
+        # construction: ``cfg.bb_period = -5`` /
+        # ``cfg.bollinger = "false"`` used to stand raw and
+        # reach consumers (lookahead / truthy switch).  A
+        # typo'd field refuses instead of silently no-oping
+        # (config6a).
+        from dataclasses import fields as _fields
+        if name not in {f.name for f in _fields(self)}:
+            raise AttributeError(
+                f"FeatureConfig has no field {name!r}")
+        object.__setattr__(self, name, value)
+        if len(self.__dict__) >= len(_fields(self)):
+            self._sanitize()
+
+    def __setstate__(self, state):
+        # Pickle/copy bypass __post_init__: a forged state
+        # (negative displacement = lookahead) sanitizes on
+        # revival, unknown keys dropped (config6a).
+        from dataclasses import fields as _fields
+        known = {f.name: f.default for f in _fields(self)}
+        state = state if isinstance(state, dict) else {}
+        for name, default in known.items():
+            object.__setattr__(self, name,
+                               state.get(name, default))
+        self._sanitize()
+
+    def validated(self) -> FeatureConfig:
+        """Rebuild from stored fields (object.__setattr__
+        forgery sanitized at the seam that uses it)."""
+        from dataclasses import fields as _fields
+        return FeatureConfig(**{
+            f.name: self.__dict__.get(f.name, f.default)
+            for f in _fields(self)})
+
     def __post_init__(self):
+        self._sanitize()
+
+    def _sanitize(self):
         """Degenerate config is sanitized, never a crash and never a
         lookahead: a negative displacement / ROC / pre-bar count
         indexed FUTURE bars, a zero period crashed rolling windows,
@@ -149,10 +187,10 @@ class FeatureConfig:
                     else defaults[name]
             # Exact bool or a known string spelling only: 2, None
             # and junk objects read truthy/falsy by accident.
-            setattr(self, name,
+            object.__setattr__(self, name,
                     v if isinstance(v, bool) else defaults[name])
 
-        def _int(name, lo):
+        def _int(name, lo, hi=100_000):
             # Exact int only: True, "20", 20.9 and 1e308 (an int
             # with 309 digits) all coerced into counts upstream.
             v = getattr(self, name)
@@ -162,7 +200,9 @@ class FeatureConfig:
                 isinstance(v, bool) else None
             if v is None or abs(v) > 10 ** 7:
                 v = defaults[name]
-            setattr(self, name, max(lo, v))
+            # Upper cap too: a 10**7-bar period/window is a
+            # memory sink, a 10**7-bar age cap never expires.
+            object.__setattr__(self, name, min(hi, max(lo, v)))
 
         def _float(name, lo=None, hi=None):
             v = getattr(self, name)
@@ -182,7 +222,7 @@ class FeatureConfig:
                 v = max(lo, v)
             if hi is not None:
                 v = min(hi, v)
-            setattr(self, name, v)
+            object.__setattr__(self, name, v)
 
         for name in ("bb_period", "bb_pct_window", "tenkan_period",
                      "kijun_period", "senkou_b_period", "rs_pct_window",
@@ -206,10 +246,11 @@ class FeatureConfig:
                      "amd_fallback_sweep_age", "amd_fallback_fvg_age",
                      "fp_sweep_window", "fp_trap_bars", "tl_max_age",
                      "div_min_sep", "div_max_sep", "div_max_age"):
-            _int(name, -10**9)
+            _int(name, -10**9, hi=1_000_000)
         if 0 <= self.div_max_sep < self.div_min_sep:
-            self.div_max_sep = self.div_min_sep
-        for name in ("bb_mult", "fib_at_tol_atr", "rs_deadband",
+            object.__setattr__(self, "div_max_sep",
+                               self.div_min_sep)
+        for name in ("fib_at_tol_atr", "rs_deadband",
                      "pat_tol_atr", "pat_shoulder_tol_atr",
                      "pat_shoulder_frac", "pat_min_depth_atr",
                      "pat_min_valley_atr", "sd_base_body_atr",
@@ -220,15 +261,24 @@ class FeatureConfig:
                      "fp_inst_max_retrace_atr", "fp_chase_body_atr",
                      "fp_chase_momentum_atr", "fp_chase_rvol",
                      "tl_tol_atr", "tl_slope_min_atr", "tl_slope_max_atr",
-                     "tl_max_drift_atr", "aoc_tol_atr", "div_min_drsi"):
-            _float(name, lo=0.0)
+                     "tl_max_drift_atr", "aoc_tol_atr"):
+            # 1e308 ATR tolerances matched everything / drove
+            # bands to inf downstream; cap at a meaningless-
+            # but-finite ceiling (config6a).
+            _float(name, lo=0.0, hi=1000.0)
+        _float("bb_mult", lo=0.0, hi=100.0)
+        _float("div_min_drsi", lo=0.0, hi=100.0)
         _float("bb_squeeze_pct", lo=0.0, hi=100.0)
         for name in ("amd_fallback_confidence", "amd_direct_confidence",
                      "amd_base_confidence", "amd_expansion_confidence"):
             _float(name, lo=0.0, hi=1.0)
-        _float("aoc_recency_half_life")
-        if self.aoc_recency_half_life <= 0:
-            self.aoc_recency_half_life = float(
-                defaults["aoc_recency_half_life"])
-        self.tl_slope_max_atr = max(self.tl_slope_max_atr,
-                                    self.tl_slope_min_atr)
+        _float("aoc_recency_half_life", hi=10_000_000.0)
+        if self.aoc_recency_half_life < 0.5:
+            # Denormal half-life decayed every level to the
+            # floor instantly; <0.5 bars is not a half-life.
+            object.__setattr__(
+                self, "aoc_recency_half_life",
+                float(defaults["aoc_recency_half_life"]))
+        object.__setattr__(
+            self, "tl_slope_max_atr",
+            max(self.tl_slope_max_atr, self.tl_slope_min_atr))

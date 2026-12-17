@@ -823,6 +823,21 @@ def _valid_tg_id(value) -> str | None:
     return None
 
 
+#: The alert-mirror recipient (owner order 2026-12-12) is
+#: receive-only, NEVER authority (config6c): respelled into
+#: GS_TELEGRAM_CHAT_ID / GS_TELEGRAM_OWNER_ID ("+8858363750",
+#: "08858363750") it derived/explicitly became the owner and
+#: /status, /pause and button taps dispatched for the mirror.
+#: An owner slot naming the mirror is unconfigured, full stop.
+_MIRROR_ID = "8858363750"
+
+
+def _owner_id(value) -> str | None:
+    """Canonical owner-slot id, or None: the mirror is never it."""
+    valid = _valid_tg_id(value)
+    return None if valid == _MIRROR_ID else valid
+
+
 def _parse_recipient_ids(raw) -> list[str]:
     """Alert-recipient ids from config text, order preserved.
 
@@ -874,8 +889,8 @@ def effective_owner_gate(owner_chat_id: str | int | None = None,
     :func:`_valid_tg_id` — a junk explicit user id (``"None"``,
     ``True``) is unset, never a gate anyone can walk through.
     """
-    chat = _valid_tg_id(owner_chat_id)
-    user = _valid_tg_id(owner_user_id)
+    chat = _owner_id(owner_chat_id)
+    user = _owner_id(owner_user_id)
     if user is not None and int(user) > 0:
         return chat, user, "explicit"
     if chat is None:
@@ -1001,10 +1016,10 @@ def _is_owner(update: dict, owner_chat_id: str | int | None,
     msg = _msg_of(update)
     if _authority_junk(msg):
         return False
-    user = _valid_tg_id(owner_user_id)
+    user = _owner_id(owner_user_id)
     if user is not None and int(user) > 0:
         return _sub_id(msg, "from") == user
-    chat = _valid_tg_id(owner_chat_id)
+    chat = _owner_id(owner_chat_id)
     if chat is None or int(chat) <= 0:
         # Fail closed: unconfigured = nobody, and a GROUP chat id
         # with no owner user id names a room, not a person — the
@@ -1063,10 +1078,10 @@ def is_owner_callback(update: dict, owner_chat_id: str | int | None,
         # itself (is_bot=True on every real tap), never judged.
         return False
     from_id = _sub_id(query, "from")
-    user = _valid_tg_id(owner_user_id)
+    user = _owner_id(owner_user_id)
     if user is not None and int(user) > 0:
         return from_id == user
-    chat = _valid_tg_id(owner_chat_id)
+    chat = _owner_id(owner_chat_id)
     if chat is None or int(chat) <= 0:
         # Align with _is_owner: a GROUP chat id with no owner
         # user id names a room, not a person.  The old shape let
@@ -1142,10 +1157,12 @@ def reply_chat_for_command(name, chat_id, owner_chat_id,
             and asking is not None:
         return asking
     # Sensitive, junk-named, or junk-chat: the owner's DM when
-    # known, else the canonical asking chat (None when that is
-    # junk too) — never an unhashable-name raise, never the raw
-    # junk chat value handed to a sender (tg5b).
-    return user if user is not None else asking
+    # known, else NOWHERE (config6c) — the asking-chat fallback
+    # routed /status substance to the mirror / a group whenever
+    # the owner id was unknown or respelled as the mirror.
+    # Never an unhashable-name raise, never the raw junk chat
+    # value handed to a sender (tg5b).
+    return user
 
 
 class CommandRouter:

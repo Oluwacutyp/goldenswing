@@ -146,12 +146,24 @@ def load_or_create_secret(path: str | Path) -> bytes:
             f"{type(path).__name__}")
     path = _pinned_absolute(validate_state_path(
         raw, what="engine secret path"))
-    env = os.environ.get("GS_ENGINE_SECRET", "")
+    # Stored rows only (config6b): a lying environ dict
+    # subclass fenced with an attacker's secret over the
+    # stored one, and a non-str value crashed startup on
+    # .strip().  Junk env is absent — the file secret stands.
+    _environ = os.environ
+    if isinstance(_environ, dict):
+        env = dict.get(_environ, "GS_ENGINE_SECRET", "")
+    elif type(_environ).__name__ == "_Environ":
+        env = _environ.get("GS_ENGINE_SECRET", "")
+    else:
+        env = ""
+    if isinstance(env, str):
+        env = str.__str__(env)
     # A whitespace-only env secret is no secret: fencing with
     # b"   " is fencing with a public value.  Surrounding
     # whitespace is stripped so the env and file spellings of the
     # same secret fence identically.
-    if env and env.strip():
+    if isinstance(env, str) and env.strip():
         return env.strip().encode("utf-8")
     if path.is_symlink():
         # Writing/chmodding through a symlink truncates and

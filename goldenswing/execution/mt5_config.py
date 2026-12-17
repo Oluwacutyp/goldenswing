@@ -151,13 +151,95 @@ def _plain_seq(value):
 
 def canonical_token(value) -> str:
     """Respelling-insensitive form: NFKC (fullwidth folds),
-    invisible chars dropped, homoglyphs folded, lowercased."""
+    invisible chars and combining marks dropped, homoglyphs
+    folded, lowercased.  Lowercase FIRST: an uppercase
+    homoglyph (Cyrillic capital A) folded only after the
+    confusable map ran, so ``P\\u0410USED`` / a kill entry
+    ``SWEEP_REVERS\\u0410L`` never matched (config6a)."""
     text = _plain_str(value)
     if text is None:
         return ""
-    text = unicodedata.normalize("NFKC", text)
-    return text.translate(_INVISIBLE).translate(
-        _CONFUSABLES).strip().lower()
+    # NFKD, not NFKC: composition fused ``l`` + combining
+    # acute into a single letter (ĺ) no mark-drop could undo.
+    text = unicodedata.normalize("NFKD", text).lower()
+    text = text.translate(_INVISIBLE).translate(_CONFUSABLES)
+    text = "".join(ch for ch in text
+                   if unicodedata.category(ch) not in ("Mn", "Me"))
+    return text.strip()
+
+
+def _squash(text: str) -> str:
+    """Separator/affix-insensitive form: ``paused.``,
+    ``p.a.u.s.e.d``, ``max-layers``, ``_paused`` and
+    ``paused1`` all squash to the key they respell."""
+    squashed = re.sub(r"[._\- \t]+", "", canonical_token(text))
+    return squashed.strip("0123456789")
+
+
+def _edit_distance(a: str, b: str, cap: int) -> int:
+    """Levenshtein distance, early-out above ``cap``."""
+    if abs(len(a) - len(b)) > cap:
+        return cap + 1
+    row = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        prev, row[0] = row[0], i
+        for j, cb in enumerate(b, 1):
+            cur = min(row[j] + 1, row[j - 1] + 1,
+                      prev + (ca != cb))
+            prev, row[j] = row[j], cur
+        if min(row) > cap:
+            return cap + 1
+    return row[-1]
+
+
+def _near_miss(canon: str) -> bool:
+    """A typo'd safety key (``paussed``, ``max_layer``,
+    ``disable_playbooks``) is not a harmless unknown key:
+    dropping it started the engine unpaused / unkilled.
+    Edit distance 1 (2 for long keys) from a known/authority
+    key fails closed; honest unknowns (``fixed_lots``,
+    ``unknown_session``) stay inert (config6a)."""
+    squashed = _squash(canon)
+    for known in KNOWN_KEYS + AUTHORITY_KEYS:
+        target = _squash(known)
+        if squashed == target:
+            return True
+        cap = 2 if len(target) >= 8 else 1
+        if _edit_distance(squashed, target, cap) <= cap:
+            return True
+    return False
+
+
+def _safe_repr(value, limit: int = 80) -> str:
+    """Bounded repr that never raises: a 100k-char junk value
+    or a raising ``__repr__`` must not flood/crash the
+    journal, reply or startup path that reports it."""
+    try:
+        text = repr(value)
+    except Exception:  # noqa: BLE001 - junk seam
+        return f"<{type(value).__name__}>"
+    if len(text) > limit:
+        text = text[:limit] + f"…<{len(text)} chars>"
+    return text
+
+
+_KILL_BY_SQUASH: dict[str, tuple[str, ...]] = {}
+for _name in ALL_PLAYBOOK_NAMES:
+    _KILL_BY_SQUASH[_squash(_name)] = (
+        *_KILL_BY_SQUASH.get(_squash(_name), ()), _name)
+
+
+def _kill_names(entry) -> tuple[str, ...]:
+    """Playbooks a kill entry names, respelling-insensitively:
+    combining-mark / separator / affix / uppercase-homoglyph
+    spellings still kill — dropping one re-enabled the
+    playbook the file tried to switch off.  An ambiguous
+    squash (``qm_m1``/``qm_m5``) kills every candidate:
+    killing extra is the fail-closed side (config6a)."""
+    canon = canonical_token(entry)
+    if canon in ALL_PLAYBOOK_NAMES:
+        return (canon,)
+    return _KILL_BY_SQUASH.get(_squash(canon), ())
 
 
 def _bad_keys(values: dict) -> list[str]:
@@ -167,9 +249,10 @@ def _bad_keys(values: dict) -> list[str]:
         canon = canonical_token(key)
         if canon in AUTHORITY_KEYS or (
                 canon in KNOWN_KEYS and key != canon) or (
+                canon not in KNOWN_KEYS and _near_miss(canon)) or (
                 _plain_str(key) is None or not re.fullmatch(
                     r"[A-Za-z0-9_.-]+", _plain_str(key))):
-            bad.append(_plain_str(key) or repr(key))
+            bad.append(_plain_str(key) or _safe_repr(key))
     return sorted(bad)
 
 
@@ -189,7 +272,9 @@ def _clean_monthly_target(value) -> float | None:
     val = _plain_float(value)
     if val is None:
         return None
-    if not math.isfinite(val) or not 0 < val <= 1e12:
+    # Denormal/tiny targets render as 0.00 with infinite
+    # progress; a cent is the smallest honest target.
+    if not math.isfinite(val) or not 0.01 <= val <= 1e12:
         return None
     return val
 
@@ -247,13 +332,15 @@ def config_problems(values) -> list[str]:
     if values is None:
         return ["persisted config is not a JSON object"]
     problems = [
-        f"config key {key!r} is a respelled/authority key — "
+        f"config key {_safe_repr(key)} is a respelled/"
+        "authority key — "
         "engine starts PAUSED (fail closed)"
         for key in _bad_keys(values)]
     if "paused" in values and not isinstance(values["paused"], bool) \
             and _clean_bool(values["paused"], None) is None:
         problems.append(
-            f"paused={values['paused']!r} unparseable — engine "
+            f"paused={_safe_repr(values['paused'])} "
+            "unparseable — engine "
             "starts PAUSED (fail closed)")
     if "disabled_playbooks" in values and not isinstance(
             values["disabled_playbooks"], list):
@@ -268,8 +355,8 @@ def config_problems(values) -> list[str]:
             values["manipulation_filter"], None) is None:
         problems.append(
             f"manipulation_filter="
-            f"{values['manipulation_filter']!r} unparseable — "
-            "filter stays ON (fail closed)")
+            f"{_safe_repr(values['manipulation_filter'])} "
+            "unparseable — filter stays ON (fail closed)")
     for key, lo, hi in (("max_layers", MAX_LAYERS_MIN,
                          MAX_LAYERS_MAX),
                         ("pending_expiry_bars", PENDING_EXPIRY_MIN,
@@ -277,8 +364,9 @@ def config_problems(values) -> list[str]:
         if key in values and _clean_int(
                 values[key], lo, hi) is None:
             problems.append(
-                f"{key}={values[key]!r} unparseable/out of "
-                f"range — default {defaults()[key]} stands")
+                f"{key}={_safe_repr(values[key])} unparseable/"
+                f"out of range — default {defaults()[key]} "
+                "stands")
     return problems
 
 
@@ -309,8 +397,8 @@ def _clean(values: dict) -> dict:
     # still kills: dropping it re-enabled the playbook the
     # file tried to switch off (config5a).
     out["disabled_playbooks"] = sorted(
-        {canonical_token(n) for n in _disabled_entries(values)
-         if canonical_token(n) in ALL_PLAYBOOK_NAMES})
+        {name for n in _disabled_entries(values)
+         for name in _kill_names(n)})
     if _bad_keys(values):
         out["paused"] = True
     return out
@@ -356,12 +444,11 @@ def unknown_disabled_names(values) -> list[str]:
     for n in entries:
         # Whitespace/case hand-edits are honoured by _clean, so
         # they are not "unknown" here either.
-        if canonical_token(n) in ALL_PLAYBOOK_NAMES:
+        if _kill_names(n):
             continue
-        try:
-            unknown.append(_plain_str(n) or str(n))
-        except Exception:  # noqa: BLE001 - unreadable entry
-            unknown.append(f"<{type(n).__name__}>")
+        text = _plain_str(n)
+        unknown.append(text[:80] if text is not None
+                       else _safe_repr(n))
     return sorted(set(unknown))
 
 
@@ -407,24 +494,31 @@ def parse_set(key: str, raw_value: str) -> tuple[dict | None, str | None]:
     if plain_value is None:
         return None, "value must be text (on/off, a number)."
     raw_value = plain_value.strip()
-    if key in ("pause", "paused"):
+    if _squash(key) in ("pause", "paused"):
         return None, ("pause is not a /set key — use the Pause / Resume "
                       "buttons (confirm required).")
-    if key in ("allow_live", "live", "allow-live", "trading",
-               "live_trading"):
+    if _squash(key) in {_squash(k) for k in AUTHORITY_KEYS}:
         return None, ("live-trading permission can never be changed "
                       "from Telegram.")
     if key.startswith("playbook."):
         name = key.split(".", 1)[1]
         if name not in ALL_PLAYBOOK_NAMES:
-            return None, (f"unknown playbook {name!r} — /config lists "
-                          f"the playbooks that exist.")
+            # A respelled name the operator plainly meant
+            # resolves (kill switch must land); an ambiguous
+            # squash refuses rather than toggling a guess.
+            resolved = _kill_names(name)
+            if len(resolved) != 1:
+                return None, (f"unknown playbook "
+                              f"{_safe_repr(name)} — /config lists "
+                              f"the playbooks that exist.")
+            name = resolved[0]
         enabled = _parse_bool(raw_value)
         if enabled is None:
             return None, (f"playbook.{name} takes on/off.")
         return {"field": "playbook", "name": name, "value": enabled}, None
     if key not in SAFE_SCALAR_KEYS:
-        return None, (f"{key!r} is not a safe /set key.  Safe keys: "
+        return None, (f"{_safe_repr(key)} is not a safe /set key.  "
+                      f"Safe keys: "
                       f"max_layers, manipulation_filter, "
                       f"monthly_target, "
                       f"playbook.<name>.")
@@ -464,11 +558,11 @@ def parse_set(key: str, raw_value: str) -> tuple[dict | None, str | None]:
             return None, ("monthly_target takes a positive amount "
                           "(e.g. 500) or off.")
         val = float(raw_value)
-        if not math.isfinite(val) or not 0 < val <= 1e12:
+        if not math.isfinite(val) or not 0.01 <= val <= 1e12:
             return None, ("monthly_target takes a positive amount "
                           "(e.g. 500) or off.")
         return {"field": "monthly_target", "value": val}, None
-    return None, f"{key!r} is not a safe /set key."  # unreachable
+    return None, f"{_safe_repr(key)} is not a safe /set key."
 
 
 def describe_change(change: dict) -> str:
@@ -479,7 +573,8 @@ def describe_change(change: dict) -> str:
     if change is None:
         return "change = <not a dict>"
     if _plain_str(change.get("field")) == "playbook":
-        return (f"playbook.{_plain_str(change.get('name'))} = "
+        _n = _plain_str(change.get("name"))
+        return (f"playbook.{_n[:80] if _n else _n} = "
                 f"{'on' if _clean_bool(change.get('value'), False) else 'off'}")
     if _plain_str(change.get("field")) == "monthly_target":
         if change.get("value") is None:
@@ -488,17 +583,37 @@ def describe_change(change: dict) -> str:
         if val is None:
             return "monthly_target = ? (unparseable)"
         return f"monthly_target = {val:,.2f}"
-    return (f"{_plain_str(change.get('field'))} = "
-            f"{change.get('value')!r}")
+    field = _plain_str(change.get("field"))
+    return (f"{field[:80] if field else field} = "
+            f"{_safe_repr(change.get('value'))}")
 
 
 class LiveConfigStore:
     """Atomic JSON store for the MT5 live config."""
 
     def __init__(self, path: str | Path):
-        raw = os.fspath(path) if isinstance(
-            path, (str, os.PathLike)) else path
-        self.path = Path(_plain_str(raw) or raw)
+        # Junk path refused named at the seam: an int/None/
+        # empty/NUL/oversized path used to crash Path() with a
+        # bare TypeError (or read "." as the config).
+        try:
+            raw = os.fspath(path) if isinstance(
+                path, (str, os.PathLike)) else None
+        except Exception as exc:  # noqa: BLE001 - junk seam
+            raise ValueError(
+                f"config path unreadable: {type(exc).__name__}"
+            ) from None
+        text = _plain_str(raw)
+        if text is not None:
+            if not text.strip() or "\x00" in text \
+                    or len(text) > 4096:
+                raise ValueError("config path degenerate")
+            raw = text
+        elif not isinstance(raw, bytes) or not raw \
+                or b"\x00" in raw or len(raw) > 4096:
+            raise ValueError(
+                f"config path must be str/Path, got "
+                f"{type(path).__name__}")
+        self.path = Path(raw)
         #: Why the last load could not honour the file (None =
         #: clean or absent).  The runner journals it — a corrupt
         #: config must never silently unpause / re-enable.
@@ -601,8 +716,9 @@ class LiveConfigStore:
             # ValueError that used to escape load() and kill
             # startup); RecursionError covers deep nesting.
             self.load_error = (
-                f"persisted config unreadable ({exc}) — engine "
-                "starts PAUSED with defaults (fail closed)")
+                "persisted config unreadable "
+                f"({str(exc)[:200]}) — engine starts PAUSED "
+                "with defaults (fail closed)")
             out = defaults()
             out["paused"] = True
             return out
@@ -619,12 +735,23 @@ class LiveConfigStore:
     def apply_to(self, cfg) -> None:
         """Apply persisted values onto an ``MT5RunnerConfig``."""
         values = self.load()
-        cfg.layer_max_layers = values["max_layers"]
-        cfg.manipulation_filter = values["manipulation_filter"]
-        cfg.pending_expiry_bars = values["pending_expiry_bars"]
-        cfg.monthly_target = values["monthly_target"]
-        cfg.disabled_playbooks = tuple(values["disabled_playbooks"])
-        cfg.paused = values["paused"]
+        # Paused FIRST and forced on any failure: applying it
+        # last left the engine unpaused (with loosened layers
+        # already set) when a mid-apply assignment raised.
+        try:
+            cfg.paused = values["paused"]
+            cfg.layer_max_layers = values["max_layers"]
+            cfg.manipulation_filter = values["manipulation_filter"]
+            cfg.pending_expiry_bars = values["pending_expiry_bars"]
+            cfg.monthly_target = values["monthly_target"]
+            cfg.disabled_playbooks = tuple(
+                values["disabled_playbooks"])
+        except Exception:
+            try:
+                cfg.paused = True
+            except Exception:  # noqa: BLE001,S110 - best effort
+                pass
+            raise
 
     def snapshot_from(self, cfg) -> dict:
         """Current live values from an ``MT5RunnerConfig``.
@@ -636,25 +763,40 @@ class LiveConfigStore:
         # field ("false" string, NaN target, inf risk) must
         # render cleaned, never as a truthy string / NaN line.
         # _clean is the one cleaner — snapshot goes through it.
-        _layers = getattr(cfg, "layer_max_layers", None)
+        # Each field read ONCE: a flipping ``paused`` property
+        # showed True to hasattr and False to the snapshot.
+        def _once(name, default):
+            try:
+                return getattr(cfg, name)
+            except AttributeError:
+                return default
+            except Exception:  # noqa: BLE001 - junk seam
+                return default
+
+        _layers = _once("layer_max_layers", None)
         if _layers is None:
-            _layers = getattr(cfg, "max_layers", 3)
+            _layers = _once("max_layers", 3)
+        _absent = object()
+        _paused = _once("paused", _absent)
+        _disabled = _once("disabled_playbooks", ())
         cleaned = _clean({
             "max_layers": _layers,
-            "manipulation_filter": getattr(
-                cfg, "manipulation_filter", True),
-            "pending_expiry_bars": getattr(
-                cfg, "pending_expiry_bars", 4),
-            "monthly_target": getattr(cfg, "monthly_target", None),
-            "disabled_playbooks": getattr(
-                cfg, "disabled_playbooks", ()) or (),
+            "manipulation_filter": _once(
+                "manipulation_filter", True),
+            "pending_expiry_bars": _once(
+                "pending_expiry_bars", 4),
+            "monthly_target": _once("monthly_target", None),
+            "disabled_playbooks": _disabled
+            if _disabled is not None else (),
             # Absent paused = False; present-but-junk fails
             # closed inside _clean (paused True).
-            **({"paused": cfg.paused}
-               if hasattr(cfg, "paused") else {}),
+            **({"paused": _paused} if _paused is not _absent
+               else {}),
         })
-        _risk = _plain_float(getattr(cfg, "risk_pct", None))
-        if _risk is None or not math.isfinite(_risk):
+        _risk = _plain_float(_once("risk_pct", None))
+        if _risk is None or not math.isfinite(_risk) \
+                or not 0 < _risk <= 1.0:
+            # Negative/huge risk rendered as the sizing truth.
             _risk = None
         disabled = set(cleaned["disabled_playbooks"])
         return {

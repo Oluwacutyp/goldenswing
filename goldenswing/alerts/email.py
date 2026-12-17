@@ -13,6 +13,7 @@ Live only when host AND recipient are set; otherwise outbox mode.
 """
 from __future__ import annotations
 
+import base64
 import os
 import re
 import smtplib
@@ -72,6 +73,20 @@ def _valid_host(value) -> str | None:
     labels = host.rstrip(".").split(".")
     if any(not _LABEL_RE.match(label) for label in labels):
         return None
+    # config6c: inet_aton respellings name a different host
+    # than written — 0x7f000001 / 2130706433 / 127.1 are
+    # loopback, 0177.0.0.1 is octal, 010.0.0.1 is 8.0.0.1 —
+    # and the SMTP password rode to the resolved address.
+    # All-numeric hosts must be a canonical dotted quad.
+    if all(label.isdigit() for label in labels):
+        if len(labels) != 4 or any(
+                int(label) > 255
+                or (len(label) > 1 and label.startswith("0"))
+                for label in labels):
+            return None
+    elif len(labels) == 1 and re.fullmatch(
+            r"0[xX][0-9a-fA-F]+", labels[0]):
+        return None
     return host
 
 
@@ -89,9 +104,22 @@ def _valid_address(value) -> str | None:
     if not _LOCAL_RE.match(local) or local.startswith(".") \
             or local.endswith(".") or ".." in local:
         return None
+    # config6c: %-hack / bang-path locals are routing
+    # instructions to some MTAs (owner%40evil@relay delivers
+    # to owner@evil) — one mailbox, never a route.
+    if "%" in local or "!" in local:
+        return None
     if _valid_host(domain) is None or domain.startswith("["):
         return None
     return addr
+
+
+def _clean_password(value) -> str | None:
+    password = exact_str(value)
+    if not password or not password.strip() or any(
+            ord(c) < 32 or ord(c) == 127 for c in password):
+        return None
+    return password
 
 
 class EmailSender:
@@ -100,9 +128,10 @@ class EmailSender:
                  recipient: str | None = None,
                  outbox_dir: str | Path | None = None,
                  timeout: float = 30.0):
-        def _text(val, env_name):
-            raw = val if val is not None else os.environ.get(
-                env_name)
+        def _text(raw):
+            # config6c: the value is read ONCE by the caller —
+            # re-reading the environ here let a flipping
+            # environ validate one login user and send another.
             # A blank host/recipient is unconfigured (outbox),
             # never a live sender addressed at spaces.  Header
             # junk (CRLF/controls/surrogates) is unconfigured too —
@@ -126,19 +155,23 @@ class EmailSender:
         # port 1 and 587.9 is not a port.
         _raw_port = port if port is not None else os.environ.get(
             "GS_SMTP_PORT", "587")
-        try:
-            _port = int(exact_str(_raw_port).strip(), 10) \
-                if exact_str(_raw_port) is not None else (
-                    exact_int(_raw_port) or 0)
-        except ValueError:
-            _port = 587
+        # config6c: canonical ASCII digits only — int() also
+        # reads "+465", "4_65" and Arabic-Indic digits, so a
+        # junk spelling silently chose the implicit-SSL port.
+        _port_text = exact_str(_raw_port)
+        if _port_text is not None:
+            _port = int(_port_text.strip(), 10) \
+                if re.fullmatch(r"[0-9]{1,5}",
+                                _port_text.strip()) else 587
+        else:
+            _port = exact_int(_raw_port) or 0
         self.port = _port if 1 <= _port <= 65535 else 587
         _raw_user = user if user is not None else os.environ.get(
             "GS_SMTP_USER")
         # A login name may be a bare username or an address;
         # either way it is one printable token, never a list.
         self.user = _valid_address(_raw_user) or (
-            _text(user, "GS_SMTP_USER")
+            _text(_raw_user)
             if exact_str(_raw_user) is not None
             and "," not in exact_str(_raw_user)
             and ";" not in exact_str(_raw_user)
@@ -147,7 +180,7 @@ class EmailSender:
             else None)
         _raw_password = password if password is not None else \
             os.environ.get("GS_SMTP_PASSWORD")
-        self.password = exact_str(_raw_password) or None
+        self.password = _clean_password(_raw_password)
         self.recipient = _valid_address(
             recipient if recipient is not None
             else os.environ.get("GS_ALERT_EMAIL_TO"))
@@ -202,6 +235,24 @@ class EmailSender:
         password = exact_str(_safe(self, "password"))
         if password:
             out = out.replace(password, "<redacted>")
+            # config6c: an SMTP auth exception echoing the
+            # AUTH PLAIN/LOGIN blob leaked the password
+            # base64'd past the literal redaction.
+            if len(password) <= 1024:
+                user = self._user() or ""
+                for blob in (
+                        password.encode("utf-8", "replace"),
+                        f"{user}:{password}".encode(
+                            "utf-8", "replace"),
+                        b"\x00" + user.encode(
+                            "utf-8", "replace") + b"\x00"
+                        + password.encode("utf-8", "replace")):
+                    out = out.replace(
+                        base64.b64encode(blob).decode("ascii"),
+                        "<redacted>")
+                out = out.replace(
+                    password.encode(
+                        "utf-8", "replace").hex(), "<redacted>")
         out = re.sub(r"/bot[^/\s\"']+", "/bot<redacted>", out)
         out = re.sub(r"\bbot\d+:[A-Za-z0-9_\-]+", "bot<redacted>", out)
         return out[:_DETAIL_CAP]
@@ -215,7 +266,8 @@ class EmailSender:
             "host": self._host(),
             "recipient": self._recipient(),
             "user": self._user(),
-            "password": exact_str(_safe(self, "password")) or None,
+            "password": _clean_password(
+                _safe(self, "password")),
             "port": self._port(),
             "timeout": self._timeout(),
         }

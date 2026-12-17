@@ -968,9 +968,15 @@ class TelegramSender:
         # _parse_recipient_ids): a repeated id in the env list
         # once mirrored every signal to that recipient once per
         # spelling (duplicate sends).
+        # config6c: a chat_id naming the mirror is not an owner
+        # (see _owner_chat) — the mirror stays a receive-only
+        # extra recipient instead of being deduped into the
+        # owner leg with its Execute keyboard.
+        _owner0 = None if self.chat_id == "8858363750" \
+            else self.chat_id
         self.extra_chat_ids = [
             v for v in _parse_recipient_ids(_extra)
-            if v != self.chat_id][:_MAX_RECIPIENTS]
+            if v != _owner0][:_MAX_RECIPIENTS]
         # Recursion guard is THREAD-local (races lane): sends run
         # on the engine, poller and command-worker threads; a
         # shared bool made a concurrent mirrored send read the
@@ -1018,8 +1024,8 @@ class TelegramSender:
             yield
             return
         token = _valid_token(_safe_attr(self, "bot_token"))
-        from .commands import _valid_tg_id
-        owner = _valid_tg_id(_safe_attr(self, "chat_id"))
+        from .commands import _owner_id
+        owner = _owner_id(_safe_attr(self, "chat_id"))
         if token and owner:
             mode = "live"
         elif owner and _skill_available():
@@ -1053,8 +1059,10 @@ class TelegramSender:
         frozen = self._frozen()
         if frozen is not None:
             return frozen["owner"]
-        from .commands import _valid_tg_id
-        return _valid_tg_id(_safe_attr(self, "chat_id"))
+        from .commands import _owner_id
+        # config6c: the mirror id respelled into the owner slot
+        # is unconfigured (outbox), never the owner leg.
+        return _owner_id(_safe_attr(self, "chat_id"))
 
     def _token(self):
         frozen = self._frozen()
@@ -1490,6 +1498,20 @@ class TelegramSender:
         from .commands import _valid_tg_id
         return _valid_tg_id(chat_id)
 
+    def _markup_for_target(self, chat_id, reply_markup):
+        """Markup snapshot, stripped for receive-only targets.
+
+        config6c: an explicit send addressed at an alert
+        recipient (the mirror) carried the owner's Execute
+        keyboard — fan-out stripped it, the explicit-target
+        primary leg did not.  Keyboards are owner-only."""
+        target = self._target_chat(chat_id)
+        if target is not None and target != self._owner_chat() \
+                and (target == "8858363750"
+                     or target in self._recipients()):
+            return None, None
+        return _markup_snapshot(reply_markup)
+
     def _junk_target(self, chat_id) -> SendResult | None:
         """Refusal result for a junk explicit target, else None."""
         if chat_id is not None and self._target_chat(chat_id) is None:
@@ -1807,8 +1829,8 @@ class TelegramSender:
         # (tg6c): lying len/strip and mid-send mutation must
         # not change what later parts carry or where they go.
         text = _exact_text(text)
-        _markup_dict, _markup_serialized = _markup_snapshot(
-            reply_markup)
+        _markup_dict, _markup_serialized = \
+            self._markup_for_target(chat_id, reply_markup)
         _target = self._target_chat(chat_id)
         from .markup import _clean_text, render_messages
         if text is None or not _clean_text(text).strip():
@@ -1894,8 +1916,8 @@ class TelegramSender:
         elif isinstance(path, _Path):
             path = _Path.__str__(path)
         caption = _exact_text(caption)
-        _markup_dict, _markup_serialized = _markup_snapshot(
-            reply_markup)
+        _markup_dict, _markup_serialized = \
+            self._markup_for_target(chat_id, reply_markup)
         _target = self._target_chat(chat_id)
         if not isinstance(path, str) or not path \
                 or "\x00" in path or len(path) > 4096:
@@ -2007,8 +2029,8 @@ class TelegramSender:
             return _junk
         caption = _exact_text(caption)
         filename = _exact_text(filename) or "chart.png"
-        _markup_dict, _markup_serialized = _markup_snapshot(
-            reply_markup)
+        _markup_dict, _markup_serialized = \
+            self._markup_for_target(chat_id, reply_markup)
         reply_markup = _markup_dict
         _target = self._target_chat(chat_id)
         if caption is not None and len(caption) > _MAX_TEXT_CHARS:

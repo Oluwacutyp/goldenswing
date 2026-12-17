@@ -993,8 +993,60 @@ def _norm_env_word(raw: str) -> str:
 
 
 def _env_raw(name: str):
-    raw = os.environ.get(name)
+    """One env value, stored rows only (config6b): a lying
+    environ dict subclass whose get() invented
+    GS_MT5_ALLOW_LIVE=1 / GS_NEWS_PAUSE=0 over the stored
+    rows armed live authority and dropped the pause gate.
+    The real os._Environ reads as itself; a dict (subclass)
+    reads via dict.get; anything else swapped in as environ
+    is absent — defaults stand, fail closed.  A str
+    subclass yields its stored text, never a lying strip."""
+    env = os.environ
+    if isinstance(env, dict):
+        raw = dict.get(env, name)
+    elif type(env) is type(os.environ) or \
+            type(env).__name__ == "_Environ":
+        raw = env.get(name)
+    else:
+        return None
     return str.__str__(raw) if isinstance(raw, str) else raw
+
+
+def _autostart_opted_out() -> bool:
+    """GS_AUTOSTART_SELF_INSTALL opt-out (config6b): only the
+    exact "0" read as opted out, so "false"/" 0 "/"off" —
+    the operator's plain no — read as not-opted-out and
+    preflight PASSed autostart survival the owner had
+    switched off.  Any false word opts out; junk/unset does
+    not (self-install stays the default)."""
+    raw = _env_raw("GS_AUTOSTART_SELF_INSTALL")
+    return isinstance(raw, str) \
+        and _norm_env_word(raw) in _ENV_FALSE
+
+
+def _preflight_config_snapshot(cfg) -> dict:
+    """The config facts preflight judges (config6b): authority
+    and gate state only — never a secret (no dashboard token,
+    login or password rides the snapshot into the journal /
+    Telegram render)."""
+    return {
+        "allow_live": cfg.allow_live,
+        "paused": cfg.paused,
+        "news_pause_enabled": cfg.news_pause_enabled,
+        "entry_gates_enabled": cfg.entry_gates_enabled,
+        "startup_gate_enabled": cfg.startup_gate_enabled,
+        "hierarchy_required": cfg.hierarchy_required,
+        "hot_scalp_live_enabled": cfg.hot_scalp_live_enabled,
+        "risk_pct": cfg.risk_pct,
+        "max_daily_trades": cfg.max_daily_trades,
+        "max_hourly_trades": cfg.max_hourly_trades,
+        "max_positions": cfg.max_positions,
+        "friday_close_hour": cfg.friday_close_hour,
+        "friday_close_action": cfg.friday_close_action,
+        "margin_shield_pct": cfg.margin_shield_pct,
+        "margin_buffer_pct": cfg.margin_buffer_pct,
+        "poll_interval_seconds": cfg.poll_interval_seconds,
+    }
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -1690,7 +1742,7 @@ class MT5RunnerConfig:
     # terminal (live.divergence_api). Empty = fail closed: the
     # endpoint serves but every resolve is refused 401 until the
     # owner sets GS_DASHBOARD_TOKEN. Never a default secret.
-    dashboard_token: str = ""
+    dashboard_token: str = field(default="", repr=False)  # config6b: secret never rides repr into a log
     # Owner rule: at most 3 open positions.  The LIVE cap is
     # RiskGuardsConfig.max_positions (goldenswing/execution/risk.py)
     # — this field is not read by the runner (kept at 3 so the two
@@ -1933,8 +1985,7 @@ class MT5RunnerConfig:
             poll_commands=_env_bool("GS_MT5_POLL_COMMANDS", True),
             terminal_host=_env_str("GS_TERMINAL_HOST", "127.0.0.1"),
             terminal_port=_env_int("GS_TERMINAL_PORT", 8899, 1, 65535),
-            dashboard_token=os.environ.get(
-                "GS_DASHBOARD_TOKEN", "").strip(),
+            dashboard_token=_env_str("GS_DASHBOARD_TOKEN", ""),
             poll_interval_seconds=_env_float(
                 "GS_MT5_POLL_INTERVAL", 30.0, 0.0, 3600.0,
                 lo_exclusive=True),
@@ -2499,8 +2550,17 @@ class MT5RunnerConfig:
                 ("GS_H1_TRIGGER_HANDOFF",
                  "h1_trigger_handoff_enabled")):
             raw = _env_raw(env_name)
-            if raw is not None:
-                setattr(self, attr, isinstance(raw, str)
+            # Blank is unset (config6b, like every other env
+            # parser): GS_HOT_SCALP_LIVE= in .env silently
+            # disabled a default-on sleeve.  A set env can
+            # only ever DISABLE (config6b): GS_HOT_SCALP_LIVE=1
+            # resurrected a sleeve the constructor /
+            # dataclasses.replace explicitly turned off, on
+            # every construction — env-on never overrides an
+            # explicit off, env-off/junk always wins.
+            if isinstance(raw, str) and raw.strip():
+                setattr(self, attr,
+                        getattr(self, attr) is True
                         and _norm_env_word(raw) in _ENV_TRUE)
         if self.hot_scalp_db_path is None:
             self.hot_scalp_db_path = self.journal_path.parent / "hot_scalp_setups.db"
@@ -2901,9 +2961,20 @@ class PendingOrderState:
 
 def _telegram_missing_vars(environ=None) -> list[str]:
     """Which Telegram vars are absent from the process environment."""
-    env = os.environ if environ is None else environ
+    # Stored rows only + blank is missing (config6b): a lying
+    # environ get() and a whitespace token both read
+    # "configured" while no sender could ever deliver.
+    if environ is None:
+        vals = {v: _env_raw(v) for v in
+                ("GS_TELEGRAM_BOT_TOKEN", "GS_TELEGRAM_CHAT_ID")}
+    elif isinstance(environ, dict):
+        vals = {v: dict.get(environ, v) for v in
+                ("GS_TELEGRAM_BOT_TOKEN", "GS_TELEGRAM_CHAT_ID")}
+    else:
+        vals = {}
     return [v for v in ("GS_TELEGRAM_BOT_TOKEN", "GS_TELEGRAM_CHAT_ID")
-            if not env.get(v)]
+            if not isinstance(vals.get(v), str)
+            or not str.__str__(vals[v]).strip()]
 
 
 def _owner_user_display() -> str:
@@ -2914,8 +2985,8 @@ def _owner_user_display() -> str:
     honestly instead of pretending no owner is configured.
     """
     _chat, _user, _source = effective_owner_gate(
-        os.environ.get("GS_TELEGRAM_CHAT_ID"),
-        os.environ.get("GS_TELEGRAM_OWNER_ID"))
+        _env_raw("GS_TELEGRAM_CHAT_ID"),
+        _env_raw("GS_TELEGRAM_OWNER_ID"))
     if _source == "derived":
         return f"{_user} (from owner chat)"
     if _user is not None:
@@ -3738,8 +3809,11 @@ class MT5Runner:
         # background from its own MT5 history — no command, no owner
         # step. Until a bundle exists, scoring reports "untrained"
         # and no forecast alert fires. Order paths never read this.
-        _bundle = os.environ.get("GS_FORECAST_BUNDLE") or (
-            DATA_DIR / "forecast_models.joblib")
+        _bundle_raw = _env_raw("GS_FORECAST_BUNDLE")
+        _bundle = (_bundle_raw.strip()
+                   if isinstance(_bundle_raw, str)
+                   and _bundle_raw.strip() else
+                   DATA_DIR / "forecast_models.joblib")
         self._forecaster = MT5Forecaster(bundle_path=_bundle)
         self._forecast_last_scored_bar = None
         self._forecast_last_scored_h1_bar = None
@@ -5438,7 +5512,13 @@ class MT5Runner:
         journals its funnel; the commit is then honestly absent)."""
         if self._build_commit_cache is not None:
             return self._build_commit_cache
-        commit = os.environ.get("GS_COMMIT") or ""
+        commit = _env_raw("GS_COMMIT") or ""
+        # Build identity is a commit hash or nothing (config6b):
+        # a forged GS_COMMIT carrying newlines / a fake verdict
+        # was journaled verbatim as the run's identity.
+        if not isinstance(commit, str) or not re.fullmatch(
+                r"[0-9a-f]{7,64}", commit.strip()):
+            commit = ""
         if not commit:
             try:
                 out = subprocess.run(
@@ -10634,7 +10714,7 @@ class MT5Runner:
         # /status and the hourly journal summary instead.
         print(
             "MT5 startup: command gate — owner chat "
-            f"{os.environ.get('GS_TELEGRAM_CHAT_ID') or 'unset'}, "
+            f"{_env_raw('GS_TELEGRAM_CHAT_ID') or 'unset'}, "
             "owner user "
             f"{_owner_user_display()}; "
             "poll mode: short poll (timeout=0) every "
@@ -37806,8 +37886,8 @@ class MT5Runner:
         feed_cfg = MT5FeedConfig(
             symbol=self.cfg.symbol,
             login=mt5_login_from_env(),
-            password=os.environ.get("GS_MT5_PASSWORD"),
-            server=os.environ.get("GS_MT5_SERVER"),
+            password=_env_raw("GS_MT5_PASSWORD"),
+            server=_env_raw("GS_MT5_SERVER"),
             terminal_path=self.cfg.terminal_path,
             tick_interval=self.cfg.tick_interval)
         return isolated_pair(
@@ -38136,11 +38216,14 @@ class MT5Runner:
                 "alert_recipients": recipients,
                 "sender_modes": [getattr(s, "mode", "custom")
                                  for s in self.senders],
-                "owner_gate_set": bool(
-                    os.environ.get("GS_TELEGRAM_CHAT_ID")),
+                # Gate truth, not presence (config6b): a junk
+                # chat id read owner-gate-set PASS.
+                "owner_gate_set": effective_owner_gate(
+                    _env_raw("GS_TELEGRAM_CHAT_ID"),
+                    _env_raw("GS_TELEGRAM_OWNER_ID"))[2] != "unset",
+                "config": _preflight_config_snapshot(self.cfg),
                 "autostart": {
-                    "opted_out": os.environ.get(
-                        "GS_AUTOSTART_SELF_INSTALL") == "0",
+                    "opted_out": _autostart_opted_out(),
                     "applicable": _platform.system() == "Windows",
                     "log_present": auto_log.exists(),
                     "last_line": last_line,
@@ -38230,7 +38313,7 @@ class MT5Runner:
                 f"state: {state}\n"
                 f"command polling: {polling}\n"
                 f"owner chat: "
-                f"{os.environ.get('GS_TELEGRAM_CHAT_ID') or 'unset'}\n"
+                f"{_env_raw('GS_TELEGRAM_CHAT_ID') or 'unset'}\n"
                 f"owner user: "
                 f"{_owner_user_display()}\n"
                 f"code: {_code_version()}"
@@ -38423,8 +38506,8 @@ class MT5Runner:
         """
         if self._command_router is None:
             _chat, _user, _source = effective_owner_gate(
-                os.environ.get("GS_TELEGRAM_CHAT_ID"),
-                os.environ.get("GS_TELEGRAM_OWNER_ID"))
+                _env_raw("GS_TELEGRAM_CHAT_ID"),
+                _env_raw("GS_TELEGRAM_OWNER_ID"))
             self._command_router = mt5_router(
                 owner_chat_id=_chat,
                 owner_user_id=_user,
@@ -38461,8 +38544,8 @@ class MT5Runner:
                 return
             self._denied_notice_last[key] = now
             _gate_chat, _gate_user, _gate_source = effective_owner_gate(
-                os.environ.get("GS_TELEGRAM_CHAT_ID"),
-                os.environ.get("GS_TELEGRAM_OWNER_ID"))
+                _env_raw("GS_TELEGRAM_CHAT_ID"),
+                _env_raw("GS_TELEGRAM_OWNER_ID"))
             _gate_user_text = (
                 _gate_user + " (from owner chat)"
                 if _gate_source == "derived" else
@@ -39074,7 +39157,7 @@ class MT5Runner:
                     "description": "invalid Bot API call shape — "
                                    "refused, nothing sent"}
         from ..alerts.telegram import _valid_token
-        token = _valid_token(os.environ.get("GS_TELEGRAM_BOT_TOKEN"))
+        token = _valid_token(_env_raw("GS_TELEGRAM_BOT_TOKEN"))
         for cand in ("~/workspace/custom-connectors/custom.legacy-telegram/bin/tg-call",
                      "~/workspace/skills/telegram/bin/tg-call"):
             tg_call = os.path.expanduser(cand)
@@ -39176,7 +39259,7 @@ class MT5Runner:
                 for s in self.senders):
             return True
         from ..alerts.telegram import _valid_token
-        if _valid_token(os.environ.get("GS_TELEGRAM_BOT_TOKEN")):
+        if _valid_token(_env_raw("GS_TELEGRAM_BOT_TOKEN")):
             return True
         for cand in (("~/workspace/custom-connectors/"
                       "custom.legacy-telegram/bin/tg-call"),
@@ -39836,7 +39919,7 @@ class MT5Runner:
             configured = _norm_bot_username(
                 router.bot_username
                 if getattr(router, "bot_username", None) is not None
-                else os.environ.get("GS_TELEGRAM_BOT_USERNAME"))
+                else _env_raw("GS_TELEGRAM_BOT_USERNAME"))
             if configured is None \
                     or _norm_bot_username(suffix, strip_at=False) \
                     != configured:

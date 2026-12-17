@@ -61,7 +61,7 @@ import threading
 import unicodedata
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
 # The marker: this drafting tool needs a brain (a model
@@ -138,9 +138,36 @@ def _endpoint_ok(url: str) -> bool:
     # completions path would append past it, and a fragment
     # can dress an evil host as the documented one.
     if not parsed.netloc or not parsed.hostname \
-            or parsed.username or parsed.password \
+            or "@" in parsed.netloc \
             or parsed.query or parsed.fragment:
         return False
+    # config6c: the hostname must be the host it reads as.
+    # A Cyrillic-homoglyph or %-encoded lookalike of the
+    # documented endpoint, an underscore name, and inet_aton
+    # respellings (0x7f000001, 2130706433, 0177.0.0.1, 127.1)
+    # all resolved somewhere other than the written host —
+    # with the API key riding as Bearer.  ASCII DNS labels
+    # (punycode spelled out) or a canonical dotted quad or
+    # an IPv6 literal only; port 0 names nothing.
+    host = parsed.hostname
+    if _port == 0:
+        return False
+    if ":" not in host:
+        labels = host.rstrip(".").split(".")
+        if host.endswith("..") or any(
+                not re.fullmatch(
+                    r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label)
+                for label in labels):
+            return False
+        if all(label.isdigit() for label in labels):
+            if len(labels) != 4 or any(
+                    int(label) > 255
+                    or (len(label) > 1 and label.startswith("0"))
+                    for label in labels):
+                return False
+        elif len(labels) == 1 and re.fullmatch(
+                r"0x[0-9a-f]+", labels[0]):
+            return False
     if parsed.scheme == "https":
         return True
     return parsed.scheme == "http" and parsed.hostname in (
@@ -152,7 +179,8 @@ class BrainJudgmentProvider:
     """One brain endpoint.  Built from env; nothing is
     assumed — an unconfigured provider is unavailable."""
     url: str
-    api_key: str
+    # config6c: dataclass repr rode the key into logs.
+    api_key: str = field(repr=False)
     model: str
     timeout_s: float = DEFAULT_TIMEOUT_S
 
@@ -201,11 +229,20 @@ class BrainJudgmentProvider:
         if not url or not api_key or not model:
             return None
         timeout = env.get("GS_JUDGMENT_BRAIN_TIMEOUT_S")
-        try:
-            timeout_s = float(timeout) if timeout \
-                and not isinstance(timeout, bool) \
-                else DEFAULT_TIMEOUT_S
-        except (TypeError, ValueError):
+        # config6c: canonical decimal spelling only — float()
+        # also reads "5_0" as 50, Arabic-Indic digits, "+5"
+        # and "inf"; a junk spelling is the default, never a
+        # timeout the operator did not write.  Exact stored
+        # text decides (a lying str subclass claims nothing).
+        timeout_text = _exact_str(timeout)
+        if timeout_text is not None and re.fullmatch(
+                r"[0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?",
+                timeout_text.strip()):
+            timeout_s = float(timeout_text.strip())
+        elif isinstance(timeout, (int, float)) \
+                and not isinstance(timeout, bool):
+            timeout_s = _clean_timeout(timeout)
+        else:
             timeout_s = DEFAULT_TIMEOUT_S
         # NaN/inf/negative timeout = a hung or instant-fail
         # drafting call; the default stands.
@@ -231,10 +268,14 @@ class BrainJudgmentProvider:
         return bool(
             url is not None and key is not None
             and key.strip()
-            and not any(ord(c) < 33 or ord(c) == 127
-                        for c in key)
+            # config6c: a key is one ASCII token — zero-width /
+            # bidi / non-ASCII spellings are a different header
+            # value than the one configured (or a latin-1
+            # encode crash at send time).
+            and all(33 <= ord(c) <= 126 for c in key)
             and model is not None and model.strip()
             and not any(ord(c) < 32 or ord(c) == 127
+                        or unicodedata.category(c) == "Cf"
                         for c in model)
             and _endpoint_ok(url))
 

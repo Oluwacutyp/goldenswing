@@ -1257,9 +1257,12 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             # One ASCII space, one token: tab/multiple-space
             # shapes are parser differentials against the hook.
             parts = auth.split(" ")
+            # config6c: one ASCII token — a unicode/control
+            # respelling is a parser differential against the
+            # hook's compare, never a dashboard token.
             if len(parts) != 2 or parts[0].lower() != "bearer" \
                     or not parts[1] or len(parts[1]) > 4096 \
-                    or any(ord(c) <= 32 or ord(c) == 127
+                    or any(not 33 <= ord(c) <= 126
                            for c in parts[1]):
                 self._send_json(401, {"status": "error",
                                       "error": "unauthorized"})
@@ -1417,6 +1420,33 @@ class TerminalServer:
                 or len(host.strip()) > 255 \
                 or any(c in host for c in " \t\r\n/@\\"):
             raise ValueError("terminal host must be a non-empty string")
+        # config6c: inet_aton respellings bind somewhere other
+        # than written — "0" / "0.0" / "0x0" bound EVERY
+        # interface while reading as loopback-ish junk, and
+        # "0177.0.0.1" / "2130706433" bound loopback under a
+        # name the Host guard never matches.  Canonical
+        # dotted quad, DNS labels, "*" or an IPv6 literal only.
+        _host = host.strip()
+        if _host != "*" and ":" not in _host:
+            _labels = _host.rstrip(".").lower().split(".")
+            if _host.endswith("..") or any(
+                    not re.fullmatch(
+                        r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label)
+                    for label in _labels):
+                raise ValueError(
+                    "terminal host must be a canonical host")
+            if all(label.isdigit() for label in _labels):
+                if len(_labels) != 4 or any(
+                        int(label) > 255
+                        or (len(label) > 1
+                            and label.startswith("0"))
+                        for label in _labels):
+                    raise ValueError(
+                        "terminal host must be a canonical host")
+            elif len(_labels) == 1 and re.fullmatch(
+                    r"0x[0-9a-f]+", _labels[0]):
+                raise ValueError(
+                    "terminal host must be a canonical host")
         port = _stored_int(port)
         if port is None or not 0 <= port <= 65535:
             raise ValueError("terminal port must be an int in [0, 65535]")

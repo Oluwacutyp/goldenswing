@@ -1057,6 +1057,112 @@ def _account_checks(snap: dict) -> list[Check]:
     return out
 
 
+
+_CONFIG_FIELDS = (
+    "allow_live", "paused", "news_pause_enabled",
+    "entry_gates_enabled", "startup_gate_enabled",
+    "hierarchy_required", "hot_scalp_live_enabled",
+    "risk_pct", "max_daily_trades", "max_hourly_trades",
+    "max_positions", "friday_close_hour",
+    "friday_close_action", "margin_shield_pct",
+    "margin_buffer_pct", "poll_interval_seconds")
+_CONFIG_SECRET_KEYS = frozenset({
+    "dashboard_token", "password", "token", "secret",
+    "login", "api_key", "bot_token"})
+
+
+def _config_checks(snap: dict) -> list[Check]:
+    """Env/config authority state (config6b): preflight had no
+    config row at all, so allow_live armed, every gate off,
+    junk risk/caps — and even a secret riding the snapshot —
+    read a green headline.  Absent config key = legacy
+    snapshot shape (no row); the live builder always supplies
+    it.  Present-but-junk is FAIL, armed/off is WARN named."""
+    if "config" not in snap:
+        return []
+    cfg = snap.get("config")
+    if type(cfg) is not dict:
+        return [Check("config", FAIL,
+                      "config snapshot unreadable — authority "
+                      "state cannot be proven")]
+    secret_keys = [k for k in cfg if type(k) is str
+                   and _canon(k.strip()) in _CONFIG_SECRET_KEYS]
+    if secret_keys:
+        # Name the key, never the value.
+        return [Check("config", FAIL,
+                      "secret key(s) in config snapshot: "
+                      f"{', '.join(secret_keys)} — secrets never "
+                      "ride preflight/journal/Telegram")]
+    respelled = _respelled_keys(cfg, _CONFIG_FIELDS)
+    missing = [k for k in _CONFIG_FIELDS if k not in cfg]
+    if respelled or missing:
+        return [Check("config", FAIL,
+                      "config snapshot "
+                      + (f"respelled key(s): {', '.join(respelled)} "
+                         if respelled else "")
+                      + (f"missing field(s): {', '.join(missing)}"
+                         if missing else "")
+                      + " — authority state cannot be proven")]
+    junk = []
+    for key in ("allow_live", "paused", "news_pause_enabled",
+                "entry_gates_enabled", "startup_gate_enabled",
+                "hierarchy_required", "hot_scalp_live_enabled"):
+        if type(cfg[key]) is not bool:
+            junk.append(key)
+    risk = _finite(cfg["risk_pct"])
+    if risk is None or not 0.0 <= risk <= 0.10:
+        junk.append("risk_pct")
+    for key, lo, hi in (("max_daily_trades", 0, 100000),
+                        ("max_hourly_trades", 0, 100000),
+                        ("max_positions", 1, 3),
+                        ("friday_close_hour", 0, 23)):
+        val = _exact_int(cfg[key])
+        if val is None or type(cfg[key]) is not int \
+                or not lo <= val <= hi:
+            junk.append(key)
+    if cfg["friday_close_action"] not in ("hold", "close"):
+        junk.append("friday_close_action")
+    for key in ("margin_shield_pct", "margin_buffer_pct"):
+        val = _finite(cfg[key])
+        if val is None or not 0.0 <= val <= 100.0:
+            junk.append(key)
+    poll = _finite(cfg["poll_interval_seconds"])
+    if poll is None or not 0.0 < poll <= 3600.0:
+        junk.append("poll_interval_seconds")
+    if junk:
+        return [Check("config", FAIL,
+                      f"junk config value(s): {', '.join(junk)} "
+                      "— authority state cannot be proven")]
+    warns = []
+    if cfg["allow_live"]:
+        warns.append("allow_live ON — real-money authority "
+                     "armed; demo-only rests on the account")
+    if cfg["paused"]:
+        warns.append("paused — engine takes nothing")
+    for key, label in (("news_pause_enabled", "news_pause"),
+                       ("entry_gates_enabled", "entry_gates"),
+                       ("startup_gate_enabled", "startup_gate"),
+                       ("hierarchy_required", "hierarchy")):
+        if not cfg[key]:
+            warns.append(f"{label} OFF")
+    if cfg["margin_shield_pct"] <= 0:
+        warns.append("margin_shield_pct=0 — margin shield "
+                     "disabled")
+    if cfg["margin_buffer_pct"] <= 0:
+        warns.append("margin_buffer_pct=0 — margin buffer "
+                     "disabled")
+    if risk > 0.05:
+        warns.append(f"risk_pct {risk:.1%} above half the "
+                     "10% cap")
+    if warns:
+        return [Check("config", WARN, "; ".join(warns))]
+    return [Check("config", PASS,
+                  f"demo-only authority, gates on, "
+                  f"risk {risk:.1%}, friday "
+                  f"{cfg['friday_close_action']} "
+                  f"{cfg['friday_close_hour']:02d}:00")]
+
+
 _CHECKS = (
     ("timeframes", _tf_checks),
     ("warmup", _warmup_checks),
@@ -1067,6 +1173,7 @@ _CHECKS = (
     ("export_fx", _export_fx_checks),
     ("registry", _registry_checks),
     ("account", _account_checks),
+    ("config", _config_checks),
 )
 
 
