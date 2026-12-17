@@ -478,7 +478,22 @@ def forecast_agreement(signal_index: int, direction: int, table,
             continue  # a 1d table relabelled as 3d
         _tag = _get(hs, "tag", None)
         if isinstance(_tag, str) and _tag.strip():
-            _tag_key = _tag.strip().lower()
+            # Compact canonical identity: zero-width / space /
+            # case / Cyrillic-homoglyph respellings of one
+            # forecaster tag are one voice (judge8c, beyond
+            # judge7c's strip/lower).
+            import unicodedata
+            _tag_text = unicodedata.normalize(
+                "NFKC", str.__str__(_tag)).casefold()
+            _confusable = {
+                "\u0430": "a", "\u0435": "e", "\u043e": "o",
+                "\u0440": "p", "\u0441": "c", "\u0445": "x",
+                "\u0443": "y", "\u0455": "s", "\u0456": "i",
+                "\u0458": "j", "\u04bb": "h"}
+            _tag_key = "".join(
+                _confusable.get(c, c) for c in _tag_text
+                if c.isalnum()
+                and unicodedata.category(c) not in ("Cf", "Mn"))
             if _tag_key in seen_tags:
                 # Distinct wrappers, one forecaster tag:
                 # one voice, not 1d+3d agreement (judge7c).
@@ -628,9 +643,31 @@ def cost_gate_ok(signal, entry_price: float, cfg: ConfluenceConfig,
         # prefix could miss the nearer target and pass the
         # gate on a farther one (judge5a).
         return False, "corrupt-targets: oversized target list"
-    ahead = [v for v in (_finite(t) for t in targets)
-             if v is not None and v > 0
-             and (v - entry) * d > entry * 1e-5]
+    # Every declared target must be a readable ahead-of-entry
+    # price: a string target was silently dropped so the pine
+    # fallback passed a gate the real TP1 fails, and a
+    # wrong-side first target let the far rung pose as TP1
+    # (judge8c).  Decimal is an exact price a producer may
+    # emit — read it, never drop it to the fallback.
+    from decimal import Decimal
+    ahead = []
+    for _t in targets:
+        if isinstance(_t, Decimal):
+            try:
+                _v = float(_t)
+            except (TypeError, ValueError, OverflowError):
+                _v = None
+            _v = _v if _v is not None \
+                and math.isfinite(_v) else None
+        else:
+            _v = _finite(_t)
+        if _v is None or _v <= 0 \
+                or (_v - entry) * d <= entry * 1e-5:
+            return False, (
+                "corrupt-targets: a declared target is not a "
+                "readable ahead-of-entry price — gate closed, "
+                "no fallback TP1")
+        ahead.append(_v)
     if ahead:
         tp1 = min(ahead, key=lambda t: abs(t - entry))
         tp1_r = (tp1 - entry) * d / risk
@@ -1272,10 +1309,12 @@ class ConfluenceEngine:
                 # bar/entry/exit/direction) is one trade:
                 # exit==index copies booked twice (judge7c).
                 _sig = o.signal
+                # R is not identity: a copy with R respelled
+                # by epsilon booked a second fill at the
+                # same bar (judge8c).
                 _trade = (int(_sig.index), int(o.entry_index),
                           int(o.exit_index),
-                          _dir(_sig.direction),
-                          float(o.r_net))
+                          _dir(_sig.direction))
                 if _trade in seen_trades:
                     continue
                 seen_trades.add(_trade)
@@ -1314,6 +1353,7 @@ class ConfluenceEngine:
                             -float(sc.confluence)))
         book: list[Outcome] = []
         free_from = -1
+        seen_trades: set[tuple] = set()
         balance = _finite(getattr(ctx, "start_balance", None))
         if balance is None or balance <= 0:
             return []
@@ -1323,6 +1363,16 @@ class ConfluenceEngine:
             threshold = self._live_threshold_for(cand.playbook)
             if threshold is None \
                     or float(o.signal.score) < threshold:
+                continue
+            _trade = (int(o.signal.index),
+                      int(o.entry_index), int(o.exit_index),
+                      _dir(o.signal.direction))
+            if _trade in seen_trades:
+                # A copied candidate (R respelled by epsilon)
+                # is one trade, never a second same-bar fill
+                # (judge8c; the greedy book's rule, live).
+                self._skip(rep, ctx, sc, "position-lock",
+                           "duplicate trade identity")
                 continue
             if int(o.signal.index) < free_from:
                 kind = getattr(book[-1].signal, "kind", "?") \
@@ -1369,6 +1419,7 @@ class ConfluenceEngine:
                 self._skip(rep, ctx, sc, "corrupt-candidate",
                            "R would poison the balance — never booked")
                 continue
+            seen_trades.add(_trade)
             self._journal_open(ctx, sc, risk_money)
             book.append(o)
             free_from = int(o.exit_index)

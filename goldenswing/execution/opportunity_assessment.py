@@ -97,8 +97,16 @@ def deduplicate_evidence(pieces: list[str]) -> list[EvidenceGroup]:
     def _canon(p: str) -> str:
         text = unicodedata.normalize(
             "NFKC", str.__str__(p)).strip().lower()
+        # Cyrillic homoglyphs are the same piece respelled:
+        # "trendlin\u0435" minted an other-group beside the
+        # directional group (judge8c).
+        _confusable = {
+            "\u0430": "a", "\u0435": "e", "\u043e": "o",
+            "\u0440": "p", "\u0441": "c", "\u0445": "x",
+            "\u0443": "y", "\u0455": "s", "\u0456": "i",
+            "\u0458": "j", "\u04bb": "h"}
         text = "".join(
-            c for c in text
+            _confusable.get(c, c) for c in text
             if unicodedata.category(c) not in ("Cf", "Mn"))
         display = "_".join(
             "".join(c if c.isalnum() else " " for c in text)
@@ -113,6 +121,12 @@ def deduplicate_evidence(pieces: list[str]) -> list[EvidenceGroup]:
     for p in _raw:
         if isinstance(p, str) and 0 < len(p) <= 128:
             canon = _canon(p)
+            # A group LABEL supplied as a piece ("pressure",
+            # "directional_confirmation") is not evidence: it
+            # minted a second group under the real group's
+            # name (judge8c).
+            if canon in ("pressure", "directional_confirmation"):
+                continue
             if canon:
                 _seen.setdefault(canon.replace("_", ""), canon)
     pieces = list(_seen.values())

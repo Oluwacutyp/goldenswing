@@ -701,11 +701,12 @@ class ConvictionResult:
         # the _minted field: forging that field directly
         # journaled a calibrated claim never issued
         # (judge7a).  A copy is not the issued object.
-        if _ISSUED.get(id(self)) != issued \
-                and sound.status.strip().lower() \
-                .startswith(("calibrated", "flat", "uncalibrated")):
-            # Claims a measured calibration it was never
-            # issued: journal the fixed passthrough instead.
+        # Status text is no gate at all (judge8a): a
+        # respelled "cаlibrated" / "measured calibrated"
+        # status journaled the forged conviction, multiplier
+        # and n verbatim.  An unissued result journals the
+        # fixed passthrough whatever it calls itself.
+        if _ISSUED.get(id(self)) != issued:
             sound = ConvictionResult(
                 sound.playbook, sound.score,
                 sound.score / 100.0, 1.0, "unmeasured", 0,

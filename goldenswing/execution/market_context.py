@@ -612,6 +612,15 @@ def _clean_relationships(raw, per_tf: dict,
             # and still carries (judgment2 contract).
             continue
         digest_h, digest_l = dict.get(per_tf, htf), dict.get(per_tf, ltf)
+        if kind in DIRECTIONAL_KINDS and (
+                digest_h is None or digest_l is None):
+            # A directional kind whose TF states were never
+            # measured carried unchecked evidence into a
+            # confluence vote (judge8c).  The producer's
+            # absent pair is kind=None / insufficient_state —
+            # that record still carries; a claimed alignment
+            # with no states behind it does not.
+            continue
         ev = dict.get(rel, "evidence")
         if not isinstance(ev, dict):
             ev = {}
@@ -697,11 +706,28 @@ def build_market_context_snapshot(situation, *, as_of,
     if not isinstance(per_tf_in, dict):
         per_tf_in = {}
     as_of_dt = _parse_ts(as_of)
+    # One state dict object aliased under many TF keys is one
+    # frame claiming to be many clocks: it voted as six
+    # agreeing timeframes (judge8c).  Every TF sharing the
+    # identity is excluded — which clock it really is cannot
+    # be proven.  Distinct dicts with equal content are the
+    # producer's own records and still count.
+    _identity_tfs: dict[int, list[str]] = {}
+    for _tf in _REL_TFS:
+        _raw = dict.get(per_tf_in, _tf)
+        if isinstance(_raw, dict):
+            _identity_tfs.setdefault(id(_raw), []).append(_tf)
+    _aliased_tfs = {tf for tfs in _identity_tfs.values()
+                    if len(tfs) > 1 for tf in tfs}
     per_tf: dict = {}
     excluded: list[str] = []
     max_bar_dt = None
     max_bar_ts = None
     for tf in SITUATION_TFS:
+        if tf in _aliased_tfs:
+            excluded.append(tf)
+            per_tf[tf] = None
+            continue
         digest = _tf_digest(dict.get(per_tf_in, tf))
         if digest is not None and as_of_dt is None:
             # Unparseable as_of proves nothing closed by then:
@@ -727,6 +753,9 @@ def build_market_context_snapshot(situation, *, as_of,
     rel_digests: dict = {}
     rel_excluded: set[str] = set()
     for tf in _REL_TFS:
+        if tf in _aliased_tfs:
+            rel_excluded.add(tf)
+            continue
         digest = _tf_digest(dict.get(per_tf_in, tf)) \
             if isinstance(per_tf_in, dict) else None
         if digest is None:
@@ -883,6 +912,36 @@ def classify_context_use(snapshot, *, role_map, direction,
                         "reason": (f"no directional bearing "
                                    f"({kind} — "
                                    f"{(_word(dict.get(rel, 'reason')) or '') or ''})")})
+            continue
+        # Evidence contradicting the snapshot's own per-TF
+        # biases is a forged bearing, never "used" (judge8c).
+        # TFs outside the snapshot's six clocks carry no
+        # digest to check against (desk pairs H2/M3/M1).
+        _per_tf = dict.get(snapshot, "per_tf")
+        _ev = dict.get(rel, "evidence")
+        _forged = False
+        if isinstance(_per_tf, dict) and isinstance(_ev, dict):
+            for _tf_name, _bias_key in (
+                    (htf, "bias_h"), (ltf, "bias_l")):
+                if _tf_name not in SITUATION_TFS:
+                    continue
+                _digest = dict.get(_per_tf, _tf_name)
+                if not isinstance(_digest, dict):
+                    _forged = True
+                    break
+                _claimed = _dir(dict.get(_ev, _bias_key)) or (
+                    0 if type(dict.get(_ev, _bias_key))
+                    in (int, float)
+                    and dict.get(_ev, _bias_key) == 0 else None)
+                if _claimed != dict.get(_digest, "bias"):
+                    _forged = True
+                    break
+        if _forged:
+            out.append({**base, "status": "ignored",
+                        "bearing": None,
+                        "reason": "evidence contradicts the "
+                                  "snapshot's per-TF biases "
+                                  "— forged bearing, not used"})
             continue
         bearing = _relationship_bearing(rel, direction)
         if bearing is None:

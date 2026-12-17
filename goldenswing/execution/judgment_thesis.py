@@ -527,6 +527,26 @@ def _vocab(v) -> str:
     return re.sub(r"[^a-z0-9]+", "_", word).strip("_")
 
 
+def _child_identity(v) -> str:
+    """One identity for a playbook name's spellings
+    (judge8a): case / separator / leet respellings
+    ("OB", "o b", "0b") registered as duplicate children
+    of one setup and restored side by side.  Folded on
+    both sides, so digit-bearing names (qm_m15) still
+    match themselves."""
+    name = _name(v)
+    if not name:
+        return ""
+    ident = _vocab(name).replace("_", "")
+    if len(name) > 200:
+        # _vocab truncates: two long names sharing a
+        # 256-char prefix are distinct children, never
+        # one identity (intel5c long-name link).
+        ident += "~" + hashlib.sha256(
+            name.encode("utf-8", "replace")).hexdigest()[:16]
+    return ident
+
+
 def _plain_state(v, _depth=0, _stack=None):
     """Plain underlying-storage copy of JSON-shaped data,
     types preserved (judge6a): a lying dict/list subclass
@@ -573,9 +593,22 @@ def _parse_regime_label(label) -> dict:
            "volatility": None, "phase": None, "session": None}
     if not isinstance(label, str) or not label:
         return out
-    parts = str.__str__(label)[:256].split("/")
+    # Separator / synonym respellings are the label a
+    # reader sees (judge8a): "down.trend..." and
+    # "downward/..." read directionless and bypassed the
+    # thesis's own invalidation.  Underscores stay
+    # (clean_trend is one word).
+    parts = [p for p in re.split(
+        r"[/|.\s]+", str.__str__(label)[:256].strip()) if p]
     for key, part in zip(out, parts):
         out[key] = _vocab(part) or None
+    out["direction"] = {
+        "up": "up", "upward": "up", "bullish": "up",
+        "long": "up", "down": "down", "downward": "down",
+        "bearish": "down", "short": "down",
+    }.get(out["direction"] or "", out["direction"])
+    if out["structure"] == "cleantrend":
+        out["structure"] = "clean_trend"
     return out
 
 
@@ -695,6 +728,14 @@ def assess_market(*, context: dict | None,
         return re.findall(
             r"[a-z]+", text.translate(_LEET).replace("'", ""))
 
+    # judge8a dress: refuted/disproven/debunked/imaginary/
+    # illusory/nonexistent and the n't contractions negated
+    # nothing and funded the needle they denied.
+    _NEG_EXTRA = {
+        "refuted", "disproven", "debunked", "imaginary",
+        "illusory", "nonexistent", "wasnt", "aint", "werent",
+        "hasnt", "havent", "hadnt", "doesnt", "didnt",
+        "couldnt", "wouldnt", "shouldnt"}
     _NEG_BEFORE = {
         "no", "not", "never", "without", "isnt", "dont", "non",
         "none", "lack", "lacking", "absent", "missing", "fails",
@@ -704,7 +745,7 @@ def assess_market(*, context: dict | None,
         "ended", "over", "free", "denied", "ruled", "cannot",
         "cant", "wont", "hardly", "barely", "zero", "nil",
         "null", "void", "devoid", "empty", "scarcely",
-        "lacks", "lacked"}
+        "lacks", "lacked"} | _NEG_EXTRA
     _NEG_AFTER = {
         "absent", "missing", "none", "ruled", "denied",
         "lacking", "not", "never", "isnt", "fails", "failed",
@@ -712,7 +753,8 @@ def assess_market(*, context: dict | None,
         "fake", "invalid", "gone", "vanished", "disappeared",
         "cleared", "resolved", "ended", "over", "free",
         "absence", "anti", "zero", "nil", "null", "lacks",
-        "lacked"}
+        "lacked", "hardly", "barely", "scarcely", "non"} \
+        | _NEG_EXTRA
     _NEG_ANSWER = {
         "no", "none", "not", "never", "absent", "missing",
         "denied", "unlikely", "doubtful", "vanished", "gone",
@@ -734,12 +776,32 @@ def assess_market(*, context: dict | None,
         parts = re.split(
             r"([.;:!?]|\bbut\b|\bhowever\b)", text)
         clauses = []
+        raw_clauses = []
         seps = []
         for i, part in enumerate(parts):
             if i % 2 == 0:
                 clauses.append(_tokens(part))
+                raw_clauses.append(part)
             else:
                 seps.append(part)
+
+        def _neg_answer(toks):
+            # A negation-answer clause, including the
+            # "not present" dress (judge8a): presence words
+            # ride along only when a strong negation leads
+            # them — "present" alone still answers yes.
+            if not toks or len(toks) > 6:
+                return False
+            if all(t in _NEG_ANSWER for t in toks):
+                return True
+            return all(
+                t in _NEG_ANSWER or t in (
+                    "present", "observed", "seen", "there",
+                    "detected", "found", "existent")
+                for t in toks) and any(
+                t in ("no", "not", "never", "none", "absent",
+                      "missing", "denied", "zero")
+                for t in toks)
         for ci, toks in enumerate(clauses):
             for i, tok in enumerate(toks):
                 for stem in stems:
@@ -759,7 +821,14 @@ def assess_market(*, context: dict | None,
                         or any(t == "no" and j + 1 < len(after)
                                and after[j + 1] in (
                                    "way", "longer")
-                               for j, t in enumerate(after)))
+                               for j, t in enumerate(after))
+                        # Numeric / n-a answers (judge8a):
+                        # "divergence: 0" and "divergence n/a"
+                        # funded — the digit never tokenised.
+                        or re.search(
+                            r"(?<![0-9.])0(?![0-9.])",
+                            raw_clauses[ci]) is not None
+                        or "n/a" in raw_clauses[ci])
                     # A pure negation-answer clause negates
                     # across ANY separator (judge7a:
                     # "divergence. No.", "divergence,
@@ -769,21 +838,19 @@ def assess_market(*, context: dict | None,
                     if not negated and ci + 1 < len(clauses):
                         nxt = clauses[ci + 1]
                         sep = seps[ci] if ci < len(seps) else ""
-                        if nxt and (
-                                (len(nxt) <= 6 and all(
-                                    t in _NEG_ANSWER
-                                    for t in nxt))
-                                or (sep in ("?", ":")
-                                    and nxt[0] in (
-                                        "no", "none", "not",
-                                        "never"))):
+                        if _neg_answer(nxt) or (
+                                nxt and sep in ("?", ":")
+                                and nxt[0] in (
+                                    "no", "none", "not",
+                                    "never")) or raw_clauses[
+                                ci + 1].strip() in (
+                                    "0", "n/a", "na"):
                             negated = True
-                    if not negated and ci > 0:
-                        prev = clauses[ci - 1]
-                        if prev and len(prev) <= 6 and all(
-                                t in _NEG_ANSWER
-                                for t in prev):
-                            negated = True
+                    if not negated and ci > 0 and (
+                            _neg_answer(clauses[ci - 1])
+                            or raw_clauses[ci - 1].strip() in (
+                                "0", "n/a", "na")):
+                        negated = True
                     if not negated:
                         return stem
         return None
@@ -1107,7 +1174,8 @@ def build_plan(*, assessment: dict, candidate: dict | None,
         intent = cand.get("intent")
         if intent in ("market", "limit"):
             plan["execution_method"] = intent
-        if plan["playbook"] == "qm_m5":
+        if _child_identity(plan["playbook"]) \
+                == _child_identity("qm_m5"):
             # Slice S1: qm_m5 rides the declared ladder, not the
             # fixed bracket.
             plan["management_horizon"] = "ladder_v1"
@@ -1482,6 +1550,12 @@ class ThesisKeeper:
                                     or (max_version is not None
                                         and _tv > max_version)):
                 gap(f"{where} thesis_version is unreadable")
+            if child.get("orphaned_ts") is not None \
+                    or child.get("orphan_status") is not None:
+                # Stored children are never orphan-marked;
+                # that stamp lives on the journal event copy
+                # (judge8a active child carrying it).
+                gap(f"{where} carries orphan markers")
 
         def check_thesis(t, where, statuses):
             if not isinstance(t, dict):
@@ -1524,7 +1598,8 @@ class ThesisKeeper:
             # update, is a forged lifecycle (judge5c).
             _closed_ts = _epoch(t.get("closed_ts"))
             if t.get("status") == "active":
-                if t.get("closed_ts") is not None:
+                if t.get("closed_ts") is not None \
+                        or t.get("close_reason") is not None:
                     gap(f"{where} active thesis carries "
                         "closed_ts")
                 _bound = updated
@@ -1542,6 +1617,15 @@ class ThesisKeeper:
                 if t.get(key) is not None \
                         and _prob(t.get(key)) is None:
                     gap(f"{where} {key} is not a probability")
+            # Scenario probabilities assess_market can
+            # actually reach (priors + funding caps in this
+            # module) top out near 0.77: a restored 0.99
+            # winner/peak is a thesis no assessment wrote
+            # (judge8a).
+            for key in ("winner_p", "peak_p", "standing_p"):
+                if t.get(key) is not None \
+                        and _prob(t.get(key)) > 0.80:
+                    gap(f"{where} {key} is unreachable")
             conds = t.get("invalidation")
             if not isinstance(conds, list) or not conds \
                     or len(conds) > 16 or any(
@@ -1605,7 +1689,8 @@ class ThesisKeeper:
                         f"{plan.get('playbook') or 'unnamed'}"):
                     gap(f"{where} plan basis forged")
                 _horizon = "ladder_v1" \
-                    if plan.get("playbook") == "qm_m5" \
+                    if _child_identity(plan.get("playbook")) \
+                    == _child_identity("qm_m5") \
                     else "standard_v1"
                 if plan.get("management_horizon") != _horizon:
                     gap(f"{where} plan horizon forged")
@@ -1649,7 +1734,7 @@ class ThesisKeeper:
                             hi=(_bound if t.get("status")
                                 != "active" else None),
                             max_version=t["version"])
-                _ck = (child.get("playbook"),
+                _ck = (_child_identity(child.get("playbook")),
                        child.get("direction"),
                        child.get("entry"), child.get("stop"))
                 if _ck in _child_keys:
@@ -1757,15 +1842,26 @@ class ThesisKeeper:
                     isinstance(_against, bool)
                     or _against != _exp_against):
                 gap(f"{where} against_direction disagrees")
-            # Conviction state: prior a probability, log-odds
-            # bounded, cycles a count, weights bounded numbers.
-            if t.get("conviction_prior") is not None and \
-                    _prob(t.get("conviction_prior")) is None:
+            # Conviction state in the shape the keeper
+            # writes it (judge8a): prior inside the validity
+            # organ's [0.05, 0.95] clamp, log-odds inside its
+            # ±3 cap (50 restored as near-immortal), and the
+            # recorded conviction the sigmoid of the recorded
+            # log-odds.
+            _prior = _prob(t.get("conviction_prior"))
+            if t.get("conviction_prior") is not None and (
+                    _prior is None
+                    or not 0.05 <= _prior <= 0.95):
                 gap(f"{where} conviction_prior unreadable")
             _lo = t.get("conviction_log_odds")
             if _lo is not None and (_fin(_lo) is None
-                                    or abs(_fin(_lo)) > 100.0):
+                                    or abs(_fin(_lo)) > 3.0):
                 gap(f"{where} conviction_log_odds unreadable")
+            _conv = _prob(t.get("conviction"))
+            if _conv is not None and _fin(_lo) is not None \
+                    and abs(_conv - 1.0 / (
+                        1.0 + math.exp(-_fin(_lo)))) > 0.0011:
+                gap(f"{where} conviction contradicts log-odds")
             if t.get("conviction_cycles") is not None and \
                     _count(t.get("conviction_cycles")) is None:
                 gap(f"{where} conviction_cycles unreadable")
@@ -1862,6 +1958,17 @@ class ThesisKeeper:
             gap("'seq' is behind issued thesis ids")
         if _epoch(state.get("last_emit")) is None:
             gap("'last_emit' is not an epoch timestamp")
+        # last_emit stamps a cycle the keeper ran: it never
+        # sits after every thesis it could have stamped
+        # (judge8a future last_emit suppressing heartbeats),
+        # and a keeper with no thesis has emitted nothing.
+        _emit_bound = max(
+            [_epoch(_t.get("updated_ts")) or 0.0
+             for _t in _all_theses]
+            + [_epoch(_t.get("closed_ts")) or 0.0
+               for _t in _all_theses], default=0.0)
+        if _epoch(state.get("last_emit")) > _emit_bound:
+            gap("'last_emit' after every thesis")
         if _count(state.get("range_challenges")) is None:
             gap(f"'range_challenges' is "
                 f"{state.get('range_challenges')!r}")
@@ -1907,7 +2014,7 @@ class ThesisKeeper:
                     lo=_epoch(_parent.get("created_ts")),
                     hi=_epoch(_parent.get("closed_ts")),
                     max_version=_parent.get("version"))
-                _ok = (orphan.get("playbook"),
+                _ok = (_child_identity(orphan.get("playbook")),
                        orphan.get("direction"),
                        orphan.get("entry"), orphan.get("stop"))
                 if _ok in _orphan_keys:
@@ -2156,7 +2263,8 @@ class ThesisKeeper:
             return None, False
         for child in children:
             if isinstance(child, dict) \
-                    and child.get("playbook") == name \
+                    and _child_identity(child.get("playbook")) \
+                    == _child_identity(name) \
                     and _direction(child.get("direction")) == direction \
                     and _price(child.get("entry")) == entry \
                     and _price(child.get("stop")) == stop:
@@ -2227,7 +2335,8 @@ class ThesisKeeper:
         children = active.get("children")
         for child in children if isinstance(children, list) else []:
             if isinstance(child, dict) \
-                    and child.get("playbook") == name \
+                    and _child_identity(child.get("playbook")) \
+                    == _child_identity(name) \
                     and _direction(child.get("direction")) == direction \
                     and _price(child.get("entry")) == entry \
                     and _price(child.get("stop")) == stop:
@@ -2415,7 +2524,8 @@ class ThesisKeeper:
             if not isinstance(child, dict) \
                     or _direction(child.get("direction")) != direction:
                 continue
-            if child.get("playbook") != playbook:
+            if _child_identity(child.get("playbook")) \
+                    != _child_identity(playbook):
                 continue
             child_entry = _price(child.get("entry"))
             if child_entry is None:
@@ -2452,14 +2562,23 @@ class ThesisKeeper:
                 entry=entry, atr=atr, ts=ts)
         direction = _direction(direction)
         active = _plain_state(self.active)
-        if _active_ok(active) and direction:
+        # A junk ts (NaN/inf/str/bool) is not "no ts"
+        # (judge8a): it claimed registered=True, and a ts
+        # before the thesis existed still read as its
+        # aligned child.  No ts keeps the old contract.
+        _ts = _epoch(ts)
+        _ts_ok = ts is None or _ts is not None
+        _active_live = _active_ok(active) and (
+            _ts is None or _ts >= _epoch(
+                active.get("created_ts")))
+        if _active_live and direction:
             child = self._match_child(
                 active.get("children") or [], playbook,
                 direction, entry, atr)
             _reg = _epoch(child.get("registered_ts")) \
                 if child is not None else None
-            if child is not None and _reg is not None and (
-                    _epoch(ts) is None or _reg <= ts):
+            if child is not None and _reg is not None \
+                    and _ts_ok and (_ts is None or _reg <= _ts):
                 return {"verdict": "child",
                         "thesis_id": active["id"],
                         "version": active.get("version"),
@@ -2489,7 +2608,7 @@ class ThesisKeeper:
                             "close_status": close.get("status"),
                             "close_reason": close.get("reason"),
                             "child": copy.deepcopy(child)}
-        if _active_ok(active) and direction \
+        if _active_live and direction \
                 and direction == _direction(
                     active.get("direction")):
             return {"verdict": "child",
@@ -2498,7 +2617,8 @@ class ThesisKeeper:
                     "state": active.get("state"),
                     "registered": False,
                     "child": None}
-        return {"verdict": "independent", "thesis_id": None}
+        return {"verdict": "independent", "thesis_id": None,
+                "registered": False, "child": None}
 
     def update(self, assessment: dict, *, ts: float,
                candidate: dict | None = None,

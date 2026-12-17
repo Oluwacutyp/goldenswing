@@ -289,15 +289,39 @@ def _clean_text(value, cap: int = 200) -> str:
     return " ".join(text.split())
 
 
+def _canon_code(value) -> str:
+    """Compact code identity from the STORED string content:
+    respellings ("gate-friction", "Gate.Friction", zero-width)
+    are the same code and get its plain words, while a lying
+    str subclass hash/eq cannot borrow another code's
+    sentence (judge8c)."""
+    if not isinstance(value, str):
+        return ""
+    import unicodedata
+    text = unicodedata.normalize(
+        "NFKC", str.__str__(value)).strip().casefold()
+    text = "".join(
+        c for c in text
+        if unicodedata.category(c) not in ("Cf", "Mn"))
+    return "_".join(
+        "".join(c if c.isalnum() else " " for c in text).split())
+
+
+_REASON_BY_CANON = {_canon_code(k): v
+                    for k, v in REASON_PLAIN.items()}
+_LEG_BY_CANON = {_canon_code(k): v
+                 for k, v in LEG_PLAIN.items()}
+
+
 def plain_reason(code: str | None) -> str:
     """One plain sentence for a reason code.
 
     Unknown codes (and a missing code) never get a guessed
     meaning — they render as the code itself, so the gap is
     visible instead of hidden behind invented words."""
-    if not isinstance(code, str) or not code.strip():
+    if not isinstance(code, str) or not str.__str__(code).strip():
         return REASON_PLAIN["no_code_recorded"]
-    text = REASON_PLAIN.get(code.strip())
+    text = _REASON_BY_CANON.get(_canon_code(code))
     if text is not None:
         return text
     return (f"{_clean_text(code)} "
@@ -312,9 +336,11 @@ def explain_code(code: str | None) -> str:
 
 def leg_plain(leg: str | None) -> str:
     """Plain words for a blocked-leg name."""
-    if not isinstance(leg, str) or not leg.strip():
+    if not isinstance(leg, str) \
+            or not str.__str__(leg).strip():
         return LEG_PLAIN["other"]
-    return LEG_PLAIN.get(leg.strip(), _clean_text(leg))
+    return _LEG_BY_CANON.get(_canon_code(leg),
+                             _clean_text(leg))
 
 
 # ------------------------------------------------------------------

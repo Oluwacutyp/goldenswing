@@ -188,6 +188,14 @@ def _slot_ok(slot) -> bool:
     if not isinstance(slot, dict):
         return False
     slot = _dict(slot)
+    # Respelled duplicate voices void the slot (judge8b):
+    # {"n": 1, "N": 100} carried two counts.
+    _canon = ["".join(ch for ch in str.__str__(k).lower()
+                      if ch.isalnum())
+              if isinstance(k, str) else None
+              for k in slot]
+    if None in _canon or len(_canon) != len(set(_canon)):
+        return False
     n = _exact_count(slot.get("n"))
     hits = _exact_count(slot.get("hits"))
     expected_n = _exact_count(slot.get("expected_n"))
@@ -242,6 +250,16 @@ def calibration_add(buckets: dict, *, confidence: float,
     if expected is not None and (expected < 0
                                  or expected > _R_MAX):
         expected = None  # geometric expected R is >= 0
+    # A respelled band key already present splits the
+    # bucket (judge8b): refuse the fold whole rather than
+    # start a second, divergent slot for one band.
+    _band_canon = "".join(ch for ch in band if ch.isalnum())
+    if any(isinstance(k, str)
+           and "".join(ch for ch in str.__str__(k)
+                       if ch.isalnum()) == _band_canon
+           and str.__str__(k) != band
+           for k in dict.keys(buckets)):
+        return buckets
     slot = dict.get(buckets, band)
     if slot is None:
         slot = {"n": 0, "hits": 0, "sum_expected_r": 0.0,
@@ -280,13 +298,23 @@ def calibration_view(buckets: dict) -> dict:
     if not isinstance(buckets, dict):
         return out
     known = {f"{lo:.2f}-{hi:.2f}" for lo, hi in CONFIDENCE_BANDS}
+    # Duplicate respelled band voices are ambiguous
+    # evidence: the band reads as nothing (judge8b).
+    _band_voices = {}
+    for _k in dict.keys(buckets):
+        if isinstance(_k, str):
+            _c = "".join(ch for ch in str.__str__(_k)
+                         if ch.isalnum())
+            _band_voices[_c] = _band_voices.get(_c, 0) + 1
+    _dup_bands = {c for c, n in _band_voices.items() if n > 1}
     for band, raw_slot in sorted(
             dict.items(buckets),
             key=lambda kv: str.__str__(kv[0])
             if isinstance(kv[0], str) else ""):
         band = str.__str__(band) if isinstance(band, str) else band
         slot = _clean_slot(raw_slot)
-        if band not in known or slot is None:
+        if band not in known or slot is None or "".join(
+                ch for ch in band if ch.isalnum()) in _dup_bands:
             continue
         n = slot["n"]
         if not n:

@@ -193,7 +193,14 @@ def _finite_rs(r_values) -> list[float]:
     absent, never a NaN median that reads ready."""
     out = []
     if isinstance(r_values, (list, tuple)):
-        for v in r_values[:100000]:
+        # Stored entries only: a lying list subclass slice
+        # minted 20 paired outcomes over one stored value
+        # (judge8c).
+        _stored = (list.__getitem__(r_values, slice(100000))
+                   if isinstance(r_values, list)
+                   else tuple.__getitem__(
+                       r_values, slice(100000)))
+        for v in _stored:
             # Exact bounded R: "5" coerced and 1e308 made a
             # median of +inf that read ready (judge6c).
             if isinstance(v, bool) \
@@ -261,6 +268,16 @@ def verdict_for(slot: dict, *, family: str = "§G"
             "evaluation window opened")
     # Stored values only: a lying dict subclass minted a
     # ready verdict over an empty slot (judge7c).
+    if dict.get(slot, "take_r") is not None and \
+            dict.get(slot, "take_r") is \
+            dict.get(slot, "abstain_r"):
+        # The same list object as both arms: one arm's
+        # history cannot be the other arm's discrimination
+        # evidence — identical medians read "ready" with no
+        # abstain outcomes at all (judge8c).
+        return VERDICT_INSUFFICIENT, (
+            "take and abstain arms alias one list — the "
+            "standing state is inconsistent, never ready")
     take = _arm(dict.get(slot, "take_r") or [],
                 dict.get(slot, "take_hits") or 0, _raw=True)
     abstain = _arm(dict.get(slot, "abstain_r") or [],
@@ -358,6 +375,11 @@ def snapshot(state: dict, *, routes_map: dict | None = None,
     playbooks = _clean_playbooks(playbooks, routes_map)
     if not isinstance(state, dict):
         state = {}
+    # Stored entries only throughout: a lying state/slot
+    # dict's get() minted evaluated=40 over an empty slot
+    # while the verdict read stored values (judge8c).
+    state = dict(dict.items(state)) if isinstance(
+        state, dict) else {}
     routes: dict[str, Any] = {}
     pending_counts: dict[str, int] = {}
     pending = state.get("pending")
@@ -365,16 +387,17 @@ def snapshot(state: dict, *, routes_map: dict | None = None,
             else []:
         if not isinstance(entry, dict):
             continue
-        pb = entry.get("playbook")
+        pb = dict.get(entry, "playbook")
         if isinstance(pb, str) and pb:
             pending_counts[pb] = pending_counts.get(pb, 0) + 1
     for playbook in playbooks:
         routes_state = state.get("routes")
-        slot = routes_state.get(playbook) \
+        slot = dict.get(routes_state, playbook) \
             if isinstance(routes_state, dict) else None
         slot = slot or {}
         if not isinstance(slot, dict):
             slot = {}
+        slot = dict(dict.items(slot))
         verdict, reason = verdict_for(slot, family=family)
         stamps = routes_map.get(playbook) or ()
         routes[playbook] = {

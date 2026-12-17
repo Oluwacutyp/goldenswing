@@ -286,6 +286,15 @@ def targets_as_prices(targets) -> list[float]:
         # not a rung and mints nothing.
         stored = {k: v for k, v in list(dict.items(targets))[:64]
                   if type(k) is str}
+        # A rung gap (tp2/tp3 declared, tp1 absent) let the
+        # far rung pose as TP1 (judge8c): the ladder's first
+        # rung is TP1 or there is no ladder.
+        _rungs = ("tp1", "tp2", "tp3")
+        _present = [r for r in _rungs
+                    if stored.get(r) is not None]
+        if _present and _present != list(
+                _rungs[:len(_present)]):
+            raise ValueError("a target is not a price")
         prices = []
         for rung in ("tp1", "tp2", "tp3", "planned_objective"):
             if rung not in stored:
@@ -882,6 +891,38 @@ class ScenarioBook:
                         "independent")
                     for v in relationships.values()):
             gap("'relationships' is not a mapping of records")
+        # A forged kind restored as fact (two longs marked
+        # "competing"), a reversed duplicate pair overwrote
+        # its twin on rekey, and a parent cycle a<->b
+        # restored whole (judge8c).  Kind is recomputed from
+        # the scenarios themselves; one unordered pair once;
+        # parent chains must terminate.
+        _seen_pairs = set()
+        for v in relationships.values():
+            _pair = frozenset((v.get("a"), v.get("b")))
+            if _pair in _seen_pairs:
+                gap("'relationships' carries a duplicate pair")
+            _seen_pairs.add(_pair)
+            _kind, _ev = pair_relationship(
+                scenarios[v.get("a")], scenarios[v.get("b")])
+            if v.get("kind") != _kind:
+                # Forged or merely stale (geometry moved
+                # since the last refresh): the claimed kind
+                # is dropped, never restored as fact — and
+                # the book itself survives either way.
+                v["kind"] = _kind
+        for sid, sc in scenarios.items():
+            _seen_chain = {sid}
+            _parent = sc.get("parent_scenario_id")
+            while _parent is not None:
+                if _parent in _seen_chain:
+                    gap(f"scenario {sid!r} parent chain "
+                        "cycles")
+                _seen_chain.add(_parent)
+                _parent_sc = scenarios.get(_parent)
+                if _parent_sc is None:
+                    break
+                _parent = _parent_sc.get("parent_scenario_id")
         if len(scenarios) > 10000:
             gap("'scenarios' is oversized")
     def restore(self, state: dict) -> dict:
@@ -1076,7 +1117,19 @@ class ScenarioBook:
         # blessed (journal7c).
         _score = float(setup.score) \
             if type(setup.score) in (int, float) else math.nan
-        if not math.isfinite(_score) \
+        # Mutated-after-construction junk crashed the bridge
+        # (validity_bars="x" int(), string targets) or stored
+        # a score the restore validator rejects (1e308), and
+        # respelled evidence groups duplicated (judge8c).
+        try:
+            _targets = targets_as_prices(setup.targets)
+        except (TypeError, ValueError):
+            _targets = None
+        _validity_bars = _exact_int(setup.validity_bars)
+        if not math.isfinite(_score) or abs(_score) > 1000.0 \
+                or _targets is None \
+                or _validity_bars is None \
+                or not 0 <= _validity_bars <= 10 ** 6 \
                 or type(setup.entry_ref) not in (int, float) \
                 or type(setup.invalidation) not in (int, float):
             return [{
@@ -1116,7 +1169,7 @@ class ScenarioBook:
             "geometry": {
                 "entry": float(setup.entry_ref),
                 "stop": float(setup.invalidation),
-                "targets": targets_as_prices(setup.targets),
+                "targets": _targets,
                 "zone_id": None},
             "invalidation": {
                 "price": float(setup.invalidation),
@@ -1127,14 +1180,16 @@ class ScenarioBook:
                 "formed_bar_ts": setup.formation_ts,
                 "touch_ts": setup.touch_ts,
                 "expires_ts": setup.expiry_ts,
-                "validity_bars": int(setup.validity_bars)},
+                "validity_bars": _validity_bars},
             "formed_situation_id": situation_id,
             "parent_scenario_id": None,
             "thesis_id": setup.thesis_id,
             "thesis_version": setup.thesis_version,
             "evidence_groups": (
-                [g.strip()[:256] for g in evidence_groups
-                 if type(g) is str and g.strip()]
+                list({ _identity_key(g): g.strip()[:256]
+                       for g in evidence_groups
+                       if type(g) is str and g.strip()
+                       and _identity_key(g)}.values())
                 if isinstance(evidence_groups, (list, tuple))
                 else []),
             "counter_evidence_groups": [],
@@ -1214,7 +1269,13 @@ class ScenarioBook:
             changed = True
         clean_ticket = _clean_ticket(setup.ticket)
         if clean_ticket is not None \
-                and scenario.get("ticket") != clean_ticket:
+                and scenario.get("ticket") != clean_ticket \
+                and _clean_ticket(scenario.get("ticket")) is None:
+            # An entered scenario's ticket is its broker
+            # identity (frozen in the management context): a
+            # refresh swapping it re-pointed reconciliation
+            # at a different trade — note_position already
+            # refused the swap (judge8c).
             scenario["ticket"] = clean_ticket
             changed = True
         if setup.alert_id is not None \
@@ -1416,19 +1477,61 @@ class ScenarioBook:
             import unicodedata
             text = unicodedata.normalize(
                 "NFKC", str.__str__(k)).strip().lower()
-            canon = "".join(c for c in text if c.isalnum())
+            _confusable = {
+                "\u0430": "a", "\u0435": "e", "\u043e": "o",
+                "\u0440": "p", "\u0441": "c", "\u0445": "x",
+                "\u0443": "y", "\u0455": "s", "\u0456": "i",
+                "\u0458": "j", "\u04bb": "h"}
+            canon = "".join(
+                _confusable.get(c, c) for c in text
+                if c.isalnum())
             reserved = {"".join(c for c in name if c.isalnum())
                         for name in _RESERVED_SCENARIO_KEYS}
             return canon not in reserved
 
+        def _secret_key(k) -> bool:
+            # Compact identity: "api key" / "api.key" /
+            # fullwidth respellings evaded the secret regex
+            # (judge8c).
+            import unicodedata
+            canon = "".join(
+                c for c in unicodedata.normalize(
+                    "NFKC", str.__str__(k)).casefold()
+                if c.isalnum())
+            return any(word in canon for word in (
+                "token", "secret", "password", "passwd", "pwd",
+                "apikey", "privatekey", "credential",
+                "authorization", "bearer"))
+
+        def _clean_extra_value(v, depth=0):
+            # Nested extras carried secrets and reserved
+            # fields one level down ({"note": {"api_key": …}},
+            # {"deep": {"s1": …}}) straight into the book
+            # (judge8c).  Bounded, redacted, reserved/secret
+            # keys dropped at every depth.
+            if depth > 4:
+                return None
+            if type(v) is str:
+                return _redact_text(v)
+            if isinstance(v, dict):
+                return {
+                    kk: _clean_extra_value(vv, depth + 1)
+                    for kk, vv in list(dict.items(v))[:64]
+                    if _extra_key(kk) and not _secret_key(kk)}
+            if isinstance(v, (list, tuple)):
+                return [_clean_extra_value(item, depth + 1)
+                        for item in list(v)[:64]]
+            if type(v) in (int, float, bool) or v is None:
+                return v
+            return None
+
         clean_extras = {}
-        for k, v in dict.items(extras or {}):
-            if not _extra_key(k) or _SECRET_KEY.search(k):
+        for k, v in list(dict.items(extras or {}))[:64]:
+            if not _extra_key(k) or _secret_key(k):
                 continue
             # Secret-named extras and secret-bearing strings
             # never land in the book/journal (journal7c).
-            clean_extras[k] = _redact_text(v) \
-                if type(v) is str else v
+            clean_extras[k] = _clean_extra_value(v)
         existing = self.scenarios.get(scenario_id)
         if existing is None and any(
                 _canon_id(sid) == _canon_id(scenario_id)
@@ -1904,6 +2007,15 @@ class ScenarioBook:
             if not isinstance(tid, str) or not tid.strip():
                 self._persist()
                 return records
+            if tid not in self.scenarios and any(
+                    _canon_id(sid) == _canon_id(tid)
+                    for sid in list(self.scenarios)
+                    + [c.get("scenario_id")
+                       for c in self.closed]):
+                # A respelled thesis id minted a twin mirror
+                # competing with itself (judge8c).
+                self._persist()
+                return records
             scenario = self.scenarios.get(tid)
             if scenario is None:
                 self._seq += 1
@@ -1968,8 +2080,20 @@ class ScenarioBook:
                     "standing": {
                         "p": _prob_or_none(
                             active.get("winner_p")),
-                        "peak_p": _prob_or_none(
-                            active.get("peak_p")),
+                        # peak below p restored as fact and
+                        # the book's own restore then rejected
+                        # it (judge8c): peak is at least p.
+                        "peak_p": (max(
+                            _prob_or_none(
+                                active.get("winner_p")) or 0.0,
+                            _prob_or_none(
+                                active.get("peak_p")) or 0.0)
+                            if _prob_or_none(
+                                active.get("winner_p"))
+                            is not None
+                            or _prob_or_none(
+                                active.get("peak_p"))
+                            is not None else None),
                         "state": (_canon_word(active.get("state"))
                                   if _canon_word(
                                       active.get("state"))
@@ -2008,8 +2132,10 @@ class ScenarioBook:
                     active.get("scenario")
                 standing["p"] = _prob_or_none(
                     active.get("winner_p"))
-                standing["peak_p"] = _prob_or_none(
-                    active.get("peak_p"))
+                _peak = _prob_or_none(active.get("peak_p"))
+                if standing["p"] is not None:
+                    _peak = max(standing["p"], _peak or 0.0)
+                standing["peak_p"] = _peak
                 standing["state"] = (
                     _canon_word(active.get("state"))
                     if _canon_word(active.get("state"))

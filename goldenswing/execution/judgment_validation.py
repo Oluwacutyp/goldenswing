@@ -296,8 +296,15 @@ def _skeleton(v) -> str:
     separator spelling ("gate.friction" / "gate_friction" /
     "gate:friction" / "layer_max_positions" for
     "layer.max_positions") is one word (judge7b)."""
+    # Leet respellings are the word a reader sees
+    # (judge8b): "gate.fricti0n" is gate.friction, never an
+    # executed decision.  Skeleton-only: playbook identity
+    # (_canon_label) keeps its digits.
+    _leet = str.maketrans({"0": "o", "1": "l", "3": "e",
+                           "4": "a", "5": "s", "7": "t",
+                           "8": "b"})
     return "".join(ch for ch in _canon_label(v)
-                   if ch.isalnum())
+                   if ch.isalnum()).translate(_leet)
 
 
 def _category_of(shadow: dict) -> int | None:
@@ -336,10 +343,30 @@ def _category_of(shadow: dict) -> int | None:
         # layer.max_positions — the old dot-join turned the
         # second into layer.max.positions and demoted a
         # hard-risk refusal to executed (judge7b).
+        # Roman-numeral category ("\u2167" is 8) is the same
+        # category (judge8b).
+        _roman = {"i": 1, "ii": 2, "iii": 3, "iv": 4, "v": 5,
+                  "vi": 6, "vii": 7, "viii": 8, "ix": 9,
+                  "x": 10}
+        if text in _roman:
+            return _roman[text]
         skeleton = _skeleton(code)
         for raw_code, category in _CODE_TO_CATEGORY.items():
             if skeleton == _skeleton(raw_code):
                 return category
+        # A bare suffix word ("friction", "solvency",
+        # "max_positions", "sizing_mode") names its code
+        # (judge8b); where suffixes span categories, hard
+        # risk wins and anything else stays unclassified.
+        _suffix_cats = {
+            category for raw_code, category
+            in _CODE_TO_CATEGORY.items()
+            if skeleton and skeleton == _skeleton(
+                raw_code.rsplit(".", 1)[-1])}
+        if CATEGORY_HARD_RISK in _suffix_cats:
+            return CATEGORY_HARD_RISK
+        if len(_suffix_cats) == 1:
+            return next(iter(_suffix_cats))
         return _CODE_TO_CATEGORY.get(code)
     return None
 
@@ -369,7 +396,10 @@ def gate_class(shadow: dict) -> str:
     # terminal refusal respelled with slashes/punctuation):
     # hard risk wins — never scored as an executed decision.
     if CATEGORY_HARD_RISK in categories or orders.intersection(
-            {_skeleton(v) for v in TERMINAL_ORDER_REFUSALS}):
+            {_skeleton(v) for v in TERMINAL_ORDER_REFUSALS}) \
+            or results.intersection(
+                {"refusedhard", "hardrefusal", "hardrisk",
+                 "refusedhardrisk", "hardveto"}):
         return GATE_REFUSED_HARD
     refused_result = bool(results.intersection(
         {"refused", "rejected", "denied", "blocked"}))
@@ -444,11 +474,21 @@ def build_pairs(records: list[dict],
                         row.get("playbook"))
         if key is None:
             continue  # empty identity joins nothing
-        # First outcome wins; a later differing reconciliation
-        # under the same key never rewrites it.
+        # First outcome wins; a later IDENTICAL copy is one
+        # outcome, but a later DIFFERING reconciliation under
+        # the same key makes the outcome ambiguous — it
+        # grades nothing (judge8b: first-voice-wins let a
+        # forged +1R stand beside its -1R contradiction).
         if key not in outcomes:
             outcomes[key] = row
             outcome_idx[key] = idx
+        else:
+            def _sig(r):
+                return (_fin(r.get("realized_r")),
+                        _fin(r.get("move")),
+                        _fin(r.get("entry")))
+            if _sig(outcomes[key]) != _sig(row):
+                outcomes[key] = {"_ambiguous": True}
     # Duplicate judgment keys: identical rows (evaluation
     # passes carried + raw) are one candidate; a materially
     # different later verdict under one key is the ambiguous
@@ -622,17 +662,25 @@ def _segment_stats(pairs: list[dict]) -> dict[str, Any]:
             and _fin(p.get("realized_r")) is not None
             and abs(float(p["realized_r"])) <= _R_MAX]
     excluded = [p for p in pairs if p.get("r_excluded")]
-    takes = [p for p in done if _exact_str(p.get("judgment_decision")) == "take"]
-    abstains = [p for p in done
-                if _exact_str(p.get("judgment_decision")) == "abstain"]
-    executed = [p for p in done if _exact_str(p.get("gate")) == GATE_EXECUTED]
+    # Respelled voices count consistently everywhere or
+    # nowhere (judge8b: "TAKE"/"EXECUTED" fed calibration
+    # but no take/executed cell).
+    def _decision(p):
+        return _canon_label(p.get("judgment_decision"))
+
+    def _gate(p):
+        return _canon_label(p.get("gate"))
+
+    takes = [p for p in done if _decision(p) == "take"]
+    abstains = [p for p in done if _decision(p) == "abstain"]
+    executed = [p for p in done if _gate(p) == GATE_EXECUTED]
     refused_w = [p for p in done
-                 if _exact_str(p.get("gate")) == GATE_REFUSED_WEIGHED]
+                 if _gate(p) == GATE_REFUSED_WEIGHED]
 
     def cell(j_decision: str, gate: str) -> dict[str, Any]:
         rows = [p for p in done
-                if _exact_str(p.get("judgment_decision")) == j_decision
-                and _exact_str(p.get("gate")) == gate]
+                if _decision(p) == j_decision
+                and _gate(p) == gate]
         return {"n": len(rows),
                 "mean_r": _mean([float(p["realized_r"])
                                  for p in rows]),
@@ -656,7 +704,7 @@ def _segment_stats(pairs: list[dict]) -> dict[str, Any]:
             expected_r=(exp_r if exp_r is not None
                         and abs(exp_r) <= _R_MAX else None),
             realized_r=float(p["realized_r"]))
-    hard = [p for p in done if _exact_str(p.get("gate")) == GATE_REFUSED_HARD]
+    hard = [p for p in done if _gate(p) == GATE_REFUSED_HARD]
     return {
         "pairs": len(pairs),
         "with_outcome": len(done),
@@ -695,14 +743,13 @@ def _segment_stats(pairs: list[dict]) -> dict[str, Any]:
         "hard_refusals": {
             "n": len(hard),
             "judgment_take_n": sum(
-                1 for p in hard
-                if _exact_str(p.get("judgment_decision")) == "take"),
+                1 for p in hard if _decision(p) == "take"),
             "mean_r": _mean([float(p["realized_r"]) for p in hard]),
         },
         "execution_failed_n": sum(
-            1 for p in done if _exact_str(p.get("gate")) == GATE_EXECUTION_FAILED),
+            1 for p in done if _gate(p) == GATE_EXECUTION_FAILED),
         "not_a_decision_n": sum(
-            1 for p in pairs if _exact_str(p.get("gate")) == GATE_NOT_A_DECISION),
+            1 for p in pairs if _gate(p) == GATE_NOT_A_DECISION),
         "calibration": calibration_view(buckets),
     }
 

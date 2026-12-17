@@ -144,9 +144,19 @@ def _key(value) -> str | None:
     Unhashable/junk keys raised TypeError into the order path
     (order4a) — they are simply unknown identities here."""
     name = _name(value)
-    # Outer respelling is one identity: "k" and "k " were
-    # two live opportunities for one setup (judge7c).
-    return name.strip() if name is not None else None
+    if name is None:
+        return None
+    # Respelled identity is one identity: "k"/"k " (judge7c),
+    # zero-width and fullwidth respellings (judge8c) were two
+    # live opportunities for one setup.  Case and separators
+    # are the instance key's own facts and stay.
+    import unicodedata
+    text = unicodedata.normalize(
+        "NFKC", str.__str__(name)).strip()
+    text = "".join(
+        c for c in text
+        if unicodedata.category(c) not in ("Cf", "Mn"))
+    return text or None
 
 
 def _sound_conviction(validity) -> float | None:
@@ -692,6 +702,16 @@ def evaluate_counterfactual(*, direction: int, entry: float,
     # Nearest-first ladder, deduped: [103, 102] made TP1 the
     # far rung and TP2 the near one (judge6c).
     tgts = sorted(set(tgts), key=lambda x: (x - entry_f) * d)
+    # Epsilon-apart rungs are one rung: [102, 102+1e-9] made
+    # the remainder chase an epsilon TP2 into ambiguity
+    # instead of closing at the single TP1 (judge8c).
+    _ladder: list[float] = []
+    for _tgt in tgts:
+        if _ladder and abs(_tgt - _ladder[-1]) \
+                <= entry_f * 1e-5:
+            continue
+        _ladder.append(_tgt)
+    tgts = _ladder
     _spread = _finite(spread_points)
     if _spread is None or not 0 <= _spread <= 1000.0:
         return Counterfactual(outcome=CF_UNRESOLVED,
@@ -992,12 +1012,31 @@ def classify_avoidability(*, reason_code: str,
         return (MISS_PENDING,
                 ("counterfactual outcome unreadable — "
                  "nothing to judge yet"))
-    if outcome in (CF_TP1_HIT, CF_TP2_HIT) and (
+    _cf_r = _finite(getattr(counterfactual, "realized_r", None))
+    if (outcome in (CF_TP1_HIT, CF_TP2_HIT) and (
             getattr(counterfactual, "tp1_hit", None) is not True
             or getattr(counterfactual, "entry_filled", None)
-            is not True):
-        # Outcome claims a win its own fields deny
-        # (judge7c forged CF read avoidable at -5R).
+            is not True
+            or getattr(counterfactual, "stop_hit", None)
+            is True
+            or (outcome == CF_TP2_HIT and getattr(
+                counterfactual, "tp2_hit", None) is not True)
+            or (getattr(counterfactual, "realized_r", None)
+                is not None
+                and (_cf_r is None or _cf_r < -1.0)))) \
+            or (outcome == CF_STOP_HIT and (
+                getattr(counterfactual, "tp1_hit", None)
+                is True
+                or getattr(counterfactual, "stop_hit", None)
+                is not True
+                or getattr(counterfactual, "entry_filled", None)
+                is not True)) \
+            or (outcome == CF_NO_ENTRY and getattr(
+                counterfactual, "entry_filled", None) is True):
+        # Outcome claims a result its own fields deny
+        # (judge7c forged CF read avoidable at -5R; judge8c:
+        # tp2 without tp2_hit, a win with stop_hit, a stop
+        # that also banked TP1, a no-entry that filled).
         return (MISS_PENDING,
                 ("counterfactual fields contradict its "
                  "outcome — nothing to judge yet"))
@@ -1230,7 +1269,17 @@ class MissedTracker:
                     targets_ok = False
                     break
                 targets_f.append(tf)
+        # A fake trigger clock ("X9") stored an open miss
+        # awaiting resolution on a timeframe nothing
+        # dispatches on — record_refusal already refused it
+        # (judge8c).
+        _trigger_ok = trigger_tf is None or (
+            _name(trigger_tf) is not None
+            and trigger_tf in (
+                "M1", "M3", "M5", "M15", "M30", "H1", "H2",
+                "H4", "D1", "W1", "MN1"))
         valid = k is not None and _name(playbook) is not None \
+            and _trigger_ok \
             and d != 0 and entry_f is not None \
             and (invalidation is None or inv_f is not None) \
             and atr_f is not None and 0.0 <= atr_f <= 1e7 \

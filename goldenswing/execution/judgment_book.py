@@ -787,10 +787,18 @@ def configurations_of(situation: dict) -> list[dict]:
     # Respelled TF keys ("h1") are the same clock; the first
     # spelling of a clock wins (judge6b).
     per_tf_canon = {}
+    _dup_tf = set()
     for raw_tf, raw_state in per_tf.items():
         canon_tf = _canon_tf(raw_tf)
         if canon_tf is not None:
+            # Contradictory respelled voices for one clock
+            # ("H1" bias +1 beside "h1" bias -1) are unreadable
+            # evidence, never first-voice-wins (judge8b).
+            if canon_tf in per_tf_canon:
+                _dup_tf.add(canon_tf)
             per_tf_canon.setdefault(canon_tf, raw_state)
+    for canon_tf in _dup_tf:
+        per_tf_canon.pop(canon_tf, None)
     for tf in _TF_ORDER:
         if isinstance(per_tf_canon.get(tf), dict) and _canon_dup(
                 per_tf_canon.get(tf),
@@ -844,9 +852,11 @@ def configurations_of(situation: dict) -> list[dict]:
         if pair[0] is None or pair[1] is None \
                 or pair[0] == pair[1]:
             continue
-        if pair in seen_pairs:
+        if (pair, kind) in seen_pairs:
             continue
-        seen_pairs.add(pair)
+        # One pair carrying two kinds is two configurations;
+        # dropping the second hid its coverage gap (judge8b).
+        seen_pairs.add((pair, kind))
         out.append({
             "key": f"rel:{pair[0]}->{pair[1]}:{kind}",
             "kind": "relationship",
@@ -1028,6 +1038,11 @@ class CoverageTracker:
         self._state: dict[str, dict] = {}
         self._last_cycle = None
         self._seen_cycles: dict = {}
+        # Entries this tracker itself created, by identity
+        # token: state is in-memory only (a restart restarts
+        # the window), so a pre-filled entry claiming count
+        # 99 is forged persistence, never a gap (judge8b).
+        self._entry_tokens: dict = {}
 
     def _strongest(self):
         state = getattr(self, "_state", None)
@@ -1039,9 +1054,15 @@ class CoverageTracker:
         else:
             window = 3
         entries = []
-        for raw_entry in dict.values(state):
+        tokens = getattr(self, "_entry_tokens", None)
+        if not isinstance(tokens, dict):
+            tokens = {}
+        for raw_key, raw_entry in dict.items(state):
             entry = _clean_coverage_entry(raw_entry)
-            if entry is not None:
+            if entry is not None \
+                    and entry.get("_token") is not None \
+                    and entry.get("_token") \
+                    is tokens.get(_exact_str(raw_key)):
                 entries.append(entry)
         active = [(_strength(e["config"], e["count"]), e)
                   for e in entries
@@ -1070,14 +1091,26 @@ class CoverageTracker:
         raw_state = self._state if isinstance(
             getattr(self, "_state", None), dict) else {}
         clean_state = {}
+        tokens = getattr(self, "_entry_tokens", None)
+        if not isinstance(tokens, dict):
+            tokens = {}
         for raw_key, raw_entry in dict.items(raw_state):
             key = _exact_str(raw_key)
             entry = _clean_coverage_entry(raw_entry)
             if key is None or entry is None \
                     or entry["config"]["key"] != key:
                 continue
+            if entry.get("_token") is None \
+                    or entry.get("_token") is not tokens.get(key):
+                # Not an entry this tracker observed into
+                # being: its claimed persistence is forged.
+                entry = {**entry, "count": 0, "fired": False}
+                entry.pop("_token", None)
             clean_state[key] = entry
         self._state = clean_state
+        self._entry_tokens = {
+            k: v for k, v in tokens.items()
+            if k in clean_state}
         # Re-feeding the same cycle (same ts + situation id)
         # is one observation, not persistence: it must not
         # advance the window toward a fabricated gap.
@@ -1114,12 +1147,21 @@ class CoverageTracker:
                 continue
             entry = self._state.get(config["key"])
             if entry is None:
+                token = object()
                 entry = {"count": 0,
                          "first_ts": _stamp_or_none(ts),
                          "first_situation_id":
                              _stamp_or_none(situation_id),
-                         "fired": False, "config": config}
+                         "fired": False, "config": config,
+                         "_token": token}
+                self._entry_tokens[config["key"]] = token
                 self._state[config["key"]] = entry
+            elif entry.get("_token") is None \
+                    or entry.get("_token") is not \
+                    self._entry_tokens.get(config["key"]):
+                token = object()
+                entry["_token"] = token
+                self._entry_tokens[config["key"]] = token
             entry["count"] += 1
             entry["config"] = config
             present[config["key"]] = entry
@@ -1172,6 +1214,56 @@ class CoverageTracker:
         return records, strongest
 
 
+def _clean_gap_record(raw):
+    """A tracker gap record in exactly the journaled shape:
+    known fields only, bounded/redacted text, sane counts —
+    a forged record carrying a verdict or a secret blob
+    never rides out as the book's own (judge8b)."""
+    row = _dict(raw)
+    if row.get("type") != "coverage_gap":
+        return None
+    config = _dict(row.get("configuration"))
+    clean_config = {}
+    for key in ("key", "kind", "tf", "htf", "ltf",
+                "rel_kind", "label", "phase"):
+        text = _exact_str(config.get(key))
+        if text is not None:
+            clean_config[key] = _redact(text[:256])
+    bias = _exact_f(config.get("bias"))
+    if bias in (-1.0, 0.0, 1.0):
+        clean_config["bias"] = int(bias)
+    label = _exact_str(row.get("label"))
+    config_key = _exact_str(row.get("config_key"))
+    cycles = row.get("cycles")
+    window = row.get("window")
+    return {
+        "type": "coverage_gap",
+        "ts": _stamp_or_none(row.get("ts")),
+        "config_key": config_key[:256] if config_key else None,
+        "configuration": clean_config,
+        "label": _redact(" ".join(label[:256].split()))
+        if label else None,
+        "first_seen_ts": _stamp_or_none(
+            row.get("first_seen_ts")),
+        "first_situation_id": _stamp_or_none(
+            row.get("first_situation_id")),
+        "cycles": (int.__int__(cycles)
+                   if isinstance(cycles, int)
+                   and not isinstance(cycles, bool)
+                   and 0 <= int.__int__(cycles) <= 10000
+                   else 0),
+        "window": (int.__int__(window)
+                   if isinstance(window, int)
+                   and not isinstance(window, bool)
+                   and 0 <= int.__int__(window) <= 10000
+                   else None),
+        "situation_id": _stamp_or_none(
+            row.get("situation_id")),
+        "detail": _redact(
+            (_exact_str(row.get("detail")) or "")[:512]),
+    }
+
+
 # ------------------------------------------------------------ the cycle
 
 def evaluate_book(book, *, ts, situation_id=None,
@@ -1208,7 +1300,17 @@ def evaluate_book(book, *, ts, situation_id=None,
                     break
         except Exception:  # noqa: BLE001 - junk iterable
             live_rows = []
-    live = [_dict(sc) for sc in live_rows if isinstance(sc, dict)]
+    # Deep snapshot at capture (judge8b): a relationships
+    # property mutating a scenario's nested s1 after live()
+    # must not rewrite the evidence being judged.
+    live = []
+    for sc in live_rows:
+        if not isinstance(sc, dict):
+            continue
+        try:
+            live.append(copy.deepcopy(_dict(sc)))
+        except Exception:  # noqa: BLE001 - uncopyable shape
+            live.append(_dict(sc))
     by_id: dict = {}
     dup_ids: set = set()
     for sc in live:
@@ -1232,8 +1334,25 @@ def evaluate_book(book, *, ts, situation_id=None,
     except Exception:  # noqa: BLE001 - lying book
         rels = None
     rels = _dict(rels)
+    _rel_rows = []
     for key in sorted(rels, key=lambda k: _exact_str(k) or ""):
-        rel = _dict(dict.get(rels, key))
+        raw_rel = dict.get(rels, key)
+        # A list of relationships, or one nested under a
+        # "relationship" wrapper, is the same pairing
+        # (judge8b): it must never fall through to lone takes.
+        _expanded = _seq(raw_rel, 10000) \
+            if isinstance(raw_rel, (list, tuple)) else None
+        for _one in (_expanded if _expanded is not None
+                     else [raw_rel]):
+            _one = _dict(_one)
+            for _wrap in ("relationship", "pairing"):
+                _nested = _dict(_one.get(_wrap))
+                if _nested:
+                    _one = {**_nested, **{
+                        k: v for k, v in _one.items()
+                        if _canon_word(k) != _wrap}}
+            _rel_rows.append(_one)
+    for rel in _rel_rows:
         # Respelled kinds and endpoint keys are the same
         # pairing (judge7b): "competing_pair" / "conflicting"
         # (opposite directions, shared region) / a duplicate
@@ -1243,12 +1362,19 @@ def evaluate_book(book, *, ts, situation_id=None,
         kinds = {_canon_word(v) for k, v in rel.items()
                  if _canon_word(k) == "kind"}
         if not rel or not kinds.intersection(
-                {"competing", "competing_pair", "conflicting"}):
+                {"competing", "competing_pair", "conflicting",
+                 "opposing", "conflict", "versus", "vs",
+                 "rival", "head_to_head", "opposite",
+                 "competing_scenarios"}):
             continue
         sides = []
         ambiguous = []
-        for names in ({"a", "a_id", "scenario_a", "first"},
-                      {"b", "b_id", "scenario_b", "second"}):
+        for names in ({"a", "a_id", "scenario_a", "first",
+                       "left", "side_a", "scenario_1",
+                       "first_scenario"},
+                      {"b", "b_id", "scenario_b", "second",
+                       "right", "side_b", "scenario_2",
+                       "second_scenario"}):
             values = [v for k, v in rel.items()
                       if _canon_word(k) in names]
             identities = {_identity_key(v) for v in values}
@@ -1256,6 +1382,21 @@ def evaluate_book(book, *, ts, situation_id=None,
             ambiguous.extend(identities)
             sides.append(values[0] if len(identities) == 1
                          else None)
+        if sides[0] is None and sides[1] is None:
+            # List endpoints: {"pair": ["A", "B"]} and its
+            # respellings name the same two sides (judge8b).
+            for k, v in rel.items():
+                if _canon_word(k) in (
+                        "pair", "scenarios", "members",
+                        "sides", "scenario_ids"):
+                    listed = _seq(v, 10000)
+                    if listed is not None and len(listed) == 2:
+                        sides = list(listed)
+                        ambiguous.extend(
+                            x for x in (_identity_key(sides[0]),
+                                        _identity_key(sides[1]))
+                            if x is not None)
+                    break
         a = by_id.get(_identity_key(sides[0]))
         b = by_id.get(_identity_key(sides[1]))
         if a is None or b is None:
@@ -1316,9 +1457,10 @@ def evaluate_book(book, *, ts, situation_id=None,
             # here would journal as the book's own verdict
             # (journal7c).
             records += [
-                copy.deepcopy(_dict(r)) for r in gap_records
+                _clean_gap_record(r) for r in gap_records
                 if isinstance(r, dict)
-                and _dict(r).get("type") == "coverage_gap"]
+                and _dict(r).get("type") == "coverage_gap"
+                and _clean_gap_record(r) is not None]
         if isinstance(strongest, dict) and strongest:
             clean_strongest = _dict(strongest)
             if _exact_str(clean_strongest.get("config_key")) \

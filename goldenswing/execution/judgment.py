@@ -76,6 +76,7 @@ doctrine):
 from __future__ import annotations
 
 import math
+import re
 import unicodedata
 from dataclasses import dataclass, field
 from itertools import islice as _islice
@@ -460,16 +461,22 @@ def _note_text(value, default: str) -> str:
 
 
 def _clean_reads(reads) -> list:
-    """Well-formed (name, ±1, note) reads only, first per
+    """Well-formed (name, ±1, note) reads only, one per
     canonical known name: malformed/unknown/duplicate-variant
     reads are no evidence, never a crash, never a 2nd vote.
-    An oversized aggregate is forged outright (the known
-    names bound a real read list to a dozen) — no evidence,
-    never a scan that misses a late dissent."""
+    A name stated in BOTH directions contradicts itself and
+    votes neither way — first-voice-wins dropped the dissent
+    duplicate and a tie took (judge8a).  Leet spellings are
+    the read a reader sees ("fo11ow_through" dissent dropped
+    out of the vote).  An oversized aggregate is forged
+    outright (the known names bound a real read list to a
+    dozen) — no evidence, never a scan that misses a late
+    dissent."""
     rows = _seq_items(reads, 256)
     if rows is None:
         return []
-    out, seen = [], set()
+    out = {}
+    contradicted = set()
     for r in rows:
         parts = _seq_items(r, 3)
         if parts is None or len(parts) != 3:
@@ -477,17 +484,22 @@ def _clean_reads(reads) -> list:
         name, d, note = parts
         if not isinstance(name, str):
             continue
-        name = _KNOWN_READ_BY_CANON.get(_canon_label(name))
-        if name is None or name in seen:
+        name = _KNOWN_READ_BY_CANON.get(
+            _canon_label(name).translate(_LEET))
+        if name is None or name in contradicted:
             continue
         d = _direction(d)
         if not d:
             continue
-        seen.add(name)
+        if name in out:
+            if out[name][1] != d:
+                del out[name]
+                contradicted.add(name)
+            continue
         note = _exact_str(note)
-        out.append((name, d, note[:512] if note is not None
-                    else ""))
-    return out
+        out[name] = (name, d, note[:512] if note is not None
+                     else "")
+    return list(out.values())
 
 
 def _islice_items(value):
@@ -606,7 +618,11 @@ def _parse_regime_label(label) -> dict:
         # str() of a forged label object crashed the
         # measurement; a non-string label is absent.
         return out
-    parts = label[:256].split("/")
+    # Separator respellings are the same label a reader
+    # sees ("down.trend..." bypassed the direction read,
+    # judge8a); underscores stay (clean_trend is one word).
+    parts = [p for p in re.split(
+        r"[/|.\s]+", label[:256].strip()) if p]
     for key, part in zip(out, parts):
         out[key] = part[:64] or None
     return out
@@ -813,6 +829,10 @@ def _clean_bars(bars) -> list[dict]:
                 continue
         else:
             stamp = int.__int__(stamp)
+            if not 0 <= stamp <= 253402300799:
+                # A 10**30 stamp is no bar time a chart
+                # printed (judge8a unbounded stamp).
+                continue
         prices = [_price_f(row.get(k)) for k in "ohlc"]
         if any(v is None for v in prices):
             continue
@@ -1594,22 +1614,51 @@ def verdict_from_structure(structure: DecisionStructure,
     # journal is exactly what the verdict counted.
     def _consistent(read):
         name, d, _note = read
+        # Stated measured fields must agree with the read
+        # they claim to summarise (judge8a): "strong" on a
+        # 0.2 ATR leg, accepted on 1/99 closes, held through
+        # a 99% retracement all voted a take while the
+        # journaled fields said the opposite.  Absent fields
+        # (None atr/retracement, 0 closes) keep the
+        # hand-built-reads contract; stated ones are proof.
+        _atr = _exact_f(structure.displacement_atr)
+        _closes = _exact_f(structure.acceptance_closes)
+        _retr = _exact_f(structure.retracement_frac)
+        _disp_state = _enum(structure.displacement, _DISP,
+                            "absent")
+        _disp_dir = _direction(structure.displacement_direction)
         if name == "displacement":
-            state = _enum(structure.displacement, _DISP,
-                          "absent")
+            state = _disp_state
             if state == "none":
                 return False
-            if state in ("weak", "strong") and _direction(
-                    structure.displacement_direction) != d:
+            if state in ("weak", "strong") and _disp_dir != d:
+                return False
+            if state == "strong" and _atr is not None \
+                    and _atr < DISP_MIN_ATR - 0.001:
+                return False
+            if state == "weak" and _atr is not None \
+                    and _atr < DISP_WEAK_MIN_ATR - 0.001:
                 return False
         elif name == "acceptance":
             state = _enum(structure.acceptance, _ACC, "absent")
             if state in ("accepted", "forming") and _direction(
                     structure.acceptance_direction) != d:
                 return False
-            if state == "rejected" and _direction(
-                    structure.displacement_direction) != -d:
+            if state == "rejected" and _disp_dir != -d:
                 return False
+            if state in ("accepted", "forming", "rejected") \
+                    and _disp_state == "none":
+                # Acceptance is only measured behind a
+                # displacement; none stated, no acceptance.
+                return False
+            if state in ("accepted", "forming") \
+                    and _disp_dir == -d:
+                return False
+            if _closes is not None and _closes != 0:
+                _want = {"accepted": 2.0, "forming": 1.0,
+                         "rejected": 0.0}.get(state)
+                if _want is not None and _closes != _want:
+                    return False
         elif name == "follow_through":
             state = _enum(structure.follow_through, _FT,
                           "absent")
@@ -1620,6 +1669,19 @@ def verdict_from_structure(structure: DecisionStructure,
                     structure.follow_through_direction) != -d:
                 return False
             if state == "returned":
+                return False
+            if state in ("held", "failed") and _disp_dir \
+                    and _disp_dir != _direction(
+                        structure.follow_through_direction):
+                return False
+            if state == "held" and _retr is not None \
+                    and _retr > 0.501:
+                return False
+            if state == "failed" and _retr is not None \
+                    and (_retr < 0.499 or _retr == 1.0):
+                # Failed retraces beyond half (past the
+                # entry, >1.0, is still failed); exactly
+                # 1.0 is "returned", which casts no vote.
                 return False
         elif name == "htf_bias":
             biases = [b for b in (_bias(structure.bias_d1),
@@ -1863,6 +1925,16 @@ def verdict_from_structure(structure: DecisionStructure,
     # Room feeds expected_r through the 20R cap (judgment4
     # pin); only its recorded form is bounded (judge5a).
     _room = _exact_f(structure.room_r)
+    # Stated structure levels price THIS candidate or they
+    # price nothing (judge8a): entry/stop levels from a
+    # different candidate journaled its target/room as this
+    # trade's payoff.
+    _lvl_entry = _price_f(structure.entry_level)
+    _lvl_stop = _price_f(structure.stop_level)
+    if (_lvl_entry is not None and _lvl_entry != entry) \
+            or (_lvl_stop is not None and _lvl_stop != stop):
+        _target = None
+        _room = None
     _raw_r = None
     if _target is not None and _target > 0 and stop_dist \
             and (_target - entry) * direction > 0:

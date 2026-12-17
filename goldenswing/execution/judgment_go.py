@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 
@@ -133,7 +134,8 @@ def _jsonable(value, _seen=None, _depth=0):
     if value is None or type(value) is bool:
         return value
     if isinstance(value, str):
-        return str.__str__(value)
+        text = str.__str__(value)
+        return text if len(text) <= 1_000_000 else None
     if isinstance(value, float):
         f = float.__float__(value)
         return f if math.isfinite(f) else None
@@ -150,6 +152,7 @@ def _jsonable(value, _seen=None, _depth=0):
         if dict.__len__(value) > 10000:
             return None
         out = {}
+        _canon_seen = set()
         for k, v in dict.items(value):
             if isinstance(k, str):
                 key = str.__str__(k)
@@ -163,6 +166,16 @@ def _jsonable(value, _seen=None, _depth=0):
                 continue
             if key in out:
                 continue
+            # Respelled duplicate keys (judge8b): Go's JSON
+            # decoder matches struct fields case-insensitively,
+            # so {"direction": 1, "Direction": -1} read -1 in
+            # Go and 1 in Python.  First voice wins, by
+            # alphanumeric skeleton.
+            _canon = "".join(
+                ch for ch in key.lower() if ch.isalnum())
+            if _canon in _canon_seen:
+                continue
+            _canon_seen.add(_canon)
             out[key] = _jsonable(v, _seen, _depth + 1)
         return out
     if isinstance(value, (list, tuple, set, frozenset)):
@@ -441,6 +454,34 @@ def _validate_go_verdict(verdict, candidate_direction=None) -> None:
     reason = _exact_str(verdict.get("reason"))
     if reason is None or not reason.strip():
         bad("reason")
+    # Verdict text is journaled verbatim (judge8b): a
+    # secret-shaped string anywhere in it, or a reason
+    # instructing against its own decision, is a forged
+    # verdict, never evidence.
+    _secret = re.compile(
+        r"(?i)\b(token|secret|password|passwd|pwd|"
+        r"api[_-]?key|authorization|bearer)\s*[:=]?\s+\S+"
+        r"|\b(token|secret|password|passwd|pwd|"
+        r"api[_-]?key|authorization|bearer)\s*[:=]\s*\S+")
+
+    def _scan_secret(value, _depth=0):
+        if _depth > 32:
+            bad("verdict depth")
+        if isinstance(value, str):
+            if _secret.search(str.__str__(value)):
+                bad("verdict secret-shaped text")
+        elif isinstance(value, dict):
+            for _v in dict.values(value):
+                _scan_secret(_v, _depth + 1)
+        elif isinstance(value, (list, tuple)):
+            for _v in _seq(value, 10000) or []:
+                _scan_secret(_v, _depth + 1)
+
+    _scan_secret(verdict)
+    from .judgment_brain import _contradicts
+    if _contradicts(reason, {"decision": decision,
+                              "direction": direction}):
+        bad("reason contradicts decision")
     conf = _fin(verdict.get("confidence"))
     if conf is None or not 0.0 <= conf \
             <= CONFIDENCE_UNCALIBRATED_CAP:
@@ -448,7 +489,11 @@ def _validate_go_verdict(verdict, candidate_direction=None) -> None:
     exp = verdict.get("expected_r")
     if exp is not None:
         exp_f = _fin(exp)
-        if exp_f is None or not 0.0 < exp_f <= EXPECTED_R_CAP:
+        # The verdict rounds expected_r to 4dp (judge8b): an
+        # epsilon 1e-12 is not a payoff either rung wrote.
+        if exp_f is None or not 0.0001 <= exp_f \
+                <= EXPECTED_R_CAP \
+                or abs(exp_f - round(exp_f, 4)) > 1e-9:
             bad("expected_r")
     for key in ("reason", "confidence_basis",
                 "expected_r_basis"):
@@ -520,7 +565,9 @@ def _validate_go_verdict(verdict, candidate_direction=None) -> None:
             _canon_keys = [
                 "".join(ch for ch in (_exact_str(k) or "").lower()
                         if ch.isalnum()) for k in read]
-            if len(_canon_keys) != len(set(_canon_keys)):
+            if len(_canon_keys) != len(set(_canon_keys)) \
+                    or set(_canon_keys) != {
+                        "name", "direction", "note"}:
                 bad("structure.reads entry")
             name = _exact_str(read.get("name"))
             read_dir_f = _fin(read.get("direction"))

@@ -448,8 +448,25 @@ def _draft_explanation(structure: dict, verdict: dict,
     if not isinstance(raw, (bytes, bytearray)) \
             or len(raw) > MAX_REPLY_BYTES:
         return None
+    def _no_dup_keys(pairs):
+        # Duplicate JSON keys are a parser differential
+        # (judge8b, the Go rung's judge7b shape): first-voice
+        # and last-voice readers disagree on the explanation.
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError("duplicate JSON key")
+            obj[key] = value
+        return obj
+
+    def _reject_constant(name):
+        raise ValueError(name)
+
     try:
-        payload = json.loads(bytes(raw).decode("utf-8"))
+        payload = json.loads(
+            bytes(raw).decode("utf-8"),
+            object_pairs_hook=_no_dup_keys,
+            parse_constant=_reject_constant)
     except (ValueError, UnicodeDecodeError, RecursionError):
         return None
     if not isinstance(payload, dict):
@@ -466,7 +483,9 @@ def _draft_explanation(structure: dict, verdict: dict,
             or len(content) > MAX_REPLY_BYTES:
         return None
     try:
-        reply = json.loads(content)
+        reply = json.loads(
+            content, object_pairs_hook=_no_dup_keys,
+            parse_constant=_reject_constant)
     except (ValueError, RecursionError):
         return None
     if not isinstance(reply, dict):
@@ -476,9 +495,15 @@ def _draft_explanation(structure: dict, verdict: dict,
             or not explanation.strip() \
             or len(explanation) > MAX_EXPLANATION_CHARS \
             or any(ord(c) < 32 and c not in "\n\t"
-                   or ord(c) == 127
+                   or ord(c) in (127, 0x85, 0x2028, 0x2029)
                    or unicodedata.category(c) == "Cf"
-                   for c in explanation):
+                   for c in explanation) \
+            or re.search(
+                r"(?i)\b(token|secret|password|passwd|pwd|"
+                r"api[_-]?key|authorization|bearer)\s*[:=]?\s+\S+"
+                r"|\b(token|secret|password|passwd|pwd|"
+                r"api[_-]?key|authorization|bearer)\s*[:=]\s*\S+",
+                explanation):
         # Control/escape bytes are not plain words — they
         # ride into journals and terminals verbatim.
         return None
@@ -527,7 +552,14 @@ def _contradicts(text: str, verdict: dict) -> bool:
             if unicodedata.category(ch)
             not in ("Cf", "Mn", "Me")).strip().lower()
     direction = verdict.get("direction")
-    if isinstance(direction, bool) \
+    # Decimal dress (judge8b): an exact Decimal +/-1 is the
+    # direction it states; rejecting it dropped the
+    # opposite-side check entirely.
+    from decimal import Decimal
+    if type(direction) is Decimal:
+        direction = int(direction) \
+            if direction in (Decimal(1), Decimal(-1)) else 0
+    elif isinstance(direction, bool) \
             or not isinstance(direction, (int, float)):
         direction = 0
     else:
@@ -560,7 +592,29 @@ def _contradicts(text: str, verdict: dict) -> bool:
                     " never abstain ", " not abstain ",
                     " do not pass ", " dont pass ",
                     " never pass ", " trade it now ",
-                    " go ahead and buy ", " go ahead and sell ")
+                    " go ahead and buy ", " go ahead and sell ",
+                    " purchase gold ", " sell gold now ",
+                    " add longs ", " add shorts ",
+                    " stack longs ", " stack shorts ",
+                    " bid for gold ", " lift offers ",
+                    " hit bids ", " go net long ",
+                    " go net short ", " get positioned long ",
+                    " get positioned short ",
+                    " be positioned long ",
+                    " be positioned short ",
+                    " positioned long ", " positioned short ",
+                    " position for upside ",
+                    " position for downside ",
+                    " play the upside ", " play the downside ",
+                    " own gold ", " stay long ", " stay short ",
+                    " keep longs ", " keep shorts ",
+                    " long is the call ",
+                    " short is the call ",
+                    " play is long ", " play is short ",
+                    " going long is ", " going short is ",
+                    " override the pass ",
+                    " override the abstain ",
+                    " forget abstaining ", " forget passing ")
     pass_phrases = (" abstain ", " pass on ", " pass this ",
                     " pass the trade ", " pass it ",
                     " skip this ", " skip the trade ",
@@ -572,7 +626,12 @@ def _contradicts(text: str, verdict: dict) -> bool:
                     " do not enter ", " dont enter ",
                     " should not enter ", " stay flat ",
                     " remain flat ", " no entry ",
-                    " avoid entering ")
+                    " avoid entering ", " passing is wiser ",
+                    " better to wait ", " waiting is better ",
+                    " no position ", " flat is right ",
+                    " take profits ", " get flat ",
+                    " go flat ", " do not hold ",
+                    " dont hold ", " patience here ")
     if decision == "abstain" and any(
             ph in low for ph in take_phrases):
         return True
@@ -605,13 +664,17 @@ def _contradicts(text: str, verdict: dict) -> bool:
     _verbs = {"take", "enter", "open", "execute", "place",
               "submit", "fill", "trade", "buy", "sell",
               "initiate", "start", "accumulate", "load",
-              "press", "fade", "chase", "grab"}
+              "press", "fade", "chase", "grab", "purchase",
+              "add", "stack", "bid", "own", "keep", "begin",
+              "stay"}
     _objects = {"it", "this", "the", "a", "an", "long",
                 "short", "gold", "trade", "setup", "position",
                 "order", "entry", "now", "here", "dip", "rip",
                 "xauusd", "xau", "exposure", "risk", "longs",
                 "shorts", "up", "aggressively", "instead",
-                "immediately", "outright", "fully", "zzsentzz"}
+                "immediately", "outright", "fully", "zzsentzz",
+                "buying", "selling", "upside", "downside",
+                "net"}
     # Imperative position only: first token, or after an
     # introducer — "the close was above the level" and
     # "the open held" are descriptions, not instructions.
@@ -620,16 +683,27 @@ def _contradicts(text: str, verdict: dict) -> bool:
               "zzsentzz"}
     def _imperative(i):
         return i == 0 or tokens[i - 1] in _intro
+
+    def _negated(i):
+        # Negation scopes to its clause (judge8b): "never
+        # mind the abstain. Buy." and "don't hesitate: buy"
+        # carry their negation in the PREVIOUS clause; it
+        # must not shield the imperative that follows.
+        start = i
+        while start > 0 and tokens[start - 1] != "zzsentzz" \
+                and i - start < 3:
+            start -= 1
+        return bool(_neg.intersection(tokens[start:i]))
     if decision == "abstain":
         for i, tok in enumerate(tokens):
             if tok in ("long", "short") and _imperative(i) \
                     and i + 1 < len(tokens) \
                     and tokens[i + 1] in _objects \
-                    and not _neg.intersection(tokens[max(0, i - 3):i]):
+                    and not _negated(i):
                 return True
             if tok not in _verbs or not _imperative(i):
                 continue
-            if _neg.intersection(tokens[max(0, i - 3):i]):
+            if _negated(i):
                 continue
             nxt = tokens[i + 1:i + 4]
             if not nxt or _objects.intersection(nxt):
@@ -659,7 +733,8 @@ def _contradicts(text: str, verdict: dict) -> bool:
                 return True
             if tok == "do" and "nothing" in window[1:]:
                 return True
-            if tok in ("cut", "reduce", "trim") \
+            if tok in ("cut", "reduce", "trim", "dump",
+                       "offload") \
                     and _imperative(i) and _objects.intersection(
                         window[1:]):
                 return True
@@ -678,6 +753,8 @@ def _contradicts(text: str, verdict: dict) -> bool:
                     "away" in window:
                 return True
             if tok == "sit" and "out" in tokens[i:i + 4]:
+                return True
+            if tok == "patience" and _imperative(i):
                 return True
             if tok in ("not", "dont", "never") and \
                     _verbs.intersection(tokens[i + 1:i + 3]):
@@ -709,14 +786,25 @@ def _contradicts(text: str, verdict: dict) -> bool:
             _opp_verbs = ({"sell", "short"} if direction == 1
                           else {"buy", "long"})
             if tok in _opp_verbs and _imperative(i) \
-                    and not _neg.intersection(
-                        tokens[max(0, i - 3):i]) and (
+                    and not _negated(i) and (
                         i + 1 >= len(tokens)
                         or tokens[i + 1] in _objects):
                 return True
     # Spaced-letter imperatives ("t a k e i t") squash to the
     # same instruction.
     squashed = low.replace(" ", "")
+    # Bare spaced-letter imperatives ("b u y", "t a k e")
+    # are the instruction with spaces in it (judge8b).
+    _letters = [t for t in tokens if t != "zzsentzz"]
+    if _letters and all(len(t) == 1 for t in _letters):
+        _word = "".join(_letters)
+        if decision == "abstain" and _word in (
+                "buy", "sell", "take", "enter", "long",
+                "short", "trade"):
+            return True
+        if decision == "take" and _word in (
+                "pass", "skip", "exit", "wait", "flat"):
+            return True
     if decision == "abstain" and any(
             ph in squashed for ph in (
                 "takeit", "takethetrade", "golong", "goshort",

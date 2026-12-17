@@ -161,7 +161,13 @@ def _count(value) -> int:
 def _finite_rs(values) -> list:
     out = []
     if isinstance(values, (list, tuple)):
-        for value in values:
+        # Stored, bounded entries: a lying/huge list minted
+        # or hung the pooled read (judge8c).
+        _stored = (list.__getitem__(values, slice(100000))
+                   if isinstance(values, list)
+                   else tuple.__getitem__(
+                       values, slice(100000)))
+        for value in _stored:
             if type(value) not in (int, float):
                 continue
             try:
@@ -238,11 +244,28 @@ def _clean_window(value):
         if depth > 4:
             return None
         if isinstance(node, dict):
+            def _secret(k) -> bool:
+                # Compact identity: "api key" / "api.key"
+                # respellings evaded the secret regex
+                # (judge8c).
+                if type(k) is not str:
+                    return True
+                canon = "".join(
+                    c for c in unicodedata.normalize(
+                        "NFKC", k).casefold() if c.isalnum())
+                return any(word in canon for word in (
+                    "token", "secret", "password", "passwd",
+                    "pwd", "apikey", "privatekey",
+                    "credential", "authorization", "bearer"))
+
             return {str(k)[:64]: clean(v, depth + 1)
                     for k, v in list(_plain(node).items())[:32]
-                    if not _SECRET_KEY.search(str(k))}
+                    if not _secret(k)}
         if isinstance(node, (list, tuple)):
-            return [clean(v, depth + 1) for v in list(node)[:32]]
+            _stored = (list.__getitem__(node, slice(32))
+                       if isinstance(node, list)
+                       else tuple.__getitem__(node, slice(32)))
+            return [clean(v, depth + 1) for v in _stored]
         if type(node) is str:
             return node[:256]
         if type(node) in (int, float, bool) or node is None:
@@ -281,6 +304,7 @@ def _pooled_slot(route_slots: dict) -> dict:
     seen_ids: set = set()
     seen_r_lists: set = set()
     seen_route_keys: set = set()
+    seen_slot_content: set = set()
     for route_key, raw_sub in _plain(route_slots).items():
         # A respelled route key ("Route_A" beside "route_a")
         # is the same route's history, never a second pool
@@ -295,6 +319,23 @@ def _pooled_slot(route_slots: dict) -> dict:
             # Same slot object under two routes is aliasing,
             # not two routes' history.
             continue
+        # A copied slot (distinct dict, identical evaluated +
+        # both arms) under a second route is the same
+        # history respelled, not a second route's (judge8c).
+        _fingerprint = (
+            _count(sub.get("evaluated")),
+            tuple(_finite_rs(sub.get("take_r"))),
+            tuple(_finite_rs(sub.get("abstain_r"))),
+            _count(sub.get("take_hits")),
+            _count(sub.get("abstain_hits")),
+            _count(sub.get("excluded_degenerate_r")),
+            _count(sub.get("duplicate_key_records")),
+            _count(sub.get("unmeasurable_expired")))
+        if _fingerprint[0] and (_fingerprint[1]
+                                or _fingerprint[2]):
+            if _fingerprint in seen_slot_content:
+                continue
+            seen_slot_content.add(_fingerprint)
         seen_ids.add(id(raw_sub))
         slot["evaluated"] += _count(sub.get("evaluated"))
         for arm in ("take", "abstain"):
@@ -690,7 +731,11 @@ def render_lines(state: dict) -> list[str]:
             f"  journal damage degraded {damaged} cycle(s) "
             "— those windows were not graded, never guessed")
     groups = table.get("groups")
-    for group in groups if isinstance(groups, list) else []:
+    # Bounded render: a forged comparison with 5000 groups
+    # rendered 5001 lines into /status (judge8c).
+    _groups = (list.__getitem__(groups, slice(64))
+               if isinstance(groups, list) else [])
+    for group in _groups:
         if not isinstance(group, dict):
             continue
         pooled = group.get("pooled")
@@ -748,8 +793,9 @@ def render_lines(state: dict) -> list[str]:
         # group line, not padded out as empty rows).
         routes = group.get("routes")
         routes = routes if isinstance(routes, dict) else {}
-        for name, row in sorted(routes.items(),
-                                key=lambda kv: str(kv[0])):
+        for name, row in sorted(
+                list(dict.items(routes))[:256],
+                key=lambda kv: str(kv[0])):
             if not isinstance(row, dict) \
                     or not _count(row.get("evaluated")):
                 continue

@@ -31,6 +31,8 @@ Conservative derivation rules (documented, not fitted):
 """
 from __future__ import annotations
 
+import math
+import numbers
 from dataclasses import dataclass, field
 
 
@@ -47,37 +49,86 @@ BONUS_TIER_2 = 4.0
 PROVEN_TIER2_EDGE_R = 0.30
 
 
+def _get(obj, name, default=None):
+    try:
+        return getattr(obj, name, default)
+    except Exception:  # noqa: BLE001 - forged property
+        return default
+
+
+def _exact_int(value) -> int | None:
+    if isinstance(value, bool) \
+            or not isinstance(value, numbers.Integral):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _finite_r(value) -> float | None:
+    """Bounded finite R: NaN poisoned a whole cell, 1e308
+    minted a proven bonus (judge8c)."""
+    if isinstance(value, bool) \
+            or not isinstance(value, numbers.Real):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out if math.isfinite(out) and abs(out) <= 1000.0 \
+        else None
+
+
+def _level_word(value) -> str:
+    """A context level is an exact bounded word: str()-coercing
+    junk minted levels no state ever measured (judge8c)."""
+    if type(value) is str and 0 < len(value) <= 64 \
+            and value == value.strip():
+        return value
+    return "unknown"
+
+
+def _stored(seq, cap: int) -> list:
+    if isinstance(seq, list):
+        return list.__getitem__(seq, slice(cap))
+    if isinstance(seq, tuple):
+        return list(tuple.__getitem__(seq, slice(cap)))
+    return []
+
+
 def _phase_of(state) -> str:
-    feats = getattr(state, "features", None)
-    ph = getattr(feats, "phase", None) if feats is not None else None
-    p = getattr(ph, "phase", None) if ph is not None else None
-    return str(p) if p else "unknown"
+    feats = _get(state, "features")
+    ph = _get(feats, "phase") if feats is not None else None
+    p = _get(ph, "phase") if ph is not None else None
+    return _level_word(p)
 
 
 def _dow_of(state) -> str:
-    ts = getattr(state, "timestamp", None)
-    try:
-        return ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][
-            int(ts.dayofweek)]
-    except Exception:
+    dow = _exact_int(_get(_get(state, "timestamp"), "dayofweek"))
+    if dow is None or not 0 <= dow <= 6:
         return "unknown"
+    return ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][dow]
 
 
 def _htf_of(state, direction: int) -> str:
-    b = state.daily_bias
-    if b == direction:
+    b = _exact_int(_get(state, "daily_bias"))
+    if b is not None and b == direction:
         return "with-bias"
-    if b == -direction:
+    if b is not None and b == -direction:
         return "against-bias"
     return "no-bias"
 
 
 #: Context dimensions: name -> (state, direction) -> level label.
 DIMENSIONS: dict[str, object] = {
-    "session": lambda s, d: s.session,
-    "killzone": lambda s, d: "killzone" if s.killzone else "off-killzone",
-    "vol_regime": lambda s, d: s.vol_regime,
-    "trend": lambda s, d: s.trend,
+    "session": lambda s, d: _level_word(_get(s, "session")),
+    "killzone": lambda s, d: (
+        "killzone" if _get(s, "killzone") is True
+        else "off-killzone"
+        if _get(s, "killzone") is False else "unknown"),
+    "vol_regime": lambda s, d: _level_word(_get(s, "vol_regime")),
+    "trend": lambda s, d: _level_word(_get(s, "trend")),
     "htf": _htf_of,
     "phase": lambda s, d: _phase_of(s),
     "dow": lambda s, d: _dow_of(s),
@@ -118,37 +169,59 @@ def measure_map(outcomes: list, states: list) -> dict[str, dict[str, dict]]:
     Returns ``{dim: {level: cell_dict}}``.  Halves split by signal-bar
     order (first half vs second half of the window).
     """
-    n = len(outcomes)
-    half_cut = n // 2
-    # order outcomes by signal bar for the halves split
-    ordered = sorted(outcomes, key=lambda o: o.signal.index)
+    state_list = _stored(states, 10 ** 7)
+    # Sound outcomes only, one identity per trade: the same
+    # outcome object listed 30x minted a 30-sample proven cell
+    # from one trade, a copied outcome (same bar/entry/exit/
+    # direction, R respelled by epsilon) counted twice, and
+    # NaN R / a negative index (wrapping to the last, future
+    # state) poisoned or fabricated cells (judge8c).
+    sound = []
+    seen_ids: set = set()
+    seen_trades: set = set()
+    for o in _stored(outcomes, 1000000):
+        if id(o) in seen_ids:
+            continue
+        seen_ids.add(id(o))
+        sig = _get(o, "signal")
+        index = _exact_int(_get(sig, "index"))
+        direction = _exact_int(_get(sig, "direction"))
+        r_net = _finite_r(_get(o, "r_net"))
+        if index is None or not 0 <= index < len(state_list) \
+                or direction not in (1, -1) or r_net is None \
+                or state_list[index] is None:
+            continue
+        entry = _exact_int(_get(o, "entry_index"))
+        exit_ = _exact_int(_get(o, "exit_index"))
+        if entry is not None and exit_ is not None:
+            trade = (index, entry, exit_, direction)
+            if trade in seen_trades:
+                continue
+            seen_trades.add(trade)
+        sound.append((index, direction, r_net))
+    sound.sort(key=lambda row: row[0])
+    half_cut = len(sound) // 2
     result: dict[str, dict[str, CellStats]] = {
         dim: {} for dim in DIMENSIONS}
-    # Half by position, never id(o): the same outcome object
-    # listed twice occupies two positions (cache-identity lane).
-    for i, o in enumerate(ordered):
-        t = o.signal.index
-        if t >= len(states):
-            continue
-        s = states[t]
-        d = o.signal.direction
+    for i, (index, direction, r_net) in enumerate(sound):
+        s = state_list[index]
         half = 0 if i < half_cut else 1
         for dim, fn in DIMENSIONS.items():
             try:
-                level = str(fn(s, d))
-            except Exception:
+                level = _level_word(fn(s, direction))
+            except Exception:  # noqa: BLE001 - corrupt state
                 level = "unknown"
             cell = result[dim].setdefault(level, CellStats())
             cell.n += 1
-            cell.total_r += o.r_net
-            if o.r_net > 0:
+            cell.total_r += r_net
+            if r_net > 0:
                 cell.wins += 1
             if half == 0:
                 cell.half1_n += 1
-                cell.half1_r += o.r_net
+                cell.half1_r += r_net
             else:
                 cell.half2_n += 1
-                cell.half2_r += o.r_net
+                cell.half2_r += r_net
     return {dim: {lvl: c.to_dict() for lvl, c in levels.items()}
             for dim, levels in result.items()}
 
@@ -163,19 +236,56 @@ class HuntingGround:
     bonuses: dict[tuple[str, str], float] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
-        return {"excluded": sorted(f"{d}:{l}" for d, l in self.excluded),
-                "bonuses": {f"{d}:{l}": b
-                            for (d, l), b in self.bonuses.items()}}
+        excluded = sorted(
+            f"{d}:{l}" for d, l in _stored(
+                list(self.excluded)
+                if isinstance(self.excluded, (set, frozenset))
+                else [], 4096)
+            if d in DIMENSIONS and _level_word(l) == l)
+        bonuses = {}
+        if isinstance(self.bonuses, dict):
+            for key, bonus in list(
+                    dict.items(self.bonuses))[:4096]:
+                if isinstance(key, tuple) and len(key) == 2:
+                    dim, lvl = key
+                    value = _finite_r(bonus)
+                    if dim in DIMENSIONS \
+                            and _level_word(lvl) == lvl \
+                            and value is not None \
+                            and 0.0 <= value <= 100.0:
+                        bonuses[f"{dim}:{lvl}"] = value
+        return {"excluded": excluded, "bonuses": bonuses}
 
     @classmethod
     def from_dict(cls, d: dict) -> "HuntingGround":
+        # Stored entries only, known dimensions, exact bounded
+        # levels/bonuses: "session :london" / "moon:london" /
+        # bonus "inf"/NaN/1e308 restored as hunting-ground
+        # fact (judge8c).
         hg = cls()
-        for item in d.get("excluded", []):
-            dim, _, lvl = item.partition(":")
-            hg.excluded.add((dim, lvl))
-        for key, bonus in d.get("bonuses", {}).items():
-            dim, _, lvl = key.partition(":")
-            hg.bonuses[(dim, lvl)] = float(bonus)
+        if not isinstance(d, dict):
+            return hg
+        stored = dict(dict.items(d))
+        for item in _stored(stored.get("excluded"), 4096):
+            if type(item) is not str or len(item) > 128:
+                continue
+            dim, sep, lvl = item.partition(":")
+            if sep and dim in DIMENSIONS \
+                    and _level_word(lvl) == lvl:
+                hg.excluded.add((dim, lvl))
+        raw_bonuses = stored.get("bonuses")
+        if isinstance(raw_bonuses, dict):
+            for key, bonus in list(
+                    dict.items(raw_bonuses))[:4096]:
+                if type(key) is not str or len(key) > 128:
+                    continue
+                dim, sep, lvl = key.partition(":")
+                value = _finite_r(bonus)
+                if sep and dim in DIMENSIONS \
+                        and _level_word(lvl) == lvl \
+                        and value is not None \
+                        and 0.0 <= value <= 100.0:
+                    hg.bonuses[(dim, lvl)] = value
         return hg
 
 
@@ -185,20 +295,37 @@ def derive_hunting_ground(map_data: dict[str, dict[str, dict]],
     conservative rules documented in the module docstring.  Pure
     function of the map — no book access, no fitting knobs."""
     hg = HuntingGround()
-    for dim, levels in map_data.items():
-        for level, c in levels.items():
-            n = c["n"]
-            if n < MIN_CELL_N:
+    overall = _finite_r(overall_avg_r)
+    if overall is None or not isinstance(map_data, dict):
+        # overall=-inf made every cell "proven" (judge8c).
+        return hg
+    for dim, levels in list(dict.items(map_data))[:64]:
+        if dim not in DIMENSIONS or not isinstance(levels, dict):
+            continue
+        for level, c in list(dict.items(levels))[:4096]:
+            if _level_word(level) != level \
+                    or not isinstance(c, dict):
                 continue
-            avg = c["avg_r"]
+            cell = dict(dict.items(c))
+            n = _exact_int(cell.get("n"))
+            avg = _finite_r(cell.get("avg_r"))
+            half1_n = _exact_int(cell.get("half1_n"))
+            half2_n = _exact_int(cell.get("half2_n"))
+            if n is None or avg is None or half1_n is None \
+                    or half2_n is None or n < MIN_CELL_N \
+                    or half1_n < 0 or half2_n < 0 \
+                    or half1_n + half2_n > n:
+                continue
             if avg < EXCLUDE_MAX_AVG_R:
-                h1, h2 = c["half1_avg_r"], c["half2_avg_r"]
-                if h1 is not None and h2 is not None and h1 < 0 and h2 < 0 \
-                        and c["half1_n"] >= 10 and c["half2_n"] >= 10:
+                h1 = _finite_r(cell.get("half1_avg_r"))
+                h2 = _finite_r(cell.get("half2_avg_r"))
+                if h1 is not None and h2 is not None \
+                        and h1 < 0 and h2 < 0 \
+                        and half1_n >= 10 and half2_n >= 10:
                     hg.excluded.add((dim, level))
-            elif avg > overall_avg_r + PROVEN_EDGE_R:
+            elif avg > overall + PROVEN_EDGE_R:
                 bonus = BONUS_TIER_2 \
-                    if avg > overall_avg_r + PROVEN_TIER2_EDGE_R \
+                    if avg > overall + PROVEN_TIER2_EDGE_R \
                     else BONUS_TIER_1
                 hg.bonuses[(dim, level)] = bonus
     return hg
@@ -209,13 +336,20 @@ def context_levels(states: list, signal_index: int,
     """The context levels of one signal bar, for hunting-ground
     checks and bonus lookup.  Missing state -> empty (no bonuses,
     no exclusions)."""
-    if signal_index >= len(states):
+    state_list = _stored(states, 10 ** 7)
+    index = _exact_int(signal_index)
+    d = _exact_int(direction)
+    # A negative index wrapped to the LAST (future) state and
+    # a float index crashed the gate (judge8c).
+    if index is None or d not in (1, -1) \
+            or not 0 <= index < len(state_list) \
+            or state_list[index] is None:
         return {}
-    s = states[signal_index]
+    s = state_list[index]
     out: dict[str, str] = {}
     for dim, fn in DIMENSIONS.items():
         try:
-            out[dim] = str(fn(s, direction))
-        except Exception:
+            out[dim] = _level_word(fn(s, d))
+        except Exception:  # noqa: BLE001 - corrupt state
             out[dim] = "unknown"
     return out

@@ -267,6 +267,13 @@ def _priors(v) -> dict | None:
     if not isinstance(v, dict):
         return None
     v = _dict(v)
+    # Respelled duplicate / extra voices void the set
+    # (judge8b): {"continuation": .42, "Continuation": .9}
+    # carried two continuations and served the first.
+    _canon_keys = [_canon_label(k) for k in v]
+    if len(_canon_keys) != len(set(_canon_keys)) \
+            or set(_canon_keys) - set(OUTCOMES):
+        return None
     out = {}
     for name in OUTCOMES:
         p = _prob(v.get(name))
@@ -406,7 +413,8 @@ def episode_key(pair: dict) -> str:
         for prefix in ("situation", "sit"):
             if canon.startswith(prefix):
                 rest = canon[len(prefix):].lstrip("_-.")
-                if rest.replace("_", "").isdigit():
+                if rest.replace("_", "").isdigit() \
+                        or rest[:2] in ("0x", "0o", "0b"):
                     canon = rest
                     break
         # Underscore-grouped digits are the same id:
@@ -418,6 +426,18 @@ def episode_key(pair: dict) -> str:
             canon = str(int(canon)) if len(canon) <= 18 \
                 else canon
             return f"sit:{sign}{canon}"
+        # Hex/octal/binary respellings ("0x10" is situation
+        # 16) are one episode, never a second (judge8b).
+        _radix = {"0x": 16, "0o": 8, "0b": 2}.get(canon[:2])
+        if _radix is not None and len(canon) > 2:
+            try:
+                _radix_num = int(canon[2:].replace("_", ""),
+                                 _radix)
+            except ValueError:
+                _radix_num = None
+            if _radix_num is not None \
+                    and _radix_num <= 10 ** 18:
+                return f"sit:{sign}{_radix_num}"
         # Numeric respellings "1.0" / "1e0" are situation 1,
         # never a second episode (judge6b).
         try:
@@ -455,8 +475,13 @@ def _scenarios_of(judgment: dict) -> dict:
     raw = _seq(_dict(judgment).get("scenarios"), 64) or []
     for raw_scen in raw:
         scen = _dict(raw_scen)
+        # Respelled name/p voices are duplicates (judge8b).
+        _ckeys = [_canon_label(k) for k in scen]
+        if len(_ckeys) != len(set(_ckeys)):
+            return {}
         name = _exact_str(scen.get("name"))
-        if name is not None and name in OUTCOMES:
+        if name is not None and _canon_label(name) in OUTCOMES:
+            name = _canon_label(name)
             if name in seen:
                 return {}
             seen.add(name)
@@ -707,6 +732,11 @@ def _rebase(scenarios: dict, priors: dict) -> dict | None:
     # Both sides are validated probability distributions:
     # NaN/inf/negative/string/bool/huge inputs previously
     # rebased to NaN probabilities or crashed.
+    # The provider's resolved body carries trace metadata
+    # beside the distribution; price from the outcomes only.
+    if isinstance(priors, dict):
+        priors = {name: _dict(priors).get(name)
+                  for name in OUTCOMES}
     scen, pri = _priors(scenarios), _priors(priors)
     if scen is None or pri is None:
         return None
@@ -972,6 +1002,17 @@ class PriorsProvider:
                     and _eval_pairs + holdout_n > _n_classed:
                 return False
         cal = _dict(self._calibration)
+        # Cell keys are the stated grid only (judge8b): a
+        # "victim|with_bias" cell beside the real one is a
+        # forged body, however consistent its aggregates.
+        _cells = cal.get("cells")
+        if isinstance(_cells, dict):
+            _valid_cells = {
+                f"{st}|{rd}" for st in _STRUCTURES
+                for rd in _REL_DIRS}
+            if any(_exact_str(k) not in _valid_cells
+                   for k in _cells):
+                return False
         stated = cal.get("stated_priors")
         if stated is not None:
             priors = _priors(stated)
@@ -1231,7 +1272,10 @@ def _valid_compact_pair(pair) -> bool:
     if set(pair) != _COMPACT_KEYS:
         return False
     if not _word(pair.get("ts"), 64) \
+            or _instant(pair.get("ts")) is None \
             or not _canon_label(pair.get("playbook")):
+        # A junk-ts pair places in no window; the fold never
+        # wrote one as classable evidence (judge8b).
         return False
     direction = pair.get("direction")
     if direction is not None:
