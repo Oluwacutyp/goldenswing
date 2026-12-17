@@ -1878,12 +1878,19 @@ def _mt5_ticks(ctx: CommandContext, args: list[str]) -> CommandResult:
     except Exception as exc:
         return CommandResult(
             text=f"tick export failed: {type(exc).__name__}: {exc}")
-    if not rows:
+    if type(rows) is not int or not rows:
         # export_tick_history preserves a prior file and
         # reports 0: that stale file is not this export.
         return CommandResult(
             text="tick export failed: no ticks in window — "
                  "nothing honest to send")
+    path = Path(path)
+    if path.is_symlink() or not path.is_file() \
+            or _is_hardlinked(path) \
+            or _csv_data_rows(path) != rows:
+        return CommandResult(
+            text="tick export failed: written rows do not "
+                 "match the reported tick count")
     return CommandResult(
         document=path,
         caption=f"📈 MT5 tick history, last {days} day(s): {rows} ticks "
@@ -1933,6 +1940,9 @@ def _mt5_d1(ctx: CommandContext, args: list[str]) -> CommandResult:
             frame, "d1", "D1",
             snapshot_start(frame), now + timedelta(days=1),
             None)
+        if snapshot.index[-1] > now:
+            raise ExportAllError(
+                "D1 export failed: last bar is future-dated")
         import io
         buf = io.StringIO()
         import pandas as pd
@@ -2006,6 +2016,36 @@ EXPORT_ALL_USAGE = ("usage: /export_all [from] [to] [tick_days]  "
 
 class ExportAllError(Exception):
     """An honest /export_all refusal — shown to the owner as-is."""
+
+
+def _plain_dt(dt):
+    """Stored datetime fields as a plain datetime: a lying
+    subclass's strftime/date must not stamp a different
+    window into the manifest than the one fetched."""
+    if dt is None:
+        return None
+    return datetime(dt.year, dt.month, dt.day, dt.hour,
+                    dt.minute, dt.second, dt.microsecond,
+                    tzinfo=dt.tzinfo)
+
+
+def _csv_data_rows(path: Path) -> int:
+    with path.open("rb") as fh:
+        return max(0, sum(1 for _ in fh) - 1)
+
+
+def _verify_manifest_counts(csvs: dict, details) -> None:
+    """Manifest counts must match the members actually
+    packed: recount every CSV before the ZIP is built."""
+    for detail in details:
+        if not detail or not detail.get("file"):
+            continue
+        path = csvs.get(detail["file"])
+        if path is None or _csv_data_rows(path) \
+                != detail["count"]:
+            raise ExportAllError(
+                f"export manifest count for {detail['file']} "
+                "does not match the packed rows; refusing")
 
 
 def _export_all_estimate_bytes(from_dt: datetime, to_dt: datetime,
@@ -2138,10 +2178,11 @@ def build_export_all(feed, out_dir, *, from_dt: datetime,
             raise ExportAllError(
                 f"export_all {what} must be a tz-aware datetime "
                 "in band")
+    from_dt, to_dt, now = _plain_dt(from_dt), _plain_dt(to_dt), \
+        _plain_dt(now)
     if from_dt is None or to_dt is None or to_dt <= from_dt:
         raise ExportAllError("export_all needs from_dt < to_dt")
-    if isinstance(tick_days, bool) \
-            or not isinstance(tick_days, int) \
+    if type(tick_days) is not int \
             or not 1 <= tick_days <= EXPORT_ALL_MAX_TICK_DAYS:
         raise ExportAllError(
             f"export_all tick_days {tick_days!r} is not an "
@@ -2179,13 +2220,17 @@ def build_export_all(feed, out_dir, *, from_dt: datetime,
             "a regular file; refusing to write through it")
     symbol = getattr(getattr(feed, "cfg", None), "symbol", "") \
         or getattr(feed, "symbol", "") or ""
+    if isinstance(symbol, str):
+        symbol = str.__str__(symbol)  # stored, never claimed
     if not isinstance(symbol, str) \
             or not _EXPORT_FX_BROKER_RE.match(symbol) \
-            or ".." in symbol:
+            or ".." in symbol \
+            or symbol.upper() not in ("XAUUSD", "XAUUSDM"):
         shutil.rmtree(work, ignore_errors=True)
         raise ExportAllError(
-            f"export_all symbol {symbol!r} is not a clean "
-            "broker symbol; refusing an unlabelled export")
+            f"export_all symbol {symbol!r} is not the gold "
+            "broker symbol; refusing to export a foreign "
+            "symbol as the gold export")
     manifest: dict = {
         "kind": "export_all", "symbol": symbol,
         "from": from_dt.date().isoformat(),
@@ -2343,6 +2388,23 @@ def build_export_all(feed, out_dir, *, from_dt: datetime,
                 raise ExportAllError(
                     "ticks export failed: tick rows are not "
                     f"labelled {symbol}")
+            # Export-side tick truth, independent of the
+            # normalizer: chronological, ask >= bid, no
+            # epsilon/NaN quotes ride the CSV as history.
+            import numpy as _np
+            _bid = norm["bid"].to_numpy(dtype=float) \
+                if "bid" in norm.columns else None
+            _ask = norm["ask"].to_numpy(dtype=float) \
+                if "ask" in norm.columns else None
+            if _bid is None or _ask is None \
+                    or not _np.all(_np.isfinite(_bid)) \
+                    or not _np.all(_np.isfinite(_ask)) \
+                    or _np.any(_bid < 1e-4) \
+                    or _np.any(_ask < _bid) \
+                    or not stamps.is_monotonic_increasing:
+                raise ExportAllError(
+                    "ticks export failed: tick rows are not "
+                    "chronological finite ask>=bid quotes")
             rows = []
             for row, ts in zip(
                     norm.itertuples(index=False), stamps):
@@ -2381,6 +2443,9 @@ def build_export_all(feed, out_dir, *, from_dt: datetime,
             "last": tick_last_ts.isoformat(),
             "file": tick_csv.name}
         csvs[tick_csv.name] = tick_csv
+        _verify_manifest_counts(
+            csvs, [*manifest["bar_detail"].values(),
+                   manifest["tick_detail"]])
         manifest_path = work / "manifest.json"
         manifest_path.write_text(
             json.dumps(manifest, indent=1, allow_nan=False),
@@ -2568,7 +2633,7 @@ def _export_fx_validate_args(months, symbols):
     """Exact-int months 1-60 and a non-empty tuple of canonical
     6-letter symbols (no traversal, no duplicates) — degenerate
     args refuse before anything is written."""
-    if isinstance(months, bool) or not isinstance(months, int) \
+    if type(months) is not int \
             or not 1 <= months <= EXPORT_FX_MAX_MONTHS:
         raise ExportAllError(
             f"export_fx months {months!r} is not an exact int "
@@ -2578,7 +2643,11 @@ def _export_fx_validate_args(months, symbols):
             "export_fx symbols must be a non-empty tuple of "
             "canonical pairs")
     seen: set[str] = set()
+    plain_symbols = []
     for s in symbols:
+        if isinstance(s, str):
+            s = str.__str__(s)
+        plain_symbols.append(s)
         if not isinstance(s, str) \
                 or not _EXPORT_FX_SYMBOL_RE.match(s):
             raise ExportAllError(
@@ -2588,7 +2657,7 @@ def _export_fx_validate_args(months, symbols):
             raise ExportAllError(
                 f"export_fx symbol {s} is duplicated")
         seen.add(s)
-    return months, symbols
+    return months, tuple(plain_symbols)
 
 
 def _export_fx_validate_point_digits(broker, point, digits):
@@ -2599,7 +2668,9 @@ def _export_fx_validate_point_digits(broker, point, digits):
         raise ExportAllError(
             f"{broker}: point {point!r} is not a number")
     try:
-        point_f = float(point)
+        point_f = float.__float__(point) \
+            if isinstance(point, float) \
+            else float(int.__int__(point))
     except OverflowError:
         raise ExportAllError(
             f"{broker}: point {point!r} is not finite") from None
@@ -2608,8 +2679,11 @@ def _export_fx_validate_point_digits(broker, point, digits):
         raise ExportAllError(
             f"{broker}: point {point!r} is not a measured "
             "increment in [1e-7, 1]")
-    if isinstance(digits, bool) or not isinstance(digits, int) \
-            or not 0 <= digits <= 10:
+    if isinstance(digits, bool) or not isinstance(digits, int):
+        raise ExportAllError(
+            f"{broker}: digits {digits!r} is not an exact int 0-10")
+    digits = int.__int__(digits)
+    if not 0 <= digits <= 10:
         raise ExportAllError(
             f"{broker}: digits {digits!r} is not an exact int 0-10")
     if not math.isclose(point_f, 10.0 ** -digits, rel_tol=1e-9):
@@ -2728,19 +2802,31 @@ def _export_validate_frame_snapshot(
                     raise ExportAllError(
                         f"{broker} {tf}: {col} cell {v!r} "
                         "is not a number")
-                try:
-                    out.append(float(v))
-                except (OverflowError, ValueError):
-                    raise ExportAllError(
-                        f"{broker} {tf}: {col} is not finite"
-                    ) from None
+                # Stored value only: a lying subclass cell
+                # validates and writes the same number.
+                if isinstance(v, float):
+                    out.append(float.__float__(v))
+                elif isinstance(v, int):
+                    try:
+                        out.append(float(int.__int__(v)))
+                    except OverflowError:
+                        raise ExportAllError(
+                            f"{broker} {tf}: {col} is not finite"
+                        ) from None
+                else:
+                    try:
+                        out.append(float(v))
+                    except (OverflowError, ValueError):
+                        raise ExportAllError(
+                            f"{broker} {tf}: {col} is not finite"
+                        ) from None
             arr = np.asarray(out, dtype=float)
         if not np.all(np.isfinite(arr)):
             raise ExportAllError(
                 f"{broker} {tf}: {col} is not finite")
         vals[col] = arr
     for col in ("open", "high", "low", "close"):
-        if np.any(vals[col] <= 0) or np.any(vals[col] > 1e7):
+        if np.any(vals[col] < 1e-4) or np.any(vals[col] > 1e7):
             raise ExportAllError(
                 f"{broker} {tf}: {col} is not positive/in band")
     if np.any(vals["high"] < np.maximum(vals["open"],
@@ -2808,7 +2894,7 @@ def build_export_fx(feed, out_dir, *, months: int,
                             or now.utcoffset() is None
                             or not 1980 <= now.year <= 2100):
         raise ExportAllError("export_fx now must be tz-aware")
-    now = now or datetime.now(timezone.utc)
+    now = _plain_dt(now) or datetime.now(timezone.utc)
     try:
         out_dir = _prepare_out_dir(Path(out_dir))
     except ValueError as exc:
@@ -2849,7 +2935,10 @@ def build_export_fx(feed, out_dir, *, months: int,
         for canonical in symbols:
             broker, point, digits = _export_fx_broker_point(
                 feed, canonical)
-            if not isinstance(broker, str) \
+            if isinstance(broker, str):
+                broker = str.__str__(broker)
+            if broker not in (canonical, canonical + "m") \
+                    or not isinstance(broker, str) \
                     or not _EXPORT_FX_BROKER_RE.match(broker) \
                     or ".." in broker:
                 raise ExportAllError(
@@ -2906,6 +2995,9 @@ def build_export_fx(feed, out_dir, *, months: int,
             raise ExportAllError(
                 "export_fx found no bars for any symbol/timeframe "
                 "in range — nothing to export")
+        _verify_manifest_counts(csvs, [
+            detail for entry in manifest["symbols"].values()
+            for detail in entry["bars"].values()])
         manifest_path = work / "manifest.json"
         manifest_path.write_text(
             json.dumps(manifest, indent=1, allow_nan=False),
@@ -3198,19 +3290,22 @@ def build_mt5_harvest_bundle(ctx: CommandContext, scope: str = "all"
         "engine": "mt5",
         "journal": (str(ctx.journal_path)[:500]
                     if ctx.journal_path else None),
-        "feed": (str(ctx.feed_status)[:500]
-                 if ctx.feed_status else None),
+        "feed": ({"ok": ctx.feed_status.get("ok") is True}
+                 if isinstance(ctx.feed_status, dict) else None),
         "last_bar_time": (ctx.last_bar_time
                           if isinstance(ctx.last_bar_time, str)
                           else None),
         # Unknown/non-finite price is None, never bare NaN in
         # the manifest JSON.
-        "last_price": (float(ctx.last_price)
-                       if isinstance(ctx.last_price, (int, float))
-                       and not isinstance(ctx.last_price, bool)
-                       and math.isfinite(ctx.last_price)
-                       and abs(ctx.last_price) <= 1e15
-                       else None),
+        "last_price": (
+            float.__float__(ctx.last_price)
+            if isinstance(ctx.last_price, float)
+            and math.isfinite(float.__float__(ctx.last_price))
+            and abs(float.__float__(ctx.last_price)) <= 1e15
+            else float(int.__int__(ctx.last_price))
+            if isinstance(ctx.last_price, int)
+            and not isinstance(ctx.last_price, bool)
+            and abs(ctx.last_price) <= 10 ** 15 else None),
     }
     # Step 12a: stamp the build that wrote the journal (its last boot
     # manifest) and, when the journal exceeds the per-file cap, slice
@@ -3290,6 +3385,8 @@ def _mt5_harvest(ctx: CommandContext, args: list[str]) -> CommandResult:
 @mt5_command("/statebundle",
              "verified MT5 journal + risk/deterministic state as one bundle ZIP")
 def _mt5_statebundle(ctx: CommandContext, args: list[str]) -> CommandResult:
+    if args:
+        return CommandResult(text="usage: /statebundle")
     # One implementation, two registries (alerts.commands owns the
     # builder + the integrity verification); the MT5 surface differs
     # only in the bundle's file prefix.

@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 import re
 import tempfile
+import unicodedata
 from datetime import timedelta
 from pathlib import Path
 
@@ -51,8 +52,16 @@ def _safe_tag(tag) -> str:
     return cleaned.strip("._") or "cache"
 
 
-_TZ_SUFFIX = re.compile(r"(?:Z|[+-]\d{2}:?\d{2})$")
-_INTERVAL_RE = re.compile(r"^(\d+)(m|h|d)$")
+_INTERVAL_RE = re.compile(r"^([0-9]+)(m|h|d)\Z")
+
+
+# Full ASCII instant with an in-band offset only: date+tz,
+# time-only, fullwidth digits and +99:99/+00:60 respellings
+# carried a "tz clock" suffix while naming no instant (data7b).
+_STAMP_RE = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}"
+    r"(:[0-9]{2}(\.[0-9]{1,9})?)?"
+    r"\s*(Z|(?P<off>[+-][0-9]{2}:?[0-9]{2}))$")
 
 
 def _has_tz_clock(index) -> bool:
@@ -61,15 +70,29 @@ def _has_tz_clock(index) -> bool:
     AFTER clean_bars (the old _no_future composition) served
     naive cache/fetch stamps as UTC bars — a fabricated clock.
     The raw index is judged here, before any cleaning."""
-    if isinstance(index, pd.DatetimeIndex):
+    if type(index) is pd.DatetimeIndex:
         return index.tz is not None and not index.hasnans
+    if isinstance(index, pd.DatetimeIndex):
+        return False  # subclass clock properties may lie
     try:
         stamps = list(index)
     except TypeError:
         return False
-    return bool(stamps) and all(
-        isinstance(v, str) and _TZ_SUFFIX.search(v.strip())
-        for v in stamps)
+    if not stamps:
+        return False
+    for v in stamps:
+        if not isinstance(v, str):
+            return False
+        m = _STAMP_RE.match(str.__str__(v).strip())
+        if not m:
+            return False
+        off = m.group("off")
+        if off:
+            digits = off[1:].replace(":", "")
+            oh, om = int(digits[:2]), int(digits[2:])
+            if om > 59 or oh * 60 + om > 14 * 60:
+                return False
+    return True
 
 
 def _drop_forming(df: pd.DataFrame, interval: str) -> pd.DataFrame:
@@ -98,15 +121,19 @@ def _has_symlink_ancestor(path: Path) -> bool:
         p.is_symlink() for p in absolute.parents)
 
 
-_INTERVAL_VOCAB = re.compile(r"^[1-9][0-9]*(?:m|h|d)$")
-_PERIOD_VOCAB = re.compile(r"^(?:[1-9][0-9]*(?:d|mo|y)|ytd|max)$")
+# \Z, not $: "15m\n" matched under $ and split the cache
+# identity from the fetch it claimed (data7b).
+_INTERVAL_VOCAB = re.compile(r"^[1-9][0-9]*(?:m|h|d)\Z")
+_PERIOD_VOCAB = re.compile(r"^(?:[1-9][0-9]*(?:d|mo|y)|ytd|max)\Z")
 
 
 def _identity_ok(symbol, interval, period) -> bool:
     """Exact identity vocabulary: padded/respelled tokens
-    (" GC=F", "15M", "60D", "0m") name a different fetch than
-    the cache tag claims (modes6a)."""
+    (" GC=F", "15M", "60D", "0m", "15m\n", homoglyph/fullwidth
+    symbols) name a different fetch than the cache tag claims
+    (modes6a, data7b)."""
     return (type(symbol) is str and bool(symbol)
+            and symbol.isascii()
             and symbol == symbol.strip()
             and all(ch.isprintable() and not ch.isspace()
                     for ch in symbol)
@@ -116,14 +143,40 @@ def _identity_ok(symbol, interval, period) -> bool:
             and bool(_PERIOD_VOCAB.match(period)))
 
 
+_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i",
+    "\u0458": "j", "\u04bb": "h", "\u03bf": "o", "\u03b1": "a",
+    "\u03b5": "e", "\u03b9": "i", "\u03ba": "k", "\u03bd": "v",
+    "\u03c1": "p", "\u03c4": "t", "\u03c7": "x",
+})
+
+
+def _fold_header(name) -> str:
+    plain = str.__str__(name) if isinstance(name, str) else ""
+    folded = unicodedata.normalize("NFKC", plain)
+    folded = "".join(c for c in folded
+                     if unicodedata.category(c)
+                     not in ("Cf", "Cs", "Mn", "Me"))
+    return folded.strip().casefold().translate(_CONFUSABLES)
+
+
 def _numeric_ohlcv(df: pd.DataFrame) -> bool:
     """OHLCV columns are real numeric dtypes: bool/string columns
     would be coerced by clean_bars into fabricated prices.
-    Duplicate/respelled headers (open + Open) are ambiguous —
-    which column is the price is not ours to guess."""
+    Duplicate/respelled headers (open + Open, Cyrillic-"оpen",
+    fullwidth) are ambiguous — which column is the price is
+    not ours to guess.  A DataFrame subclass whose columns/
+    getitem claim sound prices over stored junk is absent."""
+    if type(df) is not pd.DataFrame \
+            or type(df.columns) is not pd.Index:
+        return False
     names = [(str.__str__(c).lower() if isinstance(c, str) else None)
              for c in df.columns]
     if len(set(names)) != len(names):
+        return False
+    folded = [_fold_header(c) for c in df.columns]
+    if len(set(folded)) != len(folded):
         return False
     cols = {str.__str__(c).lower(): c for c in df.columns
             if isinstance(c, str)}
@@ -180,7 +233,8 @@ def fetch_intraday(symbol: str, interval: str, period: str,
 
         raw = yf.download(symbol, period=period, interval=interval,
                           auto_adjust=False, progress=False, threads=False)
-        if raw is None or len(raw) == 0:
+        if raw is None or type(raw) is not pd.DataFrame \
+                or len(raw) == 0:
             return None
         if isinstance(raw.columns, pd.MultiIndex):
             raw.columns = raw.columns.get_level_values(0)
@@ -188,9 +242,12 @@ def fetch_intraday(symbol: str, interval: str, period: str,
         if not _numeric_ohlcv(raw) or not _has_tz_clock(raw.index):
             return None
         df = _drop_forming(_no_future(clean_bars(raw)), interval)
-        if len(df) == 0 or not _spacing_proves_interval(
+        if len(df) <= 100 or not _spacing_proves_interval(
                 df, interval):
-            return None  # wrong-granularity fetch, never cached
+            # Wrong-granularity or truncated fetch: a 2-bar
+            # frame read "available" and poisoned the cache;
+            # the cache path already demands >100 bars (data7b).
+            return None
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         if _has_symlink_ancestor(cache_path):
             return None
@@ -247,23 +304,20 @@ def load_intraday(symbol: str, interval: str, period: str, tag: str,
     if not isinstance(refresh, bool):
         # refresh="false" / 1 used to read as no-refresh silently.
         raise ValueError(  # noqa: TRY004 - config refusal shape
-                f"refresh must be bool, got {refresh!r}")
+                "refresh must be bool")
     if not _identity_ok(symbol, interval, period):
         raise ValueError(
-            f"symbol/interval/period must be exact identity "
-            f"tokens, got {(symbol, interval, period)!r}")
+            "symbol/interval/period must be exact identity tokens")
     if type(tag) is not str or not tag or tag != _safe_tag(tag):
         # Sanitizing here would alias distinct tags ("a/b", "a_b")
         # onto one cache file — one symbol reading another's bars.
-        raise ValueError(f"cache tag must be a safe token, got {tag!r}")
+        raise ValueError("cache tag must be a safe token")
     if tag != _tag(symbol, interval, period):
         # Cache identity: the tag must name THIS symbol/interval/
         # period — a peer reading gold's cache file is wrong bars
         # under a right-looking name.
         raise ValueError(
-            f"cache tag {tag!r} does not identify "
-            f"{symbol!r}/{interval!r}/{period!r} "
-            f"(expected {_tag(symbol, interval, period)!r})")
+            "cache tag does not identify symbol/interval/period")
     cache_path = REPO_ROOT / "data" / f"{tag}.csv"
     if not refresh:
         df = _load_cached(cache_path, interval)
@@ -305,8 +359,7 @@ def _tag(symbol: str, interval: str, period: str) -> str:
     if not all(type(v) is str and v
                for v in (symbol, interval, period)):
         raise ValueError(
-            f"symbol/interval/period must be non-empty str, got "
-            f"{(symbol, interval, period)!r}")
+            "symbol/interval/period must be non-empty str")
     if symbol in _KNOWN_SYMBOLS and interval in _KNOWN_INTERVALS \
             and period.isascii() and period.isalnum():
         return (f"{_KNOWN_SYMBOLS[symbol]}_"
@@ -325,7 +378,7 @@ def load_mode_universe(interval: str, period: str,
     """
     if not isinstance(refresh, bool):
         raise ValueError(  # noqa: TRY004 - config refusal shape
-                f"refresh must be bool, got {refresh!r}")
+                "refresh must be bool")
     gold = load_intraday(GOLD_SYMBOL, interval, period,
                          _tag(GOLD_SYMBOL, interval, period),
                          refresh=refresh)
@@ -339,12 +392,16 @@ def load_mode_universe(interval: str, period: str,
                              refresh=refresh)
         # A peer frame disjoint from gold's window aligns to
         # nothing; serving it reads "available" in the report
-        # while every RS read is absent (modes6a).
+        # while every RS read is absent (modes6a).  A token
+        # overlap (one shared bar of hundreds) is the same lie
+        # with a fig leaf: at least half of gold's bars must
+        # have a peer bar inside gold's window (data7b).
         if peer is not None and len(peer) and len(gold) \
-                and isinstance(peer.index, pd.DatetimeIndex) \
-                and isinstance(gold.index, pd.DatetimeIndex) \
-                and (peer.index[-1] < gold.index[0]
-                     or peer.index[0] > gold.index[-1]):
-            peer = None
+                and type(peer.index) is pd.DatetimeIndex \
+                and type(gold.index) is pd.DatetimeIndex:
+            inside = int(((peer.index >= gold.index[0])
+                          & (peer.index <= gold.index[-1])).sum())
+            if inside * 2 < len(gold):
+                peer = None
         peers[name] = peer
     return gold, peers

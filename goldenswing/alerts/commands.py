@@ -40,7 +40,7 @@ import stat
 import unicodedata
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import logging
@@ -1863,10 +1863,18 @@ def _gzip_journal(src: Path, out_path: Path,
     filling the disk with an over-cap gzip."""
     import gzip
     src, out_path = Path(src), Path(out_path)
-    if src.is_symlink() or not src.is_file():
+    if max_bytes is not None:
+        if isinstance(max_bytes, bool) \
+                or not isinstance(max_bytes, int):
+            raise ValueError("gzip max_bytes must be an exact int")
+        max_bytes = int.__int__(max_bytes)
+    _src_abs = src if src.is_absolute() else Path.cwd() / src
+    if src.is_symlink() or not src.is_file() \
+            or _is_hardlinked(src) \
+            or any(a.is_symlink() for a in _src_abs.parents):
         raise ValueError(
-            f"journal {src.name} is a symlink/not a regular "
-            "file; gzip refused")
+            f"journal {src.name} is a symlink/hardlink/not a "
+            "regular file; gzip refused")
     absolute = out_path if out_path.is_absolute() \
         else Path.cwd() / out_path
     if any(p.is_symlink() for p in absolute.parents) \
@@ -1934,11 +1942,14 @@ def journal_db_result(ctx: CommandContext, *, not_found_text: str,
     path = Path(ctx.journal_path) if ctx.journal_path else None
     if path is None or not path.exists():
         return CommandResult(text=not_found_text)
+    _abs = path if path.is_absolute() else Path.cwd() / path
     if path.is_symlink() or not path.is_file() \
-            or _is_hardlinked(path):
-        # A symlinked journal name packs/sends whatever the
-        # link points at; a directory/FIFO is not a journal
-        # document (the sender would block on the pipe).
+            or _is_hardlinked(path) \
+            or any(a.is_symlink() for a in _abs.parents) \
+            or _SECRET_MEMBER_RE.search(path.name):
+        # A symlinked journal name (or ancestor) packs/sends
+        # whatever the link points at; a directory/FIFO is not
+        # a journal document (the sender would block on it).
         return CommandResult(
             text=(f"📓 journal export refused: {path.name} is "
                   "a symlink, hardlink, or not a regular file"),
@@ -2047,6 +2058,8 @@ def journal_db_result(ctx: CommandContext, *, not_found_text: str,
 
 @command("/db", "send the paper journal database as a file")
 def _db(ctx: CommandContext, args: list[str]) -> CommandResult:
+    if args:
+        return CommandResult(text="usage: /db")
     return journal_db_result(
         ctx, not_found_text="journal file not found.",
         caption_prefix="📓 paper journal")
@@ -2194,6 +2207,92 @@ def _arc_key(arc: str) -> str:
     and ``a.txt`` (and NFC/NFD twins) are one member, never
     two that collide on the extracting filesystem."""
     return unicodedata.normalize("NFC", arc).casefold()
+
+
+_SECRET_KEY_RE = re.compile(
+    r"token|secret|password|passwd|api_?key|private_?key|"
+    r"credential|authorization|bearer|session|cookie", re.IGNORECASE)
+_SECRET_MEMBER_RE = re.compile(
+    r"(^|/)(\.env(\..*)?|id_(rsa|ed25519|ecdsa)(\.pub)?|"
+    r"credentials?(\..*)?|.*\.(pem|key|p12|pfx)|"
+    r".*(token|secret|password|api[_-]?key).*)", re.IGNORECASE)
+
+
+def _canon_key(key: str) -> str:
+    text = unicodedata.normalize("NFKC", str.__str__(key))
+    text = "".join(ch for ch in text
+                   if ch not in "\u200b\u200c\u200d\ufeff\u00ad")
+    return " ".join(text.split()).casefold()
+
+
+def _plain_manifest(value, depth: int = 0, _seen=None):
+    """Strict plain snapshot of a bundle manifest: stored
+    entries/values only, exact str keys, no respelled
+    duplicates, no secret-named keys, no arbitrary objects
+    whose repr/deepcopy could leak or mutate mid-pack."""
+    if depth > 8:
+        raise ValueError("bundle manifest nested too deep")
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return _redact_text(str.__str__(value))
+    if isinstance(value, float):
+        plain = float.__float__(value)
+        if not math.isfinite(plain):
+            raise ValueError("bundle manifest is not strict JSON")
+        return plain
+    if isinstance(value, int):
+        plain = int.__int__(value)
+        if abs(plain) > 10 ** 15:
+            raise ValueError("bundle manifest int out of band")
+        return plain
+    if isinstance(value, dict):
+        seen = set() if _seen is None else _seen
+        if id(value) in seen:
+            raise ValueError("bundle manifest is circular")
+        seen.add(id(value))
+        try:
+            out, canon_seen = {}, set()
+            for k, sub in dict.copy(value).items():
+                if not isinstance(k, str):
+                    raise ValueError(  # noqa: TRY004
+                        f"bundle manifest key {k!r} is not str")
+                key = str.__str__(k)
+                canon = _canon_key(key)
+                if canon in canon_seen:
+                    raise ValueError(
+                        f"bundle manifest key {key!r} respells "
+                        "another key")
+                canon_seen.add(canon)
+                if _SECRET_KEY_RE.search(canon):
+                    raise ValueError(
+                        f"bundle manifest carries secret-named "
+                        f"key {key!r}; refusing to pack it")
+                out[key] = _plain_manifest(sub, depth + 1, seen)
+            return out
+        finally:
+            seen.discard(id(value))
+    if isinstance(value, (list, tuple)):
+        seen = set() if _seen is None else _seen
+        if id(value) in seen:
+            raise ValueError("bundle manifest is circular")
+        items = list.copy(value) if isinstance(value, list) \
+            else tuple.__getitem__(value, slice(None))
+        seen.add(id(value))
+        try:
+            return [_plain_manifest(v, depth + 1, seen)
+                    for v in items]
+        finally:
+            seen.discard(id(value))
+    raise ValueError(
+        f"bundle manifest value is not plain JSON: "
+        f"{type(value).__name__}")
+
+
+def _pin_member(path: Path):
+    """(dev, ino, size) identity pinned at plan time."""
+    st = path.stat()
+    return (st.st_dev, st.st_ino, st.st_size)
 
 
 def _prepare_out_dir(out_dir: Path) -> Path:
@@ -2397,9 +2496,14 @@ def write_journal_slice(src: Path, out_path: Path,
     src = Path(src)
     out_path = Path(out_path)
     if isinstance(max_bytes, bool) \
-            or not isinstance(max_bytes, int) or max_bytes <= 0:
+            or not isinstance(max_bytes, int):
         return None
-    if _symlink_in_path(out_path):
+    max_bytes = int.__int__(max_bytes)
+    if max_bytes <= 0:
+        return None
+    if _symlink_in_path(out_path) or _symlink_in_path(src) \
+            or not src.is_file() or _is_hardlinked(src) \
+            or _SECRET_MEMBER_RE.search(src.name):
         return None
     try:
         size = src.stat().st_size
@@ -2446,6 +2550,25 @@ def write_journal_slice(src: Path, out_path: Path,
         chosen.append(ln)
     chosen.reverse()
     if not chosen:
+        return None
+    # Provenance truth: a future-dated tail is not history.
+    # (File order is the append order; clock skew can make
+    # stamps non-monotonic in an honest journal.)
+    _stamps = []
+    for _ln in chosen:
+        _rec = _parse(_ln)
+        _raw_ts = _rec.get("ts") if _rec else None
+        if isinstance(_raw_ts, str):
+            try:
+                _ts = datetime.fromisoformat(
+                    _raw_ts.strip().replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if _ts.tzinfo is None:
+                _ts = _ts.replace(tzinfo=timezone.utc)
+            _stamps.append(_ts)
+    if _stamps and max(_stamps) > datetime.now(timezone.utc) \
+            .replace(microsecond=0) + timedelta(days=1):
         return None
     manifest_prepended = False
     if not any(b'"manifest"' in ln for ln in chosen):
@@ -2785,6 +2908,12 @@ def build_zip_bundle(*, out_dir: Path, zip_prefix: str,
             prefix_keys.update(ancestors)
         raw_bytes = 0
         for p, arc in planned:
+            if _SECRET_MEMBER_RE.search(arc) \
+                    or _SECRET_MEMBER_RE.search(p.name):
+                skipped.append({
+                    "arcname": arc,
+                    "reason": "secret-named file; never packed"})
+                continue
             if _member_is_symlinked(p, data_dir):
                 skipped.append({
                     "arcname": arc,
@@ -2808,7 +2937,7 @@ def build_zip_bundle(*, out_dir: Path, zip_prefix: str,
                                 "reason": f"{size} bytes > 20MB cap"})
                 continue
             raw_bytes += size
-            members.append((p, arc))
+            members.append((p, arc, _pin_member(p)))
         return members, skipped, raw_bytes
 
     # Validate BOTH shapes (full + slim) before opening anything:
@@ -2826,23 +2955,18 @@ def build_zip_bundle(*, out_dir: Path, zip_prefix: str,
             "harvest bundle refused: no data files to pack "
             f"({len(full_skipped)} skipped) — an empty bundle "
             "is not a harvest")
-    # Strict-JSON check of the caller's manifest up front too:
-    # non-finite numbers are the refusal that matters.
-    try:
-        manifest_blob = json.dumps(
-            manifest_base, allow_nan=False, default=str)
-    except ValueError as exc:
-        raise ValueError(
-            f"bundle manifest is not strict JSON: {exc}") from exc
+    # Plain strict snapshot up front: non-str/respelled/
+    # secret keys and arbitrary objects (repr leakage, a
+    # __deepcopy__ swapping a member mid-pack) refuse before
+    # anything is written.
+    manifest_base = _plain_manifest(manifest_base)
+    manifest_blob = json.dumps(manifest_base, allow_nan=False)
     if len(manifest_blob.encode("utf-8")) \
             > HARVEST_MAX_MANIFEST_BYTES:
         raise ValueError(
             "bundle manifest exceeds the "
             f"{HARVEST_MAX_MANIFEST_BYTES}-byte cap; refusing "
             "to pack an unbounded manifest")
-    # Snapshot: a lying/mutating caller dict must not rewrite
-    # the manifest between validation and packing.
-    manifest_base = copy.deepcopy(manifest_base)
     out_dir = _prepare_out_dir(Path(out_dir))
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     manifest: dict = {**manifest_base, "files": [], "skipped": [],
@@ -2855,7 +2979,7 @@ def build_zip_bundle(*, out_dir: Path, zip_prefix: str,
             entries: list[dict] = []
             with zipfile.ZipFile(tmp_path, "w",
                                  zipfile.ZIP_DEFLATED) as zf:
-                for p, arc in members:
+                for p, arc, pin in members:
                     if _member_is_symlinked(p, data_dir) \
                             or _is_hardlinked(p):
                         raise ValueError(
@@ -2866,6 +2990,16 @@ def build_zip_bundle(*, out_dir: Path, zip_prefix: str,
                     written = 0
                     with p.open("rb") as src, \
                             zf.open(arc, "w") as dst:
+                        # The inode pinned at plan time is the
+                        # member; a swapped-in file (secret or
+                        # otherwise) is a different member.
+                        fst = os.fstat(src.fileno())
+                        if (fst.st_dev, fst.st_ino,
+                                fst.st_size) != pin:
+                            raise ValueError(
+                                f"bundle member {arc!r} changed "
+                                "identity between plan and pack; "
+                                "refusing")
                         while True:
                             chunk = src.read(1 << 20)
                             if not chunk:
@@ -2904,8 +3038,8 @@ def build_zip_bundle(*, out_dir: Path, zip_prefix: str,
                                  # manifest carries the truth.
                                  "zip_bytes": None}
                 family_bytes = json.dumps(
-                    full_manifest, indent=2, allow_nan=False,
-                    default=str).encode("utf-8")
+                    full_manifest, indent=2,
+                    allow_nan=False).encode("utf-8")
                 if len(family_bytes) \
                         > HARVEST_MAX_MANIFEST_BYTES \
                         + HARVEST_MAX_MEMBERS * 256:
@@ -3029,7 +3163,10 @@ def build_harvest_bundle(ctx: CommandContext, scope: str = "all") -> tuple[Path,
         "harvested_utc": harvested_utc,
         "scope": scope,
         "journal": str(ctx.journal_path) if ctx.journal_path else None,
-        "feed": str(ctx.feed_status) if ctx.feed_status else None,
+        # Feed status is an allowlist, never str(dict): a
+        # token field in the status must not ride the manifest.
+        "feed": ({"ok": ctx.feed_status.get("ok") is True}
+                 if isinstance(ctx.feed_status, dict) else None),
         "last_bar_time": (ctx.last_bar_time
                           if isinstance(ctx.last_bar_time, str)
                           else None),
@@ -3415,14 +3552,22 @@ def build_state_bundle(ctx: CommandContext, *,
                              zipfile.ZIP_DEFLATED) as zf:
             for p, arc in zip(files, arcs):
                 if _member_is_symlinked(p, data_dir) \
-                        or _is_hardlinked(p):
+                        or _is_hardlinked(p) \
+                        or _SECRET_MEMBER_RE.search(arc):
                     raise StateBundleError(
                         f"state member {arc!r} became a "
                         "symlink/hardlink; export refused")
                 digest = hashlib.sha256()
                 written = 0
+                pin = _pin_member(p)
                 with p.open("rb") as src, \
                         zf.open(arc, "w") as dst:
+                    fst = os.fstat(src.fileno())
+                    if (fst.st_dev, fst.st_ino,
+                            fst.st_size) != pin:
+                        raise StateBundleError(
+                            f"state member {arc!r} changed "
+                            "identity while packing; refused")
                     while True:
                         chunk = src.read(1 << 20)
                         if not chunk:
@@ -3534,6 +3679,8 @@ def build_state_bundle(ctx: CommandContext, *,
 @command("/statebundle",
          "verified journal + guard/deterministic state as one bundle ZIP")
 def _statebundle(ctx: CommandContext, args: list[str]) -> CommandResult:
+    if args:
+        return CommandResult(text="usage: /statebundle")
     try:
         zip_path, manifest = build_state_bundle(ctx)
     except StateBundleError as exc:
@@ -3895,8 +4042,10 @@ def _report_count(value) -> int | None:
 
 def _strict_report_json(report) -> str:
     """Report JSON for the markdown fence: strict, bounded,
-    fence-safe.  Non-finite/huge numbers become null, never
-    Infinity/NaN literals; a string carrying ``` cannot break
+    fence-safe.  Non-finite/huge numbers become null, secret-
+    named values become null, respelled duplicate keys drop
+    to null (never last-wins), lying containers export their
+    stored entries, and a string carrying ``` cannot break
     out of the code fence into forged report sections."""
     def clean(v, depth=0):
         if depth > 8:
@@ -3904,15 +4053,27 @@ def _strict_report_json(report) -> str:
         if v is None or isinstance(v, bool):
             return v
         if isinstance(v, str):
-            return _single_line(v, 500)
+            return _redact_text(_single_line(str.__str__(v), 500))
         if isinstance(v, (int, float)):
-            f = _finite_float(v)
-            return f
+            return _finite_float(v)
         if isinstance(v, dict):
-            return {_single_line(k, 128): clean(val, depth + 1)
-                    for k, val in list(v.items())[:200]}
+            out, canon_seen = {}, set()
+            for k, val in list(dict.copy(v).items())[:200]:
+                if not isinstance(k, str):
+                    continue
+                key = _single_line(str.__str__(k), 128)
+                canon = _canon_key(key)
+                if canon in canon_seen:
+                    out[key] = None
+                    continue
+                canon_seen.add(canon)
+                out[key] = None if _SECRET_KEY_RE.search(canon) \
+                    else clean(val, depth + 1)
+            return out
         if isinstance(v, (list, tuple)):
-            return [clean(x, depth + 1) for x in list(v)[:200]]
+            items = list.copy(v) if isinstance(v, list) \
+                else tuple.__getitem__(v, slice(None))
+            return [clean(x, depth + 1) for x in items[:200]]
         return None
     try:
         dumped = json.dumps(clean(report), indent=2,
@@ -3936,14 +4097,28 @@ def format_backtest_report(report: dict, *, days: int,
     must contain the loss, and per-playbook rows must
     reconcile with the closed count — an impossible summary
     is withheld field by field, never rendered as fact."""
-    if not isinstance(report, dict):
-        report = {}
+    report = dict.copy(report) if isinstance(report, dict) else {}
     window = report.get("window")
-    window = window if isinstance(window, dict) else {}
+    window = dict.copy(window) if isinstance(window, dict) else {}
     trades = report.get("trades")
-    trades = trades if isinstance(trades, dict) else {}
+    trades = dict.copy(trades) if isinstance(trades, dict) else {}
     per_pb = report.get("per_playbook")
-    per_pb = per_pb if isinstance(per_pb, dict) else {}
+    per_pb = dict.copy(per_pb) if isinstance(per_pb, dict) else {}
+    for _wk in ("start", "end_open"):
+        _wv = window.get(_wk)
+        if isinstance(_wv, str):
+            try:
+                _wd = datetime.fromisoformat(
+                    str.__str__(_wv).strip().replace("Z", "+00:00"))
+            except ValueError:
+                window[_wk] = None
+                continue
+            if _wd.tzinfo is None:
+                _wd = _wd.replace(tzinfo=timezone.utc)
+            if _wd > datetime.now(timezone.utc) \
+                    + timedelta(days=1) \
+                    or _wd.year < 1980:
+                window[_wk] = None  # future window is not history
     closed = _report_count(trades.get("closed"))
     open_at_end = _report_count(trades.get("open_at_end"))
     win_rate = _finite_float(trades.get("win_rate"))
@@ -4029,13 +4204,16 @@ def format_backtest_report(report: dict, *, days: int,
     for name in sorted(per_pb, key=str):
         d = per_pb[name]
         if isinstance(d, dict):
-            pb_rows.append((name, d))
+            pb_rows.append((name, dict.copy(d)))
     pb_inconsistent = False
     if closed is not None and pb_rows:
         counts = [_report_count(d.get("trades"))
                   for _n, d in pb_rows]
         if all(c is not None for c in counts) \
-                and sum(counts) > closed:
+                and sum(counts) != closed:
+            # Parts must sum to the whole: a partial sleeve
+            # list beside the full closed count is a forged
+            # reconciliation, not a summary.
             pb_inconsistent = True
         if closed == 0 and any(counts):
             pb_inconsistent = True
@@ -4246,11 +4424,15 @@ def _backtest_send(ctx: CommandContext, args: list[str]) -> CommandResult:
 
 @command("/backtest_export", "export paper-journal trades as a report file")
 def _backtest_export(ctx: CommandContext, args: list[str]) -> CommandResult:
+    if args:
+        return CommandResult(text="usage: /backtest_export")
     return build_backtest_export_result(ctx, drop_back=False)
 
 
 @command("/journal_export", "export paper-journal trades as a report file")
 def _journal_export(ctx: CommandContext, args: list[str]) -> CommandResult:
+    if args:
+        return CommandResult(text="usage: /journal_export")
     return build_backtest_export_result(ctx, drop_back=False)
 
 
@@ -4440,6 +4622,9 @@ def _health(ctx: CommandContext, args: list[str]) -> CommandResult:
 
 @command("/harvest", "harvest database + journal + state + results as one ZIP")
 def _harvest(ctx: CommandContext, args: list[str]) -> CommandResult:
+    if len(args) > 1:
+        return CommandResult(
+            text="usage: /harvest [all|journal|state|results]")
     scope = (args[0].lower() if args else "all")
     if scope not in HARVEST_SCOPES:
         return CommandResult(

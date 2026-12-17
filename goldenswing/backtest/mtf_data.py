@@ -66,10 +66,12 @@ def _spacing_proves(df: pd.DataFrame, granularity: str) -> bool:
     # hour-aligned (OANDA H4 opens 01/05/09Z, not 00/04Z).
     # D1/W1/MN1 grids move with DST/months — spacing only.
     if minutes <= 60:
-        epoch_s = df.index.asi8 // 1_000_000_000
-        if (epoch_s % int(minutes * 60) != 0).any():
+        if (df.index.asi8
+                % int(minutes * 60 * 1_000_000_000) != 0).any():
             return False
-    elif minutes == 240 and (df.index.minute != 0).any():
+    elif minutes == 240 and ((df.index.minute != 0).any()
+                             or (df.index.second != 0).any()
+                             or (df.index.nanosecond != 0).any()):
         return False
     diffs = df.index.to_series().diff().dropna() \
         .dt.total_seconds() / 60.0
@@ -91,25 +93,27 @@ def _strict_ts(value, what: str) -> pd.Timestamp:
     ns-since-1970), bools/None/NaT are absent — all loud."""
     if isinstance(value, bool) or value is None or not isinstance(
             value, (str, _dt.datetime, _dt.date, pd.Timestamp)) \
-            or (isinstance(value, str) and type(value) is not str):
-        raise ValueError(f"unusable {what} {value!r}")
+            or (isinstance(value, str)
+                and (type(value) is not str
+                     or not value.isascii())):
+        raise ValueError(f"unusable {what}")
     try:
         ts = pd.Timestamp(value)
     except Exception as e:
-        raise ValueError(f"unusable {what} {value!r}") from e
+        raise ValueError(f"unusable {what}") from e
     if pd.isna(ts):
-        raise ValueError(f"unusable {what} {value!r}")
+        raise ValueError(f"unusable {what}")
     ts = ts.tz_localize("UTC") if ts.tzinfo is None \
         else ts.tz_convert("UTC")
     if ts < _EPOCH_FLOOR or ts > _TIME_CEIL:
-        raise ValueError(f"unusable {what} {value!r}")
+        raise ValueError(f"unusable {what}")
     return ts
 
 
 def _strict_granularity(granularity) -> str:
     if type(granularity) is not str \
             or granularity not in _GRANULARITIES:
-        raise ValueError(f"unknown granularity {granularity!r}")
+        raise ValueError("unknown granularity")
     return granularity
 
 
@@ -124,7 +128,7 @@ def fetch_oanda_range(instrument: str = INSTRUMENT,
     """
     if type(instrument) is not str \
             or not _INSTRUMENT_OK.match(instrument):
-        raise ValueError(f"not a plain OANDA instrument {instrument!r}")
+        raise ValueError("not a plain OANDA instrument")
     _strict_granularity(granularity)
     frames: list[pd.DataFrame] = []
     start_ts = _strict_ts(start, "start") if start is not None else None
@@ -197,12 +201,12 @@ def load_oanda(granularity: str, start: str, end: str,
     """Cached HTF history for a backtest window."""
     if type(refresh) is not bool:
         raise ValueError(
-            f"refresh must be bool, got {refresh!r}")
+            "refresh must be bool")
     cp = _cache_path(granularity, start, end)
     start_ts = _strict_ts(start, "start")
     end_ts = _strict_ts(end, "end")
     if end_ts <= start_ts:
-        raise ValueError(f"unusable range {start!r}..{end!r}")
+        raise ValueError("unusable range")
     if cp.is_file() and not cp.is_symlink() and not refresh:
         try:
             df = clean_bars(_read_cache_csv(cp))
@@ -249,7 +253,7 @@ def fetch_ltf_window(center: pd.Timestamp, granularity: str = "M5",
     mult = {"M1": 1, "M5": 5, "M15": 15, "M30": 30}.get(
         granularity) if type(granularity) is str else None
     if mult is None:
-        raise ValueError(f"no LTF window for granularity {granularity!r}")
+        raise ValueError("no LTF window for granularity")
     for n in (bars_before, bars_after):
         # Bound before isfinite/int(): math.isfinite(10**400)
         # raises OverflowError instead of refusing the junk.

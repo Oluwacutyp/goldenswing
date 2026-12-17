@@ -11,7 +11,9 @@ import argparse
 import json
 import math
 import os
+import re
 import tempfile
+import unicodedata
 from pathlib import Path
 
 from ..backtest.data import REPO_ROOT
@@ -76,8 +78,24 @@ def _n(v) -> str:
     return str(n) if n is not None else "n/a"
 
 
+_SECRET_KEY_RE = re.compile(
+    r"token|secret|password|passwd|api_?key|private_?key|"
+    r"credential|authorization", re.IGNORECASE)
+_SECRET_TEXT_RE = re.compile(
+    r"(?i)\b(token|secret|password|passwd|api[_-]?key|"
+    r"authorization|bearer)\s*[:=]\s*\S+")
+
+
+def _canon_key(key: str) -> str:
+    text = unicodedata.normalize("NFKC", str.__str__(key))
+    text = "".join(ch for ch in text
+                   if ch not in "\u200b\u200c\u200d\ufeff\u00ad")
+    return " ".join(text.split()).casefold()
+
+
 def _line(v, cap=200) -> str:
     raw = str.__str__(v) if isinstance(v, str) else str(v)
+    raw = _SECRET_TEXT_RE.sub(r"\1=<redacted>", raw)
     text = "".join(
         ch if ch.isprintable() and ch not in "\u2028\u2029"
         else " " for ch in raw)
@@ -203,11 +221,17 @@ def _strict(obj, _seen=None, _depth=0):
                             f"non-str JSON key {k!r} would collide "
                             f"or fabricate on stringification")
                     key = str.__str__(k)
-                    if key in out:
+                    if key in out or any(
+                            _canon_key(existing) == _canon_key(key)
+                            for existing in out):
                         raise ValueError(
                             f"duplicate JSON key {key!r} would "
                             f"silently drop a value")
-                    out[key] = _strict(v, seen, _depth + 1)
+                    # Secret-named values are unknown in an
+                    # exported results file, never carried.
+                    out[key] = None if _SECRET_KEY_RE.search(
+                        _canon_key(key)) else _strict(
+                            v, seen, _depth + 1)
                 return out
             items = list.copy(obj) if isinstance(obj, list) \
                 else tuple.__getitem__(obj, slice(None))
@@ -581,7 +605,10 @@ def _write_atomic(path: Path, text: str) -> None:
 
 def _run_to_json(r: ModeRun) -> dict:
     return {
-        "mode": r.mode.name, "interval": r.mode.interval,
+        "mode": str.__str__(r.mode.name)
+        if isinstance(r.mode.name, str) else None,
+        "interval": str.__str__(r.mode.interval)
+        if isinstance(r.mode.interval, str) else None,
         "bars": r.bars, "start": r.start, "end": r.end,
         "years": r.years, "peers_available": r.peers_available,
         "n_scanned": r.n_scanned, "n_filtered": r.n_filtered,
@@ -594,7 +621,11 @@ def _run_to_json(r: ModeRun) -> dict:
 
 
 def main5(argv: list[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(description="GoldenSwing Phase-5 modes")
+    # allow_abbrev=False: `--refresh` must not dispatch the
+    # data-refresh run the operator did not type in full.
+    ap = argparse.ArgumentParser(
+        description="GoldenSwing Phase-5 modes",
+        allow_abbrev=False)
     ap.add_argument("--refresh-data", action="store_true")
     args = ap.parse_args(argv)
 
@@ -610,7 +641,10 @@ def main5(argv: list[str] | None = None) -> None:
         "routing": {
             "cells": {f"{ph}|{pb}": {"n": c.n, "win_rate": c.win_rate,
                                      "avg_r": c.avg_r, "total_r": c.total_r}
-                      for (ph, pb), c in routing.cells.items()},
+                      for (ph, pb), c in _plain_dict(
+                          routing.cells).items()
+                      if isinstance(ph, str)
+                      and isinstance(pb, str)},
             "muted": sorted(f"{ph}|{pb}"
                             for ph, pb in (routing.table.muted
                                            if routing.table else [])),

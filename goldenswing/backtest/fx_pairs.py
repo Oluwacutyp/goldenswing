@@ -18,6 +18,7 @@ import numpy as np
 
 from goldenswing.backtest.fx_ingest import (
     load_export_fx,
+    normalize_symbol,
     to_replay_frame,
     validate_frame,
 )
@@ -60,10 +61,34 @@ def _framework_ok(row: dict, name: str) -> bool:
 def measure_symbol(symbol: str, per_tf: dict) -> dict:
     """One pair's method tables from canonical frames, or a named
     refusal.  Pure measurement; no registration, no live wire."""
-    missing = [tf for tf in METHOD_TFS if tf not in per_tf]
+    # Symbol identity: exact canonical pair only — a respelled/
+    # forged label must not wear another pair's tables.
+    try:
+        canonical, broker = normalize_symbol(symbol)
+    except (TypeError, ValueError):
+        canonical = broker = None
+    if canonical != symbol or broker != symbol:
+        return {"symbol": symbol if type(symbol) is str else None,
+                "refused": "symbol is not an exact canonical pair"}
+    # Exact plain dict, snapshotted once (deep copies): a lying
+    # dict subclass serving honest frames to validation and
+    # forged frames to replay (TOCTOU) is refused, and caller
+    # mutation after validation cannot reach replay.
+    if type(per_tf) is not dict:
+        return {"symbol": symbol,
+                "refused": "per_tf is not a plain dict of frames"}
+    snapshot = {}
+    for tf in METHOD_TFS:
+        if tf in per_tf:
+            frame = per_tf[tf]
+            snapshot[tf] = frame.copy(deep=True) \
+                if hasattr(frame, "copy") else frame
+    missing = [tf for tf in METHOD_TFS if tf not in snapshot]
     if missing:
         return {"symbol": symbol, "refused":
-                f"missing method TFs {missing}; has {sorted(per_tf)}"}
+                f"missing method TFs {missing}; "
+                f"has {sorted(str(k) for k in per_tf)}"}
+    per_tf = snapshot
     validation = {tf: validate_frame(per_tf[tf], tf)
                   for tf in METHOD_TFS}
     bad = [tf for tf, v in validation.items() if not v["ok"]]

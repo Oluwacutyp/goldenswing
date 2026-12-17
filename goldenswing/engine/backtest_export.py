@@ -17,8 +17,10 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import tempfile
-from numbers import Real
+import unicodedata
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 TELEGRAM_MESSAGE_LIMIT = 4096
@@ -29,28 +31,64 @@ _MAX_ABS = 1e15
 _MAX_COUNT = 10 ** 12
 
 
+_SECRET_KEY_RE = re.compile(
+    r"token|secret|password|passwd|api_?key|private_?key|"
+    r"credential|authorization|bearer|session|cookie", re.IGNORECASE)
+_SECRET_TEXT_RE = re.compile(
+    r"(?i)\b(token|secret|password|passwd|api[_-]?key|"
+    r"authorization|bearer)\s*[:=]\s*\S+")
+_GOLD_SYMBOLS = {"XAUUSD", "XAUUSDM", "GOLD", "GC=F", "XAU"}
+_EPSILON = 1e-12
+
+
+def _canon_key(key: str) -> str:
+    """Canonical key identity: NFKC + invisible/whitespace fold
+    + casefold, so ``r_net `` / fullwidth / ``R_NET`` are the
+    same key respelled, never a second column beside the first."""
+    text = unicodedata.normalize("NFKC", str.__str__(key))
+    text = "".join(ch for ch in text
+                   if ch not in "\u200b\u200c\u200d\ufeff\u00ad")
+    return " ".join(text.split()).casefold()
+
+
+def _plain_number(v):
+    """Stored numeric value of an exact int/float (or subclass):
+    a lying subclass's __float__/__int__ never dresses a
+    different measurement as the exported one."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, float):
+        return float.__float__(v)
+    if isinstance(v, int):
+        try:
+            return float(int.__int__(v))
+        except OverflowError:
+            return None
+    return None
+
+
 def _finite(v, what: str) -> float:
-    """Exact finite measurement or ValueError: bool/str/NaN/inf is
-    corrupt, never coerced into a valid exported trade."""
-    if isinstance(v, bool) or not isinstance(v, Real):
-        raise ValueError(f"{what} must be a finite number, got {v!r}")  # noqa: TRY004 - domain validation
-    try:
-        f = float(v)
-    except OverflowError:
-        raise ValueError(f"{what} must be finite, got {v!r}") from None
-    if not math.isfinite(f) or abs(f) > _MAX_ABS:
+    """Exact finite measurement or ValueError: bool/str/NaN/inf
+    and epsilon magnitudes are corrupt, never coerced into a
+    valid exported trade (5e-324 R is not a win)."""
+    f = _plain_number(v)
+    if f is None or not math.isfinite(f) or abs(f) > _MAX_ABS \
+            or (f != 0.0 and abs(f) < _EPSILON):
         raise ValueError(f"{what} must be finite and bounded, "
                          f"got {v!r}")
     return f
 
 
 def _one_line(v) -> str:
-    """One printable line, capped: control/escape chars and
-    backticks (code-fence forgery) never ride a label into the
-    report, and a 100k label never floods it."""
+    """One printable line, capped and secret-redacted: control/
+    escape chars and backticks (code-fence forgery) never ride
+    a label into the report, a token-shaped label never leaks,
+    and a 100k label never floods it.  Stored text only."""
+    raw = str.__str__(v) if isinstance(v, str) else str(v)
+    raw = _SECRET_TEXT_RE.sub(r"\1=<redacted>", raw)
     text = "".join(
         ch if ch.isprintable() and ch not in "\u2028\u2029`"
-        else " " for ch in str(v))
+        else " " for ch in raw)
     return " ".join(text.split())[:200]
 
 
@@ -65,59 +103,127 @@ def _refuse_symlinked_ancestors(path: Path) -> None:
                 f"{ancestor}")
 
 
-def _check_raw(value, depth: int = 0) -> None:
-    """A trade row's extra columns ride into the report's raw
-    JSON: non-str keys, nested NaN/Infinity, absurd magnitudes,
-    cycles and unbounded strings are corrupt, never exported
-    (a tuple key crashed json.dumps with a bare TypeError)."""
+def _plain_snapshot(value, depth: int = 0, _seen=None):
+    """Deep plain snapshot of a trade row's raw columns.
+
+    Stored entries/values only (lying dict/list/str/number
+    subclasses cannot validate one thing and export another),
+    secret-named keys and respelled duplicate keys refuse, and
+    the snapshot shares no mutable state with the caller, so
+    nothing mutates between validation and write."""
     if depth > 8:
         raise ValueError("trade row nested too deep")
     if value is None or isinstance(value, bool):
-        return
+        return value
     if isinstance(value, str):
-        if len(value) > 10000:
+        text = str.__str__(value)
+        if len(text) > 10000:
             raise ValueError("trade row string too long")
-        return
-    if isinstance(value, Real):
-        _finite(value, "trade row value")
-        return
+        return _SECRET_TEXT_RE.sub(r"\1=<redacted>", text)
+    if isinstance(value, (int, float)):
+        return _finite(value, "trade row value") \
+            if isinstance(value, float) else _plain_int(value)
     if isinstance(value, dict):
-        for k, sub in value.items():
-            if not isinstance(k, str):
-                raise ValueError(  # noqa: TRY004 - domain validation
-                    f"trade row keys must be str, got {k!r}")
-            _check_raw(sub, depth + 1)
-        return
+        seen = set() if _seen is None else _seen
+        if id(value) in seen:
+            raise ValueError("trade row is circular")
+        seen.add(id(value))
+        try:
+            out = {}
+            canon_seen: set = set()
+            for k, sub in dict.copy(value).items():
+                if not isinstance(k, str):
+                    raise ValueError(  # noqa: TRY004
+                        f"trade row keys must be str, got {k!r}")
+                key = str.__str__(k)
+                canon = _canon_key(key)
+                if canon in canon_seen:
+                    raise ValueError(
+                        f"trade row key {key!r} respells another key")
+                canon_seen.add(canon)
+                if _SECRET_KEY_RE.search(canon):
+                    raise ValueError(
+                        f"trade row carries secret-named key "
+                        f"{key!r}; refusing to export it")
+                out[key] = _plain_snapshot(sub, depth + 1, seen)
+            return out
+        finally:
+            seen.discard(id(value))
     if isinstance(value, (list, tuple)):
-        if len(value) > 10000:
+        seen = set() if _seen is None else _seen
+        if id(value) in seen:
+            raise ValueError("trade row is circular")
+        items = list.copy(value) if isinstance(value, list) \
+            else tuple.__getitem__(value, slice(None))
+        if len(items) > 10000:
             raise ValueError("trade row list too long")
-        for sub in value:
-            _check_raw(sub, depth + 1)
-        return
+        seen.add(id(value))
+        try:
+            return [_plain_snapshot(v, depth + 1, seen)
+                    for v in items]
+        finally:
+            seen.discard(id(value))
     raise ValueError(
         f"trade row value is not exportable: {value!r}")
 
 
+def _plain_int(v) -> int:
+    plain = int.__int__(v)
+    if abs(plain) > 10 ** 15:
+        raise ValueError(f"trade row int out of band: {v!r}")
+    return plain
+
+
+def _check_row_truth(row: dict) -> None:
+    """A future-dated or foreign-symbol row is not gold history."""
+    for key in ("symbol", "instrument"):
+        sym = row.get(key)
+        if sym is not None and (
+                not isinstance(sym, str)
+                or _canon_key(sym).upper().replace(" ", "")
+                not in _GOLD_SYMBOLS):
+            raise ValueError(
+                f"trade row {key} {sym!r} is not gold; "
+                "refusing to export it as gold history")
+    horizon = datetime.now(timezone.utc) + timedelta(days=1)
+    for key in ("closed_ts", "opened_ts", "ts", "exit_ts"):
+        raw = row.get(key)
+        if isinstance(raw, str) and raw.strip():
+            try:
+                ts = datetime.fromisoformat(
+                    raw.strip().replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            if ts > horizon or ts.year < 1980:
+                raise ValueError(
+                    f"trade row {key} {raw!r} is not history")
+
+
 def _rows(trades) -> list[dict]:
     if not isinstance(trades, (list, tuple)):
-        raise ValueError("trades must be a list of trade rows")  # noqa: TRY004 - domain validation
+        raise ValueError("trades must be a list of trade rows")  # noqa: TRY004
+    items = list.copy(trades) if isinstance(trades, list) \
+        else tuple.__getitem__(trades, slice(None))
     rows = []
     seen_ids: set = set()
-    for t in trades:
+    for t in items:
         if not isinstance(t, dict):
-            raise ValueError(f"trade row must be a dict, got {t!r}")  # noqa: TRY004 - domain validation
-        _check_raw(t)
-        row = dict(t)  # snapshot: no aliasing the caller
-        # A named trade listed twice (alert_id 1 respelled
-        # "1"/1.0) is one trade double-counted in every
-        # aggregate, never two trades.
+            raise ValueError(f"trade row must be a dict, got {t!r}")  # noqa: TRY004
+        row = _plain_snapshot(t)
+        _check_row_truth(row)
         aid = row.get("alert_id")
-        if aid is not None and not isinstance(aid, bool) \
-                and isinstance(aid, (str, int, float)):
-            key = str(aid).strip()
+        if aid is not None:
+            if isinstance(aid, bool) \
+                    or not isinstance(aid, (str, int, float)):
+                raise ValueError(
+                    f"trade alert_id {aid!r} is not a scalar id")
+            key = _canon_key(str(aid))
             try:
-                key = str(int(float(key))) \
-                    if float(key).is_integer() else key
+                num = float(key)
+                if num.is_integer() and abs(num) <= 10 ** 15:
+                    key = str(int(num))
             except ValueError:
                 pass
             if key in seen_ids:
@@ -140,13 +246,18 @@ def summarize(trades: list[dict], *, period: str = "",
     rows = _rows(trades)
     if not isinstance(period, str):
         raise ValueError("period must be a string")  # noqa: TRY004 - domain validation
-    if d1_bars is not None and (isinstance(d1_bars, bool)
-                                or not isinstance(d1_bars, int)
-                                or not 0 <= d1_bars <= _MAX_COUNT):
-        raise ValueError(f"d1_bars must be a count or None, "
-                         f"got {d1_bars!r}")
-    if not isinstance(d1_stale, bool):
-        raise ValueError("d1_stale must be a bool")  # noqa: TRY004 - domain validation
+    period = str.__str__(period)
+    if d1_bars is not None:
+        if isinstance(d1_bars, bool) \
+                or not isinstance(d1_bars, int):
+            raise ValueError(f"d1_bars must be a count or None, "
+                             f"got {d1_bars!r}")
+        d1_bars = int.__int__(d1_bars)
+        if not 0 <= d1_bars <= _MAX_COUNT:
+            raise ValueError(f"d1_bars must be a count or None, "
+                             f"got {d1_bars!r}")
+    if type(d1_stale) is not bool:
+        raise ValueError("d1_stale must be a bool")
     rs = [_finite(t.get("r_net"), "r_net") for t in rows]
     pnls = [None if t.get("pnl") is None
             else _finite(t["pnl"], "pnl") for t in rows]
@@ -203,34 +314,47 @@ def format_summary(summary: dict) -> str:
     that are not counts) is corrupt, never rendered as fact."""
     if not isinstance(summary, dict):
         raise ValueError("summary must be a dict")  # noqa: TRY004 - domain validation
+    summary = dict.copy(summary)  # stored entries, never claimed
     values = {k: _finite(summary.get(k), k) for k in
               ("win_rate_pct", "total_r", "avg_r",
                "max_drawdown_r", "total_pnl")}
-    pf = summary.get("profit_factor")
+    pf = _plain_number(summary.get("profit_factor"))
     if pf != float("inf"):
         pf = _finite(pf, "profit_factor")
     if pf != float("inf") and pf > _MAX_ABS:
         raise ValueError("summary profit_factor out of band")
     trades = summary.get("trades")
-    if isinstance(trades, bool) or not isinstance(trades, int) \
-            or not 0 <= trades <= _MAX_COUNT:
+    if isinstance(trades, bool) or not isinstance(trades, int):
+        raise ValueError(  # noqa: TRY004 - domain validation
+            "summary trades must be a count")
+    trades = int.__int__(trades)
+    if not 0 <= trades <= _MAX_COUNT:
         raise ValueError("summary trades must be a count")
     pnl_unknown = summary.get("pnl_unknown", 0)
     if isinstance(pnl_unknown, bool) \
-            or not isinstance(pnl_unknown, int) \
-            or not 0 <= pnl_unknown <= trades:
+            or not isinstance(pnl_unknown, int):
+        raise ValueError(  # noqa: TRY004 - domain validation
+            "summary pnl_unknown must be a count "
+            "no larger than trades")
+    pnl_unknown = int.__int__(pnl_unknown)
+    if not 0 <= pnl_unknown <= trades:
         raise ValueError("summary pnl_unknown must be a count "
                          "no larger than trades")
     period = summary.get("period") or ""
+    if isinstance(period, str):
+        period = str.__str__(period)
     if not isinstance(period, str):
         raise ValueError("summary period must be a string")  # noqa: TRY004 - domain validation
     d1_bars = summary.get("d1_bars")
-    if d1_bars is not None and (isinstance(d1_bars, bool)
-                                or not isinstance(d1_bars, int)
-                                or not 0 <= d1_bars <= _MAX_COUNT):
-        raise ValueError("summary d1_bars must be a count or None")
+    if d1_bars is not None:
+        if isinstance(d1_bars, bool) \
+                or not isinstance(d1_bars, int):
+            raise ValueError("summary d1_bars must be a count or None")
+        d1_bars = int.__int__(d1_bars)
+        if not 0 <= d1_bars <= _MAX_COUNT:
+            raise ValueError("summary d1_bars must be a count or None")
     for flag in ("d1_stale", "d1_coverage_ok"):
-        if flag in summary and not isinstance(summary[flag], bool):
+        if flag in summary and type(summary[flag]) is not bool:
             raise ValueError(f"summary {flag} must be a bool")
     win_pct, total_r = values["win_rate_pct"], values["total_r"]
     tol = 1e-6 * max(1.0, abs(total_r))
@@ -334,15 +458,21 @@ def write_report(trades: list[dict], path: str | Path, *,
     if isinstance(path, bool) or not isinstance(path, (str, Path)) \
             or (isinstance(path, str) and not path.strip()):
         raise ValueError(f"report path must be a path, got {path!r}")
-    path = Path(path)
+    path = Path(str.__str__(path)) if isinstance(path, str) \
+        else Path(path)
     _refuse_symlinked_ancestors(path)
-    if path.is_symlink() or path.is_dir():
-        raise ValueError(f"report path {path} is a symlink/directory")
+    if path.is_symlink() or path.is_dir() or (
+            path.exists() and (not path.is_file()
+                               or path.stat().st_nlink > 1)):
+        raise ValueError(
+            f"report path {path} is a symlink/hardlink/not a "
+            "regular file")
     summary = summarize(rows, period=period, d1_bars=d1_bars,
                         d1_stale=d1_stale)
     path.parent.mkdir(parents=True, exist_ok=True)
     _refuse_symlinked_ancestors(path)
-    if path.is_symlink():  # planted while the parent was made
+    if path.is_symlink() or (path.exists() and (
+            not path.is_file() or path.stat().st_nlink > 1)):
         raise ValueError(f"report path {path} is a symlink")
     lines = ["# GoldenSwing backtest report", "",
              f"period: {_one_line(period) or '(unspecified)'}", "",
@@ -376,7 +506,8 @@ def write_report(trades: list[dict], path: str | Path, *,
             fh.flush()
             os.fsync(fh.fileno())
         _refuse_symlinked_ancestors(path)
-        if path.is_symlink():
+        if path.is_symlink() or (path.exists() and (
+                not path.is_file() or path.stat().st_nlink > 1)):
             raise ValueError(f"report path {path} is a symlink")
         os.replace(tmp, path)
     except BaseException:

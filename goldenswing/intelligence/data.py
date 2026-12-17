@@ -64,18 +64,23 @@ def clean_text(v, cap: int, *, allow_empty: bool = False,
                multiline: bool = False) -> str | None:
     """Bounded plain text or None: no controls, no bidi/format
     (Cf) or surrogate characters — a label that renders as a
-    different label is a fabricated label."""
+    different label is a fabricated label.  Combining marks,
+    variation selectors and NFKC-respelled text (fullwidth
+    "Ｍ１５") are likewise refused: they render as one identity
+    and compare as another (data7b)."""
     plain = plain_str(v)
     cap = exact_int(cap, 0, 10**7)
     if plain is None or cap is None or len(plain) > cap:
         return None
     if not allow_empty and not plain:
         return None
+    if unicodedata.normalize("NFKC", plain) != plain:
+        return None
     for c in plain:
         if ord(c) < 32 or ord(c) == 127:
             if not (multiline and c in "\n\t"):
                 return None
-        elif unicodedata.category(c) in ("Cf", "Cs"):
+        elif unicodedata.category(c) in ("Cf", "Cs", "Mn", "Me"):
             return None
     return plain
 
@@ -107,9 +112,10 @@ def _plain_key(k):
     if k is None or type(k) in (bytes,):
         return True, k
     # An exact-type immutable (Timestamp, date) is honest; an
-    # unknown subclass may lie about eq/hash.
-    mod = type(k).__module__
-    return mod.startswith(("pandas", "datetime")), k
+    # unknown subclass may lie about eq/hash — and a spoofed
+    # __module__ ("pandas.core...") must not certify it (data7b).
+    return type(k) in (pd.Timestamp, _dt.datetime, _dt.date,
+                       _dt.time, _dt.timedelta), k
 
 
 def plain_dict(v) -> dict | None:
@@ -246,7 +252,7 @@ def to_utc(ts) -> pd.Timestamp:
         ts = plain_str(ts)
         m = _INSTANT_RE.match(ts.strip())
         if not m:
-            raise ValueError(f"unusable timestamp {ts!r}")
+            raise ValueError("unusable timestamp")
         off = m.group("off")
         if off:
             # A respelled offset is not an instant: +00:60
@@ -255,25 +261,46 @@ def to_utc(ts) -> pd.Timestamp:
             digits = off[1:].replace(":", "")
             oh, om = int(digits[:2]), int(digits[2:])
             if om > 59 or oh * 60 + om > 14 * 60:
-                raise ValueError(f"unusable timestamp {ts!r}")
+                raise ValueError("unusable timestamp")
     elif not isinstance(ts, _dt.datetime):
-        # date objects included: midnight is a guess.
-        raise ValueError(f"unusable timestamp {ts!r}")  # noqa: TRY004
+        # date objects included: midnight is a guess.  The value
+        # itself is never echoed: a secret passed as a stamp
+        # must not ride the error into logs (data7b).
+        raise ValueError("unusable timestamp")  # noqa: TRY004
+    else:
+        # Stored fields only: a datetime subclass whose tzinfo/
+        # astimezone claims another instant is read as what it
+        # IS; only exact timezone/ZoneInfo labels are trusted.
+        try:
+            fields = {name: getattr(_dt.datetime, name).__get__(ts)
+                      for name in ("year", "month", "day", "hour",
+                                   "minute", "second",
+                                   "microsecond", "fold")}
+            tz = _dt.datetime.tzinfo.__get__(ts)
+            from zoneinfo import ZoneInfo
+            if tz is not None and type(tz) not in (
+                    _dt.timezone, ZoneInfo):
+                raise ValueError("unusable timestamp")
+            ts = _dt.datetime(**fields, tzinfo=tz)
+        except ValueError:
+            raise
+        except Exception as e:
+            raise ValueError("unusable timestamp") from e
     try:
         ts = pd.Timestamp(ts)
     except Exception as e:
-        raise ValueError(f"unusable timestamp {ts!r}") from e
+        raise ValueError("unusable timestamp") from e
     if pd.isna(ts) or not 2000 <= ts.year <= 2100:
-        raise ValueError(f"unusable timestamp {ts!r}")
+        raise ValueError("unusable timestamp")
     try:
         out = (ts.tz_localize("UTC") if ts.tzinfo is None
                else ts.tz_convert("UTC"))
     except Exception as e:
-        raise ValueError(f"unusable timestamp {ts!r}") from e
+        raise ValueError("unusable timestamp") from e
     if not 2000 <= out.year <= 2100:
         # Offset conversion rolled the instant out of band
         # (2100-12-31T23:00-14:00 is 2101 in UTC).
-        raise ValueError(f"unusable timestamp {ts!r}")
+        raise ValueError("unusable timestamp")
     return out
 
 
@@ -485,14 +512,14 @@ def _path_or_error(value, what: str) -> Path:
     if isinstance(value, bool) \
             or not isinstance(value, (str, Path)):
         raise ValueError(  # noqa: TRY004 - named refusal
-            f"{what} must be a path, got {value!r}")
+            f"{what} must be a path")
     # Canonical plain path: a str/Path subclass whose __str__ /
     # __fspath__ disagree is checked and used as ONE path.
     raw = plain_str(value) if isinstance(value, str) \
         else os.fspath(value)
     if not isinstance(raw, str) or not raw.strip() \
             or "\x00" in raw:
-        raise ValueError(f"{what} must be a path, got {value!r}")
+        raise ValueError(f"{what} must be a path")
     return Path(raw)
 
 
@@ -570,6 +597,60 @@ def _dedupe_divergent(frame: pd.DataFrame) -> pd.DataFrame:
     return out[~out.index.duplicated(keep="last")]
 
 
+# Confusable fold for CSV headers: a respelled duplicate header
+# ("Open", Cyrillic-"оpen", fullwidth, padded) beside the real
+# column makes which column is the price ambiguous (data7b).
+_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i",
+    "\u0458": "j", "\u04bb": "h", "\u03bf": "o", "\u03b1": "a",
+    "\u03b5": "e", "\u03b9": "i", "\u03ba": "k", "\u03bd": "v",
+    "\u03c1": "p", "\u03c4": "t", "\u03c7": "x",
+})
+
+
+def _fold_header(name) -> str:
+    plain = plain_str(name) if isinstance(name, str) else ""
+    folded = unicodedata.normalize("NFKC", plain or "")
+    folded = "".join(c for c in folded
+                     if unicodedata.category(c)
+                     not in ("Cf", "Cs", "Mn", "Me"))
+    return folded.strip().casefold().translate(_CONFUSABLES)
+
+
+def _check_csv_headers(df, need, path) -> None:
+    """Exact needed headers, no respelled duplicates: any two
+    headers folding to one identity, or a header folding to a
+    needed name without being it, is a poisoned csv."""
+    headers = list(df.columns)
+    folded = [_fold_header(h) for h in headers]
+    if len(set(folded)) != len(folded) or any(
+            f in need and h not in need
+            for h, f in zip(headers, folded, strict=True)):
+        raise ValueError(f"{path}: respelled duplicate columns")
+    missing = [c for c in need if c not in headers]
+    if missing or df.columns.has_duplicates:
+        raise ValueError(f"{path}: missing columns {missing}")
+
+
+def _strict_stamp_text(value):
+    """CSV stamp text as a full ASCII instant, or None: time-only
+    ("12:00" fabricated today), date+tz, fullwidth digits and
+    out-of-band offsets are absent, never guessed (data7b)."""
+    if not isinstance(value, str):
+        return None
+    plain = str.__str__(value).strip()
+    m = _INSTANT_RE.match(plain)
+    if not m:
+        return None
+    off = m.group("off")
+    if off:
+        digits = off[1:].replace(":", "")
+        oh, om = int(digits[:2]), int(digits[2:])
+        if om > 59 or oh * 60 + om > 14 * 60:
+            return None
+    return plain
+
 def _load_oanda(path: Path) -> pd.DataFrame:
     path = _path_or_error(path, "oanda csv path")
     try:
@@ -578,9 +659,7 @@ def _load_oanda(path: Path) -> pd.DataFrame:
     except pd.errors.EmptyDataError as e:
         raise ValueError(f"{path}: empty csv") from e
     need = ["ts", "open", "high", "low", "close", "volume"]
-    missing = [c for c in need if c not in df.columns]
-    if missing or df.columns.has_duplicates:
-        raise ValueError(f"{path}: missing columns {missing}")
+    _check_csv_headers(df, need, path)
     if not len(df):
         raise ValueError(f"{path}: no rows")
     if df["ts"].dtype.kind in "fiu":
@@ -591,18 +670,19 @@ def _load_oanda(path: Path) -> pd.DataFrame:
             "float64")
         lo = pd.Timestamp("2000-01-01", tz="UTC").timestamp()
         hi = pd.Timestamp("2100-01-01", tz="UTC").timestamp()
-        secs = secs.where((secs >= lo) & (secs < hi))
+        # Whole seconds only: a fractional epoch is a subsecond
+        # bar, never an H1/M15/M5 open (data7b).
+        secs = secs.where((secs >= lo) & (secs < hi)
+                          & (secs % 1 == 0))
         df["ts"] = pd.to_datetime(secs, unit="s", utc=True,
                                   errors="coerce")
     elif df["ts"].dtype.kind == "b":
         df["ts"] = pd.Series(pd.NaT, index=df.index,
                              dtype="datetime64[ns, UTC]")
     else:
-        # String stamps must carry a time of day; date-only /
-        # relative strings never guess an instant.
-        df["ts"] = df["ts"].map(
-            lambda v: v if isinstance(v, str) and ":" in v
-            else None)
+        # String stamps must be full ASCII instants; date-only,
+        # time-only and respelled strings never guess one.
+        df["ts"] = df["ts"].map(_strict_stamp_text)
         df["ts"] = pd.to_datetime(df["ts"], utc=True,
                                   errors="coerce")
     df = df[df["ts"].notna()
@@ -636,9 +716,7 @@ def _load_m1(m1_dir: Path, start: pd.Timestamp,
             except pd.errors.EmptyDataError as e:
                 raise ValueError(f"{path}: empty csv") from e
             need = ["timestamp", "open", "high", "low", "close"]
-            missing = [c for c in need if c not in d.columns]
-            if missing or d.columns.has_duplicates:
-                raise ValueError(f"{path}: missing columns {missing}")
+            _check_csv_headers(d, need, path)
             if len(d):
                 if d["timestamp"].dtype.kind not in "fiu":
                     raise ValueError(

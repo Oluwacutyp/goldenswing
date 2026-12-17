@@ -19,6 +19,7 @@ import logging
 import os
 import re
 import tempfile
+import unicodedata
 from pathlib import Path
 
 import numpy as np
@@ -41,10 +42,70 @@ OHLCV = ["open", "high", "low", "close", "volume"]
 #: Magnitude caps mirroring intelligence.data.sound_bars: a finite
 #: 1e308 price/volume is corrupt data, not a measurement.
 _MAX_PRICE = 1e7
+#: Below the smallest measured point (1e-7) a price/spread is
+#: an epsilon/denormal fabrication, not a measurement.
+_MIN_PRICE = 1e-7
 _MAX_VOLUME = 1e15
 _EPOCH_FLOOR = pd.Timestamp("1980-01-01", tz="UTC")
 _TIME_CEIL = pd.Timestamp("2100-12-31", tz="UTC")
 _NUMERIC_STR = re.compile(r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$")
+
+_HOMOGLYPHS = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i",
+    "\u0458": "j", "\u0455": "s", "\u04bb": "h", "\u043c": "m",
+    "\u043d": "h", "\u0442": "t", "\u043a": "k", "\u0432": "b",
+    "\u03bf": "o", "\u03b1": "a", "\u03b5": "e", "\u03c1": "p",
+    "\u03c4": "t", "\u03bd": "v", "\u03ba": "k", "\u03c7": "x",
+})
+
+
+def _norm_name(name) -> str:
+    """Respelled-name key: fullwidth/homoglyph/zero-width/
+    combining/separator/case variants of one name collide.
+    ``open`` vs ``open\u200b`` vs ``ｏｐｅｎ`` is one ambiguous
+    column, never two prints where the first silently wins."""
+    plain = str.__str__(name) if isinstance(name, str) else str(name)
+    s = unicodedata.normalize("NFKC", plain)
+    s = "".join(c for c in s
+                if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    s = s.translate(_HOMOGLYPHS).casefold()
+    return re.sub(r"[\s_\-./]+", "", s)
+
+
+def _respelled_dup(columns) -> bool:
+    keys = [_norm_name(c) for c in columns if isinstance(c, str)]
+    return len(set(keys)) != len(keys)
+
+
+def _plain_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Copy with column labels read as their stored plain str:
+    a lying str subclass whose eq/hash claim ``open`` while it
+    stores ``evil`` must not mint an open column."""
+    out = df.copy(deep=True)
+    out.columns = [str.__str__(c) if isinstance(c, str) else c
+                   for c in df.columns]
+    return out
+
+
+def _plain_path(path) -> Path:
+    return Path(os.fsdecode(os.fspath(path)))
+
+
+def _symlink_ancestor(path: Path) -> bool:
+    """Any symlinked ancestor (not just the immediate parent):
+    ``link/sub/cache.csv`` writes/reads through ``link``."""
+    p = path if path.is_absolute() else Path.cwd() / path
+    return any(parent.is_symlink() for parent in p.parents)
+
+
+def _hardlinked(path: Path) -> bool:
+    try:
+        return path.stat().st_nlink > 1
+    except OSError:
+        return False
 
 
 def _strict_numeric(series: pd.Series) -> pd.Series:
@@ -60,13 +121,18 @@ def _strict_numeric(series: pd.Series) -> pd.Series:
         return pd.Series(np.nan, index=series.index, dtype=float)
 
     def _one(v):
-        if isinstance(v, (bool, np.bool_, str, bytes, bytearray,
-                          complex, np.complexfloating)) or v is None:
-            return np.nan
-        try:
-            return float(v)
-        except (TypeError, ValueError, OverflowError):
-            return np.nan
+        # Exact types only: a float/int subclass whose __float__
+        # claims 2000 while it stores 999999 is read as absent,
+        # never at its claimed value; Decimal/masked likewise.
+        if type(v) in (int, float):
+            try:
+                return float(v)
+            except OverflowError:
+                return np.nan
+        if isinstance(v, (np.integer, np.floating)) \
+                and not isinstance(v, np.bool_):
+            return float(np.asarray(v).item())
+        return np.nan
 
     return series.map(_one).astype(float)
 
@@ -82,9 +148,8 @@ def _strict_times(index) -> pd.DatetimeIndex:
             else idx.tz_convert("UTC")
     masked = []
     for v in index:
-        if (isinstance(v, (pd.Timestamp, _dt.datetime, _dt.date))
-                and not isinstance(v, bool)) or (
-                isinstance(v, str) and v.strip()
+        if type(v) in (pd.Timestamp, _dt.datetime, _dt.date) or (
+                type(v) is str and v.isascii() and v.strip()
                 and not _NUMERIC_STR.match(v.strip())):
             masked.append(v)
         else:
@@ -103,12 +168,14 @@ def _drop_divergent_dupes(out: pd.DataFrame) -> pd.DataFrame:
     simply absent; the sound print stands."""
     if not out.index.duplicated().any():
         return out
-    ohlc = out[OHLCV[:4]].to_numpy(dtype=float)
+    ohlc = out[OHLCV].to_numpy(dtype=float)
     finite = np.isfinite(ohlc).all(axis=1)
     divergent = set()
     for ts in out.index[out.index.duplicated(keep=False)].unique():
-        rows = ohlc[(out.index == ts) & finite]
-        if len({tuple(r) for r in rows}) > 1:
+        rows = ohlc[(out.index == ts)]
+        prints = {tuple("nan" if pd.isna(v) else v for v in r)
+                  for r in rows}
+        if finite[(out.index == ts)].any() and len(prints) > 1:
             divergent.add(ts)
     if divergent:
         out = out[~out.index.isin(divergent)]
@@ -132,7 +199,8 @@ def _h1_spacing(df: pd.DataFrame) -> bool:
         return False
     if (df.index.minute != 0).any() \
             or (df.index.second != 0).any() \
-            or (df.index.microsecond != 0).any():
+            or (df.index.microsecond != 0).any() \
+            or (df.index.nanosecond != 0).any():
         return False
     diffs = df.index.to_series().diff().dropna().dt.total_seconds()
     if (diffs < 0.9 * 3600).any():
@@ -155,7 +223,8 @@ def _h1_bars(df: pd.DataFrame) -> pd.DataFrame:
     if not isinstance(df.index, pd.DatetimeIndex):
         return df.iloc[0:0]
     return df[(df.index.minute == 0) & (df.index.second == 0)
-              & (df.index.microsecond == 0)]
+              & (df.index.microsecond == 0)
+              & (df.index.nanosecond == 0)]
 
 
 def _write_cache(df: pd.DataFrame, cache_path: Path) -> None:
@@ -167,13 +236,13 @@ def _write_cache(df: pd.DataFrame, cache_path: Path) -> None:
     shape): replace breaks a hardlink instead of truncating
     through it, and a partial write never replaces a complete
     cache. The fetched bars are still returned by the caller."""
-    cache_path = Path(cache_path)
-    if cache_path.is_symlink() or cache_path.parent.is_symlink():
+    cache_path = _plain_path(cache_path)
+    if cache_path.is_symlink() or _symlink_ancestor(cache_path):
         logger.warning("refusing to write cache through symlink %s",
                        cache_path)
         return
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    if cache_path.is_symlink() or cache_path.parent.is_symlink():
+    if cache_path.is_symlink() or _symlink_ancestor(cache_path):
         logger.warning("refusing to write cache through symlink %s",
                        cache_path)
         return
@@ -184,7 +253,7 @@ def _write_cache(df: pd.DataFrame, cache_path: Path) -> None:
         os.close(fd)
         df.to_csv(tmp)
         if cache_path.is_symlink() \
-                or cache_path.parent.is_symlink():
+                or _symlink_ancestor(cache_path):
             os.unlink(tmp)
             return
         os.replace(tmp, cache_path)
@@ -205,14 +274,14 @@ def _read_cache_csv(cache_path: Path) -> pd.DataFrame:
     mangle it to ``open.1`` and the loader would silently
     serve the first print — so it raises for the caller to
     fall through to fetch/fallback."""
-    cache_path = Path(cache_path)
-    if cache_path.is_symlink() or not cache_path.is_file():
+    cache_path = _plain_path(cache_path)
+    if cache_path.is_symlink() or _symlink_ancestor(cache_path) \
+            or not cache_path.is_file() or _hardlinked(cache_path):
         raise ValueError(f"cache {cache_path} is not a regular file")
     with cache_path.open(newline="", encoding="utf-8-sig",
                          errors="replace") as fh:
         header = next(_csv.reader(fh), [])
-    lowered = [str(c).lower() for c in header]
-    if len(set(lowered)) != len(lowered):
+    if _respelled_dup(header):
         raise ValueError(
             f"cache {cache_path}: duplicate columns {header}")
     return pd.read_csv(cache_path, index_col=0)
@@ -231,9 +300,10 @@ def clean_bars(df) -> pd.DataFrame:
     if not isinstance(df, pd.DataFrame) or not len(df) \
             or df.columns.duplicated().any():
         return empty
+    df = _plain_columns(df)
+    if _respelled_dup(df.columns):
+        return empty  # respelled duplicates are ambiguous
     lowered = [str(c).lower() for c in df.columns]
-    if len(set(lowered)) != len(lowered):
-        return empty  # case-variant duplicates are ambiguous
     cols = dict(zip(lowered, df.columns))
     if any(c not in cols for c in OHLCV[:4]):
         return empty
@@ -252,11 +322,13 @@ def clean_bars(df) -> pd.DataFrame:
         .sort_index()
     for c in OHLCV:
         out[c] = _strict_numeric(out[c])
+    out = out[(out[OHLCV[:4]] >= _MIN_PRICE).all(axis=1)]
     out = _drop_divergent_dupes(out)
     vol = out["volume"]
     out["volume"] = vol.where(vol.map(
         lambda v: pd.notna(v) and abs(v) != float("inf") and v >= 0), 0.0)
-    return sound_bars(out)[OHLCV] if len(out) else empty
+    return sound_bars(out)[OHLCV].copy(deep=True) \
+        if len(out) else empty
 
 
 def _clean_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
@@ -271,8 +343,11 @@ def _clean_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
     so callers fall back instead of simulating on junk."""
     cols = ["open", "high", "low", "close"]
     if not isinstance(df, pd.DataFrame) \
-            or any(c not in df.columns for c in cols) \
             or df.columns.duplicated().any():
+        raise ValueError("frame lacks usable OHLC columns")
+    df = _plain_columns(df)
+    if _respelled_dup(df.columns) \
+            or any(c not in df.columns for c in cols):
         raise ValueError("frame lacks usable OHLC columns")
     out = df.copy()
     out.index = _strict_times(out.index)
@@ -284,7 +359,8 @@ def _clean_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
         out[c] = _strict_numeric(out[c])
     o, h, l, cl = (out[c].to_numpy(dtype=float) for c in cols)
     ok = (np.isfinite(o) & np.isfinite(h) & np.isfinite(l)
-          & np.isfinite(cl) & (o > 0) & (h > 0) & (l > 0) & (cl > 0)
+          & np.isfinite(cl) & (o >= _MIN_PRICE) & (h >= _MIN_PRICE)
+          & (l >= _MIN_PRICE) & (cl >= _MIN_PRICE)
           & (o <= _MAX_PRICE) & (h <= _MAX_PRICE)
           & (l <= _MAX_PRICE) & (cl <= _MAX_PRICE)
           & (h >= np.maximum(o, cl)) & (l <= np.minimum(o, cl)))
@@ -351,8 +427,8 @@ def load_gold_h1(cache_path: Path = DEFAULT_CACHE,
     if type(refresh) is not bool:
         # refresh="false" / 1 used to read as a fetch order.
         raise ValueError(
-            f"refresh must be bool, got {refresh!r}")
-    cache_path = Path(cache_path)
+            "refresh must be bool")
+    cache_path = _plain_path(cache_path)
     if cache_path.is_file() and not cache_path.is_symlink() \
             and not refresh:
         # A corrupt/wrong-shaped cache is not data: clean_bars
@@ -421,14 +497,14 @@ def load_peer_h1(name: str, refresh: bool = False) -> pd.DataFrame | None:
     unavailable", never as zeros."""
     if type(refresh) is not bool:
         raise ValueError(
-            f"refresh must be bool, got {refresh!r}")
+            "refresh must be bool")
     # Exact plain name only: a lying str subclass whose upper()
     # traverses ("../planted") must never name the cache file.
     symbol = PEER_SYMBOLS.get(name) if type(name) is str else None
     if symbol is None:
         return None  # unknown peer is unavailable data, not a crash
     cache_path = REPO_ROOT / "data" / f"{name.upper()}_H1_2y.csv"
-    cache_path = Path(cache_path)
+    cache_path = _plain_path(cache_path)
     if cache_path.is_file() and not cache_path.is_symlink() \
             and not refresh:
         try:

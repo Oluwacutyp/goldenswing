@@ -17,11 +17,14 @@ _sustained_degraded()'s window counter pauses naturally — neither advancing
 """
 import json
 import math
-import numbers
 import os
+import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 H4_SECONDS = 4 * 3600
 H4_TOLERANCE = timedelta(minutes=30)   # normal broker feed delay after close
@@ -38,12 +41,69 @@ class DataHealth:
     def __bool__(self) -> bool:
         # Only a real True is healthy: "false"/1/junk shapes
         # are truthy and would end a gap on fabricated health.
-        return self.healthy is True
+        # A self-contradictory record (healthy with missing
+        # bars / a stale D1) is forged or corrupt, never a
+        # fresh verdict (data7b).
+        return self.healthy is True \
+            and _stored_number(self.h4_gap_bars) == 0 \
+            and self.d1_stale is False
 
 
 def _aware(dt: datetime) -> datetime:
     return dt if dt.tzinfo is not None else dt.replace(
         tzinfo=timezone.utc)
+
+
+# ASCII digits only: a respelled instant (fullwidth digits,
+# zero-width, separator variants, date+tz or time-only guesses,
+# +00:60 / +23:59 offsets) is not an instant (data7b).
+_INSTANT_RE = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}"
+    r"(:[0-9]{2}(\.[0-9]{1,9})?)?"
+    r"\s*(Z|(?P<off>[+-][0-9]{2}:?[0-9]{2}))?$")
+_DT_FIELDS = ("year", "month", "day", "hour", "minute", "second",
+              "microsecond", "fold")
+
+
+def _canonical_dt(value) -> datetime | None:
+    """``value`` as a plain aware UTC datetime, or None.
+
+    Stored values only: a datetime subclass whose astimezone/
+    tzinfo claims a fresh instant over ancient stored fields,
+    and a str subclass whose replace/contains invent a fresh
+    stamp, are read as what they ARE (data7b).  Naive is UTC
+    (the feed convention).  Only exact timezone/ZoneInfo tzinfo
+    is trusted — a lying tzinfo subclass can shift the instant
+    it claims to merely label."""
+    try:
+        if isinstance(value, str):
+            plain = str.__str__(value).strip()
+            m = _INSTANT_RE.match(plain)
+            if not m:
+                return None
+            off = m.group("off")
+            if off:
+                digits = off[1:].replace(":", "")
+                oh, om = int(digits[:2]), int(digits[2:])
+                if om > 59 or oh * 60 + om > 14 * 60:
+                    return None
+            value = datetime.fromisoformat(
+                plain.replace("Z", "+00:00"))
+        if not isinstance(value, datetime):
+            return None
+        # pandas NaT: stored fields are the minimum datetime and
+        # it compares unequal to itself.
+        if value != value:  # noqa: PLR0124 — NaT self-inequality
+            return None
+        fields = {name: getattr(datetime, name).__get__(value)
+                  for name in _DT_FIELDS}
+        tz = datetime.tzinfo.__get__(value)
+        if tz is not None and type(tz) not in (timezone, ZoneInfo):
+            return None
+        plain_dt = datetime(**fields, tzinfo=tz or timezone.utc)
+        return plain_dt.astimezone(timezone.utc)
+    except Exception:  # noqa: BLE001 — degenerate stamp = absent
+        return None
 
 
 def _close_or_none(value, now: datetime,
@@ -58,22 +118,8 @@ def _close_or_none(value, now: datetime,
     missing bar behind a poisoned cursor)."""
     if value is None:
         return None
-    try:
-        if isinstance(value, str):
-            if ":" not in value:
-                return None  # date-only: midnight is a guess
-            value = datetime.fromisoformat(
-                value.replace("Z", "+00:00"))
-        # pandas NaT and friends: NaT != NaT, and it carries no
-        # usable tzinfo arithmetic.
-        if value != value:  # noqa: PLR0124 — NaT self-inequality
-            return None
-        # astimezone inside the try: an evil tzinfo whose
-        # utcoffset raises crashed the health check (data4b).
-        ts = _aware(value).astimezone(timezone.utc)
-    except Exception:  # noqa: BLE001 — degenerate stamp = missing
-        return None
-    if ts.year < 2000 or ts - now > max_future:
+    ts = _canonical_dt(value)
+    if ts is None or ts.year < 2000 or ts - now > max_future:
         return None
     return ts
 
@@ -86,16 +132,8 @@ def _parse_now(value) -> datetime | None:
     clock is never a year away from the wall."""
     if value is None or isinstance(value, bool):
         return None
-    try:
-        if isinstance(value, str):
-            if ":" not in value:
-                return None
-            value = datetime.fromisoformat(
-                value.replace("Z", "+00:00"))
-        if value != value:  # noqa: PLR0124 — NaT self-inequality
-            return None
-        ts = _aware(value).astimezone(timezone.utc)
-    except Exception:  # noqa: BLE001 — degenerate = absent
+    ts = _canonical_dt(value)
+    if ts is None:
         return None
     wall = datetime.now(timezone.utc)
     # A reading's clock is never days ahead of the wall
@@ -116,16 +154,8 @@ def _now_or_wall(value) -> datetime:
 def _stamp_or_none(value) -> datetime | None:
     if value is None or isinstance(value, bool):
         return None
-    try:
-        if isinstance(value, str):
-            if ":" not in value:
-                return None
-            value = datetime.fromisoformat(
-                value.replace("Z", "+00:00"))
-        if value != value:  # noqa: PLR0124 — NaT self-inequality
-            return None
-        ts = _aware(value).astimezone(timezone.utc)
-    except Exception:  # noqa: BLE001 — degenerate = absent
+    ts = _canonical_dt(value)
+    if ts is None:
         return None
     return ts if 2000 <= ts.year <= 2100 else None
 
@@ -167,8 +197,7 @@ def check_data_health(latest_h4_close: datetime | None,
             # off a clock that cannot be the wall clock.
             return DataHealth(
                 False,
-                "data health unknown: now unreadable "
-                f"({type(now).__name__})",
+                "data health unknown: now unreadable",
                 h4_gap_bars=0, d1_stale=True)
         now = parsed_now
     latest_h4_close = _close_or_none(
@@ -272,56 +301,123 @@ class GapEvent:
 MAX_GAP_BARS = 100000
 
 
+def _stored_number(value) -> float | None:
+    """``value`` as its stored float, or None.
+
+    Lying subclasses are read as what they ARE: a float/int/
+    Fraction subclass whose __float__ claims 0.0 over a stored
+    5.0 (holding heat / a real gap) must not read flat/gapless
+    (data7b).  Exact Fraction and real numpy scalars keep their
+    honest value; bool/str/Decimal/masked are not measurements.
+    """
+    if isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, float):
+            return float.__float__(value)
+        if isinstance(value, int):
+            return float(int.__int__(value))
+        if isinstance(value, Fraction):
+            # Stored numerator/denominator via the base
+            # descriptors: __float__/numerator claims ignored.
+            num = Fraction.__dict__["numerator"].fget(value)
+            den = Fraction.__dict__["denominator"].fget(value)
+            return num / den
+        if type(value).__module__.startswith("numpy"):
+            import numpy as np
+            if isinstance(value, (np.integer, np.floating)) \
+                    and not isinstance(value, np.bool_):
+                return float(np.asarray(value).item())
+    except (OverflowError, ValueError):
+        return None
+    return None
+
+
 def _heat_or_holding(value) -> float:
     """Heat at gap start.  Unknown/degenerate heat assumes
     HOLDING (1.0): NaN heat compared False against > 0 and
     silently stretched the escalation threshold 24h -> 48h.
-    Exact numerics only — "0" string heat read flat, and
+    Stored numerics only — "0" string heat read flat, a lying
+    float subclass claimed flat over stored holding heat, and
     float(10**400) raised OverflowError."""
-    if isinstance(value, bool) \
-            or not isinstance(value, numbers.Real):
-        return 1.0
-    try:
-        v = float(value)
-    except (OverflowError, ValueError):
+    v = _stored_number(value)
+    if v is None:
         return 1.0
     return min(v, 10000.0) if math.isfinite(v) and v >= 0 else 1.0
 
 
 def _gap_bars(value) -> int:
-    if isinstance(value, bool) \
-            or not isinstance(value, numbers.Real):
+    v = _stored_number(value)
+    if v is None:
+        # A huge stored int is a real, huge gap; other junk is 0.
+        if isinstance(value, int) and not isinstance(value, bool) \
+                and int.__int__(value) > 0:
+            return MAX_GAP_BARS
         return 0
-    try:
-        v = float(value)
-    except (OverflowError, ValueError):
-        return MAX_GAP_BARS  # absurd magnitude = a real, huge gap
     # int(inf) raises OverflowError; NaN/inf bars are absent.
     if not math.isfinite(v):
         return 0
     return max(0, min(int(v), MAX_GAP_BARS))
 
 
+_SECRET_RE = re.compile(
+    r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|token"
+    r"|password|passwd|secret|authorization|bearer)\b"
+    r"\s*[:=]?\s*\S+")
+
+
+def _clean_reason(value) -> str:
+    """One bounded, secret-free line for alerts/logs.
+
+    A reason carrying api_key=/Bearer credentials rode verbatim
+    into the operator alert and gap log; zero-width/fullwidth
+    respellings of the key name evaded naive redaction, so the
+    text is NFKC-folded and format chars stripped first
+    (data7b)."""
+    try:
+        text = str(value or "health unknown")
+    except Exception:  # noqa: BLE001 — evil __str__
+        text = "health unknown"
+    text = unicodedata.normalize("NFKC", text)
+    text = "".join(c for c in text
+                   if unicodedata.category(c) not in ("Cf", "Cs"))
+    text = _SECRET_RE.sub(r"\1=<redacted>", text)
+    return " ".join(text.split())[:300] or "health unknown"
+
+
+def _stored_dict(value) -> dict | None:
+    """Underlying dict with plain keys, or None.  A dict
+    subclass whose get() invents content (no open gap over a
+    stored one) reads as its storage; duplicate keys after
+    plain canonicalization are corrupt, never last-wins."""
+    if not isinstance(value, dict):
+        return None
+    out = {}
+    for key, val in dict.items(value):
+        if not isinstance(key, str):
+            return None
+        plain = str.__str__(key)
+        if plain in out:
+            return None
+        out[plain] = val
+    return out
+
+
 def _valid_gap_state(raw) -> dict | None:
     """Total validation of the persisted gap state.  A partial
     open_gap is repaired field-by-field (the gap itself is
     real); a non-dict / unparseable-start shape is corrupt."""
-    if not isinstance(raw, dict):
+    raw = _stored_dict(raw)
+    if raw is None:
         return None
     gap = raw.get("open_gap")
     if gap is None:
         return {"open_gap": None}
-    if not isinstance(gap, dict):
+    gap = _stored_dict(gap)
+    if gap is None:
         return None
-    raw_started = gap.get("started_at")
-    if not isinstance(raw_started, str) or ":" not in raw_started:
-        return None
-    try:
-        started = _aware(datetime.fromisoformat(
-            raw_started.replace("Z", "+00:00")))
-    except Exception:  # noqa: BLE001 — unparseable start = corrupt
-        return None
-    if not 2000 <= started.year <= 2100:
+    started = _canonical_dt(gap.get("started_at"))
+    if started is None or not 2000 <= started.year <= 2100:
         # Year-0001 start read as a 739963-day gap; quarantine.
         return None
     return {"open_gap": {
@@ -346,12 +442,22 @@ class GapTracker:
         # honestly absent rather than pretended.
         self.disabled = False
         self.state_error: str | None = None
-        if not isinstance(state_dir, (str, Path)) \
-                or not str(state_dir):
+        # Stored path only: a str subclass claiming another
+        # directory, and a Path subclass whose __fspath__ lies
+        # (its stored path is not honestly readable), must not
+        # redirect gap state (data7b).  Junk is named without
+        # echoing its repr (secret leakage).
+        if isinstance(state_dir, str):
+            state_dir = str.__str__(state_dir)
+        elif type(state_dir) is Path:
+            state_dir = os.fspath(state_dir)
+        else:
+            state_dir = ""
+        if not state_dir or "\x00" in state_dir:
             self.disabled = True
-            self.state_error = f"state_dir unreadable: {state_dir!r}"
+            self.state_error = "state_dir unreadable"
             state_dir = "."
-        self.state_dir = str(state_dir)
+        self.state_dir = state_dir
         self.gap_path = os.path.join(self.state_dir,
                                      "data_gaps.jsonl")
         self.state_path = os.path.join(self.state_dir,
@@ -458,31 +564,31 @@ class GapTracker:
             self._state if isinstance(self._state, dict) else None)
         self._state = validated or {"open_gap": None}
         open_gap = self._state["open_gap"]
-        # Degenerate health (None/junk/"false", or a property
-        # that raises) is unhealthy unknown, never a
-        # fabricated recovery and never a crashed cycle.
-        def _field(name, default=None):
-            try:
-                return getattr(health, name, default)
-            except Exception:  # noqa: BLE001 — raising property
-                return default
-        healthy = _field("healthy") is True
-        try:
-            reason = str(_field("reason", "") or "health unknown")
-        except Exception:  # noqa: BLE001 — evil __str__
+        # Only an exact, self-consistent DataHealth record is
+        # a verdict: a duck-typed/flipping-property claim, or
+        # healthy=True beside missing bars / a stale D1, is a
+        # forged record self-certifying health — unhealthy
+        # unknown, never a fabricated recovery (data7b).
+        if type(health) is DataHealth:
+            healthy = bool(health)
+            reason = _clean_reason(health.reason)
+            gap_bars = _gap_bars(health.h4_gap_bars)
+        else:
+            healthy = False
             reason = "health unknown"
-        # One bounded line: a huge/newline reason forged rows
-        # in the operator alert and bloated the gap log.
-        reason = " ".join(reason.split())[:300] \
-            or "health unknown"
-        gap_bars = _gap_bars(_field("h4_gap_bars", 0))
+            gap_bars = 0
+        # Impossible arithmetic bound: no gap duration is
+        # reported beyond a year (an ancient forged/backdated
+        # start minted a 9847-day escalation); clamping keeps
+        # the escalation itself firing.
+        earliest = now - timedelta(days=366)
 
         if healthy:
             if open_gap is None:
                 return None
             # Gap ended: close it out.
-            started = min(_aware(datetime.fromisoformat(
-                open_gap["started_at"])), now)
+            started = min(max(_aware(datetime.fromisoformat(
+                open_gap["started_at"])), earliest), now)
             duration = max(timedelta(0), now - started)
             event = GapEvent(
                 kind="ended", started_at=open_gap["started_at"],
@@ -500,7 +606,9 @@ class GapTracker:
         # Unhealthy: open or extend the gap.
         if open_gap is None:
             start = _stamp_or_none(started_at) or now
-            start = min(start, now)  # future start = corrupt
+            # Future start = corrupt; ancient start is clamped
+            # to the duration bound, never a millennia gap.
+            start = min(max(start, earliest), now)
             start_iso = start.isoformat()
             open_gap = {
                 "started_at": start_iso,
@@ -522,6 +630,9 @@ class GapTracker:
         # Gap ongoing: check escalation (once per gap).
         started = _aware(datetime.fromisoformat(
             open_gap["started_at"]))
+        if started < earliest:
+            started = earliest
+            open_gap["started_at"] = started.isoformat()
         if started > now:
             # Persisted future start (corrupt sidecar/clock
             # jump): clamp + persist, else duration reads 0

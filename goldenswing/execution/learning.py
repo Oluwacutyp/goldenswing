@@ -1444,20 +1444,54 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
     absolute = out_path if out_path.is_absolute() \
         else Path.cwd() / out_path
     if any(p.is_symlink() for p in absolute.parents) \
-            or out_path.is_symlink():
+            or out_path.is_symlink() or (
+                out_path.exists() and (
+                    not out_path.is_file()
+                    or out_path.stat().st_nlink > 1)):
         raise ValueError(
-            f"training export path {path} is under a symlink")
+            f"training export path {path} is under a symlink/"
+            "hardlink or not a regular file")
+    _secret_key = re.compile(
+        r"token|secret|password|passwd|api_?key|private_?key|"
+        r"credential|authorization", re.IGNORECASE)
+    _secret_text = re.compile(
+        r"(?i)\b(token|secret|password|passwd|api[_-]?key|"
+        r"authorization|bearer)\s*[:=]\s*\S+")
+    _gold = {"XAUUSD", "XAUUSDM", "GOLD", "GC=F", "XAU"}
+    _now = datetime.now(timezone.utc)
     fold = TradeBookFold()
     lines = []
     seen_rows: set = set()
-    for r in records:
+    for r in list(records):
         if not isinstance(r, dict):
             continue
+        # Stored entries only: a lying dict's get must not
+        # grade one trade and export another.
+        r = dict.copy(r)
         o = fold.add(r)
+        if isinstance(o, dict):
+            o = dict.copy(o)
         if o is None or not o:
             continue
+        # Future-dated or foreign-symbol closes are not gold
+        # training history; epsilon R carries no label.
+        _bad_row = False
+        for _src in (r, o):
+            for _k in ("instrument", "symbol"):
+                _sym = _src.get(_k)
+                if _sym is not None and (
+                        type(_sym) is not str
+                        or _canonical_text(_sym).upper()
+                        .replace(" ", "") not in _gold):
+                    _bad_row = True
+            _ts = _parse_ts(_src.get("ts"))
+            if _ts is not None and (
+                    (_ts - _now).days > 1 or _ts.year < 1980):
+                _bad_row = True
+        if _bad_row:
+            continue
         r_net = r_or_none(r.get("r_net"))
-        if r_net is None:
+        if r_net is None or (r_net != 0.0 and abs(r_net) < 1e-12):
             # Unknown outcome: no label exists.  Exporting it
             # as label 0 / r 0.0 fabricates a losing example
             # the retrain then learns from.
@@ -1472,7 +1506,7 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
             # fullwidth respelling wrote duplicate features.
             # Canonical key, first wins; absurd/nested/lying
             # values read absent (None), never learned from.
-            for k, v in raw_features.items():
+            for k, v in dict.copy(raw_features).items():
                 if type(k) is int and abs(k) <= 10 ** 18:
                     key = str(k)
                 elif type(k) is str:
@@ -1481,8 +1515,12 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
                     continue
                 if not key or key in features:
                     continue
+                if _secret_key.search(key):
+                    continue  # secret features never export
                 if type(v) is str:
-                    features[key] = _canonical_text(v)[:256]
+                    features[key] = _secret_text.sub(
+                        r"\1=<redacted>",
+                        _canonical_text(v))[:256]
                 elif type(v) is bool or v is None:
                     features[key] = v
                 else:

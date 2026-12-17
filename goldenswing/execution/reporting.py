@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 import math
+import re
+import unicodedata
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -20,15 +22,36 @@ from .learning import TradeBookFold, TradeJournal, _join_open_close, known_pnl
 REPORTS_DIRNAME = "reports"
 
 
+_SECRET_TEXT_RE = re.compile(
+    r"(?i)\b(token|secret|password|passwd|api[_-]?key|"
+    r"authorization|bearer)\s*[:=]\s*\S+")
+_SECRET_KEY_RE = re.compile(
+    r"token|secret|password|passwd|api_?key|private_?key|"
+    r"credential|authorization", re.IGNORECASE)
+_GOLD_SYMBOLS = {"XAUUSD", "XAUUSDM", "GOLD", "GC=F", "XAU"}
+
+
+def _canon_label(value) -> str:
+    text = unicodedata.normalize(
+        "NFKC", str.__str__(value) if isinstance(value, str)
+        else str(value))
+    text = "".join(ch for ch in text
+                   if ch not in "\u200b\u200c\u200d\ufeff\u00ad")
+    return " ".join(text.split()).casefold()
+
+
 def _finite(value) -> float | None:
     """Finite float or None — a corrupt read is absent data,
     never a number that poisons an aggregate or renders +nanR.
-    Exact numerics only: bool is not 1.0 and a string is not a
-    number a journal ever wrote."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    Stored numerics only: bool is not 1.0, a string is not a
+    number a journal ever wrote, and a lying subclass's
+    __float__ never dresses a loss as a win."""
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float)):
         return None
     try:
-        v = float(value)
+        v = float.__float__(value) if isinstance(value, float) \
+            else float(int.__int__(value))
     except OverflowError:      # 10**400 is absent, never a crash
         return None
     return v if math.isfinite(v) else None
@@ -55,9 +78,12 @@ def _one_line(value, cap=200) -> str:
     """Plain-text single line: control / line-separator chars
     become spaces, length capped — a label never injects a
     forged report line or floods the message."""
+    raw = str.__str__(value) if isinstance(value, str) \
+        else str(value)
+    raw = _SECRET_TEXT_RE.sub(r"\1=<redacted>", raw)
     text = "".join(
         ch if ch.isprintable() and ch not in "\u2028\u2029"
-        else " " for ch in str(value))
+        else " " for ch in raw)
     text = " ".join(text.split())
     return text[:cap]
 
@@ -75,14 +101,25 @@ def _dict_rows(rows) -> list[dict]:
     for r in rows:
         if not isinstance(r, dict):
             continue
-        if type(r) is not dict:
-            if id(r) not in memo:
-                try:
-                    memo[id(r)] = dict(r)
-                except Exception:  # noqa: BLE001, S112 - unreadable
-                    continue       # row is absent, never a trade
-            r = memo[id(r)]
-        out.append(r)
+        if id(r) not in memo:
+            try:
+                plain = {}
+                for k, v in dict.copy(r).items():
+                    if not isinstance(k, str):
+                        continue
+                    key = str.__str__(k)
+                    if isinstance(v, str):
+                        v = str.__str__(v)
+                    elif isinstance(v, float):
+                        v = float.__float__(v)
+                    elif isinstance(v, int) \
+                            and not isinstance(v, bool):
+                        v = int.__int__(v)
+                    plain[key] = v
+                memo[id(r)] = plain
+            except Exception:  # noqa: BLE001, S112 - unreadable
+                continue       # row is absent, never a trade
+        out.append(memo[id(r)])
     return out
 
 
@@ -97,10 +134,13 @@ def _exact_int(value) -> int | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
-        return value if abs(value) <= _MAX_COUNT else None
-    if isinstance(value, float) and math.isfinite(value) \
-            and value.is_integer() and abs(value) <= _MAX_COUNT:
-        return int(value)
+        plain = int.__int__(value)
+        return plain if abs(plain) <= _MAX_COUNT else None
+    if isinstance(value, float):
+        plain_f = float.__float__(value)
+        if math.isfinite(plain_f) and plain_f.is_integer() \
+                and abs(plain_f) <= _MAX_COUNT:
+            return int(plain_f)
     return None
 
 
@@ -407,10 +447,26 @@ def _pf(gross_win: float, gross_loss: float,
     return float("inf") if gross_win > 0 and all_wins else None
 
 
+def _is_history_row(row: dict) -> bool:
+    """Future-dated or foreign-symbol rows are not gold
+    history and never enter an exported total."""
+    for key in ("symbol", "instrument"):
+        sym = row.get(key)
+        if sym is not None and (
+                not isinstance(sym, str)
+                or _canon_label(sym).upper().replace(" ", "")
+                not in _GOLD_SYMBOLS):
+            return False
+    ts = _parse_ts(row.get("closed_ts"))
+    return ts is None or ts <= datetime.now(timezone.utc) \
+        + timedelta(days=1)
+
+
 def _stats(rows: list[dict]) -> dict:
     # Aliased/exact-duplicate rows are one trade (the recap
     # dedupe rule), never triple-counted totals (size5b).
-    rows = _dedupe_trades(_dict_rows(rows))
+    rows = [r for r in _dedupe_trades(_dict_rows(rows))
+            if _is_history_row(r)]
     n = len(rows)
     if n == 0:
         return {"trades": 0}
@@ -548,6 +604,8 @@ def _scan(journal, *, today: str | None = None,
             # second pair as id reuse, iter/recap dedupe it
             # to one — the scan totals must reconcile with
             # both, never double-count the re-emit.
+            if not _is_history_row(t):
+                continue
             key = _trade_key(t)
             if key is not None:
                 if key in seen_trades:
@@ -616,7 +674,10 @@ def load_measured_oos(path: str | Path | None = None) -> list[dict]:
     except (TypeError, ValueError):
         return []
     try:
+        _abs = p if p.is_absolute() else Path.cwd() / p
         if p.is_symlink() or not p.is_file() \
+                or any(a.is_symlink() for a in _abs.parents) \
+                or p.stat().st_nlink > 1 \
                 or p.stat().st_size > 10_000_000:
             return []
 
@@ -654,11 +715,24 @@ def load_measured_oos(path: str | Path | None = None) -> list[dict]:
     for r in rows[:10000]:
         if not isinstance(r, dict):
             continue
-        key = json.dumps(r, sort_keys=True, default=str)
-        if key in seen:      # identical row listed twice: once
+        # Secret-named fields never ride a report; respelled
+        # duplicates (playbook " pb " / variant respelling)
+        # are one record, never two sleeves of evidence.
+        clean = {k: v for k, v in r.items()
+                 if isinstance(k, str)
+                 and not _SECRET_KEY_RE.search(_canon_label(k))}
+        key = (_canon_label(clean.get("playbook") or "?"),
+               _canon_label(clean.get("variant") or "?"),
+               _count(clean.get("oos_trades")),
+               _canon_num(clean.get("oos_return_pct")),
+               _canon_num(clean.get("oos_total_r")),
+               _canon_num(clean.get("oos_pf")),
+               _canon_label(clean.get("status") or "?"),
+               _canon_label(clean.get("source") or "?"))
+        if key in seen:
             continue
         seen.add(key)
-        out.append(r)
+        out.append(clean)
     return out
 
 
@@ -732,7 +806,7 @@ def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
     """The /report document body.  Total on junk stats: a
     corrupt field renders n/a, never crashes the report and
     never prints nan/inf as a number."""
-    stats = stats if isinstance(stats, dict) else {}
+    stats = dict.copy(stats) if isinstance(stats, dict) else {}
     lines = [
         "# GoldenSwing paper book — report",
         "",
@@ -745,7 +819,7 @@ def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
         "|---|---:|---:|---:|---:|---:|---:|",
     ]
     per_pb = stats.get("per_playbook")
-    per_pb = per_pb if isinstance(per_pb, dict) else {}
+    per_pb = dict.copy(per_pb) if isinstance(per_pb, dict) else {}
     seen_labels: set = set()
     duplicate_label = False
     for pb, s in per_pb.items():
@@ -768,7 +842,7 @@ def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
             f"{_fmt(s.get('total_r'))} | {avg_txt} | "
             f"{pf_txt} | {_fmt(s.get('total_pnl'))} |")
     b = stats.get("book")
-    b = b if isinstance(b, dict) else {}
+    b = dict.copy(b) if isinstance(b, dict) else {}
     pb_rows = [s for s in per_pb.values()
                if isinstance(s, dict) and _count(s.get("trades"))]
     book_inconsistent = duplicate_label
@@ -1001,7 +1075,8 @@ def render_recap_markdown(trades: list[dict], *, title: str,
     Losses are listed with the wins, in the same table, with the
     same detail — a recap that hides losers is a lie by omission.
     """
-    trades = _dedupe_trades(_dict_rows(trades))
+    trades = [t for t in _dedupe_trades(_dict_rows(trades))
+              if _is_history_row(t)]
     lines = [
         f"# GoldenSwing recap — {_md(title)}",
         "",
@@ -1270,7 +1345,8 @@ def build_report_file(journal: TradeJournal, *,
             or len(safe_name) > 200:
         safe_name = f"goldenswing-report-{stamp}.md"
     path = out / safe_name
-    if path.is_symlink() or (path.exists() and not path.is_file()):
+    if path.is_symlink() or (path.exists() and (
+            not path.is_file() or path.stat().st_nlink > 1)):
         raise ValueError(
             f"report path {path} is a symlink/not a file")
     from ..live.market_hours import trading_day

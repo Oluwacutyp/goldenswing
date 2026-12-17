@@ -26,17 +26,56 @@ from __future__ import annotations
 import csv
 import math
 import re
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-from .samples import XAUUSD_POINT_USD, TradeSample, exact_int, finite_number
+from .samples import XAUUSD_POINT_USD, TradeSample, finite_number
 
 _TIMEFRAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 _REQUIRED = ("time", "open", "high", "low", "close", "volume",
              "real_volume", "spread")
+_GOLD_TOKENS = {"XAUUSD", "XAUUSDM", "GOLD", "XAU"}
+_SECRET_TEXT_RE = re.compile(
+    r"(?i)\b(token|secret|password|passwd|api[_-]?key|"
+    r"authorization|bearer)\s*[:=]\s*\S+")
+
+
+def _canon_label(value: str) -> str:
+    text = unicodedata.normalize("NFKC", str.__str__(value))
+    text = "".join(ch for ch in text
+                   if ch not in "\u200b\u200c\u200d\ufeff\u00ad")
+    return " ".join(text.split()).casefold()
+
+
+def _plain_int(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return int.__int__(value)
+    if type(value).__module__.startswith("numpy"):
+        try:
+            return int(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return None
+
+
+def _plain_number(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float):
+        return float.__float__(value)
+    if isinstance(value, int):
+        try:
+            return float(int.__int__(value))
+        except OverflowError:
+            return None
+    return finite_number(value) if type(value).__module__ \
+        .startswith("numpy") else None
 
 
 def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
@@ -52,7 +91,15 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
                          f"{timeframe!r}")
     if not isinstance(export_dir, (str, Path)):
         raise ValueError("export_dir must be a path")  # noqa: TRY004 - domain validation
-    export_dir = Path(export_dir)
+    timeframe = str.__str__(timeframe)
+    export_dir = Path(str.__str__(export_dir)) \
+        if isinstance(export_dir, str) else Path(export_dir)
+    _absolute = export_dir if export_dir.is_absolute() \
+        else Path.cwd() / export_dir
+    if any(p.is_symlink() for p in _absolute.parents):
+        raise ValueError(
+            f"export dir {export_dir} is under a symlink; "
+            "refusing to read through it")
     if export_dir.is_symlink():
         raise ValueError(
             f"export dir {export_dir} is a symlink; refusing "
@@ -65,11 +112,28 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
     if not matches:
         raise FileNotFoundError(
             f"no mt5-{timeframe}-*.csv in {export_dir}")
-    path = matches[-1]
+    # A foreign-symbol file in the export dir is not gold
+    # history relabelled by the harness; a date tag (the
+    # /export_all shape) carries no symbol claim.  Hardlinked
+    # members pack whatever inode was linked into the slot.
+    gold_matches = []
+    for f in matches:
+        token = f.name[len(f"mt5-{timeframe}-"):-len(".csv")]
+        head = token.split("-")[0]
+        if head.isalpha() and len(head) >= 6 \
+                and head.upper() not in _GOLD_TOKENS:
+            raise ValueError(
+                f"{f.name}: foreign symbol {head} in a gold "
+                "export dir; refusing to relabel it")
+        if f.stat().st_nlink > 1:
+            raise ValueError(
+                f"{f.name}: hardlinked export file; refusing")
+        gold_matches.append(f)
+    path = gold_matches[-1]
     with path.open(newline="", encoding="utf-8") as fh:
         header = next(csv.reader(fh), [])
     if len(header) != len(set(header)) or len(
-            {h.lower() for h in header}) != len(header):
+            {_canon_label(h) for h in header}) != len(header):
         raise ValueError(f"{path.name}: duplicate columns {header}")
     missing = [c for c in _REQUIRED if c not in header]
     if missing:
@@ -107,8 +171,15 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
         if not np.all(np.isfinite(values)):
             raise ValueError(f"{path.name}: {col} not finite")
         if col in ("open", "high", "low", "close") \
-                and (np.any(values <= 0) or np.any(values > 1e7)):
+                and (np.any(values < 1e-4)
+                     or np.any(values > 1e7)):
+            # An epsilon price (1e-300) is not a gold quote.
             raise ValueError(f"{path.name}: {col} out of band")
+        if col in ("volume", "real_volume", "spread") \
+                and np.any(values != np.round(values)):
+            raise ValueError(
+                f"{path.name}: {col} is fractional — "
+                "counts/points are integral")
         if col in ("volume", "real_volume") \
                 and (np.any(values < 0) or np.any(values > 1e15)):
             raise ValueError(f"{path.name}: {col} out of band")
@@ -130,6 +201,7 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
         raise ValueError(f"{path.name}: spread_usd not finite")
     df.attrs["source"] = str(path)
     df.attrs["timeframe"] = timeframe
+    df.attrs["symbol"] = "XAUUSD"
     return df
 
 
@@ -159,6 +231,12 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
             "bars must be a DataFrame with a valid DatetimeIndex")
     if not isinstance(candidates, (list, tuple)):
         raise ValueError("candidates must be a list")  # noqa: TRY004 - domain validation
+    _sym = bars.attrs.get("symbol") if hasattr(bars, "attrs") \
+        else None
+    foreign = _sym is not None and (
+        not isinstance(_sym, str)
+        or _canon_label(_sym).upper().replace(" ", "")
+        not in _GOLD_TOKENS)
     samples: list[TradeSample] = []
     skipped = 0
     seen_ids: set[str] = set()
@@ -167,14 +245,16 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
         try:
             outcome = cand.outcome
             sig = outcome.signal
-            entry_i = exact_int(outcome.entry_index)
-            exit_i = exact_int(outcome.exit_index)
-            direction = exact_int(sig.direction)
-            entry_ref = finite_number(sig.entry_ref)
-            invalidation = finite_number(sig.invalidation)
-            r_gross = finite_number(outcome.r_net)
+            entry_i = _plain_int(outcome.entry_index)
+            exit_i = _plain_int(outcome.exit_index)
+            direction = _plain_int(sig.direction)
+            entry_ref = _plain_number(sig.entry_ref)
+            invalidation = _plain_number(sig.invalidation)
+            r_gross = _plain_number(outcome.r_net)
             playbook = cand.playbook
-            if entry_i is None or exit_i is None \
+            if isinstance(playbook, str):
+                playbook = str.__str__(playbook)
+            if foreign or entry_i is None or exit_i is None \
                     or not (0 <= entry_i <= exit_i < len(bars)) \
                     or direction not in (1, -1) \
                     or entry_ref is None \
@@ -199,7 +279,10 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
                 skipped += 1
                 continue
             risk = abs(entry_ref - invalidation)
-            if risk <= 0 or not math.isfinite(risk) or risk > 1e7:
+            # Sub-point risk (epsilon) prices friction at
+            # spread/epsilon — a fabricated sample, not a trade.
+            if risk < 0.001 or not math.isfinite(risk) \
+                    or risk > 1e7:
                 skipped += 1
                 continue
             # Signal causality + decision_ts: the decision was
@@ -209,19 +292,19 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
             # signal index (legacy fixtures) decide at entry.
             decision_i = entry_i
             if hasattr(sig, "index"):
-                sig_i = exact_int(sig.index)
+                sig_i = _plain_int(sig.index)
                 if sig_i is None or not 0 <= sig_i <= entry_i:
                     skipped += 1
                     continue
                 decision_i = sig_i
             spread = None
             if has_spread:
-                spread = finite_number(
+                spread = _plain_number(
                     bars["spread_usd"].iloc[entry_i])
                 if spread is None or not 0 <= spread <= 1e7:
                     skipped += 1
                     continue
-            sample_id = f"{playbook}-{entry_i}"
+            sample_id = f"{_canon_label(playbook)}-{entry_i}"
             if sample_id in seen_ids:
                 skipped += 1
                 continue
@@ -235,7 +318,9 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
                 risk_usd=risk,
                 entry_index=entry_i,
                 exit_index=exit_i,
-                exit_reason=outcome.exit_reason
+                exit_reason=_SECRET_TEXT_RE.sub(
+                    r"\1=<redacted>",
+                    str.__str__(outcome.exit_reason))[:200]
                 if isinstance(outcome.exit_reason, str) else "",
                 spread_usd=spread)
         except Exception:  # noqa: BLE001 - junk candidate = skip
