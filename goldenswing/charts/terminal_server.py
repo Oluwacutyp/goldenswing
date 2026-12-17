@@ -785,13 +785,13 @@ _REQUEST_DEADLINE_S = 30.0
 _HEADER_NAME_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 _SINGLETON_HEADERS = ("Host", "Content-Length", "Transfer-Encoding",
                       "Authorization", "Content-Type", "Origin",
-                      "Referer", "Expect")
+                      "Referer", "Expect", "Sec-Fetch-Site")
 # Hop-by-hop Connection tokens naming a framing/credential header
 # ask intermediaries to strip that header — a parser differential
 # against this server, which reads it. Refuse the shape.
 _HOP_HEADERS = {"host", "content-length", "transfer-encoding",
                 "authorization", "content-type", "origin",
-                "referer", "expect"}
+                "referer", "expect", "sec-fetch-site"}
 
 
 def _deadline_s() -> float:
@@ -866,7 +866,8 @@ class _DeadlineReader:
         self._buf.clear()
 
 
-def _origin_allowed(origin, bound_host: str) -> bool:
+def _origin_allowed(origin, bound_host: str,
+                    *, allow_path: bool = False) -> bool:
     """Mutation Origin gate (web7a, defense in depth behind the
     Bearer token): a browser page from another origin must not
     drive the one write, and ``Origin: null`` (sandboxed/file
@@ -875,8 +876,11 @@ def _origin_allowed(origin, bound_host: str) -> bool:
     origins (the LAN page) but not named domains — the
     rebinding shape. Absent Origin (curl/local tooling) is the
     caller's existing allowance, handled by the caller."""
-    origin = _stored_str(origin, 512)
-    if origin is None or origin != origin.strip() or not origin:
+    origin = _stored_str(origin, 2048 if allow_path else 512)
+    if origin is None or origin != origin.strip() or not origin \
+            or any(c in origin for c in " \t\\"):
+        # Backslash/whitespace authorities are respellings
+        # browsers and urlparse split differently (web8a).
         return False
     try:
         parsed = urlparse(origin)
@@ -886,8 +890,9 @@ def _origin_allowed(origin, bound_host: str) -> bool:
     if parsed.scheme.lower() not in ("http", "https") \
             or "@" in parsed.netloc \
             or parsed.username or parsed.password \
-            or parsed.path not in ("", "/") \
-            or parsed.query or parsed.fragment \
+            or (not allow_path
+                and (parsed.path not in ("", "/") or parsed.query)) \
+            or parsed.fragment \
             or not parsed.hostname:
         return False
     if port is not None:
@@ -997,6 +1002,22 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             # so no Host guard ever ran. Unknown uppercase
             # methods still fall through to the generic 501.
             raw = self.raw_requestline or b""
+            # Respelled targets (web8a): stdlib collapses a
+            # leading "//" before routing, so
+            # "//api/divergences/resolve" mutated as canonical;
+            # backslash and absolute-form targets are authority
+            # smuggles other parsers route elsewhere. Origin-form
+            # single-slash paths only.
+            target = raw.split(b" ")[1] if raw.count(b" ") >= 2 \
+                else b""
+            if target.startswith(b"//") or b"\\" in target \
+                    or b"://" in target:
+                self.command = ""
+                self.requestline = ""
+                self.request_version = "HTTP/1.1"
+                self.close_connection = True
+                self.send_error(400)
+                return False
             if not re.fullmatch(
                     rb"[A-Z][A-Z0-9_-]{0,31} [!-~]+ HTTP/1\.[01]\r\n",
                     raw):
@@ -1058,6 +1079,17 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             origin = self.headers.get("Origin")
             if origin is not None and not _origin_allowed(
                     origin, bound_host):
+                return 403, "origin not allowed"
+            # Referer / Sec-Fetch-Site (web8a): a cross-site
+            # browser drive that omits Origin still names itself
+            # here; foreign values never reach the mutation.
+            referer = self.headers.get("Referer")
+            if referer is not None and not _origin_allowed(
+                    referer, bound_host, allow_path=True):
+                return 403, "origin not allowed"
+            fetch_site = self.headers.get("Sec-Fetch-Site")
+            if fetch_site is not None and fetch_site.strip().lower() \
+                    not in ("same-origin", "none"):
                 return 403, "origin not allowed"
             if not _ctype_json_ok(self.headers.get("Content-Type")):
                 return 415, "body must be JSON"
@@ -1122,6 +1154,13 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             # served-and-closed.
             if self.headers.get("Transfer-Encoding") is not None:
                 return refuse(400, "bad framing")
+            # Junk Expect was ignored and served (web8a): only
+            # 100-continue exists here, gated in
+            # handle_expect_100; anything else is 417.
+            expect = self.headers.get("Expect")
+            if expect is not None and expect.strip().lower() \
+                    != "100-continue":
+                return refuse(417, "expectation failed")
             # Canonical Content-Length on every method: junk,
             # signed or zero-padded lengths were served on GET
             # (close-after) — parser differentials, refused.
@@ -1748,12 +1787,68 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 (200 <= code < 300
                  and status in ("resolved", "duplicate"))
                 or (code >= 400 and status in ("pending", "error")))
-            if "trade_id" in clean and clean["trade_id"] \
-                    != body.get("trade_id"):
+            # Present-field contradictions (web8a): an error
+            # beside resolved, a bool/negative/string
+            # journal_seq, a float divergence_seq (1.0 == 1),
+            # another idempotency key, or a secret-bearing
+            # actor that cleaning had to redact were all relayed
+            # as success. Fields present must be exact; seqs
+            # relay as JSON integers, not 2.0.
+            raw_reply = {k: _dict_get(payload, k) for k in clean}
+            if _stored_str(raw_reply.get("status")) != status:
                 consistent = False
-            if "divergence_seq" in clean and clean["divergence_seq"] \
-                    != body.get("divergence_seq"):
-                consistent = False
+            if "trade_id" in raw_reply:
+                if _stored_str(raw_reply["trade_id"]) \
+                        != body.get("trade_id"):
+                    consistent = False
+                else:
+                    clean["trade_id"] = _stored_str(
+                        raw_reply["trade_id"])
+            if "divergence_seq" in raw_reply:
+                reply_seq = _stored_int(raw_reply["divergence_seq"])
+                if reply_seq is None \
+                        or reply_seq != body.get("divergence_seq"):
+                    consistent = False
+                else:
+                    clean["divergence_seq"] = reply_seq
+            if status in ("resolved", "duplicate"):
+                if "error" in raw_reply:
+                    consistent = False
+                if "journal_seq" in raw_reply:
+                    journal_seq = _stored_int(
+                        raw_reply["journal_seq"])
+                    if raw_reply["journal_seq"] is None:
+                        # Only a duplicate may not know the prior
+                        # clearance's seq (real core shape).
+                        if status != "duplicate":
+                            consistent = False
+                    elif journal_seq is None or journal_seq < 1:
+                        consistent = False
+                    else:
+                        clean["journal_seq"] = journal_seq
+                if "idempotency_key" in raw_reply and \
+                        _stored_str(raw_reply["idempotency_key"]) \
+                        != body.get("idempotency_key"):
+                    consistent = False
+                for field in ("actor", "channel"):
+                    if field in raw_reply:
+                        value = _stored_str(raw_reply[field])
+                        if not value or value != value.strip() \
+                                or clean.get(field) != value:
+                            consistent = False
+            elif status in ("pending", "error"):
+                if any(k in raw_reply for k in (
+                        "journal_seq", "idempotency_key",
+                        "actor", "channel")):
+                    consistent = False
+                if "error" in raw_reply:
+                    error = _stored_str(raw_reply["error"])
+                    if not error or redact_secret_text(error) \
+                            != error or any(
+                                ord(c) < 32 or 127 <= ord(c) <= 159
+                                or 0xD800 <= ord(c) <= 0xDFFF
+                                for c in error):
+                        consistent = False
             if not consistent:
                 clean = {"status": "error",
                          "error": "internal error"}

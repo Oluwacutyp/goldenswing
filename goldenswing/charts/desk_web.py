@@ -38,6 +38,7 @@ as a result.
 """
 from __future__ import annotations
 
+import base64
 import html
 import math
 import re
@@ -160,6 +161,31 @@ def _label(value):
     # A split name is an identifier, not a verdict: "LIVE TAKE
     # guaranteed" as a row name forges the page's own verdict,
     # while honest identifiers (live_band, owner_method) ride.
+    # Leet / split / encoded / threaded spellings (web8b):
+    # "L1VE T4KE", "TA-KE now", "t0ken abc", a hex "54414b45"
+    # and space-threaded chunks rode as split names while the
+    # exact spellings were refused. Honest identifiers
+    # (live_band, owner_method, token_count) compact to a
+    # longer word and stay.
+    if _threaded_secret(label) or any(
+            _encoded_word(tok) for tok in label.split()):
+        return None
+    _vocab = {"take", "live", "hold", "executed",
+              "guaranteed", "owner", "token", "secret",
+              "password", "passwd", "pwd", "bearer",
+              "credential", "credentials", "cookie",
+              "authorization", "auth", "apikey", "privatekey"}
+    for _leet_one in ("i", "l"):
+        _compact_toks = [
+            re.sub(r"[^a-z0-9]", "", unicodedata.normalize(
+                "NFKC", tok).casefold().translate(
+                _HOMOGLYPHS).translate(str.maketrans(
+                    {**_LEET, "1": _leet_one})))
+            for tok in label.split()]
+        if any(t in _vocab for t in _compact_toks) or any(
+                _compact_toks[i] + _compact_toks[i + 1] in _vocab
+                for i in range(len(_compact_toks) - 1)):
+            return None
     words = [w.casefold() for w in label.split()]
     # Respelled verdicts fold (chart7b): fullwidth TAKE,
     # "t a k e", "t-a-k-e" and "TAKE!" forged the verdict as
@@ -188,6 +214,62 @@ _HOMOGLYPHS = str.maketrans({
     "\u03c7": "x"})
 
 
+_LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
+         "@": "a", "$": "s"}
+_FORGED_WORDS = frozenset({
+    "take", "live", "executed", "guaranteed", "owner",
+    "token", "secret", "password", "passwd", "pwd", "bearer",
+    "credential", "credentials", "cookie", "authorization",
+    "auth", "apikey", "privatekey"})
+
+
+def _encoded_word(tok: str) -> bool:
+    """Base64/hex token decoding to a forged word (web8b)."""
+    tok = tok.strip(",;()[]{}<>\"'")
+    decoded = []
+    if len(tok) >= 8 and len(tok) % 2 == 0 and re.fullmatch(
+            r"[0-9a-fA-F]+", tok):
+        try:
+            decoded.append(bytes.fromhex(tok))
+        except ValueError:
+            pass
+    if len(tok) >= 8 and re.fullmatch(
+            r"[A-Za-z0-9+/]+={0,2}", tok) and (
+            tok.endswith("=") or len(tok) % 4 == 0):
+        try:
+            decoded.append(base64.b64decode(
+                tok + "=" * (-len(tok) % 4), validate=True))
+        except Exception:  # noqa: BLE001, S110 — not base64
+            pass
+    for raw in decoded:
+        try:
+            text = raw.decode("ascii").casefold()
+        except UnicodeDecodeError:
+            continue
+        if text.isprintable() and any(
+                w in text for w in _FORGED_WORDS):
+            return True
+    return False
+
+
+def _threaded_secret(text: str) -> bool:
+    """Secret threaded as short spaced chunks (web8b)."""
+    run = []
+    for tok in text.split() + [""]:
+        clean = tok.strip(",;()[]{}<>\"'")
+        if clean.isalnum() and 3 <= len(clean) <= 6:
+            run.append(clean)
+            continue
+        if len(run) >= 6 and sum(len(t) for t in run) >= 32 \
+                and sum(any(c.isdigit() for c in t)
+                        for t in run) >= 4 \
+                and sum(any(c.isalpha() for c in t)
+                        for t in run) >= 4:
+            return True
+        run = []
+    return False
+
+
 def _opaque_token(tok: str) -> bool:
     """Separator-shaped opaque secret (JWT / hyphenated key),
     as in signal_web: the plain >=32-alnum rule let both ride
@@ -195,14 +277,23 @@ def _opaque_token(tok: str) -> bool:
     tok = tok.strip(",;()[]{}<>\"'")
     if len(tok) >= 32 and tok.isalnum():
         return True
-    if not re.fullmatch(r"[A-Za-z0-9._\-]+", tok):
+    if len(tok) >= 32 and re.fullmatch(
+            r"[A-Za-z0-9+/=_\-]+", tok) and any(
+            c in tok for c in "+/=") and any(
+            c.isdigit() for c in tok) and any(
+            c.isalpha() for c in tok):
+        return True  # standard base64 (web8b)
+    if not re.fullmatch(r"[A-Za-z0-9._\-:]+", tok):
         return False
-    segments = re.split(r"[._\-]", tok)
+    segments = re.split(r"[._\-:]", tok)
     joined = "".join(segments)
     return (len(joined) >= 32 and len(segments) >= 3
-            and min(len(seg) for seg in segments) >= 4
             and any(c.isdigit() for c in joined)
-            and any(c.isalpha() for c in joined))
+            and any(c.isalpha() for c in joined)
+            and (min(len(seg) for seg in segments) >= 4
+                 or (len(segments) >= 4
+                     and 2 <= min(len(seg) for seg in segments)
+                     and max(len(seg) for seg in segments) <= 6)))
 
 
 def _cls(v: float) -> str:
@@ -214,16 +305,20 @@ def _cls(v: float) -> str:
 
 
 def _fmt_exp(v: float) -> str:
-    if v != 0 and round(v, 3) == 0:
-        return f"{v:+.6f}R"
-    return f"{v:+.3f}R"
+    dec = 3
+    while dec < 12 and v != 0 and round(v, dec) == 0:
+        dec += 2
+    return f"{v:+.{dec}f}R"
 
 
 def _pct(rate: float) -> str:
-    """199/200 is 99.5%, never a dressed 100% (nor 1/200 0%)."""
-    if 0.0 < rate < 1.0 and round(rate * 100) in (0, 100):
-        return f"{rate:.1%}"
-    return f"{rate:.0%}"
+    """199/200 is 99.5% and 9999/10000 is 99.99%, never a
+    dressed 100.0% (nor a real share dressed 0.0%, web8b)."""
+    dec = 0
+    while dec < 7 and 0.0 < rate < 1.0 and float(
+            f"{rate:.{dec}%}".rstrip("%")) in (0.0, 100.0):
+        dec += 1
+    return f"{rate:.{dec}%}"
 
 
 def _split_table(title: str, split) -> str:
@@ -401,6 +496,7 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
         contradictions.append(
             "expectancy without a closed count")
     _complete_weighted = {}
+    _complete_win = {}
     for split_key in ("by_risk_class", "by_playbook"):
         split = stats.get(split_key)
         if not isinstance(split, dict) or not split:
@@ -434,7 +530,9 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
         # positive (nor all wins negative).
         complete = (readable and len(readable) == len(counts)
                     and sum(readable) == closed and closed > 0)
+        complete_win = complete
         weighted = 0.0
+        weighted_wins = 0.0
         for v, c in zip(rows, counts):
             if not c:
                 continue
@@ -450,6 +548,10 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
                 weighted += c * e
             elif complete:
                 complete = False
+            if complete_win and w is not None:
+                weighted_wins += c * w
+            elif complete_win:
+                complete_win = False
         if complete:
             _complete_weighted[split_key] = weighted / closed
         if complete and exp is not None and abs(
@@ -457,6 +559,16 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
             contradictions.append(
                 f"{split_key} expectancy disagrees with "
                 f"desk expectancy")
+        # A complete split's weighted win rate IS the desk win
+        # rate (web8b): only expectancy was checked, so a
+        # 100%-win split beside a 50% desk dressed as fact.
+        if complete_win:
+            _complete_win[split_key] = weighted_wins / closed
+        if complete_win and win_rate is not None and abs(
+                weighted_wins / closed - win_rate) > 0.01:
+            contradictions.append(
+                f"{split_key} win rate disagrees with "
+                f"desk win rate")
     # Two complete splits are two spellings of the same book:
     # weighted expectancies that disagree cannot both be true,
     # even with no desk expectancy to check against (web7b).
@@ -465,6 +577,11 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
             - _complete_weighted["by_playbook"]) > 0.01:
         contradictions.append(
             "risk-class and playbook splits disagree")
+    if len(_complete_win) == 2 and abs(
+            _complete_win["by_risk_class"]
+            - _complete_win["by_playbook"]) > 0.01:
+        contradictions.append(
+            "risk-class and playbook split win rates disagree")
     if contradictions:
         verdict = ("Desk stats contradict themselves ("
                    + "; ".join(contradictions)

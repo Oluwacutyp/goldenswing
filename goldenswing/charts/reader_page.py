@@ -68,7 +68,14 @@ def _text(value, cap=256):
         return ""
     clean = "".join(c if c.isprintable() else " "
                     for c in str.__str__(value))
-    return redact_secret_text(" ".join(clean.split()))[:cap]
+    # Compound keys (web8c): client_secret=/refresh_token=
+    # slipped the shared redactor's word boundary.
+    clean = re.sub(
+        r"(?i)\b(?:[A-Za-z0-9]+[_-])*(?:password|passwd|"
+        r"secret|token|api[-_]?key|private[-_]?key)"
+        r"(?:[_-][A-Za-z0-9]+)*\s*[:=]\s*\S+",
+        "[redacted]", " ".join(clean.split()))
+    return redact_secret_text(clean)[:cap]
 
 
 def _symbol(value) -> str:
@@ -145,10 +152,11 @@ def _ts_of(index_value):
             ts = int(index_value)
         else:
             return None
-    # A bar far in the future is not a live bar (2d tolerance
-    # for broker clock offset, web5b).
+    # A future bar is not a live bar (web8c): the 2d broker
+    # tolerance drew +47h bars as the live edge; every other
+    # seam allows 120s of clock skew.
     return ts if 946_684_800 <= ts <= min(
-        4_102_444_800, int(time.time()) + 2 * 86400) else None
+        4_102_444_800, int(time.time()) + 120) else None
 
 
 def _clean_reader(reader):
@@ -289,7 +297,24 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
         cap = min(total, cap * 2, MAX_BARS * 8)
         bars = _collect(cap)
     bars = bars[-MAX_BARS:]
+    # Wrong-symbol-scale bars under this entry (web8c):
+    # EURUSD 1.08 candles beneath a 4300 gold plan drew as
+    # the gold chart.  Median close must sit at entry scale.
+    if bars and entry is not None:
+        _closes = sorted(b["close"] for b in bars)
+        _med = _closes[len(_closes) // 2]
+        if not entry / 2 <= _med <= entry * 2:
+            bars = []
     times = [b["time"] for b in bars]
+    _anchor = entry
+    if _anchor is None and bars:
+        _closes = sorted(b["close"] for b in bars)
+        _anchor = _closes[len(_closes) // 2]
+
+    def _in_scale(price):
+        return price is not None and (
+            _anchor is None
+            or _anchor / 2 <= price <= _anchor * 2)
     # RSI(14) on the CLEANED bars' closes, timestamped with
     # their times: raw closes misaligned RSI after dedupe /
     # corrupt-bar drops and could emit duplicate times.
@@ -327,7 +352,7 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
             except (TypeError, ValueError, IndexError, KeyError,
                     OverflowError):
                 continue
-            if price is not None and frac is not None \
+            if _in_scale(price) and frac is not None \
                     and math.isfinite(frac) and 0.0 <= frac <= 2.0 \
                     and all(f["frac"] != frac for f in fib):
                 fib.append({"frac": frac, "price": price})
@@ -364,7 +389,8 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
                 # A negative/stale index wraps to a different bar
                 # on a capped frame — never drawn.
                 if not (0 <= i1 < n_tf and 0 <= i2 < n_tf) \
-                        or price1 is None or price2 is None:
+                        or not _in_scale(price1) \
+                        or not _in_scale(price2):
                     continue
                 t1 = _ts_of(tf_frame.index[i1])
                 t2 = _ts_of(tf_frame.index[i2])
@@ -383,7 +409,7 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
     levels = []
     if isinstance(zone, dict):
         top, bottom = _price(_get(zone, "top")), _price(_get(zone, "bottom"))
-        if top is not None and bottom is not None and top > bottom:
+        if _in_scale(top) and _in_scale(bottom) and top > bottom:
             levels.append({"price": top, "label": "zone top",
                            "color": _LEVEL_COLORS["zone_top"]})
             levels.append({"price": bottom, "label": "zone bottom",
@@ -513,6 +539,21 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
         _raw_bars = list(tuple.__getitem__(
             _raw_bars, slice(-5000, None)))
     _bars = _clean_bars(_raw_bars)[-500:]
+    # Future bars are not the live edge (web8c): the shared
+    # cleaner allows 2d; this page allows 120s of skew.
+    _now = int(time.time())
+    _bars = [b for b in _bars if not isinstance(
+        b.get("time"), int) or b["time"] <= _now + 120]
+    _bar_times = [b["time"] for b in _bars
+                  if isinstance(b.get("time"), int)]
+    _closes = sorted(b["close"] for b in _bars
+                     if _price(b.get("close")) is not None)
+    _anchor = _closes[len(_closes) // 2] if _closes else None
+
+    def _in_scale(price):
+        return price is not None and (
+            _anchor is None
+            or _anchor / 2 <= price <= _anchor * 2)
     # Deep whitelist: shallow dict filtering let extra keys
     # (token/path) inside level/fib/marker dicts ride the page.
     import re as _re
@@ -525,7 +566,7 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
         return int.__int__(v) if isinstance(v, int) \
             and not isinstance(v, bool) \
             and 946_684_800 <= int.__int__(v) <= min(
-                4102444800, int(time.time()) + 2 * 86400) else None
+                4102444800, int(time.time()) + 120) else None
     def _pt(v):
         if not isinstance(v, dict):
             return None
@@ -536,7 +577,7 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
         return _seq(_get(model, key), cap)
     _fib = []
     for f in _rows("fib", 20):
-        if isinstance(f, dict) and _price(_get(f, "price")) is not None:
+        if isinstance(f, dict) and _in_scale(_price(_get(f, "price"))):
             frac = _get(f, "frac")
             frac = float.__float__(frac) if isinstance(frac, float) \
                 else float(int.__int__(frac)) \
@@ -553,7 +594,9 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
     for t in _rows("trendlines", 20):
         if isinstance(t, dict):
             p1, p2 = _pt(_get(t, "p1")), _pt(_get(t, "p2"))
-            if p1 and p2 and p2["time"] > p1["time"]:
+            if p1 and p2 and p2["time"] > p1["time"] \
+                    and _in_scale(p1["price"]) \
+                    and _in_scale(p2["price"]):
                 _trend.append({"p1": p1, "p2": p2,
                                "color": _color(_get(t, "color")),
                                "label": _text(_get(t, "label"), 64)})
@@ -564,7 +607,7 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
         "\u0443": "y", "\u0456": "i"})
     for lv in _rows("levels", 50):
         if not isinstance(lv, dict) \
-                or _price(_get(lv, "price")) is None:
+                or not _in_scale(_price(_get(lv, "price"))):
             continue
         _label = _text(_get(lv, "label"), 64)
         _folded = unicodedata.normalize(
@@ -575,13 +618,42 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
         _levels.append({"price": _price(_get(lv, "price")),
                         "label": _label,
                         "color": _color(_get(lv, "color"))})
+    # Stop and targets must sit on opposite sides of entry
+    # (web8c): a direct page model drew stop above and
+    # target below a long entry as the plan.  Same-side
+    # geometry is no plan — entry/zone stay, plan lines go.
+    _by_label = {}
+    for _lv in _levels:
+        _fold = unicodedata.normalize(
+            "NFKC", _lv["label"]).casefold().translate(
+                _homoglyphs)
+        _by_label.setdefault(_fold, _lv["price"])
+    _entry_lv = _by_label.get("entry")
+    if _entry_lv is not None:
+        _stop_lv = _by_label.get("stop")
+        _tgt_lvs = [v for k, v in _by_label.items()
+                    if k.startswith("target")]
+        _sides = {(v - _entry_lv) > 0 for v in _tgt_lvs
+                  if v != _entry_lv}
+        if _stop_lv is not None and _tgt_lvs and (
+                _stop_lv == _entry_lv
+                or (_stop_lv - _entry_lv) > 0 in _sides
+                or len(_sides) > 1):
+            _levels = [
+                _lv for _lv in _levels
+                if not unicodedata.normalize(
+                    "NFKC", _lv["label"]).casefold().translate(
+                        _homoglyphs).startswith(
+                            ("stop", "target"))]
     _rsi = []
     for r in _rows("rsi", 500):
         if isinstance(r, dict) and _epoch(_get(r, "time")) is not None:
             v = _get(r, "value")
             v = float.__float__(v) if isinstance(v, float) else None
             if v is not None and math.isfinite(v) \
-                    and 0 <= v <= 100 and all(
+                    and 0 <= v <= 100 and _bar_times \
+                    and min(_bar_times) <= _epoch(_get(r, "time")) \
+                    <= max(_bar_times) and all(
                         x["time"] != _epoch(_get(r, "time"))
                         for x in _rsi):
                 # Duplicate/unsorted RSI times crash LWC into a
@@ -599,7 +671,10 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
             continue
         _seen_markers.add(_mk_key)
         if isinstance(mk, dict) \
-                and _epoch(_get(mk, "time")) is not None:
+                and _epoch(_get(mk, "time")) is not None \
+                and _bar_times \
+                and min(_bar_times) <= _epoch(_get(mk, "time")) \
+                <= max(_bar_times):
             _markers.append({
                 "time": _epoch(_get(mk, "time")),
                 "position": _get(mk, "position") if _get(mk, 

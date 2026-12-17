@@ -49,6 +49,7 @@ import logging
 import math
 import os
 import re
+import stat
 import time
 import uuid
 from datetime import datetime, timezone
@@ -140,13 +141,34 @@ class BrokerUnavailable(DivergenceApiError):
 # Helpers
 # ---------------------------------------------------------------------------
 
+def _stored_str(value, cap=None):
+    """Stored text of a str as a plain str (web8a): a subclass
+    strip()/encode()/__iter__ claim must never stand in for the
+    characters actually stored and journaled."""
+    if not isinstance(value, str):
+        return None
+    return str.__getitem__(value, slice(None, cap))
+
+
+def _stored_int(value):
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return int.__int__(value)
+
+
 def _safe_repr(value, cap: int = 80) -> str:
     """Bounded repr for error messages: a junk field (a 1MB dict,
     a 100k-digit int) must not be reflected whole into the HTTP
-    response or the log."""
-    try:
+    response or the log. Stored values only — a lying __repr__
+    could reflect text the field never held (web8a)."""
+    stored = _stored_str(value, cap + 1)
+    if stored is not None:
+        text = repr(stored)
+    elif isinstance(value, bool) or value is None:
         text = repr(value)
-    except Exception:  # noqa: BLE001 — evil __repr__ is still junk
+    elif _stored_int(value) is not None:
+        text = str(_stored_int(value))
+    else:
         return f"<{type(value).__name__}>"
     if len(text) > cap:
         text = text[:cap] + "..."
@@ -185,17 +207,16 @@ def _normalize_divergence_seq(value) -> int:
     validation error.  Unicode digits are junk here: "²".isdigit()
     is True but int() raises on it, and "١٢٣" silently meant 123;
     a 5000-digit string crashed int() outright (web4c)."""
-    if isinstance(value, bool):
-        raise ValidationError("field 'divergence_seq': must be an integer seq, "
-                              f"got {_safe_repr(value)}")
-    if isinstance(value, int):
-        if not 1 <= value <= _MAX_SEQ:
+    stored_int = _stored_int(value)
+    if stored_int is not None:
+        if not 1 <= stored_int <= _MAX_SEQ:
             raise ValidationError(
                 "field 'divergence_seq': must be in "
                 f"[1, {_MAX_SEQ}], got {_safe_repr(value)}")
-        return value
-    if isinstance(value, str):
-        text = value.strip()
+        return stored_int
+    text = _stored_str(value)
+    if text is not None:
+        text = text.strip()
         if text.isascii() and text.isdigit() and len(text) <= 19:
             n = int(text)
             if 1 <= n <= _MAX_SEQ:
@@ -209,7 +230,11 @@ _FIELD_CAPS = {"reason": 2000}
 
 
 def _validate_str_field(name: str, value) -> str:
-    if not isinstance(value, str) or not value.strip():
+    # Stored text only (web8a): strip()/__len__/__iter__ claims
+    # let a subclass journal a different trade, a control-laden
+    # 6000-char reason, or a fabricated actor.
+    value = _stored_str(value)
+    if value is None or not value.strip():
         raise ValidationError(
             f"field '{name}': must be a non-empty string, "
             f"got {_safe_repr(value)}")
@@ -235,7 +260,8 @@ _MAX_JOURNAL_LINE = 4_000_000
 
 
 def _validate_journal_path(journal_path) -> str:
-    if not isinstance(journal_path, str) or not journal_path.strip() \
+    journal_path = _stored_str(journal_path)
+    if journal_path is None or not journal_path.strip() \
             or "\x00" in journal_path:
         raise ValidationError(
             f"journal_path must be a non-empty string, "
@@ -252,24 +278,53 @@ def _read_journal_records(journal_path: str) -> list[dict]:
     a deeply nested line raised RecursionError from json.loads
     (web4c).  Skipping a clearance leaves its divergence active
     (fail-closed); the startup gate reads the same journal."""
-    _validate_journal_path(journal_path)
-    if not os.path.exists(journal_path):
+    journal_path = _validate_journal_path(journal_path)
+    # Non-blocking open + regular-file check (web8a): a FIFO
+    # journal blocked the reader forever, a directory/device
+    # raised raw OSError, and one unbounded line was read whole
+    # into memory before the cap was checked.
+    try:
+        fd = os.open(journal_path,
+                     os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
         return []
+    except OSError:
+        raise DivergenceApiError("journal unreadable") from None
     out = []
-    with open(journal_path, encoding="utf-8-sig",
-              errors="replace") as f:
-        for line in f:
-            if len(line) > _MAX_JOURNAL_LINE:
-                continue  # unbounded line: corrupt, not a record
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                d = json.loads(line)
-            except (json.JSONDecodeError, RecursionError, ValueError):
-                continue
-            if isinstance(d, dict):
-                out.append(d)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValidationError(
+                "journal_path must name a regular file")
+        with os.fdopen(fd, "rb") as f:
+            fd = None
+            first = True
+            while True:
+                raw = f.readline(_MAX_JOURNAL_LINE + 2)
+                if not raw:
+                    break
+                if len(raw) > _MAX_JOURNAL_LINE + 1 \
+                        and not raw.endswith(b"\n"):
+                    # Over-cap line: drain it in bounded chunks.
+                    while raw and not raw.endswith(b"\n"):
+                        raw = f.readline(65536)
+                    first = False
+                    continue
+                line = raw.decode(
+                    "utf-8-sig" if first else "utf-8",
+                    errors="replace").strip()
+                first = False
+                if not line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except (json.JSONDecodeError, RecursionError,
+                        ValueError):
+                    continue
+                if isinstance(d, dict):
+                    out.append(d)
+    finally:
+        if fd is not None:
+            os.close(fd)
     return out
 
 
@@ -277,13 +332,15 @@ def _record_seq(value) -> int | None:
     """A journal record's seq as an int, or None when corrupt.
     An integral float (5.0) is the same seq identity; bool,
     NaN/inf, negative, zero and absurd magnitudes are not."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value if 1 <= value <= _MAX_SEQ else None
-    if isinstance(value, float) and math.isfinite(value) \
-            and value == int(value) and 1 <= value <= _MAX_SEQ:
-        return int(value)
+    stored = _stored_int(value)
+    if stored is not None:
+        return stored if 1 <= stored <= _MAX_SEQ else None
+    if isinstance(value, float):
+        stored_f = float.__float__(value)
+        if math.isfinite(stored_f) \
+                and stored_f == int(stored_f) \
+                and 1 <= stored_f <= _MAX_SEQ:
+            return int(stored_f)
     return None
 
 
@@ -349,12 +406,12 @@ def list_active_divergences(journal_path: str) -> list[dict]:
         """A bounded printable string for the dashboard, or None:
         journal junk (a dict note, a NaN detected_at, a 1MB
         string) must not ride into the JSON response (web4c)."""
-        if not isinstance(value, str):
+        value = _stored_str(value, cap)
+        if value is None:
             return None
-        text = "".join(
+        return "".join(
             c if c.isprintable() or c in "\n\t" else "?"
-            for c in value[:cap])
-        return text
+            for c in value)
 
     active: dict[str, dict] = {}
     for rec in _read_journal_records(journal_path):
@@ -408,6 +465,9 @@ def _validate_broker_state(value) -> dict:
             f"(got {type(value).__name__})")
     nodes = 0
 
+    # Stored values only (web8a): subclass __len__/__iter__/
+    # items()/__abs__ claims fabricated a clean recheck while
+    # corrupt stored values were journaled verbatim.
     def clean(item, depth: int):
         nonlocal nodes
         nodes += 1
@@ -416,34 +476,46 @@ def _validate_broker_state(value) -> dict:
                 "broker recheck payload is unbounded")
         if item is None or isinstance(item, bool):
             return item
-        if isinstance(item, int):
-            if abs(item) > _MAX_SEQ:
+        stored_int = _stored_int(item)
+        if stored_int is not None:
+            if abs(stored_int) > _MAX_SEQ:
                 raise BrokerUnavailable(
                     "broker recheck payload has an absurd integer")
-            return item
+            return stored_int
         if isinstance(item, float):
-            if not math.isfinite(item):
+            stored_f = float.__float__(item)
+            if not math.isfinite(stored_f):
                 raise BrokerUnavailable(
                     "broker recheck payload has a non-finite number")
-            return item
-        if isinstance(item, str):
-            if len(item) > _BROKER_MAX_STR or any(
+            return stored_f
+        stored_s = _stored_str(item)
+        if stored_s is not None:
+            if len(stored_s) > _BROKER_MAX_STR or any(
                     ord(c) < 32 or 127 <= ord(c) <= 159
-                    or 0xD800 <= ord(c) <= 0xDFFF for c in item):
+                    or 0xD800 <= ord(c) <= 0xDFFF
+                    for c in stored_s):
                 raise BrokerUnavailable(
                     "broker recheck payload has a corrupt string")
-            return item
+            return stored_s
         if isinstance(item, (list, tuple)):
-            return [clean(v, depth + 1) for v in item]
+            stored_seq = list.__getitem__(item, slice(None)) \
+                if isinstance(item, list) else \
+                list(tuple.__getitem__(item, slice(None)))
+            return [clean(v, depth + 1) for v in stored_seq]
         if isinstance(item, dict):
             out = {}
-            for k, v in item.items():
-                if not isinstance(k, str) or len(k) > 128 or any(
+            for k, v in dict.items(item):
+                stored_k = _stored_str(k)
+                if stored_k is None or len(stored_k) > 128 or any(
                         ord(c) < 32 or 127 <= ord(c) <= 159
-                        or 0xD800 <= ord(c) <= 0xDFFF for c in k):
+                        or 0xD800 <= ord(c) <= 0xDFFF
+                        for c in stored_k):
                     raise BrokerUnavailable(
                         "broker recheck payload has a corrupt key")
-                out[k] = clean(v, depth + 1)
+                if stored_k in out:
+                    raise BrokerUnavailable(
+                        "broker recheck payload has a duplicate key")
+                out[stored_k] = clean(v, depth + 1)
             return out
         raise BrokerUnavailable(
             "broker recheck payload has an unserializable "
@@ -496,12 +568,26 @@ class _Claim:
         self._released = False
 
     def _is_mine(self) -> bool:
-        """Verify the claim file still belongs to us before deleting it."""
+        """Verify the claim file still belongs to us before deleting
+        it. Bounded, non-blocking, no-follow (web8a): a claim path
+        swapped for a FIFO/huge file must not hang or balloon the
+        release path while the flock is held."""
         try:
-            with open(self.claim_path, encoding="utf-8-sig") as f:
-                return json.load(f).get("owner_token") == self.owner_token
-        except (OSError, ValueError):
+            fd = os.open(self.claim_path, os.O_RDONLY
+                         | getattr(os, "O_NONBLOCK", 0)
+                         | getattr(os, "O_NOFOLLOW", 0))
+        except OSError:
             return False
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return False
+            raw = os.read(fd, 65536)
+            return json.loads(raw.decode("utf-8-sig")).get(
+                "owner_token") == self.owner_token
+        except (OSError, ValueError, AttributeError):
+            return False
+        finally:
+            os.close(fd)
 
     def remove(self) -> None:
         """Delete ONLY our own claim file (owner_token-checked)."""
@@ -527,6 +613,49 @@ class _Claim:
                 os.close(self.lock_fd)
 
 
+def _wait_seconds(timeout_s) -> float:
+    if isinstance(timeout_s, bool):
+        return 0.0
+    stored = _stored_int(timeout_s)
+    if stored is not None:
+        wait = float(stored)
+    elif isinstance(timeout_s, float):
+        wait = float.__float__(timeout_s)
+    else:
+        return 0.0
+    if not math.isfinite(wait) or wait < 0:
+        return 0.0  # a corrupt timeout never wedges a worker
+    return min(wait, 60.0)
+
+
+def _lock_file(lock_path: str, deadline: float, what: str) -> int:
+    """Open+flock a lock file, waiting to ``deadline``. A planted
+    symlink/directory/device at the path is a named pending
+    refusal, never followed and never a raw OSError (web8a)."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | nofollow,
+                     0o644)
+    except OSError:
+        raise PendingOperation(
+            f"{what} is unavailable (lock path obstructed)") \
+            from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise PendingOperation(
+                f"{what} is unavailable (lock path obstructed)")
+        while not _try_lock(fd):
+            if time.monotonic() >= deadline:
+                raise PendingOperation(
+                    f"{what} is already in progress "
+                    f"(held by a live holder)")
+            time.sleep(0.02)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def _acquire_claim(claims_dir: str, idempotency_key: str, fingerprint: str,
                    *, timeout_s: float) -> _Claim:
     """Acquire the per-key claim, waiting up to ``timeout_s`` for a live
@@ -534,54 +663,58 @@ def _acquire_claim(claims_dir: str, idempotency_key: str, fingerprint: str,
     (holder died — flock is OS-released on death): delete and proceed.
     Raises PendingOperation if a live holder still holds the flock when
     the deadline expires."""
-    if not isinstance(claims_dir, str) or not claims_dir.strip() \
+    claims_dir = _stored_str(claims_dir)
+    if claims_dir is None or not claims_dir.strip() \
             or "\x00" in claims_dir:
         raise ValidationError(
             f"claims_dir must be a non-empty string, "
             f"got {_safe_repr(claims_dir)}")
-    os.makedirs(claims_dir, exist_ok=True)
-    claim_path, lock_path = _claim_paths(claims_dir, idempotency_key)
     try:
-        wait = float(timeout_s) \
-            if not isinstance(timeout_s, (bool, str)) else 0.0
-    except (TypeError, ValueError, OverflowError):
-        wait = 0.0
-    if not math.isfinite(wait) or wait < 0:
-        wait = 0.0  # a corrupt timeout never wedges a worker forever
-    deadline = time.monotonic() + min(wait, 60.0)
+        os.makedirs(claims_dir, exist_ok=True)
+    except OSError:
+        raise PendingOperation(
+            "resolution claims directory is unavailable") from None
+    claim_path, lock_path = _claim_paths(claims_dir, idempotency_key)
+    deadline = time.monotonic() + _wait_seconds(timeout_s)
     # A pre-planted symlink at the lock path must never
     # redirect the flock onto another file (the journal):
-    # O_NOFOLLOW fails closed instead.  Unlinking it would be
-    # worse — a live holder may hold the flock through that
-    # link, and a fresh lock file would admit a second worker
-    # (web4c).  The claim path is O_EXCL, which already
-    # refuses a symlink, and orphan reclaim removes the link
-    # itself, never its target.
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    lock_fd = os.open(lock_path,
-                      os.O_CREAT | os.O_RDWR | nofollow, 0o644)
-    acquired = False
+    # O_NOFOLLOW fails closed instead (web4c).
+    lock_fd = _lock_file(
+        lock_path, deadline,
+        f"resolution for idempotency_key "
+        f"{_safe_repr(idempotency_key)}")
     try:
-        while True:
-            if _try_lock(lock_fd):
-                acquired = True
-                break  # we hold the lock
-            else:
-                if time.monotonic() >= deadline:
-                    raise PendingOperation(
-                        f"resolution for idempotency_key "
-                        f"{_safe_repr(idempotency_key)} is already "
-                        f"in progress (claim held by a live holder)")
-                time.sleep(0.02)
-        # Flock held: any existing claim file is an orphan — its holder is
-        # gone, because a live holder holds this flock. Reclaim it.
-        if os.path.exists(claim_path):
+        # Flock held: any existing claim file is an orphan — its
+        # holder is gone, because a live holder holds this flock.
+        # A dangling symlink is an orphan link (lexists, not
+        # exists — web8a: it wedged every retry with
+        # FileExistsError); removing the LINK never touches its
+        # target. A directory/device is obstruction: named
+        # pending, never recursively deleted.
+        try:
+            mode = os.lstat(claim_path).st_mode
+        except FileNotFoundError:
+            mode = None
+        except OSError:
+            raise PendingOperation(
+                "resolution claim path is obstructed") from None
+        if mode is not None:
+            if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+                raise PendingOperation(
+                    "resolution claim path is obstructed")
             try:
                 os.remove(claim_path)
             except OSError:
-                pass
+                raise PendingOperation(
+                    "resolution claim path is obstructed") from None
         owner_token = uuid.uuid4().hex
-        fd = os.open(claim_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        try:
+            fd = os.open(claim_path,
+                         os.O_CREAT | os.O_EXCL | os.O_WRONLY
+                         | getattr(os, "O_NOFOLLOW", 0), 0o644)
+        except OSError:
+            raise PendingOperation(
+                "resolution claim path is obstructed") from None
         try:
             payload = {
                 "owner_token": owner_token,
@@ -589,28 +722,34 @@ def _acquire_claim(claims_dir: str, idempotency_key: str, fingerprint: str,
                 "fingerprint": fingerprint,
                 "created_at": datetime.now(timezone.utc).isoformat(),
             }
-            os.write(fd, (json.dumps(payload) + "\n").encode("utf-8"))
+            data = (json.dumps(payload) + "\n").encode("utf-8")
+            while data:
+                data = data[os.write(fd, data):]
             os.fsync(fd)
         finally:
             os.close(fd)
         return _Claim(claim_path, lock_path, lock_fd, owner_token)
     except BaseException:
-        # Never leak the fd on the failure path. Once a _Claim is
-        # returned, its release() owns the fd — this only fires before
-        # that point.
-        if not acquired:
-            try:
-                os.close(lock_fd)
-            except OSError:
-                pass
-        else:
-            # Flock held but claim creation failed: release flock + fd so
-            # the (absent) claim cannot wedge later attempts.
-            try:
-                _unlock(lock_fd)
-            finally:
-                os.close(lock_fd)
+        try:
+            _unlock(lock_fd)
+        finally:
+            os.close(lock_fd)
         raise
+
+
+def _acquire_trade_lock(claims_dir: str, trade_id: str,
+                        *, timeout_s: float) -> int:
+    """Per-trade lock fd (web8a): the claim is per idempotency
+    key, so two concurrent resolves under DIFFERENT keys both
+    passed CAS and both appended a clearance for one divergence.
+    CAS -> broker recheck -> append is atomic per trade under
+    this lock; the loser re-reads and finds no active
+    divergence. Lock order is always key claim, then trade."""
+    name = "trade-" + hashlib.sha256(
+        trade_id.encode("utf-8")).hexdigest() + ".lock"
+    deadline = time.monotonic() + _wait_seconds(timeout_s)
+    return _lock_file(os.path.join(claims_dir, name), deadline,
+                      "resolution for this trade")
 
 
 # ---------------------------------------------------------------------------
@@ -708,13 +847,23 @@ def resolve_divergence_provenance(
     # (d) Claim the key. Losers wait, then re-check idempotency inside the
     # claim and return the winner's result as "duplicate" — never a
     # second append.
+    if claims_dir is not None:
+        claims_dir = _stored_str(claims_dir)
+        if claims_dir is None:
+            raise ValidationError(
+                "claims_dir must be a non-empty string")
     if claims_dir is None:
         claims_dir = os.path.join(
             os.path.dirname(os.path.abspath(journal_path)),
             "divergence_claims")
     claim = _acquire_claim(claims_dir, idempotency_key, fingerprint,
                            timeout_s=pending_timeout_s)
+    trade_fd = None
     try:
+        # Per-trade atomicity (web8a): a different key's resolve
+        # of the same trade waits here, then re-reads state.
+        trade_fd = _acquire_trade_lock(
+            claims_dir, trade_id, timeout_s=pending_timeout_s)
         again = _idempotency_outcome()
         if again is not None:
             claim.release(remove_claim=True)
@@ -742,11 +891,14 @@ def resolve_divergence_provenance(
             try:
                 broker = fetch_broker_state()
             except BrokerUnavailable:
-                raise
-            except Exception as exc:
+                # The fetch's message may carry broker internals
+                # or a credential; it never echoes (web8a).
+                raise BrokerUnavailable(
+                    "broker recheck unavailable") from None
+            except Exception as exc:  # noqa: BLE001 — outage
                 raise BrokerUnavailable(
                     "broker recheck failed: "
-                    f"{type(exc).__name__}") from exc
+                    f"{type(exc).__name__}") from None
         elif broker_state is not None:
             broker = broker_state
         else:
@@ -770,7 +922,7 @@ def resolve_divergence_provenance(
             "cleared_by": actor,
             "actor": actor,
             "channel": channel,
-            "cleared_at": now.isoformat(),
+            "cleared_at": datetime.isoformat(now),
             "broker_state": broker,
         }
         journal_seq = append_journal_record(journal_path, record)
@@ -800,6 +952,12 @@ def resolve_divergence_provenance(
         # for a retry to reclaim. Only the flock is released.
         claim.release(remove_claim=False)
         raise
+    finally:
+        if trade_fd is not None:
+            try:
+                _unlock(trade_fd)
+            finally:
+                os.close(trade_fd)
 
 
 # ---------------------------------------------------------------------------
@@ -814,14 +972,17 @@ def _resolve_actor(actor_from_token, token: str) -> str | None:
       - a dict {token: actor},
       - a single expected-token string (actor becomes "dashboard"),
       - None (no verifier configured -> every token is invalid).
+
+    Stored values only (web8a): a configured-token subclass
+    whose encode() claimed the presented token authenticated a
+    different stored credential, and a dict subclass whose
+    items() raised escaped as a 500 with a traceback log.
     """
-    if not token or not isinstance(token, str) \
-            or len(token) > 4096:
-        return None  # an empty token never authenticates, any config
-    try:
-        token_bytes = token.encode("utf-8")
-    except UnicodeEncodeError:
-        return None  # lone surrogates are not a credential
+    token = _stored_str(token)
+    if not token or len(token) > 4096 or any(
+            not 33 <= ord(c) <= 126 for c in token):
+        return None  # empty/space/control never authenticates
+    token_bytes = token.encode("utf-8")
 
     def _actor(value):
         try:
@@ -829,34 +990,31 @@ def _resolve_actor(actor_from_token, token: str) -> str | None:
         except ValidationError:
             return None
 
+    if isinstance(actor_from_token, dict):
+        # Compare every entry (no early exit on match): dict
+        # lookup / first-match return leaks match position
+        # through timing on a network-facing compare.
+        matched = None
+        for configured, actor in dict.items(actor_from_token):
+            configured = _stored_str(configured)
+            if not configured or len(configured) > 4096:
+                continue
+            if hmac.compare_digest(
+                    configured.encode("utf-8"), token_bytes):
+                matched = actor
+        return _actor(matched) if matched is not None else None
+    configured = _stored_str(actor_from_token)
+    if configured is not None:
+        if not configured or len(configured) > 4096:
+            return None
+        return "dashboard" if hmac.compare_digest(
+            configured.encode("utf-8"), token_bytes) else None
     if callable(actor_from_token):
         try:
             actor = actor_from_token(token)
-        except Exception:
+        except Exception:  # noqa: BLE001 — verifier junk is 401
             return None
         return _actor(actor)
-    if isinstance(actor_from_token, dict):
-        # Constant-time per entry: dict lookup leaks match length
-        # through timing on a network-facing compare.
-        for configured, actor in actor_from_token.items():
-            if not isinstance(configured, str) or not configured:
-                continue
-            try:
-                configured_bytes = configured.encode("utf-8")
-            except UnicodeEncodeError:
-                continue
-            if hmac.compare_digest(configured_bytes, token_bytes):
-                return _actor(actor)
-        return None
-    if isinstance(actor_from_token, str):
-        if not actor_from_token:
-            return None
-        try:
-            configured_bytes = actor_from_token.encode("utf-8")
-        except UnicodeEncodeError:
-            return None
-        return "dashboard" if hmac.compare_digest(
-            configured_bytes, token_bytes) else None
     return None
 
 
@@ -873,41 +1031,50 @@ def handle_resolve_request(
     responses carry only the status and a safe message.
     """
     try:
-        # Auth: "Bearer <token>" must verify to an actor. No journal work
-        # happens before this passes.
-        # Header names and the Bearer scheme are case-insensitive
-        # (RFC 9110/6750); the handler preserves the client's case,
-        # so an exact "Authorization"/"Bearer " match 401'd valid
-        # clients that sent either in lower case.
+        # Auth: exactly "Bearer <token>" (scheme case-insensitive,
+        # one ASCII space, printable token — the terminal seam's
+        # shape; multi-space/trailing-space respellings the
+        # wrapper used to strip-and-accept are parser
+        # differentials, web8a). Stored header text only: a
+        # partition()-lying value invented the credential.
+        # Duplicate Authorization under any case is ambiguous
+        # framing even when identical, as at the terminal seam.
         auth = None
         if isinstance(headers, dict):
-            for key, value in headers.items():
-                if isinstance(key, str) and \
+            for key, value in dict.items(headers):
+                key = _stored_str(key)
+                if key is not None and \
                         key.lower() == "authorization":
-                    if auth is not None and value != auth:
-                        # Two different Authorization values under
-                        # different cases: ambiguous credential,
-                        # never first-wins (web4c).
+                    if auth is not None:
                         return 401, {"status": "error",
                                      "error": "unauthorized"}
-                    auth = value
+                    auth = _stored_str(value)
         actor = None
-        if isinstance(auth, str):
-            scheme, _, rest = auth.partition(" ")
-            if scheme.lower() == "bearer" and rest.strip():
-                actor = _resolve_actor(actor_from_token, rest.strip())
+        if auth is not None:
+            scheme, sep, rest = auth.partition(" ")
+            if sep and scheme.lower() == "bearer":
+                actor = _resolve_actor(actor_from_token, rest)
         if actor is None:
             return 401, {"status": "error", "error": "unauthorized"}
 
-        # Body: must be a dict with EXACTLY the 4 required fields.
+        # Body: stored snapshot of exactly the 4 required fields.
+        # A dict subclass inventing contains/iter/getitem claims
+        # over an empty stored body manufactured a clearance.
         if not isinstance(body_json, dict):
             return 400, {"status": "error",
                          "error": "field 'body': must be a JSON object"}
-        missing = [f for f in REQUIRED_FIELDS if f not in body_json]
+        body = {}
+        for key, value in dict.items(body_json):
+            stored_key = _stored_str(key)
+            if stored_key is None or stored_key in body:
+                return 400, {"status": "error",
+                             "error": "field 'body': bad field name"}
+            body[stored_key] = value
+        missing = [f for f in REQUIRED_FIELDS if f not in body]
         if missing:
             return 400, {"status": "error",
                          "error": f"field '{missing[0]}': missing"}
-        extra = [k for k in body_json if k not in REQUIRED_FIELDS]
+        extra = [k for k in body if k not in REQUIRED_FIELDS]
         if extra:
             return 400, {"status": "error",
                          "error": f"field {_safe_repr(extra[0], 40)}: "
@@ -915,10 +1082,10 @@ def handle_resolve_request(
 
         result = resolve_divergence_provenance(
             journal_path,
-            trade_id=body_json["trade_id"],
-            divergence_seq=body_json["divergence_seq"],
-            reason=body_json["reason"],
-            idempotency_key=body_json["idempotency_key"],
+            trade_id=body["trade_id"],
+            divergence_seq=body["divergence_seq"],
+            reason=body["reason"],
+            idempotency_key=body["idempotency_key"],
             actor=actor,
             channel="dashboard",
             fetch_broker_state=fetch_broker_state,
@@ -930,6 +1097,8 @@ def handle_resolve_request(
         if isinstance(exc, PendingOperation):
             return status, {"status": "pending", "error": str(exc)}
         return status, {"status": "error", "error": str(exc)}
-    except Exception:
-        log.exception("divergence resolve failed")
+    except Exception:  # noqa: BLE001 — never leak internals
+        # No traceback: exception text can carry the token, a
+        # journal path or broker internals into the engine log.
+        log.error("divergence resolve failed")
         return 500, {"status": "error", "error": "internal error"}

@@ -113,13 +113,16 @@ def _state_of(row: dict) -> str:
         r"[^A-Z0-9]+", " ", notes.upper()).split())
     if "DOES NOT REPRODUCE" in norm:
         return "does_not_reproduce"
-    if norm.startswith("MEASURED"):
-        # REGISTERED alone is not a measurement (chart6b).
-        return "measured"
-    if norm.startswith("UNVALIDATED"):
+    # A contradicting word anywhere beats a MEASURED lead
+    # (web8c): "MEASURED but UNCERTAIN" / "MEASURED? No:
+    # UNVALIDATED" rendered Measured.
+    if "UNVALIDATED" in norm:
         return "unvalidated"
     if "UNCERTAIN" in norm:
         return "uncertain"
+    if norm.startswith("MEASURED"):
+        # REGISTERED alone is not a measurement (chart6b).
+        return "measured"
     if norm:
         return "noted"
     return "plain"
@@ -191,7 +194,7 @@ def _rows(value) -> list:
 
 
 _SECRET_TEXT = re.compile(
-    r"(?i)(pass\s*word|passwd|api[ _-]?key|secret|token|bearer|"
+    r"(?i)(pass[\s_-]*word|passwd|api[ _-]?key|secret|token|bearer|"
     r"credential|cookie|authorization|private[ _-]?key"
     r"|://|(?:^|\s)(?:/[\w.-]+){2,}|~/|\.\./"
     r"|\b[\w.-]+/[\w.-]+/[\w.-]+"
@@ -244,13 +247,20 @@ def _text(value) -> str:
     # invisible-character and p@ssword spellings leaked.
     folded = unicodedata.normalize(
         "NFKC", clean).casefold().translate(
-        _CONFUSABLES).replace("@", "a")
+        _CONFUSABLES).translate(str.maketrans({
+            "0": "o", "1": "i", "3": "e", "4": "a",
+            "5": "s", "7": "t", "@": "a", "$": "s"}))
     folded = re.sub(r"\b(?:\w )+(\w)\b",
                     lambda m: m.group(0).replace(" ", ""),
                     folded)
     if _SECRET_TEXT.search(clean) \
             or _SECRET_TEXT.search(folded) \
-            or any(len(tok) >= 32 and tok.isalnum()
+            or any(len(tok) >= 32 and all(
+                       c.isalnum() or c in "_-."
+                       for c in tok)
+                   and any(c.isdigit() for c in tok)
+                   and any(c.isupper() for c in tok)
+                   and any(c.islower() for c in tok)
                    for tok in clean.split()):
         # A bare long hex/alnum token is a key shape with no
         # keyword beside it (census8c; assessment parity).
@@ -314,6 +324,8 @@ def render_evidence_section(model) -> str:
     # Identity is normalized (NFKC, invisible/bidi stripped)
     # so a respelled duplicate is one playbook, counted once.
     groups, seen_names, counts = [], set(), {}
+    _total_rows = [0]  # bounded total (web8c): 50x50 groups
+    # rendered 2,500 rows / a half-megabyte section.
     by_code = {}
     for g in _rows(_get(model, "groups")):
         code = _canon(_get(g, "code"))
@@ -326,8 +338,16 @@ def render_evidence_section(model) -> str:
                 else _state_of(row)
             items = by_code.setdefault(row_code, [])
             name = _canon(_get(row, "name"))
-            ident = _skeleton(unicodedata.normalize(
-                "NFKC", name)).casefold()
+            # Separator/accent respellings are one identity
+            # (web8c): alpha_pb / alpha-pb / alpha pb /
+            # \u00e1lpha_pb counted four playbooks.
+            _nfkd = unicodedata.normalize(
+                "NFKD", _skeleton(unicodedata.normalize(
+                    "NFKC", name)).casefold())
+            ident = re.sub(
+                r"[^a-z0-9]+", "_", "".join(
+                    c for c in _nfkd
+                    if not unicodedata.combining(c))).strip("_")
             if not name or ident in seen_names:
                 continue
             # The row's own notes contradicting its group is a
@@ -345,6 +365,9 @@ def render_evidence_section(model) -> str:
                     row_code == "measured" and _notes
                     and _derived != "measured"):
                 continue
+            if _total_rows[0] >= 1000:
+                continue
+            _total_rows[0] += 1
             seen_names.add(ident)
             items.append(row)
     for code in STATES:
@@ -417,9 +440,9 @@ def render_evidence_section(model) -> str:
 
     def _items(value) -> str:
         if isinstance(value, list):
-            seq = list.__getitem__(value, slice(1000))
+            seq = list.__getitem__(value, slice(200))
         elif isinstance(value, tuple):
-            seq = tuple.__getitem__(value, slice(1000))
+            seq = tuple.__getitem__(value, slice(200))
         else:
             return ""
         seen, out_items = set(), []

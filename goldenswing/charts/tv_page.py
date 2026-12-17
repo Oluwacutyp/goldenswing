@@ -116,6 +116,29 @@ def _plain(value):
     return str.__str__(value) if isinstance(value, str) else None
 
 
+def _redact_compound(clean: str) -> str:
+    # Compound keys (web8c): client_secret=/refresh_token=
+    # slipped the shared redactor's word boundary.
+    return re.sub(
+        r"(?i)\b(?:[A-Za-z0-9]+[_-])*(?:password|passwd|"
+        r"secret|token|api[-_]?key|private[-_]?key)"
+        r"(?:[_-][A-Za-z0-9]+)*\s*[:=]\s*\S+",
+        "[redacted]", clean)
+
+
+def _symbol(value) -> str:
+    # Canonical instrument (web8c): a Cyrillic-homoglyph
+    # XAUUSD dressed a foreign instrument as gold here too.
+    import unicodedata
+    plain = _plain(value)
+    if plain is None:
+        return "unknown"
+    clean = unicodedata.normalize("NFKC", plain).strip()
+    return clean if re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9._#+\-]{0,31}", clean) \
+        else "unknown"
+
+
 def _json_for_html(obj) -> str:
     """Strict JSON safe to embed in a <script> block — the shared
     seam (charts.safe_json): non-finite values sanitize to null
@@ -979,7 +1002,7 @@ def _fresh_line(tf: str, freshness) -> str:
             from datetime import datetime as _dt
             if parsed.year >= 2000 and (
                     parsed - _dt.now(timezone.utc)
-                    ).total_seconds() <= 2 * 86400:
+                    ).total_seconds() <= 120:
                 bits.append(f"last bar {stamp[:64]}")
     quality = _plain(_get(row, "quality"))
     if quality in ("healthy", "degraded", "halt", "ok",
@@ -1452,7 +1475,8 @@ body{width:1242px;height:1500px;overflow:hidden;display:flex;
 
 
 def _clean_ledger(lines) -> list:
-    return [redact_secret_text(str.__str__(x)[:500])
+    return [redact_secret_text(_redact_compound(
+                str.__str__(x)[:500]))
             for x in _seq(lines, 50) if isinstance(x, str)]
 
 
@@ -1479,19 +1503,20 @@ def _text_cap(value, cap=200):
     plain = _plain(value)
     if plain is None:
         return ""
-    return redact_secret_text("".join(
+    return redact_secret_text(_redact_compound("".join(
         c if c.isprintable()
         and not 0xD800 <= ord(c) <= 0xDFFF else " "
-        for c in plain[:cap]))
+        for c in plain[:cap])))
 
 
 def _epoch_ok(value):
     if isinstance(value, bool) or not isinstance(value, int):
         return None
     plain = int.__int__(value)
-    # Far-future markers/bands are lookahead dressed as live.
+    # Future markers/bands are lookahead dressed as live
+    # (web8c: +2d tolerance, every other seam allows 120s).
     return plain if 946_684_800 <= plain <= min(
-        4_102_444_800, int(time.time()) + 2 * 86400) else None
+        4_102_444_800, int(time.time()) + 120) else None
 
 
 def _clean_points(points):
@@ -1704,6 +1729,49 @@ def _clean_cfg(cfg: dict) -> dict:
             if isinstance(_get(cc, k), str)}
     if _get(cfg, "seriesType") in ("area", "candlestick"):
         out["seriesType"] = cfg["seriesType"]
+    # Far-scale overlays (web8c): lines/bands/tags/series at
+    # 999931 or 1.08 beside gold bars, and a priceRange that
+    # excludes the bars entirely, rode the cfg.  Anchor to
+    # the bars' median close (subSeries values are studies,
+    # not prices, and stay).
+    _closes = sorted(
+        b["close"] for b in out["bars"]
+        if isinstance(b, dict) and _exact(b.get("close")))
+    if _closes:
+        _anchor = _closes[len(_closes) // 2]
+
+        def _in(v):
+            v = _exact(v)
+            return v is not None and \
+                _anchor / 2 <= v <= _anchor * 2
+        out["lines"] = [ln for ln in out["lines"]
+                        if _in(ln["price"])]
+        out["bands"] = [bd for bd in out["bands"]
+                        if _in(bd["top"]) and _in(bd["bottom"])]
+        out["edgeTags"] = [tg for tg in out["edgeTags"]
+                           if _in(tg["price"])]
+        for _mk in out["markers"]:
+            if "price" in _mk and not _in(_mk["price"]):
+                del _mk["price"]
+        _series = []
+        for _sr in out["lineSeries"]:
+            _pts = [pt for pt in _sr["points"]
+                    if _in(pt["value"])]
+            if _pts:
+                _series.append({**_sr, "points": _pts})
+        out["lineSeries"] = _series
+        if out["priceRange"] is not None and not (
+                _in(out["priceRange"][0])
+                and _in(out["priceRange"][1])):
+            out["priceRange"] = None
+    # Fresh line is the runner's own shape or absent
+    # (web8c): "LIVE NOW" forged freshness over any bars.
+    if not re.fullmatch(
+            r"(last bar [0-9TZ:+.\- ]{4,64})?"
+            r"( · data (healthy|degraded|halt|ok|stale|"
+            r"missing|unknown|closed))?",
+            out["header"]["fresh"] or ""):
+        out["header"]["fresh"] = ""
     out["volumePane"] = _get(cfg, "volumePane") is True
     for key, lo, hi in (("rightOffset", 0, 50),
                         ("topMargin", 0.0, 0.9)):
@@ -1718,6 +1786,7 @@ def role_page(cfg, *, instrument: str, playbook: str,
     """One static alert page (screenshot-ready, portrait)."""
     if not isinstance(cfg, dict):
         cfg = {}
+    instrument = _symbol(instrument)
     cfg = _clean_cfg(cfg)
     ledger = cfg["ledger"]
     chart_h = max(120, PAGE_H - _HEADER_H - _ledger_height(ledger)
@@ -1770,9 +1839,9 @@ def _html_escape(text) -> str:
     # huge int / NaN dressed as a label.
     if not isinstance(text, str):
         return ""
-    clean = redact_secret_text("".join(
+    clean = redact_secret_text(_redact_compound("".join(
         c if c.isprintable() else " "
-        for c in str.__str__(text)))
+        for c in str.__str__(text))))
     return (clean[:512].replace("&", "&amp;").replace("<", "&lt;")
             .replace(">", "&gt;").replace('"', "&quot;")
             .replace("'", "&#39;"))
@@ -1782,10 +1851,9 @@ def unavailable_page(*, instrument: str, playbook: str,
                      score_line: str, role_title: str,
                      tf_label: str) -> str:
     """A role whose frame is missing: labeled, never invented."""
-    # Empty/junk instrument is unknown, never invented XAUUSD.
-    instrument = _plain(instrument)
-    instrument = instrument if instrument and instrument.strip() \
-        else "unknown"
+    # Empty/junk/homoglyph instrument is unknown, never
+    # invented XAUUSD (web8c).
+    instrument = _symbol(instrument)
     playbook = _plain(playbook) or ""
     score_line = _plain(score_line) or ""
     role_title = _plain(role_title) or ""
@@ -1849,9 +1917,7 @@ def build_role_pages(*, frames: dict, lifecycle, context=None,
         context = None
     if not isinstance(freshness, dict):
         freshness = None
-    instrument = _plain(instrument)
-    instrument = instrument if instrument and instrument.strip() \
-        else "unknown"
+    instrument = _symbol(instrument)
     playbook = _plain(playbook) or ""
     score_line = _plain(score_line) or ""
     def _frame_empty(frame):
@@ -1887,6 +1953,26 @@ def build_role_pages(*, frames: dict, lifecycle, context=None,
             continue
         frame = _get(frames, tf) if isinstance(tf, str) else None
         cfg = None
+        # Wrong-symbol-scale frame (web8c): EURUSD bars under
+        # a gold instrument (or gold under a major) are
+        # another series — unavailable, never dressed.
+        if frame is not None and not _frame_empty(frame):
+            try:
+                _closes = sorted(
+                    float(c) for c in frame["close"]
+                    if _exact(c) is not None)
+                _med = _closes[len(_closes) // 2] \
+                    if _closes else None
+            except Exception:  # noqa: BLE001
+                _med = None
+            _up = instrument.upper()
+            if _med is not None and (
+                    (_up.startswith(("XAU", "GOLD", "GC"))
+                     and not 50.0 <= _med <= 100000.0)
+                    or (_up in ("EURUSD", "GBPUSD", "AUDUSD",
+                                "NZDUSD", "USDCAD", "USDCHF")
+                        and _med > 10.0)):
+                frame = None
         if frame is not None and not _frame_empty(frame):
             try:
                 cfg = build(frame)

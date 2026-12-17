@@ -193,10 +193,18 @@ def _fin(value):
     return v if math.isfinite(v) else None
 
 
+# Compound keys (web8c): client_secret / refresh_token /
+# secret_key / password_hash / private_key rode verbatim —
+# the bare keyword needed a word boundary the underscore
+# prefix denies.  Prefix/suffix compounds and encoded
+# separators (%3A, &#61;) are the same credential claim.
 _SECRET_KV_RE = re.compile(
-    r"(?i)\b(bot_token|api[-_]?key|apikey|access_token|"
-    r"auth_token|password|passwd|pwd|secret|token)"
-    r"(\s*(?:[:=]|%3[dD]|\bis\b)\s*|\s+)\S+")
+    r"(?i)\b((?:[A-Za-z0-9]+[_-])*(?:bot_token|api[-_]?key|"
+    r"apikey|access_token|auth_token|private[-_]?key|"
+    r"password|passwd|pwd|secret|token)"
+    r"(?:[_-][A-Za-z0-9]+)*)"
+    r"(\s*(?:[:=]|%3[dDaA]|&#0*61;|&#x0*3[dD];|\bis\b)\s*"
+    r"|\s+)\S+")
 _BOT_TOKEN_RE = re.compile(r"(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,}")
 # Shapes beyond key=value (web6c): "password hunter2",
 # "passwd=...", "api-key: ...", a Bearer credential, and
@@ -221,10 +229,16 @@ _SESSION_KV_RE = re.compile(
     r"(?i)\b(session|cookie|sessionid|csrf|xsrf)"
     r"(\s*(?:[:=]|%3[dD])\s*)\S+")
 _QUOTED_KV_RE = re.compile(
-    r"(?i)\b(bot_token|api[-_]?key|apikey|access_token|"
-    r"auth_token|password|passwd|pwd|secret|token)"
-    r"([\"']?\s*(?:[:=]|%3[dD])\s*)"
+    r"(?i)\b((?:[A-Za-z0-9]+[_-])*(?:bot_token|api[-_]?key|"
+    r"apikey|access_token|auth_token|private[-_]?key|"
+    r"password|passwd|pwd|secret|token)"
+    r"(?:[_-][A-Za-z0-9]+)*)"
+    r"([\"']?\s*(?:[:=]|%3[dDaA])\s*)"
     r"(\"[^\"]*\"|'[^']*')")
+_AUTH_SCHEME_RE = re.compile(
+    r"(?i)\bAuthorization\s*[:=]\s*"
+    r"(?:Basic|Bearer|Digest|Token|ApiKey)\b.*")
+_PCT_LETTER_RE = re.compile(r"%([0-9A-Fa-f]{2})")
 
 
 def _safe_detail(exc) -> str:
@@ -235,7 +249,19 @@ def _safe_detail(exc) -> str:
         detail = str(exc)
     except Exception:  # noqa: BLE001 — hostile __str__
         detail = ""
+    # Zero-width / percent-encoded key respellings
+    # (pass\u200bword, %70assword) fold before redaction.
+    detail = "".join(
+        c for c in detail
+        if ord(c) not in (0x200b, 0x200c, 0x200d, 0xfeff,
+                          0x2060, 0x00ad))
+    detail = _PCT_LETTER_RE.sub(
+        lambda m: chr(int(m.group(1), 16))
+        if chr(int(m.group(1), 16)).isalnum() else m.group(0),
+        detail)
     detail = " ".join(detail.split())[:200]
+    detail = _AUTH_SCHEME_RE.sub("Authorization <redacted>",
+                                  detail)
     detail = _URL_CRED_RE.sub(r"\1<redacted>@", detail)
     detail = _BEARER_RE.sub("Bearer <redacted>", detail)
     detail = _BASIC_RE.sub("Basic <redacted>", detail)
@@ -502,7 +528,12 @@ def candles_to_frame(candles: Sequence[CandleLike],
                 or h > lo * 1.5 \
                 or not lo <= o <= h or not lo <= cl <= h \
                 or vol is None or spread is None \
-                or real_vol is None:
+                or real_vol is None \
+                or spread > cl * 1000:
+            # Spread points wider than the price itself at
+            # digits=3 (web8c: 9,999,999 points beside 4300)
+            # is points-vs-dollars confusion, the candle
+            # twin of the tick spread-points check.
             continue
         rows.append({
             "time": t, "open": o, "high": h, "low": lo,

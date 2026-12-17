@@ -82,7 +82,7 @@ def _is_np_bool(x):
 
 
 _SECRET_TEXT = _re.compile(
-    r"(?i)(pass\s*word|passwd|api[ _-]?key|secret|token|bearer|"
+    r"(?i)(pass[\s_-]*word|passwd|api[ _-]?key|secret|token|bearer|"
     r"credential|cookie|authorization|private[ _-]?key"
     r"|://|(?:^|\s)(?:/[\w.-]+){2,}|~/|\.\./"
     r"|\b[\w.-]+/[\w.-]+/[\w.-]+)")
@@ -103,7 +103,9 @@ def _safe_text(x, cap=256):
             "\u0443": "y", "\u0456": "i", "\u0455": "s",
             "\u04bb": "h", "\u043a": "k", "\u043c": "m",
             "\u043d": "h", "\u0442": "t",
-            "\u0432": "b"})).replace("@", "a")
+            "\u0432": "b"})).translate(str.maketrans({
+                "0": "o", "1": "i", "3": "e", "4": "a",
+                "5": "s", "7": "t", "@": "a", "$": "s"}))
     folded = _re.sub(r"\b(?:\w )+(\w)\b",
                      lambda m: m.group(0).replace(" ", ""),
                      folded)
@@ -141,7 +143,7 @@ def _num(x):
 
 def _price(x):
     v = _num(x)
-    return v if v is not None and v > 0 else None
+    return v if v is not None and 0 < v <= 1e7 else None
 
 
 def _direction(x):
@@ -235,8 +237,8 @@ def _bars_for_json(frame, cutoff=None) -> list:
             if any(v is None for v in ohlc):
                 continue
             o, h, l, c = ohlc
-            if h < max(o, c) or l > min(o, c):
-                continue  # impossible bar: never traded
+            if h < max(o, c) or l > min(o, c) or h > l * 1.5:
+                continue  # impossible/poison-range bar
             vol = _num(row["volume"]) if has_vol else None
             vol = vol if vol is not None and 0 < vol < 1e15 else None
             rows.append([iso, o, h, l, c, vol])
@@ -571,11 +573,20 @@ def _analysis_for_tf(tf: str, *, verdict, entry_clock, zone,
     return lines
 
 
-def _qm_payload(qm_pattern):
+def _qm_payload(qm_pattern, entry=None):
     if not qm_pattern:
         return None
     head = _price(_get(qm_pattern, "head"))
     neckline = _price(_get(qm_pattern, "neckline"))
+    # Head/neckline at war scales, or far from entry
+    # (web8c: head 999931 / neckline 1.08 under gold).
+    if head is not None and neckline is not None and not (
+            head / 2 <= neckline <= head * 2):
+        return None
+    if entry is not None and any(
+            v is not None and not entry / 2 <= v <= entry * 2
+            for v in (head, neckline)):
+        return None
     level = _price(_get(qm_pattern, "level"))
     if level is not None and not all(
             a / 2 <= level <= a * 2
@@ -627,8 +638,25 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
     fill_price = _price(fill_price)
     score = score_value(score)
     decision_score = score_value(decision_score)
+    # Score domain is 0..100 (web8c, study parity): 9999 /
+    # -50 rendered as a measured decision score.
+    if score is not None and not 0 <= score <= 100:
+        score = None
+    if decision_score is not None and not \
+            0 <= decision_score <= 100:
+        decision_score = None
     targets = _price_list(targets)
     direction = _direction(direction)
+    if not direction:
+        # No direction: stop/target sides are unknowable
+        # (web8c, reader parity) — never drawn as a plan.
+        stop = broker_stop = None
+        targets = []
+    elif entry is not None:
+        # Ladder marches away from entry (web8c): an
+        # out-of-order/duplicate ladder made the far leg T1.
+        targets = sorted(set(targets),
+                         key=lambda t: (t - entry) * direction)
     # Wrong-side stops are corrupt, never drawn as the plan: a
     # long's structural stop at/above entry, and — with no fill
     # to profit-lock from — a broker SL on the profit side.
@@ -710,6 +738,18 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
             or all(a >= b for a, b in pairwise(prices))):
         fib_levels = []  # a non-monotonic ladder is not a fib
     fib_range, ote_band = _pair(fib_range), _pair(ote_band)
+    # Far-scale range/OTE (web8c): 1.08..999931 beside a
+    # 4300 entry rode the payload; fib levels/nearby already
+    # anchor to entry, the range pair did not.
+    if entry is not None:
+        if fib_range is not None and not (
+                entry / 2 <= fib_range[0]
+                and fib_range[1] <= entry * 2):
+            fib_range = None
+        if ote_band is not None and not (
+                entry / 2 <= ote_band[0]
+                and ote_band[1] <= entry * 2):
+            ote_band = None
     if ote_band is not None and fib_range is not None and not (
             fib_range[0] <= ote_band[0]
             and ote_band[1] <= fib_range[1]):
@@ -850,7 +890,7 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
         },
         "lifecycle": _lifecycle_payload(lifecycle),
         "zone": zone_d,
-        "qm": _qm_payload(qm_pattern),
+        "qm": _qm_payload(qm_pattern, entry),
         "nearby": [{"level": z["level"], "tier": z["tier"],
                     "side": (z["side"]
                              if z["side"] in ("support",

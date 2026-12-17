@@ -126,12 +126,24 @@ def _price(x):
     return v if v is not None and 0 < v <= 1e7 else None
 
 
+def _redact_compound(clean: str) -> str:
+    # Compound keys (web8c): client_secret=/refresh_token=
+    # slipped the shared redactor's word boundary.
+    import re as _re
+    return _re.sub(
+        r"(?i)\b(?:[A-Za-z0-9]+[_-])*(?:password|passwd|"
+        r"secret|token|api[-_]?key|private[-_]?key)"
+        r"(?:[_-][A-Za-z0-9]+)*\s*[:=]\s*\S+",
+        "[redacted]", clean)
+
+
 def _text(x, cap=128) -> str:
     if not isinstance(x, str):
         return ""
     clean = "".join(c if c.isprintable() else " "
                     for c in str.__str__(x))
-    return redact_secret_text(" ".join(clean.split()))[:cap]
+    return redact_secret_text(
+        _redact_compound(" ".join(clean.split())))[:cap]
 
 
 _TF_VOCAB = ("D1", "H4", "H2", "H1", "M30", "M15", "M5",
@@ -191,6 +203,52 @@ def _finish_cfg(cfg: dict, candidates) -> dict:
             and _exact(b.get("high")) is not None] \
         if isinstance(cfg.get("bars"), (list, tuple)) else []
     if bars:
+        # Far-scale overlays (web8c): pools/FVG/range/plan at
+        # 999931 or 1.08 beside gold bars rode lines, bands
+        # and edge tags.  Median-close anchor, generous band.
+        _closes = sorted(
+            _exact(b.get("close")) for b in bars
+            if _exact(b.get("close")) is not None)
+        _anchor = _closes[len(_closes) // 2] if _closes else None
+        if _anchor is not None:
+            def _in(v):
+                v = _exact(v)
+                return v is not None and \
+                    _anchor / 2 <= v <= _anchor * 2
+            cfg["lines"] = [
+                ln for ln in (cfg.get("lines") or [])
+                if isinstance(ln, dict) and _in(ln.get("price"))]
+            cfg["bands"] = [
+                bd for bd in (cfg.get("bands") or [])
+                if isinstance(bd, dict) and _in(bd.get("top"))
+                and _in(bd.get("bottom"))]
+            cfg["edgeTags"] = [
+                tg for tg in (cfg.get("edgeTags") or [])
+                if isinstance(tg, dict) and _in(tg.get("price"))]
+            _series = []
+            for _sr in (cfg.get("lineSeries") or []):
+                if not isinstance(_sr, dict):
+                    continue
+                _pts = [pt for pt in (_sr.get("points") or [])
+                        if isinstance(pt, dict)
+                        and _in(pt.get("value"))]
+                if len(_pts) > 1:
+                    _series.append({**_sr, "points": _pts})
+            cfg["lineSeries"] = _series
+            candidates = [c for c in candidates if _in(c)]
+            _hdr = cfg.get("header")
+            if isinstance(_hdr, dict):
+                for _k in ("entry", "stop"):
+                    if _hdr.get(_k) is not None and not _in(
+                            _hdr.get(_k)):
+                        _hdr[_k] = None
+                if isinstance(_hdr.get("targets"), (list, tuple)):
+                    _hdr["targets"] = [
+                        t for t in _hdr["targets"] if _in(t)]
+                _zone = _hdr.get("zone")
+                if isinstance(_zone, (list, tuple)) and not all(
+                        _in(z) for z in _zone if z is not None):
+                    _hdr["zone"] = [None, None]
         lo = min(b["low"] for b in bars)
         hi = max(b["high"] for b in bars)
         lo, hi = admit_level_bounds(lo, hi, list(candidates),
@@ -301,6 +359,18 @@ def _swing_markers(state, view, start: int) -> list:
                     else None
                 if plain is not None:
                     clean.append((plain, price))
+        # Far-scale swing prints (web8c) are not this chart's
+        # swings, whatever bar they claim.
+        try:
+            _closes = sorted(
+                float(c) for c in view["close"]
+                if _price(c) is not None)
+        except Exception:  # noqa: BLE001
+            _closes = []
+        if _closes:
+            _med = _closes[len(_closes) // 2]
+            clean = [(i, pr) for i, pr in clean
+                     if _med / 2 <= pr <= _med * 2]
         prev = None
         for idx, price in sorted(clean):
             if kind == "high":
@@ -710,13 +780,30 @@ def build_render_model(df, state, signal=None, *, style="classic",
     _stamp = ""
     if isinstance(ts, str):
         _candidate = _text(ts, 64)
-        # A future stamp dressed stale bars as live.
-        import re as _re_stamp
-        _m = _re_stamp.match(r"(\d{4})-", _candidate)
+        # A real, non-future stamp only (web8c): year+1 and
+        # 2026-99-99 dressed stale bars as live.
         from datetime import datetime as _dt_now
         from datetime import timezone as _tz_now
-        if _m and int(_m.group(1)) <= _dt_now.now(
-                _tz_now.utc).year + 1:
+        _parsed = None
+        for _stamp_fmt in ("%Y-%m-%d %H:%M UTC", "%Y-%m-%d %H:%M",
+                     "%Y-%m-%d"):
+            try:
+                _parsed = _dt_now.strptime(_candidate, _stamp_fmt)
+                break
+            except ValueError:
+                continue
+        if _parsed is None:
+            try:
+                _parsed = _dt_now.fromisoformat(
+                    _candidate.replace("Z", "+00:00"))
+                if _parsed.tzinfo is not None:
+                    _parsed = _parsed.astimezone(
+                        _tz_now.utc).replace(tzinfo=None)
+            except ValueError:
+                _parsed = None
+        if _parsed is not None and _parsed.year >= 2000 and (
+                _parsed - _dt_now.now(_tz_now.utc).replace(
+                    tzinfo=None)).total_seconds() <= 120:
             _stamp = _candidate
     elif hasattr(ts, "strftime"):
         try:
@@ -1177,7 +1264,8 @@ def _esc(text) -> str:
     # Escaping is not redaction (web7c): a secret-shaped
     # instrument/title/ledger line printed verbatim, escaped.
     return _html.escape(
-        redact_secret_text(clean)[:1024], quote=True)
+        redact_secret_text(_redact_compound(clean))[:1024],
+        quote=True)
 
 
 def build_chart_page(cfg: dict) -> str:
@@ -1327,6 +1415,13 @@ def build_chart_page(cfg: dict) -> str:
                "topMargin"):
         if _k in _deep:
             chart_cfg[_k] = _deep[_k]
+    # Header strings ride the embedded JSON too (web8c):
+    # a compound-secret title was redacted in the HTML
+    # header but verbatim in chart-cfg.
+    if isinstance(_get(chart_cfg, "header"), dict):
+        chart_cfg["header"] = {
+            k: _text(v, 512) if isinstance(v, str) else v
+            for k, v in chart_cfg["header"].items()}
     chart_cfg["width"] = width - 8
     chart_cfg["height"] = chart_h
     chart_cfg["ledger"] = ledger
@@ -1473,7 +1568,7 @@ def build_bento_model(stats: dict, *, kind: str,
             ch if ch.isprintable() and ch not in "\u2028\u2029"
             else " " for ch in str.__str__(v))
         return redact_secret_text(
-            " ".join(text.split()))[:cap]
+            _redact_compound(" ".join(text.split())))[:cap]
     # Day is a real, non-future calendar date or absent: a
     # "2099-01-01"/"LIVE" day dressed stale stats as current.
     day = ""
@@ -1613,7 +1708,9 @@ def build_bento_model(stats: dict, *, kind: str,
         "win_rate_text": (None if win_rate is None
                           else f"{win_rate:.0f}%"),
         "win_rate_sub": f"{wins}W / {losses}L of {trades} closed",
-        "win_rate_unavailable": "no closed trades this day",
+        "win_rate_unavailable": (
+            "no closed trades this day" if not trades else
+            "win rate unavailable — journal read corrupt"),
         "trades": trades, "wins": wins, "losses": losses,
         "open_positions": open_positions,
         "equity": equity, "balance": balance,
@@ -1669,6 +1766,14 @@ def build_bento_model(stats: dict, *, kind: str,
         model["target"] = strip
     else:
         model["target"] = None
+    if equity is not None and balance is not None \
+            and balance > 0 and equity < balance * 0.5 \
+            and drawdown is not None and drawdown < limit \
+            and not halted:
+        # Equity collapsed vs balance beside "15% of room"
+        # (web8c) is the negative-equity forgery one step up.
+        drawdown = None
+        model["drawdown"] = None
     if equity is not None and equity < 0 and drawdown is not None \
             and drawdown < limit and not halted:
         # Negative equity beside "15% of room" is a forged

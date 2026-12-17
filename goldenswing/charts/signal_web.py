@@ -98,6 +98,7 @@ slice.
 """
 from __future__ import annotations
 
+import base64
 import html
 import math
 import numbers
@@ -237,24 +238,48 @@ def _count_or_none(value):
 
 def _pct_text(rate: float) -> str:
     """A rate as a percent that never rounds a near-perfect
-    book to 100% (or a real win to 0%): 199/200 is 99.5%."""
-    if 0.0 < rate < 1.0 and round(rate * 100) in (0, 100):
-        return f"{rate:.1%}"
-    return f"{rate:.0%}"
+    book to 100% (or a real win to 0%): 199/200 is 99.5% and
+    1999/2000 is 99.95%, never 100.0% (web8b)."""
+    dec = 0
+    while dec < 7 and 0.0 < rate < 1.0 and float(
+            f"{rate:.{dec}%}".rstrip("%")) in (0.0, 100.0):
+        dec += 1
+    return f"{rate:.{dec}%}"
 
 
 def _share_text(pct: float) -> str:
-    if 0.0 < pct < 100.0 and round(pct) in (0, 100):
-        return f"{pct:.1f}%"
-    return f"{pct:.0f}%"
+    dec = 0
+    while dec < 7 and 0.0 < pct < 100.0 and float(
+            f"{pct:.{dec}f}") in (0.0, 100.0):
+        dec += 1
+    return f"{pct:.{dec}f}%"
 
 
 def _fmt_r(value: float) -> str:
-    """Signed R that never dresses an epsilon as +0.00R: a
-    result rounding to zero at 2dp shows its real digits."""
-    if value != 0 and round(value, 2) == 0:
-        return f"{value:+.4f}R"
-    return f"{value:+.2f}R"
+    """Signed R that never dresses an epsilon as +0.00R, nor a
+    sub-threshold +0.4999R as the +0.50R the verdict rule
+    needs: digits show until the rounding stops lying."""
+    dec = 2
+    while dec < 10 and round(value, dec) in (0.0, 0.5, -0.5) \
+            and round(value, dec) != value:
+        dec += 2
+    return f"{value:+.{dec}f}R"
+
+
+def _fmt_pf(value: float) -> str:
+    """PF that never dresses 1.4999 as the 1.50 rule line."""
+    dec = 2
+    while dec < 8 and round(value, dec) == 1.5 and value != 1.5:
+        dec += 2
+    return f"{value:.{dec}f}"
+
+
+def _ticker_decimals(value, thresholds, base=2) -> int:
+    dec = base
+    while dec < 8 and round(value, dec) in thresholds \
+            and round(value, dec) != value:
+        dec += 1
+    return dec
 
 
 def _text(value, cap=128):
@@ -294,13 +319,89 @@ _HOMOGLYPHS = str.maketrans({
     "\u03c7": "x"})
 
 
-def _fold_text(text: str) -> str:
-    """One spelling for a check: NFKC, homoglyphs and
-    separators fold away, so "t\u043eken", "pass_word" and
-    "api.key" cannot respell past the secret vocabulary."""
-    folded = unicodedata.normalize(
-        "NFKC", text).casefold().translate(_HOMOGLYPHS)
+_LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
+         "@": "a", "$": "s"}
+_SMALL_CAPS = str.maketrans({
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+    "\u1d05": "d", "\u1d07": "e", "\u0493": "f",
+    "\u0262": "g", "\u029c": "h", "\u026a": "i",
+    "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+    "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o",
+    "\u1d18": "p", "\u0280": "r", "\u0455": "s",
+    "\u1d1b": "t", "\u1d1c": "u", "\u1d20": "v",
+    "\u1d21": "w", "\u028f": "y", "\u1d22": "z"})
+_FORGED_WORDS = frozenset({
+    "take", "live", "executed", "guaranteed", "owner",
+    "token", "secret", "password", "passwd", "pwd", "bearer",
+    "credential", "credentials", "cookie", "authorization",
+    "auth", "apikey", "privatekey"})
+
+
+def _fold_text(text: str, leet_one: str = "i") -> str:
+    """One spelling for a check: NFKC, homoglyphs, small caps,
+    leetspeak, invisible/format marks and separators fold
+    away, so "t\u043eken", "pass_word", "api.key", "T4KE",
+    "TA-KE" and "TA\ufe0fKE" cannot respell past the secret
+    and status vocabularies (web8b). Leet "1" reads as both
+    i (L1VE) and l (11ve), so callers check both folds."""
+    folded = unicodedata.normalize("NFKC", text)
+    folded = "".join(
+        ch for ch in folded
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
+    folded = folded.casefold().translate(_HOMOGLYPHS)
+    folded = folded.translate(_SMALL_CAPS)
+    folded = folded.translate(str.maketrans(
+        {**_LEET, "1": leet_one}))
     return re.sub(r"[_\-.]", " ", folded)
+
+
+def _encoded_word(tok: str) -> bool:
+    """A base64/hex token decoding to a forged word: the
+    encoded spelling rode as opaque gibberish (web8b)."""
+    tok = tok.strip(",;()[]{}<>\"'")
+    decoded = []
+    if len(tok) >= 8 and len(tok) % 2 == 0 and re.fullmatch(
+            r"[0-9a-fA-F]+", tok):
+        try:
+            decoded.append(bytes.fromhex(tok))
+        except ValueError:
+            pass
+    if len(tok) >= 8 and re.fullmatch(
+            r"[A-Za-z0-9+/]+={0,2}", tok) and (
+            tok.endswith("=") or len(tok) % 4 == 0):
+        try:
+            decoded.append(base64.b64decode(
+                tok + "=" * (-len(tok) % 4), validate=True))
+        except Exception:  # noqa: BLE001, S110 — not base64
+            pass
+    for raw in decoded:
+        try:
+            text = raw.decode("ascii").casefold()
+        except UnicodeDecodeError:
+            continue
+        if text.isprintable() and any(
+                w in text for w in _FORGED_WORDS):
+            return True
+    return False
+
+
+def _threaded_secret(text: str) -> bool:
+    """A secret threaded as short spaced chunks ("ab12 cd34
+    ..."): no single token is opaque, the run is (web8b)."""
+    run = []
+    for tok in text.split() + [""]:
+        clean = tok.strip(",;()[]{}<>\"'")
+        if clean.isalnum() and 3 <= len(clean) <= 6:
+            run.append(clean)
+            continue
+        if len(run) >= 6 and sum(len(t) for t in run) >= 32 \
+                and sum(any(c.isdigit() for c in t)
+                        for t in run) >= 4 \
+                and sum(any(c.isalpha() for c in t)
+                        for t in run) >= 4:
+            return True
+        run = []
+    return False
 
 
 def _opaque_token(tok: str) -> bool:
@@ -310,14 +411,28 @@ def _opaque_token(tok: str) -> bool:
     tok = tok.strip(",;()[]{}<>\"'")
     if len(tok) >= 32 and tok.isalnum():
         return True
-    if not re.fullmatch(r"[A-Za-z0-9._\-]+", tok):
+    # Standard base64 carries +/= (web8b): the separator rule
+    # below never saw it.
+    if len(tok) >= 32 and re.fullmatch(
+            r"[A-Za-z0-9+/=_\-]+", tok) and any(
+            c in tok for c in "+/=") and any(
+            c.isdigit() for c in tok) and any(
+            c.isalpha() for c in tok):
+        return True
+    if not re.fullmatch(r"[A-Za-z0-9._\-:]+", tok):
         return False
-    segments = re.split(r"[._\-]", tok)
+    segments = re.split(r"[._\-:]", tok)
     joined = "".join(segments)
+    # Short uniform segments (x9k-2m7-...) are the same secret
+    # in smaller pieces; honest identifiers carry a long word
+    # segment and stay (web8b).
     return (len(joined) >= 32 and len(segments) >= 3
-            and min(len(seg) for seg in segments) >= 4
             and any(c.isdigit() for c in joined)
-            and any(c.isalpha() for c in joined))
+            and any(c.isalpha() for c in joined)
+            and (min(len(seg) for seg in segments) >= 4
+                 or (len(segments) >= 4
+                     and 2 <= min(len(seg) for seg in segments)
+                     and max(len(seg) for seg in segments) <= 6)))
 
 
 def _safe_text(value, cap=512):
@@ -332,20 +447,31 @@ def _safe_text(value, cap=512):
     text = _text(value, cap)
     if text is None or _SECRET_TEXT.search(text):
         return None
-    folded = _fold_text(text)
-    # Spaced single letters are the same word (chart7b):
-    # "t a k e" / "t o k e n" rode past the word checks.
-    folded = re.sub(r"\b(?:\w )+(\w)\b",
-                    lambda m: m.group(0).replace(" ", ""),
-                    folded.replace("@", "a"))
-    if re.search(r"\b(pass\s*word|passwd|pwd|api\s*key|secret|"
-                 r"token|bearer|credential|cookie|"
-                 r"authorization|private\s*key|auth)\b",
-                 folded) \
-            or re.search(r"\b(take|live|executed|guaranteed|"
-                         r"owner)\b", folded):
-        return None
-    if any(_opaque_token(tok) for tok in text.split()):
+    for leet_one in ("i", "l"):
+        folded = _fold_text(text, leet_one)
+        # Spaced single letters are the same word (chart7b):
+        # "t a k e" / "t o k e n" rode past the word checks.
+        folded = re.sub(r"\b(?:\w )+(\w)\b",
+                        lambda m: m.group(0).replace(" ", ""),
+                        folded)
+        if re.search(r"\b(pass\s*word|passwd|pwd|api\s*key|"
+                     r"secret|token|bearer|credential|cookie|"
+                     r"authorization|private\s*key|auth)\b",
+                     folded) \
+                or re.search(r"\b(take|live|executed|"
+                             r"guaranteed|owner)\b", folded):
+            return None
+        # Split words are the same word (web8b): "TA-KE",
+        # "tok-en", "t ake" fold to token pairs whose join
+        # is the forged word.
+        tokens = re.findall(r"[a-z0-9]+", folded)
+        for width in (2, 3):
+            for i in range(len(tokens) - width + 1):
+                if "".join(tokens[i:i + width]) in _FORGED_WORDS:
+                    return None
+    if _threaded_secret(text) or any(
+            _opaque_token(tok) or _encoded_word(tok)
+            for tok in text.split()):
         return None
     return text
 
@@ -369,6 +495,17 @@ def _ident(value, cap=32):
                      "PASSWORD", "TOKEN", "TAKE", "HOLD",
                      "SECRET", "HOME", "ETC", "ROOT", "OWNER"}:
         return None
+    # Leet / split spellings of the same words (web8b):
+    # "T4KE" as a playbook, "TA-KE" as a symbol.
+    for leet_one in ("i", "l"):
+        folded_parts = [re.sub(
+            r"[^a-z0-9]", "", _fold_text(p, leet_one))
+            for p in parts]
+        if any(p in _FORGED_WORDS or p in (
+                "open", "closed", "stale", "fresh", "hold",
+                "home", "etc", "root") for p in folded_parts) \
+                or "".join(folded_parts) in _FORGED_WORDS:
+            return None
     return text
 
 
@@ -504,9 +641,15 @@ class _TradeDedup:
     Bucketed by entry price so intake stays near-linear;
     only the most recent kept rows per bucket are compared."""
 
+    #: Comparison budget: a same-bucket flood made intake
+    #: quadratic (6000 rows, ~90s). Past the budget rows are
+    #: excluded fail-closed, never minted (web8b).
+    MAX_COMPARISONS = 1_000_000
+
     def __init__(self):
         self._buckets: dict = {}
         self.last_match = None
+        self._comparisons = 0
 
     def is_duplicate(self, row) -> bool:
         self.last_match = None
@@ -524,6 +667,8 @@ class _TradeDedup:
                     return True
             bucket.append((key, row))
             return False
+        if self._comparisons > self.MAX_COMPARISONS:
+            return True  # flood tail excluded, never judged
         width = max(1.0, entry * 0.002)
         base = int(entry // width)
         # Day-bucketed, fully scanned (chart6b): the last-500
@@ -532,21 +677,34 @@ class _TradeDedup:
         # setup re-fired, so the window is an hour, not a
         # minute.
         day = int(epoch // 86400)
+        tol = max(0.05, 0.001 * entry)
+        stop, target = row.get("stop"), row.get("target")
         for b in (base - 1, base, base + 1):
             for d in (day - 1, day, day + 1):
                 for seen in self._buckets.get((b, d), []):
+                    self._comparisons += 1
+                    if self._comparisons > self.MAX_COMPARISONS:
+                        return True
                     if abs(seen[0] - epoch) > 3600.0:
                         continue
-                    if all(
-                            (seen[i] is None
-                             and row.get(k) is None)
-                            or (seen[i] is not None
-                                and row.get(k) is not None
-                                and abs(seen[i] - row[k])
-                                <= max(0.05, 0.001 * entry))
-                            for i, k in enumerate(
-                                ("entry", "stop", "target"),
-                                start=1)):
+                    # Exact instant + entry is one trade however
+                    # respelled (web8b): a no-target timeout
+                    # twin or a far-stop spelling beside the
+                    # target spelling double-counted it.
+                    if seen[0] == epoch and abs(
+                            seen[1] - entry) <= tol:
+                        self.last_match = seen[4]
+                        return True
+                    if abs(seen[1] - entry) <= tol and (
+                            (seen[2] is None and stop is None)
+                            or (seen[2] is not None
+                                and stop is not None
+                                and abs(seen[2] - stop) <= tol)
+                            ) and (
+                            (seen[3] is None and target is None)
+                            or (seen[3] is not None
+                                and target is not None
+                                and abs(seen[3] - target) <= tol)):
                         self.last_match = seen[4]
                         return True
         self._buckets.setdefault((base, day), []).append(
@@ -564,9 +722,11 @@ def _poison_contradictory_twin(dedup, row) -> None:
     if kept is None:
         return
     kept_r, row_r = kept.get("r"), row.get("r")
-    if kept.get("reason") != row.get("reason") or (
-            kept_r is not None and row_r is not None
-            and abs(kept_r - row_r) > 0.05):
+    # Result disagreement voids; an agreeing result spelled
+    # with a different outcome word (target +2R / timeout
+    # +2R, web8b) is one trade counted once.
+    if kept_r is not None and row_r is not None \
+            and abs(kept_r - row_r) > 0.05:
         kept["r"] = None
 
 
@@ -1117,6 +1277,17 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
     if isinstance(_reader, dict):
         _reader = _clean_reader(_reader,
                                 last_close=_last_close)
+    if verdict == "TAKE" and _last_close is not None and any(
+            not _last_close / 10 <= c["entry"] <= _last_close * 10
+            for c in closed if c.get("entry") is not None):
+        # A book an order of magnitude off the ticker is
+        # another instrument's trades (web8b); old gold entries
+        # within 10x of today's price still count.
+        verdict = "HOLD"
+        verdict_line = (
+            "Candidate entries sit an order of magnitude from "
+            "the H1 last price — not this instrument's book, "
+            "so no TAKE is earned here.")
     return {
         "symbol": _ident(symbol, 32) or "unknown",
         "playbook": _ident(playbook, 64) or "unknown",
@@ -1202,6 +1373,17 @@ def _clean_expected_path(path):
             return None
         if pt["kind"] == "target" and not pt["projected"]:
             return None
+    # One target, at the end (web8b): two projected targets or
+    # a target mid-path is two destinations dressed as one.
+    targets = [i for i, pt in enumerate(points)
+               if pt["kind"] == "target"]
+    if len(targets) > 1 or (targets
+                            and targets[0] != len(points) - 1):
+        return None
+    # Bar order must agree with the clock (web8b).
+    bars = [pt["bar"] for pt in points if pt["bar"] is not None]
+    if bars != sorted(bars):
+        return None
     return {"points": points, "target_price": target,
             "target_label": _safe_text(
                 _get(path, "target_label"), 128) or "target"}
@@ -1431,10 +1613,10 @@ footer b{color:var(--hud-text)}
       <p style="margin:0">%%VERDICT_LINE%%</p>
       <div class="metrics">
         <div class="metric"><div class="lbl">Average per trade</div>
-          <div class="val %%EXP_CLASS%%"><span class="ticker" data-value="%%EXP%%" data-decimals="2" data-suffix="R">—</span></div>
+          <div class="val %%EXP_CLASS%%"><span class="ticker" data-value="%%EXP%%" data-decimals="%%EXP_DEC%%" data-suffix="R">—</span></div>
           <div class="note">expectancy — R won or lost per trade, on average</div></div>
         <div class="metric"><div class="lbl">Total</div>
-          <div class="val %%TOTAL_CLASS%%"><span class="ticker" data-value="%%TOTAL_R%%" data-decimals="2" data-suffix="R">—</span></div>
+          <div class="val %%TOTAL_CLASS%%"><span class="ticker" data-value="%%TOTAL_R%%" data-decimals="%%TOTAL_DEC%%" data-suffix="R">—</span></div>
           <div class="note">all finished trades added up</div></div>
         <div class="metric"><div class="lbl">Winners</div>
           <div class="val"><span class="ticker" data-value="%%WIN_PCT%%" data-decimals="%%WIN_DEC%%" data-suffix="%">—</span></div>
@@ -1831,7 +2013,7 @@ def _outcome_bars(model: dict) -> str:
         pct = 100.0 * g["count"] / total
         rows.append(
             f"<div class=\"row\"><span>{_esc(g['title'])}</span>"
-            f"<span class=\"bar\"><i style=\"width:{pct:.0f}%;"
+            f"<span class=\"bar\"><i style=\"width:{pct:.1f}%;"
             f"background:{colors[g['code']]}\"></i></span>"
             f"<span class=\"n\">{g['count']}</span></div>")
     return ("<div class=\"mut\" style=\"margin-top:14px\">Outcomes — "
@@ -2086,7 +2268,7 @@ def _coverage_section(model: dict) -> str:
         share = 100.0 * s["candidates"] / total if total else 0.0
         color = _SESSION_COLORS[s["session"]]
         segs.append(
-            f'<i style="width:{share:.1f}%;background:{color}" '
+            f'<i style="width:{share:.2f}%;background:{color}" '
             f'title="{html.escape(s["plain"])}: '
             f'{s["candidates"]} ({_share_text(share)})"></i>')
         legend.append(
@@ -2465,6 +2647,20 @@ def build_signal_web_page(model) -> str:
     # The count is the groups' own total: a supplied larger
     # count rendered millions of trades that appear nowhere.
     candidate_count = sum(g["count"] for g in groups)
+    _scale_bad = bool(
+        summary_ok and last_close is not None and any(
+            c.get("r") is not None and c.get("entry") is not None
+            and not last_close / 10 <= c["entry"]
+            <= last_close * 10
+            for g in groups if g["code"] in _FINISHED
+            for c in g["candidates"]))
+    if _scale_bad:
+        # Another instrument's book beside this ticker earns
+        # nothing here (web8b).
+        summary_ok = False
+        summary = {"n": None, "wins": None, "expectancy": None,
+                   "total_r": None, "win_rate": None,
+                   "profit_factor": None}
     symbol = _ident(_get(model, "symbol"), 32) or "unknown"
     playbook = _ident(_get(model, "playbook"), 64) or "unknown"
     exp, total_r = summary["expectancy"], summary["total_r"]
@@ -2493,6 +2689,11 @@ def build_signal_web_page(model) -> str:
         verdict_line = ("The summary does not earn a TAKE on this "
                         "replay — hold, and do not take the next "
                         "signal on this route's word alone.")
+    elif _scale_bad:
+        verdict_line = (
+            "Candidate entries sit an order of magnitude from "
+            "the H1 last price — not this instrument's book, "
+            "so no TAKE is earned here.")
     elif not summary_ok:
         verdict_line = ("The summary numbers contradict each "
                         "other — nothing here is trusted as "
@@ -2661,25 +2862,31 @@ def build_signal_web_page(model) -> str:
             expected = None
     if last_close is not None:
         _tol = max(0.01, 0.001 * last_close)
+        # Every timeframe stamped at the export instant quotes
+        # the same price (web8b): only H1 was checked, so an
+        # M15 hub/chart at 1400 beside a 2600 ticker rode as a
+        # second quote. Older stamps legitimately differ.
         for _h in hub:
-            if _h["available"] and _h["tf"] == "H1" and (
-                    _as_of_epoch is None or abs(
+            if _h["available"] and (
+                    (_h["tf"] == "H1" and _as_of_epoch is None)
+                    or (_as_of_epoch is not None and abs(
                         _stamp_epoch(_h["last_ts"])
-                        - _as_of_epoch) <= 3600) and abs(
+                        - _as_of_epoch) <= 3600)) and abs(
                         _h["last_close"] - last_close) > _tol:
                 _h["available"] = False
                 _h["reason"] = "no bars in this export"
-        _h1_chart = charts.get("H1")
-        if _h1_chart and _h1_chart["bars"] and (
-                _as_of_epoch is None
-                or _h1_chart["bars"][-1]["time"]
-                >= _as_of_epoch - 3600) and abs(
-                    _h1_chart["bars"][-1]["close"]
+        for _tf, _chart in charts.items():
+            if _chart["bars"] and (
+                    (_tf == "H1" and _as_of_epoch is None)
+                    or (_as_of_epoch is not None
+                        and _chart["bars"][-1]["time"]
+                        >= _as_of_epoch - 3600)) and abs(
+                    _chart["bars"][-1]["close"]
                     - last_close) > _tol:
-            _h1_chart["bars"] = []
-            _h1_chart["rsi"] = []
-            _h1_chart["last_close"] = None
-            _h1_chart["last_time"] = None
+                _chart["bars"] = []
+                _chart["rsi"] = []
+                _chart["last_close"] = None
+                _chart["last_time"] = None
     embedded = {
         "symbol": symbol, "playbook": playbook, "as_of": as_of,
         "verdict": verdict, "verdict_line": verdict_line,
@@ -2714,23 +2921,24 @@ def build_signal_web_page(model) -> str:
         "VERDICT": verdict,
         "VERDICT_CLASS": "take" if verdict == "TAKE" else "hold",
         "VERDICT_LINE": html.escape(verdict_line),
-        "EXP": _ticker(exp),
+        "EXP": "" if exp is None else f"{exp:.10g}",
+        "EXP_DEC": str(_ticker_decimals(exp, (0.0, 0.5, -0.5))
+                       if exp is not None else 2),
         "EXP_CLASS": ("up" if exp > 0 else "dn" if exp < 0 else "")
         if exp is not None and round(exp, 2) != 0 else "",
-        "TOTAL_R": _ticker(total_r),
+        "TOTAL_R": "" if total_r is None else f"{total_r:.10g}",
+        "TOTAL_DEC": str(_ticker_decimals(total_r, (0.0,))
+                         if total_r is not None else 2),
         "TOTAL_CLASS": ("up" if total_r > 0
                         else "dn" if total_r < 0 else "")
         if total_r is not None and round(total_r, 2) != 0
         else "",
-        "WIN_PCT": _ticker(
-            100.0 * win_rate,
-            1 if win_rate is not None and 0.0 < win_rate < 1.0
-            and round(win_rate * 100) in (0, 100) else 0)
+        "WIN_PCT": f"{100.0 * win_rate:.10g}"
         if win_rate is not None else "",
-        "WIN_DEC": "1" if win_rate is not None
-        and 0.0 < win_rate < 1.0
-        and round(win_rate * 100) in (0, 100) else "0",
-        "PF": "—" if pf is None else f"{pf:.2f}",
+        "WIN_DEC": str(_ticker_decimals(
+            100.0 * win_rate, (0.0, 50.0, 100.0), base=0)
+            if win_rate is not None else 0),
+        "PF": "—" if pf is None else _fmt_pf(pf),
         "LAST_CLOSE": _ticker(last_close),
         "H1_ATR": _ticker(h1_atr),
         "H1_RSI": _ticker(h1_rsi, 0),
