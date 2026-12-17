@@ -86,6 +86,10 @@ def _plain_copy(value, _seen=frozenset()):
         return int.__int__(value)
     if isinstance(value, float):
         return float.__float__(value)
+    if hasattr(value, "__next__"):
+        # An iterator fact is exhausted by its first reader;
+        # the second reader sees different facts (census7a).
+        raise ValueError("iterator fact is not plain data")
     return _safe_deepcopy(value)
 
 
@@ -107,11 +111,10 @@ def canonical_instrument(symbol: str) -> str:
         # the tripwire; homoglyph/fullwidth spellings never match
         # the ASCII pattern below and trip it as themselves.
         return ""
-    if any(ord(ch) < 32 or ord(ch) == 127
-           or ch in "\u200b\u200c\u200d\ufeff"
-           for ch in symbol):
-        # "XAUUSD\n" stripped into gold: a control/zero-width
-        # respelling is a forged identity, not a broker suffix.
+    if any(ord(ch) < 32 or ord(ch) >= 127 for ch in symbol):
+        # "XAUUSD\n" / NBSP / ideographic-space stripped into
+        # gold: a control/unicode respelling is a forged
+        # identity, not a broker suffix (census7a).
         return ""
     s = symbol.strip().upper()
     # Only a real broker suffix canonicalizes (single letter:
@@ -179,6 +182,10 @@ def sound_ohlc_frame(df) -> bool:
         # values per read; producers emit plain frames.
         return False
     cols = list(df.columns)
+    if len(cols) != len(set(cols)):
+        # Any duplicate column makes df[col] a DataFrame for
+        # some consumer (volume/tick_volume included).
+        return False
     for col in ("open", "high", "low", "close"):
         if cols.count(col) != 1:
             return False
@@ -304,12 +311,15 @@ class EngineContext:
         balance = _positive_price(self.start_balance)
         self.start_balance = balance if balance is not None else 10_000.0
         if self.trap_features is not None:
+            try:
+                trap_ok = type(self.trap_features) is pd.DataFrame \
+                    and len(set(self.trap_features.columns)) \
+                    == len(self.trap_features.columns)
+            except TypeError:
+                trap_ok = False
             self.trap_features = (
                 self.trap_features.copy(deep=True)
-                if type(self.trap_features) is pd.DataFrame
-                and len(set(self.trap_features.columns))
-                == len(self.trap_features.columns)
-                else None)
+                if trap_ok else None)
     start_balance: float = 10_000.0
     forecast_table: object = None  # ForecastTable | None — the quality
     # dial: horizon agreement earns a confluence bonus / sizing input,
@@ -584,8 +594,20 @@ def _filter_emitted(self, out, keep, key, snapshot=None):
         if k in seen:
             dropped += 1
             continue
+        if snapshot:
+            # A lying __deepcopy__ mints a different trade
+            # than the one keep() approved; the snapshot must
+            # pass the same gate under the same key.
+            try:
+                item = snapshot(item)
+                if not keep(item) or key(item) != k:
+                    dropped += 1
+                    continue
+            except Exception:  # noqa: BLE001
+                dropped += 1
+                continue
         seen.add(k)
-        kept.append(snapshot(item) if snapshot else item)
+        kept.append(item)
     if dropped:
         self.last_error = (
             f"dropped {dropped} junk/forged/future/duplicate "
@@ -606,6 +628,8 @@ def _wrap_candidates(fn):
         if not isinstance(bound.arguments.get("ctx"),
                           EngineContext):
             return []
+        name_before = getattr(self, "name", None)
+        df_before = bound.arguments["ctx"].df
         try:
             out = fn(self, *args, **kwargs)
         except (TypeError, ValueError):
@@ -622,8 +646,13 @@ def _wrap_candidates(fn):
             # plain lists.
             self.last_error = "candidates() returned no plain list"
             return []
-        if type(getattr(self, "name", None)) is not str:
-            self.last_error = "playbook name is not exact text"
+        if type(getattr(self, "name", None)) is not str \
+                or self.name != name_before \
+                or bound.arguments["ctx"].df is not df_before:
+            # Renaming itself (or swapping the chart) during
+            # the scan executes as another playbook / on bars
+            # nobody validated (census7a).
+            self.last_error = "playbook identity changed in scan"
             return []
         ctx = bound.arguments.get("ctx")
         try:
@@ -678,6 +707,7 @@ def _wrap_live_signal(fn):
         df = bound.arguments.get("df")
         if df is not None and not sound_ohlc_frame(df):
             return []
+        name_before = getattr(self, "name", None)
         try:
             out = fn(*bound.args, **bound.kwargs)
         except (TypeError, ValueError):
@@ -687,6 +717,9 @@ def _wrap_live_signal(fn):
             return []
         if type(out) is not list:
             self.last_error = "live_signal() returned no plain list"
+            return []
+        if getattr(self, "name", None) != name_before:
+            self.last_error = "playbook identity changed in scan"
             return []
         t = bound.arguments.get("t")
         if df is not None and t >= len(df):
@@ -728,6 +761,7 @@ _IDENTITY_ATTRS = ("name", "live", "regime_scope",
                    "session_scope", "live_threshold",
                    "requires_sweep_confirmation",
                    "requires_narrative_chain",
+                   "description", "context_description",
                    "hunting_ground")
 
 
@@ -740,11 +774,23 @@ def _wrap_import_state(fn):
         except Exception:  # noqa: BLE001 - duplicate keys reset
             state = {}
         identity = {}
+        class_identity = {}
         for attr in _IDENTITY_ATTRS:
             try:
                 identity[attr] = getattr(self, attr)
             except Exception:  # noqa: BLE001,S110
                 pass
+            try:
+                class_identity[attr] = getattr(type(self), attr)
+            except Exception:  # noqa: BLE001,S110
+                pass
+        hunting = identity.get("hunting_ground")
+        hunting_contents = None
+        try:
+            hunting_contents = (set(hunting.excluded),
+                                dict(hunting.bonuses))
+        except Exception:  # noqa: BLE001
+            hunting_contents = None
         try:
             fn(self, state)
         except Exception as exc:  # noqa: BLE001 - corrupt state
@@ -762,6 +808,21 @@ def _wrap_import_state(fn):
             try:
                 if getattr(self, attr, None) is not value:
                     setattr(self, attr, value)
+            except Exception:  # noqa: BLE001,S110
+                pass
+        # Restamping the CLASS renames every other instance
+        # too; in-place hunting mutation rewrites the shared
+        # gate object identity restore cannot see (census7a).
+        for attr, value in class_identity.items():
+            try:
+                if getattr(type(self), attr, None) is not value:
+                    setattr(type(self), attr, value)
+            except Exception:  # noqa: BLE001,S110
+                pass
+        if hunting is not None and hunting_contents is not None:
+            try:
+                hunting.excluded = set(hunting_contents[0])
+                hunting.bonuses = dict(hunting_contents[1])
             except Exception:  # noqa: BLE001,S110
                 pass
         processed = getattr(self, "_processed", -1)
@@ -1082,12 +1143,19 @@ class Playbook(abc.ABC):
                 reason="pattern_absent: no trigger direction",
                 trigger_context=trigger_ctx)
         try:
-            found = self._tactical_pattern(bars, direction, trigger_ctx)
+            found = self._tactical_pattern(
+                bars, direction, copy.deepcopy(trigger_ctx))
         except Exception as exc:  # noqa: BLE001 - never breaks trigger
             return PlaybookVerdict(
                 playbook=name, status="invalid",
                 direction=direction, score=0.0,
                 reason=f"invalid: tactical pattern error: {exc}",
+                trigger_context=trigger_ctx)
+        if getattr(self, "name", None) != name:
+            return PlaybookVerdict(
+                playbook=name, status="invalid",
+                direction=direction, score=0.0,
+                reason="invalid: identity changed in evaluation",
                 trigger_context=trigger_ctx)
         if not found:
             return PlaybookVerdict(
@@ -1273,16 +1341,30 @@ def snapshot_trigger_context(ctx) -> dict:
         # EngineContext-style objects carry no trigger fields; the
         # caller passes the trigger dict separately in that case.
     out = raw if isinstance(raw, dict) else {}
-    if "direction" not in out and "trigger_direction" in out:
+    if "direction" in out and "trigger_direction" in out:
+        # Two direction truths: a downstream reader of the
+        # twin routes the opposite trade (census7a).
+        if _exact_direction(out["direction"]) != \
+                _exact_direction(out["trigger_direction"]) \
+                or _exact_direction(out["direction"]) == 0:
+            out["direction"] = 0
+        del out["trigger_direction"]
+    elif "trigger_direction" in out:
         out["direction"] = out.pop("trigger_direction")
     out["direction"] = _exact_direction(out.get("direction"))
-    if "ttl_bars" in out and "ttl" in out \
-            and out["ttl_bars"] != out["ttl"]:
-        # Two TTL truths: the longer one extends a trigger
-        # the playbook must never extend.  Neither survives.
-        del out["ttl_bars"], out["ttl"]
-    elif "ttl_bars" not in out and "ttl" in out:
-        out["ttl_bars"] = out["ttl"]
+    ttl_values = [out[k] for k in ("ttl_bars", "ttl") if k in out]
+    if ttl_values:
+        # Decimal/Fraction/text TTL dress and twin disagreement
+        # are not a validity window; neither survives.
+        if len(set(map(repr, ttl_values))) != 1 or any(
+                type(v) not in _EXACT_INTS
+                or not 0 <= int(v) <= 10 ** 6
+                for v in ttl_values):
+            out.pop("ttl_bars", None)
+            out.pop("ttl", None)
+        else:
+            out["ttl_bars"] = int(ttl_values[0])
+            out.pop("ttl", None)
     return out
 
 
@@ -1296,7 +1378,8 @@ def _sound_verdict(verdict, name, trigger_direction: int) -> bool:
     if not isinstance(verdict, PlaybookVerdict):
         return False
     if type(verdict.playbook) is not str or not verdict.playbook \
-            or (name and verdict.playbook != name) \
+            or type(name) is not str or not name \
+            or verdict.playbook != name \
             or type(verdict.status) is not str \
             or verdict.status not in (
                 "pattern_absent", "valid", "invalid") \
@@ -1391,8 +1474,21 @@ def evaluate_all_playbooks(playbooks, bars, ctx) -> list[PlaybookVerdict]:
         seen_ids.add(id(pb))
         if norm_name:
             seen_names.add(norm_name)
+        if name is None:
+            verdicts.append(PlaybookVerdict(
+                playbook=type(pb).__name__, status="invalid",
+                direction=trigger_direction, score=0.0,
+                reason="invalid: playbook has no exact name",
+                trigger_context=snapshot_trigger_context(ctx)))
+            continue
         try:
-            verdict = pb.evaluate(bars, ctx)
+            # Each playbook gets its OWN snapshot: mutating
+            # the shared ctx flipped the next playbook's
+            # trigger direction (census7a).
+            verdict = pb.evaluate(
+                bars, snapshot_trigger_context(ctx))
+            if getattr(pb, "name", None) != name:
+                raise ValueError("identity changed in evaluation")
             if not _sound_verdict(verdict, name,
                                   trigger_direction):
                 raise ValueError(

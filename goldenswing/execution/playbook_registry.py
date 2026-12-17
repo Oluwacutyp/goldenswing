@@ -348,7 +348,7 @@ def _clean_text(value, *, limit: int) -> bool:
         and len(value) <= limit \
         and all(32 <= ord(ch) != 127
                 and unicodedata.category(ch) not in
-                ("Cf", "Zl", "Zp") for ch in value)
+                ("Cc", "Cf", "Zl", "Zp") for ch in value)
 
 
 def _hunting_cell_ok(cell) -> bool:
@@ -368,15 +368,25 @@ def _validate_gate_attrs(label: str, obj) -> None:
     Exact types throughout: an object whose ``__eq__``
     answers True to every scope string is not a scope.
     """
+    def _read():
+        return (obj.regime_scope, obj.session_scope,
+                obj.live_threshold,
+                obj.requires_sweep_confirmation,
+                obj.requires_narrative_chain, obj.description,
+                obj.context_description, obj.hunting_ground)
     try:
-        regime = obj.regime_scope
-        session = obj.session_scope
-        threshold = obj.live_threshold
-        sweep_flag = obj.requires_sweep_confirmation
-        narrative_flag = obj.requires_narrative_chain
-        description = obj.description
-        context_description = obj.context_description
-        hunting = obj.hunting_ground
+        first = _read()
+        # Double-read: a flipping descriptor answering "both"
+        # for validation and junk for the gates is two truths
+        # about one playbook (census7a).
+        if _read() != first:
+            raise ValueError(
+                f"{label}: playbook gate attrs flip per read")
+        (regime, session, threshold, sweep_flag,
+         narrative_flag, description, context_description,
+         hunting) = first
+    except ValueError:
+        raise
     except Exception:  # noqa: BLE001 - junk attrs refuse
         raise ValueError(
             f"{label}: playbook gate attrs unreadable") from None
@@ -428,6 +438,18 @@ def _validate_gate_attrs(label: str, obj) -> None:
         # two spellings is lying evidence (round7).
         raise ValueError(
             f"{label}: junk hunting_ground contents")
+    try:
+        again = obj.hunting_ground
+        if again is not hunting or set(again.excluded) != \
+                set(hunting.excluded) or dict(again.bonuses) != \
+                dict(hunting.bonuses):
+            raise ValueError(
+                f"{label}: hunting_ground flips per read")
+    except ValueError:
+        raise
+    except Exception:  # noqa: BLE001
+        raise ValueError(
+            f"{label}: hunting_ground unreadable") from None
 
 
 @dataclass(frozen=True)
@@ -594,7 +616,7 @@ class PlaybookSpec:
                 f"{self.name}: reserved route/connected name")
         cls = self.playbook_class
         if not isinstance(cls, type) \
-                or not issubclass(cls, Playbook) \
+                or Playbook not in getattr(cls, "__mro__", ()) \
                 or getattr(cls, "__abstractmethods__", None):
             raise ValueError(
                 f"{self.name}: playbook_class must be a concrete "
@@ -705,9 +727,10 @@ class PlaybookSpec:
         if type(studies) in (list, tuple):
             studies = tuple(studies)
             object.__setattr__(self, "chart_studies", studies)
-        if type(studies) is not tuple or any(
-                type(x) is not str
-                or not _NAME_RE.fullmatch(x) for x in studies) \
+        if type(studies) is not tuple or len(studies) > 64 \
+                or any(type(x) is not str or len(x) > 48
+                       or not _NAME_RE.fullmatch(x)
+                       for x in studies) \
                 or len(set(studies)) != len(studies):
             raise ValueError(
                 f"{self.name}: chart_studies must be a tuple of "
@@ -759,6 +782,10 @@ class PlaybookSpec:
                 or ("context_tf" in declared
                     and "invalidation_tf" in declared
                     and _TF_INDEX[declared["invalidation_tf"]]
+                    > _TF_INDEX[declared["context_tf"]]) \
+                or ("context_tf" in declared
+                    and "management_tf" in declared
+                    and _TF_INDEX[declared["management_tf"]]
                     > _TF_INDEX[declared["context_tf"]]):
             raise ValueError(
                 f"{self.name}: clocks overrides contradict the "
@@ -794,7 +821,8 @@ class PlaybookSpec:
                 inst_name, inst_live = None, None
         except Exception:  # noqa: BLE001 - junk instance refuses
             inst_name, inst_live = None, None
-        if type(inst_name) is not str \
+        if type(instance) is not cls \
+                or type(inst_name) is not str \
                 or inst_name != self.name \
                 or inst_live is not True \
                 or any(not callable(getattr(instance, seam, None))
@@ -806,6 +834,25 @@ class PlaybookSpec:
                 f"name={inst_name!r} live={inst_live!r} or a "
                 f"junk seam")
         _validate_gate_attrs(f"{self.name} instance", instance)
+        # Reentrancy: __init__ may restamp the CLASS (name/live/
+        # gates/seams) while the instance shadows sound values;
+        # the census reads the class, so it must still declare
+        # this playbook after construction (census7a).
+        try:
+            post_name, post_live = cls.name, cls.live
+            post_seams = all(
+                callable(getattr(cls, seam, None))
+                for seam in ("candidates", "live_signal",
+                             "check_context",
+                             "check_live_signal"))
+        except Exception:  # noqa: BLE001
+            post_name, post_live, post_seams = None, None, False
+        if type(post_name) is not str or post_name != self.name \
+                or post_live is not True or not post_seams:
+            raise ValueError(
+                f"{self.name}: construction restamped the class "
+                f"name={post_name!r} live={post_live!r}")
+        _validate_gate_attrs(self.name, cls)
 
 
 #: The registry, in canonical display order: the H1-clocked roster

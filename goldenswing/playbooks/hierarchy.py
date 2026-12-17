@@ -71,13 +71,21 @@ from ..frame_identity import frame_content_key
 from ..golden.detector import GoldenSignal
 from ..heikin_ashi import heikin_ashi_arrays
 from ..live.atr import atr_series
-from .base import Candidate, EngineContext, Playbook, sound_ohlc_frame, sound_spread
+from .base import (
+    Candidate,
+    EngineContext,
+    Playbook,
+    _plain_copy,
+    sound_ohlc_frame,
+    sound_spread,
+)
 from .inversion import InversionPlaybook
 from .macd_momentum import MacdMomentumPlaybook
 from .market_maker import gen_triggers
 from .owner_method import Trigger, bos_events, bos_events_levels, simulate, swings
 from .owner_shape import SLEEVE_BASE_SCORE, OwnerShapePlaybook, floor_legs
 from .qm_m5 import QMM5Playbook
+from .signal_sanity import facts_keys_ok
 from .strategy_breadth import ichimoku_trades
 from .sweep_reversal import SweepReversalPlaybook
 
@@ -100,8 +108,8 @@ def heikin_ashi(df):
     is the seam's job.  Gating on sound_ohlc_frame (every bar
     possible) re-poisoned the whole frame for one bad bar —
     the exact death the seam exists to end (battery36)."""
-    cols = list(df.columns) if isinstance(df, pd.DataFrame) else []
-    if not isinstance(df, pd.DataFrame) or any(
+    cols = list(df.columns) if type(df) is pd.DataFrame else []
+    if type(df) is not pd.DataFrame or any(
             cols.count(col) != 1
             or pd.api.types.is_bool_dtype(df[col].dtype)
             or pd.api.types.is_complex_dtype(df[col].dtype)
@@ -114,18 +122,26 @@ def heikin_ashi(df):
         df["low"].to_numpy(float), df["close"].to_numpy(float))
 
 
+_EXACT_NUMBERS = (int, float, np.float16, np.float32,
+                  np.float64, np.int8, np.int16, np.int32,
+                  np.int64, np.uint8, np.uint16, np.uint32,
+                  np.uint64)
+
+
 def _exact_dir(value) -> int:
-    if isinstance(value, bool) \
-            or not isinstance(value, (int, float, np.integer,
-                                      np.floating)):
+    # Exact types only: an int subclass stored as 2 whose
+    # __eq__ answers for 1 minted direction 2; a float
+    # subclass stored negative whose __float__ answers
+    # 4000 minted a price (census7a).  Decimal/Fraction
+    # dress is not a declared side/price either.
+    if type(value) not in _EXACT_NUMBERS:
         return 0
-    return int(value) if value in (1, -1) else 0
+    out = float(value)
+    return int(out) if out in (1.0, -1.0) else 0
 
 
 def _finite_pos(value) -> float | None:
-    if isinstance(value, bool) \
-            or not isinstance(value, (int, float, np.integer,
-                                      np.floating)):
+    if type(value) not in _EXACT_NUMBERS:
         return None
     out = float(value)
     return out if math.isfinite(out) and out > 0 else None
@@ -185,7 +201,8 @@ def _spacing_ok(tf: str, df) -> bool:
     read.  Median spacing is the TF (weekend/holiday gaps are
     the minority); no bar may start inside the previous bar's
     span.  Unverifiable (too short) is refused."""
-    if tf not in TF_MIN or df is None or len(df) < 3:
+    if type(tf) is not str or tf not in TF_MIN \
+            or df is None or len(df) < 3:
         return False
     times = pd.DatetimeIndex(df["time"])
     diffs = np.diff(times.asi8) / 60e9  # minutes
@@ -290,11 +307,17 @@ def _frame_sound(f, want_tf=None) -> bool:
     """Collector input guard: finite positive possible bars.
     A collector labelled M15/H1 fed another TF's frame reads a
     different clock as its setup clock (play7b)."""
-    if want_tf is not None and getattr(f, "tf", None) != want_tf:
+    if want_tf is not None and (
+            type(getattr(f, "tf", None)) is not str
+            or f.tf != want_tf):
         return False
     try:
         o, h, lo, c = f.o, f.h, f.lo, f.c
     except AttributeError:
+        return False
+    if not all(type(a) is np.ndarray and a.dtype.kind in "fiu"
+               for a in (o, h, lo, c)) \
+            or not len(o) == len(h) == len(lo) == len(c):
         return False
     return bool(len(c) and np.isfinite(o).all()
                 and np.isfinite(h).all() and np.isfinite(lo).all()
@@ -308,12 +331,22 @@ def _sound_setups(rows):
     """Collector output gate: finite prices, stop on its own
     side of the setup price.  A NaN-ATR or wrong-side stop
     setup is absent, never a candidate geometry (play6b)."""
-    out = []
-    for row in rows:
-        _t, d, stop, price = row[0], _exact_dir(row[1]), \
-            _finite_pos(row[2]), _finite_pos(row[3])
+    out, seen = [], set()
+    try:
+        rows = list(rows)
+    except Exception:  # noqa: BLE001 - junk collector absent
+        return []
+    for row in rows[:100_000]:
+        try:
+            _t, d, stop, price = row[0], _exact_dir(row[1]), \
+                _finite_pos(row[2]), _finite_pos(row[3])
+        except Exception:  # noqa: BLE001,S112
+            continue
+        key = (repr(_t), d, stop, price)
         if d and stop is not None and price is not None \
-                and (price - stop) * d > 0:
+                and price * 1e-9 < (price - stop) * d <= price \
+                and key not in seen:
+            seen.add(key)
             out.append(row)
     return out
 
@@ -1169,13 +1202,23 @@ class _HierarchyBase(Playbook):
         for attr in ("name", "shape", "bias_kind", "trigger_kind",
                      "target_r", "base_cls", "base_tf", "base_route",
                      "paul_shape", "measured", "_scan_tail"):
-            if attr in self.__dict__ and self.__dict__[attr] != \
-                    getattr(type(self), attr, None):
+            if attr in self.__dict__:
+                mine = self.__dict__[attr]
+                theirs = getattr(type(self), attr, None)
+                # Exact identity: a str subclass stored as
+                # "fib" whose __eq__ answers for the class
+                # shape trades one shape, journals another.
+                if type(mine) is not type(theirs) \
+                        or mine != theirs:
+                    return False
+        for attr in ("name", "shape", "bias_kind", "trigger_kind",
+                     "base_tf", "base_route", "measured"):
+            if type(getattr(self, attr, "")) is not str:
                 return False
         tail = self._scan_tail
-        return bool(isinstance(tail, dict) and all(
-            k in TF_MIN and isinstance(v, int)
-            and not isinstance(v, bool) and v >= 1
+        return bool(type(tail) is dict and all(
+            type(k) is str and k in TF_MIN
+            and type(v) is int and 1 <= v <= 1_000_000
             for k, v in tail.items()))
 
     def candidates(self, ctx: EngineContext) -> list[Candidate]:
@@ -1188,14 +1231,17 @@ class _HierarchyBase(Playbook):
         # branch and trade a different measured shape (play6b).
         shape_ok = bool(getattr(self, "paul_shape", "")) \
             or self.base_cls is not None \
-            or self.shape in _SHAPES \
-            or (isinstance(self.shape, str)
+            or (type(self.shape) is str
+                and self.shape in _SHAPES) \
+            or (type(self.shape) is str
                 and (self.shape.startswith("ind:")
                      or (self.shape.startswith(
                          ("candle:", "candleha:"))
                          and self.shape.split(":")[1] in TF_MIN)))
         if not self._identity_ok() \
+                or type(self.trigger_kind) is not str \
                 or self.trigger_kind not in _TRIGGER_KINDS \
+                or type(self.bias_kind) is not str \
                 or self.bias_kind not in _BIAS_KINDS \
                 or not shape_ok \
                 or _finite_pos(self.target_r) is None:
@@ -1630,8 +1676,16 @@ class _HierarchyBase(Playbook):
                           context: dict | None = None
                           ) -> tuple[bool, str]:
         c = context or getattr(signal, "live_context", None) or {}
-        if not isinstance(c, dict):
+        if not isinstance(c, dict) \
+                or type(self.name) is not str \
+                or not facts_keys_ok(
+                    c, ("entry", "stop", "target", "direction",
+                        self.name)):
             return False, "setup facts are not a mapping"
+        try:
+            c = _plain_copy(c)
+        except Exception:  # noqa: BLE001
+            return False, "setup facts unreadable"
         need = ("entry", "stop", "target", "direction", self.name)
         missing = [k for k in need if k not in c]
         if missing:
@@ -1646,7 +1700,8 @@ class _HierarchyBase(Playbook):
         for key, want in (("trigger", self.shape),
                           ("bias", self.bias_kind),
                           ("ltf_trigger", self.trigger_kind)):
-            if ev.get(key) != want:
+            if type(ev.get(key)) is not str \
+                    or ev.get(key) != want:
                 return False, (
                     f"evidence {key} {ev.get(key)!r} != {want!r}")
         d = _exact_dir(c["direction"])
@@ -1663,14 +1718,17 @@ class _HierarchyBase(Playbook):
         # The context dict cannot vouch for a different
         # signal: stored facts must match the claimed one.
         if signal is not None and (
-                getattr(signal, "kind", None) != self.name \
+                type(getattr(signal, "kind", None)) is not str
+                or getattr(signal, "kind", None) != self.name \
                     or _exact_dir(getattr(signal, "direction",
                                           None)) != d \
                     or _finite_pos(getattr(signal, "entry_ref",
                                            None)) != entry \
                     or _finite_pos(getattr(signal, "invalidation",
                                            None)) != stop \
-                    or not getattr(signal, "targets", None) \
+                    or type(getattr(signal, "targets", None))
+                    not in (list, tuple)
+                    or not signal.targets \
                     or _finite_pos(signal.targets[0]) != target):
             return False, "signal facts != context facts"
         if self.shape == "fib":
@@ -1683,8 +1741,9 @@ class _HierarchyBase(Playbook):
         return True, ""
 
     def live_signal(self, states: list, t: int, df=None) -> list:
-        if df is None or isinstance(t, bool) \
-                or not isinstance(t, (int, np.integer)) \
+        if df is None or type(t) not in (
+                int, np.int8, np.int16, np.int32, np.int64) \
+                or not sound_ohlc_frame(df) \
                 or t < 0 or t >= len(df):
             return []
         t = int(t)

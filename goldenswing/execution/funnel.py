@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 
 # Census6b: every identity/verdict read below goes through the
 # STORED value of a subclass (str.__str__ / dict.items /
@@ -72,16 +73,43 @@ def _plain(v):
     return str.__str__(v) if isinstance(v, str) else None
 
 
+#: A key stored twice with different values (an evil str
+#: subclass storing "result" beside the real key, hash
+#: diverted so both coexist, census7b): the value is
+#: ambiguous — never last-wins, which erased a refusal into
+#: an order.  Readers treat it as unknown/unresolved.
+_AMBIGUOUS = object()
+
+
 def _snap(v) -> dict:
-    """One snapshot of a dict's stored items, plain str keys."""
+    """One snapshot of a dict's stored items, plain str keys.
+    A duplicate stored key with a different value snapshots
+    as _AMBIGUOUS; identical plain scalars stay themselves."""
     if not isinstance(v, dict):
         return {}
-    return {_plain(k): val for k, val in dict.items(v)
-            if isinstance(k, str)}
+    out = {}
+    for k, val in dict.items(v):
+        if not isinstance(k, str):
+            continue
+        key = _plain(k)
+        if key in out:
+            prev = out[key]
+            if prev is _AMBIGUOUS or not (
+                    type(prev) in (str, int, float, bool,
+                                   type(None))
+                    and type(val) is type(prev)
+                    and prev == val):
+                out[key] = _AMBIGUOUS
+        else:
+            out[key] = val
+    return out
 
 
 def _rows(v) -> list:
-    """Stored items of a list/tuple; junk containers are empty
+    """Stored items of a list/tuple, or a bounded iterator
+    materialized once (a generator of records read empty was
+    dissent silently dropped, census7b; a raising iterator
+    keeps what it yielded).  Junk containers are empty
     (a string/dict/set is never a roster of records)."""
     if isinstance(v, list):
         return [list.__getitem__(v, i)
@@ -89,6 +117,16 @@ def _rows(v) -> list:
     if isinstance(v, tuple):
         return [tuple.__getitem__(v, i)
                 for i in range(tuple.__len__(v))]
+    if hasattr(v, "__next__") and hasattr(v, "__iter__"):
+        out = []
+        try:
+            for item in v:
+                out.append(item)
+                if len(out) > 2_000_000:
+                    break
+        except Exception:  # noqa: BLE001, S110 — keep yielded
+            pass
+        return out
     return []
 
 
@@ -109,7 +147,9 @@ def _clean_text(v, cap=500):
     if p is None:
         return None
     p = "".join(ch for ch in p
-                if ch.isprintable() or ch == " ").strip()
+                if (ch.isprintable() or ch == " ")
+                and unicodedata.category(ch) != "Cf"
+                and ch not in "\u034f\u115f\u1160\uffa0").strip()
     return p[:cap] or None
 
 
@@ -391,6 +431,13 @@ def terminal_decision(decision: dict | None) -> dict | None:
         return None
     dec = _snap(decision)
     out = {k: _safe_copy(v) for k, v in dec.items()}
+    if dec.get("result") is _AMBIGUOUS \
+            or dec.get("order_result") is _AMBIGUOUS:
+        # Ambiguous verdict identity: neither label survives,
+        # the bucket is unresolved — never an order.
+        out["result"] = None
+        out["order_result"] = None
+        return out
     ores = _norm_label(dec.get("order_result"))
     result = _plain(dec.get("result"))
     if ores in TERMINAL_ORDER_REFUSALS:
@@ -424,6 +471,14 @@ def decision_bucket(decision: dict | None) -> str:
     take); refusal recognition is respell-tolerant.
     """
     dec = _snap(decision)
+    if any(dec.get(k) is _AMBIGUOUS for k in (
+            "result", "order_result", "reason_code",
+            "execution_eligible")):
+        if _norm_label(dec.get("result")) == "refused" \
+                or _norm_label(dec.get("order_result")) \
+                in TERMINAL_ORDER_REFUSALS:
+            return "refused"
+        return "unresolved"
     result = _plain(dec.get("result"))
     ores = _plain(dec.get("order_result"))
     code = _code(dec.get("reason_code"))
@@ -578,6 +633,62 @@ def _census_section(census: dict, key: str):
     return None, reason
 
 
+#: Identity tables for marker validation (census7b): a row
+#: whose name/kind and direction disagree, an invented
+#: taxonomy name, or a zone/allowed contradiction is forged
+#: evidence — the marker reads unavailable, never recorded.
+_MARKER_TAXONOMY = {
+    "doji": 0, "dragonfly_doji": 1, "gravestone_doji": -1,
+    "long_legged_doji": 0, "hammer": 1, "hanging_man": -1,
+    "inverted_hammer": 1, "shooting_star": -1,
+    "pin_bar_bullish": 1, "pin_bar_bearish": -1,
+    "bullish_engulfing": 1, "bearish_engulfing": -1,
+    "piercing_line": 1, "dark_cloud_cover": -1,
+    "morning_star": 1, "evening_star": -1,
+    "spinning_top_bullish": 1, "spinning_top_bearish": -1,
+    "marubozu_bullish": 1, "marubozu_bearish": -1,
+    "bullish_harami": 1, "bearish_harami": -1,
+    "bullish_kicker": 1, "bearish_kicker": -1,
+    "tweezer_bottom": 1, "tweezer_top": -1,
+    "morning_doji_star": 1, "evening_doji_star": -1,
+    "three_white_soldiers": 1, "three_black_crows": -1,
+    "bullish_engulfing_sandwich": 1,
+    "bearish_engulfing_sandwich": -1,
+    "bullish_abandoned_baby": 1, "bearish_abandoned_baby": -1,
+    "rising_three_methods": 1, "falling_three_methods": -1,
+}
+_MARKER_CHART = {"head_shoulders": -1, "double_top": -1,
+                 "inv_head_shoulders": 1, "double_bottom": 1}
+_MARKER_BLOCKS = {"breaker_blocks": {"breaker": None},
+                  "mitigation_blocks": {"bullish_ob": 1,
+                                        "bearish_ob": -1}}
+_MARKER_TFS = frozenset({"M1", "M5", "M15", "M30", "H1", "H4",
+                         "D1", "W1", "MN1", "unknown"})
+
+
+def _is_roster(v) -> bool:
+    return isinstance(v, (list, tuple)) or (
+        hasattr(v, "__next__") and hasattr(v, "__iter__"))
+
+
+def _marker_stamp_ok(census) -> bool:
+    """The snapshot's own identity: a real bar stamp and a
+    known frame label.  A recorded claim on a junk stamp is
+    forged evidence, however sound its sections look."""
+    if _plain(census.get("frame")) not in _MARKER_TFS:
+        return False
+    stamp = _plain(census.get("bar_ts"))
+    if stamp is None or len(stamp) > 64 or ":" not in stamp:
+        return False
+    from datetime import datetime as _dt
+    try:
+        parsed = _dt.fromisoformat(
+            stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return 2000 <= parsed.year <= 2100
+
+
 def _census_markers(census: dict) -> dict:
     """Per-record capability markers when the record carries a
     census-evidence snapshot (live/census_evidence.py): each
@@ -587,17 +698,19 @@ def _census_markers(census: dict) -> dict:
     (warmup/replay, no frame in scope) marks every wired
     capability not_recorded WITH its reason.
 
-    Census6b: each section is validated on its own status and
-    field shapes (taxonomy name/age, premium zone/EQ, block
-    counts, pattern kind/status, RS trend/percentile, engulfing
-    direction) — a forged "recorded" section with junk fields
-    reads unavailable, never as evidence, and duplicate rows
-    count once."""
+    Census6b/7b: each section is validated on its own status
+    and content identity (declared taxonomy name + direction,
+    premium zone/allowed/range, block rows, pattern
+    kind/direction/status, RS peers/score, engulfing
+    direction) and the snapshot stamp/frame — a forged
+    "recorded" section reads unavailable, never as evidence,
+    and duplicate rows count once."""
     census = _snap(census)
     keys = ("named_candlestick_taxonomy", "premium_discount",
             "legacy_smc_block", "chart_patterns",
             "relative_strength", "engulfing")
-    if _plain(census.get("status")) != "recorded":
+    if _plain(census.get("status")) != "recorded" \
+            or not _marker_stamp_ok(census):
         reason = _clean_text(census.get("reason"), 200) \
             or "census unavailable"
         return {k: f"not_recorded — {reason}" for k in keys}
@@ -609,22 +722,32 @@ def _census_markers(census: dict) -> dict:
         out["engulfing"] = (
             f"recorded as unavailable — {candles_why}")
     else:
-        names, seen = [], set()
+        names, seen, sound = [], set(), \
+            _is_roster(candles.get("taxonomy"))
         for hit in _rows(candles.get("taxonomy")):
             hit = _snap(hit)
-            name = _token(hit.get("name"))
+            name = _plain(hit.get("name"))
             age = _exact_int(hit.get("bars_ago"), 0, 9)
-            if name is None or age is None \
-                    or (name, age) in seen:
+            if name not in _MARKER_TAXONOMY or age is None \
+                    or _MARKER_TAXONOMY[name] != _exact_int(
+                        hit.get("direction"), -1, 1):
+                sound = False
+                break
+            if (name, age) in seen:
                 continue
             seen.add((name, age))
             names.append(f"{name} ({age} bar(s) ago)")
-        out["named_candlestick_taxonomy"] = (
-            "recorded — named candlestick patterns on this "
-            "record: "
-            f"{', '.join(names) or 'none in the last 10 bars'}"
-            "; recorded only, no decision weight (failed "
-            "confirmation on the full inversion population)")
+        if not sound:
+            out["named_candlestick_taxonomy"] = (
+                "recorded as unavailable — taxonomy rows are "
+                "not a recorded read")
+        else:
+            out["named_candlestick_taxonomy"] = (
+                "recorded — named candlestick patterns on this "
+                "record: "
+                f"{', '.join(names) or 'none in the last 10 bars'}"
+                "; recorded only, no decision weight (failed "
+                "confirmation on the full inversion population)")
         eng = _snap(candles.get("engulfing"))
         direction = _exact_int(eng.get("direction"), -1, 1)
         if direction is None:
@@ -641,8 +764,15 @@ def _census_markers(census: dict) -> dict:
         census, "premium_discount")
     zone = _plain(pd_read.get("zone")) if pd_read else None
     eq = _num(pd_read.get("eq")) if pd_read else None
-    if pd_read is not None and zone in ("premium", "discount") \
-            and eq is not None and eq > 0:
+    hi = _num(pd_read.get("range_high")) if pd_read else None
+    lo = _num(pd_read.get("range_low")) if pd_read else None
+    allowed = _exact_int(pd_read.get("allowed_direction"),
+                         -1, 1) if pd_read else None
+    if pd_read is not None and eq is not None \
+            and hi is not None and lo is not None \
+            and 0 < lo <= eq <= hi <= 10.0 * lo \
+            and (zone, allowed) in (("premium", -1),
+                                    ("discount", 1)):
         out["premium_discount"] = (
             "recorded — premium/discount on this record: "
             f"{zone} (EQ {eq}); "
@@ -658,10 +788,32 @@ def _census_markers(census: dict) -> dict:
         count = _exact_int(sec.get("count"), 0, 60) \
             if sec is not None else None
         freshest = sec.get("freshest") if sec else None
-        if count is not None and freshest is not None and (
-                not isinstance(freshest, (list, tuple))
-                or len(_rows(freshest)) > min(3, count)):
+        rows = _rows(freshest)
+        if count is None or not _is_roster(freshest) \
+                or len(rows) != min(3, count):
             count = None
+        else:
+            kinds = _MARKER_BLOCKS[key]
+            for row in rows:
+                row = _snap(row)
+                kind = _plain(row.get("kind"))
+                direction = _exact_int(
+                    row.get("direction"), -1, 1)
+                top = _num(row.get("top"))
+                bottom = _num(row.get("bottom"))
+                level = row.get("level")
+                level = _num(level) if level is not None \
+                    else None
+                if kind not in kinds or direction not in (-1, 1) \
+                        or kinds[kind] not in (None, direction) \
+                        or top is None or bottom is None \
+                        or bottom <= 0 or top < bottom \
+                        or top > 10.0 * bottom \
+                        or (row.get("level") is not None
+                            and (level is None
+                                 or level < bottom or level > top)):
+                    count = None
+                    break
         counts[key] = count
     if counts["breaker_blocks"] is None \
             or counts["mitigation_blocks"] is None:
@@ -683,37 +835,63 @@ def _census_markers(census: dict) -> dict:
             "below the 0.10R bar on levels, mitigation failed "
             "confirmation)")
     cp, cp_why = _census_section(census, "chart_patterns")
-    if cp is None or not isinstance(cp.get("active"),
-                                     (list, tuple)):
+    if cp is None or not _is_roster(cp.get("active")):
         out["chart_patterns"] = (
             "recorded as unavailable — "
             f"{cp_why or 'no usable chart-pattern read'}")
     else:
-        kinds, seen = [], set()
-        for pat in _rows(cp.get("active")):
+        kinds, seen, sound = [], set(), True
+        rows = list(_rows(cp.get("active")))
+        event = cp.get("event")
+        if event is not None:
+            ev_pat = _snap(event)
+            ev_kind = _plain(ev_pat.get("kind"))
+            if ev_kind not in _MARKER_CHART \
+                    or _MARKER_CHART[ev_kind] != _exact_int(
+                        ev_pat.get("direction"), -1, 1) \
+                    or _plain(ev_pat.get("status")) not in (
+                        "active", "broken"):
+                sound = False
+        for pat in rows:
             pat = _snap(pat)
             kind = _plain(pat.get("kind"))
-            status = _plain(pat.get("status")) or "active"
-            if kind not in ("head_shoulders", "double_top",
-                            "inv_head_shoulders",
-                            "double_bottom") \
-                    or status not in ("active", "broken") \
-                    or (kind, status) in seen:
+            status = _plain(pat.get("status"))
+            if kind not in _MARKER_CHART \
+                    or _MARKER_CHART[kind] != _exact_int(
+                        pat.get("direction"), -1, 1) \
+                    or status not in ("active", "broken"):
+                sound = False
+                break
+            if (kind, status) in seen:
                 continue
             seen.add((kind, status))
             kinds.append(f"{kind} ({status})")
-        out["chart_patterns"] = (
-            "recorded — classical chart patterns on this "
-            f"record: {', '.join(kinds) or 'none active'}; "
-            "recorded only, no decision weight (active "
-            "patterns do not move expectancy)")
+        if not sound:
+            out["chart_patterns"] = (
+                "recorded as unavailable — chart-pattern rows "
+                "are not a recorded read")
+        else:
+            out["chart_patterns"] = (
+                "recorded — classical chart patterns on this "
+                f"record: {', '.join(kinds) or 'none active'}; "
+                "recorded only, no decision weight (active "
+                "patterns do not move expectancy)")
     rs, rs_why = _census_section(census, "relative_strength")
     dollar = _snap(rs.get("dollar")) if rs else {}
+    silver = _snap(rs.get("silver")) if rs else {}
     trend = _exact_int(dollar.get("trend"), -1, 1)
     pct = _num(dollar.get("percentile"))
+    ratio = dollar.get("ratio")
+    score = rs.get("score") if rs else None
     if rs is not None and dollar.get("available") is True \
             and trend is not None and pct is not None \
-            and 0.0 <= pct <= 100.0:
+            and 0.0 <= pct <= 100.0 \
+            and (ratio is None or (_num(ratio) is not None
+                                   and _num(ratio) > 0)) \
+            and silver.get("available") is False \
+            and all(silver.get(k) is None for k in
+                    ("trend", "percentile", "ratio")) \
+            and (score is None or _num(score) == float(trend)):
         out["relative_strength"] = (
             "recorded — relative strength vs DXY (H1) on this "
             f"record: trend {trend}, percentile {pct}; "
@@ -883,12 +1061,25 @@ def assessment_block(*, outcome: str,
         # A real timestamp object (datetime / pandas Timestamp):
         # read its stored calendar fields, never a claimed str.
         from datetime import datetime as _dt
+        from datetime import timezone as _tz
         if isinstance(v, _dt):
+            tz = _dt.tzinfo.__get__(v)
+            if tz is not None and type(tz) is not _tz:
+                try:
+                    from zoneinfo import ZoneInfo
+                    if type(tz) is not ZoneInfo:
+                        return None
+                except Exception:  # noqa: BLE001
+                    return None
+            # The offset is part of the stamp's identity
+            # (census7b): 15:00+05:00 is not a bare 15:00.
             return _dt(
                 _dt.year.__get__(v), _dt.month.__get__(v),
                 _dt.day.__get__(v), _dt.hour.__get__(v),
                 _dt.minute.__get__(v),
-                _dt.second.__get__(v)).isoformat()
+                _dt.second.__get__(v),
+                _dt.microsecond.__get__(v),
+                tzinfo=tz).isoformat()
         return None
 
     src_ts = _ts_text(prov.get("evaluated_bar_ts")) \
@@ -1257,9 +1448,12 @@ def funnel_fold_record(by_playbook: dict, state: dict,
         dict.get(state, "trigger_events"),
         key_ok=lambda k: k == "?" or k in TRIGGER_STAGES)
     dict.__setitem__(state, "trigger_events", events or {})
-    # Drop respelled/junk playbook keys already in the fold.
+    # Drop respelled/junk/duplicate-stored playbook keys
+    # already in the fold: only the exact-string slot counts,
+    # an evil twin slot's forged counts never total.
     for key in list(dict.keys(by_playbook)):
-        if _plain(key) != "?" and _token(key) is None:
+        if type(key) is not str or (
+                _plain(key) != "?" and _token(key) is None):
             dict.__delitem__(by_playbook, key)
     rec = _snap(rec)
     if _plain(rec.get("type")) != "evaluation":
@@ -1271,7 +1465,8 @@ def funnel_fold_record(by_playbook: dict, state: dict,
         events = dict.get(state, "trigger_events")
         events[stage] = events.get(stage, 0) + 1
         return
-    if kind is not None and _token(kind) is None:
+    if rec.get("kind") is _AMBIGUOUS or (
+            kind is not None and _token(kind) is None):
         return  # respelled kind: neither trigger nor presence
     name = _token(rec.get("playbook"), "?")
     slot = _repair_slot(dict.get(by_playbook, name))
@@ -1279,7 +1474,13 @@ def funnel_fold_record(by_playbook: dict, state: dict,
     slot["evaluations"] += 1
     clock = _token(rec.get("evaluation_clock"), "?")
     slot["by_clock"][clock] = slot["by_clock"].get(clock, 0) + 1
-    outcome = _token(rec.get("outcome"), "?")
+    # An ambiguous outcome (stored twice, candidate vs not)
+    # counts as a candidate that resolves to nothing: the
+    # dissent survives as unresolved, never dropped, never
+    # ordered (census7b).
+    outcome_ambiguous = rec.get("outcome") is _AMBIGUOUS
+    outcome = "candidate_emitted" if outcome_ambiguous \
+        else _token(rec.get("outcome"), "?")
     slot["outcomes"][outcome] = \
         slot["outcomes"].get(outcome, 0) + 1
     intended = _plain(rec.get("intended_tf"))
@@ -1291,7 +1492,8 @@ def funnel_fold_record(by_playbook: dict, state: dict,
     if outcome == "candidate_emitted":
         slot["candidates"] += 1
         dec = terminal_decision(rec.get("decision")) or {}
-        bucket = decision_bucket(dec)
+        bucket = "unresolved" if outcome_ambiguous \
+            else decision_bucket(dec)
         slot["terminal"][bucket] += 1
         code = _code(dec.get("reason_code")) \
             or _code(rec.get("reason_code")) \

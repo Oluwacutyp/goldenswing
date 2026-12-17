@@ -66,31 +66,79 @@ def _json_safe(obj, _seen=None, _depth=0):
     return None
 
 
+def _safe_label(value, fallback="row"):
+    """One-line label (census7c): a row name carrying newline/
+    bidi/secret text cannot fake a result row or echo a
+    secret into the report."""
+    if type(value) is not str:
+        return fallback
+    clean = " ".join(
+        "".join(c if c.isprintable() else " "
+                for c in value if c not in "=#").split())
+    if not clean or re.search(
+            r"(?i)(pass\s*word|passwd|api[ _-]?key|secret|"
+            r"token|bearer|credential|cookie|authorization)",
+            clean):
+        return fallback
+    return clean[:64]
+
+
+def _row_sound(s):
+    """A measured row must agree with itself (census7c):
+    pf/h1/h2 finite and bounded, total == exp*n and the
+    halves recompose exp within rounding — a forged or
+    NaN row is n/a, never a top earner."""
+    if type(s) is not dict:
+        return False
+    n, n1, n2 = s.get("n"), s.get("n1"), s.get("n2")
+    exp, total = s.get("exp"), s.get("total")
+    if not (type(n) is int and type(n1) is int
+            and type(n2) is int and 0 <= n1 and 0 <= n2
+            and n1 + n2 == n and n <= 10 ** 7):
+        return False
+    if n == 0:
+        return True
+    def fin(v, cap):
+        return type(v) in (int, float) and math.isfinite(v) \
+            and abs(v) <= cap
+    if not (fin(exp, 1e6) and fin(total, 1e9)):
+        return False
+    if abs(total - exp * n) > 0.01 * n + 0.05:
+        return False
+    for key, half_n in (("h1", n1), ("h2", n2)):
+        v = s.get(key)
+        if half_n and not fin(v, 1e6):
+            return False
+    pf = s.get("pf")
+    if pf is not None and not (fin(pf, 1e6) and pf >= 0):
+        return False
+    if n1 and n2:
+        recomposed = (s["h1"] * n1 + s["h2"] * n2) / n
+        if abs(recomposed - exp) > 0.01:
+            return False
+    return True
+
+
 def show(title, rows):
-    print(f"\n== {title}")
+    print(f"\n== {_safe_label(title, 'results')}")
+    seen = set()
     for name, s in rows:
-        if type(s) is not dict:
-            print(f"{name:28s} n/a")
+        label = _safe_label(name)
+        if label in seen:
+            # A duplicate row is not an independent earner.
+            print(f"{label:28s} duplicate — counted once")
             continue
-        n, n1, n2 = s.get("n"), s.get("n1"), s.get("n2")
-        exp, total = s.get("exp"), s.get("total")
-        ok = (type(n) is int and type(n1) is int
-              and type(n2) is int and 0 <= n1 and 0 <= n2
-              and n1 + n2 == n
-              and type(exp) in (int, float)
-              and math.isfinite(exp) and abs(exp) <= 1e6
-              and type(total) in (int, float)
-              and math.isfinite(total) and abs(total) <= 1e9)
-        if not ok:
-            # Impossible/lying row: never minted as measured.
-            print(f"{name:28s} n/a")
-        elif n:
-            print(f"{name:28s} n={n:4d} exp={exp:+.3f} "
-                  f"pf={s.get('pf')} total={total:+.1f} "
-                  f"h1={s.get('h1')} (n{n1}) "
-                  f"h2={s.get('h2')} (n{n2})")
+        seen.add(label)
+        if not _row_sound(s):
+            print(f"{label:28s} n/a")
+        elif s["n"]:
+            print(f"{label:28s} n={s['n']:4d} "
+                  f"exp={s['exp']:+.3f} pf={s.get('pf')} "
+                  f"total={s['total']:+.1f} "
+                  f"h1={s.get('h1')} (n{s['n1']}) "
+                  f"h2={s.get('h2')} (n{s['n2']})")
         else:
-            print(f"{name:28s} n=0")
+            print(f"{label:28s} n=0")
 
 
 class _OnceAction(argparse.Action):
@@ -161,9 +209,16 @@ def main(argv: list[str] | None = None) -> int:
                     default=Path("/tmp/breadth_results.json"),
                     help="JSON results path")
     args = ap.parse_args(argv)
-    if args.out.is_symlink() or (args.out.exists() and not args.out.is_file()):
-        print(f"--out {args.out} is a symlink/directory — refusing",
-              file=sys.stderr)
+    absolute = args.out if args.out.is_absolute() \
+        else Path.cwd() / args.out
+    if args.out.is_symlink() or any(
+            a.is_symlink() for a in absolute.parents) or (
+            args.out.exists() and not args.out.is_file()):
+        # Before any compute or mkdir (census7c): mkdir through
+        # a symlinked ancestor creates dirs in the victim tree
+        # even when the final write is refused.
+        print(f"--out {_safe_label(str(args.out), 'path')} is "
+              "a symlink/directory — refusing", file=sys.stderr)
         return 2
     m15, m5, h1, h4 = load("M15"), load("M5"), load("H1"), load("H4")
     if len(m15) < 500:
@@ -232,13 +287,25 @@ def main(argv: list[str] | None = None) -> int:
          [(k, results["structure"][k]) for k in
           ("GATE_none_all", "GATE_aligned_only")])
 
+    measured = sum(
+        row.get("n", 0) for section in results.values()
+        if type(section) is dict
+        for row in section.values()
+        if type(row) is dict and type(row.get("n")) is int)
+    if not measured:
+        # An all-zero census is inconclusive, not a PASS
+        # report (census7c): rc0 + JSON would be cited as a
+        # measurement that never happened.
+        print("INCONCLUSIVE: zero measured trades in every "
+              "section — report not written")
+        return 3
     args.out.parent.mkdir(parents=True, exist_ok=True)
     if not _write_report(args.out, json.dumps(
             _json_safe(results), indent=1, allow_nan=False)):
-        print(f"--out {args.out} aliased — refusing",
-              file=sys.stderr)
+        print(f"--out {_safe_label(str(args.out), 'path')} "
+              "aliased — refusing", file=sys.stderr)
         return 2
-    print(f"\nJSON {args.out}")
+    print(f"\nJSON {_safe_label(str(args.out), 'path')}")
     return 0
 
 

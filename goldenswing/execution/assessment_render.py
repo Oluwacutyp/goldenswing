@@ -33,6 +33,8 @@ Honesty contract (test-pinned):
 """
 from __future__ import annotations
 
+import re as _re
+
 #: Verdict words the renderer will ever print (the owner's
 #: vocabulary, funnel.ASSESSMENT_VERDICTS).  An unknown verdict
 #: on a record renders verbatim but is never upgraded.
@@ -222,31 +224,53 @@ def latest_evaluations(records) -> dict:
 
 
 def _fmt_num(v) -> str:
-    if isinstance(v, bool):
+    if type(v) is bool:
         return str(v)
-    if isinstance(v, (int, float)):
-        f = float(v)
-        if f == int(f) and abs(f) < 1e15:
-            return f"{f:,.2f}" if abs(f) >= 100 else f"{f:g}"
-        return f"{f:,.4f}".rstrip("0").rstrip(".")
-    return str(v)
+    if type(v) is str:
+        return _clean_label(v)
+    f = _strict_num(v)
+    if f is None:
+        return "not recorded"
+    if f == int(f) and abs(f) < 1e15:
+        return f"{f:,.2f}" if abs(f) >= 100 else f"{f:g}"
+    return f"{f:,.4f}".rstrip("0").rstrip(".")
 
 
 def _fmt_price(v) -> str:
-    try:
-        return f"{float(v):,.2f}"
-    except (TypeError, ValueError):
-        return str(v)
+    f = _strict_price(v)
+    return f"{f:,.2f}" if f is not None else "not recorded"
+
+
+_SECRET_LABEL = _re.compile(
+    r"(?i)(pass\s*word|passwd|api[ _-]?key|secret|token|bearer|"
+    r"credential|cookie|authorization|private[ _-]?key)")
+
+
+def _clean_label(value, fallback="not recorded") -> str:
+    """One-line plain label from stored text only (census7c):
+    newline/bidi/zero-width cannot fake a row, a secret-shaped
+    value never renders, non-text is absent data."""
+    if type(value) is not str:
+        return fallback
+    clean = " ".join(
+        "".join(c if c.isprintable() else " "
+                for c in value).split())
+    clean = _re.sub(r"(?i)\bverdict\s*:", "verdict", clean)
+    if not clean or _SECRET_LABEL.search(clean):
+        return fallback
+    return clean[:80]
 
 
 def _strict_num(v):
     """Finite float; bool/string/NaN/inf are not numbers here —
     a corrupt geometry field renders absent, never as a price."""
     import math
-    if isinstance(v, (bool, str, bytes)) \
-            or not isinstance(v, (int, float)):
+    if type(v) not in (int, float):
         return None
-    f = float(v)
+    try:
+        f = float(v)
+    except OverflowError:
+        return None
     return f if math.isfinite(f) else None
 
 
@@ -353,45 +377,76 @@ def _census_table(record: dict) -> list[str]:
     judgment read (premium/discount + named candles demoted
     2026-12-12 — execution/census_reads.py); every row is
     recorded evidence only, and says so.  A family with no read
-    gets one explicit unavailable row, never a silent gap."""
+    gets one explicit unavailable row, never a silent gap.
+
+    Census7c: all eight census families are accounted for
+    (internal/external structure rides candidate context, not
+    the snapshot — its row says so instead of vanishing);
+    junk sections render unavailable instead of crashing the
+    card; claimed counts/directions/prices are validated
+    against stored rows, never rendered as claimed."""
     from .clarity import mono_table
     ev = record.get("evidence") or {}
     census = ev.get("census") if isinstance(ev, dict) else None
     if not isinstance(census, dict):
-        return ["Wired census evidence: not recorded on this "
-                "record"]
+        return [("Wired census evidence: not recorded on "
+                 "this record")]
     if census.get("status") != "recorded":
-        reason = census.get("reason") or "unavailable"
+        reason = _clean_label(census.get("reason"),
+                              "unavailable")
         return [f"Wired census evidence: not recorded — {reason}"]
+
+    def section(key):
+        value = census.get(key)
+        return value if type(value) is dict else None
+
+    def direction(value):
+        return value if type(value) is int \
+            and value in (1, -1, 0) else None
+
     rows: list[list[str]] = []
-    cp = census.get("chart_patterns") or {}
-    active = cp.get("active") or []
-    if active:
-        bits = []
-        for p in active:
-            side = ("long" if (p.get("direction") or 0) > 0
-                    else "short")
-            bits.append(
-                f"{p.get('kind')} ({side}, {p.get('status') or 'active'}), "
-                f"neckline {_fmt_price(p.get('neckline'))}, "
-                f"target {_fmt_price(p.get('target'))}")
+    cp = section("chart_patterns")
+    active = cp.get("active") if cp else None
+    if cp is None or not isinstance(active, (list, tuple)):
         rows.append(["chart patterns",
-                     "; ".join(bits) + " · recorded only"])
+                     ("unavailable — no sound read · "
+                      "recorded only")])
+    elif active:
+        bits = []
+        for pat in active[:20]:
+            if type(pat) is not dict \
+                    or direction(pat.get("direction")) \
+                    not in (1, -1):
+                continue
+            side = "long" if pat["direction"] > 0 else "short"
+            bits.append(
+                f"{_clean_label(pat.get('kind'), 'pattern')} "
+                f"({side}, "
+                f"{_clean_label(pat.get('status'), 'active')}), "
+                f"neckline {_fmt_price(pat.get('neckline'))}, "
+                f"target {_fmt_price(pat.get('target'))}")
+        rows.append(["chart patterns",
+                     ("; ".join(bits) + " · recorded only")
+                     if bits else
+                     "unavailable — no sound pattern row · "
+                     "recorded only"])
     else:
-        rows.append(["chart patterns", "none active · recorded only"])
-    if cp.get("event"):
+        rows.append(["chart patterns",
+                     "none active · recorded only"])
+    if cp and isinstance(cp.get("event"), dict):
         ev_p = cp["event"]
         rows.append(["chart pattern event",
-                     (f"{ev_p.get('kind')} ({ev_p.get('status')}) "
+                     (f"{_clean_label(ev_p.get('kind'), 'event')} "
+                      f"({_clean_label(ev_p.get('status'))}) "
                       "this bar")])
-    pd_read = census.get("premium_discount") or {}
-    if pd_read.get("status") == "recorded":
-        allowed = pd_read.get("allowed_direction")
-        detail = pd_read.get("detail") or (
-            "shorts only" if (allowed or 0) < 0 else
-            "longs only" if (allowed or 0) > 0 else "either side")
+    pd_read = section("premium_discount")
+    if pd_read and pd_read.get("status") == "recorded":
+        allowed = direction(pd_read.get("allowed_direction"))
+        detail = _clean_label(pd_read.get("detail"), "") or (
+            "shorts only" if allowed == -1 else
+            "longs only" if allowed == 1 else "either side")
         rows.append(["premium/discount",
-                     (f"{pd_read.get('zone')} — "
+                     (f"{_clean_label(pd_read.get('zone'))} — "
                       f"{detail} · OTE "
                       f"{_fmt_price(pd_read.get('ote_low'))}–"
                       f"{_fmt_price(pd_read.get('ote_high'))} "
@@ -399,53 +454,100 @@ def _census_table(record: dict) -> list[str]:
     else:
         rows.append(["premium/discount",
                      ("unavailable — "
-                      f"{pd_read.get('reason') or 'no read'}")])
+                      f"{_clean_label((pd_read or {}).get('reason'), 'no read')}")])
     for key, label in (("breaker_blocks", "breaker blocks"),
-                       ("mitigation_blocks", "mitigation blocks")):
-        blk = census.get(key) or {}
-        freshest = blk.get("freshest") or []
-        bit = f"{blk.get('count', 0)}"
-        if freshest:
-            f0 = freshest[0]
-            bit += (f" (freshest: {f0.get('kind')} "
+                       ("mitigation_blocks",
+                        "mitigation blocks")):
+        blk = section(key)
+        freshest = blk.get("freshest") if blk else None
+        count = blk.get("count") if blk else None
+        # A claimed count is evidence only when it is an exact
+        # bounded int consistent with the stored rows.
+        if blk is None or not isinstance(freshest,
+                                         (list, tuple)) \
+                or type(count) is not int \
+                or not len(freshest) <= count <= 100000:
+            rows.append([label, ("count not recorded · "
+                                 "recorded only")])
+            continue
+        bit = f"{count}"
+        sound = [f for f in freshest if type(f) is dict]
+        if sound:
+            f0 = sound[0]
+            bit += (f" (freshest: "
+                    f"{_clean_label(f0.get('kind'), 'block')} "
                     f"{_fmt_price(f0.get('bottom'))}–"
                     f"{_fmt_price(f0.get('top'))}, bar "
-                    f"{f0.get('bar_ts')})")
+                    f"{_clean_label(f0.get('bar_ts'))})")
         rows.append([label, bit + " · recorded only"])
-    rs = census.get("relative_strength") or {}
-    if rs.get("status") == "recorded":
-        dol = rs.get("dollar") or {}
+    rs = section("relative_strength")
+    if rs and rs.get("status") == "recorded":
+        dol = rs.get("dollar")
+        dol = dol if type(dol) is dict else {}
         rows.append(["relative strength",
                      ("H1 vs DXY: trend "
-                      f"{dol.get('trend')}, percentile "
+                      f"{_clean_label(dol.get('trend'))}, "
+                      f"percentile "
                       f"{_fmt_num(dol.get('percentile'))}, ratio "
                       f"{_fmt_num(dol.get('ratio'))} · silver: no "
                       "live feed (unavailable)")])
     else:
         rows.append(["relative strength",
                      ("unavailable — "
-                      f"{rs.get('reason') or 'no peer read'}")])
-    candles = census.get("candles") or {}
-    eng = candles.get("engulfing") or {}
-    rows.append(["engulfing",
-                 (f"direction {eng.get('direction')} "
-                  "(last two bars)")])
-    tax = candles.get("taxonomy") or []
-    if tax:
-        bits = ", ".join(
-            f"{p.get('name')} ({p.get('direction'):+d}, "
-            f"{p.get('bars_ago')} bar(s) ago)"
-            if isinstance(p.get("direction"), int) else
-            f"{p.get('name')} ({p.get('bars_ago')} bar(s) ago)"
-            for p in tax)
-        rows.append(["named candles",
-                     f"{bits} · recorded only"])
+                      f"{_clean_label((rs or {}).get('reason'), 'no peer read')}")])
+    candles = section("candles")
+    eng = candles.get("engulfing") if candles else None
+    eng_dir = direction(eng.get("direction")) \
+        if type(eng) is dict else None
+    if eng_dir is None:
+        rows.append(["engulfing",
+                     ("unavailable — no sound read · "
+                      "recorded only")])
     else:
-        rows.append(["named candles", "none in the last 10 bars"])
+        rows.append(["engulfing",
+                     f"direction {eng_dir} (last two bars)"])
+    tax = candles.get("taxonomy") if candles else None
+    if not isinstance(tax, (list, tuple)):
+        rows.append(["named candles",
+                     ("unavailable — no sound read · "
+                      "recorded only")])
+    elif tax:
+        bits = []
+        for pat in tax[:20]:
+            if type(pat) is not dict:
+                continue
+            name = _clean_label(pat.get("name"), "")
+            age = pat.get("bars_ago")
+            if not name or type(age) is not int \
+                    or not 0 <= age <= 10000:
+                continue
+            d = direction(pat.get("direction"))
+            bits.append(
+                f"{name} ({d:+d}, {age} bar(s) ago)"
+                if d is not None
+                else f"{name} ({age} bar(s) ago)")
+        rows.append(["named candles",
+                     ("; ".join(bits) + " · recorded only")
+                     if bits else
+                     "unavailable — no sound candle row · "
+                     "recorded only"])
+    else:
+        rows.append(["named candles",
+                     "none in the last 10 bars"])
+    ies = section("internal_external_structure")
+    if ies and ies.get("status") == "recorded":
+        rows.append(["internal/external structure",
+                     (_clean_label(ies.get("detail"),
+                                   "recorded")
+                      + " · recorded only")])
+    else:
+        rows.append(["internal/external structure",
+                     ("not in census snapshot — rides "
+                      "candidate context · recorded only")])
     head = [("Wired census evidence (recorded only — no census "
              "family carries decision weight; "
-             f"frame {census.get('frame')}, bar "
-             f"{census.get('bar_ts')}):")]
+             f"frame {_clean_label(census.get('frame'))}, bar "
+             f"{_clean_label(census.get('bar_ts'))}):")]
     return head + mono_table(["family", "reading"], rows)
 
 
@@ -464,20 +566,52 @@ _MARKER_LABELS = {
 def _coverage_line(markers: dict) -> str:
     """One compact coverage line for the capability markers.
 
-    The markers restate the census facts above (one sentence
-    each); the line keeps every fact — yes / partial / no per
-    capability — without the second wall of text."""
-    bits = []
+    Census7c: status is read from the marker's declared
+    prefix, fail-closed — "no data" / "absent" / "failed" /
+    unknown text is never "yes" (the old substring scan
+    defaulted everything unrecognized to yes, and "not
+    partial — unavailable" read partial).  Respelled
+    duplicate markers that disagree read unknown; an unknown
+    marker name is one sanitized line, never a faked row."""
+    if type(markers) is not dict:
+        return ""
+    by_label: dict[str, set] = {}
+    order: list[str] = []
     for name, text in markers.items():
-        label = _MARKER_LABELS.get(name, str(name))
-        low = str(text or "").lower()
-        if "partial" in low:
+        if type(name) is not str:
+            continue
+        canon = "_".join(
+            _re.sub(r"[^a-z0-9]+", " ", name.lower()).split())
+        label = _MARKER_LABELS.get(canon) or _clean_label(
+            name, "unknown marker")
+        head = ""
+        if type(text) is str:
+            head = _re.split(r"[—:\-]", text.strip().lower(),
+                             maxsplit=1)[0].strip()
+            head = "_".join(head.split())
+        if head in ("integrated", "recorded", "available",
+                    "yes", "ok"):
+            status = "yes"
+        elif head in ("partially_integrated", "partial"):
             status = "partial"
-        elif ("unavailable" in low or "not_recorded" in low
-                or "not recorded" in low):
+        elif head in ("not_recorded", "unavailable", "absent",
+                      "missing", "failed", "error", "invalid",
+                      "stale", "no", "none",
+                      "recorded_as_unavailable") or (
+                isinstance(text, str) and text.strip().lower(
+                ).startswith("recorded as unavailable")):
             status = "no"
         else:
-            status = "yes"
+            status = "unknown"
+        if label not in by_label:
+            by_label[label] = set()
+            order.append(label)
+        by_label[label].add(status)
+    bits = []
+    for label in order:
+        statuses = by_label[label]
+        status = statuses.pop() if len(statuses) == 1 \
+            else "unknown"
         bits.append(f"{label} {status}")
     return " · ".join(bits)
 

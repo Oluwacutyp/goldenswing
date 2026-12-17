@@ -19,7 +19,6 @@ fail honest ("nothing read"), never invented.
 from __future__ import annotations
 
 import math
-import operator
 import re
 import threading
 from types import MappingProxyType
@@ -140,14 +139,28 @@ def _tail(frames: dict, tf: str):
     return out
 
 
+def _exact_np_int(v):
+    """Stored value of an exact plain/numpy integer, or None.
+    Bool dress (True / np.bool_) and evil __index__ callbacks
+    are junk (census7b: np.bool_(True) read as index 1 and a
+    long direction; a forged __index__ could mutate the
+    frame mid-count)."""
+    if type(v) is int:
+        return v
+    if type(v).__module__ == "numpy":
+        try:
+            import numpy as _np
+            if type(v) in {_np.dtype(t).type
+                           for t in "bBhHiIlLqQ"}:
+                return int(v)
+        except Exception:  # noqa: BLE001
+            return None
+    return None
+
+
 def _exact_index(v, hi=None):
-    if isinstance(v, bool):
-        return None
-    try:
-        out = operator.index(v)
-    except Exception:  # noqa: BLE001 — junk index, absent
-        return None
-    if out < 0 or (hi is not None and out >= hi):
+    out = _exact_np_int(v)
+    if out is None or out < 0 or (hi is not None and out >= hi):
         return None
     return out
 
@@ -155,12 +168,9 @@ def _exact_index(v, hi=None):
 def _dir_word(d: int) -> str:
     """Exact direction word: True/1.9/"1" are corrupt, never
     coerced into a long read."""
-    if isinstance(d, bool):
-        raise TypeError(f"junk direction {d!r}")
-    try:
-        exact = operator.index(d)
-    except Exception:  # noqa: BLE001 — junk direction
-        raise TypeError("junk direction") from None
+    exact = _exact_np_int(d)
+    if exact not in (1, -1, 0):
+        raise TypeError("junk direction")
     return {1: "long", -1: "short", 0: "flat"}[exact]
 
 
@@ -305,7 +315,11 @@ def _unregistered_lines(frames: dict) -> list[str]:
             # Kind/index snapshot once per trigger; counts read
             # the snapshot, never a flipping property twice.
             trig = []
+            seen_trig = set()
             for t in _bounded_rows(gen_triggers(m15)):
+                if id(t) in seen_trig:
+                    continue  # one object xN is one trigger
+                seen_trig.add(id(t))
                 index = _exact_index(
                     getattr(t, "index", None), len(m15))
                 kind = getattr(t, "kind", None)
@@ -315,7 +329,11 @@ def _unregistered_lines(frames: dict) -> list[str]:
 
             def _recent_count(rows) -> int:
                 count = 0
+                seen = set()
                 for t in _bounded_rows(rows):
+                    if id(t) in seen:
+                        continue  # aliased row, one vote
+                    seen.add(id(t))
                     index = _exact_index(
                         getattr(t, "index", None), len(m15))
                     if index is not None and index >= recent:

@@ -47,6 +47,7 @@ state the open question instead of resolving it by guess.
 from __future__ import annotations
 
 import re as _re
+import unicodedata as _unicodedata
 
 #: Census families that carry a judgment read by measurement
 #: (execution/census_reads.py).  Empty since the 2026-12-12
@@ -1581,16 +1582,34 @@ def _clean_line(v, cap=4000):
     p = _plain(v)
     if p is None or not p.strip() or len(p) > cap:
         return None
-    if any(not ch.isprintable() for ch in p):
+    # Format chars (Cf) are invisible render dress (census7b).
+    if any(not ch.isprintable()
+           or _unicodedata.category(ch) == "Cf"
+           or ch in "\u034f\u115f\u1160\uffa0" for ch in p):
         return None
     return p.strip()
 
 
+def _materialize(values):
+    if type(values) in (list, tuple):
+        return list(values)
+    if hasattr(values, "__next__") \
+            and hasattr(values, "__iter__"):
+        out = []
+        try:
+            for v in values:
+                out.append(v)
+                if len(out) > 10000:
+                    break
+        except Exception:  # noqa: BLE001, S110 — keep yielded
+            pass
+        return out
+    return []
+
+
 def _token_list(values):
-    if type(values) not in (list, tuple):
-        return []
     out, seen = [], set()
-    for v in values:
+    for v in _materialize(values):
         p = _plain(v)
         if p is None or not _TOKEN_RE.match(p) or p in seen:
             continue
@@ -1600,10 +1619,8 @@ def _token_list(values):
 
 
 def _text_list(values):
-    if type(values) not in (list, tuple):
-        return []
     out, seen = [], set()
-    for v in values:
+    for v in _materialize(values):
         p = _clean_line(v, 500)
         if p is None or p in seen:
             continue
@@ -1628,15 +1645,29 @@ def evidence_map() -> dict:
                 if f not in evidence_only]
     playbooks = {}
     if isinstance(PLAYBOOK_EVIDENCE, dict):
+        seen_names = set()
         for name, row in dict.items(PLAYBOOK_EVIDENCE):
             name = _plain(name)
             if name is None or not _TOKEN_RE.match(name) \
                     or not isinstance(row, dict):
                 continue
-            stored = {_plain(k): v
-                      for k, v in dict.items(row)
-                      if isinstance(k, str)}
-            if set(stored) != set(_ROW_KEYS):
+            # Duplicate stored name/key (evil str twin,
+            # census7b): ambiguous identity — the row is
+            # dropped, never last-wins forged evidence.
+            if name in seen_names:
+                playbooks.pop(name, None)
+                continue
+            seen_names.add(name)
+            stored = {}
+            duplicate = False
+            for k, v in dict.items(row):
+                if not isinstance(k, str):
+                    continue
+                key = _plain(k)
+                if key in stored:
+                    duplicate = True
+                stored[key] = v
+            if duplicate or set(stored) != set(_ROW_KEYS):
                 continue
             clean = {k: _clean_line(stored[k])
                      for k in _ROW_KEYS}

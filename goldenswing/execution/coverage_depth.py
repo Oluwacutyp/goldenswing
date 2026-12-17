@@ -73,7 +73,11 @@ import math
 import re
 from datetime import datetime, timedelta, timezone
 
-from .funnel import decision_bucket, terminal_decision
+from .funnel import (
+    _AMBIGUOUS,
+    decision_bucket,
+    terminal_decision,
+)
 
 #: The canonical sessions (reader/session_timeframes.SESSIONS —
 #: the DST-aware authority that stamps every evaluation record).
@@ -177,19 +181,50 @@ def _plain(v):
 
 
 def _snap(v) -> dict:
+    """Stored items, plain keys; a duplicate stored key with
+    a different value is _AMBIGUOUS, never last-wins
+    (census7b — a twin "result" erased a refusal)."""
     if not isinstance(v, dict):
         return {}
-    return {_plain(k): val for k, val in dict.items(v)
-            if isinstance(k, str)}
+    out = {}
+    for k, val in dict.items(v):
+        if not isinstance(k, str):
+            continue
+        key = _plain(k)
+        if key in out:
+            prev = out[key]
+            if prev is _AMBIGUOUS or not (
+                    type(prev) in (str, int, float, bool,
+                                   type(None))
+                    and type(val) is type(prev)
+                    and prev == val):
+                out[key] = _AMBIGUOUS
+        else:
+            out[key] = val
+    return out
 
 
 def _rows(v) -> list:
+    """Stored list/tuple items, or a bounded iterator
+    materialized once (generator records read empty was
+    dissent dropped, census7b; a raising iterator keeps
+    what it yielded).  Junk containers are empty."""
     if isinstance(v, list):
         return [list.__getitem__(v, i)
                 for i in range(list.__len__(v))]
     if isinstance(v, tuple):
         return [tuple.__getitem__(v, i)
                 for i in range(tuple.__len__(v))]
+    if hasattr(v, "__next__") and hasattr(v, "__iter__"):
+        out = []
+        try:
+            for item in v:
+                out.append(item)
+                if len(out) > 2_000_000:
+                    break
+        except Exception:  # noqa: BLE001, S110 — keep yielded
+            pass
+        return out
     return []
 
 
@@ -201,6 +236,9 @@ def _token(v, fallback, *, dots=False):
     p = _plain(v)
     return p if p is not None and len(p) <= 80 \
         and pat.match(p) else fallback
+
+
+_NP_EXACT = None
 
 
 def _stored_number(v):
@@ -215,10 +253,21 @@ def _stored_number(v):
         out = int.__int__(v)
         return float(out) if abs(out) <= 10 ** 15 else None
     if type(v).__module__ == "numpy":
-        try:
-            return float(v)
-        except (TypeError, ValueError, OverflowError):
+        # Exact numpy scalar types only (census7b): np.bool_
+        # counted as a +1R win / a count of 1, and a forged
+        # class merely claiming __module__="numpy" ran its
+        # __float__ callback to mint a count.
+        global _NP_EXACT
+        if _NP_EXACT is None:
+            try:
+                import numpy as _np
+                _NP_EXACT = frozenset(
+                    _np.dtype(t).type for t in "bBhHiIlLqQefd")
+            except Exception:  # noqa: BLE001
+                return None
+        if type(v) not in _NP_EXACT:
             return None
+        return float(v)
     return None
 
 
@@ -299,6 +348,16 @@ def _parse_ts(ts):
         datetime.microsecond.__get__(ts),
         tzinfo=datetime.tzinfo.__get__(ts))
     if plain.tzinfo is not None:
+        # Only real fixed-offset / ZoneInfo zones (census7b):
+        # an evil tzinfo's utcoffset callback could shift
+        # the session or mutate state mid-fold.
+        if type(plain.tzinfo) is not timezone:
+            try:
+                from zoneinfo import ZoneInfo
+                if type(plain.tzinfo) is not ZoneInfo:
+                    return None
+            except Exception:  # noqa: BLE001
+                return None
         try:
             plain = plain.astimezone(timezone.utc) \
                 .replace(tzinfo=None)
@@ -514,11 +573,16 @@ def fold_record(state: dict, rec: dict) -> None:
     kind = _plain(rec.get("kind"))
     if kind == "trigger_event":
         return
-    if kind is not None and _token(kind, None) is None:
+    if rec.get("kind") is _AMBIGUOUS or (
+            kind is not None and _token(kind, None) is None):
         return
     session = _session_of_record(rec)
     name = _token(rec.get("playbook"), "?")
-    outcome = _token(rec.get("outcome"), "?")
+    # Ambiguous outcome: candidate that resolves to nothing
+    # (census7b, mirroring the funnel fold).
+    outcome_ambiguous = rec.get("outcome") is _AMBIGUOUS
+    outcome = "candidate_emitted" if outcome_ambiguous \
+        else _token(rec.get("outcome"), "?")
     # Repair only the slots this record touches (measure()
     # fully sanitizes); a full-state sanitize per record made
     # the live fold quadratic in roster size.
@@ -534,6 +598,12 @@ def fold_record(state: dict, rec: dict) -> None:
     if not isinstance(matrix, dict):
         matrix = {}
         dict.__setitem__(state, "matrix", matrix)
+    # Duplicate-stored / evil keys in prefilled state never
+    # total (census7b): only exact-string slots survive.
+    for _map in (sessions, playbooks, matrix):
+        for _key in list(dict.keys(_map)):
+            if type(_key) is not str:
+                dict.__delitem__(_map, _key)
     dict.__setitem__(sessions, session,
                      _repair_slot(dict.get(sessions, session)))
     dict.__setitem__(playbooks, name,
@@ -574,7 +644,8 @@ def fold_record(state: dict, rec: dict) -> None:
     cell["evaluations"] += 1
     if outcome == "candidate_emitted":
         dec = terminal_decision(rec.get("decision")) or {}
-        bucket = decision_bucket(dec)
+        bucket = "unresolved" if outcome_ambiguous \
+            else decision_bucket(dec)
         code = _token(dec.get("reason_code"), None, dots=True) \
             or _token(rec.get("reason_code"), None, dots=True) \
             or "no_code_recorded"
@@ -974,20 +1045,34 @@ def _sanitize_report(report) -> dict:
     sessions.sort(key=lambda r: (SESSIONS + ("unknown",)).index(
         r["session"]))
     playbooks = []
+    seen_playbooks = set()
     for row in _rows(report.get("playbooks")):
         row = _snap(row)
+        name = _token(row.get("name"), "?")
+        if name in seen_playbooks:
+            continue  # duplicate row never double-renders
+        seen_playbooks.add(name)
         ev = _count(row.get("evaluations"))
         cand = min(_count(row.get("candidates")), ev)
-        cls = _plain(row.get("class"))
-        if cls not in ("never_called", "evaluated_never_fired",
-                       "fired_never_ordered", "ordered"):
-            cls = "never_called" if not ev else \
-                "evaluated_never_fired" if not cand else \
-                "fired_never_ordered"
+        # Class is DERIVED from the row's own counts
+        # (census7b): a never-called playbook claiming
+        # "ordered" hid its absence from the render.
+        terminal_raw = _snap(row.get("terminal"))
+        terminal = {b: _count(terminal_raw.get(b))
+                    for b in _TERMINAL}
+        if not ev:
+            cls = "never_called"
+        elif not cand:
+            cls = "evaluated_never_fired"
+        elif sum(terminal.values()) == cand \
+                and terminal["ordered"]:
+            cls = "ordered"
+        else:
+            cls = "fired_never_ordered"
         top_code = _token(row.get("top_refusal_code"), None,
                           dots=True)
         playbooks.append({
-            "name": _token(row.get("name"), "?"),
+            "name": name,
             "route": _token(row.get("route"), "unregistered"),
             "class": cls, "evaluations": ev,
             "candidates": cand,
@@ -999,6 +1084,7 @@ def _sanitize_report(report) -> dict:
     for row in playbooks:
         by_class.setdefault(row["class"], []).append(row["name"])
     blind = []
+    seen_blind = set()
     for row in _rows(report.get("blind_spots")):
         row = _snap(row)
         if _plain(row.get("kind")) != "fire_blind":
@@ -1006,8 +1092,12 @@ def _sanitize_report(report) -> dict:
         session = _plain(row.get("session"))
         if session not in SESSIONS:
             continue
+        blind_key = (_token(row.get("playbook"), "?"), session)
+        if blind_key in seen_blind:
+            continue
+        seen_blind.add(blind_key)
         blind.append({
-            "playbook": _token(row.get("playbook"), "?"),
+            "playbook": blind_key[0],
             "session": session, "kind": "fire_blind",
             "class": "structural"
             if _plain(row.get("class")) == "structural"
@@ -1019,10 +1109,18 @@ def _sanitize_report(report) -> dict:
         total = _count(d.get("total"))
         top_share = _stored_number(d.get("top_share"))
         effective = _stored_number(d.get("effective_n"))
+        # Shares must reconcile (census7b): top_share is at
+        # least one take, and effective_n = 1/HHI lies
+        # between 1/top_share and 1/top_share^2 — a 50% top
+        # cannot behave like 100 equal contributors.
         if not total or top_share is None \
-                or not 0.0 <= top_share <= 1.0 \
-                or effective is None or effective <= 0 \
-                or effective > total:
+                or not 0.0 < top_share <= 1.0 \
+                or top_share < 1.0 / total - 1e-4 \
+                or effective is None or effective < 1.0 - 1e-6 \
+                or effective > total \
+                or effective > 1.0 / (top_share * top_share) \
+                * 1.01 + 0.1 \
+                or effective < 1.0 / top_share * 0.99 - 0.1:
             diversity[axis] = None
         else:
             diversity[axis] = {
@@ -1032,11 +1130,14 @@ def _sanitize_report(report) -> dict:
                 "effective_n": effective}
     missed_raw = _snap(report.get("missed"))
     missed_rows = []
+    seen_missed = set()
     for row in _rows(missed_raw.get("by_session")):
         row = _snap(row)
         name = _plain(row.get("session"))
-        if name not in SESSIONS + ("unknown",):
+        if name not in SESSIONS + ("unknown",) \
+                or name in seen_missed:
             continue
+        seen_missed.add(name)
         total = _count(row.get("total"))
         cost = _sound_r(row.get("avoidable_cost_r"))
         missed_rows.append({
@@ -1048,9 +1149,13 @@ def _sanitize_report(report) -> dict:
             else 0.0})
     exp_raw = _snap(report.get("expectancy"))
     exp_rows = []
+    seen_exp = set()
     for row in _rows(exp_raw.get("by_risk_class")):
         row = _snap(row)
         name = _plain(row.get("name"))
+        if name in seen_exp:
+            continue
+        seen_exp.add(name)
         expectancy = _sound_r(row.get("expectancy"))
         if name not in _EXPECTANCY_VOCAB["risk_class"] \
                 and name != "unknown":

@@ -41,8 +41,12 @@ from __future__ import annotations
 
 import html
 import re
+import unicodedata
 
-from ..execution.census_reads import RECORDED_ONLY_REASONS
+from ..execution.census_reads import (
+    CENSUS_READ_NAMES,
+    RECORDED_ONLY_REASONS,
+)
 from ..execution.evidence_map import evidence_map
 
 #: Evidence state -> (badge words, plain-words meaning). A code
@@ -140,10 +144,10 @@ def evidence_surface_model() -> dict:
                        "count": len(members),
                        "playbooks": members})
     census = (
-        [{"family": f, "words": _FAMILY_WORDS.get(f, f),
+        [{"family": f, "words": _FAMILY_WORDS.get(f, "Unknown census family"),
           "state": "votes", "line": CENSUS_VOTE_LINES[f]}
          for f in m["census_decision"]]
-        + [{"family": f, "words": _FAMILY_WORDS.get(f, f),
+        + [{"family": f, "words": _FAMILY_WORDS.get(f, "Unknown census family"),
             "state": "recorded_only",
             "line": "recorded only, by measurement — "
                     + RECORDED_ONLY_REASONS.get(
@@ -152,14 +156,19 @@ def evidence_surface_model() -> dict:
            if f not in m["census_decision"]])
     total = sum(g["count"] for g in groups)
     counts = {g["code"]: g["count"] for g in groups}
+    # Census counts from the rows built, never the source
+    # lists (census7c): a family in both lists renders once,
+    # so the verdict must count it once.
+    vote_rows = sum(1 for c in census if c["state"] == "votes")
+    recorded_rows = len(census) - vote_rows
     verdict_line = (
         f"{total} playbooks on the roster. "
         f"{counts.get('measured', 0)} carry a measured number, "
         f"{counts.get('unvalidated', 0)} are unvalidated, "
         f"{counts.get('does_not_reproduce', 0)} does not "
         f"reproduce on this feed. Of the census families, "
-        f"{len(m['census_decision'])} vote in the judgment and "
-        f"{len(m['census_evidence_only'])} are recorded only — "
+        f"{vote_rows} vote in the judgment and "
+        f"{recorded_rows} are recorded only — "
         f"each by measurement, with the reason below.")
     return {
         "verdict_line": verdict_line,
@@ -219,42 +228,64 @@ def render_evidence_section(model) -> str:
             if isinstance(mapping, dict) else None
 
     def _canon(value):
-        return str.__str__(value).strip() \
-            if isinstance(value, str) else ""
+        if not isinstance(value, str):
+            return ""
+        return "".join(
+            c for c in str.__str__(value)
+            if c.isprintable() or c in " \t").strip()
 
-    # Census: one row per family; conflicting states for one
-    # family are corrupt and neither renders.
-    census_rows, census_states = [], {}
+    # Census: identity is the FAMILY, never claimed words
+    # (census7c).  Words, state and reason are derived from
+    # the measurement (census_reads / CENSUS_VOTE_LINES): a
+    # row claiming another family's words, a vote no family
+    # earned, or an invented family renders nothing, and the
+    # verdict counts only rows shown.
+    census, seen_families = [], set()
     for c in _rows(_get(model, "census")):
-        state = _canon(_get(c, "state"))
-        words = _canon(_get(c, "words"))
-        if state not in ("votes", "recorded_only") or not words:
+        family = _canon(_get(c, "family"))
+        if family in seen_families or family not in _FAMILY_WORDS:
             continue
-        census_states.setdefault(words, set()).add(state)
-        census_rows.append((words, state, c))
-    census_rows = [r for r in census_rows
-                   if len(census_states[r[0]]) == 1]
-    seen_families, census = set(), []
-    for words, state, c in census_rows:
-        if words in seen_families:
+        votes = family in CENSUS_READ_NAMES
+        recorded = family in RECORDED_ONLY_REASONS
+        if votes == recorded:
+            # Neither measured state, or corruptly both.
             continue
-        seen_families.add(words)
-        census.append((words, state, c))
-    # Playbooks: one row per name across all groups.
+        seen_families.add(family)
+        if votes:
+            census.append((_FAMILY_WORDS[family], "votes",
+                           CENSUS_VOTE_LINES.get(family, "")))
+        else:
+            census.append((
+                _FAMILY_WORDS[family], "recorded_only",
+                "recorded only, by measurement — "
+                + RECORDED_ONLY_REASONS[family]))
+    # Playbooks: one row per name across all groups.  The
+    # group code must be a real state and its title/meaning
+    # are derived from STATES (census7c) — a claimed
+    # "Measured" title on a bogus/plain group is forged.
+    # Identity is normalized (NFKC, invisible/bidi stripped)
+    # so a respelled duplicate is one playbook, counted once.
     groups, seen_names, counts = [], set(), {}
+    by_code = {}
     for g in _rows(_get(model, "groups")):
-        items = []
+        code = _canon(_get(g, "code"))
+        if code not in STATES:
+            continue
+        items = by_code.setdefault(code, [])
         for row in _rows(_get(g, "playbooks")):
             name = _canon(_get(row, "name"))
-            if not name or name in seen_names:
+            ident = unicodedata.normalize(
+                "NFKC", name).casefold()
+            if not name or ident in seen_names:
                 continue
-            seen_names.add(name)
+            seen_names.add(ident)
             items.append(row)
+    for code in STATES:
+        items = by_code.get(code) or []
         if not items:
             continue
-        code = _canon(_get(g, "code"))
-        counts[code] = counts.get(code, 0) + len(items)
-        groups.append((g, items))
+        counts[code] = len(items)
+        groups.append((code, items))
     total = sum(counts.values())
     votes = sum(1 for _w, st, _c in census if st == "votes")
     recorded = len(census) - votes
@@ -273,13 +304,13 @@ def render_evidence_section(model) -> str:
         verdict = "Evidence map: no measurement on this page."
     out = [(f'<p class="reader-verdict">{_text(verdict)}</p>')]
     rows = []
-    for _words, state, c in census:
+    for words, state, line in census:
         badge = "votes" if state == "votes" else "recorded only"
         cls = "agree" if state == "votes" else "missing"
         rows.append(
-            f"<tr><td>{_text(_get(c, 'words'))}</td>"
+            f"<tr><td>{_text(words)}</td>"
             f'<td><span class="pillstate {cls}">{badge}</span></td>'
-            f"<td>{_text(_get(c, 'line'))}</td></tr>")
+            f"<td>{_text(line)}</td></tr>")
     if rows:
         out.append(
             '<div class="mut" style="margin-top:12px">Census '
@@ -294,7 +325,7 @@ def render_evidence_section(model) -> str:
         out.append(
             '<div class="mut" style="margin-top:12px">'
             "No census families on this page.</div>")
-    for g, playbooks in groups:
+    for code, playbooks in groups:
         items = []
         for row in playbooks:
             note_text = _text(_get(row, "notes"))
@@ -313,8 +344,8 @@ def render_evidence_section(model) -> str:
                 f"</div></details>")
         out.append(
             f'<div class="mut" style="margin-top:14px">'
-            f"<b>{_text(_get(g, 'title'))}</b> · {len(items)} — "
-            f"{_text(_get(g, 'meaning'))}</div>"
+            f"<b>{_text(STATES[code][0])}</b> · {len(items)} — "
+            f"{_text(STATES[code][1])}</div>"
             + "".join(items))
 
     def _items(value) -> str:

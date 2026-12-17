@@ -64,6 +64,7 @@ ports this function byte-for-byte
 from __future__ import annotations
 
 import math
+import unicodedata
 from datetime import datetime, timezone
 from types import MappingProxyType
 
@@ -235,17 +236,27 @@ def _exact_int(v):
 
 
 def _clean_str(v, cap=200):
+    # Format chars (Cf: bidi controls, word joiner, grapheme
+    # joiner) are printable to isprintable yet invisible in
+    # render — line-injection dress (census7b).
     if type(v) is not str or not v or len(v) > cap \
             or v != v.strip() \
-            or not all(ch.isprintable() for ch in v):
+            or not all(ch.isprintable()
+                       and unicodedata.category(ch) != "Cf"
+                       and ch not in "\u034f\u115f\u1160\uffa0"
+                       for ch in v):
         return None
     return v
 
 
 def _parse_ts(v):
-    """A real bar stamp or None: full datetime (a bare date is
-    no bar), plausible era (2999/1970 stamps are forged or
-    stale evidence, never a live census bar)."""
+    """(UTC-naive datetime, was-aware) or None: full datetime
+    (a bare date is no bar), plausible era (2999/1970 stamps
+    are forged or stale evidence, never a live census bar).
+    Awareness is part of the stamp's identity (census7b):
+    producer stamps all derive from one frame index, so a
+    naive row inside an aware snapshot (or the reverse) is
+    a stamp from a different clock, never comparable."""
     if type(v) is not str or not v or len(v) > 64 \
             or ":" not in v:
         return None
@@ -255,19 +266,22 @@ def _parse_ts(v):
         return None
     if not 2000 <= out.year <= 2100:
         return None
-    if out.tzinfo is not None:
+    aware = out.tzinfo is not None
+    if aware:
         out = out.astimezone(timezone.utc).replace(tzinfo=None)
-    return out
+    return out, aware
 
 
 def _row_ts_ok(v, bar_ts) -> bool:
     """Optional row stamp: absent/None is the older card shape;
-    present must parse and never postdate the census bar
-    (future evidence inside a recorded snapshot)."""
+    present must parse, share the census bar's awareness,
+    and never postdate it (future evidence inside a
+    recorded snapshot)."""
     if v is None:
         return True
     parsed = _parse_ts(v)
-    return parsed is not None and parsed <= bar_ts
+    return parsed is not None and parsed[1] == bar_ts[1] \
+        and parsed[0] <= bar_ts[0]
 
 
 def _price(v):
@@ -498,6 +512,14 @@ def _section_ok(key, sec, bar_ts) -> bool:
                     or not _row_ts_ok(dict.get(row, "bar_ts"),
                                       bar_ts):
                 return False
+            # Freshness identity (census7b): bars_ago 0 IS
+            # the census bar; a stale stamp claiming fresh
+            # (or a fresh stamp claiming old) is forged.
+            row_ts = dict.get(row, "bar_ts")
+            if row_ts is not None and (
+                    (bars_ago == 0)
+                    != (_parse_ts(row_ts)[0] == bar_ts[0])):
+                return False
             identity = (name, bars_ago)
             if identity in identities:  # counted twice
                 return False
@@ -547,6 +569,20 @@ def _census_reads(census) -> tuple[list, dict]:
             "reason": (_clean_str(dict.get(census, "reason"),
                                   cap=500)
                        or "census unavailable"),
+            "voted": [],
+            "recorded_only": dict(RECORDED_ONLY_REASONS),
+        }
+    # Frame identity (census7b): the producer stamps a known
+    # timeframe or "unknown"; a forged/missing label is not
+    # a recorded census.
+    if type(dict.get(census, "frame")) is not str \
+            or dict.get(census, "frame") not in (
+            "M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1",
+            "MN1", "unknown"):
+        return [], {
+            "status": "not_recorded",
+            "reason": "census snapshot incomplete — family "
+                      "sections missing or unreadable",
             "voted": [],
             "recorded_only": dict(RECORDED_ONLY_REASONS),
         }

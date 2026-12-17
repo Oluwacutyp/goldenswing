@@ -52,16 +52,26 @@ from goldenswing.playbooks.owner_method import bos_events, direction_series, swi
 
 SPREAD = 0.24
 
+_EXACT_NUMBERS = (int, float, np.float16, np.float32,
+                  np.float64, np.int8, np.int16, np.int32,
+                  np.int64, np.uint8, np.uint16, np.uint32,
+                  np.uint64)
+_EXACT_INTS = (int, np.int8, np.int16, np.int32, np.int64,
+               np.uint8, np.uint16, np.uint32, np.uint64)
+
+
 def _exact_dir(value) -> int:
-    if isinstance(value, bool) or not isinstance(
-            value, (int, float, np.integer, np.floating)):
+    # Exact types only (census7a): lying int/float subclasses
+    # and Decimal/Fraction dress mint sides/prices never
+    # declared, exactly as base._exact_direction refuses.
+    if type(value) not in _EXACT_NUMBERS:
         return 0
-    return int(value) if value in (1, -1) else 0
+    out = float(value)
+    return int(out) if out in (1.0, -1.0) else 0
 
 
 def _finite_pos(value) -> float | None:
-    if isinstance(value, bool) or not isinstance(
-            value, (int, float, np.integer, np.floating)):
+    if type(value) not in _EXACT_NUMBERS:
         return None
     out = float(value)
     return out if math.isfinite(out) and out > 0 else None
@@ -72,13 +82,18 @@ _TF_MIN = {"M5": 5, "M15": 15, "H1": 60, "H4": 240, "D1": 1440}
 
 def _frame_ok(df, tf: str) -> bool:
     """Sound OHLC + time column + median spacing is ``tf``."""
-    if not sound_ohlc_frame(df) or len(df) < 3 \
-            or "time" not in df or tf not in _TF_MIN \
+    if type(tf) is not str or tf not in _TF_MIN \
+            or not sound_ohlc_frame(df) or len(df) < 3 \
+            or "time" not in df \
             or list(df.columns).count("time") != 1:
         return False
-    times = pd.DatetimeIndex(pd.to_datetime(df["time"], utc=True)) \
-        if not pd.api.types.is_datetime64_any_dtype(df["time"]) \
-        else pd.DatetimeIndex(df["time"])
+    try:
+        times = pd.DatetimeIndex(
+            pd.to_datetime(df["time"], utc=True)) \
+            if not pd.api.types.is_datetime64_any_dtype(
+                df["time"]) else pd.DatetimeIndex(df["time"])
+    except (TypeError, ValueError, OverflowError):
+        return False
     if times.hasnans or not times.is_monotonic_increasing \
             or times.has_duplicates:
         return False
@@ -102,7 +117,9 @@ def _asof_age_ok(htf, tf: str, times) -> np.ndarray:
 
 
 def load(tf: str, root="~/workspace/gs-mt5-export-20261211"):
-    if tf not in _TF_MIN:
+    if type(tf) is not str or tf not in _TF_MIN \
+            or type(root) is not str or not root \
+            or any(ord(ch) < 32 for ch in root):
         raise ValueError(f"unknown timeframe {tf!r}")
     import os
     p = os.path.expanduser(f"{root}/mt5-{tf}-20251201-20261211.csv")
@@ -118,21 +135,20 @@ def simulate(df, i, d, stop, rr=1.5, timeout=96, spread=SPREAD):
     d = _exact_dir(d)
     stop = _finite_pos(stop)
     if d == 0 or stop is None or not sound_ohlc_frame(df) \
-            or isinstance(i, bool) \
-            or not isinstance(i, (int, np.integer)) \
-            or isinstance(timeout, bool) \
-            or not isinstance(timeout, int) or timeout < 1 \
-            or _finite_pos(rr) is None \
-            or isinstance(spread, bool) \
-            or not isinstance(spread, (int, float)) \
-            or not math.isfinite(float(spread)) or spread < 0 \
+            or type(i) not in _EXACT_INTS \
+            or type(timeout) is not int \
+            or not 1 <= timeout <= 1_000_000 \
+            or _finite_pos(rr) is None or float(rr) > 100 \
+            or type(spread) not in _EXACT_NUMBERS \
+            or not math.isfinite(float(spread)) \
+            or not 0 <= float(spread) <= 100 \
             or i < 0 or i + 1 >= len(df):
         return None
     i = int(i)
     c = df["close"].to_numpy(float); h = df["high"].to_numpy(float)
     lo = df["low"].to_numpy(float); o = df["open"].to_numpy(float)
     entry = c[i]; risk = (entry - stop) * d
-    if risk <= 0:
+    if not entry * 1e-9 < risk <= entry:
         return None
     target = entry + d * rr * risk
     cost = spread / risk
@@ -153,14 +169,22 @@ def simulate(df, i, d, stop, rr=1.5, timeout=96, spread=SPREAD):
 
 def run_trades(df, trades, timeout=96):
     """trades: list of (bar, dir, stop, tag). Non-overlap, stats+halves."""
+    if not sound_ohlc_frame(df):
+        out = stats([])
+        out.update({"h1": None, "h2": None, "n1": 0, "n2": 0})
+        return out
+    try:
+        trades = list(trades) if trades is not None else []
+    except Exception:  # noqa: BLE001 - junk roster absent
+        trades = []
     clean, seen_t = [], set()
-    for tr in trades or []:
+    for tr in trades[:100_000]:
         try:
             i, d, stop, tag = tr
         except (TypeError, ValueError):
             continue
-        if isinstance(i, bool) \
-                or not isinstance(i, (int, np.integer)) \
+        if type(i) not in _EXACT_INTS \
+                or type(tag) is not str \
                 or _exact_dir(d) == 0 \
                 or _finite_pos(stop) is None:
             continue
@@ -192,10 +216,12 @@ def run_trades(df, trades, timeout=96):
 # ---------------------------------------------------------------- ichimoku
 def ichimoku(df, tenkan=9, kijun=26, senkou_b=52, disp=26):
     for _p in (tenkan, kijun, senkou_b):
-        if isinstance(_p, bool) or not isinstance(_p, int) or _p < 1:
+        if type(_p) is not int or not 1 <= _p <= 10_000:
             raise ValueError("ichimoku periods must be positive ints")
-    if isinstance(disp, bool) or not isinstance(disp, int) \
-            or disp < 1 or disp >= len(df):
+    if not tenkan <= kijun <= senkou_b:
+        raise ValueError("ichimoku periods out of order")
+    if type(disp) is not int or not 1 <= disp <= 10_000 \
+            or not sound_ohlc_frame(df) or disp >= len(df):
         raise ValueError(
             "ichimoku displacement must be in [1, len(df))")
     if not sound_ohlc_frame(df):
@@ -365,8 +391,8 @@ def candle_pattern(df, k, d):
 
 
 def _pattern_arrays(o, h, lo, c, k, d):
-    if _exact_dir(d) == 0 or isinstance(k, bool) \
-            or not isinstance(k, int) or k < 3 or k >= len(c) \
+    if _exact_dir(d) == 0 or type(k) is not int \
+            or k < 3 or k >= len(c) \
             or not np.isfinite(
                 [o[k], h[k], lo[k], c[k], o[k - 1], h[k - 1],
                  lo[k - 1], c[k - 1], o[k - 2], h[k - 2],
@@ -438,12 +464,17 @@ def candle_marginal(m15, triggers):
     if not sound_ohlc_frame(m15):
         return by_family, any_conf, trig_only_same, trig_only_all
     _seen_trig = set()
-    for t in triggers or []:
+    try:
+        triggers = list(triggers) if triggers is not None else []
+    except Exception:  # noqa: BLE001
+        triggers = []
+    for t in triggers[:100_000]:
         i, d, stop = (getattr(t, "index", None),
                       _exact_dir(getattr(t, "direction", None)),
                       _finite_pos(getattr(t, "stop", None)))
-        if d == 0 or stop is None or isinstance(i, bool) \
-                or not isinstance(i, int) or i < 0 \
+        if d == 0 or stop is None or type(i) is not int \
+                or type(getattr(t, "kind", None)) is not str \
+                or i < 0 \
                 or i >= len(m15) - 2 or not np.isfinite(atr[i]) \
                 or atr[i] <= 0 or _finite_pos(c[i]) is None \
                 or (c[i] - stop) * d <= 0:
@@ -634,7 +665,8 @@ def structure_states(m15, m5, h1, h4):
             asof_series(df, dirs.astype(float), tf, m15["time"])).astype(int)
 
     if not _frame_ok(m15, "M15"):
-        z = np.zeros(len(m15), dtype=int)
+        n = len(m15) if type(m15) is pd.DataFrame else 0
+        z = np.zeros(n, dtype=int)
         return z, z.copy(), z.copy()
     ext = last_bos_dir(h4, 240) if _frame_ok(h4, "H4") \
         else np.zeros(len(m15), dtype=int)

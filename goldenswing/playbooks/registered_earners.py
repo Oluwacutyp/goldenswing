@@ -211,21 +211,26 @@ def _setup_facts(context, signal, name):
     if signal is not None and snap is None:
         return None, "signal answers differently per read"
     snap = snap or {}
-    sig_dir = snap.get("direction")
-    if sig_dir is not None and _exact_direction(sig_dir) != d:
-        return None, "signal direction disagrees with setup"
-    sig_kind = snap.get("kind")
-    if sig_kind is not None and (type(sig_kind) is not str
-                                 or sig_kind != name):
-        return None, f"signal kind {sig_kind!r} != {name!r}"
-    for attr, want in (("entry_ref", prices[0]),
-                       ("invalidation", prices[1])):
-        got = _finite_number(snap.get(attr))
-        if got is not None and got > 0 \
-                and abs(got - want) > 1e-6 * max(1.0, abs(want)):
-            return None, f"signal {attr} disagrees with setup"
-    sig_targets = snap.get("targets")
-    if type(sig_targets) in (list, tuple) and sig_targets:
+    if signal is not None:
+        # A PRESENT signal with empty/zero facts is not the
+        # pinned facts-only contract (signal=None): stapling
+        # sound context to a blank signal vouched for a trade
+        # no producer emitted (census7a).
+        if _exact_direction(snap.get("direction")) != d:
+            return None, "signal direction disagrees with setup"
+        sig_kind = snap.get("kind")
+        if type(sig_kind) is not str or sig_kind != name:
+            return None, f"signal kind {sig_kind!r} != {name!r}"
+        for attr, want in (("entry_ref", prices[0]),
+                           ("invalidation", prices[1])):
+            got = _finite_number(snap.get(attr))
+            if got is None or got <= 0 or abs(got - want) > \
+                    1e-6 * max(1.0, abs(want)):
+                return None, f"signal {attr} disagrees with setup"
+        sig_targets = snap.get("targets")
+        if type(sig_targets) not in (list, tuple) \
+                or not sig_targets:
+            return None, "signal target disagrees with setup"
         got = _finite_number(sig_targets[0])
         if got is None or abs(got - prices[2]) > \
                 1e-6 * max(1.0, abs(prices[2])):
@@ -261,6 +266,24 @@ class _EarnerBase(Playbook):
         self._m15 = _norm(m15_df)
         self._m1 = _norm(m1_df)
 
+    def _identity_ok(self) -> bool:
+        # Instance-shadowed identity executes a different
+        # measured shape under a registered (killable) name
+        # the census never counted (census7a; hierarchy
+        # earners already refuse this).
+        for attr in ("name", "target_r", "timeout", "_scan_tf",
+                     "measured", "trigger_kind", "variant",
+                     "earner_key", "kind", "short_only",
+                     "min_score", "roster_name"):
+            if attr in self.__dict__:
+                mine = self.__dict__[attr]
+                theirs = getattr(type(self), attr, None)
+                if type(mine) is not type(theirs) \
+                        or mine != theirs:
+                    return False
+        return type(getattr(self, "name", None)) is str \
+            and bool(self.name)
+
     @property
     def frames_threaded(self) -> bool:
         try:
@@ -285,6 +308,9 @@ class _EarnerBase(Playbook):
         return ext, internal, align
 
     def candidates(self, ctx: EngineContext) -> list[Candidate]:
+        if not self._identity_ok():
+            self.last_error = "instance identity shadowed"
+            return []
         frame = _norm(ctx.df)
         if frame is None or len(frame) < 320:
             return []
@@ -449,10 +475,13 @@ class _EarnerBase(Playbook):
         # (XAUUSD, or the GC=F default their own live path
         # builds); EURUSD facts verify nothing here.  ctx=None
         # stays the pinned facts-only contract (round7).
+        if not self._identity_ok():
+            return False, "instance identity shadowed"
         instrument = getattr(ctx, "instrument", None) \
             if ctx is not None else None
-        if ctx is not None and instrument not in (
-                "XAUUSD", "GC=F"):
+        if ctx is not None and (
+                type(instrument) is not str
+                or instrument not in ("XAUUSD", "GC=F")):
             return False, (
                 f"validated universe is gold, "
                 f"got {instrument!r}")
@@ -477,7 +506,9 @@ class _EarnerBase(Playbook):
         return True, ""
 
     def live_signal(self, states: list, t: int, df=None) -> list:
-        if df is None or t < 0 or t >= len(df):
+        if df is None or type(t) is not int \
+                or not sound_ohlc_frame(df) \
+                or t < 0 or t >= len(df):
             return []
         sub = df.iloc[:t + 1]
         ctx = EngineContext(df=sub, states=[], years=0.0)
@@ -562,6 +593,24 @@ class MMDisplacementPlaybook(_EarnerBase):
         "M15 entries, any session. Needs threaded M5/H1/H4/D1 "
         "frames (pools read D1); without them it produces "
         "nothing — never guessed.")
+
+    def _identity_ok(self) -> bool:
+        # Instance-shadowed identity executes a different
+        # measured shape under a registered (killable) name
+        # the census never counted (census7a; hierarchy
+        # earners already refuse this).
+        for attr in ("name", "target_r", "timeout", "_scan_tf",
+                     "measured", "trigger_kind", "variant",
+                     "earner_key", "kind", "short_only",
+                     "min_score", "roster_name"):
+            if attr in self.__dict__:
+                mine = self.__dict__[attr]
+                theirs = getattr(type(self), attr, None)
+                if type(mine) is not type(theirs) \
+                        or mine != theirs:
+                    return False
+        return type(getattr(self, "name", None)) is str \
+            and bool(self.name)
 
     @property
     def frames_threaded(self) -> bool:
@@ -799,6 +848,24 @@ class _MtfPatternBase(_EarnerBase):
     _bias_attr: ClassVar = __import__("types").MappingProxyType(
         {"M5": "_m15", "M15": "_h1", "H1": "_h4", "H4": "_d1"})
 
+    def _identity_ok(self) -> bool:
+        # Instance-shadowed identity executes a different
+        # measured shape under a registered (killable) name
+        # the census never counted (census7a; hierarchy
+        # earners already refuse this).
+        for attr in ("name", "target_r", "timeout", "_scan_tf",
+                     "measured", "trigger_kind", "variant",
+                     "earner_key", "kind", "short_only",
+                     "min_score", "roster_name"):
+            if attr in self.__dict__:
+                mine = self.__dict__[attr]
+                theirs = getattr(type(self), attr, None)
+                if type(mine) is not type(theirs) \
+                        or mine != theirs:
+                    return False
+        return type(getattr(self, "name", None)) is str \
+            and bool(self.name)
+
     @property
     def frames_threaded(self) -> bool:
         attr = self._bias_attr.get(self._scan_tf)
@@ -826,6 +893,19 @@ class _MtfPatternBase(_EarnerBase):
 
 def _mtf_class(name, key, tf, variant, measured, description,
                short_only=False):
+    import re as _re
+    if type(name) is not str or not _re.fullmatch(
+            r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*", name) \
+            or type(key) is not str or not _re.fullmatch(
+                r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*", key) \
+            or type(tf) is not str or tf not in (
+                "M5", "M15", "H1", "H4") \
+            or type(variant) is not str or not _re.fullmatch(
+                r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*", variant) \
+            or type(measured) is not str or not measured \
+            or type(description) is not str or not description \
+            or type(short_only) is not bool:
+        raise ValueError("junk MTF earner declaration")
     return type(
         "".join(w.capitalize() for w in name.split("_"))
         + "Playbook",
@@ -1012,6 +1092,8 @@ class _ObMidpointBase(_EarnerBase):
     def check_live_signal(self, signal, ctx: EngineContext,
                           context: dict | None = None
                           ) -> tuple[bool, str]:
+        if not self._identity_ok():
+            return False, "instance identity shadowed"
         facts, err = _setup_facts(context, signal, self.name)
         if facts is None:
             return False, err
@@ -1117,7 +1199,9 @@ class _RosterHierBase(_EarnerBase):
         return []
 
     def _bias(self, frame_df, when, direction) -> bool:
-        if frame_df is None or len(frame_df) == 0:
+        if _exact_direction(direction) == 0 \
+                or type(frame_df) is not pd.DataFrame \
+                or len(frame_df) == 0:
             return False
         try:
             close = frame_df["close"].astype(float)
@@ -1136,6 +1220,9 @@ class _RosterHierBase(_EarnerBase):
         roster producers need nothing."""
 
     def candidates(self, ctx: EngineContext) -> list[Candidate]:
+        if not self._identity_ok():
+            self.last_error = "instance identity shadowed"
+            return []
         frame = _norm(ctx.df)
         if frame is None or len(frame) < 40:
             return []
@@ -1245,6 +1332,8 @@ class _RosterHierBase(_EarnerBase):
     def check_live_signal(self, signal, ctx: EngineContext,
                           context: dict | None = None
                           ) -> tuple[bool, str]:
+        if not self._identity_ok():
+            return False, "instance identity shadowed"
         facts, err = _setup_facts(context, signal, self.name)
         if facts is None:
             return False, err

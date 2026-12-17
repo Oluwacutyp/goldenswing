@@ -38,6 +38,7 @@ reason — never zeros, never invented values.
 from __future__ import annotations
 
 import re
+import unicodedata
 
 import numpy as np
 import pandas as pd
@@ -91,6 +92,10 @@ _TAXONOMY_DIRECTIONS = {
 #: forged label ("PASS") records as unknown, never as a frame.
 _KNOWN_TFS = frozenset({"M1", "M5", "M15", "M30", "H1", "H4",
                         "D1", "W1", "MN1"})
+_NP_INTEGERS = frozenset(
+    np.dtype(t).type for t in "bBhHiIlLqQ")
+_NP_SCALARS = _NP_INTEGERS | frozenset(
+    np.dtype(t).type for t in "efd")
 
 
 def _num(v):
@@ -101,9 +106,10 @@ def _num(v):
     raise/mutate mid-validation."""
     if type(v) is int and abs(v) > 10 ** 15:
         return None
-    if type(v) in (int, float) or (
-            isinstance(v, (np.integer, np.floating))
-            and type(v).__module__ == "numpy"):
+    # Exact numpy scalar types only (census7b): a numpy
+    # subclass claiming __module__="numpy" ran its __float__
+    # and recorded its claimed value, not its stored one.
+    if type(v) in (int, float) or type(v) in _NP_SCALARS:
         f = float(v)
     else:
         return None
@@ -137,9 +143,7 @@ def _bounded(v, lo, hi):
 def _exact_int(v, allowed=None):
     """Exact integer or None: bool/float-fraction/string junk is
     absent, never truncated into a direction or bar index."""
-    if type(v) is int or (
-            isinstance(v, np.integer)
-            and type(v).__module__ == "numpy") or (
+    if type(v) is int or type(v) in _NP_INTEGERS or (
             type(v) is float and np.isfinite(v)
             and v.is_integer()):
         out = int(v)
@@ -158,12 +162,26 @@ def _str_or_none(v):
     (a forged tf/detail could inject fake card lines)."""
     if type(v) is not str or not v or len(v) > 200:
         return None
-    if v != v.strip() or not all(ch.isprintable() for ch in v):
+    if v != v.strip() or not all(
+            ch.isprintable()
+            and unicodedata.category(ch) != "Cf"
+            and ch not in "\u034f\u115f\u1160\uffa0"
+            for ch in v):
         return None
     return v
 
 
 def _sound_frame(frame):
+    """Guarded: an evil index/columns property raising
+    mid-check is absent evidence, never a snapshot crash
+    taking every section's dissent down with it (census7b)."""
+    try:
+        return _sound_frame_inner(frame)
+    except Exception:  # noqa: BLE001 — corrupt frame, absent
+        return None
+
+
+def _sound_frame_inner(frame):
     """The frame as census evidence may read it, or None.
 
     A census read is stamped with its last bar: the index must
@@ -250,7 +268,9 @@ def _section(fn, *args):
             or out.get("status") not in ("recorded",
                                          "unavailable"):
         return _unavailable("detector produced no usable read")
-    return out
+    # Copy: two sections aliasing one detector dict must not
+    # mutate each other (or the detector's own object).
+    return dict(out)
 
 
 def _pattern_dict(inst, frame: pd.DataFrame) -> dict:
@@ -281,6 +301,27 @@ def _block_dict(b: dict, frame: pd.DataFrame,
         "bar_ts": (str(frame.index[pos])
                    if pos is not None and 0 <= pos < len(frame)
                    else None)}
+
+
+def _materialize(v, cap):
+    """List/tuple stored items, or a bounded iterator
+    materialized once (census7b: a generator of taxonomy /
+    pattern / block rows read as "none" dropped dissent; a
+    raising iterator keeps what it yielded).  Junk
+    containers are None."""
+    if type(v) in (list, tuple):
+        return list(v)
+    if hasattr(v, "__next__") and hasattr(v, "__iter__"):
+        out = []
+        try:
+            for item in v:
+                out.append(item)
+                if len(out) > cap:
+                    break
+        except Exception:  # noqa: BLE001, S110 — keep yielded
+            pass
+        return out
+    return None
 
 
 def chart_patterns_snapshot(frame: pd.DataFrame,
@@ -323,7 +364,8 @@ def chart_patterns_snapshot(frame: pd.DataFrame,
         return d
 
     rows, seen = [], set()
-    if type(active) in (list, tuple) and len(active) <= 512:
+    active = _materialize(active, 512)
+    if active is not None and len(active) <= 512:
         for inst in active:
             d = _sound_pattern(inst)
             if d is None:
@@ -427,8 +469,8 @@ def blocks_snapshot(frame: pd.DataFrame) -> tuple[dict, dict]:
     offset = len(frame) - window
 
     def _snap(blocks, kinds) -> dict:
-        if type(blocks) not in (list, tuple) \
-                or len(blocks) > 4096:
+        blocks = _materialize(blocks, 4096)
+        if blocks is None or len(blocks) > 4096:
             return _unavailable("block detector produced no read")
         valid, seen = [], set()
         for b in blocks:
@@ -567,8 +609,10 @@ def candles_snapshot(frame: pd.DataFrame) -> dict:
 
 
 def _taxonomy(frame) -> list:
-    hits = detect_named_patterns(frame, window=_TAXONOMY_WINDOW)
-    if type(hits) not in (list, tuple) or len(hits) > 512:
+    hits = _materialize(
+        detect_named_patterns(frame, window=_TAXONOMY_WINDOW),
+        512)
+    if hits is None or len(hits) > 512:
         return []
     out, seen = [], set()
     for hit in hits:
@@ -630,7 +674,12 @@ def census_snapshot(*, frame: pd.DataFrame | None, tf: str,
     if type(h1_frame) is pd.DataFrame \
             and len(h1_frame) > _EVIDENCE_WINDOW:
         h1_frame = h1_frame.iloc[-_EVIDENCE_WINDOW:]
-    breakers, mitigation = blocks_snapshot(frame)
+    try:
+        breakers, mitigation = blocks_snapshot(frame)
+    except Exception as exc:  # noqa: BLE001 — section fails alone
+        un = _unavailable(
+            f"detector failed ({_exc_name(exc)})")
+        breakers, mitigation = dict(un), dict(un)
     return {
         "status": "recorded",
         "frame": tf if type(tf) is str and tf in _KNOWN_TFS

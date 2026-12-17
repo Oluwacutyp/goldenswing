@@ -366,6 +366,84 @@ def _idx_ok(i, n):
         return False
     return type(n) is int and 0 <= v < n
 
+
+def _declared_shapes():
+    """Every shape this census declared before measuring:
+    producers + isolated shapes + patterns + fib arm.  A
+    declared shape absent from the report is an incomplete
+    census, never a silent omission (census7c)."""
+    return (list(PRODUCERS)
+            + ["ifvg_m15", "rsi_divergence_m15",
+               "stochrsi_cross_m15"]
+            + [f"pattern_{name}" for name in PATTERNS]
+            + ["fib_ext_on_hier_m1"])
+
+
+def _dedupe_rows(rows):
+    """Duplicate setup rows counted once (census7c): the same
+    (time, direction, stop, price) twice inflated the funnel
+    and read as two independent setups."""
+    seen, out = set(), []
+    for row in rows or []:
+        key = tuple(row[:4]) if isinstance(row, (list, tuple)) \
+            else None
+        if key is None or key in seen:
+            continue
+        seen.add(key)
+        out.append(row)
+    return out
+
+
+def _report_errors(out):
+    """Completeness/soundness verdict for the census report
+    (census7c): missing declared shape, a shape with setups
+    but zero measured trades in every variant, n past the
+    setup count, or a non-finite expectancy is INCONCLUSIVE
+    — the report is not overwritten and rc is not 0."""
+    if type(out) is not dict:
+        return ["report is not a dict"]
+    errors = []
+    for shape in _declared_shapes():
+        entry = out.get(shape)
+        if type(entry) is not dict:
+            errors.append(f"declared shape missing: {shape}")
+            continue
+        setups = entry.get("_setups")
+        if type(setups) is not int or setups < 0:
+            errors.append(f"{shape}: setups not counted")
+            continue
+        measured = 0
+        for variant, row in entry.items():
+            if variant.startswith("_"):
+                continue
+            if type(row) is not dict:
+                errors.append(f"{shape}/{variant}: junk row")
+                continue
+            n = row.get("n")
+            if type(n) is not int or not 0 <= n <= setups:
+                errors.append(
+                    f"{shape}/{variant}: n={n!r} past "
+                    f"setups={setups}")
+                continue
+            measured += n
+            exp = row.get("exp")
+            if n and (type(exp) not in (int, float)
+                      or not _isfinite(exp)
+                      or abs(exp) > 1e6):
+                errors.append(
+                    f"{shape}/{variant}: expectancy not "
+                    f"finite ({exp!r})")
+        if setups and not measured:
+            errors.append(
+                f"{shape}: {setups} setups, zero measured "
+                "trades in every variant")
+    if not sum(e.get("_setups", 0) for e in out.values()
+               if type(e) is dict
+               and type(e.get("_setups")) is int):
+        errors.append("zero setups across the census")
+    return errors
+
+
 def simulate_target(fr, entry_idx, d, entry, stop, target):
     m5 = fr["M5"]
     if (not _dir_ok(d) or not _idx_ok(entry_idx, len(m5.c))
@@ -453,6 +531,7 @@ def main():
         shapes[f"pattern_{name}"] = sorted(rows)
         funnel0[f"pattern_{name}"] = {
             "present": name in pats}
+    shapes = {k: _dedupe_rows(v) for k, v in shapes.items()}
     for k, v in shapes.items():
         print("setups", k, len(v), flush=True)
 
@@ -643,13 +722,14 @@ def main():
         {v: out["fib_ext_on_hier_m1"][v] for v in arms}, allow_nan=False),
         flush=True)
 
-    if not sum(v.get("_setups", 0) for v in out.values()
-               if isinstance(v, dict)):
-        print("INCONCLUSIVE: zero setups — report not "
-              "overwritten")
+    errors = _report_errors(out)
+    if errors:
+        print("INCONCLUSIVE: " + "; ".join(errors)
+              + " — report not overwritten")
         return 3
     dest = Path("/home/hatch/workspace/gs-deadcensus-verify")
-    if dest.is_symlink() or (dest / "deadcensus.json").is_symlink() or ((dest / "deadcensus.json").exists() and not (dest / "deadcensus.json").is_file()):
+    if dest.is_symlink() or any(
+            a.is_symlink() for a in dest.parents) or (dest / "deadcensus.json").is_symlink() or ((dest / "deadcensus.json").exists() and not (dest / "deadcensus.json").is_file()):
         raise SystemExit(f"refusing symlinked dest dir: {dest}")
     dest.mkdir(parents=True, exist_ok=True)
     if not _write_report(dest / "deadcensus.json", json.dumps(
