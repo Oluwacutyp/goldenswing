@@ -265,7 +265,12 @@ class MarketState:
             if not isinstance(items, (list, tuple)):
                 return None
             try:
-                items = list(items)
+                # Stored zones win: a subclass __iter__ claiming
+                # other zones (or never ending) is ignored.
+                seq = list.__iter__(items) \
+                    if isinstance(items, list) \
+                    else tuple.__iter__(items)
+                items = list(seq)
             except Exception:  # noqa: BLE001
                 return None
         best = None

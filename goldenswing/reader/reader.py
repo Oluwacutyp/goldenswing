@@ -21,11 +21,20 @@ import numbers
 import re as _re
 from collections import deque
 from dataclasses import dataclass
+from decimal import Decimal
+from fractions import Fraction
 from operator import attrgetter
 
 _POOL_PRICE = attrgetter("price")
 _DATE_ONLY = _re.compile(
     r"^(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{4})$")
+# Slash numeric date-times are MDY/DMY ambiguous (01/12/2026
+# read as Jan 12, not Dec 1) — a guessed clock, absent.
+_SLASH_CLOCK = _re.compile(r"^\d{1,4}/\d{1,2}/\d{1,4}([ T].*)?$")
+_OFFSET_CLOCK = _re.compile(r"(Z|[+-]\d{2}:?\d{2})$")
+# No real frame holds ten million bars; a forged astronomical
+# t made future structures "sound" by comparison alone.
+_MAX_T = 10_000_000
 
 
 def _fin(v):
@@ -42,6 +51,15 @@ def _fin(v):
             return float(v)
         except OverflowError:
             return None
+    if isinstance(v, Decimal):
+        # Decimal dress (object-column prices already parse):
+        # stored wins over a lying subclass __float__ claim;
+        # NaN/Infinity/huge exponents are absent.
+        try:
+            fv = Decimal.__float__(v)
+        except Exception:  # noqa: BLE001
+            return None
+        return fv if math.isfinite(fv) else None
     if isinstance(v, numbers.Real) and not isinstance(v, bool):
         try:
             # Int stored wins over a lying claim; float
@@ -50,6 +68,10 @@ def _fin(v):
                 fv = float(int.__int__(v))
             elif isinstance(v, np.integer):
                 fv = float(np.integer.__int__(v))
+            elif isinstance(v, Fraction):
+                fv = Fraction.__float__(v)
+            elif isinstance(v, np.floating):
+                fv = float(np.floating.__float__(v))
             else:
                 fv = float(v)
         except Exception:  # noqa: BLE001
@@ -65,12 +87,37 @@ def _canon_int(v):
     value is what gets judged and stored."""
     if type(v) is int:
         return v
+    if isinstance(v, Decimal):
+        # Integral Decimal dress only; stored wins over a
+        # lying __int__/__eq__ subclass claim.
+        try:
+            if not Decimal.is_finite(v):
+                return None
+            iv = Decimal.__int__(v)
+            return iv if Decimal.__eq__(v, Decimal(iv)) else None
+        except Exception:  # noqa: BLE001
+            return None
+    if isinstance(v, Fraction):
+        try:
+            num = Fraction.numerator.__get__(v)
+            den = Fraction.denominator.__get__(v)
+        except Exception:  # noqa: BLE001
+            return None
+        return num if den == 1 else None
     if isinstance(v, bool) or not isinstance(v, numbers.Integral):
         return None
     try:
         return int.__int__(v) if isinstance(v, int) else int(v)
     except Exception:  # noqa: BLE001
         return None
+
+
+def _canon_t(v):
+    """Bar index inside a real frame, else None."""
+    if type(v) is int:
+        return v if 0 <= v <= _MAX_T else None
+    iv = _canon_int(v)
+    return iv if iv is not None and 0 <= iv <= _MAX_T else None
 
 
 def _canon_str(v):
@@ -87,13 +134,21 @@ def _canon_str(v):
 
 
 def _items(items):
-    """Exact list/tuple as-is; a subclass container materializes
-    (its __iter__/__getitem__ may lie or raise), junk is []."""
+    """Exact list/tuple as-is; a subclass container reads its
+    STORED elements (its __iter__ forged far pools/zones while
+    the stored honest ones were ignored), junk is []."""
     if type(items) in (list, tuple):
         return items
-    if isinstance(items, (list, tuple)):
+    if isinstance(items, list):
         try:
-            return list(items)
+            return [list.__getitem__(items, i)
+                    for i in range(list.__len__(items))]
+        except Exception:  # noqa: BLE001
+            return []
+    if isinstance(items, tuple):
+        try:
+            return [tuple.__getitem__(items, i)
+                    for i in range(tuple.__len__(items))]
         except Exception:  # noqa: BLE001
             return []
     return []
@@ -127,6 +182,9 @@ def _swing_flags(arr, n, kind):
     kind = _canon_str(kind)
     if kind not in ("high", "low") or n is None or n < 1:
         return np.zeros(0, dtype=bool)
+    if isinstance(arr, np.ndarray) and type(arr) is not np.ndarray \
+            and not np.ma.isMaskedArray(arr):
+        arr = arr.view(np.ndarray)  # stored, not __getitem__ lie
     if np.ma.isMaskedArray(arr) or not isinstance(arr, np.ndarray) \
             or arr.dtype.kind not in "fiu":
         arr = indicators._float_array(arr)
@@ -230,8 +288,10 @@ def _latest_active(items, n, t=None, kind=None):
     # perf17 exact-plain scalars; junk takes canonicalization.
     if type(n) is not int:
         n = _canon_int(n)
-    if t is not None and type(t) is not int:
-        t = _canon_int(t)
+    if t is not None:
+        t = _canon_t(t)
+        if t is None:
+            return []
     if type(kind) is not str:
         kind = _canon_str(kind)
     if n is None or n <= 0:
@@ -338,12 +398,16 @@ def _ratio(v):
 
 
 def _age(v, t):
-    v = _canon_int(v)
-    return v if v is not None and 0 <= v <= t else None
+    v, t = _canon_int(v), _canon_t(t)
+    return v if v is not None and t is not None \
+        and 0 <= v <= t else None
 
 
 def _sound_event(ev, kinds, t):
     """Validated plain StructureEvent/SweepEvent or None."""
+    t = _canon_t(t)
+    if t is None:
+        return None
     # perf16 exact-plain fast path (identical bounds);
     # anything else takes the canonicalization below.
     if kinds is not None and type(ev) is StructureEvent:
@@ -402,9 +466,16 @@ def _sound_swings(items, kind, t, tail=None):
     """Validated plain SwingPoints of one kind, order kept.
     ``tail`` reads only the last N entries (the snapshot's
     recent-8) without slicing a copy."""
+    t, kind = _canon_t(t), _canon_str(kind)
+    if t is None or kind not in ("high", "low"):
+        return []
     seq = items if type(items) in (list, tuple) else _items(items)
-    if tail is not None and len(seq) > tail:
-        seq = seq[-tail:]
+    if tail is not None:
+        tail = _canon_int(tail)
+        if tail is None or tail <= 0:
+            return []  # tail=0 is no swings, never all of them
+        if len(seq) > tail:
+            seq = seq[-tail:]
     out = []
     _seen = set()
     for s in seq:
@@ -442,6 +513,9 @@ def _sound_swings(items, kind, t, tail=None):
 
 def _sound_flips(items, t):
     """Validated plain active FlipLevels, order kept."""
+    t = _canon_t(t)
+    if t is None:
+        return []
     out = []
     _seen = set()
     for fl in (items if type(items) in (list, tuple)
@@ -523,6 +597,11 @@ class ReaderConfig:
         def _int(v, default, lo, hi=10_000_000):
             # Stored value wins; string/fractional fields are
             # degenerate (default), never parsed/truncated.
+            if isinstance(v, (Decimal, Fraction)):
+                iv = _canon_int(v)
+                if iv is None:
+                    return default
+                return min(iv, hi) if iv >= lo else default
             if isinstance(v, (bool, np.bool_)) \
                     or not isinstance(v, numbers.Real):
                 return default
@@ -545,11 +624,10 @@ class ReaderConfig:
 
         def _float(v, default, lo, hi=None, exclusive=False):
             if isinstance(v, (bool, np.bool_)) \
-                    or not isinstance(v, numbers.Real):
+                    or not isinstance(v, (numbers.Real, Decimal)):
                 return default
-            try:
-                fv = float(v)
-            except Exception:  # noqa: BLE001
+            fv = _fin(v)
+            if fv is None:
                 return default
             if not math.isfinite(fv) \
                     or (fv <= lo if exclusive else fv < lo):
@@ -602,6 +680,10 @@ class MarketReader:
         if kind not in ("high", "low") or n is None or i is None \
                 or n < 1:
             return False
+        if isinstance(arr, np.ndarray) \
+                and type(arr) is not np.ndarray \
+                and not np.ma.isMaskedArray(arr):
+            arr = arr.view(np.ndarray)  # stored, not __getitem__ lie
         if np.ma.isMaskedArray(arr) \
                 or not isinstance(arr, np.ndarray) \
                 or arr.dtype.kind not in "fiu":
@@ -631,6 +713,17 @@ class MarketReader:
         # absent data — [], never a crash and never fabricated
         # states (a RangeIndex read as epoch-ns invented "asia"
         # sessions; a NaT index invented "off" states).
+        if isinstance(df, pd.DataFrame) \
+                and type(df) is not pd.DataFrame:
+            # Lying subclass (__getitem__/columns/index overrides
+            # minted +5000 closes): read the STORED bars as a
+            # plain frame; exact frames take no copy (perf/CoW).
+            # A boom surface stays absent (round7 contract).
+            try:
+                _ = df.columns, len(df), df.index
+                df = pd.DataFrame(vars(df)["_mgr"].copy(deep=True))
+            except Exception:  # noqa: BLE001
+                return []
         try:
             _empty = not isinstance(df, pd.DataFrame) or len(df) == 0
             _cols = None if _empty else df.columns
@@ -702,18 +795,36 @@ class MarketReader:
             # CSV round-trip) is a clock; ints/floats read as
             # epoch-ns invented a 1970 clock, and bare dates have
             # no intraday instant — both absent, never fabricated.
+            _aware_seen = _naive_seen = False
             for v in index:
                 if isinstance(v, (numbers.Number, bytes, bytearray)) \
                         or (isinstance(v, _datetime.date)
                             and not isinstance(v, _datetime.datetime)):
                     return []
+                if isinstance(v, _datetime.datetime):
+                    try:
+                        _aware = v.tzinfo is not None \
+                            and v.tzinfo.utcoffset(v) is not None
+                    except Exception:  # noqa: BLE001
+                        return []
+                    _aware_seen = _aware_seen or _aware
+                    _naive_seen = _naive_seen or not _aware
                 if isinstance(v, str):
                     _s = str.__str__(v).strip()
                     # Bare-date / non-ASCII respelled clocks mint
                     # a midnight session — absent, like date
                     # objects above.  Timestamp strings still read.
-                    if not _s.isascii() or _DATE_ONLY.match(_s):
+                    # Slash date-times are MDY/DMY ambiguous.
+                    if not _s.isascii() or _DATE_ONLY.match(_s) \
+                            or _SLASH_CLOCK.match(_s):
                         return []
+                    _aware = bool(_OFFSET_CLOCK.search(_s))
+                    _aware_seen = _aware_seen or _aware
+                    _naive_seen = _naive_seen or not _aware
+            if _aware_seen and _naive_seen:
+                # Naive assumed-UTC beside aware converted is
+                # two clocks in one frame — absent.
+                return []
             index_utc = pd.to_datetime(index, utc=True, errors="coerce")
         else:  # numeric / RangeIndex: no clock, no read
             return []
@@ -1200,6 +1311,19 @@ class MarketReader:
         ``bar_day`` is the NY trading-day key (18:00 ET reopen)
         per bar — the real session candle, not a UTC fragment.
         """
+        if isinstance(df, pd.DataFrame) \
+                and type(df) is not pd.DataFrame:
+            try:  # stored bars, not __getitem__ lies (read())
+                _ = df.columns, len(df), df.index
+                df = pd.DataFrame(vars(df)["_mgr"].copy(deep=True))
+            except Exception:  # noqa: BLE001
+                return {}
+        if isinstance(bar_day, pd.DatetimeIndex) \
+                and type(bar_day) is not pd.DatetimeIndex:
+            try:
+                bar_day = pd.DatetimeIndex(bar_day)
+            except Exception:  # noqa: BLE001
+                return {}
         if not isinstance(df, pd.DataFrame) or len(df) == 0 \
                 or not isinstance(bar_day, pd.DatetimeIndex) \
                 or len(bar_day) != len(df) \
@@ -1310,8 +1434,7 @@ class MarketReader:
         # destroying it.  Values are canonicalized once.
         if type(side) is not str:
             side = _canon_str(side)
-        if type(t) is not int:
-            t = _canon_int(t)
+        t = _canon_t(t)
         price_f = _price_fin(price)
         if not isinstance(pools, list) or side not in ("bsl", "ssl") \
                 or price_f is None or t is None or t < 0:
@@ -1342,10 +1465,7 @@ class MarketReader:
             atr_f = _fin(atr_t)
             tol = tol_f * atr_f if atr_f is not None \
                 and atr_f > 0 else 0.0
-        try:
-            _existing = list(pools)
-        except Exception:  # noqa: BLE001
-            return
+        _existing = _items(pools)  # stored, not __iter__ forgery
         for p in _existing:
             # perf17 exact-plain pool (identical bounds); any
             # non-exact field falls through to canonicalization.
@@ -1390,8 +1510,10 @@ class MarketReader:
                     return  # frozen merge target: no duplicate mint
                 return
         try:
-            pools.append(LiquidityPool(price=price_f, side=side,
-                                       strength=1, created_at=t))
+            # list.append: an evil append override silently
+            # discarded the pool while the caller saw success.
+            list.append(pools, LiquidityPool(
+                price=price_f, side=side, strength=1, created_at=t))
         except Exception:  # noqa: BLE001
             return  # boom container is absent, never a crash
 
@@ -1413,8 +1535,7 @@ class MarketReader:
                 kind = _canon_str(getattr(event, "kind", None))
             except Exception:  # noqa: BLE001
                 return None
-        if type(t) is not int:
-            t = _canon_int(t)
+        t = _canon_t(t)
         if d not in (1, -1) or kind not in ("BOS", "CHOCH") \
                 or t is None or t < 0:
             return None
@@ -1517,9 +1638,8 @@ class MarketReader:
         # perf17 exact-plain fast paths below (identical bounds);
         # any non-exact field falls through to the full
         # canonicalization (junk verdicts unchanged).
-        if type(t) is not int or t < 0:
-            t_i = _canon_int(t)
-            t = t_i if t_i is not None and t_i >= 0 else 0
+        t_i = _canon_t(t)
+        t = t_i if t_i is not None else 0
 
         # Timestamp: a real clock or None (tests pass None);
         # junk/NaT/lying-datetime-subclass is absent/canonical.
@@ -1781,11 +1901,9 @@ class MarketReader:
                   if s.index >= t - range_lookback]
             _range = (max(hs), min(ls)) if hs and ls else None
         r_hi = r_lo = None
-        try:
-            _pair = list(_range) if isinstance(
-                _range, (list, tuple)) else None
-        except Exception:  # noqa: BLE001
-            _pair = None  # boom container: window fallback
+        # Stored pair, not an evil tuple's __iter__ forgery.
+        _pair = _items(_range) if isinstance(
+            _range, (list, tuple)) else None
         if _pair is not None and len(_pair) == 2:
             _hi_f, _lo_f = _price_fin(_pair[0]), _price_fin(_pair[1])
             if _hi_f is not None and _lo_f is not None \

@@ -34,9 +34,11 @@ of every frame.
 from __future__ import annotations
 
 import math
+import sys
 from dataclasses import dataclass
+from datetime import datetime
 
-from .chart_read import READER_TFS, atr_of, read_chart
+from .chart_read import READER_TFS, _snapshot_frame, atr_of, read_chart
 
 #: Descent targets per birth TF, slowest first.  The reader walks
 #: this order and takes the first TF whose read confirms at the
@@ -69,13 +71,26 @@ def _clean_text(value, cap=200) -> str:
     stored = _stored_str(value)
     if stored is None:
         return ""
+    # Bounded slice first: a 100MB "detail" must not be joined
+    # whole just to keep its first ``cap`` characters.
     return "".join(c if 32 <= ord(c) < 127 else " "
-                   for c in stored)[:cap].strip()
+                   for c in stored[:cap * 8])[:cap].strip()
+
+
+def _numpy_scalar(value):
+    """A real numpy scalar (module strings are forgeable), or
+    None.  ``np.bool_(True)`` is not an int and ``np.str_("3710")``
+    is not a price, however they dress."""
+    numpy = sys.modules.get("numpy")
+    if numpy is None or not isinstance(value, numpy.generic):
+        return None
+    return value
 
 
 def _exact_int(value):
-    """Stored int value, or None (bool/float/str/lying-eq rejected;
-    numpy integers from real measurements accepted)."""
+    """Stored int value, or None (bool/float/str/lying-eq and
+    numpy bool/float/string dress rejected; real numpy integers
+    from measurements accepted)."""
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
@@ -83,9 +98,11 @@ def _exact_int(value):
             return int.__int__(value)
         except Exception:  # noqa: BLE001
             return None
-    if (type(value).__module__ or "") == "numpy":
+    scalar = _numpy_scalar(value)
+    if scalar is not None and type(scalar).__name__.startswith(
+            ("int", "uint")):
         try:
-            return int(value)
+            return int(scalar)
         except (TypeError, ValueError, OverflowError):
             return None
     return None
@@ -106,7 +123,12 @@ def _price(value) -> float | None:
             v = float(int.__int__(value))
         elif isinstance(value, float):
             v = float.__float__(value)
-        elif (type(value).__module__ or "") in ("numpy", "decimal"):
+        elif (_numpy_scalar(value) is not None and
+                type(value).__name__.startswith(
+                    ("int", "uint", "float", "longdouble"))) \
+                or (type(value).__module__ == "decimal"
+                    and "decimal" in sys.modules and isinstance(
+                        value, sys.modules["decimal"].Decimal)):
             v = float(value)
         else:
             return None
@@ -124,12 +146,75 @@ def _snapshot(value) -> dict:
         return {}
     out = {}
     try:
-        items = list(dict.items(value))
+        # Bounded scan of the stored items: a million-key dict
+        # cannot stall a read, and keys past the cap are absent
+        # (fail-closed), never guessed.
+        for scanned, (key, val) in enumerate(dict.items(value)):
+            if scanned >= 8192:
+                break
+            if type(key) is str and key not in out:
+                out[key] = val
     except Exception:  # noqa: BLE001
         return {}
-    for key, val in items:
-        if type(key) is str and key not in out:
-            out[key] = val
+    return out
+
+
+def _seq_list(value, cap):
+    """Stored items of a list/tuple, capped — an evil subclass
+    ``__iter__`` (infinite, flipping, counting) never runs."""
+    if isinstance(value, list):
+        return list.__getitem__(value, slice(None, cap))
+    if isinstance(value, tuple):
+        return list(tuple.__getitem__(value, slice(None, cap)))
+    return []
+
+
+def _freeze_reads(reads, fields) -> dict:
+    """One frozen plain dict per TF, or None when absent.
+
+    Each field is read exactly ONCE (a flipping getter cannot
+    tell the headline one story and the rows another), the same
+    read object aliased under several TFs counts once (slowest
+    TF), and a read whose own ``tf`` contradicts its key is
+    missing — an M1 read in the D1 slot is not D1 evidence."""
+    reads = _snapshot(reads)
+    out = {}
+    seen = set()
+    for tf in READER_TFS:
+        read = reads.get(tf)
+        if read is None or id(read) in seen:
+            out[tf] = None
+            continue
+        seen.add(id(read))
+        if isinstance(read, dict):
+            snap = _snapshot(read)
+            if _stored_str(snap.get("tf", tf)) != tf:
+                out[tf] = None
+                continue
+            out[tf] = {name: snap.get(name) for name in fields}
+        else:
+            if _stored_str(_read_field(read, "tf", tf)) != tf:
+                out[tf] = None
+                continue
+            out[tf] = {name: _read_field(read, name)
+                       for name in fields}
+    return out
+
+
+def _dedupe_frames(frames) -> dict:
+    """Reader-TF frames with identity aliases dropped: the same
+    frame object under nine TF keys is one chart, not nine
+    agreeing clocks.  Slowest TF keeps it; the rest are missing
+    (named), never invented agreement."""
+    frames = _snapshot(frames)
+    out = {}
+    seen = set()
+    for tf in READER_TFS:
+        frame = frames.get(tf)
+        if frame is None or id(frame) in seen:
+            continue
+        seen.add(id(frame))
+        out[tf] = frame
     return out
 
 
@@ -144,10 +229,6 @@ def _read_field(read, name, default=None):
         return default
 
 
-def _bias_of(read) -> int:
-    return _direction(_read_field(read, "bias", 0))
-
-
 def _zone_geometry(zone):
     """(top, bottom, tf) for a real zone, else (None, None, tf).
 
@@ -159,9 +240,41 @@ def _zone_geometry(zone):
     top, bottom = _price(zone.get("top")), _price(zone.get("bottom"))
     raw_tf = _stored_str(zone.get("tf"))
     tf = raw_tf if raw_tf in READER_TFS else None
-    if top is None or bottom is None or top < bottom:
+    if top is None or bottom is None or top < bottom \
+            or top > bottom * 1.25:
+        # A zone wider than 25% of price is not a zone; its
+        # fresh_zone piece must not vote beside a trendline.
         return None, None, tf
     return top, bottom, tf
+
+def _parse_clock(value):
+    """A UTC pandas Timestamp from a real clock value, or None.
+
+    Only ISO text (bounded), a real datetime, or a numpy
+    datetime64 is a clock: an int epoch, NaN, a list, or a
+    year-9999 stamp is junk, and junk must fail closed rather
+    than silently skip the staleness check it was supplied for."""
+    import pandas as _pd
+    try:
+        if isinstance(value, str):
+            stored = _stored_str(value)
+            if stored is None or len(stored) > 64:
+                return None
+            ts = _pd.Timestamp(stored.strip())
+        elif isinstance(value, datetime) or (
+                type(value).__name__ == "datetime64"
+                and _numpy_scalar(value) is not None):
+            ts = _pd.Timestamp(value)
+        else:
+            return None
+        if _pd.isna(ts) or not 2000 <= ts.year <= 2100:
+            return None
+        if ts.tzinfo is None:
+            return ts.tz_localize("UTC")
+        return ts.tz_convert("UTC")
+    except Exception:  # noqa: BLE001 — junk clock
+        return None
+
 
 #: Confluence votes when at least this many pieces meet at the zone.
 CONFLUENCE_MIN_PIECES = 2
@@ -216,7 +329,8 @@ class SetupValidity:
         self.zone_top = _price(self.zone_top)
         self.zone_bottom = _price(self.zone_bottom)
         if self.zone_top is not None and self.zone_bottom is not None \
-                and self.zone_top < self.zone_bottom:
+                and (self.zone_top < self.zone_bottom
+                     or self.zone_top > self.zone_bottom * 1.25):
             self.zone_top = self.zone_bottom = None
         raw_tf = _stored_str(self.zone_tf)
         self.zone_tf = raw_tf if raw_tf in READER_TFS else None
@@ -289,18 +403,14 @@ class TFReader:
     runner owns the cadence (re-read on closes + at triggers)."""
 
     def __init__(self, frames: dict | None = None):
-        self.frames: dict = {
-            tf: frame for tf, frame in _snapshot(frames).items()
-            if tf in READER_TFS}
+        self.frames: dict = _dedupe_frames(frames)
 
     def refresh(self, frames: dict | None) -> None:
         """Point the reader at the current frames (after appends).
 
         An empty refresh CLEARS: keeping the old frames would
         present a stale read as the standing state."""
-        self.frames = {
-            tf: frame for tf, frame in _snapshot(frames).items()
-            if tf in READER_TFS}
+        self.frames = _dedupe_frames(frames)
 
     def read_all(self, *, direction: int = 0,
                  level: float | None = None,
@@ -314,9 +424,12 @@ class TFReader:
         """
         direction = _direction(direction)
         level, stop = _price(level), _price(stop)
+        # Snapshot + de-alias once: post-refresh mutation of
+        # self.frames cannot alias one chart across TFs mid-read.
+        frames = _dedupe_frames(getattr(self, "frames", None))
         out = {}
         for tf in READER_TFS:
-            frame = self.frames.get(tf)
+            frame = frames.get(tf)
             try:
                 out[tf] = read_chart(
                     frame, tf=tf, direction=direction,
@@ -336,7 +449,8 @@ class TFReader:
         is the same read the trigger path measures candidates
         against; surfaces show it standing, not only at fire time.
         """
-        reads = self.read_all()
+        reads = _freeze_reads(
+            self.read_all(), ("bias", "phase", "bias_detail"))
         per_tf: dict[str, dict] = {}
         votes = {1: 0, -1: 0}
         for tf in READER_TFS:
@@ -344,15 +458,14 @@ class TFReader:
             if read is None:
                 per_tf[tf] = {"available": False}
                 continue
-            bias = _bias_of(read)
+            bias = _direction(read.get("bias"))
+            phase = _stored_str(read.get("phase"))
             per_tf[tf] = {"available": True, "bias": bias,
-                          "phase": _stored_str(
-                              _read_field(read, "phase"))
-                          if _stored_str(_read_field(read, "phase"))
-                          in ("trend", "range", "unknown")
+                          "phase": phase if phase in (
+                              "trend", "range", "unknown")
                           else "unknown",
                           "bias_detail": _clean_text(
-                              _read_field(read, "bias_detail", ""))}
+                              read.get("bias_detail"))}
             if bias in votes:
                 votes[bias] += 1
         majority = (1 if votes[1] > votes[-1]
@@ -397,7 +510,7 @@ class TFReader:
         in the verdict, never a veto.
         """
         direction = _direction(direction)
-        reads = _snapshot(reads)
+        reads = _freeze_reads(reads, ("bias",))
         agree: list[str] = []
         conflict: list[str] = []
         absent: list[str] = []
@@ -412,7 +525,7 @@ class TFReader:
                 missing.append(tf)
                 absent.append(tf)
                 continue
-            bias = _bias_of(read)  # read once: no TOCTOU flip
+            bias = _direction(read.get("bias"))  # frozen once
             if bias == 0:
                 # Read fine, but no direction measured — the TF
                 # is flat/neutral.  NOT missing: its bars are
@@ -467,56 +580,41 @@ class TFReader:
         pieces) in the journal — not just take the trade.
         """
         direction = _direction(direction)
-        reads = _snapshot(reads)
-        zone = _snapshot(zone) if isinstance(zone, dict) else zone
+        reads = _freeze_reads(reads, (
+            "trendline_low", "trendline_high", "fib_levels",
+            "poc", "last_bar_time"))
+        zone = _snapshot(zone) if isinstance(zone, dict) else {}
         # Staleness: a read whose last closed bar is older than
         # two TF durations at ``now`` is a dead frame — its
         # pieces must not vote as fresh confluence.  now=None
-        # (backtest/replay) keeps the measured behaviour.
+        # (backtest/replay) keeps the measured behaviour; a
+        # supplied-but-junk clock fails closed (every read
+        # stale, named) instead of skipping the check.
         stale: list[str] = []
         if now is not None:
-            import pandas as _pd
-            try:
-                now_ts = _pd.Timestamp(now)
-                if _pd.isna(now_ts):
-                    now_ts = None
-                elif now_ts.tzinfo is None:
-                    now_ts = now_ts.tz_localize("UTC")
-                else:
-                    now_ts = now_ts.tz_convert("UTC")
-            except Exception:  # noqa: BLE001 — unusable clock
-                now_ts = None
-            if now_ts is not None:
-                _mins = {"D1": 1440, "H4": 240, "H2": 120,
-                         "H1": 60, "M30": 30, "M15": 15,
-                         "M5": 5, "M3": 3, "M1": 1}
-                for tf in READER_TFS:
-                    read = reads.get(tf)
-                    if read is None:
-                        continue
-                    raw = _read_field(read, "last_bar_time")
-                    try:
-                        bar_ts = _pd.Timestamp(raw)
-                        if _pd.isna(bar_ts):
-                            raise ValueError
-                        if bar_ts.tzinfo is None:
-                            bar_ts = bar_ts.tz_localize("UTC")
-                        else:
-                            bar_ts = bar_ts.tz_convert("UTC")
-                    except Exception:  # noqa: BLE001
-                        stale.append(tf)   # no clock = not fresh
-                        continue
-                    dur = _mins.get(tf, 60)
-                    age_min = (now_ts - bar_ts).total_seconds() / 60.0
-                    # bar opens at bar_ts, closes dur later;
-                    # stale when >2 durations past its close.
-                    if age_min > 3 * dur or age_min < -1:
-                        # Future bars are lookahead, not freshness
-                        # (1 minute of clock skew tolerated).
-                        stale.append(tf)
-                if stale:
-                    reads = {tf: (None if tf in stale else r)
-                             for tf, r in reads.items()}
+            now_ts = _parse_clock(now)
+            _mins = {"D1": 1440, "H4": 240, "H2": 120,
+                     "H1": 60, "M30": 30, "M15": 15,
+                     "M5": 5, "M3": 3, "M1": 1}
+            for tf in READER_TFS:
+                read = reads.get(tf)
+                if read is None:
+                    continue
+                bar_ts = _parse_clock(read.get("last_bar_time"))
+                if now_ts is None or bar_ts is None:
+                    stale.append(tf)   # no clock = not fresh
+                    continue
+                dur = _mins.get(tf, 60)
+                age_min = (now_ts - bar_ts).total_seconds() / 60.0
+                # bar opens at bar_ts, closes dur later;
+                # stale when >2 durations past its close.
+                if age_min > 3 * dur or age_min < -1:
+                    # Future bars are lookahead, not freshness
+                    # (1 minute of clock skew tolerated).
+                    stale.append(tf)
+            if stale:
+                reads = {tf: (None if tf in stale else r)
+                         for tf, r in reads.items()}
         pieces: list[str] = []
         zone_top, zone_bottom, zone_tf = _zone_geometry(zone)
         zone_mid = None
@@ -524,8 +622,13 @@ class TFReader:
             zone_mid = (zone_top + zone_bottom) / 2.0
         atr = None
         if zone_tf and reads.get(zone_tf) is not None:
-            atr = atr_of(self.frames.get(zone_tf))
-        tol = 0.5 * atr if atr else None
+            atr = atr_of(_dedupe_frames(
+                getattr(self, "frames", None)).get(zone_tf))
+        # Tolerance is capped at 5% of the zone mid: a wild-bar
+        # ATR must not make a POC hundreds of points away count
+        # as "at the zone".
+        tol = min(0.5 * atr, 0.05 * zone_mid) \
+            if atr and zone_mid else None
         # Trendline: HL structure running with the direction.
         for tf in READER_TFS:
             read = reads.get(tf)
@@ -533,13 +636,15 @@ class TFReader:
                 continue
             attr = ("trendline_low" if direction > 0
                     else "trendline_high" if direction < 0 else None)
-            points = _read_field(read, attr) if attr else None
-            try:
-                (_i0, p0), (_i1, p1) = points
-                p0, p1 = _price(p0), _price(p1)
-                i0, i1 = _exact_int(_i0), _exact_int(_i1)
-            except (TypeError, ValueError):
+            points = _seq_list(read.get(attr), 2) if attr else []
+            if len(points) != 2:
                 continue
+            pair0, pair1 = (_seq_list(points[0], 2),
+                            _seq_list(points[1], 2))
+            if len(pair0) != 2 or len(pair1) != 2:
+                continue
+            p0, p1 = _price(pair0[1]), _price(pair1[1])
+            i0, i1 = _exact_int(pair0[0]), _exact_int(pair1[0])
             if i0 is None or i1 is None or i1 <= i0:
                 continue  # reversed/duplicate points are no trendline
             if p0 is None or p1 is None:
@@ -552,25 +657,32 @@ class TFReader:
         if zone_mid is not None and tol is not None:
             for tf in READER_TFS:
                 read = reads.get(tf)
-                fib_levels = _read_field(read, "fib_levels")
-                if read is None or not fib_levels:
+                if read is None:
                     continue
                 by_frac = {}
-                try:
-                    for f, p in fib_levels:
-                        if isinstance(f, (bool, str, bytes)):
-                            continue
-                        frac = float.__float__(f) \
-                            if isinstance(f, float) else \
-                            float(f) if isinstance(f, int) else None
-                        if frac is None or not math.isfinite(frac):
-                            continue
-                        # Duplicate frac rows: first wins, a later
-                        # forged row cannot move the level.
-                        if frac not in by_frac:
-                            by_frac[frac] = _price(p)
-                except (TypeError, ValueError, OverflowError):
-                    continue
+                for item in _seq_list(read.get("fib_levels"), 64):
+                    item = _seq_list(item, 2)
+                    if len(item) != 2:
+                        continue
+                    f, p = item
+                    if isinstance(f, (bool, str, bytes)):
+                        continue
+                    if isinstance(f, float):
+                        frac = float.__float__(f)
+                    elif isinstance(f, int):
+                        frac = float(int.__int__(f))
+                    elif _numpy_scalar(f) is not None and \
+                            type(f).__name__.startswith(
+                                ("int", "uint", "float")):
+                        frac = float(f)
+                    else:
+                        continue
+                    if not math.isfinite(frac):
+                        continue
+                    # Duplicate frac rows: first wins, a later
+                    # forged row cannot move the level.
+                    if frac not in by_frac:
+                        by_frac[frac] = _price(p)
                 for frac in (0.5, 0.618, 0.786):
                     lvl = by_frac.get(frac)
                     if lvl is not None and abs(zone_mid - lvl) <= tol:
@@ -582,8 +694,10 @@ class TFReader:
         if zone_mid is not None and tol is not None:
             for tf in READER_TFS:
                 read = reads.get(tf)
-                poc = _price(_read_field(read, "poc"))
-                if read is None or poc is None:
+                if read is None:
+                    continue
+                poc = _price(read.get("poc"))
+                if poc is None:
                     continue
                 if abs(poc - zone_mid) <= tol:
                     pieces.append(f"poc:{tf}")
@@ -650,7 +764,9 @@ class TFReader:
         "hunt", "setup" or "wait".
         """
         direction = _direction(direction)
-        reads = _snapshot(reads)
+        reads = _freeze_reads(reads, (
+            "bias", "displacement", "displacement_direction",
+            "acceptance"))
         birth_tf = _stored_str(birth_tf)
         if birth_tf not in DESCENT:
             # Name the refused TF (cleaned/capped: the stored
@@ -670,15 +786,13 @@ class TFReader:
             if read is None:
                 continue
             saw_read = True
-            if _bias_of(read) not in (0, direction):
+            if _direction(read.get("bias")) not in (0, direction):
                 continue
-            displacement = _stored_str(
-                _read_field(read, "displacement"))
-            acceptance = _stored_str(
-                _read_field(read, "acceptance"))
+            displacement = _stored_str(read.get("displacement"))
+            acceptance = _stored_str(read.get("acceptance"))
             if displacement in ("weak", "strong") \
-                    and _direction(_read_field(
-                        read, "displacement_direction")) == direction \
+                    and _direction(read.get(
+                        "displacement_direction")) == direction \
                     and acceptance in ("accepted", "forming"):
                 return (hunt_tf, "hunt",
                         (f"{hunt_tf} confirms at the confluence "
@@ -723,24 +837,30 @@ class TFReader:
                 "first_touch_declared") is True,
             first_touch_validated=setup.get(
                 "first_touch_validated") is True)
+        raw_id = setup.get("setup_id")
+        exact_id = _exact_int(raw_id)
+        zone_top, zone_bottom, zone_tf = _zone_geometry(
+            confluence.get("zone"))
         return {
-            "setup_id": setup.get("setup_id")
-            if _exact_int(setup.get("setup_id")) is not None
-            else _clean_text(setup.get("setup_id"), 128) or None,
+            # A 5000-digit "id" is not an id; the journal gets
+            # a bounded int or cleaned text, never the raw value.
+            "setup_id": exact_id if exact_id is not None
+            and abs(exact_id) <= 10 ** 18
+            else _clean_text(raw_id, 128) or None,
             "playbook": _clean_text(setup.get("playbook"), 128)
             or None,
-            "birth_tf": birth_tf,
+            "birth_tf": birth_tf if birth_tf in DESCENT
+            else "unknown",
             "direction": direction,
             "decision": decision,
             "hunt_tf": hunt_tf,
             "reason": reason,
-            "zone": confluence.get("zone"),
+            "zone": {"top": zone_top, "bottom": zone_bottom,
+                     "tf": zone_tf},
             "confluence_pieces": [
                 _stored_str(piece) for piece in
-                confluence.get("pieces", [])
-                if _stored_str(piece) is not None][:16]
-            if isinstance(confluence.get("pieces"), (list, tuple))
-            else [],
+                _seq_list(confluence.get("pieces"), 16)
+                if _stored_str(piece) is not None],
         }
 
     # ------------------------------------------------- re-read at fire time
@@ -786,42 +906,55 @@ class TFReader:
         if frames is not None:
             self.refresh(frames)
         setup = _snapshot(setup)
-        reads = _snapshot(reads)
+        reads = _freeze_reads(reads, (
+            "bias", "trendline_low", "trendline_high",
+            "fib_levels", "poc", "last_bar_time", "displacement",
+            "displacement_direction", "acceptance"))
         direction = _direction(direction)
         entry, stop = _price(entry), _price(stop)
         invalidation = _price(invalidation)
+        # Snapshot the zone once: an evil dict subclass whose
+        # __bool__/__len__ lies cannot claim a degenerate zone
+        # was never supplied.
+        zone_supplied = zone is not None
+        zone = _snapshot(zone) if isinstance(zone, dict) else {}
         zone_top, zone_bottom, zone_tf = _zone_geometry(zone)
         # A supplied-but-degenerate zone is not intact; no zone
         # at all leaves the zone leg unmeasured (intact by
         # absence, thesis still judged on confluence/bias).
-        zone_intact = not (zone and zone_top is None)
+        zone_intact = not (zone_supplied and zone_top is None)
         if zone_top is not None and zone_bottom is not None \
                 and zone_tf:
-            frame = self.frames.get(zone_tf)
+            frame = _dedupe_frames(
+                getattr(self, "frames", None)).get(zone_tf)
             atr = atr_of(frame)
             buf = 0.25 * atr if atr else 0.0
-            try:
-                last_close = _price(frame["close"].iloc[-1])
+            # Last close from the frozen snapshot, never a
+            # lying/mutating/read-only caller frame re-read.
+            snap = _snapshot_frame(frame)
+            if snap is None:
+                # A present-but-corrupt frame cannot prove the
+                # zone intact; an absent frame leaves the leg
+                # unmeasured.
+                zone_intact = frame is None
+            else:
+                last_close = _price(snap["close"].iloc[-1])
                 if last_close is None:
-                    raise ValueError("corrupt close")
-                if direction > 0:
+                    zone_intact = False
+                elif direction > 0:
                     zone_intact = not (
                         last_close < zone_bottom - buf)
                 elif direction < 0:
                     zone_intact = not (
                         last_close > zone_top + buf)
-            except Exception:  # noqa: BLE001 — a present-but-
-                # corrupt frame cannot prove the zone intact; an
-                # absent frame leaves the leg unmeasured.
-                zone_intact = frame is None
         confluence = self.confluence_read(
             reads, direction=direction, zone=zone)
         thesis_intact = confluence["score"] >= CONFLUENCE_MIN_PIECES
         if thesis_intact:
             for tf in ("D1", "H4"):
                 read = reads.get(tf)
-                if read is not None and _bias_of(read) \
-                        not in (0, direction):
+                if read is not None and _direction(
+                        read.get("bias")) not in (0, direction):
                     thesis_intact = False
                     break
         # The stop belongs under the reader-named structure: the
@@ -832,11 +965,11 @@ class TFReader:
             cands = [c for c in (zone_bottom,) if c is not None]
             for tf in ("H4", "H1"):
                 read = reads.get(tf)
-                points = _read_field(read, "trendline_low")
-                try:
-                    cand = _price(points[-1][1])
-                except (TypeError, IndexError, KeyError):
-                    cand = None
+                points = _seq_list(
+                    read.get("trendline_low"), 2) \
+                    if read is not None else []
+                last = _seq_list(points[-1], 2) if points else []
+                cand = _price(last[1]) if len(last) == 2 else None
                 if cand is not None:
                     cands.append(cand)
             if cands:
@@ -845,11 +978,11 @@ class TFReader:
             cands = [c for c in (zone_top,) if c is not None]
             for tf in ("H4", "H1"):
                 read = reads.get(tf)
-                points = _read_field(read, "trendline_high")
-                try:
-                    cand = _price(points[-1][1])
-                except (TypeError, IndexError, KeyError):
-                    cand = None
+                points = _seq_list(
+                    read.get("trendline_high"), 2) \
+                    if read is not None else []
+                last = _seq_list(points[-1], 2) if points else []
+                cand = _price(last[1]) if len(last) == 2 else None
                 if cand is not None:
                     cands.append(cand)
             if cands:
@@ -857,7 +990,7 @@ class TFReader:
         decision = self.entry_source_decision(
             {**setup, "direction": direction}, reads, confluence)
         entry_moved_to = None
-        if decision["decision"] == "hunt" and zone is not None:
+        if decision["decision"] == "hunt" and zone_top is not None:
             # The hunted entry is the confluence zone's proximal
             # edge (the edge price meets first).
             entry_moved_to = zone_top if direction > 0 else \

@@ -14,6 +14,25 @@ from __future__ import annotations
 import pandas as pd
 
 
+def _real_tzlib(tz) -> bool:
+    """True only for genuine pytz/dateutil tzinfo classes."""
+    try:
+        import pytz.tzinfo
+
+        if isinstance(tz, pytz.tzinfo.BaseTzInfo):
+            return True
+    except Exception:  # noqa: BLE001, S110
+        pass
+    try:
+        from dateutil import tz as _dtz
+
+        return isinstance(tz, (_dtz.tzfile, _dtz.tzutc,
+                               _dtz.tzoffset, _dtz.tzrange,
+                               _dtz.tzstr))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def session_of(ts: pd.Timestamp) -> tuple[str, bool]:
     """Return (session_name, in_killzone) for a UTC timestamp.
 
@@ -45,11 +64,12 @@ def session_of(ts: pd.Timestamp) -> tuple[str, bool]:
             from zoneinfo import ZoneInfo
 
             tz = ts.tzinfo
-            module = type(tz).__module__ or ""
             if not (type(tz) is timezone or type(tz) is ZoneInfo
-                    or module.startswith(("pytz", "dateutil"))):
+                    or _real_tzlib(tz)):
                 # Forged tzinfo lying about its offset minted a
                 # killzone at 23:00 UTC — absent, never guessed.
+                # A spoofed __module__ = "pytz.evil" is not proof:
+                # only real pytz/dateutil classes are trusted.
                 return "off", False
             ts = ts.astimezone(timezone.utc)
     except Exception:  # noqa: BLE001
@@ -79,6 +99,12 @@ def tag_sessions(index: pd.DatetimeIndex) -> tuple[list[str], list[bool]]:
                                            frozenset)):
         return names, kzs
     if isinstance(index, pd.DatetimeIndex):
+        if type(index) is not pd.DatetimeIndex:
+            # Stored stamps win over lying hour/tz accessors.
+            try:
+                index = pd.DatetimeIndex(index)
+            except Exception:  # noqa: BLE001
+                return names, kzs
         # Vectorised hour buckets (perf3): session_of's exact
         # UTC-hour partition; NaT is absent ("off", False).
         import numpy as np
@@ -104,11 +130,20 @@ def tag_sessions(index: pd.DatetimeIndex) -> tuple[list[str], list[bool]]:
             | ((hours >= 12) & (hours < 15))
         kz = kz & ~nat
         return names_arr.tolist(), kz.tolist()
-    try:
-        iterator = iter(index)
-    except TypeError:
-        return names, kzs
-    for ts in iterator:
+    if isinstance(index, (list, tuple)):
+        seq = list.__iter__(index) if isinstance(index, list) \
+            else tuple.__iter__(index)
+        iterator = iter(seq)
+    else:
+        try:
+            iterator = iter(index)
+        except TypeError:
+            return names, kzs
+    # Cap: an infinite/huge generator must not hang the reader;
+    # past the cap the tail is absent, never guessed.
+    for _n, ts in enumerate(iterator):
+        if _n >= 1_000_000:
+            break
         n, k = session_of(ts)
         names.append(n)
         kzs.append(k)

@@ -117,65 +117,128 @@ def _exact_count(value, lo: int, hi: int) -> int | None:
     return int(v) if lo <= int(v) <= hi else None
 
 
-def _frame_ok(frame) -> bool:
-    """Closed bars the reader may measure: a real DataFrame,
-    OHLC present once each as real numeric dtypes (string/bool/
-    complex/object columns are corrupt, not prices float()
-    coerces into existence), finite in-magnitude, geometrically
-    possible on EVERY bar, volume (when present) finite
-    non-negative.  A datetime clock must be ordered, unique,
-    NaT-free and in [2000, 2100] — reversed/duplicated/ancient
-    clocks measure structure backwards or twice.  A naive or
-    range index still reads (structure is order-based) but
-    carries NO clock: ``last_bar_time`` stays absent rather
+def _snapshot_frame(frame):
+    """A plain, writable, frozen copy of the bars, or None.
+
+    Validation and measurement must see ONE frame: a subclass
+    whose ``__getitem__``/``columns``/``__len__`` lies or flips
+    after validation, a caller mutating bars mid-read, and
+    pandas Copy-on-Write read-only backing arrays (owner live
+    2026-12-17: "assignment destination is read-only") all break
+    that if downstream tools re-read the caller's frame.  So the
+    bars are extracted ONCE into copied float arrays, validated
+    as extracted, and rebuilt as a plain DataFrame — downstream
+    measures exactly what was validated, the caller is never
+    mutated, and no read-only array reaches an assignment.
+
+    Closed bars the reader may measure: a real DataFrame, OHLC
+    present once each as real numeric dtypes (string/bool/
+    complex/object/float16 columns are corrupt, not prices
+    float() coerces into existence), finite in-magnitude,
+    geometrically possible on EVERY bar, volume (when present)
+    finite non-negative.  A datetime clock must be ordered,
+    unique, NaT-free and in [2000, 2100] — reversed/duplicated/
+    ancient clocks measure structure backwards or twice.  A
+    naive or range index still reads (structure is order-based)
+    but carries NO clock: ``last_bar_time`` stays absent rather
     than fabricating UTC/1970.  One corrupt bar poisons
     swings/fib/POC alike — the read is absent, never a bias
     measured through corruption."""
-    if not isinstance(frame, pd.DataFrame) or not len(frame) \
-            or len(frame) > _MAX_BARS:
-        return False
-    if frame.columns.has_duplicates:
-        return False
-    cols = ("open", "high", "low", "close")
-    if any(c not in frame.columns for c in cols):
-        return False
-    for c in cols + (("volume",) if "volume" in frame.columns
-                     else ()):
-        if frame[c].dtype.kind not in "fiu":
-            return False
-    idx = frame.index
-    if isinstance(idx, pd.DatetimeIndex):
-        if idx.isna().any() or not idx.is_monotonic_increasing \
-                or idx.has_duplicates \
-                or idx.year.min() < 2000 or idx.year.max() > 2100:
-            return False
-    elif idx.dtype.kind not in "fiu":
-        return False  # string/object/bool clock is fabricated order
-    elif not idx.is_monotonic_increasing or idx.has_duplicates:
-        return False
     try:
-        arr = {c: frame[c].to_numpy(dtype=float)
-               for c in cols + (("volume",)
-                                if "volume" in frame.columns
-                                else ())}
-    except Exception:  # noqa: BLE001 — unmeasurable frame
-        return False
-    o, h, lo, c = arr["open"], arr["high"], arr["low"], arr["close"]
+        if not isinstance(frame, pd.DataFrame):
+            return None
+        n = len(frame)
+        if not n or n > _MAX_BARS:
+            return None
+        labels = list(frame.columns[:256])
+        if len(labels) > 64 or len(frame.dtypes) != len(labels):
+            # A columns property lying about the stored width
+            # (hidden duplicate close) is a forged frame:
+            # dtypes is built from the stored blocks and its
+            # length cannot agree with the lie.
+            return None
+        exact = [c for c in labels if type(c) is str]
+        if len(exact) != len(set(exact)):
+            return None  # a duplicated column is two prices
+        cols = ("open", "high", "low", "close")
+        if any(c not in exact for c in cols):
+            return None
+        data = {}
+        for c in exact:
+            required = c in cols or c == "volume"
+            try:
+                series = frame[c]
+                if not isinstance(series, pd.Series):
+                    if required:
+                        return None
+                    continue
+                dtype = series.dtype
+                if dtype.kind not in "fiu" \
+                        or (dtype.kind == "f"
+                            and dtype.itemsize < 4):
+                    if required:
+                        return None
+                    continue
+                arr = np.array(series.to_numpy(dtype=float),
+                               dtype=float, copy=True)
+            except Exception:  # noqa: BLE001 — unmeasurable
+                if required:
+                    return None
+                continue
+            if arr.shape != (n,):
+                if required:
+                    return None
+                continue
+            if not required and not bool(np.isfinite(arr).all()):
+                continue  # junk extra column: dropped, not read
+            data[c] = arr
+        idx = frame.index
+        if isinstance(idx, pd.DatetimeIndex):
+            stamps = np.array(idx.asi8, dtype=np.int64, copy=True)
+            if len(stamps) != n \
+                    or bool((stamps == np.iinfo(np.int64).min).any()) \
+                    or (n > 1 and not bool((np.diff(stamps) > 0).all())):
+                return None
+            plain_idx = pd.DatetimeIndex(stamps, tz=idx.tz)
+            if plain_idx.year.min() < 2000 \
+                    or plain_idx.year.max() > 2100:
+                return None
+        elif idx.dtype.kind in "fiu":
+            stamps = np.array(idx.to_numpy(dtype=float),
+                              dtype=float, copy=True)
+            if len(stamps) != n \
+                    or not bool(np.isfinite(stamps).all()) \
+                    or (n > 1 and not bool((np.diff(stamps) > 0).all())):
+                return None
+            plain_idx = pd.Index(stamps)
+        else:
+            return None  # string/object/bool clock: fabricated order
+    except Exception:  # noqa: BLE001 — a forged frame object
+        # (raising __len__/columns/index) is absent, never a crash
+        return None
+    o, h, lo, c = (data["open"], data["high"], data["low"],
+                   data["close"])
     if not all(bool(np.isfinite(a).all())
                and bool((a >= MIN_PRICE).all())
                and bool((a <= MAX_PRICE).all())
                for a in (o, h, lo, c)):
-        return False
-    if "volume" in arr:
-        v = arr["volume"]
+        return None
+    if "volume" in data:
+        v = data["volume"]
         if not bool(np.isfinite(v).all()) \
                 or bool((v < 0).any()) \
                 or bool((v > MAX_VOLUME).any()):
-            return False
-    return bool((h >= lo).all()
+            return None
+    if not bool((h >= lo).all()
                 and (h >= o).all() and (h >= c).all()
                 and (lo <= o).all() and (lo <= c).all()
-                and (h <= lo * 100).all())
+                and (h <= lo * 100).all()):
+        return None
+    return pd.DataFrame(data, index=plain_idx)
+
+
+def _frame_ok(frame) -> bool:
+    return _snapshot_frame(frame) is not None
 
 
 def _clean_pairs(value, cap: int = 200) -> list:
@@ -254,7 +317,8 @@ def _clean_zones(value) -> list:
         top, bottom = _price(_get(z, "top")), _price(_get(z, "bottom"))
         index = _exact_count(_get(z, "index"), 0, 10**7)
         if level is None or top is None or bottom is None \
-                or index is None or not bottom <= level <= top:
+                or index is None or not bottom <= level <= top \
+                or top > bottom * 1.25:
             continue
         out.append({"kind": _plain(_get(z, "kind")), "level": level, "top": top,
                     "bottom": bottom, "index": index})
@@ -584,11 +648,11 @@ def read_chart(frame, *, tf: str, direction: int = 0,
     tf = _plain(tf)
     if tf not in READER_TFS:
         return None  # junk clock: absent, never a guessed read
-    try:
-        n_bars = len(frame)
-    except TypeError:
-        return None
-    if frame is None or n_bars < MIN_BARS or not _frame_ok(frame):
+    # Freeze first: every tool below measures the validated
+    # snapshot, never the caller's (possibly lying, mutating or
+    # read-only-backed) frame again.
+    frame = _snapshot_frame(frame)
+    if frame is None or len(frame) < MIN_BARS:
         return None
     direction = _direction(direction)
     level, stop = _price(level), _price(stop)
@@ -608,6 +672,9 @@ def read_chart(frame, *, tf: str, direction: int = 0,
     if not isinstance(highs, (list, tuple)) \
             or not isinstance(lows, (list, tuple)):
         return None
+    # Stored items only: an evil list subclass cannot flip a
+    # swing between the trendline and the journal.
+    highs, lows = _seq(highs, 10000), _seq(lows, 10000)
     try:
         detail = evaluate_bias_detail(frame, swing_n=3)
     except Exception:  # noqa: BLE001 — no bias measured
@@ -615,6 +682,9 @@ def read_chart(frame, *, tf: str, direction: int = 0,
     if not isinstance(detail, dict):
         detail = {}
     bias = _direction(_get(detail, "bias"))
+    detail_text = _get(detail, "detail")
+    if not isinstance(detail_text, str):
+        detail_text = ""  # an evil __str__ is not a bias detail
     phase = ("trend" if bias != 0 else
              "range" if (highs and lows) else "unknown")
     # Trendline points: the last two confirmed swings per side.
@@ -635,14 +705,19 @@ def read_chart(frame, *, tf: str, direction: int = 0,
         rng = swing_range(frame)
     except Exception:  # noqa: BLE001 — no swing range measured
         rng = None
-    if isinstance(rng, (list, tuple)) and len(rng) == 2 \
-            and _price(rng[0]) is not None \
+    rng = _seq(rng, 2)
+    if len(rng) == 2 and _price(rng[0]) is not None \
             and _price(rng[1]) is not None:
         hi, lo = _price(rng[0]), _price(rng[1])
-        fib_levels = [(float(f), float(p)) for f, p in
-                      fib_levels_from_range(hi, lo)
-                      if _price(p) is not None] \
-            if hi > lo else []
+        raw_fib = fib_levels_from_range(hi, lo) if hi > lo else []
+        fib_levels = []
+        for item in _seq(raw_fib, 64):
+            item = _seq(item, 2)
+            if len(item) != 2:
+                continue
+            frac, price = exact_number(item[0]), _price(item[1])
+            if frac is not None and price is not None:
+                fib_levels.append((frac, price))
         if fib_levels and _price(hi) and _price(lo) and hi > lo:
             fib_range = (hi, lo)
             by_frac = dict(fib_levels)
@@ -667,10 +742,10 @@ def read_chart(frame, *, tf: str, direction: int = 0,
         # means no zones, never invented ones
         zones = []
     read = ChartRead(
-        tf=tf, bias=bias, bias_detail=str(_get(detail, "detail") or ""),
+        tf=tf, bias=bias, bias_detail=detail_text,
         phase=phase,
-        swings_high=_seq(highs, 10000),
-        swings_low=_seq(lows, 10000),
+        swings_high=highs,
+        swings_low=lows,
         trendline_high=tl_high, trendline_low=tl_low,
         fib_levels=fib_levels, fib_range=fib_range,
         ote_band=ote_band,
@@ -716,7 +791,8 @@ def atr_of(frame) -> float | None:
     try:
         # ATR14 needs 14 true ranges: a 2-bar "ATR" is a
         # partial-period fabrication, never a buffer scale.
-        if frame is None or len(frame) < 15 or not _frame_ok(frame):
+        frame = _snapshot_frame(frame)
+        if frame is None or len(frame) < 15:
             return None
         value = float(atr14(frame))
         return value if math.isfinite(value) \

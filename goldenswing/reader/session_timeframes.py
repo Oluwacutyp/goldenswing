@@ -159,8 +159,23 @@ def _trusted_tz(tz) -> bool:
         return True
     if type(tz) is timezone or type(tz) is ZoneInfo:
         return True
-    module = type(tz).__module__ or ""
-    return module.startswith(("pytz", "dateutil"))
+    # A spoofed __module__ = "pytz.evil" is not proof: only
+    # genuine pytz/dateutil tzinfo classes are trusted.
+    try:
+        import pytz.tzinfo
+
+        if isinstance(tz, pytz.tzinfo.BaseTzInfo):
+            return True
+    except Exception:  # noqa: BLE001, S110
+        pass
+    try:
+        from dateutil import tz as _dtz
+
+        return isinstance(tz, (_dtz.tzfile, _dtz.tzutc,
+                               _dtz.tzoffset, _dtz.tzrange,
+                               _dtz.tzstr))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _as_utc(ts) -> datetime | None:
@@ -188,6 +203,17 @@ def _as_utc(ts) -> datetime | None:
         if not _trusted_tz(ts.tzinfo):
             return None
         return ts.astimezone(UTC)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _plain_dti(index):
+    """Plain DatetimeIndex over stored stamps: a subclass
+    lying about hour/asi8/tz must not mint a session/day."""
+    if type(index) is pd.DatetimeIndex:
+        return index
+    try:
+        return pd.DatetimeIndex(index)
     except Exception:  # noqa: BLE001
         return None
 
@@ -267,7 +293,9 @@ def tag_sessions(index) -> tuple[list[str], list[str | None]]:
                                            frozenset)):
         return names, kzs
     if isinstance(index, pd.DatetimeIndex):
-        idx = index
+        idx = _plain_dti(index)
+        if idx is None:
+            return names, kzs
         try:
             if idx.tz is None:
                 idx = idx.tz_localize(UTC)
@@ -276,8 +304,8 @@ def tag_sessions(index) -> tuple[list[str], list[str | None]]:
             # (absent per bar), never a crash.
             idx.tz_convert(NEW_YORK)
         except Exception:  # noqa: BLE001
-            return ([session_of(ts)[0] for ts in index],
-                    [session_of(ts)[1] for ts in index])
+            return ([session_of(ts)[0] for ts in idx],
+                    [session_of(ts)[1] for ts in idx])
         if len(idx) == 0:
             return names, kzs
 
@@ -333,15 +361,73 @@ def tag_sessions(index) -> tuple[list[str], list[str | None]]:
         names_arr[nat] = "off"
         kz_arr[nat] = None
         return names_arr.tolist(), kz_arr.tolist()
-    try:
-        iterator = iter(index)
-    except TypeError:
-        return names, kzs
-    for ts in iterator:
+    if isinstance(index, (list, tuple)):
+        seq = list.__iter__(index) if isinstance(index, list) \
+            else tuple.__iter__(index)
+        iterator = iter(seq)
+    else:
+        try:
+            iterator = iter(index)
+        except TypeError:
+            return names, kzs
+    # Cap: an infinite/huge generator must not hang the reader.
+    for _n, ts in enumerate(iterator):
+        if _n >= 1_000_000:
+            break
         n, k = session_of(ts)
         names.append(n)
         kzs.append(k)
     return names, kzs
+
+
+def _coerce_clock_index(index):
+    """DatetimeIndex from a clock-like input or None (absent).
+
+    Numeric list/tuple/array/Index entries are NOT epoch-ns
+    clocks (they fabricated 1970 trading days); generators and
+    other iterables are absent, never consumed forever."""
+    if isinstance(index, pd.Series):
+        if type(index) is not pd.Series:
+            try:
+                mgr = object.__getattribute__(index, "_mgr")
+                index = pd.Series._from_mgr(mgr, axes=mgr.axes)
+            except Exception:  # noqa: BLE001
+                return None
+        if index.dtype.kind in "biufc":
+            return pd.DatetimeIndex([pd.NaT] * len(index))
+        try:
+            return _plain_dti(pd.DatetimeIndex(index))
+        except Exception:  # noqa: BLE001
+            return None
+    if isinstance(index, pd.DatetimeIndex):
+        return _plain_dti(index)
+    if index is None or isinstance(
+            index, (str, bytes, int, float, dict, set, frozenset)):
+        return None
+    if isinstance(index, np.ndarray):
+        if index.ndim != 1 or index.dtype.kind in "biufc":
+            return None
+        index = index.tolist()
+    elif isinstance(index, pd.Index):
+        if index.dtype.kind in "biufc":
+            return None
+        index = list(index)
+    elif isinstance(index, (list, tuple)):
+        seq = list.__iter__(index) if isinstance(index, list) \
+            else tuple.__iter__(index)
+        index = list(seq)
+        if any(isinstance(v, (bool, int, float, np.number))
+               for v in index):
+            return None
+    else:
+        return None
+    if len(index) > 1_000_000:
+        return None
+    try:
+        idx = pd.to_datetime(index, utc=True, errors="coerce")
+    except (TypeError, ValueError):
+        return None
+    return idx if isinstance(idx, pd.DatetimeIndex) else None
 
 
 def trading_day_keys(index) -> pd.DatetimeIndex:
@@ -353,26 +439,9 @@ def trading_day_keys(index) -> pd.DatetimeIndex:
     live/day_context.trading_day_key — (NY wall + 6h) normalized —
     kept here so the reader/features layer needs no live import.
     NaT stays NaT."""
-    idx = index
-    if isinstance(idx, pd.Series):
-        if idx.dtype.kind in "biufc":
-            # Numeric bars are not epoch-ns clocks (an int series
-            # fabricated 1970 trading days).
-            return pd.DatetimeIndex([pd.NaT] * len(idx))
-        idx = pd.DatetimeIndex(idx)
-    if not isinstance(idx, pd.DatetimeIndex):
-        # Junk clock is absent: a scalar / string / number has no
-        # bars (an int read as epoch-ns fabricated 1970); a
-        # list-like coerces with unparseable entries as NaT.
-        if idx is None or isinstance(idx, (str, bytes, int, float,
-                                           dict, set, frozenset)):
-            return pd.DatetimeIndex([])
-        try:
-            idx = pd.to_datetime(idx, utc=True, errors="coerce")
-        except (TypeError, ValueError):
-            return pd.DatetimeIndex([])
-        if not isinstance(idx, pd.DatetimeIndex):
-            return pd.DatetimeIndex([])
+    idx = _coerce_clock_index(index)
+    if idx is None:
+        return pd.DatetimeIndex([])
     try:
         if idx.tz is None:
             idx = idx.tz_localize(UTC)
@@ -400,7 +469,8 @@ def trading_day_ids(index) -> np.ndarray:
     negative ids so each resets its own session instead of
     grouping into a phantom day."""
     keys = trading_day_keys(index)
-    days = np.asarray(keys.view("int64")) // 86_400_000_000_000
+    days = np.array(keys.view("int64"), copy=True) \
+        // 86_400_000_000_000
     nat = np.asarray(keys.isna())
     if nat.any():
         days = days.copy()
@@ -417,21 +487,15 @@ def trading_day_close_ns(keys: pd.DatetimeIndex) -> np.ndarray:
     component rides along.  Base added 17h first and then, for
     tz-aware keys, converted and added 17h AGAIN — an aware
     key's close landed ~17h late (feed4 lane)."""
-    if isinstance(keys, pd.Series):
-        if keys.dtype.kind in "biufc":
+    coerced = _coerce_clock_index(keys)
+    if coerced is None:
+        # Numeric series keeps its length as absent closes.
+        if isinstance(keys, pd.Series) \
+                and keys.dtype.kind in "biufc":
             return np.full(len(keys), np.iinfo(np.int64).min,
                            dtype=np.int64)
-        keys = pd.DatetimeIndex(keys)
-    if not isinstance(keys, pd.DatetimeIndex):
-        if keys is None or isinstance(keys, (str, bytes, int, float,
-                                             dict, set, frozenset)):
-            return np.empty(0, dtype=np.int64)
-        try:
-            keys = pd.to_datetime(keys, utc=True, errors="coerce")
-        except (TypeError, ValueError):
-            return np.empty(0, dtype=np.int64)
-        if not isinstance(keys, pd.DatetimeIndex):
-            return np.empty(0, dtype=np.int64)
+        return np.empty(0, dtype=np.int64)
+    keys = coerced
     # Normalize to the represented calendar date, drop any tz,
     # then place 17:00 on that date's New York wall clock.
     try:
@@ -439,7 +503,9 @@ def trading_day_close_ns(keys: pd.DatetimeIndex) -> np.ndarray:
         if dates.tz is not None:
             dates = dates.tz_localize(None)
         close_wall = dates + pd.Timedelta(hours=17)
-        return close_wall.tz_localize(NEW_YORK).tz_convert(UTC).asi8
+        return np.array(
+            close_wall.tz_localize(NEW_YORK).tz_convert(UTC).asi8,
+            copy=True)
     except Exception:  # noqa: BLE001
         return np.full(len(keys), np.iinfo(np.int64).min,
                        dtype=np.int64)
@@ -461,7 +527,7 @@ def _clean_label(value, known=()):
         _LABEL_RE = re.compile(
             r"^[A-Za-z0-9][A-Za-z0-9 _-]{0,63}$")
     stored = _stored_str(value)
-    if stored is None:
+    if stored is None or len(stored) > 256:
         return None
     text = stored.strip()
     if not text:
@@ -480,7 +546,9 @@ def _clean_tags(tags):
     out = []
     seq = list.__iter__(tags) if isinstance(tags, list) \
         else tuple.__iter__(tags)
-    for tag in list(seq)[:32]:
+    import itertools
+
+    for tag in itertools.islice(seq, 32):
         if not isinstance(tag, str):
             continue
         text = _stored_str(tag)

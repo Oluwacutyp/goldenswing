@@ -39,8 +39,46 @@ def _price_value(v) -> float:
     return fv if math.isfinite(fv) else float("nan")
 
 
+def _plain_series(col):
+    """Plain Series over the stored manager: a subclass lying
+    about dtype/array/iteration must not fabricate prices."""
+    if type(col) is pd.Series:
+        return col
+    try:
+        mgr = object.__getattribute__(col, "_mgr")
+        return pd.Series._from_mgr(mgr, axes=mgr.axes)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _plain_frame(df):
+    """Plain DataFrame over the stored manager (lying
+    __getitem__/columns claims never reach the indicators)."""
+    if type(df) is pd.DataFrame:
+        return df
+    try:
+        mgr = object.__getattribute__(df, "_mgr")
+        return pd.DataFrame._from_mgr(mgr, axes=mgr.axes)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _finite_copy(arr) -> np.ndarray:
+    """Writeable plain float copy, non-finite absent (NaN):
+    inf / longdouble-overflow prices are junk, never evidence,
+    and the caller's buffer is never aliased or mutated."""
+    out = np.array(arr, dtype=float, copy=True)
+    if not np.isfinite(out).all():
+        out[~np.isfinite(out)] = np.nan
+    return out
+
+
 def coerce_price_array(col: pd.Series) -> np.ndarray:
     """Column as float array with object-junk rejected (above)."""
+    if isinstance(col, pd.Series):
+        col = _plain_series(col)
+        if col is None:
+            return np.full(0, np.nan)
     if not isinstance(col, pd.Series):
         # A bare list/tuple/array of values coerces elementwise;
         # anything else (scalar/str/dict) is absent, never a crash.
@@ -67,12 +105,13 @@ def coerce_price_array(col: pd.Series) -> np.ndarray:
         except Exception:  # noqa: BLE001
             return np.full(n, np.nan)
     try:
-        return pd.to_numeric(col, errors="coerce") \
-            .to_numpy(dtype=float, na_value=np.nan, copy=True)
+        return _finite_copy(pd.to_numeric(col, errors="coerce")
+                            .to_numpy(dtype=float, na_value=np.nan,
+                                      copy=True))
     except Exception:  # noqa: BLE001
         try:
-            return pd.to_numeric(col, errors="coerce") \
-                .to_numpy(dtype=float, copy=True)
+            return _finite_copy(pd.to_numeric(col, errors="coerce")
+                                .to_numpy(dtype=float, copy=True))
         except Exception:  # noqa: BLE001
             return np.full(n, np.nan)
 
@@ -101,14 +140,19 @@ def _float_array(values) -> np.ndarray:
                 [np.nan if m else _price_value(v)
                  for v, m in zip(values.data, mask)], dtype=float)
         try:
-            out = values.data.astype(float).copy()
+            out = _finite_copy(
+                np.asarray(values.data).view(np.ndarray))
         except Exception:  # noqa: BLE001
             return np.full(len(values), np.nan)
         out[np.ma.getmaskarray(values)] = np.nan
         return out
     if isinstance(values, (list, tuple)):
         try:
-            values = list(values)
+            # Stored items win: a subclass __iter__ claiming
+            # other values (or never ending) is ignored.
+            seq = list.__iter__(values) if isinstance(values, list) \
+                else tuple.__iter__(values)
+            values = list(seq)
         except Exception:  # noqa: BLE001
             return np.full(0, np.nan)
         if any(isinstance(v, (list, tuple, dict, set, np.ndarray))
@@ -121,17 +165,18 @@ def _float_array(values) -> np.ndarray:
         return np.full(0, np.nan)
     if arr.ndim != 1:
         return np.full(0, np.nan)
-    if arr.dtype.kind in "bcmM":
+    if arr.dtype.kind in "bcmMSV":
+        # Structured (V) dress fabricated its first field as a
+        # price; bytes/bool/complex/datetime likewise absent.
         return np.full(len(arr), np.nan)
     if arr.dtype.kind in "OU":
         return np.array([_price_value(v) for v in arr], dtype=float)
-    if arr.dtype.kind == "S":
-        return np.full(len(arr), np.nan)
     try:
-        # Copy: returning the caller's float64 buffer let
-        # downstream masking mutate it / crash read-only.
-        return arr.copy() if arr.dtype == np.float64 \
-            else arr.astype(float)
+        # Plain writeable copy, non-finite absent: returning
+        # the caller's buffer let downstream masking mutate
+        # it / crash read-only, and inf/longdouble-overflow
+        # passed as price evidence.
+        return _finite_copy(arr.view(np.ndarray))
     except (TypeError, ValueError, OverflowError):
         return np.full(len(arr), np.nan)
 
@@ -139,11 +184,15 @@ def _float_array(values) -> np.ndarray:
 def _column(df, name: str) -> pd.Series:
     """One column as float; missing/non-numeric is absent (all-NaN),
     never a crash in the live path."""
+    if isinstance(df, pd.DataFrame):
+        df = _plain_frame(df)
     try:
         if not isinstance(df, pd.DataFrame) or name not in df.columns:
             idx = df.index if isinstance(df, pd.DataFrame) else None
             return pd.Series(np.nan, index=idx, dtype=float)
         col = df[name]
+        if isinstance(col, pd.Series):
+            col = _plain_series(col)
     except Exception:  # noqa: BLE001
         return pd.Series(np.nan, dtype=float)
     # Duplicate column (ambiguous) / bool / complex / timedelta /
@@ -221,6 +270,8 @@ def atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
     is kept so every consumer reads one ruler.
     """
     from ..live.atr import atr_series as _canonical_atr_series
+    if isinstance(df, pd.DataFrame):
+        df = _plain_frame(df)
     if not isinstance(df, pd.DataFrame):
         return pd.Series(dtype=float)
 

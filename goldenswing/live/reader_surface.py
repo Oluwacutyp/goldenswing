@@ -43,6 +43,7 @@ Design provenance (design-first; names + links in the lane record):
 from __future__ import annotations
 
 import math
+import sys
 
 from .chart_read import READER_TFS
 
@@ -75,8 +76,18 @@ def _clean_text(value, cap=200) -> str:
     stored = _stored_str(value)
     if stored is None:
         return ""
+    # Bounded slice first: never join a 100MB "detail" whole.
     return "".join(c if 32 <= ord(c) < 127 else " "
-                   for c in stored)[:cap].strip()
+                   for c in stored[:cap * 8])[:cap].strip()
+
+
+def _numpy_scalar(value):
+    """A real numpy scalar (module strings are forgeable), or
+    None: np.bool_/np.str_ dress is not a number."""
+    numpy = sys.modules.get("numpy")
+    if numpy is None or not isinstance(value, numpy.generic):
+        return None
+    return value
 
 
 def _exact_int(value):
@@ -87,9 +98,11 @@ def _exact_int(value):
             return int.__int__(value)
         except Exception:  # noqa: BLE001
             return None
-    if (type(value).__module__ or "") == "numpy":
+    scalar = _numpy_scalar(value)
+    if scalar is not None and type(scalar).__name__.startswith(
+            ("int", "uint")):
         try:
-            return int(value)
+            return int(scalar)
         except (TypeError, ValueError, OverflowError):
             return None
     return None
@@ -102,12 +115,54 @@ def _snapshot(value) -> dict:
         return {}
     out = {}
     try:
-        items = list(dict.items(value))
+        # Bounded scan of stored items; keys past the cap are
+        # absent (fail-closed), never a stall.
+        for scanned, (key, val) in enumerate(dict.items(value)):
+            if scanned >= 8192:
+                break
+            if type(key) is str and key not in out:
+                out[key] = val
     except Exception:  # noqa: BLE001
         return {}
-    for key, val in items:
-        if type(key) is str and key not in out:
-            out[key] = val
+    return out
+
+
+def _seq_list(value, cap):
+    """Stored items of a list/tuple, capped — an evil subclass
+    ``__iter__`` never runs."""
+    if isinstance(value, list):
+        return list.__getitem__(value, slice(None, cap))
+    if isinstance(value, tuple):
+        return list(tuple.__getitem__(value, slice(None, cap)))
+    return []
+
+
+def _freeze_reads(reads, fields) -> dict:
+    """One frozen plain dict per TF, or None when absent: each
+    field read once (flipping getters cannot split headline
+    from rows), identity aliases count once, and a read whose
+    own ``tf`` contradicts its key is missing."""
+    reads = _snapshot(reads)
+    out = {}
+    seen = set()
+    for tf in READER_TFS:
+        read = reads.get(tf)
+        if read is None or id(read) in seen:
+            out[tf] = None
+            continue
+        seen.add(id(read))
+        if isinstance(read, dict):
+            snap = _snapshot(read)
+            if _stored_str(snap.get("tf", tf)) != tf:
+                out[tf] = None
+                continue
+            out[tf] = {name: snap.get(name) for name in fields}
+        else:
+            if _stored_str(_read_field(read, "tf", tf)) != tf:
+                out[tf] = None
+                continue
+            out[tf] = {name: _read_field(read, name)
+                       for name in fields}
     return out
 
 
@@ -135,17 +190,18 @@ def _price(value) -> float | None:
             v = float(int.__int__(value))
         elif isinstance(value, float):
             v = float.__float__(value)
-        elif (type(value).__module__ or "") in ("numpy", "decimal"):
+        elif (_numpy_scalar(value) is not None and
+                type(value).__name__.startswith(
+                    ("int", "uint", "float", "longdouble"))) \
+                or (type(value).__module__ == "decimal"
+                    and "decimal" in sys.modules and isinstance(
+                        value, sys.modules["decimal"].Decimal)):
             v = float(value)
         else:
             return None
     except (TypeError, ValueError, OverflowError):
         return None
     return v if math.isfinite(v) and 1e-9 < v < 1e15 else None
-
-
-def _bias_of(read) -> int:
-    return _direction(_read_field(read, "bias", 0))
 
 
 def _dict_or_empty(value) -> dict:
@@ -158,7 +214,7 @@ def _tf_list(value) -> list:
     if not isinstance(value, (list, tuple)):
         return []
     out = []
-    for tf in list(value)[:64]:
+    for tf in _seq_list(value, 64):
         stored = _stored_str(tf)
         if stored in READER_TFS and stored not in out:
             out.append(stored)
@@ -202,13 +258,16 @@ def reader_surface_model(reader_data, *, direction: int = 0,
                 "rows": [], "confluence_line": "",
                 "entry_line": "", "validity_line": "",
                 "as_of": _clean_text(as_of, 64)}
-    reads = _dict_or_empty(reader_data.get("chart_reads"))
+    reads = _freeze_reads(reader_data.get("chart_reads"), (
+        "bias", "phase", "poc", "ote_band", "bars_count",
+        "displacement", "acceptance"))
+    has_reads = any(read is not None for read in reads.values())
     agreement = _dict_or_empty(reader_data.get("tf_agreement"))
     confluence = _dict_or_empty(reader_data.get("confluence"))
     entry_source = _dict_or_empty(reader_data.get("entry_source"))
     validity = _dict_or_empty(reader_data.get("validity"))
     direction = _direction(direction)
-    if reads:
+    if has_reads:
         # Headline counts come from the reads themselves, never
         # from agreement lists that may be stale beside them.
         agree, conflict, neutral, missing = [], [], [], []
@@ -218,7 +277,7 @@ def reader_surface_model(reader_data, *, direction: int = 0,
             if read is None:
                 missing.append(tf)
                 continue
-            bias = _bias_of(read)
+            bias = _direction(read.get("bias"))
             if bias:
                 votes[bias] += 1
             if bias == 0:
@@ -231,11 +290,13 @@ def reader_surface_model(reader_data, *, direction: int = 0,
                     else -1 if votes[-1] > votes[1] else 0)
         if not direction and majority:
             agree = [tf for tf in READER_TFS
-                     if _bias_of(reads.get(tf)) == majority]
+                     if reads.get(tf) is not None
+                     and _direction(reads[tf].get("bias")) == majority]
             conflict = [tf for tf in READER_TFS
-                        if _bias_of(reads.get(tf)) == -majority]
+                        if reads.get(tf) is not None
+                        and _direction(reads[tf].get("bias"))
+                        == -majority]
     else:
-        majority = _direction(agreement.get("majority"))
         agree = _tf_list(agreement.get("agree"))
         conflict = [tf for tf in _tf_list(agreement.get("conflict"))
                     if tf not in agree]
@@ -244,6 +305,17 @@ def reader_surface_model(reader_data, *, direction: int = 0,
         missing = [tf for tf in _tf_list(agreement.get("missing"))
                    if tf not in agree and tf not in conflict
                    and tf not in neutral]
+        # TFs named in no list are missing, never vanished; and
+        # the majority is derived from the lists themselves — a
+        # stored majority contradicting its own agree/conflict
+        # counts must not headline the opposite verdict.
+        named = set(agree + conflict + neutral + missing)
+        missing += [tf for tf in READER_TFS if tf not in named]
+        ref_sign = direction or _direction(
+            agreement.get("majority")) or 1
+        majority = (ref_sign if len(agree) > len(conflict)
+                    else -ref_sign if len(conflict) > len(agree)
+                    else 0)
     ref = direction if direction else majority
     if direction:
         side = "long" if direction > 0 else "short"
@@ -251,7 +323,7 @@ def reader_surface_model(reader_data, *, direction: int = 0,
         # the headline: four fast clocks agreeing while structure
         # fights is a split read, never "timeframes back it"
         # (real export 2026-12-11: H4/H2 short, M15-M1 long).
-        structure = [_bias_of(reads.get(tf))
+        structure = [_direction(reads[tf].get("bias"))
                      for tf in ("D1", "H4", "H1")
                      if reads.get(tf) is not None]
         struct_for = sum(1 for b in structure if b == direction)
@@ -288,7 +360,7 @@ def reader_surface_model(reader_data, *, direction: int = 0,
                          "poc": None, "ote_band": None,
                          "reaction": "", "bars_count": 0})
             continue
-        bias = _bias_of(read)
+        bias = _direction(read.get("bias"))
         if bias == 0:
             state = "neutral"
         elif ref and bias == ref:
@@ -297,30 +369,29 @@ def reader_surface_model(reader_data, *, direction: int = 0,
             state = "conflict"
         else:
             state = "neutral"
-        disp = _stored_str(_read_field(read, "displacement")) \
-            or "absent"
+        disp = _stored_str(read.get("displacement")) or "absent"
         if disp not in ("absent", "none", "weak", "strong"):
             disp = "absent"
-        acc = _stored_str(_read_field(read, "acceptance")) or "absent"
+        acc = _stored_str(read.get("acceptance")) or "absent"
         if acc not in ("absent", "accepted", "forming", "rejected"):
             acc = "absent"
         reaction = ""
         if disp != "absent" or acc != "absent":
             reaction = f"displacement {disp}, acceptance {acc}"
-        ote = _read_field(read, "ote_band")
+        ote = _seq_list(read.get("ote_band"), 2)
         ote_band = None
-        if isinstance(ote, (list, tuple)) and len(ote) == 2:
+        if len(ote) == 2:
             lo, hi = _price(ote[0]), _price(ote[1])
             if lo is not None and hi is not None and lo <= hi:
                 ote_band = [lo, hi]
-        bars = _exact_int(_read_field(read, "bars_count", 0))
+        bars = _exact_int(read.get("bars_count"))
         rows.append({
             "tf": tf, "state": state,
             "bias_word": _BIAS_WORD.get(bias, "flat"),
-            "phase": (_stored_str(_read_field(read, "phase"))
-                      if _stored_str(_read_field(read, "phase"))
+            "phase": (_stored_str(read.get("phase"))
+                      if _stored_str(read.get("phase"))
                       in ("trend", "range", "unknown") else ""),
-            "poc": _price(_read_field(read, "poc")),
+            "poc": _price(read.get("poc")),
             "ote_band": ote_band,
             "reaction": reaction,
             "bars_count": min(10_000_000, max(0, bars or 0)),
@@ -329,7 +400,7 @@ def reader_surface_model(reader_data, *, direction: int = 0,
     pieces = []
     if isinstance(raw_pieces, (list, tuple)):
         seen_pieces = set()
-        for raw in list(raw_pieces)[:32]:
+        for raw in _seq_list(raw_pieces, 32):
             piece = _stored_str(raw)
             if piece is None or piece in seen_pieces:
                 continue
@@ -347,7 +418,8 @@ def reader_surface_model(reader_data, *, direction: int = 0,
                 pieces.append(_piece_words(piece))
     zone = _dict_or_empty(confluence.get("zone"))
     z_top, z_bottom = _price(zone.get("top")), _price(zone.get("bottom"))
-    if z_top is not None and z_bottom is not None and z_top >= z_bottom:
+    if z_top is not None and z_bottom is not None \
+            and z_bottom <= z_top <= z_bottom * 1.25:
         zone_tf = _stored_str(zone.get("tf"))
         where = (f"zone {z_bottom:,.1f}–{z_top:,.1f} "
                  f"({zone_tf if zone_tf in READER_TFS else '?'})")
@@ -417,10 +489,11 @@ def render_reader_text(model: dict, *, compact: bool = False) -> str:
     Full adds the per-TF table (the MTF bias-table shape).
     """
     model = _snapshot(model)
-    if not model.get("available"):
-        line = _clean_text(model.get("verdict_line"), 500) \
-            or "Reader: no measurement."
-        return f"reader: {line}"
+    if model.get("available") is not True:
+        # A forged "false" string is absent, and its verdict
+        # line is not echoed as if the reader had spoken.
+        return "reader: Reader: no measurement — the reader " \
+            "did not run for this candidate."
     lines = [f"reader: {_clean_text(model.get('verdict_line'), 500)}"]
     for key in ("confluence_line", "entry_line", "validity_line"):
         cleaned = _clean_text(model.get(key), 500)
@@ -431,8 +504,7 @@ def render_reader_text(model: dict, *, compact: bool = False) -> str:
         lines.append(f"{'TF':<5}{'bias':<8}{'phase':<9}{'state':<14}"
                      f"{'POC':>10}  reaction")
         rows = model.get("rows")
-        for r in list(rows)[:32] \
-                if isinstance(rows, (list, tuple)) else []:
+        for r in _seq_list(rows, 32):
             if not isinstance(r, dict):
                 continue
             r = _snapshot(r)
@@ -482,7 +554,7 @@ def measure_reader_on_frames(frames, *, direction: int = 0,
         try:
             from .zones import fib_flip_zone_dict
             zone = fib_flip_zone_dict(
-                (frames or {}).get(birth_tf),
+                reader.frames.get(birth_tf),
                 direction=direction, tf=birth_tf)
         except Exception:  # noqa: BLE001 — no flip zone measured
             # means no zone, never an invented one
@@ -512,11 +584,19 @@ def _load_export_frames(export_dir) -> dict:
 
     frames = {}
     for tf in READER_TFS:
-        path = next(Path(export_dir).glob(f"mt5-{tf}-*.csv"), None)
-        if path is None:
+        try:
+            path = next(
+                Path(export_dir).glob(f"mt5-{tf}-*.csv"), None)
+            if path is None:
+                continue
+            # Bounded read; one corrupt export is that TF
+            # missing (named), never a CLI crash.  The reader
+            # itself rejects >1M bars as absent.
+            frames[tf] = pd.read_csv(
+                path, parse_dates=["time"], index_col="time",
+                nrows=1_000_001)
+        except Exception:  # noqa: BLE001, S112 — corrupt export
             continue
-        frames[tf] = pd.read_csv(path, parse_dates=["time"],
-                                  index_col="time")
     return frames
 
 
