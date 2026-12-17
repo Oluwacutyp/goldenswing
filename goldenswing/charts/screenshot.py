@@ -23,6 +23,7 @@ is never mistaken for the TradingView render.
 from __future__ import annotations
 
 import glob
+import itertools
 import math
 import os
 import shutil
@@ -105,12 +106,17 @@ def stamp_png_text(png: bytes, fields: dict) -> bytes:
             or type(fields) is not dict:
         return png
     chunks = b""
+    stamped_keys = set()
     for key, value in list(fields.items())[:_MAX_TEXT_FIELDS]:
         if type(key) is not str:
             continue
         clean_key = "".join(
             ch for ch in key[:128] if 32 <= ord(ch) < 127).strip()[:64]
-        if not clean_key:
+        if not clean_key or clean_key in stamped_keys:
+            # Two raw keys cleaning to one provenance key
+            # ("Chart-Record" / "Chart-Record ") stamped twice:
+            # first wins here, last wins in other PNG readers —
+            # an ambiguous provenance is a forged one.
             continue
         if type(value) is str:
             text = value[:_MAX_TEXT_VALUE]
@@ -130,13 +136,44 @@ def stamp_png_text(png: bytes, fields: dict) -> bytes:
         data = (clean_key.encode("latin-1", "replace")
                 + b"\x00"
                 + text.encode("latin-1", "replace"))
+        stamped_keys.add(clean_key)
         chunks += (struct.pack(">I", len(data)) + b"tEXt" + data
                    + struct.pack(
                        ">I",
                        zlib.crc32(b"tEXt" + data) & 0xFFFFFFFF))
     if not chunks:
         return bytes(png)
-    return bytes(png[:insert_at]) + chunks + bytes(png[insert_at:])
+    # Drop pre-existing tEXt chunks carrying a key we are about
+    # to stamp: a forged earlier stamp left in the file reads
+    # as provenance to last-wins readers even though our stamp
+    # sits first.  Only well-formed chunks are walked; anything
+    # malformed stops the walk and the tail rides untouched.
+    tail = bytes(png[insert_at:])
+    kept = bytearray()
+    pos = 0
+    while pos + 12 <= len(tail):
+        length = struct.unpack(">I", tail[pos:pos + 4])[0]
+        ctype = bytes(tail[pos + 4:pos + 8])
+        if length > len(tail) - pos - 12:
+            break
+        chunk = tail[pos:pos + 12 + length]
+        drop = False
+        if ctype == b"tEXt" and length <= 65792:
+            data = bytes(tail[pos + 8:pos + 8 + length])
+            crc = struct.unpack(
+                ">I", tail[pos + 8 + length:pos + 12 + length])[0]
+            if zlib.crc32(ctype + data) & 0xFFFFFFFF == crc \
+                    and b"\x00" in data:
+                old_key = data.partition(b"\x00")[0].decode(
+                    "latin-1", "replace")
+                drop = old_key in stamped_keys
+        if not drop:
+            kept += chunk
+        pos += 12 + length
+        if ctype == b"IEND":
+            break
+    kept += tail[pos:]
+    return bytes(png[:insert_at]) + chunks + bytes(kept)
 
 
 def read_png_text(png: bytes) -> dict:
@@ -192,7 +229,8 @@ def _provisioned_candidates() -> list:
         caches.append(Path(local) / "ms-playwright")
     for cache in caches:
         for pattern in _PLAYWRIGHT_PATTERNS:
-            out.extend(sorted(glob.glob(str(cache / pattern))))
+            out.extend(sorted(itertools.islice(
+                glob.iglob(str(cache / pattern)), 256)))
     for root in (Path.home() / "workspace" / "tools",
                  Path.home() / "tools"):
         if root.is_dir():
@@ -200,7 +238,8 @@ def _provisioned_candidates() -> list:
                             "**/headless_shell",
                             "**/chrome-headless-shell"):
                 out.extend(sorted(
-                    str(p) for p in root.glob(pattern) if p.is_file()))
+                    str(p) for p in itertools.islice(
+                        root.glob(pattern), 256) if p.is_file()))
     return out
 
 
@@ -296,7 +335,15 @@ def screenshot_html(html: str, *, width: int, height: int,
             subprocess.run(args, capture_output=True, timeout=timeout)
         except Exception:
             return None
-        if not out.is_file():
+        try:
+            st = out.lstat()
+        except OSError:
+            return None
+        # A browser (or a planted link in its temp dir) writing
+        # gigabytes / a symlink target is not a screenshot:
+        # bound the read before it happens.
+        import stat as _stat
+        if not _stat.S_ISREG(st.st_mode) or st.st_size > 64_000_000:
             return None
         png = out.read_bytes()
         # The shot must be a complete PNG at the exact geometry

@@ -81,7 +81,13 @@ from threading import BoundedSemaphore, Lock, Thread
 from urllib.parse import parse_qs, urlparse
 
 from ..reader import session_timeframes as sessions
-from .safe_json import clean_bar_rows, dumps_strict
+from .safe_json import (
+    clean_bar_rows,
+    dumps_strict,
+    exact_number,
+    is_secret_key,
+    redact_secret_text,
+)
 from .structure import measure_workspace, mtf_state
 from .terminal import build_terminal_page
 
@@ -144,19 +150,7 @@ def _stored_int(value):
 
 
 def _finite_num(value):
-    if isinstance(value, bool) or not isinstance(value, numbers.Real):
-        return None
-    try:
-        # Stored value, not a subclass __float__ claim.
-        if isinstance(value, float):
-            v = float.__float__(value)
-        elif isinstance(value, int):
-            v = int.__float__(value)
-        else:
-            v = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return v if math.isfinite(v) and abs(v) < 1e15 else None
+    return exact_number(value)
 
 
 def _clean_text(value, cap):
@@ -167,7 +161,7 @@ def _clean_text(value, cap):
     clean = "".join(c if c.isprintable()
                     and not 0xD800 <= ord(c) <= 0xDFFF else " "
                     for c in stored).strip()
-    return clean or None
+    return redact_secret_text(clean) or None
 
 
 def _clean_studies(raw):
@@ -191,14 +185,15 @@ def _clean_studies(raw):
     if isinstance(zone, dict):
         top, bottom = _finite_num(_dict_get(zone, "top")), \
             _finite_num(_dict_get(zone, "bottom"))
-        if top is not None and bottom is not None and top >= bottom:
+        if top is not None and bottom is not None \
+                and top >= bottom > 0:
             out["zone"] = {"top": top, "bottom": bottom}
     seen_nearby = set()
     for z in _seq_snapshot(_dict_get(raw, "nearby"), 50) or []:
         if not isinstance(z, dict):
             continue
         level = _finite_num(_dict_get(z, "level"))
-        if level is None:
+        if level is None or level <= 0:
             continue
         side = _stored_str(_dict_get(z, "side"))
         tier = _stored_str(_dict_get(z, "tier"))
@@ -220,13 +215,15 @@ def _clean_studies(raw):
             if pair is not None and len(pair) >= 2:
                 frac, price = _finite_num(pair[0]), \
                     _finite_num(pair[1])
-                if frac is not None and price is not None:
+                if frac is not None and price is not None \
+                        and 0.0 <= frac <= 2.0 and price > 0:
                     levels.append([frac, price])
         def _pair(v):
             pair = _seq_snapshot(v, 2)
             if pair is not None and len(pair) >= 2:
                 lo, hi = _finite_num(pair[0]), _finite_num(pair[1])
-                if lo is not None and hi is not None and hi >= lo:
+                if lo is not None and hi is not None \
+                        and hi >= lo > 0:
                     return [lo, hi]
             return None
         out["fib"] = {"levels": levels,
@@ -238,31 +235,31 @@ def _clean_studies(raw):
 _SENSITIVE_KEY_PARTS = {
     "token", "path", "secret", "password", "passwd", "credential",
     "credentials", "authorization", "cookie", "apikey", "privatekey",
-    "auth", "bearer", "accesskey", "secretkey"}
+    "auth", "bearer", "accesskey", "secretkey", "jwt",
+    "authkey", "signingkey", "mnemonic", "seedphrase", "private"}
 
 
 def _sensitive_key(key: str) -> bool:
-    # Respelled keys leaked whole: camelCase (authToken,
-    # clientSecret), trailing digits (apiKey2), fullwidth forms
-    # and api_key_v2 all missed the split-on-separators check.
-    # Normalize (NFKC), split camel humps, strip trailing digits
-    # per part, and test parts, the join, and adjacent pairs.
+    # One fold with safe_json (leet/homoglyph/digit respellings
+    # included, chart6c) plus this surface's path vocabulary.
     stored = _stored_str(key)
     if stored is None:
         return True
     if stored == "expected_path":  # the measured overlay, not a path
         return False
+    if is_secret_key(stored):
+        return True
     norm = unicodedata.normalize("NFKC", stored)
     humps = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])",
                    "_", norm)
-    parts = [p.rstrip("0123456789") for p in
-             re.split(r"[^a-z0-9]+", humps.lower()) if p]
-    parts = [p for p in parts if p]
+    parts = [part.rstrip("0123456789") for part in
+             re.split(r"[^a-z0-9]+", humps.lower()) if part]
+    parts = [part for part in parts if part]
     joined = "".join(parts)
     pairs = {parts[i] + parts[i + 1]
              for i in range(len(parts) - 1)}
     return joined in _SENSITIVE_KEY_PARTS or any(
-        p in _SENSITIVE_KEY_PARTS for p in parts) or bool(
+        part in _SENSITIVE_KEY_PARTS for part in parts) or bool(
         pairs & _SENSITIVE_KEY_PARTS)
 
 
@@ -408,6 +405,10 @@ def _clean_positions(view) -> list:
         # and lexical order across a DST offset change is not
         # chronological order.
         instant = _parse_iso(iso)
+        if instant is not None and (
+                instant - datetime.now(timezone.utc)
+                ).total_seconds() > 2 * 86400:
+            continue  # future bar is not the live edge
         if instant is None or any(
                 v is None or v <= 0 for v in ohlc) \
                 or ohlc[1] < max(ohlc[0], ohlc[3]) \
@@ -865,7 +866,9 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 before = None
                 if before_raw is not None:
                     before = _parse_iso(before_raw)
-                    if before is None:
+                    if before is None or (
+                            before - datetime.now(timezone.utc)
+                            ).total_seconds() > 2 * 86400:
                         self._send_json(400, {"error": "bad before"})
                         return
                 overlays_raw = (query.get("overlays") or [None])[0]
@@ -1233,6 +1236,17 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             def _reject_constant(name):
                 raise ValueError(f"non-finite {name}")
 
+            def _bounded_float(token):
+                value = float(token)
+                if not math.isfinite(value):
+                    raise ValueError("non-finite number")
+                return value
+
+            def _bounded_int(token):
+                if len(token.lstrip("-")) > 16:
+                    raise ValueError("integer out of range")
+                return int(token)
+
             try:
                 # Strict JSON: Python's loads accepts bare
                 # NaN/Infinity and duplicate keys (last wins)
@@ -1242,7 +1256,9 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 body = json.loads(
                     raw.decode("utf-8"),
                     object_pairs_hook=_strict_object,
-                    parse_constant=_reject_constant)
+                    parse_constant=_reject_constant,
+                    parse_float=_bounded_float,
+                    parse_int=_bounded_int)
             except (ValueError, UnicodeDecodeError, RecursionError):
                 self._send_json(400, {"status": "error",
                                       "error": "body must be JSON"})

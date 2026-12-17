@@ -17,6 +17,7 @@ on its P&L figure's sign colour.
 from __future__ import annotations
 
 import math
+import unicodedata
 
 from ._mpl import fancy_box as _fancy_box
 from ._mpl import rect as _rect
@@ -51,10 +52,44 @@ def _coord(x, default=0.0):
     return v if v is not None and -10.0 <= v <= 10.0 else default
 
 
+def _text(x, cap=256):
+    """Bounded single-line tile text: exact str only, NFKC,
+    bidi/zero-width/control stripped, ``$`` escaped so caller
+    text can never enter mathtext and render as a formula (or a
+    second, reordered claim) the card never made."""
+    if type(x) is not str:
+        return ""
+    clean = unicodedata.normalize("NFKC", x[:cap])
+    clean = "".join(
+        c if unicodedata.category(c) not in
+        ("Cc", "Cf", "Cs", "Zl", "Zp") and ord(c) != 127 else " "
+        for c in clean)
+    return clean[:cap].replace("$", r"\$")
+
+
+def _span(x0, x1, y, h):
+    """(x0, x1, y, h) iff the bar geometry is real: finite
+    coords, x1 strictly right of x0, positive height.  A
+    reversed/negative span crashed the card (negative patch
+    width) instead of failing closed."""
+    vals = [_num(v) for v in (x0, x1, y, h)]
+    if any(v is None or not -10.0 <= v <= 10.0 for v in vals):
+        return None
+    x0v, x1v, yv, hv = vals
+    if x1v <= x0v or hv <= 0:
+        return None
+    return x0v, x1v, yv, hv
+
+
 def tile(ax, x: float, y: float, w: float, h: float) -> None:
     """One rounded bento tile at axes fraction (x, y, w, h)."""
-    x, y = _coord(x), _coord(y)
-    w, h = _coord(w, 0.1), _coord(h, 0.1)
+    span = _span(x, _num(x) + _num(w)
+                 if _num(x) is not None and _num(w) is not None
+                 else None, y, h)
+    if span is None:
+        return  # degenerate tile geometry: absent, never a crash
+    x, _x1, y, h = span
+    w = _x1 - x
     ax.add_patch(_fancy_box(
         (x, y), w, h,
         boxstyle="round,pad=0,rounding_size=0.012",
@@ -64,8 +99,7 @@ def tile(ax, x: float, y: float, w: float, h: float) -> None:
 def tile_label(ax, x: float, y: float, text: str) -> None:
     """A tile's small caps label, top-left inside the tile."""
     ax.text(_coord(x), _coord(y),
-            str.__str__(text)[:256]
-            if isinstance(text, str) else "",
+            _text(text),
             fontsize=11, fontweight="bold",
             color=MUTED, ha="left", va="top")
 
@@ -83,8 +117,7 @@ def unavailable(ax, cx: float, cy: float, reason: str, *,
     ax.text(cx, cy + 0.045, "—", fontsize=size, fontweight="bold",
             family=MONO, color=MUTED, ha="center", va="center")
     ax.text(cx, cy - 0.075,
-            str.__str__(reason)[:256]
-            if isinstance(reason, str) else "",
+            _text(reason),
             fontsize=10.5,
             color=MUTED, ha="center", va="center")
 
@@ -100,9 +133,13 @@ def drawdown_bar(ax, *, x0: float, x1: float, y: float, h: float,
     is spent on the P&L sign).  ``drawdown`` / ``limit`` are
     fractions (0.212 vs a 0.15 limit).
     """
-    x0, x1, y, h = (_coord(x0), _coord(x1, 1.0),
-                    _coord(y), _coord(h, 0.05))
+    span = _span(x0, x1, y, h)
     dd, lim = _num(drawdown), _num(limit)
+    if span is None:
+        dd = None
+        x0, x1, y, h = 0.0, 1.0, _coord(y), 0.05
+    else:
+        x0, x1, y, h = span
     if dd is None or dd < 0 or lim is None or lim <= 0:
         ax.text((x0 + x1) / 2, y + h / 2,
                 "— drawdown unavailable", fontsize=10.5,
@@ -136,16 +173,19 @@ def target_bar(ax, *, x0: float, x1: float, y: float, h: float,
     own length, and a negative month fills nothing) — the number
     beside the bar carries the truth, overshoot included.
     """
-    x0, x1, y, h = (_coord(x0), _coord(x1, 1.0),
-                    _coord(y), _coord(h, 0.05))
+    span = _span(x0, x1, y, h)
     pct_v = _num(pct)
+    if span is None:
+        pct_v = None
+        x0, x1, y, h = 0.0, 1.0, _coord(y), 0.05
+    else:
+        x0, x1, y, h = span
     if pct_v is None:
         ax.text((x0 + x1) / 2, y + h / 2,
                 "— target unavailable", fontsize=10.5,
                 color=MUTED, ha="center", va="center")
         return
-    tick_label = str.__str__(tick_label)[:64] \
-        if isinstance(tick_label, str) else ""
+    tick_label = _text(tick_label, 64)
     frac = max(0.0, min(1.0, pct_v / 100.0))
     ax.add_patch(_rect((x0, y), x1 - x0, h,
                            facecolor=EDGE, edgecolor="none"))

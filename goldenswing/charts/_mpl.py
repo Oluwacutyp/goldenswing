@@ -55,12 +55,15 @@ def _finite_dim(x) -> float:
     return v
 
 
-def _check_patch_args(args):
+def _check_patch_args(args, *, fancy=False):
     """(xy, width, height) with finite, non-negative geometry.
 
     A NaN/inf or negative-size rectangle renders as nothing (or
     flipped) while the chart claims the zone was drawn — the
-    corrupt geometry is refused at construction, never drawn."""
+    corrupt geometry is refused at construction, never drawn.
+    Positional extras are geometry too: a NaN Rectangle angle or
+    FancyBboxPatch mutation_aspect poisoned the patch exactly
+    like a NaN width, so they are checked, never passed raw."""
     if len(args) < 3:
         raise ValueError("patch needs (xy, width, height)")
     xy = args[0]
@@ -70,21 +73,53 @@ def _check_patch_args(args):
     width, height = _finite_dim(args[1]), _finite_dim(args[2])
     if width < 0 or height < 0:
         raise ValueError("patch width/height must be non-negative")
-    return (clean_xy, width, height) + tuple(args[3:])
+    extra = list(args[3:])
+    if fancy:
+        # (boxstyle, bbox_trans, mutation_scale, mutation_aspect)
+        if len(extra) > 4:
+            raise ValueError("too many patch arguments")
+        for i in (2, 3):
+            if len(extra) > i and extra[i] is not None:
+                v = _finite_dim(extra[i])
+                if v < 0:
+                    raise ValueError(
+                        "patch mutation geometry must be "
+                        "non-negative")
+                extra[i] = v
+    else:
+        # Rectangle(xy, width, height, angle)
+        if len(extra) > 1:
+            raise ValueError("too many patch arguments")
+        if extra:
+            extra[0] = _finite_dim(extra[0])
+    return (clean_xy, width, height) + tuple(extra)
 
 
 def _check_patch_kwargs(kwargs):
     """Numeric patch kwargs must be finite and in range: a NaN
     alpha / inf linewidth is an invisible or axis-poisoning
     patch the chart still claims."""
-    for key in ("alpha", "linewidth", "zorder", "mutation_scale"):
+    for key in ("alpha", "linewidth", "zorder", "mutation_scale",
+                "angle", "mutation_aspect"):
         if key in kwargs and kwargs[key] is not None:
             v = _finite_dim(kwargs[key])
             if key == "alpha" and not 0.0 <= v <= 1.0:
                 raise ValueError("patch alpha outside 0-1")
-            if key in ("linewidth", "mutation_scale") and v < 0:
+            if key in ("linewidth", "mutation_scale",
+                       "mutation_aspect") and v < 0:
                 raise ValueError(f"patch {key} must be non-negative")
             kwargs[key] = v
+    for key in ("facecolor", "edgecolor", "color"):
+        v = kwargs.get(key)
+        if type(v) in (list, tuple):
+            # an RGB(A) tuple with a NaN / out-of-range channel
+            # is an invisible or clamped patch the chart claims
+            if len(v) not in (3, 4):
+                raise ValueError(f"patch {key} is not RGB(A)")
+            kwargs[key] = tuple(
+                _finite_dim(c) for c in v)
+            if any(not 0.0 <= c <= 1.0 for c in kwargs[key]):
+                raise ValueError(f"patch {key} channel outside 0-1")
     return kwargs
 
 
@@ -96,5 +131,6 @@ def rect(*args, **kwargs):
 
 def fancy_box(*args, **kwargs):
     plt()
-    return _patches.FancyBboxPatch(*_check_patch_args(args),
-                                   **_check_patch_kwargs(kwargs))
+    return _patches.FancyBboxPatch(
+        *_check_patch_args(args, fancy=True),
+        **_check_patch_kwargs(kwargs))

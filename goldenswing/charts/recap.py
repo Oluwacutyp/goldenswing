@@ -78,9 +78,14 @@ def _render_daily_recap_mpl(stats: dict, _model=None) -> bytes:
     halted = _model["halted"]
     # Same sanitized badge the model carries — the raw stats
     # reason printed paths/tokens onto the public card.
-    _badge = _model.get("halt_badge") or ""
+    _badge_raw = _model.get("halt_badge")
+    _badge = str.__str__(_badge_raw) \
+        if isinstance(_badge_raw, str) else ""
     halt_reason = _badge.removeprefix("RISK HALT ACTIVE — ") \
         if _badge.startswith("RISK HALT ACTIVE — ") else ""
+    if any(w in halt_reason.lower() for w in (
+            "token", "password", "secret", "bearer", "/")):
+        halt_reason = ""
     has_target = _model["target"] is not None
     month_pct = (_model["target"] or {}).get("pct")
     month_pnl = None if (_model["target"] or {}).get(

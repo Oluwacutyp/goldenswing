@@ -91,6 +91,22 @@ def _numeric_dtype(series) -> bool:
         return False
 
 
+# Cyrillic/Greek lookalikes of Latin letters: a respelled label
+# ("\u0415NTRY" with Cyrillic IE) is the same claim to every
+# reader, so it canonicalizes to the same text — never a second,
+# visually identical label the dedupe/matrix checks cannot see.
+_CONFUSABLES = str.maketrans({
+    "\u0410": "A", "\u0412": "B", "\u0415": "E", "\u041a": "K",
+    "\u041c": "M", "\u041d": "H", "\u041e": "O", "\u0420": "P",
+    "\u0421": "C", "\u0422": "T", "\u0425": "X",
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0443": "y", "\u0445": "x",
+    "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0397": "H",
+    "\u0399": "I", "\u039a": "K", "\u039c": "M", "\u039d": "N",
+    "\u039f": "O", "\u03a1": "P", "\u03a4": "T", "\u03a7": "X",
+    "\u0396": "Z", "\u03bf": "o", "\u03b1": "a",
+})
+
 def _text(x, cap=64):
     """Bounded single-line canonical text: exact str only,
     sliced before cleaning, NFKC-normalized (fullwidth
@@ -98,7 +114,8 @@ def _text(x, cap=64):
     characters stripped."""
     if type(x) is not str:
         return ""
-    clean = unicodedata.normalize("NFKC", x[:cap])
+    clean = unicodedata.normalize(
+        "NFKC", x[:cap]).translate(_CONFUSABLES)
     clean = "".join(
         c if unicodedata.category(c) not in
         ("Cc", "Cf", "Cs", "Zl", "Zp") and ord(c) != 127 else " "
@@ -155,11 +172,31 @@ def _frame(frame) -> pd.DataFrame:
             raise ValueError(f"frame is missing column {col!r}")
     if not isinstance(frame.index, pd.DatetimeIndex):
         raise ValueError("frame index is not a clock")
+    # Positions the caller frame already carries (measure_
+    # workspace re-frames its own cleaned frame per overlay):
+    # re-deriving them as arange made the neighbours of a
+    # dropped corrupt bar "consecutive" again and minted the
+    # FVG the direct call refused.  Only a strictly increasing
+    # exact-int vector of the right length rides along.
+    carried = frame.attrs.get("gs_positions") \
+        if hasattr(frame, "attrs") else None
+    if isinstance(carried, np.ndarray) \
+            and carried.dtype.kind in "iu" \
+            and len(carried) == len(frame) \
+            and not frame.index.isna().any() \
+            and (len(carried) < 2
+                 or bool(np.all(np.diff(carried.astype(np.int64)) > 0))):
+        carried = carried.astype(np.int64).copy()
+    else:
+        carried = None
+    order = np.argsort(frame.index.asi8, kind="stable") \
+        if isinstance(frame.index, pd.DatetimeIndex) else None
     out = frame.sort_index()
     # Original bar positions ride along: a dropped corrupt bar
     # must not make its neighbours "consecutive" — a fractal /
     # FVG spanning a bar that never traded is fabricated.
-    positions = np.arange(len(out))
+    positions = carried[order] if carried is not None \
+        and order is not None else np.arange(len(out))
     keep = ~out.index.isna()
     out, positions = out[keep], positions[keep]
     keep = ~out.index.duplicated(keep="last")
@@ -367,14 +404,17 @@ def detect_breaks(frame, swings, *, fail_bars: int = 5
     n = len(df)
     events: list[dict] = []
     for s in _clean_swings(swings, df):
-        tail = close[s.index + 1:]
+        # A right=2 fractal is knowable only at bar index+2;
+        # a break on index+1 was reported in replay before the
+        # swing it broke could have been known (lookahead).
+        tail = close[s.index + 2:]
         if len(tail) == 0:
             continue
         if s.kind == "high":
             above = tail > _fin(s.price)
             if not above.any():
                 continue
-            j = s.index + 1 + int(np.argmax(above))
+            j = s.index + 2 + int(np.argmax(above))
             events.append({"kind": "break", "direction": 1,
                            "level": _fin(s.price), "bar": int(j),
                            "ts": _iso(df.index[j]),
@@ -394,7 +434,7 @@ def detect_breaks(frame, swings, *, fail_bars: int = 5
             below = tail < _fin(s.price)
             if not below.any():
                 continue
-            j = s.index + 1 + int(np.argmax(below))
+            j = s.index + 2 + int(np.argmax(below))
             events.append({"kind": "break", "direction": -1,
                            "level": _fin(s.price), "bar": int(j),
                            "ts": _iso(df.index[j]),
@@ -431,13 +471,13 @@ def detect_liquidity(frame, swings) -> list[dict]:
     for s in _clean_swings(swings, df):
         if s.kind == "high":
             hits = np.where(
-                (high[s.index + 1:] > _fin(s.price))
-                & (close[s.index + 1:] < _fin(s.price)))[0]
+                (high[s.index + 2:] > _fin(s.price))
+                & (close[s.index + 2:] < _fin(s.price)))[0]
             # Only a swing's most recent sweeps can survive the
             # final cap; collecting every hit of every swing is
             # the quadratic blowup on a long frame.
             for h in hits[-_SWEEP_CAP:]:
-                j = s.index + 1 + int(h)
+                j = s.index + 2 + int(h)
                 events.append({"kind": "sweep", "side": "above",
                                "level": _fin(s.price),
                                "bar": int(j),
@@ -446,10 +486,10 @@ def detect_liquidity(frame, swings) -> list[dict]:
                                "swing_bar": int(s.index)})
         else:
             hits = np.where(
-                (low[s.index + 1:] < _fin(s.price))
-                & (close[s.index + 1:] > _fin(s.price)))[0]
+                (low[s.index + 2:] < _fin(s.price))
+                & (close[s.index + 2:] > _fin(s.price)))[0]
             for h in hits[-_SWEEP_CAP:]:
-                j = s.index + 1 + int(h)
+                j = s.index + 2 + int(h)
                 events.append({"kind": "sweep", "side": "below",
                                "level": _fin(s.price),
                                "bar": int(j),

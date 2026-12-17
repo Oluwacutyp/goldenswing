@@ -40,6 +40,7 @@ nothing is re-measured or invented here.
 from __future__ import annotations
 
 import html
+import re
 
 from ..execution.census_reads import RECORDED_ONLY_REASONS
 from ..execution.evidence_map import evidence_map
@@ -98,14 +99,18 @@ _FAMILY_WORDS = {
 def _state_of(row: dict) -> str:
     if not isinstance(row, dict):
         return "plain"
-    notes = row.get("notes")
-    notes = notes if isinstance(notes, str) else ""
-    # Case/space-respelled notes are the same verdict: lowercase
-    # "does not reproduce" read as a mere note (over-read).
-    norm = " ".join(notes.upper().split())
+    notes = dict.get(row, "notes")
+    # Canonical plain text (chart6b): a lying str subclass
+    # claimed MEASURED while its content said the opposite,
+    # and punctuation respellings ("does-not-reproduce") are
+    # the same verdict.
+    notes = str.__str__(notes) if isinstance(notes, str) else ""
+    norm = " ".join(re.sub(
+        r"[^A-Z0-9]+", " ", notes.upper()).split())
     if "DOES NOT REPRODUCE" in norm:
         return "does_not_reproduce"
-    if norm.startswith(("MEASURED", "REGISTERED")):
+    if norm.startswith("MEASURED"):
+        # REGISTERED alone is not a measurement (chart6b).
         return "measured"
     if norm.startswith("UNVALIDATED"):
         return "unvalidated"
@@ -167,8 +172,20 @@ def evidence_surface_model() -> dict:
 
 
 def _rows(value) -> list:
-    return [r for r in value[:1000] if isinstance(r, dict)] \
-        if isinstance(value, (list, tuple)) else []
+    if isinstance(value, list):
+        items = list.__getitem__(value, slice(1000))
+    elif isinstance(value, tuple):
+        items = tuple.__getitem__(value, slice(1000))
+    else:
+        return []
+    return [r for r in items if isinstance(r, dict)]
+
+
+_SECRET_TEXT = re.compile(
+    r"(?i)(pass\s*word|passwd|api[ _-]?key|secret|token|bearer|"
+    r"credential|cookie|authorization|private[ _-]?key"
+    r"|://|(?:^|\s)(?:/[\w.-]+){2,}|~/|\.\./"
+    r"|\b[\w.-]+/[\w.-]+/[\w.-]+)")
 
 
 def _text(value) -> str:
@@ -176,7 +193,11 @@ def _text(value) -> str:
     # ("nan", "inf", a 5000-digit int crash) are absent data.
     if not isinstance(value, str):
         return ""
-    clean = "".join(c if c.isprintable() else " " for c in value)
+    clean = "".join(
+        c if c.isprintable() else " "
+        for c in str.__str__(value))
+    if _SECRET_TEXT.search(clean):
+        return ""
     return html.escape(clean[:4096])
 
 
@@ -185,26 +206,80 @@ def render_evidence_section(model) -> str:
 
     Total on a degenerate model: a missing/junk section reads as
     its named absence, never a KeyError blanking the page (the
-    live /evidence route serves this directly).
+    live /evidence route serves this directly). Stored data
+    only (chart6b): lying dicts/str subclasses, duplicate or
+    conflicting rows and a forged verdict line never render as
+    measured — the verdict is recomputed from the rows shown.
     """
     if not isinstance(model, dict):
         model = {}
-    _v = model.get("verdict_line")
-    verdict = _v if isinstance(_v, str) and _v else \
-        "Evidence map: no measurement on this page."
+
+    def _get(mapping, key):
+        return dict.get(mapping, key) \
+            if isinstance(mapping, dict) else None
+
+    def _canon(value):
+        return str.__str__(value).strip() \
+            if isinstance(value, str) else ""
+
+    # Census: one row per family; conflicting states for one
+    # family are corrupt and neither renders.
+    census_rows, census_states = [], {}
+    for c in _rows(_get(model, "census")):
+        state = _canon(_get(c, "state"))
+        words = _canon(_get(c, "words"))
+        if state not in ("votes", "recorded_only") or not words:
+            continue
+        census_states.setdefault(words, set()).add(state)
+        census_rows.append((words, state, c))
+    census_rows = [r for r in census_rows
+                   if len(census_states[r[0]]) == 1]
+    seen_families, census = set(), []
+    for words, state, c in census_rows:
+        if words in seen_families:
+            continue
+        seen_families.add(words)
+        census.append((words, state, c))
+    # Playbooks: one row per name across all groups.
+    groups, seen_names, counts = [], set(), {}
+    for g in _rows(_get(model, "groups")):
+        items = []
+        for row in _rows(_get(g, "playbooks")):
+            name = _canon(_get(row, "name"))
+            if not name or name in seen_names:
+                continue
+            seen_names.add(name)
+            items.append(row)
+        if not items:
+            continue
+        code = _canon(_get(g, "code"))
+        counts[code] = counts.get(code, 0) + len(items)
+        groups.append((g, items))
+    total = sum(counts.values())
+    votes = sum(1 for _w, st, _c in census if st == "votes")
+    recorded = len(census) - votes
+    if total or census:
+        verdict = (
+            f"{total} playbooks on the roster. "
+            f"{counts.get('measured', 0)} carry a measured "
+            f"number, {counts.get('unvalidated', 0)} are "
+            f"unvalidated, "
+            f"{counts.get('does_not_reproduce', 0)} does not "
+            f"reproduce on this feed. Of the census families, "
+            f"{votes} vote in the judgment and {recorded} are "
+            f"recorded only — each by measurement, with the "
+            f"reason below.")
+    else:
+        verdict = "Evidence map: no measurement on this page."
     out = [(f'<p class="reader-verdict">{_text(verdict)}</p>')]
-    # Census first: what votes, what is recorded only and why.
     rows = []
-    for c in _rows(model.get("census")):
-        if c.get("state") not in ("votes", "recorded_only"):
-            continue  # junk state is not a measured state
-        badge = ("votes" if c.get("state") == "votes"
-                 else "recorded only")
-        cls = "agree" if c.get("state") == "votes" else "missing"
+    for _words, state, c in census:
+        badge = "votes" if state == "votes" else "recorded only"
+        cls = "agree" if state == "votes" else "missing"
         rows.append(
-            f"<tr><td>{_text(c.get('words'))}</td>"
+            f"<tr><td>{_text(_get(c, 'words'))}</td>"
             f'<td><span class="pillstate {cls}">{badge}</span></td>'
-            f"<td>{_text(c.get('line'))}</td></tr>")
+            f"<td>{_text(_get(c, 'line'))}</td></tr>")
     if rows:
         out.append(
             '<div class="mut" style="margin-top:12px">Census '
@@ -219,41 +294,45 @@ def render_evidence_section(model) -> str:
         out.append(
             '<div class="mut" style="margin-top:12px">'
             "No census families on this page.</div>")
-    # Playbooks grouped by evidence state, expandable detail
-    # (the Audit Log shape: summary row, detail on open).
-    for g in _rows(model.get("groups")):
+    for g, playbooks in groups:
         items = []
-        for p in _rows(g.get("playbooks")):
-            note = (f'<p><b>Note:</b> {_text(p.get("notes"))}</p>'
-                    if p.get("notes") else "")
+        for row in playbooks:
+            note_text = _text(_get(row, "notes"))
+            note = (f"<p><b>Note:</b> {note_text}</p>"
+                    if note_text else "")
             items.append(
                 f'<details class="ev-row"><summary>'
-                f'<b>{_text(p.get("name"))}</b> '
-                f'<span class="mut">· {_text(p.get("route"))}'
+                f"<b>{_text(_get(row, 'name'))}</b> "
+                f'<span class="mut">· {_text(_get(row, "route"))}'
                 f"</span></summary>"
                 f'<div class="ev-detail">'
-                f'<p><b>What it reads:</b> '
-                f'{_text(p.get("detector"))}</p>'
-                f'<p><b>Who may order:</b> '
-                f'{_text(p.get("authority"))}</p>{note}'
+                f"<p><b>What it reads:</b> "
+                f"{_text(_get(row, 'detector'))}</p>"
+                f"<p><b>Who may order:</b> "
+                f"{_text(_get(row, 'authority'))}</p>{note}"
                 f"</div></details>")
-        if not items:
-            continue  # an empty group is omitted, never a header
-        count = len(items)  # the rows shown are the count
         out.append(
             f'<div class="mut" style="margin-top:14px">'
-            f'<b>{_text(g.get("title"))}</b> · {count} — '
-            f'{_text(g.get("meaning"))}</div>'
+            f"<b>{_text(_get(g, 'title'))}</b> · {len(items)} — "
+            f"{_text(_get(g, 'meaning'))}</div>"
             + "".join(items))
-    def _items(value) -> str:
-        if not isinstance(value, (list, tuple)):
-            return ""
-        return "".join(f"<li>{_text(v)}</li>"
-                       for v in value[:1000]
-                       if isinstance(v, str))
 
-    shared = _items(model.get("shared_decision_inputs"))
-    mgmt = _items(model.get("shared_management_only"))
+    def _items(value) -> str:
+        if isinstance(value, list):
+            seq = list.__getitem__(value, slice(1000))
+        elif isinstance(value, tuple):
+            seq = tuple.__getitem__(value, slice(1000))
+        else:
+            return ""
+        seen, out_items = set(), []
+        for v in seq:
+            if isinstance(v, str) and _canon(v) not in seen:
+                seen.add(_canon(v))
+                out_items.append(f"<li>{_text(v)}</li>")
+        return "".join(out_items)
+
+    shared = _items(_get(model, "shared_decision_inputs"))
+    mgmt = _items(_get(model, "shared_management_only"))
     out.append(
         '<div class="mut" style="margin-top:14px"><b>Shared '
         "decision inputs</b> — what the trigger path adds beyond "

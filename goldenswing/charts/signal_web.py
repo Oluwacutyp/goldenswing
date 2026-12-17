@@ -181,7 +181,9 @@ def _exact(value):
     and absurd magnitudes are absent, never a measurement.
     Exact int/float (underlying value), numpy and Fraction
     exact forms ride."""
-    if isinstance(value, (bool, str, bytes)):
+    if isinstance(value, (bool, str, bytes)) or (
+            type(value).__module__ == "numpy"
+            and type(value).__name__ == "bool_"):
         return None
     try:
         if isinstance(value, int):
@@ -241,10 +243,12 @@ def _text(value, cap=128):
 
 
 _SECRET_TEXT = re.compile(
-    r"(?i)(\b(token|password|passwd|secret|bearer|api[ _-]?key|"
-    r"credential|cookie|authorization|private[ _-]?key)\b"
+    r"(?i)(pass\s*word|passwd|api[ _-]?key|secret|token|bearer|"
+    r"credential|cookie|authorization|private[ _-]?key"
     r"|\b\w+\s*=\s*\S|://|(?:^|\s)(?:/[\w.-]+){2,}|~/|\.\./"
-    r"|[A-Za-z]:\\\\)")
+    r"|[A-Za-z]:\\\\"
+    r"|\b[\w.-]+/[\w.-]+/[\w.-]+"
+    r"|\b[\w-]+\.(?:example|com|net|org|io|xyz|top|site)/)")
 
 
 def _safe_text(value, cap=512):
@@ -278,7 +282,7 @@ def _ident(value, cap=32):
     parts = [p for p in text.upper().replace("_", "-").replace(
         ".", "-").replace("/", "-").split("-") if p]
     if set(parts) & {"LIVE", "OPEN", "CLOSED", "STALE", "FRESH",
-                     "PASSWORD", "TOKEN",
+                     "PASSWORD", "TOKEN", "TAKE", "HOLD",
                      "SECRET", "HOME", "ETC", "ROOT", "OWNER"}:
         return None
     return text
@@ -327,7 +331,14 @@ def _geometry_ok(c) -> bool:
     # and a first target within a plausible R of the stop.
     if entry == stop or atr > entry / 4:
         return False
-    if abs(entry - stop) < atr / 100:
+    # Wrong-symbol scale (chart6b): this page is gold; an
+    # EURUSD-scale 1.08 entry is not a gold candidate, however
+    # clean its R arithmetic.
+    if not 50.0 <= entry <= 100000.0:
+        return False
+    if atr < entry * 1e-5:
+        return False  # epsilon ATR is forged volatility
+    if abs(entry - stop) < atr / 10:
         return False
     if not entry / 2 <= stop <= entry * 2:
         return False
@@ -337,7 +348,7 @@ def _geometry_ok(c) -> bool:
     target = _price(target)
     if target is None or not entry / 2 <= target <= entry * 2:
         return False
-    if abs(target - entry) > 100 * abs(entry - stop):
+    if abs(target - entry) > 20 * abs(entry - stop):
         return False
     return (target - entry) * (entry - stop) > 0
 
@@ -386,6 +397,11 @@ def _r_consistent(row) -> bool:
     # fabricated however clean the row looks.
     ceiling = (geom_r + max(1.0, 0.5 * geom_r)
                if geom_r is not None else 5.0)
+    # Epsilon results are forged sign (chart6b): a stop
+    # banking -0.001R made PF 2000; a target banking +0.001R
+    # counted a win. Breakeven is exactly 0, else |r| >= 0.05.
+    if r != 0.0 and abs(r) < 0.05:
+        return False
     if reason == "target":
         return 0 < r <= ceiling
     if reason == "stop":
@@ -420,20 +436,29 @@ class _TradeDedup:
             return False
         width = max(1.0, entry * 0.002)
         base = int(entry // width)
+        # Day-bucketed, fully scanned (chart6b): the last-500
+        # window let a flood push the original out of memory
+        # and re-mint it; a 61-second respelling chain is one
+        # setup re-fired, so the window is an hour, not a
+        # minute.
+        day = int(epoch // 86400)
         for b in (base - 1, base, base + 1):
-            for seen in self._buckets.get(b, [])[-500:]:
-                if abs(seen[0] - epoch) > 60.0:
-                    continue
-                if all(
-                        (seen[i] is None and row.get(k) is None)
-                        or (seen[i] is not None
-                            and row.get(k) is not None
-                            and abs(seen[i] - row[k])
-                            <= max(0.05, 0.001 * entry))
-                        for i, k in enumerate(
-                            ("entry", "stop", "target"), start=1)):
-                    return True
-        self._buckets.setdefault(base, []).append(
+            for d in (day - 1, day, day + 1):
+                for seen in self._buckets.get((b, d), []):
+                    if abs(seen[0] - epoch) > 3600.0:
+                        continue
+                    if all(
+                            (seen[i] is None
+                             and row.get(k) is None)
+                            or (seen[i] is not None
+                                and row.get(k) is not None
+                                and abs(seen[i] - row[k])
+                                <= max(0.05, 0.001 * entry))
+                            for i, k in enumerate(
+                                ("entry", "stop", "target"),
+                                start=1)):
+                        return True
+        self._buckets.setdefault((base, day), []).append(
             (epoch, entry, row.get("stop"), row.get("target")))
         return False
 
@@ -598,7 +623,7 @@ def _frame_of(frames, tf):
     values degrade to the named absence, never crash the model."""
     if not isinstance(frames, dict):
         return None
-    frame = frames.get(tf)
+    frame = dict.get(frames, tf)
     if frame is None or not hasattr(frame, "iloc") \
             or not hasattr(frame, "columns"):
         return None
@@ -672,7 +697,8 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
     # answered hub/chart/fib reads with different frames, so
     # the page's sections disagreed about the same timeframe.
     if isinstance(frames, dict):
-        frames = {tf: frames.get(tf) for tf in (
+        # Stored data, never a lying get() (chart6b).
+        frames = {tf: dict.get(frames, tf) for tf in (
             "M1", "M3", "M5", "M15", "M30", "H1", "H2", "H4",
             "D1")}
     raw = _plain_seq(candidates, MAX_CANDIDATES)
@@ -713,6 +739,14 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
             row["r"] = None
         rows.append(row)
     rows.sort(key=lambda c: _stamp_epoch(c.get("time")))
+    _as_of_stamp = _stamp(as_of) if as_of else None
+    if _as_of_stamp is not None:
+        # Candidates after the export stamp are lookahead
+        # (chart6b): excluded from the math, never judged.
+        _as_of_epoch = _stamp_epoch(_as_of_stamp)
+        for c in rows:
+            if _stamp_epoch(c.get("time")) > _as_of_epoch:
+                c["r"] = None
     # Only a KNOWN finished reason closes a trade: an unknown /
     # missing reason with a fat r earned TAKE while appearing in
     # no outcome group — judged nowhere, counted everywhere.
@@ -912,6 +946,9 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
         if isinstance(coverage, dict) else None
     if _coverage is not None:
         _clean_cov = _clean_coverage(_coverage)
+        # The model carries the CLEANED section (chart6b):
+        # caller free text under innocuous keys leaked.
+        _coverage = _clean_cov
         _cov_fin = sum(s["finished"]
                        for s in (_clean_cov or {}).get(
                            "sessions", []))
@@ -931,10 +968,8 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
     _reader = _bounded_copy(reader) \
         if isinstance(reader, dict) else None
     if isinstance(_reader, dict):
-        for _k in ("verdict_line", "confluence_line",
-                   "entry_line", "validity_line"):
-            if _k in _reader:
-                _reader[_k] = _safe_text(_reader[_k], 512)
+        _reader = _clean_reader(_reader,
+                                last_close=_last_close)
     return {
         "symbol": _ident(symbol, 32) or "unknown",
         "playbook": _ident(playbook, 64) or "unknown",
@@ -1562,7 +1597,9 @@ def _normalized_hub(model) -> list:
         atr = _price(_get(h, "atr"))
         _last_ts = _stamp(_get(h, "last_ts"))
         if _get(h, "available") is not True or last is None \
-                or atr is None or atr > last / 4:
+                or atr is None or atr > last / 4 \
+                or not _count_or_none(_get(h, "bars")) \
+                or _last_ts is None:
             hub.append({"tf": tf, "available": False,
                         "reason": "no bars in this export"})
             continue
@@ -2126,6 +2163,14 @@ def build_signal_web_page(model) -> str:
     summary, summary_ok = _normalized_summary(model)
     as_of = _stamp(_get(model, "as_of")) or "unknown"
     groups = _normalized_groups(model)
+    if summary_ok and not groups and summary["n"]:
+        # A summary with no candidate book beneath it is a
+        # claim, not a measurement (chart6b): TAKE needs the
+        # trades themselves on the page.
+        summary_ok = False
+        summary = {"n": None, "wins": None, "expectancy": None,
+                   "total_r": None, "win_rate": None,
+                   "profit_factor": None}
     if summary_ok and groups:
         # The summary must agree with the candidate groups it
         # summarizes: TAKE on a forged summary beside a book of
@@ -2165,10 +2210,44 @@ def build_signal_web_page(model) -> str:
                     g["total_r"] for g in finished_groups))
                 > 0.01 * max(1, group_n)):
             summary_ok = False
+        else:
+            # Truncated book: the listed rows are a subset, so
+            # wins/total must be reachable by adding the
+            # unlisted remainder (chart6b).
+            _listed = [c for g in finished_groups
+                       for c in g["candidates"]
+                       if c["r"] is not None]
+            _unlisted = group_n - len(_listed)
+            _listed_wins = sum(1 for c in _listed
+                               if c["r"] > 0)
+            if summary["wins"] is not None and not (
+                    _listed_wins <= summary["wins"]
+                    <= _listed_wins + _unlisted):
+                summary_ok = False
+            if summary["total_r"] is not None and abs(
+                    summary["total_r"]
+                    - sum(c["r"] for c in _listed)) \
+                    > MAX_ABS_R * _unlisted + 0.01 * max(
+                        1, group_n):
+                summary_ok = False
+            if not summary_ok:
+                summary = {"n": None, "wins": None,
+                           "expectancy": None,
+                           "total_r": None, "win_rate": None,
+                           "profit_factor": None}
         if not summary_ok:
             summary = {"n": None, "wins": None, "expectancy": None,
                        "total_r": None, "win_rate": None,
                        "profit_factor": None}
+    if summary_ok and as_of != "unknown":
+        _as_of_epoch = _stamp_epoch(as_of)
+        if any(_stamp_epoch(c.get("time")) > _as_of_epoch
+               for g in groups for c in g["candidates"]):
+            # Trades after the export stamp are lookahead.
+            summary_ok = False
+            summary = {"n": None, "wins": None,
+                       "expectancy": None, "total_r": None,
+                       "win_rate": None, "profit_factor": None}
     hub = _normalized_hub(model)
     charts = _clean_charts(model)
     h1_raw = _get(model, "h1")
@@ -2178,6 +2257,15 @@ def build_signal_web_page(model) -> str:
     if h1_atr is not None and (last_close is None
                                or h1_atr > last_close / 4):
         h1_atr = None
+    if last_close is not None:
+        # Hub rows contradicting the H1 last price by scale
+        # are corrupt, not a second quote (chart6b).
+        for _h in hub:
+            if _h["available"] and not (
+                    last_close / 2 <= _h["last_close"]
+                    <= last_close * 2):
+                _h["available"] = False
+                _h["reason"] = "no bars in this export"
     rsi_v = _exact(_get(h1, "rsi"))
     h1_rsi = rsi_v if rsi_v is not None and 0.0 <= rsi_v <= 100.0 \
         else None
@@ -2216,10 +2304,23 @@ def build_signal_web_page(model) -> str:
         verdict_line = ("The summary numbers contradict each "
                         "other — nothing here is trusted as "
                         "measured.")
+    elif summary_ok and n:
+        # Derived from the book, never supplied free text
+        # (chart6b): a HOLD page carried "TAKE GOLDEN
+        # guaranteed" as its verdict line.
+        verdict_line = (
+            f"{n} finished trades, {wins} winners, "
+            f"{total_r:+.2f}R in total — "
+            f"{derived_exp:+.2f}R per trade on average, "
+            f"{derived_wr:.0%} winners.")
     else:
         verdict_line = _safe_text(
             _get(model, "verdict_line"), 512) or \
             "No verdict measured on this replay."
+        if verdict_line and re.search(
+                r"(?i)\b(take|golden|guaranteed)\b",
+                verdict_line):
+            verdict_line = "No verdict measured on this replay."
     fib, _seen_frac = [], set()
     for f in _plain_seq(_get(model, "fib"), len(FIB_FRACS) * 4):
         if not isinstance(f, dict):
@@ -2278,6 +2379,16 @@ def build_signal_web_page(model) -> str:
                  > 0.01 * max(1, n))
                 or (wins is not None and sum(
                     1 for v in r_sequence if v > 0) != wins)))
+    if summary_ok and n is not None and n <= 5000 and groups:
+        # Order is the book's clock order (chart6b): a reversed
+        # sequence drew a losing route as a late surge.
+        _judged = sorted(
+            (c for g in groups if g["code"] in _FINISHED
+             for c in g["candidates"] if c["r"] is not None),
+            key=lambda c: _stamp_epoch(c.get("time")))
+        if len(_judged) == n and r_sequence != [
+                c["r"] for c in _judged]:
+            r_sequence = [c["r"] for c in _judged]
     if _rseq_bad:
         # Beside a contradictory summary the sequence is
         # unverifiable dressing, never a sparkline (web6b).

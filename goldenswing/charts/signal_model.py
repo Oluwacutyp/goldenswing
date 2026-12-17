@@ -28,6 +28,33 @@ from dataclasses import dataclass, field
 _NATIVE_PLAYBOOKS = ("qm_m5", "qm_d1")
 
 
+def _is_np_bool(x):
+    # np.bool_(True) is not a bool instance, yet float()/int()
+    # read it as 1: a boolean dressed as a measurement (chart6b).
+    return type(x).__module__ == "numpy" \
+        and type(x).__name__ == "bool_"
+
+
+_SECRET_TEXT = _re.compile(
+    r"(?i)(pass\s*word|passwd|api[ _-]?key|secret|token|bearer|"
+    r"credential|cookie|authorization|private[ _-]?key"
+    r"|://|(?:^|\s)(?:/[\w.-]+){2,}|~/|\.\./"
+    r"|\b[\w.-]+/[\w.-]+/[\w.-]+)")
+
+
+def _safe_text(x, cap=256):
+    """Free text a chart may print, or "" (chart6b): a reason /
+    trigger line carrying a secret word or a path is disclosure
+    dressed as analysis."""
+    text = _text(x)[:cap]
+    if not text or _SECRET_TEXT.search(text):
+        return ""
+    if any(len(tok) >= 32 and tok.isalnum()
+           for tok in text.split()):
+        return ""
+    return text
+
+
 def _fin(x):
     """Exact finite float or None (chart5b).
 
@@ -37,7 +64,8 @@ def _fin(x):
     str/bytes, Decimal, a custom __float__/__eq__ object and a
     huge int (10**400) are absent data. Absurd magnitude
     (1e308) is corrupt too: drawn, it destroys every axis."""
-    if x is None or isinstance(x, (bool, str, bytes)):
+    if x is None or isinstance(x, (bool, str, bytes)) \
+            or _is_np_bool(x):
         return None
     try:
         if isinstance(x, int):
@@ -76,7 +104,7 @@ def _direction(x):
 
     Exact int/float or numpy integral only: a lying __eq__/
     __int__ object, Decimal(1) and "1" are not a side."""
-    if isinstance(x, (bool, str, bytes)):
+    if isinstance(x, (bool, str, bytes)) or _is_np_bool(x):
         return 0
     if isinstance(x, int):
         v = int.__int__(x)
@@ -124,7 +152,7 @@ def _plain_seq(values, cap=10000):
 
 def _exact_int(x, lo, hi):
     """Plain int in [lo, hi] or None (ticket/bar/strength)."""
-    if isinstance(x, bool):
+    if isinstance(x, bool) or _is_np_bool(x):
         return None
     if isinstance(x, int):
         v = int.__int__(x)
@@ -300,9 +328,13 @@ def chart_clocks_for(*, playbook: str = "", route: str = "",
     native_tf = _tf(native_tf) or None
     declared: dict = {}
     if isinstance(clocks, dict):
-        declared = {_text(k): _tf(v)
-                    for k, v in list(dict.items(clocks))[:64]
-                    if isinstance(k, str) and _tf(v)}
+        declared = {}
+        for k, v in list(dict.items(clocks))[:64]:
+            # First wins: a respelled duplicate key (" entry_tf ")
+            # must not overwrite the declared clock (chart6b).
+            if isinstance(k, str) and _tf(v) \
+                    and _text(k) not in declared:
+                declared[_text(k)] = _tf(v)
     if available is not None:
         if isinstance(available, (list, tuple)):
             available = {_text(v)
@@ -479,6 +511,15 @@ def chart_targets(targets, *, entry: float, direction: int,
         legs = sorted({t for t in legs if t > entry})
     else:
         legs = sorted({t for t in legs if t < entry}, reverse=True)
+    # Near-duplicate jitter is one rung, not twelve (chart6b):
+    # legs within one tick (0.01) of the previous kept leg are
+    # the same level respelled.
+    deduped = []
+    for t in legs:
+        if deduped and abs(t - deduped[-1]) <= 0.05:
+            continue
+        deduped.append(t)
+    legs = deduped
     # Duplicate rungs are one level, not three: deduped above so
     # total/ranks count distinct planned prices (geo4).
     total = len(legs)
@@ -541,9 +582,13 @@ def _deep_copy(obj, depth=0, budget=None, seen=frozenset()):
         if id(obj) in seen:
             return None
         seen = seen | {id(obj)}
-        return {_text(k): _deep_copy(v, depth + 1, budget, seen)
-                for k, v in list(dict.items(obj))[:256]
-                if isinstance(k, str) and not is_secret_key(k)}
+        out = {}
+        for k, v in list(dict.items(obj))[:256]:
+            if isinstance(k, str) and not is_secret_key(k) \
+                    and _text(k) not in out:
+                out[_text(k)] = _deep_copy(
+                    v, depth + 1, budget, seen)
+        return out
     if isinstance(obj, (list, tuple)):
         if id(obj) in seen:
             return None
@@ -590,13 +635,15 @@ class StudySpec:
         # so a caller mutating its dict after construction
         # rewrote the frozen spec's geometry.
         from .safe_json import is_secret_key
-        object.__setattr__(self, "params", {
-            _text(k): _deep_copy(v)
-            for k, v in list(dict.items(params))[:64]
-            if isinstance(k, str) and not is_secret_key(k)})
-        object.__setattr__(self, "label", _text(self.label)[:128])
-        object.__setattr__(self, "clock_tf",
-                           _text(self.clock_tf)[:32])
+        clean_params = {}
+        for k, v in list(dict.items(params))[:64]:
+            if isinstance(k, str) and not is_secret_key(k) \
+                    and _text(k) not in clean_params:
+                clean_params[_text(k)] = _deep_copy(v)
+        object.__setattr__(self, "params", clean_params)
+        object.__setattr__(self, "label",
+                           _safe_text(self.label, 128))
+        object.__setattr__(self, "clock_tf", _tf(self.clock_tf))
 
 
 @dataclass(frozen=True)
@@ -693,6 +740,25 @@ def resolve_study_specs(declared, clocks: ChartClocks) -> tuple:
     return tuple(out)
 
 
+def _clean_studies(values):
+    """Declared studies as fresh copies, one per kind (chart6b):
+    the caller's spec object aliased into a frozen study let a
+    later params mutation rewrite its geometry, and the same
+    kind declared 64 times drew 64 overlays."""
+    out, seen = [], set()
+    for x in _plain_seq(values, 64):
+        if not isinstance(x, StudySpec):
+            continue
+        kind = _text(x.kind)
+        if kind not in STUDY_KINDS or kind in seen:
+            continue
+        seen.add(kind)
+        out.append(StudySpec(kind=kind, pane=x.pane,
+                             params=x.params, label=x.label,
+                             clock_tf=x.clock_tf))
+    return tuple(out)
+
+
 @dataclass(frozen=True)
 class StopEvent:
     """One broker-confirmed stop modification, as journaled."""
@@ -767,11 +833,16 @@ class LifecycleStudy:
         # profit lock and stays — that is stop_events, below.)
         d, ref = self.direction, self.entry_ref
         if d and ref is not None:
-            if self.structural_stop is not None and \
-                    (self.structural_stop - ref) * d >= 0:
+            if self.structural_stop is not None and (
+                    (self.structural_stop - ref) * d >= 0
+                    or not ref / 2 <= self.structural_stop
+                    <= ref * 2):
+                # Wrong side, or wrong scale (an EURUSD-scale
+                # 1.08 stop under a 3700 gold entry): corrupt.
                 object.__setattr__(self, "structural_stop", None)
             object.__setattr__(self, "targets", tuple(
-                t for t in self.targets if (t - ref) * d > 0))
+                t for t in self.targets
+                if (t - ref) * d > 0 and ref / 2 <= t <= ref * 2))
         state0 = _text(self.state)
         object.__setattr__(
             self, "state",
@@ -809,12 +880,16 @@ class LifecycleStudy:
 
         stops = []
         for e in _plain_seq(self.stop_events, 1000):
-            if isinstance(e, StopEvent) and _price(e.level) \
-                    and _epoch(e.ts) is not None \
-                    and _in_life(_epoch(e.ts)):
+            if not isinstance(e, StopEvent):
+                continue
+            # Read each field ONCE (chart6b): a flipping
+            # property validated at 3690 and stored 3800.
+            ts, level, reason = _epoch(e.ts), _price(e.level), \
+                _safe_text(e.reason, 128)
+            if level is not None and ts is not None \
+                    and _in_life(ts):
                 stops.append(StopEvent(
-                    ts=_epoch(e.ts), level=_price(e.level),
-                    reason=_text(e.reason)[:128]))
+                    ts=ts, level=level, reason=reason))
         # Chronological by construction, whoever built the tuple:
         # current_broker_stop is the LAST event, so an unsorted
         # tuple named a stale stop as current.
@@ -822,18 +897,35 @@ class LifecycleStudy:
         object.__setattr__(self, "stop_events", tuple(stops))
         legs = []
         for leg in _plain_seq(self.partials, 1000):
-            vol = _fin(getattr(leg, "volume", None))
-            if isinstance(leg, PartialExit) and _price(leg.price) \
-                    and _epoch(leg.ts) is not None \
-                    and _in_life(_epoch(leg.ts), partial=True) \
+            if not isinstance(leg, PartialExit):
+                continue
+            ts, price = _epoch(leg.ts), _price(leg.price)
+            vol, reason = _fin(leg.volume), \
+                _safe_text(leg.reason, 128)
+            if price is not None and ts is not None \
+                    and _in_life(ts, partial=True) \
                     and vol is not None and 0 < vol < 1e9:
                 legs.append(PartialExit(
-                    ts=_epoch(leg.ts), price=_price(leg.price),
-                    volume=vol, reason=_text(leg.reason)[:128]))
+                    ts=ts, price=price, volume=vol,
+                    reason=reason))
         legs.sort(key=lambda e: e.ts)
+        if self.volume is not None and sum(
+                leg.volume for leg in legs) \
+                > self.volume * 1.000001:
+            # Partials banking more lots than the position
+            # held cannot all have happened (chart6b).
+            legs = []
         object.__setattr__(self, "partials", tuple(legs))
         object.__setattr__(self, "exit_reason",
-                           _text(self.exit_reason)[:256])
+                           _safe_text(self.exit_reason, 256))
+        # A profit-side stop event with no fill to lock from
+        # is corrupt, never the current stop (chart6b); with
+        # a fill it is a genuine profit lock and stays.
+        if self.fill_price is None and d and ref is not None:
+            object.__setattr__(self, "stop_events", tuple(
+                e for e in self.stop_events
+                if (e.level - ref) * d < 0
+                and ref / 2 <= e.level <= ref * 2))
         if self.direction and self.initial_broker_stop is not None:
             anchor = self.fill_price if self.fill_price is not None \
                 else self.entry_ref
@@ -914,9 +1006,11 @@ class ContextStudy:
             if bar is None or price is None or lab not in (
                     "H", "L", "HH", "LH", "HL", "LL", "EH", "EL"):
                 continue
-            if (bar, lab) in seen_swings:
+            if bar in seen_swings:
+                # One fact per bar: HH and LL claimed on the
+                # same bar contradict (chart6b).
                 continue
-            seen_swings.add((bar, lab))
+            seen_swings.add(bar)
             swings.append((bar, price, lab))
         swings.sort(key=lambda x: x[0])
         object.__setattr__(self, "swings", tuple(swings[-500:]))
@@ -928,12 +1022,19 @@ class ContextStudy:
                 and ev_bar is not None:
             age = _exact_int(dict.get(ev, "age_bars"),
                              0, 10 ** 9 - 1)
-            object.__setattr__(self, "structure_event", {
-                "kind": _text(dict.get(ev, "kind"))[:64],
-                "direction": _direction(dict.get(ev, "direction")),
-                "level": _price(dict.get(ev, "level")),
-                "bar": ev_bar,
-                "age_bars": age if age is not None else 0})
+            if age is not None and age > ev_bar:
+                # Older than the frame that contains it.
+                object.__setattr__(self, "structure_event", None)
+                age = None
+            else:
+                object.__setattr__(self, "structure_event", {
+                    "kind": _safe_text(
+                        dict.get(ev, "kind"), 64),
+                    "direction": _direction(
+                        dict.get(ev, "direction")),
+                    "level": _price(dict.get(ev, "level")),
+                    "bar": ev_bar,
+                    "age_bars": age if age is not None else 0})
         else:
             object.__setattr__(self, "structure_event", None)
         zones, seen_zones = [], set()
@@ -966,7 +1067,7 @@ class ContextStudy:
             price, side = _price(parts[0]), _text(parts[1])
             strength = _exact_int(parts[2], 0, 10 ** 6 - 1)
             if price is not None and side in ("above", "below") \
-                    and strength is not None:
+                    and strength:
                 pool_rows.append((price, side, strength))
         sides_by_price = {}
         for price, side, _st in pool_rows:
@@ -976,6 +1077,10 @@ class ContextStudy:
             if len(sides_by_price[row[0]]) > 1 \
                     or (row[0], row[1]) in seen_pools:
                 continue
+            if any(side == row[1]
+                   and abs(price - row[0]) <= 0.05
+                   for price, side, _st in pools):
+                continue  # jittered respelling of one pool
             seen_pools.add((row[0], row[1]))
             pools.append(row)
         object.__setattr__(self, "pools", tuple(pools[:64]))
@@ -995,13 +1100,11 @@ class ContextStudy:
             levels.append((price, tf, _text(parts[2])[:32]))
         object.__setattr__(self, "htf_levels", tuple(levels[:64]))
         object.__setattr__(self, "trigger",
-                           _text(self.trigger)[:256])
+                           _safe_text(self.trigger, 256))
         object.__setattr__(self, "bias_d1", _bias(self.bias_d1))
         object.__setattr__(self, "bias_h4", _bias(self.bias_h4))
-        object.__setattr__(self, "studies", tuple(
-            x for x in _plain_seq(self.studies, 64)
-            if isinstance(x, StudySpec)
-            and _text(x.kind) in STUDY_KINDS))
+        object.__setattr__(self, "studies",
+                           _clean_studies(self.studies))
 
     def overlay_families(self) -> tuple:
         fams = []
@@ -1047,9 +1150,7 @@ class EntryStudy:
         studies = self.studies
         if isinstance(studies, StudySpec):
             studies = (studies,)
-        studies = tuple(s for s in _plain_seq(studies, 64)
-                        if isinstance(s, StudySpec)
-                        and _text(s.kind) in STUDY_KINDS)
+        studies = _clean_studies(studies)
         overlays = self.overlays
         if isinstance(overlays, str):
             overlays = (overlays,)
@@ -1080,9 +1181,9 @@ class EntryStudy:
             # A touch before the zone formed is corrupt sequence.
             object.__setattr__(self, "first_touch_ts", None)
         object.__setattr__(self, "zone_kind",
-                           _text(self.zone_kind)[:64])
+                           _safe_text(self.zone_kind, 64))
         object.__setattr__(self, "trigger_label",
-                           _text(self.trigger_label)[:256])
+                           _safe_text(self.trigger_label, 256))
         qm = self.qm_pattern
         if isinstance(qm, dict):
             clean_qm = {}
@@ -1111,8 +1212,8 @@ class EntryStudy:
         if isinstance(lines, str):
             lines = (lines,)
         object.__setattr__(self, "reason_lines", tuple(
-            _text(x)[:512] for x in _plain_seq(lines, 50)
-            if isinstance(x, str) and _text(x)))
+            _safe_text(x, 512) for x in _plain_seq(lines, 50)
+            if isinstance(x, str) and _safe_text(x, 512)))
 
     def overlay_families(self) -> tuple:
         fams = ["entry_zone"] if self.entry_zone else []
@@ -1367,11 +1468,16 @@ def trade_label_specs(lc: LifecycleStudy, *, fmt) -> list[dict]:
     structural = _price(getattr(lc, "structural_stop", None))
     exit_price = _price(getattr(lc, "exit_price", None))
     targets = _price_list(getattr(lc, "targets", ()))
-    stop_events = [e for e in _plain_seq(
-        getattr(lc, "stop_events", ()), 1000)
-        if _price(getattr(e, "level", None)) is not None
-        and _epoch(getattr(e, "ts", None)) is not None]
-    stop_events.sort(key=lambda e: _epoch(e.ts))
+    # Snapshot once (chart6b TOCTOU): flipping level/ts
+    # properties must not validate as one stop and label
+    # another.
+    stop_events = []
+    for e in _plain_seq(getattr(lc, "stop_events", ()), 1000):
+        ts, level = _epoch(getattr(e, "ts", None)), \
+            _price(getattr(e, "level", None))
+        if ts is not None and level is not None:
+            stop_events.append((ts, level))
+    stop_events.sort(key=lambda e: e[0])
 
     def fmt(v, _fmt=fmt):
         try:
@@ -1398,7 +1504,7 @@ def trade_label_specs(lc: LifecycleStudy, *, fmt) -> list[dict]:
             initial, f" BROKER SL {fmt(initial)} (initial)",
             "#e65100", bold=True))
     if stop_events:
-        cur = _price(stop_events[-1].level)
+        cur = stop_events[-1][1]
         if cur is not None and not (
                 fill is None and d and anchor is not None
                 and (cur - anchor) * d >= 0):
@@ -1428,8 +1534,8 @@ def trade_label_specs(lc: LifecycleStudy, *, fmt) -> list[dict]:
         specs.append(label_spec(
             t, f" T{rank} {fmt(t)} (planned)", "#2e7d32"))
     for leg in _plain_seq(getattr(lc, "partials", ()), 1000):
-        price = _price(getattr(leg, "price", None))
-        vol = _fin(getattr(leg, "volume", None))
+        price, vol = _price(getattr(leg, "price", None)), \
+            _fin(getattr(leg, "volume", None))
         if price is None or vol is None or not 0 < vol < 1e9:
             continue
         specs.append(label_spec(

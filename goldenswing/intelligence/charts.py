@@ -35,7 +35,7 @@ from types import SimpleNamespace
 
 import pandas as pd
 
-from ..charts.safe_json import dumps_for_html
+from ..charts.safe_json import dumps_for_html, redact_secret_text
 from .data import (
     MAX_PRICE,
     MAX_VOLUME,
@@ -92,6 +92,8 @@ MAX_CANDLES = 10000
 MAX_OVERLAYS = 200
 MAX_SWING_OVERLAYS = 32
 _MAX_LIB_BYTES = 5 * 1024 * 1024
+_LIB_SHA256 = ("bcdca2a528db7c9b386918c99c544bde3eda3f0204"
+               "ec2d23a64411d4cb4686c9")
 
 # ASCII digits only (see data._INSTANT_RE, intel6a).
 _CANDLE_TS_RE = re.compile(
@@ -129,8 +131,10 @@ def _lib_bytes() -> bytes:
     except OSError as exc:
         raise ValueError(
             f"vendored chart library {src} unreadable: {exc}") from exc
+    # Hash-pinned (chart6c): substring presence let a planted
+    # script containing "LightweightCharts" ride as the library.
     if not 0 < len(data) <= _MAX_LIB_BYTES \
-            or b"LightweightCharts" not in data:
+            or hashlib.sha256(data).hexdigest() != _LIB_SHA256:
         raise ValueError(
             f"vendored chart library {src} failed content verification")
     return data
@@ -143,11 +147,14 @@ def copy_library(out_dir: Path) -> Path:
     hash equals the vendored library's: a planted script or a
     symlink at that name is refused by name, never silently
     loaded by the page (the old exists() check served both)."""
-    if not isinstance(out_dir, (str, Path)):
-        raise ValueError(  # noqa: TRY004 - named refusal
-            f"out_dir must be a path: {out_dir!r}")
-    raw_dir = plain_str(out_dir) if isinstance(out_dir, str) \
-        else os.fspath(out_dir)
+    if type(out_dir) is str:
+        raw_dir = plain_str(out_dir)
+    elif type(out_dir).__name__ in ("PosixPath", "WindowsPath"):
+        raw_dir = os.fspath(out_dir)
+    else:
+        # A Path subclass whose __fspath__ claims another tree
+        # must not redirect the copy (chart6c).
+        raise ValueError(f"out_dir must be a path: {out_dir!r}")
     if not isinstance(raw_dir, str) or not raw_dir \
             or "\x00" in raw_dir:
         raise ValueError(f"out_dir must be a path: {out_dir!r}")
@@ -677,12 +684,15 @@ def _esc(v) -> str:
     if v is None:
         text = ""
     elif isinstance(v, str):
-        text = str.__str__(v)[:2000]
-    elif isinstance(v, bool) or not isinstance(v, (int, float)) \
-            or (isinstance(v, int) and abs(v) > 10 ** 15):
+        text = redact_secret_text(str.__str__(v)[:2000])
+    elif isinstance(v, bool) or not isinstance(v, (int, float)):
         text = ""
+    elif isinstance(v, int):
+        plain = int.__int__(v)
+        text = str(plain) if abs(plain) <= 10 ** 15 else ""
     else:
-        text = str(v)
+        plain_f = float.__float__(v)
+        text = repr(plain_f) if plain_f - plain_f == 0 else ""
     return _html.escape(text, quote=True)
 
 
@@ -1028,14 +1038,19 @@ def _write_page(path, html: str, what: str) -> str:
     script is not standalone), the write is atomic, a symlink
     target is refused, and every filesystem failure is a named
     ValueError — never a bare OSError/KeyError crash."""
-    if not isinstance(path, (str, Path)):
-        raise ValueError(  # noqa: TRY004 - named refusal
+    if type(path) is str:
+        raw_path = plain_str(path)
+    elif type(path).__name__ in ("PosixPath", "WindowsPath"):
+        raw_path = os.fspath(path)
+    else:
+        raise ValueError(
             f"{what} path must be a file path: {path!r}")
-    raw_path = plain_str(path) if isinstance(path, str) \
-        else os.fspath(path)
     if not isinstance(raw_path, str) or not raw_path \
             or "\x00" in raw_path:
         raise ValueError(f"{what} path must be a file path: {path!r}")
+    if not isinstance(html, str):
+        raise ValueError(f"{what} page must be text")  # noqa: TRY004
+    html = str.__str__(html)
     target = Path(raw_path)
     parent = target.parent if str(target.parent) else Path(".")
     # Symlinked parent component: the write (and the library
@@ -1178,7 +1193,7 @@ def render_bundle_page(bundle, path: str) -> str:
         is not None
         and _price_ok(getattr(outcome, "exit_price", None))
         is not None
-        and getattr(outcome, "exit", None) in (
+        and plain_str(getattr(outcome, "exit", None)) in (
             "target", "stop", "invalidated", "expired")
         and (getattr(outcome, "r_net", None) is None
              or finite_number(getattr(outcome, "r_net", None))
@@ -1187,10 +1202,11 @@ def render_bundle_page(bundle, path: str) -> str:
         # -2R (or stop exit at +2R) is not a fill fact.
         and not (finite_number(getattr(outcome, "r_net", None))
                  is not None and (
-                     (getattr(outcome, "exit", None) == "target"
+                     (plain_str(getattr(outcome, "exit", None))
+                      == "target"
                       and finite_number(outcome.r_net) < 0)
-                     or (getattr(outcome, "exit", None) in (
-                         "stop", "invalidated")
+                     or (plain_str(getattr(outcome, "exit", None))
+                         in ("stop", "invalidated")
                          and finite_number(outcome.r_net) > 0))))
     if outcome_ok:
         r = finite_number(getattr(outcome, "r_net", None))
@@ -1313,7 +1329,8 @@ class VisualQAReport:
                 "checked": exact_int(self.checked, 0, 10**9) or 0,
                 "failures": [
                     (plain_str(f) or type(f).__name__)[:500]
-                    for f in failures[:100]]}
+                    for f in (list.__getitem__(failures, slice(None, 100))
+                    if isinstance(failures, list) else [])]}
 
 
 def visual_qa(bundle) -> VisualQAReport:

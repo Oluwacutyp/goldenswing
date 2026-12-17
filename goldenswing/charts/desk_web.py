@@ -138,9 +138,9 @@ def _label(value):
     # A secret named in words ("token <value>", "Bearer <value>")
     # or a lone opaque token is disclosure, not a split name —
     # the "=" spelling was already refused (web6b).
-    if re.search(r"(?i)\b(token|password|passwd|secret|bearer|"
+    if re.search(r"(?i)(pass\s*word|passwd|secret|token|bearer|"
                  r"api[ _-]?key|credential|cookie|authorization|"
-                 r"private[ _-]?key)\b\s+\S", label) \
+                 r"private[ _-]?key)", label) \
             or any(len(tok) >= 32 and tok.isalnum()
                    for tok in label.split()):
         return None
@@ -175,9 +175,10 @@ def _split_table(title: str, split) -> str:
         if win is not None and _closed and abs(
                 win * _closed - round(win * _closed)) > 0.02 + _closed * 0.0005:
             win = None  # 50% of 3 is 1.5 wins: impossible
-        if exp is not None and win is not None and (
-                (win == 0.0 and exp > 0)
-                or (win == 1.0 and exp < 0)):
+        if exp is not None and win is not None and _closed \
+                and ((round(win * _closed) == 0 and exp > 0)
+                     or (round(win * _closed) == _closed
+                         and exp < 0)):
             exp = win = None  # impossible pair, never dressed
         return (
             f"<tr><td>{html.escape(k)}</td>"
@@ -229,29 +230,24 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
     """One self-contained HTML page from the desk ledger stats."""
     if not isinstance(stats, dict):
         stats = {}
-    try:
-        _had_stats = bool(stats)
-    except Exception:  # noqa: BLE001 — lying dict: assume present
-        _had_stats = True
+    # Stored data, never a lying get()/items()/bool (chart6b).
+    _had_stats = len(dict.items(stats)) > 0
     # Snapshot known keys (and split rows) once: a lying dict
     # cannot pass the contradiction check with one set of
     # numbers and render KPIs/payload from another (web5b).
-    _snap = {k: stats.get(k) for k in (
+    _snap = {k: dict.get(stats, k) for k in (
         "evaluated", "proposed", "rejected", "absorbed", "held",
         "participation_rate", "expectancy", "win_rate", "closed",
         "missed", "justified")}
     for _sk in ("by_risk_class", "by_playbook"):
-        _split = stats.get(_sk)
+        _split = dict.get(stats, _sk)
         _rows = {}
         if isinstance(_split, dict):
-            try:
-                for _k, _v in islice(_split.items(), 5000):
-                    if isinstance(_k, str) and _k not in _rows \
-                            and isinstance(_v, dict):
-                        _rows[_k] = {f: _v.get(f) for f in (
-                            "closed", "expectancy", "win_rate")}
-            except Exception:  # noqa: BLE001 — degenerate split
-                _rows = {}
+            for _k, _v in islice(dict.items(_split), 5000):
+                if isinstance(_k, str) and _k not in _rows \
+                        and isinstance(_v, dict):
+                    _rows[_k] = {f: dict.get(_v, f) for f in (
+                        "closed", "expectancy", "win_rate")}
         _snap[_sk] = _rows
     stats = _snap
     closed = _count_or_none(stats.get("closed"))
@@ -321,8 +317,9 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
             "win rate is not reachable from the closed count")
         win_rate = None
     if closed and win_rate is not None and exp is not None and (
-            (win_rate == 0.0 and exp > 0)
-            or (win_rate == 1.0 and exp < 0)):
+            (round(win_rate * closed) == 0 and exp > 0)
+            or (round(win_rate * closed) == closed
+                and exp < 0)):
         contradictions.append(
             "win rate and expectancy disagree in sign")
     if closed is None and exp not in (None, 0.0) and _had_stats:
@@ -401,6 +398,10 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
         (evaluated and proposed is not None
          and abs(part - proposed / evaluated) <= 0.01)
         or (part == 0.0 and not evaluated))
+    if part_ok and evaluated and proposed is not None:
+        # Display the counts' own rate (chart6b): a claimed
+        # 0.009 beside 0 proposed rendered as 1%.
+        part = proposed / evaluated
     kpis = [
         ("Evaluated", _kpi_count("evaluated")),
         ("Proposed", _kpi_count("proposed")),
@@ -423,6 +424,10 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
     # ride into the page, and neither do corrupt numbers the
     # visible page already refused (expectancy 1e9, win_rate
     # 5, evaluated 2.9 rode the hidden JSON as fact).
+    if contradictions:
+        # Refused numbers never ride the hidden JSON as fact
+        # (chart6b).
+        exp = win_rate = part = None
     _clean = {
         "evaluated": evaluated, "proposed": proposed,
         "rejected": _count_or_none(stats.get("rejected")),
@@ -454,9 +459,9 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
             if _w is not None and _c and abs(
                     _w * _c - round(_w * _c)) > 0.02 + _c * 0.0005:
                 _w = None
-            if _e is not None and _w is not None and (
-                    (_w == 0.0 and _e > 0)
-                    or (_w == 1.0 and _e < 0)):
+            if _e is not None and _w is not None and _c and (
+                    (round(_w * _c) == 0 and _e > 0)
+                    or (round(_w * _c) == _c and _e < 0)):
                 _e = _w = None
             _clean[_sk][_lab] = {
                 "closed": _count_or_none(_v.get("closed")),

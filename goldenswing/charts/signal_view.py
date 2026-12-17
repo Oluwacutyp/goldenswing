@@ -40,6 +40,7 @@ JetBrains Mono stack), distinct from the signal web's serif display.
 from __future__ import annotations
 
 import math
+import re as _re
 import time as _time
 from itertools import pairwise
 
@@ -74,11 +75,37 @@ def _fmt(x: float) -> str:
 
 
 
+def _is_np_bool(x):
+    return type(x).__module__ == "numpy" \
+        and type(x).__name__ == "bool_"
+
+
+_SECRET_TEXT = _re.compile(
+    r"(?i)(pass\s*word|passwd|api[ _-]?key|secret|token|bearer|"
+    r"credential|cookie|authorization|private[ _-]?key"
+    r"|://|(?:^|\s)(?:/[\w.-]+){2,}|~/|\.\./"
+    r"|\b[\w.-]+/[\w.-]+/[\w.-]+)")
+
+
+def _safe_text(x, cap=256):
+    """Free text the page may print, or "" (chart6b): secret /
+    path / verdict-claim words in a label are disclosure or a
+    forged verdict, never analysis."""
+    text = _text(x, cap)
+    if not text or _SECRET_TEXT.search(text):
+        return ""
+    if any(len(tok) >= 32 and tok.isalnum()
+           for tok in text.split()):
+        return ""
+    return text
+
+
 def _num(x):
     """Exact finite sane-magnitude float, else None (chart5b):
     bool/str/Decimal/custom __float__ and lying subclasses are
     absent, never a price; numpy/Fraction exact forms ride."""
-    if x is None or isinstance(x, (bool, str, bytes)):
+    if x is None or isinstance(x, (bool, str, bytes)) \
+            or _is_np_bool(x):
         return None
     try:
         if isinstance(x, int):
@@ -102,7 +129,8 @@ def _price(x):
 def _direction(x):
     """Exactly +/-1, else 0 — 1.9 / "1" / True / a lying
     __eq__ object are not a side."""
-    if isinstance(x, bool) or isinstance(x, (str, bytes)):
+    if isinstance(x, bool) or isinstance(x, (str, bytes)) \
+            or _is_np_bool(x):
         return 0
     if isinstance(x, int):
         v = int.__int__(x)
@@ -162,7 +190,7 @@ def _pair(values):
     return [min(items[:2]), max(items[:2])]
 
 
-def _bars_for_json(frame) -> list:
+def _bars_for_json(frame, cutoff=None) -> list:
     """Cleaned bars for one frame: duplicate columns, string/
     bool prices, impossible bars (high below the close) and
     inf volume are absent; duplicates keep the last read."""
@@ -192,7 +220,10 @@ def _bars_for_json(frame) -> list:
         rows.append([iso, o, h, l, c, vol])
     # A future bar is lookahead, never drawn on a frozen page.
     from datetime import datetime, timezone
-    cutoff = _time.time() + 3600
+    # Frozen page: bars after the signal time are lookahead,
+    # however past they are by wall clock (chart6b).
+    wall = _time.time() + 3600
+    cutoff = wall if cutoff is None else min(wall, cutoff)
     kept = []
     for row in clean_bar_rows(rows):
         try:
@@ -262,10 +293,31 @@ def _ticket_or_none(x):
 
 
 def _sorted_events(lifecycle, name):
-    events = [e for e in _lc_events(lifecycle, name)
-              if _price(getattr(e, "level", None)) is not None
-              and _epoch_or_none(getattr(e, "ts", None)) is not None]
-    return sorted(events, key=lambda e: _epoch_or_none(e.ts))
+    # Snapshot (ts, level, reason) once (chart6b TOCTOU): a
+    # flipping property validated at one level and rendered
+    # at another, and payload/lines disagreed.
+    events = []
+    for e in _lc_events(lifecycle, name):
+        ts = _epoch_or_none(getattr(e, "ts", None))
+        level = _price(getattr(e, "level", None))
+        if ts is not None and level is not None:
+            events.append({"ts": ts, "level": level,
+                           "reason": _safe_text(
+                               getattr(e, "reason", ""), 128)})
+    return sorted(events, key=lambda e: e["ts"])
+
+
+def _snapshot_partials(lifecycle):
+    legs = []
+    for leg in _lc_events(lifecycle, "partials"):
+        ts = _epoch_or_none(getattr(leg, "ts", None))
+        price = _price(getattr(leg, "price", None))
+        vol = _num(getattr(leg, "volume", None))
+        if ts is not None and price is not None \
+                and vol is not None and 0 < vol < 1e9:
+            legs.append({"ts": ts, "price": price,
+                         "volume": vol})
+    return sorted(legs, key=lambda leg: leg["ts"])
 
 
 def _lc_window(lifecycle):
@@ -312,29 +364,22 @@ def _lifecycle_lines(lifecycle) -> list[str]:
                         if fill_ts else "")
                      + (f" · ticket {ticket}" if ticket else ""))
     for ev in _sorted_events(lifecycle, "stop_events"):
-        ts = _epoch_or_none(getattr(ev, "ts", None))
-        if not in_life(ts):
+        if not in_life(ev["ts"]):
             continue
-        level = _price(getattr(ev, "level", None))
-        reason = _text(getattr(ev, "reason", ""), 128)
-        lines.append(f"{_hhmm(ts)} SL → {_fmt(level)}"
-                     + (f" ({reason})" if reason else ""))
-    partials = [leg for leg in _lc_events(lifecycle, "partials")
-                if _price(getattr(leg, "price", None)) is not None
-                and in_life(_epoch_or_none(
-                    getattr(leg, "ts", None)), partial=True)]
-    partials.sort(key=lambda leg: _epoch_or_none(
-        getattr(leg, "ts", None)) or 0.0)
-    for leg in partials:
-        price = _price(getattr(leg, "price", None))
-        vol = _num(getattr(leg, "volume", None))
-        ts = _epoch_or_none(getattr(leg, "ts", None))
-        if price is None or vol is None or not 0 < vol < 1e9:
+        lines.append(f"{_hhmm(ev['ts'])} SL → "
+                     f"{_fmt(ev['level'])}"
+                     + (f" ({ev['reason']})"
+                        if ev["reason"] else ""))
+    for leg in _snapshot_partials(lifecycle):
+        if not in_life(leg["ts"], partial=True):
             continue
-        lines.append(f"Partial {vol:g} @ {_fmt(price)}"
-                     + (f" at {_hhmm(ts)} UTC" if ts else ""))
+        lines.append(f"Partial {leg['volume']:g} @ "
+                     f"{_fmt(leg['price'])}"
+                     + (f" at {_hhmm(leg['ts'])} UTC"
+                        if leg["ts"] else ""))
     if exit_price is not None:
-        reason = _text(getattr(lifecycle, "exit_reason", ""), 256)
+        reason = _safe_text(
+            getattr(lifecycle, "exit_reason", ""), 256)
         lines.append(f"Exit {_fmt(exit_price)}"
                      + (f" — {reason}" if reason else ""))
     return lines
@@ -349,17 +394,9 @@ def _lifecycle_payload(lifecycle):
     entry_ref = _price(getattr(lifecycle, "entry_ref", None))
     anchor = fill if fill is not None else entry_ref
     stops = [e for e in _sorted_events(lifecycle, "stop_events")
-             if in_life(_epoch_or_none(getattr(e, "ts", None)))]
-    partials = []
-    for x in _lc_events(lifecycle, "partials"):
-        price = _price(getattr(x, "price", None))
-        vol = _num(getattr(x, "volume", None))
-        ts = _epoch_or_none(getattr(x, "ts", None))
-        if price is None or vol is None or not 0 < vol < 1e9 \
-                or not in_life(ts, partial=True):
-            continue
-        partials.append({"ts": ts, "price": price, "volume": vol})
-    partials.sort(key=lambda leg: leg["ts"] or 0.0)
+             if in_life(e["ts"])]
+    partials = [leg for leg in _snapshot_partials(lifecycle)
+                if in_life(leg["ts"], partial=True)]
     initial = _price(getattr(lifecycle, "initial_broker_stop", None))
     if initial is not None and direction and anchor is not None \
             and (initial - anchor) * direction >= 0:
@@ -368,12 +405,12 @@ def _lifecycle_payload(lifecycle):
     # attribute contradicting the event book. Profit-side stays
     # only with a fill to profit-lock from; state follows the
     # actuals (a fill is not "planned").
-    current = _price(stops[-1].level) if stops else initial
-    if current is not None and fill is None and direction \
-            and anchor is not None \
-            and (current - anchor) * direction >= 0:
-        current = None
-        stops = []
+    if fill is None and direction and anchor is not None:
+        # Profit-side events with no fill to lock from are
+        # corrupt wherever they sit in the book (chart6b).
+        stops = [e for e in stops
+                 if (e["level"] - anchor) * direction < 0]
+    current = stops[-1]["level"] if stops else initial
     state = ("closed" if exit_price is not None
              else "open" if fill is not None or stops or partials
              else "planned")
@@ -384,14 +421,10 @@ def _lifecycle_payload(lifecycle):
         "fill_ts": fill_ts,
         "initial_broker_stop": initial,
         "current_broker_stop": current,
-        "stop_events": [
-            {"ts": _epoch_or_none(getattr(e, "ts", None)),
-             "level": _price(getattr(e, "level", None)),
-             "reason": _text(getattr(e, "reason", ""), 128)}
-            for e in stops],
+        "stop_events": stops,
         "partials": partials,
         "exit": exit_price,
-        "exit_reason": _text(
+        "exit_reason": _safe_text(
             getattr(lifecycle, "exit_reason", ""), 256)
         if exit_price is not None else "",
     }
@@ -429,13 +462,13 @@ def _analysis_for_tf(tf: str, *, verdict, entry_clock, zone,
         if zone:
             zt = _price(_get(zone, "top"))
             zb = _price(_get(zone, "bottom"))
-            kind = _text(_get(zone, "kind"), 64)
+            kind = _safe_text(_get(zone, "kind"), 64)
             if zt is not None and zb is not None and zt != zb:
                 lines.append(
                     f"Zone {kind} "
                     f"{_fmt(min(zt, zb))}–{_fmt(max(zt, zb))}.")
     elif tf == "H1":
-        trigger = _text(_get(v, "trigger"))
+        trigger = _safe_text(_get(v, "trigger"))
         if trigger:
             lines.append(f"Trigger: {trigger}.")
         pair = _pair(fib_range)
@@ -521,11 +554,17 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
     # Degenerate inputs are absent, never a crash and never a
     # fabricated value: junk scalars -> None, junk containers
     # -> empty, absurd magnitudes -> absent.
-    frames = {_text(tf, 16): f
-              for tf, f in list(dict.items(frames))[:64]
-              if _text(tf, 16) in TF_ORDER
-              and hasattr(f, "iloc") and hasattr(f, "columns")} \
-        if isinstance(frames, dict) else {}
+    clean_frames = {}
+    if isinstance(frames, dict):
+        for tf, f in list(dict.items(frames))[:64]:
+            # First wins: a respelled duplicate TF key must
+            # not replace the honest frame (chart6b).
+            key = _text(tf, 16)
+            if key in TF_ORDER and key not in clean_frames \
+                    and hasattr(f, "iloc") \
+                    and hasattr(f, "columns"):
+                clean_frames[key] = f
+    frames = clean_frames
     entry, stop = _price(entry), _price(stop)
     broker_stop = _price(broker_stop)
     fill_price = _price(fill_price)
@@ -543,6 +582,21 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
         if broker_stop is not None and fill_price is None \
                 and (broker_stop - entry) * direction >= 0:
             broker_stop = None
+    # Wrong-symbol scale (chart6b): an EURUSD-scale 1.08 entry
+    # under a gold instrument is not a gold signal, and a
+    # secret/path label is not an instrument or playbook.
+    _inst = _safe_text(instrument, 32)
+    _gold = _inst.upper().startswith(
+        ("XAU", "GOLD", "GC")) or not _inst
+    if _gold:
+        def _gold_price(v):
+            return v if v is not None \
+                and 50.0 <= v <= 100000.0 else None
+        entry, stop = _gold_price(entry), _gold_price(stop)
+        broker_stop = _gold_price(broker_stop)
+        fill_price = _gold_price(fill_price)
+        targets = [t for t in targets
+                   if 50.0 <= t <= 100000.0]
     verdict = verdict if isinstance(verdict, dict) else {}
     zone = zone if isinstance(zone, dict) else None
     fib_info = fib_info if isinstance(fib_info, dict) else None
@@ -562,6 +616,12 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
             if frac is None or price is None \
                     or not 0 <= frac <= 2 or frac in fib_clean:
                 continue
+            if any(abs(frac - kept) <= 0.001
+                   for kept in fib_clean):
+                continue  # jittered respelling of one level
+            if entry is not None and not \
+                    entry / 2 <= price <= entry * 2:
+                continue  # far-scale fib is not analysis
             fib_clean[frac] = price
     fib_levels = [[f, fib_clean[f]] for f in sorted(fib_clean)]
     prices = [price for _f, price in fib_levels]
@@ -582,19 +642,34 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
         lvl = _price(_get(z, "level"))
         if lvl is None or lvl in seen_levels:
             continue
+        if any(abs(lvl - kept) <= 0.05
+               for kept in seen_levels):
+            continue  # jittered respelling of one level
+        if entry is not None and not \
+                entry / 2 <= lvl <= entry * 2:
+            continue
         seen_levels.add(lvl)
         nearby_clean.append({
-            "level": lvl, "tier": _text(_get(z, "tier"), 32),
+            "level": lvl,
+            "tier": _safe_text(_get(z, "tier"), 32),
             "side": _text(_get(z, "side"), 32)})
     nearby_zones = nearby_clean
     if not isinstance(qm_pattern, dict) or \
             _price(_get(qm_pattern, "head")) is None or \
             _price(_get(qm_pattern, "neckline")) is None:
         qm_pattern = None
-    playbook = _text(playbook, 128)
-    alert_id = _text(alert_id)
-    instrument = _text(instrument, 32) or "XAUUSD"
+    playbook = _safe_text(playbook, 128)
+    if " " in playbook:
+        playbook = playbook.split()[0]
+    alert_id = _safe_text(alert_id)
+    if " " in alert_id or "/" in alert_id:
+        alert_id = ""
+    instrument = _safe_text(instrument, 32)
+    if " " in instrument or "/" in instrument:
+        instrument = instrument.split()[0] if instrument else ""
+    instrument = instrument or "XAUUSD"
     signal_time = _text(signal_time, 64)
+    _signal_epoch = None
     if signal_time:
         # A stamp, not a claim: "LIVE NOW" on a frozen page is
         # stale-as-live fabrication.
@@ -607,6 +682,8 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
             if not 0 <= parsed.timestamp() \
                     <= _time.time() + 3600:
                 signal_time = ""
+            else:
+                _signal_epoch = parsed.timestamp()
         except (ValueError, OverflowError, OSError):
             signal_time = ""
     # A timeframe whose bars are all corrupt/impossible is
@@ -616,7 +693,8 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
         if frames.get(tf) is None:
             continue
         try:
-            bars = _bars_for_json(frames[tf])
+            bars = _bars_for_json(frames[tf],
+                                  cutoff=_signal_epoch)
         except Exception:
             bars = []
         if bars:
@@ -641,15 +719,19 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
     if zone:
         zt = _price(_get(zone, "top"))
         zb = _price(_get(zone, "bottom"))
-        if zt is not None and zb is not None and zt != zb:
+        if zt is not None and zb is not None and zt != zb \
+                and (entry is None or (
+                    entry / 2 <= min(zt, zb)
+                    and max(zt, zb) <= entry * 2)):
             zone_d = {"top": max(zt, zb), "bottom": min(zt, zb),
-                      "kind": _text(_get(zone, "kind"), 64)}
+                      "kind": _safe_text(
+                          _get(zone, "kind"), 64)}
     header_lines = []
-    amd = _text(_get(v, "amd_phase"), 128)
+    amd = _safe_text(_get(v, "amd_phase"), 128)
     if amd not in ("", "?"):
         header_lines.append(f"AMD phase: {amd}")
     qm = _get(v, "qm") if isinstance(_get(v, "qm"), dict) else {}
-    qm_status = _text(_get(qm, "status"), 128)
+    qm_status = _safe_text(_get(qm, "status"), 128)
     if qm_status:
         header_lines.append(f"QM: {qm_status}")
     vol = _get(v, "volume") \

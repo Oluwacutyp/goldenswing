@@ -141,7 +141,8 @@ def ticker_line(ticker: dict) -> str:
         ticker = {}
     # Snapshot known keys once: a lying dict cannot answer the
     # freshness check one way and the price another (web5b).
-    ticker = {k: ticker.get(k) for k in (
+    # Stored data, never a lying get() (chart6b).
+    ticker = {k: dict.get(ticker, k) for k in (
         "symbol", "price", "tick_state", "tick_age_s", "dxy",
         "dxy_status", "session")}
     parts: list[str] = []
@@ -176,11 +177,17 @@ def ticker_line(ticker: dict) -> str:
                         "SECRET", "BEARER", "CREDENTIAL",
                         "HOME", "ETC", "ROOT", "OWNER"}) \
                     and not any(p.startswith((
-                        "PASSWORD", "TOKEN", "SECRET"))
+                        "PASSWORD", "TOKEN", "SECRET",
+                        "APIKEY", "BEARER", "CREDENTIAL"))
+                        or "TOKEN" in p or "SECRET" in p
                         for p in _parts):
                 symbol = _cand
     price = _fin(ticker.get("price"))
     if price is not None and not 0 < price <= _MAX_TICKER_PRICE:
+        price = None
+    if price is not None and symbol.upper().startswith(
+            ("XAU", "GOLD")) and not 50.0 <= price <= 100000.0:
+        # EURUSD-scale 1.08 is not a gold quote (chart6b).
         price = None
     _state_raw = ticker.get("tick_state")
     state = str.__str__(_state_raw) if isinstance(
@@ -280,7 +287,7 @@ def _render_desk_card_mpl(stats: dict, _model=None) -> bytes:
     """
     if not isinstance(stats, dict):
         stats = {}
-    ticker = stats.get("ticker")
+    ticker = dict.get(stats, "ticker")
     has_ticker = isinstance(ticker, dict)
     # Every drawn string comes from the ONE bento model both
     # rungs read (study_page.build_bento_model) — and every
@@ -304,9 +311,14 @@ def _render_desk_card_mpl(stats: dict, _model=None) -> bytes:
     drawdown = _model["drawdown"]
     limit = _model["drawdown_limit"]
     halted = _model["halted"]
-    _badge = _model.get("halt_badge") or ""
+    _badge_raw = _model.get("halt_badge")
+    _badge = str.__str__(_badge_raw) \
+        if isinstance(_badge_raw, str) else ""
     halt_reason = _badge.removeprefix("RISK HALT ACTIVE — ") \
         if _badge.startswith("RISK HALT ACTIVE — ") else ""
+    if any(w in halt_reason.lower() for w in (
+            "token", "password", "secret", "bearer", "/")):
+        halt_reason = ""
     has_target = _model["target"] is not None
     month_pct = (_model["target"] or {}).get("pct")
     month_pnl = None if (_model["target"] or {}).get(
@@ -498,7 +510,7 @@ def render_desk_card(stats: dict) -> bytes:
     from . import study_page
     if not isinstance(stats, dict):
         stats = {}
-    ticker = stats.get("ticker")
+    ticker = dict.get(stats, "ticker")
     model = study_page.build_bento_model(
         stats, kind="desk",
         ticker_text=(ticker_line(ticker)

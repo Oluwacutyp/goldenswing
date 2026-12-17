@@ -15,26 +15,27 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from .safe_json import exact_number
+
 
 def _fin(x):
-    if isinstance(x, bool) or x is None \
-            or isinstance(x, (str, bytes)):
+    if isinstance(x, (bool, str, bytes)) or x is None:
         return None
-    try:
-        v = float(x)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return v if np.isfinite(v) and abs(v) < 1e15 else None
+    return exact_number(x)
+
+
+def _get(mapping, key, default=None):
+    return dict.get(mapping, key, default) \
+        if isinstance(mapping, dict) else default
 
 
 def _period(x, default):
     if isinstance(x, (bool, str, bytes)):
         return default
-    try:
-        v = int(x)
-    except (TypeError, ValueError, OverflowError):
+    v = exact_number(x)
+    if v is None or v != int(v):
         return default
-    return v if v == x and 1 <= v <= 5000 else default
+    return int(v) if 1 <= int(v) <= 5000 else default
 
 
 def _mult(x, default):
@@ -92,6 +93,10 @@ def asof_align(src_index, values, panel_index) -> np.ndarray:
     out = np.full(n_panel, np.nan)
     if isinstance(values, (str, bytes, dict)):
         return out
+    if isinstance(values, np.ma.MaskedArray):
+        # Masked values are absent data: asarray dropped the
+        # mask and handed the hidden value to the panel.
+        values = np.ma.filled(values.astype(float), np.nan)
     try:
         raw = np.asarray(values)
         if raw.dtype == object or raw.dtype == bool \
@@ -136,11 +141,17 @@ def _study_series_impl(frame, kind: str, params: dict | None = None
     no volume for VWAP).  Kinds: ``bollinger`` (mid/upper/lower),
     ``atr_band`` (upper/lower), ``vwap`` (vwap), ``ao`` (ao),
     ``ema_pair`` (fast/slow)."""
+    kind = str.__str__(kind) if isinstance(kind, str) else ""
     if frame is None or not isinstance(frame, pd.DataFrame) \
             or len(frame) == 0 or "close" not in frame:
         return None
     if not isinstance(params, dict):
         params = {}
+    else:
+        # Snapshot once: a flipping get() changed the period
+        # between the warmup check and the computation.
+        params = {k: _get(params, k) for k in (
+            "period", "mult", "fast", "slow", "levels")}
     close = _clean_series(frame, "close")
     if close is None:
         return None
@@ -150,8 +161,8 @@ def _study_series_impl(frame, kind: str, params: dict | None = None
     if close.notna().sum() == 0:
         return None
     if kind == "bollinger":
-        period = _period(params.get("period", 20), 20)
-        mult = _mult(params.get("mult", 2.0), 2.0)
+        period = _period(_get(params, "period", 20), 20)
+        mult = _mult(_get(params, "mult", 2.0), 2.0)
         mid = _sma(close, period)
         # Slice S3 (VOL audit §1/§2 (j)): the detector measures
         # the squeeze with ddof=1 (goldenswing/features/common.py
@@ -163,8 +174,8 @@ def _study_series_impl(frame, kind: str, params: dict | None = None
                 "upper": (mid + mult * sd).to_numpy(dtype=float),
                 "lower": (mid - mult * sd).to_numpy(dtype=float)}
     if kind == "atr_band":
-        period = _period(params.get("period", 14), 14)
-        mult = _mult(params.get("mult", 1.0), 1.0)
+        period = _period(_get(params, "period", 14), 14)
+        mult = _mult(_get(params, "mult", 1.0), 1.0)
         if "high" not in frame or "low" not in frame:
             return None
         high = _clean_series(frame, "high")
@@ -239,19 +250,19 @@ def _study_series_impl(frame, kind: str, params: dict | None = None
         # means no geometry to draw — uncomputable, never
         # invented (a level read from the wrong signal
         # would be a lie on the chart).
-        levels = params.get("levels")
+        levels = _get(params, "levels")
         if not isinstance(levels, dict) or not levels:
             return None
         out = {}
-        for name, price in list(levels.items())[:64]:
+        for name, price in list(dict.items(levels))[:64]:
             p = _fin(price)
             if p is None or p <= 0 or not isinstance(name, str):
                 continue
-            out[name[:128]] = np.full(len(frame), p)
+            out[str.__str__(name)[:128]] = np.full(len(frame), p)
         return out or None
     if kind == "ema_pair":
-        fp = _period(params.get("fast", 9), 9)
-        sp = _period(params.get("slow", 21), 21)
+        fp = _period(_get(params, "fast", 9), 9)
+        sp = _period(_get(params, "slow", 21), 21)
         fast = close.ewm(span=fp, adjust=False,
                          min_periods=fp).mean()
         slow = close.ewm(span=sp, adjust=False,
@@ -286,7 +297,7 @@ def study_levels(frame, kind: str) -> dict | None:
         out = {}
         for name, key in (("POC", "poc"), ("VAH", "vah"),
                           ("VAL", "val")):
-            value = _fin(state.get(key))
+            value = _fin(_get(state, key))
             if value is not None and value > 0:
                 out[name] = value
         # Value area must contain its POC: an inverted / outside

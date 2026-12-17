@@ -158,7 +158,7 @@ function cleanBars(rows){const byT=new Map();
   arr(rows).forEach(b=>{if(!Array.isArray(b)||b.length<5
     ||typeof b[0]!=='string'||!fin(b[1])||!fin(b[2])||!fin(b[3])||!fin(b[4])
     ||!(b[1]>0)||b[2]<Math.max(b[1],b[4])||b[3]>Math.min(b[1],b[4])||!(b[3]>0))return;
-    const t=Date.parse(b[0]);if(!isFinite(t))return;
+    const t=Date.parse(b[0]);if(!isFinite(t)||t>Date.now()+172800000)return;
     const row=b.slice(0,5);
     if(fin(b[5])&&b[5]>0)row.push(b[5]);
     byT.set(t,row);});
@@ -323,7 +323,7 @@ function showFresh(){const el=document.getElementById('fresh');
   else if(status.market_open===false){el.innerHTML='MARKET CLOSED · last '+esc(tf)+' bar '+esc(s&&s.last_bar?s.last_bar:'unknown')+hist;el.className='';}
   else if(status.market_open!==true||!s||typeof s.age_s!=='number'||!isFinite(s.age_s)||s.age_s<0||typeof s.last_bar!=='string'||!s.last_bar||!isFinite(Date.parse(s.last_bar))||Date.parse(s.last_bar)>Date.now()+120000){
     el.innerHTML='<span class="stale">STALE · '+esc(tf)+' last bar unknown (age unknown)</span>'+hist;}
-  else if(s.stale!==false||!(tf in TF_SEC)||s.age_s>2*TF_SEC[tf]){el.innerHTML='<span class="stale">STALE · '+esc(tf)+' last bar '+esc(s.last_bar)+' ('+Math.round(s.age_s)+'s ago)</span>'+hist;}
+  else if(s.stale!==false||!(tf in TF_SEC)||s.age_s>2*TF_SEC[tf]||Date.now()-Date.parse(s.last_bar)>2*TF_SEC[tf]*1000+120000){el.innerHTML='<span class="stale">STALE · '+esc(tf)+' last bar '+esc(s.last_bar)+' ('+Math.round(s.age_s)+'s ago)</span>'+hist;}
   else{el.innerHTML='<span class="live">LIVE · '+esc(tf)+' last bar '+esc(s.last_bar)+' ('+Math.round(s.age_s)+'s ago)</span>'+hist;}
   const pv=document.getElementById('prov');
   if(studies&&studies.signal){pv.textContent='Studies from latest signal '+studies.signal+(studies.signal_time?' at '+studies.signal_time:'')+'.';}

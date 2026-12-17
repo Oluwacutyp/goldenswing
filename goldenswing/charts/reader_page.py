@@ -34,7 +34,7 @@ import time
 from pathlib import Path
 
 from ..features.divergence import rsi_wilder
-from .safe_json import clean_bar_dicts, dumps_for_html
+from .safe_json import clean_bar_dicts, dumps_for_html, exact_number, redact_secret_text
 
 _ASSETS = Path(__file__).resolve().parent / "assets"
 _LWC_BUNDLE = _ASSETS / "lightweight-charts.standalone.production.js"
@@ -66,25 +66,29 @@ def _text(value, cap=256):
         return ""
     clean = "".join(c if c.isprintable() else " "
                     for c in str.__str__(value))
-    return " ".join(clean.split())[:cap]
+    return redact_secret_text(" ".join(clean.split()))[:cap]
+
+
+def _seq(value, cap):
+    if isinstance(value, list):
+        return list.__getitem__(value, slice(None, cap))
+    if isinstance(value, tuple):
+        return list(tuple.__getitem__(value, slice(None, cap)))
+    return []
+
+
+def _get(mapping, key, default=None):
+    return dict.get(mapping, key, default) \
+        if isinstance(mapping, dict) else default
+
+
+def _plain(value):
+    return str.__str__(value) if isinstance(value, str) else None
 
 
 def _price(value) -> float | None:
-    if isinstance(value, bool) \
-            or not isinstance(value, numbers.Real):
-        return None
-    try:
-        if isinstance(value, int):
-            v = float(int.__int__(value))
-        elif isinstance(value, float):
-            v = float.__float__(value)
-        elif type(value).__module__ in ("numpy", "fractions"):
-            v = float(value)
-        else:
-            return None  # custom Real: lying __float__ refused
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return v if math.isfinite(v) and 0 < v <= _PRICE_CAP else None
+    v = exact_number(value)
+    return v if v is not None and 0 < v <= _PRICE_CAP else None
 
 
 def _field(read, name, default=None):
@@ -92,7 +96,7 @@ def _field(read, name, default=None):
         return default
     try:
         if isinstance(read, dict):
-            return read.get(name, default)
+            return dict.get(read, name, default)
         return getattr(read, name, default)
     except Exception:  # noqa: BLE001 — lying property, absent
         return default
@@ -104,7 +108,10 @@ def _ts_of(index_value):
     if isinstance(index_value, bool):
         return None
     try:
-        ts = int(index_value.timestamp())
+        from datetime import datetime as _dt
+        if not isinstance(index_value, _dt):
+            raise TypeError("not a datetime")
+        ts = int(_dt.timestamp(index_value))
     except Exception:  # noqa: BLE001 — maybe already epoch seconds
         if not isinstance(index_value, numbers.Integral):
             return None
@@ -129,34 +136,33 @@ def _clean_reader(reader):
     survive; rows keep only their measured fields."""
     if not isinstance(reader, dict):
         return None
-    reader = {k: reader.get(k) for k in (
+    reader = {k: _get(reader, k) for k in (
         "available", "verdict_line", "confluence_line",
         "entry_line", "validity_line", "as_of", "rows")}
     rows = []
-    raw_rows = reader.get("rows")
-    for r in (raw_rows[:50] if isinstance(raw_rows, (list, tuple))
-              else []):
+    for r in _seq(_get(reader, "rows"), 50):
         if not isinstance(r, dict):
             continue
-        r = {k: r.get(k) for k in (
+        r = {k: _get(r, k) for k in (
             "tf", "state", "bias_word", "phase", "poc",
             "ote_band", "reaction", "bars_count")}
-        ote = r.get("ote_band")
+        ote = _seq(_get(r, "ote_band"), 2)
         ote_band = None
-        if isinstance(ote, (list, tuple)) and len(ote) == 2:
+        if len(ote) == 2:
             lo, hi = _price(ote[0]), _price(ote[1])
             if lo is not None and hi is not None and hi > lo:
                 ote_band = [lo, hi]
-        bars_count = r.get("bars_count")
+        bars_count = _get(r, "bars_count")
         rows.append({
-            "tf": _text(r.get("tf"), 32),
-            "state": r.get("state") if r.get("state") in (
+            "tf": _text(_get(r, "tf"), 32),
+            "state": _plain(_get(r, "state")) if _plain(
+                _get(r, "state")) in (
                 "agree", "conflict", "neutral", "missing") else "",
-            "bias_word": _text(r.get("bias_word"), 64),
-            "phase": _text(r.get("phase"), 64),
-            "poc": _price(r.get("poc")),
+            "bias_word": _text(_get(r, "bias_word"), 64),
+            "phase": _text(_get(r, "phase"), 64),
+            "poc": _price(_get(r, "poc")),
             "ote_band": ote_band,
-            "reaction": _text(r.get("reaction"), 128),
+            "reaction": _text(_get(r, "reaction"), 128),
             "bars_count": (int.__int__(bars_count)
                            if isinstance(bars_count, int)
                            and not isinstance(bars_count, bool)
@@ -164,12 +170,12 @@ def _clean_reader(reader):
                            else 0),
         })
     return {
-        "available": reader.get("available") is True,
-        "verdict_line": _text(reader.get("verdict_line"), 512),
-        "confluence_line": _text(reader.get("confluence_line"), 512),
-        "entry_line": _text(reader.get("entry_line"), 512),
-        "validity_line": _text(reader.get("validity_line"), 512),
-        "as_of": _text(reader.get("as_of"), 64),
+        "available": _get(reader, "available") is True,
+        "verdict_line": _text(_get(reader, "verdict_line"), 512),
+        "confluence_line": _text(_get(reader, "confluence_line"), 512),
+        "entry_line": _text(_get(reader, "entry_line"), 512),
+        "validity_line": _text(_get(reader, "validity_line"), 512),
+        "as_of": _text(_get(reader, "as_of"), 64),
         "rows": rows,
     }
 
@@ -193,13 +199,13 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
     """
     frames = frames if isinstance(frames, dict) else {}
     reads = reads if isinstance(reads, dict) else {}
-    direction = int(direction) if isinstance(
+    _dir_exact = exact_number(direction) if isinstance(
         direction, numbers.Integral) \
-        and not isinstance(direction, bool) \
-        and direction in (1, -1) else 0
+        and not isinstance(direction, bool) else None
+    direction = int(_dir_exact) if _dir_exact in (1.0, -1.0) else 0
     entry, stop = _price(entry), _price(stop)
     try:
-        frame = frames.get(entry_clock)
+        frame = _get(frames, _plain(entry_clock))
     except TypeError:  # unhashable clock name
         frame = None
     bars = []
@@ -257,13 +263,16 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
     # Fib from the entry clock's read.
     fib = []
     try:
-        entry_read = reads.get(entry_clock)
+        entry_read = _get(reads, _plain(entry_clock))
     except TypeError:
         entry_read = None
     raw_fib = _field(entry_read, "fib_levels") or []
     if isinstance(raw_fib, (list, tuple)):
-        for item in raw_fib[:20]:
+        for item in _seq(raw_fib, 20):
             try:
+                item = _seq(item, 2)
+                if len(item) != 2:
+                    continue
                 raw_frac = item[0]
                 frac = (float(int.__int__(raw_frac))
                         if isinstance(raw_frac, int)
@@ -282,8 +291,8 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
     # via that TF's own frame index.
     trendlines = []
     for tf in ("H4", "H1"):
-        read = reads.get(tf)
-        tf_frame = frames.get(tf)
+        read = _get(reads, tf)
+        tf_frame = _get(frames, tf)
         try:
             n_tf = len(tf_frame) if tf_frame is not None else 0
         except TypeError:
@@ -293,15 +302,19 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
         for kind, attr in (("resistance", "trendline_high"),
                            ("support", "trendline_low")):
             points = _field(read, attr)
-            if not isinstance(points, (list, tuple)) \
-                    or len(points) != 2:
+            points = [_seq(pt, 2) for pt in _seq(points, 2)]
+            if len(points) != 2 or any(
+                    len(pt) != 2 for pt in points):
                 continue
             try:
-                if not all(isinstance(points[j][0], numbers.Integral)
-                           and not isinstance(points[j][0], bool)
-                           for j in (0, 1)):
+                _idx = [exact_number(points[j][0])
+                        if isinstance(points[j][0],
+                                      numbers.Integral)
+                        and not isinstance(points[j][0], bool)
+                        else None for j in (0, 1)]
+                if any(v is None or v != int(v) for v in _idx):
                     continue
-                i1, i2 = int(points[0][0]), int(points[1][0])
+                i1, i2 = int(_idx[0]), int(_idx[1])
                 price1, price2 = _price(points[0][1]), \
                     _price(points[1][1])
                 # A negative/stale index wraps to a different bar
@@ -325,7 +338,7 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
     # Levels: the confluence zone, then the candidate's geometry.
     levels = []
     if isinstance(zone, dict):
-        top, bottom = _price(zone.get("top")), _price(zone.get("bottom"))
+        top, bottom = _price(_get(zone, "top")), _price(_get(zone, "bottom"))
         if top is not None and bottom is not None and top > bottom:
             levels.append({"price": top, "label": "zone top",
                            "color": _LEVEL_COLORS["zone_top"]})
@@ -352,7 +365,7 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
                        "color": _LEVEL_COLORS["stop"]})
     if isinstance(targets, (list, tuple)):
         _prev = entry
-        for i, target in enumerate(targets[:_MAX_TARGETS]):
+        for i, target in enumerate(_seq(targets, _MAX_TARGETS)):
             price = _price(target)
             # Ladder legs must march away from entry: a closer /
             # duplicate later leg contradicts the ladder.
@@ -400,35 +413,35 @@ def _reader_html(reader) -> str:
     this evidence, not a substitute for naming it.
     """
     if not isinstance(reader, dict) \
-            or reader.get("available") is not True:
-        line = _text(reader.get("verdict_line"), 512) \
+            or _get(reader, "available") is not True:
+        line = _text(_get(reader, "verdict_line"), 512) \
             if isinstance(reader, dict) else ""
         line = line or "Reader: no measurement on this page."
         return f'<p class="note">{html.escape(line)}</p>'
     state_word = {"agree": "agrees", "conflict": "fights it",
                   "neutral": "no direction", "missing": "no data"}
     rows = []
-    raw_rows = reader.get("rows")
+    raw_rows = _get(reader, "rows")
     for r in (raw_rows[:50] if isinstance(raw_rows, (list, tuple))
               else []):
         if not isinstance(r, dict):
             continue
-        poc_v = _price(r.get("poc"))
+        poc_v = _price(_get(r, "poc"))
         poc = f"{poc_v:,.1f}" if poc_v is not None else "—"
         rows.append(
-            f"<tr><td>{html.escape(_text(r.get('tf'), 32))}</td>"
-            f"<td>{html.escape(_text(r.get('bias_word'), 64) or '—')}</td>"
-            f"<td>{html.escape(_text(r.get('phase'), 64) or '—')}</td>"
-            f"<td>{html.escape(state_word.get(r.get('state') if isinstance(r.get('state'), str) else '', '—'))}</td>"
+            f"<tr><td>{html.escape(_text(_get(r, 'tf'), 32))}</td>"
+            f"<td>{html.escape(_text(_get(r, 'bias_word'), 64) or '—')}</td>"
+            f"<td>{html.escape(_text(_get(r, 'phase'), 64) or '—')}</td>"
+            f"<td>{html.escape(state_word.get(_get(r, 'state') if isinstance(_get(r, 'state'), str) else '', '—'))}</td>"
             f"<td>{poc}</td>"
-            f"<td>{html.escape(_text(r.get('reaction'), 128) or '—')}</td></tr>")
+            f"<td>{html.escape(_text(_get(r, 'reaction'), 128) or '—')}</td></tr>")
     lines = "".join(
         f'<p class="note">{html.escape(_text(reader[k], 512))}</p>'
         for k in ("confluence_line", "entry_line", "validity_line")
-        if _text(reader.get(k), 512))
+        if _text(_get(reader, k), 512))
     return (
         f'<p class="verdict">'
-        f'{html.escape(_text(reader.get("verdict_line"), 512))}</p>'
+        f'{html.escape(_text(_get(reader, "verdict_line"), 512))}</p>'
         f"{lines}"
         f'<table class="reader"><thead><tr><th>TF</th><th>Bias</th>'
         f"<th>Phase</th><th>State</th><th>POC</th><th>Reaction</th>"
@@ -447,30 +460,32 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
     # Whitelist the embedded model (web5b): extra keys / blobs
     # a caller attached never ride the page file.
     from .safe_json import clean_bar_dicts as _clean_bars
-    _bars = _clean_bars(model.get("bars"))[:500]
+    _bars = _clean_bars(_get(model, "bars"))[:500]
     # Deep whitelist: shallow dict filtering let extra keys
     # (token/path) inside level/fib/marker dicts ride the page.
     import re as _re
     def _color(v):
-        return v if isinstance(v, str) and _re.fullmatch(
-            r"#[0-9a-fA-F]{3,8}", v) else "#5a6472"
+        plain = _plain(v)
+        return plain if plain is not None and _re.fullmatch(
+            r"#[0-9a-fA-F]{3,8}", plain) else "#5a6472"
     def _epoch(v):
+        # Far-future markers/trendlines are lookahead, not live.
         return int.__int__(v) if isinstance(v, int) \
             and not isinstance(v, bool) \
-            and 0 <= int.__int__(v) <= 4102444800 else None
+            and 0 <= int.__int__(v) <= min(
+                4102444800, int(time.time()) + 2 * 86400) else None
     def _pt(v):
         if not isinstance(v, dict):
             return None
-        t, price = _epoch(v.get("time")), _price(v.get("price"))
+        t, price = _epoch(_get(v, "time")), _price(_get(v, "price"))
         return {"time": t, "price": price} \
             if t is not None and price is not None else None
-    def _rows(key):
-        v = model.get(key)
-        return v if isinstance(v, (list, tuple)) else []
+    def _rows(key, cap):
+        return _seq(_get(model, key), cap)
     _fib = []
-    for f in _rows("fib")[:20]:
-        if isinstance(f, dict) and _price(f.get("price")) is not None:
-            frac = f.get("frac")
+    for f in _rows("fib", 20):
+        if isinstance(f, dict) and _price(_get(f, "price")) is not None:
+            frac = _get(f, "frac")
             frac = float.__float__(frac) if isinstance(frac, float) \
                 else float(int.__int__(frac)) \
                 if isinstance(frac, int) \
@@ -478,64 +493,76 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
             if frac is not None and math.isfinite(frac) \
                     and 0.0 <= frac <= 2.0:
                 _fib.append({"frac": frac,
-                             "price": _price(f.get("price"))})
+                             "price": _price(_get(f, "price"))})
     _trend = []
-    for t in _rows("trendlines")[:20]:
+    for t in _rows("trendlines", 20):
         if isinstance(t, dict):
-            p1, p2 = _pt(t.get("p1")), _pt(t.get("p2"))
+            p1, p2 = _pt(_get(t, "p1")), _pt(_get(t, "p2"))
             if p1 and p2 and p2["time"] > p1["time"]:
                 _trend.append({"p1": p1, "p2": p2,
-                               "color": _color(t.get("color")),
-                               "label": _text(t.get("label"), 64)})
-    _levels = [{"price": _price(lv.get("price")),
-                "label": _text(lv.get("label"), 64),
-                "color": _color(lv.get("color"))}
-               for lv in _rows("levels")[:50]
+                               "color": _color(_get(t, "color")),
+                               "label": _text(_get(t, "label"), 64)})
+    _levels = [{"price": _price(_get(lv, "price")),
+                "label": _text(_get(lv, "label"), 64),
+                "color": _color(_get(lv, "color"))}
+               for lv in _rows("levels", 50)
                if isinstance(lv, dict)
-               and _price(lv.get("price")) is not None]
+               and _price(_get(lv, "price")) is not None]
     _rsi = []
-    for r in _rows("rsi")[:500]:
-        if isinstance(r, dict) and _epoch(r.get("time")) is not None:
-            v = r.get("value")
+    for r in _rows("rsi", 500):
+        if isinstance(r, dict) and _epoch(_get(r, "time")) is not None:
+            v = _get(r, "value")
             v = float.__float__(v) if isinstance(v, float) else None
             if v is not None and math.isfinite(v) and 0 <= v <= 100:
-                _rsi.append({"time": _epoch(r.get("time")),
+                _rsi.append({"time": _epoch(_get(r, "time")),
                              "value": v})
     _markers = []
-    for mk in _rows("markers")[:50]:
+    for mk in _rows("markers", 50):
         if isinstance(mk, dict) \
-                and _epoch(mk.get("time")) is not None:
+                and _epoch(_get(mk, "time")) is not None:
             _markers.append({
-                "time": _epoch(mk.get("time")),
-                "position": mk.get("position") if mk.get(
+                "time": _epoch(_get(mk, "time")),
+                "position": _get(mk, "position") if _get(mk, 
                     "position") in ("aboveBar", "belowBar",
                                     "inBar") else "aboveBar",
-                "shape": mk.get("shape") if mk.get("shape") in (
+                "shape": _get(mk, "shape") if _get(mk, "shape") in (
                     "circle", "square", "arrowUp", "arrowDown")
                 else "circle",
-                "color": _color(mk.get("color")),
-                "text": _text(mk.get("text"), 64)})
+                "color": _color(_get(mk, "color")),
+                "text": _text(_get(mk, "text"), 64)})
     model = {
-        "symbol": _text(model.get("symbol"), 32),
-        "tf": _text(model.get("tf"), 16),
-        "title": _text(model.get("title"), 512),
-        "note": _text(model.get("note"), 1024),
+        "symbol": _text(_get(model, "symbol"), 32),
+        "tf": _text(_get(model, "tf"), 16),
+        "title": _text(_get(model, "title"), 512),
+        "note": _text(_get(model, "note"), 1024),
         "bars": _bars,
         "fib": _fib,
-        "reader": _clean_reader(model.get("reader")),
+        "reader": _clean_reader(_get(model, "reader")),
         "trendlines": _trend,
         "levels": _levels,
         "rsi": _rsi,
         "markers": _markers,
     }
     try:
-        lwc_js = _LWC_BUNDLE.read_text(encoding="utf-8")
-        reader_js = _READER_JS.read_text(encoding="utf-8")
+        import hashlib as _hashlib
+        if _LWC_BUNDLE.is_symlink() or _READER_JS.is_symlink():
+            return None
+        _lwc_bytes = _LWC_BUNDLE.read_bytes()
+        _reader_bytes = _READER_JS.read_bytes()
+        if _hashlib.sha256(_lwc_bytes).hexdigest() != (
+                "bcdca2a528db7c9b386918c99c544bde3eda3f0204"
+                "ec2d23a64411d4cb4686c9") or _hashlib.sha256(
+                _reader_bytes).hexdigest() != (
+                "bdd25239485bcb19dbd759f2b0139fbd533f90448f"
+                "f64b2daf36e1f930454f7c"):
+            return None
+        lwc_js = _lwc_bytes.decode("utf-8")
+        reader_js = _reader_bytes.decode("utf-8")
         model_json = dumps_for_html(model, separators=(",", ":"))
-        title = html.escape(_text(model.get("title"), 512)
+        title = html.escape(_text(_get(model, "title"), 512)
                             or "reader chart")
-        note = html.escape(_text(model.get("note"), 1024))
-        reader_html = _reader_html(model.get("reader"))
+        note = html.escape(_text(_get(model, "note"), 1024))
+        reader_html = _reader_html(_get(model, "reader"))
     except Exception:  # noqa: BLE001 — never raises into the
         # signal path; the text alert still goes out
         return None
@@ -568,6 +595,13 @@ buildReaderChart(document.getElementById('chart'), window.__READER_MODEL);
 </script>
 </body></html>
 """
+    # A Path/str subclass whose __fspath__ claims another
+    # file must not redirect the write (chart6c).
+    if type(path) is str:
+        path = str.__str__(path)
+    elif type(path) is not Path and type(path).__name__ not in (
+            "PosixPath", "WindowsPath"):
+        return None
     try:
         out = Path(path)
         # Symlink write-through: a planted link at the page path

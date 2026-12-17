@@ -80,6 +80,7 @@ import numpy as np
 from ..heikin_ashi import heikin_ashi_frame
 from ..reader import session_timeframes as sessions
 from . import screenshot, tv_page
+from .safe_json import exact_number, redact_secret_text
 from .signal_model import admit_level_bounds, chart_targets, panel_role, score_text
 
 _SOLID, _DOTTED, _DASHED, _LARGE_DASHED = 0, 1, 2, 3
@@ -93,24 +94,30 @@ def forced_matplotlib() -> bool:
         == "matplotlib"
 
 
+def _seq(value, cap):
+    """First ``cap`` stored items of a list/tuple, else []:
+    a subclass slice claim never invents rows (chart6c)."""
+    if isinstance(value, list):
+        return list.__getitem__(value, slice(None, cap))
+    if isinstance(value, tuple):
+        return list(tuple.__getitem__(value, slice(None, cap)))
+    return []
+
+
+def _get(mapping, key, default=None):
+    """Stored dict value, read once (flipping get() refused)."""
+    return dict.get(mapping, key, default) \
+        if isinstance(mapping, dict) else default
+
+
+def _plain(value):
+    return str.__str__(value) if isinstance(value, str) else None
+
+
 def _exact(x):
-    """Exact finite float or None: bool/str, 10**400 and absurd
-    magnitudes are unavailable, never rendered.  Subclass
-    __float__/__int__ lies read the exact underlying value."""
-    if isinstance(x, bool) or not isinstance(x, numbers.Real):
-        return None
-    try:
-        if isinstance(x, int):
-            v = float(int.__int__(x))
-        elif isinstance(x, float):
-            v = float.__float__(x)
-        elif type(x).__module__ in ("numpy", "fractions"):
-            v = float(x)
-        else:
-            return None
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return v if math.isfinite(v) and abs(v) < 1e15 else None
+    """Exact finite float or None: stored value only — a lying
+    __float__ / numpy-module spoof is unavailable."""
+    return exact_number(x)
 
 
 def _price(x):
@@ -124,7 +131,7 @@ def _text(x, cap=128) -> str:
         return ""
     clean = "".join(c if c.isprintable() else " "
                     for c in str.__str__(x))
-    return " ".join(clean.split())[:cap]
+    return redact_secret_text(" ".join(clean.split()))[:cap]
 
 
 def _fmt(x) -> str:
@@ -133,17 +140,11 @@ def _fmt(x) -> str:
 
 
 def _direction(value) -> int:
-    if isinstance(value, bool) \
-            or not isinstance(value, numbers.Integral):
+    if isinstance(value, bool) or not isinstance(
+            value, numbers.Integral):
         return 0
-    plain = int.__int__(value) if isinstance(value, int) else None
-    if plain is None:
-        try:
-            plain = int(value) if type(value).__module__ == "numpy" \
-                else None
-        except (TypeError, ValueError, OverflowError):
-            plain = None
-    return plain if plain in (1, -1) else 0
+    exact = exact_number(value)
+    return int(exact) if exact in (1.0, -1.0) else 0
 
 
 def _dim(value, default, lo, hi) -> int:
@@ -268,7 +269,7 @@ def _swing_markers(state, view, start: int) -> list:
             pts = None
         clean = []
         if isinstance(pts, (list, tuple)):
-            for q in pts[:500]:
+            for q in _seq(pts, 500):
                 try:
                     idx, price = q.index, _price(q.price)
                 except Exception:  # noqa: BLE001, S112 — junk point absent
@@ -324,6 +325,7 @@ def build_render_model(df, state, signal=None, *, style="classic",
     # Degenerate inputs fail closed: junk style/window/margin/
     # text are defaults/absent, a junk state index anchors at
     # the last real bar, never a crash or invented geometry.
+    style = _plain(style)
     if style not in ("classic", "heikin_ashi", "line",
                      "blueprint", "signal"):
         style = "classic"
@@ -332,9 +334,8 @@ def build_render_model(df, state, signal=None, *, style="classic",
     instrument = _text(instrument, 64)
     timeframe = _text(timeframe, 16)
     annotation_lines = [_text(x, 500)
-                        for x in annotation_lines[:50]
-                        if isinstance(x, str)] \
-        if isinstance(annotation_lines, (list, tuple)) else []
+                        for x in _seq(annotation_lines, 50)
+                        if isinstance(x, str)]
     try:
         n_df = len(df)
     except Exception:  # noqa: BLE001
@@ -433,7 +434,7 @@ def build_render_model(df, state, signal=None, *, style="classic",
                 return []
             rows = []
             if isinstance(raw, (list, tuple)):
-                for z in raw[:500]:
+                for z in _seq(raw, 500):
                     try:
                         top, bottom = _price(z.top), _price(z.bottom)
                         created = z.created_at
@@ -487,7 +488,7 @@ def build_render_model(df, state, signal=None, *, style="classic",
             except Exception:  # noqa: BLE001
                 pools = None
             if isinstance(pools, (list, tuple)):
-                for pool in pools[:50]:
+                for pool in _seq(pools, 50):
                     try:
                         price = _price(pool.price)
                         strength = pool.strength
@@ -514,7 +515,7 @@ def build_render_model(df, state, signal=None, *, style="classic",
             except Exception:  # noqa: BLE001
                 active = []
             if isinstance(active, (list, tuple)) and times:
-                for line in active[:50]:
+                for line in _seq(active, 50):
                     try:
                         anchor = line.anchor1_index
                         if isinstance(anchor, bool) or not \
@@ -548,7 +549,7 @@ def build_render_model(df, state, signal=None, *, style="classic",
                 relevant, levels = False, []
             if isinstance(levels, (list, tuple)) and (
                     relevant or style == "blueprint"):
-                for item in levels[:20]:
+                for item in _seq(levels, 20):
                     if not isinstance(item, (list, tuple)) \
                             or len(item) < 2:
                         continue
@@ -587,7 +588,7 @@ def build_render_model(df, state, signal=None, *, style="classic",
             if entry_ref is not None and invalidation is not None \
             else 0.0
         raw_targets = getattr(signal, "targets", None)
-        targets = [t for t in (_price(t) for t in raw_targets[:100])
+        targets = [t for t in (_price(t) for t in _seq(raw_targets, 100))
                    if t is not None][:20] \
             if isinstance(raw_targets, (list, tuple)) else []
         for j, t in enumerate(targets):
@@ -614,7 +615,7 @@ def build_render_model(df, state, signal=None, *, style="classic",
         cfg["header"].update({
             "direction": d,
             "score_value": _exact(getattr(signal, "score", None)),
-            "kind": kind[:128] if isinstance(kind, str) else "",
+            "kind": _text(kind, 128),
             "is_golden": getattr(signal, "is_golden", False) is True,
             "entry": entry_ref,
             "zone": [zlo, zhi],
@@ -653,14 +654,17 @@ def mt5_verdict_lines(*, direction, instrument, playbook, shown_score,
     arrow = "▲ LONG" if direction == 1 else \
         "▼ SHORT" if direction == -1 else "FLAT"
     score = _text(shown_score, 64)
-    if not score or any(w in score.lower().split()
-                        for w in ("nan", "inf", "none")):
+    # The score line is a score, not free text: "TAKE NOW"
+    # dressed as a shown score minted a verdict (chart6c).
+    import re as _re_score
+    if not _re_score.fullmatch(
+            r"(Score )?-?\d+(\.\d+)?|Score unavailable", score):
         score = "Score unavailable"
     lines = [_text(
         f"{arrow} {_text(instrument, 64)} — "
         f"{_text(playbook, 128)} · {score}", 512)]
     if isinstance(verdict, dict):
-        verdict = {k: verdict.get(k) for k in (
+        verdict = {k: _get(verdict, k) for k in (
             "amd_phase", "qm", "volume")}
 
         def _bias(v):
@@ -674,16 +678,16 @@ def mt5_verdict_lines(*, direction, instrument, playbook, shown_score,
             + (f" / {trig}" if trig and trig != "?" else "")
             + f" / {_text(clock, 16)}", 512))
         parts = []
-        amd = _text(verdict.get("amd_phase"), 64)
+        amd = _text(_get(verdict, "amd_phase"), 64)
         if amd and amd != "?":
             parts.append(f"AMD: {amd}")
-        qm = verdict.get("qm")
-        qm_status = _text(qm.get("status"), 64) \
+        qm = _get(verdict, "qm")
+        qm_status = _text(_get(qm, "status"), 64) \
             if isinstance(qm, dict) else ""
         if qm_status and qm_status != "?":
             parts.append(f"QM: {qm_status}")
-        vol_d = verdict.get("volume")
-        vol = _exact(vol_d.get("volume_ratio")) \
+        vol_d = _get(verdict, "volume")
+        vol = _exact(_get(vol_d, "volume_ratio")) \
             if isinstance(vol_d, dict) else None
         if vol is not None and 0 <= vol <= 1e6:
             parts.append(f"vol: {vol:.2f}")
@@ -710,7 +714,7 @@ def mt5_verdict_lines(*, direction, instrument, playbook, shown_score,
                 else broker_p <= entry_p):
             bad.append("broker SL")
         clean_targets = [t for t in (
-            _price(t) for t in targets[:100])
+            _price(t) for t in _seq(targets, 100))
             if t is not None] if isinstance(
                 targets, (list, tuple)) else []
         if any(t <= entry_p if direction > 0 else t >= entry_p
@@ -744,19 +748,20 @@ def build_mt5_study_models(h1, *, zone, entry, stop, targets=None,
                            clocks=None, frames=None) -> list:
     """The three study-panel models, mirroring
     ``engine.render_mt5_signal``'s panel resolution and studies."""
-    targets = [t for t in (_price(t) for t in targets[:100])
+    targets = [t for t in (_price(t) for t in _seq(targets, 100))
                if t is not None][:20] \
         if isinstance(targets, (list, tuple)) else []
     entry, stop = _price(entry), _price(stop)
     broker_stop, fill_price = _price(broker_stop), _price(fill_price)
     instrument = _text(instrument, 64)
     playbook = _text(playbook, 128)
+    style = _plain(style)
     style = style if style in ("classic", "blueprint") else "classic"
     direction = _direction(direction)
     if not isinstance(verdict, dict):
         verdict = None
     else:
-        verdict = {k: verdict.get(k) for k in (
+        verdict = {k: _get(verdict, k) for k in (
             "entry_clock", "bias_d1", "bias_h4", "trigger",
             "amd_phase", "qm", "volume")}
     window = _dim(window, 120, 1, 2000)
@@ -788,7 +793,7 @@ def build_mt5_study_models(h1, *, zone, entry, stop, targets=None,
     bias_h4 = _bias((verdict or {}).get("bias_h4", 0))
     trigger = _text((verdict or {}).get("trigger"), 64) or "?"
     if _clock_tfs is not None:
-        all_frames = {k: frames.get(k) for k in (
+        all_frames = {k: _get(frames, k) for k in (
             "H1", *_clock_tfs)} if isinstance(frames, dict) else {}
         if all_frames.get("H1") is None and h1 is not None:
             all_frames["H1"] = h1
@@ -871,8 +876,8 @@ def build_mt5_study_models(h1, *, zone, entry, stop, targets=None,
         if fill_price is not None:
             candidates.append(fill_price)
         if show_zone and isinstance(zone, dict):
-            ztop = _price(zone.get("top")) or 0
-            zbot = _price(zone.get("bottom")) or 0
+            ztop = _price(_get(zone, "top")) or 0
+            zbot = _price(_get(zone, "bottom")) or 0
             if ztop > zbot > 0:
                 cfg["bands"].append({
                     "top": ztop, "bottom": zbot,
@@ -880,22 +885,22 @@ def build_mt5_study_models(h1, *, zone, entry, stop, targets=None,
                     "stroke": "#b8860b"})
                 cfg["lines"].append(_line(
                     ztop, "#b8860b",
-                    f"{panel_tfs[pi]} ZONE {_text(zone.get('kind'), 32)} "
+                    f"{panel_tfs[pi]} ZONE {_text(_get(zone, 'kind'), 32)} "
                     f"{_fmt(zbot)}–{_fmt(ztop)}",
                     width=1, style=_DASHED))
                 candidates += [ztop, zbot]
-        for z in (nearby_zones[:50]
+        for z in (_seq(nearby_zones, 50)
                   if isinstance(nearby_zones, (list, tuple)) else []):
             if not isinstance(z, dict):
                 continue
-            lvl = _price(z.get("level"))
+            lvl = _price(_get(z, "level"))
             if lvl is None:
                 continue
-            side = z.get("side", "")
-            tier = _text(z.get("tier"), 32)
+            side = _get(z, "side", "")
+            tier = _text(_get(z, "tier"), 32)
             col = (_UP if side == "support"
                    else _DOWN if side == "resistance" else "#6e7686")
-            tf = _text(z.get("tf"), 16)
+            tf = _text(_get(z, "tf"), 16)
             cfg["lines"].append(_line(
                 lvl, col,
                 f"{tf + ' ' if tf else ''}{tier} {lvl:.1f}",
@@ -916,7 +921,7 @@ def build_mt5_study_models(h1, *, zone, entry, stop, targets=None,
                          "fill": "rgba(38,166,154,0.045)"}]
                     cfg["lines"].append(_line(
                         eq, "#6e7686", "EQ", width=1, style=_DASHED))
-            for item in (fib_levels[:20]
+            for item in (_seq(fib_levels, 20)
                          if isinstance(fib_levels, (list, tuple))
                          else []):
                 if not isinstance(item, (list, tuple)) \
@@ -946,13 +951,13 @@ def build_mt5_study_models(h1, *, zone, entry, stop, targets=None,
                     ("head", "QM HEAD", _DOTTED),
                     ("neckline", "QM NECKLINE", _DASHED),
                     ("level", "QM LEVEL", _LARGE_DASHED)):
-                if _price(qm_pattern.get(key)) is not None:
-                    v = _price(qm_pattern[key])
+                if _price(_get(qm_pattern, key)) is not None:
+                    v = _price(_get(qm_pattern, key))
                     cfg["lines"].append(_line(
                         v, "#8e24aa", f"{label} {_fmt(v)}",
                         width=2, style=style_))
                     candidates.append(v)
-            touch = qm_pattern.get("touch_ts")
+            touch = _get(qm_pattern, "touch_ts")
             if touch is not None:
                 import pandas as pd
                 try:
@@ -1058,55 +1063,55 @@ def build_chart_page(cfg: dict) -> str:
     # Whitelist cfg/header keys (web5b): extra keys a caller
     # attached (tokens, paths, megabyte blobs) never ride the
     # embedded JSON; collections are bounded below.
-    cfg = {k: cfg.get(k) for k in (
+    cfg = {k: _get(cfg, k) for k in (
         "style", "dark", "width", "height", "rightOffset",
         "fontSize", "volumePane", "topMargin", "bars", "volume",
         "lines", "bands", "timeBands", "markers", "lineSeries",
         "ledger", "header", "seriesType", "candleColors",
         "priceRange", "edgeTags", "unavailable")}
-    if isinstance(cfg.get("header"), dict):
+    if isinstance(_get(cfg, "header"), dict):
         _hdr = cfg["header"]
-        cfg["header"] = {k: _hdr.get(k) for k in (
+        cfg["header"] = {k: _get(_hdr, k) for k in (
             "instrument", "timeframe", "style", "direction",
             "score_value", "kind", "is_golden", "entry", "zone",
             "stop", "targets", "atr", "timestamp", "title",
             "playbook", "score", "tf")}
-    width = _dim(cfg.get("width"), 1200, 320, 4000)
-    height = _dim(cfg.get("height"), 1000, 240, 4000)
-    dark = cfg.get("dark") is True
+    width = _dim(_get(cfg, "width"), 1200, 320, 4000)
+    height = _dim(_get(cfg, "height"), 1000, 240, 4000)
+    dark = _get(cfg, "dark") is True
     theme = _THEMES[dark]
-    header = cfg.get("header") if isinstance(
-        cfg.get("header"), dict) else {}
+    header = _get(cfg, "header") if isinstance(
+        _get(cfg, "header"), dict) else {}
     ledger = [_text(x, 500) for x in cfg["ledger"][:50]
               if isinstance(x, str)] \
-        if isinstance(cfg.get("ledger"), (list, tuple)) else []
-    style = cfg.get("style") if isinstance(cfg.get("style"), str) \
+        if isinstance(_get(cfg, "ledger"), (list, tuple)) else []
+    style = _get(cfg, "style") if isinstance(_get(cfg, "style"), str) \
         else ""
-    if style == "signal" and header.get("direction") is not None:
-        d = _direction(header.get("direction"))
+    if style == "signal" and _get(header, "direction") is not None:
+        d = _direction(_get(header, "direction"))
         tint = "#e9f6f3" if d == 1 else "#fdecea" if d == -1 \
             else theme["bg"]
         dir_col = "#1b7f75" if d == 1 else "#d43d3a" if d == -1 \
             else theme["muted"]
         arrow = "▲ LONG" if d == 1 else "▼ SHORT" if d == -1 \
             else "FLAT"
-        golden = "  ★ GOLDEN" if header.get("is_golden") is True else ""
-        entry, stop = _exact(header.get("entry")), \
-            _exact(header.get("stop"))
+        golden = "  ★ GOLDEN" if _get(header, "is_golden") is True else ""
+        entry, stop = _exact(_get(header, "entry")), \
+            _exact(_get(header, "stop"))
         risk = abs(entry - stop) if entry is not None \
             and stop is not None else 0.0
         risk_txt = f"STOP&nbsp;&nbsp;{_fmt(stop)}"
-        atr = _exact(header.get("atr"))
+        atr = _exact(_get(header, "atr"))
         if atr is not None and atr > 0 and risk > 0:
             risk_txt += (f"&nbsp;&nbsp;&nbsp;risk {risk:.1f} "
                          f"({risk / atr:.2f}× ATR)")
-        raw_targets = header.get("targets")
+        raw_targets = _get(header, "targets")
         targets = "&nbsp;&nbsp;&nbsp;&nbsp;".join(
             f"T{j + 1} {_fmt(t)}"
-            for j, t in enumerate(raw_targets[:10])
+            for j, t in enumerate(_seq(raw_targets, 10))
             if _exact(t) is not None) \
             if isinstance(raw_targets, (list, tuple)) else ""
-        zone = header.get("zone")
+        zone = _get(header, "zone")
         zone_txt = ""
         if isinstance(zone, (list, tuple)) and len(zone) >= 2 \
                 and _exact(zone[0]) is not None \
@@ -1114,41 +1119,41 @@ def build_chart_page(cfg: dict) -> str:
             zone_txt = (f'<span style="color:{theme["fg"]};'
                         f'font-size:22px">&nbsp;&nbsp;zone '
                         f'{_fmt(zone[0])}–{_fmt(zone[1])}</span>')
-        score = _exact(header.get("score_value"))
+        score = _exact(_get(header, "score_value"))
         score_txt = f"score {score:.0f}" if score is not None \
             else "score —"
         header_html = (
             f'<div class="signal-hdr" style="background:{tint}">'
             f'<span class="score">{score_txt}</span>'
             f'<div class="dir" style="color:{dir_col}">{arrow} '
-            f'{_esc(header.get("instrument", ""))}{golden}</div>'
+            f'{_esc(_get(header, "instrument", ""))}{golden}</div>'
             f'<div class="lv" style="color:#8a6d00">ENTRY&nbsp;&nbsp;'
             f'{_fmt(entry)}{zone_txt}</div>'
             f'<div class="lv" style="color:#d43d3a">{risk_txt}</div>'
             + (f'<div class="lv" style="color:#1b7f75">{targets}</div>'
                if targets else "")
-            + f'<div class="sub">{_esc(header.get("kind", ""))} · '
-              f'{_esc(header.get("timestamp", ""))}</div></div>')
+            + f'<div class="sub">{_esc(_get(header, "kind", ""))} · '
+              f'{_esc(_get(header, "timestamp", ""))}</div></div>')
         header_h = 264 if targets else 216
     elif style == "signal":
         header_html = (
             f'<div class="signal-hdr"><div class="dir">'
-            f'{_esc(header.get("instrument", ""))} · '
-            f'{_esc(header.get("timeframe", ""))}</div>'
+            f'{_esc(_get(header, "instrument", ""))} · '
+            f'{_esc(_get(header, "timeframe", ""))}</div>'
             f'<div class="sub">market read · '
-            f'{_esc(header.get("timestamp", ""))}</div></div>')
+            f'{_esc(_get(header, "timestamp", ""))}</div></div>')
         header_h = 170
     else:
-        title = header.get("title") or " · ".join(
-            x for x in (header.get("timeframe"),
-                        str(header.get("style", "")).replace("_", "-"),
-                        header.get("timestamp"))
+        title = _get(header, "title") or " · ".join(
+            x for x in (_get(header, "timeframe"),
+                        str(_get(header, "style", "")).replace("_", "-"),
+                        _get(header, "timestamp"))
             if isinstance(x, str) and x)
-        bits = " · ".join(x for x in (header.get("playbook"),
-                                      header.get("score"))
+        bits = " · ".join(x for x in (_get(header, "playbook"),
+                                      _get(header, "score"))
                           if isinstance(x, str) and x)
         from .safe_json import clean_bar_dicts
-        bars = clean_bar_dicts(cfg.get("bars"))
+        bars = clean_bar_dicts(_get(cfg, "bars"))
         ohlc = ""
         if bars:
             last = bars[-1]
@@ -1161,7 +1166,7 @@ def build_chart_page(cfg: dict) -> str:
                     f"{_fmt(last['close'])}</b>")
         header_html = (
             f'<div class="hdr"><div class="row1">'
-            f'<span class="sym">{_esc(header.get("instrument", ""))}'
+            f'<span class="sym">{_esc(_get(header, "instrument", ""))}'
             f'</span><span class="dim">{_esc(bits)}</span>'
             f'<span class="role">{_esc(title)}</span></div>'
             f'<div class="ohlc">{ohlc}</div></div>')
@@ -1177,13 +1182,13 @@ def build_chart_page(cfg: dict) -> str:
     chart_h = max(120, height - header_h - ledger_h - foot_h)
     chart_cfg = dict(cfg)
     from .safe_json import clean_bar_dicts as _clean_bars
-    chart_cfg["bars"] = _clean_bars(cfg.get("bars"))[:2000]
+    chart_cfg["bars"] = _clean_bars(_get(cfg, "bars"))[:2000]
     for _k, _cap in (("lines", 500), ("bands", 200),
                      ("timeBands", 500), ("markers", 500),
                      ("lineSeries", 50), ("edgeTags", 200),
                      ("volume", 2000)):
-        _v = chart_cfg.get(_k)
-        chart_cfg[_k] = _v[:_cap] if isinstance(
+        _v = _get(chart_cfg, _k)
+        chart_cfg[_k] = _seq(_v, _cap) if isinstance(
             _v, (list, tuple)) else _v
     # Deep whitelist: shallow caps let extra keys (token/path)
     # inside line/marker/series dicts ride the embedded JSON.
@@ -1198,10 +1203,10 @@ def build_chart_page(cfg: dict) -> str:
     chart_cfg["width"] = width - 8
     chart_cfg["height"] = chart_h
     chart_cfg["ledger"] = ledger
-    if isinstance(cfg.get("unavailable"), str) \
+    if isinstance(_get(cfg, "unavailable"), str) \
             and cfg["unavailable"]:
         body_chart = (f'<div class="msg" style="height:{chart_h}px">'
-                      f'{_esc(cfg["unavailable"])}</div>')
+                      f'{_esc(_get(cfg, "unavailable"))}</div>')
         scripts = ""
     else:
         body_chart = (f'<div id="chart" style="width:{width - 8}px;'
@@ -1218,7 +1223,7 @@ def build_chart_page(cfg: dict) -> str:
             "fontSize:cfg.fontSize||15});})();</script>")
     return (
         '<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8">'
-        f"<title>{_esc(header.get('instrument', 'GoldenSwing'))} "
+        f"<title>{_esc(_get(header, 'instrument', 'GoldenSwing'))} "
         f"{_esc(style)}</title>"
         f"<style>{_PAGE_CSS % theme}</style></head><body>"
         f"{header_html}{body_chart}{ledger_html}"
@@ -1243,15 +1248,21 @@ def stamp(png: bytes, rung: str | None) -> bytes:
     # (newlines, forged labels) is the fallback stamp, never text.
     import re as _re
     import struct as _struct
+    import zlib
     # The ladder's rung label is "<kind>:<exe-name>"
     # (screenshot_html) — the colon is part of the real
     # label; rejecting it stamped every JS render as
     # matplotlib-fallback.  Spaces/newlines (forged labels)
     # still refuse.
-    clean_rung = rung if isinstance(rung, str) and _re.fullmatch(
+    rung = _plain(rung)
+    clean_rung = rung if rung is not None and _re.fullmatch(
         r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}", rung) else None
-    if isinstance(png, (bytes, bytearray)) and \
-            bytes(png[:8]) == b"\x89PNG\r\n\x1a\n":
+    if isinstance(png, (bytes, bytearray)):
+        png = bytes(png) if type(png) is bytes else \
+            bytearray.__getitem__(png, slice(None))
+        png = bytes(png)
+    if isinstance(png, bytes) and \
+            png[:8] == b"\x89PNG\r\n\x1a\n":
         out = bytearray(png[:8])
         pos = 8
         ok = True
@@ -1262,9 +1273,14 @@ def stamp(png: bytes, rung: str | None) -> bytes:
                 break
             ctype = bytes(png[pos + 4:pos + 8])
             data = bytes(png[pos + 8:pos + 8 + length])
-            keyword = data.split(b"\x00", 1)[0].lower() \
+            keyword = data.split(b"\x00", 1)[0].strip().lower() \
                 if ctype in (b"tEXt", b"zTXt", b"iTXt") else b""
-            if keyword not in (b"software", b"renderer"):
+            # A chunk whose CRC does not verify is forged
+            # provenance: dropped, never carried into the stamp.
+            crc_ok = _struct.unpack(
+                ">I", png[pos + 8 + length:pos + 12 + length])[0] \
+                == zlib.crc32(ctype + data) & 0xFFFFFFFF
+            if crc_ok and keyword not in (b"software", b"renderer"):
                 out += png[pos:pos + 12 + length]
             pos += 12 + length
             if ctype == b"IEND":
@@ -1312,12 +1328,13 @@ def build_bento_model(stats: dict, *, kind: str,
     150% win rate and negative counts drew as fact. Absent P&L
     with no closes stays the real zero the contract names; a
     present-but-corrupt P&L is a dash."""
+    kind = _plain(kind)
     if kind not in ("desk", "recap"):
         raise ValueError(f"unknown bento kind {kind!r}")
     if not isinstance(stats, dict):
         stats = {}
     # Snapshot known keys once (lying dict, web5b).
-    stats = {k: stats.get(k) for k in (
+    stats = {k: _get(stats, k) for k in (
         "day", "pnl", "r_net", "trades", "wins", "losses",
         "win_rate", "open_positions", "equity", "balance",
         "currency", "drawdown_pct", "drawdown_limit", "halted",
@@ -1329,7 +1346,8 @@ def build_bento_model(stats: dict, *, kind: str,
         text = "".join(
             ch if ch.isprintable() and ch not in "\u2028\u2029"
             else " " for ch in str.__str__(v))
-        return " ".join(text.split())[:cap]
+        return redact_secret_text(
+            " ".join(text.split()))[:cap]
     # Day is a real, non-future calendar date or absent: a
     # "2099-01-01"/"LIVE" day dressed stale stats as current.
     day = ""
@@ -1428,7 +1446,9 @@ def build_bento_model(stats: dict, *, kind: str,
     halt_reason = _line(stats.get("halt_reason"), 200)
     if any(c in halt_reason for c in "/\\=") or any(
             w in halt_reason.lower() for w in
-            ("token", "password", "secret", "credential")):
+            ("token", "password", "secret", "credential",
+             "bearer", "api key", "apikey", "session", "jwt",
+             "seed phrase", "mnemonic", "[redacted]")):
         halt_reason = ""  # path/credential-shaped, not a reason
     target = _bento_fin(stats.get("monthly_target"))
     if target is not None and target <= 0:
@@ -1475,7 +1495,9 @@ def build_bento_model(stats: dict, *, kind: str,
         "drawdown_label": f"DAY DRAWDOWN vs {limit:.0%} DAILY HALT",
         "ticker_text": (_line(ticker_text, 256)
                         if isinstance(ticker_text, str)
-                        and _line(ticker_text, 256) else None),
+                        and _line(ticker_text, 256)
+                        and "[redacted]" not in _line(
+                            ticker_text, 256) else None),
     }
     if equity is not None and balance is not None:
         bal = f"bal {balance:,.2f}"
@@ -1597,7 +1619,7 @@ def build_bento_page(model: dict) -> str:
     bar fractions are exact clamped numbers."""
     if not isinstance(model, dict):
         model = {}
-    model = {k: model.get(k) for k in (
+    model = {k: _get(model, k) for k in (
         "kind", "day", "width", "height", "halted", "halt_badge",
         "pnl", "pnl_text", "pnl_sub", "win_rate_text",
         "win_rate_sub", "win_rate_unavailable", "trades", "wins",
@@ -1608,14 +1630,14 @@ def build_bento_page(model: dict) -> str:
         "open_unavailable", "target", "drawdown_unavailable",
         "drawdown_text", "drawdown_frac", "drawdown_state",
         "drawdown_state_down")}
-    kind = model["kind"] if model["kind"] in ("desk", "recap") \
-        else "desk"
+    kind = _plain(model["kind"])
+    kind = kind if kind in ("desk", "recap") else "desk"
     model["kind"] = kind
     # Forged display texts are re-derived / shape-checked: a
     # model carrying pnl=-5 beside "+999,999", day "LIVE NOW" or
     # a halt badge with halted=False printed as fact.
     import re as _re
-    _day = model.get("day")
+    _day = _get(model, "day")
     try:
         _parsed = _date.fromisoformat(_day) \
             if isinstance(_day, str) else None
@@ -1624,54 +1646,146 @@ def build_bento_page(model: dict) -> str:
     model["day"] = _day if _parsed is not None \
         and _parsed.isoformat() == _day \
         and _parsed <= _date.today() + _td(days=2) else ""
-    _pnl0 = _bento_fin(model.get("pnl"))
+    _pnl0 = _bento_fin(_get(model, "pnl"))
     model["pnl_text"] = f"{_pnl0:+,.2f}" if _pnl0 is not None else "—"
-    _wr = model.get("win_rate_text")
+    _wr = _get(model, "win_rate_text")
     if not (isinstance(_wr, str)
             and _re.fullmatch(r"\d{1,3}%", _wr)
             and int(_wr[:-1]) <= 100):
         model["win_rate_text"] = None
-    if model.get("halted") is not True or not (
-            isinstance(model.get("halt_badge"), str)
+    if _get(model, "halted") is not True or not (
+            isinstance(_get(model, "halt_badge"), str)
             and model["halt_badge"].startswith("RISK HALT ACTIVE")):
         model["halt_badge"] = None
-    _ddt = model.get("drawdown_text")
+    _ddt = _get(model, "drawdown_text")
     if not (isinstance(_ddt, str)
             and _re.fullmatch(r"\d+(\.\d+)?%", _ddt)):
         model["drawdown_text"] = "—"
-        if not model.get("drawdown_unavailable"):
+        if not _get(model, "drawdown_unavailable"):
             model["drawdown_unavailable"] = \
                 "drawdown unavailable — no day-start balance recorded"
-    _dds = model.get("drawdown_state")
+    _dds = _get(model, "drawdown_state")
     if not (isinstance(_dds, str) and (
             _dds in ("HALTED", "at / over the halt")
             or _re.fullmatch(r"\d+(\.\d+)?% of room", _dds))):
         model["drawdown_state"] = ""
-    _trades = _bento_count(model.get("trades"))
+    _trades = _bento_count(_get(model, "trades"))
     model["trades"] = _trades if _trades is not None else "—"
-    _frac = _exact(model.get("drawdown_frac"))
+    _frac = _exact(_get(model, "drawdown_frac"))
     model["drawdown_frac"] = max(
         0.0, min(1.0, _frac)) if _frac is not None else 0.0
     model["drawdown_state_down"] = \
-        model.get("drawdown_state_down") is True
-    _tgt = model.get("target")
+        _get(model, "drawdown_state_down") is True
+    _tgt = _get(model, "target")
     if isinstance(_tgt, dict):
-        _pct = _exact(_tgt.get("pct"))
+        _pct = _exact(_get(_tgt, "pct"))
         model["target"] = {
-            "label": _text(_tgt.get("label"), 64),
+            "label": _text(_get(_tgt, "label"), 64),
             "pct": _pct,
-            "unavailable": _tgt.get("unavailable") is not False
+            "unavailable": _get(_tgt, "unavailable") is not False
             or _pct is None,
             "pct_text": (f"{_pct:+.0f}%" if _pct is not None
                          else ""),
-            "amount_text": _text(_tgt.get("amount_text"), 128)}
+            "amount_text": _text(_get(_tgt, "amount_text"), 128)}
     else:
         model["target"] = None
     for _k in ("win_rate_text", "equity_text", "open_text"):
-        if not isinstance(model.get(_k), str):
+        if not isinstance(_get(model, _k), str):
             model[_k] = None
-    _pnl = _bento_fin(model.get("pnl"))
+    _pnl = _bento_fin(_get(model, "pnl"))
     model["pnl"] = _pnl
+    # Every display text re-derives from the model's own
+    # numbers (chart6c): shape-checked free text beside
+    # contradicting counts printed 100% / 0.0% / TAKE as fact.
+    _wins = _bento_count(_get(model, "wins"))
+    _losses = _bento_count(_get(model, "losses"))
+    _trades_n = _bento_count(_get(model, "trades"))
+    if _trades_n and _wins is not None and _losses is not None \
+            and _wins + _losses <= _trades_n:
+        model["win_rate_text"] = f"{100.0 * _wins / _trades_n:.0f}%"
+        model["win_rate_sub"] = (
+            f"{_wins}W / {_losses}L of {_trades_n} closed")
+    elif _trades_n == 0:
+        model["win_rate_text"] = None
+        model["win_rate_sub"] = "0W / 0L of 0 closed"
+    else:
+        model["win_rate_text"] = None
+        model["win_rate_sub"] = "trade counts unavailable"
+    if _pnl is None:
+        model["pnl_sub"] = "P&L unavailable — journal read corrupt"
+    elif _trades_n:
+        _sub = _text(_get(model, "pnl_sub"), 200)
+        _want = (f"{_trades_n} closed · {_wins or 0}W / "
+                 f"{_losses or 0}L")
+        # Honest currency/R prefix rides only when the counts
+        # suffix agrees exactly with the model's numbers.
+        model["pnl_sub"] = _sub if _sub == _want or (
+            _sub.endswith(" · " + _want)
+            and _re.fullmatch(
+                r"([A-Z]{3} · )?([+-]\d+\.\d\dR · )?"
+                r"\d+ closed · \d+W / \d+L"
+                r"( · \d+ PnL unknown excluded)?", _sub)) else _want
+    else:
+        model["pnl_sub"] = "no closed trades — nothing realized"
+    _equity = _bento_fin(_get(model, "equity"))
+    model["equity"] = _equity
+    model["equity_text"] = (None if _equity is None
+                            else f"{_equity:,.2f}")
+    _balance = _bento_fin(_get(model, "balance"))
+    model["balance"] = _balance
+    _eq_sub = _text(_get(model, "equity_sub"), 64)
+    model["equity_sub"] = (
+        _eq_sub if _balance is not None and _re.fullmatch(
+            rf"bal {_balance:,.2f}( [A-Z]{{3}})?", _eq_sub)
+        else f"bal {_balance:,.2f}" if _equity is not None
+        and _balance is not None else None)
+    _open = _bento_count(_get(model, "open_positions"))
+    model["open_positions"] = _open
+    model["open_text"] = None if _open is None else str(_open)
+    _dd = _bento_fin(_get(model, "drawdown"))
+    _limit = _bento_fin(_get(model, "drawdown_limit"))
+    if _limit is None or not 0.0 < _limit <= 1.0:
+        _limit = 0.15
+    model["drawdown"] = _dd if _dd is not None \
+        and 0.0 <= _dd <= 1.0 else None
+    model["drawdown_limit"] = _limit
+    model["drawdown_label"] = (
+        f"DAY DRAWDOWN vs {_limit:.0%} DAILY HALT")
+    if model["drawdown"] is not None:
+        model["drawdown_text"] = f"{model['drawdown']:.1%}"
+        model["drawdown_frac"] = max(
+            0.0, min(1.0, model["drawdown"] / _limit))
+        if _get(model, "halted") is True:
+            model["drawdown_state"] = "HALTED"
+            model["drawdown_state_down"] = True
+        elif model["drawdown"] >= _limit:
+            model["drawdown_state"] = "at / over the halt"
+            model["drawdown_state_down"] = True
+        else:
+            model["drawdown_state"] = (
+                f"{_limit - model['drawdown']:.1%} of room")
+            model["drawdown_state_down"] = False
+        model["drawdown_unavailable"] = None
+    # Halt badge is the badge, never a free-text suffix;
+    # ticker is a ticker, never a credential/verdict line.
+    if _get(model, "halted") is True:
+        model["halt_badge"] = "RISK HALT ACTIVE"
+    _ticker = _text(_get(model, "ticker_text"), 256)
+    model["ticker_text"] = _ticker if _ticker and \
+        "[redacted]" not in _ticker and not any(
+            w in _ticker.lower() for w in (
+                "token", "secret", "password", "bearer",
+                "credential", "api key", "apikey")) else None
+    _target = _get(model, "target")
+    if isinstance(_target, dict):
+        _label = _text(_get(_target, "label"), 64)
+        _target["label"] = _label if _label.startswith(
+            "MONTH TARGET") else "MONTH TARGET"
+        _amount = _text(_get(_target, "amount_text"), 128)
+        _target["amount_text"] = _amount if _re.fullmatch(
+            r"[+-]?[\d,]+\.\d{2} of [\d,]+\.\d{2}( [A-Z]{3})?",
+            _amount) else ""
+        model["target"] = _target
     accent = "#26a69a" if _pnl is not None and _pnl > 0 else \
         "#ef5350" if _pnl is not None and _pnl < 0 else "#6e7686"
     if kind == "desk":
@@ -1681,7 +1795,7 @@ def build_bento_page(model: dict) -> str:
         header = ('<span class="wordmark" style="font-size:24px">'
                   "GOLDENSWING — DAILY RECAP</span>")
     halt = (f'<div class="halt">{_esc(model["halt_badge"])}</div>'
-            if model.get("halt_badge") else "")
+            if _get(model, "halt_badge") else "")
     if model["win_rate_text"] is None:
         wr = (f'<div class="dash">—</div><div class="tile-sub">'
               f'{_esc(model["win_rate_unavailable"])}</div>')
@@ -1712,13 +1826,13 @@ def build_bento_page(model: dict) -> str:
             f'{_esc(model["equity_unavailable"])}</div></div>')
     else:
         sub = (f'<div class="tile-sub">{_esc(model["equity_sub"])}'
-               "</div>" if model.get("equity_sub") else "")
+               "</div>" if _get(model, "equity_sub") else "")
         equity = (
             '<div class="tile"><div class="label">EQUITY</div>'
             f'<div class="mid" style="font-size:27px">'
             f'{_esc(model["equity_text"])}</div>{sub}</div>')
     strips = ""
-    target = model.get("target")
+    target = _get(model, "target")
     if target is not None:
         if target["unavailable"]:
             body = ('<span style="color:#6e7686">— month-to-date '
@@ -1735,11 +1849,11 @@ def build_bento_page(model: dict) -> str:
                 f'{_esc(target["amount_text"])}</span>')
         strips += (f'<div class="tile strip"><span class="label">'
                    f'{_esc(target["label"])}</span>{body}</div>')
-    if model.get("ticker_text"):
+    if _get(model, "ticker_text"):
         strips += (f'<div class="tile strip ticker" '
                    f'style="justify-content:center">'
                    f'{_esc(model["ticker_text"])}</div>')
-    if model.get("drawdown_unavailable"):
+    if _get(model, "drawdown_unavailable"):
         dd_body = (f'<div style="text-align:center;color:#6e7686;'
                    f'font-size:17px;margin-top:14px">'
                    f'{_esc(model["drawdown_unavailable"])}</div>')
@@ -1787,6 +1901,8 @@ def build_bento_page(model: dict) -> str:
 
 def render_bento_png(model: dict):
     """(png, rung) for a bento model, or None for the fallback."""
+    if not isinstance(model, dict):
+        model = {}
     return screenshot_page(build_bento_page(model),
-                           width=model["width"],
-                           height=model["height"])
+                           width=_get(model, "width"),
+                           height=_get(model, "height"))

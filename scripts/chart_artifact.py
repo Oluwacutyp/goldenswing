@@ -58,8 +58,13 @@ def _write_summary(path, summary: dict) -> None:
         mode = None
     if mode is not None and not stat.S_ISREG(mode):
         raise ValueError(f"refusing to replace non-regular {path}")
-    text = json.dumps(summary, indent=2, default=str,
-                      allow_nan=False)
+    # Strict summary: default=str serialized arbitrary objects
+    # (and secret-shaped keys) into the artifact record.
+    if not isinstance(summary, dict):
+        raise ValueError("summary must be a dict")  # noqa: TRY004
+    summary = {str.__str__(k): v for k, v in dict.items(summary)
+               if isinstance(k, str)}
+    text = json.dumps(summary, indent=2, allow_nan=False)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_symlink():
         raise ValueError(f"refusing to write through symlink: {path}")
@@ -135,7 +140,8 @@ def _prepare_work(out: Path) -> Path:
 
 
 def _path_arg(value: str) -> Path:
-    if not value.strip():
+    value = str.__str__(value) if isinstance(value, str) else ""
+    if not value.strip() or "\x00" in value:
         raise argparse.ArgumentTypeError(
             "path must not be blank (blank once meant the cwd, "
             "whose ./work the demo would clear)")
@@ -149,8 +155,16 @@ def _fail(message: str) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     import shutil  # noqa: F401  (kept for the work-dir clear below)
+    # allow_abbrev=False: --o/--m dispatched to --out/--m1-dir
+    # by prefix, so a truncated/typo'd flag silently chose a
+    # different output/data dir than the one written (chart6c).
+    if argv is not None:
+        argv = [str.__str__(a) if isinstance(a, str) else a
+                for a in (list.__getitem__(argv, slice(None))
+                          if isinstance(argv, list) else argv)]
     parser = argparse.ArgumentParser(
-        description="P3 chart-artifact demo on the real cycle.")
+        description="P3 chart-artifact demo on the real cycle.",
+        allow_abbrev=False)
     parser.add_argument("--out", type=_path_arg, default=OUT,
                         help="demo output dir")
     parser.add_argument("--m1-dir", type=_path_arg, default=M1_DIR,
@@ -323,6 +337,9 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError(token)
             return value
 
+        if sc.is_symlink() or sc.stat().st_size > 5_000_000:
+            return _fail(f"sidecar {sc.name} is not a bounded "
+                         "regular file")
         try:
             record = json.loads(sc.read_text(),
                                 parse_constant=_reject,

@@ -21,6 +21,8 @@ import json
 import math
 import numbers
 import re
+import sys
+import time
 import unicodedata
 from datetime import datetime, timezone
 from itertools import islice
@@ -48,8 +50,11 @@ _MAX_SAFE_INT = 2 ** 53
 _SECRET_WORDS = frozenset({
     "token", "secret", "password", "passwd", "pwd", "apikey",
     "privatekey", "authorization", "cookie", "credential",
-    "credentials", "sessionid", "accesstoken", "refreshtoken",
-    "clientsecret", "auth", "bearer", "otp", "totp"})
+    "credentials", "sessionid", "sessionkey", "sessiontoken",
+    "accesstoken", "refreshtoken", "clientsecret", "auth",
+    "authkey", "accesskey", "signingkey", "jwt", "bearer",
+    "otp", "totp", "otpcode", "mnemonic", "seedphrase",
+    "private"})
 _SECRET_SUFFIXES = ("token", "secret", "password", "passwd",
                     "apikey", "privatekey", "credential")
 _MEASURE_SUFFIXES = ("count", "total", "usage", "limit",
@@ -67,26 +72,54 @@ _HOMOGLYPHS = str.maketrans({
     "\u200d": "", "\ufeff": "", "\u00ad": ""})
 
 
-def is_secret_key(key) -> bool:
-    """True when a mapping key names a secret, any spelling."""
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a",
+                       "5": "s", "7": "t", "@": "a", "$": "s"})
+
+
+def _fold_key(key) -> str:
+    """One spelling for a key: NFKC, homoglyphs, leetspeak and
+    separators all fold away (chart6c: t0ken / passw0rd /
+    token2 / access_token_value rode the page whole)."""
     if not isinstance(key, str):
-        return False
+        return ""
     folded = unicodedata.normalize(
         "NFKC", str.__str__(key)).casefold().translate(
-            _HOMOGLYPHS)
-    folded = "".join(ch for ch in folded if ch.isalnum())
+            _HOMOGLYPHS).translate(_LEET)
+    return "".join(ch for ch in folded if ch.isalnum())
+
+
+def is_secret_key(key) -> bool:
+    """True when a mapping key names a secret, any spelling."""
+    folded = _fold_key(key)
     if not folded or folded.endswith(_MEASURE_SUFFIXES):
         return False
-    if folded in _SECRET_WORDS or folded.endswith(
-            _SECRET_SUFFIXES):
+    # Trailing digits are a respelling (token2, bearer2), never
+    # a different field.
+    core = folded.rstrip("0123456789")
+    if core in _SECRET_WORDS or core.endswith(_SECRET_SUFFIXES):
         return True
-    if any(word in folded for word in (
-            "secret", "password", "passwd", "apikey",
-            "privatekey", "authorization", "cookie",
-            "credential")):
+    if any(word in core for word in (
+            "token", "secret", "password", "passwd", "apikey",
+            "privatekey", "authorization", "cookie", "bearer",
+            "credential", "mnemonic", "seedphrase")):
         return True
-    return folded.startswith("token") and folded[5:] in (
-        "value", "str", "string", "key", "id", "hash", "s")
+    return core.startswith("auth") and core[4:] in (
+        "key", "token", "value", "id", "hash")
+
+
+#: Credential-shaped text inside a VALUE (a label carrying
+#: "Bearer <tok>" / "token=<tok>") is redacted at this seam:
+#: whitelists clean keys, but free-text labels ride whole.
+_SECRET_VALUE_RE = re.compile(
+    r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{4,}"
+    r"|\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|"
+    r"auth[_-]?token|token|secret|password|passwd|credential|"
+    r"private[_-]?key|session[_-]?key)\s*[:=]\s*)\S+")
+
+
+def redact_secret_text(text: str) -> str:
+    return _SECRET_VALUE_RE.sub(
+        lambda m: (m.group(1) or m.group(2)) + "[redacted]", text)
 
 
 def _plain_items(obj, cap):
@@ -134,12 +167,14 @@ def _clean_json(obj, depth=0, seen=frozenset(), budget=None):
         budget[0] -= min(len(obj), 4096)
         if budget[0] < 0:
             return None
-        return sanitize(str.__str__(obj))[:4096]
+        return redact_secret_text(
+            sanitize(str.__str__(obj))[:4096])
     if isinstance(obj, dict):
         if id(obj) in seen:
             return None
         seen = seen | {id(obj)}
         out = {}
+        folded_seen = set()
         try:
             items = _plain_items(obj, 100_000)
             for k, v in items:
@@ -161,9 +196,25 @@ def _clean_json(obj, depth=0, seen=frozenset(), budget=None):
                 else:
                     continue
                 # Duplicate keys after truncation / type spelling
-                # (1 vs "1"): first wins, never a silent overwrite
-                # by a later forged twin.
+                # (1 vs "1") and respelled duplicates (homoglyph /
+                # case / leet twins of a key already present):
+                # first wins, never a silent overwrite or a second
+                # spelling a downstream reader might pick instead.
+                folded = _fold_key(key)
+                if folded and folded in folded_seen:
+                    continue
+                # A count OF tokens is a measurement only as a
+                # number: a string under token_count is a secret
+                # wearing a measure's name.
+                if folded.endswith(_MEASURE_SUFFIXES) and any(
+                        word in folded for word in (
+                            "token", "secret", "password",
+                            "credential", "apikey")) and not (
+                        isinstance(v, (int, float))
+                        and not isinstance(v, bool)):
+                    continue
                 if key not in out:
+                    folded_seen.add(folded)
                     out[key] = _clean_json(
                         v, depth + 1, seen, budget)
         except Exception:  # noqa: BLE001 — degenerate mapping
@@ -209,19 +260,21 @@ def dumps_strict(obj, **kw) -> str:
     never ride, and a flood indent string/int cannot blow up
     the page build."""
     clean_kw = {}
-    if isinstance(kw.get("separators"), tuple) \
-            and len(kw["separators"]) == 2 and all(
-                isinstance(x, str) and len(x) <= 4
-                for x in kw["separators"]):
-        clean_kw["separators"] = kw["separators"]
-    if isinstance(kw.get("sort_keys"), bool):
-        clean_kw["sort_keys"] = kw["sort_keys"]
-    if isinstance(kw.get("ensure_ascii"), bool):
-        clean_kw["ensure_ascii"] = kw["ensure_ascii"]
+    separators = kw.get("separators")
+    if isinstance(separators, tuple):
+        pair = tuple.__getitem__(separators, slice(None, 2))
+        if len(pair) == 2 and all(
+                isinstance(x, str)
+                and len(str.__str__(x)) <= 4 for x in pair):
+            clean_kw["separators"] = tuple(
+                str.__str__(x) for x in pair)
+    for name in ("sort_keys", "ensure_ascii"):
+        if type(kw.get(name)) is bool:
+            clean_kw[name] = kw[name]
     indent = kw.get("indent")
     if isinstance(indent, int) and not isinstance(indent, bool) \
-            and 0 <= indent <= 8:
-        clean_kw["indent"] = indent
+            and 0 <= int.__int__(indent) <= 8:
+        clean_kw["indent"] = int.__int__(indent)
     return json.dumps(_clean_json(obj), allow_nan=False,
                       **clean_kw)
 
@@ -232,6 +285,22 @@ def dumps_for_html(obj, **kw) -> str:
             .replace("&", "\\u0026")
             .replace("<", "\\u003c")
             .replace(">", "\\u003e"))
+
+
+def _is_numpy_scalar(value) -> bool:
+    """A real numpy scalar, not a class merely claiming the
+    module name (the module string is forgeable, isinstance
+    against the loaded numpy is not)."""
+    numpy = sys.modules.get("numpy")
+    return numpy is not None and isinstance(
+        value, numpy.generic)
+
+
+def exact_number(value) -> float | None:
+    """Stored finite float of an exact numeric type, shared by
+    the chart surfaces so the numpy-spoof shape is refused
+    identically everywhere."""
+    return _finite(value)
 
 
 def _finite(value) -> float | None:
@@ -245,8 +314,12 @@ def _finite(value) -> float | None:
             v = float(int.__int__(value))
         elif isinstance(value, float):
             v = float.__float__(value)
-        elif type(value).__module__ == "numpy" \
-                or type(value).__module__ == "fractions":
+        elif type(value).__module__ == "fractions":
+            # Exact rational from its stored parts: a Fraction
+            # subclass claiming module "numpy" with a lying
+            # __float__ forged the embedded number (chart6c).
+            v = value.numerator / value.denominator
+        elif _is_numpy_scalar(value):
             v = float(value)
         else:
             return None  # custom Real: lying __float__ refused
@@ -283,7 +356,7 @@ def _instant(t) -> float | None:
     if isinstance(t, numbers.Integral):
         if isinstance(t, int):
             v = int.__int__(t)
-        elif type(t).__module__ == "numpy":
+        elif _is_numpy_scalar(t):
             v = int(t)
         else:
             return None  # custom Integral: lying __int__ refused
@@ -312,7 +385,7 @@ def _epoch_time(t):
     if isinstance(t, numbers.Integral):
         if isinstance(t, int):
             t = int.__int__(t)
-        elif type(t).__module__ == "numpy":
+        elif _is_numpy_scalar(t):
             t = int(t)
         else:
             return None
@@ -358,7 +431,13 @@ def clean_bar_dicts(bars) -> list:
         if dict.__contains__(bar, "volume"):
             vol = _finite(dict.get(bar, "volume"))
             clean["volume"] = vol if vol is not None and 0 < vol <= 1e12 else 0.0
-        by_time[_instant(t)] = clean
+        instant = _instant(t)
+        # A bar dated far in the future is not a live bar
+        # (2d broker-clock tolerance, as reader_page): drawing
+        # it presents a fabricated future as the live edge.
+        if instant is None or instant > time.time() + 2 * 86400:
+            continue
+        by_time[instant] = clean
     return [by_time[t] for t in sorted(by_time)]
 
 
@@ -385,5 +464,8 @@ def clean_bar_rows(rows) -> list:
         if len(row) > 5:
             vol = _finite(row[5])
             clean.append(vol if vol is not None and 0 < vol <= 1e12 else None)
-        by_time[_instant(t)] = clean
+        instant = _instant(t)
+        if instant is None or instant > time.time() + 2 * 86400:
+            continue
+        by_time[instant] = clean
     return [by_time[t] for t in sorted(by_time)]
