@@ -49,7 +49,14 @@ def check_cutoff(timestamps: Iterable, as_of, *, what: str) -> None:
     against every future bar and waved the leak through), and
     a tz-naive stamp against a tz-aware cutoff (or the reverse)
     is refused, never guessed into a timezone."""
-    what = stored_str(what) or "input"
+    # Closed shape for the source name (round9): an
+    # arbitrary string in `what` rendered verbatim into
+    # every refusal the guard raised.
+    _what = stored_str(what)
+    what = _what if _what in (
+        "input", "MarketState", "H1 frame", "M5 frame",
+        "M15 frame", "M30 frame", "H2 frame", "H4 frame",
+        "D1 frame") else "input"
     if as_of is None:
         return
     if isinstance(as_of, (bool, int, float, np.integer,
@@ -74,6 +81,16 @@ def check_cutoff(timestamps: Iterable, as_of, *, what: str) -> None:
         raise ValueError(
             f"look-ahead guard: as_of is NaT for {what} — "
             "a missing decision instant admits nothing")
+    _cutoff_aware = cutoff if cutoff.tzinfo is not None \
+        else cutoff.tz_localize("UTC")
+    if _cutoff_aware > pd.Timestamp.now(tz="UTC") \
+            + pd.Timedelta(days=1) or _cutoff_aware < \
+            pd.Timestamp("2000-01-01", tz="UTC"):
+        # A future decision clock admits every future bar
+        # (round9); an ancient one is no decision instant.
+        raise ValueError(
+            f"look-ahead guard: as_of is not a sane decision "
+            f"instant for {what}")
     if timestamps is None or isinstance(
             timestamps, (str, bytes, dict)):
         # A mapping states keys, not timestamps: future

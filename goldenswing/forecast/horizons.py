@@ -131,6 +131,10 @@ def calibration_summary(calib: pd.DataFrame) -> dict:
         & np.isfinite(pred) \
         & np.isfinite(emp) & (pred >= 0.0) & (pred <= 1.0) \
         & (emp >= 0.0) & (emp <= 1.0)  # fractional n: no decile
+    if float(w.sum()) < 20:
+        # Deciles totalling ten observations stated a perfect
+        # reliability table (round9; MIN_PROB_N trust floor).
+        return absent
     if len(pred) < 2 or len(set(pred.tolist())) != len(pred):
         # A lone decile, or duplicate decile predictions with
         # conflicting empirical rates, state no reliability
@@ -158,6 +162,10 @@ def agreement_directions(
     If both directions qualify at a bar (possible — the per-direction
     models are not complements), the direction whose WEAKEST horizon
     score is higher wins; an exact tie is skipped, never guessed."""
+    probs_by_horizon = stored_dict(probs_by_horizon) \
+        if isinstance(probs_by_horizon, dict) else None
+    if probs_by_horizon is None:
+        return {}
     th = _unit(threshold)
     # Threshold 0 admits a 0.1/0.0 lean as agreement; horizons
     # must be distinct registered clocks, not ()/duplicates.
@@ -504,7 +512,9 @@ def verdict_for(r: HorizonResult) -> str:
     base_up, base_dn = _unit(r.base_rate_up), _unit(r.base_rate_dn)
     _counts = [_count(r.n_eff_oof), _count(r.oof_bars),
                _count(r.n_eff_labelled), _count(r.labelled_bars)]
-    if base_up is None or base_dn is None \
+    _folds = _count(r.folds)
+    if _folds is None or _folds < 1 \
+            or base_up is None or base_dn is None \
             or base_up + base_dn > 1.0 + 1e-9 \
             or any(c is None for c in _counts) \
             or _counts[0] > _counts[1] \
@@ -533,7 +543,8 @@ def verdict_for(r: HorizonResult) -> str:
     # zero trades / zero shadow rows beat nothing (round8).
     _sizes_ok = all(
         _count(d.get(k)) not in (0,)
-        and not (k in d and _count(d.get(k)) is None)
+        and not (k in d and (_count(d.get(k)) is None
+                             or _count(d.get(k)) > _counts[1]))
         for d, k in ((book, "trades"), (shadow, "n")))
     beats_null = _sizes_ok and all(
         v is not None for v in nums) and (

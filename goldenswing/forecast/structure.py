@@ -306,6 +306,13 @@ def build_structure_features(h1: pd.DataFrame, *, as_of=None
     arrays, sound = frame_arrays(h1)
     if arrays is None:
         raise ValueError("H1 frame lacks numeric OHLC")
+    _med = float(np.nanmedian(arrays["close"])) \
+        if len(arrays["close"]) else float("nan")
+    if not np.isfinite(_med) or _med < 100.0:
+        # Foreign-scale (EURUSD) frame: ratio features are
+        # scale-invariant, so it minted gold structure context
+        # indistinguishable from the real read (round9).
+        raise ValueError("H1 frame is not gold scale")
     h1 = h1.copy()
     for col in ("open", "high", "low", "close"):
         vals = arrays[col].astype(float).copy()

@@ -60,6 +60,22 @@ def _duplicate_flag(argv, flags) -> bool:
     return False
 
 
+def _parse_args(parser, argv):
+    """(args, exit_code): refusals raise the pinned
+    SystemExit(2) without echoing the offending token
+    (round9 — argparse printed an encoded/secret flag to
+    stderr verbatim)."""
+    if argv is None:
+        return parser.parse_args(None), None
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            return parser.parse_args(list(argv)), None
+    except SystemExit as exc:
+        raise SystemExit(int(exc.code or 0)) from None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     if _duplicate_flag(argv, ('--journal', '--out', '--json')):
@@ -73,11 +89,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true",
                         help="print the full result as JSON "
                              "instead of markdown")
-    args = parser.parse_args(argv)
+    args, _code = _parse_args(parser, argv)
+    if args is None:
+        return _code if _code else 2
     if args.json and args.out is not None:
         # --out was silently ignored under --json: the operator
         # believed a report file was written when none was.
         print("--out and --json conflict: choose one output",
+              file=sys.stderr)
+        return 2
+    if args.out is not None and (
+            Path(args.out).suffix.lower() in (
+                ".py", ".csv", ".jsonl", ".joblib", ".pkl",
+                ".pickle")
+            or ".git" in Path(args.out).parts):
+        print("--out must not overwrite code/evidence",
               file=sys.stderr)
         return 2
     if args.out is not None and args.out.strip() in ("", "-"):

@@ -128,15 +128,16 @@ def build_labels(df: pd.DataFrame, atr: np.ndarray,
             or not index.is_unique):
         return out
     if isinstance(index, pd.DatetimeIndex) and len(index) > 2:
-        # Dense tape (round8): the registered horizons are
-        # H1-bar counts ("24" is the 1-day big move), so a
-        # minute tape's 24-bar window is 24 minutes wearing
-        # a 1-day label.  Median spacing under half an hour
-        # is not the H1 tape these labels are defined on —
-        # unknown, never a minted big move.  (Median, so
-        # weekend gaps on an honest H1 tape do not trip it.)
+        # Dense-copy tape (round9): the registered horizons
+        # are H1-bar counts ("24" is the 1-day big move).
+        # A 31-minute tape, an alternating tape whose median
+        # dresses as H1 while a third of its bars are
+        # 1-minute copies, and a monthly tape all mint
+        # labels on a clock the horizon never named.
         gaps = np.diff(index.asi8) / 1e9
-        if float(np.median(gaps)) < 1800.0:
+        median = float(np.median(gaps))
+        if median < 3300.0 or median > 4 * 3600.0 \
+                or float(np.mean(gaps < 3300.0)) > 0.02:
             return out
     if pd.api.types.is_numeric_dtype(index.dtype) \
             and not pd.api.types.is_bool_dtype(index.dtype) \
@@ -150,6 +151,11 @@ def build_labels(df: pd.DataFrame, atr: np.ndarray,
         return out
     # Bool/string ATR coerced under dtype=float (True->1.0,
     # "5"->5.0) and minted labels at a fabricated scale.
+    # A stamped ATR series grades by its stamps (round9):
+    # reversed stamps read positionally scaled every bar
+    # by another bar's volatility.
+    if type(atr) is pd.Series and not atr.index.equals(index):
+        return out
     atr_arr = _numeric_array(atr)
     if atr_arr.shape != (n,):
         return out

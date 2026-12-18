@@ -72,7 +72,16 @@ from ._guard import (
     stored_list,
     stored_str,
 )
+from .governance import _key_matches, _secret_shaped
 from .labels import HORIZONS, build_labels_for_horizon, spec_for
+
+
+def _respells_field(key, known) -> bool:
+    """A key that respells a known field without being it —
+    NFKC, homoglyph, leet, and encoded spellings alike
+    (round9, shared with the governance gate check)."""
+    return type(key) is str and key not in known and _key_matches(
+        key, {metric_norm(k) for k in known})
 
 #: Percentile-rank bands for calibration.  Edges follow the
 #: alerting threshold (80) so the band the desk actually acts on
@@ -114,6 +123,21 @@ def _canon_horizon(key) -> int | None:
     return h if h in HORIZONS else None
 
 
+def _contradictory_horizons(horizons: dict) -> set:
+    """Registered horizons stated more than once (int/str
+    keys) with contradictory rank pairs (round9).  First-wins
+    by dict order let the forger choose the statement."""
+    stated: dict[int, set] = {}
+    for key, pair in horizons.items():
+        horizon = _canon_horizon(key)
+        if horizon is None:
+            continue
+        snap = stored_dict(pair) or {}
+        stated.setdefault(horizon, set()).add(
+            (rank100(snap.get("up")), rank100(snap.get("dn"))))
+    return {h for h, values in stated.items() if len(values) > 1}
+
+
 def magnitude_block(horizons: dict) -> dict[str, dict[str, Any]]:
     """The large-move read, per horizon, from up/dn ranks.
 
@@ -124,18 +148,35 @@ def magnitude_block(horizons: dict) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     if not isinstance(horizons, dict):
         return out
+    # One horizon stated twice (int and str keys) with
+    # contradictory ranks read whichever statement dict
+    # order put first (round9): contradictory duplicates are
+    # unscored, identical duplicates are one statement.
+    statements: dict[int, list] = {}
     for key, pair in dict.items(horizons):
-        # Registered horizons under canonical keys only, first
-        # statement wins: alias keys ("024"/24.9/999) minted
-        # extra magnitude reads beside the real one.
+        # Registered horizons under canonical keys only:
+        # alias keys ("024"/24.9/999) minted extra magnitude
+        # reads beside the real one.
         horizon = _canon_horizon(key)
-        if horizon is None or str(horizon) in out:
+        if horizon is None:
             continue
+        statements.setdefault(horizon, []).append(pair)
+    for horizon, pairs in statements.items():
         key = horizon
-        pair = stored_dict(pair) or {}
-        if any(type(k) is not str or (
-                metric_norm(k) in ("up", "dn")
-                and k not in ("up", "dn")) for k in pair):
+        pair = stored_dict(pairs[0]) or {}
+        stated = {
+            (rank100((stored_dict(p) or {}).get("up")),
+             rank100((stored_dict(p) or {}).get("dn")))
+            for p in pairs}
+        if len(stated) > 1:
+            out[str(key)] = {
+                "move_pressure": None, "lean": None,
+                "conviction": None, "side": None}
+            continue
+        if any(type(k) is not str or _respells_field(
+                k, ("up", "dn"))
+                for p in pairs
+                for k in (stored_dict(p) or {})):
             # A respelled rank sibling ("UP": 99 beside
             # up=50) is a second statement of the rank the
             # read never took (round7): unscored, not quiet.
@@ -278,6 +319,7 @@ def resolve_record(record: dict, h1: pd.DataFrame,
     out: dict[str, Any] = {}
     void: list[int] = []
     seen_h: set[int] = set()
+    contradictory = _contradictory_horizons(horizons)
     for key in horizons:
         # Exact horizon keys only: int(24.9)/int(True)/"024"
         # fabricated a registered horizon.
@@ -286,6 +328,9 @@ def resolve_record(record: dict, h1: pd.DataFrame,
                 or str(horizon) in skip_keys:
             continue
         seen_h.add(horizon)
+        if horizon in contradictory:
+            void.append(horizon)
+            continue
         try:
             spec_for(horizon)
         except KeyError:
@@ -393,12 +438,23 @@ def apply_platt_calibrator(calibrator, probs):
     # instead of stating nothing for that row.
     clipped = np.clip(p[ok], 1e-6, 1 - 1e-6)
     logit = np.log(clipped / (1 - clipped)).reshape(-1, 1)
+    # Snapshot the label order BEFORE the callback (round9):
+    # a predict_proba that swaps classes_ mid-call inverted
+    # every stated probability when the order was read after.
+    classes = class_labels(
+        getattr(calibrator, "classes_", None))
     try:
         # Stored elements only (round7): evil-element rows
         # claimed a distribution over stored [0.99, 0.99],
-        # masked rows read their hidden values.
-        raw = _numeric_array(calibrator.predict_proba(logit))
+        # masked rows read their hidden values.  The method
+        # is fetched once — a second fetch is a second
+        # statement.
+        predict = calibrator.predict_proba
+        raw = _numeric_array(predict(logit))
     except Exception:  # noqa: BLE001 — absent, never a crash
+        return out
+    if class_labels(getattr(calibrator, "classes_", None)) \
+            != classes:
         return out
     # Stored labels normalized: a calibrator fitted before the
     # int-label fit (or by any float-label path) carries
@@ -406,8 +462,6 @@ def apply_platt_calibrator(calibrator, probs):
     # bool/str/lying-subclass classes normalize to None.
     # No classes_ stated is no label order (round8): the
     # [0, 1] default fabricated which column was up.
-    classes = class_labels(
-        getattr(calibrator, "classes_", None))
     # Bool/string proba coerced under dtype=float (True->1.0
     # clipped to a stated 0.99); extra columns / rows not
     # summing to 1 / duplicate or bool classes are a forged
@@ -454,12 +508,14 @@ def realized_outcomes(record: dict, h1: pd.DataFrame) -> dict:
     record = stored_dict(record) or {}
     horizons = stored_dict(record.get("horizons")) or {}
     seen_h: set[int] = set()
+    contradictory = _contradictory_horizons(horizons)
     for key in horizons:
         # Canonical horizon keys only: "024"/fullwidth digits
         # respelled a registered horizon and duplicate aliases
         # overwrote the first statement.
         horizon = _canon_horizon(key)
-        if horizon is None or horizon in seen_h:
+        if horizon is None or horizon in seen_h \
+                or horizon in contradictory:
             continue
         seen_h.add(horizon)
         try:
@@ -524,11 +580,23 @@ class CalibrationBook:
         # cannot both resolve 1).  Inconsistent evidence drops
         # fail-closed; it never prints into the trust feed.
         clean: dict[str, Any] = {
-            "dir": {}, "mag": {}, "base_dir": {}, "base_mag": {}}
+            "dir": {}, "mag": {}, "base_dir": {}, "base_mag": {},
+            # Resolved (bar, horizon) statements already
+            # folded (round9): replaying one resolution
+            # minted calibration counts from a single bar.
+            "seen": []}
         data = stored_dict(data)
         if data is None:
             self.data = clean
             return
+        seen_raw = stored_list(data.get("seen")) or []
+        clean["seen"] = [
+            s for s in seen_raw
+            if type(s) is str
+            and len(s) <= 40
+            and s.count("|") == 1
+            and all(part.lstrip("-").isdigit()
+                    for part in s.split("|"))][-4000:]
         band_span = {name: (lo, min(hi, 100.0))
                      for lo, hi, name in RANK_BANDS}
 
@@ -587,7 +655,7 @@ class CalibrationBook:
                 out["sum_rank"] = round(total, 2)
             return key, out
 
-        for store in list(clean):
+        for store in ("dir", "mag", "base_dir", "base_mag"):
             slots = stored_dict(data.get(store))
             if slots is None:
                 continue
@@ -598,8 +666,10 @@ class CalibrationBook:
 
         # Cross-slot: per horizon, bands subset of base; bases
         # agree with each other when all present.
-        horizons = {k.split("|")[0] for store in clean.values()
-                    for k in store}
+        horizons = {k.split("|")[0]
+                    for name in ("dir", "mag", "base_dir",
+                                 "base_mag")
+                    for k in clean[name]}
         for h in horizons:
             bases = {d: clean["base_dir"].get(f"{h}|{d}")
                      for d in ("up", "dn")}
@@ -624,7 +694,9 @@ class CalibrationBook:
             if inconsistent or (all(bases.values()) and base_m
                     and base_m["moves"] != bases["up"]["hits"]
                     + bases["dn"]["hits"]):
-                for store in clean.values():
+                for name in ("dir", "mag", "base_dir",
+                             "base_mag"):
+                    store = clean[name]
                     for k in [k for k in store
                               if k.split("|")[0] == h]:
                         del store[k]
@@ -674,7 +746,7 @@ class CalibrationBook:
         # ambiguous and folds nothing at all.
         void_h: set[int] = set()
         for key, value in resolution.items():
-            if metric_norm(key) == "void" and key != "void":
+            if _respells_field(key, ("void",)):
                 return 0
             if key == "void":
                 items = stored_list(value)
@@ -686,6 +758,38 @@ class CalibrationBook:
                 void_h = {h for h in (
                     _canon_horizon(v) for v in items)
                     if h is not None}
+        # Duplicate statements (round9): one horizon stated
+        # twice with contradictory outcomes folds nothing —
+        # first-wins by dict order let the forger choose.
+        # Identical duplicates are one statement (seen below).
+        outcome_stated: dict[int, set] = {}
+        for key, outcome in resolution.items():
+            horizon = _canon_horizon(key)
+            snap = stored_dict(outcome)
+            if horizon is None or snap is None:
+                continue
+            outcome_stated.setdefault(horizon, set()).add(
+                (label01(snap.get("y_up")),
+                 label01(snap.get("y_dn"))))
+        contradictory = {
+            h for h, values in outcome_stated.items()
+            if len(values) > 1}
+        ambiguous_pair = _contradictory_horizons(horizons)
+        # Replay guard (round9): a bar-stamped record folds
+        # each horizon once, however often it is re-presented
+        # (a respelled clock is the same bar).  Records
+        # without a parseable stamp keep the legacy shape.
+        bar_ns = None
+        plain_bar = stored_str(record.get("bar_time"))
+        if plain_bar is not None:
+            try:
+                stamp = pd.Timestamp(plain_bar)
+                if not pd.isna(stamp):
+                    aware = stamp if stamp.tzinfo is not None \
+                        else stamp.tz_localize("UTC")
+                    bar_ns = int(aware.tz_convert("UTC").value)
+            except Exception:  # noqa: BLE001 — legacy shape
+                bar_ns = None
         seen: set[int] = set()
         for key, outcome in resolution.items():
             if stored_str(key) == "void":
@@ -693,27 +797,29 @@ class CalibrationBook:
             outcome = stored_dict(outcome)
             if outcome is None:
                 continue
-            if any(type(k) is not str or (
-                    metric_norm(k) in ("yup", "ydn")
-                    and k not in ("y_up", "y_dn"))
-                    for k in outcome):
-                continue  # respelled outcome sibling (round8)
+            if any(type(k) is not str or _respells_field(
+                    k, ("y_up", "y_dn")) for k in outcome):
+                continue  # respelled outcome sibling (round8/9)
             horizon = _canon_horizon(key)
             if horizon is None or horizon in seen \
-                    or horizon in void_h:
+                    or horizon in void_h \
+                    or horizon in contradictory:
                 continue
             seen.add(horizon)
             y_up, y_dn = label01(outcome.get("y_up")), \
                 label01(outcome.get("y_dn"))
             if y_up is None or y_dn is None or (y_up and y_dn):
                 continue
+            if bar_ns is not None and f"{bar_ns}|{horizon}" \
+                    in self.data["seen"]:
+                continue  # replayed resolution (round9)
             pair = stored_dict(horizons.get(str(horizon)))
             if pair is None:
                 pair = stored_dict(horizons.get(horizon))
             pair = pair or {}
-            if any(type(k) is not str or (
-                    metric_norm(k) in ("up", "dn")
-                    and k not in ("up", "dn")) for k in pair):
+            if horizon in ambiguous_pair or any(
+                    type(k) is not str or _respells_field(
+                        k, ("up", "dn")) for k in pair):
                 # Respelled rank sibling (round8, as
                 # magnitude_block): ranks are ambiguous, so
                 # no band folds; the base resolution stands.
@@ -751,6 +857,10 @@ class CalibrationBook:
                 slot["sum_rank"] = round(
                     float(slot.get("sum_rank") or 0.0) + pressure, 2)
                 slot["moves"] = int(slot.get("moves") or 0) + moved
+            if bar_ns is not None:
+                self.data["seen"] = (
+                    self.data["seen"]
+                    + [f"{bar_ns}|{horizon}"])[-4000:]
             folded += 1
         return folded
 
@@ -889,23 +999,28 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
         # Round7 respellings: trailing space, dot, camelCase
         # ("live_allowed ", "live.allowed", "liveAllowed")
         # rode into the next save as gate vocabulary.
-        return metric_norm(key) in {
-            "liveallowed", "status", "blockers", "gates",
-            "verdict", "live", "gatesetversion"}
+        # Round9: homoglyph/leet/encoded spellings too.
+        known = ("live_allowed", "status", "blockers", "gates",
+                 "verdict", "live", "gate_set_version")
+        return key in known or _respells_field(key, known)
 
     def _strip_value(value, depth=0):
         # Nested claims ride too (round8): a live_allowed
         # buried in an unknown/sample/pending sub-dict rode
         # into the next save exactly as a top-level one did.
+        # Credential-shaped strings are redacted, never
+        # persisted verbatim (round9).
         if depth > 20:
             return None
         if isinstance(value, dict):
-            return {k: _strip_value(v, depth + 1)
+            return {k: ("<redacted>"
+                        if _secret_shaped(v) else
+                        _strip_value(v, depth + 1))
                     for k, v in value.items()
                     if not _self_certifying(k)}
         if isinstance(value, list):
             return [_strip_value(v, depth + 1) for v in value]
-        return value
+        return "<redacted>" if _secret_shaped(value) else value
 
     def _strip_claims(entry: dict) -> dict:
         return _strip_value(entry)
@@ -929,6 +1044,13 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
         seen_samples = set()
         for e in loaded["samples"]:
             if not isinstance(e, dict):
+                continue
+            if any(_respells_field(k, (
+                    "bar_time", "horizon", "up", "dn", "ret_pct",
+                    "run_up", "run_dn", "y_up", "y_dn"))
+                    for k in e):
+                # A respelled field sibling is a contradictory
+                # second statement of the sample (round9).
                 continue
             if "horizon" in e \
                     and _canon_horizon(e.get("horizon")) is None:
@@ -1011,6 +1133,13 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
         for e in loaded["pending"]:
             if not isinstance(e, dict):
                 continue
+            if any(_respells_field(k, (
+                    "bar_time", "horizons", "resolved"))
+                    for k in e):
+                # A respelled entry field (barTime beside
+                # bar_time) is a contradictory second
+                # statement of the forecast (round9).
+                continue
             bar = e.get("bar_time")
             if not isinstance(e.get("horizons"), dict):
                 continue
@@ -1026,8 +1155,7 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
                 horizon = _canon_horizon(h_key)
                 if horizon is None or h_key != str(horizon) \
                         or not isinstance(pair, dict) or any(
-                            metric_norm(k) in ("up", "dn")
-                            and k not in ("up", "dn")
+                            _respells_field(k, ("up", "dn"))
                             for k in pair) or any(
                             pair.get(d) is not None
                             and rank100(pair.get(d)) is None
@@ -1059,9 +1187,18 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
         state["pending"] = [
             e for bar_key, _i, e in pending
             if bar_key not in contradictory][-400:]
-    for key in ("book", "prob_book", "fresh_gate"):
+    for key in ("book", "prob_book"):
         if isinstance(loaded.get(key), dict):
-            state[key] = loaded[key]
+            # Nested gate claims / credential-shaped strings
+            # inside the books rode into the next save
+            # verbatim (round9); the books' own validators
+            # still judge the evidence that remains.
+            state[key] = _strip_value(loaded[key])
+    if isinstance(loaded.get("fresh_gate"), dict):
+        # The stored gate verdict is re-earned deep by its
+        # consumer (fresh_gate_live) before any live use;
+        # stripping its vocabulary would weld it blocked.
+        state["fresh_gate"] = loaded["fresh_gate"]
     for key in ("resolved_total", "since_summary", "dropped",
                 "void"):
         v = loaded.get(key)

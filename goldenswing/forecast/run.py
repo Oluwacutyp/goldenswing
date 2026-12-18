@@ -127,7 +127,13 @@ def _book_row(name: str, b: dict) -> str:
         "avg_r": _bounded(b.get("avg_r"), -1e6, 1e6)}
     label = name if type(name) is str and name.isprintable() \
         and len(name) <= 64 else "book"
-    if any(v is None for v in vals.values()):
+    if any(v is None for v in vals.values()) or (
+            vals["trades"] == 0 and any(
+                vals[k] != 0 for k in (
+                    "win_rate", "pf", "return_pct",
+                    "max_dd_pct", "avg_r"))):
+        # Zero trades with a dressed book is a contradiction
+        # (round9), never a measurement.
         return f"| {label} | — | — | — | — | — | — | — |"
     return (f"| {label} | {int(vals['trades'])} | "
             f"{vals['win_rate']:.1f} | {vals['pf']:.2f} | "
@@ -174,6 +180,31 @@ def _rows(frame):
 
 
 def build_report(r: ForecastRun) -> str:
+    # Cross-field contradictions (round9): OOF rows cannot
+    # exceed the bars they came from, base rates are
+    # mutually exclusive, and a reversed window is no
+    # window — dressed numbers render as absent.
+    _bars = _count(r.bars)
+    _oof = _count(r.oof_bars)
+    _oof_start = _count(r.oof_start_bar)
+    if _bars is None or _oof is None or _oof > _bars:
+        _oof = None
+    if _bars is None or _oof_start is None \
+            or _oof_start > _bars:
+        _oof_start = None
+    _base_up = _bounded(r.base_rate_up, 0, 1)
+    _base_dn = _bounded(r.base_rate_dn, 0, 1)
+    if _base_up is not None and _base_dn is not None \
+            and _base_up + _base_dn > 1.0 + 1e-9:
+        _base_up = _base_dn = None
+    _start = _stamp(r.start)
+    _end = _stamp(r.end)
+    if _start != "—" and _end != "—":
+        try:
+            if pd.Timestamp(_start) > pd.Timestamp(_end):
+                _start = _end = "—"
+        except Exception:  # noqa: BLE001
+            _start = _end = "—"
     L: list[str] = []
     L += ["# GoldenSwing — Ensemble ML Forecaster (Phase 6)", "",
           "## What was asked", "",
@@ -189,8 +220,8 @@ def build_report(r: ForecastRun) -> str:
           "wins; labels mutually exclusive; bars without a full "
           "72-bar window are unlabelled, never zero-filled).", "",
           "## Method", "",
-          f"- Data: GC=F H1, {_count(r.bars) or 0:,} bars, "
-          f"{_stamp(r.start)} → {_stamp(r.end)} "
+          f"- Data: GC=F H1, {_bars or 0:,} bars, "
+          f"{_start} → {_end} "
           "(same window as Phases 1-5).",
           "- Features: reader state + Combo-A feature families + "
           "detector opinion per bar, all causal (pure functions of "
@@ -203,26 +234,34 @@ def build_report(r: ForecastRun) -> str:
           "5,000 bars, retrain every 500 bars. PURGE: a training row "
           "is admitted only if its 72-bar label window ends before "
           "the test block opens. No shuffled splits anywhere.",
-          f"- Out-of-fold coverage: {_count(r.oof_bars) or 0:,} "
-          f"bars (from bar {_count(r.oof_start_bar) or 0}).  "
+          f"- Out-of-fold coverage: {_oof or 0:,} "
+          f"bars (from bar {_oof_start or 0}).  "
           "Base rates on OOF rows: big-up "
-          f"{100 * (_bounded(r.base_rate_up, 0, 1) or 0):.1f}%, big-down "
-          f"{100 * (_bounded(r.base_rate_dn, 0, 1) or 0):.1f}% (so "
+          f"{100 * (_base_up or 0):.1f}%, big-down "
+          f"{100 * (_base_dn or 0):.1f}% (so "
           "always-predict-base-rate has AUC 0.500 by "
           "construction).", "",
           "## Discrimination (AUC, out-of-fold)", "",
           "| Direction | Model | AUC | n |",
           "|---|---|---|---|"]
-    for row in _rows(r.auc):
+    _auc_rows = _rows(r.auc)
+    _auc_keys = [(row.get("direction"), row.get("model"))
+                 for row in _auc_rows]
+    for row in _auc_rows:
         auc_v = _bounded(row.get("auc"), 0, 1)
         n_v = _count(row.get("n"))
-        if auc_v is None or n_v is None:
+        # Duplicate (direction, model) claims contradict
+        # each other (round9); neither renders.  Four
+        # decimals: 0.999999 dressed as AUC 1.000.
+        if auc_v is None or n_v is None or _auc_keys.count(
+                (row.get("direction"),
+                 row.get("model"))) != 1:
             continue
         L.append(
             f"| {_txt(row.get('direction'), ('up', 'dn'))} | "
             f"{_txt(row.get('model'), ('gbm', 'logreg', 'extratrees', 'ensemble',
              'detector_score'))} | "
-            f"{auc_v:.3f} | "
+            f"{auc_v:.4f} | "
                  f"{n_v} |")
     L += ["", "## Alert quality (ensemble, out-of-fold)", "",
           "### Big move UP", "",
@@ -235,7 +274,8 @@ def build_report(r: ForecastRun) -> str:
                 _bounded(q.get("recall"), 0, 1),
                 _bounded(q.get("base_rate"), 0, 1)]
         alerts = _count(q.get("alerts"))
-        if alerts is None or any(v is None for v in vals):
+        if alerts is None or any(v is None for v in vals) \
+                or (_oof is not None and alerts > _oof):
             continue
         L.append(f"| {vals[0]:.1f} | {alerts} | "
                  f"{vals[1]:.1f}% | {vals[2]:.3f} | "
@@ -250,7 +290,8 @@ def build_report(r: ForecastRun) -> str:
                 _bounded(q.get("recall"), 0, 1),
                 _bounded(q.get("base_rate"), 0, 1)]
         alerts = _count(q.get("alerts"))
-        if alerts is None or any(v is None for v in vals):
+        if alerts is None or any(v is None for v in vals) \
+                or (_oof is not None and alerts > _oof):
             continue
         L.append(f"| {vals[0]:.1f} | {alerts} | "
                  f"{vals[1]:.1f}% | {vals[2]:.3f} | "
@@ -262,7 +303,8 @@ def build_report(r: ForecastRun) -> str:
         n_v = _count(c.get("n"))
         mp = _bounded(c.get("mean_pred"), 0, 1)
         emp = _bounded(c.get("empirical"), 0, 1)
-        if n_v is None or mp is None or emp is None:
+        if n_v is None or mp is None or emp is None \
+                or (_oof is not None and n_v > _oof):
             continue
         L.append(f"| {n_v} | {mp:.3f} | {emp:.3f} |")
     L += ["", "### DOWN", "", "| n | Mean predicted | Empirical |",
@@ -271,7 +313,8 @@ def build_report(r: ForecastRun) -> str:
         n_v = _count(c.get("n"))
         mp = _bounded(c.get("mean_pred"), 0, 1)
         emp = _bounded(c.get("empirical"), 0, 1)
-        if n_v is None or mp is None or emp is None:
+        if n_v is None or mp is None or emp is None \
+                or (_oof is not None and n_v > _oof):
             continue
         L.append(f"| {n_v} | {mp:.3f} | {emp:.3f} |")
 
@@ -296,6 +339,10 @@ def build_report(r: ForecastRun) -> str:
         gt = gated[th] if type(gated[th]) is dict else {}
         kept = _count(gt.get("kept")) or 0
         dropped = _count(gt.get("dropped")) or 0
+        _signals = _count(g.get("oof_signals"))
+        if _signals is not None \
+                and kept + dropped > _signals:
+            continue
         L.append(_book_row(
             f"gated @ P >= {_num(th):.1f} (kept {kept}, "
             f"dropped {dropped})", gt.get("book")))

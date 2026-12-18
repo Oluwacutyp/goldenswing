@@ -97,7 +97,6 @@ from ._guard import (
     atomic_write,
     check_output_path,
     class_labels,
-    metric_norm,
     model_ok,
     pos_int,
     proba_ok,
@@ -159,6 +158,90 @@ _CLASS_IDX = {name: i for i, name in enumerate(CLASSES)}
 _Q_LO = (1.0 - INTERVAL_COVERAGE) / 2.0
 _Q_HI = 1.0 - _Q_LO
 
+
+def _key_norms(key) -> set:
+    """Every identity a key claims (round9, local copy —
+    _guard.metric_norm is read-only this slice): plain,
+    percent/unicode-escape/base64/hex decoded, rot13 and
+    reversed spellings, each NFKC/casefolded with homoglyph
+    and leet substitutions folded, alphanumerics only.  An
+    encoded/leet sibling ("dXA=", "u%70", "1ive_a110wed",
+    a Cyrillic lookalike) is a second statement of the
+    field it encodes, not decoration beside it."""
+    if type(key) is not str or not key or len(key) > 256:
+        return set()
+    import base64 as _b64
+    import codecs as _codecs
+    import re as _re
+    import unicodedata as _ud
+    from urllib.parse import unquote as _unquote
+    candidates = {key}
+    decoded = key
+    for _ in range(3):
+        nxt = _unquote(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+        candidates.add(decoded)
+    if "\\u" in key or "\\x" in key:
+        try:
+            candidates.add(
+                key.encode("utf-8").decode("unicode_escape"))
+        except (UnicodeDecodeError, ValueError):
+            pass
+    compact = key.strip()
+    if len(compact) >= 4 and _re.fullmatch(
+            r"[A-Za-z0-9+/=_-]+", compact):
+        padded = compact + "=" * (-len(compact) % 4)
+        for decoder in (_b64.b64decode, _b64.urlsafe_b64decode):
+            try:
+                raw = decoder(padded, validate=False)
+                text = raw.decode("utf-8")
+            except Exception:  # noqa: BLE001,S112 — not encoded
+                continue
+            if text.isprintable():
+                candidates.add(text)
+    if len(compact) >= 4 and len(compact) % 2 == 0 \
+            and _re.fullmatch(r"[0-9a-fA-F]+", compact):
+        try:
+            text = bytes.fromhex(compact).decode("utf-8")
+            if text.isprintable():
+                candidates.add(text)
+        except (UnicodeDecodeError, ValueError):
+            pass
+    candidates.add(_codecs.decode(key, "rot_13"))
+    candidates.add(key[::-1])
+    confusable = {
+        "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
+        "х": "x", "у": "y", "к": "k", "м": "m", "н": "h",
+        "т": "t", "в": "b", "α": "a", "ο": "o", "ρ": "p",
+        "ε": "e", "τ": "t", "υ": "u", "χ": "x", "ι": "i",
+        "κ": "k", "ν": "v", "ѕ": "s", "і": "i", "ј": "j",
+        "һ": "h", "ԁ": "d", "ɡ": "g", "ℓ": "l",
+    }
+    leet = {"0": "o", "1": "l", "3": "e", "4": "a", "5": "s",
+            "7": "t", "8": "b", "9": "g", "@": "a", "$": "s",
+            "€": "e", "+": "t", "!": "i", "|": "l"}
+    out = set()
+    for cand in candidates:
+        norm = _ud.normalize("NFKC", cand).casefold()
+        norm = "".join(confusable.get(ch, leet.get(ch, ch))
+                       for ch in norm)
+        norm = "".join(ch for ch in norm if ch.isalnum())
+        if norm:
+            out.add(norm)
+    return out
+
+
+def _respelled_key(key, known) -> bool:
+    """True when ``key`` is not an exact known field but
+    claims a known field's identity under any respelling."""
+    if type(key) is str and key in known:
+        return False
+    known_norms = set()
+    for name in known:
+        known_norms |= _key_norms(name)
+    return bool(_key_norms(key) & known_norms)
 
 def _f(value: Any) -> float | None:
     # Exact scalars only (intel6c): a float/int subclass whose
@@ -245,6 +328,15 @@ def _forward_arrays(h1: pd.DataFrame, horizon: int):
             h1.index.hasnans or h1.index.duplicated().any()
             or not h1.index.is_monotonic_increasing):
         return ret, run_up, run_dn
+    if isinstance(h1.index, pd.DatetimeIndex) and n > 2:
+        # Dense-copy tape (round9): forward windows on a
+        # minute/31min/alternating tape are not the H1
+        # horizon the direction classes name.
+        _gaps = np.diff(h1.index.asi8) / 1e9
+        if float(np.median(_gaps)) < 3300.0 \
+                or float(np.median(_gaps)) > 4 * 3600.0 \
+                or float(np.mean(_gaps < 3300.0)) > 0.02:
+            return ret, run_up, run_dn
     from ._guard import frame_arrays
     arrays, sound = frame_arrays(h1)
     if arrays is None:
@@ -696,12 +788,20 @@ def _validate_artifact(artifact) -> tuple[bool, str]:
         # train/serve skew in reverse. Refuse -> retrain.
         return False, "artifact feature_set mismatch"
     feats = artifact.get("features")
+    # Producer feature names are lowercase identifiers
+    # (round9): a secret token in the feature list, or a
+    # homoglyph/leet duplicate of a stated feature,
+    # journals as provenance it never was.
     if type(feats) is not list or not feats \
-            or not all(type(f) is str and f and len(f) <= 128
-                       and f.isprintable() for f in feats) \
-            or len(set(feats)) != len(feats) \
-            or len({"".join(c for c in f if c.isalnum())
-                    .casefold() for f in feats}) != len(feats):
+            or not all(type(f) is str
+                       and re.fullmatch(r"[a-z][a-z0-9_]*", f)
+                       and len(f) <= 128 for f in feats) \
+            or len(set(feats)) != len(feats):
+        return False, "artifact has no clean feature list"
+    _feat_norms = [_key_norms(f) for f in feats]
+    if any(_feat_norms[i] & _feat_norms[j]
+           for i in range(len(feats))
+           for j in range(i + 1, len(feats))):
         return False, "artifact has no clean feature list"
     # Train window provenance is journaled verbatim: a
     # secret/injection there is not provenance (intel7c).
@@ -734,6 +834,25 @@ def _validate_artifact(artifact) -> tuple[bool, str]:
             _exact_count(artifact.get("train_rows")) is None
             or not artifact.get("train_rows")):
         return False, "artifact train_rows junk"
+    if "train_rows" in artifact and "train_start" in artifact:
+        # Rows are H1 bars inside the stated window
+        # (round9): 100k rows in a one-day window is dense
+        # copies minting a training sample.
+        try:
+            _start = pd.Timestamp(artifact.get("train_start"))
+            _through = pd.Timestamp(
+                artifact.get("trained_through"))
+            if _start.tzinfo is None:
+                _start = _start.tz_localize("UTC")
+            if _through.tzinfo is None:
+                _through = _through.tz_localize("UTC")
+            _span_h = (_through - _start).total_seconds() / 3600.0
+            if _span_h < 0 or _exact_count(
+                    artifact.get("train_rows")) \
+                    > int(_span_h * 60 / 55) + 2:
+                return False, "artifact train_rows junk"
+        except Exception:  # noqa: BLE001,S110 — stamps below
+            pass
     skipped = artifact.get("skipped_horizons")
     if skipped is not None and (
             type(skipped) is not list
@@ -792,12 +911,15 @@ def _validate_artifact(artifact) -> tuple[bool, str]:
             if models is not None and (
                     type(models) is not dict
                     or not set(models) <= allowed
+                    or any(type(k) not in (str, float)
+                           for k in models)
                     or not all(
                         model_ok(m, "predict")
                         for m in models.values())):
                 return False, f"artifact horizon {h} {slot} junk"
         cals = entry.get("dir_calibrators")
         if cals is not None and (type(cals) is not dict
+                or any(type(k) is not str for k in cals)
                 or not set(cals) <= set(CLASSES)
                 or any(v is not None and not model_ok(v, "predict")
                        for v in cals.values())):
@@ -809,7 +931,7 @@ def _validate_artifact(artifact) -> tuple[bool, str]:
         deadband = entry.get("deadband_pct")
         if deadband is not None and (_f(deadband) is None
                                      or not 0 <= _f(deadband)
-                                     <= 100.0):
+                                     <= 10.0):
             return False, f"artifact horizon {h} deadband junk"
         if entry.get("n_train") is not None \
                 and entry.get("oof_n") is not None \
@@ -844,6 +966,25 @@ def _validate_artifact(artifact) -> tuple[bool, str]:
                     or any(type(v) is not bool
                            for v in barrier.values())):
                 return False, f"artifact horizon {h} cal junk"
+            # Calibration self-contradiction (round9):
+            # status/dir_calibrated/oof_n/barrier claims
+            # must agree with the entry and the calibrators
+            # actually present.
+            if "dir_calibrated" in cal and (
+                    cal.get("dir_calibrated")
+                    != (cal.get("status") == "calibrated")):
+                return False, f"artifact horizon {h} cal junk"
+            if "oof_n" in cal and entry.get("oof_n") is not None \
+                    and _exact_count(cal.get("oof_n")) \
+                    != _exact_count(entry.get("oof_n")):
+                return False, f"artifact horizon {h} cal junk"
+            if barrier is not None:
+                for _side, _claimed in barrier.items():
+                    _present = entry.get(
+                        f"{_side}_calibrator") is not None
+                    if _claimed != _present:
+                        return False, \
+                            f"artifact horizon {h} cal junk"
             reason = cal.get("reason")
             # The reason renders into fields/journal: only
             # the trainer's own sentence shapes are provenance.
@@ -1261,7 +1402,10 @@ class ProbabilityBook:
                 or source not in ("trained", "empirical") \
                 or type(realized) is not str \
                 or realized not in CLASSES \
-                or type(probs) is not dict:
+                or type(probs) is not dict \
+                or set(probs) != set(CLASSES):
+            # Extra/respelled probability keys are a second
+            # statement beside the folded one (round9).
             return False
         vals = {cls: _exact_unit(probs.get(cls)) for cls in CLASSES}
         if any(v is None for v in vals.values()):
@@ -1284,9 +1428,29 @@ class ProbabilityBook:
             if prov_key is None:
                 return False
         self.data = ProbabilityBook(self.data).data
-        if prov_key is not None \
-                and prov_key in self.data.get("seen", []):
-            return False
+        if prov_key is not None:
+            # The resolution window must have elapsed and
+            # the bar must be H1-spaced from every folded
+            # resolution of this horizon/source (round9):
+            # dense copies and future-window outcomes
+            # graduated the book on one resolution.
+            _instant_ns = int(prov_key.split("|")[0])
+            _now_ns = int(pd.Timestamp(
+                datetime.datetime.now(
+                    datetime.timezone.utc)).value)
+            if _instant_ns + h * 3600 * 1_000_000_000 \
+                    > _now_ns + 86400 * 1_000_000_000:
+                return False
+            for _seen in self.data.get("seen", []):
+                _parts = _seen.split("|")
+                if len(_parts) == 3 \
+                        and _parts[1] == str(h) \
+                        and _parts[2] == source and abs(
+                            int(_parts[0]) - _instant_ns) \
+                        < 55 * 60 * 1_000_000_000:
+                    return False
+            if prov_key in self.data.get("seen", []):
+                return False
         slot = self.data["horizons"].setdefault(
             str(h), {}).setdefault(
                 source, {"n": 0, "cells": {}})
@@ -1405,15 +1569,12 @@ def stated_probabilities(outlook: dict | None) -> dict:
     horizons = outlook.get("horizons")
     def _respelled(block, known):
         # A respelled sibling of a known field ("up " beside
-        # up, "STATE" beside state) is a second statement
-        # the registrar never read (round8): ambiguous.
+        # up, "STATE" beside state, encoded/leet/homoglyph
+        # spellings round9) is a second statement the
+        # registrar never read: ambiguous.
         if type(block) is not dict:
             return False
-        known_norm = {metric_norm(k) for k in known}
-        return any(
-            not (type(k) is str and k in known)
-            and metric_norm(k) in known_norm
-            for k in block)
+        return any(_respelled_key(k, known) for k in block)
 
     _prob_keys = {"state", "n", "up", "dn", "neutral",
                   "large_up", "large_dn", "deadband_pct",
@@ -1448,7 +1609,9 @@ def stated_probabilities(outlook: dict | None) -> dict:
                      "up": probs.get("up"), "dn": probs.get("dn"),
                      "neutral": probs.get("neutral"),
                      "deadband_pct": ho.get("deadband_pct")}
-        elif type(shadow) is dict:
+        elif type(shadow) is dict and (
+                "state" not in shadow
+                or shadow.get("state") == "shadow"):
             entry = {"source": "trained",
                      "up": shadow.get("up"),
                      "dn": shadow.get("dn"),
@@ -1472,6 +1635,14 @@ def stated_probabilities(outlook: dict | None) -> dict:
             continue
         if horizon in HORIZONS:
             seen_h.add(horizon)
+        _stated_n = probs.get("n") if entry is not None \
+            and entry.get("source") == "trained" \
+            and type(probs.get("state")) is str \
+            and probs.get("state") == "calibrated" else None
+        if _stated_n is not None and (
+                _exact_count(_stated_n) is None
+                or _exact_count(_stated_n) < 20):
+            entry = None
         if entry is not None and horizon in HORIZONS \
                 and deadband is not None \
                 and 0.0 <= deadband <= 10.0 \
@@ -1669,7 +1840,9 @@ class TrainedOutlook:
         if any(_exact_unit(mapped[name]) is None for name in CLASSES):
             return None, None, {}
         total = sum(mapped.values())
-        if total <= 1e-9:
+        if total < 0.5:
+            # Epsilon calibration mass renormalized into a
+            # confident statement (round9).
             return None, None, {}
         probs = {name: round(mapped[name] / total, 4)
                  for name in CLASSES}
@@ -1726,11 +1899,16 @@ class TrainedOutlook:
         ~300ms frame build — D7)."""
         artifact, _note = self.artifact()
         close_v = _f(close)
-        if artifact is None or close_v is None or close_v <= 0:
+        if artifact is None or close_v is None \
+                or not 0.01 <= close_v <= 1e6:
+            return {}
+        # Cached artifact mutated after load (round9) is
+        # revalidated before it states anything.
+        if not _validate_artifact(artifact)[0]:
             return {}
         close = close_v
         atr = _f(atr)
-        if atr is not None and atr <= 0:
+        if atr is not None and not 1e-4 <= atr <= 1e6:
             atr = None
         try:
             row = X_row if X_row is not None \
@@ -1746,6 +1924,16 @@ class TrainedOutlook:
             # row under the current close; missing features
             # reindexed to NaN and scored anyway.
             return {}
+        if isinstance(row.index, pd.DatetimeIndex) and len(row):
+            _stamp = row.index[0]
+            if pd.isna(_stamp):
+                return {}
+            _aware = _stamp if _stamp.tzinfo is not None \
+                else _stamp.tz_localize("UTC")
+            if _aware > pd.Timestamp.now(tz="UTC") \
+                    + pd.Timedelta(days=1) or _aware < \
+                    pd.Timestamp("2000-01-01", tz="UTC"):
+                return {}
         row = row.reindex(
             columns=list(artifact["features"])).to_numpy(dtype=float)
         if not np.isfinite(row).all():
@@ -1797,8 +1985,12 @@ class TrainedOutlook:
                     or not all(math.isfinite(v)
                                for v in exc_raw.values()):
                 continue
-            qs = sorted(qs_raw)
-            q_lo, med, q_hi = qs
+            if not qs_raw[0] <= qs_raw[1] <= qs_raw[2] \
+                    or any(abs(q) > 1000.0 for q in qs_raw):
+                # Crossed/absurd quantiles are a model
+                # contradiction, never sorted into shape.
+                continue
+            q_lo, med, q_hi = qs_raw
             if q_lo <= -100.0 or med <= -100.0:
                 continue  # interval/point at or below zero price
             deadband = _f(entry.get("deadband_pct"))
@@ -1822,7 +2014,12 @@ class TrainedOutlook:
             point = close * (1.0 + med / 100.0)
             if not np.isfinite(point) or point <= 0 or not all(
                     np.isfinite(v / 100.0 * close)
-                    for v in (fav_src, adv_src)):
+                    for v in (fav_src, adv_src)) \
+                    or not np.isfinite(
+                        close * (1.0 + q_lo / 100.0)) \
+                    or not np.isfinite(
+                        close * (1.0 + q_hi / 100.0)) \
+                    or exc["up"] > 1000.0 or exc["dn"] > 1000.0:
                 continue
             fields: dict[str, Any] = {
                 "direction": direction,

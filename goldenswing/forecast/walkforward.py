@@ -217,6 +217,16 @@ def run_walk_forward(X: pd.DataFrame, labels: pd.DataFrame,
     if X.columns.duplicated().any() \
             or labels.columns.duplicated().any():
         raise ValueError("run_walk_forward: duplicate columns")
+    # Producer feature names are lowercase identifiers
+    # (round9): a secret/respelled column is not a feature
+    # the walk-forward measured.
+    import re as _re
+    if any(type(c) is not str
+           or not _re.fullmatch(r"[a-z][a-z0-9_]*", c)
+           for c in X.columns):
+        raise ValueError(
+            "run_walk_forward: feature columns are not "
+            "producer identifiers")
     if not {"y_up", "y_dn"} <= set(labels.columns):
         raise ValueError("run_walk_forward: labels need y_up/y_dn")
     if X.shape[1] == 0 or len(X) == 0:
@@ -254,6 +264,24 @@ def run_walk_forward(X: pd.DataFrame, labels: pd.DataFrame,
             raise ValueError(
                 "run_walk_forward: time index must be strictly "
                 "increasing (unsorted/duplicated bars leak)")
+        if len(idx) > 2:
+            # Dense-copy/future tape (round9): horizons are
+            # H1-bar counts; a minute tape's purge window
+            # is minutes wearing an H1 embargo.
+            _gaps = np.diff(idx.asi8) / 1e9
+            _median = float(np.median(_gaps))
+            if _median < 3300.0 or _median > 4 * 3600.0 \
+                    or float(np.mean(_gaps < 3300.0)) > 0.02:
+                raise ValueError(
+                    "run_walk_forward: time index is not an "
+                    "H1 tape")
+            _last = idx[-1]
+            _aware = _last if _last.tzinfo is not None \
+                else _last.tz_localize("UTC")
+            if _aware > pd.Timestamp.now(tz="UTC") \
+                    + pd.Timedelta(days=1):
+                raise ValueError(
+                    "run_walk_forward: future-stamped bars")
     elif pd.api.types.is_numeric_dtype(idx.dtype) \
             and not pd.api.types.is_bool_dtype(idx.dtype) \
             and not pd.api.types.is_complex_dtype(idx.dtype):
@@ -283,7 +311,11 @@ def run_walk_forward(X: pd.DataFrame, labels: pd.DataFrame,
         + ["ens_up", "ens_dn"]
     out = pd.DataFrame(np.nan, index=pd.RangeIndex(n), columns=cols)
 
-    Xv = X.to_numpy(dtype=float)
+    Xv = X.to_numpy(dtype=float, copy=True)
+    if (np.abs(Xv[np.isfinite(Xv)]) > 1e12).any():
+        raise ValueError(
+            "run_walk_forward: feature magnitudes are not "
+            "measurements")
     # Inf features poison scaler/imputer statistics for the whole
     # fold; corrupt = absent (NaN), which every model handles.
     Xv = np.where(np.isfinite(Xv), Xv, np.nan)

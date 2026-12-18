@@ -95,7 +95,13 @@ def _prob_map(probs) -> dict[int, tuple]:
         if not (type(t) is int or (isinstance(t, np.integer)
                 and type(t).__module__ == "numpy")) or t in dup:
             continue
-        out[int(t)] = (_prob(pu), _prob(pdn))
+        pu_v, pdn_v = _prob(pu), _prob(pdn)
+        if pu_v is not None and pdn_v is not None \
+                and pu_v + pdn_v > 1.0 + 1e-9:
+            # Mutually exclusive races both near-certain is
+            # impossible joint evidence (round9).
+            pu_v = pdn_v = None
+        out[int(t)] = (pu_v, pdn_v)
     return out
 
 
@@ -194,9 +200,15 @@ def standalone_alerts(df: pd.DataFrame, probs: pd.DataFrame,
         # Median spacing under half an hour is not the H1
         # tape standalone alerts are defined on.
         gaps = np.diff(df.index.asi8) / 1e9
-        if float(np.median(gaps)) < 1800.0:
+        if not 1800.0 <= float(np.median(gaps)) <= 5400.0:
+            # Daily tape: a 24-bar cooldown is 24 days and the
+            # geometry clock is not H1 either (round9).
             return []
     close = df["close"].to_numpy(dtype=float)
+    _med = float(np.nanmedian(close)) if len(close) \
+        else float("nan")
+    if not np.isfinite(_med) or _med < 100.0:
+        return []  # foreign-scale tape as gold (round9)
     # When full OHLC is carried, the signal bar must be sound:
     # an inverted high/low bar minted alerts off its close.
     if {"open", "high", "low"} <= set(df.columns):
@@ -246,8 +258,13 @@ def standalone_alerts(df: pd.DataFrame, probs: pd.DataFrame,
             invalidation = close[t] - d * adv_mult * a
             target = close[t] + d * fav_mult * a
         if not (np.isfinite(invalidation) and np.isfinite(target)
-                and invalidation > 0 and target > 0):
-            continue  # overflow / barrier through zero: no trade
+                and invalidation > 0 and target > 0
+                and a <= 0.25 * close[t]
+                and abs(target - close[t]) >= 0.05
+                and abs(invalidation - close[t]) >= 0.05):
+            # Epsilon ATR: barriers rounding onto the close;
+            # huge ATR: a race wider than the instrument.
+            continue
         out.append(GoldenSignal(
             index=int(t), timestamp=df.index[t], direction=d,
             score=float(100.0 * max(pu, pdn)), kind="forecast",

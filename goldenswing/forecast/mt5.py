@@ -47,6 +47,90 @@ from .mtf import (
 )
 
 
+def _key_norms(key) -> set:
+    """Every identity a key claims (round9, local copy —
+    _guard.metric_norm is read-only this slice): plain,
+    percent/unicode-escape/base64/hex decoded, rot13 and
+    reversed spellings, each NFKC/casefolded with homoglyph
+    and leet substitutions folded, alphanumerics only.  An
+    encoded/leet sibling ("dXA=", "u%70", "1ive_a110wed",
+    a Cyrillic lookalike) is a second statement of the
+    field it encodes, not decoration beside it."""
+    if type(key) is not str or not key or len(key) > 256:
+        return set()
+    import base64 as _b64
+    import codecs as _codecs
+    import re as _re
+    import unicodedata as _ud
+    from urllib.parse import unquote as _unquote
+    candidates = {key}
+    decoded = key
+    for _ in range(3):
+        nxt = _unquote(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+        candidates.add(decoded)
+    if "\\u" in key or "\\x" in key:
+        try:
+            candidates.add(
+                key.encode("utf-8").decode("unicode_escape"))
+        except (UnicodeDecodeError, ValueError):
+            pass
+    compact = key.strip()
+    if len(compact) >= 4 and _re.fullmatch(
+            r"[A-Za-z0-9+/=_-]+", compact):
+        padded = compact + "=" * (-len(compact) % 4)
+        for decoder in (_b64.b64decode, _b64.urlsafe_b64decode):
+            try:
+                raw = decoder(padded, validate=False)
+                text = raw.decode("utf-8")
+            except Exception:  # noqa: BLE001,S112 — not encoded
+                continue
+            if text.isprintable():
+                candidates.add(text)
+    if len(compact) >= 4 and len(compact) % 2 == 0 \
+            and _re.fullmatch(r"[0-9a-fA-F]+", compact):
+        try:
+            text = bytes.fromhex(compact).decode("utf-8")
+            if text.isprintable():
+                candidates.add(text)
+        except (UnicodeDecodeError, ValueError):
+            pass
+    candidates.add(_codecs.decode(key, "rot_13"))
+    candidates.add(key[::-1])
+    confusable = {
+        "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
+        "х": "x", "у": "y", "к": "k", "м": "m", "н": "h",
+        "т": "t", "в": "b", "α": "a", "ο": "o", "ρ": "p",
+        "ε": "e", "τ": "t", "υ": "u", "χ": "x", "ι": "i",
+        "κ": "k", "ν": "v", "ѕ": "s", "і": "i", "ј": "j",
+        "һ": "h", "ԁ": "d", "ɡ": "g", "ℓ": "l",
+    }
+    leet = {"0": "o", "1": "l", "3": "e", "4": "a", "5": "s",
+            "7": "t", "8": "b", "9": "g", "@": "a", "$": "s",
+            "€": "e", "+": "t", "!": "i", "|": "l"}
+    out = set()
+    for cand in candidates:
+        norm = _ud.normalize("NFKC", cand).casefold()
+        norm = "".join(confusable.get(ch, leet.get(ch, ch))
+                       for ch in norm)
+        norm = "".join(ch for ch in norm if ch.isalnum())
+        if norm:
+            out.add(norm)
+    return out
+
+
+def _respelled_key(key, known) -> bool:
+    """True when ``key`` is not an exact known field but
+    claims a known field's identity under any respelling."""
+    if type(key) is str and key in known:
+        return False
+    known_norms = set()
+    for name in known:
+        known_norms |= _key_norms(name)
+    return bool(_key_norms(key) & known_norms)
+
 def _exact_num(value):
     """Exact stored scalar (intel6c): lying float/int
     subclasses claim values they do not store."""
@@ -128,21 +212,14 @@ class ForecastRanks:
                   if (type(k) is int and k == horizon)
                   or (type(k) is str and k == str(horizon))]
         respelled = [k for k in self.ranks
-                     if type(k) is str
-                     and k != str(horizon)
-                     and "".join(
-                         c for c in k if c.isalnum())
-                     == str(horizon)]
+                     if _respelled_key(k, {str(horizon)})]
         if len(claims) != 1 or respelled:
             return float("nan")
         pair = self.ranks.get(claims[0])
         if type(pair) is not dict:
             return float("nan")
         for k in pair:
-            norm = "".join(
-                c for c in k if c.isalnum()).casefold() \
-                if type(k) is str else None
-            if norm in ("up", "dn") and k not in ("up", "dn"):
+            if _respelled_key(k, {"up", "dn"}):
                 return float("nan")
         v = _exact_rank(pair.get(direction))
         return v if v is not None else float("nan")
@@ -170,9 +247,9 @@ def notable(
         # crossing direction (intel7c).
         pair = {d: _exact_rank(ranks.rank(h, d))
                 for d in ("up", "dn")}
-        if pair["up"] is not None \
-                and pair["up"] == pair["dn"]:
-            continue  # exact tie states no direction
+        if pair["up"] is not None and pair["dn"] is not None \
+                and abs(pair["up"] - pair["dn"]) <= 1e-6:
+            continue  # epsilon tie states no direction
         for direction in ("up", "dn"):
             r = pair[direction]
             if r is not None and r >= threshold:
@@ -221,15 +298,20 @@ def format_forecast_alert(ranks: ForecastRanks,
             _dir, _h, _r = top[0], top[1], _exact_rank(top[2])
         except (TypeError, IndexError, KeyError):
             _dir, _h, _r = None, None, None
+        _opp = snap.get((_h, "dn" if _dir == "up" else "up")) \
+            if type(_dir) is str and type(_h) is int else None
         top = (_dir, _h, _r) if type(_dir) is str \
             and _dir in ("up", "dn") and type(_h) is int \
             and _h in HORIZONS and _r is not None \
-            and snap.get((_h, _dir)) == _r else None
+            and snap.get((_h, _dir)) == _r \
+            and (_opp is None or _r > _opp + 1e-6) else None
     if top is None:
         best = None
         for h in ALERT_HORIZONS:
             if snap.get((h, "up")) is not None \
-                    and snap.get((h, "up")) == snap.get((h, "dn")):
+                    and snap.get((h, "dn")) is not None \
+                    and abs(snap[(h, "up")]
+                            - snap[(h, "dn")]) <= 1e-6:
                 continue
             for d in ("up", "dn"):
                 r = snap.get((h, d))
@@ -242,6 +324,8 @@ def format_forecast_alert(ranks: ForecastRanks,
         f"@{_horizon_label(top[1])}" if top else "no gating rank above threshold"
     )
     close_v = _exact_num(ranks.close)
+    if close_v is not None and not 0.01 <= close_v <= 1e6:
+        close_v = None
     stamp = _clean_stamp(ranks.bar_time) or "—"
     head = (
         f"XAUUSD {close_v:,.1f} @ {stamp}"
@@ -397,7 +481,8 @@ class MT5Forecaster:
             try:
                 usable = len(build_mtf_frame(frames))
             except Exception as exc:  # noqa: BLE001 — gate honesty
-                return None, f"cannot build MTF frame: {exc}"
+                return None, ("cannot build MTF frame: "
+                              f"{type(exc).__name__}")
             if usable < MIN_USABLE_ROWS_TRAIN:
                 return None, (
                     f"too few usable MTF rows for training "
@@ -453,7 +538,8 @@ class MT5Forecaster:
                 self._training = False
                 self._train_result = (
                     False, f"training failed to start: {exc}")
-            return None, f"training failed to start: {exc}"
+            return None, ("training failed to start: "
+                          f"{type(exc).__name__}")
         return thread, f"training started: {reason}"
 
     def _decide(self, ranks: ForecastRanks) -> tuple[str | None, str]:
@@ -478,7 +564,8 @@ class MT5Forecaster:
                 d: pair[d] for d in ("up", "dn")
                 if pair[d] is not None}
             if pair["up"] is not None \
-                    and pair["up"] == pair["dn"]:
+                    and pair["dn"] is not None \
+                    and abs(pair["up"] - pair["dn"]) <= 1e-6:
                 for direction in ("up", "dn"):
                     self._above[(direction, h)] = False
                 continue
@@ -594,13 +681,16 @@ class MT5Forecaster:
         horizons = ranks.horizons if type(ranks.horizons) in (
             tuple, list) else ()
         horizon_ranks = {
-            str(h): {"up": ranks.rank(h, "up"),
-                     "dn": ranks.rank(h, "dn")}
+            str(h): {"up": _exact_rank(ranks.rank(h, "up")),
+                     "dn": _exact_rank(ranks.rank(h, "dn"))}
             for h in horizons
             if type(h) is int and h in HORIZONS}
         record = {
             "bar_time": _clean_stamp(bar_time),
-            "close": _exact_num(ranks.close),
+            "close": (_exact_num(ranks.close)
+                      if _exact_num(ranks.close) is not None
+                      and 0.01 <= _exact_num(ranks.close) <= 1e6
+                      else None),
             "horizons": horizon_ranks,
             # E2: the large-move read as its own journaled fact —
             # move pressure / lean / conviction per horizon,
@@ -659,7 +749,7 @@ class MT5Forecaster:
             if type(meta.get("train_bars")) is int else None,
             "h1_bars": _count(h1_bars),
             "labelled_bars": {
-                h: (entry.get("labelled_bars")
+                h: (_count(entry.get("labelled_bars"))
                     if type(entry) is dict
                     and type(entry.get("labelled_bars")) is int
                     else None)
@@ -672,10 +762,16 @@ class MT5Forecaster:
                 if type(k) is str and k in (
                     "n", "labelled_bars", "oof_n", "auc_up",
                     "auc_dn", "ece_up", "ece_dn")
-                and type(v) in (int, float)}
+                and type(v) in (int, float)
+                and (0 <= v <= 1 if k.startswith(
+                    ("auc", "ece")) else 0 <= v <= 10 ** 9)}
             if type(meta.get("validation")) is dict else None,
             "last_evaluation": last_eval,
-            "last_error": self._last_error,
+            "last_error": (self._last_error
+                           if type(self._last_error) is str
+                           and len(self._last_error) <= 256
+                           and self._last_error.isprintable()
+                           else None),
             "training_running": self._training,
             "last_train_result": self._train_result,
             "alerts_enabled": ready,

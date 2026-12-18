@@ -9,8 +9,16 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from ._guard import label_array, pos_int, prob_array, stored_list, stored_str
+from ._guard import (
+    label_array,
+    metric_norm,
+    pos_int,
+    prob_array,
+    stored_list,
+    stored_str,
+)
 from ._guard import unit as _unit
+from .governance import _key_matches
 
 #: scikit-learn is an optional dependency of this evaluation-only
 #: module: it is imported inside the functions that need it, so
@@ -21,17 +29,63 @@ from ._guard import unit as _unit
 THRESHOLDS = (0.5, 0.6, 0.7)
 
 
+def _index_instants_unique(index) -> bool:
+    """No bar stated twice under respelled labels (round9):
+    a Timestamp row beside its string spelling is one bar
+    counted twice in every denominator.  Non-temporal
+    labels keep exact-duplicate semantics."""
+    seen = set()
+    for label in index:
+        temporal = isinstance(label, (str, pd.Timestamp)) \
+            or type(label).__name__ in (
+                "datetime", "date", "datetime64")
+        stamp = None
+        if temporal:
+            plain = stored_str(label)
+            try:
+                stamp = pd.Timestamp(
+                    plain if plain is not None else label)
+            except Exception:  # noqa: BLE001 — non-temporal
+                stamp = None
+        if stamp is not None and not pd.isna(stamp):
+            aware = stamp if stamp.tzinfo is not None \
+                else stamp.tz_localize("UTC")
+            key = ("instant", int(aware.tz_convert("UTC").value))
+        else:
+            key = ("label", type(label).__name__, repr(label))
+        if key in seen:
+            return False
+        seen.add(key)
+    return True
+
+
+def _columns_unique(columns) -> bool:
+    """No column stated twice under a respelling (round9):
+    ``ENS_UP`` beside ``ens_up`` is a second statement of
+    the ensemble probability the read never took."""
+    cols = list(columns)
+    if any(type(c) is not str for c in cols):
+        return False
+    norms = [metric_norm(c) for c in cols]
+    if len(set(norms)) != len(norms):
+        return False
+    return not any(
+        _key_matches(c, {metric_norm(o)})
+        for i, c in enumerate(cols)
+        for o in cols[:i] + cols[i + 1:])
+
+
 def _frames_ok(probs, labels) -> bool:
     # A duplicated index double-counts one bar (reindex
-    # expands its label onto every alias row).
-    return isinstance(probs, pd.DataFrame) \
-        and isinstance(labels, pd.DataFrame) \
-        and all(type(c) is str for c in probs.columns) \
-        and all(type(c) is str for c in labels.columns) \
-        and not probs.columns.duplicated().any() \
-        and not labels.columns.duplicated().any() \
-        and not probs.index.duplicated().any() \
-        and not labels.index.duplicated().any()
+    # expands its label onto every alias row).  Exact frames
+    # only (round9): a subclass whose index/columns flip
+    # between the shape check and the read is a claim.
+    return type(probs) is pd.DataFrame \
+        and type(labels) is pd.DataFrame \
+        and _columns_unique(probs.columns) \
+        and _columns_unique(labels.columns) \
+        and _index_instants_unique(probs.index) \
+        and _index_instants_unique(labels.index)
 
 
 def auc_table(probs: pd.DataFrame, labels: pd.DataFrame,
@@ -60,9 +114,9 @@ def auc_table(probs: pd.DataFrame, labels: pd.DataFrame,
         y = np.where(both_won, np.nan, y)
         # Bool/string detector scores coerced under to_numeric
         # (True->1, "0.9"->0.9): absent, never a fabricated AUC.
-        if not isinstance(det_signed, pd.Series) \
+        if type(det_signed) is not pd.Series \
                 or det_signed.dtype.kind not in "fiu" \
-                or det_signed.index.duplicated().any():
+                or not _index_instants_unique(det_signed.index):
             det_pred = np.full(len(idx), np.nan)
         else:
             det_pred = det_signed.reindex(idx) \

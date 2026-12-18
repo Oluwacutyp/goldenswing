@@ -55,6 +55,90 @@ TRAIN_END = pd.Timestamp("2026-09-21 11:00", tz="UTC")
 A_END = pd.Timestamp("2026-10-20", tz="UTC")
 
 
+def _key_norms(key) -> set:
+    """Every identity a key claims (round9, local copy —
+    _guard.metric_norm is read-only this slice): plain,
+    percent/unicode-escape/base64/hex decoded, rot13 and
+    reversed spellings, each NFKC/casefolded with homoglyph
+    and leet substitutions folded, alphanumerics only.  An
+    encoded/leet sibling ("dXA=", "u%70", "1ive_a110wed",
+    a Cyrillic lookalike) is a second statement of the
+    field it encodes, not decoration beside it."""
+    if type(key) is not str or not key or len(key) > 256:
+        return set()
+    import base64 as _b64
+    import codecs as _codecs
+    import re as _re
+    import unicodedata as _ud
+    from urllib.parse import unquote as _unquote
+    candidates = {key}
+    decoded = key
+    for _ in range(3):
+        nxt = _unquote(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+        candidates.add(decoded)
+    if "\\u" in key or "\\x" in key:
+        try:
+            candidates.add(
+                key.encode("utf-8").decode("unicode_escape"))
+        except (UnicodeDecodeError, ValueError):
+            pass
+    compact = key.strip()
+    if len(compact) >= 4 and _re.fullmatch(
+            r"[A-Za-z0-9+/=_-]+", compact):
+        padded = compact + "=" * (-len(compact) % 4)
+        for decoder in (_b64.b64decode, _b64.urlsafe_b64decode):
+            try:
+                raw = decoder(padded, validate=False)
+                text = raw.decode("utf-8")
+            except Exception:  # noqa: BLE001,S112 — not encoded
+                continue
+            if text.isprintable():
+                candidates.add(text)
+    if len(compact) >= 4 and len(compact) % 2 == 0 \
+            and _re.fullmatch(r"[0-9a-fA-F]+", compact):
+        try:
+            text = bytes.fromhex(compact).decode("utf-8")
+            if text.isprintable():
+                candidates.add(text)
+        except (UnicodeDecodeError, ValueError):
+            pass
+    candidates.add(_codecs.decode(key, "rot_13"))
+    candidates.add(key[::-1])
+    confusable = {
+        "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
+        "х": "x", "у": "y", "к": "k", "м": "m", "н": "h",
+        "т": "t", "в": "b", "α": "a", "ο": "o", "ρ": "p",
+        "ε": "e", "τ": "t", "υ": "u", "χ": "x", "ι": "i",
+        "κ": "k", "ν": "v", "ѕ": "s", "і": "i", "ј": "j",
+        "һ": "h", "ԁ": "d", "ɡ": "g", "ℓ": "l",
+    }
+    leet = {"0": "o", "1": "l", "3": "e", "4": "a", "5": "s",
+            "7": "t", "8": "b", "9": "g", "@": "a", "$": "s",
+            "€": "e", "+": "t", "!": "i", "|": "l"}
+    out = set()
+    for cand in candidates:
+        norm = _ud.normalize("NFKC", cand).casefold()
+        norm = "".join(confusable.get(ch, leet.get(ch, ch))
+                       for ch in norm)
+        norm = "".join(ch for ch in norm if ch.isalnum())
+        if norm:
+            out.add(norm)
+    return out
+
+
+def _respelled_key(key, known) -> bool:
+    """True when ``key`` is not an exact known field but
+    claims a known field's identity under any respelling."""
+    if type(key) is str and key in known:
+        return False
+    known_norms = set()
+    for name in known:
+        known_norms |= _key_norms(name)
+    return bool(_key_norms(key) & known_norms)
+
 def _check_frame(df, name):
     """Corrupt/shuffled/future OHLCV is not a forecast sample:
     sorting hid shuffles, NaN/high<low flowed into features.
@@ -69,6 +153,10 @@ def _check_frame(df, name):
     # is not an MT5 export field.
     _allowed = {"open", "high", "low", "close", "volume",
                 "tick_volume", "real_volume", "spread"}
+    import re as _re_name
+    if type(name) is not str or not _re_name.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name):
+        name = "frame"
     if type(df) is not pd.DataFrame or len(df) == 0 \
             or df.columns.duplicated().any() \
             or any(type(c) is not str or c not in _allowed
@@ -103,7 +191,7 @@ def _check_frame(df, name):
         _vals = df[_extra].astype(float)
         # Negative/infinite spread is fabricated friction;
         # NaN spread stays unknown (refused downstream).
-        if (_vals < 0).any() or _vals.map(
+        if (_vals < 0).any() or (_vals > 1e7).any() or _vals.map(
                 lambda v: v == float("inf")).any():
             raise ValueError(f"{name}: corrupt {_extra}")
     # Foreign-scale / epsilon prices are not gold bars:
@@ -114,6 +202,7 @@ def _check_frame(df, name):
             or (df[["open", "high", "low", "close"]]
                 <= 0).any().any() \
             or (df["volume"] < 0).any() \
+            or (df["volume"] > 1e12).any() \
             or (df["high"] < df["low"]).any() \
             or (df["open"] > df["high"]).any() \
             or (df["open"] < df["low"]).any() \
@@ -136,7 +225,11 @@ def _check_cadence(df, tf, name):
         gaps = np.diff(df.index.asi8) / 60e9
         median = float(np.median(gaps))
         expected = _TF_MINUTES[tf]
-        if not 0.5 * expected <= median <= 1.5 * expected:
+        # Dense-copy dressing (round9): a 31-minute H1 tape
+        # and an alternating tape whose median dresses as
+        # the named TF both grade a different clock.
+        if not 0.9 * expected <= median <= 1.1 * expected \
+                or float(np.mean(gaps < 0.9 * expected)) > 0.02:
             raise ValueError(
                 f"{name}: bar cadence {median:g}min is "
                 f"not {tf}")
@@ -309,13 +402,22 @@ def measure(X, y_up, y_dn, atr_row, spread_row, train_mask,
         label = "measure"
     if type(X) is not pd.DataFrame or len(X.columns) == 0 \
             or X.columns.duplicated().any() \
-            or len({"".join(c for c in col if c.isalnum())
-                    .casefold() for col in X.columns
-                    if type(col) is str}) != len(X.columns) \
             or any(type(c) is not str for c in X.columns) \
             or any(X[c].dtype.kind not in "fiu"
                    for c in X.columns):
         raise ValueError("measure: X is not a clean numeric frame")
+    _col_norms = [_key_norms(c) for c in X.columns]
+    if any(not norms for norms in _col_norms) or any(
+            _col_norms[i] & _col_norms[j]
+            for i in range(len(_col_norms))
+            for j in range(i + 1, len(_col_norms))):
+        raise ValueError("measure: X is not a clean numeric frame")
+    if not isinstance(X.index, pd.DatetimeIndex):
+        # A positional index states no clock (round9): the
+        # gate window graded live on rows that could be
+        # any tape at any time.
+        raise ValueError(  # noqa: TRY004 — guard channel
+            "measure: X index states no clock")
     for mask, name in ((train_mask, "train"), (hold_mask, "hold")):
         arr = np.asarray(mask)
         if arr.dtype.kind != "b" or arr.shape != (len(X),):
@@ -349,7 +451,9 @@ def measure(X, y_up, y_dn, atr_row, spread_row, train_mask,
         # on perfect scores.  Median spacing, so weekend
         # gaps on an honest H1 tape do not trip it.
         gaps = np.diff(X.index.asi8) / 1e9
-        if float(np.median(gaps)) < 1800.0:
+        if float(np.median(gaps)) < 3300.0 \
+                or float(np.median(gaps)) > 4 * 3600.0 \
+                or float(np.mean(gaps < 3300.0)) > 0.02:
             raise ValueError(
                 "measure: X is a dense tape, not H1 bars")
         last = X.index[-1]
@@ -395,9 +499,16 @@ def measure(X, y_up, y_dn, atr_row, spread_row, train_mask,
     if np.isfinite(_yu).any() and bool(
             ((_yu == 1.0) & (_yd == 1.0)).any()):
         raise ValueError("measure: labels claim both outcomes")
-    Xv = X.to_numpy(dtype=float)
-    if np.isinf(Xv).any():
+    Xv = X.to_numpy(dtype=float, copy=True)
+    if np.isinf(Xv).any() or (
+            np.abs(Xv[np.isfinite(Xv)]) > 1e12).any():
         raise ValueError("measure: X carries infinite features")
+    if (np.isfinite(atr_row)
+            & ((atr_row < 1e-4) | (atr_row > 1e6))).any() \
+            or (np.isfinite(spread_row)
+                & ((spread_row < 0)
+                   | (spread_row > 1e6))).any():
+        raise ValueError("measure: atr/spread magnitudes junk")
     if not np.asarray(train_mask).sum() \
             or not np.asarray(hold_mask).sum():
         # Zero-sample side: UNMEASURED verdict, never a crash
@@ -452,7 +563,8 @@ def measure(X, y_up, y_dn, atr_row, spread_row, train_mask,
     yu = y_up.to_numpy(dtype=float)[hold_mask]
     yd = y_dn.to_numpy(dtype=float)[hold_mask]
     # Exact tie states no direction (intel6c).
-    fired = (np.maximum(p_up, p_dn) >= THRESHOLD) & (p_up != p_dn)
+    fired = (np.maximum(p_up, p_dn) >= THRESHOLD) \
+        & (np.abs(p_up - p_dn) > 1e-9)
     direction_up = p_up > p_dn
     hit = np.where(direction_up, yu, yd)
     hit_known = np.isfinite(hit) & np.isin(hit, (0.0, 1.0))
@@ -569,8 +681,7 @@ def _json_safe(obj, _seen=None, _depth=0, _key=None):
     if type(obj) is bool:
         # live_allowed is the only bool claim; a bool under a
         # count key is dressing, not a count (scripts9a).
-        return obj if _key in (None, "live_allowed",
-                               "refused") else None
+        return obj if _key in (None, "live_allowed") else None
     if type(obj) is int or (isinstance(obj, np.integer)
                             and type(obj).__module__ == "numpy"):
         v = int(obj)
@@ -591,7 +702,9 @@ def _json_safe(obj, _seen=None, _depth=0, _key=None):
         if _key in _JSON_RATE_KEYS:
             return v if 0.0 <= v <= 1.0 else None
         if _key in _JSON_COUNT_KEYS:
-            return v if v >= 0 else None
+            # A float count (168.5 rows) was typed, not
+            # counted (round9).
+            return None
         return v
     if type(obj) is dict:
         _seen = set() if _seen is None else _seen
@@ -620,6 +733,11 @@ def _json_safe(obj, _seen=None, _depth=0, _key=None):
         _seen.discard(id(obj))
         return out
     if type(obj) in (list, tuple):
+        # Type-dress (round9): [True] under live_allowed /
+        # ["live"] under status is not the stated scalar.
+        if _key is not None and _key not in (
+                "blockers", "chunks", "variants", "gates"):
+            return None
         _seen = set() if _seen is None else _seen
         if id(obj) in _seen:
             return None
@@ -714,17 +832,43 @@ def _ascii_int(value):
     return int(value)
 
 
+def _parse_args(parser, argv):
+    """(args, exit_code): refusals raise the pinned
+    SystemExit(2) without echoing the offending token
+    (round9 — argparse printed an encoded/secret flag to
+    stderr verbatim)."""
+    if argv is None:
+        return parser.parse_args(None), None
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            return parser.parse_args(list(argv)), None
+    except SystemExit as exc:
+        raise SystemExit(int(exc.code or 0)) from None
+
+
 def main(argv: list[str] | None = None) -> int:
     if _duplicate_flag(argv, ('--out',)):
         print('duplicate flag — refusing', file=sys.stderr)
         return 2
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--out", action=_OnceAction, type=Path, default=None)
-    args = ap.parse_args(argv)
+    args, _code = _parse_args(ap, argv)
+    if args is None:
+        return _code if _code else 2
     if args.out is not None and (
             str(args.out).strip() in ("", "-", ".")
             or "-" in args.out.parts):
         print("--out must not be blank or '-'", file=sys.stderr)
+        return 2
+    if args.out is not None and (
+            args.out.suffix.lower() in (
+                ".py", ".csv", ".jsonl", ".joblib", ".pkl",
+                ".pickle")
+            or ".git" in args.out.parts):
+        print("--out must not overwrite code/evidence",
+              file=sys.stderr)
         return 2
     if _out_overwrites_input(args.out):
         print("--out must not overwrite an input CSV",
@@ -790,11 +934,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         from goldenswing.forecast._guard import atomic_write_text
-        atomic_write_text(
-            args.out,
-            json.dumps(_json_safe(results), indent=2,
-                       allow_nan=False),
-            refuse_parent_symlink=True)
+        try:
+            atomic_write_text(
+                args.out,
+                json.dumps(_json_safe(results), indent=2,
+                           allow_nan=False),
+                refuse_parent_symlink=True)
+        except (OSError, ValueError) as exc:
+            print(f"cannot write report: {exc}",
+                  file=sys.stderr)
+            return 2
         print(f"wrote {args.out}")
     return 0
 

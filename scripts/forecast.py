@@ -68,6 +68,22 @@ def _ascii_int(value):
     return int(value)
 
 
+def _parse_args(parser, argv):
+    """(args, exit_code): refusals raise the pinned
+    SystemExit(2) without echoing the offending token
+    (round9 — argparse printed an encoded/secret flag to
+    stderr verbatim)."""
+    if argv is None:
+        return parser.parse_args(None), None
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            return parser.parse_args(list(argv)), None
+    except SystemExit as exc:
+        raise SystemExit(int(exc.code or 0)) from None
+
+
 def main(argv: list[str] | None = None) -> int:
     if _duplicate_flag(argv, ('--refresh-data', '--out')):
         print('duplicate flag — refusing', file=sys.stderr)
@@ -76,13 +92,25 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--refresh-data", action=_OnceAction, nargs=0, const=True)
     ap.add_argument("--out", action=_OnceAction, type=Path, default=None,
                     help="report path (default: repo FORECAST.md)")
-    args = ap.parse_args(argv)
+    args, _code = _parse_args(ap, argv)
+    if args is None:
+        return _code if _code else 2
     if args.out is not None and (
             str(args.out).strip() in ("", "-", ".")
             or "-" in args.out.parts):
         # Blank minted a file named ' '; '-' is stdout by
         # convention, not a literal report file (scripts8a).
         print("--out must not be blank or '-'", file=sys.stderr)
+        return 2
+    if args.out is not None and (
+            args.out.suffix.lower() in (
+                ".py", ".csv", ".jsonl", ".joblib", ".pkl",
+                ".pickle")
+            or ".git" in args.out.parts):
+        # --out onto code/evidence destroys the thing
+        # being measured (round9).
+        print("--out must not overwrite code/evidence",
+              file=sys.stderr)
         return 2
     out = args.out if args.out is not None else (
         Path(__file__).resolve().parents[1] / "FORECAST.md")
@@ -104,7 +132,12 @@ def main(argv: list[str] | None = None) -> int:
     r = run()
     report = build_report(r)
     from goldenswing.forecast._guard import atomic_write_text
-    atomic_write_text(out, report, refuse_parent_symlink=True)
+    try:
+        atomic_write_text(out, report,
+                          refuse_parent_symlink=True)
+    except (OSError, ValueError) as exc:
+        print(f"cannot write report: {exc}", file=sys.stderr)
+        return 2
     print(report)
     print(f"[written to {out}]")
     return 0

@@ -46,6 +46,10 @@ def _check_frame(df, name):
     # is not an MT5 export field.
     _allowed = {"open", "high", "low", "close", "volume",
                 "tick_volume", "real_volume", "spread"}
+    import re as _re_name
+    if type(name) is not str or not _re_name.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name):
+        name = "frame"
     if type(df) is not pd.DataFrame or len(df) == 0 \
             or df.columns.duplicated().any() \
             or any(type(c) is not str or c not in _allowed
@@ -80,7 +84,7 @@ def _check_frame(df, name):
         _vals = df[_extra].astype(float)
         # Negative/infinite spread is fabricated friction;
         # NaN spread stays unknown (refused downstream).
-        if (_vals < 0).any() or _vals.map(
+        if (_vals < 0).any() or (_vals > 1e7).any() or _vals.map(
                 lambda v: v == float("inf")).any():
             raise ValueError(f"{name}: corrupt {_extra}")
     # Foreign-scale / epsilon prices are not gold bars:
@@ -91,6 +95,7 @@ def _check_frame(df, name):
             or (df[["open", "high", "low", "close"]]
                 <= 0).any().any() \
             or (df["volume"] < 0).any() \
+            or (df["volume"] > 1e12).any() \
             or (df["high"] < df["low"]).any() \
             or (df["open"] > df["high"]).any() \
             or (df["open"] < df["low"]).any() \
@@ -113,7 +118,11 @@ def _check_cadence(df, tf, name):
         gaps = np.diff(df.index.asi8) / 60e9
         median = float(np.median(gaps))
         expected = _TF_MINUTES[tf]
-        if not 0.5 * expected <= median <= 1.5 * expected:
+        # Dense-copy dressing (round9): a 31-minute H1 tape
+        # and an alternating tape whose median dresses as
+        # the named TF both grade a different clock.
+        if not 0.9 * expected <= median <= 1.1 * expected \
+                or float(np.mean(gaps < 0.9 * expected)) > 0.02:
             raise ValueError(
                 f"{name}: bar cadence {median:g}min is "
                 f"not {tf}")
@@ -219,8 +228,7 @@ def _json_safe(obj, _seen=None, _depth=0, _key=None):
     if type(obj) is bool:
         # live_allowed is the only bool claim; a bool under a
         # count key is dressing, not a count (scripts9a).
-        return obj if _key in (None, "live_allowed",
-                               "refused") else None
+        return obj if _key in (None, "live_allowed") else None
     if type(obj) is int or (isinstance(obj, np.integer)
                             and type(obj).__module__ == "numpy"):
         v = int(obj)
@@ -241,7 +249,9 @@ def _json_safe(obj, _seen=None, _depth=0, _key=None):
         if _key in _JSON_RATE_KEYS:
             return v if 0.0 <= v <= 1.0 else None
         if _key in _JSON_COUNT_KEYS:
-            return v if v >= 0 else None
+            # A float count (168.5 rows) was typed, not
+            # counted (round9).
+            return None
         return v
     if type(obj) is dict:
         _seen = set() if _seen is None else _seen
@@ -270,6 +280,11 @@ def _json_safe(obj, _seen=None, _depth=0, _key=None):
         _seen.discard(id(obj))
         return out
     if type(obj) in (list, tuple):
+        # Type-dress (round9): [True] under live_allowed /
+        # ["live"] under status is not the stated scalar.
+        if _key is not None and _key not in (
+                "blockers", "chunks", "variants", "gates"):
+            return None
         _seen = set() if _seen is None else _seen
         if id(obj) in _seen:
             return None
@@ -384,6 +399,22 @@ def _ascii_int(value):
     return int(value)
 
 
+def _parse_args(parser, argv):
+    """(args, exit_code): refusals raise the pinned
+    SystemExit(2) without echoing the offending token
+    (round9 — argparse printed an encoded/secret flag to
+    stderr verbatim)."""
+    if argv is None:
+        return parser.parse_args(None), None
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            return parser.parse_args(list(argv)), None
+    except SystemExit as exc:
+        raise SystemExit(int(exc.code or 0)) from None
+
+
 def main(argv: list[str] | None = None) -> int:
     if _duplicate_flag(argv, ('--export', '--out')):
         print('duplicate flag — refusing', file=sys.stderr)
@@ -391,7 +422,9 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--export", action=_OnceAction, type=Path, default=EXPORT)
     ap.add_argument("--out", action=_OnceAction, type=Path, default=None)
-    args = ap.parse_args(argv)
+    args, _code = _parse_args(ap, argv)
+    if args is None:
+        return _code if _code else 2
     if str(args.export).strip() in ("", "-", ".") \
             or "-" in args.export.parts or (
             args.out is not None and (
@@ -406,6 +439,14 @@ def main(argv: list[str] | None = None) -> int:
             a.is_symlink() for a in args.export.absolute().parents) \
             or not args.export.is_dir():
         print(f"--export {args.export} is not a directory",
+              file=sys.stderr)
+        return 2
+    if args.out is not None and (
+            args.out.suffix.lower() in (
+                ".py", ".csv", ".jsonl", ".joblib", ".pkl",
+                ".pickle")
+            or ".git" in args.out.parts):
+        print("--out must not overwrite code/evidence",
               file=sys.stderr)
         return 2
     if args.out is not None and _out_refused(args.out,
@@ -439,11 +480,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         from goldenswing.forecast._guard import atomic_write_text
-        atomic_write_text(
-            args.out,
-            json.dumps(_json_safe(result), indent=2,
-                       allow_nan=False),
-            refuse_parent_symlink=True)
+        try:
+            atomic_write_text(
+                args.out,
+                json.dumps(_json_safe(result), indent=2,
+                           allow_nan=False),
+                refuse_parent_symlink=True)
+        except (OSError, ValueError) as exc:
+            print(f"cannot write report: {exc}",
+                  file=sys.stderr)
+            return 2
         print(f"wrote {args.out}")
     return 0
 

@@ -104,10 +104,21 @@ def _masked(obj) -> bool:
     return isinstance(obj, np.ma.MaskedArray)
 
 
+_TF_CONFUSABLES = {"Н": "H", "М": "M", "Η": "H", "Μ": "M",
+                   "Ꭰ": "D", "Ð": "D", "Ŵ": "W"}
+_TF_LEET = {"MS": "M5", "HI": "H1", "HL": "H1", "DI": "D1",
+            "DL": "D1", "1H": "H1", "4H": "H4", "2H": "H2",
+            "5M": "M5", "15M": "M15", "30M": "M30", "1D": "D1",
+            "1W": "W1", "3M": "M3", "1M": "M1"}
+
+
 def _respelled_tf(key) -> bool:
     """A key that normalizes to a known timeframe but is not
     spelled exactly ("h4", "H4 ", fullwidth) — present but
-    respelled must refuse, never silently drop the TF."""
+    respelled must refuse, never silently drop the TF.
+    Homoglyph (Cyrillic/Greek), leet ("MS") and reversed
+    ("4H") spellings dropped the TF just as silently while
+    the frame claimed multi-timeframe context (round9)."""
     if type(key) is not str:
         return True
     import unicodedata
@@ -115,7 +126,9 @@ def _respelled_tf(key) -> bool:
     norm = "".join(c for c in norm
                    if not unicodedata.category(c).startswith("C"))
     norm = norm.strip().upper()
-    return norm in TF_MINUTES and key not in TF_MINUTES
+    norm = "".join(_TF_CONFUSABLES.get(c, c) for c in norm)
+    return (norm in TF_MINUTES or norm in _TF_LEET) \
+        and key not in TF_MINUTES
 
 
 def close_stamped_frames(frames: dict, *, stamp: str = "open") -> dict:
@@ -674,7 +687,17 @@ def calibrated_probs(fitted: dict, dname: str, Xrows) -> np.ndarray:
         if not model_ok(m):
             continue
         try:
-            raw_obj = m.predict_proba(Xrows)
+            # Copy per member: a model mutating the shared
+            # rows poisoned later members and the caller's
+            # array itself (round9 TOCTOU).
+            if isinstance(Xrows, pd.DataFrame):
+                rows_copy = Xrows.copy(deep=True)
+            elif isinstance(Xrows, np.ndarray):
+                rows_copy = Xrows.copy()
+            else:
+                import copy as _copy
+                rows_copy = _copy.deepcopy(Xrows)
+            raw_obj = m.predict_proba(rows_copy)
             if _masked(raw_obj):
                 continue  # mask hides the stated probability
             raw = np.asarray(raw_obj)
@@ -706,7 +729,9 @@ def calibrated_probs(fitted: dict, dname: str, Xrows) -> np.ndarray:
 def _models_ok(models) -> bool:
     """A direction's model slot: a non-empty dict of fitted
     models (callable predict_proba), never junk truthiness."""
-    return isinstance(models, dict) and bool(models) and all(
+    # Exact dict only: a lying subclass .values() claimed
+    # models nothing stored (round9).
+    return type(models) is dict and bool(models) and all(
         model_ok(m) for m in models.values())
 
 
@@ -730,12 +755,12 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
     if not _is(bundle.get("feature_set"), FEATURE_SET):
         return False, "bundle is not an MTF feature set"
     models = bundle.get("models")
-    if not isinstance(models, dict) \
+    if type(models) is not dict \
             or not _models_ok(models.get("up")) \
             or not _models_ok(models.get("dn")):
         return False, "bundle lacks up/dn models"
     horizons = bundle.get("horizons")
-    if not isinstance(horizons, dict):
+    if type(horizons) is not dict:
         return False, "bundle lacks horizons"
     def _norm_keys(mapping):
         seen = {}
@@ -754,10 +779,10 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
     _seen_model_ids: set[int] = set()
     for h in HORIZONS:
         entry = horizons.get(h) or horizons.get(str(h))
-        if not isinstance(entry, dict):
+        if type(entry) is not dict:
             return False, f"bundle lacks horizon {h}"
         mh = entry.get("models")
-        if not isinstance(mh, dict) or not _models_ok(mh.get("up")) \
+        if type(mh) is not dict or not _models_ok(mh.get("up")) \
                 or not _models_ok(mh.get("dn")):
             return False, f"bundle horizon {h} lacks up/dn models"
         for _d in ("up", "dn"):
@@ -786,13 +811,13 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
     if stamp_reason:
         return False, f"bundle {stamp_reason}"
     quantiles = bundle.get("ref_quantiles")
-    if not isinstance(quantiles, dict) \
+    if type(quantiles) is not dict \
             or _norm_keys(quantiles) is None or set(
                 _norm_keys(quantiles)) != set(HORIZONS):
         return False, "bundle lacks reference quantiles"
     for h in HORIZONS:
         entry = quantiles.get(h) or quantiles.get(str(h))
-        if not isinstance(entry, dict):
+        if type(entry) is not dict:
             return False, f"bundle lacks reference quantiles for {h}"
         for dname in ("up", "dn"):
             # Bool/str quantiles coerce under dtype=float
@@ -826,7 +851,7 @@ def _reference_quantiles(Xv, horizons: dict) -> dict:
         for dname in ("up", "dn"):
             ps = []
             for m in entry["models"][dname].values():
-                raw_obj = m.predict_proba(Xv)
+                raw_obj = m.predict_proba(Xv.copy())
                 if _masked(raw_obj):
                     continue
                 raw = np.asarray(raw_obj)
@@ -1262,7 +1287,7 @@ def score_last_row(frames: dict, bundle: dict,
                                   "model aliased across directions/horizons")
                 horizon_model_ids.add(id(m))
                 try:
-                    raw_obj = m.predict_proba(Xv)
+                    raw_obj = m.predict_proba(Xv.copy())
                     if _masked(raw_obj):
                         continue  # masked proba states nothing
                     raw = np.asarray(raw_obj)

@@ -75,6 +75,12 @@ def detector_opinions(states: list[MarketState],
         raise ValueError(  # noqa: TRY004 — guard channel
             "detector_opinions: states not a list")
     states = list(states)  # snapshot: flipping list TOCTOU
+    if len({id(s) for s in states if s is not None}) \
+            != sum(1 for s in states if s is not None):
+        # One state aliased as several bars minted independent
+        # detector opinions (round9; build_feature_frame rule).
+        raise ValueError(
+            "detector_opinions: states carry a corrupt entry")
     det = detector or GoldenSwingDetector(combo_a_config())
     n = len(states)
     score = np.zeros(n)
@@ -93,7 +99,9 @@ def detector_opinions(states: list[MarketState],
             # sweep flag; an unbounded score passed through.
             # Corrupt opinion = no opinion.
             d = _dir(getattr(sig, "direction", None))
-            sc = _clip_fin(getattr(sig, "score", None), 0.0, 100.0)
+            _sc = _fin(getattr(sig, "score", None))
+            sc = _sc if _sc is not None \
+                and 0.0 <= _sc <= 100.0 else np.nan
             if d != 0.0 and np.isfinite(sc):
                 score[t] = sc
                 direction[t] = int(d)
@@ -322,6 +330,13 @@ def build_feature_frame(states: list[MarketState],
         atr_raw = s.atr
         atr_v = _fin(atr_raw)
         atr = atr_v if atr_v is not None and atr_v > 0 else np.nan
+        _close_tmp = _fin(close_raw)
+        if np.isfinite(atr) and _close_tmp is not None \
+                and _close_tmp > 0 and not (
+                    1e-5 <= atr / _close_tmp <= 0.25):
+            # Epsilon/huge ATR saturated every ATR-ratio
+            # feature at its cap (round9): absent, not extreme.
+            atr = np.nan
         r: dict[str, float] = {}
 
         # ---- reader: structure / trend
@@ -367,10 +382,10 @@ def build_feature_frame(states: list[MarketState],
 
         # ---- reader: ICT level proximity
         fvgs_raw, obs_raw = s.active_fvgs, s.active_obs
-        r["fvg_up_dist"] = _nearest_dist_atr(s, 1, "fvg", close_raw=close_raw, atr_raw=atr_raw, items=fvgs_raw, state_idx_raw=s_idx)
-        r["fvg_dn_dist"] = _nearest_dist_atr(s, -1, "fvg", close_raw=close_raw, atr_raw=atr_raw, items=fvgs_raw, state_idx_raw=s_idx)
-        r["ob_up_dist"] = _nearest_dist_atr(s, 1, "ob", close_raw=close_raw, atr_raw=atr_raw, items=obs_raw, state_idx_raw=s_idx)
-        r["ob_dn_dist"] = _nearest_dist_atr(s, -1, "ob", close_raw=close_raw, atr_raw=atr_raw, items=obs_raw, state_idx_raw=s_idx)
+        r["fvg_up_dist"] = _nearest_dist_atr(s, 1, "fvg", close_raw=close_raw, atr_raw=atr, items=fvgs_raw, state_idx_raw=s_idx)
+        r["fvg_dn_dist"] = _nearest_dist_atr(s, -1, "fvg", close_raw=close_raw, atr_raw=atr, items=fvgs_raw, state_idx_raw=s_idx)
+        r["ob_up_dist"] = _nearest_dist_atr(s, 1, "ob", close_raw=close_raw, atr_raw=atr, items=obs_raw, state_idx_raw=s_idx)
+        r["ob_dn_dist"] = _nearest_dist_atr(s, -1, "ob", close_raw=close_raw, atr_raw=atr, items=obs_raw, state_idx_raw=s_idx)
 
         # ---- reader: premium/discount + regime
         r["eq_position"] = _clip_fin(s.eq_position, -1.0, 2.0)
@@ -414,7 +429,9 @@ def build_feature_frame(states: list[MarketState],
             r["session_pos"] = 0.5
 
         # ---- detector opinion (Combo A)
-        r["det_score"] = _clip_fin(opinions["det_score"].iloc[t], 0.0, 100.0)
+        _ds = _fin(opinions["det_score"].iloc[t])
+        r["det_score"] = _ds if _ds is not None \
+            and 0.0 <= _ds <= 100.0 else np.nan
         r["det_dir"] = _dir(opinions["det_dir"].iloc[t])
         r["det_signed"] = r["det_score"] * r["det_dir"]
         sweep_v = opinions["det_sweep"].iloc[t]

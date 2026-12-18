@@ -192,7 +192,27 @@ def _clean_text(value, limit=80) -> str:
     else:
         return ""
     first = text.splitlines()[0] if text else ""
-    return "".join(c for c in first if c.isprintable())[:limit]
+    first = "".join(c for c in first if c.isprintable())
+    # Secret-shaped text and order dressing never render
+    # (round9): a forged scenario/tag/version carried
+    # "TAKE LONG NOW api_key=..." onto the forecast card,
+    # which is explicitly not a trade signal.
+    import re as _re
+    dress = _re.search(
+        r"(?i)\b(take|buy|sell)\s+(long|short|now)\b"
+        r"|\bguaranteed\s+(profit|win)\b", first)
+    if dress:
+        first = first[:dress.start()].rstrip(" ·-")
+    first = _re.sub(
+        r"(?i)\b(api[_-]?key|secret|token|password|passwd"
+        r"|authorization|bearer)\b\s*[:=]?\s*\S+",
+        "[redacted]", first)
+    first = _re.sub(
+        r"\b(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}"
+        r"|github_pat_\S+|AKIA[0-9A-Z]{12,}|xox[baprs]-\S+"
+        r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\S*"
+        r"|[0-9a-fA-F]{32,})\b", "[redacted]", first)
+    return first[:limit]
 
 
 def tag_for(horizon: int) -> str:
@@ -219,12 +239,18 @@ def forward_outcomes(h1: pd.DataFrame, horizon: int) -> dict:
     if h1 is None or h is None or not hasattr(h1, "index") \
             or len(h1) <= h:
         return empty
-    if isinstance(h1.index, pd.DatetimeIndex) and (
+    if not isinstance(h1.index, pd.DatetimeIndex) or (
             h1.index.hasnans or h1.index.duplicated().any()
             or not h1.index.is_monotonic_increasing):
         # Positional windows over shuffled/duplicate stamps read
-        # the past as the future.
+        # the past as the future; a RangeIndex is not a clock.
         return empty
+    if len(h1) >= 10:
+        gaps = np.diff(h1.index.asi8) / 60e9
+        if not 54.0 <= float(np.median(gaps)) <= 90.0:
+            # A daily/minute tape labelled H1 makes the
+            # horizon window days/minutes, not hours (round9).
+            return empty
     horizon = h
     arrays, sound = frame_arrays(h1)
     if arrays is None:
@@ -665,6 +691,13 @@ def _horizon_outlook_f1(*, horizon: int, up_rank: float | None,
     if close is None or close <= 0:
         out["unavailable_reason"] = "no scored close"
         return out
+    if close < 100.0:
+        # Foreign-scale close (EURUSD ~1.08) with scaled
+        # samples minted a gold outlook (round9; mtf's rule).
+        out["unavailable_reason"] = "close is not gold scale"
+        return out
+    if atr is not None and atr > 0.25 * close:
+        atr = None  # ATR wider than a quarter of price: no race
     dom_dir, dom_rank = _dominant(up_rank, dn_rank)
     if dom_dir is None:
         # Unscored stays unscored (the E2 rule): never dressed as
@@ -855,6 +888,10 @@ def _probabilities(cond_pool: list[dict],
         return {"state": "uncalibrated",
                 "reason": "band sample returns overflow"}
     db = db_v if db_v is not None else DEADBAND_SIGMA * sd
+    # Same floor as estimation (round9): identical 0.01%
+    # returns with sd=0 read as 90% calibrated up when the
+    # estimation deadband was absent (thin band path).
+    db = max(db, 0.02)
     n = int(len(ret))
     up_c = int(np.sum(ret > db))
     dn_c = int(np.sum(ret < -db))
@@ -1057,6 +1094,19 @@ def build_outlook(*, ranks: dict, close: float | None,
     trained_horizons = (trained or {}).get("horizons") \
         if type(trained) is dict else {}
     trained_horizons = _canonical_map(trained_horizons)
+    # One trained entry/fields object aliased across horizons
+    # graduated every clock from a single estimate (round9):
+    # first horizon keeps it, the rest state nothing trained.
+    _seen_trained: set[int] = set()
+    for _h in sorted(trained_horizons):
+        _entry = trained_horizons[_h]
+        _ids = {id(_entry)}
+        if type(_entry) is dict:
+            _ids.add(id(_entry.get("fields")))
+        if _ids & _seen_trained:
+            trained_horizons[_h] = None
+        else:
+            _seen_trained |= _ids
     if cutoff is not None and isinstance(trained, dict):
         try:
             through = pd.Timestamp(trained.get("trained_through")) \
@@ -1187,8 +1237,12 @@ def horizon_line(tag: str, ho: dict,
             or _coherent_direction(ho) is None \
             or (_nums[2] > 0.01 and _nums[1] < 0) \
             or (_nums[2] < -0.01 and _nums[1] > 0) \
-            or not 0.0 < _iv[2] <= 1.0 \
+            or abs(_iv[2] - INTERVAL_COVERAGE) > 1e-9 \
             or _nums[3] < 0 or _nums[4] < 0 \
+            or _nums[3] > _nums[0] - _nums[1] \
+            or _nums[4] > _nums[0] - _nums[1] \
+            or _iv[0] < 0.5 * (_nums[0] - _nums[1]) \
+            or _iv[1] > 2.0 * (_nums[0] - _nums[1]) \
             or _nums[0] - _nums[1] <= 0 \
             or abs(_nums[1] / (_nums[0] - _nums[1]) * 100.0
                    - _nums[2]) > 0.05 \
@@ -1576,19 +1630,25 @@ def render_card(*, close: float | None, bar_time: Any,
         lines.append(
             "probabilities uncalibrated where no P line shows — "
             "the resolved history in that rank band is still thin")
-    method = _clean_text((outlook or {}).get("method")
-                         or OUTLOOK_METHOD) \
-        if type(outlook) is dict else OUTLOOK_METHOD
-    if method == OUTLOOK_METHOD:
+    method = (outlook or {}).get("method") \
+        if type(outlook) is dict else None
+    if _is(method, TRAINED_METHOD):
+        lines.append(
+            f"outlook: {TRAINED_METHOD} — trained estimators on "
+            f"graduated horizons (each horizon names its method), "
+            f"empirical elsewhere, intervals at "
+            f"{INTERVAL_COVERAGE:.0%} nominal coverage")
+    elif method is None or _is(method, OUTLOOK_METHOD):
         lines.append(
             f"outlook: {OUTLOOK_METHOD} — empirical distributions, "
             f"intervals at {INTERVAL_COVERAGE:.0%} nominal coverage")
     else:
+        # A forged method stamp ("banana") claimed trained
+        # estimators on the card (round9); name nothing.
         lines.append(
-            f"outlook: {method} — trained estimators on graduated "
-            f"horizons (each horizon names its method), empirical "
-            f"elsewhere, intervals at {INTERVAL_COVERAGE:.0%} "
-            f"nominal coverage")
+            "outlook: method unrecognized — empirical "
+            f"distributions only, intervals at "
+            f"{INTERVAL_COVERAGE:.0%} nominal coverage")
     record_line = _record_line(outlook)
     if record_line:
         lines.append(record_line)

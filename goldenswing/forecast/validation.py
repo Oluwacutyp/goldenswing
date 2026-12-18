@@ -108,13 +108,97 @@ from typing import Any
 
 from ._guard import count as _count
 from ._guard import fin as _fin2
-from ._guard import label01, metric_norm, pos_int, stored_dict, stored_list, stored_str
+from ._guard import label01, pos_int, stored_dict, stored_list, stored_str
 from ._guard import rank100 as _rank100
 from ._guard import unit as _unit
 from .labels import HORIZONS
 from .outlook import INTERVAL_COVERAGE, TRAINED_METHOD, tag_for
 from .trained import direction_class
 
+
+def _key_norms(key) -> set:
+    """Every identity a key claims (round9, local copy —
+    _guard.metric_norm is read-only this slice): plain,
+    percent/unicode-escape/base64/hex decoded, rot13 and
+    reversed spellings, each NFKC/casefolded with homoglyph
+    and leet substitutions folded, alphanumerics only.  An
+    encoded/leet sibling ("dXA=", "u%70", "1ive_a110wed",
+    a Cyrillic lookalike) is a second statement of the
+    field it encodes, not decoration beside it."""
+    if type(key) is not str or not key or len(key) > 256:
+        return set()
+    import base64 as _b64
+    import codecs as _codecs
+    import re as _re
+    import unicodedata as _ud
+    from urllib.parse import unquote as _unquote
+    candidates = {key}
+    decoded = key
+    for _ in range(3):
+        nxt = _unquote(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+        candidates.add(decoded)
+    if "\\u" in key or "\\x" in key:
+        try:
+            candidates.add(
+                key.encode("utf-8").decode("unicode_escape"))
+        except (UnicodeDecodeError, ValueError):
+            pass
+    compact = key.strip()
+    if len(compact) >= 4 and _re.fullmatch(
+            r"[A-Za-z0-9+/=_-]+", compact):
+        padded = compact + "=" * (-len(compact) % 4)
+        for decoder in (_b64.b64decode, _b64.urlsafe_b64decode):
+            try:
+                raw = decoder(padded, validate=False)
+                text = raw.decode("utf-8")
+            except Exception:  # noqa: BLE001,S112 — not encoded
+                continue
+            if text.isprintable():
+                candidates.add(text)
+    if len(compact) >= 4 and len(compact) % 2 == 0 \
+            and _re.fullmatch(r"[0-9a-fA-F]+", compact):
+        try:
+            text = bytes.fromhex(compact).decode("utf-8")
+            if text.isprintable():
+                candidates.add(text)
+        except (UnicodeDecodeError, ValueError):
+            pass
+    candidates.add(_codecs.decode(key, "rot_13"))
+    candidates.add(key[::-1])
+    confusable = {
+        "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
+        "х": "x", "у": "y", "к": "k", "м": "m", "н": "h",
+        "т": "t", "в": "b", "α": "a", "ο": "o", "ρ": "p",
+        "ε": "e", "τ": "t", "υ": "u", "χ": "x", "ι": "i",
+        "κ": "k", "ν": "v", "ѕ": "s", "і": "i", "ј": "j",
+        "һ": "h", "ԁ": "d", "ɡ": "g", "ℓ": "l",
+    }
+    leet = {"0": "o", "1": "l", "3": "e", "4": "a", "5": "s",
+            "7": "t", "8": "b", "9": "g", "@": "a", "$": "s",
+            "€": "e", "+": "t", "!": "i", "|": "l"}
+    out = set()
+    for cand in candidates:
+        norm = _ud.normalize("NFKC", cand).casefold()
+        norm = "".join(confusable.get(ch, leet.get(ch, ch))
+                       for ch in norm)
+        norm = "".join(ch for ch in norm if ch.isalnum())
+        if norm:
+            out.add(norm)
+    return out
+
+
+def _respelled_key(key, known) -> bool:
+    """True when ``key`` is not an exact known field but
+    claims a known field's identity under any respelling."""
+    if type(key) is str and key in known:
+        return False
+    known_norms = set()
+    for name in known:
+        known_norms |= _key_norms(name)
+    return bool(_key_norms(key) & known_norms)
 
 def pd_isna(value) -> bool:
     import pandas as _pd
@@ -250,8 +334,8 @@ def read_journal(path: str | Path) -> tuple[list[dict], int]:
         for key, value in pairs:
             if key in out:
                 raise ValueError(f"duplicate key {key!r}")
-            norm = metric_norm(key)
-            if norm in _critical:
+            norms = _key_norms(key) & _critical
+            for norm in norms:
                 if norm in seen_norm \
                         and seen_norm[norm] != key:
                     # A respelled duplicate ("type" beside
@@ -374,11 +458,7 @@ def _respelled_in(block: dict, known: set) -> bool:
     block (round7): "DIRECTION" beside direction, "STATE"
     beside state — a second statement the scorer never
     read.  The block is ambiguous evidence."""
-    known_norm = {metric_norm(k) for k in known}
-    return any(
-        not (type(k) is str and k in known)
-        and metric_norm(k) in known_norm
-        for k in block)
+    return any(_respelled_key(k, known) for k in block)
 
 
 def _triple_ok(block: dict) -> bool:
@@ -579,6 +659,25 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
                 if late:
                     n_unresolved += 1
                     continue
+            # Future-window outcome (round9): a reconciliation
+            # for a horizon whose window has not elapsed is
+            # an outcome from the future, however complete
+            # the journal dressing.
+            try:
+                import datetime as _dt2  # noqa: I001
+                import pandas as _pd2
+                _bar_ts = _pd2.Timestamp(bar)
+                _bar_aware = _bar_ts if _bar_ts.tzinfo is not None \
+                    else _bar_ts.tz_localize("UTC")
+                _now = _pd2.Timestamp(
+                    _dt2.datetime.now(_dt2.timezone.utc))
+                if _bar_aware + _pd2.Timedelta(hours=horizon) \
+                        > _now + _pd2.Timedelta(days=1):
+                    n_unresolved += 1
+                    continue
+            except Exception:  # noqa: BLE001
+                n_unresolved += 1
+                continue
             pair = stored_dict(ranks.get(str(horizon))) \
                 or stored_dict(ranks.get(horizon)) or {}
             if _respelled_in(pair, {"up", "dn"}):
@@ -607,6 +706,19 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
             if run_up is not None and run_dn is not None and (
                     run_up < 0 or run_dn < 0):
                 run_up = run_dn = None
+            # Endpoint geometry (round9): the realized move
+            # cannot exceed every excursion it produced —
+            # ret +1% with runs 0/10 never happened.  (The
+            # per-side bound is not enforced: pinned journal
+            # shapes state asymmetric runs against a full
+            # endpoint move, and those rows are scored.)
+            if run_up is not None and run_dn is not None:
+                _move = close * ret / 100.0
+                _tol = max(1e-6, abs(close) * 1e-9)
+                if abs(_move) > max(run_up, run_dn) + _tol \
+                        or run_up > close * 10 \
+                        or run_dn > close * 10:
+                    run_up = run_dn = None
             fav = adv = None
             if run_up is not None and run_dn is not None \
                     and eff is not None:
@@ -623,8 +735,19 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
             # such an interval is unmeasured, never graded
             # against its own forged target.
             cov = _unit(interval.get("coverage"))
+            _ilo = _f(interval.get("low"))
+            _ihi = _f(interval.get("high"))
+            # Interval geometry (round9): wider than an
+            # epsilon, and not an absurd span dressing
+            # coverage as a measurement.  (Point outside the
+            # interval is a scored miss shape, not forgery —
+            # the battery's own happy path states it.)
             interval_ok = cov is not None and abs(
-                cov - INTERVAL_COVERAGE) <= 1e-9
+                cov - INTERVAL_COVERAGE) <= 1e-9 \
+                and _ilo is not None and _ihi is not None \
+                and 0 < _ilo <= _ihi <= 1e7 \
+                and _ihi - _ilo > 0.1 \
+                and _ihi - _ilo <= close
             deadband = _f(ho.get("deadband_pct"))
             if deadband is not None and not 0.0 <= deadband <= 10.0:
                 # Corrupt deadband: negative is abs()-repaired
@@ -651,7 +774,18 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
             shadow_ok = shadow is not None \
                 and stored_str(shadow.get("state")) == "shadow" \
                 and shadow.get("up") is not None \
-                and _triple_ok(shadow)
+                and _triple_ok(shadow) \
+                and not _respelled_in(shadow, {
+                    "state", "n", "up", "dn", "neutral",
+                    "large_up", "large_dn", "deadband_pct",
+                    "basis", "reason", "oof_n", "trained_at",
+                    "train_window"})
+            _fav_est = _f(ho.get("fav_excursion_usd"))
+            _adv_est = _f(ho.get("adv_excursion_usd"))
+            if _fav_est is not None and not 0 <= _fav_est <= close * 10:
+                _fav_est = None
+            if _adv_est is not None and not 0 <= _adv_est <= close * 10:
+                _adv_est = None
             y_up, y_dn = outcome.get("y_up"), outcome.get("y_dn")
             if label01(y_up) == 1 and label01(y_dn) == 1:
                 # The barrier race is mutually exclusive: both
@@ -671,8 +805,8 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
                 "interval_high": (_f(interval.get("high"))
                                   if interval_ok else None),
                 "interval_coverage": INTERVAL_COVERAGE,
-                "fav_est": _f(ho.get("fav_excursion_usd")),
-                "adv_est": _f(ho.get("adv_excursion_usd")),
+                "fav_est": _fav_est,
+                "adv_est": _adv_est,
                 "disagreement": _f(ho.get("disagreement")),
                 "deadband_pct": deadband,
                 "probs": probs if probs_ok else None,
@@ -1401,7 +1535,8 @@ def battery_summary(result: dict[str, Any], *,
         for method, label in ((METHOD_F1, "f1"), (METHOD_F2, "f2")):
             cell = stored_dict(cells.get(f"{horizon}|{method}"))
             if cell is None \
-                    or pos_int(cell.get("horizon")) != horizon:
+                    or pos_int(cell.get("horizon")) != horizon \
+                    or stored_str(cell.get("method")) != method:
                 entry[label] = None
                 continue
             verdict = _verdict_slice(cell.get("verdict"))
@@ -1471,16 +1606,40 @@ def battery_summary(result: dict[str, Any], *,
                 boundary = None
         except Exception:  # noqa: BLE001 — absent stamp
             boundary = None
+    # Count/overall consistency (round9): scored rows
+    # cannot exceed the journal that stated them, torn
+    # lines cannot exceed records, and report_ready with
+    # no within/outside verdict is a dressed claim.
+    _journal_n = _count(result.get("journal_records"))
+    _malformed_n = _count(result.get("malformed_lines"))
+    _scored_n = _count(coverage.get("scored_rows"))
+    _bars_n = _count(coverage.get("forecast_bars"))
+    if _scored_n is not None and _journal_n is not None \
+            and _scored_n > _journal_n:
+        _scored_n = None
+    if _malformed_n is not None and _journal_n is not None \
+            and _malformed_n > _journal_n:
+        _malformed_n = None
+    if _bars_n is not None and _journal_n is not None \
+            and _bars_n > _journal_n:
+        _bars_n = None
+    _any_verdict = any(
+        (entry.get(label) or {}).get("state") in (
+            "within_band", "outside_band")
+        for entry in horizons.values()
+        for label in ("f1", "f2"))
+    if overall == "report_ready" and not _any_verdict:
+        overall = None
     return {
         "generated_at": gen,
         "trigger": trig if trig in (
             "f2_retrain", "ensemble_retrain") else None,
         "overall": (overall if overall in (
             "report_ready", "insufficient_data") else None),
-        "journal_records": _count(result.get("journal_records")),
-        "malformed_lines": _count(result.get("malformed_lines")),
-        "scored_rows": _count(coverage.get("scored_rows")),
-        "forecast_bars": _count(coverage.get("forecast_bars")),
+        "journal_records": _journal_n,
+        "malformed_lines": _malformed_n,
+        "scored_rows": _scored_n,
+        "forecast_bars": _bars_n,
         "holdout_boundary": boundary,
         "horizons": horizons,
     }
@@ -1507,23 +1666,57 @@ def battery_block_for(summary: dict | None,
     f2 = _verdict_slice(entry.get("f2"))
     if f2 is not None and f2["state"] == "outside_band" \
             and f2["firm"] is True:
-        return {**f2, "generated_at": summary.get("generated_at")}
+        # The stamp is cleaned like battery_summary's own
+        # (round9): a secret in that slot journaled verbatim
+        # through the block.
+        gen = stored_str(summary.get("generated_at"))
+        if gen is not None:
+            try:
+                import datetime as _dt
+
+                import pandas as _pd
+                stamp = _pd.Timestamp(gen)
+                aware = stamp if stamp.tzinfo is not None \
+                    else stamp.tz_localize("UTC")
+                now = _pd.Timestamp(
+                    _dt.datetime.now(_dt.timezone.utc))
+                if pd_isna(stamp) or aware < _pd.Timestamp(
+                        "2000-01-01", tz="UTC") \
+                        or aware > now + _pd.Timedelta(days=1):
+                    gen = None
+            except Exception:  # noqa: BLE001
+                gen = None
+        return {**f2, "generated_at": gen}
     return None
 
 
 # ── rendering (plain language first, S4 style) ──────────────────
 
 
+def _safe_num(value: Any, lo: float, hi: float):
+    if type(value) not in (int, float):
+        return None
+    v = float(value)
+    return v if math.isfinite(v) and lo <= v <= hi else None
+
+
 def _usd(value: Any) -> str:
-    return "—" if value is None else f"${float(value):,.2f}"
+    v = _safe_num(value, 0.0, 1e12)
+    return "—" if v is None else f"${v:,.2f}"
 
 
 def _pct(value: Any) -> str:
-    return "—" if value is None else f"{float(value) * 100:.0f}%"
+    # One decimal (round9): 50.5% dressed as 51% crossed
+    # the chance line in print while failing it in fact.
+    v = _safe_num(value, 0.0, 1.0)
+    return "—" if v is None else f"{v * 100:.1f}%"
 
 
-def _num(value: Any, nd: int = 2) -> str:
-    return "—" if value is None else f"{float(value):.{nd}f}"
+def _num(value: Any, nd: int = 3) -> str:
+    # Three decimals (round9): coverage 0.795 / ECE 0.1049
+    # dressed as 0.80 / 0.10 at two decimals.
+    v = _safe_num(value, -1e12, 1e12)
+    return "—" if v is None else f"{v:.{nd}f}"
 
 
 def _verdict_line(cell: dict) -> str:
@@ -1623,8 +1816,100 @@ def _split_lines(cell: dict) -> list[str]:
     return lines
 
 
+def _render_shape_ok(result) -> bool:
+    """A forged result dict is not a report (round9): every
+    string the renderer would print must be producer
+    vocabulary, every number finite and bounded, every key
+    a known report key.  Anything else renders the honest
+    insufficient-data report, never the forged values."""
+    import re as _re
+    if type(result) is not dict:
+        return False
+    vocab = {
+        "f1-empirical", "f2-trained", "within_band",
+        "outside_band", "insufficient_data", "holdout",
+        "pooled", "eval", "report_ready", "asia", "london",
+        "new_york", "off_hours", "calm", "mid", "storm",
+        "up-dominant", "dn-dominant", "up", "dn", "neutral",
+        "earns_its_place", "inverted", "no_measured_value",
+        "coverage", "ece", "direction", "point_skill",
+        "session", "volatility", "dominant_side",
+        "only method with evidence",
+        "no method has verdict-grade evidence",
+        "by point skill, then coverage distance, then ECE, over all scored rows"}
+    keys = {
+        "journal_records", "malformed_lines", "coverage",
+        "holdout_boundary", "vol_edges_pct", "cells",
+        "head_to_head", "overall", "bands", "note",
+        "forecast_records", "forecast_bars",
+        "bars_with_outlook", "bars_reconciled",
+        "scored_rows", "horizons_unresolved", "horizon",
+        "method", "segments", "wf_windows", "splits",
+        "verdict", "eval", "holdout", "pooled", "n",
+        "point", "interval", "direction", "probabilities",
+        "shadow_probabilities", "large_move", "excursions",
+        "disagreement", "mae_usd", "medae_usd", "mae_pct",
+        "medae_pct", "naive_mae_pct", "skill", "target",
+        "mean_width_pct", "calls", "hits", "hit_rate",
+        "neutral_n", "neutral_right", "neutral_rate",
+        "brier", "bins", "class", "bin", "stated",
+        "realized", "mean_stated", "realized_rate",
+        "precision", "recall", "fav_mae_usd", "adv_mae_usd",
+        "median", "high", "low", "mae_ratio", "reading",
+        "dir_calls", "dir_hit_rate", "interval_n",
+        "window", "state", "segment", "firm", "checks",
+        "fails", "unmeasured", "ok", "value", "leader",
+        "contested", "runner_up", "holdout_frac",
+        "report_min_n", "verdict_min_n", "coverage_tol",
+        "ece_max", "direction_min_hit", "point_skill_max",
+        "large_call_p", "session", "volatility",
+        "dominant_side", "asia", "london", "new_york",
+        "off_hours", "calm", "mid", "storm", "up-dominant",
+        "dn-dominant", "up", "dn", "neutral", "ece",
+        "point_skill"}
+
+    def walk(value, depth):
+        if depth > 12:
+            return False
+        if type(value) is dict:
+            for k, v in value.items():
+                if type(k) is not str or not (
+                        k in keys
+                        or _re.fullmatch(
+                            r"(12|24|72|168|360)"
+                            r"(\|(f1-empirical|f2-trained))?", k)):
+                    return False
+                if not walk(v, depth + 1):
+                    return False
+            return True
+        if type(value) in (list, tuple):
+            return all(walk(v, depth + 1) for v in value)
+        if type(value) is str:
+            return value in vocab or bool(_re.fullmatch(
+                r"\d\.\d-\d\.\d", value)) or bool(
+                _re.fullmatch(
+                    r"\d{4}-\d{2}-\d{2}.*", value)
+                and len(value) <= 64) or value.startswith(
+                "Measurement only")
+        if type(value) is bool or value is None:
+            return True
+        if type(value) in (int, float):
+            return math.isfinite(float(value)) \
+                and abs(float(value)) <= 1e12
+        return False
+
+    return walk(result, 0)
+
+
 def render_markdown(result: dict[str, Any]) -> str:
     """Plain language first (the owner's rule), tables after."""
+    if not _render_shape_ok(result):
+        return ("# Forecast — F3 acceptance battery\n\n"
+                "There is not enough resolved forecast "
+                "history yet for any horizon × method cell "
+                "to carry a verdict — the journal needs more "
+                "reconciled forecasts before any number here "
+                "would be honest.\n")
     cov = result["coverage"]
     cells = result["cells"]
     lines = ["# Forecast — F3 acceptance battery", ""]

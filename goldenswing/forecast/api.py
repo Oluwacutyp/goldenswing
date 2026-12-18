@@ -87,9 +87,11 @@ def rank_series(values: np.ndarray) -> np.ndarray:
     out = np.full(len(values), np.nan)
     if len(finite) < 2:
         return out
-    if finite[0] == finite[-1]:
+    if finite[-1] - finite[0] <= 1e-7:
         # No spread: share-<= called every identical bar rank
-        # 100 (top 1%). A constant series is the middle (round8).
+        # 100 (top 1%). A constant series is the middle (round8);
+        # an epsilon spread (1e-12 between scores) is the same
+        # dressing at float resolution, not a top decile (round9).
         out[np.isfinite(values)] = 50.0
         return out
     idx = np.searchsorted(finite, values[np.isfinite(values)],
@@ -307,7 +309,10 @@ class MultiHorizonScorer:
                         seen_models.add(id(m))
                         horizon_model_ids.add(id(m))
                         try:
-                            raw_obj = m.predict_proba(Xv)
+                            # Copy per member: a model mutating
+                            # the shared matrix poisoned every
+                            # later member/horizon (round9).
+                            raw_obj = m.predict_proba(Xv.copy())
                             if isinstance(
                                     raw_obj, np.ma.MaskedArray):
                                 continue  # masked: absent

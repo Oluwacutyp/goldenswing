@@ -68,6 +68,90 @@ VARIANTS = (
 )
 
 
+def _key_norms(key) -> set:
+    """Every identity a key claims (round9, local copy —
+    _guard.metric_norm is read-only this slice): plain,
+    percent/unicode-escape/base64/hex decoded, rot13 and
+    reversed spellings, each NFKC/casefolded with homoglyph
+    and leet substitutions folded, alphanumerics only.  An
+    encoded/leet sibling ("dXA=", "u%70", "1ive_a110wed",
+    a Cyrillic lookalike) is a second statement of the
+    field it encodes, not decoration beside it."""
+    if type(key) is not str or not key or len(key) > 256:
+        return set()
+    import base64 as _b64
+    import codecs as _codecs
+    import re as _re
+    import unicodedata as _ud
+    from urllib.parse import unquote as _unquote
+    candidates = {key}
+    decoded = key
+    for _ in range(3):
+        nxt = _unquote(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+        candidates.add(decoded)
+    if "\\u" in key or "\\x" in key:
+        try:
+            candidates.add(
+                key.encode("utf-8").decode("unicode_escape"))
+        except (UnicodeDecodeError, ValueError):
+            pass
+    compact = key.strip()
+    if len(compact) >= 4 and _re.fullmatch(
+            r"[A-Za-z0-9+/=_-]+", compact):
+        padded = compact + "=" * (-len(compact) % 4)
+        for decoder in (_b64.b64decode, _b64.urlsafe_b64decode):
+            try:
+                raw = decoder(padded, validate=False)
+                text = raw.decode("utf-8")
+            except Exception:  # noqa: BLE001,S112 — not encoded
+                continue
+            if text.isprintable():
+                candidates.add(text)
+    if len(compact) >= 4 and len(compact) % 2 == 0 \
+            and _re.fullmatch(r"[0-9a-fA-F]+", compact):
+        try:
+            text = bytes.fromhex(compact).decode("utf-8")
+            if text.isprintable():
+                candidates.add(text)
+        except (UnicodeDecodeError, ValueError):
+            pass
+    candidates.add(_codecs.decode(key, "rot_13"))
+    candidates.add(key[::-1])
+    confusable = {
+        "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
+        "х": "x", "у": "y", "к": "k", "м": "m", "н": "h",
+        "т": "t", "в": "b", "α": "a", "ο": "o", "ρ": "p",
+        "ε": "e", "τ": "t", "υ": "u", "χ": "x", "ι": "i",
+        "κ": "k", "ν": "v", "ѕ": "s", "і": "i", "ј": "j",
+        "һ": "h", "ԁ": "d", "ɡ": "g", "ℓ": "l",
+    }
+    leet = {"0": "o", "1": "l", "3": "e", "4": "a", "5": "s",
+            "7": "t", "8": "b", "9": "g", "@": "a", "$": "s",
+            "€": "e", "+": "t", "!": "i", "|": "l"}
+    out = set()
+    for cand in candidates:
+        norm = _ud.normalize("NFKC", cand).casefold()
+        norm = "".join(confusable.get(ch, leet.get(ch, ch))
+                       for ch in norm)
+        norm = "".join(ch for ch in norm if ch.isalnum())
+        if norm:
+            out.add(norm)
+    return out
+
+
+def _respelled_key(key, known) -> bool:
+    """True when ``key`` is not an exact known field but
+    claims a known field's identity under any respelling."""
+    if type(key) is str and key in known:
+        return False
+    known_norms = set()
+    for name in known:
+        known_norms |= _key_norms(name)
+    return bool(_key_norms(key) & known_norms)
+
 # ------------------------------------------------------------ regimes
 
 def regime_labels(close: pd.Series, atr: pd.Series) -> pd.DataFrame:
@@ -185,20 +269,27 @@ def _block_coverage_ok(times, blk) -> bool:
         return False
     stamps = times[blk]
     span = stamps[-1] - stamps[0]
+    # H1 spacing, not half-hour dressing (round9): a
+    # 31-minute tape spans 3.6 days per "week", and an
+    # alternating 1min/119min tape spans a week while half
+    # its rows are dense copies of their neighbour.
     if span > pd.Timedelta(days=14) \
-            or span < pd.Timedelta(minutes=30 * (len(blk) - 1)):
+            or span < pd.Timedelta(minutes=55 * (len(blk) - 1)):
         return False
-    return bool((stamps[1:] - stamps[:-1]).max()
-                <= pd.Timedelta(days=4))
+    gaps = stamps[1:] - stamps[:-1]
+    dense = int((gaps < pd.Timedelta(minutes=55)).sum())
+    if dense > max(1, int(0.02 * len(gaps))):
+        return False
+    return bool(gaps.max() <= pd.Timedelta(days=4))
 
 
 def _respelled_dupes(columns) -> bool:
     seen = set()
     for col in columns:
-        key = "".join(c for c in col if c.isalnum()).casefold()
-        if key in seen:
+        norms = _key_norms(col)
+        if not norms or norms & seen:
             return True
-        seen.add(key)
+        seen |= norms
     return False
 
 
@@ -396,8 +487,6 @@ def _payload_clean(state) -> bool:
         "n_signals", "n_refused", "refused_ratio",
         "chunks", "pooled_auc", "pooled_auc_up",
         "pooled_auc_dn", "label", "refused"}
-    known_norm = {"".join(c for c in k if c.isalnum())
-                  .casefold() for k in known}
     vocab = {
         "status": {"live", "blocked"},
         "live_variant": {spec["name"] for spec in VARIANTS},
@@ -449,23 +538,61 @@ def _payload_clean(state) -> bool:
         r"chunk sizes \[[\d, ]+\] are not a partition of the holdout",
     )
 
+    count_keys = {
+        "block_bars", "blocks_evaluated", "fresh_rows_graded",
+        "trigger_blocks", "n_scored", "abstained",
+        "fit_failures", "fired", "fired_up", "fired_dn",
+        "n_holdout", "horizon", "n", "n_signals", "n_refused"}
+    rate_keys = {
+        "auc_up", "auc_dn", "ece_up", "ece_dn", "hit_rate",
+        "base_up", "base_dn", "ece", "auc", "refused_ratio",
+        "pooled_auc", "pooled_auc_up", "pooled_auc_dn"}
+
     def walk(value, key, depth):
         if depth > 12:
             return False
         if type(value) is dict:
             for k, v in value.items():
-                if type(k) is not str:
-                    return False
-                norm = "".join(
-                    c for c in k if c.isalnum()).casefold()
-                if norm in known_norm and k not in known:
+                # Closed vocabulary (round9): a secret AS a
+                # key, a leet respelling, or any unknown
+                # field journals verbatim beside the vote —
+                # the producer writes only these keys.
+                if type(k) is not str or k not in known:
                     return False
                 if not walk(v, k, depth + 1):
                     return False
             return True
         if type(value) in (list, tuple):
+            # A list dressed in a scalar slot ([True] under
+            # live_allowed, ["live"] under status) is not
+            # the stated scalar.
+            if key not in (None, "variants", "blockers",
+                           "gates", "chunks", "measured",
+                           "verdict") and key in known:
+                return False
             return all(walk(v, key, depth + 1)
                        for v in value)
+        if type(value) is bool:
+            return key == "live_allowed"
+        if value is None:
+            return True
+        if type(value) in (int, float) or (
+                isinstance(value, (np.integer, np.floating))
+                and type(value).__module__ == "numpy"):
+            import math as _math
+            v = float(value)
+            if not _math.isfinite(v):
+                return False
+            if key in count_keys:
+                return v >= 0 and v == int(v) \
+                    and type(value) is not float
+            if key in rate_keys:
+                return 0.0 <= v <= 1.0
+            return True
+        if type(value) is not str:
+            # Decimal/bytes/objects are not measurements
+            # the producer journaled.
+            return False
         if type(value) is str:
             if key in vocab:
                 return value in vocab[key]
@@ -917,6 +1044,16 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
     # grade future bars that never happened (intel7c).
     known = np.isfinite(yu) & np.isfinite(yd) & (yu + yd <= 1) \
         & (np.arange(len(X)) + HORIZON < len(X))
+    # Future tape (round9): rows whose label window ends
+    # beyond a week past the wall clock are outcomes that
+    # have not happened — a 2035 tape graded live on
+    # perfect stated labels.  One block of clock/synthetic
+    # headroom, never years.
+    _cap = pd.Timestamp.now(tz="UTC") + pd.Timedelta(days=7)
+    _times_aware = times if times.tz is not None \
+        else times.tz_localize("UTC")
+    known &= np.asarray(
+        _times_aware + pd.Timedelta(hours=HORIZON) <= _cap)
     blocks = plan_blocks(times, known, fresh_start, block_bars)
     # No regimes supplied = regimes UNKNOWN (trend 0 / vol -1),
     # never fabricated trend=up/vol=calm for every row: the
@@ -974,8 +1111,21 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
                     abstained += len(rows)
                     continue
                 try:
+                    # Copies (round9): a scorer mutating its
+                    # inputs rewrote the caller's labels and
+                    # the block plan for later variants.
+                    def _copy_of(v):
+                        if type(v) is pd.Series:
+                            return v.copy(deep=True)
+                        if isinstance(v, np.ndarray):
+                            return v.copy()
+                        if type(v) is list:
+                            return list(v)
+                        return v
                     up, dn, cal = fit_predict(
-                        Xv, y_up, y_dn, train, rows)
+                        Xv.copy(), _copy_of(y_up),
+                        _copy_of(y_dn), train.copy(),
+                        rows.copy())
                 except Exception:  # noqa: BLE001
                     # A fit that cannot train (e.g. single-class
                     # labels in a regime-matched subset — sklearn
@@ -1063,7 +1213,8 @@ def _verdict(name, scored, yu, yd, p_up, p_dn, p_cal,
     y_u, y_d = yu[scored], yd[scored]
     # An exact tie states no direction: firing it as UP
     # (hit read off y_up) fabricated a direction (intel6c).
-    fired = (np.maximum(up, dn) >= THRESHOLD) & (up != dn)
+    fired = (np.maximum(up, dn) >= THRESHOLD) \
+        & (np.abs(up - dn) > 1e-9)
     hit = np.where(up >= dn, y_u, y_d)
     atr_s, spread_s = atr_row[scored], spread_row[scored]
     measurable = (np.isfinite(atr_s) & (atr_s > 0)

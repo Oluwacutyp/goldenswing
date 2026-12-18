@@ -57,10 +57,15 @@ def _fit_entry(df, Xv, atr, horizon: int) -> dict:
     _xv = np.asarray(Xv)
     _atr = np.asarray(atr)
     if _xv.ndim != 2 or _xv.shape[0] != len(df) \
-            or _atr.shape != (len(df),):
+            or _atr.shape != (len(df),) \
+            or _xv.dtype.kind not in "fiu" \
+            or _atr.dtype.kind not in "fiu":
+        # Bool/string matrices coerced into a training
+        # sample that was never measured (round9).
         raise ValueError(
             "feature/atr rows do not align with the "
             "training frame")
+    _validate_features(_xv, _atr)
     spec = spec_for(horizon)
     labels = build_labels_for_horizon(df, atr, horizon)
     known = labels["y_up"].notna().to_numpy()
@@ -87,7 +92,7 @@ def _fit_entry(df, Xv, atr, horizon: int) -> dict:
         for name, model in make_models(0).items():
             # y validated binary above; int labels keep
             # classes_ [0, 1] for the class guards.
-            model.fit(Xv[known], y.astype(int))
+            model.fit(_xv[known].astype(float), y.astype(int))
             models[dname][name] = model
         base_rates[dname] = float(y.mean())
     return {
@@ -133,10 +138,18 @@ def _validate_features(Xv, atr, columns=None) -> None:
     # training sample that was never measured.
     if columns is not None:
         cols = list(columns)
-        if len(cols) != len(set(cols)) \
-                or any(type(c) is not str or not c for c in cols) \
-                or len({"".join(ch for ch in c if ch.isalnum())
-                        .casefold() for c in cols}) != len(cols):
+        # Column accounting + producer identifiers
+        # (round9): a secret column name, or a column list
+        # that does not describe the matrix, desyncs the
+        # bundle from the fitted models.
+        import re as _re
+        _shape = np.asarray(Xv, dtype=object).shape
+        if len(_shape) != 2 or len(cols) != _shape[1] \
+                or len(cols) != len(set(cols)) \
+                or any(type(c) is not str
+                       or not _re.fullmatch(
+                           r"[a-z][a-z0-9_]*", c)
+                       for c in cols):
             raise ValueError("feature columns are duplicated/junk")
     # Lying-float elements claim feature values they do not
     # store (intel6c): object matrices are read element-exact.
@@ -162,7 +175,8 @@ def _validate_features(Xv, atr, columns=None) -> None:
     if atr.shape != (Xv.shape[0],):
         raise ValueError(f"atr shape {atr.shape} does not align "
                          f"with {Xv.shape[0]} feature rows")
-    if np.isinf(Xv).any():
+    if np.isinf(Xv).any() or (
+            np.abs(Xv[np.isfinite(Xv)]) > 1e12).any():
         raise ValueError("feature frame carries infinite values")
     if np.isnan(Xv).all(axis=0).any():
         raise ValueError("feature frame has an all-NaN column")
@@ -170,7 +184,8 @@ def _validate_features(Xv, atr, columns=None) -> None:
         raise ValueError("atr carries infinite/negative values")
     # All-NaN / zero / partly-NaN ATR labels every bar from a
     # volatility that was never measured (scripts9a).
-    if np.isnan(atr).any() or (atr <= 0).any():
+    if np.isnan(atr).any() or (atr <= 0).any() \
+            or (atr < 1e-4).any() or (atr > 1e6).any():
         raise ValueError("atr carries NaN/zero values")
 
 
@@ -179,6 +194,12 @@ def _save_bundle(bundle: dict, out: Path) -> None:
             type(out) is str or (isinstance(out, Path)
             and type(out).__module__ == "pathlib")):
         raise ValueError("bundle/out is not a plain bundle path")
+    if set(bundle) - {"models", "features", "base_rates",
+                      "trained_through", "definition",
+                      "horizons"}:
+        # Secret-bearing extras journal with the bundle
+        # provenance (round9).
+        raise ValueError("bundle has unknown fields")
     """Atomic bundle write: dump to a temp file in the same
     directory, then rename over the target.  A crash mid-dump
     used to leave a truncated model where the live bundle was."""
@@ -207,6 +228,22 @@ def _duplicate_flag(argv, flags) -> bool:
     return False
 
 
+def _parse_args(parser, argv):
+    """(args, exit_code): refusals raise the pinned
+    SystemExit(2) without echoing the offending token
+    (round9 — argparse printed an encoded/secret flag to
+    stderr verbatim)."""
+    if argv is None:
+        return parser.parse_args(None), None
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            return parser.parse_args(list(argv)), None
+    except SystemExit as exc:
+        raise SystemExit(int(exc.code or 0)) from None
+
+
 def main(argv: list[str] | None = None) -> int:
     # argv used to be ignored: --help started training and
     # overwrote the live bundle.  argparse owns it now.
@@ -218,11 +255,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", type=Path, default=None,
                     help="bundle path (default: "
                          "data/forecast_models.joblib)")
-    args = ap.parse_args(argv)
+    args, _code = _parse_args(ap, argv)
+    if args is None:
+        return _code if _code else 2
     if args.out is not None and (
             str(args.out).strip() in ("", "-", ".")
             or "-" in args.out.parts):
         print("--out must not be blank or '-'", file=sys.stderr)
+        return 2
+    if args.out is not None and (
+            args.out.suffix.lower() in (
+                ".py", ".csv", ".jsonl")
+            or ".git" in args.out.parts):
+        print("--out must not overwrite code/evidence",
+              file=sys.stderr)
         return 2
     out = args.out if args.out is not None else (
         Path(__file__).resolve().parents[1] / "data"

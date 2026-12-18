@@ -199,10 +199,45 @@ def measure_friction(times, p_up, p_dn, y_up, y_dn, atr,
     th = _unit(threshold)
     if type(spreads) is not pd.Series:
         spreads = pd.Series(dtype=float)
+
+    def _instant_ns(value):
+        """One instant under every spelling (round9): a
+        string hour, a Timestamp hour, and the same wall
+        time naive vs aware are ONE hour.  Naive reads as
+        UTC, matching the state seam."""
+        try:
+            plain = stored_str(value)
+            stamp = pd.Timestamp(
+                plain if plain is not None else value)
+            if pd.isna(stamp):
+                return None
+            aware = stamp if stamp.tzinfo is not None \
+                else stamp.tz_localize("UTC")
+            return int(aware.tz_convert("UTC").value)
+        except Exception:  # noqa: BLE001 — absent instant
+            return None
+
     # Conflicting duplicate spread hours are ambiguous
-    # coverage (round7), never first-wins tiny.
-    _dup_nunique = spreads.groupby(level=0).nunique() \
-        if len(spreads) else pd.Series(dtype=float)
+    # coverage (round7), never first-wins tiny — including
+    # respelled duplicates (round9), whose groupby also
+    # crashed on naive+aware labels.  Identical duplicates
+    # collapse to the one statement.
+    spread_map: dict = {}
+    for label, value in zip(spreads.index, spreads.tolist()):
+        ns = _instant_ns(label)
+        if ns is None:
+            continue
+        spread_f = fin(value)
+        if ns in spread_map:
+            if spread_map[ns] != spread_f:
+                spread_map[ns] = None  # ambiguous hour
+        else:
+            spread_map[ns] = spread_f
+    # The friction limit is predeclared: a replaced/loosened
+    # GATES object cannot widen it here (round9).
+    _ratio = fin(getattr(GATES, "friction_max_ratio", None))
+    max_ratio = _ratio if _ratio is not None \
+        and 0.0 <= _ratio <= 0.10 else 0.10
     n = len(p_up)
     if th is None or times is None or not (
             len(p_dn) == len(y_up) == len(y_dn)
@@ -220,14 +255,10 @@ def measure_friction(times, p_up, p_dn, y_up, y_dn, atr,
     seen_times: set = set()
     for i in np.flatnonzero(fired):
         # One decision instant is one signal: duplicate rows
-        # double-counted the gate denominator (round6).
-        try:
-            plain_t = stored_str(times[i])
-            tkey = pd.Timestamp(
-                plain_t if plain_t is not None else times[i])
-        except Exception:  # noqa: BLE001
-            tkey = None
-        if tkey is None or pd.isna(tkey) or tkey in seen_times:
+        # double-counted the gate denominator (round6), and
+        # a respelled clock is the same instant (round9).
+        tkey = _instant_ns(times[i])
+        if tkey is None or tkey in seen_times:
             n_dropped += 1
             continue
         seen_times.add(tkey)
@@ -237,24 +268,9 @@ def measure_friction(times, p_up, p_dn, y_up, y_dn, atr,
         if p_up[i] == p_dn[i]:
             n_dropped += 1  # tie: no dominant direction stated
             continue
-        hour = times[i]
-        spread_v = None
-        for cand in (hour, tkey):
-            try:
-                present = cand in spreads.index
-            except Exception:  # noqa: BLE001
-                present = False
-            if present:
-                if int(_dup_nunique.get(cand, 1)) > 1:
-                    spread_v = None
-                else:
-                    spread_v = spreads.loc[cand]
-                break
-        if isinstance(spread_v, pd.Series):
-            spread_v = spread_v.iloc[0] if len(spread_v) else None
         # Bool/string spread is absent coverage, and a zero
         # spread is a corrupt quote, not free execution.
-        spread_f = fin(spread_v)
+        spread_f = spread_map.get(tkey)
         if spread_f is None or spread_f < POINT \
                 or not np.isfinite(atr[i]) or atr[i] <= 0 \
                 or not np.isfinite(
@@ -262,7 +278,7 @@ def measure_friction(times, p_up, p_dn, y_up, y_dn, atr,
             n_dropped += 1
             continue
         n_signals += 1
-        if spread_f / atr[i] > GATES.friction_max_ratio:
+        if spread_f / atr[i] > max_ratio:
             n_refused += 1
             continue
         hits += int(hit[i])
