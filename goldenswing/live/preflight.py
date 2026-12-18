@@ -22,6 +22,7 @@ from corrupt reads is worse than no preflight at all.
 """
 from __future__ import annotations
 
+import html
 import math
 import re
 import types
@@ -101,8 +102,9 @@ def _materialize(value, cap: int = 10000) -> list | None:
                 if len(items) > cap:
                     return None
             return items
-    except Exception:  # noqa: BLE001 — a raising generator is
-        return None     # unreadable input, never a crashed render
+    except (Exception, SystemExit):  # noqa: BLE001 — a raising
+        return None     # generator is unreadable, never a crash;
+        # KeyboardInterrupt still propagates (risk9c)
     return None
 
 
@@ -140,12 +142,46 @@ _INVISIBLE = re.compile(
     "[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
 
 
+_UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+
+def _decode_text(text: str) -> str:
+    """Percent/entity/unicode-escape dress decoded (risk9c):
+    "h%61lted", "&#104;alted" and double-encoded "%2568alted"
+    are the halt word wearing an encoding, never a new field.
+    Bounded rounds; a bare "%" in "14.96%" is untouched."""
+    from urllib.parse import unquote
+    out = text
+    for _ in range(3):
+        decoded = html.unescape(unquote(out))
+        decoded = _UNICODE_ESCAPE_RE.sub(
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        if decoded == out:
+            break
+        out = decoded
+    return out
+
+
+_LEET = str.maketrans({"4": "a", "3": "e", "5": "s", "7": "t",
+                       "@": "a", "$": "s", "0": "o"})
+
+
+def _leet_variants(text: str) -> list:
+    """Leet-folded variants (risk9c): "h41t"/"5topped" are
+    halt/stopped; digit 1 is l or i ("d1sabled"), so both
+    readings are checked, never guessed."""
+    base = text.translate(_LEET)
+    return list(dict.fromkeys(
+        (base.replace("1", "l"), base.replace("1", "i"))))
+
+
 def _canon(text: str) -> str:
-    """Name/line identity: NFKD (fullwidth folds, accents
-    split), combining marks and invisible characters dropped
+    """Name/line identity: percent/entity dress decoded
+    (risk9c), NFKD (fullwidth folds, accents split),
+    combining marks and invisible characters dropped
     ("dea\u0301d" / "de\u00adad" are "dead", modes6c),
     homoglyphs folded, case folded."""
-    folded = unicodedata.normalize("NFKD", text)
+    folded = unicodedata.normalize("NFKD", _decode_text(text))
     folded = "".join(
         ch for ch in folded
         if not unicodedata.category(ch).startswith("M"))
@@ -159,9 +195,19 @@ def _key_canon(text: str) -> str:
     beside halted=False read PASS, as did capital-I/digit-1
     for l ("haIted", "ha1ted") and a str-subclass key carrying
     the respelling.  Squash to alphanumerics after folding."""
-    folded = text.replace("I", "l").replace("1", "l") \
-        .replace("0", "o")
+    folded = _decode_text(text).replace("I", "l") \
+        .replace("1", "l").replace("0", "o").translate(_LEET)
     return re.sub(r"[^a-z0-9]", "", _canon(folded))
+
+
+def _key_canons(text: str) -> set:
+    """Field-name identity under leet ambiguity (risk9c):
+    "d1sabled" is disabled with 1=i, "ha1ted" is halted with
+    1=l — both readings, so neither respelling slips past."""
+    decoded = _decode_text(text)
+    return {_key_canon(decoded),
+            _key_canon(decoded.replace("1", "i")
+                       .replace("I", "i"))}
 
 
 #: Memoised known-field canon sets, keyed by the exact known
@@ -201,7 +247,7 @@ def _respelled_keys(section, known) -> list:
             continue
         stored = str.__str__(k)
         if stored not in known \
-                and _key_canon(stored) in known_canon:
+                and _key_canons(stored) & known_canon:
             out.append(stored)
     return out
 
@@ -241,39 +287,61 @@ _CONTRA_ENABLE_KEYS = frozenset({
 
 def _truthy_evidence(value) -> bool:
     if isinstance(value, (list, tuple, set, frozenset, dict)):
-        return len(value) > 0
-    return value is not None and value is not False \
-        and value != 0 and not (
-            isinstance(value, str)
-            and not str.__str__(value).strip())
+        try:
+            return len(value) > 0
+        except (Exception, SystemExit):  # noqa: BLE001
+            return True  # evil container: evidence, fail closed
+    if value is None or value is False:
+        return False
+    if isinstance(value, str):
+        return bool(str.__str__(value).strip())
+    try:
+        return value != 0
+    except (Exception, SystemExit):  # noqa: BLE001
+        return True  # evil __eq__ (risk9c): flagged, never crash
+    # KeyboardInterrupt propagates.
 
 
-def _contradiction_fields(section) -> list:
-    """Halt evidence under non-halted names in one section."""
-    if type(section) is not dict:
+def _contradiction_fields(section, _depth: int = 0) -> list:
+    """Halt evidence under non-halted names in one section.
+
+    Nested sections/lists are judged too (risk9c:
+    {"detail": {"halted": True}} beside halted=False read
+    PASS — the latch was one level down, not absent)."""
+    if type(section) is not dict or _depth > 3:
         return []
     out = []
     for k, v in section.items():
+        if type(v) is dict:
+            out.extend(f"{k}.{sub}" for sub in
+                       _contradiction_fields(v, _depth + 1))
+        elif type(v) in (list, tuple):
+            for item in v[:100]:
+                if type(item) is dict:
+                    out.extend(
+                        f"{k}.{sub}" for sub in
+                        _contradiction_fields(item, _depth + 1))
         if not isinstance(k, str):
             continue
+        names = _key_canons(str.__str__(k))
         name = _key_canon(str.__str__(k))
-        if str.__str__(k) == "halted":
+        if _depth == 0 and str.__str__(k) == "halted":
             continue  # the exact field; its own seam judges it
         # A recorded halt reason/cause or a read error
         # beside a nominal claim is the contradiction
         # itself (risk8c: recovery.json nominal +
         # halt_reason loaded at full risk).
-        if name in _CONTRA_FLAG_KEYS and _truthy_evidence(v) or name in _CONTRA_STATE_KEYS and isinstance(v, str) \
-                and _key_canon(str.__str__(v)) \
-                in _CONTRA_STATE_VALUES or name in _CONTRA_STAMP_KEYS and _truthy_evidence(v) or name in _CONTRA_ENABLE_KEYS and v is not True or name in ("haltreason", "haltcauses", "error") \
+        if names & _CONTRA_FLAG_KEYS and _truthy_evidence(v) or names & _CONTRA_STATE_KEYS and isinstance(v, str) \
+                and _key_canons(str.__str__(v)) \
+                & _CONTRA_STATE_VALUES or names & _CONTRA_STAMP_KEYS and _truthy_evidence(v) or names & _CONTRA_ENABLE_KEYS and v is not True or names & {"haltreason", "haltcauses", "error"} \
                 and _truthy_evidence(v):
             out.append(str.__str__(k))
         elif name == "riskmultiplier" and v is not None:
             mult = _finite(v)
             if mult is None or mult != 1.0:
                 out.append(str.__str__(k))
-        elif name in ("drawdownpct", "currentdrawdownpct",
-                      "dailydrawdownpct", "drawdown") \
+        elif names & {"drawdownpct", "currentdrawdownpct",
+                      "dailydrawdownpct", "drawdown"} \
                 and v is not None:
             # At/over the 15% sole halt, in fraction dress
             # (0.20) or percent dress (20); the ambiguous
@@ -287,7 +355,19 @@ def _contradiction_fields(section) -> list:
 _SECRET_VALUE_RE = re.compile(
     r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|"
     r"bot[_-]?token|token|password|passwd|secret|authorization|"
-    r"private[_-]?key|credential\w*)\b\s*[:=]\s*\S+")
+    r"private[_-]?key|credential\w*)\b[\"']?\s*"
+    r"(?:[:=]|%3d|&#61;|&#x3d;)\s*[\"']?\S+")
+# Leet keyword dress (risk9c: "t0ken=X", "p@ssw0rd: X" rode
+# the halt line verbatim past the plain keyword scan).
+_SECRET_LEET_RE = re.compile(
+    r"(?i)\b(t[0o]ken|passw[0o]rd|p@ssw[0o]rd|s[3e]cret|"
+    r"auth[0o]rization|b[3e]arer|cred[3e]ntial\w*|"
+    r"pr[1i]vate[_-]?key|api[_-]?k[3e]y)\b[\"']?\s*"
+    r"(?:[:=]|%3d|&#61;|&#x3d;)\s*[\"']?\S+")
+# Spaced-letter keyword (risk9c: "t o k e n X").
+_SECRET_SPACED_RE = re.compile(
+    r"(?i)\b(?:t\s+o\s+k\s+e\s+n|s\s+e\s+c\s+r\s+e\s+t|"
+    r"p\s+a\s+s\s+s\s+w\s+o\s+r\s+d)\s+\S+")
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+\S+")
 _BOT_TOKEN_RE = re.compile(r"\b[0-9]{8,12}:[A-Za-z0-9_-]{30,}\b")
 
@@ -301,7 +381,25 @@ def _redact(text: str) -> str:
         _HOMOGLYPHS)
     folded = _BOT_TOKEN_RE.sub("<redacted>", folded)
     folded = _SECRET_VALUE_RE.sub(r"\1=<redacted>", folded)
+    folded = _SECRET_LEET_RE.sub(r"\1=<redacted>", folded)
+    folded = _SECRET_SPACED_RE.sub("<redacted>", folded)
     return _BEARER_RE.sub("Bearer <redacted>", folded)
+
+
+def _pct_text(value: float, thresholds=(0.10, 0.15)) -> str:
+    """Percent display that never rounds across a threshold
+    (risk9c: 14.999% rendered "15.00%" — the limit itself —
+    beside a WARN; 9.999% rendered the 10% clear line).
+    Precision grows until the printed value sits on the
+    true side of every threshold."""
+    for places in (2, 3, 4, 5, 6):
+        text = f"{value:.{places}%}"
+        parsed = float(text.rstrip("%")) / 100.0
+        if all((value < t) == (parsed < t)
+               and (value > t) == (parsed > t)
+               for t in thresholds):
+            return text
+    return f"{value:.6%}"
 
 
 def _section(snap: dict, key: str) -> dict | None:
@@ -536,45 +634,61 @@ def _warmup_checks(snap: dict) -> list[Check]:
     return [Check("warmup", PASS, f"{len(report)}/{len(report)} warmed")]
 
 
+_STAMP_KEYS = frozenset({
+    "asof", "updatedat", "snapshotts", "ts", "timestamp",
+    "readat", "checkedat", "observedat", "generatedat",
+    "fetchedat", "snapshottime", "readtime", "validfrom"})
+_EXPIRY_KEYS = frozenset({"expiresat", "validuntil", "expiry"})
+_DAY_KEYS = frozenset({"day", "tradingday", "riskday",
+                       "sessionday", "nyday"})
+
+
 def _stamp_issue(section: dict, snap: dict, label: str):
     """Stale/future/naive stamp or foreign day in one section
     (risk8c): a risk read from 2020, tomorrow, or an unknown
-    timezone dressed as current read PASS.  Returns a detail
-    string or None.  Absent stamps prove nothing either way
-    (the real builder's sections carry none)."""
+    timezone dressed as current read PASS.  Stamp keys in
+    leet/encoded dress and synonym stamp names (risk9c:
+    "as_0f", observed_at, expires_at past, session_day)
+    are the same freshness claim.  Returns a detail string
+    or None.  Absent stamps prove nothing either way (the
+    real builder's sections carry none)."""
     now = _parse_stamp(snap.get("now_iso")) \
         or datetime.now(timezone.utc)
-    for key in ("as_of", "updated_at", "snapshot_ts", "ts",
-                "timestamp", "read_at", "checked_at"):
-        if section.get(key) is None:
+    for key, raw in section.items():
+        if not isinstance(key, str) or raw is None:
             continue
-        raw = section.get(key)
-        stamp = _parse_stamp(raw)
-        if stamp is None:
-            return (f"{label} {key} unreadable — freshness "
-                    "unproven")
-        if type(raw) is str and not re.search(
-                r"(?:Z|z|[+-]\d{2}:?\d{2})$", raw.strip()):
-            return (f"{label} {key} timezone-naive — "
-                    "freshness unproven")
-        age = (now - stamp).total_seconds()
-        if age < -300:
-            return (f"{label} {key} is {-age / 3600:.1f}h in "
-                    "the future — clock skew, freshness "
-                    "unproven")
-        if age > 3600:
-            return (f"{label} {key} stale — {age / 3600:.1f}h "
-                    "old, halt state unproven")
-    for key in ("day", "trading_day", "risk_day"):
-        if section.get(key) is None:
-            continue
-        from .market_hours import trading_day as _tday
-        current = _tday(now)
-        if current is None or section.get(key) \
-                != current.isoformat():
-            return (f"{label} {key}={section.get(key)!r} is "
-                    "not the current trading day — state "
-                    "from another day, halt state unproven")
+        names = _key_canons(str.__str__(key))
+        if names & (_STAMP_KEYS | _EXPIRY_KEYS):
+            stamp = _parse_stamp(raw)
+            if stamp is None:
+                return (f"{label} {key} unreadable — freshness "
+                        "unproven")
+            if type(raw) is str and not re.search(
+                    r"(?:Z|z|[+-]\d{2}:?\d{2})$", raw.strip()):
+                return (f"{label} {key} timezone-naive — "
+                        "freshness unproven")
+            age = (now - stamp).total_seconds()
+            if names & _EXPIRY_KEYS:
+                if age > 0:
+                    return (f"{label} {key} expired — state "
+                            "past its validity, halt state "
+                            "unproven")
+                continue
+            if age < -300:
+                return (f"{label} {key} is {-age / 3600:.1f}h "
+                        "in the future — clock skew, "
+                        "freshness unproven")
+            if age > 3600:
+                return (f"{label} {key} stale — "
+                        f"{age / 3600:.1f}h old, halt state "
+                        "unproven")
+        elif names & _DAY_KEYS:
+            from .market_hours import trading_day as _tday
+            current = _tday(now)
+            if current is None or raw != current.isoformat():
+                return (f"{label} {key}={raw!r} is not the "
+                        "current trading day — state from "
+                        "another day, halt state unproven")
     return None
 
 
@@ -627,9 +741,10 @@ def _risk_checks(snap: dict) -> list[Check]:
         if start and start > 0 and equity is not None:
             dd = (start - equity) / start
             detail += (f" — equity {equity:.2f}, day start "
-                       f"{start:.2f}, current drawdown {dd:.2%}")
+                       f"{start:.2f}, current drawdown "
+                       f"{_pct_text(dd)}")
             if peak is not None:
-                detail += f", peak drawdown {peak:.2%}"
+                detail += f", peak drawdown {_pct_text(peak)}"
             causes = _materialize(risk.get("halt_causes"))
             if causes is not None and "drawdown" in causes and limit:
                 detail += (f"; clears automatically when "
@@ -758,7 +873,7 @@ def _risk_checks(snap: dict) -> list[Check]:
         if _dd >= _limit:
             return [Check(
                 "risk halt", FAIL,
-                f"drawdown {_dd:.2%} ({_leg} "
+                f"drawdown {_pct_text(_dd)} ({_leg} "
                 f"{_current:.2f} vs day start {_start:.2f}) "
                 f"at/over the {_limit:.0%} limit but no halt "
                 "latched — guard state inconsistent")]
@@ -767,8 +882,9 @@ def _risk_checks(snap: dict) -> list[Check]:
             # current drawdown the state is fabricated (c5b).
             return [Check(
                 "risk halt", FAIL,
-                f"peak drawdown {_peak:.2%} below current "
-                f"drawdown {_dd:.2%} — guard state inconsistent")]
+                f"peak drawdown {_pct_text(_peak)} below "
+                f"current drawdown {_pct_text(_dd)} — guard "
+                "state inconsistent")]
         if _peak is not None and _peak >= _limit \
                 and _dd >= max(0.0, _limit - 0.05):
             # The latch fires at the limit and clears only
@@ -777,8 +893,9 @@ def _risk_checks(snap: dict) -> list[Check]:
             # is a latch that should be holding (c5b).
             return [Check(
                 "risk halt", FAIL,
-                f"peak drawdown {_peak:.2%} past the "
-                f"{_limit:.0%} limit, current {_dd:.2%} still "
+                f"peak drawdown {_pct_text(_peak)} past the "
+                f"{_limit:.0%} limit, current "
+                f"{_pct_text(_dd)} still "
                 "above the clear line, but no halt latched — "
                 "guard state inconsistent")]
         if _dd >= _limit - 0.01:
@@ -787,7 +904,8 @@ def _risk_checks(snap: dict) -> list[Check]:
             # with no proximity named at all).
             return [Check(
                 "risk halt", WARN,
-                f"drawdown {_dd:.2%} within 1 point of the "
+                f"drawdown {_pct_text(_dd, (0.10, _limit))} "
+                "within 1 point of the "
                 f"{_limit:.0%} limit ({_leg} "
                 f"{_current:.2f} vs day start {_start:.2f}) "
                 "— one adverse move latches the halt")]
@@ -830,6 +948,20 @@ def _risk_checks(snap: dict) -> list[Check]:
                       f"risk balance {_risk_bal:.2f} disagrees "
                       f"with account balance {_acct_bal:.2f} — "
                       "halt proximity unproven")]
+    if risk.get("floating_pnl") is not None:
+        _floating = _finite(risk.get("floating_pnl"))
+        if _floating is None or (
+                _equity is not None and _risk_bal is not None
+                and abs(_floating - (_equity - _risk_bal))
+                > 0.01):
+            # Floating PnL is equity minus balance by
+            # definition (risk9c: +5000 beside equity 99 /
+            # balance 100 read PASS — one leg is fabricated
+            # and the drawdown judgement is fiction).
+            return [Check("risk halt", WARN,
+                          "floating_pnl incoherent with "
+                          "equity/balance — halt proximity "
+                          "unproven")]
     if halted is None:
         # Absent read PASS beside a sane streak/cap (modes5c):
         # no halt flag is no halt proof, present or not.
@@ -878,7 +1010,7 @@ def _risk_checks(snap: dict) -> list[Check]:
         return [Check("risk halt", WARN,
                       f"consecutive losses {streak}/{cap} — one more "
                       "loss latches the halt")]
-    _dd_txt = (f", drawdown {_dd:.2%} of the "
+    _dd_txt = (f", drawdown {_pct_text(_dd)} of the "
                f"{_limit:.0%} limit"
                if _dd is not None and _limit else "")
     return [Check("risk halt", PASS,
@@ -911,34 +1043,64 @@ def _mirror_checks(snap: dict) -> list[Check]:
     # identity, or an alert recipient that IS the owner, read
     # PASS — owner-only surfaces then mirror to the wrong role.
     _owner_ids = set()
-    # Nested sections and float/Decimal dress too (risk8c:
-    # owner_chat_id=8858363750.0, or nested under account/
-    # risk, read PASS beside the mirror recipient).
-    _sections = [snap] + [
-        snap.get(_name) for _name in ("account", "risk",
-                                      "config", "telegram")]
-    for _section_map in _sections:
-        if type(_section_map) is not dict:
-            continue
-        for _k, _v in _section_map.items():
-            if not isinstance(_k, str) or _key_canon(
-                    str.__str__(_k)) not in (
+
+    def _owner_values(value, depth=0):
+        """Owner identity in any dress (risk9c): leet O for
+        0, scientific/hex/percent/entity digits, or nested
+        in a dict/list — the mirror id is the mirror id."""
+        if depth > 3:
+            return
+        if type(value) is int:
+            _owner_ids.add(str(value))
+        elif type(value) is float and math.isfinite(value) \
+                and value.is_integer():
+            _owner_ids.add(str(int(value)))
+        elif type(value).__name__ == "Decimal":
+            _digits = re.sub(r"\D", "", str(value))
+            if _digits:
+                _owner_ids.add(str(int(_digits)))
+        elif type(value) is str:
+            text = unicodedata.normalize(
+                "NFKC", _decode_text(value)).strip()
+            if re.fullmatch(r"[+-]?0[xX][0-9a-fA-F]+", text):
+                _owner_ids.add(str(int(text, 16)))
+            elif re.fullmatch(
+                    r"[+-]?[0-9]+(?:\.[0-9]+)?[eE][+-]?[0-9]+",
+                    text):
+                num = float(text)
+                if math.isfinite(num) and num.is_integer():
+                    _owner_ids.add(str(int(num)))
+            elif re.fullmatch(r"[+-]?[0-9OoIl|\s]+", text):
+                digits = re.sub(
+                    r"\s", "", text.translate(str.maketrans(
+                        {"O": "0", "o": "0", "I": "1",
+                         "l": "1", "|": "1"})))
+                if digits.lstrip("+-").isdigit():
+                    _owner_ids.add(str(int(digits)))
+            else:
+                digits = re.sub(r"\D", "", text)
+                if digits:
+                    _owner_ids.add(str(int(digits)))
+        elif type(value) is dict:
+            for sub in value.values():
+                _owner_values(sub, depth + 1)
+        elif type(value) in (list, tuple, set, frozenset):
+            for sub in value:
+                _owner_values(sub, depth + 1)
+
+    def _walk_sections(section, depth=0):
+        if type(section) is not dict or depth > 3:
+            return
+        for _k, _v in section.items():
+            if isinstance(_k, str) and _key_canons(
+                    str.__str__(_k)) & {
                     "ownerchatid", "ownerid",
-                    "ownertelegramid", "telegramownerid"):
-                continue
-            if type(_v) is int:
-                _owner_ids.add(str(_v))
-            elif type(_v) is float and math.isfinite(_v) \
-                    and _v.is_integer():
-                _owner_ids.add(str(int(_v)))
-            elif type(_v) is str:
-                _digits = re.sub(r"\D", "", _v)
-                if _digits:
-                    _owner_ids.add(str(int(_digits)))
-            elif type(_v).__name__ == "Decimal":
-                _digits = re.sub(r"\D", "", str(_v))
-                if _digits:
-                    _owner_ids.add(str(int(_digits)))
+                    "ownertelegramid", "telegramownerid"}:
+                _owner_values(_v)
+            if type(_v) is dict:
+                _walk_sections(_v, depth + 1)
+
+    _walk_sections(snap)
     recipients = _str_list(snap.get("alert_recipients"))
     _recip_ids = {r.strip() for r in recipients or []}
     if "8858363750" in _owner_ids or _owner_ids & _recip_ids:
@@ -1079,7 +1241,10 @@ def _autostart_checks(snap: dict) -> list[Check]:
     # Scan the canonical line: homoglyph/fullwidth/zero-width
     # respellings ("dеad", "de\u200bad", "devon:" lowercase)
     # slipped every word list below (c5b).
-    canon = _canon(last)
+    # Leet dress too (risk9c: "watchdog d34d" read PASS);
+    # the death scan runs on every leet reading of the line.
+    canon = _leet_variants(_canon(last))[0]
+    _canon_variants = _leet_variants(_canon(last))
     body = canon.split(" ", 1)[1] if " " in canon else canon
     if body.startswith("devon:") or canon.startswith("devon:"):
         return [Check("autostart", FAIL,
@@ -1089,9 +1254,10 @@ def _autostart_checks(snap: dict) -> list[Check]:
     # Negation/death words read PASS (modes5c): "tasks NOT
     # present", "watchdog stopped, tasks present".  The one
     # legit death line is the recovery spawn that follows it.
-    _neg = re.sub(r"was dead\s*[—-]\s*started detached", "",
-                  canon)
-    if re.search(r"\bnot[-\s]+(present|running|alive|installed|"
+    _neg_variants = [re.sub(
+        r"was dead\s*[—-]\s*started detached", "", v)
+        for v in _canon_variants]
+    if any(re.search(r"\bnot[-\s]+(present|running|alive|installed|"
                  r"registered)\b|\bno\s+(watchdog|task|tick|"
                  r"supervisor)\b|\b(dead|stopped|disabled|"
                  r"exited|crashed|missing|absent|killed|offline|"
@@ -1111,15 +1277,15 @@ def _autostart_checks(snap: dict) -> list[Check]:
                  r"\b(alive|present|running|installed|"
                  r"registered)\s*[:=]\s*(false|no|0|off)\b|"
                  r"kill switch|crash-loop backoff",
-                 _neg):
+                 _neg) for _neg in _neg_variants):
         return [Check("autostart", FAIL,
                       f"autostart journal last line reports "
                       f"not-alive: {last[:120]}")]
-    if re.search(r"\bfail\w*\b|\braised\b|\berror\b|"
-                 r"\bexception\b|\btraceback\b|\bpanic\b|"
-                 r"\bsegfault\b|\bcrash\w*\b|"
-                 r"\bunknown\b|refusing to start",
-                 canon):
+    if any(re.search(r"\bfail\w*\b|\braised\b|\berror\b|"
+                     r"\bexception\b|\btraceback\b|"
+                     r"\bpanic\b|\bsegfault\b|\bcrash\w*\b|"
+                     r"\bunknown\b|refusing to start", v)
+           for v in _canon_variants):
         return [Check("autostart", FAIL,
                       f"autostart journal last line reports "
                       f"failure: {last[:120]}")]
@@ -1336,6 +1502,37 @@ def _account_checks(snap: dict) -> list[Check]:
                 "account", WARN,
                 f"{key} {val:.2f} above equity {equity:.2f} — "
                 "account read inconsistent"))
+    if "margin_used" in acct and acct.get("margin_used") \
+            is not None:
+        _mu = _finite(acct.get("margin_used"))
+        _free0 = _finite(acct.get("margin_free")) \
+            if _finite(acct.get("margin_free")) is not None \
+            else _finite(acct.get("free_margin"))
+        if _mu is None or _mu < 0 or (
+                equity is not None and equity > 0
+                and (_mu > equity + 0.01 or (
+                    _free0 is not None
+                    and abs(_free0 + _mu - equity)
+                    > max(0.01, 0.001 * equity)))):
+            # Free + used margin is equity by definition
+            # (risk9c: margin_used 9999 beside equity 100 /
+            # free 100 read PASS).
+            out.append(Check(
+                "account", WARN,
+                "margin_used incoherent with equity/free "
+                "margin — account read inconsistent"))
+    if "floating_pnl" in acct and acct.get(
+            "floating_pnl") is not None:
+        _fl = _finite(acct.get("floating_pnl"))
+        _bal0 = _finite(acct.get("balance"))
+        if _fl is None or (equity is not None
+                           and _bal0 is not None
+                           and abs(_fl - (equity - _bal0))
+                           > 0.01):
+            out.append(Check(
+                "account", WARN,
+                "floating_pnl incoherent with equity/"
+                "balance — account read inconsistent"))
     _mf = _finite(acct.get("margin_free"))
     _fm = _finite(acct.get("free_margin"))
     if _mf is not None and _fm is not None \
@@ -1571,8 +1768,8 @@ def _snapshot_snap(snap: dict) -> dict:
                     if len(items) > 10000:
                         items = []
                         break
-            except Exception:  # noqa: BLE001 — raising stream
-                items = []
+            except (Exception, SystemExit):  # noqa: BLE001
+                items = []  # raising stream; KI propagates
             out[key] = items
     for key, value in list(out.items()):
         if type(value) is dict:
@@ -1607,7 +1804,7 @@ def run_preflight(snap: dict) -> list[Check]:
     for name, fn in _CHECKS:
         try:
             checks.extend(fn(snap))
-        except Exception as exc:  # noqa: BLE001 - loud, never silent
+        except (Exception, SystemExit) as exc:  # noqa: BLE001
             checks.append(Check(name, FAIL,
                                 f"check itself broke: {exc!r}"))
     return checks
@@ -1624,8 +1821,8 @@ def _clean_text(value, cap: int = 300) -> str:
         # lying __str__/strip override (c5b).
         text = str.__str__(value) if isinstance(value, str) \
             else str(value)
-    except Exception:  # noqa: BLE001 — evil __str__
-        return "?"
+    except (Exception, SystemExit):  # noqa: BLE001 — evil
+        return "?"  # __str__; KeyboardInterrupt propagates
     text = re.sub(
         r"[\x00-\x1f\x7f\u0085\u2028\u2029\u202a-\u202e"
         r"\u2066-\u2069\u200b-\u200f\ufeff]+", " ", text).strip()
@@ -1659,7 +1856,7 @@ def render_preflight(checks, *, code_version: str = "") -> str:
                     name = getattr(c, "name", None)
                     status = getattr(c, "status", None)
                     detail = getattr(c, "detail", "")
-                except Exception:  # noqa: BLE001 — raising property
+                except (Exception, SystemExit):  # noqa: BLE001
                     rows.append(Check("?", FAIL,
                                       "check row unreadable"))
                     continue
@@ -1685,15 +1882,20 @@ def render_preflight(checks, *, code_version: str = "") -> str:
                 # Separator/spaced spellings are the same claim
                 # (risk7c: "halt_active", "H A L T latched",
                 # "needs_review: t1" rendered green).
-                _spaced = re.sub(r"[^a-z0-9]+", " ",
-                                 _detail_canon)
-                _squashed = _spaced.replace(" ", "")
+                _spaced_variants = [
+                    re.sub(r"[^a-z0-9]+", " ", v)
+                    for v in _leet_variants(_detail_canon)]
+                _spaced = _spaced_variants[0]
+                _squashed_variants = [
+                    v.replace(" ", "")
+                    for v in _spaced_variants]
+                _squashed = _squashed_variants[0]
                 _name_squashed = re.sub(
                     r"[^a-z0-9]", "", _canon(_name))
                 # Unknown/corrupt/stale beside PASS is the
                 # same contradiction (risk8c: every one of
                 # these details rendered a green headline).
-                _detail_halt = bool(re.search(
+                _detail_halt = any(bool(re.search(
                     r"\bhalt\w*\b|\bblocked\b|\bdegraded\b|"
                     r"\bkill switch\b|\bnot ready\b|"
                     r"\bneeds review\b|"
@@ -1712,8 +1914,11 @@ def render_preflight(checks, *, code_version: str = "") -> str:
                     r"\bnot verified\b|\bno data\b|"
                     r"\bclearance required\b|"
                     r"\breview required\b|"
-                    r"\bcircuit breaker\b", _spaced)) or any(
-                    w in _squashed for w in (
+                    r"\bcircuit breaker\b", _spaced))
+                    for _spaced in _spaced_variants) or any(
+                    w in _squashed
+                    for _squashed in _squashed_variants
+                    for w in (
                         "halt", "needsreview", "manualreview",
                         "manualclearance", "killswitch",
                         "notready", "unknown", "unproven",
@@ -1748,7 +1953,7 @@ def render_preflight(checks, *, code_version: str = "") -> str:
                     and _readable else FAIL,
                     _clean_text(detail)
                     if type(detail) is str else "?"))
-        except Exception:  # noqa: BLE001 — raising stream
+        except (Exception, SystemExit):  # noqa: BLE001
             rows.append(Check("?", FAIL,
                               "check stream unreadable"))
     if len({(c.name, c.status, c.detail) for c in rows}) \

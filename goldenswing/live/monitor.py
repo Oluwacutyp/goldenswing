@@ -35,7 +35,12 @@ from goldenswing.live.journal_lock import (
 from enum import Enum
 from ..state_io import (atomic_write_json, loads_state_json,
                         read_state_text)
-from .preflight import _canon, _contradiction_fields, _respelled_keys
+from .preflight import (
+    _canon,
+    _contradiction_fields,
+    _redact,
+    _respelled_keys,
+)
 
 
 def _exact_int(value) -> int | None:
@@ -647,7 +652,14 @@ def _snapshot_live(live) -> LiveStats | None:
                      "gross_loss_r", "shadow_fills",
                      "shadow_signals", "total_execution_cost_r",
                      "trades_with_exec_data", "reconciliations"):
-            fields[name] = getattr(live, name, 0)
+            # Non-critical fields flip too (risk9c): read
+            # twice, disagreement is corrupt evidence.
+            first = getattr(live, name, 0)
+            second = getattr(live, name, 0)
+            if type(first) is not type(second) \
+                    or first != second:
+                return None
+            fields[name] = first
         recent = getattr(live, "recent_rs", [])
         fields["recent_rs"] = list(recent) \
             if type(recent) is list else recent
@@ -658,8 +670,76 @@ def _snapshot_live(live) -> LiveStats | None:
         fields["field_counts"] = dict(counts) \
             if type(counts) is dict else counts
         return LiveStats(**fields)
-    except Exception:  # noqa: BLE001 — raising property
+    except (Exception, SystemExit):  # noqa: BLE001 — raising
+        return None  # property; KeyboardInterrupt propagates
+
+
+def _snapshot_baseline(baseline) -> Baseline | None:
+    """Frozen plain baseline (risk9c TOCTOU): a flipping
+    zone_respect property validated sane in _corrupt_inputs
+    and judged against a moved baseline in _build_checks.
+    Read twice; disagreement is corrupt evidence."""
+    try:
+        fields = {}
+        for name in ("name", "zone_respect", "win_rate",
+                     "avg_r", "profit_factor", "n_zones",
+                     "n_trades"):
+            first = getattr(baseline, name)
+            second = getattr(baseline, name)
+            if type(first) is not type(second) \
+                    or first != second:
+                return None
+            fields[name] = first
+        return Baseline(**fields)
+    except (Exception, SystemExit):  # noqa: BLE001
         return None
+
+
+def _snapshot_segment_checks(segment_checks):
+    """Materialise + freeze segment checks (risk9c): a
+    generator was consumed by validation and empty by the
+    judgement (bad segment vanished into NOMINAL); a
+    flipping live property read bad, then good.  Returns
+    plain copies, or None for corrupt evidence."""
+    if segment_checks is None:
+        return []
+    if isinstance(segment_checks, list):
+        items = list.__getitem__(segment_checks, slice(None))
+    elif isinstance(segment_checks, tuple):
+        items = list(tuple.__getitem__(segment_checks,
+                                       slice(None)))
+    elif isinstance(segment_checks, (str, bytes, dict)):
+        return None
+    else:
+        try:
+            items = []
+            for item in segment_checks:
+                items.append(item)
+                if len(items) > 10000:
+                    return None
+        except (Exception, SystemExit):  # noqa: BLE001
+            return None
+    out = []
+    for c in items:
+        try:
+            fields = {}
+            for name in ("metric", "live", "baseline",
+                         "low_95", "high_95", "low_99",
+                         "high_99", "n", "segment_status",
+                         "escalation_eligible"):
+                first = getattr(c, name)
+                second = getattr(c, name)
+                if type(first) is not type(second) \
+                        or first != second:
+                    return None
+                fields[name] = first
+            if type(c) is not Check and not isinstance(
+                    c, Check):
+                return None
+            out.append(Check(**fields))
+        except (Exception, SystemExit):  # noqa: BLE001
+            return None
+    return out
 
 
 class DivergenceMonitor:
@@ -685,7 +765,8 @@ class DivergenceMonitor:
         # backtests when a new schema field goes live.
         self.segment_baselines = segment_baselines or {}
 
-    def _corrupt_inputs(self, live, segment_checks) -> bool:
+    def _corrupt_inputs(self, live, segment_checks,
+                        baseline=None) -> bool:
         """Junk/raising stats read NOMINAL (NaN total_r) or
         crashed the check (wins>trades) before risk6c: corrupt
         evidence is HALT-shaped, never nominal, never a crash
@@ -702,7 +783,8 @@ class DivergenceMonitor:
                 return True
             if _finite(live.total_r) is None:
                 return True
-            b = self.baseline
+            b = baseline if baseline is not None \
+                else self.baseline
             if _finite(b.zone_respect, 1.0) is None \
                     or not 0.0 <= b.zone_respect <= 1.0 \
                     or _finite(b.win_rate, 1.0) is None \
@@ -723,17 +805,23 @@ class DivergenceMonitor:
                         or c.low_95 > c.high_95 \
                         or c.low_99 > c.high_99:
                     return True
-        except Exception:  # noqa: BLE001 — raising property
-            return True
+        except (Exception, SystemExit):  # noqa: BLE001
+            return True  # raising property (risk9c)
         return False
 
     def check(self, live: LiveStats, segment_checks: list[Check] | None = None) -> tuple[Status, list[Check]]:
         _orig = live
         live = _snapshot_live(live)
-        if live is None or self._corrupt_inputs(
-                live, segment_checks):
+        baseline = _snapshot_baseline(self.baseline)
+        _segment_orig = segment_checks
+        segment_checks = _snapshot_segment_checks(
+            segment_checks)
+        if live is None or baseline is None \
+                or segment_checks is None \
+                or self._corrupt_inputs(
+                    live, segment_checks, baseline):
             return Status.HALT, []
-        checks = self._build_checks(live)
+        checks = self._build_checks(live, baseline)
         # Re-read the source: a property that flips after the
         # snapshot window is corrupt evidence, not a judgement
         # on numbers that no longer exist (risk7c TOCTOU).
@@ -741,6 +829,11 @@ class DivergenceMonitor:
         if _again is None or any(
                 getattr(_again, f) != getattr(live, f)
                 for f in _LIVE_CRITICAL):
+            return Status.HALT, []
+        if _snapshot_baseline(self.baseline) != baseline:
+            return Status.HALT, []
+        if _snapshot_segment_checks(_segment_orig) \
+                != segment_checks:
             return Status.HALT, []
         # Graduation quarantine: resolve escalation rights for segmented
         # checks BEFORE partitioning. The streak file persists across restarts.
@@ -793,8 +886,9 @@ class DivergenceMonitor:
             return Status.WATCH, checks
         return Status.NOMINAL, checks
 
-    def _build_checks(self, live: LiveStats) -> list[Check]:
-        b = self.baseline
+    def _build_checks(self, live: LiveStats,
+                      baseline=None) -> list[Check]:
+        b = baseline if baseline is not None else self.baseline
         out = []
         # zone respect (binomial vs baseline rate)
         lo95, hi95 = wilson_interval(live.zones_respected, live.zones_touched, 1.96)
@@ -996,8 +1090,16 @@ class DivergenceMonitor:
 
     def report(self, live: LiveStats) -> str:
         status, checks = self.check(live)
-        lines = [f"Monitor [{self.baseline.name}]: {status.value.upper()}",
-                 f"  live trades: {live.trades} | zones: {live.zones_touched}"]
+        snap = _snapshot_live(live)
+        base = _snapshot_baseline(self.baseline)
+        name = _redact(base.name) \
+            if base is not None and type(base.name) is str \
+            else "unknown"
+        trades = snap.trades if snap is not None else "?"
+        zones = snap.zones_touched if snap is not None \
+            else "?"
+        lines = [f"Monitor [{name}]: {status.value.upper()}",
+                 f"  live trades: {trades} | zones: {zones}"]
         for c in checks:
             flag = " !!" if c.outside_99 and c.worse else (" !" if c.outside_95 and c.worse else (" *" if c.outside_95 else ""))
             seg = ""
@@ -1006,7 +1108,7 @@ class DivergenceMonitor:
             elif c.segment_status == "OK" and not c.escalation_eligible:
                 seg = " [graduating: watch-only]"
             lines.append(
-                f"  {c.metric:<13} live={c.live:.3f} baseline={c.baseline:.3f} "
+                f"  {_redact(c.metric):<13} live={c.live:.3f} baseline={c.baseline:.3f} "
                 f"95%=[{c.low_95:.3f},{c.high_95:.3f}] n={c.n}{flag}{seg}")
         lines.append("  !! = outside 99% (worse) | ! = outside 95% (worse) | * = outside band (better)")
         return "\n".join(lines)
@@ -1120,7 +1222,19 @@ class RecoveryState:
                 or (is_probation and status != Status.DEGRADED):
             raise ValueError("is_probation corrupt")
         snapshot = d.get("probation_snapshot", {})
-        if type(snapshot) is not dict:
+        if type(snapshot) is not dict or set(snapshot) - {
+                "trades", "wins", "total_r"}:
+            # Foreign/nested halt evidence inside the
+            # snapshot (risk9c: {"halted": True} /
+            # {"status": "halt"}) loaded nominal.
+            raise ValueError("probation_snapshot corrupt")
+        _snap_trades = _exact_int(snapshot.get("trades", 0))
+        _snap_wins = _exact_int(snapshot.get("wins", 0))
+        if _snap_trades is None or _snap_wins is None \
+                or not 0 <= _snap_wins <= _snap_trades \
+                or ("total_r" in snapshot
+                    and _finite(snapshot.get("total_r"))
+                    is None):
             raise ValueError("probation_snapshot corrupt")
         return cls(
             status=status,
@@ -1230,7 +1344,8 @@ class RecoveryController:
                     < timedelta(days=self.PROBATION_MIN_DAYS)
                     for t in _all_stamps))
         _snap = getattr(st, "probation_snapshot", None)
-        _snapshot_ok = type(_snap) is dict and all(
+        _snapshot_ok = type(_snap) is dict and not (
+            set(_snap) - {"trades", "wins", "total_r"}) and all(
             _finite(_snap.get(_k)) is not None
             for _k in ("trades", "wins", "total_r")
             if _k in _snap)

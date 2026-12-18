@@ -563,9 +563,21 @@ def _frame_corruption(frames: dict, now: datetime) -> str | None:
     unreadable is corruption, never freshness."""
     for key in dict.keys(frames):
         # Leet-folded forms (exec9c): H1->hi, H4->ha, D1->di.
-        if _norm_token(key) in ("hi", "ha", "di", "hl", "dl") \
+        # Risk9b: separator respellings ("h_1", "H-1", "d.1",
+        # "h 4") folded to h1/h4/d1 and evaded the leet list —
+        # judge the alnum skeleton, key text never printed.
+        _skel = ""
+        if isinstance(key, str):
+            _skel = "".join(
+                c for c in unicodedata.normalize(
+                    "NFKD", str.__str__(key)).lower()
+                if c.isalnum()).translate(
+                    str.maketrans({"i": "1", "l": "1",
+                                   "a": "4"}))
+        if (_norm_token(key) in ("hi", "ha", "di", "hl", "dl")
+                or _skel in ("h1", "h4", "d1")) \
                 and key not in ("H1", "H4", "D1"):
-            return f"frames carry respelled clock key {key!r}"
+            return "frames carry a respelled clock key"
     for tf in ("H4", "D1", "H1"):
         frame = dict.get(frames, tf)
         if frame is None:
@@ -589,13 +601,15 @@ def _frame_corruption(frames: dict, now: datetime) -> str | None:
         if isinstance(close, bool) or not (
                 type(close) in (int, float)
                 or type(close).__module__ == "numpy"):
-            return f"{tf} frame close is not a price: {close!r}"
+            return (f"{tf} frame close is not a price "
+                    f"({type(close).__name__})")
         try:
             close_f = float(close)
         except (TypeError, ValueError, OverflowError):
-            return f"{tf} frame close is not a price: {close!r}"
+            return (f"{tf} frame close is not a price "
+                    f"({type(close).__name__})")
         if not math.isfinite(close_f) or close_f <= 0:
-            return f"{tf} frame close is not a price: {close!r}"
+            return f"{tf} frame close is not a price"
         if tf in _TF_MINUTES:
             latest = _latest_close(frames, tf)
             if latest is None:
@@ -605,6 +619,36 @@ def _frame_corruption(frames: dict, now: datetime) -> str | None:
                     minutes=_TF_MINUTES[tf] + 5):
                 return (f"{tf} frame last bar closes in the "
                         f"future ({latest.isoformat()})")
+        if tf == "H1":
+            # Risk9b: a future-dated H1 frame read as a
+            # recoverable feed gap and PASSed — the entry
+            # clock priced from bars that do not exist yet.
+            # Read-only index read (CoW frames untouched).
+            try:
+                last_open = frame.index[-1]
+                if hasattr(last_open, "to_pydatetime"):
+                    last_open = last_open.to_pydatetime()
+            except Exception:  # noqa: BLE001 - unreadable clock
+                return "H1 frame present but its bar clock " \
+                    "is unreadable"
+            if not isinstance(last_open, datetime) \
+                    or last_open != last_open:  # noqa: PLR0124 - NaT
+                return ("H1 frame present but its bar clock "
+                        "is unreadable")
+            plain = datetime(
+                datetime.year.__get__(last_open),
+                datetime.month.__get__(last_open),
+                datetime.day.__get__(last_open),
+                datetime.hour.__get__(last_open),
+                datetime.minute.__get__(last_open),
+                datetime.second.__get__(last_open),
+                datetime.microsecond.__get__(last_open),
+                tzinfo=last_open.tzinfo)
+            if plain.tzinfo is None:
+                plain = plain.replace(tzinfo=timezone.utc)
+            if plain > now + timedelta(minutes=65):
+                return ("H1 frame last bar is in the future "
+                        f"({plain.isoformat()})")
     return None
 
 
@@ -623,8 +667,8 @@ def _parse_gap_stamp(value, now: datetime) -> datetime | None:
     return ts
 
 
-def _demo_proof(executor) -> str | None:
-    """Why the executor's account is not proven demo, or None.
+def _demo_proof(executor):
+    """(why-not-demo, login) for the executor's account.
 
     Demo-only is a hard invariant (exec9c): the gate PASSed
     a real (trade_mode=2) account — entries open on real
@@ -634,42 +678,121 @@ def _demo_proof(executor) -> str | None:
     own demo gate owns it); a present report must prove
     demo exactly: trade_mode exactly int 0, no respelled
     twin field, connected not False, login positive when
-    reported."""
+    reported.  Risk9b: the twin scan covers EVERY stored
+    row (a twin buried past row 64 evaded) and object
+    attributes alike, and present money must be coherent
+    (junk/negative equity, free above equity placed a PASS
+    headline over a blown book).  Login returns for the
+    post-fetch continuity re-proof; values never print."""
     fn = getattr(executor, "account_state", None)
     if fn is None:
-        return None
+        return None, None
     if not callable(fn):
-        return "demo proof unreadable: account_state not callable"
+        return "demo proof unreadable: account_state not callable", None
     acct = fn()
+    _fields = ("trade_mode", "login", "connected", "balance",
+               "equity", "free_margin", "margin_free",
+               "margin", "currency", "server")
+    _canon = {_norm_token(f) for f in _fields}
     if isinstance(acct, dict):
-        stored = dict(list(dict.items(acct))[:64])
-        for key in list(dict.keys(stored)):
-            if isinstance(key, str) and key != "trade_mode" \
-                    and _norm_token(key) == "trademode":
+        stored = dict(dict.items(acct))
+        if len(stored) > 10000:
+            return "demo proof ambiguous: account row flood", None
+        for key in dict.keys(stored):
+            if isinstance(key, str) and key not in _fields \
+                    and _norm_token(key) in _canon:
                 return ("demo proof ambiguous: respelled "
-                        f"trade_mode twin {key!r}")
+                        "account field twin"), None
         mode = dict.get(stored, "trade_mode", None)
         login = dict.get(stored, "login", None)
         connected = dict.get(stored, "connected", None)
         has_login = "login" in stored
         has_connected = "connected" in stored
+        money = {f: dict.get(stored, f) for f in
+                 ("balance", "equity", "free_margin",
+                  "margin_free", "margin") if f in stored}
     elif acct is not None:
+        try:
+            attrs = object.__getattribute__(acct, "__dict__")
+        except Exception:  # noqa: BLE001 - no stored attrs
+            attrs = {}
+        if type(attrs) is dict:
+            for key in list(dict.keys(attrs))[:512]:
+                if isinstance(key, str) \
+                        and key not in _fields \
+                        and _norm_token(key) in _canon:
+                    return ("demo proof ambiguous: respelled "
+                            "account field twin"), None
         mode = getattr(acct, "trade_mode", None)
         login = getattr(acct, "login", None)
         connected = getattr(acct, "connected", None)
         has_login = hasattr(acct, "login")
         has_connected = hasattr(acct, "connected")
+        money = {f: getattr(acct, f) for f in
+                 ("balance", "equity", "free_margin",
+                  "margin_free", "margin")
+                 if hasattr(acct, f)}
     else:
-        return "demo proof unreadable: account_state is None"
+        return "demo proof unreadable: account_state is None", None
     if type(mode) is not int or mode != 0:
-        return (f"demo proof failed: trade_mode={mode!r} is "
-                "not proven demo (0) — demo-only, entries "
-                "blocked")
+        return ("demo proof failed: trade_mode "
+                f"({type(mode).__name__}) is not proven demo "
+                "(0) — demo-only, entries blocked"), None
     if has_connected and connected is not True:
-        return "demo proof failed: account not connected"
-    if has_login and (type(login) is not int or login <= 0):
-        return "demo proof failed: account login unproven"
-    return None
+        return "demo proof failed: account not connected", None
+    if has_login and (type(login) is not int
+                      or not 0 < login < 2 ** 63):
+        return "demo proof failed: account login unproven", None
+
+    def _money_num(value):
+        if isinstance(value, bool) or value is None:
+            return None
+        try:
+            if type(value) is int:
+                out = float(value)
+            elif type(value) is float:
+                out = float.__float__(value)
+            elif type(value).__name__ == "Decimal" \
+                    and type(value).__module__ == "decimal":
+                out = float(str(value))
+            else:
+                return None
+        except (OverflowError, ValueError):
+            return None
+        return out if math.isfinite(out) \
+            and abs(out) <= 1e15 else None
+
+    parsed = {}
+    for fname, raw in money.items():
+        if raw is None and fname == "margin":
+            continue
+        num = _money_num(raw)
+        if num is None:
+            return (f"demo proof failed: account {fname} "
+                    "unreadable — money unproven"), None
+        parsed[fname] = num
+    equity = parsed.get("equity")
+    free = parsed.get("free_margin", parsed.get("margin_free"))
+    margin = parsed.get("margin")
+    if equity is not None and equity <= 0:
+        return ("demo proof failed: account equity not "
+                "positive — blown book, entries blocked"), None
+    if free is not None and free < 0:
+        return ("demo proof failed: free margin negative "
+                "— entries blocked"), None
+    if margin is not None and margin < 0:
+        return ("demo proof failed: margin negative "
+                "— entries blocked"), None
+    if equity is not None:
+        tol = max(0.02, equity * 1e-9)
+        if free is not None and free > equity + tol:
+            return ("demo proof failed: free margin above "
+                    "equity — incoherent money"), None
+        if free is not None and margin is not None \
+                and abs(equity - free - margin) > tol:
+            return ("demo proof failed: margin/free/equity "
+                    "incoherent"), None
+    return None, login if has_login else None
 
 
 def run_startup_gate(*, journal_path, symbol: str, magic: int,
@@ -700,7 +823,8 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
             # Negative/zero/huge magic matches no (or only
             # manual) broker positions: the divergence scan
             # ran blind and PASSed (modes5c).
-            raise TypeError(f"magic unreadable: {magic!r}")
+            raise TypeError("magic unreadable: "
+                            f"{type(magic).__name__}")
         if type(symbol) is not str \
                 or not symbol or symbol != symbol.strip() \
                 or len(symbol) > 32 \
@@ -709,7 +833,8 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
             # A whitespace/control symbol queries a symbol
             # the broker does not have: zero positions,
             # blind PASS (modes5c).
-            raise ValueError(f"symbol unreadable: {symbol!r}")
+            raise ValueError("symbol unreadable: "
+                             f"{type(symbol).__name__}")
         if type(frames) is not dict:
             # Exact dict (risk6b): a subclass whose get() lies
             # fabricated feed freshness / hid the H1 price.
@@ -717,7 +842,7 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
         _corrupt = _frame_corruption(frames, now)
         if _corrupt is not None:
             raise TypeError(f"frames corrupt: {_corrupt}")
-        _demo = _demo_proof(executor)
+        _demo, _demo_login = _demo_proof(executor)
         if _demo is not None:
             raise TypeError(_demo)
         gate_dir = journal_path.parent / "startup_gate"
@@ -794,8 +919,8 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                     # Junk magic filters a position out of the
                     # scan unseen; broker magic is always int.
                     raise TypeError(
-                        f"broker position magic unreadable: "
-                        f"{_m!r}")
+                        "broker position magic unreadable: "
+                        f"{type(_m).__name__}")
                 _snap.append((p, _m, getattr(p, "ticket", None),
                               getattr(p, "volume", None),
                               getattr(p, "symbol", None)))
@@ -812,7 +937,8 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
             for _p, _m, _ticket, _vol, _sym in positions:
                 if _exact_ticket(_ticket) is None:
                     raise TypeError(
-                        f"broker ticket unreadable: {_ticket!r}")
+                        "broker ticket unreadable: "
+                        f"{type(_ticket).__name__}")
                 if _vol is None or (
                         type(_vol) not in (int, float)
                         or not math.isfinite(
@@ -821,7 +947,8 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                             else float(_vol))
                         or not 0 < float(_vol) <= 100.0):
                     raise TypeError(
-                        f"broker volume unreadable: {_vol!r}")
+                        "broker volume unreadable: "
+                        f"{type(_vol).__name__}")
                 _sym_text = str.__str__(_sym) \
                     if isinstance(_sym, str) else _sym
                 if _sym is None or _sym_text != symbol:
@@ -830,7 +957,8 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                     # returned for this symbol is broker-state
                     # corruption, not agreement.
                     raise TypeError(
-                        f"broker symbol unreadable: {_sym!r}")
+                        "broker symbol unreadable: "
+                        f"{type(_sym).__name__}")
             broker_tickets = {int(row[2]) for row in positions}
             if len(broker_tickets) != len(positions):
                 raise TypeError(
@@ -861,7 +989,7 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                     if type(_pm) is not int:
                         raise TypeError(
                             "broker pending magic unreadable: "
-                            f"{_pm!r}")
+                            f"{type(_pm).__name__}")
                     _pending_rows.append(
                         (_pm, getattr(_p, "ticket", None),
                          getattr(_p, "volume", None),
@@ -872,7 +1000,7 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                 if _exact_ticket(_pticket) is None:
                     raise TypeError(
                         "broker pending ticket unreadable: "
-                        f"{_pticket!r}")
+                        f"{type(_pticket).__name__}")
                 if _pvol is None or (
                         type(_pvol) not in (int, float)
                         or not math.isfinite(
@@ -882,13 +1010,13 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                         or not 0 < float(_pvol) <= 100.0):
                     raise TypeError(
                         "broker pending volume unreadable: "
-                        f"{_pvol!r}")
+                        f"{type(_pvol).__name__}")
                 _psym_text = str.__str__(_psym) \
                     if isinstance(_psym, str) else _psym
                 if _psym is None or _psym_text != symbol:
                     raise TypeError(
                         "broker pending symbol unreadable: "
-                        f"{_psym!r}")
+                        f"{type(_psym).__name__}")
             _pending_tickets = {int(row[1])
                                 for row in _pendings}
             if len(_pending_tickets) != len(_pendings):
@@ -1121,6 +1249,29 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
         lines.append(f"needs review: {report.needs_review}")
 
     if report.ready:
+        # Risk9b: demo/identity re-proved AFTER the broker
+        # fetch — an account flipping demo->live (or login
+        # A->B) during recovery PASSed on the stale proof
+        # and opened entries on an unjudged account.
+        try:
+            _demo2, _login2 = _demo_proof(executor)
+        except Exception as exc:  # noqa: BLE001 - unproven
+            _demo2 = ("demo re-proof unreadable "
+                      f"({type(exc).__name__})")
+            _login2 = None
+        if _demo2 is not None or (
+                _demo_login is not None
+                and _login2 != _demo_login):
+            reason = _demo2 or (
+                "account login switched during startup "
+                "gate — identity unproven")
+            return GateVerdict(
+                ready=False,
+                headline=(f"Startup gate: BLOCKED — {reason}. "
+                          "New entries blocked; open "
+                          "positions still managed."),
+                lines=[reason], block_reason=reason,
+                report=report)
         if report.gaps_open:
             headline = ("Startup gate: PASS WITH FEED GAP — journal "
                         "sound, broker and journal agree, feed gap "

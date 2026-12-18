@@ -785,6 +785,15 @@ _KEY_CONFUSABLES = {
     "\u03bf": "o", "\u03b1": "a", "\u043d": "h",
     "\u043a": "k", "\u043c": "m", "\u0442": "t",
     "\u0432": "b", "\u0454": "e", "\u0455": "s",
+    # Risk9b: Greek/Armenian lookalikes the first map missed
+    # ("\u03b5quity" beside equity placed on an ambiguous book).
+    "\u03b5": "e", "\u03b9": "i", "\u03ba": "k",
+    "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
+    "\u03c5": "u", "\u03c7": "x", "\u03c9": "w",
+    "\u03b2": "b", "\u03b3": "y", "\u03bb": "l",
+    "\u0585": "o", "\u057d": "u", "\u0561": "a",
+    "\u0433": "r", "\u0434": "d", "\u0437": "3",
+    "\u043b": "n", "\u043f": "n", "\u0444": "o",
 }
 
 
@@ -817,6 +826,70 @@ def _norm_acct_key(value) -> str:
                    for c in text.strip().lower())
 
 
+# "1" is i-or-l leet (ba1ance/ha1ted/ki11): l canonicalizes
+# to i so both spellings fold to one field name.
+_LEET_FOLD = {"0": "o", "1": "i", "3": "e", "4": "a",
+              "5": "s", "7": "t", "8": "b", "@": "a",
+              "$": "s", "!": "i", "|": "i", "l": "i"}
+
+
+def _fold_field_name(value) -> str:
+    """Field name folded for respelling detection (risk9b).
+
+    Percent-encoding ("%65quity", "equity%00"), literal unicode
+    escapes ("equ\\u0069ty") and leet ("equ1ty", "trade_m0de",
+    "fr33_margin") beside the exact row are the same field in
+    costume — the exact-key read judged one row while a second
+    spelling carried the real account.  Decoding is bounded
+    and judged on stored text only."""
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            value = bytes(value).decode("utf-8", "strict")
+        except (UnicodeDecodeError, ValueError):
+            return ""
+    if not isinstance(value, str):
+        return ""
+    text = str.__str__(value)
+    for _ in range(3):
+        decoded = re.sub(
+            r"%([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), text)
+        decoded = re.sub(
+            r"\\u([0-9a-fA-F]{4})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = re.sub(
+            r"\\x([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        if decoded == text:
+            break
+        text = decoded
+    folded = "".join(
+        c for c in _norm_acct_key(text)
+        if c not in "_-. \t\x00")
+    return "".join(_LEET_FOLD.get(c, c) for c in folded)
+
+
+def _respelled_stop_attr(obj, canonical, *, stop_value):
+    """True when a respelled twin of a stop attribute carries
+    a stop value beside the exact attribute (risk9b:
+    cfg.pau5ed=True / guards.ha1ted=True / _regime_pau5e
+    rode past dispatch while the exact reads said go)."""
+    try:
+        stored = object.__getattribute__(obj, "__dict__")
+    except Exception:  # noqa: BLE001 - no stored attrs
+        return False
+    if type(stored) is not dict:
+        return False
+    target = _fold_field_name(canonical)
+    for key, value in list(dict.items(stored))[:512]:
+        if key == canonical or type(key) is not str:
+            continue
+        if _fold_field_name(key) == target \
+                and stop_value(value):
+            return True
+    return False
+
+
 def _respelled_acct_keys(acct, known) -> list:
     """Stored keys that respell a known account field (risk6b):
     a "Trade_Mode": 2 beside (or instead of) trade_mode hid a
@@ -825,9 +898,7 @@ def _respelled_acct_keys(acct, known) -> list:
     read is corrupt, never a pass.  Exact stored keys stand."""
     if not isinstance(acct, dict):
         return []
-    def _fold(k):
-        return "".join(c for c in _norm_acct_key(k)
-                       if c not in "_-. \t")
+    _fold = _fold_field_name
     _known_fold = {_fold(k) for k in known}
     out = []
     for key in dict.keys(acct):
@@ -1167,6 +1238,42 @@ def _kill_switch_present(path) -> bool:
         return p.exists() or p.is_symlink()
     except Exception:  # noqa: BLE001 - unreadable = present
         return True
+
+
+def _kill_switch_at_dispatch(path) -> bool:
+    """Kill switch judged at dispatch (risk9b): the exact file
+    (dangling symlink included — guards.kill_switch_active
+    follows links and read a dangling KILL as absent), plus a
+    respelled sibling in the same directory ("ki11", "K1LL",
+    "KILL ", "kill.txt") — the owner's stop in costume is
+    still the owner's stop.  Bounded directory scan."""
+    if path is None:
+        return False
+    if _kill_switch_present(path):
+        return True
+    try:
+        p = Path(path)
+        parent = p.parent
+        stem = p.name.rsplit(".", 1)[0] \
+            if "." in p.name else p.name
+        target = _fold_field_name(stem)
+        if not target or not parent.is_dir():
+            return False
+        scanned = 0
+        for entry in os.scandir(parent):
+            scanned += 1
+            if scanned > 8192:
+                break
+            name = entry.name
+            if name == p.name:
+                continue
+            entry_stem = name.rsplit(".", 1)[0] \
+                if "." in name else name
+            if _fold_field_name(entry_stem.strip()) == target:
+                return True
+    except Exception:  # noqa: BLE001 - unreadable = present
+        return True
+    return False
 
 
 #: Minimum closed H1 bars for a warm start to read ready
@@ -29869,19 +29976,23 @@ class MT5Runner:
         # exact ticket identity still count in full.
         _held = set(tickets)
         try:
+            # Risk9b: snapshot is_layer ONCE per pending — a
+            # flipping getter (False on the layer sum, True on
+            # the slot sum) counted a committed pending as
+            # zero slots and dispatched over the cap.  The
+            # snapshot is shared with the send-gate union so
+            # both legs judge the same book.  Exact True only:
+            # is_layer="false"/1 is junk and counts a slot.
+            _layer_snapshot = {
+                t: getattr(st, "is_layer", False) is True
+                for t, st in dict.items(pendings)}
+            self._slot_layer_snapshot = _layer_snapshot
             _layer_pendings = sum(
-                1 for t, s in dict.items(pendings)
-                if t not in _held
-                and getattr(s, "is_layer", False) is True)
+                1 for t, is_layer in _layer_snapshot.items()
+                if t not in _held and is_layer)
             _pending_slots = sum(
-                1 for t, s in dict.items(pendings)
-                # Exact True only: is_layer="false"/1 is junk,
-                # and junk counts a slot (never a free layer
-                # ride).  Order7c: a dying is_layer getter
-                # crashed dispatch unnamed; unreadable slot
-                # state reads FULL, like every shape above.
-                if t not in _held
-                and getattr(s, "is_layer", False) is not True)
+                1 for t, is_layer in _layer_snapshot.items()
+                if t not in _held and not is_layer)
             _foreign_tickets = set()
             _foreign_slots = 0
             for _row in foreign:
@@ -30896,6 +31007,7 @@ class MT5Runner:
         # feed-vs-executor) placed on an account nobody judged,
         # both reads demo.
         _seen_identity: dict = {}
+        _seen_money: list = []
 
         def _refusal():
             # Risk8b: an exception inside the risk check itself
@@ -30915,11 +31027,37 @@ class MT5Runner:
 
         def _refusal_inner():
             if getattr(self.cfg, "paused", None) is not False or \
-                    getattr(self, "_regime_pause", None) is not None:
+                    getattr(self, "_regime_pause", None) is not None \
+                    or _respelled_stop_attr(
+                        self.cfg, "paused",
+                        stop_value=lambda v: v is not False) \
+                    or _respelled_stop_attr(
+                        self, "_regime_pause",
+                        stop_value=lambda v: v is not None):
                 return OrderResult(
                     False,
                     message="runner paused at broker send",
                     reason_code="path.paused")
+            # Risk9b: kill switch judged here, on disk, exact
+            # + respelled sibling + dangling symlink — the
+            # guards read follows symlinks and knew only its
+            # own path, so a dangling/respelled owner stop
+            # dispatched.
+            _kill_paths = []
+            for _kp in (getattr(self.cfg, "kill_switch_path",
+                                None),
+                        getattr(getattr(self, "guards", None),
+                                "kill_switch_path", None)):
+                if _kp is not None and _kp not in _kill_paths:
+                    _kill_paths.append(_kp)
+            if any(_kill_switch_at_dispatch(_kp)
+                   for _kp in _kill_paths):
+                return OrderResult(
+                    False,
+                    message="kill switch present at broker "
+                            "send — owner stop on disk, "
+                            "refused",
+                    reason_code="path.halt")
             _gate_block = getattr(
                 self, "_startup_gate_block", None)
             if _gate_block is not None:
@@ -30983,7 +31121,8 @@ class MT5Runner:
                     if _respelled_acct_keys(state, (
                             "trade_mode", "login", "connected",
                             "balance", "equity", "currency",
-                            "server")):
+                            "server", "free_margin",
+                            "margin_free", "margin")):
                         _demo_unknown = True
                         _money_unknown.append(
                             "respelled account field")
@@ -31059,6 +31198,51 @@ class MT5Runner:
                         _bal = None
                 if _eq is not None:
                     _money_pairs.append((_eq, _bal))
+                # Risk9b: free-margin/margin money was never
+                # read at send — free above equity, negative
+                # free, junk free and margin+free != equity
+                # (money that cannot exist) all placed.
+                _free_raw = _get("free_margin")
+                if _free_raw is _absent:
+                    _free_raw = _get("margin_free")
+                else:
+                    _alt_free = _get("margin_free")
+                    if _alt_free is not _absent and \
+                            _layer_num(_alt_free) != \
+                            _layer_num(_free_raw):
+                        _money_unknown.append("free_margin")
+                _free = None
+                if _free_raw is not _absent:
+                    _free = _layer_num(_free_raw)
+                    if _free is None or _free < 0 \
+                            or _free > 1e12:
+                        _money_unknown.append("free_margin")
+                        _free = None
+                _margin_raw = _get("margin")
+                _margin = None
+                if _margin_raw is not _absent \
+                        and _margin_raw is not None:
+                    _margin = _layer_num(_margin_raw)
+                    if _margin is None or _margin < 0 \
+                            or _margin > 1e12:
+                        _money_unknown.append("margin")
+                        _margin = None
+                if _eq is not None:
+                    _tol = max(0.02, _eq * 1e-9)
+                    if _free is not None \
+                            and _free > _eq + _tol:
+                        _money_unknown.append(
+                            "free_margin above equity")
+                    if _margin is not None \
+                            and _margin > _eq + _tol:
+                        _money_unknown.append(
+                            "margin above equity")
+                    if _free is not None \
+                            and _margin is not None \
+                            and abs(_eq - _free - _margin) \
+                            > _tol:
+                        _money_unknown.append(
+                            "margin/free/equity incoherent")
 
             # Exec8c: a present-but-non-callable account_state,
             # and NO account read at all, both placed on stale
@@ -31100,6 +31284,32 @@ class MT5Runner:
                             + " — the account judged is not "
                             "the account sending, refused",
                     reason_code="path.account_identity")
+            # Risk9b: feed-vs-executor (or pass-vs-pass) money
+            # disagreement beyond tick noise is a stale/foreign
+            # read — the worse read governing still placed
+            # when neither breached (10000 vs 9200).  One
+            # account, one money truth, or refuse named.
+            _all_pairs = _seen_money + _money_pairs
+            for _i in range(len(_all_pairs)):
+                for _j in range(_i + 1, len(_all_pairs)):
+                    for _idx in (0, 1):
+                        _a = _all_pairs[_i][_idx]
+                        _b = _all_pairs[_j][_idx]
+                        if _a is None or _b is None:
+                            continue
+                        if abs(_a - _b) > max(
+                                10.0, 0.01 * max(_a, _b)):
+                            return OrderResult(
+                                False,
+                                message="account money "
+                                        "disagreement at "
+                                        "broker send: equity/"
+                                        "balance reads differ "
+                                        "beyond tick noise — "
+                                        "stale or foreign "
+                                        "account read, refused",
+                                reason_code="path.account_state")
+            _seen_money.extend(_money_pairs)
             _seen_identity.update(_identity)
             if not _allow_live and (_demo_unknown
                                     or not _modes or any(
@@ -31169,6 +31379,10 @@ class MT5Runner:
                 _kill = _kill_fn() if callable(_kill_fn) else None
             except Exception:  # noqa: BLE001 — unknown = refuse
                 _halted, _kill = None, None
+            if _respelled_stop_attr(
+                    _guards, "halted",
+                    stop_value=lambda v: v is not False):
+                _halted = True
             if _halted is not False or _kill is not False:
                 _nums = ""
                 if _worst_eq is not None:
@@ -31186,11 +31400,19 @@ class MT5Runner:
                              f"start {_start:.2f}"
                              if _start else
                              f" equity {_worst_eq:.2f}")
+                # Risk9b: halt/kill values are untrusted
+                # shapes — a secret-bearing repr rode the
+                # refusal into journals/alerts.  Bools name
+                # themselves; anything else is its type.
+                _halt_txt = _halted if type(_halted) is bool \
+                    else type(_halted).__name__
+                _kill_txt = _kill if type(_kill) is bool \
+                    else type(_kill).__name__
                 return OrderResult(
                     False,
                     message="risk halt re-check at broker send: "
-                            f"halted={_halted!r} "
-                            f"kill_switch={_kill!r}{_nums} — "
+                            f"halted={_halt_txt} "
+                            f"kill_switch={_kill_txt}{_nums} — "
                             "not proven unhalted, refused",
                     reason_code="path.halt")
             # A partially-constructed runner with no book at
@@ -31252,13 +31474,17 @@ class MT5Runner:
                         _free_layer = 0
                         if type(_pendings) is dict:
                             _union |= set(dict.keys(_pendings))
-                            if _held and any(
-                                    t not in _held
-                                    and getattr(
-                                        s, "is_layer",
-                                        False) is True
-                                    for t, s in dict.items(
-                                        _pendings)):
+                            # Risk9b: the slot snapshot, never a
+                            # re-read of a flipping is_layer.
+                            _snap_layers = getattr(
+                                self, "_slot_layer_snapshot",
+                                None)
+                            if _held and type(
+                                    _snap_layers) is dict \
+                                    and any(
+                                        t not in _held and v
+                                        for t, v in
+                                        _snap_layers.items()):
                                 _free_layer = 1
                         for _row in getattr(
                                 self, "_foreign_positions",
@@ -31362,6 +31588,39 @@ class MT5Runner:
                 message="reentrant dispatch inside a broker "
                         "send — refused, one send in flight",
                 reason_code="order.duplicate_inflight")
+        # Risk9b: halt re-judged between filling-mode retries
+        # (round8 residual) — the executor consults this hook
+        # immediately before EACH send attempt, so a halt /
+        # pause / kill landing after a failed filling attempt
+        # refuses the retry instead of riding the stale gate.
+        def _halt_check():
+            try:
+                if getattr(self.cfg, "paused", None) \
+                        is not False:
+                    return True
+                if getattr(self, "_regime_pause", None) \
+                        is not None:
+                    return True
+                _g = getattr(self, "guards", None)
+                if getattr(_g, "halted", None) is not False:
+                    return True
+                if _respelled_stop_attr(
+                        _g, "halted",
+                        stop_value=lambda v: v is not False):
+                    return True
+                _kp = getattr(self.cfg, "kill_switch_path",
+                              None)
+                if _kp is not None and \
+                        _kill_switch_at_dispatch(_kp):
+                    return True
+            except Exception:  # noqa: BLE001 - unknown = halt
+                return True
+            return False
+
+        try:
+            executor.halt_check = _halt_check
+        except Exception:  # noqa: BLE001,S110 - refusal passes stand
+            pass
         self._order_send_inflight = True
         try:
             return normalize_order_result(

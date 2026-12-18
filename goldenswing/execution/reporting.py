@@ -165,8 +165,13 @@ def _unbooked_row(row: dict) -> bool:
     for key in ("unbooked", "pending", "void", "cancelled",
                 "canceled"):
         value = row.get(key)
-        if value is not None and value is not False \
-                and value != 0:
+        if value is None or value is False:
+            continue
+        try:
+            flagged = value != 0
+        except (Exception, SystemExit):  # noqa: BLE001
+            return True  # evil __eq__ (risk9c): unproven
+        if flagged:
             return True
     outcome = row.get("outcome")
     if isinstance(outcome, str):
@@ -187,6 +192,18 @@ def _unbooked_row(row: dict) -> bool:
     return False
 
 
+def _evil_flag(value) -> bool:
+    """A flag whose comparison raises (risk9c SystemExit
+    __eq__): the row is corrupt evidence, never graded."""
+    if value is None or value is False or value is True:
+        return False
+    try:
+        _ = value != 0
+    except (Exception, SystemExit):  # noqa: BLE001
+        return True
+    return False
+
+
 def _dict_rows(rows) -> list[dict]:
     """Trade rows only — a junk entry is not a trade and must
     not inflate the count or render as one.  A dict subclass
@@ -194,8 +211,31 @@ def _dict_rows(rows) -> list[dict]:
     identity, so an aliased row stays one object): a lying
     ``get`` must not answer r_net one way for the win count
     and another for the total."""
-    if not isinstance(rows, (list, tuple)):
+    # Stored members win over a lying list/tuple subclass
+    # __iter__ (risk9c: stored -5R loss, iterated +2R win);
+    # a generator is real input, consumed once — returning
+    # [] hid its late loss rows behind "no closed trades".
+    _truncated = False
+    if isinstance(rows, list):
+        rows = list.__getitem__(rows, slice(None))
+    elif isinstance(rows, tuple):
+        rows = list(tuple.__getitem__(rows, slice(None)))
+    elif isinstance(rows, (str, bytes, dict)) or rows is None:
         return []
+    else:
+        try:
+            materialized = []
+            for _item in rows:
+                materialized.append(_item)
+                if len(materialized) > 100_000:
+                    _truncated = True
+                    break
+            rows = materialized
+        except (Exception, SystemExit):  # noqa: BLE001
+            # Forged stream raising SystemExit (risk9c):
+            # unproven stand-in, never an empty green book.
+            # KeyboardInterrupt propagates.
+            return [{"needs_review": True}]
     out, memo = [], {}
     for r in rows:
         if not isinstance(r, dict):
@@ -238,13 +278,16 @@ def _dict_rows(rows) -> list[dict]:
                             and not isinstance(v, bool):
                         v = int.__int__(v)
                     plain[key] = v
-                if _unbooked_row(plain):
+                if _unbooked_row(plain) or _evil_flag(
+                        plain.get("needs_review")):
                     # Economics unproven, never graded.
                     plain = {"needs_review": True}
                 memo[id(r)] = plain
-            except Exception:  # noqa: BLE001, S112 - unreadable
-                continue       # row is absent, never a trade
+            except (Exception, SystemExit):  # noqa: BLE001
+                memo[id(r)] = {"needs_review": True}
         out.append(memo[id(r)])
+    if _truncated:
+        out.append({"needs_review": True})
     return out
 
 
@@ -332,6 +375,15 @@ def _ts_key(trade):
     return (0, parsed.timestamp(), "")
 
 
+def _flagged_value(value) -> bool:
+    if value is None or value is False:
+        return False
+    try:
+        return value != 0
+    except (Exception, SystemExit):  # noqa: BLE001
+        return True  # evil __eq__ (risk9c): flagged
+
+
 def _r_of(row) -> float | None:
     return _finite(row.get("r_net")) if isinstance(row, dict) else None
 
@@ -347,7 +399,7 @@ def _use_index(journal) -> bool:
         return False
     try:
         refresh()
-    except Exception:  # noqa: BLE001 - refresh failure falls back
+    except (Exception, SystemExit):  # noqa: BLE001
         # to the full scan
         return False
     return getattr(journal, "index_ready", False) is True
@@ -362,8 +414,8 @@ def _index_call(journal, name):
         return False, None
     try:
         return True, fn()
-    except Exception:  # noqa: BLE001 - fall back to scan
-        return False, None
+    except (Exception, SystemExit):  # noqa: BLE001
+        return False, None  # fall back to scan (risk9c)
 
 
 def _dedupe_trades(trades: list[dict]) -> list[dict]:
@@ -422,8 +474,8 @@ def _trade_key(t: dict):
         return None
     ticket = t.get("ticket")
     if isinstance(ticket, str) and ticket.strip():
-        try:    # ticket 1 respelled "1" is the same ticket
-            ticket = float(ticket.strip())
+        try:    # ticket 1 respelled "1"/"%31" is one ticket
+            ticket = float(_canon_label(ticket))
         except ValueError:
             pass
     ticket_key = _canon_num(ticket) \
@@ -493,12 +545,17 @@ def iter_paper_trades(journal: TradeJournal) -> list[dict]:
         return []
     fold = TradeBookFold()
     trades: list[dict] = []
-    for r in journal.iter_records():
-        if not isinstance(r, dict):
-            continue
-        opened = fold.add(r)
-        if opened is not None:
-            trades.append(_join_open_close(opened, r))
+    try:
+        for r in journal.iter_records():
+            if not isinstance(r, dict):
+                continue
+            opened = fold.add(r)
+            if opened is not None:
+                trades.append(_join_open_close(opened, r))
+    except SystemExit:
+        # Forged journal stream (risk9c): unproven stand-in,
+        # never an empty book.  KeyboardInterrupt propagates.
+        trades.append({"needs_review": True})
     trades = _dedupe_trades(trades)
     trades.sort(key=_ts_key)
     return trades
@@ -518,9 +575,12 @@ def open_positions(journal: TradeJournal) -> list[dict]:
     if not callable(getattr(journal, "iter_records", None)):
         return []
     fold = TradeBookFold()
-    for r in journal.iter_records():
-        if isinstance(r, dict):
-            fold.add(r)
+    try:
+        for r in journal.iter_records():
+            if isinstance(r, dict):
+                fold.add(r)
+    except SystemExit:
+        return [{"needs_review": True}]
     return _copy_rows(fold.open_positions())
 
 
@@ -579,21 +639,27 @@ def trade_book_scan(journal: TradeJournal, today: str
         return [], [], 0
     fold = TradeBookFold()
     todays: list[dict] = []
-    for r in journal.iter_records():
-        if not isinstance(r, dict):
-            continue
-        opened = fold.add(r)
-        ts = r.get("ts")
-        if opened is not None and today \
-                and _trading_day_of_ts(ts) == today:
-            todays.append(_join_open_close(opened, r))
+    _stream_broke = False
+    try:
+        for r in journal.iter_records():
+            if not isinstance(r, dict):
+                continue
+            opened = fold.add(r)
+            ts = r.get("ts")
+            if opened is not None and today \
+                    and _trading_day_of_ts(ts) == today:
+                todays.append(_join_open_close(opened, r))
+    except SystemExit:
+        _stream_broke = True
+        todays.append({"needs_review": True})
     # Same dedupe the index path applies above, so scan and
     # index answer identically on every stream.
     todays = _dedupe_trades(todays)
     todays.sort(key=_ts_key)
     bad = _exact_int(getattr(journal, "last_read_bad_lines", 0))
     return todays, _copy_rows(fold.open_positions()), \
-        max(0, bad) if bad is not None else 0
+        max(1 if _stream_broke else 0,
+            bad) if bad is not None else 1
 
 
 def _pf(gross_win: float, gross_loss: float,
@@ -718,9 +784,7 @@ def _stats(rows: list[dict]) -> dict:
         "r_unknown": n - len(rs),
         "needs_review": sum(
             1 for r in rows
-            if r.get("needs_review") is not None
-            and r.get("needs_review") is not False
-            and r.get("needs_review") != 0)
+            if _flagged_value(r.get("needs_review")))
         + _conflicting_identities(rows),
     }
     if overflow:
@@ -755,9 +819,7 @@ class _Agg:
     def add(self, t: dict) -> None:
         self.n += 1
         if isinstance(t, dict) \
-                and t.get("needs_review") is not None \
-                and t.get("needs_review") is not False \
-                and t.get("needs_review") != 0:
+                and _flagged_value(t.get("needs_review")):
             self.needs_review += 1
         r = _r_of(t)
         if r is None:
@@ -825,7 +887,18 @@ def _scan(journal, *, today: str | None = None,
     fold = TradeBookFold()
     records = journal.iter_records() \
         if callable(getattr(journal, "iter_records", None)) else []
-    for r in records:
+    try:
+        _records_iter = iter(records)
+    except (Exception, SystemExit):  # noqa: BLE001
+        _records_iter = iter([{"needs_review": True}])
+    while True:
+        try:
+            r = next(_records_iter)
+        except StopIteration:
+            break
+        except SystemExit:
+            book.add({"needs_review": True})
+            break
         if not isinstance(r, dict):
             continue
         opened = fold.add(r)
@@ -995,8 +1068,11 @@ def _win_fmt(value) -> str:
     if v is None:
         return "n/a"
     text = f"{v:.0f}"
-    for places in (1, 2, 3, 4):
-        if text not in ("0", "100") or v in (0.0, 100.0):
+    for places in (1, 2, 3, 4, 5, 6):
+        parsed = float(text)
+        if v in (0.0, 100.0) or not (
+                (v < 100.0 and parsed >= 100.0)
+                or (v > 0.0 and parsed <= 0.0)):
             break
         text = f"{v:.{places}f}"
     return text
@@ -1356,9 +1432,11 @@ def _pf_fmt(pf: float) -> str:
     # PF dressing (jrnl8b): 0.9996 is not 1.00 beside a
     # losing total; a positive PF is not 0.00.
     text = f"{v:.2f}"
-    for places in (3, 4, 5, 6):
-        if not ((text == "1.00" and v != 1.0)
-                or (text == "0.00" and v > 0)):
+    for places in (3, 4, 5, 6, 7, 8):
+        parsed = float(text)
+        if not (((v < 1.0 and parsed >= 1.0)
+                 or (v > 1.0 and parsed <= 1.0))
+                or (v > 0 and parsed <= 0.0)):
             break
         text = f"{v:.{places}f}"
     return text
@@ -1696,15 +1774,26 @@ def daily_recap_image_stats(journal: TradeJournal, day, *,
                     or not 0.01 <= _lim <= 0.50):
                 _corrupt = True
             _anchor = _bounded(plain.get("day_start_balance"))
+            # The guard judges the EQUITY leg (risk9c:
+            # equity 80 / balance 100 / anchor 100 claimed
+            # 0% drawdown — balance-leg arithmetic hid a
+            # 20% equity drawdown past the sole halt).
+            _leg = out["equity"] if out["equity"] is not None \
+                else out["balance"]
             if "day_start_balance" in plain \
                     and plain.get("day_start_balance") \
                     is not None and (
                     _anchor is None or _anchor <= 0
-                    or (out["balance"] is not None
+                    or (_leg is not None
                         and _raw_dd is not None
-                        and abs((_anchor - out["balance"])
+                        and abs((_anchor - _leg)
                                 / _anchor - _raw_dd)
-                        > 0.001)):
+                        > 0.001)
+                    or (_anchor is not None and _anchor > 0
+                        and _leg is not None
+                        and (_anchor - _leg) / _anchor
+                        >= out["drawdown_limit"]
+                        and plain.get("halted") is not True)):
                 _corrupt = True
             _distance = _bounded(plain.get("distance_pct"))
             if "distance_pct" in plain \

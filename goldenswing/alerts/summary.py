@@ -14,7 +14,13 @@ import unicodedata
 from datetime import date, datetime, timedelta, timezone
 
 from ..live.market_hours import trading_day
-from ..live.preflight import _canon, _contradiction_fields, _redact, _respelled_keys
+from ..live.preflight import (
+    _canon,
+    _contradiction_fields,
+    _pct_text,
+    _redact,
+    _respelled_keys,
+)
 from .model import (
     MAX_MONEY,
     MAX_R,
@@ -156,8 +162,9 @@ def _canon_id(aid: str) -> str:
     case, surrounding/inner whitespace, zero-width and
     homoglyph respellings of an alert id are the same
     close, never a second trade in the net/win rate."""
-    folded = unicodedata.normalize("NFKC", aid).casefold()
-    folded = folded.translate(_ID_CONFUSABLES)
+    # Percent/entity dress too (risk9c: "%35"/"&#53;" beside
+    # "5" counted one close three times into the net).
+    folded = _canon(aid).translate(_ID_CONFUSABLES)
     return "".join(
         ch for ch in folded
         if not ch.isspace()
@@ -316,7 +323,14 @@ def build_daily_summary(*, day: str | None = None,
                         continue
                     _seen_obj.add(id(_r))
                 _uniq.append(_r)
-            record_list = [_snapshot_rec(r) for r in _uniq]
+            try:
+                record_list = [_snapshot_rec(r) for r in _uniq]
+            except (Exception, SystemExit):  # noqa: BLE001
+                # Forged row raising SystemExit (risk9c):
+                # unknown day, never a crash/green net.
+                # KeyboardInterrupt propagates.
+                record_list = []
+                records_known = False
         else:
             try:
                 record_list = []
@@ -330,9 +344,9 @@ def build_daily_summary(*, day: str | None = None,
                     if len(record_list) > _MAX_RECORDS:
                         records_known = False
                         break
-            except Exception:  # noqa: BLE001 — torn journal
-                record_list = []
-                records_known = False
+            except (Exception, SystemExit):  # noqa: BLE001
+                record_list = []  # torn journal / forged
+                records_known = False  # SystemExit (risk9c)
     _known = ("type", "ts", "timestamp", "alert_id",
               "ticket", "pnl_money", "r_net", "needs_review",
               "status", "state", "outcome", "booked",
@@ -598,7 +612,8 @@ def build_daily_summary(*, day: str | None = None,
         # the 15% limit the display is precise (risk8c:
         # 14.96% rendered "15.0%" beside green).
         if drawdown is not None and 0.14 <= drawdown < 0.155:
-            lines.append(f"Drawdown today: {drawdown:.2%}")
+            lines.append(
+                f"Drawdown today: {_pct_text(drawdown)}")
         else:
             lines.append(f"Drawdown today: {drawdown:.1%}"
                          if drawdown is not None
@@ -634,7 +649,8 @@ def build_daily_summary(*, day: str | None = None,
     elif halted is False and drawdown is not None \
             and drawdown >= 0.14:
         lines.append(
-            f"⚠️ Drawdown {drawdown:.2%} within 1 point of "
+            f"⚠️ Drawdown {_pct_text(drawdown)} within "
+            "1 point of "
             "the 15% limit — one adverse move latches "
             "the halt")
     if unresolved and records_known:
@@ -658,9 +674,11 @@ def build_daily_summary(*, day: str | None = None,
         # "100%" win rate; 1W/199L wore "0%"): precision
         # grows until the printed rate is on the true side.
         wr_txt = f"{wr:.0%}"
-        for _places in (1, 2, 3, 4):
-            if wr_txt not in ("0%", "100%") or \
-                    wr in (0.0, 1.0):
+        for _places in (1, 2, 3, 4, 5, 6):
+            _parsed = float(wr_txt.rstrip("%")) / 100.0
+            if wr in (0.0, 1.0) or not (
+                    (wr < 1.0 and _parsed >= 1.0)
+                    or (wr > 0.0 and _parsed <= 0.0)):
                 break
             wr_txt = f"{wr:.{_places}%}"
         lines.append(f"Win rate today: {wr_txt}{suffix}")

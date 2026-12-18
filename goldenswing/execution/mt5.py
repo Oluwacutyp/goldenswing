@@ -1960,8 +1960,9 @@ class MT5Executor(Executor):
                 or not 0 < _login < 2 ** 63:
             return OrderResult(
                 False,
-                message=f"account login {_safe_repr(_login)} is not a "
-                        f"proven account — refused pre-send",
+                message="account login "
+                        f"({type(_login).__name__}) is not a "
+                        "proven account — refused pre-send",
                 reason_code="order.not_demo")
         mode = getattr(acct, "trade_mode", None)
         if getattr(self, "allow_live", None) is not True \
@@ -2028,13 +2029,65 @@ class MT5Executor(Executor):
         if now != expected:
             return OrderResult(
                 False, ticket=ticket,
-                message=f"account identity switched during "
-                        f"send ({expected} -> {now}) — "
-                        f"outcome unknown, reconcile against "
-                        f"positions",
+                message="account identity switched during "
+                        "send ("
+                        + self._identity_diff(expected, now)
+                        + ") — outcome unknown, reconcile "
+                        "against positions",
                 retcode=retcode,
                 reason_code="order.unknown_broker")
         return None
+
+    def _halt_refusal(self) -> OrderResult | None:
+        """Halt re-judged before EACH open send attempt
+        (risk9b, round8 residual): a halt/pause/kill latching
+        between filling-mode retries rode the stale place
+        gate into the retry.  The runner wires ``halt_check``
+        at dispatch; absent hook is the legacy direct seam.
+        A present hook must answer exactly False — junk,
+        truthy or raising is halted/unproven, never a send.
+        BaseException propagates (pre-send operator stop)."""
+        hook = getattr(self, "halt_check", None)
+        if hook is None:
+            return None
+        if not callable(hook):
+            return OrderResult(
+                False,
+                message="risk halt check unreadable at send "
+                        "boundary — refused pre-send",
+                reason_code="order.halt")
+        try:
+            halted = hook()
+        except Exception as exc:  # noqa: BLE001 - unproven
+            return OrderResult(
+                False,
+                message="risk halt check raised "
+                        f"{type(exc).__name__} at send "
+                        "boundary — refused pre-send",
+                reason_code="order.halt")
+        if halted is not False:
+            return OrderResult(
+                False,
+                message="risk halt active at send boundary "
+                        "— refused pre-send, no retry rides "
+                        "a latched halt",
+                reason_code="order.halt")
+        return None
+
+    @staticmethod
+    def _identity_diff(expected, now) -> str:
+        """Identity fields that differ, names only (risk9b:
+        the pinned tuple printed the login into refusal
+        text that rides journals/alerts/mirror)."""
+        names = ("login", "currency", "trade_mode",
+                 "leverage")
+        if not isinstance(expected, tuple) \
+                or not isinstance(now, tuple):
+            return "identity"
+        diff = [names[i] for i in range(
+            min(len(names), len(expected), len(now)))
+            if expected[i] != now[i]]
+        return ", ".join(diff) if diff else "identity"
 
     def _margin_refusal(self, symbol: str, direction: int,
                         volume: float, price: float,
@@ -2073,6 +2126,10 @@ class MT5Executor(Executor):
                 message=f"insufficient margin: {detail} — "
                         f"refused pre-send",
                 reason_code="order.insufficient_margin")
+
+        _halt = self._halt_refusal()
+        if _halt is not None:
+            return _halt, expected
 
         def judge():
             """(refusal, account) for one full gate pass."""
@@ -2161,9 +2218,10 @@ class MT5Executor(Executor):
             # margin under different terms than the send
             # would get, or on a different account entirely.
             return refuse(
-                f"account identity changed during gate "
-                f"({expected or first_id} -> {second_id})"), \
-                second_id
+                "account identity changed during gate ("
+                + self._identity_diff(
+                    expected or first_id, second_id)
+                + ")"), second_id
         return None, second_id
 
     @staticmethod
@@ -2869,6 +2927,9 @@ class MT5Executor(Executor):
             if margin_context is None:
                 if "position" in base:
                     return None
+                _halt = self._halt_refusal()
+                if _halt is not None:
+                    return _halt
                 try:
                     acct = self.account_state()
                 except Exception as exc:  # noqa: BLE001
@@ -2885,9 +2946,11 @@ class MT5Executor(Executor):
                 if pinned is not None and now != pinned:
                     return OrderResult(
                         False,
-                        message=f"account identity switched "
-                                f"before send ({pinned} -> "
-                                f"{now}) — refused pre-send",
+                        message="account identity switched "
+                                "before send ("
+                                + self._identity_diff(
+                                    pinned, now)
+                                + ") — refused pre-send",
                         reason_code="order.not_demo")
                 pinned = now
                 return None

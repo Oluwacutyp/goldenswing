@@ -46,8 +46,12 @@ drawdown and cleared its halt inside the same session — the
 """
 from __future__ import annotations
 
+import base64
 import functools
+import html
 import math
+import os
+import re
 import stat as _stat
 import threading
 import unicodedata
@@ -311,17 +315,96 @@ def _exposure_over(open_risk: float, new_risk: float,
                 > Decimal(str(pct)) * Decimal(str(balance)))
 
 
+def _over_multiple(value: float, base: float, multiple: int) -> bool:
+    """value > multiple * base, in Decimal (risk9a): float
+    compared a balance a hair past 20x a 0.07 anchor as equal
+    to 20*0.07 and allowed the inflated read the 20x rule
+    exists to refuse.  Boundary verdicts are decimal."""
+    with localcontext() as ctx:
+        ctx.prec = 50
+        return Decimal(str(value)) > multiple * Decimal(str(base))
+
+
+def _multiple_reached(value: float, base: float,
+                      multiple: int) -> bool:
+    """value >= multiple * base, in Decimal (see above)."""
+    with localcontext() as ctx:
+        ctx.prec = 50
+        return Decimal(str(value)) >= multiple * Decimal(str(base))
+
+
+_SECRET_PATTERNS = (
+    (re.compile(
+        r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|"
+        r"authorization|client[_-]?secret|password|passwd|"
+        r"private[_-]?key|secret|token)\b(\s*[:=]\s*)\S+"),
+     r"\1\2<redacted>"),
+    (re.compile(r"(?i)\bbearer\s+\S+"), "bearer <redacted>"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"), "<redacted>"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{8,}"),
+     "<redacted>"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{8,}"), "<redacted>"),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{8,}"), "<redacted>"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "<redacted>"),
+    (re.compile(r"\bAIza[A-Za-z0-9_-]{8,}"), "<redacted>"),
+    (re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{30,}\b"), "<redacted>"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+"
+                r"\.[A-Za-z0-9_-]+"), "<redacted>"),
+    (re.compile(r"-----BEGIN[^-]*PRIVATE KEY-----.*?"
+                r"-----END[^-]*PRIVATE KEY-----"), "<redacted>"),
+)
+
+
+def _clean_display(text, cap: int = 2000) -> str:
+    """Display text safe to persist and render (risk9a).
+
+    A forged halt_reason carried a secret-shaped token, ANSI
+    escapes, a newline forging a "HALT CLEARED" log line and
+    a bidi override into state, halt_detail and every status
+    render.  Control/format/surrogate characters are erased,
+    whitespace collapses to single spaces, secret-shaped
+    spans redact, and the result caps.  Ordinary guard text
+    (the internal reasons) passes through unchanged."""
+    if not isinstance(text, str):
+        return ""
+    out = "".join(
+        c for c in text
+        if unicodedata.category(c) not in ("Cc", "Cf", "Cs"))
+    out = " ".join(out.split())
+    for pattern, replacement in _SECRET_PATTERNS:
+        out = pattern.sub(replacement, out)
+    return out[:cap]
+
+
+def _safe_exc(exc: BaseException) -> str:
+    """Exception text safe for an error field (risk9a): an
+    exception whose __str__ raises crashed the clock seam,
+    and secret-shaped exception text landed verbatim on
+    clock_error.  Unreadable text is the type name only."""
+    try:
+        text = str(exc)
+    except Exception:  # noqa: BLE001 - evil __str__
+        return type(exc).__name__
+    return _clean_display(text, cap=300) or type(exc).__name__
+
+
 _HOMOGLYPHS = str.maketrans({
     "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0456": "i",
     "\u0440": "p", "\u0441": "c", "\u0445": "x", "\u0443": "y",
     "\u043a": "k", "\u043c": "m", "\u043d": "h", "\u0442": "t",
     "\u0432": "b", "\u0455": "s", "\u0458": "j", "\u0501": "d",
-    "\u0261": "g", "\u2113": "l", "\u03bf": "o", "\u03b1": "a",
+    "\u0261": "g", "\u2113": "i", "\u03bf": "o", "\u03b1": "a",
     "\u03b5": "e", "\u03b9": "i", "\u03ba": "k", "\u03bd": "v",
     "\u03c1": "p", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
-    "\u03c9": "w", "\u04bb": "h", "\u04cf": "l",
+    "\u03c9": "w", "\u04bb": "h", "\u04cf": "i",
     "\u0131": "i", "\u017f": "s",
-    "0": "o", "1": "l", "3": "e", "5": "s"})
+    # Leet fold widened (risk9a): "h4lt3d" / "h@lted" /
+    # "hal7ed" loaded as unknown keys beside a missing
+    # "halted" and opened.  1/i/l fold together — "ha1ted"
+    # and "c0nsecut1ve" are the same respelling trick.
+    "0": "o", "1": "i", "l": "i", "3": "e", "5": "s",
+    "4": "a", "7": "t", "8": "b", "2": "z", "6": "g",
+    "9": "g", "@": "a", "$": "s", "!": "i", "+": "t"})
 
 
 def _norm_vocab(v) -> str:
@@ -340,6 +423,62 @@ def _norm_vocab(v) -> str:
                   if unicodedata.category(c) not in ("Mn", "Me"))
     out = out.casefold().translate(_HOMOGLYPHS)
     return "".join(c for c in out if c.isalnum())
+
+
+def _key_norm_variants(key: str) -> set:
+    """Every vocabulary norm an encoded key could be hiding
+    (risk9a): percent-encoding, HTML entities, literal
+    \\uXXXX / \\xXX escapes, rot13, reversal, base64 and hex
+    — "%68alted", "&#104;alted", "unyg rq", "aGFsdGVk" and
+    "detlah" all loaded as unknown extra keys and opened.
+    Only ever intersected with the critical-key norm set,
+    so a decode that lands on a critical name can only
+    fail closed; bounded rounds, bounded input."""
+    variants = {_norm_vocab(key)}
+    if len(key) > 256:
+        return variants
+    layers = [key]
+    for _ in range(3):
+        decoded = []
+        for text in layers:
+            step = re.sub(
+                r"%([0-9a-fA-F]{2})",
+                lambda m: chr(int(m.group(1), 16)), text)
+            step = html.unescape(step)
+            step = re.sub(
+                r"\\u([0-9a-fA-F]{4})",
+                lambda m: chr(int(m.group(1), 16)), step)
+            step = re.sub(
+                r"\\x([0-9a-fA-F]{2})",
+                lambda m: chr(int(m.group(1), 16)), step)
+            decoded.append(step)
+        if decoded == layers:
+            break
+        layers = decoded
+        variants.update(_norm_vocab(t) for t in layers)
+    rot13 = key.translate(str.maketrans(
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM"))
+    variants.add(_norm_vocab(rot13))
+    variants.add(_norm_vocab(key[::-1]))
+    compact = "".join(key.split())
+    if len(compact) >= 6 and len(compact) % 2 == 0 and all(
+            c in "0123456789abcdefABCDEF" for c in compact):
+        try:
+            variants.add(_norm_vocab(
+                bytes.fromhex(compact).decode("utf-8")))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    if len(compact) >= 8 and len(compact) % 4 == 0 and all(
+            c.isalnum() or c in "+/=_-" for c in compact):
+        try:
+            padded = compact.rstrip("=")
+            padded += "=" * (-len(padded) % 4)
+            variants.add(_norm_vocab(base64.urlsafe_b64decode(
+                padded).decode("utf-8")))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    return variants
 
 
 # ------------------------------------------------------------ symbol spec
@@ -459,8 +598,12 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
     try:
         # A name whose __str__/__format__ raises crashed the
         # refusal reason itself; cap length so a forged name
-        # cannot bloat the order-path log (size4a).
-        spec_name = str(raw_name)[:64] if raw_name else "unknown"
+        # cannot bloat the order-path log (size4a).  Cleaned
+        # too (risk9a): a secret-shaped / surrogate / ANSI
+        # name rode verbatim into the rendered refusal.
+        spec_name = _clean_display(
+            str(raw_name), cap=64) if raw_name else "unknown"
+        spec_name = spec_name or "unknown"
     except Exception:  # noqa: BLE001
         spec_name = "unknown"
     if not all(_finite_num(v)
@@ -736,6 +879,18 @@ class RiskGuards:
                  kill_switch_path: str | Path | None = None,
                  today_fn=None):
         self.state_path = Path(state_path)
+        # A symlinked state file canonicalises to its target
+        # (risk9a): the atomic save replaced the LINK with a
+        # regular file, so an instance on the target path
+        # never saw the latch the link instance persisted —
+        # the stale alias allowed new risk.  A broken/looping
+        # link stays as named: the load fails closed on it.
+        try:
+            if self.state_path.is_symlink() \
+                    and self.state_path.exists():
+                self.state_path = self.state_path.resolve()
+        except Exception:  # noqa: BLE001, S110 - load fails closed
+            pass
         # `is not None`, never truthiness: a config whose
         # __bool__ raises crashed construction (size4a).
         # Same dress on the other seams (risk8a): a falsey
@@ -764,6 +919,14 @@ class RiskGuards:
         # the first balance/equity read after it (risk8a) —
         # never a bare flag a later day could spend.
         self._human_reset_reanchor = None
+        # Aliased state file (hardlink / swapped-in symlink,
+        # risk9a): sticky fail-closed until a human reset —
+        # the atomic save would break the alias and strand
+        # the other name on stale state.
+        self._alias_corrupt = self._alias_detected()
+        # Load cleaned secret/control display text: re-persist
+        # promptly so the secret does not stay on disk.
+        self._display_cleaned = False
         self.legacy_halt_voided: str | None = None
         self._lock = threading.RLock()
         self._path_lock = _path_lock(self.state_path)
@@ -795,18 +958,38 @@ class RiskGuards:
             self._local.callback_depth = depth
 
     def _file_fingerprint(self):
-        """(inode, mtime_ns, size) of the state file, or
-        None: stat-cheap change detection for the reload
-        check on every outermost guard call; atomic writes
-        replace the inode, so a same-size rewrite by
-        another instance still registers."""
+        """(dev, inode, mtime_ns, ctime_ns, size, nlink) of
+        the state file, or None: stat-cheap change detection
+        for the reload check on every outermost guard call;
+        atomic writes replace the inode, so a same-size
+        rewrite by another instance still registers.  ctime
+        and nlink join the tuple (risk9a): an in-place
+        rewrite with the mtime restored, or a hardlink alias
+        created beside the file, moved neither inode, mtime
+        nor size and hid a latch from the stale instance."""
         try:
             info = self.state_path.stat()
         except Exception:  # noqa: BLE001 - absent/unreadable
             return None
         if not _stat.S_ISREG(info.st_mode):
             return None
-        return (info.st_ino, info.st_mtime_ns, info.st_size)
+        return (info.st_dev, info.st_ino, info.st_mtime_ns,
+                info.st_ctime_ns, info.st_size, info.st_nlink)
+
+    def _alias_detected(self) -> bool:
+        """State file aliased under another name (risk9a):
+        a hardlink (nlink > 1) or a symlink swapped in
+        after construction.  The atomic save breaks either
+        alias, stranding the other name on stale state that
+        allows new risk — so aliasing latches fail-closed
+        (sticky) until a human reset breaks it knowingly."""
+        try:
+            if self.state_path.is_symlink():
+                return True
+            info = self.state_path.stat()
+        except Exception:  # noqa: BLE001 - absent is not alias
+            return False
+        return _stat.S_ISREG(info.st_mode) and info.st_nlink > 1
 
     def _reload_external(self) -> None:
         """Adopt a valid externally-written state file
@@ -817,10 +1000,22 @@ class RiskGuards:
         latch, and the save path re-persists it.  While our
         own persistence is broken the unpersisted in-memory
         latch wins over any file."""
-        if self.save_error is not None:
+        if self._state is not None and self._alias_detected():
+            if not self._alias_corrupt:
+                self._alias_corrupt = True
+                self._latch(
+                    [("risk state file aliased (hardlink or "
+                      "swapped symlink) — latch ownership "
+                      "unknown, fail closed until human reset")],
+                    ["state_corrupt"])
             return
-        if self._file_fingerprint() == self._fingerprint:
+        if self._alias_corrupt or self.save_error is not None:
             return
+        fingerprint = self._file_fingerprint()
+        if fingerprint == self._fingerprint:
+            return
+        if fingerprint is not None and fingerprint[4] > 1_000_000:
+            return  # oversized external state: memory wins
         try:
             text = read_state_text(self.state_path)
         except Exception:  # noqa: BLE001 - memory wins
@@ -857,7 +1052,7 @@ class RiskGuards:
             today = self._external_call(self._today_fn)
         except Exception as exc:  # noqa: BLE001 - broken clock seam
             today = None
-            self.clock_error = f"today_fn raised ({exc}); wall clock used"
+            self.clock_error = f"today_fn raised ({_safe_exc(exc)}); wall clock used"
         if isinstance(today, datetime):
             # Stored fields only (risk7a): a datetime subclass
             # claiming tomorrow via properties/astimezone
@@ -879,7 +1074,7 @@ class RiskGuards:
             except Exception as exc:  # noqa: BLE001 - lying attrs
                 plain = None
                 self.clock_error = (f"today_fn datetime unreadable "
-                                    f"({exc}); wall clock used")
+                                    f"({_safe_exc(exc)}); wall clock used")
             day = trading_day(plain) if plain is not None else None
             if day is not None:
                 return day
@@ -894,7 +1089,7 @@ class RiskGuards:
                             date.day.__get__(today))
             except Exception as exc:  # noqa: BLE001 - lying attrs
                 self.clock_error = (f"today_fn date unreadable "
-                                    f"({exc}); wall clock used")
+                                    f"({_safe_exc(exc)}); wall clock used")
         if self.clock_error is None:
             self.clock_error = (f"today_fn returned "
                                 f"{type(today).__name__}; wall clock used")
@@ -933,10 +1128,20 @@ class RiskGuards:
         # cfg replaced with None/junk after construction (or a
         # field deleted) must never crash the order path: the
         # calibrated defaults bind (risk4).
+        if getattr(self._local, "cfg_depth", 0):
+            # sanitized() reentering a display path that reads
+            # the config (halt_detail -> _clear_threshold ->
+            # _cfg) recursed without bound and hung the order
+            # path (risk9a): the nested read binds defaults,
+            # never another sanitized() call.
+            return RiskConfig()
+        self._local.cfg_depth = 1
         try:
             cfg = self._external_call(self.cfg.sanitized)
         except Exception:  # noqa: BLE001 - unreadable config
             return RiskConfig()
+        finally:
+            self._local.cfg_depth = 0
         # A sanitized() returning junk (forged config object)
         # binds the defaults, never a crash on attribute read.
         # A RiskConfig subclass whose properties claim weaker
@@ -966,9 +1171,10 @@ class RiskGuards:
         day roll then cleared the halt although the streak fact
         (not day-bound) still stood."""
         st = self._state
+        reasons = [_clean_display(r) for r in reasons]
         if not st["halted"]:
             st["halted"] = True
-            st["halt_reason"] = "; ".join(reasons)
+            st["halt_reason"] = "; ".join(reasons)[:2000]
             st["halt_causes"] = list(dict.fromkeys(causes))
         else:
             merged = list(dict.fromkeys(
@@ -980,7 +1186,7 @@ class RiskGuards:
                 if extra:
                     st["halt_reason"] = "; ".join(
                         [st["halt_reason"]] + extra
-                        if st.get("halt_reason") else extra)
+                        if st.get("halt_reason") else extra)[:2000]
 
     # ---------------------------------------------------------- state io
     def _fresh_state(self) -> dict:
@@ -1045,6 +1251,11 @@ class RiskGuards:
                 and not self.state_path.is_symlink():
             return self._fresh_state()
         try:
+            # Risk state is ~20 small fields; a bulk file is
+            # planted junk taxing every load/render (risk9a:
+            # 2MB junk string loaded open).  Cap before read.
+            if self.state_path.stat().st_size > 1_000_000:
+                raise ValueError("risk state oversized")
             # Strict + regular-file-only (win5c): duplicate
             # "halted" keys read last-wins and cleared a latch;
             # a FIFO at the state path blocked startup forever.
@@ -1056,7 +1267,7 @@ class RiskGuards:
         except Exception as exc:  # corrupt: quarantine + fail closed
             kept = quarantine(self.state_path)
             self.load_error = (
-                f"risk state unreadable ({exc}); quarantined"
+                f"risk state unreadable ({_safe_exc(exc)}); quarantined"
                 f"{f' to {kept.name}' if kept else ''} and "
                 "halted fail-closed until reset")
             state = self._fresh_state()
@@ -1075,14 +1286,46 @@ class RiskGuards:
         # causes discarded; an invalid streak/anchor/causes
         # field reset to a value that allowed new risk.  Unknown
         # extra keys stay honest forward-compat.
-        _critical_keys = ("halted", "halt_causes", "halt_reason",
-                          "day", "day_start_balance",
-                          "consecutive_losses")
+        # Every state field is critical now (risk9a): a
+        # respelled booked-fact key ("tr4des_today") hid booked
+        # outcomes from the anchorless-day guard, and leet /
+        # encoded spellings ("h4lt3d", "%68alted", base64,
+        # rot13) slipped the round-6 fold entirely.
+        _critical_keys = (
+            "halted", "halt_causes", "halt_reason", "day", "week",
+            "day_start_balance", "week_start_balance",
+            "peak_balance", "day_realized", "week_realized",
+            "day_pnl_unknown", "week_pnl_unknown", "trades_today",
+            "consecutive_losses", "peak_drawdown_pct",
+            "last_equity", "halt_cleared_note",
+            "anchor_corrected_note")
         _critical_norm = {_norm_vocab(k) for k in _critical_keys}
         critical: list[str] = [
-            k for k in raw
+            # Name the field, never echo the forged key: a
+            # secret-shaped key rode into halt_reason/load_error.
+            "respelled_critical_key" for k in raw
             if k not in _critical_keys
-            and _norm_vocab(k) in _critical_norm]
+            and _key_norm_variants(k) & _critical_norm]
+        if len(raw) > 64 or any(len(k) > 128 for k in raw):
+            # Bulk keys taxed the respelling scan and every
+            # render (risk9a: 20k junk keys loaded open).
+            critical.append("bulk_state_keys")
+        # A near-empty object is unknown halt/streak/anchor,
+        # not a fresh day (risk9a: "{}" and '{"halted": false}'
+        # loaded fresh-open — a torn/partial write shape).
+        # One missing core field stays the established
+        # partial-state semantics of older writers (risk2 /
+        # exec3 pins); two or more missing is corruption.
+        # halt_causes absence alone stays the legacy peak-era
+        # shape, voided below.
+        _missing_core = [
+            key for key in ("halted", "day", "day_start_balance",
+                            "consecutive_losses")
+            if key not in raw]
+        if len(_missing_core) >= 2:
+            critical.extend(f"missing_{k}" for k in _missing_core)
+        if self._alias_corrupt:
+            critical.append("aliased_state_file")
         anchor_invalid = False
 
         def _num(key, *, positive=False):
@@ -1142,14 +1385,27 @@ class RiskGuards:
             state["peak_drawdown_pct"] = 0.0
             invalid.append("peak_drawdown_pct")
         _num("last_equity", positive=True)
+        anchor_plain = _plain_num(state.get("day_start_balance"))
+        last_plain = _plain_num(state.get("last_equity"))
+        if anchor_plain is not None and anchor_plain > 0 \
+                and last_plain is not None \
+                and _over_multiple(last_plain, anchor_plain, 20):
+            # Forged last_equity rendered a -9900% drawdown
+            # beside a latched halt (risk9a): past the 20x
+            # broken-read line it is absent display, never a
+            # recovery picture.
+            state["last_equity"] = None
+            invalid.append("last_equity")
         # Display strings cap at load (risk5a): a forged 2MB
         # halt_reason bloated every status/halt_detail render.
-        if isinstance(raw.get("halt_cleared_note"), str):
-            state["halt_cleared_note"] = \
-                raw["halt_cleared_note"][:2000]
-        if isinstance(raw.get("anchor_corrected_note"), str):
-            state["anchor_corrected_note"] = \
-                raw["anchor_corrected_note"][:2000]
+        # Cleaned too (risk9a): secret/control/bidi text is
+        # redacted/erased and re-persisted promptly.
+        for key in ("halt_cleared_note", "anchor_corrected_note"):
+            if isinstance(raw.get(key), str):
+                cleaned = _clean_display(raw[key])
+                if cleaned != raw[key]:
+                    self._display_cleaned = True
+                state[key] = cleaned
         book_ok = _num("day_realized")
         _num("week_realized")
         for key in ("day_pnl_unknown", "week_pnl_unknown",
@@ -1173,15 +1429,21 @@ class RiskGuards:
                     "halt flag unreadable at load — fail closed")
         if "halt_reason" in raw:
             if isinstance(raw["halt_reason"], str):
-                state["halt_reason"] = raw["halt_reason"][:2000]
+                cleaned = _clean_display(raw["halt_reason"])
+                if cleaned != raw["halt_reason"]:
+                    self._display_cleaned = True
+                # Never overwrite the fail-closed reason set
+                # for an unreadable halt flag above.
+                if not state["halt_reason"]:
+                    state["halt_reason"] = cleaned
             else:
                 invalid.append("halt_reason")
         if "halt_causes" in raw:
             causes = raw["halt_causes"]
             known = ("drawdown", "consecutive_losses",
                      "state_corrupt")
-            if isinstance(causes, list) and all(
-                    c in known for c in causes):
+            if isinstance(causes, list) and len(causes) <= 16 \
+                    and all(c in known for c in causes):
                 if causes or not state["halt_causes"]:
                     state["halt_causes"] = list(
                         dict.fromkeys(causes))
@@ -1270,12 +1532,22 @@ class RiskGuards:
         for this process, the failure is named on save_error,
         and check_new_trade refuses new risk while persistence
         is broken: an unpersisted anchor/halt is not a guard."""
+        if self._alias_corrupt:
+            # Never break an alias by saving through it
+            # (risk9a): the other name would strand on stale
+            # state.  reset_halt clears the flag first — the
+            # human knowingly breaks the alias.
+            self._save_failures += 1
+            self.save_error = (
+                "risk state file aliased (hardlink or swapped "
+                "symlink); save refused until human reset")
+            return False
         try:
             atomic_write_json(self.state_path, self._state,
                               indent=1)
         except Exception as exc:  # noqa: BLE001 - dead disk
             self._save_failures += 1
-            self.save_error = (f"risk state save failed ({exc}); "
+            self.save_error = (f"risk state save failed ({_safe_exc(exc)}); "
                                "halt/anchor not durable")
             return False
         self.save_error = None
@@ -1394,6 +1666,11 @@ class RiskGuards:
         if list(self._state.get("halt_causes") or []) != before \
                 or self._state["halted"] != was_halted:
             changed = True
+        if self._display_cleaned:
+            # Purge secret/control display text from disk at
+            # load, not at some later save (risk9a).
+            changed = True
+            self._display_cleaned = False
         if changed:
             self._save()
 
@@ -1453,7 +1730,14 @@ class RiskGuards:
             return False
         if isinstance(path, (str, Path)):
             try:
-                return Path(path).exists()
+                # Presence, not followed existence (risk9a):
+                # a broken-symlink or symlink-loop kill switch
+                # read inactive through exists() and allowed
+                # new risk beside a planted switch.
+                os.lstat(path)
+                return True
+            except FileNotFoundError:
+                return False
             except Exception:  # noqa: BLE001 - unreadable = active
                 return True
         return True
@@ -1496,11 +1780,13 @@ class RiskGuards:
                 or current is None or current <= 0:
             return False
         ratio = max(anchor, current) / min(anchor, current)
+        ratio_ge_100 = _multiple_reached(
+            max(anchor, current), min(anchor, current), 100)
         human_accepted = (
             token is not None and not st["halted"]
             and token == (st["day"], anchor)
-            and (current > 20.0 * anchor
-                 or (ratio >= 100.0
+            and (_over_multiple(current, anchor, 20)
+                 or (ratio_ge_100
                      and not 1.0 <= anchor <= 1e9)))
         if human_accepted:
             # The human just reset this halt in this process:
@@ -1512,7 +1798,7 @@ class RiskGuards:
             # same file shape as a forged one and fails
             # closed again.
             pass
-        elif ratio < 100.0:
+        elif not ratio_ge_100:
             return False
         elif 1.0 <= anchor <= 1e9:
             # Exec5: a SANE anchor (10000) with balance
@@ -1610,7 +1896,8 @@ class RiskGuards:
         is the cap that replaces it.)"""
         if self.kill_switch_active():
             return GuardDecision(
-                False, f"kill switch active ({self.kill_switch_path})")
+                False, "kill switch active "
+                f"({_clean_display(str(self.kill_switch_path), cap=200)})")
         # Persistence retry (risk5a): a prior save failure is
         # retried once here; while the state file cannot be
         # written the anchor/halt are not durable and new risk
@@ -1671,7 +1958,7 @@ class RiskGuards:
         # balance is a possible real floating collapse and
         # halts fail-closed (exec3 corroborated collapse).
         equity_known = equity is not None and equity > 0 \
-            and equity <= 20.0 * balance
+            and not _over_multiple(equity, balance, 20)
         if equity_known:
             self.note_equity(equity, balance=balance)
         st = self._state
@@ -1720,7 +2007,7 @@ class RiskGuards:
             return GuardDecision(False, self.halt_detail(current))
         anchor = _plain_num(st["day_start_balance"])
         if balance > 1e9 or (anchor is not None and anchor > 0
-                             and balance > 20.0 * anchor):
+                             and _over_multiple(balance, anchor, 20)):
             # Inflated balance / unbooked huge deposit
             # (risk8a): balance 100x the day anchor allowed
             # new risk at the inflated exposure cap and a
@@ -1851,8 +2138,9 @@ class RiskGuards:
         start = _plain_num(st["day_start_balance"])
         if start is not None and start > 0 and current > 0 \
                 and not 1.0 <= start <= 1e9 \
-                and max(start, current) / min(start, current) \
-                >= 100.0 and "state_corrupt" not in causes:
+                and _multiple_reached(
+                    max(start, current), min(start, current), 100) \
+                and "state_corrupt" not in causes:
             # Bogus-magnitude anchor (cent/denormal first read)
             # beside a latched halt: a sane equity computes a
             # hugely negative dd and self-cleared the latch
@@ -1871,7 +2159,7 @@ class RiskGuards:
             # A non-finite dd is unreadable, never a recovery.
             return False
         if start is not None and start > 0 \
-                and current > 20.0 * start:
+                and _over_multiple(current, start, 20):
             # Inflated recovery (risk7a): equity AND balance
             # both unit-inflated passed the equity-vs-balance
             # 20x rule and cleared the latch at 100x the day
@@ -1914,14 +2202,19 @@ class RiskGuards:
         cur = _plain_num(current)
         if cur is None:
             cur = _plain_num(st.get("last_equity"))
-        parts = [f"risk halt latched: {st['halt_reason']}"]
+        parts = [("risk halt latched: "
+                  f"{_clean_display(st['halt_reason'])}")]
         if cur is not None and start is not None and start > 0:
             dd = (start - cur) / start
             shown = f"{dd:.1%}" if math.isfinite(dd) else "unknown"
+            # A forged peak below the current drawdown is
+            # display junk (risk9a): peak is at least current.
+            peak = max(self._peak_dd(),
+                       dd if math.isfinite(dd) else 0.0)
             parts.append(
                 f"equity {cur:.2f}, day start {start:.2f}, "
                 f"current drawdown {shown}, peak drawdown "
-                f"{self._peak_dd():.1%}")
+                f"{peak:.1%}")
         if "drawdown" in (st.get("halt_causes") or []):
             parts.append(
                 f"clears automatically when drawdown recovers "
@@ -1967,7 +2260,7 @@ class RiskGuards:
             and balance > 0 else _plain_num(
                 self._state.get("day_start_balance"))
         if corroboration is not None and corroboration > 0 \
-                and equity > 20.0 * corroboration:
+                and _over_multiple(equity, corroboration, 20):
             return False
         if self._state["day_start_balance"] is None:
             anchor = balance if balance is not None \
@@ -2077,7 +2370,7 @@ class RiskGuards:
                     self._state.get("day_start_balance"))
             if not (corroboration is not None
                     and corroboration > 0
-                    and equity > 20.0 * corroboration):
+                    and _over_multiple(equity, corroboration, 20)):
                 return equity, True
         return (plain_balance if plain_balance is not None
                 else balance), False
@@ -2110,11 +2403,32 @@ class RiskGuards:
             pnl_money = None
         if pnl_money is not None:
             pnl_money = _plain_num(pnl_money)
-        self._book_pnl(pnl_money, count_unknown=count_unknown)
+        # A degenerate count_unknown flag (evil __bool__ crashed
+        # the order path, risk9a) counts the unknown leg —
+        # bookkeeping fails closed, never crashes.
+        self._book_pnl(
+            pnl_money,
+            count_unknown=count_unknown
+            if isinstance(count_unknown, bool) else True)
         st["trades_today"] += 1
-        if pnl_money is not None and pnl_money < 0:
+        # Streak trust (risk9a): sub-money P&L (denormal /
+        # epsilon) is breakeven — a 5e-324 "win" reset a
+        # 5-loss streak and a 5e-324 "loss" latched it.  And
+        # a claimed win beside a broken corroborating balance
+        # (NaN / non-positive / inflated past the anchor)
+        # never resets the streak; a claimed loss still
+        # counts — the same fail-closed asymmetry as equity.
+        plain_balance = _plain_num(balance)
+        anchor = _plain_num(st.get("day_start_balance"))
+        balance_trusted = (
+            plain_balance is not None and 0 < plain_balance <= 1e9
+            and not (anchor is not None and anchor > 0
+                     and _over_multiple(
+                         plain_balance, anchor, 20)))
+        if pnl_money is not None and pnl_money <= -1e-6:
             st["consecutive_losses"] += 1
-        elif pnl_money is not None and pnl_money > 0:
+        elif pnl_money is not None and pnl_money >= 1e-6 \
+                and balance_trusted:
             st["consecutive_losses"] = 0
         reasons = []
         causes = []
@@ -2159,6 +2473,10 @@ class RiskGuards:
         self._state["halt_reason"] = ""
         self._state["halt_causes"] = []
         self._state["consecutive_losses"] = 0
+        # The human knowingly breaks an aliased state file
+        # (risk9a): the save below replaces this name with a
+        # regular file; the alias keeps its old content.
+        self._alias_corrupt = False
         self._human_reset_reanchor = (
             self._state["day"],
             _plain_num(self._state.get("day_start_balance")))
