@@ -5,9 +5,11 @@ from goldenswing.live.sizing import kelly_fraction
 
 
 def _rows(wins, losses, zeros=0, win_r=1.5, loss_r=1.0):
-    return ([{"r_net": win_r}] * wins
-            + [{"r_net": -loss_r}] * losses
-            + [{"r_net": 0.0}] * zeros)
+    # Distinct dict per trade: one aliased row object is ONE
+    # journal trade (size9a), never wins-many.
+    return ([{"r_net": win_r} for _ in range(wins)]
+            + [{"r_net": -loss_r} for _ in range(losses)]
+            + [{"r_net": 0.0} for _ in range(zeros)])
 
 
 def test_breakeven_trades_do_not_dilute_kelly():

@@ -439,9 +439,13 @@ def test_risk_sizing_degenerate():
         v = kelly_fast(hist, mult=mult)
         assert math.isfinite(v) and 0 < v <= 0.02
     assert math.isfinite(kelly_fast([1.0] * 30 + [0.0] * 30))
+    # Unreadable rows never vanish (size9c): NaN rows beside a
+    # winning book floor the fraction, never leave the cap the
+    # clean prefix minted; an all-bool book floors too, never
+    # cold-starts above the floor.
     v = kelly_fast(hist + [NAN] * 50)
-    assert v == kelly_fast(hist)
-    assert kelly_fast([True] * 60) == 0.01
+    assert v == 0.005 < kelly_fast(hist)
+    assert kelly_fast([True] * 60) == 0.005
     for bad in ("flat_nan", "flat_inf", "flat_-100", "flat_0",
                 "quarter_kelly_liev", "nope"):
         with pytest.raises(ValueError):

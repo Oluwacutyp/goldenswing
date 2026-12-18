@@ -156,6 +156,64 @@ def test_pool_book_filled_reentry_never_overwrites():
     assert float(pool.consumption()) == pytest.approx(1250.0)
 
 
+def test_pool_reentry_booking_other_key_survives_restore():
+    # Battery54: the size9a atomicity restore erased a leg the
+    # spec getter had BOOKED mid-pricing (inner authorize
+    # returned True, consumption 1250 -> 0 under the open fill).
+    # Restore rolls back erasures/mutations/budget, never a
+    # completed booking; the outer call refuses and a retry
+    # prices against the true ledger.
+    pool = RiskPool(10000)
+
+    class EvilSpec:
+        tick_value = 1.0
+
+        @property
+        def tick_size(self):
+            if not getattr(self, "done", False):
+                self.done = True
+                assert pool.authorize(
+                    "inner", 1.0, 2000.0, 1987.5, 1, gold_spec())
+            return 0.01
+
+    assert pool.authorize("outer", 0.01, 2010.0, 1997.5, 1,
+                          EvilSpec()) is False
+    assert pool.layer_ids() == ["lnner"]  # canonical i/l fold
+    assert float(pool.consumption()) == pytest.approx(1250.0)
+    # Retry against the true ledger books normally.
+    assert pool.authorize("outer", 0.01, 2010.0, 1997.5, 1,
+                          gold_spec())
+    assert float(pool.consumption()) == pytest.approx(1262.5)
+
+
+def test_pool_reentry_erase_and_book_both_stand():
+    # One callback erases a booked leg AND books a new one:
+    # the erasure rolls back, the booking stands — both fills
+    # stay consumed, neither direction mints headroom.
+    pool = RiskPool(10000)
+    assert pool.authorize("base", 1.0, 2000.0, 1987.5, 1,
+                          gold_spec())
+
+    class EvilSpec:
+        tick_value = 1.0
+
+        @property
+        def tick_size(self):
+            if not getattr(self, "done", False):
+                self.done = True
+                pool.remove("base")
+                assert pool.book_filled(
+                    "added", 0.08, 2010.0, 1997.5, 1, gold_spec())
+                pool.budget = 10 ** 9
+            return 0.01
+
+    assert pool.authorize("outer", 0.01, 2010.0, 1997.5, 1,
+                          EvilSpec()) is False
+    assert pool.layer_ids() == ["base", "added"]
+    assert float(pool.consumption()) == pytest.approx(1350.0)
+    assert float(pool.headroom()) == pytest.approx(8650.0)
+
+
 def test_pool_direction_dress_reads_stored():
     for direction in (Decimal(1), Fraction(1, 1)):
         pool = RiskPool(1350)

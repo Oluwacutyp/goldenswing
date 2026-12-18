@@ -538,6 +538,13 @@ def test_privileged_kill_handle_not_truncated(monkeypatch):
         DWORD=ctypes.c_uint32, LUID_AND_ATTRIBUTES=_LAA)
     monkeypatch.setitem(sys.modules, "ctypes.wintypes",
                         fake_wintypes)
+    # ``from ctypes import wintypes`` returns the package
+    # attribute once the real submodule was imported by an
+    # earlier test (Linux wintypes has no LUID), ignoring the
+    # sys.modules fake — patch the attribute too so the fake
+    # binds regardless of test order (battery54).
+    monkeypatch.setattr(ctypes, "wintypes", fake_wintypes,
+                        raising=False)
     monkeypatch.setattr(rm.os, "name", "nt")
     killed, detail = rm._terminate_process_privileged(4242)
     assert killed, detail

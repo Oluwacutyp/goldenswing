@@ -274,6 +274,11 @@ def test_acceptance_symlinked_work_dir_and_blank_args_refused(
                                      "alert_demo", "risk_sizing_sim"])
 def test_no_arg_demos_refuse_junk_argv(modname):
     mod = __import__(modname)
+    if modname == "risk_sizing_sim":
+        # rc contract (size9c): junk argv is return code 2,
+        # never a SystemExit escaping main(); __main__ wraps it.
+        assert mod.main(["--bogus-junk"]) == 2
+        return
     with pytest.raises(SystemExit) as exc:
         mod.main(["--bogus-junk"])
     assert exc.value.code == 2

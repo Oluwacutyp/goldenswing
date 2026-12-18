@@ -121,7 +121,10 @@ def test_drawdown_snapshot_nonfinite():
 
 # -------------------------------------------------------------------- kelly
 def test_kelly_skips_unusable_rows():
-    rows = ([{"r_net": 1.5}] * 10 + [{"r_net": -1.0}] * 10
+    # Distinct dicts: size9a counts one aliased row object
+    # as one trade, so [row] * 10 is not ten journal rows.
+    rows = ([{"r_net": 1.5} for _ in range(10)]
+            + [{"r_net": -1.0} for _ in range(10)]
             + [{"r_net": None}, {}, {"r_net": NAN}, {"r_net": "x"}])
     ev = kelly_fraction(rows, cap=0.02)
     assert math.isfinite(ev["fraction"])

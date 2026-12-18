@@ -91,8 +91,10 @@ def test_min_floor_never_past_limit_minus_open():
 
 # --------------------------------------------------------------- 2. Kelly
 def test_kelly_payoff_underflow_no_zero_division():
-    rows = ([{"r_net": 1.0}] * 15
-            + [{"r_net": -1e308}] * 10)
+    # Distinct dicts per row (size9a aliased-row guard:
+    # [row] * n is one trade, never n journal rows).
+    rows = ([{"r_net": 1.0} for _ in range(15)]
+            + [{"r_net": -1e308} for _ in range(10)])
     ev = kelly_fraction(rows, cap=0.02)
     _evidence_finite(ev)
     assert ev["fraction"] == pytest.approx(0.005)  # floor
@@ -100,8 +102,8 @@ def test_kelly_payoff_underflow_no_zero_division():
     assert ev["full_kelly"] < -1e307  # finite, deeply negative
     # True underflow: payoff exp()s to 0, q/b would divide by
     # zero — fraction floors, full_kelly undefined (None).
-    rows2 = ([{"r_net": 1e-308}] * 15
-             + [{"r_net": -1e308}] * 10)
+    rows2 = ([{"r_net": 1e-308} for _ in range(15)]
+             + [{"r_net": -1e308} for _ in range(10)])
     ev2 = kelly_fraction(rows2, cap=0.02)
     _evidence_finite(ev2)
     assert ev2["fraction"] == pytest.approx(0.005)
@@ -109,7 +111,8 @@ def test_kelly_payoff_underflow_no_zero_division():
 
 
 def test_kelly_huge_int_row_and_cap_no_overflow():
-    rows = ([{"r_net": 1.5}] * 10 + [{"r_net": -1.0}] * 10
+    rows = ([{"r_net": 1.5} for _ in range(10)]
+            + [{"r_net": -1.0} for _ in range(10)]
             + [{"r_net": HUGE}])
     ev = kelly_fraction(rows, cap=0.02)
     assert ev["n"] == 20 and ev["skipped"] == 1
@@ -120,8 +123,8 @@ def test_kelly_huge_int_row_and_cap_no_overflow():
 
 
 def test_kelly_payoff_overflow_evidence_sanitized():
-    rows = ([{"r_net": 1e308}] * 15
-            + [{"r_net": -1e-308}] * 10)
+    rows = ([{"r_net": 1e308} for _ in range(15)]
+            + [{"r_net": -1e-308} for _ in range(10)])
     ev = kelly_fraction(rows, cap=0.02)
     _evidence_finite(ev)
     assert ev["payoff"] is None  # b overflowed: undefined, not inf
@@ -129,8 +132,10 @@ def test_kelly_payoff_overflow_evidence_sanitized():
 
 
 def test_kelly_both_sides_huge_no_nan_evidence():
-    rows = ([{"r_net": 1e308}] * 15
-            + [{"r_net": -1e308}] * 10)
+    # Distinct dicts: [row] * n is ONE aliased trade under the
+    # size9a aliasing guard, never 15 journal rows.
+    rows = ([{"r_net": 1e308} for _ in range(15)]
+            + [{"r_net": -1e308} for _ in range(10)])
     ev = kelly_fraction(rows, cap=0.02)
     _evidence_finite(ev)
     assert ev["payoff"] == pytest.approx(1.0)

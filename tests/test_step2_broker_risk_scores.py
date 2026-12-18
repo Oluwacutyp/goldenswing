@@ -153,8 +153,10 @@ def test_pool_for_open_books_broker_stop(tmp_path):
     st = pool.state()
     assert st["consumed"] == pytest.approx(3.27)
     # Layer ids are stored canonically (order6c/7c respelling
-    # hardening): alert "MT5-x" books under "mt5-x".
-    assert st["layers"]["mt5-x"]["stop"] == pytest.approx(4011.50)
+    # hardening; size9a leet mirror of the tick book, 5->s):
+    # alert "MT5-x" books under "mts-x", one leg only.
+    assert list(st["layers"]) == ["mts-x"]
+    assert st["layers"]["mts-x"]["stop"] == pytest.approx(4011.50)
 
 
 def test_pool_widening_names_the_min_floor_exception(tmp_path):

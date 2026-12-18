@@ -644,9 +644,10 @@ def test_risk_sizing_main_none_honours_sys_argv(monkeypatch):
     assert mod.main() == 2
     monkeypatch.setattr(sys, "argv",
                         ["risk_sizing_sim.py", "--expo", "a"])
-    with pytest.raises(SystemExit) as exc:
-        mod.main()
-    assert exc.value.code == 2
+    # size9c rc contract: main() returns the code, never
+    # raises SystemExit (the __main__ guard re-raises it);
+    # the abbreviated flag still refuses via sys.argv.
+    assert mod.main() == 2
 
 
 def test_risk_calibration_main_none_honours_sys_argv(monkeypatch):

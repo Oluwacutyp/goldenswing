@@ -368,7 +368,9 @@ def test_pool_book_over_ceiling_books_reality_headroom_zero(
     # re-spend the $100 headroom this fill already blew through.
     assert float(pool.consumption()) == pytest.approx(2500.0)
     assert float(pool.headroom()) == pytest.approx(0.0)
-    assert "big" in pool.layer_ids()
+    # layer_ids are canonical identities: the size9a i/l fold
+    # (mirroring the tick book) books "big" as "blg".
+    assert pool.layer_ids() == ["base", "blg"]
 
 
 def test_pool_book_no_pool_and_junk_direction_not_success(

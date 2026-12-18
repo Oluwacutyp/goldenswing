@@ -1315,7 +1315,12 @@ class RiskPool:
         (or inflated the budget) while authorize priced the new
         layer, and the ceiling check then ran against the erased
         ledger.  Fingerprint + restore make authorize /
-        book_filled / stop moves atomic against callbacks."""
+        book_filled / stop moves atomic against callbacks.
+        Restore rolls back erasures/mutations/budget only: a
+        leg the callback itself BOOKED (inner authorize /
+        book_filled completed and returned True) is reality
+        under a still-open fill — erasing it minted the whole
+        headroom back (order7c reentry, battery54)."""
         layers = {}
         for key, layer in dict.items(sane):
             layers[key] = (layer, layer.lots, layer.entry,
@@ -1352,6 +1357,36 @@ class RiskPool:
     def _ledger_restore(self, snap) -> None:
         sane, layers, budget, friction, had_budget, had_friction \
             = snap
+        # Legs added while the callback ran survive the restore
+        # (order7c/battery54): the inner booking completed, so
+        # its fill is open reality; rolling it back zeroed
+        # consumption under that fill.  Only additions that keep
+        # the ledger sane are kept — exact _PoolLayer, already-
+        # canonical key, no aliasing a saved/kept leg (an aliased
+        # addition would poison _sane_layers into booking the
+        # whole budget forever), inside the ledger cap.  A kept
+        # leg with mutated fields still fails closed in
+        # consumption (raw-risk floor / unreadable = budget).
+        current = getattr(self, "_layers", None)
+        additions = {}
+        if type(current) is dict:
+            seen = {id(saved[0]) for saved in layers.values()}
+            for key, layer in dict.items(current):
+                if key in layers or key in additions:
+                    continue
+                if type(key) is not str or len(key) > 512 \
+                        or type(layer) is not _PoolLayer \
+                        or id(layer) in seen:
+                    continue
+                try:
+                    if key != _layer_key(key):
+                        continue
+                except Exception:  # noqa: BLE001,S112 - junk key
+                    continue
+                if len(layers) + len(additions) >= 4096:
+                    break
+                additions[key] = layer
+                seen.add(id(layer))
         for saved in layers.values():
             layer = saved[0]
             (layer.lots, layer.entry, layer.stop, layer.direction,
@@ -1360,6 +1395,8 @@ class RiskPool:
         dict.clear(sane)
         for key, saved in layers.items():
             dict.__setitem__(sane, key, saved[0])
+        for key, layer in additions.items():
+            dict.__setitem__(sane, key, layer)
         self._layers = sane
         if had_budget:
             self.budget = budget
