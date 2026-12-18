@@ -74,6 +74,39 @@ _BIDI_CONTROLS = frozenset(
     "\u061c\u202a\u202b\u202c\u202d\u202e"
     "\u2066\u2067\u2068\u2069")
 
+# Confusable respellings (modes9b): a homoglyph principal /
+# task name / opt-out key is a different Windows object (or
+# no object) than the spelling it imitates, while a leet /
+# separator respelling of a STOP must still stop.
+_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u04bb": "h", "\u03b1": "a", "\u03bf": "o",
+    "\u03c1": "p", "\u03b5": "e", "\u0455": "s",
+    "\u0406": "i", "\u0454": "e",
+})
+_CONFUSABLE_CHARS = frozenset(
+    "\u0430\u0435\u043e\u0440\u0441\u0445\u0443\u0456"
+    "\u0458\u04bb\u03b1\u03bf\u03c1\u03b5\u0455\u0406\u0454")
+_LEET = str.maketrans({"0": "o", "1": "l", "3": "e",
+                       "4": "a", "5": "s", "7": "t",
+                       "@": "a", "$": "s"})
+
+
+def _fold_stem(text) -> str:
+    """Alphanumeric stem with confusable/leet/fullwidth
+    respellings folded: 'GS-MT5-ALLOW-LIVE', 'GS_MT5_ALL0W_LIVE'
+    and the exact spelling share one stem."""
+    if type(text) is not str:
+        return ""
+    folded = unicodedata.normalize("NFKD", text)
+    folded = folded.translate(_CONFUSABLES).translate(_LEET)
+    folded = "".join(
+        ch for ch in folded
+        if unicodedata.category(ch) not in ("Cf", "Mn"))
+    return re.sub(r"[^a-z0-9]+", "", folded.casefold())
+
 
 _ENVIRON_TYPE = type(os.environ)
 
@@ -173,6 +206,12 @@ def _valid_task_user(value) -> str | None:
         return None
     user = value.strip()
     if not user or len(user) > 256 or user in (".", ".."):
+        return None
+    if any(c in _CONFUSABLE_CHARS for c in user) \
+            or unicodedata.normalize("NFKC", user) != user:
+        # A homoglyph/fullwidth principal (modes9b) registers
+        # S4U for a different (or no) Windows account than the
+        # spelling it imitates: a ghost at every boot.
         return None
     if any(ord(c) < 32 or 127 <= ord(c) <= 159 or c.isspace()
            or unicodedata.category(c) == "Cf"
@@ -674,6 +713,27 @@ def append_regular(path: Path, text: str) -> bool:
         return False
 
 
+_SECRET_PATTERNS = (
+    (re.compile(
+        r"(?i)\b(token|secret|password|passwd|pwd|api[_-]?key"
+        r"|access[_-]?key|private[_-]?key|credential|auth)"
+        r"(\s*[:=]\s*|\s+)(\S+)"), r"\1=***"),
+    (re.compile(r"(?i)\bBearer\s+\S+"), "Bearer ***"),
+    (re.compile(r"(://[^/\s:@]+):[^/\s@]+@"), r"\1:***@"),
+)
+
+
+def _redact_secrets(text: str) -> str:
+    """Mask credential values in evidence before it is
+    journaled (modes9b): argv/cmdline evidence carried
+    --token/--api-key values verbatim into autostart.log."""
+    if type(text) is not str:
+        return ""
+    for pattern, repl in _SECRET_PATTERNS:
+        text = pattern.sub(repl, text)
+    return text
+
+
 def journal(journal_dir: Path, text: str) -> None:
     try:
         if type(journal_dir) is not str and type(journal_dir) \
@@ -703,6 +763,7 @@ def journal(journal_dir: Path, text: str) -> None:
             for ch in line)
         line = " ".join(line.splitlines())[:2000]
         line = line.replace("\r", " ").replace("\n", " ")
+        line = _redact_secrets(line)
         append_regular(journal_dir / "autostart.log",
                        f"{stamp} {line}\n")
     except (OSError, TypeError, ValueError):
@@ -988,6 +1049,14 @@ def _ghost_reason(spec) -> str | None:
         # never verifies it); padding/trailing dots are
         # stripped by Windows into a different name.
         return f"unreadable task name {spec.name!r:.80}"
+    if any(c in _CONFUSABLE_CHARS for c in spec.name) or (
+            _fold_stem(spec.name) in ("goldenswing", "devon")
+            and spec.name not in ("GoldenSwing", "Devon")):
+        # A homoglyph/case-twin/respelled known-task name
+        # (modes9b) registers a SECOND task beside the real
+        # one (Windows task names are case-insensitive, so a
+        # case twin also fights the real task on -Force).
+        return f"respelled task name {spec.name!r:.80}"
     if _valid_task_user(spec.user) != spec.user:
         # Padded principal: register stores the trimmed user,
         # the query then never matches the padded expected line
@@ -1267,6 +1336,7 @@ def opted_out(env: dict | None = None) -> bool:
     # stop: reading only the exact key invented ON.  Any
     # respelling that reads opted-out wins over an exact ON.
     values = []
+    respelled = []
     try:
         keys = list(env.keys()) if hasattr(env, "keys") else []
     except Exception:  # noqa: BLE001 - unreadable env
@@ -1291,6 +1361,19 @@ def opted_out(env: dict | None = None) -> bool:
                 values.append(env.get(key, ""))
             except Exception:  # noqa: BLE001 - fail closed
                 return True
+        elif _fold_stem(key_text) == "gsautostartselfinstall":
+            # Leet/separator/homoglyph respelling (modes9b):
+            # it can only STOP, never enable — a respelled
+            # opt-in beside no exact key is unreadable, and a
+            # respelled stop wins over an exact opt-in.
+            try:
+                respelled.append(env.get(key, ""))
+            except Exception:  # noqa: BLE001 - fail closed
+                return True
+    if any(_value_opted_out(v) for v in respelled):
+        return True
+    if respelled and not values:
+        return True
     if not values:
         try:
             values = [env.get("GS_AUTOSTART_SELF_INSTALL", "")]

@@ -101,6 +101,22 @@ class ModeConfig:
                 raise ValueError(f"ModeConfig.{name} must be a "
                                  f"non-empty unpadded str, got "
                                  f"{_safe_repr(v)}")
+            if name == "name":
+                # Authority vocabulary is not a mode identity:
+                # a backtest mode named (or leet-respelled)
+                # live/demo/paper/prod dresses paper evidence
+                # as authority-mode evidence in every report
+                # (modes9c).  Component-wise, so lively_scalp
+                # stays honest.
+                _leet = str.maketrans({"0": "o", "1": "i", "3": "e",
+                                       "4": "a", "5": "s", "7": "t"})
+                _parts = [p.rstrip("0123456789").translate(_leet)
+                          for p in v.split("_")]
+                if any(p in ("live", "demo", "paper", "prod",
+                             "production", "real") for p in _parts):
+                    raise ValueError(
+                        "ModeConfig.name must not claim an "
+                        f"authority mode, got {_safe_repr(v)}")
         # Snapshot each field once: a flipping property must
         # not validate one value and store another (modes7a).
         _exit_raw = self.exit_style
@@ -254,6 +270,31 @@ class ModeConfig:
             raise ValueError("route_table must be None or carry a "
                              f"callable cap_for, got "
                              f"{_safe_repr(route_table)}")
+        if route_table is not None:
+            # Snapshot the callable once: a flipping cap_for
+            # property must not validate as a muting table and
+            # then un-mute at detector time (modes9c).  A stable
+            # callable (bound method / plain attribute) rides
+            # as the original table object.
+            try:
+                stable = getattr(route_table, "cap_for", None) \
+                    == cap_for
+            except Exception:  # noqa: BLE001 - junk seam
+                stable = False
+            if stable:
+                return DetectorConfig(
+                    emit_floor=35.0, golden_threshold=mode.threshold,
+                    feature_families=COMBO_A, route_table=route_table,
+                    **P2_FLAGS)
+            captured = cap_for
+
+            class _RouteShim:
+                __slots__ = ()
+
+                def cap_for(self, phase_raw, playbook):
+                    return captured(phase_raw, playbook)
+
+            route_table = _RouteShim()
         return DetectorConfig(
             emit_floor=35.0, golden_threshold=mode.threshold,
             feature_families=COMBO_A, route_table=route_table,

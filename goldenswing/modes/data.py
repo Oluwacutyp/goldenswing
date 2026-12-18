@@ -254,6 +254,32 @@ def _spacing_proves_interval(df: pd.DataFrame,
     return bool(0.9 * minutes < diffs.median() < 1.1 * minutes)
 
 
+#: Plausible modern price scale per known symbol.  A cache or
+#: fetch carrying EURUSD-scale (1.08) or silver-scale (30) bars
+#: under GC=F is a foreign instrument served as gold, however
+#: clean its spacing/clock are (modes9c).  Unknown symbols carry
+#: no scale claim here.
+_SYMBOL_SCALE = {"GC=F": (50.0, 1_000_000.0),
+                 "SI=F": (5.0, 1_000.0),
+                 "DX-Y.NYB": (20.0, 1_000.0)}
+
+
+def _scale_ok(df: pd.DataFrame, symbol) -> bool:
+    band = _SYMBOL_SCALE.get(symbol) \
+        if type(symbol) is str else None
+    if band is None:
+        return True
+    try:
+        closes = df["close"].to_numpy(dtype=float)
+        finite = closes[pd.notna(closes)]
+        if not len(finite):
+            return False
+        median = float(pd.Series(finite).median())
+    except (TypeError, ValueError, AttributeError, KeyError):
+        return False
+    return band[0] <= median <= band[1]
+
+
 def fetch_intraday(symbol: str, interval: str, period: str,
                    cache_path: Path) -> pd.DataFrame | None:
     """Fetch one symbol at one interval; None on any failure (modes
@@ -289,8 +315,8 @@ def fetch_intraday(symbol: str, interval: str, period: str,
         if not _numeric_ohlcv(raw) or not _has_tz_clock(raw.index):
             return None
         df = _drop_forming(_no_future(clean_bars(raw)), interval)
-        if len(df) <= 100 or not _spacing_proves_interval(
-                df, interval):
+        if len(df) <= 100 or not _scale_ok(df, symbol) \
+                or not _spacing_proves_interval(df, interval):
             # Wrong-granularity or truncated fetch: a 2-bar
             # frame read "available" and poisoned the cache;
             # the cache path already demands >100 bars (data7b).
@@ -336,7 +362,8 @@ def fetch_intraday(symbol: str, interval: str, period: str,
 
 
 def _load_cached(cache_path: Path,
-                 interval: str | None = None) -> pd.DataFrame | None:
+                 interval: str | None = None,
+                 symbol: str | None = None) -> pd.DataFrame | None:
     cache_path = Path(cache_path)
     if _has_symlink_ancestor(cache_path) \
             or not cache_path.is_file():
@@ -346,6 +373,8 @@ def _load_cached(cache_path: Path,
         if not _numeric_ohlcv(raw) or not _has_tz_clock(raw.index):
             return None
         df = _no_future(clean_bars(raw))
+        if symbol is not None and not _scale_ok(df, symbol):
+            return None  # foreign-scale bars under this symbol
         if interval is not None:
             df = _drop_forming(df, interval)
             if not _spacing_proves_interval(df, interval):
@@ -380,7 +409,7 @@ def load_intraday(symbol: str, interval: str, period: str, tag: str,
             "cache tag does not identify symbol/interval/period")
     cache_path = REPO_ROOT / "data" / f"{tag}.csv"
     if not refresh:
-        df = _load_cached(cache_path, interval)
+        df = _load_cached(cache_path, interval, symbol=symbol)
         if df is not None:
             return df
     return fetch_intraday(symbol, interval, period, cache_path)

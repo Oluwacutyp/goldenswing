@@ -237,6 +237,37 @@ def build_matrix(outcomes, states) -> dict[tuple[str, str], CellStats]:
         r = _finite(getattr(o, "r_net", None))
         if r is None:
             continue
+        # Forged outcome geometry is corrupt evidence: entry
+        # must be the bar after the signal, exit at/after entry,
+        # hold the exit-signal span, reason in the simulator
+        # vocabulary.  A moon/live_fill outcome minting a muted
+        # cell is fabricated sample (modes9c).
+        entry_raw = getattr(o, "entry_index", None)
+        exit_raw = getattr(o, "exit_index", None)
+        hold_raw = getattr(o, "hold_bars", None)
+        reason_raw = getattr(o, "exit_reason", None)
+        entry_i = _plain_int(entry_raw)
+        exit_i = _plain_int(exit_raw)
+        hold = _plain_int(hold_raw)
+        reason = _plain_str(reason_raw)
+        # Absent geometry (legacy duck outcome) carries no
+        # claim; present-but-forged geometry is corrupt.
+        if (entry_raw is not None
+                    and (entry_i is None
+                         or entry_i - idx not in (0, 1))) \
+                or (exit_raw is not None
+                    and (exit_i is None or exit_i < idx
+                         or (entry_i is not None
+                             and exit_i < entry_i))) \
+                or (hold_raw is not None
+                    and (hold is None or hold < 1
+                         or (exit_i is not None
+                             and entry_i is not None
+                             and hold != exit_i - entry_i + 1))) \
+                or (reason_raw is not None
+                    and reason not in ("target", "stop", "timeout",
+                                       "trail")):
+            continue
         kind = _plain_str(getattr(sig, "kind", None))
         if not isinstance(kind, str) or not kind:
             continue
@@ -275,6 +306,31 @@ def build_matrix(outcomes, states) -> dict[tuple[str, str], CellStats]:
             avg_r=float(avg),
             total_r=float(total))
     return cells
+
+
+def _plain_muted(muted):
+    """Plain muted frozenset, or None when the stored shape is
+    corrupt (forged past the frozen gate): every entry a
+    (phase-vocab, playbook) pair of stored plain strings."""
+    if isinstance(muted, (set, frozenset)):
+        entries = set.copy(muted) if isinstance(muted, set) \
+            else frozenset.copy(muted)
+    elif isinstance(muted, (list, tuple)):
+        entries = _plain_seq(muted)
+    else:
+        return None
+    plain = set()
+    for k in entries:
+        pair = _plain_seq(k) if isinstance(k, tuple) else None
+        if pair is None or len(pair) != 2:
+            return None
+        phase = _plain_str(pair[0])
+        playbook = _plain_str(pair[1])
+        if phase not in PHASE_GROUPS \
+                or not isinstance(playbook, str) or not playbook:
+            return None
+        plain.add((phase, playbook))
+    return frozenset(plain)
 
 
 @dataclass(frozen=True)
@@ -320,9 +376,29 @@ class RouteTable:
         # Stored entries: dict.copy/list.copy bypass a lying
         # subclass's items()/__iter__; plain str entries bypass
         # lying __eq__/__hash__ vocabulary matches (modes6a).
-        object.__setattr__(self, "cells", {
-            k: _snapshot_cell(v) if isinstance(v, CellStats) else v
-            for k, v in _plain_dict(self.cells).items()})
+        # Snapshot EVERY cell (a duck cell aliased to the caller
+        # rewrote the table after evaluation), plain keys only,
+        # and an ambiguous duplicate plain key drops the cell
+        # whole rather than letting insertion order win (modes9c).
+        plain_cells: dict = {}
+        ambiguous_cells: set = set()
+        for k, v in _plain_dict(self.cells).items():
+            pair = _plain_seq(k) if isinstance(k, tuple) else None
+            if pair is None or len(pair) != 2:
+                continue
+            phase = _plain_str(pair[0])
+            playbook = _plain_str(pair[1])
+            if phase not in PHASE_GROUPS \
+                    or not isinstance(playbook, str) or not playbook:
+                continue
+            plain_key = (phase, playbook)
+            if plain_key in plain_cells:
+                ambiguous_cells.add(plain_key)
+                continue
+            plain_cells[plain_key] = _snapshot_cell(v)
+        for plain_key in ambiguous_cells:
+            plain_cells.pop(plain_key, None)
+        object.__setattr__(self, "cells", plain_cells)
         muted = self.muted
         if isinstance(muted, (str, bytes, dict)):
             muted = ()
@@ -347,7 +423,14 @@ class RouteTable:
         playbook = _plain_str(playbook)
         if not isinstance(playbook, str):
             return None
-        if (phase_group(phase_raw), playbook) in self.muted:
+        # Re-validate muted at call time: a forged muted set
+        # (object.__setattr__ past the frozen gate — a string
+        # crashed the membership test, lying-hash entries
+        # un-muted the measured loser) fails closed: corrupt
+        # muting state caps, it never silently un-mutes
+        # (modes9c).
+        muted = _plain_muted(self.muted)
+        if muted is None or (phase_group(phase_raw), playbook) in muted:
             # Re-validate at call time: a forged cap (object
             # __setattr__ past the frozen gate) must not un-mute.
             thr = _finite(self.golden_threshold)
@@ -409,9 +492,28 @@ def derive_route_table(cells: dict[tuple[str, str], CellStats],
 def matrix_rows(cells: dict[tuple[str, str], CellStats]):
     """Full (phase × playbook) grid for reporting — observed cells
     plus explicit empty cells, in stable order."""
-    cells = _plain_dict(cells)
+    # Plain-key scan: a lying-hash duplicate key silently
+    # replaced the measured cell in dict.get order; an
+    # ambiguous duplicate plain key is withheld empty (modes9c).
+    plain: dict = {}
+    ambiguous: set = set()
+    for k, v in _plain_dict(cells).items():
+        pair = _plain_seq(k) if isinstance(k, tuple) else None
+        if pair is None or len(pair) != 2:
+            continue
+        phase = _plain_str(pair[0])
+        playbook = _plain_str(pair[1])
+        if not isinstance(phase, str) \
+                or not isinstance(playbook, str):
+            continue
+        plain_key = (phase, playbook)
+        if plain_key in plain:
+            ambiguous.add(plain_key)
+            continue
+        plain[plain_key] = v
     for ph in PHASE_GROUPS:
         for pb in PLAYBOOKS:
-            cell = cells.get((ph, pb))
+            cell = None if (ph, pb) in ambiguous \
+                else plain.get((ph, pb))
             yield ph, pb, (_snapshot_cell(cell)
                            if cell is not None else CellStats())

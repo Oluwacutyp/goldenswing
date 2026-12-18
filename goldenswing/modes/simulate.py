@@ -84,7 +84,27 @@ def simulate_scalp(df: pd.DataFrame, sig: GoldenSignal, horizon: int = 8,
         # The clock is part of the geometry: a naive/RangeIndex
         # clock is fabricated.  Absent, never simulated.
         return None
-    if len(df) and df.index.max() > pd.Timestamp.now(tz="UTC"):
+    # Clock + labels snapshot BEFORE any signal getter runs: a
+    # flipping invalidation property swapping df.index mid-
+    # simulation must not re-clock the judged bars (modes9c,
+    # the harness _frame_snapshot doctrine).
+    index = df.index.copy(deep=True)
+    labels = [str.__str__(c) if isinstance(c, str) else c
+              for c in df.columns]
+    vol_arr = None
+    vol_bad = False
+    if "volume" in labels:
+        if labels.count("volume") != 1:
+            vol_bad = True
+        else:
+            _vol = df["volume"]
+            if pd.api.types.is_bool_dtype(_vol.dtype) \
+                    or pd.api.types.is_complex_dtype(_vol.dtype) \
+                    or not pd.api.types.is_numeric_dtype(_vol.dtype):
+                vol_bad = True
+            else:
+                vol_arr = _vol.to_numpy(dtype=float, copy=True)
+    if len(df) and index.max() > pd.Timestamp.now(tz="UTC"):
         # Future-stamped bars are lookahead however they got
         # here; the data layer drops them, the simulator must
         # not mint outcomes from them directly (modes7a).
@@ -114,10 +134,12 @@ def simulate_scalp(df: pd.DataFrame, sig: GoldenSignal, horizon: int = 8,
             or hz > 1_000_000 \
             or not _dir_ok(d_raw) or cost_f is None or cost_f < 0 \
             or buffer_atr is None or buffer_atr < 0 \
-            or 0.0 < cost_f < 1e-12 \
-            or 0.0 < buffer_atr < 1e-12:
+            or 0.0 < cost_f < 1e-4 \
+            or 0.0 < buffer_atr < 1e-9:
         # Epsilon cost/buffer underflows to a zero-cost outcome
-        # reading as real-cost (modes7a); exact 0 is honest.
+        # reading as real-cost (modes7a; cost floor is the
+        # harness _MIN_COST quote-precision law, modes9c);
+        # exact 0 is honest.
         return None
     d = _int_ok(d_raw)
     n = len(df)
@@ -130,25 +152,23 @@ def simulate_scalp(df: pd.DataFrame, sig: GoldenSignal, horizon: int = 8,
     # (modes8b: NaN/negative/fractional) is a corrupt bar;
     # the OHLC-only contract (no volume column) stays honest,
     # and corrupt volume past the horizon decides nothing.
-    _labels = [str.__str__(c) if isinstance(c, str) else c
-               for c in df.columns]
-    if "volume" in _labels:
-        if _labels.count("volume") != 1:
-            return None
-        _vol = df["volume"]
-        if pd.api.types.is_bool_dtype(_vol.dtype) \
-                or pd.api.types.is_complex_dtype(_vol.dtype) \
-                or not pd.api.types.is_numeric_dtype(_vol.dtype):
-            return None
+    if vol_bad:
+        return None
+    if vol_arr is not None:
         _walk_end = min(t + hz, n - 1)
-        _vols = _vol.to_numpy(dtype=float)[t:_walk_end + 1]
+        _vols = vol_arr[t:_walk_end + 1]
         if not all(math.isfinite(float(v)) and 0.0 <= float(v)
                    <= 1e15 and float(v) == int(float(v))
                    for v in _vols):
             return None
     entry = float(open_[t + 1])
+    if not 50.0 <= entry <= 1_000_000.0:
+        # Foreign-scale tape (EURUSD 1.08, silver 30) in a gold
+        # mode is not gold geometry however clean its bars are;
+        # modern gold never prints under $50 (modes9c).
+        return None
     invalidation = _pos(getattr(sig, "invalidation", None))
-    if invalidation is None:
+    if invalidation is None or not 50.0 <= invalidation <= 1_000_000.0:
         return None
     buffer = _atr_buffer(sig, buffer_atr)
     if buffer is None:
@@ -162,12 +182,13 @@ def simulate_scalp(df: pd.DataFrame, sig: GoldenSignal, horizon: int = 8,
     # Behind/at-entry pools are spent geometry: refuse, never
     # re-plan to a farther pool the signal did not declare first.
     targets = _targets(sig, entry, d)
-    if not targets:
+    if not targets or any(not 50.0 <= p <= 1_000_000.0
+                          for p in targets):
         return None  # no mapped pool ahead — no scalp target
     target = float(min(targets, key=lambda p: abs(p - entry)))
     last = min(t + hz, n - 1)
     if last > t:
-        gaps = df.index[t + 1:last + 1] - df.index[t:last]
+        gaps = index[t + 1:last + 1] - index[t:last]
         if len(gaps) and gaps.max() > pd.Timedelta(days=4):
             return None  # clock hole read as adjacent bars
     # A present real timestamp must be the signal bar's stamp.
@@ -190,7 +211,7 @@ def simulate_scalp(df: pd.DataFrame, sig: GoldenSignal, horizon: int = 8,
             except (ValueError, TypeError, OverflowError):
                 return None
         if ts is not None:
-            bar = df.index[t]
+            bar = index[t]
             if pd.isna(ts):
                 return None
             if ts.tzinfo is None and bar.tzinfo is not None:

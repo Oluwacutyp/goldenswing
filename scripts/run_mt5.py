@@ -877,6 +877,11 @@ _CODE_INJECTION_ENV = frozenset({
     "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
     "DYLD_FRAMEWORK_PATH", "NODE_OPTIONS", "RUBYOPT",
     "PERL5OPT", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS",
+    # Interpreter redirect shapes (modes9a): PYTHONUSERBASE
+    # moves the user site (usercustomize.py executes at child
+    # startup), __PYVENV_LAUNCHER__ repoints a macOS venv
+    # launcher, PYTHONSAFEPATH=0 re-adds the cwd to sys.path.
+    "PYTHONUSERBASE", "__PYVENV_LAUNCHER__", "PYTHONSAFEPATH",
 })
 
 
@@ -898,16 +903,36 @@ def _sanitize_spawn_env(env) -> dict:
         canon = _dotenv_canonical(key)
         if canon in _CODE_INJECTION_ENV:
             continue
-        if canon.startswith(("GS_", "MT5_")) \
-                and key.upper() != canon:
-            continue
+        # Respelled GS_/MT5_ keys join the group for CONFLICT
+        # detection (modes9a): dropping a respelled
+        # GS_MT5_ALLOW_LIVE=0 countermand before grouping let
+        # the exact =1 ride unopposed.  A respelling is never
+        # emitted as authority, but it is conflict evidence.
         groups.setdefault(canon, []).append((key, val))
     clean = {}
     for canon, items in groups.items():
+        exact = [kv for kv in items if kv[0] == canon]
+        if canon in ("GS_MT5_SUPERVISOR_PID",
+                     "GS_MT5_DETACHED"):
+            # Internal fate keys are set by the spawner itself
+            # in the exact spelling (modes9a): a conflicting
+            # session case-variant must not drop the spawner's
+            # pid/detached marker; variants alone never ride.
+            if exact:
+                clean[canon] = exact[0][1]
+            continue
         if len({val for _k, val in items}) > 1:
             continue  # conflicting duplicates: no pick
-        exact = [kv for kv in items if kv[0] == canon]
-        key, val = exact[0] if exact else items[0]
+        if canon.startswith(("GS_", "MT5_")):
+            # Only a real spelling (exact or case variant) is
+            # authority; a respelling alone grants nothing.
+            real = [kv for kv in items
+                    if kv[0].upper() == canon]
+            if not real:
+                continue
+            key, val = exact[0] if exact else real[0]
+        else:
+            key, val = exact[0] if exact else items[0]
         clean[key] = val
     clean["PYTHONUTF8"] = "1"
     clean["PYTHONIOENCODING"] = "utf-8:replace"
@@ -1438,6 +1463,16 @@ def _read_heartbeat_phase(journal_dir: Path, expected_pid=None,
     data = _read_process_heartbeat(journal_dir)
     if not isinstance(data, dict):
         return None
+    # Respelled/case-variant duplicate identity keys beside
+    # the exact ones (modes9a: {"pid": child, "p<Cyrillic-i>d":
+    # twin}) make the record ambiguous evidence — the exact
+    # pid match alone must not attribute the twin's phase.
+    for _key in data:
+        if type(_key) is str and _key not in (
+                "pid", "phase", "last_beat_at", "run_id") \
+                and _dotenv_canonical(_key) in (
+                    "PID", "PHASE", "LAST_BEAT_AT", "RUN_ID"):
+            return None
     # A present beat must be a real, non-future timestamp (small
     # clock skew only): a future-dated beat is a planted/torn
     # heartbeat, never this child's last phase.
@@ -1526,7 +1561,14 @@ def _marker_pid_binding_ok(text: str, expected_pid) -> bool:
     # NFKC folds fullwidth pid/equals/digits respellings; a
     # colon binding (pid:999) is a binding too.  Ignoring any
     # of them honored a twin's marker as this child's stop.
+    # Homoglyph/zero-width respellings too (modes9a:
+    # p<Cyrillic i>d=999 / pid<ZWSP>=999 read as unbound and
+    # a twin's marker stopped this child).
     normalized = unicodedata.normalize("NFKC", text or "")
+    normalized = normalized.translate(_DOTENV_CONFUSABLES)
+    normalized = "".join(
+        ch for ch in normalized
+        if unicodedata.category(ch) != "Cf")
     bindings = re.findall(
         r"(?<![A-Za-z0-9_])pid\s*[:=]\s*([^\s]+)",
         normalized, flags=re.IGNORECASE)
@@ -2855,6 +2897,47 @@ def _cmdline_tokens(cmdline) -> list[str]:
     return tokens
 
 
+_SECRET_NAME_RE = re.compile(
+    r"(?i)password|passwd|token|secret|api[-_]?key|credential")
+
+
+def _redact_cmdline(cmdline) -> str:
+    """Cmdline safe for log/journal/alert (modes9a): a
+    --supervisor-token value (or any password/token/secret
+    flag value or KEY=value assignment) rode raw cmdlines
+    into mt5_SUPERVISOR.log, journal records and the Telegram
+    LIVE TWIN alert.  Mode flags stay visible — a following
+    known mode flag is never the secret value, so
+    --supervisor-token --allow-live still shows live armed."""
+    tokens = _cmdline_tokens(cmdline)
+    out: list[str] = []
+    redact_next = False
+    for tok in tokens:
+        if redact_next:
+            redact_next = False
+            if _supervisor_token_consumes(tok):
+                out.append("<redacted>")
+                continue
+        if tok.startswith("-") and len(tok) > 1:
+            name, eq, _val = tok.lstrip("-").partition("=")
+            if _SECRET_NAME_RE.search(name):
+                if eq:
+                    out.append(f"{tok.split('=', 1)[0]}="
+                               "<redacted>")
+                else:
+                    out.append(tok)
+                    redact_next = True
+                continue
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$",
+                     tok, flags=re.DOTALL)
+        if m and _SECRET_NAME_RE.search(m.group(1)):
+            out.append(f"{m.group(1)}=<redacted>")
+            continue
+        out.append(f'"{tok}"' if (" " in tok or "\t" in tok)
+                   else tok)
+    return " ".join(out)
+
+
 def _basename(token: str) -> str:
     # Windows strips trailing dots/spaces from a path component:
     # run_mt5.py. and "run_mt5.py " ARE run_mt5.py to the loader.
@@ -3134,43 +3217,130 @@ def _arg_norm(arg) -> str:
     return text.casefold()
 
 
+#: Engine argv vocabulary by destination (modes9a): the fate
+#: classifier mirrors main()'s pipeline exactly — value flags,
+#: boolean flags, contradictory pairs sharing one destination.
+_VALUE_FLAG_DESTS = {
+    "symbol": "symbol", "terminal-path": "terminal_path",
+    "max-ticks": "max_ticks", "risk-pct": "risk_pct",
+    "tick-interval": "tick_interval", "journal": "journal",
+}
+_BOOL_FLAG_DESTS = {
+    "allow-live": "allow_live", "no-allow-live": "allow_live",
+    "poll-commands": "poll_commands",
+    "no-poll-commands": "poll_commands",
+    "no-tick-log": "tick_log", "detach": "detach",
+}
+#: A legacy --supervisor-token never eats a known mode flag
+#: as its value (modes8c: a stale line missing its token ate
+#: --journal/--allow-live).  Everything else flag-shaped —
+#: --help, --engine-child, an unknown flag — IS the token
+#: value, data the watchdog grammar already reads that way
+#: (win7); modes8c's stripper stopped consuming those, so
+#: main() exited on a shape every classifier called a live
+#: supervisor (modes9a re-alignment).
+_LEGACY_NOT_TOKEN_VALUE = frozenset(
+    set(_VALUE_FLAG_DESTS) | set(_BOOL_FLAG_DESTS)
+    | {"mt5-supervisor", "supervisor-token"})
+
+
+def _supervisor_token_consumes(nxt) -> bool:
+    """True when ``nxt`` is the legacy token's VALUE (data),
+    not a mode flag the start must honor."""
+    if not isinstance(nxt, str) or nxt == "--":
+        return False
+    if nxt.startswith("--"):
+        return nxt[2:].split("=", 1)[0] \
+            not in _LEGACY_NOT_TOKEN_VALUE
+    return True
+
+
+def _argv_shape_ok(args, *, engine: bool) -> bool:
+    """True when main() would accept this argv and run:
+    known flags only, no duplicate/contradictory destination,
+    every value present and numeric where numeric, no
+    positional, no help.  Anything else exits at the console
+    — a ghost row, never a twin (modes9a)."""
+    seen: set[str] = set()
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        if arg == "--":
+            return i == len(args)
+        if arg in ("-h", "--help"):
+            return False
+        if not engine and arg == "--mt5-supervisor":
+            continue
+        if not engine and arg == "--supervisor-token":
+            if i < len(args) \
+                    and _supervisor_token_consumes(args[i]):
+                i += 1
+            continue
+        if not engine \
+                and arg.startswith("--supervisor-token="):
+            continue
+        if not arg.startswith("--") or len(arg) <= 2:
+            return False  # positional / "-" / single-dash junk
+        name, eq, value = arg[2:].partition("=")
+        if name in _VALUE_FLAG_DESTS:
+            dest = _VALUE_FLAG_DESTS[name]
+            if dest in seen:
+                return False
+            seen.add(dest)
+            if not eq:
+                if i >= len(args):
+                    return False
+                value = args[i]
+                # argparse never takes an option-like token as
+                # a value (negative numbers excepted).
+                if value.startswith("-") and value != "-" \
+                        and not re.fullmatch(
+                            r"-\d+|-\d*\.\d+", value):
+                    return False
+                i += 1
+            if name == "max-ticks" \
+                    and _ascii_int_value(value) is None:
+                return False
+            if name in ("risk-pct", "tick-interval") \
+                    and _ascii_float_value(value) is None:
+                return False
+            continue
+        if name in _BOOL_FLAG_DESTS:
+            if eq:
+                return False
+            dest = _BOOL_FLAG_DESTS[name]
+            if dest in seen:
+                return False
+            seen.add(dest)
+            continue
+        return False  # unknown/abbreviated/respelled flag
+    return True
+
+
 def _row_fate(row: _ProcRow) -> str | None:
-    """'supervisor' / 'engine' / None by executed script + fate
-    flag position: --engine-child counts ONLY as the first
-    token after the script (the spawn shape) — as a later
-    argument, a flag value, or after -- it is data, not fate.
-    Ghost shapes are None (win8c, watchdog grammar): --help/-h
-    and its abbreviations exit in argparse, an abbreviated or
-    =-valued --engine-child is rejected there too — reading
-    them supervisor made the clear chase a process that was
-    already gone and banner a LIVE TWIN.  A --supervisor-token
-    VALUE is data, never a fate flag."""
+    """'supervisor' / 'engine' / None by executed script +
+    fate flag position + argv shape: --engine-child counts
+    ONLY as the first token after the script (the spawn
+    shape) — as a later argument, a flag value, or after --
+    it is data, not fate.  Ghost shapes are None: an argv
+    main() rejects at the console (unknown/duplicate/
+    missing-value/invalid-numeric/positional/boolean=value/
+    help/abbreviated fate flag) is a process that already
+    exited — reading it supervisor made the clear chase it
+    and banner a LIVE TWIN (modes9a; win8c handled only the
+    help/abbreviation subset).  A --supervisor-token VALUE
+    is data, never a fate flag."""
     executed = _executed_script(getattr(row, "command_line", ""))
     if executed is None:
         return None
     tokens = _cmdline_tokens(row.command_line)
     args = tokens[executed[1] + 1:]
-    fate = "engine" if args and args[0] == ENGINE_CHILD_FLAG \
-        else "supervisor"
-    skip_value = False
-    for arg in args:
-        if skip_value:
-            skip_value = False
-            continue
-        if arg == "--supervisor-token":
-            skip_value = True
-            continue
-        low = _arg_norm(arg)
-        stem = low.split("=", 1)[0]
-        if low in ("--help", "-h") \
-                or (len(stem) >= 4 and stem.startswith("--he")
-                    and "--help".startswith(stem)):
-            return None
-        if arg != ENGINE_CHILD_FLAG \
-                and stem.startswith("--engine") \
-                and "--engine-child".startswith(stem):
-            return None
-    return fate
+    if args and args[0] == ENGINE_CHILD_FLAG:
+        return ("engine" if _argv_shape_ok(args[1:], engine=True)
+                else None)
+    return ("supervisor"
+            if _argv_shape_ok(args, engine=False) else None)
 
 
 def _is_supervisor_row(row: _ProcRow) -> bool:
@@ -3199,7 +3369,8 @@ def _fmt_proc_row(row: _ProcRow) -> str:
         extra += f"; session {row.session_id}"
     if row.parent_pid is not None:
         extra += f"; parent {row.parent_pid}"
-    cmd = " ".join(str(row.command_line).splitlines())[:500]
+    cmd = " ".join(
+        _redact_cmdline(row.command_line).splitlines())[:500]
     cmd = "".join(c if ord(c) >= 32 and ord(c) != 127 else " "
                   for c in cmd)
     return (f"pid {row.pid} (started "
@@ -3361,7 +3532,7 @@ def _snapshot_process_table(journal_dir: Path, journal_file: Path,
         "attempt": attempt,
         "death": death,
         "processes": [
-            {"pid": r.pid, "cmdline": r.command_line,
+            {"pid": r.pid, "cmdline": _redact_cmdline(r.command_line),
              "started": (r.created.isoformat()
                          if r.created is not None else None),
              "session_id": r.session_id,
@@ -3462,7 +3633,7 @@ def _journal_field_enumeration(rows, own_pid: int,
         "self_row_in_table": any(_is_self_row(r, own_pid)
                                  for r in rows),
         "processes": [
-            {"pid": r.pid, "cmdline": r.command_line,
+            {"pid": r.pid, "cmdline": _redact_cmdline(r.command_line),
              "kind": ("supervisor" if _is_supervisor_row(r)
                       else "engine"),
              "started": (r.created.isoformat()
@@ -3515,14 +3686,14 @@ def _strip_legacy_supervisor_flags(argv):
         if arg == "--mt5-supervisor":
             continue
         if arg == "--supervisor-token":
-            # Consume the token value ONLY when it is not
-            # flag-shaped (modes8c): a stale line missing its
-            # value ate --journal/--allow-live as the "token",
-            # so supervisor and engine started in different
-            # modes/places.  A hex token never starts with --.
+            # Consume the token value unless it is a known
+            # mode flag (modes8c/9a): a stale line missing its
+            # value must not eat --journal/--allow-live, but
+            # --help/--engine-child/unknown flag shapes are
+            # the token VALUE (watchdog grammar, win7) — the
+            # supervisor runs and every classifier agrees.
             nxt = items[i] if i < len(items) else None
-            if isinstance(nxt, str) and nxt != "-h" \
-                    and not nxt.startswith("--"):
+            if _supervisor_token_consumes(nxt):
                 i += 1
             continue
         if arg.startswith("--supervisor-token="):
@@ -3989,7 +4160,7 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
                                 if r.created is not None else None)}
                     for r in ordered},
                 "processes": [
-                    {"pid": r.pid, "cmdline": r.command_line,
+                    {"pid": r.pid, "cmdline": _redact_cmdline(r.command_line),
                      "started": (r.created.isoformat()
                                  if r.created is not None else None),
                      "session_id": r.session_id,
@@ -4247,6 +4418,10 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
                    # re-arm the emoji crash in the child.
                    "PYTHONUTF8": "1",
                    "PYTHONIOENCODING": "utf-8:replace"}
+            # Sanitize HERE too, not only in _default_spawn
+            # (modes9a): the spawn seam must never receive
+            # code-injection / respelled-authority env.
+            env = _sanitize_spawn_env(env)
             # The spawn names the engine's code version three ways
             # (console, supervisor log, journal) so the version of
             # every attempt is on the record without asking the
@@ -4418,24 +4593,53 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
         _remove_supervisor_pid_file(pid_file, run_id=run_id)
 
 
+def _ascii_int_value(text) -> int | None:
+    """ASCII int value or None: argparse's int() accepts
+    1_0 and unicode digits, and a 5000-digit string raised
+    ValueError (int digit cap) out of argparse as a
+    traceback, not a console refusal (modes9a)."""
+    if not isinstance(text, str):
+        return None
+    stripped = text.strip()
+    if not re.fullmatch(r"[+-]?[0-9]+", stripped):
+        return None
+    if len(stripped.lstrip("+-")) > 18:
+        return None
+    return int(stripped, 10)
+
+
 def _ascii_int_arg(text: str) -> int:
-    """CLI int, ASCII spelling only (config5c): argparse's
-    int() accepts 1_0 and unicode digits."""
-    if not re.fullmatch(r"[+-]?[0-9]+", text.strip()):
+    """CLI int, ASCII spelling only (config5c)."""
+    value = _ascii_int_value(text)
+    if value is None:
         raise argparse.ArgumentTypeError(
             f"not an ASCII integer: {text!r}")
-    return int(text.strip(), 10)
+    return value
+
+
+def _ascii_float_value(text) -> float | None:
+    """ASCII decimal value or None: nan/inf/underscore/
+    unicode spellings reject, and so does a finite spelling
+    whose RESULT is inf (1e999, modes9a — the guard checked
+    the spelling, never the value)."""
+    if not isinstance(text, str):
+        return None
+    stripped = text.strip()
+    if not re.fullmatch(
+            r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
+            r"(?:[eE][+-]?[0-9]+)?", stripped):
+        return None
+    value = float(stripped)
+    return value if math.isfinite(value) else None
 
 
 def _ascii_float_arg(text: str) -> float:
-    """CLI float, ASCII decimal only (config5c): nan/inf/
-    underscore/unicode spellings reject at the console."""
-    if not re.fullmatch(
-            r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
-            r"(?:[eE][+-]?[0-9]+)?", text.strip()):
+    """CLI float, ASCII decimal only (config5c)."""
+    value = _ascii_float_value(text)
+    if value is None:
         raise argparse.ArgumentTypeError(
-            f"not an ASCII decimal: {text!r}")
-    return float(text.strip())
+            f"not a finite ASCII decimal: {text!r}")
+    return value
 
 
 #: Start flags by destination: contradictory pairs share one
@@ -4465,11 +4669,23 @@ def _argv_guard(parser, argv) -> None:
     that started nothing.  Unknown flags stay argparse's."""
     tokens = list(argv)
     seen: set[str] = set()
-    for tok in tokens:
+    skip_next = False
+    for idx, tok in enumerate(tokens):
         if type(tok) is not str:
             parser.error("argv must be plain strings")
+        if skip_next:
+            # Legacy token VALUE is data (modes9a): a --help
+            # there is not a help request, a --detach there
+            # is not a duplicate detach.
+            skip_next = False
+            continue
         if tok == "--":
             break
+        if tok == "--supervisor-token" \
+                and idx + 1 < len(tokens) \
+                and _supervisor_token_consumes(tokens[idx + 1]):
+            skip_next = True
+            continue
         name = None
         if tok in ("-h", "--help"):
             name = "help"
@@ -4779,9 +4995,10 @@ def main(argv: list[str] | None = None) -> int:
                   flush=True)
             return 1
         console_log = journal_dir / "mt5_supervisor_console.log"
-        env = {**_stored_env(), "GS_MT5_DETACHED": "1",
-               "PYTHONUTF8": "1",
-               "PYTHONIOENCODING": "utf-8:replace"}
+        env = _sanitize_spawn_env(
+            {**_stored_env(), "GS_MT5_DETACHED": "1",
+             "PYTHONUTF8": "1",
+             "PYTHONIOENCODING": "utf-8:replace"})
         try:
             _default_spawn(
                 [sys.executable,

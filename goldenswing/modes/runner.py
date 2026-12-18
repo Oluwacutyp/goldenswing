@@ -161,10 +161,13 @@ def signal_passes_mode(mode: ModeConfig, state: MarketState,
     if kinds is not None and kind not in kinds:
         return False
     md = _finite(getattr(mode, "min_displacement", None))
-    if md is None or md < 0:
+    if md is None or md < 0 or md > 100.0 or 0.0 < md < 1e-9:
         # A negative displacement floor on a duck-typed mode used
         # to switch the strength filter OFF (md > 0 was the only
-        # gate); a huge int crashed math.isfinite.
+        # gate); a huge int crashed math.isfinite.  An epsilon
+        # floor is the filter OFF in every measured sense while
+        # reading configured, and >100 ATR is outside the config
+        # vocabulary (modes9c); exact 0 is honest.
         return False
     if md > 0.0:
         disp = _finite(getattr(state, "bull_disp_3", None) if d == 1
@@ -197,9 +200,43 @@ def _years(df: pd.DataFrame) -> float:
     return years if math.isfinite(years) and years > 0 else 0.0
 
 
+def _own_frame(df):
+    return df.copy(deep=True) if isinstance(df, pd.DataFrame) else df
+
+
+def _own_peers(peers, gold):
+    """Independent peer copies for one run: a frame aliased
+    across peer slots (or the gold frame itself as a peer) is
+    fabricated RS agreement — those slots read unavailable and
+    featurize as absent, never as two agreeing peers (modes9c).
+    Returns (peers_for_featurize, peers_available)."""
+    items = list(dict.copy(peers).items()) \
+        if isinstance(peers, dict) else []
+    seen_ids = {}
+    aliased = set()
+    for k, v in items:
+        if isinstance(v, pd.DataFrame):
+            if v is gold or id(v) in seen_ids:
+                aliased.add(k)
+                if id(v) in seen_ids:
+                    aliased.add(seen_ids[id(v)])
+            else:
+                seen_ids[id(v)] = k
+    own = {}
+    available = {}
+    for k, v in items:
+        ok = isinstance(v, pd.DataFrame) and len(v) > 100 \
+            and k not in aliased
+        available[k] = bool(ok)
+        own[k] = v.copy(deep=True) if ok else None
+    return own, available
+
+
 def _simulate(mode: ModeConfig, df: pd.DataFrame, signals, cost: float):
     cost_f = _finite(cost)
-    if cost_f is None or cost_f < 0:
+    if cost_f is None or cost_f < 0 or 0.0 < cost_f < 1e-4:
+        # Epsilon cost is a zero-cost book reading as real-cost
+        # (harness quote-precision floor; exact 0 is honest).
         raise ValueError(f"cost must be finite and >= 0, got "
                          f"{_safe_repr(cost)}")
     # Stored exit_style: a lying __eq__ rerouted nearest_pool
@@ -215,6 +252,32 @@ def _simulate(mode: ModeConfig, df: pd.DataFrame, signals, cost: float):
     # not re-plan later signals in the same book (modes7a).
     horizon = getattr(mode, "horizon", None)
     stop_buffer = getattr(mode, "stop_buffer_atr", None)
+    # Foreign-scale tape (EURUSD/silver) in a gold mode refuses
+    # whole, both simulator arms: modern gold never prints
+    # under $50 (modes9c).  An unjudgeable frame stays absent
+    # through the simulators themselves.
+    try:
+        closes = df["close"].to_numpy(dtype=float) \
+            if type(df) is pd.DataFrame and "close" in df.columns \
+            else None
+        finite = closes[np.isfinite(closes)] \
+            if closes is not None else None
+        median = float(np.median(finite)) \
+            if finite is not None and len(finite) else None
+    except (TypeError, ValueError, AttributeError):
+        median = None
+    if median is not None and not 50.0 <= median <= 1_000_000.0:
+        raise ValueError(
+            f"frame scale {median:g} is not gold — refusing "
+            "to simulate a foreign instrument as gold")
+    # Snapshot the signal list: a getter growing the caller's
+    # list mid-run must not mint extra outcomes (modes9c).
+    if isinstance(signals, list):
+        signals = list.copy(signals)
+    elif isinstance(signals, tuple):
+        signals = tuple.__getitem__(signals, slice(None))
+    else:
+        signals = list(signals)
     out = []
     for sig in signals:
         if exit_style == "swing_v2":
@@ -267,6 +330,10 @@ def run_mode(mode: ModeConfig, refresh: bool = False) -> ModeRun:
         raise RuntimeError(
             f"gold {mode.interval} data unavailable — mode cannot run")
     years = _years(df)
+    # Own copies: featurize/simulate mutation must never reach
+    # the loader's cached frame or another mode's read (modes9c).
+    peers, peers_available = _own_peers(peers, df)
+    df = _own_frame(df)
     states = read_and_featurize(df, peers)
     detector = GoldenSwingDetector(mode.detector_config())
     scanned = detector.scan(states)
@@ -291,10 +358,7 @@ def run_mode(mode: ModeConfig, refresh: bool = False) -> ModeRun:
     run = ModeRun(
         mode=mode, bars=len(df), start=str(df.index[0]),
         end=str(df.index[-1]), years=years,
-        peers_available={
-            k: bool(isinstance(v, pd.DataFrame) and len(v) > 100)
-            for k, v in (dict.copy(peers).items()
-                         if isinstance(peers, dict) else [])},
+        peers_available=peers_available,
         n_scanned=len(scanned), n_filtered=len(signals),
         n_simulated=len(outcomes),
         book=book_metrics(build_book(outcomes, mode.threshold), years),
@@ -354,21 +418,28 @@ def run_swing_routing(refresh: bool = False) -> RoutingStudy:
                            "study cannot run")
     years = _years(df)
 
-    # OFF — an independent read, exactly the validated Combo A run.
-    states_off = read_and_featurize(df, peers)
+    # OFF — an independent read, exactly the validated Combo A
+    # run, on its OWN frame copies (modes9c).
+    peers_off, _avail = _own_peers(peers, df)
+    df_off = _own_frame(df)
+    states_off = read_and_featurize(df_off, peers_off)
     det_off = GoldenSwingDetector(SWING.detector_config())
     signals_off = det_off.scan(states_off)
-    outcomes_off = _simulate(SWING, df, signals_off, SWING.cost_per_oz)
+    outcomes_off = _simulate(SWING, df_off, signals_off,
+                             SWING.cost_per_oz)
 
     cells = build_matrix(outcomes_off, states_off)
     table = derive_route_table(cells, golden_threshold=SWING.threshold)
 
-    # ON — a second, independent read; the ONLY difference is the
-    # measured route table riding on the detector config.
-    states_on = read_and_featurize(df, peers)
+    # ON — a second, independent read on fresh copies; the ONLY
+    # difference is the measured route table riding on the
+    # detector config.
+    peers_on, _avail = _own_peers(peers, df)
+    df_on = _own_frame(df)
+    states_on = read_and_featurize(df_on, peers_on)
     det_on = GoldenSwingDetector(SWING.detector_config(route_table=table))
     signals_on = det_on.scan(states_on)
-    outcomes_on = _simulate(SWING, df, signals_on, SWING.cost_per_oz)
+    outcomes_on = _simulate(SWING, df_on, signals_on, SWING.cost_per_oz)
 
     return RoutingStudy(
         bars=len(df), start=str(df.index[0]), end=str(df.index[-1]),

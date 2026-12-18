@@ -8,12 +8,14 @@ numbers — the generator only guarantees the numbers are all here.
 from __future__ import annotations
 
 import argparse
+import html as _html
 import json
 import math
 import os
 import re
 import tempfile
 import unicodedata
+from urllib.parse import unquote as _unquote
 from datetime import datetime, timezone
 from decimal import Decimal
 from fractions import Fraction
@@ -31,8 +33,24 @@ _MAX_RENDER = 1e15
 
 def _plain_dict(b) -> dict:
     """Stored entries: a lying dict subclass's get/items must
-    not fabricate stats the book never carried (modes6a)."""
-    return dict.copy(b) if isinstance(b, dict) else {}
+    not fabricate stats the book never carried (modes6a).
+    Duplicate canonical keys (lying-hash twins, respelled
+    duplicates) are ambiguous evidence: the whole dict reads
+    unknown rather than letting insertion order win (modes9c)."""
+    if not isinstance(b, dict):
+        return {}
+    plain = dict.copy(b)
+    seen = set()
+    for k in plain:
+        if isinstance(k, str):
+            # Separator respellings are one key here:
+            # win-rate == win_rate (modes9c).
+            canon = re.sub(r"[^a-z0-9]+", "_",
+                           _canon_key(k)).strip("_")
+            if canon in seen:
+                return {}
+            seen.add(canon)
+    return plain
 
 
 _NUMPY_SCALARS = frozenset({
@@ -81,7 +99,60 @@ def _num(b, key: str, lo=None, hi=None):
 
 
 def _fmt(v, fmt="{:.2f}"):
-    return "n/a" if v is None else fmt.format(v)
+    """Render without rounding dressing: a nonzero value must
+    never render as 0.00/+0.000/-0.00 (epsilon avg R, return,
+    Sharpe, cost-R all read as exactly nothing at fixed
+    precision — modes9c).  Precision grows until the rendered
+    number carries the sign, then scientific notation."""
+    if v is None:
+        return "n/a"
+    m = re.fullmatch(r"\{:\+?\.(\d+)f\}", fmt)
+    if m is None:
+        return fmt.format(v)
+    sign = "+" if ":+" in fmt else ""
+    decimals = int(m.group(1))
+    for d in range(decimals, 7):
+        text = format(v, f"{sign}.{d}f")
+        if v == 0 or float(text) != 0.0:
+            return text
+    return format(v, f"{sign}.2e")
+
+
+def _fmt_pct(v):
+    """Win/share %: 99.99% must not render 100.0 and 0.04%
+    must not render 0.0 — the boundary is the claim (modes9c)."""
+    if v is None:
+        return "n/a"
+    for d in range(1, 7):
+        text = format(v, f".{d}f")
+        if v in (0.0, 100.0) or float(text) not in (0.0, 100.0):
+            return text
+    return "<100.0" if v > 50.0 else ">0.0"
+
+
+def _fmt_pf(v):
+    """PF: 0.9996 must not render 1.00 (break-even dressing)."""
+    if v is None:
+        return "n/a"
+    for d in range(2, 7):
+        text = format(v, f".{d}f")
+        if v == 1.0 or float(text) != 1.0:
+            return text
+    return "<1.00" if v < 1.0 else ">1.00"
+
+
+def _fmt_gate(v):
+    """Threshold/cap gate: 59.99999 must not render 60."""
+    if v is None:
+        return "n/a"
+    text = format(v, "g")
+    if float(text) == v:
+        return text
+    for d in range(2, 8):
+        text = format(v, f".{d}f").rstrip("0").rstrip(".")
+        if float(text) != round(v) or v == round(v):
+            return text
+    return format(v, ".6g")
 
 
 def _count(v):
@@ -125,21 +196,92 @@ _CONFUSABLES = str.maketrans({
 })
 
 
+_LETTER_CLASS = {
+    "a": "[a4@\\u0430\\u03b1]", "b": "[b8]", "c": "[c\\u0441\\u03f2]",
+    "d": "[d]", "e": "[e3\\u0435\\u03b5]", "g": "[g9]",
+    "i": "[i1!\\u0456\\u03b9]", "k": "[k\\u03ba]",
+    "l": "[l1|]", "n": "[n\\u03bd]", "o": "[o0\\u043e\\u03bf]",
+    "p": "[p\\u0440\\u03c1]", "r": "[r]", "s": "[s5$]",
+    "t": "[t7\\u03c4]", "u": "[u]", "v": "[v\\u03bd]",
+    "w": "[w]", "x": "[x\\u0445\\u03c7]", "y": "[y\\u0443]",
+    "z": "[z2]",
+}
+
+
+def _word_rx(word: str) -> str:
+    return "".join(_LETTER_CLASS.get(ch, ch) for ch in word)
+
+
+_SECRET_WORD_RX = "|".join(_word_rx(w) for w in (
+    "token", "secret", "password", "passwd", "credential",
+    "credentials", "authorization", "bearer", "pwd"))
+_SECRET_EXTRA_RES = (
+    # URL credentials: https://user:<value>@host
+    (re.compile(r"(://[^/\s:@]+:)[^/\s@]+(@)"),
+     r"\1<redacted>\2"),
+    # Known token shapes, bare: GitHub/Slack/JWT/Telegram bot.
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{8,}"),
+     "<redacted>"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{8,}"), "<redacted>"),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{8,}"), "<redacted>"),
+    (re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}"
+                r"\.[A-Za-z0-9_\-]{4,}"), "<redacted>"),
+    (re.compile(r"\b\d{6,}:[A-Za-z0-9_\-]{20,}"), "<redacted>"),
+    # Leet/homoglyph secret words, assigned or bare before a
+    # token-shaped value: t0ken=<v>, tоken=<v>, token <v>.
+    (re.compile(r"(?i)\b(?:" + _SECRET_WORD_RX + r"|"
+                + _word_rx("api") + r"[\s_\-]?" + _word_rx("key")
+                + r"|" + _word_rx("private") + r"[\s_\-]?"
+                + _word_rx("key")
+                + r")\b\s*(?:[:=]|is)?\s*[\"']?[A-Za-z0-9_\-./+]{8,}"),
+     "<redacted>"),
+)
+
+
 def _redact(text: str) -> str:
+    # Encoded respellings (%74oken=, &#116;oken=) and zero-width
+    # splits carry the same secret: judge the decoded text, and
+    # render the redacted decoded form rather than leaking the
+    # encoded original (modes9c).
+    decoded = "".join(ch for ch in text
+                      if ch not in "\u200b\u200c\u200d\ufeff\u00ad")
+    for _ in range(3):
+        nxt = _unquote(_html.unescape(decoded))
+        if nxt == decoded:
+            break
+        decoded = nxt
+    text = decoded
     for rx in _SECRET_TEXT_RES:
         text = rx.sub(
             lambda m: (m.group(1) + "<redacted>"
                        if m.lastindex else "<redacted>"), text)
+    for rx, repl in _SECRET_EXTRA_RES:
+        text = rx.sub(repl, text)
     return text
 
 
+_LEET_FOLD = str.maketrans({
+    "0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t",
+    "@": "a", "$": "s", "!": "i"})
+
+
 def _canon_key(key: str) -> str:
-    text = unicodedata.normalize("NFKC", str.__str__(key))
+    text = str.__str__(key)
+    # Encoded respellings (%74oken, &#116;oken) are the same key.
+    for _ in range(3):
+        nxt = _unquote(_html.unescape(text))
+        if nxt == text:
+            break
+        text = nxt
+    text = unicodedata.normalize("NFKC", text)
     text = "".join(ch for ch in text
-                   if ch not in "\u200b\u200c\u200d\ufeff\u00ad")
-    # Homoglyph fold: a Cyrillic-\u043e "t\u043eken" is the token
-    # key respelled, for duplicate and secret checks alike.
-    text = text.translate(_CONFUSABLES)
+                   if ch not in "\u200b\u200c\u200d\ufeff\u00ad"
+                   and unicodedata.category(ch)
+                   not in ("Cf", "Cc", "Cs", "Mn", "Me"))
+    # Homoglyph + leet fold: Cyrillic-\u043e "t\u043eken" and
+    # "t0ken" are the token key respelled, for duplicate and
+    # secret checks alike (modes9c).
+    text = text.translate(_CONFUSABLES).translate(_LEET_FOLD)
     return " ".join(text.split()).casefold()
 
 
@@ -252,8 +394,8 @@ def _book_row(label: str, b: dict, max_trades=None,
         hold = None   # average hold beyond the exit horizon
     return (f"| {_md(label)} | "
             f"{trades if trades is not None else 'n/a'} | "
-            f"{_fmt(win, '{:.1f}')} | "
-            f"{_fmt(pf)} | "
+            f"{_fmt_pct(win)} | "
+            f"{_fmt_pf(pf)} | "
             f"{_fmt(ret, '{:+.2f}') + '%' if ret is not None else 'n/a'} | "
             f"{_fmt(dd) + '%' if dd is not None else 'n/a'} | "
             f"{_fmt(_num(b, 'sharpe'))} | "
@@ -336,21 +478,22 @@ def _shadow_num(b, key, lo=None, hi=None):
     return _num(b, key, lo, hi)
 
 
+def _parse_stamp(v):
+    if not isinstance(v, str):
+        return None
+    text = str.__str__(v).strip()
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
 def _window(start, end, years):
     """(start, end, years) rendered only when they agree: a
     future-dated, reversed, unparseable, or years-contradicting
     window is fabricated evidence, withheld as n/a (modes7a)."""
-    def _parse(v):
-        if not isinstance(v, str):
-            return None
-        text = str.__str__(v).strip()
-        try:
-            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
-        except ValueError:
-            return None
-        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-
-    lo, hi = _parse(start), _parse(end)
+    lo, hi = _parse_stamp(start), _parse_stamp(end)
     if lo is None or hi is None or lo > hi \
             or hi > datetime.now(timezone.utc):
         return "n/a", "n/a", None
@@ -397,8 +540,25 @@ def _mode_section(r: ModeRun) -> list[str]:
     m_threshold = _num({"v": getattr(m, "threshold", None)}, "v", 0.0)
     bars = _count(getattr(r, "bars", None))
     years = _num({"y": getattr(r, "years", None)}, "y", 0.0)
-    start_txt, end_txt, years = _window(
-        getattr(r, "start", None), getattr(r, "end", None), years)
+    raw_start = getattr(r, "start", None)
+    raw_end = getattr(r, "end", None)
+    start_txt, end_txt, years = _window(raw_start, raw_end, years)
+    if bars is not None and isinstance(m_interval, str):
+        # Bars/window/interval arithmetic: 1,000,000 5m bars
+        # cannot fit in a one-day window — impossible sample
+        # size withheld, never rendered as measured (modes9c).
+        _iv = re.fullmatch(r"([1-9][0-9]*)(m|h|d)",
+                           str.__str__(m_interval))
+        _lo = _parse_stamp(raw_start)
+        _hi = _parse_stamp(raw_end)
+        if _iv is not None and _lo is not None and _hi is not None \
+                and _hi >= _lo:
+            _step_min = int(_iv.group(1)) * {
+                "m": 1, "h": 60, "d": 1440}[_iv.group(2)]
+            _max_bars = (_hi - _lo).total_seconds() / 60.0 \
+                / _step_min + 2
+            if bars > _max_bars:
+                bars = None
     peers = _plain_dict(getattr(r, "peers_available", None))
     book = _plain_dict(getattr(r, "book", None))
     book_zero = _plain_dict(getattr(r, "book_zero_cost", None))
@@ -467,10 +627,10 @@ def _mode_section(r: ModeRun) -> list[str]:
                      for k, v in sorted(
                          peers.items(), key=lambda kv: str(kv[0])))
                  or "none recorded")
-    # Book @>=60 is a subset of shadow60 at that gate.
+    # The book is a subset of the shadow-at-gate outcomes at
+    # whatever gate the mode actually ran (modes9c).
     book_max = n_sim
-    if m_threshold is not None and m_threshold >= 60.0 \
-            and shadow60_raw_n is not None:
+    if shadow60_raw_n is not None:
         book_max = min(x for x in (n_sim, shadow60_raw_n)
                        if x is not None)
     shadow_win, shadow_avg, shadow_pf = _shadow_stats(shadow)
@@ -499,20 +659,22 @@ def _mode_section(r: ModeRun) -> list[str]:
          f"filters → {_n(n_sim)} simulated "
          f"({_n(skipped)} skipped by the simulator)."),
         "",
-        "| Book @ ≥60 | Trades | Win% | PF | Return | MaxDD | Sharpe | "
+        f"| Book @ ≥{_fmt_gate(m_threshold)} | Trades | Win% | PF | "
+        "Return | MaxDD | Sharpe | "
         "Avg R | Avg hold (bars) |",
         "|---|---|---|---|---|---|---|---|---|",
-        _book_row("real cost ($0.45/oz)", book, max_trades=book_max,
+        _book_row(f"real cost (${_fmt(cost)}/oz)", book,
+                  max_trades=book_max,
                   max_hold=horizon),
         _book_row("zero cost (signal quality only)",
                   book_zero, max_trades=n_sim, max_hold=horizon),
         "",
         f"Shadow (all simulated signals, standalone): n="
         f"{_n(shadow_n)}, "
-        f"win {_fmt(shadow_win, '{:.1f}')}%, "
+        f"win {_fmt_pct(shadow_win)}%, "
         f"avg R {_fmt(shadow_avg, '{:+.3f}')}, "
-        f"PF {_fmt(shadow_pf)}. "
-        f"Shadow @≥60: "
+        f"PF {_fmt_pf(shadow_pf)}. "
+        f"Shadow @≥{_fmt_gate(m_threshold)}: "
         f"n={_n(shadow60_n)}, "
         f"avg R {_fmt(shadow60_avg, '{:+.3f}')}.",
     ]
@@ -533,10 +695,10 @@ def _mode_section(r: ModeRun) -> list[str]:
         lines += [
             "",
             f"**Cost in R** (per simulated trade, cost / risk at the "
-            f"buffered stop): mean {cost_mean:.3f}R, median "
+            f"buffered stop): mean {_fmt(cost_mean, '{:.3f}')}R, median "
             f"{_fmt(_median, '{:.3f}')}R, "
             f"p90 {_fmt(_p90, '{:.3f}')}R. "
-            f"For scale, the same $0.45 costs 0.022R on the swing "
+            f"For scale, $0.45/oz costs 0.022R on the swing "
             f"mode's H1 stops (VALIDATION.md).",
         ]
         mix = _plain_dict(exit_mix_raw)
@@ -546,7 +708,7 @@ def _mode_section(r: ModeRun) -> list[str]:
         for k in sorted(mix, key=str):
             v = _num({"v": mix[k]}, "v", 0.0, 100.0)
             shares.append(v)
-            parts.append(f"{_line(k, 64)} {_fmt(v, '{:.1f}')}%")
+            parts.append(f"{_line(k, 64)} {_fmt_pct(v)}%")
         if parts and all(v is not None for v in shares) \
                 and abs(sum(shares) - 100.0) > 1.0:
             lines.append(
@@ -599,7 +761,7 @@ def _routing_section(st: RoutingStudy) -> list[str]:
         f"continuation). Muting rule: avg R < 0 AND n ≥ "
         f"{_n(getattr(table, 'min_n', None)) if table else 30} "
         f"→ the playbook is capped at "
-        f"{_fmt(_cap_render(table), '{:g}') if table else '59'} "
+        f"{_fmt_gate(_cap_render(table)) if table else '59'} "
         f"in that phase.",
         "",
         "| Phase | " + " | ".join(
@@ -624,16 +786,31 @@ def _routing_section(st: RoutingStudy) -> list[str]:
         and isinstance(k[0], str) and isinstance(k[1], str))
     min_n = _count(getattr(table, "min_n", None)) \
         if table else 30
+    # Plain-key cell map: a lying-hash duplicate plain key is
+    # ambiguous evidence, withheld whole (modes9c).
+    plain_cells: dict = {}
+    cells_ambiguous = False
+    for k, v in cells.items():
+        if not isinstance(k, tuple) or len(k) != 2 \
+                or not isinstance(k[0], str) \
+                or not isinstance(k[1], str):
+            continue
+        plain_key = (str.__str__(k[0]), str.__str__(k[1]))
+        if plain_key in plain_cells:
+            cells_ambiguous = True
+            continue
+        plain_cells[plain_key] = v
     # Cell counts sum to at most the OFF shadow book; more is
     # fabricated sample (modes6a).
     cell_total = sum(
         n for n in (_count(getattr(c, "n", None))
-                    for c in cells.values()) if n is not None)
-    cells_bad = n_off is not None and cell_total > n_off
+                    for c in plain_cells.values()) if n is not None)
+    cells_bad = cells_ambiguous or (
+        n_off is not None and cell_total > n_off)
     for ph in PHASE_GROUPS:
         row = [f"| {_md(ph)}"]
         for pb in PLAYBOOKS:
-            c = cells.get((ph, pb)) if not cells_bad else None
+            c = plain_cells.get((ph, pb)) if not cells_bad else None
             n = _count(getattr(c, "n", None)) if c is not None else None
             if c is None:
                 row.append("— (n unknown)")
@@ -663,7 +840,7 @@ def _routing_section(st: RoutingStudy) -> list[str]:
                          or (consistent and avg_r < 0)) \
                     and not (min_n is not None and n < min_n)
                 row.append(
-                    f"{n} / {_fmt(win_r, '{:.1f}')} / "
+                    f"{n} / {_fmt_pct(win_r)} / "
                     f"{_fmt(avg_r, '{:+.3f}')}"
                     + (" **MUTED**" if muted else ""))
         lines.append(" | ".join(row) + " |")
@@ -708,6 +885,26 @@ def _routing_section(st: RoutingStudy) -> list[str]:
 
 def build_modes_report(swing: ModeRun, scalp: ModeRun, fast: ModeRun,
                        routing: RoutingStudy) -> str:
+    # One run aliased into three slots (or one mode identity in
+    # two slots) dresses a single read as three independent
+    # modes: refused, never rendered (modes9c).
+    runs = (swing, scalp, fast)
+    if len({id(r) for r in runs}) != len(runs):
+        raise ValueError("mode runs must be independent objects")
+    identities = []
+    for r in runs:
+        mode = getattr(r, "mode", None)
+        name = getattr(mode, "name", None)
+        interval = getattr(mode, "interval", None)
+        identities.append((
+            str.__str__(name) if isinstance(name, str) else None,
+            str.__str__(interval)
+            if isinstance(interval, str) else None))
+    if len(set(identities)) != len(identities) \
+            or any(name is None or interval is None
+                   for name, interval in identities):
+        raise ValueError("mode runs must carry distinct "
+                         "mode identities")
     lines = [
         "# GoldenSwing — Modes + Phase Routing (Phase 5)",
         "",

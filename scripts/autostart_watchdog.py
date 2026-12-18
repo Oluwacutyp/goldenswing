@@ -156,6 +156,17 @@ def _read_regular_capped(path, cap: int = 65536) -> str | None:
                 # A hardlinked record is its victim's other
                 # name: its content is not identity evidence.
                 return None
+            # Recheck identity (modes9b): a final component or
+            # ancestor swapped for a symlink between the lstat
+            # check and the open (no O_NOFOLLOW on Windows)
+            # must not read the target as identity evidence.
+            if any(a.is_symlink() for a in absolute.parents):
+                return None
+            now = os.lstat(path)
+            if not _stat.S_ISREG(now.st_mode) \
+                    or (now.st_dev, now.st_ino) != \
+                    (info.st_dev, info.st_ino):
+                return None
             data = os.read(fd, cap + 1)
         finally:
             os.close(fd)
@@ -200,6 +211,17 @@ def _loads_no_dup(text):
         raise ValueError("json nested too deep") from exc
 
 
+def _respelled_identity_key(row, known) -> bool:
+    """A key that is not an exact identity key but folds to
+    one (modes9b: homoglyph/fullwidth/padded/separator
+    spellings beside the exact key made identity ambiguous
+    while only case respellings were refused)."""
+    folds = {lib._fold_stem(k) for k in known}
+    return any(
+        type(k) is str and k not in known
+        and lib._fold_stem(k) in folds for k in row)
+
+
 def gs_pid_record(journal_dir: Path) -> dict | None:
     try:
         text = _read_regular_capped(
@@ -207,11 +229,8 @@ def gs_pid_record(journal_dir: Path) -> dict | None:
         if text is None:
             return None
         rec = _loads_no_dup(text)
-        if type(rec) is dict and any(
-                type(k) is str and k not in (
-                    "pid", "started_at", "run_id")
-                and k.casefold() in (
-                    "pid", "started_at", "run_id") for k in rec):
+        if type(rec) is dict and _respelled_identity_key(
+                rec, ("pid", "started_at", "run_id")):
             # Case-respelled duplicate identity keys: which
             # pid is the supervisor is ambiguous, never the
             # first spelling's word for it.
@@ -353,12 +372,28 @@ def _arg_norm(arg) -> str:
     return text.casefold()
 
 def _argv_arms_live(argv) -> bool:
-    """Any --allow-live respelling in argv (config8c)."""
-    return any(
-        type(a) is str and re.sub(
-            r"[^a-z0-9]+", "",
-            _arg_norm(a.split("=", 1)[0].lstrip("-")))
-        == "allowlive" for a in argv)
+    """Any --allow-live respelling in argv (config8c, modes9b:
+    leet --a11ow-1ive, argparse abbreviations --allow/--allow-liv,
+    separator --allow.live, and env-assignment tokens
+    GS_MT5_ALLOW_LIVE=1 / --env=GS_MT5_ALLOW_LIVE=1 all arm or
+    claim live authority; --no-allow-live never does)."""
+    for a in argv:
+        if type(a) is not str:
+            continue
+        token = a.strip().strip("\"'")
+        stem_all = lib._fold_stem(token)
+        if "allowlive" in stem_all \
+                and "noallowlive" not in stem_all:
+            flag_like = token.startswith("-") or "=" in token \
+                or stem_all == "allowlive"
+            if flag_like:
+                return True
+        if token.startswith("-"):
+            stem = lib._fold_stem(token.split("=", 1)[0])
+            if len(stem) >= 5 and stem.startswith("allow") \
+                    and "allowlive".startswith(stem):
+                return True  # argparse abbreviation shape
+    return False
 
 
 def _argv_references_run_mt5(argv) -> bool:
@@ -370,8 +405,8 @@ def _argv_references_run_mt5(argv) -> bool:
         if type(a) is not str:
             continue
         for part in re.split(r"[\\/]+", a.strip("\"' ")):
-            stem = re.sub(r"[^a-z0-9]+", "", _arg_norm(part))
-            if stem in ("runmt5", "runmt5py"):
+            stem = lib._fold_stem(part)
+            if stem.startswith("runmt5"):
                 return True
     return False
 
@@ -619,11 +654,9 @@ def scan_processes(runner=lib.run_ps,
         for r in rows:
             if type(r) is not dict:
                 continue
-            if any(type(k) is str and k not in (
-                    "ProcessId", "CommandLine", "CreationDate")
-                    and k.casefold() in (
-                        "processid", "commandline",
-                        "creationdate") for k in r):
+            if _respelled_identity_key(
+                    r, ("ProcessId", "CommandLine",
+                        "CreationDate")):
                 # Case-respelled duplicate keys: which row is
                 # the supervisor is ambiguous — unknown, never
                 # a blank row reading as dead.
@@ -812,10 +845,8 @@ def _clean_procs(procs) -> list[dict] | None:
                 # unknown, never skipped-and-dead.
                 return None
             continue
-        if any(type(k) is str and k not in (
-                "pid", "cmdline", "created")
-                and k.casefold() in ("pid", "cmdline", "created")
-                for k in row):
+        if _respelled_identity_key(
+                row, ("pid", "cmdline", "created")):
             return None  # respelled identity keys: ambiguous
         cmdline = row.get("cmdline")
         if type(cmdline) is str and len(cmdline) > 32767:
@@ -827,6 +858,14 @@ def _clean_procs(procs) -> list[dict] | None:
             return None
         pid = row.get("pid")
         if not _valid_pid(pid):
+            if type(cmdline) is str and cmdline and (
+                    is_gs_cmdline(cmdline)
+                    or is_devon_cmdline(cmdline)):
+                # An entrypoint row with a junk pid (modes9b)
+                # is unreadable identity, not a blank row:
+                # dropping it read DEAD and spawned a duplicate
+                # beside the supervisor it named.
+                return None
             continue
         created = row.get("created")
         entry = {
@@ -851,10 +890,8 @@ def _clean_procs(procs) -> list[dict] | None:
 def _clean_pid_file(pid_file) -> dict | None:
     if type(pid_file) is not dict:
         return None
-    if any(type(k) is str and k not in (
-            "pid", "started_at", "run_id")
-            and k.casefold() in ("pid", "started_at", "run_id")
-            for k in pid_file):
+    if _respelled_identity_key(
+            pid_file, ("pid", "started_at", "run_id")):
         return None  # respelled identity keys: ambiguous
     pid = pid_file.get("pid")
     if not _valid_pid(pid):
@@ -895,8 +932,10 @@ def gs_verdict(procs: list[dict] | None,
             notes.append(f"pid file pid {pid} not in scan "
                          f"(stale pid file)")
         elif not is_gs_cmdline(row["cmdline"]):
-            notes.append(f"pid file pid {pid} is not run_mt5 "
-                         f"(pid reuse): {row['cmdline'][:80]!r}")
+            notes.append(
+                f"pid file pid {pid} is not run_mt5 "
+                f"(pid reuse): "
+                f"{lib._redact_secrets(row['cmdline'][:80])!r}")
         else:
             born = _parse_time(row.get("created"))
             filed = _parse_time(pid_file.get("started_at"))
@@ -912,6 +951,20 @@ def gs_verdict(procs: list[dict] | None,
         if notes:
             ev += "; " + "; ".join(notes)
         return Verdict(True, ev, pids)
+    if pid_file:
+        row = next((p for p in procs
+                    if p["pid"] == pid_file["pid"]), None)
+        if row is not None and not row["cmdline"].strip():
+            # The pid file's pid is in the scan but its
+            # cmdline is unreadable (modes9b): that is UNKNOWN,
+            # never dead — spawning beside it duplicates the
+            # supervisor whose identity could not be read.
+            return Verdict(
+                False,
+                "scan FAILED — pid file pid "
+                f"{pid_file['pid']} present with unreadable "
+                "cmdline, liveness unknown, refusing to start "
+                "on no evidence")
     ev = (f"scan: {len(procs)} processes, no run_mt5.py "
           f"entrypoint")
     if foreign:
@@ -939,7 +992,7 @@ def devon_verdict(procs: list[dict] | None) -> Verdict:
             True,
             f"scan: {len(procs)} processes, nomorals "
             f"entrypoint pid(s) {pids}: "
-            f"{hits[0]['cmdline'][:120]!r}",
+            f"{lib._redact_secrets(hits[0]['cmdline'][:120])!r}",
             pids)
     return Verdict(
         False,
@@ -955,6 +1008,23 @@ def devon_running(runner=lib.run_ps,
 LOCK_STALE_S = 120.0
 
 
+def _system_canon(name) -> str:
+    """Known-system stem for a respelling (modes9b: leet, Cf,
+    homoglyph and spacing spellings of GoldenSwing took a
+    different tick lock/backoff record and dodged the mt5_KILL
+    owner stop), else ''.  Punctuation variants stay distinct
+    systems (win6a pin: "GoldenSwing!" is not GoldenSwing's
+    lock), though the kill stop below still honors them."""
+    if type(name) is not str:
+        return ""
+    if not all(ch.isalnum() or ch.isspace()
+               or unicodedata.category(ch) == "Cf"
+               for ch in name):
+        return ""
+    stem = lib._fold_stem(name)
+    return stem if stem in ("goldenswing", "devon") else ""
+
+
 def _safe_tick_name(name) -> str:
     """Lock/state filename stem for a system name.  Plain names
     keep their historical stem; a name whose sanitized form
@@ -965,16 +1035,12 @@ def _safe_tick_name(name) -> str:
 
     if type(name) is not str:
         return "tick_invalid"
-    # A letters-and-spaces respelling of a known system
-    # ("Golden Swing") is the same system: it honored the
-    # sticky kill switch but took a DIFFERENT tick lock and
-    # backoff record, so variant ticks raced a duplicate
-    # start.  Punctuation variants stay distinct systems.
-    if re.fullmatch(r"[^\W\d_]+(?:\s+[^\W\d_]+)*",
-                    name.strip()):
-        norm = re.sub(r"[^a-z0-9]+", "", _arg_norm(name))
-        if norm in ("goldenswing", "devon"):
-            return norm
+    # Any respelling of a known system is the same system
+    # (modes9b): it must share the tick lock and backoff
+    # record, or variant ticks race a duplicate start.
+    canon = _system_canon(name)
+    if canon:
+        return canon
     raw = name
     safe = re.sub(r"[^a-z0-9_-]+", "_", raw.lower()) or "tick"
     if safe == raw.lower() and len(safe) <= 64:
@@ -1016,7 +1082,12 @@ def tick_lock(journal_dir: Path, name: str):
         yield False
         return
     lock = journal_dir / f"autostart_{safe}.lock"
-    token = f"{os.getpid()} {time.time():.0f} {id(object()):x}"
+    import secrets as _secrets
+    # Unguessable token (modes9b): pid+second+id(object())
+    # collided across same-pid threads after id reuse, and a
+    # release could delete the other holder's lock.
+    token = (f"{os.getpid()} {time.time():.0f} "
+             f"{_secrets.token_hex(8)}")
     fd = None
     for _ in range(3):
         try:
@@ -1128,61 +1199,92 @@ def tick_lock(journal_dir: Path, name: str):
                 trash.unlink()
 
 
-def backoff_wait_s(starts: list[float], now: float) -> float:
-    """Seconds to wait before another start, given recent start
-    timestamps.  First CRASH_FREE_STARTS in the window are free;
-    then 5/10/20/40 min, capped 60."""
-    # Degenerate persisted starts (inf/NaN/future from a torn or
-    # clock-poisoned state file) must never block a restart
-    # forever: inf made the wait inf, a far-future start made it
-    # decades.  Only finite starts not ahead of now count.
-    def _epoch(value):
-        # Decimal/Fraction dress is a real timestamp, not junk
-        # to filter: filtering it reset crash-loop backoff.
-        if type(value) not in (int, float, Decimal, Fraction):
-            return None
+def _epoch_value(value):
+    """A real timestamp in any numeric dress, or None.
+    Decimal/Fraction/float-subclass/numpy dress is a real
+    timestamp, not junk to filter: filtering it reset
+    crash-loop backoff (modes9b).  Bool is not a timestamp."""
+    if type(value) is bool:
+        return None
+    if type(value) in (int, float, Decimal, Fraction) \
+            or isinstance(value, (int, float)) \
+            or type(value).__module__ == "numpy":
         try:
             # Bound before float(): a huge int/Fraction from a
             # poisoned record raised OverflowError per tick.
-            if type(value) in (int, float) \
+            if isinstance(value, (int, float)) \
                     and not -1e11 < value < 1e11:
                 return None
             stamp = float(value)
-        except (OverflowError, ValueError):
+        except (OverflowError, ValueError, TypeError):
             return None
         if not -1e11 < stamp < 1e11 or not math.isfinite(stamp):
             return None
         return stamp
+    return None
 
-    now = _epoch(now)
+
+def _stored_items(starts):
+    """Stored rows of a container, or None when unreadable.
+    A list subclass with a lying __iter__ hid its record
+    (modes9b); read the stored items, never the iterator."""
+    if isinstance(starts, list):
+        if list.__len__(starts) > 10000:
+            return None
+        return [list.__getitem__(starts, i)
+                for i in range(list.__len__(starts))]
+    if isinstance(starts, tuple):
+        if tuple.__len__(starts) > 10000:
+            return None
+        return [tuple.__getitem__(starts, i)
+                for i in range(tuple.__len__(starts))]
+    if isinstance(starts, (set, frozenset)):
+        if len(starts) > 10000:
+            return None
+        return list(set.__iter__(starts)) \
+            if isinstance(starts, set) \
+            else list(frozenset.__iter__(starts))
+    return None
+
+
+def backoff_wait_s(starts: list[float], now: float) -> float:
+    """Seconds to wait before another start, given recent start
+    timestamps.  First CRASH_FREE_STARTS in the window are free;
+    then 5/10/20/40 min, capped 60."""
+    # Degenerate persisted starts (inf/NaN/far-future from a
+    # torn or clock-poisoned state file) must never block a
+    # restart forever.  Near-future starts (modes9b: a flipping
+    # clock stamped the loop's own record up to 5 min ahead)
+    # still count — filtering them bypassed backoff entirely.
+    now = _epoch_value(now)
     if now is None:
         return 0.0
-    if type(starts) in (list, tuple, set, frozenset):
-        items = list(starts)
-    elif starts is None:
-        items = []
-    elif type(starts) in (str, bytes, dict):
-        return 3600.0  # unreadable record: fail closed
-    else:
-        # A generator of starts read as [] and bypassed the
-        # crash-loop guard entirely; consume it bounded, and
-        # a lying iterable fails closed at the cap.
-        items = []
-        try:
-            for item in starts:
-                items.append(item)
-                if len(items) > 10000:
-                    return 3600.0
-        except Exception:  # noqa: BLE001 - lying iterable
-            return 3600.0
-    recent = [t for t in (_epoch(t) for t in items)
+    items = _stored_items(starts)
+    if items is None:
+        if starts is None:
+            items = []
+        elif isinstance(starts, (str, bytes, dict)):
+            return 3600.0  # unreadable record: fail closed
+        else:
+            # A generator of starts read as [] and bypassed the
+            # crash-loop guard entirely; consume it bounded,
+            # and a lying iterable fails closed at the cap.
+            items = []
+            try:
+                for item in starts:
+                    items.append(item)
+                    if len(items) > 10000:
+                        return 3600.0
+            except Exception:  # noqa: BLE001 - lying iterable
+                return 3600.0
+    recent = [t for t in (_epoch_value(t) for t in items)
               if t is not None
-              and t <= now and now - t < CRASH_WINDOW_S]
+              and t <= now + 300 and now - t < CRASH_WINDOW_S]
     extra = len(recent) - CRASH_FREE_STARTS
     if extra <= 0:
         return 0.0
     wait = min(5 * 60 * (2 ** min(extra - 1, 10)), 60 * 60)
-    return max(0.0, wait - (now - max(recent)))
+    return max(0.0, wait - max(0.0, now - max(recent)))
 
 
 def _write_all(fd, data: bytes) -> None:
@@ -1230,9 +1332,17 @@ def _starts_state_unreadable(state: Path) -> bool:
     if text is None:
         return True
     try:
-        return type(_loads_no_dup(text)) is not list
+        raw = _loads_no_dup(text)
     except ValueError:
         return True
+    if type(raw) is not list:
+        return True
+    # A non-empty list with NO valid timestamp (modes9b:
+    # ["garbage", null]) is a corrupt record, not a fresh
+    # one: reading it as [] reset crash-loop backoff.
+    return bool(raw) and not any(
+        type(t) in (int, float) and 0 < t < 1e11
+        and math.isfinite(t) for t in raw)
 
 
 def _save_starts(state: Path, starts: list[float]) -> bool:
@@ -1242,7 +1352,9 @@ def _save_starts(state: Path, starts: list[float]) -> bool:
     # caller must fail closed, or a state path that can never
     # be written (e.g. a non-empty directory) resets backoff
     # every tick and hammers a broken install forever.
-    if type(starts) not in (list, tuple) or len(starts) > 10000:
+    items = _stored_items(starts) \
+        if isinstance(starts, (list, tuple)) else None
+    if items is None:
         # A lying/huge iterable raised out of the tick or
         # sorted unbounded junk: unreadable record, fail closed.
         return False
@@ -1273,10 +1385,9 @@ def _save_starts(state: Path, starts: list[float]) -> bool:
             # Empty directory placeholder: remove and write the
             # real record.  Non-empty: rmdir fails, save fails.
             state.rmdir()
-        clean = sorted(float(t) for t in starts
-                       if type(t) in (int, float)
-                       and 0 < t < 1e11
-                       and math.isfinite(t))[-20:]
+        clean = sorted(
+            t for t in (_epoch_value(t) for t in items)
+            if t is not None and 0 < t < 1e11)[-20:]
         state.parent.mkdir(parents=True, exist_ok=True)
         # Unique O_EXCL tmp: a pre-planted symlink at the old
         # predictable tmp name was written through into its
@@ -1331,6 +1442,7 @@ def _spawn_env() -> dict:
     rows through dict(os.environ).  Conflicting duplicates of
     one var are ambiguous — neither side is picked."""
     rows = lib._stored_env() or {}
+    strip_stems = {lib._fold_stem(k) for k in _SPAWN_STRIP_ENV}
     groups: dict[str, list] = {}
     for key, val in rows.items():
         if type(key) is not str or type(val) is not str \
@@ -1338,11 +1450,26 @@ def _spawn_env() -> dict:
                 or "\x00" in val:
             continue
         canon = _arg_norm(key).strip()
-        if canon in _SPAWN_STRIP_ENV:
+        stem = lib._fold_stem(key)
+        # Separator/leet respellings (modes9b: GS-MT5-ALLOW-LIVE,
+        # PYTH0NPATH, PYTHON_PATH, LD-PRELOAD) folded to the
+        # same stem as the stripped name and rode in before.
+        if stem in strip_stems or stem.startswith("python") \
+                or stem in ("pathext", "comspec") \
+                or re.match(r"(?:ld|dyld)[^a-z0-9]", canon) \
+                or canon in _SPAWN_STRIP_ENV:
             continue
-        if canon.startswith(("gs_", "mt5_")) \
-                and key.upper() != canon.upper():
-            continue  # respelled authority is not authority
+        if stem.startswith(("gs", "mt5")):
+            # Exact snake-case owner config rides (the child
+            # loads the same authority from .env); any
+            # respelling of a gs_/mt5_ var is not authority.
+            exact_shape = re.fullmatch(
+                r"[A-Za-z][A-Za-z0-9_]*", key) and \
+                stem == re.sub(r"[^a-z0-9]+", "",
+                               key.casefold()) and \
+                canon == key.casefold()
+            if not exact_shape:
+                continue
         groups.setdefault(canon, []).append((key, val))
     env = {}
     for canon, items in groups.items():
@@ -1351,6 +1478,21 @@ def _spawn_env() -> dict:
         exact = [kv for kv in items
                  if kv[0].upper() == canon.upper()]
         key, val = exact[0] if exact else items[0]
+        if canon == "path":
+            # Empty/"."/relative PATH entries (modes9b) resolve
+            # a bare argv0 against the spawn cwd: keep only
+            # absolute entries, drop PATH if none survive.
+            sep = ";" if ";" in val else os.pathsep
+            kept = []
+            for entry in val.split(sep):
+                expanded = lib._expand_env(entry.strip())
+                if expanded.startswith(("/", "\\\\")) \
+                        or re.match(r"^[A-Za-z]:[\\/]",
+                                    expanded):
+                    kept.append(expanded)
+            if not kept:
+                continue
+            val = sep.join(kept)
         env[key] = val
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8:replace"
@@ -1371,6 +1513,19 @@ def spawn_detached(argv: list[str], cwd: Path,
     if type(log_path) is not str and type(log_path) not in (
             Path, PosixPath, WindowsPath):
         raise ValueError(f"unreadable log path: {log_path!r:.80}")
+    # Relative cwd/log/argv0-with-separator (modes9b) resolve
+    # against the watchdog's cwd at tick time, not the checked
+    # directory: refuse, never spawn somewhere else.  A bare
+    # argv0 name still resolves through the sanitized PATH.
+    if not lib._is_abs_text(str(cwd)):
+        raise ValueError(f"spawn cwd is not absolute: {cwd}")
+    if not lib._is_abs_text(str(log_path)):
+        raise ValueError(
+            f"spawn log path is not absolute: {log_path}")
+    if ("/" in argv[0] or "\\" in argv[0]) \
+            and not lib._is_abs_text(argv[0]):
+        raise ValueError(
+            f"spawn argv0 is not absolute: {argv[0]!r:.80}")
     env = _spawn_env()
     kwargs: dict = {"cwd": str(cwd), "env": env}
     if os.name == "nt":
@@ -1397,14 +1552,38 @@ def spawn_detached(argv: list[str], cwd: Path,
         # its target or blocks the tick forever.
         raise ValueError(f"spawn log is not a regular file: "
                          f"{log_path}")
-    fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND
-                 | getattr(os, "O_NOFOLLOW", 0)
-                 | getattr(os, "O_NONBLOCK", 0), 0o644)
+    try:
+        fd = os.open(log_path, os.O_WRONLY | os.O_CREAT
+                     | os.O_APPEND
+                     | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0), 0o644)
+    except OSError as exc:
+        raise ValueError(
+            f"spawn log is not a regular file: {log_path}"
+        ) from exc
     with os.fdopen(fd, "a", encoding="utf-8") as fh:
         info = os.fstat(fh.fileno())
         if not _stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
             # Hardlinked log: the child's output would write
             # through into the victim file's other name.
+            raise ValueError(
+                f"spawn log is not a regular file: {log_path}")
+        # Recheck identity (modes9b): a log swapped for a
+        # symlink between lstat and open (no O_NOFOLLOW on
+        # Windows) must not write the child's output through
+        # into the target.
+        if any(a.is_symlink() for a in absolute.parents):
+            raise ValueError(
+                f"spawn log under symlinked ancestor: {log_path}")
+        try:
+            now = os.lstat(log_path)
+        except OSError as exc:
+            raise ValueError(
+                f"spawn log is not a regular file: {log_path}"
+            ) from exc
+        if not _stat.S_ISREG(now.st_mode) \
+                or (now.st_dev, now.st_ino) != \
+                (info.st_dev, info.st_ino):
             raise ValueError(
                 f"spawn log is not a regular file: {log_path}")
         kwargs["stdout"] = fh
@@ -1502,19 +1681,17 @@ def check_and_start(name: str, alive, argv: list[str],
                         f"{name}: alive — {evidence or 'liveness confirmed'}")
             return "alive"
         if type(argv) in (list, tuple) \
-                and _argv_arms_live(argv) and (
-                    re.sub(r"[^a-z0-9]+", "", _arg_norm(name))
-                    == "goldenswing"
-                    or _argv_references_run_mt5(argv)):
-            # Defense in depth (modes8c): even a hand-built
-            # watchdog argv may not arm live — autostart is
-            # demo-only, whatever the environment claims.
+                and _argv_arms_live(argv):
+            # Defense in depth (modes8c, modes9b unconditional):
+            # even a hand-built watchdog argv may not arm live
+            # under ANY system name or script shape — autostart
+            # is demo-only, whatever the environment claims.
             lib.journal(journal_dir,
                         f"{name}: spawn argv carries --allow-live "
                         "— autostart is never live, not starting")
             return "stopped"
-        if re.sub(r"[^a-z0-9]+", "", _arg_norm(name)) \
-                == "goldenswing" and os.path.lexists(
+        if lib._fold_stem(name) == "goldenswing" \
+                and os.path.lexists(
                 Path(journal_dir) / "mt5_KILL"):
             # lexists, not exists: a dangling-symlink kill
             # switch is still the owner's stop.
@@ -1591,8 +1768,8 @@ def check_and_start(name: str, alive, argv: list[str],
         # window: a kill switch landing while backoff saved,
         # or a supervisor starting manually after the dead
         # verdict, must not be overridden by this tick.
-        if re.sub(r"[^a-z0-9]+", "", _arg_norm(name)) \
-                == "goldenswing" and os.path.lexists(
+        if lib._fold_stem(name) == "goldenswing" \
+                and os.path.lexists(
                 Path(journal_dir) / "mt5_KILL"):
             lib.journal(journal_dir,
                         f"{name}: kill switch present "
