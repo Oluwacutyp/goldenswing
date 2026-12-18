@@ -197,7 +197,7 @@ def _identity(value):
         # alert respelled, not a second identity that orphans
         # the close (jrnl7b/8b; summary canon_id agrees).
         text = unicodedata.normalize("NFKC", str.__str__(value))
-        match = re.fullmatch(r"\+?(\d{1,19})(?:\.0+)?",
+        match = re.fullmatch(r"\+?([0-9]{1,19})(?:\.0+)?",
                              text.strip())
         if match:
             return str(int(match.group(1)))
@@ -215,7 +215,10 @@ def _identity(value):
 def _ticket(value):
     """A broker ticket identity: positive exact int, or its
     digit-string respelling ("1" closed ticket 1 unattributed
-    and hid the loss from the route, jrnl7b)."""
+    and hid the loss from the route, jrnl7b).  ASCII digits
+    only: \\d also matches Arabic-Indic digits, and "١٢٣"
+    aliased ticket 123 (battery51) — a respelled junk id is
+    unattributed, never another trade's close."""
     if isinstance(value, int) and not isinstance(value, bool) \
             and value > 0:
         return int.__int__(value)
@@ -227,7 +230,7 @@ def _ticket(value):
         # "+9" / fullwidth / "9.0" are ticket 9 respelled.
         text = unicodedata.normalize(
             "NFKC", str.__str__(value)).strip()
-        match = re.fullmatch(r"\+?(\d{1,19})(?:\.0+)?", text)
+        match = re.fullmatch(r"\+?([0-9]{1,19})(?:\.0+)?", text)
         if match:
             number = int(match.group(1))
             return number if number > 0 else None

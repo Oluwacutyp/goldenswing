@@ -152,7 +152,7 @@ def _canon_id(value) -> str:
     text = unicodedata.normalize(
         "NFKC", str.__str__(value) if isinstance(value, str)
         else str(value))
-    match = re.fullmatch(r"\+?(\d{1,19})(?:\.0+)?",
+    match = re.fullmatch(r"\+?([0-9]{1,19})(?:\.0+)?",
                          text.strip())
     if match:
         return str(int(match.group(1)))

@@ -464,17 +464,20 @@ def test_judgment_secret_shapes_not_in_record():
     assert SECRET not in json.dumps(record)
 
 
-def test_judgment_respelled_vocabulary_is_one_word():
-    # The same pooling every sibling seam applies: a respelled
-    # triggered/take/intact is that word, not a silent abstain
-    # beside a respelled invalidated that must not take.
+def test_judgment_respelled_grant_never_takes():
+    # Pooling is refusal-side only (judge6b, battery51): a
+    # respelled invalidated must not take, but a respelled
+    # triggered grants nothing — a lone take needs the
+    # book's exact triggered state, however the S1 decision
+    # and standing words pool.  Respelled enable grants
+    # nothing, the same asymmetry as the dotenv preset canon.
     scenario = _judged(state="Tr1ggered")
     scenario["s1"]["decision"] = "t4ke"
     scenario["standing"]["state"] = "Intact"
     record = JB.judge_lone_triggered(
         scenario, ts=NEW, situation_id="s",
         cfg=JB.BookJudgmentConfig())
-    assert record["verdict"] == "take"
+    assert record["verdict"] == "abstain"
     scenario = _judged()
     scenario["standing"]["state"] = "invalidat3d"
     record = JB.judge_lone_triggered(

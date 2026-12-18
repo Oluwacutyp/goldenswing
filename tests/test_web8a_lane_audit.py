@@ -224,6 +224,12 @@ def test_hook_duplicate_with_unknown_journal_seq_still_relays():
 def _journal(tmp_path, name="journal.jsonl", trade="t1", seq=7):
     path = str(tmp_path / name)
     with open(path, "w", encoding="utf-8") as f:
+        # Honest journal shape (journal8a): append assigns
+        # count+1 and refuses a forged counter (max seq over
+        # the record count), so a divergence at seq N sits
+        # behind N-1 prior records, never alone claiming 7.
+        f.writelines(json.dumps({"seq": prior}) + "\n"
+                     for prior in range(1, seq))
         f.write(json.dumps(
             {"type": "reconciliation", "needs_review": True,
              "trade_id": trade, "seq": seq}) + "\n")

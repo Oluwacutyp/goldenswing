@@ -3,7 +3,8 @@
 Fail-closed shapes: duplicate JSON keys must not silently unpause,
 huge-int JSON must not crash startup, a kill-switch entry with
 hand-edit whitespace/case must still kill, a blank duplicate .env
-line must not wipe a loaded secret, internal fate keys are not
+line after a credential is a conflicting duplicate and the
+safest (blank) value stands (config8c), internal fate keys are not
 loadable from .env, %VAR% is never expanded (and a bare %VAR%
 value is a mistaken expansion, not a value), whitespace env is
 unset, junk login/symbol/console-env shapes never crash or widen.
@@ -151,14 +152,21 @@ def test_describe_change_junk_never_raises():
 
 
 # ------------------------------------------------------------ dotenv
-def test_dotenv_blank_duplicate_does_not_wipe(tmp_path, monkeypatch):
+def test_dotenv_blank_duplicate_safest_stands(tmp_path, monkeypatch):
     _dotenv(tmp_path, monkeypatch,
             "GS_TELEGRAM_BOT_TOKEN=real-token\n"
             "GS_TELEGRAM_BOT_TOKEN=\n"
             "GS_TELEGRAM_CHAT_ID=  \n"
             "GS_TELEGRAM_CHAT_ID=123\n")
     run_mt5._load_dotenv()
-    assert os.environ["GS_TELEGRAM_BOT_TOKEN"] == "real-token"
+    # Config8c: credential keys joined the safest-stand map,
+    # so a blank duplicate after a set token is a conflicting
+    # duplicate (modes8a authority shape) — the safest blank
+    # stands and is named in the log, never the earlier
+    # credential kept armed under a countermanding line.
+    # A blank FIRST line is no conflict: the later real
+    # chat id still loads.
+    assert os.environ["GS_TELEGRAM_BOT_TOKEN"] == ""
     assert os.environ["GS_TELEGRAM_CHAT_ID"] == "123"
 
 

@@ -332,15 +332,21 @@ def _text(value) -> str:
     if _dressed_forged(clean) \
             or _SECRET_TEXT.search(clean) \
             or _SECRET_TEXT.search(folded) \
-            or any(len(tok) >= 32 and all(
-                       c.isalnum() or c in "_-."
-                       for c in tok)
-                   and any(c.isdigit() for c in tok)
-                   and any(c.isupper() for c in tok)
-                   and any(c.islower() for c in tok)
+            or any(len(tok) >= 32 and (
+                       tok.isalnum()
+                       or (all(c.isalnum() or c in "_-."
+                               for c in tok)
+                           and any(c.isdigit() for c in tok)
+                           and any(c.isupper() for c in tok)
+                           and any(c.islower() for c in tok)))
                    for tok in clean.split()):
         # A bare long hex/alnum token is a key shape with no
         # keyword beside it (census8c; assessment parity).
+        # Pure-alnum tokens need no mixed case: a 49-char
+        # lowercase hex+digit key rendered verbatim while
+        # every sibling renderer redacted it (battery51).
+        # Separator-bearing tokens (long playbook names)
+        # keep the mixed-case requirement.
         return ""
     return html.escape(clean[:4096])
 

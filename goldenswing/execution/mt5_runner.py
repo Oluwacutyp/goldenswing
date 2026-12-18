@@ -1269,6 +1269,8 @@ def _fold_env_key(key) -> tuple:
         try:
             text = bytes(key).decode("utf-8", "strict")
         except (UnicodeDecodeError, ValueError):
+            # Undecodable bytes key: not a name — it can
+            # neither grant nor respell-match authority.
             return ()
     elif isinstance(key, str):
         text = str.__str__(key)

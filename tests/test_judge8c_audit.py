@@ -432,8 +432,11 @@ def test_restore_forged_relationship_and_parent_cycle():
                 "evidence_groups": [],
                 "counter_evidence_groups": []}
 
+    # seq covers both proposals: every live scenario advanced
+    # seq (journal8c), so seq 0 beside two scenarios is
+    # forged bookkeeping, refused before relationships.
     base = {"kind": "scenario_book_state", "version": 1,
-            "seq": 0, "closed": []}
+            "seq": 2, "closed": []}
     # Both long, same region: aligned at most — a forged
     # "competing" kind is recomputed, never restored as fact
     # (and a merely stale kind does not brick the book).

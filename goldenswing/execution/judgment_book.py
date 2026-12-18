@@ -802,9 +802,11 @@ def judge_lone_triggered(scenario: dict, *, ts, situation_id,
     if sid is None:
         verdict = "abstain"
         reasons.append("scenario identity unreadable — abstain")
-    elif _vocab_word(scenario.get("state"),
-                     set(_LIVE_STATES) | {"closed"}) \
-            != "triggered":
+    elif _exact_str(scenario.get("state")) != "triggered":
+        # Exact state only (judge6b): evaluate_book finds a
+        # respelled "Triggered" via the vocab fold so it is
+        # recorded, but a lone TAKE needs the book's own
+        # exact triggered state — respelled abstains.
         verdict = "abstain"
         closest_id = sid
         reasons.append(

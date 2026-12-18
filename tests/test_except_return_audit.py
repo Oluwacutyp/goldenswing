@@ -362,7 +362,14 @@ def test_except_return_census():
     # — normal end of the broker row iterator, asserted
     # exactly below), bare-raise (8) unchanged.  Reason/
     # surface assertions below verify every handler.
-    assert len(ending) == 245
+    # 246 on c22341c (battery51, census red on pristine):
+    # +1 net ending handler since a4667d4 = single 103 -> 104
+    # (config8a _fold_env_key undecodable-bytes key -> (),
+    # not a name, never respell-matches authority; gained
+    # its reason comment this lane); multi (119), bare-raise
+    # (8), raise-ending (22) and break (1) unchanged.
+    # Reason/surface assertions below verify every handler.
+    assert len(ending) == 246
     breaks = [n for n in ending
               if isinstance(n.body[-1], ast.Break)]
     assert len(breaks) == 1
@@ -428,7 +435,9 @@ def test_except_return_census():
     # 103 on a4667d4 (battery50): +4 net singles enumerated
     # in the census note above, reasoned in place (asserted
     # below).
-    assert len(single) == 103
+    # 104 on c22341c (battery51): +1 _fold_env_key single
+    # enumerated above, reasoned in place (asserted below).
+    assert len(single) == 104
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (

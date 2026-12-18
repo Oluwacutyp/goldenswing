@@ -195,6 +195,10 @@ _INVISIBLE = dict.fromkeys(
 # members in ASCII text; one C regex replaces the per-char
 # category scan in canonical_token/_echo_key/_safe_repr.
 _ASCII_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+# battery51: compiled once — the uncompiled re.sub/fullmatch
+# calls ran per key on the 15k-key load path.
+_SEP_RE = re.compile(r"[._\- \t]+")
+_KEY_SHAPE_RE = re.compile(r"[A-Za-z0-9_.-]+")
 
 
 def _plain_str(value):
@@ -295,6 +299,11 @@ def canonical_token(value) -> str:
     if text.isascii():
         # NFKD/invisible/confusable folds are the identity on
         # ASCII; only Cc controls drop (perf17c).
+        if _ASCII_CONTROL_RE.search(text) is None:
+            lowered = text.lower()
+            return lowered.strip() \
+                if lowered[:1].isspace() \
+                or lowered[-1:].isspace() else lowered
         return _ASCII_CONTROL_RE.sub("", text.lower()).strip()
     # NFKD, not NFKC: composition fused ``l`` + combining
     # acute into a single letter (ĺ) no mark-drop could undo.
@@ -311,7 +320,7 @@ def canonical_token(value) -> str:
 
 
 def _squash_canon(canon: str) -> str:
-    squashed = re.sub(r"[._\- \t]+", "", canon)
+    squashed = _SEP_RE.sub("", canon)
     return squashed.strip("0123456789")
 
 
@@ -331,7 +340,7 @@ def _leet_variants(canon: str) -> tuple[str, ...]:
     ``1`` impersonates both i (k1ll) and l (m4x_14y3rs), so
     both readings are variants; matching either is the
     fail-closed side."""
-    sep = re.sub(r"[._\- \t]+", "", canon)
+    sep = _SEP_RE.sub("", canon)
     folded = sep.translate(_LEET)
     if "1" not in sep:
         return (folded,)
@@ -393,11 +402,73 @@ _SYNONYM_SQUASH = frozenset(
     | _MODE_BOOL_SQUASH | _MODE_LIVE_SQUASH
     | {_squash("trade_mode"), _squash("halted"),
        _squash("consecutive_losses")})
+#: battery51: these three squashes were recomputed (full
+#: canonical_token + regex) on EVERY _safety_bad_plain call.
+_TRADE_MODE_SQUASH = _squash("trade_mode")
+_HALTED_SQUASH = _squash("halted")
+_CONSEC_LOSSES_SQUASH = _squash("consecutive_losses")
+#: Every squash _safety_bad_plain can judge bad; anything
+#: outside the union is inert without the per-class chain.
+_SAFETY_SQUASH = frozenset(
+    _SECRET_SQUASH | _IDENTITY_SQUASH | _HALT_SQUASH
+    | _AUTHORITY_ASSERT_SQUASH | _SAFE_ASSERT_SQUASH
+    | _MODE_VALUE_SQUASH | _MODE_BOOL_SQUASH
+    | _MODE_LIVE_SQUASH | _FOREIGN_STATE_SQUASH
+    | {_TRADE_MODE_SQUASH, _HALTED_SQUASH,
+       _CONSEC_LOSSES_SQUASH})
+def _char_counts(text: str) -> dict:
+    counts: dict = {}
+    for ch in text:
+        counts[ch] = counts.get(ch, 0) + 1
+    return counts
+
+
 _NEAR_BY_LEN: dict[int, list] = {}
 for _target, _cap in _NEAR_TARGETS:
     _NEAR_BY_LEN.setdefault(len(_target), []).append(
-        (_target, _cap))
+        (_target, _cap, _char_counts(_target)))
 _NEAR_TARGET_SET = frozenset(t for t, _c in _NEAR_TARGETS)
+
+
+def _counts_far(mine: dict, theirs: dict, limit: int) -> bool:
+    """Char-count L1 distance above ``limit``: each edit op
+    moves the count vector by at most 2 (substitution; ins/
+    del 1, transposition 0), so distance <= cap requires
+    L1 <= 2*cap — an exact prefilter, never a verdict."""
+    total = 0
+    for ch, n in theirs.items():
+        diff = mine.get(ch, 0) - n
+        total += diff if diff >= 0 else -diff
+        if total > limit:
+            return True
+    for ch, n in mine.items():
+        if ch not in theirs:
+            total += n
+            if total > limit:
+                return True
+    return False
+
+
+def _near_miss_edit(squashed: str) -> bool:
+    """Edit-distance half of _near_miss: a function of the
+    squashed form ONLY, so _bad_keys caches it by squashed
+    (battery51: key00000..key14999 all squash to ``key``,
+    but the old cache key carried the per-key leet variants,
+    so the same edit-distance sweep ran 15k times).  The
+    count prefilter keeps 15k DISTINCT squashes from paying
+    full DP against every target in the length window."""
+    mine = _char_counts(squashed)
+    for length in range(len(squashed) - 2,
+                        len(squashed) + 3):
+        for target, cap, counts in _NEAR_BY_LEN.get(
+                length, ()):
+            if squashed == target:
+                return True
+            if _counts_far(mine, counts, 2 * cap):
+                continue
+            if _edit_distance(squashed, target, cap) <= cap:
+                return True
+    return False
 
 
 def _near_miss(canon: str) -> bool:
@@ -407,7 +478,6 @@ def _near_miss(canon: str) -> bool:
     Edit distance 1 (2 for long keys) from a known/authority
     key fails closed; honest unknowns (``fixed_lots``,
     ``unknown_session``) stay inert (config6a)."""
-    squashed = _squash(canon)
     # Leet reading too (config8a): p4us3d is two edits from
     # paused — outside the cap-1 net — but zero from its
     # leet fold.  Exact leet match only: edit-distance over
@@ -415,14 +485,7 @@ def _near_miss(canon: str) -> bool:
     if any(variant in _NEAR_TARGET_SET
            for variant in _leet_variants(canon)):
         return True
-    for length in range(len(squashed) - 2,
-                        len(squashed) + 3):
-        for target, cap in _NEAR_BY_LEN.get(length, ()):
-            if squashed == target:
-                return True
-            if _edit_distance(squashed, target, cap) <= cap:
-                return True
-    return False
+    return _near_miss_edit(_squash_canon(canon))
 
 
 def _safe_repr(value, limit: int = 80) -> str:
@@ -499,16 +562,28 @@ def _kill_names(entry) -> tuple[str, ...]:
     return ()
 
 
-def _safety_bad(canon: str, value) -> bool:
+def _safety_bad(canon: str, value, squashed=None,
+                variants=None) -> bool:
     """Halt/authority/secret synonym with an unsafe (or
     unreadable) value; the safe assertion stays inert.
     Leet dress judged alike (config8a): k1ll_5w1tch:true
-    pauses, k1ll_5w1tch:false stays inert."""
-    squashed = _squash_canon(canon)
+    pauses, k1ll_5w1tch:false stays inert.  ``squashed`` /
+    ``variants`` let _bad_keys pass its already-computed
+    forms instead of recomputing per key (battery51)."""
+    if squashed is None:
+        squashed = _squash_canon(canon)
+    if variants is None:
+        variants = _leet_variants(canon)
+    # Fast path: no reading of the key is a safety squash,
+    # so _safety_bad_plain would return False for each.
+    if squashed not in _SAFETY_SQUASH and not any(
+            variant in _SAFETY_SQUASH
+            for variant in variants):
+        return False
     if _safety_bad_plain(squashed, value):
         return True
     return any(_safety_bad_plain(variant, value)
-               for variant in _leet_variants(canon)
+               for variant in variants
                if variant != squashed)
 
 
@@ -531,7 +606,7 @@ def _safety_bad_plain(squashed: str, value) -> bool:
         if text is None:
             return True
         return _squash(text) not in _SAFE_MODE_VALUES
-    if squashed == _squash("trade_mode"):
+    if squashed == _TRADE_MODE_SQUASH:
         # MT5 account trade_mode: 0 demo is the only safe
         # assertion; 1 contest / 2 real / junk pause.
         text = _plain_str(value)
@@ -542,9 +617,9 @@ def _safety_bad_plain(squashed: str, value) -> bool:
         return _clean_bool(value, None) is not True
     if squashed in _MODE_LIVE_SQUASH:
         return _clean_bool(value, None) is not False
-    if squashed == _squash("halted"):
+    if squashed == _HALTED_SQUASH:
         return _clean_bool(value, None) is not False
-    if squashed == _squash("consecutive_losses"):
+    if squashed == _CONSEC_LOSSES_SQUASH:
         return _plain_int(value) != 0
     return squashed in _FOREIGN_STATE_SQUASH
 
@@ -574,12 +649,16 @@ def _bad_keys(values) -> list[str]:
         canon = canonical_token(text)
         # _squash(text) is _squash_canon(canonical_token(text))
         # by definition — reuse the canon just computed.
+        # Leet variants computed ONCE per key and threaded
+        # through every judge (battery51: they were rebuilt
+        # up to four times per key on the load path).
         squashed = _squash_canon(canon)
-        if _safety_bad(canon, value):
+        variants = _leet_variants(canon)
+        if _safety_bad(canon, value, squashed, variants):
             return True
         if squashed in _SYNONYM_SQUASH or any(
                 variant in _SYNONYM_SQUASH
-                for variant in _leet_variants(canon)):
+                for variant in variants):
             return False  # exact/leet synonym, safe assertion
         if type(key) is not str:
             return True  # subclass key dress (lying hash/eq)
@@ -591,16 +670,20 @@ def _bad_keys(values) -> list[str]:
                 return True
         elif canon in AUTHORITY_KEYS or (
                 canon in KNOWN_KEYS and text != canon) or (
-                not re.fullmatch(r"[A-Za-z0-9_.-]+", text)):
+                _KEY_SHAPE_RE.fullmatch(text) is None):
             return True
         if canon in KNOWN_KEYS and not nested:
             return False
-        # Cache key carries the leet reading (config8a):
-        # squashed alone collides 411ow1iv3 with ow1iv.
-        cache_key = (squashed, _leet_variants(canon))
-        if cache_key not in near_cache:
-            near_cache[cache_key] = _near_miss(canon)
-        return near_cache[cache_key]
+        # Leet-exact half judged per key (config8a: squashed
+        # alone collides 411ow1iv3 with ow1iv); the
+        # edit-distance half depends only on squashed and
+        # caches by it (battery51).
+        if any(variant in _NEAR_TARGET_SET
+               for variant in variants):
+            return True
+        if squashed not in near_cache:
+            near_cache[squashed] = _near_miss_edit(squashed)
+        return near_cache[squashed]
 
     # Iterative walk: depth/node bounded, cycle-safe.  A
     # container past the depth cap is itself a bad shape.
@@ -621,16 +704,28 @@ def _bad_keys(values) -> list[str]:
                     add("<too many config entries>")
                     return sorted(bad)
                 text = _plain_str(key)
-                name = _echo_key(key)
-                full = f"{path}.{name}" if path else name
+                # Echo/path built only when a verdict or a
+                # container descent needs it (battery51: the
+                # bounded echo ran for every honest key too).
+                full = None
+
+                def _full(key=key, path=path):
+                    name = _echo_key(key)
+                    return f"{path}.{name}" if path else name
+
                 if text is not None:
                     if text in seen_plain:
+                        full = _full()
                         add(full)
                     seen_plain.add(text)
                 if key_bad(key, value, nested=depth > 0):
+                    if full is None:
+                        full = _full()
                     add(full)
                 if isinstance(value, (dict, list, tuple,
                                       set, frozenset)):
+                    if full is None:
+                        full = _full()
                     if depth >= 16:
                         add(full)
                     else:
@@ -718,7 +813,7 @@ def _clean_int(raw, lo: int, hi: int) -> int | None:
     return plain
 
 
-def config_problems(values) -> list[str]:
+def config_problems(values, _bad=None) -> list[str]:
     """Persisted-config shapes _clean cannot honour — each one
     journaled at startup, never silent (config lane): a broken
     kill-switch shape or an unparseable pause must not read as
@@ -731,7 +826,8 @@ def config_problems(values) -> list[str]:
         f"config key {_safe_repr(key)} is a respelled/"
         "authority key — "
         "engine starts PAUSED (fail closed)"
-        for key in _bad_keys(raw_values)]
+        for key in (_bad_keys(raw_values)
+                    if _bad is None else _bad)]
     if "paused" in values and not isinstance(values["paused"], bool) \
             and _clean_bool(values["paused"], None) is None:
         problems.append(
@@ -774,8 +870,10 @@ def config_problems(values) -> list[str]:
     return problems
 
 
-def _clean(values: dict) -> dict:
-    """Merge stored values over defaults, dropping unknown keys."""
+def _clean(values: dict, _bad=None) -> dict:
+    """Merge stored values over defaults, dropping unknown keys.
+    ``_bad`` is a precomputed _bad_keys(values) from the same
+    read (load() judges once, battery51)."""
     out = defaults()
     raw_values = values
     values = _plain_dict(values)
@@ -812,7 +910,7 @@ def _clean(values: dict) -> dict:
         # enabled, unpaused".  It cannot prove nothing was
         # killed — pause.
         out["paused"] = True
-    if _bad_keys(raw_values):
+    if _bad_keys(raw_values) if _bad is None else _bad:
         out["paused"] = True
     return out
 
@@ -1168,8 +1266,11 @@ class LiveConfigStore:
             out["paused"] = True
             return out
         self.values = _plain_dict(values) or {}
-        self.problems = config_problems(values)
-        return _clean(values)
+        # One bad-key walk for both judges (battery51: the
+        # 15k-key file paid the full respelling sweep twice).
+        bad = _bad_keys(values)
+        self.problems = config_problems(values, _bad=bad)
+        return _clean(values, _bad=bad)
 
     def save(self, values: dict) -> None:
         # Re-validate + alias refusal (config7a): atomic

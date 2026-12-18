@@ -45,9 +45,13 @@ def _m1_path(tail):
 
 
 def _pb(trigger_kind, setup_idx=382):
-    class Probe(H.MacdHierM1Playbook):
-        pass
-    Probe.trigger_kind = trigger_kind
+    # Declared at class creation, never mutated after: the
+    # census8a identity pin snapshots trigger_kind in
+    # __init_subclass__, and a post-creation rewrite reads as
+    # a different measured shape — candidates() refuses []
+    # (battery51: the old mutation fixture went stale).
+    Probe = type("Probe", (H.MacdHierM1Playbook,),
+                 {"trigger_kind": trigger_kind})
     pb = Probe()
     pb._bias_ok = lambda fr, t, d: True
     m1 = _frame(_m1_path([101.6, 102.2, 103.0, 104.0, 105.0,

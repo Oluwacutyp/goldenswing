@@ -1230,6 +1230,10 @@ class _HierarchyBase(Playbook):
     def __init__(self, *, spread: float = 0.24) -> None:
         self.spread = sound_spread(spread)
         self._fr = {}
+        # Entry-approach evidence exists from construction:
+        # a refused/short scan must read zeroed stats, never
+        # AttributeError (battery51).
+        self._entry_stats = {"triggered": 0, "filled": 0}
 
     def set_frames(self, m5_df=None, h1_df=None, h4_df=None,
                    d1_df=None, m15_df=None, m1_df=None) -> None:
@@ -1473,6 +1477,9 @@ class _HierarchyBase(Playbook):
         # Lying/respelled vocabulary fails closed: an unknown
         # trigger_kind used to fall through to the M1-BOS
         # branch and trade a different measured shape (play6b).
+        # Stats zero at scan entry, before any refusal below,
+        # so a refused scan reads 0/0, never stale counts.
+        self._entry_stats = {"triggered": 0, "filled": 0}
         shape_ok = bool(getattr(self, "paul_shape", "")) \
             or self.base_cls is not None \
             or (type(self.shape) is str
@@ -1496,7 +1503,6 @@ class _HierarchyBase(Playbook):
         scandf = _norm(ctx.df)
         if scandf is None or len(scandf) < 320:
             return []
-        self._entry_stats = {"triggered": 0, "filled": 0}
         need = {"M5": scandf if scan_tf == "M5"
                 else self._fr.get("M5"),
                 "H1": self._fr.get("H1"),
