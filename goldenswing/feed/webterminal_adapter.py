@@ -40,6 +40,7 @@ import threading
 import time
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from fractions import Fraction
 from itertools import islice
 from typing import Protocol
@@ -47,7 +48,11 @@ from typing import Protocol
 import pandas as pd
 
 from .mt5 import MT5Unavailable
-from .tick_log import DIVERGENT_DUPLICATE_FLOOR, DIVERGENT_DUPLICATE_FRACTION
+from .tick_log import (
+    DIVERGENT_DUPLICATE_FLOOR,
+    DIVERGENT_DUPLICATE_FRACTION,
+    _norm_name,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -166,7 +171,7 @@ def _offset(value) -> int:
 
 def _fin(value):
     if isinstance(value, bool) \
-            or not isinstance(value, numbers.Real):
+            or not isinstance(value, (numbers.Real, Decimal)):
         return None
     try:
         # Underlying value for int/float subclasses (web5c:
@@ -175,6 +180,8 @@ def _fin(value):
             v = float.__float__(value)
         elif isinstance(value, int):
             v = float(int.__int__(value))
+        elif isinstance(value, Decimal):
+            v = Decimal.__float__(value)
         elif isinstance(value, Fraction):
             v = (float(Fraction.numerator.__get__(value))
                  / float(Fraction.denominator.__get__(value)))
@@ -224,6 +231,12 @@ _TOKEN_SHAPE_RE = re.compile(
     r"|\bgithub_pat_[A-Za-z0-9_]{20,}"
     r"|\bxox[baprs]-[A-Za-z0-9-]{10,}"
     r"|\bsk-[A-Za-z0-9]{20,}"
+    r"|\bglpat-[A-Za-z0-9_-]{20,}"
+    r"|\bhf_[A-Za-z0-9]{20,}"
+    r"|\bnpm_[A-Za-z0-9]{20,}"
+    r"|\bpypi-[A-Za-z0-9_-]{20,}"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+    r"|\bAIza[0-9A-Za-z_-]{20,}"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
 _SESSION_KV_RE = re.compile(
     r"(?i)\b(session|cookie|sessionid|csrf|xsrf)"
@@ -235,6 +248,16 @@ _QUOTED_KV_RE = re.compile(
     r"(?:[_-][A-Za-z0-9]+)*)"
     r"([\"']?\s*(?:[:=]|%3[dDaA])\s*)"
     r"(\"[^\"]*\"|'[^']*')")
+_COOKIE_RE = re.compile(
+    r"(?i)\b(set-cookie|cookie)(\s*[:=]\s*)"
+    r"[^\s;]+(?:;\s*[^\s;]+)*")
+# Leet keyword spellings (feed9c): passw0rd / p@ssword /
+# ap1_key / t0ken rode verbatim past the plain keywords.
+_LEET_KV_RE = re.compile(
+    r"(?i)\b(p[a@4]ssw[o0]rd|p[a@4]sswd|"
+    r"[a@4]p[i1][-_]?key|t[o0]k[e3]n|s[e3]cr[e3]t|"
+    r"p[a@4]ssw[o0]rd[_-]?hash)"
+    r"(\s*(?:[:=]|%3[dDaA])\s*|\s+)\S+")
 _AUTH_SCHEME_RE = re.compile(
     r"(?i)\bAuthorization\s*[:=]\s*"
     r"(?:Basic|Bearer|Digest|Token|ApiKey)\b.*")
@@ -255,10 +278,18 @@ def _safe_detail(exc) -> str:
         c for c in detail
         if ord(c) not in (0x200b, 0x200c, 0x200d, 0xfeff,
                           0x2060, 0x00ad))
-    detail = _PCT_LETTER_RE.sub(
-        lambda m: chr(int(m.group(1), 16))
-        if chr(int(m.group(1), 16)).isalnum() else m.group(0),
-        detail)
+    for _ in range(3):
+        # Double-encoded separators (token%253D...) fold too
+        # (feed9c): %25 -> %, then %3D -> = for the redactor.
+        decoded = _PCT_LETTER_RE.sub(
+            lambda m: chr(int(m.group(1), 16))
+            if chr(int(m.group(1), 16)).isalnum()
+            or chr(int(m.group(1), 16)) in "%=:"
+            else m.group(0),
+            detail)
+        if decoded == detail:
+            break
+        detail = decoded
     detail = " ".join(detail.split())[:200]
     detail = _AUTH_SCHEME_RE.sub("Authorization <redacted>",
                                   detail)
@@ -267,6 +298,8 @@ def _safe_detail(exc) -> str:
     detail = _BASIC_RE.sub("Basic <redacted>", detail)
     detail = _JWT_RE.sub("<redacted>", detail)
     detail = _TOKEN_SHAPE_RE.sub("<redacted>", detail)
+    detail = _COOKIE_RE.sub(r"\1\2<redacted>", detail)
+    detail = _LEET_KV_RE.sub(r"\1\2<redacted>", detail)
     detail = _SESSION_KV_RE.sub(r"\1\2<redacted>", detail)
     detail = _QUOTED_KV_RE.sub(r"\1\2<redacted>", detail)
     detail = _BOT_TOKEN_RE.sub("<redacted>", detail)
@@ -280,6 +313,59 @@ _MISSING = object()
 def _valid_symbol(value) -> bool:
     return isinstance(value, str) and bool(
         _SYMBOL_RE.fullmatch(str.__str__(value)))
+
+
+_WT_KNOWN_ATTRS = frozenset({
+    "symbol", "bid", "ask", "time", "timestamp", "spread",
+    "mid", "open", "high", "low", "close", "tick_volume",
+    "real_volume", "volume", "volume_real", "flags",
+})
+_WT_KNOWN_NORM = frozenset(
+    _norm_name(k) for k in _WT_KNOWN_ATTRS)
+
+
+def _respelled_attr(obj) -> bool:
+    """A respelled known attribute (Symbol=EURUSD beside
+    symbol=XAUUSD, feed9c) is a second claim about the
+    record, never an ignorable extra.  Instance and class
+    attribute names are judged; a hostile __dir__/__getattr__
+    never decides."""
+    names = set()
+    try:
+        stored = vars(obj)
+        if isinstance(stored, dict):
+            names.update(stored.keys())
+    except Exception:  # noqa: BLE001,S110 — no stored attrs
+        pass
+    for klass in type(obj).__mro__:
+        try:
+            names.update(vars(klass).keys())
+        except Exception:  # noqa: BLE001,S112
+            continue
+    for name in names:
+        if isinstance(name, str) \
+                and name not in _WT_KNOWN_ATTRS \
+                and _norm_name(name) in _WT_KNOWN_NORM:
+            return True
+    return False
+
+
+def _alias_claim(obj, canonical, alias):
+    """(value, corrupt): an alias attribute is a claim about
+    the canonical field (feed9c: volume=999999 beside
+    tick_volume=1 was silently ignored).  Used when the
+    canonical is absent; divergent claims are corrupt."""
+    canon = getattr(obj, canonical, _MISSING)
+    other = getattr(obj, alias, _MISSING)
+    if other is _MISSING:
+        return canon, False
+    if canon is _MISSING:
+        return other, False
+    canon_n, other_n = _fin(canon), _fin(other)
+    if canon_n is None or other_n is None \
+            or canon_n != other_n:
+        return canon, True
+    return canon, False
 
 
 def _wire_count(value, cap: float):
@@ -484,6 +570,8 @@ def candles_to_frame(candles: Sequence[CandleLike],
         # were served as bars); junk fields — including a
         # property that raises — never crash the frame.
         try:
+            if _respelled_attr(c):
+                continue
             # Foreign-symbol record (data4b audit): a candle
             # carrying another symbol's name is another series.
             rec_symbol = getattr(c, "symbol", None)
@@ -502,20 +590,30 @@ def candles_to_frame(candles: Sequence[CandleLike],
                         str.__str__(again) \
                         != str.__str__(rec_symbol):
                     continue
-            t = _exact_int(getattr(c, "time", None))
+            _t_raw, _t_bad = _alias_claim(
+                c, "time", "timestamp")
+            if _t_bad:
+                continue
+            t = _exact_int(_t_raw)
             o, h = _fin(getattr(c, "open", None)), _fin(
                 getattr(c, "high", None))
             lo, cl = _fin(getattr(c, "low", None)), _fin(
                 getattr(c, "close", None))
-            vol = _wire_count(
-                getattr(c, "tick_volume", _MISSING), MAX_VOLUME)
+            _vol_raw, _vol_bad = _alias_claim(
+                c, "tick_volume", "volume")
+            if _vol_bad:
+                continue
+            vol = _wire_count(_vol_raw, MAX_VOLUME)
             spread = _wire_count(
                 getattr(c, "spread", _MISSING), MAX_SPREAD_POINTS)
             # The wire record has no real_volume (absent = 0,
             # honestly).  A record that DOES carry one must
             # not have it silently replaced by a fabricated 0,
             # and a corrupt one is a corrupt record (web4c).
-            raw_real_vol = getattr(c, "real_volume", _MISSING)
+            raw_real_vol, _rv_bad = _alias_claim(
+                c, "real_volume", "volume_real")
+            if _rv_bad:
+                continue
             real_vol = 0 if raw_real_vol is _MISSING else \
                 _wire_count(raw_real_vol, MAX_VOLUME)
         except Exception:  # noqa: BLE001,S112 — corrupt record absent
@@ -657,14 +755,26 @@ def tick_to_dict(tick: TickLike,
     their real values when it carries them.
     """
     offset = _offset(utc_offset_seconds)
+    if _respelled_attr(tick):
+        raise ValueError(
+            f"corrupt web-terminal tick: {type(tick).__name__}")
     try:
         bid = _fin(getattr(tick, "bid", None))
         ask = _fin(getattr(tick, "ask", None))
-        stamp = _exact_int(getattr(tick, "timestamp", None))
+        _stamp_raw, _stamp_bad = _alias_claim(
+            tick, "timestamp", "time")
+        stamp = None if _stamp_bad else _exact_int(_stamp_raw)
         symbol = getattr(tick, "symbol", _MISSING)
         spread_pts = getattr(tick, "spread", _MISSING)
-        tick_vol = getattr(tick, "tick_volume", _MISSING)
-        real_vol = getattr(tick, "real_volume", _MISSING)
+        tick_vol, _tv_bad = _alias_claim(
+            tick, "tick_volume", "volume")
+        real_vol, _rv_bad = _alias_claim(
+            tick, "real_volume", "volume_real")
+        if _tv_bad or _rv_bad:
+            raise ValueError(
+                f"corrupt web-terminal tick: "
+                f"{type(tick).__name__}")
+        _mid_raw = getattr(tick, "mid", _MISSING)
     except Exception as exc:  # raising property = corrupt print
         raise ValueError(
             f"corrupt web-terminal tick: {type(tick).__name__}"
@@ -732,6 +842,16 @@ def tick_to_dict(tick: TickLike,
             raise ValueError(
                 f"corrupt web-terminal tick: "
                 f"{type(tick).__name__}")
+    # Divergent mid claim (feed9c): spliced print, refused
+    # whole rather than served with the claim discarded.
+    if _mid_raw is not _MISSING:
+        _mid = _fin(_mid_raw)
+        if _mid is None or abs(
+                _mid - (bid + (ask - bid) / 2.0)) > max(
+                1e-9, 1e-9 * ask):
+            raise ValueError(
+                f"corrupt web-terminal tick: "
+                f"{type(tick).__name__}")
     ts = datetime.fromtimestamp(stamp, tz=timezone.utc)
     if offset:
         ts = ts - timedelta(seconds=offset)
@@ -780,6 +900,11 @@ class WebTerminalFeed:
         # this feed's name; every seam uses the pin.
         self._symbol = self.symbol
         self._utc_offset_seconds = _offset(utc_offset_seconds)
+        # Pinned identity (feed9c): offset/client swapped
+        # between calls shifted/fetched a foreign series
+        # under this feed's name.
+        self._offset_pin = self._utc_offset_seconds
+        self._get_candles_pin = self._get_candles
         self._last_tick: dict | None = None
         self._last_tick_ts: datetime | None = None
         self._last_tick_bid: float | None = None
@@ -808,7 +933,7 @@ class WebTerminalFeed:
             # symbol property answering XAUUSD then EURUSD
             # cached a foreign quote as this symbol's).
             parsed = tick_to_dict(
-                tick, self._utc_offset_seconds,
+                tick, self._offset_pin,
                 expected_symbol=self._symbol)
         except Exception:  # noqa: BLE001 - corrupt print absent
             return
@@ -984,7 +1109,11 @@ class WebTerminalFeed:
         # Pin snapshot (feed8c): the client callback flipped
         # _symbol/_utc_offset_seconds mid-call and a foreign
         # series was judged/shifted under the flipped pin.
-        pin, offset = self._symbol, self._utc_offset_seconds
+        pin, offset = self._symbol, self._offset_pin
+        if self._get_candles is not self._get_candles_pin:
+            raise MT5Unavailable(
+                "web-terminal feed identity mutated between "
+                "calls")
         try:
             reply = self._get_candles(pin, tf, count=count)
         except Exception as exc:
@@ -992,7 +1121,9 @@ class WebTerminalFeed:
                 "web-terminal get_candles raised: "
                 f"{_safe_detail(exc)}") from exc
         if self._symbol != pin \
-                or self._utc_offset_seconds != offset:
+                or self._offset_pin != offset \
+                or self._get_candles \
+                is not self._get_candles_pin:
             raise MT5Unavailable(
                 "web-terminal feed identity mutated during "
                 "get_candles")
@@ -1062,14 +1193,18 @@ class WebTerminalFeed:
         if start_utc is None or end_utc is None \
                 or end_utc <= start_utc \
                 or end_utc.year < 2000 or start_utc.year > 2100:
-            return candles_to_frame([], self._utc_offset_seconds)
+            return candles_to_frame([], self._offset_pin)
         if (end_utc - start_utc).total_seconds() \
                 > _MAX_CANDLES * _TF_SECONDS[tf]:
             raise MT5Unavailable(
                 f"web-terminal bars_range({self._symbol} {tf}) "
                 "window exceeds the candle cap")
-        offset = self._utc_offset_seconds
+        offset = self._offset_pin
         pin = self._symbol
+        if self._get_candles is not self._get_candles_pin:
+            raise MT5Unavailable(
+                "web-terminal feed identity mutated between "
+                "calls")
         floor = datetime(2000, 1, 1, tzinfo=timezone.utc)
         ceil = datetime(2100, 1, 1, tzinfo=timezone.utc)
         from_ts = int(max(start_utc, floor).timestamp()) + offset
@@ -1083,7 +1218,9 @@ class WebTerminalFeed:
                 "web-terminal get_candles raised: "
                 f"{_safe_detail(exc)}") from exc
         if self._symbol != pin \
-                or self._utc_offset_seconds != offset:
+                or self._offset_pin != offset \
+                or self._get_candles \
+                is not self._get_candles_pin:
             raise MT5Unavailable(
                 "web-terminal feed identity mutated during "
                 "get_candles")

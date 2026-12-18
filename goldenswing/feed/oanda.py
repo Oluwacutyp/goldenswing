@@ -28,11 +28,13 @@ once and caches it; ``OANDA_TOKEN_FILE`` env overrides the path.
 """
 from __future__ import annotations
 
+import html
 import json
 import logging
 import math
 import numbers
 import re
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -47,6 +49,31 @@ from pathlib import Path
 import pandas as pd
 
 _log = logging.getLogger(__name__)
+
+_SECRET_TEXT = re.compile(
+    r"(?i)(password|passwd|token|secret|api[_-]?key|"
+    r"private[_-]?key|session|cookie|authorization|bearer|basic|"
+    r"t0ken|pass\u200bword|%70assword)"
+    r"([\"']?\s*[:=]\s*[\"']?|\s+)[^\s,;\"']+"
+    r"|eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}"
+    r"|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9\-]{10,}"
+    r"|\b[0-9]{6,}:[A-Za-z0-9_\-]{20,}"
+    r"|://[^/\s:@]+:[^/\s:@]+@"
+    r"|(^|[\s\"'])(/home/|/Users/)[^\s\"']*")
+
+
+def _redact(text) -> str:
+    """Error text safe for poll_status/logs (feed9b, poll
+    parity): a fetch exception / HTTP body / mutated status
+    note carrying a token flowed verbatim into status."""
+    try:
+        plain = str(text)
+    except Exception:  # noqa: BLE001
+        return "unreadable error"
+    if type(plain) is not str:
+        plain = str.__str__(plain)
+    return _SECRET_TEXT.sub("[redacted]", plain)[:300]
 
 
 # ---------------------------------------------------------------- config
@@ -178,6 +205,14 @@ _HOMOGLYPHS = str.maketrans({
     "\u043d": "h", "\u0442": "t", "\u043a": "k", "\u0432": "b",
     "\u03bf": "o", "\u03b1": "a", "\u03b5": "e", "\u03c1": "p",
     "\u03c4": "t", "\u03bd": "v", "\u03ba": "k", "\u03c7": "x",
+    "\u0131": "i", "\u017f": "s", "\u2113": "l", "\u0585": "o",
+    "\u03b9": "i", "\u03c5": "u",
+})
+
+_LEET = str.maketrans({
+    "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+    "7": "t", "8": "b", "@": "a", "$": "s", "!": "i",
+    "|": "i", "+": "t", "l": "i",
 })
 
 
@@ -198,13 +233,28 @@ def _norm_key(name) -> str:
 
 @lru_cache(maxsize=4096)
 def _norm_key_plain(plain: str) -> str:
-    s = unicodedata.normalize("NFKC", plain)
+    # Leet/encoded spellings too (feed9b, poll data9b parity):
+    # tradeab1e / %63omplete / compl&#101;te / rnid were
+    # ignored beside the honest key and the halt served.
+    s = plain
+    for _ in range(3):
+        decoded = html.unescape(urllib.parse.unquote(s))
+        decoded = re.sub(
+            r"\\u([0-9a-fA-F]{4})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = re.sub(
+            r"\\x([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        if decoded == s:
+            break
+        s = decoded
+    s = unicodedata.normalize("NFKC", s)
     s = "".join(c for c in s
                 if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
     s = unicodedata.normalize("NFKD", s)
     s = "".join(c for c in s if not unicodedata.combining(c))
-    s = s.translate(_HOMOGLYPHS).casefold()
-    return re.sub(r"[\s_\-./]+", "", s)
+    s = s.translate(_HOMOGLYPHS).casefold().translate(_LEET)
+    return re.sub(r"[\s_\-./]+", "", s).replace("rn", "m")
 
 
 def _respelled_keys(mapping, names) -> bool:
@@ -214,9 +264,21 @@ def _respelled_keys(mapping, names) -> bool:
     Unicode respellings (zero-width/fullwidth/homoglyph,
     feed8b audit) are the same near miss."""
     _normed = {_norm_key(_n) for _n in names}
-    return any(isinstance(k, str) and str.__str__(k) not in names
-               and _norm_key(k) in _normed
-               for k in mapping)
+    for k in mapping:
+        _was_bytes = isinstance(k, (bytes, bytearray))
+        if _was_bytes:
+            # Bytes-labelled claim (feed9b): b"tradeable" beside
+            # the honest key was ignored whole; even the exact
+            # spelling in bytes is not the exact vocabulary.
+            try:
+                k = bytes(k).decode("utf-8", "strict")
+            except UnicodeDecodeError:
+                continue
+        if isinstance(k, str) and (
+                _was_bytes or str.__str__(k) not in names) \
+                and _norm_key(k) in _normed:
+            return True
+    return False
 
 
 _CFG_DEAD = object()
@@ -232,11 +294,31 @@ def _cfg_attr(cfg, attr, default=None):
         return default
 
 
+def _plain_index(index):
+    if type(index) in (pd.Index, pd.DatetimeIndex,
+                       pd.RangeIndex, pd.MultiIndex):
+        return index.copy()
+    try:
+        data = vars(index).get("_data")
+        if isinstance(index, pd.DatetimeIndex) and data is not None:
+            return pd.DatetimeIndex(data.copy())
+        if data is not None:
+            import numpy as _np
+
+            return pd.Index(_np.array(data, copy=True))
+    except Exception:  # noqa: BLE001,S110
+        pass
+    return pd.RangeIndex(0)
+
+
 def _snapshot_frame(df):
     """Plain deep snapshot of the STORED frame (feed8b audit,
     poll parity): a DataFrame subclass whose copy forges
     healthy bars booked them through the sanity gate; a
-    subclass whose copy dies is absent."""
+    subclass whose copy dies is absent.  A probe copy that
+    MUTATES the caller's stored frame (feed9b, poll data9b
+    parity) is likewise absent, caller restored
+    byte-identical from the snapshot."""
     try:
         mgr = vars(df)["_mgr"]
         out = pd.DataFrame(mgr.copy(deep=True))
@@ -247,6 +329,20 @@ def _snapshot_frame(df):
             df.copy(deep=True)
         except Exception:  # noqa: BLE001
             return None
+        try:
+            recheck = pd.DataFrame(
+                vars(df)["_mgr"].copy(deep=True))
+            unchanged = out.equals(recheck)
+        except Exception:  # noqa: BLE001
+            unchanged = False
+        if not unchanged:
+            try:
+                vars(df)["_mgr"] = vars(out)["_mgr"].copy(
+                    deep=True)
+            except Exception:  # noqa: BLE001,S110
+                pass
+            return None
+    out.index = _plain_index(out.index)
     return out
 
 
@@ -258,7 +354,9 @@ def _empty_bars() -> pd.DataFrame:
         index=pd.DatetimeIndex([], tz="UTC"))
 
 
-_DECIMAL_RE = re.compile(r"^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)$")
+# No sign dress (feed9b): "+4000" is not an OANDA print;
+# a negative print is corrupt at the bounds check anyway.
+_DECIMAL_RE = re.compile(r"^([0-9]+(\.[0-9]*)?|\.[0-9]+)$")
 # OANDA stamps are RFC3339 with an explicit zone (feed6r
 # audit): a naive/space stamp was guessed UTC and served.
 _RFC3339_RE = re.compile(
@@ -345,9 +443,12 @@ def _numeric_series(series) -> pd.Series:
 
     def _one(v):
         if isinstance(v, str):
-            try:
-                v = float(v.strip())
-            except ValueError:
+            # Exact plain decimal only (feed9b): float() dress
+            # ("4_000"/"4e3"/fullwidth digits) and a lying
+            # strip claimed a price the stored string never
+            # named, bypassing _decimal_str at the gate seam.
+            v = _decimal_str(v)
+            if v is None:
                 return float("nan")
         num = _safe_float(v)
         return float("nan") if num is None else num
@@ -361,8 +462,8 @@ def _clean_feed_num(cfg, attr, default, lo, hi, *,
     ok = (num is not None and num <= hi
           and (num > lo if lo_exclusive else num >= lo))
     if not ok:
-        _log.warning("feed config %s=%r invalid — default %r "
-                     "stands", attr, val, default)
+        _log.warning("feed config %s invalid — default "
+                     "stands", attr)
         setattr(cfg, attr, default)
     else:
         setattr(cfg, attr, num)
@@ -372,8 +473,8 @@ def _clean_feed_int(cfg, attr, default, lo, hi):
     val = getattr(cfg, attr)
     if isinstance(val, bool) or not isinstance(val, int) \
             or not lo <= int.__int__(val) <= hi:
-        _log.warning("feed config %s=%r invalid — default %r "
-                     "stands", attr, val, default)
+        _log.warning("feed config %s invalid — default "
+                     "stands", attr)
         setattr(cfg, attr, default)
     else:
         # Lying int subclass (feed6r audit): __str__ minted a
@@ -410,8 +511,8 @@ def _clean_feed_bool(cfg, attr, default):
     elif low in ("0", "false", "no", "off", ""):
         setattr(cfg, attr, False)
     else:
-        _log.warning("feed config %s=%r invalid — default %r "
-                     "stands", attr, val, default)
+        _log.warning("feed config %s invalid — default "
+                     "stands", attr)
         setattr(cfg, attr, default)
 
 
@@ -422,9 +523,8 @@ def _clean_instrument(cfg):
     val = str.__str__(cfg.instrument).strip() \
         if isinstance(cfg.instrument, str) else ""
     if val != _PINNED_INSTRUMENT:
-        _log.warning("feed config instrument=%r invalid — "
-                     "%r stands", cfg.instrument,
-                     _PINNED_INSTRUMENT)
+        _log.warning("feed config instrument invalid — "
+                     "pinned instrument stands")
     cfg.instrument = _PINNED_INSTRUMENT
 
 def _cfg_num(value, default, lo, hi):
@@ -440,6 +540,13 @@ def _stamp_or_none(since):
     if isinstance(since, bool) or not isinstance(
             since, (datetime, str)):
         return None
+    if isinstance(since, str):
+        # Stored spelling only, and a year is required
+        # (feed9b, poll data9b parity): a time-only cursor
+        # ("00:01") parsed as today and minted freshness.
+        since = str.__str__(since)
+        if not re.search(r"\d{4}", since):
+            return None
     try:
         ts = pd.Timestamp(since)
     except Exception:  # noqa: BLE001
@@ -502,8 +609,8 @@ class OandaFeedConfig:
         _gran = str.__str__(self.granularity).strip() \
             if isinstance(self.granularity, str) else ""
         if _gran not in VALID_GRANULARITIES:
-            _log.warning("feed config granularity=%r invalid — "
-                         "'H1' stands", self.granularity)
+            _log.warning("feed config granularity invalid — "
+                         "'H1' stands")
             _gran = "H1"
         self.granularity = _gran
         _clean_feed_int(self, "warm_bars", 2000, 1, 5000)
@@ -549,7 +656,8 @@ def _token() -> str:
         # Exact stored cache (feed8b audit): a lying-str cache
         # rewrote the bearer header at format time.
         if not isinstance(_TOKEN_CACHE, str) \
-                or any(c.isspace()
+                or len(str.__str__(_TOKEN_CACHE)) > 4096 \
+                or any(c.isspace() or ord(c) < 32
                        for c in str.__str__(_TOKEN_CACHE)) \
                 or not str.__str__(_TOKEN_CACHE):
             raise RuntimeError("OANDA token cache unreadable")
@@ -592,13 +700,29 @@ def _token() -> str:
     return _TOKEN_CACHE
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is a refusal (feed9b): urllib's default
+    handler replays the Authorization header to the redirect
+    target — any host, https downgraded to http — so the
+    bearer token only ever rides to the pinned host."""
+
+    def redirect_request(self, req, fp, code, msg, headers,
+                         newurl):
+        raise urllib.error.HTTPError(
+            req.full_url, code, "redirect refused", headers, fp)
+
+
+#: Serialises the temporary no-redirect opener install in _get.
+_OPENER_LOCK = threading.Lock()
+
+
 def _get(path: str, params: dict, timeout: float = 15.0) -> dict:
     """GET against the OANDA v20 practice API. Raises on HTTP error."""
     # Path/params are never interpolated raw: an instrument
     # carrying ../ or & rewrote the request under the bearer
     # token; timeout=inf hung the poll forever.
     if not isinstance(path, str):
-        raise RuntimeError(f"OANDA path refused: {path!r}")  # noqa: TRY004
+        raise RuntimeError("OANDA path refused")  # noqa: TRY004
     # Exact stored spelling FIRST (feed8b audit): feed7b
     # exacted after validation, so a reverse lying path —
     # stored "@evil.example/...", claimed "/v3/" prefix via
@@ -608,7 +732,7 @@ def _get(path: str, params: dict, timeout: float = 15.0) -> dict:
     if not path.startswith("/v3/") or ".." in path or any(
             c.isspace() or ord(c) < 32 or c in "?#%\\"
             for c in path):
-        raise RuntimeError(f"OANDA path refused: {path!r}")
+        raise RuntimeError("OANDA path refused")
     if not isinstance(params, dict):
         raise TypeError("OANDA params must be a dict")
     _exact_params = {}
@@ -643,7 +767,29 @@ def _get(path: str, params: dict, timeout: float = 15.0) -> dict:
     req = urllib.request.Request(
         url, headers={"Authorization": f"Bearer {_token()}"})
     try:
-        with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
+        # urlopen with a temporarily installed no-redirect
+        # opener (restored after, feed9b): the bearer token
+        # never replays to a redirect target.  The lock
+        # serialises _get; other urlopen callers in the
+        # window get the same fail-closed behaviour.
+        with _OPENER_LOCK:
+            _prev_opener = urllib.request._opener
+            urllib.request.install_opener(
+                urllib.request.build_opener(_NoRedirect()))
+            try:
+                _resp_ctx = urllib.request.urlopen(
+                    req, timeout=float(timeout))
+            finally:
+                urllib.request.install_opener(_prev_opener)
+        with _resp_ctx as resp:
+            _final = resp.geturl() if hasattr(
+                resp, "geturl") else None
+            if _final is not None:
+                _parts = urllib.parse.urlsplit(str(_final))
+                if _parts.scheme != "https" \
+                        or _parts.hostname != _PINNED_HOST:
+                    raise RuntimeError(
+                        "OANDA response from foreign authority")
             # Bounded read (feed6r audit): an unbounded JSON
             # body hung/OOM'd the poll.
             raw = resp.read(16 * 1024 * 1024 + 1)
@@ -669,13 +815,18 @@ def _get(path: str, params: dict, timeout: float = 15.0) -> dict:
                     ValueError(f"non-JSON constant {_c}")))
     except urllib.error.HTTPError as exc:
         try:
-            body = exc.read().decode("utf-8", "replace")[:300]
+            # Bounded + redacted (feed9b): an unbounded error
+            # body OOM'd the poll and a body echoing the
+            # bearer token rode into status/logs verbatim.
+            body = _redact(
+                exc.read(4096).decode("utf-8", "replace"))
         except Exception:  # noqa: BLE001
             body = ""
         raise RuntimeError(f"OANDA HTTP {exc.code}: {body}") from exc
     except (urllib.error.URLError, TimeoutError, OSError,
             ValueError) as exc:
-        raise RuntimeError(f"OANDA request failed: {exc}") from exc
+        raise RuntimeError(
+            f"OANDA request failed: {_redact(exc)}") from exc
     if not isinstance(payload, dict):
         raise RuntimeError("OANDA response is not a JSON object")
     return payload
@@ -712,7 +863,8 @@ def normalize_oanda_candles(payload: dict,
         c = _exact_dict(c)
         if c is None or _respelled_keys(
                 c, {"time", "complete", "mid", "volume",
-                    "instrument", "symbol", "tradeable"}):
+                    "instrument", "symbol", "tradeable",
+                    "bid", "ask"}):
             continue
         # Candle-level identity (modes8b): a candle naming a
         # foreign instrument, or a halted one, served as a
@@ -786,6 +938,31 @@ def normalize_oanda_candles(payload: dict,
         if h < lo or not lo <= o <= h or not lo <= cl <= h \
                 or h > lo * 1.5 + 1.0:
             continue
+        if "bid" in c or "ask" in c:
+            # Bid/ask/mid coherence (feed9b): a candle whose
+            # bid/ask components named another market (or a
+            # crossed book) served its mid as gold whole.
+            _sides = []
+            for _side in ("bid", "ask"):
+                _sd = _exact_dict(c.get(_side))
+                if _sd is None or _respelled_keys(
+                        _sd, {"o", "h", "l", "c"}):
+                    _sides = None
+                    break
+                _vals = [_price(_sd.get(k))
+                         for k in ("o", "h", "l", "c")]
+                if any(v is None for v in _vals) \
+                        or _vals[1] < _vals[2] \
+                        or not _vals[2] <= _vals[0] <= _vals[1] \
+                        or not _vals[2] <= _vals[3] <= _vals[1]:
+                    _sides = None
+                    break
+                _sides.append(_vals)
+            if _sides is None or any(
+                    not _sides[0][i] <= prices[i] <= _sides[1][i]
+                    for i in range(4)) \
+                    or not _sides[0][3] < _sides[1][3]:
+                continue
         rows.append({"ts": ts, "open": o, "high": h, "low": lo,
                      "close": cl, "volume": vol})
     if not rows:
@@ -857,18 +1034,23 @@ def fetch_oanda(instrument: str = INSTRUMENT, granularity: str = "H1",
     # instrument/granularity is another series, never served
     # as the requested one.  Absent fields stay tolerated
     # (older fakes); present-and-wrong is refused.
-    if payload.get("instrument") is not None \
-            and payload.get("instrument") != instrument:
+    # Exact stored identity (feed9b): a lying-__ne__ str
+    # claimed XAU_USD/H1 over a stored EUR_USD/M5 payload.
+    _p_inst = payload.get("instrument")
+    if _p_inst is not None and (
+            not isinstance(_p_inst, str)
+            or str.__str__(_p_inst) != instrument):
         raise RuntimeError(
-            f"OANDA candles instrument mismatch: requested "
-            f"{instrument}, payload {payload.get('instrument')!r}")
-    if payload.get("granularity") is not None \
-            and payload.get("granularity") \
-            != to_oanda_granularity(granularity):
+            "OANDA candles instrument mismatch: requested "
+            f"{instrument}")
+    _p_gran = payload.get("granularity")
+    if _p_gran is not None and (
+            not isinstance(_p_gran, str)
+            or str.__str__(_p_gran)
+            != to_oanda_granularity(granularity)):
         raise RuntimeError(
-            f"OANDA candles granularity mismatch: requested "
-            f"{granularity}, payload "
-            f"{payload.get('granularity')!r}")
+            "OANDA candles granularity mismatch: requested "
+            f"{granularity}")
     _raw_candles = payload.get("candles")
     if isinstance(_raw_candles, list) \
             and len(_raw_candles) > 100000:
@@ -986,13 +1168,13 @@ def _discover_account_id() -> str:
             "no OANDA practice accounts found") from exc
     if not isinstance(account_id, str):
         raise RuntimeError(  # noqa: TRY004
-            f"OANDA account id unreadable: {account_id!r}")
+            "OANDA account id unreadable")
     account_id = str.__str__(account_id)
     if not account_id.strip() or any(
             not (c.isascii() and (c.isalnum() or c in "_-"))
             for c in account_id):
         raise RuntimeError(
-            f"OANDA account id unreadable: {account_id!r}")
+            "OANDA account id unreadable")
     return account_id
 
 
@@ -1016,12 +1198,12 @@ def fetch_pricing_mid(instrument: str = INSTRUMENT,
         account_id = _discover_account_id()
     if not isinstance(account_id, str):
         raise RuntimeError(  # noqa: TRY004
-            f"invalid OANDA account id {account_id!r}")
+            "invalid OANDA account id")
     account_id = str.__str__(account_id)
     if not account_id.strip() or any(
             not (c.isascii() and (c.isalnum() or c in "_-"))
             for c in account_id):
-        raise RuntimeError(f"invalid OANDA account id {account_id!r}")
+        raise RuntimeError("invalid OANDA account id")
     payload = _get(
         f"/v3/accounts/{account_id}/pricing",
         {"instruments": instrument},
@@ -1041,17 +1223,26 @@ def fetch_pricing_mid(instrument: str = INSTRUMENT,
         p = _exact_dict(_prices[0])
         if p is None or _respelled_keys(
                 p, {"instrument", "tradeable", "time",
-                    "bids", "asks"}):
+                    "bids", "asks", "status", "closeoutBid",
+                    "closeoutAsk", "mid"}):
             raise TypeError("respelled pricing identity/status")
-        if isinstance(p, dict) and p.get("instrument") is not None \
-                and p.get("instrument") != instrument:
+        _p_inst = p.get("instrument")
+        if _p_inst is not None and (
+                not isinstance(_p_inst, str)
+                or str.__str__(_p_inst) != instrument):
             raise RuntimeError(
-                f"OANDA pricing instrument mismatch: requested "
-                f"{instrument}, payload {p.get('instrument')!r}")
-        if isinstance(p, dict) and "tradeable" in p \
-                and p.get("tradeable") is not True:
+                "OANDA pricing instrument mismatch: requested "
+                f"{instrument}")
+        if "tradeable" in p and p.get("tradeable") is not True:
             # Halted instrument (feed6b/6r audit): tradeable
             # false/"false"/0/None served as a live mid.
+            raise RuntimeError(
+                "OANDA pricing instrument not tradeable")
+        if "status" in p and (
+                not isinstance(p.get("status"), str)
+                or str.__str__(p["status"]) != "tradeable"):
+            # OANDA Price.status (feed9b): "non-tradeable"/
+            # "invalid" beside tradeable=True served live.
             raise RuntimeError(
                 "OANDA pricing instrument not tradeable")
         def _levels(key):
@@ -1083,10 +1274,28 @@ def fetch_pricing_mid(instrument: str = INSTRUMENT,
         # deeper book (bid 4010 behind ask 4001) served a mid.
         bid = max(_px(v) for v in raw_bids)
         ask = min(_px(v) for v in raw_asks)
+        # Closeout/mid coherence (feed9b): closeout quotes
+        # naming another market, or a claimed mid outside
+        # the book, served the computed mid whole.
+        if ("closeoutBid" in p) != ("closeoutAsk" in p):
+            raise TypeError("half closeout book")
+        if "closeoutBid" in p:
+            _cb, _ca = _px(p["closeoutBid"]), _px(p["closeoutAsk"])
+            if not (_MIN_PRICE <= _cb <= bid < ask <= _ca
+                    <= _MAX_PRICE):
+                raise RuntimeError(
+                    "corrupt pricing response: closeout book "
+                    "incoherent with bid/ask")
+        if "mid" in p and not bid <= _px(p["mid"]) <= ask:
+            raise RuntimeError(
+                "corrupt pricing response: claimed mid "
+                "outside bid/ask")
         stamp = p["time"]
     except (KeyError, IndexError, TypeError, ValueError,
             OverflowError) as exc:
-        raise RuntimeError(f"unparseable pricing response: {payload}") \
+        # No payload dump (feed9b): it carried arbitrary
+        # server fields verbatim into status/logs.
+        raise RuntimeError("unparseable pricing response") \
             from exc
     # NaN/inf/inverted pricing returned a NaN mid and the
     # cross-check comparison (div > frac) read False: passed.
@@ -1110,9 +1319,9 @@ def fetch_pricing_mid(instrument: str = INSTRUMENT,
     if _pts is None or _pts < _EPOCH_FLOOR \
             or _pts > pd.Timestamp.now(tz="UTC") + _FUTURE_SKEW:
         raise RuntimeError(
-            f"corrupt pricing stamp: {stamp!r}")
+            "corrupt pricing stamp")
     # bid+(ask-bid)/2: (bid+ask)/2 overflowed to inf at 1e308.
-    return bid + (ask - bid) / 2.0, stamp
+    return bid + (ask - bid) / 2.0, str.__str__(stamp)
 
 
 def sanity_gate(df: pd.DataFrame, ref: pd.DataFrame | None,
@@ -1400,8 +1609,13 @@ class OandaFeed:
         # Identity pinned at construction (feed6r audit): a
         # mutated cfg.granularity="M5" served M5 bars as H1.
         _gran = _cfg_attr(self.cfg, "granularity")
-        self._granularity = _gran if isinstance(_gran, str) \
-            and _gran in VALID_GRANULARITIES else "H1"
+        self._granularity = str.__str__(_gran) \
+            if isinstance(_gran, str) \
+            and str.__str__(_gran) in VALID_GRANULARITIES \
+            else "H1"
+        # Pinned copy (feed9b): mutating the stored clock
+        # post-init served M5 bars under the H1 name, healthy.
+        self._pinned_granularity = self._granularity
         self._failures = 0
         self._last_poll_ok: float | None = None
         self._last_bar_time: pd.Timestamp | None = None
@@ -1412,6 +1626,14 @@ class OandaFeed:
         self._account_id: str | None = None
         self._xcheck_note: str | None = None
         self._warm_error: str | None = None
+
+    def _clock_ok(self) -> bool:
+        stored = getattr(self, "_granularity", None)
+        pinned = getattr(self, "_pinned_granularity", None)
+        return isinstance(stored, str) \
+            and isinstance(pinned, str) \
+            and str.__str__(stored) == str.__str__(pinned) \
+            and str.__str__(pinned) in VALID_GRANULARITIES
 
     # ------------------------------------------------------------ iface
     @property
@@ -1443,6 +1665,10 @@ class OandaFeed:
             and not isinstance(want, bool) \
             and 1 <= int.__int__(want) <= 5000 else 2000
         want = int.__int__(want)
+        if not self._clock_ok():
+            self._warm_error = "feed clock unreadable/swapped"
+            self._note_failure(self._warm_error)
+            return _empty_bars()
         try:
             df = fetch_oanda(_PINNED_INSTRUMENT, self._granularity,
                              count=want)
@@ -1450,6 +1676,12 @@ class OandaFeed:
                 df, None, self.cfg,
                 granularity=self._granularity)
             self._note_gate(rej, why)
+            if len(df) and _cfg_attr(
+                    self.cfg, "cross_check", True) is not False:
+                # Warm cross-check (feed9b): a foreign-scale
+                # series (EURUSD-as-gold) warmed healthy whole;
+                # only fetch_new ever compared live pricing.
+                self._cross_check()
             # Copy: the caller owns the returned frame; mutating
             # it poisoned the ATR reference (data4b audit).
             self._ref = df.copy()
@@ -1484,8 +1716,10 @@ class OandaFeed:
             # Junk/future/int cursor matched nothing yet
             # note_success reset failures: poll read ok while
             # no bar ever delivered.  Named failure, no fetch.
-            self._note_failure(
-                f"unreadable/future cursor {since!r}")
+            self._note_failure("unreadable/future cursor")
+            return _empty_bars()
+        if not self._clock_ok():
+            self._note_failure("feed clock unreadable/swapped")
             return _empty_bars()
         try:
             df = fetch_oanda(_PINNED_INSTRUMENT, self._granularity,
@@ -1529,8 +1763,13 @@ class OandaFeed:
             max_rej = _cfg_attr(self.cfg,
                                 "max_rejections_per_batch", 3)
             if not isinstance(max_rej, int) \
-                    or isinstance(max_rej, bool) or max_rej < 0:
+                    or isinstance(max_rej, bool) \
+                    or not 0 <= int.__int__(max_rej) <= 100000:
+                # Re-capped at use (feed9b): a mutated 1e9 cap
+                # honoured a poisoned batch whole.
                 max_rej = 3
+            else:
+                max_rej = int.__int__(max_rej)
             if rej > max_rej:
                 # data looks poisoned: treat the whole batch as failed
                 self._note_failure(
@@ -1581,6 +1820,9 @@ class OandaFeed:
             # Junk/replaced cfg (feed6r audit) crashed status
             # into the loop; unreadable config is not healthy.
             return {"ok": False, "reason": "feed config unreadable"}
+        if not self._clock_ok():
+            return {"ok": False,
+                    "reason": "feed clock unreadable/swapped"}
         now = time.time()
         if self._last_poll_ok is None:
             # Never hide the failure: before the first success the
@@ -1590,7 +1832,7 @@ class OandaFeed:
             # undiagnosable for its whole lifetime.)
             reason = "no successful poll yet"
             if self._last_error:
-                reason += f" (last error: {self._last_error})"
+                reason += f" (last error: {_redact(self._last_error)})"
             return {"ok": False, "reason": reason}
         last_ok = _safe_float(self._last_poll_ok)
         if last_ok is None or last_ok > now + 300.0:
@@ -1605,7 +1847,8 @@ class OandaFeed:
         if idle > _cfg_num(_stale_poll_raw, 30.0, 0.0, 10080.0):
             return {"ok": False,
                     "reason": f"no successful poll for {idle:.0f} min "
-                              f"(last error: {self._last_error})"}
+                              f"(last error: "
+                              f"{_redact(self._last_error)})"}
         _rej = getattr(self, "_gate_rejections", 0)
         if self._gate_note or (isinstance(_rej, int)
                                and not isinstance(_rej, bool)
@@ -1618,11 +1861,13 @@ class OandaFeed:
                 and str.__str__(self._gate_note) \
                 else f"{_rej} rejected bar(s)"
             return {"ok": False,
-                    "reason": f"sanity gate: {_note}"}
+                    "reason": f"sanity gate: {_redact(_note)}"}
         if self._xcheck_note:
-            return {"ok": False, "reason": self._xcheck_note}
+            return {"ok": False,
+                    "reason": _redact(self._xcheck_note)}
         if getattr(self, "_warm_error", None):
-            return {"ok": False, "reason": self._warm_error}
+            return {"ok": False,
+                    "reason": _redact(self._warm_error)}
         if self._last_bar_time is None:
             return {"ok": False, "reason": "no bars yet",
                     "consecutive_failures": self._failures}
@@ -1676,7 +1921,7 @@ class OandaFeed:
                           if isinstance(failures, int)
                           and not isinstance(failures, bool)
                           and 0 <= failures < 10 ** 6 else 1)
-        self._last_error = str(error)
+        self._last_error = _redact(error)
 
     def _note_gate(self, rejected: int, reasons: list[str]) -> None:
         self._gate_rejections = rejected
@@ -1704,7 +1949,7 @@ class OandaFeed:
             # now".  An unparseable stamp is likewise not
             # current evidence.
             _pts = _stamp_or_none(_ts) \
-                if isinstance(_ts, str) and ":" in _ts else None
+                if isinstance(_ts, str) else None
             _age = None if _pts is None else (
                 datetime.now(timezone.utc)
                 - _pts.to_pydatetime()).total_seconds()
@@ -1722,7 +1967,7 @@ class OandaFeed:
             if _age is None or _age > _allow or _age < -60.0:
                 self._xcheck_note = (
                     "pricing cross-check failed: pricing stamp "
-                    f"not current ({_ts!r})")
+                    "not current")
                 return
             forming = fetch_oanda(_PINNED_INSTRUMENT,
                                   self._granularity,
@@ -1759,7 +2004,8 @@ class OandaFeed:
                     "account", "mismatch", "corrupt",
                     "not tradeable", "unparseable", "invalid")):
                 self._xcheck_note = (
-                    f"pricing cross-check failed: {exc}")
+                    "pricing cross-check failed: "
+                    f"{_redact(exc)}")
                 if "account" in _msg:
                     self._account_id = None
             return
@@ -1911,7 +2157,8 @@ class MultiOandaFeed:
         # roster lying ok/warm read healthy whole.
         return set(stored) == set(tfs) and all(
             type(stored[tf]) is OandaFeed
-            and getattr(stored[tf], "_granularity", None) == tf
+            and stored[tf]._clock_ok()
+            and str.__str__(stored[tf]._granularity) == tf
             for tf in tfs)
 
     # ------------------------------------------------------------ iface
@@ -1932,8 +2179,14 @@ class MultiOandaFeed:
 
     def fetch_new_all(self, since_by_tf: dict | None = None
                       ) -> dict[str, pd.DataFrame]:
-        if not isinstance(since_by_tf, dict):
-            since_by_tf = {}
+        # Exact stored cursors (feed9b): a lying dict .get
+        # minted a cursor per TF; a respelled TF key beside
+        # the honest one is ambiguous evidence.
+        since_by_tf = _exact_dict(since_by_tf) or {}
+        if _respelled_keys(since_by_tf, set(
+                getattr(self, "_tfs", ()))):
+            return {tf: _empty_bars()
+                    for tf in getattr(self, "_tfs", ())}
         out: dict[str, pd.DataFrame] = {}
         if not self._roster_ok():
             return {tf: _empty_bars()
@@ -1969,11 +2222,12 @@ class MultiOandaFeed:
             try:
                 status = feed.poll_status()
             except Exception as exc:  # noqa: BLE001
-                return {"ok": False, "reason": f"{tf}: {exc}",
+                return {"ok": False, "reason": f"{tf}: {_redact(exc)}",
                         "tf": tf}
             if not isinstance(status, dict) \
                     or status.get("ok") is not True:
                 return {"ok": False,
-                        "reason": f"{tf}: {status.get('reason')}",
+                        "reason": f"{tf}: "
+                                  f"{_redact(status.get('reason'))}",
                         "tf": tf}
         return {"ok": True, "reason": None}

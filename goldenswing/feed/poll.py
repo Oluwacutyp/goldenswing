@@ -32,10 +32,17 @@ import pandas as pd
 _log = logging.getLogger(__name__)
 
 _SECRET_TEXT = re.compile(
-    r"(?i)(password|passwd|token|secret|api[_-]?key|bearer)"
-    r"(\s*[:=]\s*|\s+)[^\s,;]+"
+    # Quoted/compound/respelled keys too (feed9b):
+    # "token": "x", session=/private_key=/t0ken= and
+    # Authorization/Basic rode past the data9b redactor.
+    r"(?i)(password|passwd|token|secret|api[_-]?key|"
+    r"private[_-]?key|session|cookie|authorization|bearer|basic|"
+    r"t0ken|pass\u200bword|%70assword)"
+    r"([\"']?\s*[:=]\s*[\"']?|\s+)[^\s,;\"']+"
     r"|eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}"
-    r"|AKIA[0-9A-Z]{16}"
+    r"|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9\-]{10,}"
+    r"|\b[0-9]{6,}:[A-Za-z0-9_\-]{20,}"
     r"|://[^/\s:@]+:[^/\s:@]+@"
     r"|(^|[\s\"'])(/home/|/Users/)[^\s\"']*")
 
@@ -48,6 +55,8 @@ def _redact(text) -> str:
         plain = str(text)
     except Exception:  # noqa: BLE001
         return "unreadable error"
+    if type(plain) is not str:
+        plain = str.__str__(plain)
     return _SECRET_TEXT.sub("[redacted]", plain)[:300]
 
 
@@ -499,6 +508,18 @@ def normalize_bars(raw: pd.DataFrame,
     # lowercasing + first-wins silently booked the first.
     seen: dict[str, str] = {}
     for c in labels:
+        if isinstance(c, (bytes, bytearray)):
+            # Bytes-labelled claim (feed9b): b"close" beside
+            # the honest close was dropped and ignored whole.
+            try:
+                c = bytes(c).decode("utf-8", "strict")
+            except UnicodeDecodeError:
+                continue
+            key = _norm_name(c)
+            if key in seen:
+                return empty
+            seen[key] = "\x00bytes:" + c
+            continue
         if not isinstance(c, str):
             continue
         key = _norm_name(c)
@@ -754,6 +775,11 @@ class PollingFeed:
         self._last_bar_time: pd.Timestamp | None = None
         self._last_error: str | None = None
         self._warm_error: str | None = None
+        # Accepted-close anchor (feed9b): fetch_new judged a
+        # window only against itself, so a foreign-scale
+        # series past the warm anchor served healthy.
+        self._last_close: float | None = None
+        self._poison_error: str | None = None
 
     @staticmethod
     def _interval() -> str:
@@ -799,6 +825,17 @@ class PollingFeed:
                 fetch_recent("GC=F",
                              _cfg_attr(self.cfg, "recent_days", 5),
                              self._interval())))
+            if len(history) and len(recent) \
+                    and self._merge_divergent(history, recent):
+                # Divergent overlap (feed9b): keep-last merged
+                # a 3000-scale recent window over 4000 history
+                # and warmed healthy.  History alone, degraded.
+                self._warm_error = (
+                    "warm fetch diverges from history "
+                    "(overlap/anchor) — not merged")
+                self._note_failure(self._warm_error)
+                self._note_anchor(history)
+                return history
             df = pd.concat([history, recent])
             df = df[~df.index.duplicated(keep="last")].sort_index()
             if len(recent) == 0:
@@ -813,6 +850,7 @@ class PollingFeed:
                     "empty fetch on warm start "
                     "(no bars delivered)")
                 self._note_failure(self._warm_error)
+                self._note_anchor(history)
             elif len(df) < 100:
                 # Thin warm (feed6r audit, oanda parity): a
                 # handful of bars against the 2y history
@@ -822,6 +860,7 @@ class PollingFeed:
                 self._note_failure(self._warm_error)
                 if self._last_bar_time is None and len(df):
                     self._last_bar_time = df.index[-1]
+                self._note_anchor(df)
             elif len(df) >= 3 and float(
                     df.index.to_series().diff()
                     .dt.total_seconds().max()) > 7 * 86400.0:
@@ -833,6 +872,7 @@ class PollingFeed:
                 self._note_failure(self._warm_error)
                 if self._last_bar_time is None and len(df):
                     self._last_bar_time = df.index[-1]
+                self._note_anchor(df)
             else:
                 self._warm_error = None
                 self._note_success(df)
@@ -877,6 +917,33 @@ class PollingFeed:
                 f"{recent.index[-1]}) — backfill hole, "
                 "warm restart required")
             return _empty_bars()
+        anchor = _safe_float(getattr(self, "_last_close", None))
+        if anchor is not None and anchor > 0:
+            # Foreign scale past the anchor (feed9b): the
+            # window judged only against itself served
+            # EURUSD-scale bars as gold, healthy.  A divergent
+            # revision of the anchored bar is the same refusal.
+            new = recent[recent.index > cursor]
+            bar_ts = _since_or_none(self._last_bar_time)
+            revised = recent[recent.index == bar_ts] \
+                if bar_ts is not None else recent.iloc[0:0]
+            if len(revised) and abs(
+                    float(revised["close"].iloc[-1]) - anchor) \
+                    > max(_DIVERGENT_FLOOR,
+                          _DIVERGENT_FRACTION * anchor):
+                self._poison_error = (
+                    "fetch revises anchored bar divergently "
+                    "— warm restart required")
+                self._note_failure(self._poison_error)
+                return _empty_bars()
+            if len(new) and abs(
+                    float(new["close"].iloc[0]) - anchor) \
+                    > 0.25 * anchor:
+                self._poison_error = (
+                    "fetch diverges from accepted anchor "
+                    "(foreign scale?) — warm restart required")
+                self._note_failure(self._poison_error)
+                return _empty_bars()
         self._note_success(recent)
         return recent[recent.index > cursor]
 
@@ -887,7 +954,7 @@ class PollingFeed:
         if self._last_poll_ok is None:
             reason = "no successful poll yet"
             if self._last_error:
-                reason += f" (last error: {self._last_error})"
+                reason += f" (last error: {_redact(self._last_error)})"
             return {"ok": False, "reason": reason}
         last_ok = _fin(self._last_poll_ok, None)
         if last_ok is None or last_ok > now + 300.0:
@@ -908,9 +975,14 @@ class PollingFeed:
         if idle > stale_poll:
             return {"ok": False,
                     "reason": f"no successful poll for {idle:.0f} min "
-                              f"(last error: {self._last_error})"}
+                              f"(last error: "
+                              f"{_redact(self._last_error)})"}
         if getattr(self, "_warm_error", None):
-            return {"ok": False, "reason": self._warm_error}
+            return {"ok": False,
+                    "reason": _redact(self._warm_error)}
+        if getattr(self, "_poison_error", None):
+            return {"ok": False,
+                    "reason": _redact(self._poison_error)}
         if self._last_bar_time is None:
             return {"ok": False, "reason": "no bars yet",
                     "consecutive_failures": self._failures}
@@ -939,8 +1011,42 @@ class PollingFeed:
                 "consecutive_failures": self._failures}
 
     # ---------------------------------------------------------- helpers
+    @staticmethod
+    def _merge_divergent(history, recent) -> bool:
+        """Recent window vs history evidence (feed9b): an
+        overlapping stamp printed divergently, or a first
+        recent close >25% from the history tail inside a
+        week, is another series — never keep-last merged."""
+        common = history.index.intersection(recent.index)
+        if len(common):
+            for col in ("open", "high", "low", "close"):
+                diff = (history.loc[common, col]
+                        - recent.loc[common, col]).abs()
+                floor = max(
+                    _DIVERGENT_FLOOR,
+                    _DIVERGENT_FRACTION * float(
+                        history.loc[common, "close"].abs().max()))
+                if bool((diff > floor).any()):
+                    return True
+            return False
+        gap = recent.index[0] - history.index[-1]
+        if pd.Timedelta(0) < gap <= pd.Timedelta(days=7):
+            anchor = float(history["close"].iloc[-1])
+            first = float(recent["close"].iloc[0])
+            return anchor > 0 and abs(first - anchor) \
+                > 0.25 * anchor
+        return False
+
+    def _note_anchor(self, df) -> None:
+        if isinstance(df, pd.DataFrame) and len(df) \
+                and "close" in df.columns:
+            close = _safe_float(df["close"].iloc[-1])
+            if close is not None and close > 0:
+                self._last_close = close
+
     def _note_success(self, df: pd.DataFrame) -> None:
         self._failures = 0
+        self._poison_error = None
         self._last_error = None
         self._last_poll_ok = time.time()
         if isinstance(df, pd.DataFrame) and len(df) \
@@ -953,6 +1059,7 @@ class PollingFeed:
                     and ts <= pd.Timestamp.now(tz="UTC") + _FUTURE_SKEW \
                     and (prev is None or ts > prev):
                 self._last_bar_time = ts
+                self._note_anchor(df)
 
     def _note_failure(self, error: str) -> None:
         failures = getattr(self, "_failures", 0)
@@ -1055,8 +1162,23 @@ class ReplayFeed:
         if not self._frame_ok(getattr(self, "_df", None)):
             return False
         last_out = getattr(self, "_last_out", None)
-        if last_out is not None and not self._frame_ok(last_out):
-            return False
+        if last_out is not None:
+            if not self._frame_ok(last_out):
+                return False
+            # Released chunk must BE a slice of the tape
+            # (feed9b): geometry-valid mutated prices in
+            # _last_out re-served forged bars on retry.
+            try:
+                pos = [self._df.index.get_loc(ts)
+                       for ts in last_out.index]
+                if pos and pos != list(
+                        range(pos[0], pos[0] + len(pos))):
+                    return False
+                if len(last_out) and not last_out.equals(
+                        self._df.iloc[pos]):
+                    return False
+            except Exception:  # noqa: BLE001
+                return False
         last_since = getattr(self, "_last_since", None)
         if last_since is not None \
                 and _since_or_none(last_since) is None:
@@ -1072,12 +1194,16 @@ class ReplayFeed:
                 and 0 <= self._cursor <= len(self._df))
 
     def warm_start(self) -> pd.DataFrame:
+        # Warm restart clears release state (feed9b): a
+        # forged _last_out / rewound cursor recovers here,
+        # never by re-serving the forged chunk.
+        self._last_since = None
+        self._last_out = None
         if not self._stored_ok():
             self._cursor_error = "replay cursor unreadable"
             return self._df.iloc[0:0].copy()
         self._cursor = self._warm_bars
-        self._last_since = None
-        self._last_out = None
+        self._cursor_error = None
         return self._df.iloc[:self._warm_bars].copy()
 
     def fetch_new(self, since: pd.Timestamp) -> pd.DataFrame:
@@ -1107,6 +1233,14 @@ class ReplayFeed:
             # inside the released chunk skipped its remainder.
             return self._last_out[
                 self._last_out.index > cursor].copy()
+        if self._last_since is not None \
+                and cursor < self._last_since:
+            # Rewind (feed9b): an older cursor after later
+            # chunks released the NEXT chunk, skipping the
+            # re-requested bars and reading healthy.  Named
+            # refusal; warm_start is the restart seam.
+            self._cursor_error = "replay cursor rewound"
+            return self._df.iloc[0:0].copy()
         if len(self._df) and cursor > self._df.index[-1]:
             # Past the frame end is exhaustion, not an error.
             return self._df.iloc[0:0].copy()

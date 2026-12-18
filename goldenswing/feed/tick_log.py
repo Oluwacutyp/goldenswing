@@ -53,6 +53,7 @@ import threading
 import unicodedata
 import urllib.parse
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
 from typing import Iterable
@@ -154,7 +155,10 @@ _HOMOGLYPHS = str.maketrans({
     "\u03bf": "o", "\u03b1": "a", "\u03b5": "e", "\u03c1": "p",
     "\u03c4": "t", "\u03bd": "v", "\u03ba": "k", "\u03c7": "x",
     "\u0131": "i", "\u017f": "s", "\u2113": "l", "\u0585": "o",
-    "\u03b9": "i", "\u03c5": "u",
+    "\u03b9": "i", "\u03c5": "u", "\u03b2": "b",
+    "\u0261": "g", "\u0251": "a", "\u0269": "i",
+    "\u028b": "v", "\uaa6a": "s", "\u0501": "d",
+    "\u03b3": "y", "\u03bb": "l", "\u03bc": "u",
 })
 
 
@@ -175,7 +179,7 @@ def _norm_name(name) -> str:
     extra beside the honest name."""
     plain = str.__str__(name) if isinstance(name, str) else str(name)
     s = plain
-    for _ in range(3):
+    for _ in range(8):  # quadruple-encoded claims too (feed9c)
         decoded = html.unescape(urllib.parse.unquote(s))
         decoded = re.sub(
             r"\\u([0-9a-fA-F]{4})",
@@ -192,7 +196,7 @@ def _norm_name(name) -> str:
     s = unicodedata.normalize("NFKD", s)
     s = "".join(c for c in s if not unicodedata.combining(c))
     s = s.translate(_HOMOGLYPHS).casefold().translate(_LEET)
-    return re.sub(r"[\s_\-./]+", "", s).replace("rn", "m")
+    return re.sub(r"[\s_\-./\\]+", "", s).replace("rn", "m")
 
 
 _KNOWN_TICK_NORM = frozenset(_norm_name(k) for k in _KNOWN_TICK_KEYS)
@@ -436,8 +440,13 @@ class TickLogger:
                 self._dir_sig = (info.st_dev, info.st_ino)
             except OSError:
                 self._disabled = True
+        # Pinned identity (feed9c): symbol relabeled to
+        # another valid series between calls stamped a
+        # foreign series into this warehouse.
+        self._symbol_pin = self.symbol
         self._day: str | None = None
         self._fh = None
+        self._expected_sig = None
         self._writer = None
         # Byte size of the open day file as this logger last
         # left it; a mismatch means another writer appended
@@ -739,13 +748,104 @@ class TickLogger:
         return (info.st_dev, info.st_ino, info.st_size,
                 info.st_mtime_ns, info.st_nlink, info.st_mode)
 
+    def _tail_consistent(self, day: str, tail) -> bool:
+        """Cached tail vs itself + its file sig (feed9c):
+        state poisoned between calls (seen cleared, tail/
+        floor cleared, anchor moved) appended exact
+        duplicates and inversions while the file sig still
+        matched.  Inconsistent state is re-seeded from the
+        proven file, never judged as claimed."""
+        try:
+            if not isinstance(tail, dict) \
+                    or tail.get("cols") not in (
+                        TICK_CSV_COLUMNS,
+                        LEGACY_TICK_CSV_COLUMNS,
+                        list(TICK_CSV_COLUMNS),
+                        list(LEGACY_TICK_CSV_COLUMNS)) \
+                    or type(tail.get("blocked")) is not bool:
+                return False
+            jump_count = tail.get("jump_count")
+            if type(jump_count) is not int \
+                    or not 0 <= jump_count < JUMP_CONFIRM_PRINTS \
+                    or (jump_count == 0) \
+                    != (tail.get("jump_anchor") is None):
+                return False
+            if tail.get("jump_anchor") is not None:
+                jump = tail["jump_anchor"]
+                if type(jump) not in (int, float) \
+                        or not MIN_PRICE <= jump <= MAX_PRICE:
+                    return False
+            sig = tail.get("sig")
+            size = sig[2] if isinstance(sig, tuple) \
+                and len(sig) == 6 else None
+            key = tail.get("key")
+            if key is None:
+                # Header-only / absent file only: a data file
+                # with no tail key is cleared poison (the
+                # seed blocks junk-only files, never empties).
+                return tail.get("bid") is None \
+                    and tail.get("ask") is None \
+                    and not tail.get("seen") \
+                    and (tail.get("blocked") or size is None
+                         or size <= 64)
+            if not isinstance(key, datetime) \
+                    or key.tzinfo is None \
+                    or key.strftime("%Y%m%d") != day \
+                    or key > datetime.now(timezone.utc) \
+                    + timedelta(seconds=120):
+                return False
+            bid, ask = tail.get("bid"), tail.get("ask")
+            tvol, rvol = tail.get("tick_volume"), \
+                tail.get("real_volume")
+            anchor_bid = tail.get("anchor_bid")
+            anchor_ask = tail.get("anchor_ask")
+            for value in (bid, ask, anchor_bid, anchor_ask):
+                if type(value) not in (int, float) \
+                        or not math.isfinite(value) \
+                        or not MIN_PRICE <= value <= MAX_PRICE:
+                    return False
+            if not bid < ask or _spread_degenerate(bid, ask):
+                return False
+            bound = max(DIVERGENT_DUPLICATE_FLOOR,
+                        DIVERGENT_DUPLICATE_FRACTION
+                        * abs(anchor_bid))
+            if abs(bid - anchor_bid) > bound \
+                    or abs(ask - anchor_ask) > bound:
+                return False
+            for vol, anchor_vol in (
+                    (tvol, tail.get("anchor_tvol")),
+                    (rvol, tail.get("anchor_rvol"))):
+                if type(vol) not in (int, float) \
+                        or type(anchor_vol) not in (int, float) \
+                        or not 0 <= vol <= MAX_VOLUME \
+                        or not 0 <= anchor_vol <= MAX_VOLUME \
+                        or vol % 1 != 0 or anchor_vol % 1 != 0 \
+                        or max(vol, anchor_vol) > 1000 * min(
+                            vol, anchor_vol) + 10000:
+                    return False
+            seen = tail.get("seen")
+            if not isinstance(seen, set) \
+                    or (key, bid, ask, tvol, rvol) not in seen \
+                    or any(not isinstance(row, tuple)
+                           or len(row) != 5 or row[0] != key
+                           for row in seen):
+                return False
+            return size is None or size > 64
+        except Exception:  # noqa: BLE001 — poisoned state absent
+            return False
+
     def _seed_fresh(self, day: str, path: Path) -> dict:
         """Seeded tail, re-seeded when the file changed under
-        us (another writer / external edit — feed6r-c)."""
+        us (another writer / external edit — feed6r-c) or
+        the cached tail is internally inconsistent (feed9c
+        state poison between calls)."""
         cached = self._tails.get(day)
         if cached is not None \
-                and cached.get("sig") == self._file_sig(path):
+                and cached.get("sig") == self._file_sig(path) \
+                and self._tail_consistent(day, cached):
             return cached
+        if cached is not None:
+            self._tails.pop(day, None)
         return self._seed_tail(day, path)
 
     def _valid_seed_row(self, line: str, cols, day: str,
@@ -892,8 +992,19 @@ class TickLogger:
             except (OSError, ValueError):
                 size = None
                 same_inode = False
+            # Expected sig, not just size (feed9c): an
+            # external append plus a poisoned expected_size
+            # claim bypassed the re-seed and appended an
+            # inversion against the file's real tail.
+            fh_sig = (opened.st_dev, opened.st_ino,
+                      opened.st_size, opened.st_mtime_ns,
+                      opened.st_nlink) \
+                if size is not None else None
             if size is not None and size == self._expected_size \
-                    and same_inode:
+                    and same_inode \
+                    and fh_sig == self._expected_sig \
+                    and self._tail_consistent(
+                        day, self._tails.get(day, {})):
                 return True
             # Another writer appended/truncated under our open
             # handle (feed6r-c): fall through, re-seed, and let
@@ -966,10 +1077,14 @@ class TickLogger:
                 return False
             self._tails[day]["cols"] = TICK_CSV_COLUMNS
         try:
-            self._expected_size = os.fstat(
-                self._fh.fileno()).st_size
+            _info = os.fstat(self._fh.fileno())
+            self._expected_size = _info.st_size
+            self._expected_sig = (
+                _info.st_dev, _info.st_ino, _info.st_size,
+                _info.st_mtime_ns, _info.st_nlink)
         except (OSError, ValueError):
             self._expected_size = None
+            self._expected_sig = None
         self._day = day
         return True
 
@@ -1004,7 +1119,8 @@ class TickLogger:
                 if isinstance(self.symbol, str) else None,
                 str(self.directory), self.retain_days,
                 self._dir_sig, self._day, id(self._fh),
-                self._expected_size, self.rows,
+                self._expected_size, self._expected_sig,
+                self._symbol_pin, self.rows,
                 self.dropped_foreign, self.dropped_out_of_order,
                 self.dropped_divergent, self.dropped_future,
                 self.dropped_corrupt, self.dropped_duplicate,
@@ -1013,7 +1129,8 @@ class TickLogger:
     def _state_restore(self, snap) -> None:
         (self._disabled, symbol, directory, self.retain_days,
          self._dir_sig, self._day, _fh_id,
-         self._expected_size, self.rows, self.dropped_foreign,
+         self._expected_size, self._expected_sig,
+         self._symbol_pin, self.rows, self.dropped_foreign,
          self.dropped_out_of_order, self.dropped_divergent,
          self.dropped_future, self.dropped_corrupt,
          self.dropped_duplicate, self.dropped_ancient,
@@ -1031,7 +1148,9 @@ class TickLogger:
             if self._disabled or not isinstance(tick, dict):
                 return False
             if not self._dir_intact() \
-                    or _clean_symbol(self.symbol) != self.symbol:
+                    or _clean_symbol(self.symbol) != self.symbol \
+                    or _plain_str(self.symbol) \
+                    != getattr(self, "_symbol_pin", None):
                 # Mutated warehouse dir/label (feed6b audit):
                 # a symlinked dir wrote through, an injected
                 # label stamped every row.
@@ -1145,7 +1264,7 @@ class TickLogger:
             def _num(name, default=None):
                 v = tick.get(name, default)
                 if isinstance(v, bool) or not isinstance(
-                        v, numbers.Real):
+                        v, (numbers.Real, Decimal)):
                     return None
                 try:
                     # Underlying value (feed6b): lying
@@ -1157,6 +1276,11 @@ class TickLogger:
                         f = float.__float__(v)
                     elif isinstance(v, int):
                         f = float(int.__int__(v))
+                    elif isinstance(v, Decimal):
+                        # Exact measurement (feed9c), underlying
+                        # value only — a lying subclass's
+                        # __float__ never decides the print.
+                        f = Decimal.__float__(v)
                     elif isinstance(v, Fraction):
                         f = (float(Fraction.numerator.__get__(v))
                              / float(
@@ -1199,6 +1323,19 @@ class TickLogger:
             # audit): a supplied spread inconsistent with
             # ask-bid was warehoused verbatim.
             spread = round(ask - bid, 5)
+            # Divergent spread/mid claims (feed9c): a spliced
+            # print beside honest bid/ask was warehoused with
+            # the claim silently discarded.  A claim that
+            # contradicts the print is corrupt, never ignored.
+            for _claim, _proven in (
+                    ("spread", spread),
+                    ("mid", round((bid + ask) / 2.0, 5))):
+                if dict.__contains__(tick, _claim):
+                    _claimed = _num(_claim)
+                    if _claimed is None or abs(
+                            _claimed - _proven) > 2e-5:
+                        self.dropped_corrupt += 1
+                        return False
             tick_symbol = tick.get("symbol")
             if tick_symbol is not None \
                     and not isinstance(tick_symbol, str):
@@ -1254,6 +1391,11 @@ class TickLogger:
                 # (feed7c): never stamp or write through it.
                 self.dropped_corrupt += 1
                 return False
+            # Floor is proven from consistent tails, never a
+            # cleared claim (feed9c).
+            for _tail_day, _tail in list(self._tails.items()):
+                if self._tail_consistent(_tail_day, _tail):
+                    self._note_floor(_tail.get("key"))
             if day != self._day:
                 self._scan_later_floor(day)
             if self._floor_key is not None \
@@ -1378,10 +1520,14 @@ class TickLogger:
                 self._close_locked()
                 raise
             try:
-                self._expected_size = os.fstat(
-                    self._fh.fileno()).st_size
+                _info = os.fstat(self._fh.fileno())
+                self._expected_size = _info.st_size
+                self._expected_sig = (
+                    _info.st_dev, _info.st_ino, _info.st_size,
+                    _info.st_mtime_ns, _info.st_nlink)
             except (OSError, ValueError):
                 self._expected_size = None
+                self._expected_sig = None
             if key is not None:
                 if tail.get("key") != key:
                     tail["anchor_bid"] = bid
@@ -1498,6 +1644,17 @@ class TickLogger:
                     if dir_fd is not None else sorted(
                         p.name for p in self.directory.glob(
                             "mt5_ticks_*.csv"))
+                # Open-handle inode is protected whatever the
+                # _day claim says (feed9c: cleared _day let
+                # prune evict the live day file, and the next
+                # tick recreated it without its history).
+                _open_sig = None
+                if self._fh is not None:
+                    try:
+                        _oi = os.fstat(self._fh.fileno())
+                        _open_sig = (_oi.st_dev, _oi.st_ino)
+                    except (OSError, ValueError):
+                        return []
                 deleted = []
                 for name in names:
                     day = tick_csv_day(name)
@@ -1513,6 +1670,17 @@ class TickLogger:
                     if keep_since_day is not None \
                             and day >= keep_since_day:
                         continue
+                    if _open_sig is not None:
+                        try:
+                            _ci = os.stat(
+                                name, dir_fd=dir_fd,
+                                follow_symlinks=False) \
+                                if dir_fd is not None else \
+                                (self.directory / name).lstat()
+                        except OSError:
+                            continue
+                        if (_ci.st_dev, _ci.st_ino) == _open_sig:
+                            continue
                     try:
                         if dir_fd is not None:
                             os.unlink(name, dir_fd=dir_fd)
@@ -1542,6 +1710,7 @@ class TickLogger:
         self._writer = None
         self._day = None
         self._expected_size = None
+        self._expected_sig = None
 
 
 def _clean_numeric(series):
@@ -1556,7 +1725,8 @@ def _clean_numeric(series):
         return pd.to_numeric(series, errors="coerce").astype(
             "float64")
     def _one(v):
-        if isinstance(v, bool) or not isinstance(v, numbers.Real):
+        if isinstance(v, bool) or not isinstance(
+                v, (numbers.Real, Decimal)):
             return np.nan
         try:
             # Underlying only (data8b): Fraction subclass
@@ -1565,6 +1735,8 @@ def _clean_numeric(series):
                 f = float.__float__(v)
             elif isinstance(v, int):
                 f = float(int.__int__(v))
+            elif isinstance(v, Decimal):
+                f = Decimal.__float__(v)
             elif isinstance(v, Fraction):
                 f = (float(Fraction.numerator.__get__(v))
                      / float(Fraction.denominator.__get__(v)))
@@ -1614,18 +1786,34 @@ def _tick_times(series):
             return _tick_ts_key(v, "")
         if isinstance(v, str):
             return _tick_ts_key(None, _plain_str(v))
-        if isinstance(v, bool) or not isinstance(v, numbers.Real):
+        if isinstance(v, bool) or not isinstance(
+                v, (numbers.Real, Decimal)):
             return None
         try:
-            # Underlying epoch (feed6r-c): a lying float/int
-            # subclass re-stamped the tick into the window.
+            # Underlying epoch (feed6r-c/feed9c): a lying
+            # float/int/Fraction subclass re-stamped the
+            # tick into the window; any other Real is absent,
+            # never float()-trusted.
             if isinstance(v, float):
                 f = float.__float__(v)
             elif isinstance(v, int):
                 f = float(int.__int__(v))
+            elif isinstance(v, Decimal):
+                f = Decimal.__float__(v)
+            elif isinstance(v, Fraction):
+                f = (float(Fraction.numerator.__get__(v))
+                     / float(
+                         Fraction.denominator.__get__(v)))
             else:
-                f = float(v)
-        except (OverflowError, ValueError):
+                import numpy as _np
+
+                if isinstance(v, (_np.integer,
+                                  _np.floating)) \
+                        and not isinstance(v, _np.bool_):
+                    f = float(_np.asarray(v).item())
+                else:
+                    return None
+        except (OverflowError, ValueError, ZeroDivisionError):
             return None
         lo = datetime(MIN_TICK_YEAR, 1, 1,
                       tzinfo=timezone.utc).timestamp()
@@ -1784,6 +1972,15 @@ def normalize_tick_frame(df, symbol: str = ""):
            > 1e-6 * work["bid"]) \
         & ((work["ask"] - work["bid"])
            <= 0.5 * work["bid"])
+    # Divergent spread/mid columns (feed9c): a spliced row
+    # beside honest bid/ask exported with the claim silently
+    # discarded; the row is absent whole.
+    if "spread" in df.columns:
+        ok &= (_clean_numeric(df["spread"])
+               - (work["ask"] - work["bid"])).abs() <= 2e-5
+    if "mid" in df.columns:
+        ok &= (_clean_numeric(df["mid"])
+               - (work["bid"] + work["ask"]) / 2.0).abs() <= 2e-5
     if "symbol" in df.columns:
         cleaned = df["symbol"].map(
             lambda v: _clean_symbol(v) or None)
