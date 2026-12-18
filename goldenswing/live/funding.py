@@ -74,7 +74,13 @@ def _clean_text(value, cap: int = 200) -> str:
         ch if unicodedata.category(ch) not in
         ("Cc", "Cf", "Zl", "Zp") else " " for ch in text)
     text = _SECRET_RE.sub("[redacted]", text)
-    text = re.sub(r"[\[\](){}<>`\\*_~#|]", " ", text)
+    # Underscore stays: kind/key are programmatic identifiers
+    # (smt_bullish, structure_shift, fvg_print) that consumers
+    # match exactly — stripping it renamed every multi-word
+    # kind ("smt bullish") and silently broke those matches.
+    # Link/HTML injection needs the bracket/backtick chars,
+    # which still go.
+    text = re.sub(r"[\[\](){}<>`\\*~#|]", " ", text)
     return " ".join(text.split())[:cap].strip()
 
 

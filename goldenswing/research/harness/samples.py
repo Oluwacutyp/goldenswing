@@ -26,17 +26,28 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
+#: The literal "<redacted>" placeholder a redactor emits in place
+#: of a secret value is not itself a secret (a placeholder glued
+#: to a real value still flags) — otherwise every cleaned sample
+#: is refused by its own validator and silently skipped.
 #: Secret-shaped text in an identity/provenance field: these
 #: strings are printed in verdict summaries and error messages,
 #: so a credential pasted into one leaks with the measurement
 #: (back9c).  Shape only — a playbook named "tokenomics" is a
-#: name, "token: <value>" is a credential.
+#: name, "token: <value>" is a credential.  The redaction
+#: markers themselves ("token=<redacted>", "Bearer [redacted]")
+#: are not credentials: the mt5-export redactor emits exactly
+#: that shape, and flagging it made TradeSample reject its own
+#: redacted exit_reason, silently dropping the sample.  A
+#: marker glued to more value characters still flags.
+_REDACTED_MARKER = r"(?!(?:<redacted>|\[redacted\])(?![A-Za-z0-9_.\-]))"
 _SECRET_SHAPE_RE = re.compile(
     r"(?i)(?:api[._\- ]?key|private[._\- ]?key|access[._\- ]?key|"
     r"pass[._\- ]?word|passphrase|access[._\- ]?token|"
     r"auth[._\- ]?token|token|secret|password|passwd|pwd|"
-    r"authorization|bearer|credential)\s*[:=]\s*\S+"
-    r"|\bbearer\s+\S+"
+    r"authorization|bearer|credential)\s*[:=]\s*"
+    + _REDACTED_MARKER + r"\S+"
+    r"|\bbearer\s+" + _REDACTED_MARKER + r"\S+"
     r"|\b(?:sk-|gh[pousr]_)[A-Za-z0-9_-]{8,}"
     r"|\bgithub_pat_[A-Za-z0-9_]{8,}"
     r"|\bAKIA[0-9A-Z]{12,}"

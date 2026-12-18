@@ -199,9 +199,11 @@ def _scrub_claims(clean: str) -> str:
     clean = _ud.normalize("NFKC", clean).translate(_HOMOGLYPHS)
     clean = "".join(c for c in clean
                     if _ud.category(c) != "Cf")
-    # Angle brackets are markup, not label text: a script tag
-    # in a label is injection at every HTML seam downstream.
-    clean = clean.replace("<", "").replace(">", "")
+    # Angle brackets stay: they are honest label text ("close <
+    # EMA200") and every HTML seam downstream escapes them
+    # (_esc / dumps_for_html).  Stripping them here mangled the
+    # comparison into its opposite reading and left no escaped
+    # form for the render tests to pin (battery52).
     # Markdown link/image + ANSI bracket dressing: inert in
     # escaped HTML, live in markdown/terminal consumers.
     # Strip the construct; the words still face claim scrub.

@@ -1082,7 +1082,9 @@ def _aggregate(lower: pd.DataFrame, rule: str, minutes: int,
         # H1 bars are not H1 bars at all.  So: lower bars sit
         # on the inferred lower grid, at least three-quarters
         # of the window's bars are present with no internal
-        # hole beyond one missing bar, they span at least half
+        # hole beyond one missing bar (the D1 daily-break /
+        # holiday-early-close hole excepted, below), they span
+        # at least half
         # the window, and both halves carry bars.
         # Edge-completeness stays too strict for real gold
         # hours (the daily break eats the midnight/last H1).
@@ -1125,11 +1127,44 @@ def _aggregate(lower: pd.DataFrame, rule: str, minutes: int,
                     # daily-break H4 is exactly 3/4, a real
                     # D1 is 23/24).
                     continue
-                if count > 1 and int(np.diff(
-                        epoch[lo_i:hi_i]).max()) > 2 * step:
-                    continue  # internal hole beyond the one
-                    # missing bar of the daily break (gap of
-                    # two steps): clusters, not coverage
+                if count > 1:
+                    _gaps = np.diff(epoch[lo_i:hi_i])
+                    _bad_hole = False
+                    for _gi in np.flatnonzero(_gaps > 2 * step):
+                        # One exemption: a D1 hole that IS the
+                        # market's daily break widened by a
+                        # holiday early close (Labor/Memorial
+                        # Day: H1 19/20/21Z absent, reopen
+                        # 22Z; Thanksgiving 20/21/22Z, reopen
+                        # 23Z — 21/24 bars, both halves, full
+                        # span).  The missing interval must
+                        # cover a daily-break hour start
+                        # (21Z summer / 22Z winter, 17:00 ET)
+                        # and span at most 3h of missing bars:
+                        # the market was closed, so no extreme
+                        # exists to miss.  A mid-session hole
+                        # (intel9b's missing 10/11Z) is missing
+                        # DATA and still refuses the bar —
+                        # rejecting the real holiday D1 also
+                        # shifted swing confirmation a day and
+                        # flattened the D1 bias (battery52).
+                        _gap = int(_gaps[_gi])
+                        _miss_lo = int(epoch[lo_i + _gi]) + step
+                        _miss_hi = _miss_lo + _gap - step
+                        _break = any(
+                            (_t // 10**9 // 3600) % 24 in (21, 22)
+                            and (_t // 10**9) % 3600 == 0
+                            for _t in range(_miss_lo, _miss_hi,
+                                            step))
+                        if not (mins == 1440 and _break
+                                and _gap - step
+                                <= 3 * 3600 * 10**9):
+                            _bad_hole = True
+                            break
+                    if _bad_hole:
+                        continue  # internal hole beyond the one
+                        # missing bar of the daily break:
+                        # clusters, not coverage
                 span = (epoch[hi_i - 1] - epoch[lo_i]) / 1e9
                 if span * 2 < mins * 60 - step / 1e9:
                     continue

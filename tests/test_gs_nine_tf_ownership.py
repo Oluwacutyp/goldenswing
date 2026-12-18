@@ -333,6 +333,11 @@ def test_anchor_and_desk_read_owned_state():
         bias_h4=situation["per_tf"]["H4"]["bias"],
         regime_conf_d1=situation["per_tf"]["D1"].get("regime_confidence"),
         regime_conf_h4=situation["per_tf"]["H4"].get("regime_confidence"))
+    # Honest reads at AS_OF: with the holiday D1 bar present
+    # (battery52 slice B), D1 and H4 both read -1 and the anchor
+    # agrees on side -1 — it reports the owned states as they are.
+    assert situation["per_tf"]["D1"]["bias"] == -1
+    assert situation["per_tf"]["H4"]["bias"] == -1
     assert anchor["side"] == -1
     assert anchor["d1_bias"] == -1 and anchor["h4_bias"] == -1
     # The swing desk reads the KEEPER's H2 state — the owned state,

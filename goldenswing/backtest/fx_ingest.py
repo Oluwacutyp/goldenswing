@@ -1215,7 +1215,7 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
                 or broker_canonical != canonical:
             raise _bad(
                 f"symbol: broker_symbol is "
-                f"{broker_canonical}, not symbol")
+                f"{broker_canonical}, not {key_canonical}")
         point = entry.get("point")
         if point is not None and (type(point) not in (int, float)
                                    or not 1e-7 <= point <= 1.0

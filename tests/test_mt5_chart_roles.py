@@ -163,9 +163,14 @@ def test_trade_label_specs_keep_planned_and_actual_distinct():
     assert "BROKER SL 4,135.9 (now)" in joined
     assert "EXIT 4,135.8" in joined
     assert "PARTIAL" in joined
+    # Planned entry rides ALONGSIDE the fill (battery52): the
+    # fill line alone left the chart with no entry level, so
+    # chart review rejected every fill/close chart.  Planned =
+    # the entry plus the three target legs.
+    assert "ENTRY 4,134.5 (planned)" in joined
     planned = [t for t in texts if "(planned)" in t]
-    assert len(planned) == 3
-    assert all(t.strip().startswith("T") for t in planned)
+    assert len(planned) == 4
+    assert sum(t.strip().startswith("T") for t in planned) == 3
 
 
 def test_trade_label_specs_planned_state_has_no_fill_or_exit():

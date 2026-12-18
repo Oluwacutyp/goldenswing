@@ -1607,13 +1607,18 @@ def trade_label_specs(lc: LifecycleStudy, *, fmt) -> list[dict]:
         pv = _price(v)
         return f"{pv:,.1f}" if pv is not None else "—"
 
-    if fill is not None:
-        specs.append(label_spec(
-            fill, f" FILL {fmt(fill)}", "#7e57c2", bold=True))
-    elif entry_ref is not None:
+    # Planned entry AND actual fill, both: they are distinct
+    # facts (their gap is the slippage), and the chart review
+    # requires the entry level the signal claims — a fill line
+    # alone got every fill/close chart REJECTED (no entry
+    # object), so the owner never saw those charts.
+    if entry_ref is not None:
         specs.append(label_spec(
             entry_ref, f" ENTRY {fmt(entry_ref)} (planned)",
             "#b8860b", bold=True))
+    if fill is not None:
+        specs.append(label_spec(
+            fill, f" FILL {fmt(fill)}", "#7e57c2", bold=True))
     anchor = fill if fill is not None else entry_ref
     if initial is not None and not (
             d and anchor is not None

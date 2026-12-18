@@ -261,7 +261,9 @@ def test_snapshot_junk_fail_closed():
         s = R._snapshot(**_snap_kw(_range=rng))
         assert np.isfinite(s.range_high) and s.range_high >= s.range_low
     s = R._snapshot(**_snap_kw(high=[3710.0] * 10, low="junk"))
-    assert s.range_high == 3710.0 and np.isnan(s.range_low)
+    # One-sided range is absent as a pair (same contract as the
+    # session range): half a dealing range is not a range.
+    assert np.isnan(s.range_high) and np.isnan(s.range_low)
 
 
 def test_add_pool_junk_mints_and_destroys_nothing():

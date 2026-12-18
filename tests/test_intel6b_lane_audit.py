@@ -84,8 +84,15 @@ def _trend_frame(start="2026-01-01", freq="h"):
             close[i0 + k] = p0 + (p1 - p0) * k / (i1 - i0)
     close[seq[-1][0]] = seq[-1][1]
     index = pd.date_range(start, periods=n, freq=freq, tz="UTC")
+    # Honest OHLC geometry: the open sits inside the bar's own
+    # [low, high] (a small body toward the bar's move).  The
+    # old open=prev-close sat outside the +-0.3 wick on most
+    # bars — geometrically impossible bars the reader rightly
+    # reads as majority-absent (battery52).  High/low/close —
+    # the swing shape bedrock reads — are unchanged.
+    prev = np.concatenate([[close[0]], close[:-1]])
     return pd.DataFrame(
-        {"open": np.concatenate([[close[0]], close[:-1]]),
+        {"open": close - 0.1 * np.sign(close - prev),
          "high": close + 0.3, "low": close - 0.3,
          "close": close}, index=index)
 

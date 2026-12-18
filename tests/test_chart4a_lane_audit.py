@@ -243,14 +243,21 @@ def test_expected_path_requires_real_completed_session():
     assert path["target_price"] == levels[-1]["low"]
     assert path["target_label"] == levels[-1]["label_low"]
     # absurd bar spacing must not overflow the projection
+    # (spacing in the past: a 2100 bar is a future clock, a
+    # named refusal since chart8a — pinned below, battery52)
     f2 = pd.DataFrame(
         {"open": [1, 1, 1], "high": [2, 2, 2], "low": [.5, .5, .5],
          "close": [1, 1, 1]},
         index=pd.to_datetime(
-            ["2026-01-05", "2026-01-06", "2100-01-01"], utc=True))
+            ["1970-01-05", "1970-01-06", "2026-01-05"], utc=True))
     lvl = S.session_levels(f2, count=1)
-    if lvl:
-        assert S.expected_path(f2, lvl) is not None
+    assert lvl
+    assert S.expected_path(f2, lvl) is not None
+    f3 = f2.copy()
+    f3.index = pd.to_datetime(
+        ["2026-01-05", "2026-01-06", "2100-01-01"], utc=True)
+    with pytest.raises(ValueError, match="future"):
+        S.session_levels(f3, count=1)
 
 
 def test_volatility_and_mtf_unknown_when_unmeasurable():

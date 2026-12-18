@@ -214,6 +214,12 @@ def test_volume_inf_window0_state_index():
 
 def test_structure_frame_cap_and_quadratic_bound():
     big = frame(60000, freq="1min")
+    # 60000 1min bars from the helper's 2026-12-01 start end
+    # 2027-01-11 — a future clock the structure seam refuses
+    # (chart8a).  Same bar count/geometry on a past clock
+    # (battery52 date-rot).
+    big.index = pd.date_range("2026-09-01", periods=len(big),
+                              freq="1min", tz="UTC")
     ws = st.measure_workspace(big)
     assert ws["bars"] <= 50000
     swings = [st.SwingPoint(i, big.index[i], 3700.0, "high")

@@ -78,8 +78,11 @@ def test_fib_gate_silent_outside_context():
     # not in the OTE zone
     fs2 = _fs(fib=FibState(leg_direction=1, in_ote_long=False))
     assert gating.fib_gate(_fib_state(), fs2, 1, "x") == []
-    # structure flipped against the trade
-    assert gating.fib_gate(_fib_state(bias=-1), fs, 1, "x") == []
+    # structure flipped against the trade (coherent downtrend:
+    # trend="up" + bias=-1 is incoherent and neutralizes to
+    # range/0 in MarketState, which is not a flip)
+    assert gating.fib_gate(
+        _fib_state(bias=-1, trend="down"), fs, 1, "x") == []
 
 
 # ------------------------------------------------------------------- zones

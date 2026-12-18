@@ -256,10 +256,19 @@ def test_nearest_checks_mitigated_and_junk():
 
 
 def test_fvg_midpoint_overflow_safe():
-    g = FairValueGap(top=1.7e308, bottom=1.7e308, direction=1,
+    # At the honest price scale's ceiling the midpoint is
+    # finite and exact (halve-before-add, never inf).
+    g = FairValueGap(top=1e12, bottom=9.99e11, direction=1,
                      created_at=0)
     assert math.isfinite(g.midpoint)
-    assert g.midpoint == pytest.approx(1.7e308)
+    assert g.midpoint == pytest.approx(9.995e11)
+    # Off-scale / flat bounds are absent, never a foreign-scale
+    # midpoint (reader9b contract, battery52): 1.7e308 is not
+    # a price and top == bottom is not a gap.
+    huge = FairValueGap(top=1.7e308, bottom=1.7e308, direction=1,
+                        created_at=0)
+    assert huge.direction == 0
+    assert math.isnan(huge.midpoint)
 
 
 # -- (5) config --------------------------------------------------------

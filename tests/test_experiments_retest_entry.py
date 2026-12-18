@@ -40,8 +40,14 @@ def _state(t, bos_age=2, direction=1, bos_level=118.0, sweep_age=5,
            daily_bias=None, pools=(), kind="BOS"):
     ev = None if kind is None else StructureEvent(
         index=t - bos_age, kind=kind, direction=direction, level=bos_level)
+    # Sweep geometry mirrors: a long setup follows a sweep of the
+    # highs (extreme above level, sweep direction -1); the short
+    # mirror swept the lows (extreme below level, direction +1).
     sw = None if sweep_index is None else SweepEvent(
-        index=sweep_index, level=120.0, extreme=121.0, direction=-direction)
+        index=sweep_index,
+        level=120.0 if direction == 1 else 90.0,
+        extreme=121.0 if direction == 1 else 89.0,
+        direction=-direction)
     return MarketState(
         index=t, timestamp=None, close=close, atr=atr, trend="up", bias=1,
         daily_bias=daily_bias if daily_bias is not None else direction,

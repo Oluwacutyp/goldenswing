@@ -22,6 +22,7 @@ import decimal as _decimal
 import fractions as _fractions
 import math as _math
 import numbers as _numbers
+import sys as _sys
 from dataclasses import dataclass, field
 
 
@@ -153,6 +154,21 @@ def _magnitude(v):
     return fv if fv is not None and fv >= 0 else 0.0
 
 
+def _plain_bool(v) -> bool:
+    """Exact boolean dress only: plain True, or numpy bool_
+    True (the reader _snapshot contract — a killzone read off
+    a numpy session array is honest evidence).  1 / "yes" /
+    EvilInt are absent, never a minted True.  numpy is looked
+    up in sys.modules: a bool_ instance cannot exist unless
+    numpy is already loaded, and state stays numpy-free."""
+    if v is True:
+        return True
+    numpy = _sys.modules.get("numpy")
+    return bool(numpy is not None
+                and isinstance(v, numpy.bool_)
+                and numpy.bool_.__bool__(v))
+
+
 def _copy_list(v):
     """Snapshot copy: caller mutation after construction must
     not rewrite the state; stored items win over a lying
@@ -203,7 +219,7 @@ class FlipLevel:
         broken = _bar_index(_stored(self, cls, "broken_at"))
         swing = _bar_index(_stored(self, cls, "swing_index"))
         direction = _direction(_stored(self, cls, "direction"))
-        active = _stored(self, cls, "active") is True
+        active = _plain_bool(_stored(self, cls, "active"))
         if _math.isnan(price) or direction == 0 or broken < 0 \
                 or swing < 0 or swing > broken:
             active = False
@@ -553,7 +569,7 @@ class MarketState:
         put("session", _enum(get("session"),
                              ("asia", "london", "overlap",
                               "newyork", "off"), "off"))
-        put("killzone", get("killzone") is True)
+        put("killzone", _plain_bool(get("killzone")))
         put("momentum", _signed(get("momentum")))
         put("body_ratio", _signed(get("body_ratio")))
         put("bull_disp_3", _magnitude(get("bull_disp_3")))
