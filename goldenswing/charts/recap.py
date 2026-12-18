@@ -63,17 +63,23 @@ def _sanitize_recap_stats(stats):
     from .study_page import build_bento_model
     plain = {}
     dup = False
+    _all_keys = []
+    _overflow_evidence = []
     if isinstance(stats, dict):
         for key, value in dict.items(stats):
             name = str.__str__(key) if isinstance(key, str) else key
             if name in plain:
                 dup = True
+            _all_keys.append(name)
             # Bounded retention (chart8b): known keys always,
-            # unknown keys only a bounded sample for the
-            # respell/contradiction checks — a junk-key flood
-            # is not retained state or quadratic work.
+            # unknown keys only a bounded sample retained —
+            # but evidence is scanned over EVERY key
+            # (jrnl9b: 700 junk keys hid a late "h4lted"
+            # behind the retention cap and wore green).
             if name in _RECAP_KEYS or len(plain) < 600:
                 plain[name] = value
+            elif isinstance(name, str):
+                _overflow_evidence.append((name, value))
     respelled = _respelled_keys(plain, _RECAP_KEYS)
     # Leet-dressed halt keys (jrnl8b: "h4lted"=True /
     # "need5_review" beside halted=False wore green).
@@ -91,10 +97,18 @@ def _sanitize_recap_stats(stats):
     if any(isinstance(k, str) and str.__str__(k)
            not in _RECAP_KEYS
            and _squash(str.__str__(k)) in _known_sq
-           for k in plain):
+           for k in _all_keys):
         respelled = list(respelled) + ["leet-respelled"]
+    if _respelled_keys(
+            {k: v for k, v in _overflow_evidence},
+            _RECAP_KEYS):
+        respelled = list(respelled) + ["overflow-respelled"]
     contra = [k for k in _contradiction_fields(plain)
               if k != "halted"]
+    for _k, _v in _overflow_evidence:
+        if _contradiction_fields({_k: _v}):
+            contra.append(_k)
+            break
     # Unknown keys never ride clean stats (chart8b): an
     # owner/mirror/token key attached by a stats bug is
     # disclosure retained whole, not a recap fact.
@@ -164,8 +178,79 @@ def _sanitize_recap_stats(stats):
         or (_exact(_pnl) and _exact(_rnet) and _pnl != 0
             and _rnet != 0 and (_pnl > 0) != (_rnet > 0))
         or (_exact(_wr) and not 0 <= _wr <= 100))
+    # Joint impossibility beyond round8 (jrnl9b): equity
+    # != balance with zero open positions, R over zero
+    # trades, win_rate incoherent with wins/trades,
+    # non-integer counts, unknown-counts beyond trades,
+    # month-target sign split, junk/future day, junk
+    # currency — every one wore a healthy card.
+    def _is_count(v):
+        return _exact(v) and int(v) == v and v >= 0
+
+    _month_target = plain.get("monthly_target")
+    _month_pnl = plain.get("month_pnl")
+    _month_pct = plain.get("month_pct")
+    _day_raw = plain.get("day")
+    _day_bad = False
+    if _day_raw is not None:
+        _day_text = str.__str__(_day_raw).strip() \
+            if isinstance(_day_raw, str) else ""
+        try:
+            from datetime import date as _date
+            _parsed_day = _date.fromisoformat(_day_text)
+            from ..live.market_hours import trading_day
+            _current = trading_day()
+            _day_bad = _current is not None \
+                and _parsed_day > _current
+        except ValueError:
+            _day_bad = True
+    _currency_raw = plain.get("currency")
+    _currency_bad = _currency_raw is not None \
+        and _currency_raw != "" and not (
+            isinstance(_currency_raw, str)
+            and re.fullmatch(r"[A-Za-z]{3}",
+                             str.__str__(_currency_raw).strip()))
+    _extra_bad = bool(
+        (_exact(_equity) and _exact(_balance)
+         and _exact(_open_pos) and _open_pos == 0
+         and abs(_equity - _balance) > 0.01)
+        or (_exact(_trades) and _trades == 0
+            and _exact(_rnet) and _rnet != 0)
+        or any(v is not None and not _is_count(v)
+               for v in (_trades, _wins, _losses))
+        or (_exact(_trades) and _exact(_wins)
+            and _trades > 0 and _exact(_wr)
+            and abs(_wr - 100.0 * _wins / _trades) > 0.51)
+        or (_exact(_trades) and _exact(_wins)
+            and _exact(_losses) and _trades > 0
+            and _wins == _trades and _exact(_rnet)
+            and _rnet < 0.005 * _trades)
+        or (_exact(_trades) and _exact(_wins)
+            and _exact(_losses) and _trades > 0
+            and _losses == _trades and _exact(_rnet)
+            and _rnet > -0.005 * _trades)
+        or any(plain.get(k) is not None and (
+            not _is_count(plain.get(k))
+            or (_exact(_trades)
+                and plain.get(k) > _trades))
+            for k in ("pnl_unknown",))
+        or any(v is not None and not _exact(v)
+               for v in (_month_target, _month_pnl,
+                         _month_pct))
+        or (_exact(_month_target) and _month_target <= 0)
+        or (_exact(_month_pnl) and _exact(_month_pct)
+            and abs(_month_pnl) >= 0.005
+            and abs(_month_pct) >= 0.005
+            and (_month_pnl > 0) != (_month_pct > 0))
+        or (_exact(_month_target) and _month_target > 0
+            and _exact(_month_pnl) and _exact(_month_pct)
+            and abs(_month_pct
+                    - 100.0 * _month_pnl / _month_target)
+            > 0.51)
+        or _day_bad or _currency_bad)
     if plain.get("halted") is not True and (
             dup or respelled or contra or junk_halt
+            or _extra_bad
             or needs_flag or dd_over or reason_text
             or _nums_bad or _joint_bad or _money_bad):
         clean["halted"] = True
@@ -174,17 +259,21 @@ def _sanitize_recap_stats(stats):
             "themselves")
     if isinstance(clean.get("halt_reason"), str):
         # Secret spellings never ride the badge (jrnl8b).
-        _words = str.__str__(clean["halt_reason"]).split(" ")
+        _words = re.sub(r"%(?:20|09|0a|0d)", " ", str.__str__(clean["halt_reason"]), flags=re.IGNORECASE).split()
         _secret = {_squash(v) for v in (
             "token", "secret", "password", "passwd",
-            "apikey", "authorization", "bearer",
+            "apikey", "authorization", "bearer", "cookie", "session", "sessionid", "chatid", "accountid", "authtoken", "dg9rzw4",
             "credential", "credentials", "privatekey")}
         _out, _i = [], 0
         while _i < len(_words):
             _sq = _squash(_words[_i].rstrip(":="))
-            if _sq in _secret:
-                _out.append(_words[_i])
-                _j = _i + 1
+            _pair = _sq + _squash(_words[_i + 1]) \
+                if _i + 1 < len(_words) else ""
+            if _sq in _secret or _pair in _secret:
+                _step = 2 if _pair in _secret \
+                    and _sq not in _secret else 1
+                _out.extend(_words[_i:_i + _step])
+                _j = _i + _step
                 if _sq == _squash("authorization") \
                         and _j < len(_words) \
                         and _squash(_words[_j]) in (
@@ -196,6 +285,32 @@ def _sanitize_recap_stats(stats):
             else:
                 _out.append(_words[_i]); _i += 1
         clean["halt_reason"] = " ".join(_out)
+    # Clean stats carry no secret/junk dress (jrnl9b): a
+    # forged day/currency/month_label rode clean verbatim
+    # even where the model refused to draw it.
+    if _day_bad:
+        clean["day"] = ""
+    elif isinstance(clean.get("day"), str):
+        clean["day"] = str.__str__(clean["day"]).strip()
+    if _currency_bad:
+        clean["currency"] = ""
+    elif isinstance(clean.get("currency"), str):
+        clean["currency"] = str.__str__(
+            clean["currency"]).strip().upper()
+    if isinstance(clean.get("month_label"), str):
+        clean["month_label"] = re.sub(
+            r"(?i)\b(token|secret|password|passwd|cookie|"
+            r"session|api[_ -]?key)\s+\S+",
+            r"\1=<redacted>",
+            str.__str__(clean["month_label"]))[:64]
+    for _field in ("pnl", "r_net", "trades", "wins", "losses",
+                   "win_rate", "open_positions", "equity",
+                   "balance", "drawdown_pct",
+                   "drawdown_limit", "monthly_target",
+                   "month_pnl", "month_pct", "pnl_unknown"):
+        if _field in clean and clean[_field] is not None \
+                and not _exact(clean[_field]):
+            clean[_field] = None
     model = build_bento_model(clean, kind="recap")
     # Boundary dressing (jrnl8b): sub-cent PnL is 0.00 with
     # no sign; win rate never rounds across 0/100.
@@ -206,11 +321,18 @@ def _sanitize_recap_stats(stats):
             and isinstance(model.get("win_rate_text"), str):
         _rate = 100.0 * _wins / _trades
         _text = f"{_rate:.0f}%"
-        for _places in (1, 2, 3, 4):
-            if _text not in ("0%", "100%") \
-                    or _rate in (0.0, 100.0):
+        for _places in range(1, 13):
+            _parsed = float(_text.rstrip("%"))
+            if _rate in (0.0, 100.0) or not (
+                    (_rate < 100.0 and _parsed >= 100.0)
+                    or (_rate > 0.0 and _parsed <= 0.0)):
                 break
             _text = f"{_rate:.{_places}f}%"
+        _parsed = float(_text.rstrip("%"))
+        if _rate < 100.0 and _parsed >= 100.0:
+            _text = "<100%"
+        elif _rate > 0.0 and _parsed <= 0.0:
+            _text = ">0%"
         model["win_rate_text"] = _text
     # Corrupt-present balance: the model omits the sub-line;
     # name it unknown instead (honest absent stays absent).

@@ -37,10 +37,14 @@ _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _LEET = str.maketrans({"0": "o", "1": "l", "3": "e", "4": "a",
                        "5": "s", "7": "t", "@": "a", "$": "s"})
 _SECRET_WORDS = frozenset({
-    "token", "secret", "password", "passwd", "apikey",
-    "accesstoken", "bottoken", "bearer",
+    "token", "secret", "password", "passwd", "ap1key",
+    "accesstoken", "bottoken", "bearer", "authtoken",
+    "cook1e", "sess1on", "sess1on1d", "chat1d", "account1d",
+    "owner1d", "m1rror1d",
     "credent1a1", "credent1a1s", "pr1vatekey",
-    "author1zat1on"})
+    "author1zat1on",
+    # Base64 keyword dress (jrnl9b).
+    "dg9rzwa", "c2vjcmvo", "cgfzcedvcmq"})
 
 
 def _leet_canon(text: str) -> str:
@@ -51,8 +55,14 @@ def _leet_canon(text: str) -> str:
 def _redact_secrets(text: str) -> str:
     """Space/leet/homoglyph secret spellings (jrnl8b: halt
     reason "token X" rode the summary verbatim)."""
+    # Percent-encoded separator dress ("token%20X", jrnl9b)
+    # and any whitespace run: "token  X" / "token\tX" leaked
+    # past the single-space word scan.
+    text = re.sub(r"%(?:20|09|0a|0d)", " ", text,
+                  flags=re.IGNORECASE)
+    text = re.sub(r"%(?:3d|3a)", "=", text, flags=re.IGNORECASE)
     text = _redact(text)
-    words = text.split(" ")
+    words = text.split()
     out, i = [], 0
     while i < len(words):
         squash = re.sub(r"[^a-z0-9]", "",
@@ -224,6 +234,27 @@ def _unbooked_close(rec: dict) -> bool:
                 "canceled"):
         if _flagged(rec.get(key)):
             return True
+    # Economics twins (jrnl9b): a "pnl"/"profit"/
+    # "r_multiple" twin contradicting pnl_money/r_net sign
+    # is a second read of the close — unproven, never green
+    # on the exact spelling alone.
+    _pnl_main = _fin(rec.get("pnl_money"))
+    _r_main = _fin(rec.get("r_net"), MAX_R)
+    for _key in ("pnl", "profit", "realized_pnl"):
+        if rec.get(_key) is not None:
+            _twin = _fin(rec.get(_key))
+            if _twin is None or (
+                    _pnl_main is not None
+                    and abs(_twin) >= 0.005
+                    and abs(_pnl_main) >= 0.005
+                    and (_twin > 0) != (_pnl_main > 0)):
+                return True
+    if rec.get("r_multiple") is not None:
+        _twin_r = _fin(rec.get("r_multiple"), MAX_R)
+        if _twin_r is None or (
+                _r_main is not None
+                and abs(_twin_r - _r_main) > 0.011):
+            return True
     outcome = exact_str(rec.get("outcome"))
     pnl = _fin(rec.get("pnl_money"))
     if outcome is not None and pnl is not None:
@@ -376,12 +407,20 @@ def build_daily_summary(*, day: str | None = None,
             aid = r.get("alert_id")
             if isinstance(aid, str):
                 aid = exact_str(aid)
-                # "05" / "5" / 5 / 5.0 are one identity (tg7c:
-                # a float id bypassed dedup and double-counted
-                # the close into the net and win rate).
-                if aid is not None and len(aid.strip()) <= 19 \
-                        and aid.strip().isdigit():
-                    aid = str(int(aid.strip()))
+                # "05" / "5" / 5 / 5.0 / "+001" / "1.0" are
+                # one identity (tg7c/jrnl9b: respelled ids
+                # double-counted the close into net/win rate).
+                _aid_text = unicodedata.normalize(
+                    "NFKC", aid).strip() if aid else ""
+                _aid_text = "".join(
+                    ch for ch in _aid_text
+                    if ch not in "\u200b\u200c\u200d\ufeff"
+                    "\u00ad\u2060\ufe0f")
+                _aid_match = re.fullmatch(
+                    r"\+?\s*([0-9]{1,19})(?:\.0*)?",
+                    _aid_text)
+                if _aid_match:
+                    aid = str(int(_aid_match.group(1)))
                 elif aid is not None:
                     aid = _canon_id(aid) or None
             elif isinstance(aid, bool):
@@ -391,6 +430,14 @@ def build_daily_summary(*, day: str | None = None,
             elif type(aid) is float and math.isfinite(aid) \
                     and aid.is_integer() and abs(aid) <= 10 ** 18:
                 aid = int(aid)
+            elif type(aid).__module__ in (
+                    "decimal", "fractions", "numpy"):
+                try:
+                    _dress = int(aid)
+                    aid = _dress if aid == _dress \
+                        and abs(_dress) <= 10 ** 18 else None
+                except (TypeError, ValueError, OverflowError):
+                    aid = None
             else:
                 aid = None
             keys = []
@@ -401,18 +448,33 @@ def build_daily_summary(*, day: str | None = None,
                              "alert", str(aid)))
             ticket = r.get("ticket")
             if isinstance(ticket, str):
-                # "+123" / fullwidth digits are ticket 123
-                # (tg8c: the respelling double-booked it).
+                # "+123" / fullwidth / "9.0" / "9<zw>" digits
+                # are ticket 123 (tg8c/jrnl9b: the respelling
+                # double-booked the close).
                 _ticket_text = unicodedata.normalize(
                     "NFKC", ticket).strip()
-                if re.fullmatch(r"\+?[0-9]{1,19}",
-                                _ticket_text):
-                    ticket = int(_ticket_text)
+                _ticket_text = "".join(
+                    ch for ch in _ticket_text
+                    if ch not in "\u200b\u200c\u200d\ufeff"
+                    "\u00ad\u2060\ufe0f")
+                _ticket_match = re.fullmatch(
+                    r"\+?\s*([0-9]{1,19})(?:\.0*)?",
+                    _ticket_text)
+                if _ticket_match:
+                    ticket = int(_ticket_match.group(1))
             elif type(ticket) is float \
                     and math.isfinite(ticket) \
                     and ticket.is_integer() \
                     and abs(ticket) <= 10 ** 18:
                 ticket = int(ticket)
+            elif type(ticket).__module__ in (
+                    "decimal", "fractions", "numpy"):
+                try:
+                    _dress = int(ticket)
+                    ticket = _dress if ticket == _dress \
+                        and abs(_dress) <= 10 ** 18 else None
+                except (TypeError, ValueError, OverflowError):
+                    ticket = None
             ticket = exact_int(ticket) \
                 if isinstance(ticket, int) \
                 and not isinstance(ticket, bool) else None
@@ -435,6 +497,22 @@ def build_daily_summary(*, day: str | None = None,
             for _k in keys:
                 seen_ids[_k] = (_fin(r.get("pnl_money")),
                                 _fin(r.get("r_net"), MAX_R))
+            if not keys:
+                # Identityless exact re-emit (copy, not only
+                # alias) is one close, not a minted second
+                # sample in the net/win rate (jrnl9b).
+                try:
+                    _fp = ("idless", repr(sorted(
+                        (str(k), repr(v))
+                        for k, v in r.items())))
+                except (Exception, SystemExit):  # noqa: BLE001
+                    _fp = None
+                if _fp is not None:
+                    if _fp in seen_ids:
+                        continue
+                    seen_ids[_fp] = (_fin(r.get("pnl_money")),
+                                     _fin(r.get("r_net"),
+                                          MAX_R))
         deduped.append(r)
     todays = [r for r in deduped if _day_of(r) == day]
     # A trade record that cannot be dated, or whose type is a
@@ -465,10 +543,14 @@ def build_daily_summary(*, day: str | None = None,
         # a green net + win rate.  Clock-skew allowance is
         # minutes, not hours.
         _stamp = _ts_of(r)
-        if rtype == "close" and _day_of(r) == day \
+        if rtype in ("open", "close", "skip") \
                 and _stamp is not None and _stamp > \
                 datetime.now(timezone.utc) + timedelta(
                     minutes=5):
+            # Future-dated trade record (jrnl9b): a close
+            # stamped days ahead hid behind today's green
+            # net as "another day"; a journal stamp ahead of
+            # now is unresolved evidence on any day.
             unresolved += 1
     # A needs-review record today (or undated) is unresolved
     # divergence evidence: it wore a green net + win rate
@@ -674,12 +756,17 @@ def build_daily_summary(*, day: str | None = None,
         # "100%" win rate; 1W/199L wore "0%"): precision
         # grows until the printed rate is on the true side.
         wr_txt = f"{wr:.0%}"
-        for _places in (1, 2, 3, 4, 5, 6):
+        for _places in range(1, 13):
             _parsed = float(wr_txt.rstrip("%")) / 100.0
             if wr in (0.0, 1.0) or not (
                     (wr < 1.0 and _parsed >= 1.0)
                     or (wr > 0.0 and _parsed <= 0.0)):
                 break
             wr_txt = f"{wr:.{_places}%}"
+        _parsed = float(wr_txt.rstrip("%")) / 100.0
+        if wr < 1.0 and _parsed >= 1.0:
+            wr_txt = "<100%"
+        elif wr > 0.0 and _parsed <= 0.0:
+            wr_txt = ">0%"
         lines.append(f"Win rate today: {wr_txt}{suffix}")
     return "\n".join(lines)

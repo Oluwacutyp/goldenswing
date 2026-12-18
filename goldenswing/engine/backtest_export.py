@@ -14,6 +14,8 @@ file is the contract, the chat summary is only a pointer.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import math
 import os
@@ -109,9 +111,50 @@ _SECRET_SPACE_RE = re.compile(
     r"\s+(\S+)")
 
 
+_SECRET_SPLIT_RE = re.compile(
+    r"(?i)\bsk[\s\-_.]*live[\s\-_.]*[A-Za-z0-9_-]{6,}")
+
+
+def _encoded_secret_token(token: str) -> bool:
+    """A base64/hex token decoding to a secret shape is that
+    secret (journal9c), never an innocent note."""
+    candidates = []
+    if re.fullmatch(r"[0-9A-Fa-f]+", token) \
+            and len(token) % 2 == 0 and len(token) >= 24:
+        try:
+            candidates.append(bytes.fromhex(token))
+        except ValueError:
+            pass
+    padded = token.rstrip("=")
+    padded += "=" * (-len(padded) % 4)
+    try:
+        candidates.append(base64.b64decode(
+            padded, altchars=b"-_", validate=False))
+    except (binascii.Error, ValueError):
+        pass
+    for raw in candidates:
+        try:
+            decoded = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if decoded.isprintable() and (
+                _SECRET_SHAPE_RE.search(decoded)
+                or re.search(
+                    r"(?i)(?:token|secret|password|api[_-]?key)"
+                    r"\s*[:=]", decoded)):
+            return True
+    return False
+
+
 def _redact_secrets(text: str) -> str:
-    text = _SECRET_SHAPE_RE.sub("<redacted>",
-                                _fold_secret_text(text))
+    text = _fold_secret_text(text)
+    text = re.sub(
+        r"[A-Za-z0-9+/=_-]{12,}",
+        lambda m: "<redacted>"
+        if _encoded_secret_token(m.group(0)) else m.group(0),
+        text)
+    text = _SECRET_SPLIT_RE.sub("<redacted>", text)
+    text = _SECRET_SHAPE_RE.sub("<redacted>", text)
     text = _SECRET_SPACE_RE.sub(
         lambda m: f"{m.group(1)}=<redacted>"
         if len(m.group(2)) >= 8 and (
@@ -131,19 +174,30 @@ def _is_secret_key(canon: str) -> bool:
     compact = re.sub(r"[^a-z0-9]", "", folded)
     parts = set(re.split(r"[^a-z0-9]+", folded))
     return bool(_SECRET_COMPACT_RE.search(compact)) \
-        or bool(parts & {"pwd", "otp", "totp", "jwt"})
+        or bool(parts & {"pwd", "otp", "totp", "jwt",
+                         "auth", "key"}) \
+        or compact in ("auth", "key")
 _GOLD_SYMBOLS = {"XAUUSD", "XAUUSDM", "GOLD", "GC=F", "XAU"}
 _EPSILON = 1e-12
 
 
 def _canon_key(key: str) -> str:
-    """Canonical key identity: NFKC + invisible/whitespace fold
-    + casefold, so ``r_net `` / fullwidth / ``R_NET`` are the
-    same key respelled, never a second column beside the first."""
-    text = unicodedata.normalize("NFKC", str.__str__(key))
-    text = "".join(ch for ch in text
-                   if ch not in "\u200b\u200c\u200d\ufeff\u00ad")
-    return " ".join(text.split()).casefold()
+    """Canonical key identity (journal9c): encoded/combining/
+    separator/leet respellings of a load-bearing field
+    (``r%5fnet``, ``r-n3t``, ``closed-ts``, ``sym-bol``) are
+    that field, never a second voice beside it.  Leet folds
+    vocabulary-only, so honest ids keep their spelling."""
+    text = " ".join(
+        _fold_secret_text(str.__str__(key)).split()).casefold()
+    compact = re.sub(r"[^a-z0-9]", "", text)
+    leet_compact = re.sub(
+        r"[^a-z0-9]", "", text.translate(_LEET))
+    for known in _KNOWN_KEYS:
+        folded = known.replace("_", "")
+        if compact == folded or leet_compact == folded:
+            return known
+    return text.replace("-", "_").replace(".", "_") \
+        .replace(" ", "_")
 
 
 def _plain_number(v):
@@ -292,6 +346,11 @@ _DATE_KEYS = {"closed_ts", "opened_ts", "ts", "exit_ts",
               "trade_date", "datetime", "close_dt", "open_dt",
               "bar_time", "candle_time", "epoch", "unix_time",
               "closed", "opened"}
+_KNOWN_KEYS = _SYMBOL_KEYS | _DATE_KEYS | {
+    "r_net", "pnl", "pnl_money", "direction", "playbook",
+    "reason", "score", "alert_id", "trade_id", "ticket",
+    "order_id", "position_id", "deal_id", "auth", "key",
+    "token", "secret", "password", "api_key"}
 
 
 def _check_row_truth(row: dict) -> None:
@@ -394,7 +453,29 @@ def _rows(trades) -> list[dict]:
         seen_objects.add(id(t))
         row = _plain_snapshot(t)
         _check_row_truth(row)
-        direction = row.get("direction")
+        # A secret split across fields ("sk-live-" beside the
+        # bare tail) is still the secret (journal9c): the
+        # joined string values must not form a secret shape.
+        _strings = []
+        _stack = [row]
+        while _stack:
+            _node = _stack.pop()
+            if isinstance(_node, str):
+                _strings.append(_node)
+            elif isinstance(_node, dict):
+                _stack.extend(_node.values())
+            elif isinstance(_node, list):
+                _stack.extend(_node)
+        for _sep in ("", " ", "-"):
+            _joined = _sep.join(_strings)
+            if _SECRET_SHAPE_RE.search(_joined) \
+                    or _SECRET_SPLIT_RE.search(_joined):
+                raise ValueError(
+                    "trade row carries a split secret shape; "
+                    "refusing to export it")
+        direction = next(
+            (v for k, v in row.items()
+             if _canon_key(k) == "direction"), None)
         if direction is not None and not (
                 (isinstance(direction, int)
                  and not isinstance(direction, bool)
@@ -459,8 +540,20 @@ def summarize(trades: list[dict], *, period: str = "",
     if type(d1_stale) is not bool:
         raise ValueError("d1_stale must be a bool")
     rs = [_finite(t.get("r_net"), "r_net") for t in rows]
-    pnls = [None if t.get("pnl") is None
-            else _finite(t["pnl"], "pnl") for t in rows]
+    pnls = []
+    for t in rows:
+        # pnl_money is the journal's spelling of pnl
+        # (journal9c): ignoring it counted a contradictory
+        # loss as PnL-unknown beside a winning R.
+        pnl = None if t.get("pnl") is None \
+            else _finite(t["pnl"], "pnl")
+        alias = None if t.get("pnl_money") is None \
+            else _finite(t["pnl_money"], "pnl_money")
+        if pnl is not None and alias is not None \
+                and pnl != alias:
+            raise ValueError(
+                "trade pnl and pnl_money contradict")
+        pnls.append(pnl if pnl is not None else alias)
     for r, pnl in zip(rs, pnls):
         if pnl is not None and r * pnl < 0:
             raise ValueError(
@@ -672,17 +765,18 @@ def write_report(trades: list[dict], path: str | Path, *,
     rows = _rows(trades)
     if not rows:
         raise ValueError("no trades to export — empty report refused")
-    if isinstance(path, bool) or not isinstance(path, (str, Path)) \
+    if type(path) not in (str, Path, type(Path())) \
             or (isinstance(path, str) and not path.strip()):
         raise ValueError(f"report path must be a path, got {path!r}")
     path = Path(str.__str__(path)) if isinstance(path, str) \
         else Path(path)
-    if _is_secret_key(path.name) and (
+    if _redact_secrets(path.name) != path.name or (
+            _is_secret_key(path.name) and (
             "=" in path.name or ":" in path.name
             or re.search(
                 r"(?i)(token|secret|password|api[._-]?key)"
                 r"[-_.][A-Za-z0-9]{8,}",
-                _fold_secret_text(path.name))):
+                _fold_secret_text(path.name)))):
         raise ValueError("report filename carries a secret")
     _refuse_symlinked_ancestors(path)
     if path.is_symlink() or path.is_dir() or (
@@ -709,6 +803,8 @@ def write_report(trades: list[dict], path: str | Path, *,
              "## Trades", ""]
     for i, trade in enumerate(rows, 1):
         pnl = trade.get("pnl")
+        if pnl is None:
+            pnl = trade.get("pnl_money")
         pnl_text = ("unknown" if pnl is None
                     else f"{_finite(pnl, 'pnl'):+.2f}")
         lines.append(
@@ -730,9 +826,25 @@ def write_report(trades: list[dict], path: str | Path, *,
     # Pin the parent directory by fd (data8c TOCTOU): an
     # ancestor swapped for a symlink after the checks above
     # cannot redirect the temp write or the replace.
-    dir_fd = os.open(path.parent,
-                     os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-                     | getattr(os, "O_NOFOLLOW", 0))
+    # Walk every ancestor by dir fd (journal9c): opening the
+    # parent by path followed an intermediate ancestor swapped
+    # for a symlink after the checks above.
+    _abs_parent = path.parent if path.parent.is_absolute() \
+        else Path.cwd() / path.parent
+    try:
+        dir_fd = os.open("/", os.O_RDONLY
+                         | getattr(os, "O_DIRECTORY", 0))
+        for _part in _abs_parent.parts[1:]:
+            _next = os.open(
+                _part, os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = _next
+    except OSError as exc:
+        raise ValueError(
+            f"report path {path} ancestor unusable/"
+            f"symlinked: {exc}") from exc
     tmp = None
     try:
         for _attempt in range(100):

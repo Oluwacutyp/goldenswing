@@ -20,6 +20,8 @@ is JSONL: one object per line, append-only, human-readable.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import copy
 import functools
 import hashlib
@@ -1783,10 +1785,52 @@ def _secret_key_name(key) -> bool:
     return any(word in compact for word in _SECRET_WORDS)
 
 
+def _encoded_secret_token(token: str) -> bool:
+    candidates = []
+    if re.fullmatch(r"[0-9A-Fa-f]+", token) \
+            and len(token) % 2 == 0 and len(token) >= 24:
+        try:
+            candidates.append(bytes.fromhex(token))
+        except ValueError:
+            pass
+    padded = token.rstrip("=")
+    padded += "=" * (-len(padded) % 4)
+    try:
+        candidates.append(base64.b64decode(
+            padded, altchars=b"-_", validate=False))
+    except (binascii.Error, ValueError):
+        pass
+    for raw in candidates:
+        try:
+            decoded = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if decoded.isprintable() and _SECRET_TEXT_RE.search(
+                decoded):
+            return True
+    return False
+
+
 def _redact_secret_text(text: str) -> str:
-    """Secret shapes in free text (journal8c): leet/encoded
-    keyword forms and bare token/JWT shapes redact whole."""
+    """Secret shapes in free text (journal8c/9c): leet/encoded
+    keyword forms, bare token/JWT shapes, base64/hex-encoded
+    secrets and sk- split from its live- tail redact whole."""
+    text = re.sub(
+        r"[A-Za-z0-9+/=_-]{12,}",
+        lambda m: "<redacted>"
+        if _encoded_secret_token(m.group(0)) else m.group(0),
+        text)
+    text = re.sub(
+        r"(?i)\bsk[\s\-_.]*live[\s\-_.]*[A-Za-z0-9_-]{6,}",
+        "<redacted>", text)
     return _SECRET_TEXT_RE.sub("<redacted>", text)
+
+
+def _formula_safe(text: str) -> str:
+    """A leading =/+/-/@/# cell is a spreadsheet formula when
+    the export is opened as CSV (journal9c): quote it."""
+    return "'" + text if text[:1] in ("=", "+", "-", "@", "#") \
+        else text
 
 
 # -------------------------------------------------------- retraining data
@@ -1805,9 +1849,27 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
     if isinstance(records, (str, bytes, dict)) or records is None:
         raise ValueError("records must be an iterable of journal "
                          "records")
-    if not isinstance(path, (str, Path)) or not str(path).strip():
+    if type(path) not in (str, Path, type(Path())) \
+            or (type(path) is str and not path.strip()):
         raise ValueError("training export path must be a path")
     out_path = Path(path)
+    if any(_redact_secret_text(part) != part or re.search(
+            r"(?i)(?:token|secret|password|api[_-]?key)"
+            r"[-_.][A-Za-z0-9]{6,}", part)
+            for part in (out_path.name,)):
+        # Never echo the name (journal9c).
+        raise ValueError(
+            "training export filename carries a secret")
+    _stored_len = None
+    if isinstance(records, list):
+        _stored_len = list.__len__(records)
+    elif isinstance(records, tuple):
+        _stored_len = tuple.__len__(records)
+    if _stored_len is not None and _stored_len > 1_000_000:
+        # The stored-items cap must refuse named, never
+        # silently truncate the tail trades (journal9c).
+        raise ValueError(
+            "too many records to export (cap 1000000)")
     absolute = out_path if out_path.is_absolute() \
         else Path.cwd() / out_path
     if any(p.is_symlink() for p in absolute.parents) \
@@ -1823,7 +1885,12 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
     fold = TradeBookFold()
     lines = []
     seen_rows: set = set()
+    _seen_records = 0
     for r in _stored_items(records):
+        _seen_records += 1
+        if _seen_records > 1_000_000:
+            raise ValueError(
+                "too many records to export (cap 1000000)")
         if not isinstance(r, dict):
             continue
         # Stored entries only: a lying dict's get must not
@@ -1837,34 +1904,53 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
         # Future-dated or foreign-symbol closes are not gold
         # training history; epsilon R carries no label.
         _bad_row = False
-        for _src in (r, o):
-            for _k in ("instrument", "symbol"):
-                _sym = _src.get(_k)
-                if _sym is not None and (
-                        type(_sym) is not str
-                        or _canonical_text(_sym).upper()
-                        .replace(" ", "") not in _gold):
+        # Respelled/nested symbol and ts voices are the same
+        # claim (journal9c): {"Symbol":"EURUSD"}, a nested
+        # meta.symbol, or an ambiguous {"ts":now,"TS":2099}
+        # pair must not train as gold history.
+        _stack = [r, o]
+        _seen_nodes: set = set()
+        while _stack and not _bad_row:
+            _node = _stack.pop()
+            if id(_node) in _seen_nodes:
+                continue
+            _seen_nodes.add(id(_node))
+            if isinstance(_node, list):
+                _stack.extend(_node)
+                continue
+            if not isinstance(_node, dict):
+                continue
+            _counts: dict = {}
+            for _k, _v in dict.items(_node):
+                _canon = _canon_key(_k)
+                if _canon in ("instrument", "symbol", "ts"):
+                    _counts[_canon] = _counts.get(_canon, 0) + 1
+                    if _counts[_canon] > 1:
+                        _bad_row = True
+                if isinstance(_v, (dict, list)):
+                    _stack.append(_v)
+                if _canon in ("instrument", "symbol") \
+                        and _v is not None and (
+                            type(_v) is not str
+                            or _canonical_text(_v).upper()
+                            .replace(" ", "") not in _gold):
                     _bad_row = True
-            _raw_ts = _field(_src, "ts")[0]
-            _ts = _parse_ts(_raw_ts)
-            if _raw_ts is not None and _ts is None:
-                # A stated-but-unreadable stamp (garbage,
-                # 9999, a number) is not a dateless row
-                # (journal7c): its place in history is
-                # unproven, so it never trains.
-                _bad_row = True
-            if _ts is not None and (
-                    (_ts - _now).total_seconds() > 86400
-                    # Ancient rows predate this journal by
-                    # decades: corrupt stamps, never training
-                    # history (journal8c).
-                    or _ts.year < 2000):
-                _bad_row = True
+                if _canon == "ts" and _v is not None:
+                    _ts = _parse_ts(_v)
+                    if _ts is None or (
+                            (_ts - _now).total_seconds() > 86400
+                            or _ts.year < 2000):
+                        _bad_row = True
         if _bad_row:
             continue
-        r_net, _pnl = _consistent_r_pnl(
-            _field(r, "r_net")[0],
-            _field(r, "pnl_money")[0])
+        _r_raw, _r_amb = _field(r, "r_net")
+        _pnl_raw, _pnl_amb = _field(r, "pnl_money")
+        if _r_amb or _pnl_amb:
+            # An ambiguous outcome voice is no label
+            # (journal9c): a respelled contradictory pnl
+            # must not read unknown beside a winning R.
+            continue
+        r_net, _pnl = _consistent_r_pnl(_r_raw, _pnl_raw)
         if r_net is None or (r_net != 0.0 and abs(r_net) < 1e-12):
             # Unknown outcome: no label exists.  Exporting it
             # as label 0 / r 0.0 fabricates a losing example
@@ -1880,6 +1966,9 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
             # fullwidth respelling wrote duplicate features.
             # Canonical key, first wins; absurd/nested/lying
             # values read absent (None), never learned from.
+            if len(raw_features) > 1024:
+                continue  # unbounded feature dict: withheld
+            _entries = []
             for k, v in dict.copy(raw_features).items():
                 if type(k) is int and abs(k) <= 10 ** 18:
                     key = str(k)
@@ -1887,27 +1976,56 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
                     key = _canonical_text(k)
                 else:
                     continue
-                if not key or key in features:
-                    continue
-                if _secret_key_name(key):
+                if not key or _secret_key_name(key):
                     continue  # secret features never export
+                # Respelled duplicate feature keys are
+                # ambiguous (journal9c): {"score":1,
+                # "Score":-999} exports neither voice.
+                _ident = re.sub(
+                    r"[^a-z0-9]", "", key.casefold())
+                _entries.append((_ident, key, v))
+            _ident_keys: dict = {}
+            for _ident, key, _v in _entries:
+                _ident_keys.setdefault(_ident, set()).add(key)
+            _seen_idents: set = set()
+            for _ident, key, v in _entries:
+                if len(_ident_keys[_ident]) > 1:
+                    continue
+                if _ident in _seen_idents:
+                    continue
+                _seen_idents.add(_ident)
+                key = _formula_safe(key)
                 if type(v) is str:
-                    features[key] = _redact_secret_text(
-                        _canonical_text(v))[:256]
+                    features[key] = _formula_safe(
+                        _redact_secret_text(
+                            _canonical_text(v))[:255])
                 elif type(v) is bool or v is None:
                     features[key] = v
                 else:
                     features[key] = _exact_float(v)
+            # A secret split across string features is still
+            # the secret (journal9c): drop the string voices.
+            _joined = "".join(
+                v for v in features.values()
+                if type(v) is str)
+            if _joined and _redact_secret_text(_joined) \
+                    != _joined:
+                features = {
+                    k: v for k, v in features.items()
+                    if type(v) is not str}
         if not features:
             features = {
                 "score": _to_float(o.get("score")),
                 "direction": _direction_or_zero(o.get("direction")),
-                "phase": _label(o.get("phase")),
-                "playbook": _label(o.get("playbook")),
-                "mode": _label(o.get("mode"))}
+                "phase": _formula_safe(_label(o.get("phase"))),
+                "playbook": _formula_safe(
+                    _label(o.get("playbook"))),
+                "mode": _formula_safe(_label(o.get("mode")))}
         aid = _scalar_id(r.get("alert_id"))
         if type(aid) is float:
             aid = None
+        if type(aid) is str:
+            aid = _formula_safe(_redact_secret_text(aid))
         # Respelled duplicate open/close pairs (alert_id 1 /
         # "1", r 1.0 / 1 / 1.00) are one labelled example:
         # exact canonical duplicates export once, never as

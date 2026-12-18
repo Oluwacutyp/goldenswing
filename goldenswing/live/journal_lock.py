@@ -113,18 +113,26 @@ _SECRET_KEY_EXACT = {
     "apikey", "privatekey", "accesstoken", "refreshtoken",
     "fencingtoken", "authorization", "credential", "credentials",
     "clientsecret", "sessionkey", "encryptionkey", "signingkey",
-    "secretkey", "sharedsecret",
+    "secretkey", "sharedsecret", "jwt", "cookie", "setcookie",
 }
-_SECRET_KEY_SUFFIX = (
-    "password", "passwd", "secret", "apikey", "privatekey",
-    "accesstoken", "refreshtoken", "fencingtoken",
-    "authorization", "credentials", "secretkey")
+# Compound shapes (journal9a): "api_key_value", "bearer_token"
+# and "client_secret_value" carry the secret marker mid-key,
+# where exact/suffix matching never saw it and the plain value
+# reached durability.
+_SECRET_KEY_MARKERS = (
+    "password", "passwd", "apikey", "privatekey", "accesstoken",
+    "refreshtoken", "fencingtoken", "bearertoken", "sessiontoken",
+    "authtoken", "authorization", "credential", "secret",
+    "tokenvalue", "cookie", "jwt")
 _SECRET_KEY_ALLOW = {
     "tokenversion", "tokencount", "tokentype", "tokenid",
     "tokenname", "secretnote", "passwordhint"}
 _SECRET_VALUE_RE = re.compile(
-    r"Bearer\s+\S+|sk-[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{16}"
-    r"|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{8,}"
+    r"(?:Bearer|Basic)\s+\S+|sk[-_][A-Za-z0-9_-]{8,}"
+    r"|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{8,}"
+    r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"
+    r"|://[^/\s:@]+:[^/\s@]+@"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
 
 
@@ -132,8 +140,10 @@ def _is_secret_key(key: str) -> bool:
     squashed = _skeleton(key)
     if squashed in _SECRET_KEY_ALLOW:
         return False
-    return squashed in _SECRET_KEY_EXACT or squashed.endswith(
-        _SECRET_KEY_SUFFIX)
+    if squashed.startswith("secretary"):
+        return False
+    return squashed in _SECRET_KEY_EXACT or any(
+        marker in squashed for marker in _SECRET_KEY_MARKERS)
 
 
 
@@ -332,8 +342,23 @@ def _repair_torn_tail(journal_path: str, identity=None,
                 return  # clean
             idx = tail.rfind(b"\n")
             if idx != -1:
+                # CR-separated records after the last LF are a
+                # foreign journal voice, not a torn tail:
+                # truncating wiped them silently (journal9a;
+                # CR-only was journal8a).  The keeper's JSON
+                # never carries a raw CR.
+                seg_start = end - window + idx + 1
+                pos = seg_start
+                while pos < size:
+                    f.seek(pos)
+                    seg = f.read(min(65536, size - pos))
+                    if b"\r" in seg:
+                        raise OSError(
+                            "journal has CR line endings, "
+                            f"refused: {journal_path}")
+                    pos += len(seg)
                 try:
-                    f.truncate(end - window + idx + 1)
+                    f.truncate(seg_start)
                     f.flush()
                     os.fsync(f.fileno())
                 except OSError as exc:
@@ -703,6 +728,12 @@ def _dress_number(value):
         except (ValueError, OverflowError):
             return None
         return stored if math.isfinite(stored) else None
+    if type(value) is fractions.Fraction:
+        try:
+            stored = value.numerator / value.denominator
+        except OverflowError:
+            return None
+        return stored if math.isfinite(stored) else None
     if type(value).__module__ == "numpy":
         try:
             item = value.item()
@@ -729,6 +760,11 @@ def _dress_int(value):
         if math.isfinite(stored) and stored == int(stored) \
                 and abs(stored) < 10 ** 15:
             return int(stored)
+        return None
+    if type(value) is fractions.Fraction:
+        if value.denominator == 1 \
+                and abs(value.numerator) < 10 ** 15:
+            return value.numerator
         return None
     if type(value).__module__ == "numpy":
         try:
@@ -854,38 +890,110 @@ def _count_records(f) -> int:
     return count
 
 
-def _count_and_check_seq(f) -> int:
-    """Record count, refusing a forged seq counter (journal8a).
+class _ForgedRecord(ValueError):
+    """A parseable record shape the keeper cannot write."""
 
-    Append assigns count+1; a prefilled line claiming seq 5 in a
-    1-record journal (or duplicate seqs) guarantees a future
-    duplicate seq/trade_id.  The invariant every honest journal
-    keeps is max(seq) <= count with no duplicates."""
+
+def _count_and_check_seq(f) -> int:
+    """Record count, refusing forged seq voices (journal8a/9a).
+
+    Append assigns count+1; a prefilled line claiming seq 5 in
+    a 1-record journal (or duplicate seqs) guarantees a future
+    duplicate seq/trade_id.  Round9: the second voice hid
+    behind duplicate JSON keys (last-wins parsing), respelled
+    seq keys, bool/float/str/zero seq dress, seq regression,
+    raw control separators minting a hidden second record,
+    and oversized lines whose seq check was skipped — while
+    line iteration materialized a forged multi-GB line whole.
+    Bounded chunk scanning; oversized is refused named, never
+    skipped.  Unparseable damaged lines still count (evidence
+    preserved, seq continues past them)."""
     f.seek(0)
     count = 0
     seen: set = set()
     max_seq = 0
-    for raw in f:
+    prev_seq = 0
+
+    def check_line(raw: bytes) -> None:
+        nonlocal count, max_seq, prev_seq
+        if raw.endswith(b"\r"):
+            raw = raw[:-1]  # CRLF legacy spelling
         if not raw.strip():
-            continue
+            return
         count += 1
+        if any(byte < 0x20 and byte != 0x09 for byte in raw):
+            raise OSError(
+                "journal record carries raw control separator")
         if len(raw) > _MAX_RECORD_CHARS:
-            continue
+            raise OSError("journal record oversized, refused")
+
+        def no_duplicates(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise _ForgedRecord("duplicate key")
+                obj[key] = value
+            return obj
+
+        def parse_int(token):
+            if len(token.lstrip("-")) > 19:
+                raise _ForgedRecord("int too large")
+            return int(token)
+
+        def parse_float(token):
+            value = float(token)
+            if not math.isfinite(value):
+                raise _ForgedRecord("non-finite number")
+            return value
+
+        def reject_constant(token):
+            raise _ForgedRecord("non-strict constant")
+
         try:
-            rec = json.loads(raw)
+            rec = json.loads(
+                raw, object_pairs_hook=no_duplicates,
+                parse_int=parse_int, parse_float=parse_float,
+                parse_constant=reject_constant)
+        except _ForgedRecord as exc:
+            raise OSError(
+                f"journal record forged shape: {exc}") from exc
         except ValueError:
-            continue
-        if isinstance(rec, dict) and type(rec.get("seq")) is int:
-            seq = rec["seq"]
-            if seq < 0 or seq in seen:
+            return  # damaged line: counted, preserved
+        if not isinstance(rec, dict):
+            return
+        for key in rec:
+            if key != "seq" and _skeleton(key) == "seq":
                 raise OSError(
-                    f"journal seq counter forged: {seq}")
-            seen.add(seq)
-            max_seq = max(max_seq, seq)
+                    "journal respelled seq key forged")
+        if "seq" not in rec:
+            return
+        seq = rec["seq"]
+        if type(seq) is not int or seq < 1 or seq in seen \
+                or seq <= prev_seq:
+            raise OSError("journal seq counter forged")
+        seen.add(seq)
+        prev_seq = seq
+        max_seq = max(max_seq, seq)
+
+    buf = bytearray()
+    while True:
+        chunk = f.read(65536)
+        if not chunk:
+            break
+        buf += chunk
+        while b"\n" in buf:
+            raw, _, rest = buf.partition(b"\n")
+            buf = bytearray(rest)
+            check_line(bytes(raw))
+        if len(buf) > _MAX_RECORD_CHARS + 1:
+            # No newline within the record cap: oversized line,
+            # refused without materializing it whole.
+            raise OSError("journal record oversized, refused")
+    if buf:
+        check_line(bytes(buf))
     if max_seq > count:
         raise OSError(
-            f"journal seq counter forged: max {max_seq} "
-            f"over {count} records")
+            "journal seq counter forged: max over record count")
     return count
 
 
@@ -912,6 +1020,25 @@ def _journal_length(journal_path: str) -> int:
 #: (divergence_api); writing one would journal a record no
 #: reader can read back while seq counts it (journal6b).
 _MAX_RECORD_CHARS = 4_000_000
+
+
+class _Leaf:
+    """Callback-bearing leaf held unconverted until the whole
+    record structure is frozen (journal9a): converting inline
+    let a tzinfo/numpy callback mutate a not-yet-snapshotted
+    sibling, or the set being journaled, reshaping the record
+    after its snapshot began."""
+    __slots__ = ("value",)
+
+    def __init__(self, value):
+        self.value = value
+
+
+class _FrozenSet:
+    __slots__ = ("items",)
+
+    def __init__(self, items):
+        self.items = items
 
 
 def append_journal_record(journal_path: str, record: dict) -> int:
@@ -956,22 +1083,20 @@ def append_journal_record(journal_path: str, record: dict) -> int:
                         or _has_confusable(key):
                     raise TypeError(
                         "journal record keys must be exact "
-                        f"plain str, got {key[:64]!r}")
+                        "plain str")
                 chars[0] += len(key)
                 if chars[0] > 4_000_000:
                     raise ValueError("journal record too large")
                 fold = _skeleton(key)
                 if fold in folded:
                     raise TypeError(
-                        "duplicate record key after folding: "
-                        f"{key[:64]!r}")
+                        "duplicate record key after folding")
                 folded.add(fold)
                 if depth == 0 and key != "seq" and fold == "seq":
                     # Respelled seq (journal7a/8a): fullwidth,
                     # separators, case, homoglyph, leet and
                     # encoded forms all fold to the stamped key.
-                    raise TypeError(
-                        f"respelled seq key refused: {key[:64]!r}")
+                    raise TypeError("respelled seq key refused")
                 if _is_secret_key(key):
                     # Secrets never reach the journal file (8a);
                     # the subtree is not traversed.
@@ -989,20 +1114,22 @@ def append_journal_record(journal_path: str, record: dict) -> int:
             return [plain(sub, depth + 1, path | {id(value)})
                     for sub in stored]
         if isinstance(value, (set, frozenset)):
-            # Deterministic order (journal8a): hash-randomized
-            # set iteration journaled a different line per run.
-            items = [plain(sub, depth + 1, path)
-                     for sub in (set.__iter__(value)
-                                 if isinstance(value, set)
-                                 else frozenset.__iter__(value))]
-            return sorted(items, key=lambda v: json.dumps(
-                v, sort_keys=True, default=str))
+            # Copy stored elements first (journal9a): a leaf
+            # callback mutating the set mid-iteration crashed
+            # untyped / injected elements.  Deterministic sort
+            # happens at thaw (journal8a).
+            stored = list(set.__iter__(value)
+                          if isinstance(value, set)
+                          else frozenset.__iter__(value))
+            return _FrozenSet(
+                [plain(sub, depth + 1, path) for sub in stored])
         if isinstance(value, bool) or value is None:
             return value
         if isinstance(value, int):
             return int.__int__(value)
         if isinstance(value, float):
-            return float.__float__(value)
+            stored = float.__float__(value)
+            return stored + 0.0 if stored == 0 else stored
         if isinstance(value, str):
             chars[0] += len(value)
             if chars[0] > 4_000_000:
@@ -1019,18 +1146,41 @@ def append_journal_record(journal_path: str, record: dict) -> int:
         # reentrant append minted a duplicate seq.  Known dress
         # converts here at stored value; anything else is absent
         # (None), sanitize's own verdict, without the callback.
+        if isinstance(value, (decimal.Decimal, datetime.datetime,
+                              datetime.date, datetime.time)) \
+                or type(value) is fractions.Fraction \
+                or type(value).__module__ == "numpy":
+            return _Leaf(value)
+        return None
+
+    def thaw(node):
+        if isinstance(node, dict):
+            return {key: thaw(sub) for key, sub in node.items()}
+        if isinstance(node, list):
+            return [thaw(sub) for sub in node]
+        if isinstance(node, _FrozenSet):
+            return sorted((thaw(sub) for sub in node.items),
+                          key=lambda v: json.dumps(
+                              v, sort_keys=True, default=str))
+        if not isinstance(node, _Leaf):
+            return node
+        value = node.value
         if isinstance(value, decimal.Decimal):
             try:
                 exact = float(decimal.Decimal.__str__(value))
             except (ValueError, OverflowError):
                 return None
-            return exact if math.isfinite(exact) else None
+            if not math.isfinite(exact):
+                return None
+            return exact + 0.0 if exact == 0 else exact
         if type(value) is fractions.Fraction:
             try:
                 exact = value.numerator / value.denominator
             except OverflowError:
                 return None
-            return exact if math.isfinite(exact) else None
+            if not math.isfinite(exact):
+                return None
+            return exact + 0.0 if exact == 0 else exact
         if isinstance(value, (datetime.datetime, datetime.date,
                               datetime.time)):
             kind = (datetime.datetime if isinstance(
@@ -1041,18 +1191,15 @@ def append_journal_record(journal_path: str, record: dict) -> int:
                 return kind.isoformat(value)
             except Exception:  # noqa: BLE001 — degenerate tzinfo
                 return None
-        if type(value).__module__ == "numpy":
-            try:
-                item = value.item()
-            except Exception:  # noqa: BLE001 — degenerate scalar
-                return None
-            if type(item) in (int, float, str, bool) \
-                    or item is None:
-                return plain(item, depth + 1, path)
+        try:
+            item = value.item()
+        except Exception:  # noqa: BLE001 — degenerate scalar
             return None
+        if type(item) in (int, float, str, bool) or item is None:
+            return thaw(plain(item, 0, frozenset()))
         return None
 
-    snapshot = plain(record, 0, frozenset())
+    snapshot = thaw(plain(record, 0, frozenset()))
     from goldenswing.finite import sanitize_finite
     from goldenswing.state_io import validate_state_path
     journal_path = os.path.realpath(str(validate_state_path(
@@ -1204,6 +1351,18 @@ def _load_skip_state(path: str) -> dict:
     # Only known fields survive: a poisoned skip file's extra
     # keys were copied forward on every save (journal6b).
     last = d.get("last_skip_ts")
+    if type(last) is str:
+        # A future stamp (clock skew / forgery) was copied
+        # forward forever (journal9a); the keeper writes the
+        # current UTC second, so >5min ahead is not its shape.
+        try:
+            stamp = datetime.datetime.strptime(
+                last, "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=datetime.timezone.utc).timestamp()
+            if stamp > time.time() + 300:
+                last = None
+        except (ValueError, OverflowError, OSError):
+            last = None
     consecutive = _skip_count(
         d.get("consecutive_contention_skips"))
     total = max(_skip_count(d.get("total_contention_skips")),

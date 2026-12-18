@@ -44,7 +44,6 @@ carry so the renderer can print them truthfully:
 from __future__ import annotations
 
 import datetime
-import heapq
 import math
 import re
 import unicodedata
@@ -141,18 +140,26 @@ _SECRET_KEY_EXACT = {
     "apikey", "privatekey", "accesstoken", "refreshtoken",
     "fencingtoken", "authorization", "credential", "credentials",
     "clientsecret", "sessionkey", "encryptionkey", "signingkey",
-    "secretkey", "sharedsecret",
+    "secretkey", "sharedsecret", "jwt", "cookie", "setcookie",
 }
-_SECRET_KEY_SUFFIX = (
-    "password", "passwd", "secret", "apikey", "privatekey",
-    "accesstoken", "refreshtoken", "fencingtoken",
-    "authorization", "credentials", "secretkey")
+# Compound shapes (journal9a): "api_key_value", "bearer_token"
+# and "client_secret_value" carry the secret marker mid-key,
+# where exact/suffix matching never saw it and the plain value
+# reached durability.
+_SECRET_KEY_MARKERS = (
+    "password", "passwd", "apikey", "privatekey", "accesstoken",
+    "refreshtoken", "fencingtoken", "bearertoken", "sessiontoken",
+    "authtoken", "authorization", "credential", "secret",
+    "tokenvalue", "cookie", "jwt")
 _SECRET_KEY_ALLOW = {
     "tokenversion", "tokencount", "tokentype", "tokenid",
     "tokenname", "secretnote", "passwordhint"}
 _SECRET_VALUE_RE = re.compile(
-    r"Bearer\s+\S+|sk-[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{16}"
-    r"|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{8,}"
+    r"(?:Bearer|Basic)\s+\S+|sk[-_][A-Za-z0-9_-]{8,}"
+    r"|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{8,}"
+    r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"
+    r"|://[^/\s:@]+:[^/\s@]+@"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
 
 
@@ -160,18 +167,24 @@ def _is_secret_key(key: str) -> bool:
     squashed = "".join(c for c in _skeleton(key) if c.isalnum())
     if squashed in _SECRET_KEY_ALLOW:
         return False
-    return squashed in _SECRET_KEY_EXACT or squashed.endswith(
-        _SECRET_KEY_SUFFIX)
+    if squashed.startswith("secretary"):
+        return False
+    return squashed in _SECRET_KEY_EXACT or any(
+        marker in squashed for marker in _SECRET_KEY_MARKERS)
 
 def _clean_text(value, cap: int) -> str:
     """Plain text snapshot: no subclass lie, no lone surrogate,
     no control / bidi / zero-width formatting characters."""
+    # Slice the STORED string before encoding (journal9a):
+    # encoding a megabyte fact whole to keep 512 chars was
+    # the budget the cap was supposed to enforce.
     plain = str.encode(
-        value, "utf-8", "replace").decode("utf-8", "replace")
+        str.__str__(value)[:cap], "utf-8", "replace").decode(
+        "utf-8", "replace")
     return "".join(
         c if ord(c) >= 32 and ord(c) != 127
         and unicodedata.category(c) not in ("Cf", "Zl", "Zp")
-        else " " for c in plain[:cap])
+        else " " for c in plain)
 
 
 def _fact_key_ok(key) -> bool:
@@ -264,8 +277,17 @@ def freshness_seconds(now, last_bar_ts, timeframe) -> float | None:
                 offset = tz.utcoffset(plain)
                 if offset is None:
                     return pd.Timestamp(plain)
-                if not isinstance(offset, datetime.timedelta) \
-                        or abs(offset) >= datetime.timedelta(days=1):
+                if not isinstance(offset, datetime.timedelta):
+                    return None
+                # Exact stored offset: a timedelta subclass
+                # with lying __abs__/__rsub__ moved the stamp.
+                offset = datetime.timedelta(
+                    days=datetime.timedelta.days.__get__(offset),
+                    seconds=datetime.timedelta.seconds.__get__(
+                        offset),
+                    microseconds=datetime.timedelta
+                    .microseconds.__get__(offset))
+                if abs(offset) >= datetime.timedelta(days=1):
                     return None
                 return pd.Timestamp(
                     plain - offset).tz_localize("UTC")
@@ -318,14 +340,25 @@ def _clean_facts(ctx, frame=None) -> dict:
     # __getitem__ / items() fabricated facts (journal6b).
     # Non-scalar values are filtered BEFORE the cap: 64 nested
     # junk keys alphabetically first hid every real fact.
-    candidates = {
-        key: value for key, value in dict.items(ctx)
+    # Budget (journal9a): an unbounded context materialized
+    # every candidate before the 64-key cap applied.  Past
+    # the scan budget the facts fail closed to {} rather
+    # than a partial, misleading subset.
+    candidates = {}
+    for scanned, (key, value) in enumerate(
+            list(dict.items(ctx)), 1):
+        if scanned > 100_000:
+            return {}
         if _fact_key_ok(key) and (
-            value is None
-            or isinstance(value, (bool, int, float, str)))}
+                value is None
+                or isinstance(value, (bool, int, float, str))):
+            candidates[key] = value
     facts: dict = {}
     seen_skeletons: set = set()
-    for key in heapq.nsmallest(64, candidates):
+    # Sorted walk, not nsmallest(64) (journal9a): 64 skeleton
+    # twins alphabetically first hid every real fact behind
+    # the cap; twins now consume no fact slot.
+    for key in sorted(candidates):
         skeleton = _skeleton(key)
         if skeleton in seen_skeletons:
             continue  # leet/respelled twin of an earlier fact
@@ -345,7 +378,8 @@ def _clean_facts(ctx, frame=None) -> dict:
             facts[key] = plain if abs(plain) <= 10 ** 15 else None
         elif isinstance(value, float):
             plain = float.__float__(value)
-            facts[key] = plain if math.isfinite(plain) else None
+            facts[key] = (plain + 0.0 if plain == 0 else plain) \
+                if math.isfinite(plain) else None
         elif isinstance(value, str):
             cleaned = _clean_text(value, 512)
             facts[key] = ("[redacted]"
@@ -407,12 +441,19 @@ def trigger_decision_block(*, route: str, source: str,
     itself never orders.
     """
     def _text(value):
-        if not isinstance(value, str) or _has_confusable(value) \
-                or _ENCODED_RE.search(value):
+        if not isinstance(value, str):
+            return None
+        # Stored snapshot + length (journal9a): a subclass
+        # lying about __len__ truncated a 300-char route into
+        # a displayed identity it is not; overlong identity
+        # text is refused, never truncated into another.
+        plain = str.__str__(value)
+        if len(plain) > 256 or _has_confusable(plain) \
+                or _ENCODED_RE.search(plain):
             # A homoglyph route/source displays as the live
             # identity it is not (journal8a).
             return None
-        return _clean_text(value, 256)
+        return _clean_text(plain, 256)
 
     authority = ("none — scheduled scan: the scan observes, "
                  "journals and registers the candidate as a live "

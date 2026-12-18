@@ -140,8 +140,9 @@ def _exact_int(value, name: str, maximum: int = _U64_MAX) -> int:
             f"{name} must be an exact int, "
             f"got {type(value).__name__}")
     if not 0 <= value <= maximum:
-        raise ValueError(
-            f"{name} must be in [0, {maximum}], got {value}")
+        # No value echo: a 4000-digit int made a 4000-char
+        # error (and past the digit cap, an untyped crash).
+        raise ValueError(f"{name} must be in [0, {maximum}]")
     return value
 
 
@@ -253,18 +254,26 @@ _SECRET_KEY_EXACT = {
     "apikey", "privatekey", "accesstoken", "refreshtoken",
     "fencingtoken", "authorization", "credential", "credentials",
     "clientsecret", "sessionkey", "encryptionkey", "signingkey",
-    "secretkey", "sharedsecret",
+    "secretkey", "sharedsecret", "jwt", "cookie", "setcookie",
 }
-_SECRET_KEY_SUFFIX = (
-    "password", "passwd", "secret", "apikey", "privatekey",
-    "accesstoken", "refreshtoken", "fencingtoken",
-    "authorization", "credentials", "secretkey")
+# Compound shapes (journal9a): "api_key_value", "bearer_token"
+# and "client_secret_value" carry the secret marker mid-key,
+# where exact/suffix matching never saw it and the plain value
+# reached durability.
+_SECRET_KEY_MARKERS = (
+    "password", "passwd", "apikey", "privatekey", "accesstoken",
+    "refreshtoken", "fencingtoken", "bearertoken", "sessiontoken",
+    "authtoken", "authorization", "credential", "secret",
+    "tokenvalue", "cookie", "jwt")
 _SECRET_KEY_ALLOW = {
     "tokenversion", "tokencount", "tokentype", "tokenid",
     "tokenname", "secretnote", "passwordhint"}
 _SECRET_VALUE_RE = re.compile(
-    r"Bearer\s+\S+|sk-[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{16}"
-    r"|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{8,}"
+    r"(?:Bearer|Basic)\s+\S+|sk[-_][A-Za-z0-9_-]{8,}"
+    r"|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{8,}"
+    r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"
+    r"|://[^/\s:@]+:[^/\s@]+@"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
 
 
@@ -273,8 +282,10 @@ def _is_secret_key(key: str) -> bool:
         c for c in _skeleton(key) if c.isalnum())
     if squashed in _SECRET_KEY_ALLOW:
         return False
-    return squashed in _SECRET_KEY_EXACT or squashed.endswith(
-        _SECRET_KEY_SUFFIX)
+    if squashed.startswith("secretary"):
+        return False
+    return squashed in _SECRET_KEY_EXACT or any(
+        marker in squashed for marker in _SECRET_KEY_MARKERS)
 
 
 def _redact_secret_value(text: str) -> str:
@@ -357,7 +368,19 @@ def _check_str_keys(value) -> None:
             stack.extend((sub, depth + 1) for sub in stored)
 
 
-def _snapshot_data(value, _depth: int = 0,
+class _Leaf:
+    """A callback-bearing leaf (tzinfo / numpy item) held
+    unconverted until the whole payload structure is frozen
+    (journal9a): converting leaves inline let a callback
+    mutate a not-yet-snapshotted sibling container, so the
+    hashed/stored payload was not the payload at call entry."""
+    __slots__ = ("value",)
+
+    def __init__(self, value):
+        self.value = value
+
+
+def _freeze_data(value, _depth: int = 0,
                    _seen: frozenset = frozenset(),
                    _budget: list | None = None):
     """Exact, plain-JSON snapshot of payload data, or TypeError.
@@ -392,7 +415,9 @@ def _snapshot_data(value, _depth: int = 0,
         exact = float.__float__(value)
         if not math.isfinite(exact):
             raise TypeError("payload numbers must be finite")
-        return exact
+        # -0.0 and 0.0 are one payload (journal9a): distinct
+        # hashes made the same numeric payload conflict.
+        return exact + 0.0 if exact == 0 else exact
     if isinstance(value, str):
         exact = str.__str__(value)
         if _has_surrogate(exact):
@@ -423,8 +448,7 @@ def _snapshot_data(value, _depth: int = 0,
             fold = _skeleton(key)
             if canon in out or fold in folded:
                 raise TypeError(
-                    "duplicate payload key after folding: "
-                    f"{canon[:64]!r}")
+                    "duplicate payload key after folding")
             folded.add(fold)
             _budget[0] += len(key)
             if _is_secret_key(key):
@@ -433,7 +457,7 @@ def _snapshot_data(value, _depth: int = 0,
                 # callback hiding in it never runs.
                 out[canon] = "[redacted]"
             else:
-                out[canon] = _snapshot_data(
+                out[canon] = _freeze_data(
                     sub, _depth + 1, seen, _budget)
         return out
     if isinstance(value, (list, tuple)):
@@ -444,8 +468,29 @@ def _snapshot_data(value, _depth: int = 0,
             stored = list.__getitem__(value, slice(None))
         else:
             stored = tuple.__getitem__(value, slice(None))
-        return [_snapshot_data(sub, _depth + 1, seen, _budget)
+        return [_freeze_data(sub, _depth + 1, seen, _budget)
                 for sub in stored]
+    if isinstance(value, (decimal.Decimal, datetime.datetime,
+                          datetime.date, datetime.time)) \
+            or type(value) is fractions.Fraction \
+            or type(value).__module__ == "numpy":
+        return _Leaf(value)
+    raise TypeError(
+        f"payload value of type {type(value).__name__} "
+        "has no exact JSON form")
+
+
+def _thaw_data(node, _budget):
+    """Convert frozen leaves; callbacks run only now, against
+    a structure they can no longer reshape (journal9a)."""
+    if isinstance(node, dict):
+        return {key: _thaw_data(sub, _budget)
+                for key, sub in node.items()}
+    if isinstance(node, list):
+        return [_thaw_data(sub, _budget) for sub in node]
+    if not isinstance(node, _Leaf):
+        return node
+    value = node.value
     if isinstance(value, decimal.Decimal):
         try:
             exact = float(decimal.Decimal.__str__(value))
@@ -453,7 +498,7 @@ def _snapshot_data(value, _depth: int = 0,
             raise TypeError("payload numbers must be finite") from exc
         if not math.isfinite(exact):
             raise TypeError("payload numbers must be finite")
-        return exact
+        return exact + 0.0 if exact == 0 else exact
     if type(value) is fractions.Fraction:
         try:
             exact = value.numerator / value.denominator
@@ -462,7 +507,7 @@ def _snapshot_data(value, _depth: int = 0,
             raise TypeError("payload numbers must be finite") from exc
         if not math.isfinite(exact):
             raise TypeError("payload numbers must be finite")
-        return exact
+        return exact + 0.0 if exact == 0 else exact
     if isinstance(value, (datetime.datetime, datetime.date,
                           datetime.time)):
         # Unbound isoformat bypasses subclass lies; a flipping
@@ -475,17 +520,27 @@ def _snapshot_data(value, _depth: int = 0,
         except Exception as exc:
             raise TypeError(
                 "payload date/time has no exact ISO form") from exc
-    if type(value).__module__ == "numpy":
-        try:
-            item = value.item()
-        except Exception as exc:
-            raise TypeError(
-                "payload scalar has no exact JSON form") from exc
-        if type(item) in (int, float, str, bool) or item is None:
-            return _snapshot_data(item, _depth + 1, _seen, _budget)
+    # numpy scalar
+    try:
+        item = value.item()
+    except Exception as exc:
+        raise TypeError(
+            "payload scalar has no exact JSON form") from exc
+    if type(item) in (int, float, str, bool) or item is None:
+        return _thaw_data(
+            _freeze_data(item, 0, frozenset(), _budget), _budget)
     raise TypeError(
         f"payload value of type {type(value).__name__} "
         "has no exact JSON form")
+
+
+def _snapshot_data(value, _depth: int = 0,
+                   _seen: frozenset = frozenset(),
+                   _budget: list | None = None):
+    if _budget is None:
+        _budget = [0]
+    return _thaw_data(
+        _freeze_data(value, _depth, _seen, _budget), _budget)
 
 
 def payload_hash(payload: dict) -> str:
@@ -515,8 +570,7 @@ def _parse_payload(raw: bytes) -> dict:
         obj = {}
         for key, value in pairs:
             if key in obj:
-                raise ValueError(
-                    f"duplicate JSON key {key[:64]!r}")
+                raise ValueError("duplicate JSON key")
             obj[key] = value
         return obj
 
@@ -526,7 +580,9 @@ def _parse_payload(raw: bytes) -> dict:
         # (inf -> None) matched, and verified clean (journal5a).
         value = float(token)
         if not math.isfinite(value):
-            raise ValueError(f"non-finite JSON number {token!r}")
+            # No token echo: a forged 1e<100k digits> frame
+            # made a 100k-char corruption error.
+            raise ValueError("non-finite JSON number")
         return value
 
     if raw[:3] == b"\xef\xbb\xbf":
@@ -559,7 +615,10 @@ def _parse_payload(raw: bytes) -> dict:
         # a nested NFD key was silently remapped on load, and
         # a raw secret value was laundered by redaction.
         snapshot = _snapshot_data(payload["data"])
-        if snapshot != payload["data"]:
+        # JSON-spelling equality, not ==: -0.0 == 0.0 hid a
+        # stored spelling this journal never writes (9a).
+        if json.dumps(snapshot, sort_keys=True) != json.dumps(
+                payload["data"], sort_keys=True):
             raise CorruptionError(
                 "frame data is not stored canonical")
         payload["data"] = snapshot
@@ -631,7 +690,7 @@ def decode_frame(buf: bytes, offset: int):
     # Exact int: a subclass with lying __add__ crashed the
     # header slice untyped / returned a lying next offset.
     if type(offset) is not int or offset < 0 or offset > len(buf):
-        raise CorruptionError(f"bad frame offset {offset!r}")
+        raise CorruptionError("bad frame offset")
     if len(buf) - offset < _HEADER.size:
         return None, offset  # torn tail: not even a full header
     header = buf[offset:offset + _HEADER.size]
@@ -737,9 +796,7 @@ class FencedAuthority:
                 f"stale epoch/term: got epoch={epoch} term={term}, "
                 f"current epoch={cur_epoch} term={cur_term}")
         if term == cur_term and leader_id != cur_leader:
-            raise FencingError(
-                f"wrong leader for term {term}: {leader_id!r} != "
-                f"{cur_leader!r}")
+            raise FencingError(f"wrong leader for term {term}")
         if token_version < cur_version:
             raise FencingError(
                 f"stale token_version: {token_version} < {cur_version}")
@@ -765,6 +822,9 @@ class DeterministicJournal:
         # deterministic journal on NUL is silent record loss.
         self.path = str(validate_state_path(
             path, what="deterministic journal path"))
+        # Pinned at init (journal9a): retargeting .path after
+        # init appended this handle's chain into another file.
+        self._pinned_path = self.path
         self.authority = authority
         self._lock = threading.RLock()
         self._frames: list[dict] = []
@@ -1071,6 +1131,24 @@ class DeterministicJournal:
             raise
         return fd, created, True
 
+    def _authority_state(self):
+        """Authority + path + poison identity, snapshotted
+        before payload callbacks run (journal9a): a callback
+        flipping epoch/leader/secret, swapping the authority
+        object for a validate() no-op, retargeting the path
+        or clearing poison mid-append must not widen the
+        fence the append is then judged against."""
+        auth = self.authority
+        if type(auth) is not FencedAuthority:
+            raise FencingError("authority is corrupt")
+        if self.path != self._pinned_path:
+            raise CorruptionError("journal path changed since open")
+        secret = auth.secret
+        return (auth, self.path, self._poisoned, auth.epoch,
+                auth.term, auth.leader_id, auth.token_version,
+                bytes(secret) if type(secret) in
+                (bytes, bytearray) else None)
+
     def append_batch(self, items: list[dict]) -> list[dict]:
         """Append a batch with ONE fsync (group commit)."""
         if isinstance(items, (str, bytes, dict)) or not hasattr(
@@ -1082,6 +1160,9 @@ class DeterministicJournal:
             if len(bounded) > 10_000:
                 raise ValueError("batch too large")
         items = bounded
+        state_before = self._authority_state()
+        if self._poisoned is not None:
+            raise CorruptionError(self._poisoned)
         if not items:
             # An empty flush on a vanished/poisoned journal
             # reported success (journal6a).  Flock first so the
@@ -1134,6 +1215,9 @@ class DeterministicJournal:
             if len(item["_payload"]) > _MAX_PAYLOAD:
                 raise ValueError("payload too large")
             items[_idx] = item
+        if self._authority_state() != state_before:
+            raise FencingError(
+                "authority changed during append")
         with _lock_for_path(self.path), self._lock:
             if self._poisoned is not None:
                 raise CorruptionError(self._poisoned)
@@ -1173,6 +1257,8 @@ class DeterministicJournal:
 
     def _append_locked(self, items, fd, created, writable):
         """Adopt, plan, encode, write — caller holds the flock."""
+        if type(self.authority) is not FencedAuthority:
+            raise FencingError("authority is corrupt")
         self._adopt_external_locked()
         # 1. Re-validate fencing for EVERY item before ANY
         # durability (the authority may have moved while this
@@ -1430,6 +1516,8 @@ class DeterministicJournal:
     # ---------------------------------------------------------- verify / replay
     def verify(self) -> bool:
         """Re-read from disk and verify the full chain.  True = clean."""
+        if self.path != self._pinned_path:
+            return False
         with _lock_for_path(self.path):
             return self._verify_locked()
 

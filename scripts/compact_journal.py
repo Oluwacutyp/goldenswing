@@ -49,6 +49,8 @@ for _stream in (_sys.stdout, _sys.stderr):
         _stream.reconfigure(encoding="utf-8", errors="replace")
 
 import argparse
+import base64
+import binascii
 import datetime as dt
 import hashlib
 import json
@@ -114,6 +116,52 @@ _SECRET_LABEL = re.compile(
     r"[A-Za-z0-9_-]{4,}")
 
 
+def _encoded_secret(text: str) -> bool:
+    """Base64/hex/split secret shapes (journal9c): a type or
+    filename carrying token=... encoded, or sk- split from
+    its live- tail, is the secret wearing a disguise."""
+    if re.search(r"(?i)\bsk[\s\-_.]*live[\s\-_.]*"
+                 r"[A-Za-z0-9_-]{6,}", text):
+        return True
+    for token in re.findall(r"[A-Za-z0-9+/=_-]{12,}", text):
+        candidates = []
+        if re.fullmatch(r"[0-9A-Fa-f]+", token) \
+                and len(token) % 2 == 0 and len(token) >= 24:
+            try:
+                candidates.append(bytes.fromhex(token))
+            except ValueError:
+                pass
+        padded = token.rstrip("=")
+        padded += "=" * (-len(padded) % 4)
+        try:
+            candidates.append(base64.b64decode(
+                padded, altchars=b"-_", validate=False))
+        except (binascii.Error, ValueError):
+            pass
+        for raw in candidates:
+            try:
+                decoded = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            if decoded.isprintable() and (
+                    _SECRET_LABEL.search(decoded)
+                    or re.search(
+                        r"(?i)(?:token|secret|password|api[_-]?key)"
+                        r"\s*[:=]", decoded)):
+                return True
+    return False
+
+
+def _secret_shaped_path(path: Path) -> bool:
+    for part in (path.name,):
+        if _SECRET_LABEL.search(part) or _encoded_secret(part) \
+                or re.search(
+                    r"(?i)(?:token|secret|password|api[_-]?key)"
+                    r"[-_.][A-Za-z0-9]{6,}", part):
+            return True
+    return False
+
+
 def _label(raw: bytes) -> str:
     """Display-only type label, terminal-safe: ANSI/bidi/
     zero-width bytes in a journal type must not forge the
@@ -121,7 +169,7 @@ def _label(raw: bytes) -> str:
     content that must not echo into operator logs
     (journal8c)."""
     text = raw.decode("utf-8", "replace")
-    if _SECRET_LABEL.search(text):
+    if _SECRET_LABEL.search(text) or _encoded_secret(text):
         return "?"
     text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text)
     text = re.sub(r"\x1b.", "", text)
@@ -559,6 +607,15 @@ def _scan(src: Path, cutoff: str, total: int) -> dict:
                         label = _label(str(rec.get("type", "?"))
                                        .encode("utf-8", "replace"))
                     else:
+                        # Every seq voice in the damaged
+                        # oversized line is chain evidence
+                        # (journal9c), not only the first.
+                        for _m in re.finditer(
+                                rb'"seq"\s*:\s*(-?[0-9]{1,18})',
+                                bytes(buf)):
+                            note_seq(
+                                {"seq": int(_m.group(1))},
+                                lineno)
                         decisions.append(_DAMAGED)
                         damaged_n += 1
                         m = TYPE_RE.search(bytes(buf[:160]))
@@ -584,9 +641,9 @@ def _scan(src: Path, cutoff: str, total: int) -> dict:
                     # the chain clean (scripts9c).  The seq
                     # token is read bounded, never echoed
                     # beyond its number.
-                    _m = re.search(
-                        rb'"seq"\s*:\s*(-?[0-9]{1,18})', line)
-                    if _m:
+                    for _m in re.finditer(
+                            rb'"seq"\s*:\s*(-?[0-9]{1,18})',
+                            line):
                         note_seq(
                             {"seq": int(_m.group(1))}, lineno)
                     decisions.append(_DAMAGED)
@@ -786,6 +843,12 @@ def main(argv: list[str] | None = None) -> int:
         args.keep_days = 3
 
     src, dst = Path(args.src), Path(args.dst)
+    if _secret_shaped_path(src) or _secret_shaped_path(dst):
+        # Never echo the name: the refusal itself would leak
+        # the secret into operator logs (journal9c).
+        print("source/destination name carries a secret; "
+              "refusing")
+        return 2
     if str(src).strip() in ("-", "--") \
             or str(dst).strip() in ("-", "--"):
         print("source/destination must not be dash")
@@ -900,6 +963,10 @@ def main(argv: list[str] | None = None) -> int:
     print(f"\ndone in {time.monotonic()-t0:.0f}s")
     print(f"kept    {scan['kept_n']:,} records  {written/1e6:,.1f} MB -> {dst}")
     print(f"dropped {scan['dropped_n']:,} records  {scan['dropped_b']/1e6:,.1f} MB")
+    print(f"blank lines kept verbatim: {scan['blank_n']:,}")
+    print(f"total lines written: "
+          f"{scan['kept_n'] + scan['dropped_n'] + scan['blank_n']:,} "
+          f"(kept + compaction_pad + blank)")
     if pads:
         print(f"compaction_pad records written: {pads:,} "
               f"(dropped seq slots preserved in position; "

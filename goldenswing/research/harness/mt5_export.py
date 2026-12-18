@@ -23,6 +23,8 @@ element — never silently zero-costed.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import csv
 import math
 import os
@@ -105,6 +107,35 @@ def _fold_leet_tokens(text: str) -> str:
 
 
 
+def _encoded_secret_token(token: str) -> bool:
+    candidates = []
+    if re.fullmatch(r"[0-9A-Fa-f]+", token) \
+            and len(token) % 2 == 0 and len(token) >= 24:
+        try:
+            candidates.append(bytes.fromhex(token))
+        except ValueError:
+            pass
+    padded = token.rstrip("=")
+    padded += "=" * (-len(padded) % 4)
+    try:
+        candidates.append(base64.b64decode(
+            padded, altchars=b"-_", validate=False))
+    except (binascii.Error, ValueError):
+        pass
+    for raw in candidates:
+        try:
+            decoded = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if decoded.isprintable() and (
+                _SECRET_SHAPE_RE.search(decoded)
+                or re.search(
+                    r"(?i)(?:token|secret|password|api[_-]?key)"
+                    r"\s*[:=]", decoded)):
+            return True
+    return False
+
+
 def _redact_secrets(text: str) -> str:
     folded = unicodedata.normalize("NFKD", _decode_encoded(text))
     folded = "".join(
@@ -112,6 +143,14 @@ def _redact_secrets(text: str) -> str:
         if unicodedata.category(ch) not in ("Cf", "Cs")
         and not unicodedata.category(ch).startswith("M"))
     folded = _fold_leet_tokens(folded.translate(_HOMOGLYPHS))
+    folded = re.sub(
+        r"[A-Za-z0-9+/=_-]{12,}",
+        lambda m: "<redacted>"
+        if _encoded_secret_token(m.group(0)) else m.group(0),
+        folded)
+    folded = re.sub(
+        r"(?i)\bsk[\s\-_.]*live[\s\-_.]*[A-Za-z0-9_-]{6,}",
+        "<redacted>", folded)
     folded = _SECRET_SHAPE_RE.sub("<redacted>", folded)
     folded = _SECRET_SPACE_RE.sub(
         lambda m: f"{m.group(1)}=<redacted>"
@@ -141,10 +180,28 @@ def _one_line(value) -> str:
 
 
 def _canon_label(value: str) -> str:
-    text = unicodedata.normalize("NFKC", str.__str__(value))
-    text = "".join(ch for ch in text
-                   if ch not in "\u200b\u200c\u200d\ufeff\u00ad")
-    return " ".join(text.split()).casefold()
+    """Encoded/combining/separator respellings of a column or
+    symbol label are that label (journal9c): "%74ime" beside
+    "time" is a duplicate column, "Spread_USD" is the spread
+    column respelled, never an unrelated extra."""
+    text = unicodedata.normalize(
+        "NFKD", _decode_encoded(str.__str__(value)))
+    text = "".join(
+        ch for ch in text
+        if unicodedata.category(ch) not in ("Cf", "Cs")
+        and not unicodedata.category(ch).startswith("M"))
+    text = " ".join(
+        _fold_leet_tokens(
+            text.translate(_HOMOGLYPHS)).split()).casefold()
+    compact = re.sub(r"[^a-z0-9]", "", text)
+    leet_compact = re.sub(
+        r"[^a-z0-9]", "", text.translate(_LEET))
+    for known in _REQUIRED + ("spread_usd", "tick_volume"):
+        folded = known.replace("_", "")
+        if compact == folded or leet_compact == folded:
+            return known
+    return text.replace("-", "_").replace(".", "_") \
+        .replace(" ", "_")
 
 
 def _plain_int(value):
@@ -225,6 +282,14 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
         if not names:
             raise FileNotFoundError(
                 f"no mt5-{timeframe}-*.csv in {export_dir}")
+        if len(names) > 1:
+            # Two members for one timeframe is ambiguous
+            # measured history (journal9c): picking the
+            # lexicographically last silently discarded the
+            # other export.
+            raise ValueError(
+                f"multiple ambiguous mt5-{timeframe}-*.csv "
+                f"members in {export_dir}: {names}")
         for name in names:
             token = name[len(prefix):-len(".csv")]
             # Any letters in the tag are a symbol claim: a
@@ -411,8 +476,24 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
     samples: list[TradeSample] = []
     skipped = 0
     seen_ids: set[str] = set()
+    seen_objects: set[int] = set()
     has_spread = spread_values is not None
+    # A respelled/duplicate spread column is ambiguous
+    # friction (journal9c): minting spread=None samples
+    # silently zero-costed them downstream.
+    _spread_cols = [
+        c for c in bars.columns
+        if isinstance(c, str) and _canon_label(c) == "spread_usd"]
+    ambiguous_spread = len(_spread_cols) > 1 or (
+        bool(_spread_cols) and not has_spread)
     for cand in candidates:
+        if id(cand) in seen_objects:
+            # One aliased candidate object xN is one sample,
+            # however its flipping properties respell it
+            # (journal9c).
+            skipped += 1
+            continue
+        seen_objects.add(id(cand))
         try:
             outcome = cand.outcome
             sig = outcome.signal
@@ -426,7 +507,7 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
             if isinstance(playbook, str):
                 playbook = str.__str__(playbook)
             if foreign or entry_i is None or exit_i is None \
-                    or not (0 <= entry_i <= exit_i < len(bars)) \
+                    or not (0 <= entry_i <= exit_i < len(stamps)) \
                     or direction not in (1, -1) \
                     or entry_ref is None \
                     or not _GOLD_PRICE_MIN <= entry_ref \
@@ -442,7 +523,11 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
                     or playbook[:1] in "=+-@#|<>()[]`" \
                     or any(not ch.isprintable()
                            or ch in "\u2028\u2029|<>()[]`"
-                           for ch in playbook):
+                           for ch in playbook) \
+                    or ambiguous_spread \
+                    or (isinstance(playbook, str)
+                        and _redact_secrets(playbook)
+                        != playbook):
                 skipped += 1
                 continue
             # Stop side: a long's invalidation sits BELOW entry,

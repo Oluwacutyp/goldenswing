@@ -188,6 +188,31 @@ def _terminal_total(row: dict) -> int:
     return sum(row["terminal"].values())
 
 
+_FORMAT_CHARS = "\u200b\u200c\u200d\ufeff\u00ad\u2060\ufe0f"
+
+
+def _integral_dress(value):
+    """Exact integral identity in Decimal/Fraction/numpy dress
+    (jrnl9b: a Decimal/numpy ticket orphaned its close as
+    unattributed while the route reconciled clean).  Economics
+    in such dress stay ungraded; identity is exact or absent."""
+    if isinstance(value, bool):
+        return None
+    module = type(value).__module__
+    if module in ("decimal", "fractions", "numpy"):
+        try:
+            number = int(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        try:
+            if value != number or abs(number) > 10 ** 18:
+                return None
+        except Exception:  # noqa: BLE001 - evil dress
+            return None
+        return number
+    return None
+
+
 def _identity(value):
     """An alert/ticket identity: non-empty str or exact int,
     normalized to str.  Bool/float/list identities collided
@@ -197,8 +222,11 @@ def _identity(value):
         # alert respelled, not a second identity that orphans
         # the close (jrnl7b/8b; summary canon_id agrees).
         text = unicodedata.normalize("NFKC", str.__str__(value))
-        match = re.fullmatch(r"\+?([0-9]{1,19})(?:\.0+)?",
-                             text.strip())
+        text = "".join(ch for ch in text
+                       if ch not in _FORMAT_CHARS)
+        match = re.fullmatch(
+            r"\+?\s*([0-9]{1,19})(?:\.0*)?",
+            text.strip())
         if match:
             return str(int(match.group(1)))
         text = "".join(_canon(text).split())
@@ -209,7 +237,8 @@ def _identity(value):
             and float.__float__(value).is_integer() \
             and abs(value) <= 10 ** 18:
         return str(int(float.__float__(value)))
-    return None
+    dress = _integral_dress(value)
+    return str(dress) if dress is not None else None
 
 
 def _ticket(value):
@@ -227,14 +256,20 @@ def _ticket(value):
             and 0 < value <= 10 ** 18:
         return int(float.__float__(value))
     if isinstance(value, str):
-        # "+9" / fullwidth / "9.0" are ticket 9 respelled.
+        # "+9" / fullwidth / "9.0" / "9<zw>" / "+ 9" / "9."
+        # are ticket 9 respelled (jrnl9b format-char dress
+        # orphaned the loss as unattributed).
         text = unicodedata.normalize(
             "NFKC", str.__str__(value)).strip()
-        match = re.fullmatch(r"\+?([0-9]{1,19})(?:\.0+)?", text)
+        text = "".join(ch for ch in text
+                       if ch not in _FORMAT_CHARS)
+        match = re.fullmatch(
+            r"\+?\s*([0-9]{1,19})(?:\.0*)?", text)
         if match:
             number = int(match.group(1))
             return number if number > 0 else None
-    return None
+    dress = _integral_dress(value)
+    return dress if dress is not None and dress > 0 else None
 
 
 def _count(value) -> int:
@@ -256,10 +291,18 @@ def _label(value, cap=128) -> str:
 
 _SECRET_SPACE_RE = re.compile(
     r"(?i)\b(api[ _-]?key|access[ _-]?token|bot[ _-]?token|"
-    r"token|secret|password|passwd)\s+\S+")
+    r"auth[ _-]?token|token|secret|password|passwd|cookie|"
+    r"session(?:[ _-]?id)?|chat[ _-]?id|account[ _-]?id|"
+    r"owner[ _-]?id|mirror[ _-]?id|dG9rZW4=|c2VjcmV0|"
+    r"cGFzc3dvcmQ=)\s+\S+")
 
 
 def _redact_label(text: str) -> str:
+    # Percent-encoded separator dress ("token%20X", jrnl9b)
+    # is a space to every downstream decoder; scan it as one.
+    text = re.sub(r"%(?:20|09|0a|0d)", " ", text,
+                  flags=re.IGNORECASE)
+    text = re.sub(r"%(?:3d|3a)", "=", text, flags=re.IGNORECASE)
     return _SECRET_SPACE_RE.sub(r"\1=<redacted>", _redact(text))
 
 
@@ -289,7 +332,8 @@ def _plain_snapshot(value, depth=0):
 
 _KNOWN_FIELDS = (
     "type", "playbook", "alert_id", "ticket", "trade_id",
-    "r_net", "r_multiple", "reason", "outcome", "kind",
+    "r_net", "r_multiple", "pnl_money", "pnl", "profit",
+    "reason", "outcome", "kind",
     "evaluation_source", "source", "decision", "reason_code",
     "stall", "validity_expired", "structure_break", "preserve")
 _KNOWN_TYPES = ("evaluation", "open", "management_verdict",
@@ -302,7 +346,7 @@ def _fingerprint(rec: dict):
     try:
         return repr(sorted(
             (str(k), repr(v)) for k, v in rec.items()))
-    except Exception:  # noqa: BLE001 - unrepr-able is unique
+    except (Exception, SystemExit):  # noqa: BLE001
         return None
 
 
@@ -538,6 +582,60 @@ class LedgerFold:
             self._managed_tickets.setdefault(name, set()).add(
                 managed_id)
 
+    def _graded_r(self, rec: dict, primary: str):
+        """The R to grade, or None ungraded.  Present-but-junk
+        R (Decimal/str/bool/NaN/inf dress, jrnl9b) and
+        economics twins contradicting it (r_multiple / pnl
+        sign split) are corrupt named in reconciliation —
+        never a clean reconciles=yes over an ungraded or
+        sign-split close.  Absent R stays honestly ungraded."""
+        def _exact(value):
+            if isinstance(value, bool) or not isinstance(
+                    value, (int, float)):
+                return None
+            try:
+                number = float.__float__(value) \
+                    if isinstance(value, float) \
+                    else float(int.__int__(value))
+            except OverflowError:
+                return None
+            return number if math.isfinite(number) else None
+
+        r_value = rec.get(primary)
+        twins = [k for k in ("r_net", "r_multiple")
+                 if k != primary and rec.get(k) is not None]
+        pnl_keys = [k for k in ("pnl_money", "pnl", "profit")
+                    if rec.get(k) is not None]
+        if r_value is None:
+            if twins or pnl_keys:
+                self._corrupt_records += 1
+            return None
+        r_float = _exact(r_value)
+        if r_float is None or abs(r_float) > 1000.0:
+            self._corrupt_records += 1
+            return None
+        for key in twins:
+            twin = _exact(rec.get(key))
+            if twin is None or abs(twin - r_float) > 0.011:
+                self._corrupt_records += 1
+                return None
+        pnl_signs = set()
+        for key in pnl_keys:
+            pnl = _exact(rec.get(key))
+            if pnl is None:
+                self._corrupt_records += 1
+                return None
+            if abs(pnl) >= 0.005:
+                pnl_signs.add(pnl > 0)
+            if abs(pnl) >= 0.005 and abs(r_float) >= 0.005 \
+                    and (pnl > 0) != (r_float > 0):
+                self._corrupt_records += 1
+                return None
+        if len(pnl_signs) > 1:
+            self._corrupt_records += 1
+            return None
+        return r_float
+
     def _close_one(self, *, name, reason, r_value,
                    alert_id, ticket) -> None:
         if name is None:
@@ -616,7 +714,7 @@ class LedgerFold:
         self._close_one(
             name=(op.get("playbook") if op is not None else None),
             reason=rec.get("reason"),
-            r_value=rec.get("r_net"),
+            r_value=self._graded_r(rec, "r_net"),
             alert_id=alert_id, ticket=ticket)
 
     def _add_trade(self, rec: dict) -> None:
@@ -649,7 +747,7 @@ class LedgerFold:
         self._close_one(
             name=(op.get("playbook") if op is not None else None),
             reason="broker_close",
-            r_value=rec.get("r_multiple"),
+            r_value=self._graded_r(rec, "r_multiple"),
             alert_id=None, ticket=ticket)
 
     def result(self) -> dict:
@@ -781,8 +879,38 @@ def build_ledger(records: list[dict],
             or records is None \
             or not hasattr(records, "__iter__"):
         records = []
-    for rec in records:
-        fold.add_record(rec)
+    if isinstance(records, list):
+        # Stored members win (jrnl9b): a list subclass whose
+        # __iter__ claims a +2R win over a stored -2R loss
+        # reconciled clean.  Same object listed twice is an
+        # alias, not a second evaluation sample.
+        stored = list.__getitem__(records, slice(None))
+        seen_obj = set()
+        for rec in stored:
+            if isinstance(rec, dict):
+                if id(rec) in seen_obj:
+                    continue
+                seen_obj.add(id(rec))
+            fold.add_record(rec)
+        return fold.result()
+    if isinstance(records, tuple):
+        stored = list(tuple.__getitem__(records, slice(None)))
+        seen_obj = set()
+        for rec in stored:
+            if isinstance(rec, dict):
+                if id(rec) in seen_obj:
+                    continue
+                seen_obj.add(id(rec))
+            fold.add_record(rec)
+        return fold.result()
+    try:
+        for rec in records:
+            fold.add_record(rec)
+    except (Exception, SystemExit):  # noqa: BLE001
+        # Torn/forged stream (jrnl9b): corrupt named, totals
+        # partial — never a crash, never an empty clean book.
+        # KeyboardInterrupt propagates.
+        fold._corrupt_records += 1
     return fold.result()
 
 
@@ -836,21 +964,34 @@ def render_lines(ledger: dict) -> list[str]:
                          and abs(_tr) <= 1e6 else 0.0)
     by_route = ledger.get("by_route")
     by_route = by_route if isinstance(by_route, dict) else {}
-    not_called = ledger.get("not_called")
-    not_called = ([_label(n) for n in not_called[:200]]
-                  if isinstance(not_called, (list, tuple)) else [])
+    not_called_in = ledger.get("not_called")
+    # Caps name their cut (jrnl9b): a silently truncated
+    # not-called/gap/ticket list hid late dissent and lied
+    # about its own count.
+    not_called_total = len(not_called_in) \
+        if isinstance(not_called_in, (list, tuple)) else 0
+    not_called = ([_label(n) for n in not_called_in[:200]]
+                  if isinstance(not_called_in,
+                                (list, tuple)) else [])
     unatt_in = ledger.get("unattributed_closes")
     unatt = unatt_in if isinstance(unatt_in, dict) else {}
+    _tickets_in = unatt.get("tickets")
+    tickets_total = len(_tickets_in) \
+        if isinstance(_tickets_in, list) else 0
     unatt = {"count": _count(unatt.get("count")),
-             "tickets": [t for t in unatt.get("tickets", [])[:20]
+             "tickets": [t for t in _tickets_in[:20]
                          if _ticket(t) is not None]
-             if isinstance(unatt.get("tickets"), list) else []}
-    violations = ledger.get("isolation_violations")
-    violations = ([v for v in violations if isinstance(v, dict)]
-                  if isinstance(violations, list) else [])
-    gaps = ledger.get("reconciliation_gaps")
-    gaps = ([_label(g, 256) for g in gaps[:50]]
-            if isinstance(gaps, list) else [])
+             if isinstance(_tickets_in, list) else []}
+    violations_in = ledger.get("isolation_violations")
+    violations = ([v for v in violations_in
+                   if isinstance(v, dict)]
+                  if isinstance(violations_in, list) else [])
+    violations_total = len(violations)
+    violations = violations[:50]
+    gaps_in = ledger.get("reconciliation_gaps")
+    gaps_total = len(gaps_in) if isinstance(gaps_in, list) else 0
+    gaps = ([_label(g, 256) for g in gaps_in[:50]]
+            if isinstance(gaps_in, list) else [])
     ledger = {**ledger, "by_route": by_route,
               "not_called": not_called,
               "unattributed_closes": unatt,
@@ -894,8 +1035,12 @@ def render_lines(ledger: dict) -> list[str]:
             > c["evaluated"]
             or abs(total_r) > 1000.0 * graded
             or wins + losses > graded
-            or (graded and wins == graded and total_r <= 0)
-            or (graded and losses == graded and total_r >= 0))
+            # Each win is >= 0.005R, each loss <= -0.005R:
+            # a sub-cent total cannot be an all-win book.
+            or (graded and wins == graded
+                and total_r < 0.005 * graded)
+            or (graded and losses == graded
+                and total_r > -0.005 * graded))
 
     inconsistent = (
         # Forged +999R over zero graded trades, duplicate
@@ -918,6 +1063,11 @@ def render_lines(ledger: dict) -> list[str]:
         or totals["candidate"] > totals["evaluated"]
         or totals["fully_graded"] > totals["closed"]
         or totals["submitted"] > totals["accepted"])
+    def _r_text(value: float) -> str:
+        # Sub-cent R carries no sign (jrnl9b: "-0.00R").
+        return "0.00R" if abs(value) < 0.005 \
+            else f"{value:+.2f}R"
+
     if inconsistent:
         lines = [("lifecycle ledger (audit P2): totals "
                   "inconsistent — withheld, never rendered as "
@@ -940,8 +1090,10 @@ def render_lines(ledger: dict) -> list[str]:
              f"{totals['managed']} managed · "
              f"{totals['closed']} closed · "
              f"{totals['fully_graded']} graded "
-             f"({totals['total_r']:+.2f}R)"),
+             f"({_r_text(totals['total_r'])})"),
         ]
+    _routes_shown = 0
+    _routes_omitted = 0
     for name, row in ledger["by_route"].items():
         if not isinstance(row, dict):
             continue
@@ -958,6 +1110,10 @@ def render_lines(ledger: dict) -> list[str]:
                else {}}
         if not any(row[stage] for stage in STAGES):
             continue
+        if _routes_shown >= 200:
+            _routes_omitted += 1
+            continue
+        _routes_shown += 1
         top_refusal = ""
         if row["refusals_by_code"]:
             code, n = min(row["refusals_by_code"].items(),
@@ -975,12 +1131,18 @@ def render_lines(ledger: dict) -> list[str]:
             f"managed {row['managed']} · "
             f"closed {row['closed']} · "
             f"graded {row['fully_graded']} "
-            f"({row['total_r']:+.2f}R)")
+            f"({_r_text(row['total_r'])})")
+    if _routes_omitted:
+        lines.append(
+            f"  … and {_routes_omitted} more active route(s) "
+            f"not shown (render cap, totals above include them)")
     if ledger["not_called"]:
+        _more = not_called_total - len(ledger["not_called"])
         lines.append(
             f"  never called in this window "
-            f"({len(ledger['not_called'])}): "
-            f"{', '.join(ledger['not_called'])}")
+            f"({not_called_total}): "
+            f"{', '.join(ledger['not_called'])}"
+            + (f", … and {_more} more" if _more > 0 else ""))
     if totals["candidates_analytical"]:
         lines.append(
             f"  analytical candidates are historical — "
@@ -992,7 +1154,9 @@ def render_lines(ledger: dict) -> list[str]:
         lines.append(
             f"  unattributed closes: {unatt['count']} — close "
             f"record(s) with no matching open in this window "
-            f"(tickets: {unatt['tickets']})")
+            f"(tickets: {unatt['tickets']}"
+            + (f", … and {tickets_total - 20} more"
+               if tickets_total > 20 else "") + ")")
     if ledger["close_duplicates_suppressed"]:
         lines.append(
             f"  close duplicates suppressed: "
@@ -1012,6 +1176,10 @@ def render_lines(ledger: dict) -> list[str]:
             f"analytical ({_label(viol.get('source'))}) candidate reached "
             f"the broker ({_label(viol.get('order_result'))}) — warmup/replay "
             f"candidates must never be submitted")
+    if violations_total > len(ledger["isolation_violations"]):
+        lines.append(
+            f"  … and {violations_total - len(ledger['isolation_violations'])} "
+            f"more isolation violation(s) not shown")
     if ledger["frame_mismatches"]:
         lines.append(
             f"  frame mismatches: {ledger['frame_mismatches']} "
@@ -1028,6 +1196,11 @@ def render_lines(ledger: dict) -> list[str]:
     else:
         for gap in ledger["reconciliation_gaps"]:
             lines.append(f"  RECONCILIATION GAP: {gap}")
+        if gaps_total > len(ledger["reconciliation_gaps"]):
+            lines.append(
+                f"  RECONCILIATION GAP: … and "
+                f"{gaps_total - len(ledger['reconciliation_gaps'])} "
+                f"more gap(s) not shown")
     return lines
 
 

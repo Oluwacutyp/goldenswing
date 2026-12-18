@@ -81,19 +81,28 @@ def _exact_num(value):
 
 _SECRET_SPACE_RE = re.compile(
     r"(?i)\b(api[ _-]?key|access[ _-]?token|bot[ _-]?token|"
-    r"token|secret|password|passwd)\s+\S+")
+    r"auth[ _-]?token|token|secret|password|passwd|cookie|"
+    r"session(?:[ _-]?id)?|chat[ _-]?id|account[ _-]?id|"
+    r"owner[ _-]?id|mirror[ _-]?id)\s+\S+")
 
 
 _LEET = str.maketrans({"0": "o", "1": "l", "3": "e", "4": "a",
                        "5": "s", "7": "t", "@": "a", "$": "s"})
 _SECRET_WORDS = frozenset({
     "token", "secret", "password", "passwd", "apikey",
-    "accesstoken", "bottoken", "bearer",
+    "accesstoken", "bottoken", "bearer", "authtoken",
+    "cook1e", "sess1on", "sess1on1d", "chat1d", "account1d",
+    "owner1d", "m1rror1d",
     "credent1a1", "credent1a1s", "pr1vatekey",
-    "author1zat1on"})
+    "author1zat1on",
+    # Base64 keyword dress (jrnl9b): "dG9rZW4= X" is
+    # "token X" to every downstream decoder.
+    "dg9rzwa", "c2vjcmvo", "cgfzcedvcmq"})
 _SECRET_KEY_WORDS = ("token", "secret", "password", "passwd",
                      "ap1key", "pr1vatekey", "credent1a1",
-                     "author1zat1on")
+                     "author1zat1on", "cook1e", "sess1on",
+                     "chat1d", "account1d", "owner1d",
+                     "m1rror1d")
 
 
 def _leet_squash(text: str) -> str:
@@ -106,6 +115,10 @@ def _redact_text(text: str) -> str:
     """Secrets in any dress (jrnl8b): space form, leet /
     homoglyph keyword ("p4ssword X", "tоken X"), and
     "Authorization Basic X" all rode the journal verbatim."""
+    # Percent-encoded separator dress ("token%20X", jrnl9b).
+    text = re.sub(r"%(?:20|09|0a|0d)", " ", text,
+                  flags=re.IGNORECASE)
+    text = re.sub(r"%(?:3d|3a)", "=", text, flags=re.IGNORECASE)
     text = _SECRET_SPACE_RE.sub(r"\1=<redacted>", _redact(text))
     words = text.split(" ")
     out, i = [], 0
@@ -287,11 +300,21 @@ def log_signal(journal, *, signal_id: str, playbook: str,
                       and not isinstance(bar_ts, bool) else None,
             "entry": _exact_num(entry),
             "stop": _exact_num(stop),
+            # Stored members win (jrnl9b): a list subclass
+            # whose __iter__ claims [999] over stored targets
+            # journaled the claim, not the stored evidence.
             "targets": [n for n in (
-                        _exact_num(x) for x in targets)
+                        _exact_num(x) for x in (
+                            list.__getitem__(targets, slice(None))
+                            if isinstance(targets, list) else
+                            tuple.__getitem__(targets, slice(None))))
                         if n is not None]
                        if isinstance(targets, (list, tuple)) else [],
-            "factors": _plain(list(factors))
+            "factors": _plain(
+                        list.__getitem__(factors, slice(None))
+                        if isinstance(factors, list) else
+                        list(tuple.__getitem__(
+                            factors, slice(None))))
                        if isinstance(factors, (list, tuple)) else [],
             "dxy_corr": _exact_num(dxy_corr),
             "urgency": _exact_num(urgency),
@@ -348,13 +371,45 @@ def log_signal(journal, *, signal_id: str, playbook: str,
         return {}
 
 
+_MAX_SIGNALS = 100_000
+
+
 def signal_records(records: list[dict]) -> list[dict]:
     """All structured signal records in a journal read."""
     if isinstance(records, (str, bytes, dict)) or records is None \
             or not hasattr(records, "__iter__"):
         return []
+    # Stored members win over a lying list/tuple subclass
+    # __iter__ (jrnl9b: stored gated loss, iterated accepted).
+    if isinstance(records, list):
+        records = list.__getitem__(records, slice(None))
+    elif isinstance(records, tuple):
+        records = list(tuple.__getitem__(records, slice(None)))
     out = []
-    for r in records:
+    seen_count = 0
+    try:
+        iterator = iter(records)
+    except (Exception, SystemExit):  # noqa: BLE001
+        return [{"type": "signal", "playbook": "?",
+                 "decision": "?", "_respelled": True}]
+    while True:
+        try:
+            r = next(iterator)
+        except StopIteration:
+            break
+        except (Exception, SystemExit):  # noqa: BLE001
+            # Torn/forged stream: named unknown, never a
+            # crash or a clean accepted-only summary.
+            out.append({"type": "signal", "playbook": "?",
+                        "decision": "?", "_respelled": True})
+            break
+        seen_count += 1
+        if seen_count > _MAX_SIGNALS:
+            # Cap names its cut (jrnl9b): late dissent beyond
+            # the cap is unknown, never silently dropped.
+            out.append({"type": "signal", "playbook": "?",
+                        "decision": "?", "_respelled": True})
+            break
         if not isinstance(r, dict):
             continue
         plain = _plain(r)

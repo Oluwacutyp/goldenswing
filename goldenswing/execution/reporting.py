@@ -31,20 +31,27 @@ _SECRET_TEXT_RE = re.compile(
 # covers bearer/bot-token/token= after homoglyph folding.
 _SECRET_SPACE_RE = re.compile(
     r"(?i)\b(api[ _-]?key|access[ _-]?token|bot[ _-]?token|"
-    r"token|secret|password|passwd)\s+\S+")
+    r"auth[ _-]?token|token|secret|password|passwd|cookie|"
+    r"session(?:[ _-]?id)?|chat[ _-]?id|account[ _-]?id|"
+    r"owner[ _-]?id|mirror[ _-]?id)\s+\S+")
 _SECRET_KEY_RE = re.compile(
     r"token|secret|password|passwd|api_?key|private_?key|"
-    r"credential|authorization", re.IGNORECASE)
+    r"credential|authorization|cookie|session|chat_?id|"
+    r"account_?id|owner_?id|mirror_?id", re.IGNORECASE)
 _GOLD_SYMBOLS = {"XAUUSD", "XAUUSDM", "GOLD", "GC=F", "XAU"}
 
 
 _LEET = str.maketrans({"0": "o", "1": "l", "3": "e", "4": "a",
                        "5": "s", "7": "t", "@": "a", "$": "s"})
 _SECRET_WORDS = frozenset({
-    "token", "secret", "password", "passwd", "apikey",
-    "accesstoken", "bottoken", "bearer",
+    "token", "secret", "password", "passwd", "ap1key",
+    "accesstoken", "bottoken", "bearer", "authtoken",
+    "cook1e", "sess1on", "sess1on1d", "chat1d", "account1d",
+    "owner1d", "m1rror1d",
     "credent1a1", "credent1a1s", "pr1vatekey",
-    "author1zat1on"})
+    "author1zat1on",
+    # Base64 keyword dress (jrnl9b).
+    "dg9rzwa", "c2vjcmvo", "cgfzcedvcmq"})
 
 
 def _leet_canon(value) -> str:
@@ -86,6 +93,10 @@ def _redact_secrets(text: str) -> str:
     """Secret spellings in any dress: space form, leet /
     homoglyph keyword, "Authorization Basic X" (jrnl8b);
     provider/id/URL shapes too (tg9c)."""
+    # Percent-encoded separator dress ("token%20X", jrnl9b).
+    text = re.sub(r"%(?:20|09|0a|0d)", " ", text,
+                  flags=re.IGNORECASE)
+    text = re.sub(r"%(?:3d|3a)", "=", text, flags=re.IGNORECASE)
     text = _SECRET_SHAPE_RE.sub("<redacted>", text)
     text = _SECRET_SPACE_RE.sub(
         r"\1=<redacted>", _redact(
@@ -212,6 +223,25 @@ def _unbooked_row(row: dict) -> bool:
             return True  # evil __eq__ (risk9c): unproven
         if flagged:
             return True
+    # Economics twins (jrnl9b): "pnl"/"r_multiple" twins
+    # contradicting pnl_money/r_net are a second read.
+    _pnl_main = _finite(row.get("pnl_money"))
+    _r_main = _finite(row.get("r_net"))
+    for _key in ("pnl", "profit", "realized_pnl"):
+        if row.get(_key) is not None:
+            _twin = _finite(row.get(_key))
+            if _twin is None or (
+                    _pnl_main is not None
+                    and abs(_twin) >= 0.005
+                    and abs(_pnl_main) >= 0.005
+                    and (_twin > 0) != (_pnl_main > 0)):
+                return True
+    if row.get("r_multiple") is not None:
+        _twin_r = _finite(row.get("r_multiple"))
+        if _twin_r is None or (
+                _r_main is not None
+                and abs(_twin_r - _r_main) > 0.011):
+            return True
     outcome = row.get("outcome")
     if isinstance(outcome, str):
         canon = _leet_canon(outcome)
@@ -250,11 +280,60 @@ def _dict_rows(rows) -> list[dict]:
     identity, so an aliased row stays one object): a lying
     ``get`` must not answer r_net one way for the win count
     and another for the total."""
+    out, memo = [], {}
+
+    def _snapshot(r):
+        if id(r) in memo:
+            return memo[id(r)]
+        try:
+            plain = {}
+            _known = (
+                "alert_id", "ticket", "playbook",
+                "direction", "entry", "exit", "r_net",
+                "pnl_money", "stop", "volume",
+                "risk_money", "hold_bars", "reason",
+                "opened_ts", "closed_ts", "needs_review",
+                "symbol", "instrument", "booked",
+                "settled", "confirmed", "unbooked",
+                "pending", "void", "cancelled",
+                "canceled", "outcome", "status", "state",
+                "kind", "type", "pnl", "profit",
+                "realized_pnl", "r_multiple", "oos_trades",
+                "oos_return_pct", "oos_total_r", "oos_pf",
+                "variant", "source")
+            if _respelled_keys(dict.copy(r), _known) \
+                    or _leet_respelled(dict.copy(r), _known):
+                # A respelled twin field ("r_nеt"=-5 beside
+                # r_net=+1) is a second read of the row
+                # (risk7c): economics unknown, never graded
+                # on the exact spelling alone.
+                memo[id(r)] = {"needs_review": True}
+                return memo[id(r)]
+            for k, v in dict.copy(r).items():
+                if not isinstance(k, str):
+                    continue
+                key = str.__str__(k)
+                if isinstance(v, str):
+                    v = str.__str__(v)
+                elif isinstance(v, float):
+                    v = float.__float__(v)
+                elif isinstance(v, int) \
+                        and not isinstance(v, bool):
+                    v = int.__int__(v)
+                plain[key] = v
+            if _unbooked_row(plain) or _evil_flag(
+                    plain.get("needs_review")):
+                # Economics unproven, never graded.
+                plain = {"needs_review": True}
+            memo[id(r)] = plain
+        except (Exception, SystemExit):  # noqa: BLE001
+            memo[id(r)] = {"needs_review": True}
+        return memo[id(r)]
+
     # Stored members win over a lying list/tuple subclass
     # __iter__ (risk9c: stored -5R loss, iterated +2R win);
     # a generator is real input, consumed once — returning
     # [] hid its late loss rows behind "no closed trades".
-    _truncated = False
     if isinstance(rows, list):
         rows = list.__getitem__(rows, slice(None))
     elif isinstance(rows, tuple):
@@ -262,71 +341,28 @@ def _dict_rows(rows) -> list[dict]:
     elif isinstance(rows, (str, bytes, dict)) or rows is None:
         return []
     else:
+        # Snapshot AS YIELDED (jrnl9b TOCTOU): materialising
+        # the generator first let a later yield mutate an
+        # already-yielded loss row into a win before the
+        # snapshot phase ever read it.
+        _count_seen = 0
         try:
-            materialized = []
             for _item in rows:
-                materialized.append(_item)
-                if len(materialized) > 100_000:
-                    _truncated = True
+                _count_seen += 1
+                if _count_seen > 100_000:
+                    out.append({"needs_review": True})
                     break
-            rows = materialized
+                if isinstance(_item, dict):
+                    out.append(_snapshot(_item))
         except (Exception, SystemExit):  # noqa: BLE001
             # Forged stream raising SystemExit (risk9c):
             # unproven stand-in, never an empty green book.
             # KeyboardInterrupt propagates.
             return [{"needs_review": True}]
-    out, memo = [], {}
+        return out
     for r in rows:
-        if not isinstance(r, dict):
-            continue
-        if id(r) not in memo:
-            try:
-                plain = {}
-                _known = (
-                    "alert_id", "ticket", "playbook",
-                    "direction", "entry", "exit", "r_net",
-                    "pnl_money", "stop", "volume",
-                    "risk_money", "hold_bars", "reason",
-                    "opened_ts", "closed_ts", "needs_review",
-                    "symbol", "instrument", "booked",
-                    "settled", "confirmed", "unbooked",
-                    "pending", "void", "cancelled",
-                    "canceled", "outcome", "status", "state",
-                    "kind", "type", "oos_trades",
-                    "oos_return_pct", "oos_total_r", "oos_pf",
-                    "variant", "source")
-                if _respelled_keys(dict.copy(r), _known) \
-                        or _leet_respelled(dict.copy(r),
-                                           _known):
-                    # A respelled twin field ("r_nеt"=-5
-                    # beside r_net=+1) is a second read of the
-                    # row (risk7c): economics unknown, never
-                    # graded on the exact spelling alone.
-                    memo[id(r)] = {"needs_review": True}
-                    out.append(memo[id(r)])
-                    continue
-                for k, v in dict.copy(r).items():
-                    if not isinstance(k, str):
-                        continue
-                    key = str.__str__(k)
-                    if isinstance(v, str):
-                        v = str.__str__(v)
-                    elif isinstance(v, float):
-                        v = float.__float__(v)
-                    elif isinstance(v, int) \
-                            and not isinstance(v, bool):
-                        v = int.__int__(v)
-                    plain[key] = v
-                if _unbooked_row(plain) or _evil_flag(
-                        plain.get("needs_review")):
-                    # Economics unproven, never graded.
-                    plain = {"needs_review": True}
-                memo[id(r)] = plain
-            except (Exception, SystemExit):  # noqa: BLE001
-                memo[id(r)] = {"needs_review": True}
-        out.append(memo[id(r)])
-    if _truncated:
-        out.append({"needs_review": True})
+        if isinstance(r, dict):
+            out.append(_snapshot(r))
     return out
 
 
@@ -472,6 +508,15 @@ def _dedupe_trades(trades: list[dict]) -> list[dict]:
             continue
         seen_ids.add(id(t))
         key = _trade_key(t)
+        if key is None:
+            # Identityless exact re-emit (copy, not only
+            # alias) is one trade, not a minted sample
+            # (jrnl9b: idless/bool-id copies tripled wins).
+            try:
+                key = ("idless", repr(sorted(
+                    (str(k), repr(v)) for k, v in t.items())))
+            except (Exception, SystemExit):  # noqa: BLE001
+                key = None
         if key is not None:
             if key in seen:
                 continue
@@ -746,6 +791,16 @@ def _is_history_row(row: dict) -> bool:
                 or _canon_label(sym).upper().replace(" ", "")
                 not in _GOLD_SYMBOLS):
             return False
+    # Temporal impossibility (jrnl9b): opened after closed,
+    # or a negative hold, is not a closed trade's history.
+    _opened = _parse_ts(row.get("opened_ts"))
+    _closed = _parse_ts(row.get("closed_ts"))
+    if _opened is not None and _closed is not None \
+            and _opened > _closed:
+        return False
+    _hold = _finite(row.get("hold_bars"))
+    if _hold is not None and _hold < 0:
+        return False
     raw_ts = row.get("closed_ts")
     ts = _parse_ts(raw_ts)
     if ts is None:
@@ -833,6 +888,23 @@ def _stats(rows: list[dict]) -> dict:
               and abs(_finite(r.get("r_net"))) >= 0.005
               and abs(_finite(r.get("pnl_money"))) >= 0.005
               and (_finite(r.get("r_net")) > 0)
+              != (_finite(r.get("pnl_money")) > 0))
+        # Entry/exit geometry (jrnl9b): a long that fell
+        # $100 cannot book +$100 PnL — jointly impossible
+        # row, totals unproven.  Sub-$1 moves stay unjudged
+        # (fees/swap can flip those honestly).
+        + sum(1 for r in rows
+              if type(r.get("direction")) is int
+              and r.get("direction") in (1, -1)
+              and _finite(r.get("entry")) is not None
+              and _finite(r.get("exit")) is not None
+              and _finite(r.get("pnl_money")) is not None
+              and abs(_finite(r.get("exit"))
+                      - _finite(r.get("entry"))) >= 1.0
+              and abs(_finite(r.get("pnl_money"))) >= 0.005
+              and ((r.get("direction")
+                    * (_finite(r.get("exit"))
+                       - _finite(r.get("entry")))) > 0)
               != (_finite(r.get("pnl_money")) > 0)),
     }
     if overflow:
@@ -1096,6 +1168,15 @@ def load_measured_oos(path: str | Path | None = None) -> list[dict]:
             continue
         seen.add(key)
         out.append(clean)
+    if len(rows) > 10000:
+        # Cap names its cut (jrnl9b): late OOS dissent past
+        # the cap is a named truncation, never silently
+        # dropped behind the first 10,000 PASS rows.
+        out.append({
+            "playbook": "?", "variant": "truncated",
+            "oos_trades": None, "status": "needs_review",
+            "source": f"truncated: {len(rows) - 10000} "
+                      f"record(s) beyond cap not shown"})
     return out
 
 
@@ -1388,6 +1469,17 @@ def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
             pf_txt = "n/a"
         status_txt = _md(row.get("status", "?"))
         _status_canon = _canon_label(row.get("status") or "")
+        if total_r is not None and _bounded(
+                row.get("oos_return_pct")) is not None and (
+                abs(total_r) >= 0.005
+                and abs(_bounded(row.get("oos_return_pct")))
+                >= 0.005
+                and (total_r > 0) != (
+                    _bounded(row.get("oos_return_pct")) > 0)):
+            # Return/total sign split (jrnl9b): jointly
+            # impossible evidence under any status label.
+            status_txt = "status unproven (contradicts numbers)"
+            pf_txt = "n/a"
         _ret_v = _bounded(row.get("oos_return_pct"))
         if _leet_squash(row.get("status") or "") in {
                 _leet_squash(v) for v in (
@@ -1467,6 +1559,14 @@ def _parse_ts(value) -> datetime | None:
     return ts
 
 
+def _future_day(day) -> bool:
+    """A trading day after the current one: its recap is
+    unknown, never a fabricated empty day (jrnl9b)."""
+    from ..live.market_hours import trading_day
+    current = trading_day()
+    return current is not None and day > current
+
+
 def _coerce_day(day):
     """A date/datetime -> its calendar date; junk is a loud
     ValueError, never an AttributeError deep in a recap."""
@@ -1530,6 +1630,10 @@ def render_recap_markdown(trades: list[dict], *, title: str,
     deduped = _dedupe_trades(_dict_rows(trades))
     open_rows = sum(1 for t in deduped if _open_state_row(t))
     trades = [t for t in deduped if _is_history_row(t)]
+    # Excluded rows are named (jrnl9b): future/foreign/
+    # junk-stamped/temporal rows silently dropped hid
+    # losses behind a clean win-only recap.
+    excluded_rows = len(deduped) - len(trades) - open_rows
     lines = [
         f"# GoldenSwing recap — {_md(title)}",
         "",
@@ -1540,6 +1644,13 @@ def render_recap_markdown(trades: list[dict], *, title: str,
         lines.append(
             f"⚠️ {open_rows} open-state row(s) excluded — "
             "not closed trades, never counted in totals")
+        lines.append("")
+    if excluded_rows > 0:
+        lines.append(
+            f"⚠️ {excluded_rows} row(s) excluded — "
+            "future/foreign/undated/temporally impossible "
+            "rows are not closed trades, never counted "
+            "in totals")
         lines.append("")
     stats = _stats(trades)
     if stats["trades"] == 0:
@@ -1637,6 +1748,18 @@ def monthly_target_progress(journal: TradeJournal, day, *,
     live-config key); nothing here gates anything.
     """
     day = _coerce_day(day)
+    if _future_day(day):
+        return {
+            "monthly_target": _bounded(target)
+            if _bounded(target) is not None
+            and _bounded(target) > 0 else None,
+            "month_pnl": None,
+            "month_pnl_unknown": 0,
+            "month_trades": 0,
+            "month_pct": None,
+            "month_label": f"{_MONTH_ABBR[day.month]} "
+                           f"{day.year}",
+        }
     from ..live.market_hours import trading_month_window
     start, end = trading_month_window(day)
     trades = recap_trades(journal, since=start, until=end)
@@ -1674,6 +1797,11 @@ def build_daily_recap(journal: TradeJournal, day, *,
     numbers the day's desk / recap images draw.  Unset (the
     default) the text is exactly what it has always been."""
     day = _coerce_day(day)
+    if _future_day(day):
+        return (f"# GoldenSwing recap — daily — "
+                f"{day.isoformat()}\n\n"
+                f"⚠️ Net: unknown (future trading day — "
+                f"no recap exists yet)\n")
     from ..live.market_hours import trading_day_window
     start, end = trading_day_window(day)
     trades = recap_trades(journal, since=start, until=end)
@@ -1701,6 +1829,11 @@ def build_weekly_recap(journal: TradeJournal, week_start) -> str:
     """Recap for one trading week (``week_start``: its Monday
     trading-day date; Sunday 18:00 ET open to Friday close)."""
     week_start = _coerce_day(week_start)
+    if _future_day(week_start):
+        return (f"# GoldenSwing recap — weekly — "
+                f"{week_start.isoformat()}\n\n"
+                f"⚠️ Net: unknown (future trading week — "
+                f"no recap exists yet)\n")
     from ..live.market_hours import trading_week_window
     start, end = trading_week_window(week_start)
     trades = recap_trades(journal, since=start, until=end)
@@ -1731,6 +1864,8 @@ def daily_recap_image_stats(journal: TradeJournal, day, *,
     start, end = trading_day_window(day)
     trades = recap_trades(journal, since=start, until=end)
     stats = _stats(trades)
+    _excluded = len(_dedupe_trades(_dict_rows(trades))) \
+        - int(stats.get("trades", 0))
     # Wins/losses over the SAME filtered sample _stats
     # graded: an unfiltered foreign/open row minted wins
     # beyond the trade count (jrnl8b).
@@ -1764,8 +1899,16 @@ def daily_recap_image_stats(journal: TradeJournal, day, *,
         "drawdown_limit": 0.15,
         "halted": False,
         "halt_reason": "",
-        "needs_review": int(stats.get("needs_review", 0)),
+        "needs_review": int(stats.get("needs_review", 0))
+        + max(0, _excluded),
     }
+    if _future_day(day):
+        out["halted"] = True
+        out["halt_reason"] = ("halt state unproven — "
+                              "future trading day")
+        out["pnl"] = None
+        out["r_net"] = None
+        out["win_rate"] = None
     if out["needs_review"]:
         out["halted"] = True
         out["halt_reason"] = ("halt state unproven — "
