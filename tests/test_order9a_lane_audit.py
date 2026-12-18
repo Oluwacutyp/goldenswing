@@ -311,6 +311,29 @@ def test_result_message_secrets_redacted():
     assert "12345678" not in res.message
 
 
+def test_result_message_ordinary_account_wording_stands():
+    # Battery55: login/account in the secret-key alternation ate
+    # the next ordinary word ("account blown" -> "account
+    # <redacted>"), destroying the refusal reason, and "account
+    # login 12345678" ate "login" leaving the number standing.
+    # Ordinary wording stands; identifiers still redact.
+    for wording in ("account blown (balance <= 0)",
+                    "account unreadable at send",
+                    "account identity mismatch at send",
+                    "account money unreadable at send"):
+        res = OrderResult(False, message=wording,
+                          reason_code="order.no_money")
+        assert res.message == wording
+    for wording in ("account login 12345678 is not demo",
+                    "login 12345678 refused",
+                    "account=12345678 refused",
+                    "account: 12345678 refused"):
+        res = OrderResult(False, message=wording,
+                          reason_code="order.no_money")
+        assert "12345678" not in res.message, wording
+        assert "<redacted>" in res.message, wording
+
+
 def test_gate_executor_exception_secrets_redacted(tmp_path):
     r = _gate_runner(tmp_path)
     ex = _SendExec(exc=RuntimeError(

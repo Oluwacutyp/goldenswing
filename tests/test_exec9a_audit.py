@@ -453,15 +453,53 @@ def test_result_text_injection_sanitized():
         r"[a-z0-9_.]+", res.reason_code)
 
 
-def test_total_wrappers_survive_baseexception_shapes():
+def test_total_wrappers_exception_total_baseexception_propagates():
+    # Battery55 slice D: exec9a originally swallowed BaseException
+    # here too, but order9a deliberately reversed that for the
+    # pre-booking wrappers — an owner Ctrl+C / SystemExit is a
+    # stop, never a named refusal the caller may retry past
+    # (pinned in test_order9a_lane_audit section 3).  Totality
+    # stands for ordinary unreadable shapes, and the mid-send
+    # legs above still book order.unknown_broker exactly once
+    # (no blind retry) when the interrupt lands after the send.
     class Evil:
         @property
         def symbol(self):
-            raise KeyboardInterrupt
+            raise RuntimeError("unreadable shape")
+
+    class EvilResult:
+        @property
+        def ok(self):
+            raise RuntimeError("unreadable shape")
 
     assert validate_order_request(Evil()).ok is False
-    assert isinstance(snapshot_order_request(Evil()), OrderResult)
-    assert normalize_order_result(Evil()).ok is False
+    snap = snapshot_order_request(Evil())
+    assert isinstance(snap, OrderResult) and snap.ok is False
+    assert normalize_order_result(EvilResult()).ok is False
+
+    def _stop(exc):
+        class Stop:
+            @property
+            def symbol(self):
+                raise exc
+
+        return Stop()
+
+    def _stop_result(exc):
+        class StopResult:
+            @property
+            def ok(self):
+                raise exc
+
+        return StopResult()
+
+    for exc in (KeyboardInterrupt, SystemExit):
+        with pytest.raises(exc):
+            validate_order_request(_stop(exc))
+        with pytest.raises(exc):
+            snapshot_order_request(_stop(exc))
+        with pytest.raises(exc):
+            normalize_order_result(_stop_result(exc))
 
 
 def test_margin_refusal_corrupt_const_named_not_raise():

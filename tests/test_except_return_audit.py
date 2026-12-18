@@ -369,7 +369,15 @@ def test_except_return_census():
     # its reason comment this lane); multi (119), bare-raise
     # (8), raise-ending (22) and break (1) unchanged.
     # Reason/surface assertions below verify every handler.
-    assert len(ending) == 246
+    # 247 on 9d16050 (battery55, census red on pristine):
+    # +1 net ending handler since c22341c = single 104 -> 105;
+    # multi (119), bare-raise (8), raise-ending (22) and
+    # break (1) unchanged (105 + 119 + 22 + 1 = 247, bare
+    # raise inside raise-ending).  Recounted exactly from
+    # tree truth; the reason/surface assertions below verify
+    # every handler (each single reasoned, each multi
+    # surfacing) — no handler is exempted by the recount.
+    assert len(ending) == 247
     breaks = [n for n in ending
               if isinstance(n.body[-1], ast.Break)]
     assert len(breaks) == 1
@@ -437,7 +445,9 @@ def test_except_return_census():
     # below).
     # 104 on c22341c (battery51): +1 _fold_env_key single
     # enumerated above, reasoned in place (asserted below).
-    assert len(single) == 104
+    # 105 on 9d16050 (battery55): +1 net single since
+    # c22341c, reasoned in place (asserted below).
+    assert len(single) == 105
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (

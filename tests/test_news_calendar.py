@@ -150,11 +150,27 @@ def test_news_pause_blocks_base_order_not_layer(tmp_path):
                     "free_margin": 10000.0, "trade_mode": 0}
 
     class FakeExecutor:
+        def __init__(self):
+            self._ticket = 9
+
         def symbol_spec(self, symbol):
             return gold_spec()
 
         def place_order(self, req):
-            return SimpleNamespace(ok=True, ticket=9, price=2005.0)
+            # Broker-real ack facts (order9a): a pending ack
+            # carries the placed price + requested volume, a
+            # market ack the fill price + filled volume.  The
+            # old price=2005.0/no-volume reply is an incoherent
+            # ack the runner rightly books taken-unknown, never
+            # a resting pending.  Distinct tickets per
+            # placement, as the broker issues them.
+            ticket = self._ticket
+            self._ticket += 1
+            price = req.order_price \
+                if req.order_kind in ("limit", "stop") else 2005.0
+            return SimpleNamespace(ok=True, ticket=ticket,
+                                   price=price,
+                                   volume=req.volume)
 
     now = _utc(2026, 10, 15, 13, 30)
     cal = _cal([_ff_event("CPI", _utc(2026, 10, 15, 13, 30))], now)
@@ -210,7 +226,7 @@ def test_news_pause_blocks_base_order_not_layer(tmp_path):
     assert stats2.get("executed") == 1
 
     # News paused, but a LAYER still flows (management, never
-    # paused): entry behind price -> pending LIMIT layer.
+    # paused): entry ahead of price -> pending STOP layer.
     stats3: dict = {}
     layer_sig = SimpleNamespace(direction=1, entry_ref=2010.0,
                                 invalidation=1990.0, atr=10.0,
@@ -220,3 +236,4 @@ def test_news_pause_blocks_base_order_not_layer(tmp_path):
                              layer_lots=0.01)
     assert stats3.get("gate_news", 0) == 0
     assert stats3.get("pending") == 1
+    assert stats3.get("order_unknown", 0) == 0

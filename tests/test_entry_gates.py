@@ -283,8 +283,17 @@ def _session_runner(tmp_path, **cfg_kw):
             # tracking and reads as an unknown outcome.
             ticket = self._ticket
             self._ticket += 1
+            # Broker-real ack facts (order9a): a pending ack
+            # carries the placed price + requested volume, a
+            # market ack the fill price + filled volume.  The
+            # old price=2005.0/no-volume reply is an incoherent
+            # ack the runner rightly books taken-unknown, never
+            # a resting pending.
+            price = req.order_price \
+                if req.order_kind in ("limit", "stop") else 2005.0
             return SimpleNamespace(ok=True, ticket=ticket,
-                                   price=2005.0)
+                                   price=price,
+                                   volume=req.volume)
 
         def close_position(self, ticket, volume=None):
             self.closed.append(ticket)
@@ -339,6 +348,7 @@ def test_friday_close_blocks_base_order_only(tmp_path):
                              is_layer=True, layer_lots=0.01)
     assert stats3.get("gate_friday", 0) == 0
     assert stats3.get("pending") == 1
+    assert stats3.get("order_unknown", 0) == 0
 
 
 def test_session_sizing_applies_overlap_multiplier(tmp_path):

@@ -140,18 +140,35 @@ def _redact_message(text: str) -> str:
     result message carrying ``password=...`` / ``login 12345678``
     / a bot-token shape rode verbatim into journals, alerts and
     the mirror.  Key/value and login/account numbers redact;
-    ordinary broker wording stands."""
+    ordinary broker wording stands.
+
+    Battery55: login/account rode in the secret-key alternation,
+    so the bare-space leg ate the next ordinary word — "account
+    blown", "account unreadable", "account identity mismatch"
+    all rendered "account <redacted> ..." (the refusal reason
+    destroyed), and "account login 12345678" ate "login" and
+    left the number standing.  Secret keys keep the aggressive
+    any-value leg; login/account redact only an explicit
+    assignment (``account=...`` / ``account: ...``) or a bare
+    digit-bearing identifier (``login 12345678`` — an MT5 login
+    is numeric), so ordinary wording after them stands."""
     global _SECRET_RE
     if _SECRET_RE is None:
         import re as _re
         _SECRET_RE = _re.compile(
             r"(?i)\b(password|passwd|pwd|token|secret|api[_-]?key|"
-            r"auth|login|account)\b(\s*[:=]\s*|\s+)"
-            r"([^\s,;]+)"
+            r"auth)\b(\s*[:=]\s*|\s+)([^\s,;]+)"
+            r"|\b(login|account)\b(\s*[:=]\s*)([^\s,;]+)"
+            r"|\b(login|account)\b(\s+)([^\s,;]*\d[^\s,;]*)"
             r"|\b\d{6,}:[A-Za-z0-9_-]{20,}\b")
-    return _SECRET_RE.sub(
-        lambda m: (f"{m.group(1)}{m.group(2)}<redacted>"
-                   if m.group(1) else "<redacted>"), text)
+
+    def _sub(m):
+        for key, sep in ((1, 2), (4, 5), (7, 8)):
+            if m.group(key):
+                return f"{m.group(key)}{m.group(sep)}<redacted>"
+        return "<redacted>"
+
+    return _SECRET_RE.sub(_sub, text)
 
 
 def _finite_positive(value) -> bool:

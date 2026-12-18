@@ -35,7 +35,14 @@ class Hostile:
 
 
 # ---------------------------------------------------------------- runner
-def _runner_stub(auto_execute=False, dispatch_msg="✅ EXECUTE ok"):
+# Order9a: placed truth carries the real handler shape
+# (callbacks.py: lots @ price, ticket); a bare "✅ EXECUTE ok"
+# is a phantom message and must not count as executed.
+PLACED_MSG = ("✅ Execute LONG XAUUSD: 0.01 lots @ ~3700.0, "
+              "stop 3690.0, risk 10 USD (ticket 7001).")
+
+
+def _runner_stub(auto_execute=False, dispatch_msg=PLACED_MSG):
     import goldenswing.execution.runner as R
     r = object.__new__(R.LiveRunner)
     # Real config, not a namespace: run_bars/run_* re-validate the
@@ -158,7 +165,7 @@ def _run_bars(monkeypatch, dispatch_msg, sig=None):
 
 
 def test_run_bars_dispatches_once_and_counts_ok(monkeypatch):
-    out, calls = _run_bars(monkeypatch, "✅ EXECUTE ok")
+    out, calls = _run_bars(monkeypatch, PLACED_MSG)
     assert len(calls) == 1
     assert out["alerts"] == 1 and out["executed"] == 1
 
@@ -173,13 +180,13 @@ def test_run_bars_refusal_not_counted_executed(monkeypatch):
                                 {"index": 0}, {"index": 9999},
                                 {"direction": 0}])
 def test_run_bars_junk_signal_gated(monkeypatch, kw):
-    out, calls = _run_bars(monkeypatch, "✅ EXECUTE ok",
+    out, calls = _run_bars(monkeypatch, PLACED_MSG,
                            sig=_sig(**{"index": 5, **kw}))
     assert calls == [] and out["alerts"] == 0
     assert out["executed"] == 0
 
 
-def _paper_bar(monkeypatch, sig, dispatch_msg="✅ EXECUTE ok",
+def _paper_bar(monkeypatch, sig, dispatch_msg=PLACED_MSG,
                t=50, floor=60.0):
     import goldenswing.execution.runner as R
     import goldenswing.features.engine as FE
