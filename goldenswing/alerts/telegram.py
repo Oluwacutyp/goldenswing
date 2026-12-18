@@ -214,6 +214,26 @@ def _redact(text, token=None) -> str:
     return out
 
 
+def _shift_text(text: str, shift: int) -> str:
+    """Caesar shift over letters and digits (tg9b)."""
+    out = []
+    for ch in text:
+        if "a" <= ch <= "z":
+            out.append(chr((ord(ch) - 97 + shift) % 26 + 97))
+        elif "A" <= ch <= "Z":
+            out.append(chr((ord(ch) - 65 + shift) % 26 + 65))
+        elif ch.isdigit() and ch.isascii():
+            out.append(chr((ord(ch) - 48 + shift) % 10 + 48))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+_ATBASH = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+    "ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvutsrqponmlkjihgfedcba")
+
+
 @functools.lru_cache(maxsize=8)
 def _redact_forms(exact_token: str):
     """Threaded/percent patterns + encoded blobs for one
@@ -243,6 +263,20 @@ def _redact_forms(exact_token: str):
     blobs.append(_raw.hex())
     blobs.append(_raw.hex().upper())
     blobs.append(urllib.parse.quote(exact_token, safe=""))
+    # tg9b: double-encoded, unicode-escaped, UTF-16-hex and
+    # Caesar/Atbash respellings ride error details the same
+    # way the single-encoded forms did.
+    _b64 = base64.b64encode(_raw)
+    blobs.append(base64.b64encode(_b64).decode("ascii"))
+    blobs.append(base64.b64encode(
+        _raw.hex().encode("ascii")).decode("ascii"))
+    blobs.append(_b64.hex())
+    blobs.append(exact_token.encode("utf-16-le").hex())
+    blobs.append("".join(
+        f"\\u{ord(ch):04x}" for ch in exact_token))
+    blobs.extend(_shift_text(exact_token, shift)
+                 for shift in range(1, 26))
+    blobs.append(exact_token.translate(_ATBASH))
     return pattern, pct, tuple(blobs)
 
 
@@ -317,7 +351,7 @@ def _fold_secret_text(text: str) -> str:
     return folded.casefold().translate(_CONFUSABLES)
 
 
-def _contains_secret(text, token) -> bool:
+def _contains_secret_shallow(text, token) -> bool:
     """The bearer token rides inside this content, however
     respelled (zero-width/bidi threading, whitespace splitting,
     percent- or entity-encoding) — tg7b: a signal text/caption
@@ -372,6 +406,104 @@ def _contains_secret(text, token) -> bool:
                for v_skel in variant_skeletons)
 
 
+_ESCAPE_RE = re.compile(
+    r"\\(?:u\{([0-9a-fA-F]{1,6})\}|u([0-9a-fA-F]{4})"
+    r"|x([0-9a-fA-F]{2}))")
+_BLOB_RE = re.compile(r"[A-Za-z0-9+/=_-]{12,}")
+
+
+def _decoded_blob_texts(text: str):
+    """One decoding layer over encoded blobs in ``text``
+    (tg9b): base64/hex/base32 candidates decoded to text.
+    Bounded candidates and sizes; junk decodes to junk."""
+    out = []
+    blobs = []
+    for match in itertools.islice(_BLOB_RE.finditer(text), 128):
+        blob = match.group()
+        if len(blob) > 8192:
+            continue
+        blobs.append(blob)
+        # Adjacent printable prefix/suffix contamination
+        # (``PNG<blob>`` inside photo bytes) shifts the
+        # encoding boundary; trimmed candidates decode too.
+        for trim in range(1, 9):
+            if len(blob) - trim >= 12:
+                blobs.append(blob[trim:])
+                blobs.append(blob[:-trim])
+    for blob in blobs:
+        candidates = []
+        if len(blob) % 2 == 0 and re.fullmatch(
+                r"[0-9a-fA-F]+", blob):
+            try:
+                candidates.append(bytes.fromhex(blob))
+            except ValueError:
+                pass
+        padded = blob + "=" * (-len(blob) % 4)
+        for decoder in (base64.b64decode,
+                        base64.urlsafe_b64decode):
+            try:
+                candidates.append(decoder(padded))
+            except Exception:  # noqa: BLE001,S110 — junk blob
+                pass
+        try:
+            candidates.append(base64.b32decode(
+                blob.upper() + "=" * (-len(blob) % 8)))
+        except Exception:  # noqa: BLE001,S110 — junk blob
+            pass
+        for raw in candidates:
+            if raw and len(raw) <= 8192:
+                # latin-1 keeps NUL-threaded UTF-16 readable
+                # to the skeleton check.
+                out.append(raw.decode("latin-1"))
+    return out
+
+
+def _contains_secret(text, token, _depth: int = 0) -> bool:
+    """Shallow check plus decoding layers (tg9b): a token
+    double-encoded (base64 of base64/hex, hex of base64),
+    unicode-escaped, UTF-16-hex, or Caesar/Atbash-shifted
+    mirrored the secret past the tg8b variant list."""
+    if _contains_secret_shallow(text, token):
+        return True
+    exact = _exact_text(text)
+    secret = _exact_text(token)
+    if exact is None or secret is None or len(secret) < 4 \
+            or len(exact) > 1_000_000:
+        return False
+    if "\\u" in exact or "\\x" in exact:
+        def _unescape(match):
+            digits = next(g for g in match.groups() if g)
+            try:
+                return chr(int(digits, 16))
+            except (ValueError, OverflowError):
+                return match.group()
+        if _contains_secret_shallow(
+                _ESCAPE_RE.sub(_unescape, exact), token):
+            return True
+    # Caesar / Atbash over the alnum skeleton: every shift
+    # is tried, the full token skeleton must land.
+    secret_skeleton, _variants = _secret_skeletons(secret)
+    if secret_skeleton:
+        skeleton = re.sub(
+            r"[^a-z0-9]", "", _fold_secret_text(exact))
+        if secret_skeleton.translate(_ATBASH) in skeleton:
+            return True
+        for shift in range(1, 26):
+            # Letters-only and letters+digits Caesar shapes:
+            # shift the short secret, search the skeleton.
+            letters_only = "".join(
+                _shift_text(ch, shift) if ch.isalpha() else ch
+                for ch in secret_skeleton)
+            if letters_only in skeleton or _shift_text(
+                    secret_skeleton, shift) in skeleton:
+                return True
+    if _depth >= 2:
+        return False
+    return any(
+        _contains_secret(decoded, token, _depth + 1)
+        for decoded in _decoded_blob_texts(exact))
+
+
 _NON_ALNUM_BYTES = bytes(
     b for b in range(256)
     if not (48 <= b <= 57 or 65 <= b <= 90 or 97 <= b <= 122))
@@ -392,7 +524,75 @@ def _bytes_contain_secret(content, token) -> bool:
     skeleton = raw.translate(None, delete=_NON_ALNUM_BYTES).lower()
     secret_skeleton = re.sub(
         r"[^a-z0-9]", "", secret.casefold()).encode()
-    return bool(secret_skeleton) and secret_skeleton in skeleton
+    if secret_skeleton and secret_skeleton in skeleton:
+        return True
+    # tg9b: the text layers over the printable runs — a
+    # double-encoded / escaped / shifted token inside photo
+    # or document bytes is the same secret.  Runs beyond the
+    # scannable bound fail closed.
+    runs = re.findall(rb"[\x20-\x7e]{8,}", raw)
+    joined = b" ".join(runs)
+    if not joined:
+        return False
+    if len(joined) <= 1_000_000:
+        return _contains_secret(joined.decode("ascii"), token)
+    # Oversized printable content (a 10MB chart): scan in
+    # overlapping windows rather than refusing the mirror
+    # outright or loading the whole run set as one text.
+    step = 262_144
+    for start in range(0, len(joined), step):
+        window = joined[start:start + step + 8192]
+        # Every secret form (plain/encoded/shifted) carries
+        # digits; a digit-less window cannot hide one.
+        if not re.search(rb"[0-9]", window):
+            continue
+        if _contains_secret(window.decode("ascii"), token):
+            return True
+    return False
+
+
+def _combined_secret(texts, blobs, token) -> bool:
+    """Secret split across fields (tg9b): half in the caption
+    and half in the photo/document bytes (or filename) is
+    the whole bearer token to the recipient who sees both.
+    Each field alone scans clean; the joined content does
+    not.  Both orders are tried."""
+    parts = []
+    for text in texts:
+        exact = _exact_text(text)
+        if exact:
+            parts.append(exact)
+    for blob in blobs:
+        raw = _exact_bytes(blob)
+        if raw:
+            runs = re.findall(rb"[\x20-\x7e]{4,}", raw)
+            if runs:
+                parts.append(b" ".join(runs).decode("ascii"))
+    if len(parts) < 2:
+        return False
+    joined = "\n".join(parts)
+    if len(joined) <= 1_000_000:
+        return _contains_secret(joined, token) \
+            or _contains_secret(
+                "\n".join(reversed(parts)), token)
+    # Oversized blob part: window it against the text parts
+    # (an honest 10MB chart still mirrors its caption).
+    text_parts = [part for part in parts
+                  if len(part) <= 262_144]
+    for part in parts:
+        if len(part) <= 262_144:
+            continue
+        for start in range(0, len(part), 262_144):
+            window = part[start:start + 262_144 + 8192]
+            if window == window[:1] * len(window):
+                continue    # one repeated char hides no half
+            for text_part in text_parts:
+                if _contains_secret(
+                        text_part + "\n" + window, token) \
+                        or _contains_secret(
+                            window + "\n" + text_part, token):
+                    return True
+    return False
 
 
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_:\-]{0,127}$")
@@ -675,7 +875,44 @@ _MIRROR_BLOCKED_WORDS = frozenset({
     "owner", "command", "commands",
     # tg8b: ``Summaries`` is not a substring match on
     # ``summary`` and mirrored as a neutral caption.
-    "summaries"})
+    "summaries",
+    # tg9b: account/credential vocabulary of the same class
+    # tg8b did not name — ``Wallet overview``, ``Free
+    # funds``, ``Broker login``, ``Passphrase``, ``Cookie
+    # jar``, ``Leverage report`` all mirrored.
+    "wallet", "funds", "capital", "deposit", "deposits",
+    "withdrawal", "withdrawals", "cash", "login",
+    "passphrase", "passcode", "mnemonic", "cookie",
+    "cookies", "bearer", "totp", "leverage",
+    "authentication"})
+#: Strong sensitive classes (tg9b): account-state and
+#: credential words block ANYWHERE in mirrored content, not
+#: only headline-shaped — a bare ``balance 5000`` appended
+#: to a signal line, or smuggled behind filler words in a
+#: later thesis line (``Mode: swing balance 5000``), mirrored
+#: past the headline rules.  Descriptive classes (status /
+#: error / unknown) keep their headline shape so thesis
+#: fields and ``status filled, no error`` still mirror.
+_STRONG_SENSITIVE = frozenset({
+    "balance", "equity", "drawdown", "margin", "pnl",
+    "wallet", "funds", "capital", "deposit", "deposits",
+    "withdrawal", "withdrawals", "cash", "login",
+    "passphrase", "passcode", "mnemonic", "cookie",
+    "cookies", "bearer", "totp", "leverage", "password",
+    "credential", "credentials", "secret", "token",
+    "account", "positions", "journal", "private",
+    "config", "settings", "diagnostic", "diagnostics",
+    "preflight", "export", "backup", "authentication"})
+#: Exact-token strong words whose substring would eat honest
+#: lifecycle vocabulary (``banked`` lots on MT5 PARTIAL,
+#: ``footprint`` carrying ``otp``).
+_STRONG_EXACT = frozenset({
+    "bank", "banks", "banking", "otp", "seed", "auth",
+    "owner", "2fa"})
+#: Benign derivatives that merely contain a strong word.
+_STRONG_BENIGN = frozenset({
+    "balanced", "balancing", "marginal", "accounted",
+    "capitalized", "banked"})
 #: Owner-only phrases (tg8b): neither word alone is blocked
 #: (``order placed`` / ``trade lifecycle`` captions mirror),
 #: the pair announces account state or a credential.
@@ -689,7 +926,12 @@ _MIRROR_BLOCKED_PHRASES = frozenset({
     ("trade", "history"), ("otp", "code"),
     ("verification", "code"), ("session", "cookie"),
     ("api", "key"), ("recovery", "phrase"),
-    ("seed", "phrase"), ("private", "key")})
+    ("seed", "phrase"), ("private", "key"),
+    # tg9b: phrases whose words alone stay descriptive.
+    ("floating", "profit"), ("floating", "loss"),
+    ("net", "worth"), ("status", "report"),
+    ("bank", "details"), ("auth", "code"),
+    ("seed", "words")})
 #: Qualifier words that stack in front of an owner-only
 #: headline (``Engine status``, ``Daily account overview``):
 #: the blocked word behind one still announces the headline.
@@ -797,8 +1039,11 @@ def _blocked_token(token: str) -> bool:
     ``statusreport``, ``recap2026``), or a leet respelling.
     Cached (perf17c): caption vocabulary repeats per alert;
     the verdict is pure."""
+    if token in _STRONG_BENIGN:
+        return False
     return any(_BLOCKED_RE.search(variant)
-               for variant in _leet_variants(token))
+               for variant in _leet_variants(token)
+               if variant not in _STRONG_BENIGN)
 
 
 def _joined_blocked(tokens, start: int = 0) -> bool:
@@ -819,6 +1064,11 @@ def _joined_blocked(tokens, start: int = 0) -> bool:
         if len(joined) > _BLOCKED_MAX_LEN + 6:
             break
         if len(joined) <= len(tokens[start]):
+            continue
+        # tg9b: a benign derivative joined to the next word
+        # (``balanced sweep``) is not a respelled headline.
+        if any(joined.startswith(benign)
+               for benign in _STRONG_BENIGN):
             continue
         pattern = _JOINED_RES.get(len(joined))
         if pattern is not None and any(
@@ -861,6 +1111,55 @@ def _phrase_blocked(tokens, *, anywhere: bool = True) -> bool:
                 and pairs[1] in _MIRROR_BLOCKED_PHRASES)
 
 
+_STRONG_RE = re.compile("|".join(
+    re.escape(word) for word in sorted(
+        _STRONG_SENSITIVE, key=len, reverse=True)))
+
+
+def _strong_token(token: str) -> bool:
+    if token in _STRONG_BENIGN:
+        return False
+    for variant in _leet_variants(token):
+        if variant in _STRONG_BENIGN:
+            continue
+        if variant in _STRONG_EXACT:
+            return True
+        if variant.startswith("bank") \
+                and variant != "banked":
+            return True
+        if _STRONG_RE.search(variant):
+            return True
+    return False
+
+
+def _strong_blocked_tokens(tokens) -> bool:
+    """A strong sensitive word anywhere in the token run,
+    including separator-threaded respellings (``bal ance``,
+    ``pass word``) joined across adjacent fragments."""
+    if any(_strong_token(token) for token in tokens):
+        return True
+    for start in range(len(tokens)):
+        joined = ""
+        for token in tokens[start:start + 6]:
+            joined += token
+            if len(joined) > 24:
+                break
+            if len(joined) <= len(tokens[start]):
+                continue
+            # Joined fragments must spell the strong word
+            # itself (or it plus digits) — ``balanced sweep``
+            # joined merely contains ``balance``.
+            core = joined.rstrip("0123456789")
+            if core in _STRONG_SENSITIVE \
+                    or core in _STRONG_EXACT:
+                return True
+            for variant in _leet_variants(joined):
+                if variant.rstrip("0123456789") \
+                        in _STRONG_SENSITIVE:
+                    return True
+    return False
+
+
 def _signal_line_blocked(head: str) -> bool:
     """Owner-only content appended to a signal line (tg8b).
 
@@ -876,6 +1175,10 @@ def _signal_line_blocked(head: str) -> bool:
         return True
     matches = list(re.finditer(r"[a-z0-9]+", head))
     tokens = [m.group() for m in matches]
+    # tg9b: bare strong sensitive vocabulary anywhere on the
+    # signal line blocks, separator or not.
+    if _strong_blocked_tokens(tokens):
+        return True
     if _phrase_blocked(tokens):
         return True
     for match in matches:
@@ -935,6 +1238,16 @@ def _mirror_blocked_caption(caption) -> bool:
         folded = _fold_headline(line).strip()
         if folded:
             lines.append((folded, line.strip()))
+    # tg9 merge: markup cleaning now redacts secret shapes
+    # (``Bearer <value>`` -> ``<redacted>``), which would
+    # erase the sensitive word before classification and let
+    # the caption mirror.  Judge strong vocabulary on the
+    # raw caption too; benign derivatives stay exempt.
+    if _strong_blocked_tokens(re.findall(
+            r"[a-z0-9]+",
+            unicodedata.normalize("NFKD", exact)
+            .casefold().translate(_CONFUSABLES))):
+        return True
     signal_headline = bool(lines) and mirror_worthy(lines[0][1])
     for index, (head, first_line) in enumerate(lines):
         # Leading decoration cluster (emoji/markdown/HTML/quote
@@ -959,6 +1272,12 @@ def _mirror_blocked_caption(caption) -> bool:
         tokens = re.findall(r"[a-z0-9]+", head[idx:])
         if not tokens:
             continue
+        # tg9b: strong sensitive vocabulary blocks on ANY
+        # line, however deep behind filler words — the
+        # headline shape only governs descriptive classes.
+        if _strong_blocked_tokens(tokens) \
+                or _phrase_blocked(tokens):
+            return True
         if index < 2 and not (index == 1 and signal_headline):
             if _tokens_blocked_whole(tokens) \
                     or _phrase_blocked(tokens):
@@ -988,7 +1307,8 @@ def _mirror_blocked_filename(name) -> bool:
     base = exact.replace("\\", "/").rsplit("/", 1)[-1]
     tokens = re.findall(r"[a-z0-9]+", _fold_headline(base))
     return _tokens_blocked_whole(tokens) \
-        or _phrase_blocked(tokens)
+        or _phrase_blocked(tokens) \
+        or _strong_blocked_tokens(tokens)
 
 
 def _markup_json(reply_markup) -> str | None:
@@ -1173,7 +1493,11 @@ _AMBIGUOUS_EXC = frozenset({
     "WriteError", "RemoteProtocolError", "EOFError",
     "SSLZeroReturnError", "DecodingError", "TimeoutExpired",
     "ServerDisconnectedError", "ClientPayloadError",
-    "ConnectionLostError", "WantReadError", "SysCallError"})
+    "ConnectionLostError", "WantReadError", "SysCallError",
+    # tg9b: server/socket timeout names under other
+    # transports retried into a duplicate the same way.
+    "ServerTimeoutError", "SocketTimeoutError",
+    "ConnectionTimeoutError", "NetworkTimeoutError"})
 #: Errnos that mean the request may have landed (reset/abort/
 #: broken pipe/timed out mid-flight), whatever the class name.
 _AMBIGUOUS_ERRNOS = frozenset({32, 103, 104, 110})
@@ -1440,6 +1764,12 @@ class TelegramSender:
         # drop the recipient copy.
         self._fan_local = threading.local()
         self._op_local = threading.local()
+        self._public_local = threading.local()
+        # tg9b: skeletons of recent non-owner-bound content,
+        # so a bearer token split across two sends never
+        # completes at the recipient.  Bounded tail/head.
+        self._recent_non_owner: list = []
+        self._recent_lock = threading.Lock()
         self.outbox_dir = outbox.resolve_outbox(outbox_dir)
         self._session = session        # injectable for tests
         # Strict numerics: bool/str/list are junk config, not a
@@ -1711,12 +2041,18 @@ class TelegramSender:
             # duplicates the signal.  The ambiguity may ride
             # the cause chain (ConnectionError wrapping a
             # ReadTimeout once retried into a duplicate).
+            # tg9b: ambiguity also rides URLError.reason and
+            # exception-group members, neither of which is a
+            # __cause__/__context__ link — both retried into
+            # a duplicate.  Bounded walk over every shape.
             ambiguous = False
             seen: set = set()
-            current = exc
-            for _ in range(8):
-                if current is None or id(current) in seen:
-                    break
+            stack = [exc]
+            while stack and len(seen) < 32:
+                current = stack.pop()
+                if current is None or id(current) in seen \
+                        or not isinstance(current, BaseException):
+                    continue
                 seen.add(id(current))
                 if any(cls.__name__ in _AMBIGUOUS_EXC
                        for cls in type(current).__mro__) \
@@ -1725,7 +2061,12 @@ class TelegramSender:
                         in _AMBIGUOUS_ERRNOS:
                     ambiguous = True
                     break
-                current = current.__cause__ or current.__context__
+                stack.append(current.__cause__)
+                stack.append(current.__context__)
+                stack.append(_safe_attr(current, "reason"))
+                members = _safe_attr(current, "exceptions")
+                if isinstance(members, (list, tuple)):
+                    stack.extend(members[:16])
             detail = _redact(str(exc), token)[:200]
             if ambiguous:
                 return False, _AttemptError(
@@ -1937,7 +2278,10 @@ class TelegramSender:
         body = _canonical_body(parsed) if parsed is not None else None
         if body is None:
             detail = _redact((stdout or stderr)[:4000], token)[:150]
-            if duplicate or returncode == 0:
+            # tg9b: killed by a signal (negative returncode)
+            # may have sent before dying — unconfirmed.
+            if duplicate or returncode == 0 or (
+                    returncode is not None and returncode < 0):
                 return False, _AttemptError(
                     "tg-call bad output — delivered-unconfirmed, "
                     f"not retried: {detail}", retryable=False, ambiguous=True)
@@ -1945,6 +2289,12 @@ class TelegramSender:
                 f"tg-call bad output: {detail}")
         if body.get("ok") is True:
             return True, body
+        if returncode is not None and returncode < 0:
+            # Killed by a signal with no ok body: it may have
+            # sent before dying (tg9b).
+            return False, _AttemptError(
+                "tg-call killed — delivered-unconfirmed, "
+                "not retried", retryable=False, ambiguous=True)
         desc = _redact(body.get("description")
                        or body.get("error", ""), token)[:200]
         code = body.get("error_code", 0)
@@ -2098,9 +2448,13 @@ class TelegramSender:
         keyboard — fan-out stripped it, the explicit-target
         primary leg did not.  Keyboards are owner-only."""
         target = self._target_chat(chat_id)
+        # tg9b: any positive non-owner user target is
+        # receive-only, not only configured recipients — an
+        # arbitrary user id carried the Execute keyboard.
+        # Group chats (negative ids, owner-gated callbacks)
+        # keep theirs.
         if target is not None and target != self._owner_chat() \
-                and (target == "8858363750"
-                     or target in self._recipients()):
+                and not target.startswith("-"):
             return None, None
         markup_dict, serialized = _markup_snapshot(reply_markup)
         # tg8b: button text/url carrying the bearer token (any
@@ -2110,6 +2464,79 @@ class TelegramSender:
                 serialized, self._token()):
             return None, None
         return markup_dict, serialized
+
+    def _content_skeleton(self, texts, blobs) -> str:
+        parts = []
+        for text in texts:
+            exact = _exact_text(text)
+            if exact:
+                parts.append(exact)
+        for blob in blobs:
+            raw = _exact_bytes(blob)
+            if raw:
+                parts.append(b" ".join(re.findall(
+                    rb"[\x20-\x7e]{4,}", raw)).decode("ascii"))
+        joined = "\n".join(parts)
+        if len(joined) > 262_144:
+            joined = joined[:131_072] + joined[-131_072:]
+        return re.sub(
+            r"[^a-z0-9]", "", _fold_secret_text(joined))
+
+    def _split_secret_risk(self, texts, blobs) -> bool:
+        """This content completes a bearer token split across
+        sends (tg9b): half delivered to a non-owner earlier,
+        half in this content — or halves at this content's
+        own head/tail, completing on a repeat to the next
+        recipient.  Skeletons only; honest signals never
+        concatenate into the token."""
+        secret = self._token()
+        if not secret:
+            return False
+        secret_skeleton, _variants = _secret_skeletons(secret)
+        if not secret_skeleton:
+            return False
+        skeleton = self._content_skeleton(texts, blobs)
+        if not skeleton:
+            return False
+        recent = _safe_attr(self, "_recent_non_owner")
+        entries = list(recent[-8:]) \
+            if isinstance(recent, list) else []
+        entries = [entry for entry in entries
+                   if type(entry) is str and len(entry) <= 4096]
+        # Fragment completion: one side carries a prefix of
+        # the token skeleton, the other the remaining suffix
+        # (signal prefixes interleave, so plain concatenation
+        # misses it).  Both halves inside this one content
+        # count too.
+        for cut in range(6, len(secret_skeleton) - 3):
+            head = secret_skeleton[:cut]
+            tail = secret_skeleton[cut:]
+            if head in skeleton and tail in skeleton:
+                return True
+            for entry in entries:
+                if (head in entry and tail in skeleton) or (
+                        head in skeleton and tail in entry):
+                    return True
+        return False
+
+    def _record_non_owner(self, target, texts, blobs) -> None:
+        if target is None or target == self._owner_chat():
+            return
+        skeleton = self._content_skeleton(texts, blobs)
+        if not skeleton:
+            return
+        entry = skeleton[:1024] + skeleton[-1024:] \
+            if len(skeleton) > 2048 else skeleton
+        lock = _safe_attr(self, "_recent_lock")
+        recent = _safe_attr(self, "_recent_non_owner")
+        if not isinstance(recent, list):
+            return
+        try:
+            with lock:
+                recent.append(entry)
+                del recent[:-8]
+        except Exception:  # noqa: BLE001,S110 — bookkeeping only
+            pass
 
     def _secret_refusal(self, target, texts=(), blobs=()):
         """Refusal when secret-bearing content addresses a
@@ -2121,7 +2548,9 @@ class TelegramSender:
         token = self._token()
         if any(_contains_secret(text, token) for text in texts) \
                 or any(_bytes_contain_secret(blob, token)
-                       for blob in blobs):
+                       for blob in blobs) \
+                or _combined_secret(texts, blobs, token) \
+                or self._split_secret_risk(texts, blobs):
             return SendResult(
                 "telegram", False, self.mode,
                 "bearer token in content addressed to a "
@@ -2265,14 +2694,45 @@ class TelegramSender:
             self._set_fan(False)
         return self._book_mirror_failures(primary_result, failures)
 
+    @contextlib.contextmanager
+    def _public_op(self):
+        """Reentrancy guard (tg9b): a transport/sleeper hook
+        reentering a public send verb mid-operation once
+        mirrored a nested signal on top of the outer one —
+        a duplicate the fan guard never saw, because the
+        nested call ran during the owner leg.  Nested public
+        sends refuse; internal legs use _primary_* verbs."""
+        local = _safe_attr(self, "_public_local")
+        if local is None:
+            local = threading.local()
+            self._public_local = local
+        if getattr(local, "active", False) is True:
+            yield False
+            return
+        local.active = True
+        try:
+            yield True
+        finally:
+            local.active = False
+
+    def _reentrant_refusal(self) -> SendResult:
+        return SendResult(
+            "telegram", False, self.mode,
+            "reentrant send during an in-flight operation — "
+            "refused, nothing sent")
+
     def send_text(self, text: str, *, silent: bool = False,
                   reply_markup: dict | None = None,
                   mirror: bool = False,
                   chat_id: str | None = None) -> SendResult:
-        with self._freeze():
-            return self._send_text_op(
-                text, silent=silent, reply_markup=reply_markup,
-                mirror=mirror, chat_id=chat_id)
+        with self._public_op() as allowed:
+            if not allowed:
+                return self._reentrant_refusal()
+            with self._freeze():
+                return self._send_text_op(
+                    text, silent=silent,
+                    reply_markup=reply_markup,
+                    mirror=mirror, chat_id=chat_id)
 
     def _send_text_op(self, text: str, *, silent: bool = False,
                   reply_markup: dict | None = None,
@@ -2302,7 +2762,8 @@ class TelegramSender:
         mirror_ok = mirror_worthy(
             text if isinstance(text, str) else "") \
             and not _mirror_blocked_caption(text) \
-            and not _contains_secret(text, self._token())
+            and not _contains_secret(text, self._token()) \
+            and not self._split_secret_risk((text,), ())
         if mirror is True and chat_id is not None \
                 and self._is_recipient_target(chat_id) \
                 and not mirror_ok:
@@ -2322,10 +2783,14 @@ class TelegramSender:
                       reply_markup: dict | None = None,
                       mirror: bool = False,
                       chat_id: str | None = None) -> SendResult:
-        with self._freeze():
-            return self._send_document_op(
-                path, caption=caption, reply_markup=reply_markup,
-                mirror=mirror, chat_id=chat_id)
+        with self._public_op() as allowed:
+            if not allowed:
+                return self._reentrant_refusal()
+            with self._freeze():
+                return self._send_document_op(
+                    path, caption=caption,
+                    reply_markup=reply_markup,
+                    mirror=mirror, chat_id=chat_id)
 
     def _send_document_op(self, path: str | Path, *,
                       caption: str | None = None,
@@ -2353,7 +2818,12 @@ class TelegramSender:
             and not _mirror_blocked_filename(
                 path if isinstance(path, str) else None) \
             and not _contains_secret(caption, self._token()) \
-            and not _bytes_contain_secret(content, self._token())
+            and not _bytes_contain_secret(content, self._token()) \
+            and not _combined_secret(
+                (caption, path if isinstance(path, str) else None),
+                (content,), self._token()) \
+            and not self._split_secret_risk(
+                (caption,), (content,))
         if mirror is True and chat_id is not None \
                 and self._is_recipient_target(chat_id) \
                 and not mirror_ok:
@@ -2373,11 +2843,14 @@ class TelegramSender:
                    reply_markup: dict | None = None,
                    mirror: bool = False,
                    chat_id: str | None = None) -> SendResult:
-        with self._freeze():
-            return self._send_photo_op(
-                png, caption, filename=filename,
-                reply_markup=reply_markup, mirror=mirror,
-                chat_id=chat_id)
+        with self._public_op() as allowed:
+            if not allowed:
+                return self._reentrant_refusal()
+            with self._freeze():
+                return self._send_photo_op(
+                    png, caption, filename=filename,
+                    reply_markup=reply_markup, mirror=mirror,
+                    chat_id=chat_id)
 
     def _send_photo_op(self, png: bytes, caption: str | None = None, *,
                    filename: str = "chart.png",
@@ -2403,7 +2876,11 @@ class TelegramSender:
             and not _mirror_blocked_filename(filename) \
             and not _contains_secret(caption, self._token()) \
             and not _contains_secret(filename, self._token()) \
-            and not _bytes_contain_secret(png, self._token())
+            and not _bytes_contain_secret(png, self._token()) \
+            and not _combined_secret(
+                (caption, filename), (png,), self._token()) \
+            and not self._split_secret_risk(
+                (caption, filename), (png,))
         if mirror is True and chat_id is not None \
                 and self._is_recipient_target(chat_id) \
                 and not mirror_ok:
@@ -2424,8 +2901,11 @@ class TelegramSender:
                              caption, filename=filename)
 
     def send(self, alert: Alert) -> SendResult:
-        with self._freeze():
-            return self._send_op(alert)
+        with self._public_op() as allowed:
+            if not allowed:
+                return self._reentrant_refusal()
+            with self._freeze():
+                return self._send_op(alert)
 
     def _send_op(self, alert: Alert) -> SendResult:
         # Alert keyboard (Execute/Paper/Skip) is owner-only: extra
@@ -2463,6 +2943,15 @@ class TelegramSender:
         kind = _safe_attr(alert, "kind", _missing)
         kind_ok = kind is _missing or not _mirror_blocked_caption(
             _exact_text(kind) or "unknown")
+        # tg9b: instrument/mode announcing strong sensitive
+        # content never mirror on a signal-shaped text either
+        # (the text is built from these fields upstream).
+        for _field in ("instrument", "mode"):
+            _value = _safe_attr(alert, _field, _missing)
+            if _value is not _missing and \
+                    _mirror_blocked_caption(
+                        _exact_text(_value) or "unknown"):
+                kind_ok = False
         # Snapshot every outbox field once (tg7b): the outbox
         # leg once re-read a flipping alert and filed a
         # different thesis than classification approved.
@@ -2518,7 +3007,10 @@ class TelegramSender:
         if not mirror_worthy(text) \
                 or _mirror_blocked_caption(text) \
                 or _contains_secret(text, self._token()) \
-                or _bytes_contain_secret(chart, self._token()):
+                or _bytes_contain_secret(chart, self._token()) \
+                or _combined_secret(
+                    (text,), (chart,), self._token()) \
+                or self._split_secret_risk((text,), (chart,)):
             return result
         if not direction_ok or not kind_ok:
             return result
@@ -2635,6 +3127,7 @@ class TelegramSender:
                 return SendResult(
                     "telegram", False, "live",
                     f"part {idx + 1}/{len(parts)} failed: {detail}")
+        self._record_non_owner(_target, (text,), ())
         if len(parts) > 1:
             return SendResult("telegram", True, "live",
                               f"sent ({len(parts)} parts)")
@@ -2775,13 +3268,17 @@ class TelegramSender:
                 f"{display} grew over Telegram's "
                 f"{_DOCUMENT_LIMIT_MB}MB bot document limit — "
                 "nothing sent")
-        _secret = self._secret_refusal(_target, blobs=(content,))
+        _secret = self._secret_refusal(
+            _target, texts=(caption, display), blobs=(content,))
         if _secret is not None:
             return _secret
         ok, detail = self._post_with_retry(
             _API_DOCUMENT.format(token=self._token()), data,
             files={"document": (display, content,
                                 "application/octet-stream")})
+        if ok:
+            self._record_non_owner(
+                _target, (caption, display), (content,))
         if ok and cap_overflow:
             # The caption did not fit the caption limit: the file
             # went bare and the FULL text follows as messages —
@@ -2896,6 +3393,8 @@ class TelegramSender:
             data=data,
             files={"photo": (filename, png, "image/png")})
         if ok:
+            self._record_non_owner(
+                _target, (caption, filename), (png,))
             if cap_overflow:
                 text_res = self._primary_send_text(
                 cap_overflow, chat_id=chat_id)

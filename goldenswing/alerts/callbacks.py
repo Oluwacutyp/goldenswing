@@ -66,6 +66,10 @@ _HOMOGLYPHS = str.maketrans({
     "\u0422": "T", "\u0425": "X", "\u03b1": "a", "\u03b5": "e",
     "\u03b9": "i", "\u03ba": "k", "\u03bd": "v", "\u03bf": "o",
     "\u03c1": "p", "\u03c4": "t", "\u03c7": "x", "\u0391": "A",
+    # Lowercase Cyrillic/Greek twins the first map missed
+    # (tg9a): "тoken=" rode out unredacted.
+    "\u0432": "b", "\u043a": "k", "\u043c": "m", "\u043d": "h",
+    "\u0442": "t", "\u03b2": "b", "\u03c5": "u", "\u03c9": "w",
     "\u0392": "B", "\u0395": "E", "\u0397": "H", "\u0399": "I",
     "\u039a": "K", "\u039c": "M", "\u039d": "N", "\u039f": "O",
     "\u03a1": "P", "\u03a4": "T", "\u03a7": "X", "\u0396": "Z",
@@ -85,9 +89,31 @@ def _exact_text(value) -> str | None:
 #: can carry either; neither may ride into a reply or journal.
 _BOT_URL_RE = re.compile(r"/bot[^/\s]+/")
 _BOT_TOKEN_RE = re.compile(r"(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,}")
+# Secret assignments in every spelling a journal/reply can carry
+# (tg9a): leet keys (t0ken/p@ssword/s3cret), compound keys
+# (private_key/secret_key/access-key), JSON-quoted keys/values,
+# passwd/pwd/auth/credentials, and encoded separators
+# (token%3D.., token&#61;..).  The key must be followed by a
+# separator, so tokenizer=/secretary=/author: survive.
+_SEP = r"(?:[_\-.]|%5f|%2d|%2e)?"
 _SECRET_KV_RE = re.compile(
-    r"(?i)\b(bot_token|api_key|apikey|password|secret|token)"
-    r"(\s*[:=]\s*)\S+")
+    r"(?i)(?<![A-Za-z0-9])"
+    r"((?:b[0o]t" + _SEP + r")?t[0o]k[3e]n"
+    r"|(?:[a@]cc[3e]ss|[a@]uth|r[3e]fr[3e]sh|b[0o]t)" + _SEP
+    + r"t[0o]k[3e]n"
+    r"|[a@]p[1i]" + _SEP + r"k[3e]y"
+    r"|(?:[a@]cc[3e]ss|pr[1i]v[a@]t[3e]|s[3e]cr[3e]t|cl[1i][3e]nt)"
+    + _SEP + r"(?:k[3e]y|s[3e]cr[3e]t)"
+    r"|p[a@][s5][s5]w[0o]rd|p[a@][s5][s5]wd|pwd"
+    r"|s[3e]cr[3e]t|cr[3e]d[3e]nt[1i][a@]ls?"
+    r"|[a@]uth[0o]r[1i]z[a@]t[1i][0o]n|[a@]uth)"
+    r"([\"']?\s*(?:[:=]|%3[da]|&#(?:61|58|x3d|x3a);)\s*[\"']?)"
+    r"[^\s\"',}]+")
+_BEARER_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(bearer\s+)[^\s\"',}]+")
+#: Literal \uXXXX escapes in rendered text ("\\u0074oken=")
+#: decode for the detection pass (tg9a).
+_U_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
 
 
 def _clean_reply_text(text, limit: int) -> str:
@@ -110,6 +136,7 @@ def _clean_reply_text(text, limit: int) -> str:
 def _redact_raw(text: str) -> str:
     text = _BOT_URL_RE.sub("/bot<redacted>/", text)
     text = _BOT_TOKEN_RE.sub("<redacted>", text)
+    text = _BEARER_RE.sub(r"\1<redacted>", text)
     return _SECRET_KV_RE.sub(r"\1\2<redacted>", text)
 
 
@@ -125,7 +152,10 @@ def _redact_text(text: str) -> str:
     text = _exact_text(text)
     if text is None:
         return ""
-    folded = unicodedata.normalize("NFKD", text)
+    folded = _U_ESCAPE_RE.sub(
+        lambda m: chr(int(m.group(1), 16)), text[:65536]) \
+        if len(text) <= 65536 else text
+    folded = unicodedata.normalize("NFKD", folded)
     folded = "".join(
         ch for ch in folded
         if not unicodedata.category(ch).startswith("M"))
@@ -554,8 +584,14 @@ class CallbackRegistry:
         # re-armed an Execute whose order may have filled.
         folded = ""
         if exact_reply is not None:
+            # Homoglyph/leet respellings fold too (tg9a):
+            # "оutcome"/"0utcome"/"unkn0wn" re-armed Execute.
             folded = _INVISIBLE_RE.sub(
-                "", exact_reply[:512]).lower()
+                "", exact_reply[:512]).translate(
+                    _HOMOGLYPHS).lower()
+            folded = folded.translate(str.maketrans(
+                {"0": "o", "1": "i", "3": "e", "4": "a",
+                 "5": "s", "@": "a"}))
             folded = re.sub(r"[^a-z]+", "", folded)
         refused = exact_reply is not None \
             and exact_reply.startswith(

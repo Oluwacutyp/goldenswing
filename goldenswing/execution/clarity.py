@@ -259,6 +259,40 @@ LEG_PLAIN: dict[str, str] = {
 }
 
 
+_SECRET_TEXT_RE = None
+
+
+def _redact_secret_text(text: str) -> str:
+    """Labelled/provider secret shapes never render in a
+    code, leg, or table cell (tg9c: an unknown code carrying
+    its token rendered verbatim as its own explanation)."""
+    global _SECRET_TEXT_RE
+    if _SECRET_TEXT_RE is None:
+        import re as _re
+        _SECRET_TEXT_RE = _re.compile(
+            r"(?i)\b(?:access[\s_-]?token|api[\s_-]?key|"
+            r"secret[\s_-]?key|private[\s_-]?key|token|"
+            r"t0ken|secret|s3cret|password|p4ssword|passwd|"
+            r"authorization|credential|cookie|"
+            r"session[\s_-]?id|chat[\s_-]?id|"
+            r"owner[\s_-]?id|mirror[\s_-]?id|"
+            r"account[\s_-]?id)"
+            r"\s*(?:[:=]|%3[dD]|\bis\b|\s)\s*"
+            r"(?:basic\s+|bearer\s+)?\S+"
+            r"|\bBearer\s*:?\s*\S+"
+            r"|\b\d{5,}:[A-Za-z0-9_-]{20,}\b"
+            r"|\b(?:gh[pousr]_|github_pat_|sk_live_|"
+            r"sk_test_|sk-proj-|sk-|glpat-|xai-|hf_|npm_|"
+            r"pypi-|dop_v1_|xox[baprs]-)[A-Za-z0-9_-]{8,}\b"
+            r"|\bSG\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"
+            r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+            r"|\bAIza[A-Za-z0-9_-]{20,}\b"
+            r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
+            r"[A-Za-z0-9_-]{4,}\b"
+            r"|://[^\s/@:]+:[^\s/@]+@")
+    return _SECRET_TEXT_RE.sub("<redacted>", text)
+
+
 def _clean_text(value, cap: int = 200) -> str:
     """Bounded single-line text with markup breakers removed.
 
@@ -280,13 +314,25 @@ def _clean_text(value, cap: int = 200) -> str:
     # rendered code visually (judge7c); backtick/newline
     # were judge6c.  Exact stored string content only.
     import unicodedata
-    raw = str.__str__(value)[:cap]
+    # Redact on a longer read than the cap, then cap: a
+    # secret crossing the cap boundary must not render
+    # partial (tg9c).
+    raw = _redact_secret_text(str.__str__(value)[:8192])
     text = "".join(
         c if 32 <= ord(c) != 96 and ord(c) != 127
         and not 128 <= ord(c) <= 159
         and unicodedata.category(c) != "Cf" else " "
         for c in raw)
-    return " ".join(text.split())
+    joined = " ".join(text.split())
+    if len(joined) > cap:
+        cut = joined[:cap]
+        # Never reveal a partial token at the cap (tg9c).
+        if cut and not cut[-1].isspace() \
+                and not joined[cap].isspace() \
+                and " " in cut:
+            cut = cut.rsplit(" ", 1)[0]
+        return cut.rstrip()
+    return joined
 
 
 def _canon_code(value) -> str:
@@ -313,6 +359,37 @@ _LEG_BY_CANON = {_canon_code(k): v
                  for k, v in LEG_PLAIN.items()}
 
 
+def _canon_variants(value) -> list[str]:
+    """Canon readings past percent-encoding and leet dress
+    (tg9c: "gate.fr1ction" / "%67ate.friction" are the same
+    code and earn its plain words; 1 reads as i and as l)."""
+    if not isinstance(value, str):
+        return []
+    from urllib.parse import unquote
+    text = str.__str__(value)
+    for _ in range(3):
+        decoded = unquote(text)
+        if decoded == text:
+            break
+        text = decoded
+    out = []
+    for one in ("i", "l"):
+        folded = text.translate(str.maketrans({
+            "0": "o", "1": one, "3": "e", "4": "a",
+            "5": "s", "7": "t", "@": "a", "$": "s"}))
+        canon = _canon_code(folded)
+        if canon and canon not in out:
+            out.append(canon)
+    return out
+
+
+def _lookup_canon(table: dict, value):
+    for canon in _canon_variants(value):
+        if canon in table:
+            return table[canon]
+    return None
+
+
 def plain_reason(code: str | None) -> str:
     """One plain sentence for a reason code.
 
@@ -321,7 +398,7 @@ def plain_reason(code: str | None) -> str:
     visible instead of hidden behind invented words."""
     if not isinstance(code, str) or not str.__str__(code).strip():
         return REASON_PLAIN["no_code_recorded"]
-    text = _REASON_BY_CANON.get(_canon_code(code))
+    text = _lookup_canon(_REASON_BY_CANON, code)
     if text is not None:
         return text
     return (f"{_clean_text(code)} "
@@ -339,8 +416,8 @@ def leg_plain(leg: str | None) -> str:
     if not isinstance(leg, str) \
             or not str.__str__(leg).strip():
         return LEG_PLAIN["other"]
-    return _LEG_BY_CANON.get(_canon_code(leg),
-                             _clean_text(leg))
+    found = _lookup_canon(_LEG_BY_CANON, leg)
+    return found if found is not None else _clean_text(leg)
 
 
 # ------------------------------------------------------------------
@@ -415,6 +492,17 @@ def _fit_widths(widths: list[int], max_width: int) -> list[int]:
     return fitted
 
 
+def _stored_seq(value):
+    """Stored members of a list/tuple, else None (tg9c: a
+    lying list subclass rendered its claimed headers over
+    the stored ones)."""
+    if isinstance(value, list):
+        return list.__getitem__(value, slice(None))
+    if isinstance(value, tuple):
+        return list(tuple.__getitem__(value, slice(None)))
+    return None
+
+
 def mono_table(headers: list[str], rows: list[list[str]],
                *, widths: list[int] | None = None,
                align: list[str] | None = None,
@@ -428,33 +516,38 @@ def mono_table(headers: list[str], rows: list[list[str]],
     separator and one backticked line per (wrapped) row.
     Junk shapes (no headers, ragged rows, junk widths/align)
     render bounded instead of crashing/hanging (judge6c)."""
-    if not isinstance(headers, (list, tuple)) or not headers:
+    stored_headers = _stored_seq(headers)
+    if not stored_headers:
         return []
-    headers = [_clean_text(h, cap=200) for h in headers[:16]]
+    headers = [_clean_text(h, cap=200)
+               for h in stored_headers[:16]]
     clean_rows: list[list[str]] = []
-    if isinstance(rows, (list, tuple)):
-        for row in rows[:512]:
-            if isinstance(row, (list, tuple)):
+    stored_rows = _stored_seq(rows)
+    if stored_rows is not None:
+        for row in stored_rows[:512]:
+            stored_row = _stored_seq(row)
+            if stored_row is not None:
                 clean_rows.append(
-                    [_clean_text(c, cap=1000) for c in row[:16]])
+                    [_clean_text(c, cap=1000)
+                     for c in stored_row[:16]])
     ncol = max([len(headers)]
                + [len(r) for r in clean_rows])
     headers += [""] * (ncol - len(headers))
     clean_rows = [r + [""] * (ncol - len(r))
                   for r in clean_rows]
-    if widths is None or not isinstance(widths, (list, tuple)):
+    stored_widths = _stored_seq(widths)
+    if stored_widths is None:
         widths = [max(1, len(h)) for h in headers]
         for row in clean_rows:
             for i, cell in enumerate(row):
                 widths[i] = max(widths[i], len(cell))
     else:
-        widths = list(widths[:ncol]) + [6] * max(
-            0, ncol - len(widths))
+        widths = list(stored_widths[:ncol]) + [6] * max(
+            0, ncol - len(stored_widths))
     widths = _fit_widths(widths, max_width)
+    stored_align = _stored_seq(align) or []
     aligns = [a if a in ("l", "r") else "l"
-              for a in (align[:ncol]
-                        if isinstance(align, (list, tuple))
-                        else [])]
+              for a in stored_align[:ncol]]
     aligns += ["l"] * (ncol - len(aligns))
 
     def _fmt(cells: list[str]) -> list[str]:
@@ -474,6 +567,25 @@ def mono_table(headers: list[str], rows: list[list[str]],
             lines.append("`" + " ".join(parts).rstrip() + "`")
         return lines
 
+    # More columns than the width can carry (tg9c: 16 columns
+    # at max_width=8 rendered 31-char lines): render column
+    # groups that fit, headers repeated, nothing dropped.
+    effective = min(max_width, 256) \
+        if type(max_width) is int and max_width >= 1 \
+        else PHONE_WIDTH
+    if sum(widths) + len(widths) - 1 > effective \
+            and len(widths) > 1:
+        per_group = max(1, (effective + 1) // 4)
+        out = []
+        for start in range(0, ncol, per_group):
+            stop = min(ncol, start + per_group)
+            out.extend(mono_table(
+                headers[start:stop],
+                [row[start:stop] for row in clean_rows],
+                widths=None,
+                align=aligns[start:stop],
+                max_width=max_width))
+        return out
     out = _fmt(headers)
     out.append("`" + " ".join("-" * w for w in widths) + "`")
     for row in clean_rows:
@@ -490,13 +602,16 @@ def kv_lines(pairs: list[tuple[str, str]],
     under the value column.  A label too wide for the line
     wraps onto its own lines first — the old arithmetic gave
     the value a negative width and hung forever (judge6c)."""
-    if not isinstance(pairs, (list, tuple)):
+    stored_pairs = _stored_seq(pairs)
+    if stored_pairs is None:
         return []
     clean = []
-    for pair in pairs[:512]:
-        if isinstance(pair, (list, tuple)) and len(pair) == 2:
-            clean.append((_clean_text(pair[0], cap=500),
-                          _clean_text(pair[1], cap=4000)))
+    for pair in stored_pairs[:512]:
+        stored_pair = _stored_seq(pair)
+        if stored_pair is not None and len(stored_pair) == 2:
+            clean.append((_clean_text(stored_pair[0], cap=500),
+                          _clean_text(stored_pair[1],
+                                      cap=4000)))
     if not clean:
         return []
     max_width = min(max_width, 256) if type(max_width) is int \

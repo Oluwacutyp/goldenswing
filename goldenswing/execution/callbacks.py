@@ -319,6 +319,12 @@ class ExecutionCallbackHandler:
         exact_id = _ascii_token(alert_id, 256)
         if exact_id is None:
             return
+        # Mutated context store (tg9a): advisory context must
+        # never crash the alert path; junk registers nothing.
+        if type(getattr(self, "_context", None)) is not dict \
+                or type(getattr(self, "_context_lock", None)) \
+                is not type(threading.Lock()):
+            return
         with self._context_lock:
             self._context[exact_id] = {
                 "phase": _label(phase) or None,
@@ -342,10 +348,14 @@ class ExecutionCallbackHandler:
             kind = _label(getattr(alert, "kind", None), 64)
         except Exception:  # noqa: BLE001 — junk alert, no context
             alert_id, kind = None, ""
-        with self._context_lock:
-            stored = self._context.get(alert_id) \
-                if alert_id is not None else None
-            ctx = dict(stored) if type(stored) is dict else {}
+        ctx = {}
+        if type(getattr(self, "_context", None)) is dict \
+                and type(getattr(self, "_context_lock", None)) \
+                is type(threading.Lock()):
+            with self._context_lock:
+                stored = self._context.get(alert_id) \
+                    if alert_id is not None else None
+                ctx = dict(stored) if type(stored) is dict else {}
         return {
             "phase": _label(ctx.get("phase")) or "unknown",
             "playbook": _label(ctx.get("playbook"))
@@ -363,7 +373,30 @@ class ExecutionCallbackHandler:
         # minted a fresh claim key per tap (duplicate Execute),
         # and [:128] truncation collided distinct long ids.
         key = (alert.alert_id, action.value)
-        with self._acted_lock:
+        # Mutated claim store (tg9a, registry twin tg8a): junk
+        # keys/states, a non-dict store, a junk lock or a huge
+        # store refuse the tap — never crash, never reset (a
+        # reset forgets done claims and re-arms Execute), and
+        # a bogus state for another action is not "not inflight".
+        acted = getattr(self, "_acted", None)
+        lock = getattr(self, "_acted_lock", None)
+        if type(acted) is not dict or len(acted) > 4096 \
+                or type(lock) is not type(threading.Lock()):
+            return key, (
+                f"⛔ {action.value} refused — duplicate-tap "
+                "claim unreadable; nothing acted.")
+        with lock:
+            for old_key, old_state in list(acted.items()):
+                if type(old_key) is not tuple \
+                        or len(old_key) != 2 \
+                        or type(old_key[0]) is not str \
+                        or type(old_key[1]) is not str \
+                        or type(old_state) is not str \
+                        or old_state not in ("inflight", "done"):
+                    return key, (
+                        f"⛔ {action.value} refused — "
+                        "duplicate-tap claim unreadable; "
+                        "nothing acted.")
             # win6b: claims were per (alert, action) — a Skip tap
             # landing while Execute was at the broker logged a
             # skip for a trade that then filled, and a Paper tap
@@ -372,7 +405,7 @@ class ExecutionCallbackHandler:
             # a DONE action still only blocks itself (Paper then
             # Skip remains the owner's choice).
             for (old_id, old_action), old_state \
-                    in list(self._acted.items()):
+                    in list(acted.items()):
                 if old_id == key[0] and old_state == "inflight" \
                         and old_action != action.value:
                     return key, (
@@ -380,31 +413,36 @@ class ExecutionCallbackHandler:
                         f"for this alert ({old_action} is acting) "
                         "— duplicate tap ignored, nothing acted "
                         "twice.")
-            state = self._acted.get(key)
+            state = acted.get(key)
             if state is not None:
                 return key, (
                     f"⏭ {action.value} already "
                     f"{'in progress' if state == 'inflight' else 'done'} "
                     f"for this alert — duplicate tap ignored, "
                     "nothing acted twice.")
-            if len(self._acted) >= 1024:
-                for old_key, old_state in list(self._acted.items()):
+            if len(acted) >= 1024:
+                for old_key, old_state in list(acted.items()):
                     if old_state == "done":
-                        del self._acted[old_key]
+                        del acted[old_key]
                         break
                 else:
                     return key, (
                         f"⛔ {action.value} refused — too many "
                         "actions in flight; nothing acted.")
-            self._acted[key] = "inflight"
+            acted[key] = "inflight"
             return key, None
 
     def _finish_action(self, key, *, success: bool) -> None:
-        with self._acted_lock:
+        acted = getattr(self, "_acted", None)
+        lock = getattr(self, "_acted_lock", None)
+        if type(acted) is not dict \
+                or type(lock) is not type(threading.Lock()):
+            return            # claim stays as-is; never reset
+        with lock:
             if success:
-                self._acted[key] = "done"
-            elif self._acted.get(key) == "inflight":
-                del self._acted[key]
+                acted[key] = "done"
+            elif acted.get(key) == "inflight":
+                del acted[key]
 
     def handle(self, action: AlertAction, alert) -> str:
         # Stored-value action (tg6b): a str subclass stored
@@ -418,23 +456,38 @@ class ExecutionCallbackHandler:
         alert = _snapshot_alert(alert)
         if alert is None:
             return "unknown alert — nothing acted"
-        with self._acted_lock:
-            known = self._alert_identity.get(id(source_alert))
-            if known is not None and known[0] is source_alert:
+        # Mutated identity/claim-lock state (tg9a) refuses:
+        # resetting identity could mint a fresh claim key for
+        # a flipping alert and place twice.
+        identity = getattr(self, "_alert_identity", None)
+        acted_lock = getattr(self, "_acted_lock", None)
+        if type(identity) is not dict or len(identity) > 4096 \
+                or type(acted_lock) is not type(threading.Lock()):
+            return (f"⛔ {action.value} refused — duplicate-tap "
+                    "claim unreadable; nothing acted.")
+        with acted_lock:
+            known = identity.get(id(source_alert))
+            if known is not None and type(known) is tuple \
+                    and len(known) == 2 \
+                    and known[0] is source_alert:
                 alert = known[1]
+            elif known is not None:
+                return (f"⛔ {action.value} refused — "
+                        "duplicate-tap claim unreadable; "
+                        "nothing acted.")
             else:
-                self._alert_identity[id(source_alert)] = (
-                    source_alert, alert)
-                while len(self._alert_identity) > 1024:
-                    self._alert_identity.pop(
-                        next(iter(self._alert_identity)))
+                identity[id(source_alert)] = (source_alert, alert)
+                while len(identity) > 1024:
+                    identity.pop(next(iter(identity)))
         key, refusal = self._claim_action(action, alert)
         if refusal is not None:
             return refusal
+        may_have_acted = False
         try:
             if action is AlertAction.SKIP:
                 ctx = self._context_for(alert)
                 journal = self.journal
+                may_have_acted = True
                 try:
                     journal.log_skip(
                         alert_id=alert.alert_id,
@@ -460,6 +513,12 @@ class ExecutionCallbackHandler:
                 self._finish_action(key, success=True)
                 return _redact_text(text)
             if action in (AlertAction.EXECUTE, AlertAction.PAPER):
+                if type(getattr(self, "_place_lock", None)) \
+                        is not type(threading.Lock()):
+                    self._finish_action(key, success=False)
+                    return (f"⛔ {action.value} refused — "
+                            "placement lock unreadable; "
+                            "nothing acted.")
                 if self._place_owner == threading.get_ident():
                     # Re-entrant placement from inside place_order:
                     # the outer fill is not on the book yet, so
@@ -469,6 +528,7 @@ class ExecutionCallbackHandler:
                             "placement is already in flight on "
                             "this thread; nothing acted twice.")
                 with self._place_lock:
+                    may_have_acted = True
                     self._place_owner = threading.get_ident()
                     try:
                         if action is AlertAction.EXECUTE:
@@ -494,9 +554,16 @@ class ExecutionCallbackHandler:
                 self._finish_action(key, success=False)
                 return f"unknown action {action!r}"
         except BaseException:
-            # A failed action releases the claim: the owner can
-            # tap again; only a placed order is single-use.
-            self._finish_action(key, success=False)
+            # A failure BEFORE any send releases the claim (the
+            # owner can tap again); a failure after the pipeline
+            # may have sent — including _finish_action itself
+            # dying after a fill (tg9a) — keeps it, so a re-tap
+            # can never place a second order.  A finish that
+            # also dies leaves the claim inflight, still blocking.
+            try:
+                self._finish_action(key, success=may_have_acted)
+            except BaseException:  # noqa: BLE001,S110
+                pass
             raise
 
     # ------------------------------------------------------------- pipeline

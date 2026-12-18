@@ -41,6 +41,7 @@ from __future__ import annotations
 import html
 import numbers
 import re
+import unicodedata
 from typing import NamedTuple
 
 MESSAGE_LIMIT = 4096           # Telegram text-message hard limit
@@ -100,6 +101,67 @@ _JOINER_INVISIBLE_RE = re.compile(
     "\U0001bca0-\U0001bca3\U000e0100-\U000e01ef]+"
     "(?=[A-Za-z0-9])")
 
+# An unclean invisible BETWEEN word characters must not join
+# them into a fabricated token either (tg9c: "T\u200bAKE" /
+# "T\u2060AKE" cleaned to a rendered TAKE the source never
+# showed as one word): it becomes a space, like the joiners.
+_UNCLEAN_JOINER_RE = re.compile(
+    "(?<=[A-Za-z0-9])" + _UNCLEAN_RE.pattern +
+    "+(?=[A-Za-z0-9])")
+
+# Strong secret shapes never ride the final Telegram boundary,
+# whatever producer handed them over (tg9c): labelled values,
+# provider keys, JWTs, bot tokens, URL credentials.  Ordinary
+# prose mentioning a token with no value shape is untouched.
+_SECRET_BOUNDARY_RE = re.compile(
+    r"(?i)\b(?:access[\s_-]?token|api[\s_-]?key|"
+    r"secret[\s_-]?key|private[\s_-]?key|token|secret|"
+    r"password|passwd|authorization|bearer|cookie|"
+    r"session[\s_-]?id|chat[\s_-]?id|owner[\s_-]?id|"
+    r"mirror[\s_-]?id|account[\s_-]?id)"
+    r"\s*(?:[:=]|\bis\b)\s*(?:basic\s+|bearer\s+)?\S+"
+    r"|\bBearer\s+\S+"
+    r"|\b\d{5,}:[A-Za-z0-9_-]{20,}\b"
+    r"|\b(?:sk_live_|sk_test_|sk-proj-|sk-|gh[pousr]_|"
+    r"github_pat_|glpat-|xai-|hf_|npm_|pypi-|dop_v1_|"
+    r"xox[baprs]-)[A-Za-z0-9_-]{8,}\b"
+    r"|\bSG\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+    r"|\bAIza[A-Za-z0-9_-]{20,}\b"
+    r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
+    r"[A-Za-z0-9_-]{4,}\b"
+    r"|://[^\s/@:]+:[^\s/@]+@")
+
+_CLAIM_HEADS = frozenset({
+    "take", "filled", "execute", "executed", "closed",
+    "long", "short", "buy", "sell", "live", "signal",
+    "verdict", "rejected", "refused"})
+_LEET_FOLD = str.maketrans({
+    "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+    "7": "t", "@": "a", "$": "s", "l": "i", "|": "i"})
+
+
+def _claim_tokens(text: str) -> list[str]:
+    """Skeleton tokens past fullwidth/homoglyph/leet dress."""
+    folded = unicodedata.normalize("NFKD", text).casefold()
+    folded = "".join(
+        ch for ch in folded
+        if not unicodedata.category(ch).startswith("M"))
+    return [tok.translate(_LEET_FOLD)
+            for tok in re.findall(r"[a-z0-9@$|]+", folded)]
+
+
+def _is_claim_line(text: str) -> bool:
+    """A verdict/claim line in any dress (tg9c): TAKE / NOT
+    TAKEN / FILLED / LIVE / SIGNAL opening the line, past a
+    leading emoji/marker and leet/fullwidth respelling."""
+    tokens = _claim_tokens(text)
+    if not tokens:
+        return False
+    heads = {head.translate(_LEET_FOLD) for head in _CLAIM_HEADS}
+    return tokens[0] in heads or tokens[:2] == [
+        "not", "taken".translate(_LEET_FOLD)]
+
 
 def _exact_text(text) -> str | None:
     """The exact underlying str, else None (tg6c).
@@ -143,15 +205,20 @@ def _clean_text(text) -> str:
             "\u2029", " ")
     if _JOINER_INVISIBLE_RE.search(text) is not None:
         text = _JOINER_INVISIBLE_RE.sub(" ", text)
-    if _UNCLEAN_RE.search(text) is None:
-        return text
-    # An invisible BETWEEN span markers must not join them
-    # into a span the source never showed (tg7c:
-    # "*\\u200b*TAKE*\\u200b*" rendered bold TAKE, a forged
-    # verdict emphasis): marker-adjacent unclean chars become
-    # a space, the rest still drop as before.
-    text = _MARKER_UNCLEAN_RE.sub(" ", text)
-    return _UNCLEAN_RE.sub("", text)
+    if _UNCLEAN_RE.search(text) is not None:
+        # An invisible BETWEEN span markers must not join them
+        # into a span the source never showed (tg7c:
+        # "*\\u200b*TAKE*\\u200b*" rendered bold TAKE, a forged
+        # verdict emphasis): marker-adjacent unclean chars
+        # become a space, the rest still drop as before.  An
+        # unclean invisible between word characters likewise
+        # spaces instead of minting one token (tg9c).
+        text = _MARKER_UNCLEAN_RE.sub(" ", text)
+        text = _UNCLEAN_JOINER_RE.sub(" ", text)
+        text = _UNCLEAN_RE.sub("", text)
+    if _SECRET_BOUNDARY_RE.search(text) is not None:
+        text = _SECRET_BOUNDARY_RE.sub("<redacted>", text)
+    return text
 
 
 def _sane_limit(limit, default: int = MESSAGE_LIMIT,
@@ -237,6 +304,10 @@ def _is_header(line: str) -> bool:
         return False
     if any(ch.isalnum() for ch in head):
         return False                    # a word/digit-led line
+    if _is_claim_line(rest):
+        # A claim line never wears header bold, whatever fresh
+        # emoji dresses it (tg9c: "🚀 TAKE — LONG filled").
+        return False
     if "`" in rest or len(rest.split()) > 9:
         return False
     if rest.rstrip().endswith(":"):
@@ -274,9 +345,12 @@ def _detail_child_flags(lines: list[str]) -> list[bool]:
                 break
             # A verdict line indented under a detail opener is
             # never collapsed out of sight (tg8c: an indented
-            # NOT TAKEN reason hid in the expandable quote).
+            # NOT TAKEN reason hid in the expandable quote;
+            # tg9c: the same line with no marker emoji, a
+            # warning emoji, or leet/fullwidth dress hid too).
             if lines[j].strip().startswith(
-                    ("⛔", "✅", "❌")):
+                    ("⛔", "✅", "❌")) \
+                    or _is_claim_line(lines[j]):
                 j += 1
                 continue
             flags[j] = True

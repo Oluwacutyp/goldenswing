@@ -31,6 +31,7 @@ import math
 import re
 import shutil
 import tempfile
+import threading
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -56,11 +57,14 @@ from ..alerts.commands import (CommandContext, CommandResult,
                                _is_hardlinked, _md,
                                _normalize_command_name, _num,
                                _prepare_out_dir)
+from ..alerts.callbacks import _exact_text, _redact_text
+from ..alerts.markup import _clean_text
 from .mt5_config import (EXECUTE_PLAYBOOK_NAMES,
                         describe_change, parse_set)
 
 #: name -> (description, handler).  Populated by @mt5_command.
 MT5_COMMANDS: dict = {}
+_MT5_COMMANDS_LOCK = threading.Lock()
 
 
 def mt5_command(name: str, description: str):
@@ -70,24 +74,34 @@ def mt5_command(name: str, description: str):
     must be a reachable Telegram command in canonical form and a
     duplicate refuses loudly — the old shape silently overwrote
     /status and accepted unreachable names no tap could run."""
+    # Stored text only (tg9a, alerts twin tg8a): a lying
+    # str()/strip() once echoed unbounded/secret spellings and
+    # a subclass description claimed clean over a stored secret
+    # that /help then rendered in any chat.
+    exact_name = _exact_text(name)
     normalized = _normalize_command_name(name)
-    if normalized is None or normalized != name:
+    if normalized is None or normalized != exact_name:
         raise ValueError(
-            f"unreachable MT5 command name: {str(name)[:64]!r} "
-            f"(want /[a-z0-9_]{{1,32}})")
-    if not isinstance(description, str) or not description.strip():
+            "unreachable MT5 command name: "
+            f"{exact_name[:64]!r}" if exact_name is not None else
+            f"unreachable MT5 command name: {type(name).__name__} "
+            "(want /[a-z0-9_]{1,32})")
+    exact_desc = _exact_text(description)
+    if exact_desc is None or len(exact_desc) > 4096 \
+            or not exact_desc.strip():
         raise ValueError(
             f"command {normalized} needs a description for /help")
-    desc = description.strip()[:200]
+    desc = _redact_text(_clean_text(exact_desc).strip()[:200])
 
     def deco(fn):
         if not callable(fn):
             raise TypeError(
                 f"command {normalized} handler is not callable")
-        if normalized in MT5_COMMANDS:
-            raise ValueError(
-                f"duplicate MT5 command registration: {normalized}")
-        MT5_COMMANDS[normalized] = (desc, fn)
+        with _MT5_COMMANDS_LOCK:
+            if normalized in MT5_COMMANDS:
+                raise ValueError(
+                    f"duplicate MT5 command registration: {normalized}")
+            MT5_COMMANDS[normalized] = (desc, fn)
         return fn
 
     return deco
@@ -158,13 +172,11 @@ def mt5_confirm_keyboard(token: str) -> dict:
     cap) — it yields the Back keyboard instead of a confirm
     button Telegram refuses whole (or a ``confirm:None`` tap
     that stages nothing)."""
-    try:
-        _size = len(f"mt5:confirm:{token}".encode()) \
-            if isinstance(token, str) else 65
-    except UnicodeEncodeError:
-        _size = 65
-    if not isinstance(token, str) or not token.strip() \
-            or _size > 64:
+    # Exact minted-token shape (tg9a): a flipping __format__
+    # token passed the size check as "tok" and minted a Cancel
+    # button carrying a different payload than Confirm.
+    token = _exact_text(token)
+    if token is None or not _MT5_TOKEN_RE.match(token):
         return mt5_back_keyboard()
     return {"inline_keyboard": [[
         {"text": "✅ Confirm", "style": "success",
@@ -316,7 +328,11 @@ def parse_mt5_callback(data: str) -> tuple[str, str | None] | None:
     argument, cmd carries a slash command, page carries
     ``<command>:<page>`` with an ASCII page number.  A forged or
     replayed-with-junk payload is not ours and acts on nothing."""
-    if not isinstance(data, str) or not data.startswith("mt5:"):
+    # Stored text only (tg9a): a subclass lying in
+    # startswith()/split() parsed junk as a confirm tap.
+    data = _exact_text(data)
+    if data is None or len(data) > 64 \
+            or not data.startswith("mt5:"):
         return None
     try:
         if len(data.encode("utf-8")) > 64:

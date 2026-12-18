@@ -70,15 +70,29 @@ def _pnl(x) -> str:
 
 
 _SECRET_LABEL_RE = re.compile(
+    # Labelled values in every dress (tg9c: authorization /
+    # cookie / session_id / chat+owner id, leet keyword,
+    # percent-encoded separator all rendered verbatim).
     r"(?i)\b(?:access[\s_-]?token|api[\s_-]?key|"
-    r"secret[\s_-]?key|private[\s_-]?key|token|secret|"
-    r"password|passwd|auth|credential)"
-    r"\s*(?:[:=]|\bis\b|\s)\s*\S+"
-    r"|\bBearer\s+\S+"
+    r"secret[\s_-]?key|private[\s_-]?key|token|t0ken|"
+    r"secret|s3cret|password|p4ssword|passwd|auth|"
+    r"authorization|credential|cookie|"
+    r"session[\s_-]?id|chat[\s_-]?id|owner[\s_-]?id|"
+    r"mirror[\s_-]?id|account[\s_-]?id)"
+    r"\s*(?:[:=]|%3[dD]|\bis\b|\s)\s*"
+    r"(?:basic\s+|bearer\s+)?\S+"
+    r"|\bBearer\s*:?\s*\S+"
     r"|\b\d{5,}:[A-Za-z0-9_-]{20,}\b"
-    r"|\b(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)"
-    r"[A-Za-z0-9_-]{8,}\b"
-    r"|\bAKIA[0-9A-Z]{16}\b")
+    r"|\b(?:gh[pousr]_|github_pat_|sk_live_|sk_test_|"
+    r"sk-proj-|sk-|glpat-|xai-|hf_|npm_|pypi-|dop_v1_|"
+    r"xox[baprs]-)[A-Za-z0-9_-]{8,}\b"
+    r"|\bSG\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+    r"|\bAIza[A-Za-z0-9_-]{20,}\b"
+    r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
+    r"[A-Za-z0-9_-]{4,}\b"
+    r"|://[^\s/@:]+:[^\s/@]+@"
+    r"|-{3,}BEGIN [A-Z ]*PRIVATE KEY-{3,}")
 
 
 def _redact_label(text: str) -> str:
@@ -88,14 +102,69 @@ def _redact_label(text: str) -> str:
     return _SECRET_LABEL_RE.sub("<redacted>", text)
 
 
+_LEET_FOLD = str.maketrans({
+    "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+    "7": "t", "@": "a", "$": "s", "l": "i", "|": "i"})
+_VERDICT_SKELETONS = frozenset(
+    word.translate(_LEET_FOLD) for word in (
+        "take", "filled", "execute", "executed", "closed",
+        "long", "short", "buy", "sell", "live", "signal"))
+
+
+def _dressed_verdict(text: str) -> bool:
+    """A verdict head in leet/spaced/dotted/encoded dress
+    (tg9c: "T4KE" / "T A K E" / "T.A.K.E" / "%54AKE" as the
+    instrument rode beside the real direction)."""
+    import unicodedata
+    from urllib.parse import unquote
+    folded = text
+    for _ in range(3):
+        decoded = unquote(folded)
+        if decoded == folded:
+            break
+        folded = decoded
+    folded = unicodedata.normalize("NFKD", folded).casefold()
+    folded = "".join(
+        ch for ch in folded
+        if not unicodedata.category(ch).startswith("M"))
+    tokens = [tok.translate(_LEET_FOLD)
+              for tok in re.findall(r"[a-z0-9@$|]+", folded)]
+    if not tokens:
+        return False
+    if tokens[0] in _VERDICT_SKELETONS or tokens[:2] == [
+            "not", "taken".translate(_LEET_FOLD)]:
+        return True
+    singles = []
+    for tok in tokens:
+        if len(tok) != 1:
+            break
+        singles.append(tok)
+    return "".join(singles) in _VERDICT_SKELETONS
+
+
 def _label(value, limit: int = 64) -> str:
     """Text field as one sanitized line (no injected fake lines,
     no junk reprs)."""
-    # A label opening as a verdict ("✅ TAKE filled" as the
-    # instrument) is demoted to a note, never a fill claim
-    # riding beside the real direction (tg8c).
-    return neutralise_verdict_line(_redact_label(
-        single_line_text(value, "unknown", limit))) or "unknown"
+    # Redact BEFORE truncation (tg9c: truncating first left a
+    # partial secret riding at the label boundary), and a
+    # label opening as a verdict ("✅ TAKE filled" as the
+    # instrument, any dress) is demoted to a note, never a
+    # fill claim riding beside the real direction (tg8c).
+    text = _redact_label(
+        single_line_text(value, "unknown", 4096))
+    text = neutralise_verdict_line(text)
+    if _dressed_verdict(text) \
+            and not text.startswith("note:"):
+        text = f"note: {text}"
+    if len(text) > limit:
+        cut = text[:limit - 1]
+        # Never reveal a partial token at the cut (tg9c).
+        if cut and not cut[-1].isspace() \
+                and not text[limit - 1].isspace() \
+                and " " in cut:
+            cut = cut.rsplit(" ", 1)[0]
+        text = cut.rstrip() + "…" if limit > 1 else "…"
+    return text or "unknown"
 
 
 def _ticket(value) -> str:
@@ -177,8 +246,14 @@ class PositionNotifier:
             entry_txt = _fmt(fill_price)
             stop_txt = _fmt(stop_v) \
                 if stop_v is not None else "unknown"
+        # An event whose ticket/direction/entry/volume are
+        # all unproven is not a fill claim (tg9c).
+        proven = side is not None and fill is not None \
+            and _ticket(ticket) != "unknown" \
+            and _lots(volume) != "unknown"
+        head = "🎯 FILLED" if proven else "⚠️ UNPROVEN FILL"
         text = (
-            f"🎯 FILLED {arrow} {_label(instrument)}\n"
+            f"{head} {arrow} {_label(instrument)}\n"
             f"ticket {_ticket(ticket)} · alert {_label(alert_id)}\n"
             f"entry {entry_txt} · {_lots(volume)} lots\n"
             f"stop {stop_txt}")
@@ -190,8 +265,13 @@ class PositionNotifier:
                    instrument: str = "XAUUSD") -> str:
         arrow = _arrow(direction, "▲", "▼")
         pnl_s = _pnl(pnl_money)
+        proven = direction_value(direction) is not None \
+            and _ticket(ticket) != "unknown" \
+            and price_number(fill_price) is not None \
+            and _lots(volume_closed) != "unknown"
+        head = "🔔 PARTIAL" if proven else "⚠️ UNPROVEN BANK"
         text = (
-            f"🔔 PARTIAL {arrow} {_label(instrument)} "
+            f"{head} {arrow} {_label(instrument)} "
             f"(ticket {_ticket(ticket)})\n"
             f"banked {_lots(volume_closed)} lots @ {_fmt(fill_price)} · "
             f"{pnl_s}")
@@ -200,9 +280,18 @@ class PositionNotifier:
     def on_breakeven(self, *, ticket: int, direction: int,
                      instrument: str = "XAUUSD") -> str:
         arrow = _arrow(direction, "▲", "▼")
-        text = (f"🛡️ BREAKEVEN {arrow} {_label(instrument)} "
-                f"(ticket {_ticket(ticket)})\n"
-                "stop moved to entry — risk off")
+        proven = direction_value(direction) is not None \
+            and _ticket(ticket) != "unknown"
+        if proven:
+            text = (f"🛡️ BREAKEVEN {arrow} {_label(instrument)} "
+                    f"(ticket {_ticket(ticket)})\n"
+                    "stop moved to entry — risk off")
+        else:
+            text = (f"⚠️ UNPROVEN STOP MOVE {arrow} "
+                    f"{_label(instrument)} "
+                    f"(ticket {_ticket(ticket)})\n"
+                    "breakeven unproven — ticket/direction "
+                    "unknown")
         return self._send(text, silent=True)
 
     def on_trail(self, *, ticket: int, direction: int, new_stop: float,
@@ -211,7 +300,11 @@ class PositionNotifier:
         _lr = bounded_number(locked_r, MAX_R)
         if _lr is not None and _lr < 0:
             _lr = None          # negative "locked" R is unknown
-        text = (f"🔒 TRAIL {arrow} {_label(instrument)} "
+        proven = direction_value(direction) is not None \
+            and _ticket(ticket) != "unknown" \
+            and price_number(new_stop) is not None
+        head = "🔒 TRAIL" if proven else "⚠️ UNPROVEN STOP MOVE"
+        text = (f"{head} {arrow} {_label(instrument)} "
                 f"(ticket {_ticket(ticket)})\n"
                 f"stop → {_fmt(new_stop)} · locking "
                 + (f"{_lr:.2f}R" if _lr is not None else "unknown R"))
@@ -233,11 +326,21 @@ class PositionNotifier:
         pnl_s = _pnl(pnl_money)
         _r = bounded_number(r_net, MAX_R)
         if _r is not None and _p is not None and (
-                (_p == 0 and _r != 0)
-                or (_p > 0) != (_r > 0) and _r != 0):
+                # Sub-cent on both sides is one breakeven
+                # (tg9c); sub-cent beside a real magnitude, or
+                # opposite real signs, contradict: R unknown.
+                (abs(_p) < 0.005) != (abs(_r) < 0.005)
+                or (abs(_p) >= 0.005 and abs(_r) >= 0.005
+                    and (_p > 0) != (_r > 0))):
             _r = None       # PnL/R sign contradiction: R unknown
+        proven = direction_value(direction) is not None \
+            and _ticket(ticket) != "unknown" \
+            and price_number(exit_price) is not None
+        if not proven:
+            icon = "⚠️"
+        head = "CLOSED" if proven else "UNPROVEN EXIT"
         text = (
-            f"{icon} CLOSED {arrow} {_label(instrument)} "
+            f"{icon} {head} {arrow} {_label(instrument)} "
             f"(ticket {_ticket(ticket)})\n"
             f"{reason_txt} @ {_fmt(exit_price)} · {pnl_s}"
             + (f" · {'0.00R' if abs(_r) < 0.005 else f'{_r:+.2f}R'}"
@@ -248,8 +351,11 @@ class PositionNotifier:
 
     def on_broker_close(self, *, ticket: int, alert_id: str,
                         instrument: str = "XAUUSD") -> str:
+        head = ("⚠️ POSITION GONE"
+                if _ticket(ticket) != "unknown"
+                else "⚠️ UNPROVEN POSITION REPORT")
         text = (
-            f"⚠️ POSITION GONE {_label(instrument)} "
+            f"{head} {_label(instrument)} "
             f"(ticket {_ticket(ticket)}, "
             f"alert {_label(alert_id)})\nclosed broker-side (SL/TP in the terminal) "
             f"— outcome is in the terminal history, not the journal")

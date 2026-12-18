@@ -66,9 +66,27 @@ def _leet_respelled(row: dict, known) -> bool:
                for k in row)
 
 
+_SECRET_SHAPE_RE = re.compile(
+    r"(?i)\b(?:authorization|cookie|session[\s_-]?id|"
+    r"chat[\s_-]?id|owner[\s_-]?id|mirror[\s_-]?id|"
+    r"account[\s_-]?id)"
+    r"\s*(?:[:=]|%3[dD]|\bis\b|\s)\s*"
+    r"(?:basic\s+|bearer\s+)?\S+"
+    r"|\b(?:sk_live_|sk_test_|sk-proj-|glpat-|xai-|hf_|"
+    r"npm_|pypi-|dop_v1_)[A-Za-z0-9_-]{8,}\b"
+    r"|\bSG\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+    r"|\bAIza[A-Za-z0-9_-]{20,}\b"
+    r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
+    r"[A-Za-z0-9_-]{4,}\b"
+    r"|://[^\s/@:]+:[^\s/@]+@")
+
+
 def _redact_secrets(text: str) -> str:
     """Secret spellings in any dress: space form, leet /
-    homoglyph keyword, "Authorization Basic X" (jrnl8b)."""
+    homoglyph keyword, "Authorization Basic X" (jrnl8b);
+    provider/id/URL shapes too (tg9c)."""
+    text = _SECRET_SHAPE_RE.sub("<redacted>", text)
     text = _SECRET_SPACE_RE.sub(
         r"\1=<redacted>", _redact(
             _SECRET_TEXT_RE.sub(r"\1=<redacted>", text)))
@@ -98,11 +116,24 @@ def _redact_secrets(text: str) -> str:
     return " ".join(out)
 
 
+_EXTRA_HOMOGLYPHS = str.maketrans({
+    "б": "b", "в": "b", "г": "r", "д": "d", "з": "e",
+    "к": "k", "л": "n", "м": "m", "н": "h", "п": "n",
+    "т": "t", "ф": "o", "ц": "u", "ч": "4", "ш": "w",
+    "щ": "w", "ъ": "b", "ы": "b", "ь": "b", "э": "e",
+    "ю": "io", "я": "r", "Б": "B", "Г": "R", "Д": "D",
+    "З": "E", "К": "K", "Л": "N", "М": "M", "Н": "H",
+    "П": "N", "Т": "T", "Ф": "O", "Ц": "U", "Ч": "4",
+    "Ш": "W", "Щ": "W", "Э": "E", "Ю": "IO", "Я": "R"})
+
+
 def _canon_label(value) -> str:
     # Homoglyph respellings fold too (jrnl8b: a homoglyph
-    # alert/playbook was a second identity/sample).
-    text = _canon(str.__str__(value)
-                  if isinstance(value, str) else str(value))
+    # alert/playbook was a second identity/sample; tg9c:
+    # lowercase Cyrillic lookalikes the shared map omits).
+    raw = str.__str__(value) \
+        if isinstance(value, str) else str(value)
+    text = _canon(raw.translate(_EXTRA_HOMOGLYPHS))
     return " ".join(text.split())
 
 
@@ -151,7 +182,15 @@ def _one_line(value, cap=200) -> str:
         ch if ch.isprintable() and ch not in "\u2028\u2029"
         else " " for ch in raw)
     text = " ".join(text.split())
-    return text[:cap]
+    if len(text) > cap:
+        cut = text[:cap]
+        # Never reveal a partial token at the cap (tg9c).
+        if cut and not cut[-1].isspace() \
+                and not text[cap].isspace() \
+                and " " in cut:
+            cut = cut.rsplit(" ", 1)[0]
+        return cut.rstrip()
+    return text
 
 
 def _unbooked_row(row: dict) -> bool:
@@ -785,7 +824,16 @@ def _stats(rows: list[dict]) -> dict:
         "needs_review": sum(
             1 for r in rows
             if _flagged_value(r.get("needs_review")))
-        + _conflicting_identities(rows),
+        + _conflicting_identities(rows)
+        # PnL/R sign contradiction is unproven evidence,
+        # never a clean win/loss (tg9c).
+        + sum(1 for r in rows
+              if _finite(r.get("r_net")) is not None
+              and _finite(r.get("pnl_money")) is not None
+              and abs(_finite(r.get("r_net"))) >= 0.005
+              and abs(_finite(r.get("pnl_money"))) >= 0.005
+              and (_finite(r.get("r_net")) > 0)
+              != (_finite(r.get("pnl_money")) > 0)),
     }
     if overflow:
         out["overflow"] = True
@@ -1055,9 +1103,13 @@ def _fmt(value, fmt="{:+.2f}", lo=None, hi=None) -> str:
     v = _bounded(value, lo, hi)
     if v is None:
         return "n/a"
-    # Sub-cent magnitude carries no sign (jrnl8b: -0.00R).
-    if ".2f" in fmt and abs(v) < 0.005:
-        return "0.00"
+    # Magnitude below half the printed unit carries no sign
+    # (jrnl8b: -0.00R; tg9c: +0.0R at one decimal).
+    match = re.search(r"\.(\d+)f", fmt)
+    if match:
+        places = int(match.group(1))
+        if abs(v) < 0.5 * 10 ** -places:
+            return f"{0.0:.{places}f}"
     return fmt.format(v)
 
 
@@ -1068,13 +1120,18 @@ def _win_fmt(value) -> str:
     if v is None:
         return "n/a"
     text = f"{v:.0f}"
-    for places in (1, 2, 3, 4, 5, 6):
+    for places in range(1, 16):
         parsed = float(text)
         if v in (0.0, 100.0) or not (
                 (v < 100.0 and parsed >= 100.0)
                 or (v > 0.0 and parsed <= 0.0)):
             break
         text = f"{v:.{places}f}"
+    parsed = float(text)
+    if v < 100.0 and parsed >= 100.0:
+        return "<100"   # closer than print precision (tg9c)
+    if v > 0.0 and parsed <= 0.0:
+        return ">0"
     return text
 
 
@@ -1123,6 +1180,16 @@ def _book_geometry_ok(b: dict) -> bool:
     if avg is not None and total is not None and denom > 0 \
             and abs(avg - total / denom) > 0.011:
         return False
+    # Every win is at least 0.005R (the _stats win floor):
+    # a sub-cent total cannot be a 100% book (tg9c).
+    if win == 100.0 and denom > 0 and (
+            total is None or total < 0.005 * denom):
+        return False
+    pnl = _bounded(b.get("total_pnl"))
+    if pnl is not None and total is not None and (
+            abs(pnl) >= 0.005 and abs(total) >= 0.005
+            and (pnl > 0) != (total > 0)):
+        return False    # PnL/R sign contradiction (tg9c)
     if pf == float("inf"):
         return win == 100.0 and (total or 0) > 0
     pf_v = _bounded(pf, lo=0.0)
@@ -1159,12 +1226,13 @@ def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
     for pb, s in per_pb.items():
         if not isinstance(s, dict):
             continue
+        s = dict.copy(s)    # stored values win (tg9c)
         n = _count(s.get("trades"))
         if not n:
             continue
         # "pb" and "pb \n" are one playbook respelled, not
         # two phantom sleeves each claiming the trades.
-        label = _one_line(pb)
+        label = _leet_squash(_one_line(pb))
         if label in seen_labels:
             duplicate_label = True
             continue
@@ -1183,8 +1251,9 @@ def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
             f"{pf_txt} | {_fmt(s.get('total_pnl'))} |")
     b = stats.get("book")
     b = dict.copy(b) if isinstance(b, dict) else {}
-    pb_rows = [s for s in per_pb.values()
-               if isinstance(s, dict) and _count(s.get("trades"))]
+    pb_rows = [dict.copy(s) for s in per_pb.values()
+               if isinstance(s, dict)
+               and _count(dict.copy(s).get("trades"))]
     book_inconsistent = duplicate_label
     if pb_rows and _count(b.get("trades")):
         if sum(_count(s.get("trades")) for s in pb_rows) \
@@ -1280,8 +1349,8 @@ def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
     shown_measured = 0
     for row in measured:
         oos_n = _count(row.get("oos_trades"))
-        key = (_one_line(row.get("playbook") or "?"),
-               _one_line(row.get("variant") or "?"),
+        key = (_leet_squash(row.get("playbook") or "?"),
+               _leet_squash(row.get("variant") or "?"),
                oos_n, _canon_num(row.get("oos_return_pct")),
                _canon_num(row.get("oos_total_r")),
                _canon_num(row.get("oos_pf"))
@@ -1300,8 +1369,10 @@ def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
             row.get("oos_return_pct"))
         total_r = None if empty else _bounded(
             row.get("oos_total_r"))
-        ret_txt = f"{ret:+.2f}%" if ret is not None else \
-            f"{total_r:+.1f}R" if total_r is not None else "n/a"
+        ret_txt = _fmt(ret, "{:+.2f}") + "%" \
+            if ret is not None else \
+            _fmt(total_r, "{:+.1f}") + "R" \
+            if total_r is not None else "n/a"
         pf_txt = "n/a" if empty else _pf_fmt(row.get("oos_pf"))
         if row.get("oos_pf") == float("inf") and (
                 total_r is None or total_r <= 0
@@ -1318,8 +1389,8 @@ def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
         status_txt = _md(row.get("status", "?"))
         _status_canon = _canon_label(row.get("status") or "")
         _ret_v = _bounded(row.get("oos_return_pct"))
-        if _leet_canon(row.get("status") or "") in {
-                _leet_canon(v) for v in (
+        if _leet_squash(row.get("status") or "") in {
+                _leet_squash(v) for v in (
                     "pass", "passed", "promoted", "green",
                     "ok")} and (
                 # Promotion bar is >=50 OOS trades (footer):
@@ -1432,13 +1503,20 @@ def _pf_fmt(pf: float) -> str:
     # PF dressing (jrnl8b): 0.9996 is not 1.00 beside a
     # losing total; a positive PF is not 0.00.
     text = f"{v:.2f}"
-    for places in (3, 4, 5, 6, 7, 8):
+    for places in range(3, 16):
         parsed = float(text)
         if not (((v < 1.0 and parsed >= 1.0)
                  or (v > 1.0 and parsed <= 1.0))
                 or (v > 0 and parsed <= 0.0)):
             break
         text = f"{v:.{places}f}"
+    parsed = float(text)
+    if v < 1.0 and parsed >= 1.0:
+        return "<1"     # closer than print precision (tg9c)
+    if v > 1.0 and parsed <= 1.0:
+        return ">1"
+    if v > 0 and parsed <= 0.0:
+        return ">0"
     return text
 
 
@@ -1492,8 +1570,14 @@ def render_recap_markdown(trades: list[dict], *, title: str,
         "|---|---:|---:|---:|---:|---:|",
     ]
     by_pb: dict[str, list[dict]] = defaultdict(list)
+    _pb_display: dict[str, str] = {}
     for t in trades:
-        by_pb[_one_line(t.get("playbook") or "?") or "?"].append(t)
+        # Homoglyph/leet twin is one sleeve (tg9c); the
+        # first-seen spelling displays.
+        _label = _one_line(t.get("playbook") or "?") or "?"
+        _key = _leet_squash(_label)
+        _pb_display.setdefault(_key, _label)
+        by_pb[_pb_display[_key]].append(t)
     for pb, rows in sorted(by_pb.items()):
         s = _stats(rows)
         lines.append(
@@ -1508,7 +1592,11 @@ def render_recap_markdown(trades: list[dict], *, title: str,
     ]
     for t in trades:
         r = _r_of(t)
-        mark = ("❓" if r is None else
+        _pnl_v = _finite(t.get("pnl_money"))
+        _contra = r is not None and _pnl_v is not None \
+            and abs(r) >= 0.005 and abs(_pnl_v) >= 0.005 \
+            and (r > 0) != (_pnl_v > 0)
+        mark = ("❓" if r is None or _contra else
                 "✅" if r >= 0.005 else "❌" if r <= -0.005 else "➖")
         pnl = _bounded(t.get("pnl_money"))
         pnl_s = "pnl unknown" if pnl is None else \
@@ -1597,7 +1685,8 @@ def build_daily_recap(journal: TradeJournal, day, *,
         return text
     prog = monthly_target_progress(journal, day, target=monthly_target)
     pct = _bounded(prog["month_pct"])
-    pct_s = f"{pct:+.0f}%" if pct is not None else "n/a"
+    pct_s = _fmt(pct, "{:+.0f}") + "%" \
+        if pct is not None else "n/a"
     pnl_s = _fmt(prog["month_pnl"], "{:+,.2f}")
     tgt_s = _fmt(prog["monthly_target"], "{:,.2f}")
     line = (f"Month target ({prog['month_label']}): "

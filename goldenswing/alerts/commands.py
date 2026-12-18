@@ -106,6 +106,18 @@ _UPDATE_PAYLOADS = (
     "edited_business_message", "deleted_business_messages",
     "purchased_paid_media")
 
+#: Indirect-authorship fields (tg8a/tg9a): text carrying any of
+#: these was not typed by the sender in this chat — forwarded,
+#: via an inline/business/guest bot, or channel-signed.  They are
+#: also shape-known fields, so a respelled twin ("vіa_bot",
+#: "forward_оrigin") refuses as a second authorship read.
+_INDIRECT_AUTHORSHIP = (
+    "via_bot", "is_automatic_forward", "author_signature",
+    "forward_from", "forward_from_chat", "forward_sender_name",
+    "forward_origin", "forward_date", "forward_signature",
+    "sender_business_bot", "business_connection_id",
+    "guest_bot_caller_user", "guest_bot_caller_chat")
+
 _log = logging.getLogger(__name__)
 
 #: name -> (description, handler).  Populated by @command.
@@ -999,7 +1011,8 @@ def _msg_and_edited(update) -> tuple[dict, bool]:
     key = present[0]
     msg = update.get(key)
     if not _shape_ok(msg, ("text", "caption", "from", "chat",
-                           "sender_chat")):
+                           "sender_chat")
+                     + _INDIRECT_AUTHORSHIP):
         return {}, False
     if "text" in msg and "caption" in msg:
         # Two command texts in one message (tg6b): Telegram
@@ -1066,7 +1079,8 @@ def _authority_snapshot(container):
     if not _shape_ok(container, ("text", "caption", "from",
                                  "chat", "sender_chat", "message",
                                  "data", "id", "inline_message_id",
-                                 "chat_instance", "game_short_name")):
+                                 "chat_instance", "game_short_name")
+                     + _INDIRECT_AUTHORSHIP):
         return True, None, None, None
     sender = container.get("from")
     chat = container.get("chat")
@@ -1077,11 +1091,7 @@ def _authority_snapshot(container):
     # Indirect authorship (tg8a): forwarded / auto-forwarded /
     # channel-signed / via-inline-bot text was not typed by the
     # sender in this chat — a forwarded /pause is not an order.
-    if any(key in container for key in (
-            "via_bot", "is_automatic_forward", "author_signature",
-            "forward_from", "forward_from_chat",
-            "forward_sender_name", "forward_origin",
-            "forward_date", "forward_signature")):
+    if any(key in container for key in _INDIRECT_AUTHORSHIP):
         junk = True
     if sender is not None and not _shape_ok(
             sender, ("id", "is_bot", "type")):
@@ -1180,7 +1190,8 @@ def is_owner_callback(update: dict, owner_chat_id: str | int | None,
     if not _shape_ok(query, ("from", "message", "sender_chat",
                              "text", "caption", "chat", "data",
                              "id", "inline_message_id",
-                             "chat_instance", "game_short_name")):
+                             "chat_instance", "game_short_name")
+                     + _INDIRECT_AUTHORSHIP):
         return False
     # One snapshot of tapper + button-message scalars (tg7a):
     # the message reference is taken before any verdict read,
@@ -1196,8 +1207,16 @@ def is_owner_callback(update: dict, owner_chat_id: str | int | None,
     junk, from_id, _qchat, _qtype = _authority_snapshot(query)
     if junk:
         return False
+    if type(msg) is dict and any(
+            key in msg for key in _INDIRECT_AUTHORSHIP):
+        # The button message itself is forwarded/business/guest
+        # authored (tg9a) — not a button this bot sent.  (Its
+        # from.is_bot is the bot, as on every real tap, and is
+        # not judged.)
+        return False
     msg_ok = _shape_ok(msg, ("text", "caption", "from", "chat",
-                             "sender_chat"))
+                             "sender_chat")
+                       + _INDIRECT_AUTHORSHIP)
     msg_sender_chat = msg.get("sender_chat") if msg_ok else None
     _mjunk, _msender, msg_chat_id, msg_ctype = \
         _authority_snapshot(msg) if msg_ok else (True, None, None, None)

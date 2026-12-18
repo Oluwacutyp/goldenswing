@@ -76,6 +76,25 @@ def _canon_word(value) -> str:
         r"[^a-z0-9]+", " ", _fold(value)).split())
 
 
+def _canon_variants(value) -> set:
+    """Canon readings past percent/entity encoding and leet
+    dress (tg9c: type="judgmen7", source="rep1ay" /
+    "%72eplay" downgrade exactly like the exact spelling;
+    1 reads as i and as l)."""
+    if not isinstance(value, str):
+        return set()
+    skeleton = _claim_skeleton(str.__str__(value))
+    out = set()
+    for one in ("i", "l"):
+        folded = skeleton.translate(str.maketrans({
+            "0": "o", "1": one, "3": "e", "4": "a",
+            "5": "s", "7": "t", "@": "a", "$": "s"}))
+        out.add("_".join(_re.sub(
+            r"[^a-z0-9]+", " ", folded).split()))
+    out.add(_canon_word(value))
+    return out
+
+
 def _snapshot(obj, depth=0, budget=None):
     """Bounded plain copy from stored data only (chart7b):
     a lying dict/list/str subclass answers with its stored
@@ -151,11 +170,44 @@ _DRESSED_FORGED = frozenset({
     "apikey", "bearer", "credential", "credentials",
     "privatekey", "auth"})
 _DRESSED_SHAPE = _re.compile(
-    r"(?i)(?:\b(?:sk-(?:proj-|live-)?|ghp_|gho_"
-    r"|github_pat_|glpat-|xox[baprs]-)[A-Za-z0-9_-]{3,}"
+    r"(?i)(?:\b(?:sk-(?:proj-|live-)?|sk_live_|sk_test_|"
+    r"ghp_|gho_|github_pat_|glpat-|xai-|hf_|npm_|pypi-|"
+    r"dop_v1_|xox[baprs]-)[A-Za-z0-9_-]{3,}"
+    r"|\bSG\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+    r"|\b(?:session|chat|owner|mirror|account)[ _-]?id"
+    r"\b[^0-9A-Za-z-]{0,4}\S+"
     r"|\bAKIA[0-9A-Z]{12,}"
     r"|\b(?:owner|mirror|chat)[ _-]?id\b[^0-9-]{0,4}"
     r"-?\d{5,}|\bmirror\b[^0-9-]{0,4}-?\d{7,})")
+
+
+def _claim_skeleton(text: str) -> str:
+    """Decoded skeleton past entity/percent/unicode-escape,
+    fullwidth/circled/math/small-cap, homoglyph, invisible
+    and combining dress (tg9c)."""
+    import html as _html
+    from urllib.parse import unquote as _unquote
+    folded = text[:8192]
+    for _ in range(4):
+        decoded = _unquote(_html.unescape(folded))
+        decoded = _re.sub(
+            r"\\u([0-9a-fA-F]{4})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        if decoded == folded:
+            break
+        folded = decoded
+    folded = _unicodedata.normalize("NFKD", folded)
+    folded = "".join(
+        ch for ch in folded
+        if not _unicodedata.category(ch).startswith("M"))
+    folded = folded.translate(_INVISIBLE).translate(
+        _HOMOGLYPHS).casefold()
+    # Small-cap / superscript lookalikes NFKD leaves alone.
+    folded = folded.translate(str.maketrans({
+        "ᴛ": "t", "ᴀ": "a", "ᴋ": "k", "ᴇ": "e", "ʟ": "l",
+        "ɪ": "i", "ᴠ": "v", "ꜱ": "s", "ɢ": "g", "ɴ": "n",
+        "ᵀ": "t", "ᴬ": "a", "ᴷ": "k", "ᴱ": "e"}))
+    return folded
 
 
 def _dressed_forged(text: str) -> bool:
@@ -164,6 +216,28 @@ def _dressed_forged(text: str) -> bool:
     analysis words ride, the dressed spelling is a forged
     claim or disclosure riding a free-text seam."""
     if _DRESSED_SHAPE.search(text):
+        return True
+    # Dressed claim phrase (tg9c): the skeleton opens as a
+    # TAKE/FILLED/LIVE claim, or carries verdict+signal,
+    # while the raw text is not that plain phrase — or the
+    # raw text itself opens as the claim (a free-text field
+    # is never the outcome card).
+    skeleton = _claim_skeleton(text)
+    tokens = _re.findall(r"[a-z0-9]+", skeleton)
+    if tokens and (
+            # Claim-shaped only: honest analysis prose
+            # ("take the touch on retest", "take the +1
+            # setup") still rides (chart8b pin).
+            (tokens[0] == "take" and (
+                len(tokens) == 1 or tokens[1] in (
+                    "long", "short", "filled", "now")))
+            or (tokens[0] in ("filled", "executed") and (
+                len(tokens) == 1 or tokens[1] in (
+                    "long", "short", "at", "now")))
+            or tokens[:2] in (["live", "signal"],
+                              ["verdict", "signal"])
+            or any(tokens[i:i + 2] == ["verdict", "signal"]
+                   for i in range(len(tokens) - 1))):
         return True
     for run in _re.findall(r"(?:%[0-9a-fA-F]{2}){3,}", text):
         try:
@@ -251,14 +325,27 @@ def _clean_text(value, fallback="not recorded", cap=256) -> str:
     if not isinstance(value, str):
         return fallback
     raw = str.__str__(value)[:8192]
+    # Invisibles space, never vanish-join (tg9c:
+    # "T\u200bAKE" cleaned to a minted TAKE).
+    spaced = "".join(
+        " " if ord(c) in _INVISIBLE else c for c in raw)
     clean = " ".join(
         "".join(c if c.isprintable() else " "
-                for c in raw.translate(_INVISIBLE)).split())
+                for c in spaced).split())
     clean = clean.replace("\U0001f7e2", "")
     clean = _re.sub(r"(?i)\bverdict\s*:", "verdict", clean)
-    if not clean or _is_secret_text(clean):
+    if not clean or _is_secret_text(clean) \
+            or _is_secret_text(raw):
         return fallback
-    return clean[:cap]
+    if len(clean) > cap:
+        cut = clean[:cap]
+        # Never reveal a partial token at the cap (tg9c).
+        if cut and not cut[-1].isspace() \
+                and not clean[cap].isspace() \
+                and " " in cut:
+            cut = cut.rsplit(" ", 1)[0]
+        return cut.rstrip()
+    return clean
 
 
 def _future_stamp(value) -> bool:
@@ -298,8 +385,8 @@ _VERDICT_EMOJI = {
 def _is_judgment_snapshot(rec) -> bool:
     if not isinstance(rec, dict):
         return False
-    if _canon_word(_get(rec, "type")) in (
-            "judgment", "judgment_shadow"):
+    if _canon_variants(_get(rec, "type")) & {
+            "judgment", "judgment_shadow"}:
         return True
     ev = _get(rec, "evidence")
     dec = _get(rec, "decision")
@@ -314,9 +401,9 @@ def _is_judgment_snapshot(rec) -> bool:
     if isinstance(dec, dict) and _canon_word(
             _get(dec, "result")) == "shadow":
         return True
-    codes = {_canon_word(_get(rec, "reason_code")),
-             _canon_word(_get(dec, "reason_code"))
-             if isinstance(dec, dict) else ""}
+    codes = _canon_variants(_get(rec, "reason_code")) | (
+        _canon_variants(_get(dec, "reason_code"))
+        if isinstance(dec, dict) else set())
     return "path_shadow_route" in codes
 
 
@@ -504,7 +591,8 @@ def latest_evaluations(records) -> dict:
         if not isinstance(name, str):
             continue
         clean = _clean_text(name, "", 128)
-        identity = _canon_word(name)
+        # Leet/encoded twin is one playbook (tg9c).
+        identity = _item_skeleton(name)
         if not clean or not identity:
             continue
         key = display.setdefault(identity, clean)
@@ -524,10 +612,15 @@ def _fmt_num(v) -> str:
     if f == int(f) and abs(f) < 1e15:
         return f"{f:,.2f}" if abs(f) >= 100 else f"{f:g}"
     dec = 4
-    while dec < 8 and round(f, dec) in (0.0, 1.0, -1.0) \
-            and round(f, dec) != f:
+    while dec < 12:
+        text = f"{f:,.{dec}f}".rstrip("0").rstrip(".")
+        parsed = float(text.replace(",", ""))
+        # Never round onto an integer the value is not
+        # (tg9c: percentile 99.99999 rendered 100).
+        if parsed != round(parsed) or parsed == f:
+            return text
         dec += 2
-    return f"{f:,.{dec}f}".rstrip("0").rstrip(".")
+    return text
 
 
 def _fmt_price(v) -> str:
@@ -1078,7 +1171,7 @@ def render_assessment(record: dict, *,
     source_raw = rec.get("evaluation_source") or prov.get("source")
     source = _clean_text(source_raw, "not recorded", 64)
     lines.append(f"source: {source}")
-    if _canon_word(source_raw) in _NON_LIVE_SOURCES:
+    if _canon_variants(source_raw) & set(_NON_LIVE_SOURCES):
         if rec.get("outcome") == "stamp_proceeding":
             # Survey 4.3-remainder: the stamp record's candidate
             # DID proceed to the order path — the blanket
@@ -1152,6 +1245,13 @@ def render_assessment(record: dict, *,
     else:
         verdict = "unknown"
     _geometry_note = ""
+    if verdict == "signal" and not cand:
+        # A green SIGNAL with no candidate geometry at all
+        # is a take claim nothing supports (tg9c).
+        verdict = "watch"
+        _geometry_note = (
+            "candidate geometry incoherent or unproven "
+            "— not a takeable plan")
     if verdict == "signal" and isinstance(cand, dict) and cand:
         # A green SIGNAL over incoherent geometry (stop or
         # target on the wrong side, epsilon risk, no valid
@@ -1174,6 +1274,35 @@ def render_assessment(record: dict, *,
             _geometry_note = (
                 "candidate geometry incoherent or unproven "
                 "— not a takeable plan")
+    if verdict == "signal" and (
+            _future_stamp(evaluated_raw)
+            or _future_stamp(bar_raw)):
+        verdict = "watch"
+        _geometry_note = (
+            "future-dated record — not a current signal")
+    if verdict == "signal":
+        _av = dec.get("analytical_verdict") if isinstance(
+            dec.get("analytical_verdict"), dict) else {}
+        if _canon_variants(_av.get("verdict")) & {
+                "rejected", "no_setup", "expired"}:
+            verdict = "watch"
+            _geometry_note = (
+                "analytical verdict contradicts the signal "
+                "— not a takeable plan")
+    if verdict == "signal":
+        _fv0 = next((b.get("floor_verdict") for b in
+                     (rec, dec, cand, assessment)
+                     if isinstance(b.get("floor_verdict"), dict)
+                     and b.get("floor_verdict")), None)
+        _hard0 = _fv0.get("hard_lines") if isinstance(
+            _fv0, dict) else None
+        if isinstance(_hard0, (list, tuple)) and any(
+                isinstance(_hl, dict)
+                and _hl.get("ok") is False
+                for _hl in _hard0[:20]):
+            verdict = "watch"
+            _geometry_note = (
+                "floor hard line failed — not a takeable plan")
     if shadow and verdict == "signal":
         # Belt and braces: a judgment record's derived verdict
         # is "watch" by construction; if a future record shape

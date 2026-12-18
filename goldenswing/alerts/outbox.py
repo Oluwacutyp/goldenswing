@@ -20,7 +20,6 @@ import itertools
 import json
 import numbers
 import os
-import tempfile
 import threading
 import unicodedata
 from pathlib import Path, PosixPath, WindowsPath
@@ -302,24 +301,62 @@ def _build_payloads(alert, safe_id: str, safe_channel: str):
 
 
 def _atomic_write(path: Path, data: bytes) -> None:
-    """Write via a temp file in the same directory + os.replace, so
-    a failure never leaves a torn file at the destination."""
-    fd, tmp_name = tempfile.mkstemp(
-        dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    """Write via a temp file in the same directory + rename, so
+    a failure never leaves a torn file at the destination.
+
+    tg9b: the parent directory is opened O_NOFOLLOW and the
+    temp/rename happen relative to that fd — a parent swapped
+    for a symlink between preflight and write redirects
+    nothing, the write refuses instead."""
+    dir_fd = os.open(
+        path.parent,
+        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0))
+    tmp_name = None
     try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        # Alert theses are owner-private, never world-readable.
-        os.chmod(tmp_name, 0o600)
-        os.replace(tmp_name, path)
-    except BaseException:
+        for _ in range(64):
+            tmp_name = (f".{path.name}."
+                        f"{os.urandom(6).hex()}.tmp")
+            try:
+                fd = os.open(
+                    tmp_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    0o600, dir_fd=dir_fd)
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise OSError("outbox temp name collision")
         try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.rename(tmp_name, path.name,
+                      src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            tmp_name = None
+        except BaseException:
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+            raise
+    finally:
+        os.close(dir_fd)
+
+
+def _unlink_confined(path: Path) -> None:
+    """Rollback unlink through an O_NOFOLLOW parent fd."""
+    dir_fd = os.open(
+        path.parent,
+        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        os.unlink(path.name, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 def write_alert(outbox_dir: str | Path, alert: Alert,
@@ -343,8 +380,12 @@ def write_alert(outbox_dir: str | Path, alert: Alert,
 
 def _read_capped(path: Path, limit: int) -> bytes:
     """Bounded read (tg7b): a file growing between the size
-    check and the read was loaded whole."""
-    with path.open("rb") as fh:
+    check and the read was loaded whole.  O_NOFOLLOW (tg9b):
+    a target swapped for a symlink after preflight is never
+    read through."""
+    fd = os.open(path, os.O_RDONLY
+                 | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as fh:
         return fh.read(limit + 1)
 
 
@@ -391,6 +432,17 @@ def _write_alert_locked(out, safe_id, safe_channel, payloads):
         if path.exists() and not path.is_file():
             raise ValueError(
                 f"outbox target {path.name} is not a regular file")
+        # tg9b: a hardlinked claim is another file's inode
+        # wearing this alert's name — its content agreeing
+        # today suppresses the real write, and the outside
+        # owner can change the story tomorrow.
+        try:
+            if path.exists() and path.lstat().st_nlink > 1:
+                raise ValueError(
+                    f"outbox target {path.name} is a hardlink; "
+                    "refusing to claim it")
+        except OSError:
+            pass
 
     def _size(path: Path) -> int | None:
         try:
@@ -429,8 +481,15 @@ def _write_alert_locked(out, safe_id, safe_channel, payloads):
     # Matching entries only, capped (tg7b): walking a huge
     # outbox whole per write, or a planted flood of same-id
     # entries, is refused rather than scanned unbounded.
+    # tg9b: id/suffix case is spelling, not a second claim
+    # (``a1.email.TXT`` / ``a1.JSON`` hid a conflicting claim
+    # from the case-sensitive glob+suffix checks; on a
+    # case-insensitive filesystem they ARE the claim files).
+    _id_pattern = "".join(
+        f"[{ch.lower()}{ch.upper()}]" if ch.isalpha() else ch
+        for ch in safe_id)
     others = list(itertools.islice(
-        out.glob(f"{safe_id}.*"), 257))
+        out.glob(f"{_id_pattern}.*"), 257))
     if len(others) > 256:
         raise ValueError(
             f"outbox holds too many entries for {safe_id}; "
@@ -442,7 +501,21 @@ def _write_alert_locked(out, safe_id, safe_channel, payloads):
             raise ValueError(
                 f"outbox entry {other.name} for {safe_id} is not a "
                 "regular file; refusing to guess")
-        if other.suffix == ".txt":
+        try:
+            if other.lstat().st_nlink > 1:
+                raise ValueError(
+                    f"outbox entry {other.name} for {safe_id} is "
+                    "a hardlink; refusing to guess")
+        except OSError:
+            pass
+        _suffix = other.suffix.lower()
+        if _suffix == ".json":
+            # A case-respelled meta beside the real one is a
+            # second, contradictory claim.
+            raise FileExistsError(
+                f"outbox already holds a different alert as "
+                f"{safe_id} ({other.name}); refusing to overwrite")
+        if _suffix == ".txt":
             # Header + blank line + body: size must be in range
             # before the file is read at all.
             size = _size(other)
@@ -459,7 +532,7 @@ def _write_alert_locked(out, safe_id, safe_channel, payloads):
                 raise FileExistsError(
                     f"outbox already holds a different alert as "
                     f"{safe_id} ({other.name}); refusing to overwrite")
-        elif other.suffix == ".png" and (
+        elif _suffix == ".png" and (
                 not chart or _existing(other, len(chart)) != chart):
             raise FileExistsError(
                 f"outbox already holds a different chart as "
@@ -500,8 +573,26 @@ def _write_alert_locked(out, safe_id, safe_channel, payloads):
                 # write with RecursionError instead of the
                 # corrupt-meta replacement path.
                 parsed = None
-            if isinstance(parsed, dict) and parsed == meta:
+            def _strict_equal(a, b):
+                # tg9b: type dress is a second read — direction
+                # ``true`` / bar_index ``3.0`` equal 1 / 3 under
+                # == and rode as "current" meta forever.
+                if type(a) is not type(b):
+                    return False
+                if isinstance(a, dict):
+                    return a.keys() == b.keys() and all(
+                        _strict_equal(a[k], b[k]) for k in a)
+                if isinstance(a, list):
+                    return len(a) == len(b) and all(
+                        _strict_equal(x, y)
+                        for x, y in zip(a, b))
+                return a == b
+
+            if isinstance(parsed, dict) and _strict_equal(
+                    parsed, meta):
                 meta_state = "current"
+            elif isinstance(parsed, dict) and parsed == meta:
+                meta_state = "corrupt"
             elif isinstance(parsed, dict):
                 raise FileExistsError(
                     f"outbox meta for {safe_id} describes a different "
@@ -528,7 +619,7 @@ def _write_alert_locked(out, safe_id, safe_channel, payloads):
         # meta is written last, so rollback never deletes it.)
         for path in written:
             try:
-                path.unlink()
+                _unlink_confined(path)
             except OSError:
                 pass
         raise

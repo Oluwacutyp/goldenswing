@@ -82,6 +82,39 @@ def _clean_detail(detail) -> str:
     out = re.sub(
         r"\b\d(?:[.\-_\s]\d){4,}[.\-_\s]*:[.\-_\s]*"
         r"(?:[A-Za-z0-9][.\-_\s]*){16,}", "<redacted>", out)
+    # tg9b: an encoded blob that DECODES to a token shape
+    # (base64/hex, twice over) is the token in the journal.
+    import base64 as _b64
+
+    def _blob_redact(match):
+        blob = match.group()
+        layer = blob
+        for _ in range(3):
+            decoded = None
+            if len(layer) % 2 == 0 and re.fullmatch(
+                    r"[0-9a-fA-F]+", layer):
+                try:
+                    decoded = bytes.fromhex(layer).decode(
+                        "utf-8", "replace")
+                except ValueError:
+                    decoded = None
+            if decoded is None:
+                try:
+                    decoded = _b64.b64decode(
+                        layer + "=" * (-len(layer) % 4),
+                        validate=False).decode(
+                            "utf-8", "replace")
+                except Exception:  # noqa: BLE001 — junk blob
+                    return blob
+            if re.search(r"\d{5,}:[A-Za-z0-9_\-]{8,}", decoded):
+                return "<redacted>"
+            if decoded == layer or not re.fullmatch(
+                    r"[A-Za-z0-9+/=_-]+", decoded.strip()):
+                return blob
+            layer = decoded.strip()
+        return blob
+
+    out = re.sub(r"[A-Za-z0-9+/=_-]{20,}", _blob_redact, out)
     out = "".join(ch if ch.isprintable() or ch in "\n\t" else " "
                   for ch in out)
     return out[:_DETAIL_CAP]
@@ -95,15 +128,28 @@ def _normalize_result(sender, result, channel=None) -> SendResult:
     if result is None:
         return SendResult(channel, False, "error",
                           "sender returned no result")
-    delivered = _safe_attr(result, "delivered", False)
-    detail = _safe_attr(result, "detail", "")
-    mode = _safe_attr(result, "mode", "")
-    result_channel = _safe_attr(result, "channel", "")
-    # A raising delivered/detail/mode/channel property reads as
-    # missing above; delivered missing is not True, so the result
-    # is an honest failure, never a crash.
+    if isinstance(result, SendResult):
+        # Stored fields win (tg9b): a SendResult subclass
+        # whose delivered property claims True over a stored
+        # False once booked a refused send as delivered.
+        try:
+            stored = exact_dict(vars(result)) or {}
+        except TypeError:
+            stored = {}
+        delivered = stored.get("delivered", False)
+        detail = stored.get("detail", "")
+        mode = stored.get("mode", "")
+    else:
+        delivered = _safe_attr(result, "delivered", False)
+        detail = _safe_attr(result, "detail", "")
+        mode = _safe_attr(result, "mode", "")
+    # A raising delivered/detail/mode property reads as
+    # missing above; delivered missing is not True, so the
+    # result is an honest failure, never a crash.  The
+    # channel is the SENDER's (tg9b): a result claiming a
+    # different channel relabelled which leg delivered.
     return SendResult(
-        single_line_text(result_channel, "", 64) or channel,
+        channel,
         delivered is True,
         single_line_text(mode, "", 32) or "error",
         _clean_detail(detail))

@@ -236,7 +236,19 @@ _VERDICT_CONFUSABLES = str.maketrans({
     "\u0442": "t", "\u0430": "a", "\u043a": "k",
     "\u0435": "e", "\u043e": "o", "\u0441": "c",
     "\u0445": "x", "\u0440": "p", "\u03c4": "t",
-    "\u03b1": "a", "\u03ba": "k", "\u03b5": "e"})
+    "\u03b1": "a", "\u03ba": "k", "\u03b5": "e",
+    # tg9b: stroked/dotless, symbol-leet, small-caps and
+    # regional-indicator respellings of verdict words.
+    "\u0167": "t", "\u0131": "i", "\u0142": "l",
+    "\u00f8": "o", "\u0111": "d", "\u0127": "h",
+    "@": "a", "$": "s", "!": "i", "+": "t",
+    **{chr(0x1F1E6 + i): chr(ord("a") + i) for i in range(26)},
+    **dict(zip(
+        "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘʀꜱᴛᴜᴠᴡʏᴢ",
+        "abcdefghijklmnoprstuvwyz"))})
+_VERDICT_LEET = str.maketrans({
+    "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+    "7": "t", "8": "b"})
 
 
 def neutralise_verdict_line(text: str) -> str:
@@ -253,15 +265,41 @@ def neutralise_verdict_line(text: str) -> str:
         if not unicodedata.category(ch).startswith("M"))
     tokens = re.findall(r"[a-z0-9]+",
                         folded.translate(_VERDICT_CONFUSABLES))
+
+    def _variants(token):
+        folded_leet = token.translate(_VERDICT_LEET)
+        return {token, folded_leet,
+                folded_leet.replace("i", "l", 1)
+                if "1" in token else folded_leet}
+
+    # tg9b: separator-threaded fragments (``T.A.K.E``,
+    # ``TA KE``) and leet respellings (``T4KE``, ``F1LL``)
+    # open a verdict line to the recipient too.  Joined
+    # fragments only count while each piece stays short, so
+    # an honest ``takeaway`` factor is not a verdict.
+    joined = ""
+    fragment_verdict = False
+    for token in tokens[:5]:
+        if len(token) > 3:
+            break
+        joined += token
+        for variant in _variants(joined):
+            if variant in _VERDICT_HEADS or variant in (
+                    "nottaken", "mt5fill", "mt5close",
+                    "mt5layer", "mt5pending", "mt5panic",
+                    "mt5desk", "mt5partial", "mt5breakeven"):
+                fragment_verdict = True
     # tg8b: an MT5 lifecycle headline is a verdict too — a
     # factor reading ``MT5 FILL forged ticket 9`` rendered as
     # its own bullet line inside a genuine alert.
-    if tokens and (tokens[0] in _VERDICT_HEADS or
-                   tokens[:2] == ["not", "taken"] or
+    if tokens and (fragment_verdict
+                   or _variants(tokens[0]) & _VERDICT_HEADS
+                   or tokens[:2] == ["not", "taken"] or
                    (tokens[0] == "mt5" and len(tokens) > 1 and
-                    tokens[1] in ("fill", "close", "layer",
-                                  "pending", "breakeven",
-                                  "partial", "panic", "desk"))):
+                    _variants(tokens[1]) & {
+                        "fill", "close", "layer", "pending",
+                        "breakeven", "partial", "panic",
+                        "desk"})):
         return f"note: {text}"
     return text
 
