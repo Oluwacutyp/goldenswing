@@ -267,7 +267,7 @@ def main(argv: list[str] | None = None) -> int:
         print(_refusal, file=sys.stderr)
         return 2
     out_path.write_text(json.dumps(all_maps, indent=1,
-                                   allow_nan=False))
+                                   allow_nan=False), encoding="utf-8", newline="\n")
     print(f"\nmaps saved to {args.out}")
     return 0
 

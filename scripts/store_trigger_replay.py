@@ -509,7 +509,7 @@ def main(argv=None) -> int:
     if fout.is_symlink() or (fout.exists() and (not fout.is_file()
             or fout.stat().st_nlink > 1)):
         raise SystemExit(f"refusing symlinked report path: {fout}")
-    fout.write_text(json.dumps(out, indent=2, allow_nan=False))
+    fout.write_text(json.dumps(out, indent=2, allow_nan=False), encoding="utf-8", newline="\n")
     print(f"wrote {fout}")
     ok = (sum(store_fires.values()) >= 1
           and all(store_fires[pb] >= 1 for pb in ACCEPTANCE)

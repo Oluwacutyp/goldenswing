@@ -323,7 +323,7 @@ def _is_abs_text(text: str) -> bool:
 _DOT_PATHS = {".", "..", "./", "../", ".\\", "..\\"}
 
 _RESERVED_NAMES = frozenset(
-    {"CON", "PRN", "AUX", "NUL"}
+    {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
     | {f"COM{i}" for i in range(10)}
     | {f"LPT{i}" for i in range(10)}
     # Win32 also reserves the superscript spellings.
@@ -443,13 +443,25 @@ def devon_spec(user: str | None = None,
                      "RDP disconnect."))
 
 
+# PowerShell treats the smart single quotes U+2018-U+201B as
+# string delimiters exactly like ASCII ' (Microsoft
+# about_Quoting_Rules): a directory named O'Brien with a
+# curly apostrophe broke out of the quoted string and the
+# rest of the path parsed as PowerShell.  Doubling each is
+# the documented escape; smart double quotes are literal
+# inside a single-quoted string and stay untouched.
+_PS_SINGLE_QUOTES = "'\u2018\u2019\u201a\u201b"
+
+
 def _ps_quote(value: str) -> str:
     if type(value) is not str or "\x00" in value:
         # A str subclass whose replace() lies breaks out of
         # the single-quoted PowerShell string (injection via
         # a spec field); exact strings only, quote-doubled.
         raise ValueError("unquotable PowerShell value")
-    return "'" + value.replace("'", "''") + "'"
+    for quote in _PS_SINGLE_QUOTES:
+        value = value.replace(quote, quote + quote)
+    return "'" + value + "'"
 
 
 def register_ps(spec: TaskSpec) -> str:
@@ -587,6 +599,61 @@ def expected_action_line(spec: TaskSpec) -> str:
 PS_TIMEOUT_S = 60
 
 
+def _system_root() -> str | None:
+    """Validated %SystemRoot% (or %windir%), or None: an
+    absolute drive path with no junk spelling.  Conflicting
+    case-variant duplicates are ambiguous, never a pick."""
+    snapshot = _stored_env()
+    for name in ("SystemRoot", "windir"):
+        value, amb = _env_lookup(snapshot, name)
+        if amb or type(value) is not str:
+            continue
+        text = value.strip().strip('"').rstrip("\\/")
+        if re.fullmatch(r"[A-Za-z]:\\[^\\/:*?\"<>|]+"
+                        r"(?:\\[^\\/:*?\"<>|]+)*", text) \
+                and not _path_junk(text):
+            return text
+    return None
+
+
+def _powershell_exe() -> str:
+    """Absolute PowerShell binary.  A bare "powershell"
+    resolves through CreateProcess search order — the
+    caller's directory BEFORE PATH — so a planted
+    powershell.exe in the repo cwd ran with the supervisor's
+    authority at every start.  Junk/missing SystemRoot falls
+    back to the explicit .exe name (never a PATHEXT shim)."""
+    root = _system_root()
+    if root:
+        return (root + r"\System32\WindowsPowerShell\v1.0"
+                r"\powershell.exe")
+    return "powershell.exe"
+
+
+def _ps_env() -> dict:
+    """Child env for PowerShell from stored rows: PSModulePath
+    / PSExecutionPolicyPreference never ride — a planted
+    ScheduledTasks/CimCmdlets module on PSModulePath would
+    autoload in place of the real cmdlet.  Conflicting
+    case-variant duplicates drop rather than pick."""
+    rows = _stored_env() or {}
+    groups: dict[str, list] = {}
+    for key, val in rows.items():
+        if type(key) is not str or type(val) is not str \
+                or not key or "=" in key or "\x00" in key \
+                or "\x00" in val:
+            continue
+        if _fold_stem(key) in ("psmodulepath",
+                               "psexecutionpolicypreference"):
+            continue
+        groups.setdefault(key.casefold(), []).append((key, val))
+    env = {}
+    for items in groups.values():
+        if len({val for _k, val in items}) == 1:
+            env[items[0][0]] = items[0][1]
+    return env
+
+
 def run_ps(script: str) -> subprocess.CompletedProcess:
     """PowerShell with a hard timeout: a hung CIM/task query on
     the shared t3.small must never block supervisor startup or
@@ -604,15 +671,21 @@ def run_ps(script: str) -> subprocess.CompletedProcess:
         # the task query or process scan arrived mangled and
         # drift/liveness comparisons silently mismatched.  Pin
         # the console to UTF-8 and decode bytes explicitly.
-        script = ("[Console]::OutputEncoding="
+        # ErrorActionPreference Stop: a non-terminating cmdlet
+        # error otherwise printed partial shape and exited 0,
+        # reading as a successful query/register.  The task
+        # query's own -ErrorAction SilentlyContinue still
+        # suppresses the missing-task error it names.
+        script = ("$ErrorActionPreference='Stop'; "
+                  "[Console]::OutputEncoding="
                   "[Text.Encoding]::UTF8; "
                   "$OutputEncoding=[Text.Encoding]::UTF8; "
                   + script)
         res = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive",
+            [_powershell_exe(), "-NoProfile", "-NonInteractive",
              "-Command", script],
             capture_output=True, check=False,
-            timeout=PS_TIMEOUT_S)
+            timeout=PS_TIMEOUT_S, env=_ps_env())
         rc = getattr(res, "returncode", None)
         out = getattr(res, "stdout", None)
         err = getattr(res, "stderr", None)
@@ -713,10 +786,22 @@ def append_regular(path: Path, text: str) -> bool:
         return False
 
 
+_SECRET_NAME = (
+    r"(?:token|secret|password|passwd|pwd|api[_-]?key"
+    r"|access[_-]?(?:key|token)|private[_-]?key|credential"
+    r"|auth)")
+# No \b before the name: GS_MT5_PASSWORD= / GS_TELEGRAM_BOT_
+# TOKEN= carry the secret name after an underscore, where
+# \b never matches, and the value rode into the journal
+# verbatim.  Quoted values redact whole, spaces included.
 _SECRET_PATTERNS = (
     (re.compile(
-        r"(?i)\b(token|secret|password|passwd|pwd|api[_-]?key"
-        r"|access[_-]?key|private[_-]?key|credential|auth)"
+        r"(?i)(" + _SECRET_NAME
+        + r"(?:[_-]?(?:key|token|secret|value))?"
+        r"\s*[:=]\s*)([\"'])(.*?)\2"), r"\1\2***\2"),
+    (re.compile(
+        r"(?i)(" + _SECRET_NAME
+        + r"(?:[_-]?(?:key|token|secret|value))?)"
         r"(\s*[:=]\s*|\s+)(\S+)"), r"\1=***"),
     (re.compile(r"(?i)\bBearer\s+\S+"), "Bearer ***"),
     (re.compile(r"(://[^/\s:@]+):[^/\s@]+@"), r"\1:***@"),
@@ -971,19 +1056,60 @@ def _normalize_action_line(line: str, spec=None) -> str:
             r"\|" + field + r"=([^|]*)\|",
             lambda m, f=field: f"|{f}={m.group(1).lower()}|",
             line)
+    # A dot-qualified local principal (.\owner) is the same
+    # principal as the bare name.
+    line = line.replace("|user=.\\", "|user=")
     # Execute / working-dir / script paths compare
-    # case-insensitively (NTFS); the --gs/--devon flag does not.
+    # case-insensitively (NTFS); the --gs/--devon flag does
+    # not.  Equivalent spellings of the same path — quoted
+    # Execute, forward slashes, \\?\ / \\.\ prefixes, a
+    # trailing separator or trailing dot/space component
+    # (all stripped by the Windows loader) — are the same
+    # task, not drift: reading them as drift re-registered
+    # and failed verify on a conforming task every start.
+    # An ADS colon stays: python.exe:hidden is another file.
+    def _canon_path(value):
+        text = value.strip()
+        if len(text) >= 2 and text[0] == text[-1] == '"':
+            text = text[1:-1]
+        text = text.replace("/", "\\")
+        lowered = text.lower()
+        for prefix in ("\\\\?\\unc\\", "\\\\.\\unc\\"):
+            if lowered.startswith(prefix):
+                text = "\\\\" + text[len(prefix):]
+                break
+        else:
+            for prefix in ("\\\\?\\", "\\\\.\\"):
+                if lowered.startswith(prefix):
+                    text = text[len(prefix):]
+                    break
+        if not re.fullmatch(r"[A-Za-z]:\\", text):
+            text = text.rstrip("\\")
+        comps = []
+        for comp in text.split("\\"):
+            if comp not in ("", ".", "..") \
+                    and not re.fullmatch(r"[A-Za-z]:", comp):
+                while comp and comp not in (".", "..") \
+                        and comp[-1] in ". ":
+                    comp = comp[:-1]
+            comps.append(comp)
+        return "\\".join(comps).lower()
+
     parts = line.split("|")
     if len(parts) >= 3:
-        parts[0] = parts[0].lower()
+        parts[0] = _canon_path(parts[0])
         if parts[1].startswith('"'):
             end = parts[1].find('"', 1)
             if end > 0:
-                parts[1] = (parts[1][:end + 1].lower()
-                            + parts[1][end + 1:])
+                parts[1] = ('"' + _canon_path(parts[1][1:end])
+                            + '"' + parts[1][end + 1:])
+        else:
+            head, sep, rest = parts[1].partition(" ")
+            if "\\" in head or "/" in head:
+                parts[1] = _canon_path(head) + sep + rest
         for i, part in enumerate(parts):
             if part.startswith("wd="):
-                parts[i] = "wd=" + part[3:].lower()
+                parts[i] = "wd=" + _canon_path(part[3:])
         line = "|".join(parts)
     user = getattr(spec, "user", None)
     if isinstance(user, str) and user:

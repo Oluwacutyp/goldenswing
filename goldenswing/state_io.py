@@ -65,6 +65,19 @@ _BIDI_CHARS = frozenset(
 _ASCII_FORMAT_RE = re.compile(r"[\x00-\x1f\x7f]")
 _ASCII_BAD_COMPONENT_RE = re.compile(r'[<>:"|?*\x00-\x1f\x7f]')
 _SURROGATE_ESCAPE_RE = re.compile(r"\\u[dD][89aAbB]")
+# Secret-shaped substrings never ride an error message (win9b):
+# a state path / JSON key carrying a token-shaped component was
+# echoed whole into logs and HTTP responses by refusal paths.
+_SECRET_SHAPED_RE = re.compile(
+    r"Bearer\s+\S+|sk-[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{16}"
+    r"|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{8,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
+
+
+def _echo(value) -> str:
+    """repr() for refusal messages, secret-shaped runs redacted."""
+    return repr(_SECRET_SHAPED_RE.sub("[redacted]", str(value)))
 
 
 def _has_format_char(text: str) -> bool:
@@ -113,34 +126,42 @@ def validate_state_path(path: str | Path, *,
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError(f"{what} is empty: {path!r}")
     if "\x00" in raw:
-        raise ValueError(f"{what} contains a NUL byte: {raw!r}")
+        raise ValueError(f"{what} contains a NUL byte: {_echo(raw)}")
     if len(raw) > 4096:
         # Past every platform's path limit (win7c): mkdir/open
         # failed with a bare ENAMETOOLONG far from the cause.
         raise ValueError(f"{what} exceeds 4096 characters: {raw[:40]!r}...")
     text = raw
+    if text[:1] == "\\" and text[1:2] not in ("\\", "/"):
+        # \data\state.json is root-relative on the CURRENT
+        # drive (win9b) — the C:foo shape in another spelling:
+        # which file it names depends on the process's drive.
+        # A single leading "/" stays the POSIX absolute form.
+        raise ValueError(
+            f"{what} is root-relative (resolves against the "
+            f"current drive): {_echo(raw)}")
     # Drive prefix: C:\ or C:/ is absolute and fine; C:foo is
     # drive-relative and refused.  UNC \\srv\share is fine.
     if len(text) >= 2 and text[1] == ":" and text[0].isalpha():
         if len(text) == 2 or text[2] not in "\\/":
             raise ValueError(
                 f"{what} is drive-relative (resolves against "
-                f"a per-drive cwd): {raw!r}")
+                f"a per-drive cwd): {_echo(raw)}")
         text = text[2:]
     if text.startswith("~") and (
             len(text) == 1 or text[1] in "\\/"
             or text[1].isalnum() or text[1] in "_-.+-"):
         # ~user is the same unexpanded-home shape as ~/ (win6c).
         raise ValueError(
-            f"{what} starts with an unexpanded '~': {raw!r}")
+            f"{what} starts with an unexpanded '~': {_echo(raw)}")
     # perf17c: each env pattern needs its sigil present; a C
     # substring scan skips the regex on ordinary paths.
     if "$" in text and _POSIX_ENV_RE.search(text):
         raise ValueError(
-            f"{what} contains an unexpanded $VAR: {raw!r}")
+            f"{what} contains an unexpanded $VAR: {_echo(raw)}")
     if ("%" in text or "!" in text) and _ENV_VAR_RE.search(text):
         raise ValueError(
-            f"{what} contains an unexpanded %VAR%: {raw!r}")
+            f"{what} contains an unexpanded %VAR%: {_echo(raw)}")
     # Win32 device namespace (\\.\pipe\..., \\?\...) names a
     # device / bypasses normal path rules, never a state file.
     # The "." component was skipped below, so \\.
@@ -148,7 +169,7 @@ def validate_state_path(path: str | Path, *,
     if text[:2] in ("\\\\", "//", "\\/", "/\\") and \
             re.match(r"^[\\/]{2}[.?][\\/]", text):
         raise ValueError(
-            f"{what} is in the Win32 device namespace: {raw!r}")
+            f"{what} is in the Win32 device namespace: {_echo(raw)}")
     parts = re.split(r"[\\/]+", text)
     # Leading/trailing separators produce empty edge parts;
     # a trailing separator means the path names a directory,
@@ -158,10 +179,10 @@ def validate_state_path(path: str | Path, *,
             and not allow_dir:
         raise ValueError(
             f"{what} ends in a separator (names a directory, "
-            f"not a file): {raw!r}")
+            f"not a file): {_echo(raw)}")
     components = [p for p in parts if p != ""]
     if not components:
-        raise ValueError(f"{what} names no file: {raw!r}")
+        raise ValueError(f"{what} names no file: {_echo(raw)}")
     if text[:2] in ("\\\\", "//", "\\/", "/\\") and \
             re.match(r"^[\\/]{2}[^\\/]", text):
         # UNC: \\server alone / \\server\\share name no file
@@ -169,30 +190,30 @@ def validate_state_path(path: str | Path, *,
         # UNC clothing, never a share.
         if components[0].casefold() == "globalroot":
             raise ValueError(
-                f"{what} is in the NT device namespace: {raw!r}")
+                f"{what} is in the NT device namespace: {_echo(raw)}")
         need = 2 if allow_dir else 3
         if len(components) < need:
             raise ValueError(
                 f"{what} is a UNC server/share, not a "
-                f"{'directory' if allow_dir else 'file'}: {raw!r}")
+                f"{'directory' if allow_dir else 'file'}: {_echo(raw)}")
     for i, comp in enumerate(components):
         last = i == len(components) - 1
         if comp in (".", ".."):
             if last and not allow_dir:
                 raise ValueError(
-                    f"{what} names no file: {raw!r}")
+                    f"{what} names no file: {_echo(raw)}")
             continue
         if comp != comp.rstrip(". "):
             raise ValueError(
-                f"{what} component {comp!r} ends in a dot or "
+                f"{what} component {_echo(comp)} ends in a dot or "
                 f"space (Win32 strips it — a different file "
-                f"would be created): {raw!r}")
+                f"would be created): {_echo(raw)}")
         stem = comp.split(".", 1)[0].rstrip(". ").upper()
         if stem in _RESERVED_STEMS:
             raise ValueError(
-                f"{what} component {comp!r} is a Windows "
+                f"{what} component {_echo(comp)} is a Windows "
                 f"reserved device name — writing it would go "
-                f"to the device, not a file: {raw!r}")
+                f"to the device, not a file: {_echo(raw)}")
         # perf17c: an ASCII component with no illegal/control
         # char (one C regex scan) skips the per-char loop; on
         # a hit the original loop builds the exact bad list
@@ -207,8 +228,8 @@ def validate_state_path(path: str | Path, *,
             kind = ("an ADS colon" if bad == [":"]
                     else f"illegal character {bad[0]!r}")
             raise ValueError(
-                f"{what} component {comp!r} contains {kind}: "
-                f"{raw!r}")
+                f"{what} component {_echo(comp)} contains {kind}: "
+                f"{_echo(raw)}")
         # <=63 chars encode to <=252 bytes (4 max per char).
         if len(comp) > 63 and \
                 len(comp.encode("utf-8", "surrogatepass")) > 255:
@@ -228,9 +249,17 @@ def validate_state_dir(path: str | Path, *,
     store never owned.  A store dir must name a real component
     below some parent."""
     validated = validate_state_path(path, what=what, allow_dir=True)
+    raw = os.fspath(path)
+    if isinstance(raw, str) and re.match(r"^[\\/]{2}[^\\/]", raw) \
+            and len([c for c in re.split(r"[\\/]+", raw) if c]) < 3:
+        # \\srv\share is a share ROOT (win9b): the UNC spelling
+        # of "/" — a store clear() there deletes share-wide.
+        raise ValueError(
+            f"{what} is a UNC share root, not an owned "
+            f"directory: {_echo(path)}")
     if validated.name in ("", ".", ".."):
         raise ValueError(
-            f"{what} names no owned directory: {path!r}")
+            f"{what} names no owned directory: {_echo(path)}")
     return validated
 
 
@@ -359,12 +388,12 @@ def _no_duplicate_keys(pairs, *, format_keys_as_absent=False):
                 # respelled "halted" is critical corruption)
                 # keep the raise — this is never the default.
                 continue
-            raise ValueError(f"JSON key has format characters {key!r}")
+            raise ValueError(f"JSON key has format characters {_echo(key)}")
         # NFC is the identity on ASCII (perf17c).
         folded = key if str.isascii(key) else \
             unicodedata.normalize("NFC", key)
         if folded in seen:
-            raise ValueError(f"duplicate JSON key {key!r}")
+            raise ValueError(f"duplicate JSON key {_echo(key)}")
         seen.add(folded)
         obj[key] = value
     return obj
@@ -388,7 +417,14 @@ def loads_state_json(text, *, nonfinite_as_none: bool = False,
     never read).  Neither is ever the default: strict stores
     keep refusing the whole file, fail-closed."""
     if isinstance(text, (bytes, bytearray, memoryview)):
-        text = bytes(text).decode("utf-8-sig")
+        try:
+            text = bytes(text).decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            # cp1252 state (win9b): name the seam, never the
+            # content bytes, in the refusal.
+            raise ValueError(
+                f"state JSON is not valid UTF-8: {exc.reason} "
+                f"at byte {exc.start}") from None
     if not isinstance(text, str):
         # Junk type raised TypeError past typed ValueError
         # handlers (win7c); corrupt state is a ValueError.
@@ -561,7 +597,15 @@ def read_state_bytes(path: str | Path, *,
         os.close(fd)
 
 def read_state_text(path: str | Path) -> str:
-    return read_state_bytes(path).decode("utf-8-sig")
+    try:
+        return read_state_bytes(path).decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        # cp1252 bytes in state (win9b): the bare codec error
+        # named no file, so quarantine logs could not say WHICH
+        # state was corrupt.  Path named, content never echoed.
+        raise ValueError(
+            f"state file is not valid UTF-8: {path} "
+            f"({exc.reason} at byte {exc.start})") from None
 
 
 def _check_wire_keys(value, seen=None) -> None:
@@ -610,10 +654,10 @@ def _check_wire_keys(value, seen=None) -> None:
                 if type(key) is str and str.isascii(key):
                     if _ASCII_FORMAT_RE.search(key):
                         raise ValueError(
-                            f"state key has format characters {key!r}")
+                            f"state key has format characters {_echo(key)}")
                     if key in wire:
                         raise ValueError(
-                            f"duplicate JSON wire key {key!r} after "
+                            f"duplicate JSON wire key {_echo(key)} after "
                             "key stringification")
                     wire.add(key)
                     stack.append(sub)
@@ -640,7 +684,7 @@ def _check_wire_keys(value, seen=None) -> None:
                 elif isinstance(key, str):
                     if any(_is_format_char(c) for c in key):
                         raise ValueError(
-                            f"state key has format characters {key!r}")
+                            f"state key has format characters {_echo(key)}")
                     name = key
                 else:
                     # sanitize_finite str()s every other key type.
@@ -648,7 +692,7 @@ def _check_wire_keys(value, seen=None) -> None:
                         name = str(key)
                     except Exception as exc:
                         raise ValueError(
-                            f"state key not stringifiable: {key!r}"
+                            f"state key not stringifiable: {_echo(key)}"
                         ) from exc
                 # Surrogates degrade to U+FFFD in sanitize_finite;
                 # two surrogate keys collide there.  Both the
@@ -790,6 +834,24 @@ def replace_with_retry(src: str | Path, dst: str | Path, *,
     if same:
         raise OSError(
             f"replace source and destination are one file: {dst}")
+    try:
+        dst_info = os.lstat(dst)
+    except OSError:
+        dst_info = None
+    if dst_info is not None and stat.S_ISREG(dst_info.st_mode) \
+            and not dst_info.st_mode & stat.S_IWRITE:
+        # Read-only destination (win9b): POSIX replace
+        # overwrites it (directory permission governs), Windows
+        # refuses every retry — a backup restore that set the
+        # attribute wedged every state write forever.  Clear
+        # the bit on the destination FILE (lstat: a symlink's
+        # target is never chmodded; replace swaps the link).
+        try:
+            os.chmod(dst, dst_info.st_mode | stat.S_IWRITE)
+        except OSError as exc:
+            raise PermissionError(
+                f"replace destination is read-only and the "
+                f"attribute cannot be cleared: {dst}") from exc
     delay = 0.02
     for attempt in range(attempts):
         try:
@@ -924,6 +986,15 @@ def quarantine(path: str | Path) -> Path | None:
                 replaced = True  # already gone; evidence is linked
             if replaced:
                 break  # fresh state at path stays; dest is evidence
+            # A read-only original cannot be unlinked on
+            # Windows (win9b); clear the bit like replace does.
+            try:
+                info = os.lstat(path)
+                if stat.S_ISREG(info.st_mode) and not \
+                        info.st_mode & stat.S_IWRITE:
+                    os.chmod(path, info.st_mode | stat.S_IWRITE)
+            except OSError:
+                pass
             for attempt in range(12):
                 try:
                     path.unlink()
@@ -931,10 +1002,15 @@ def quarantine(path: str | Path) -> Path | None:
                 except PermissionError:
                     # Windows: original held open transiently.
                     if attempt == 11:
-                        return None
+                        # Evidence IS preserved at dest (win9b):
+                        # returning None left it unnamed and
+                        # every retry minted another copy.  The
+                        # original stays for the caller's fresh
+                        # atomic replace to supersede.
+                        break
                     time.sleep(min(0.02 * 1.6 ** attempt, 0.4))
                 except OSError:
-                    return None
+                    break
             break
         fsync_dir(path.parent)
         return dest

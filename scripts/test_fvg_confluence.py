@@ -41,7 +41,7 @@ def load_ohlc(path):
     ts, o, h, l, c = [], [], [], [], []
     prev = None
     prev_close = None
-    with open(path, newline="") as f:
+    with open(path, newline="", encoding="utf-8-sig") as f:
         reader = csv.reader(f)
         try:
             header = next(reader)

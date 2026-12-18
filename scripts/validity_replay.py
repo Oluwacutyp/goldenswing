@@ -482,7 +482,7 @@ def main():
     if dest.is_symlink() or (dest / "replay.json").is_symlink() or ((dest / "replay.json").exists() and not (dest / "replay.json").is_file()):
         raise SystemExit(f"refusing symlinked dest dir: {dest}")
     dest.mkdir(parents=True, exist_ok=True)
-    (dest / "replay.json").write_text(json.dumps(out, indent=2, allow_nan=False))
+    (dest / "replay.json").write_text(json.dumps(out, indent=2, allow_nan=False), encoding="utf-8", newline="\n")
     print("wrote", dest / "replay.json")
     return 0
 

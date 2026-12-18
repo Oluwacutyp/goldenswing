@@ -278,7 +278,7 @@ def main(argv=None) -> int:
             print(_refusal, file=sys.stderr)
             return 2
         Path(args.out).write_text(
-            json.dumps(out, indent=1, allow_nan=False))
+            json.dumps(out, indent=1, allow_nan=False), encoding="utf-8", newline="\n")
     return 0
 
 

@@ -446,7 +446,7 @@ def main(argv=None) -> int:
         if _refusal is not None:
             print(_refusal, file=sys.stderr)
             return 2
-        OUT.write_text(json.dumps(report, indent=1, default=str, allow_nan=False))
+        OUT.write_text(json.dumps(report, indent=1, default=str, allow_nan=False), encoding="utf-8", newline="\n")
         print("wrote", OUT)
     return 0
 

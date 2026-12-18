@@ -611,7 +611,7 @@ def main(argv=None):
         print(_refusal, file=sys.stderr)
         return 2
     dest.mkdir(parents=True, exist_ok=True)
-    (dest / "hierarchy.json").write_text(json.dumps(out, indent=2, allow_nan=False))
+    (dest / "hierarchy.json").write_text(json.dumps(out, indent=2, allow_nan=False), encoding="utf-8", newline="\n")
     return 0
 
 

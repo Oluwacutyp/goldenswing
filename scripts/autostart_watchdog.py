@@ -69,27 +69,41 @@ CRASH_FREE_STARTS = 2
 
 
 def _pid_alive_windows(pid: int) -> bool:
-    """OpenProcess + GetExitCodeProcess liveness (Windows).
+    """OpenProcess + WaitForSingleObject liveness (Windows).
 
     os.kill(pid, 0) is NOT a probe on Windows: the CRT has no
     signal-0, and CPython's Windows kill path terminates the
     target for non-console signals — a liveness check that
-    kills the supervisor it checks.  STILL_ACTIVE (259) is
-    the only alive verdict; an unopenable pid is dead/unknown
-    and reads False (the scan, not this, is the authority).
+    kills the supervisor it checks.  WAIT_TIMEOUT is the only
+    alive verdict: GetExitCodeProcess STILL_ACTIVE (259) also
+    matches a process that EXITED with code 259, which read as
+    alive forever and the watchdog never restarted it (win9b).
+    An unopenable pid is dead/unknown and reads False (the
+    scan, not this, is the authority).
     """
+    if not _valid_pid(pid):
+        # Direct callers bypassing pid_alive: a bool/huge/str
+        # pid truncated in the DWORD call probed another
+        # process (win9b).
+        return False
     try:
         import ctypes
         kernel32 = ctypes.windll.kernel32
+        # Pointer-sized HANDLE (win9b): the ctypes default int
+        # restype truncated the handle, so Wait/Close could act
+        # on a different object and leak the real handle.
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.WaitForSingleObject.restype = ctypes.c_ulong
+        kernel32.CloseHandle.restype = ctypes.c_ulong
         handle = kernel32.OpenProcess(0x1000, False, pid)
         if not handle:
             return False
         try:
-            code = ctypes.c_ulong(0)
-            if not kernel32.GetExitCodeProcess(
-                    handle, ctypes.byref(code)):
-                return False
-            return code.value == 259  # STILL_ACTIVE
+            # WAIT_TIMEOUT (0x102): still running.  WAIT_OBJECT_0
+            # (0): exited, whatever its exit code.  WAIT_FAILED
+            # and anything else: unknown, reads dead.
+            return kernel32.WaitForSingleObject(
+                handle, 0) == 0x102
         finally:
             kernel32.CloseHandle(handle)
     except Exception:  # noqa: BLE001 - probe never raises
@@ -640,7 +654,12 @@ def scan_processes(runner=lib.run_ps,
         # as a dead table.
         stdout = lib._result_text(res, "stdout")
         if lib._result_rc(res) != 0 \
+                or lib._result_text(res, "stderr").strip() \
                 or not stdout.strip() or len(stdout) > 64_000_000:
+            # rc 0 + rows + stderr is a PARTIAL table (a CIM
+            # error mid-enumeration): the supervisor row may
+            # be the one that failed to read, and reading the
+            # table as complete spawned a duplicate beside it.
             return None
         try:
             rows = _loads_no_dup(stdout.lstrip("\ufeff"))
@@ -1455,7 +1474,8 @@ def _spawn_env() -> dict:
         # PYTH0NPATH, PYTHON_PATH, LD-PRELOAD) folded to the
         # same stem as the stripped name and rode in before.
         if stem in strip_stems or stem.startswith("python") \
-                or stem in ("pathext", "comspec") \
+                or stem in ("pathext", "comspec", "psmodulepath",
+                            "psexecutionpolicypreference") \
                 or re.match(r"(?:ld|dyld)[^a-z0-9]", canon) \
                 or canon in _SPAWN_STRIP_ENV:
             continue
@@ -1478,18 +1498,34 @@ def _spawn_env() -> dict:
         exact = [kv for kv in items
                  if kv[0].upper() == canon.upper()]
         key, val = exact[0] if exact else items[0]
+        if not exact and re.fullmatch(r"[a-z][a-z0-9_]*", canon):
+            # A respelled key (fullwidth/padded PATH) emitted
+            # verbatim is a var the child never looks up: emit
+            # the canonical spelling it resolves by.
+            key = canon.upper()
         if canon == "path":
             # Empty/"."/relative PATH entries (modes9b) resolve
             # a bare argv0 against the spawn cwd: keep only
-            # absolute entries, drop PATH if none survive.
-            sep = ";" if ";" in val else os.pathsep
+            # absolute local entries, drop PATH if none
+            # survive.  A quoted entry is honest Windows
+            # spelling and survives unquoted; an expanded
+            # %VAR% value is RE-SPLIT, so a value carrying
+            # ";." cannot smuggle a relative entry past the
+            # per-entry check; UNC entries resolve a bare
+            # argv0 to remote code and never ride.
+            sep = ";" if ";" in val or "\\" in val \
+                or re.match(r"^[A-Za-z]:", val) else os.pathsep
             kept = []
             for entry in val.split(sep):
-                expanded = lib._expand_env(entry.strip())
-                if expanded.startswith(("/", "\\\\")) \
-                        or re.match(r"^[A-Za-z]:[\\/]",
-                                    expanded):
-                    kept.append(expanded)
+                expanded = lib._expand_env(
+                    entry.strip().strip('"'))
+                for piece in expanded.split(sep):
+                    piece = piece.strip().strip('"')
+                    if (piece.startswith("/")
+                            and not piece.startswith("//")) \
+                            or re.match(r"^[A-Za-z]:[\\/]",
+                                        piece):
+                        kept.append(piece)
             if not kept:
                 continue
             val = sep.join(kept)
@@ -1526,6 +1562,16 @@ def spawn_detached(argv: list[str], cwd: Path,
             and not lib._is_abs_text(argv[0]):
         raise ValueError(
             f"spawn argv0 is not absolute: {argv[0]!r:.80}")
+    # A spelling Windows reinterprets (ADS stream, reserved
+    # device, trailing dot/space, unexpanded %VAR%) spawns or
+    # logs somewhere other than the checked path: refuse.
+    if lib._path_junk(str(cwd)) \
+            or lib._path_junk(str(log_path)) \
+            or (("/" in argv[0] or "\\" in argv[0])
+                and lib._path_junk(argv[0])):
+        raise ValueError(
+            f"spawn path is a Windows junk spelling: "
+            f"argv0={argv[0]!r:.80} cwd={cwd} log={log_path}")
     env = _spawn_env()
     kwargs: dict = {"cwd": str(cwd), "env": env}
     if os.name == "nt":
@@ -1931,7 +1977,11 @@ def main(argv: list[str] | None = None) -> int:
                 cmd = ""
             else:
                 try:
-                    start = shlex.split(cmd, posix=os.name != "nt")
+                    # Windows grammar on every host: POSIX
+                    # shlex eats backslashes as escapes, so
+                    # .\venv\Scripts\python.exe tokenized to
+                    # .venvScriptspython.exe and spawned nothing.
+                    start = shlex.split(cmd, posix=False)
                 except ValueError:
                     lib.journal(
                         journal_dir,
@@ -1941,9 +1991,50 @@ def main(argv: list[str] | None = None) -> int:
                         f"({len(cmd)} chars) — falling back to "
                         "default start command")
                     start = []
-                start = [a.strip('"') if os.name == "nt" else a
-                         for a in start]
-                start = [a for a in start if a.strip('"')]
+                # Smart double quotes pasted around a path are
+                # delimiters to the owner, literal chars to
+                # shlex: strip them like ASCII quotes.  A curly
+                # apostrophe INSIDE a path is a real filename
+                # char and stays.
+                start = [a.strip('"\'\u201c\u201d') for a in start]
+                start = [a for a in start if a]
+                if start and any(
+                        a in ("&&", "||", "|", ";", "&", ">",
+                              ">>", "<") for a in start):
+                    # Shell syntax is not an argv: spawning it
+                    # literally starts Devon with junk arguments
+                    # (or a second command's name as data).
+                    lib.journal(
+                        journal_dir,
+                        "Devon: GS_DEVON_START_CMD carries shell "
+                        f"operators ({len(cmd)} chars) — falling "
+                        "back to default start command")
+                    start = []
+                if start:
+                    # %VAR%/$VAR expand once from stored rows
+                    # (the spawn itself expands nothing); an
+                    # unknown var left literal is not the argv
+                    # the owner wrote.
+                    start = [lib._expand_env(a) for a in start]
+                    if any(re.search(
+                            r"%[A-Za-z_][A-Za-z0-9_]*%"
+                            r"|\$\{[^}]+\}|\$[A-Za-z_]", a)
+                            for a in start):
+                        lib.journal(
+                            journal_dir,
+                            "Devon: GS_DEVON_START_CMD has an "
+                            "unexpandable variable "
+                            f"({len(cmd)} chars) — falling back "
+                            "to default start command")
+                        start = []
+                if start and ("/" in start[0]
+                              or "\\" in start[0]) \
+                        and not lib._is_abs_text(start[0]):
+                    # Relative argv0 resolves against the Devon
+                    # dir (the spawn cwd), not the watchdog's
+                    # cwd at tick time.
+                    start[0] = str(
+                        Path(d) / start[0].replace("\\", "/"))
         if not start:
             start = [str(lib.venv_python(d)), "-m", "nomorals"]
         result = check_and_start(

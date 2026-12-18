@@ -562,6 +562,18 @@ class FeedWatchdog:
         text = "".join(
             ch if unicodedata.category(ch) != "Cf" else " "
             for ch in text)
+        # Credential values never ride an alert into the
+        # outbox/Telegram (underscore names included:
+        # GS_MT5_PASSWORD= has no word boundary before
+        # PASSWORD).
+        text = re.sub(
+            r"(?i)(token|secret|password|passwd|pwd"
+            r"|api[_-]?key|credential|auth)"
+            r"(?:[_-]?(?:key|token|secret|value))?"
+            r"(\s*[:=]\s*|\s+)\S+", r"\1=***", text)
+        text = re.sub(r"(?i)\bBearer\s+\S+", "Bearer ***", text)
+        text = re.sub(r"(://[^/\s:@]+):[^/\s@]+@",
+                      r"\1:***@", text)
         text = " ".join(text.splitlines())[:1000]
         if self.on_alert is not None:
             try:

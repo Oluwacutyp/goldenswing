@@ -426,7 +426,7 @@ def main(argv: list[str] | None = None) -> int:
             return _fail(f"sidecar {sc.name} is not a bounded "
                          "regular file")
         try:
-            record = json.loads(sc.read_text(),
+            record = json.loads(sc.read_text(encoding="utf-8-sig"),
                                 parse_constant=_reject,
                                 object_pairs_hook=_no_dup,
                                 parse_float=_bounded_float)
@@ -471,7 +471,7 @@ def main(argv: list[str] | None = None) -> int:
     journal_path = work / "mt5_journal.jsonl"
     if not journal_path.is_file():
         return _fail("the cycle wrote no journal")
-    journal = journal_path.read_text()
+    journal = journal_path.read_text(encoding="utf-8-sig")
     if "chart review REJECTED" in journal:
         return _fail("a real-cycle chart was rejected")
 
@@ -506,7 +506,7 @@ def main(argv: list[str] | None = None) -> int:
     if after != before:
         return _fail("defective chart wrote files: "
                      f"{sorted(after - before)}")
-    journal = journal_path.read_text()
+    journal = journal_path.read_text(encoding="utf-8-sig")
     note = next((line for line in journal.splitlines()
                  if "chart review REJECTED DEMO-defect" in line),
                 None)

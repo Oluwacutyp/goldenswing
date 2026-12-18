@@ -384,7 +384,7 @@ def main(argv=None):
         return 2
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "indicators2.json").write_text(
-        json.dumps(out, indent=2, default=str, allow_nan=False))
+        json.dumps(out, indent=2, default=str, allow_nan=False), encoding="utf-8", newline="\n")
     return 0
 
 

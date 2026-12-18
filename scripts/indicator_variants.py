@@ -265,7 +265,7 @@ def main(argv=None):
     if dest.is_symlink() or (dest / "indicators.json").is_symlink() or ((dest / "indicators.json").exists() and not (dest / "indicators.json").is_file()):
         raise SystemExit(f"refusing symlinked dest dir: {dest}")
     dest.mkdir(parents=True,exist_ok=True)
-    (dest/"indicators.json").write_text(json.dumps(out,indent=2,default=str, allow_nan=False))
+    (dest/"indicators.json").write_text(json.dumps(out,indent=2,default=str, allow_nan=False), encoding="utf-8", newline="\n")
     return 0
 
 

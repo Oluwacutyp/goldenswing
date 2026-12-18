@@ -90,11 +90,17 @@ def _try_lock(fd: int) -> bool:
 
 
 def _unlock(fd: int) -> None:
-    if fcntl is not None:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return
-    os.lseek(fd, 0, os.SEEK_SET)
-    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    # Never raises (win9b): callers close the fd right after
+    # and close releases the OS lock; an unlock failure on a
+    # closed fd must not mask the release path.
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
 
 log = logging.getLogger(__name__)
 
@@ -636,6 +642,15 @@ def _lock_file(lock_path: str, deadline: float, what: str) -> int:
     try:
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | nofollow,
                      0o644)
+    except PermissionError:
+        # Read-only lock file (win9b): flock / byte locks work
+        # on a read handle; refusing wedged the claim forever.
+        try:
+            fd = os.open(lock_path, os.O_RDONLY | nofollow)
+        except OSError:
+            raise PendingOperation(
+                f"{what} is unavailable (lock path obstructed)") \
+                from None
     except OSError:
         raise PendingOperation(
             f"{what} is unavailable (lock path obstructed)") \

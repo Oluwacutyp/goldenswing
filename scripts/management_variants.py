@@ -14,6 +14,7 @@ Intrabar stop-first. Policies:
 Wire rule: variant beats B both halves, n>=100.
 """
 import argparse
+import contextlib as _contextlib
 import csv
 import itertools
 import json
@@ -21,6 +22,13 @@ import math
 import re as _re
 import sys
 from pathlib import Path
+
+for _stream in (sys.stdout, sys.stderr):
+    # No goldenswing import here, so no package console guard
+    # (win9c): a cp1252 Windows stdout must not crash a print
+    # carrying a non-cp1252 path/name.
+    with _contextlib.suppress(Exception):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
 
 POLICIES = "ABCDEFGHI"
 SRC = ("/home/hatch/workspace/gs-mt5-export-20261211/"
@@ -102,7 +110,7 @@ def load_rows(path=SRC):
     if _path.is_symlink() or (_path.exists()
                               and not _path.is_file()):
         raise ValueError(f"{path}: symlinked/non-regular input")
-    with open(path) as fh:
+    with open(path, encoding="utf-8-sig", newline="") as fh:
         reader = csv.DictReader(fh)
         fields = reader.fieldnames or []
         if len(fields) != len(set(fields)):
@@ -344,7 +352,7 @@ def main(argv=None) -> int:
         print(_refusal, file=sys.stderr)
         return 2
     DEST.mkdir(parents=True, exist_ok=True)
-    dest_file.write_text(json.dumps(res, indent=1, allow_nan=False))
+    dest_file.write_text(json.dumps(res, indent=1, allow_nan=False), encoding="utf-8", newline="\n")
     return 0
 
 

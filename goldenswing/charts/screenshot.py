@@ -249,21 +249,71 @@ def read_png_text(png: bytes) -> dict:
 
 
 # ---------------------------------------------------------------- the ladder
+def _home() -> Path | None:
+    """Path.home() raises RuntimeError when HOME/USERPROFILE
+    are unset (Windows service context, win9c): no home is a
+    degraded rung, never a crash out of the screenshot."""
+    try:
+        return Path.home()
+    except (RuntimeError, OSError):
+        return None
+
+
+def _expand_path_text(value) -> str:
+    """An env-carried path as Windows hands it over (win9c):
+    quoted ('"C:\\...\\chrome.exe"'), %VAR% / $VAR unexpanded,
+    or ~-prefixed.  Expand all three; junk stays junk and the
+    caller's is_file check refuses it."""
+    if type(value) is not str:
+        return ""
+    text = value.strip()
+    if len(text) >= 2 and text[0] == text[-1] == '"':
+        text = text[1:-1].strip()
+    if not text or "\x00" in text:
+        return ""
+    # %VAR% is the Windows spelling; expandvars only knows it
+    # on nt, so expand it explicitly (unknown vars stay
+    # literal — a ghost path the is_file check then refuses).
+    import re as _re
+
+    def _sub(m):
+        name = m.group(1)
+        if name in os.environ:
+            return os.environ[name]
+        for key, val in os.environ.items():
+            if key.casefold() == name.casefold():
+                return val
+        return m.group(0)
+
+    text = _re.sub(r"%([^%\x00]+)%", _sub, text)
+    return os.path.expanduser(os.path.expandvars(text))
+
+
 def _provisioned_candidates() -> list:
     out: list = []
     # Playwright's cache: ~/.cache on POSIX,
     # %LOCALAPPDATA%\ms-playwright on Windows — the POSIX-only
     # path made the provisioned rung dead on the MT5 box.
-    caches = [Path.home() / ".cache" / "ms-playwright"]
-    local = os.environ.get("LOCALAPPDATA")
+    caches = []
+    home = _home()
+    if home is not None:
+        caches.append(home / ".cache" / "ms-playwright")
+    local = _expand_path_text(os.environ.get("LOCALAPPDATA"))
     if local:
         caches.append(Path(local) / "ms-playwright")
     for cache in caches:
         for pattern in _PLAYWRIGHT_PATTERNS:
+            # Escape the cache prefix (win9c): [ ] in a user
+            # name is legal on Windows and iglob read it as a
+            # character class, silently missing the browser.
+            joined = os.path.join(
+                glob.escape(str(cache)), *pattern.split("/"))
             out.extend(sorted(itertools.islice(
-                glob.iglob(str(cache / pattern)), 256)))
-    for root in (Path.home() / "workspace" / "tools",
-                 Path.home() / "tools"):
+                glob.iglob(joined), 256)))
+    roots = []
+    if home is not None:
+        roots = [home / "workspace" / "tools", home / "tools"]
+    for root in roots:
         if root.is_dir():
             for pattern in ("**/chrome", "**/chrome.exe",
                             "**/headless_shell",
@@ -274,6 +324,18 @@ def _provisioned_candidates() -> list:
     return out
 
 
+def _same_path(a, b) -> bool:
+    """Path equality with Windows case-insensitivity (win9c):
+    resolve() returns canonical case on nt while absolute()
+    preserves the given case, so == rejected a legitimate
+    browser under a differently-cased path as a symlink
+    plant.  POSIX stays exact."""
+    if os.name == "nt":
+        import ntpath
+        return ntpath.normcase(str(a)) == ntpath.normcase(str(b))
+    return str(a) == str(b)
+
+
 def _no_symlink_file(path) -> bool:
     """A real file reached without any symlink component: a
     planted link (final component OR a parent directory)
@@ -281,14 +343,15 @@ def _no_symlink_file(path) -> bool:
     try:
         p = Path(path)
         return p.is_file() and os.access(p, os.X_OK) \
-            and p.resolve() == p.absolute()
+            and _same_path(p.resolve(), p.absolute())
     except (OSError, RuntimeError):
         return False
 
 
 def find_browser() -> tuple | None:
     """(exe_path, rung) — rung "system" or "provisioned"."""
-    override = os.environ.get("GS_CHART_BROWSER")
+    override = _expand_path_text(
+        os.environ.get("GS_CHART_BROWSER"))
     if override and _no_symlink_file(override):
         return override, "system"
     for name in _SYSTEM_NAMES:
@@ -351,9 +414,12 @@ def screenshot_html(html: str, *, width: int, height: int,
             ignore_cleanup_errors=True) as td:
         page = Path(td) / "page.html"
         out = Path(td) / "shot.png"
-        page.write_text(html, encoding="utf-8")
+        page.write_text(html, encoding="utf-8", newline="\n")
         args = [exe]
-        if "headless-shell" not in exe and "headless_shell" not in exe:
+        # Case-insensitive (win9c): HEADLESS_SHELL.EXE is the
+        # shell on a Windows FS and rejects --headless=new.
+        if "headless-shell" not in exe.lower() \
+                and "headless_shell" not in exe.lower():
             # The headless shell is headless by construction; the
             # full browsers take the new-headless flag.
             args.append("--headless=new")

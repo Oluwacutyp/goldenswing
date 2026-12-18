@@ -584,7 +584,7 @@ def main(argv=None) -> int:
     if fout.is_symlink() or (fout.exists() and (not fout.is_file()
             or fout.stat().st_nlink > 1)):
         raise SystemExit(f"refusing symlinked report path: {fout}")
-    fout.write_text(json.dumps(out, indent=2, allow_nan=False))
+    fout.write_text(json.dumps(out, indent=2, allow_nan=False), encoding="utf-8", newline="\n")
     print(f"wrote {fout}")
     # Alert discipline (slice 6): every alert the engine sent,
     # in order — the prove step cross-checks them against the
@@ -594,7 +594,7 @@ def main(argv=None) -> int:
     if afout.is_symlink() or (afout.exists() and (not afout.is_file()
             or afout.stat().st_nlink > 1)):
         raise SystemExit(f"refusing symlinked report path: {afout}")
-    afout.write_text(json.dumps(sent_alerts, indent=2, allow_nan=False))
+    afout.write_text(json.dumps(sent_alerts, indent=2, allow_nan=False), encoding="utf-8", newline="\n")
     print(f"wrote {afout} ({len(sent_alerts)} alerts)")
     return 0
 

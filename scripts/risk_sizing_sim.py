@@ -44,12 +44,12 @@ def r_stream(path=None):
             or any(a.is_symlink() for a in _abs.parents) \
             or not path.is_file():
         raise ValueError(f"export CSV not found: {path}")
-    with open(path, newline="") as fh:
+    with open(path, newline="", encoding="utf-8-sig") as fh:
         # DictReader silently skips blank rows: a thinned
         # population dressed as the export (scripts9c).
         if any(not line.strip() for line in fh):
             raise ValueError("export CSV has a blank row")
-    with open(path, newline="") as fh:
+    with open(path, newline="", encoding="utf-8-sig") as fh:
         reader = csv.DictReader(fh)
         fields = reader.fieldnames or []
         if len(fields) != len(set(fields)):

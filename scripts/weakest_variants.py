@@ -263,7 +263,7 @@ def main():
         return 3
     if Path("/home/hatch/workspace/gs-weakest-verify/variants.json").is_symlink() or any(p.is_symlink() for p in Path("/home/hatch/workspace/gs-weakest-verify/variants.json").parents) or (Path("/home/hatch/workspace/gs-weakest-verify/variants.json").exists() and (not Path("/home/hatch/workspace/gs-weakest-verify/variants.json").is_file() or Path("/home/hatch/workspace/gs-weakest-verify/variants.json").stat().st_nlink > 1)):
         raise SystemExit("refusing symlinked report path")
-    Path("/home/hatch/workspace/gs-weakest-verify/variants.json").write_text(json.dumps(out, indent=2, allow_nan=False))
+    Path("/home/hatch/workspace/gs-weakest-verify/variants.json").write_text(json.dumps(out, indent=2, allow_nan=False), encoding="utf-8", newline="\n")
     return 0
 
 
@@ -317,7 +317,7 @@ def main_multitf():
         return 3
     if Path("/home/hatch/workspace/gs-weakest-verify/multitf.json").is_symlink() or any(p.is_symlink() for p in Path("/home/hatch/workspace/gs-weakest-verify/multitf.json").parents) or (Path("/home/hatch/workspace/gs-weakest-verify/multitf.json").exists() and (not Path("/home/hatch/workspace/gs-weakest-verify/multitf.json").is_file() or Path("/home/hatch/workspace/gs-weakest-verify/multitf.json").stat().st_nlink > 1)):
         raise SystemExit("refusing symlinked report path")
-    Path("/home/hatch/workspace/gs-weakest-verify/multitf.json").write_text(json.dumps(out, indent=2, allow_nan=False))
+    Path("/home/hatch/workspace/gs-weakest-verify/multitf.json").write_text(json.dumps(out, indent=2, allow_nan=False), encoding="utf-8", newline="\n")
     return 0
 
 

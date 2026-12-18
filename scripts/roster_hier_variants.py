@@ -155,7 +155,7 @@ def main():
         raise SystemExit("refusing symlinked report path")
     if Path("/home/hatch/workspace/gs-roster-verify/roster_hier.json").is_symlink() or Path("/home/hatch/workspace/gs-roster-verify/roster_hier.json").parent.is_symlink() or (Path("/home/hatch/workspace/gs-roster-verify/roster_hier.json").exists() and not Path("/home/hatch/workspace/gs-roster-verify/roster_hier.json").is_file()):
         raise SystemExit("refusing symlinked report path")
-    Path("/home/hatch/workspace/gs-roster-verify/roster_hier.json").write_text(json.dumps(results,indent=1, allow_nan=False))
+    Path("/home/hatch/workspace/gs-roster-verify/roster_hier.json").write_text(json.dumps(results,indent=1, allow_nan=False), encoding="utf-8", newline="\n")
     return 0
 
 

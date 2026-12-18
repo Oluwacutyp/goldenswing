@@ -440,7 +440,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         args.out.write_text(json.dumps(
             result, indent=2, sort_keys=True, default=str,
-            allow_nan=False))
+            allow_nan=False), encoding="utf-8", newline="\n")
     return 0
 
 

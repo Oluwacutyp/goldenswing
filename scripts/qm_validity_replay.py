@@ -217,7 +217,7 @@ def main():
     if out.is_symlink() or (out / "replay.json").is_symlink() or ((out / "replay.json").exists() and not (out / "replay.json").is_file()):
         raise SystemExit(f"refusing symlinked report path: {out}")
     out.mkdir(parents=True, exist_ok=True)
-    (out / "replay.json").write_text(json.dumps(result, indent=2, allow_nan=False))
+    (out / "replay.json").write_text(json.dumps(result, indent=2, allow_nan=False), encoding="utf-8", newline="\n")
     print("wrote", out / "replay.json")
     return 0
 

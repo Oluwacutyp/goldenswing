@@ -882,6 +882,10 @@ _CODE_INJECTION_ENV = frozenset({
     # startup), __PYVENV_LAUNCHER__ repoints a macOS venv
     # launcher, PYTHONSAFEPATH=0 re-adds the cwd to sys.path.
     "PYTHONUSERBASE", "__PYVENV_LAUNCHER__", "PYTHONSAFEPATH",
+    # A planted module on PSModulePath autoloads in place of
+    # the real ScheduledTasks/CimCmdlets cmdlet in any
+    # PowerShell the child spawns.
+    "PSMODULEPATH", "PSEXECUTIONPOLICYPREFERENCE",
 })
 
 
@@ -933,6 +937,46 @@ def _sanitize_spawn_env(env) -> dict:
             key, val = exact[0] if exact else real[0]
         else:
             key, val = exact[0] if exact else items[0]
+            if key.upper() != canon:
+                # A respelled key (fullwidth PATH) emitted
+                # verbatim is a var the child never looks up.
+                key = canon
+        if canon == "PATH":
+            # Relative/empty/UNC PATH entries resolve a bare
+            # argv0 (git, powershell) against the spawn cwd
+            # or a remote share in the child.  Quoted entries
+            # are honest Windows spelling; %VAR% expands once
+            # from the same snapshot and the expansion is
+            # re-split, so a value carrying ";." cannot
+            # smuggle a relative entry past the check.
+            sep = ";" if ";" in val or "\\" in val \
+                or os.name == "nt" \
+                or re.match(r"^[A-Za-z]:", val) else ":"
+
+            def _expand(text):
+                def sub(m):
+                    name = m.group(1) or m.group(2) or m.group(3)
+                    found, amb = _env_lookup(rows, name.upper())
+                    return found if not amb and type(
+                        found) is str else m.group(0)
+                return re.sub(
+                    r"%([A-Za-z_][A-Za-z0-9_]*)%"
+                    r"|\$\{([A-Za-z_][A-Za-z0-9_]*)\}"
+                    r"|\$([A-Za-z_][A-Za-z0-9_]*)", sub, text)
+
+            kept = []
+            for entry in val.split(sep):
+                expanded = _expand(entry.strip().strip('"'))
+                for piece in expanded.split(sep):
+                    piece = piece.strip().strip('"')
+                    if (piece.startswith("/")
+                            and not piece.startswith("//")) \
+                            or re.match(r"^[A-Za-z]:[\\/]",
+                                        piece):
+                        kept.append(piece)
+            if not kept:
+                continue
+            val = sep.join(kept)
         clean[key] = val
     clean["PYTHONUTF8"] = "1"
     clean["PYTHONIOENCODING"] = "utf-8:replace"
@@ -1067,9 +1111,12 @@ def _memory_line_supervisor(tag: str = "") -> str:
 
 
 _WINDOWS_RESERVED_NAMES = frozenset(
-    {"CON", "PRN", "AUX", "NUL"}
+    {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
     | {f"COM{i}" for i in range(10)}
-    | {f"LPT{i}" for i in range(10)})
+    | {f"LPT{i}" for i in range(10)}
+    # Win32 also reserves the superscript spellings.
+    | {f"COM{c}" for c in "\u00b9\u00b2\u00b3"}
+    | {f"LPT{c}" for c in "\u00b9\u00b2\u00b3"})
 
 
 def _validated_journal_value(value) -> str | None:
@@ -1345,6 +1392,11 @@ def _describe_returncode(rc) -> str:
         # death, never crash the supervisor loop after it.
         return f"exit unknown (unreadable code {rc!r:.60})"
     rc = int.__int__(rc)  # stored value, never a lying subclass
+    if not -2 ** 31 <= rc < 2 ** 32:
+        # Outside the Win32 exit-code range: formatting a
+        # 5000-digit junk code crashed on int->str limits,
+        # and a wrapped code names a death that never happened.
+        return "exit unknown (unreadable code out of range)"
     if rc == 0:
         return "exit 0 (clean — but no deliberate-stop marker)"
     # Windows Popen reports NTSTATUS exit codes UNSIGNED
@@ -1884,12 +1936,27 @@ class _KillOutcome:
 def _first_line(text: str) -> str:
     """The reason in one line: taskkill's 'Reason:' line when
     present (that IS the refusal reason — 'Reason: Access is
-    denied.'), else the first non-empty line."""
+    denied.'), else the first non-empty line.  ANSI/bidi
+    format chars and credential values never ride the reason
+    into the journal/alert it is quoted in."""
     first = ""
     if not isinstance(text, str):
         return ""
-    for line in text.splitlines():
-        line = line.strip()
+    for line in str.__str__(text)[:65536].splitlines():
+        line = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", line)
+        line = re.sub(r"\x1b.", "", line)
+        line = "".join(
+            ch if unicodedata.category(ch) not in
+            ("Cf", "Cc", "Zl", "Zp") else " "
+            for ch in line).strip()
+        line = re.sub(
+            r"(?i)(token|secret|password|passwd|pwd"
+            r"|api[_-]?key|credential|auth)"
+            r"(?:[_-]?(?:key|token|secret|value))?"
+            r"(\s*[:=]\s*|\s+)\S+", r"\1=***", line)
+        line = re.sub(r"(?i)\bBearer\s+\S+", "Bearer ***", line)
+        line = re.sub(r"(://[^/\s:@]+):[^/\s@]+@",
+                      r"\1:***@", line)
         if not line:
             continue
         if not first:
@@ -1930,10 +1997,16 @@ def _run_kill_command(run, template, pid):
             rc = 1  # junk code is a failure, never rc=0 success
         else:
             rc = int.__int__(rc)
+            if not -2 ** 31 <= rc < 2 ** 32:
+                # A wrapped/huge code formatted into the kill
+                # reason crashed on int->str limits.
+                rc = 1
         def _text(value):
             if isinstance(value, bytes):
-                return value.decode("utf-8", errors="replace")
-            return value if isinstance(value, str) else ""
+                return value[:65536].decode(
+                    "utf-8", errors="replace")
+            return str.__str__(value)[:65536] \
+                if isinstance(value, str) else ""
         return (rc, _text(getattr(res, "stdout", "")),
                 _text(getattr(res, "stderr", "")), "")
     except Exception as exc:  # noqa: BLE001 - record, never raise
@@ -1961,6 +2034,11 @@ def _terminate_process_privileged(pid: int) -> tuple[bool, str]:
         from ctypes import wintypes
         kernel32 = ctypes.windll.kernel32
         advapi32 = ctypes.windll.advapi32
+        # HANDLEs are pointer-sized; ctypes' default int
+        # restype truncates them, so TerminateProcess /
+        # CloseHandle could act on a different object.
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
         h_token = wintypes.HANDLE()
         if not advapi32.OpenProcessToken(
                 kernel32.GetCurrentProcess(),
@@ -2041,11 +2119,24 @@ def _describe_process_owner(pid, run) -> str:
     if type(rc) is not int or rc != 0:
         return ""
     if isinstance(raw, bytes):
-        raw = raw.decode("utf-8", errors="replace")
+        raw = raw[:4096].decode("utf-8", errors="replace")
     text = raw.strip() if isinstance(raw, str) else ""
     if not text or len(text) > 200 or "\n" in text \
             or any(c in text for c in "{}[]") \
             or any(ord(c) < 32 or ord(c) == 127 for c in text):
+        return ""
+    # Exactly DOMAIN\user or a bare user: a reply carrying a
+    # pipe/semicolon/space/bidi/smart-quote is not an owner
+    # and must not forge journal fields or alert lines.
+    parts = text.split("\\")
+    if len(parts) > 2 or any(
+            not part or part in (".", "..")
+            or part != part.rstrip(".")
+            or any(c in part for c in '\\/:*?"<>|; \t'
+                   "\u2018\u2019\u201a\u201b\u201c\u201d")
+            or any(unicodedata.category(c) == "Cf"
+                   for c in part)
+            for part in parts):
         return ""
     return text
 
@@ -2180,6 +2271,41 @@ def _csv_int(row: list[str], idx: int | None) -> int | None:
 _CIM_IDENTITY_KEYS = ("ProcessId", "CommandLine", "CreationDate",
                       "SessionId", "ParentProcessId")
 
+_IDENTITY_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u04bb": "h", "\u03b1": "a", "\u03bf": "o",
+    "\u03c1": "p", "\u03b5": "e", "\u0455": "s",
+    "\u0406": "i", "\u0454": "e"})
+_IDENTITY_LEET = str.maketrans({
+    "0": "o", "1": "l", "3": "e", "4": "a", "5": "s",
+    "7": "t", "@": "a", "$": "s"})
+
+
+def _identity_stem(text) -> str:
+    """Alphanumeric stem with confusable/leet/fullwidth/
+    separator respellings folded — the watchdog's rule: a
+    fullwidth/homoglyph/padded identity key beside (or
+    instead of) the exact key is ambiguous identity, never
+    a silently invisible twin."""
+    if type(text) is not str:
+        return ""
+    folded = unicodedata.normalize("NFKD", text)
+    folded = folded.translate(_IDENTITY_CONFUSABLES) \
+        .translate(_IDENTITY_LEET)
+    folded = "".join(
+        ch for ch in folded
+        if unicodedata.category(ch) not in ("Cf", "Mn"))
+    return re.sub(r"[^a-z0-9]+", "", folded.casefold())
+
+
+def _respelled_identity_key(keys, known) -> bool:
+    folds = {_identity_stem(k) for k in known}
+    return any(
+        type(k) is str and k not in known
+        and _identity_stem(k) in folds for k in keys)
+
 
 def _parse_cim_json_rows(text: str) -> list[_ProcRow] | None:
     """Parse ConvertTo-Json output: one object, a list, or nothing.
@@ -2202,10 +2328,7 @@ def _parse_cim_json_rows(text: str) -> list[_ProcRow] | None:
     for row in data:
         if not isinstance(row, dict):
             continue
-        if any(type(k) is str and k not in _CIM_IDENTITY_KEYS
-               and k.casefold() in {
-                   key.casefold() for key in _CIM_IDENTITY_KEYS}
-               for k in row):
+        if _respelled_identity_key(row, _CIM_IDENTITY_KEYS):
             return None
         pid = _valid_pid(row.get("ProcessId"))
         if pid is None:
@@ -2248,11 +2371,13 @@ def _parse_wmic_csv_rows(text: str) -> list[_ProcRow] | None:
     if not rows:
         return []
     header = [h.strip() for h in rows[0]]
-    if any(h not in _CIM_IDENTITY_KEYS and h != "Node"
-           and h.casefold() in {
-               key.casefold() for key in _CIM_IDENTITY_KEYS}
-           for h in header):
+    if _respelled_identity_key(header, _CIM_IDENTITY_KEYS):
         return None  # respelled identity header: unknown table
+    if len(set(header)) != len(header):
+        # A duplicated identity column: header.index picks
+        # the first and the second pid/cmdline is silently
+        # ignored — ambiguous table, never a clean one.
+        return None
     try:
         i_pid = header.index("ProcessId")
         i_cmd = header.index("CommandLine")
@@ -2312,13 +2437,19 @@ def _decode_proc_output(raw: bytes) -> str:
     sample = raw[:512]
     pairs = len(sample) // 2
     if pairs >= 2:
-        le = sum(1 for i in range(pairs)
-                 if sample[2 * i] != 0 and sample[2 * i + 1] == 0)
-        be = sum(1 for i in range(pairs)
-                 if sample[2 * i] == 0 and sample[2 * i + 1] != 0)
-        if le > pairs // 2:
+        # NUL parity, not pair shape: a non-ASCII cmdline
+        # (CJK directory) has BOTH bytes non-zero per char,
+        # so counting exactly-one-zero pairs misread the
+        # UTF-16LE table as cp1252 mojibake and the script
+        # path never matched this copy.  ASCII header/digits
+        # still put their NULs on one side only.
+        odd_nuls = sum(1 for i in range(1, len(sample), 2)
+                       if sample[i] == 0)
+        even_nuls = sum(1 for i in range(0, len(sample), 2)
+                        if sample[i] == 0)
+        if odd_nuls >= 4 and odd_nuls > even_nuls * 4:
             return raw.decode("utf-16-le", errors="replace")
-        if be > pairs // 2:
+        if even_nuls >= 4 and even_nuls > odd_nuls * 4:
             return raw.decode("utf-16-be", errors="replace")
     try:
         return raw.decode("utf-8")
@@ -2326,9 +2457,52 @@ def _decode_proc_output(raw: bytes) -> str:
         return raw.decode("cp1252", errors="replace")
 
 
+_SYSTEM_BINARIES = {
+    "powershell": r"System32\WindowsPowerShell\v1.0"
+                  r"\powershell.exe",
+    "taskkill": r"System32\taskkill.exe",
+    "wmic": r"System32\wbem\wmic.exe",
+}
+
+
+def _system_binary(name: str) -> str:
+    """Absolute System32 binary for a bare system-tool name.
+    CreateProcess searches the caller's directory before
+    PATH: a planted taskkill.exe/powershell.exe/wmic.exe in
+    the repo cwd ran with the supervisor's authority during
+    the field-clear.  Junk/missing SystemRoot falls back to
+    the explicit .exe name, never a PATHEXT shim."""
+    stem = name.casefold()
+    for suffix in (".exe", ".bat", ".cmd", ".com"):
+        if stem.endswith(suffix):
+            stem = stem[:-len(suffix)]
+            break
+    relative = _SYSTEM_BINARIES.get(stem)
+    if relative is None:
+        return name
+    snapshot = _stored_env()
+    for var in ("SYSTEMROOT", "WINDIR"):
+        value, amb = _env_lookup(snapshot, var)
+        if amb or type(value) is not str:
+            continue
+        root = value.strip().strip('"').rstrip("\\/")
+        if re.fullmatch(r"[A-Za-z]:\\[^\\/:*?\"<>|]+"
+                        r"(?:\\[^\\/:*?\"<>|]+)*", root) \
+                and _validated_journal_value(root) == root:
+            return root + "\\" + relative
+    return stem + ".exe"
+
+
 def _default_proc_run(argv: list[str]):
-    res = subprocess.run(argv, capture_output=True,
-                         timeout=30, check=False)
+    argv = list(argv)
+    if argv and type(argv[0]) is str \
+            and "/" not in argv[0] and "\\" not in argv[0]:
+        argv[0] = _system_binary(argv[0])
+    res = subprocess.run(
+        argv, capture_output=True, timeout=30, check=False,
+        # Sanitized env: PSModulePath/PATH planting must not
+        # redirect the cmdlets or the binary resolution.
+        env=_sanitize_spawn_env(None))
     return subprocess.CompletedProcess(
         argv, res.returncode,
         stdout=_decode_proc_output(res.stdout or b""),
@@ -2376,6 +2550,18 @@ def _fill_row(primary: _ProcRow, secondary: _ProcRow) -> _ProcRow:
             created=secondary.created,
             session_id=secondary.session_id,
             parent_pid=secondary.parent_pid)
+    if p_cmd.strip() and not s_cmd.strip():
+        # Mirror image: the blank secondary row may be a
+        # reused pid whose cmdline could not be read.  Its
+        # date/session/parent are NOT evidence about the
+        # primary cmdline's incarnation — filling them dated
+        # a dateless cmdline into a killable identity, or
+        # placed it in the stranger's session.
+        return _ProcRow(
+            pid=primary.pid, command_line=p_cmd,
+            created=primary.created,
+            session_id=primary.session_id,
+            parent_pid=primary.parent_pid)
     def _agree(a, b):
         # A field both sources carry but disagree on is
         # unknown, never whichever source came first.
@@ -2415,6 +2601,22 @@ def _merge_proc_rows(primary, secondary):
     return sorted(by_pid.values(), key=lambda r: r.pid)
 
 
+def _rc_label(rc) -> str:
+    """Exit code for a degraded-table reason, bounded: a
+    5000-digit junk rc formatted with !r crashed on int->str
+    limits inside the enumeration it was naming."""
+    if type(rc) is int and -2 ** 31 <= rc < 2 ** 32:
+        return str(rc)
+    return "unreadable"
+
+
+def _stderr_text(res) -> str:
+    value = getattr(res, "stderr", "")
+    if isinstance(value, bytes):
+        value = value[:65536].decode("utf-8", errors="replace")
+    return value.strip() if isinstance(value, str) else "junk"
+
+
 def _list_wmic_processes(run):
     """wmic CSV rows only, or ([], reason). Best-effort: a dead
     wmic is an empty table, never an exception."""
@@ -2425,13 +2627,14 @@ def _list_wmic_processes(run):
             return [], ("wmic enumeration degraded "
                         "(respelled identity header)")
         rc = getattr(res, "returncode", 1)
-        if type(rc) is int and rc == 0:
+        if type(rc) is int and rc == 0 and not _stderr_text(res):
             return procs, ""
         if procs:
-            # Rows AND a failure: partial table, named degraded —
-            # the rows count, the absence of a row proves nothing.
+            # Rows AND a failure (or stderr at rc 0 — a partial
+            # table): named degraded — the rows count, the
+            # absence of a row proves nothing.
             return procs, ("wmic enumeration degraded "
-                           f"(rc={rc!r:.40})")
+                           f"(rc={_rc_label(rc)})")
     except Exception as exc:  # noqa: BLE001 - report, never raise
         return [], f"wmic enumeration failed: {exc}"
     # rc!=0 with no rows: wmic answered unavailable (absent/
@@ -2475,10 +2678,13 @@ def _list_python_processes(run=None) -> tuple[list[_ProcRow], str]:
         # table, not partial.  A bool/float rc (False == 0) is
         # not a success code.
         rc = getattr(res, "returncode", 1)
-        if not (type(rc) is int and rc == 0) and cim:
+        if cim and (not (type(rc) is int and rc == 0)
+                    or _stderr_text(res)):
+            # Rows + stderr at rc 0 is a partial CIM table:
+            # the missing row may be the live twin.
             errors.append(
                 "powershell enumeration degraded "
-                f"(rc={rc!r:.40})")
+                f"(rc={_rc_label(rc)})")
     except Exception as exc:  # noqa: BLE001 - fall through to wmic
         errors.append(f"powershell enumeration failed: {exc}")
     wmic_rows, wmic_err = _list_wmic_processes(run)
@@ -2933,6 +3139,16 @@ def _redact_cmdline(cmdline) -> str:
         if m and _SECRET_NAME_RE.search(m.group(1)):
             out.append(f"{m.group(1)}=<redacted>")
             continue
+        if tok.casefold() == "bearer":
+            # Authorization: Bearer <token> — the token is
+            # the NEXT argv item, not a flag value.
+            out.append(tok)
+            redact_next = True
+            continue
+        # URL userinfo (https://user:pass@host) is a
+        # credential riding an ordinary argument.
+        tok = re.sub(r"(://[^/\s:@]+):[^/\s@]+@",
+                     r"\1:<redacted>@", tok)
         out.append(f'"{tok}"' if (" " in tok or "\t" in tok)
                    else tok)
     return " ".join(out)

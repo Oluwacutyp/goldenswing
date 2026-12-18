@@ -39,7 +39,13 @@ def force_utf8_console(streams=None) -> None:
         iterator = iter(streams)
     except TypeError:
         return
-    for stream in iterator:
+    while True:
+        try:
+            stream = next(iterator)
+        except StopIteration:
+            return
+        except Exception:  # noqa: BLE001 - exotic iterator:
+            return  # a raising stream list never kills startup
         try:
             reconfigure = getattr(stream, "reconfigure", None)
         except Exception:  # noqa: BLE001,S112 - exotic stream
@@ -48,14 +54,12 @@ def force_utf8_console(streams=None) -> None:
             continue
         with contextlib.suppress(Exception):
             reconfigure(encoding="utf-8", errors="replace")
-        try:
-            encoding = getattr(stream, "encoding", "") or ""
-        except Exception:  # noqa: BLE001,S112 - exotic stream
-            continue
-        if not isinstance(encoding, str) or encoding.lower() \
-                not in ("utf-8", "utf8"):
-            with contextlib.suppress(Exception):
-                reconfigure(errors="replace")
+        # Always re-assert errors="replace": an already-utf-8
+        # STRICT stream whose encoding change was refused
+        # (flushed) kept strict errors, and a lone surrogate
+        # in a print still crashed it (win9c).
+        with contextlib.suppress(Exception):
+            reconfigure(errors="replace")
 
 
 def child_env(base=None) -> dict:
@@ -69,13 +73,33 @@ def child_env(base=None) -> dict:
     env: dict = {}
     source = os.environ if base is None else base
     if isinstance(source, Mapping):
-        for key, value in source.items():
+        try:
+            items = list(source.items())
+        except Exception:  # noqa: BLE001 - lying mapping:
+            items = []  # degrade to the pins, never crash spawn
+        # Windows env names are case-insensitive (win9c): a
+        # base carrying pythonutf8=0 beside the pin, or Path
+        # beside PATH, handed Popen both spellings and the
+        # child saw whichever the OS picked.  First spelling
+        # wins there; POSIX names stay case-distinct.
+        seen_folded: set = set()
+        for key, value in items:
             if not isinstance(key, str) or not key \
                     or "=" in key or "\x00" in key:
                 continue
             if not isinstance(value, str) or "\x00" in value:
                 continue
+            if os.name == "nt":
+                folded = key.casefold()
+                if folded in seen_folded:
+                    continue
+                seen_folded.add(folded)
             env[key] = value
+        if os.name == "nt":
+            for key in list(env):
+                if key.casefold() in ("pythonutf8",
+                                      "pythonioencoding"):
+                    del env[key]
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8:replace"
     return env

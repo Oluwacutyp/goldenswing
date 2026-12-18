@@ -1498,7 +1498,7 @@ def analyze(journal_path: Path, runner, stats: dict,
             Path(journal_path).lstat().st_mode):
         raise ValueError("journal is not a regular file")
     records = []
-    for line in journal_path.read_text().splitlines():
+    for line in journal_path.read_text(encoding="utf-8-sig").splitlines():
         if not line.strip():
             continue
         def _no_dup(pairs):

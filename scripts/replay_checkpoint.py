@@ -557,7 +557,7 @@ def read_checkpoint(tmp: Path, params: dict) -> dict | None:
         print("[ckpt] no manifest in tmpdir; fresh start", flush=True)
         return None
     try:
-        manifest = json.loads(manifest_path.read_text())
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
     except Exception as exc:  # noqa: BLE001 -- corrupt manifest
         print(f"[ckpt] manifest unreadable ({exc!r}); treating as absent", flush=True)
         return None

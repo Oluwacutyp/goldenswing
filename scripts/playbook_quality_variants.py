@@ -362,7 +362,7 @@ def main(argv=None) -> int:
         print(refusal, file=sys.stderr)
         return 2
     OUT.parent.mkdir(parents=True, exist_ok=True)
-    OUT.write_text(json.dumps(out,indent=2, allow_nan=False))
+    OUT.write_text(json.dumps(out,indent=2, allow_nan=False), encoding="utf-8", newline="\n")
     return 0
 
 

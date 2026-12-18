@@ -136,7 +136,7 @@ def main(argv=None) -> int:
             print(refusal + " — refusing", file=sys.stderr)
             return 2
         Path(args.json).write_text(
-            json.dumps(results, indent=1, allow_nan=False))
+            json.dumps(results, indent=1, allow_nan=False), encoding="utf-8", newline="\n")
         print(f"\nwrote {args.json}")
     return 0
 

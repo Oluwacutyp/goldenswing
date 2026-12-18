@@ -370,14 +370,22 @@ def send_telegram_summary(text: str, chat_id: str | None = None,
 
     chat = chat_id or os.environ.get("GS_TELEGRAM_CHAT_ID") \
         or DEFAULT_TELEGRAM_CHAT_ID
-    call = tg_call or os.environ.get("GS_TELEGRAM_TG_CALL") or str(
-        Path.home() / "workspace" / "custom-connectors"
-        / "custom.legacy-telegram" / "bin" / "tg-call")
+    call = tg_call or os.environ.get("GS_TELEGRAM_TG_CALL")
+    if not call:
+        try:
+            call = str(
+                Path.home() / "workspace" / "custom-connectors"
+                / "custom.legacy-telegram" / "bin" / "tg-call")
+        except (RuntimeError, OSError):
+            # No HOME/USERPROFILE (win9c): "never raises"
+            # includes the path resolution, not just the spawn.
+            return {"sent": False, "error": "tg-call not found"}
     try:
         proc = subprocess.run(
             [call, "--method", "sendMessage",
              "--data", json.dumps({"chat_id": chat, "text": text})],
-            capture_output=True, text=True, timeout=60)
+            capture_output=True, text=True, timeout=60,
+            encoding="utf-8", errors="replace")
     except FileNotFoundError:
         return {"sent": False, "error": "tg-call not found"}
     except Exception as exc:  # noqa: BLE001 - reported, not raised

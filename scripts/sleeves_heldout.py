@@ -342,7 +342,7 @@ def _write_report(out, text, *, measured) -> int:
     if refusal is not None:
         print(refusal + " — refusing", file=sys.stderr)
         return 2
-    out.write_text(text)
+    out.write_text(text, encoding="utf-8", newline="\n")
     print(f"wrote {out}", flush=True)
     return 0
 

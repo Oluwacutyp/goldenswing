@@ -379,8 +379,10 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     candidates = []
     try:
-        lines = args.replay_jsonl.read_text().splitlines()
-    except OSError as exc:
+        lines = args.replay_jsonl.read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeDecodeError) as exc:
+        # A cp1252/UTF-16 replay file (win9c) is a named
+        # refusal, not a UnicodeDecodeError out of main.
         print(f"cannot read replay file: {exc}")
         return 2
     for lineno, line in enumerate(lines, 1):
@@ -402,7 +404,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         _header = args.ticks_csv.read_text(
-            errors="replace").splitlines()
+            errors="replace", encoding="utf-8-sig").splitlines()
         if _header:
             _cols = [c.strip().lower()
                      for c in _header[0].split(",")]

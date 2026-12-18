@@ -176,11 +176,18 @@ def _lock_exclusive(f, blocking: bool, _msvcrt=None) -> bool:
 
 
 def _unlock(f) -> None:
-    if fcntl is not None:
-        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-        return
-    f.seek(0)
-    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+    # Never raises (win9b): every caller closes the fd right
+    # after, and close releases the OS lock — an unlock failure
+    # on a closed/degenerate handle must not mask the body's
+    # exception or wedge the release path.
+    try:
+        if fcntl is not None:
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            return
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+    except (OSError, ValueError):
+        pass
 
 _state_lock = threading.Lock()
 # (lock_path, thread_ident) -> [fileobj, hold_count, pid,
@@ -325,9 +332,15 @@ def _repair_torn_tail(journal_path: str, identity=None,
                 return  # clean
             idx = tail.rfind(b"\n")
             if idx != -1:
-                f.truncate(end - window + idx + 1)
-                f.flush()
-                os.fsync(f.fileno())
+                try:
+                    f.truncate(end - window + idx + 1)
+                    f.flush()
+                    os.fsync(f.fileno())
+                except OSError as exc:
+                    raise OSError(
+                        "journal torn tail cannot be repaired "
+                        f"(read-only journal?): {journal_path}"
+                    ) from exc
                 return
             end -= window
         if saw_cr:
@@ -336,9 +349,14 @@ def _repair_torn_tail(journal_path: str, identity=None,
             raise OSError(
                 "journal has CR line endings, refused: "
                 f"{journal_path}")
-        f.truncate(0)  # no complete line anywhere
-        f.flush()
-        os.fsync(f.fileno())
+        try:
+            f.truncate(0)  # no complete line anywhere
+            f.flush()
+            os.fsync(f.fileno())
+        except OSError as exc:
+            raise OSError(
+                "journal torn tail cannot be repaired "
+                f"(read-only journal?): {journal_path}") from exc
 
 
 @contextmanager
@@ -494,8 +512,15 @@ def journal_transaction(journal_path: str, blocking: bool = True):
             f"{lock_path}")
     f = None
     for _attempt in range(100):
-        fd = _open_nofollow(
-            lock_path, os.O_RDWR | os.O_CREAT | os.O_APPEND)
+        try:
+            fd = _open_nofollow(
+                lock_path, os.O_RDWR | os.O_CREAT | os.O_APPEND)
+        except PermissionError:
+            # Read-only lock file (win9b, backup restore set the
+            # attribute): flock / byte-range locks work on a
+            # read handle, so a read-only lock file must not
+            # wedge every transaction forever.
+            fd = _open_nofollow(lock_path, os.O_RDONLY)
         f = os.fdopen(fd, "a+", encoding="utf-8",
                       errors="replace")
         try:
