@@ -1591,20 +1591,30 @@ class TickManager:
         # raise TypeError past reconcile's ValueError journal-and-
         # skip, and bool volume/direction tracked as 1.
         tkt = _ticket(ticket)
-        if tkt is not None and tkt in self._states:
+        _existing = self._states.get(tkt) \
+            if tkt is not None else None
+        if _existing is not None and not _is_true(
+                _existing.pos.closed):
             # Duplicate ticket: refuse, never overwrite live
             # management with a second adoption.  Named.
             self.last_duplicate_open = {
                 "ticket": tkt,
                 "reason": "duplicate adopt refused: ticket already "
                           "tracked, live management kept"}
-            return self._states[tkt].pos
+            return _existing.pos
+        # Order9b: a CLOSED tracked state on a reused ticket is
+        # stale slot state, not a duplicate — returning it left
+        # the new broker position tracked as the dead trade
+        # (closed, opposite identity) and unmanaged.  It is
+        # replaced below once the new row validates; a junk
+        # row still raises and the closed record stands.
         vol, entry = _volume(volume), _price(entry_price)
         bar = -1 if entry_bar is None else _integral(entry_bar)
-        if tkt is None or _direction(direction) is None \
+        if tkt is None or tkt >= 2 ** 63 \
+                or _direction(direction) is None \
                 or vol is None or entry is None \
                 or not _symbol_ok(symbol) \
-                or bar is None or bar < -1:
+                or bar is None or bar < -1 or bar > 10 ** 7:
             # entry_bar inf used to raise OverflowError past the
             # ValueError journal-and-skip contract; str/True were
             # coerced into a fabricated age.  Geo4b: entry/volume
@@ -2174,6 +2184,25 @@ class TickManager:
             "trim", level=lvl, volume=vol, reason="trim",
             alert_id=str.__str__(top.alert_id)
             if isinstance(top.alert_id, str) else "")
+
+    def _layer_action_consumed(self, action) -> bool:
+        """Order9c: one issued trim/layer-stop action pops ONE
+        layer.  Identical empty-alert layers share volume,
+        stop and identity, so geometry matching alone let a
+        stale re-apply pop the next layer the broker never
+        closed.  Consumed actions are remembered by object
+        identity (a fresh action for the next identical layer
+        is a different object and still applies)."""
+        consumed = getattr(self, "_consumed_layer_actions", None)
+        return type(consumed) is list and any(
+            held is action for held in consumed)
+
+    def _consume_layer_action(self, action) -> None:
+        consumed = getattr(self, "_consumed_layer_actions", None)
+        if type(consumed) is not list:
+            consumed = self._consumed_layer_actions = []
+        consumed.append(action)
+        del consumed[:-256]
 
     # ------------------------------------------------------------ per tick
     @_locked
@@ -2986,6 +3015,8 @@ class TickManager:
             if pos.volume <= 0:
                 pos.closed = True
         elif kind == "layer_stop":
+            if self._layer_action_consumed(action):
+                return
             # Drop the layer whose SL was crossed (match on volume —
             # a layer is uniquely identified by (volume, sl) within
             # a position; the base layer is never emitted here).
@@ -3029,11 +3060,14 @@ class TickManager:
                 # at/above the whole position never pops either
                 # (order5c: the base rides).
                 return
+            self._consume_layer_action(action)
             st.layers.pop(matched_index)
             pos.volume = max(0.0, current - matched_vol)
             if pos.volume <= 0:
                 pos.closed = True
         elif kind == "trim":
+            if self._layer_action_consumed(action):
+                return
             # Manual trim: drop the top (most recent) added layer
             # and book ITS volume, never the action's claim.
             if not type(st.layers) is list or len(st.layers) <= 1:
@@ -3065,6 +3099,7 @@ class TickManager:
                 # Order5c: a top leg at/above the whole position
                 # never pops — trim cannot close the base.
                 return
+            self._consume_layer_action(action)
             st.layers.pop()
             pos.volume = max(0.0, current - top_vol)
             if pos.volume <= 0:

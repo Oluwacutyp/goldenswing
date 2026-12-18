@@ -581,8 +581,18 @@ def _dispatch_ok(result) -> bool:
         message = getattr(result, "message", "")
     except Exception:  # noqa: BLE001 - unreadable result
         return False
-    return isinstance(message, str) \
-        and str.__str__(message).startswith(("✅", "📄"))
+    if not isinstance(message, str):
+        return False
+    text = str.__str__(message)
+    # Order9a: a bare icon, or an icon riding a refusal
+    # ("✅ NOT TAKEN", "📄 refused"), counted as a paper fill.
+    # Placed truth carries the placed shape (lots @ price,
+    # ticket) and no refusal wording anywhere.
+    lowered = text.casefold()
+    return text.startswith(("✅", "📄")) \
+        and "lots @" in lowered and "(ticket" in lowered \
+        and not any(word in lowered for word in (
+            "not taken", "refused", "unknown", "⛔"))
 
 
 _log = logging.getLogger(__name__)

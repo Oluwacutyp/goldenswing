@@ -109,6 +109,31 @@ _ID_CONFUSABLES = {
 }
 
 
+_LEET = {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+         "7": "t", "8": "b", "@": "a", "$": "s"}
+
+
+def _leet_fold(text: str) -> str:
+    # Word-position leet only, fixpoint (tick _canon shape,
+    # order9c): numeric identities keep their digits and the
+    # fold is idempotent.
+    for _pass in range(4):
+        folded = []
+        for i, c in enumerate(text):
+            if c in _LEET:
+                prev = text[i - 1] if i else ""
+                nxt = text[i + 1] if i + 1 < len(text) else ""
+                if (prev.isalpha() and not nxt.isdigit()) or \
+                        (nxt.isalpha() and not (
+                            prev.isalpha() or prev.isdigit())):
+                    c = _LEET[c]
+            folded.append(c)
+        if "".join(folded) == text:
+            break
+        text = "".join(folded)
+    return text
+
+
 def _strict_id(value) -> str | None:
     # Order6c: stored text, whitespace/zero-width respellings
     # are one identity — a str subclass whose strip() claims
@@ -123,14 +148,28 @@ def _strict_id(value) -> str | None:
     # separator run, leading zeros, unicode digits, integral
     # ".00") — "p/1" / "p-01" replayed the parent "p-1" as
     # its own independent trigger and minted a fresh child id.
+    # Order9c: mirror the tick/pool leet + i/l fold too
+    # (exec9c/size9a widened those canons; stacking never
+    # followed) — "fa1se-1" / "alert-l" replayed the parent
+    # "false-1" / "alert-i" as its own independent trigger
+    # and minted a fresh child id for a consumed identity.
+    # Fixpoint over leet + strip (tick _canon shape): a
+    # zero-width char between a letter and a leet digit
+    # ("P\u200b1") hid the digit's word position on the
+    # first pass and respelled the parent past the fold.
     decomposed = unicodedata.normalize(
         "NFKD", str.__str__(value))
-    kept = []
-    for c in decomposed:
-        if unicodedata.category(c) in ("Cf", "Mn", "Me"):
-            continue
-        kept.append(_ID_CONFUSABLES.get(c, c))
-    folded = "".join(kept).casefold()
+    for _pass in range(4):
+        kept = []
+        for c in _leet_fold(decomposed):
+            if unicodedata.category(c) in ("Cf", "Mn", "Me"):
+                continue
+            kept.append(_ID_CONFUSABLES.get(c, c))
+        cleaned = "".join(kept)
+        if cleaned == decomposed:
+            break
+        decomposed = cleaned
+    folded = decomposed.casefold().replace("i", "l")
     out = []
     i = 0
     while i < len(folded):
@@ -303,7 +342,18 @@ def evaluate_layer_add(*, parent_setup_id: str, mode: str,
         return no("stack.direction_mismatch", "layer direction does not match parent thesis")
     if not trigger_fresh:
         return no("stack.trigger_stale", "layer trigger is not fresh")
-    if not trigger_independent or trigger == parent_id:
+    # Order9c: the tick/pool canon REMOVES whitespace ("p 1"
+    # is "p1" there); this canon spells it as a separator for
+    # child-id stability (size7c pin), so the replay check
+    # also compares the whitespace-removed spelling.
+    def _ws(v):
+        if not isinstance(v, str):
+            return None
+        return _strict_id("".join(
+            c for c in str.__str__(v) if not c.isspace()))
+    if not trigger_independent or trigger == parent_id \
+            or (_ws(trigger_id) is not None
+                and _ws(trigger_id) == _ws(parent_setup_id)):
         # Size7c: the parent setup replayed as its own trigger
         # is not independent evidence, whatever the flag claims.
         return no("stack.correlated_trigger", "trigger duplicates evidence already used by the parent")

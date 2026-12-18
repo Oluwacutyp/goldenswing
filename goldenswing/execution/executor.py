@@ -125,9 +125,33 @@ def _safe_repr(value, cap: int = 80) -> str:
     and the demo gate — after the send."""
     try:
         text = repr(value)
-    except BaseException:  # noqa: BLE001 - unreadable shape
+    except Exception:  # noqa: BLE001 - unreadable shape
+        # Order9a: BaseException (KeyboardInterrupt/SystemExit)
+        # is never swallowed as an unreadable shape.
         return f"<{type(value).__name__} unreadable>"
     return text if len(text) <= cap else text[:cap] + "…"
+
+
+_SECRET_RE = None
+
+
+def _redact_message(text: str) -> str:
+    """Secret shapes out of broker/refusal text (order9a): a
+    result message carrying ``password=...`` / ``login 12345678``
+    / a bot-token shape rode verbatim into journals, alerts and
+    the mirror.  Key/value and login/account numbers redact;
+    ordinary broker wording stands."""
+    global _SECRET_RE
+    if _SECRET_RE is None:
+        import re as _re
+        _SECRET_RE = _re.compile(
+            r"(?i)\b(password|passwd|pwd|token|secret|api[_-]?key|"
+            r"auth|login|account)\b(\s*[:=]\s*|\s+)"
+            r"([^\s,;]+)"
+            r"|\b\d{6,}:[A-Za-z0-9_-]{20,}\b")
+    return _SECRET_RE.sub(
+        lambda m: (f"{m.group(1)}{m.group(2)}<redacted>"
+                   if m.group(1) else "<redacted>"), text)
 
 
 def _finite_positive(value) -> bool:
@@ -185,7 +209,9 @@ def validate_order_request(request: OrderRequest) -> OrderResult | None:
     (size4c probe: validate(None) raised)."""
     try:
         return _validate_order_request(request)
-    except BaseException:  # noqa: BLE001 - unreadable request shape
+    except Exception:  # noqa: BLE001 - unreadable request shape
+        # Order9a: an interrupt in a request property propagates;
+        # it is not a named refusal the caller may retry past.
         return OrderResult(
             False, message="order request unreadable — refused",
             reason_code="order.invalid_request")
@@ -375,7 +401,12 @@ def _validate_order_request(request) -> OrderResult | None:
         import unicodedata as _ud
         if v is None or len(v) > 255 or any(
                 _ud.category(c) in ("Cc", "Cf", "Cs", "Zl", "Zp")
-                for c in v):
+                for c in v) or (
+                # Order9a: alert identity is minted ascii; a
+                # homoglyph respelling is a second identity the
+                # duplicate guard and comment hash cannot tell
+                # from the first setup.
+                text_field == "alert_id" and not v.isascii()):
             return OrderResult(
                 False, message=f"{text_field} is not a short string "
                                f"(len {len(v) if v else '-'})",
@@ -528,7 +559,8 @@ class OrderResult:
                 " " if _ud.category(c) in
                 ("Cc", "Cf", "Cs", "Zl", "Zp") else c
                 for c in message)
-        self.message = message[:10_000] if message else ""
+        self.message = _redact_message(message[:10_000]) \
+            if message else ""
         reason = _stored_str(self.reason_code)
         # Reason codes are a strict taxonomy shape (exec9a):
         # "order.x\nTAKE" rode verbatim into funnel records.
@@ -583,7 +615,7 @@ def snapshot_order_request(request):
                    ("comment", ""), ("order_kind", "market"),
                    ("order_price", 0.0), ("is_scalp", False),
                    ("is_layer", False))}
-    except BaseException:  # noqa: BLE001 - unreadable request shape
+    except Exception:  # noqa: BLE001 - unreadable request shape
         return OrderResult(
             False, message="order request unreadable — refused",
             reason_code="order.invalid_request")
@@ -642,38 +674,67 @@ def normalize_order_result(res) -> OrderResult:
         return OrderResult(
             False, message="executor result unreadable — refused",
             reason_code="order.result_unreadable")
-    # Respelled twin fields (order8a): a "retcode\u200b" /
-    # "Ticket" twin beside the canonical field is ambiguous
-    # evidence — the canonical DONE claim booked a clean TAKE
-    # while its twin carried the reject.  Judged on the stored
-    # __dict__ keys, separators/format/case folded.
+    # Respelled twin fields (order8a/9a): a "retcode\u200b" /
+    # "Ticket" / homoglyph / leet / fullwidth / percent-encoded
+    # twin, or a class-property twin, beside the canonical field
+    # is ambiguous evidence — the canonical DONE claim booked a
+    # clean TAKE while its twin carried the reject.  Judged on
+    # stored instance + class keys, every respelling folded.
+    import unicodedata as _ud
+    _canon = {"ok", "ticket", "price", "volume", "message",
+              "retcode", "reasoncode", "bid", "ask"}
+    _exact = ("ok", "ticket", "price", "volume", "message",
+              "retcode", "reason_code", "bid", "ask")
+    _confuse = {
+        "\u0430": "a", "\u0435": "e", "\u043e": "o",
+        "\u0440": "p", "\u0441": "c", "\u0445": "x",
+        "\u0443": "y", "\u0456": "i", "\u0458": "j",
+        "\u03bf": "o", "\u03b1": "a", "\u043d": "h",
+        "\u043a": "k", "\u043c": "m", "\u0442": "t",
+        "\u0432": "b", "\u0454": "e", "\u0455": "s",
+        "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+        "7": "t", "@": "a", "$": "s"}
+
+    def _fold_field(text):
+        from urllib.parse import unquote as _unquote
+        for _ in range(3):
+            decoded = _unquote(text)
+            if decoded == text:
+                break
+            text = decoded
+        text = _ud.normalize("NFKC", text).casefold()
+        return "".join(
+            _confuse.get(c, c) for c in text
+            if c.isalnum() and _ud.category(c)
+            not in ("Cf", "Mn", "Me", "Zl", "Zp"))
+
+    _keys = []
     try:
         _attrs = vars(res)
-    except BaseException:  # noqa: BLE001 - no __dict__, no twins
+    except Exception:  # noqa: BLE001 - no __dict__, class only
         _attrs = {}
     if isinstance(_attrs, dict):
-        import unicodedata as _ud
-        _canon = {"ok", "ticket", "price", "volume", "message",
-                  "retcode", "reasoncode", "bid", "ask"}
-        for _k in dict.keys(_attrs):
-            if type(_k) is str and _k in (
-                    "ok", "ticket", "price", "volume", "message",
-                    "retcode", "reason_code", "bid", "ask"):
+        _keys.extend(dict.keys(_attrs))
+    for _klass in type(res).__mro__:
+        try:
+            _keys.extend(tuple(vars(_klass)))
+        except Exception:  # noqa: BLE001,S110 - unreadable class
+            pass
+    for _k in _keys:
+        if type(_k) is str and _k in _exact:
+            continue
+        if isinstance(_k, (str, bytes)):
+            _t = _k.decode("utf-8", "ignore") \
+                if isinstance(_k, bytes) else str.__str__(_k)
+            if _t.startswith("__") and _t.endswith("__"):
                 continue
-            if isinstance(_k, (str, bytes)):
-                _t = _k.decode("utf-8", "ignore") \
-                    if isinstance(_k, bytes) else str.__str__(_k)
-                _fold = "".join(
-                    c for c in _t.casefold()
-                    if c not in "_-. \t" and _ud.category(c)
-                    not in ("Cf", "Mn", "Me", "Zl", "Zp"))
-                if _fold in _canon:
-                    return OrderResult(
-                        False,
-                        message="executor result carries a "
-                                "respelled twin field — "
-                                "outcome unknown, reconcile",
-                        reason_code="order.result_unreadable")
+            if _fold_field(_t) in _canon:
+                return OrderResult(
+                    False,
+                    message="executor result carries a "
+                            "respelled twin field — "
+                            "outcome unknown, reconcile",
+                    reason_code="order.result_unreadable")
     try:
         ok = getattr(res, "ok", None)
         # Bare shapes (order8a): no ok claim at all (NS(),
@@ -698,7 +759,9 @@ def normalize_order_result(res) -> OrderResult:
         _reason_raw = getattr(res, "reason_code", None)
         bid = _num(getattr(res, "bid", None))
         ask = _num(getattr(res, "ask", None))
-    except BaseException:  # noqa: BLE001 - unreadable result shape
+    except Exception:  # noqa: BLE001 - unreadable result shape
+        # Order9a: KeyboardInterrupt in a result property is an
+        # interrupt, not an unreadable reply to book past.
         return OrderResult(
             False, message="executor result unreadable — refused",
             reason_code="order.result_unreadable")
@@ -960,7 +1023,7 @@ class Executor(ABC):
         keeps the old (finite total, unstopped) shape."""
         try:
             positions = self.positions()
-        except BaseException:  # noqa: BLE001 - book unreadable
+        except Exception:  # noqa: BLE001 - book unreadable
             return math.inf, 1
         positions = _stored_items(positions)
         if positions is None:
@@ -997,7 +1060,7 @@ class Executor(ABC):
                     self.symbol_spec(symbol_raw)
                 money = _num(sp.money_for_move(
                     abs(entry - sl), volume))
-            except BaseException:  # noqa: BLE001 - spec unreadable
+            except Exception:  # noqa: BLE001 - spec unreadable
                 money = None
             if money is None or money < 0 or \
                     (money == 0 and entry != sl):
