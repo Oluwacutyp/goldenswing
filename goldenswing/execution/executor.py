@@ -57,6 +57,7 @@ class OrderRequest:
     order_kind: str = "market"      # "market" | "limit" | "stop"
     order_price: float = 0.0        # pending price (limit/stop only)
     is_scalp: bool = False          # scalp holding cap applies
+    is_layer: bool = False          # adds to held parent position
 
 
 def _num(value) -> float | None:
@@ -215,7 +216,7 @@ def _validate_order_request(request) -> OrderResult | None:
                 ("risk_money", 0.0), ("alert_id", ""),
                 ("bar_index", 0), ("magic", 0), ("comment", ""),
                 ("order_kind", "market"), ("order_price", 0.0),
-                ("is_scalp", False))}
+                ("is_scalp", False), ("is_layer", False))}
     direction = _integral(_raw["direction"])
     # Exact int only: direction=1.0 read as BUY via == and rode
     # into arithmetic as a float (size4c).
@@ -390,6 +391,11 @@ def _validate_order_request(request) -> OrderResult | None:
     if not isinstance(_raw["is_scalp"], bool):
         return OrderResult(
             False, message=f"is_scalp {_raw['is_scalp']!r} is "
+                           f"not a bool",
+            reason_code="order.invalid_request")
+    if not isinstance(_raw["is_layer"], bool):
+        return OrderResult(
+            False, message=f"is_layer {_raw['is_layer']!r} is "
                            f"not a bool",
             reason_code="order.invalid_request")
     # Entry-reference geometry (size4c): a wrong-side stop/TP and
@@ -575,7 +581,8 @@ def snapshot_order_request(request):
                    ("risk_money", 0.0), ("alert_id", ""),
                    ("bar_index", 0), ("magic", 0),
                    ("comment", ""), ("order_kind", "market"),
-                   ("order_price", 0.0), ("is_scalp", False))}
+                   ("order_price", 0.0), ("is_scalp", False),
+                   ("is_layer", False))}
     except BaseException:  # noqa: BLE001 - unreadable request shape
         return OrderResult(
             False, message="order request unreadable — refused",
@@ -615,7 +622,7 @@ def snapshot_order_request(request):
         comment=_str_or_raw(raw["comment"]),
         order_kind=_str_or_raw(raw["order_kind"]),
         order_price=_num_or_raw(raw["order_price"]),
-        is_scalp=raw["is_scalp"])
+        is_scalp=raw["is_scalp"], is_layer=raw["is_layer"])
     refusal = validate_order_request(snap)
     return refusal if refusal is not None else snap
 

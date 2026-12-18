@@ -107,35 +107,46 @@ def _canon(value, *, separators: bool = True) -> str:
     identity."""
     if not isinstance(value, str):
         return ""
-    raw = unicodedata.normalize("NFKD", str.__str__(value))
-    # Fixpoint: a fold can put a neighbour in word position
-    # ("S1@T1"); the canon must be idempotent or stored
-    # identities drift on re-canonicalization.
-    for _pass in range(4):
-        folded = []
-        for i, c in enumerate(raw):
-            if c in _LEET:
-                prev = raw[i - 1] if i else ""
-                nxt = raw[i + 1] if i + 1 < len(raw) else ""
-                if (prev.isalpha() and not nxt.isdigit()) or \
-                        (nxt.isalpha() and not (
-                            prev.isalpha() or prev.isdigit())):
-                    c = _LEET[c]
-            folded.append(c)
-        if "".join(folded) == raw:
-            break
-        raw = "".join(folded)
-    decomposed = raw
-    kept = []
-    for c in decomposed:
-        if unicodedata.category(c) in ("Cf", "Mn", "Me"):
-            continue
-        c = _CONFUSABLES.get(c, c)
-        if c.isspace() or (separators and c in "_-"):
-            continue
-        kept.append(c)
-    # i/l are one letter in identity space (exec9c).
-    return "".join(kept).casefold().replace("i", "l")
+    current = unicodedata.normalize("NFKD", str.__str__(value))
+    # Fixpoint over the WHOLE transform (battery53, same
+    # shape as entry_gates._canon_text): a leet fold can put
+    # a neighbour in word position ("S1@T1") AND separator
+    # removal can too ("hs-1" -> "hs1" -> "hsl"); the canon
+    # must be idempotent or stored identities drift on
+    # re-canonicalization.
+    for _pass in range(8):
+        raw = current
+        for _leet_pass in range(4):
+            folded = []
+            for i, c in enumerate(raw):
+                if c in _LEET:
+                    prev = raw[i - 1] if i else ""
+                    nxt = raw[i + 1] \
+                        if i + 1 < len(raw) else ""
+                    if (prev.isalpha()
+                            and not nxt.isdigit()) or \
+                            (nxt.isalpha() and not (
+                                prev.isalpha()
+                                or prev.isdigit())):
+                        c = _LEET[c]
+                folded.append(c)
+            if "".join(folded) == raw:
+                break
+            raw = "".join(folded)
+        kept = []
+        for c in raw:
+            if unicodedata.category(c) in ("Cf", "Mn", "Me"):
+                continue
+            c = _CONFUSABLES.get(c, c)
+            if c.isspace() or (separators and c in "_-"):
+                continue
+            kept.append(c)
+        # i/l are one letter in identity space (exec9c).
+        folded = "".join(kept).casefold().replace("i", "l")
+        if folded == current:
+            return folded
+        current = folded
+    return current
 
 
 def _flag(value, default: bool = True) -> bool:
@@ -899,12 +910,22 @@ def _locked(fn):
     return wrapper
 
 
-def _plan_get(plan, canon_key: str, default=None):
+def _plan_get(plan, key: str, default=None):
     """Narrative-plan field by canonical key (exec7c): a
     respelled key in a mutated plan read as absent and the
-    defaults governed; stored items only."""
-    if not isinstance(plan, dict):
+    defaults governed; stored items only.
+
+    The query is canonicalized here (battery53): callers
+    hand-wrote supposedly-canonical keys ("tp1r",
+    "timestoph1", "trailstepatr") that are NOT the canon of
+    the stored keys ("tplr", "timestophl", "trallstepatr" —
+    leet fold + i/l), so TP1/TP3 tiers, the narrative time
+    stop and the trail step/cap silently read absent and
+    defaults governed.  Canonicalizing both sides makes
+    raw and pre-canonicalized queries land identically."""
+    if not isinstance(plan, dict) or not isinstance(key, str):
         return default
+    canon_key = _canon(key)
     for k, v in list(dict.items(plan)):
         if isinstance(k, str) and _canon(k) == canon_key:
             return v

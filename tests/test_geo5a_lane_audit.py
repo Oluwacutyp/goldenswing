@@ -253,14 +253,21 @@ def test_geometry_forged_pass_at_epsilon_floor_refused():
 # ---------------------------------------------------------- friction
 def test_friction_strict_number_shapes():
     hostile = HostileFloat()
+    base = {"entry": 3700.0, "stop": 3690.0}
+    assert assess_entry_friction(
+        **{**base, "spread_price": hostile}).refused
+    assert hostile.called is False
+    # Exact Decimal is the sizing path's own number shape
+    # (exec9c): measured honestly, never refused unmeasured
+    # — and a wide Decimal spread still refuses on ratio.
     for kw in ({"spread_price": Decimal("0.24")},
-               {"spread_price": hostile},
-               {"entry": Decimal(3700)},
+               {"entry": Decimal(3700), "spread_price": 0.24},
                {"spread_points": Decimal(240), "point": 0.001},
                {"spread_points": 240, "point": Decimal("0.001")}):
-        base = {"entry": 3700.0, "stop": 3690.0}
-        assert assess_entry_friction(**{**base, **kw}).refused, kw
-    assert hostile.called is False
+        assert not assess_entry_friction(
+            **{**base, **kw}).refused, kw
+    assert assess_entry_friction(
+        **{**base, "spread_price": Decimal("2.4")}).refused
 
 
 def test_friction_hostile_repr_never_raises():

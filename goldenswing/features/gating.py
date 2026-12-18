@@ -457,10 +457,14 @@ def aoc_gate(s, fs, d: int, kind: str) -> list:
     entry = _aoc_entry_support(ao, d, close, tol)
     if entry is not None:
         side = "support" if d == 1 else "resistance"
-        out.append((4.0, "entry inside an area of concentration "
+        # Factor text stays within the emission bound (128
+        # chars, playbooks/base._sound_signal) even with all
+        # eight AOC families listed — the long form ran 132+
+        # and every such signal was dropped as junk at emission.
+        out.append((4.0, "entry inside AOC "
                          f"({len(entry.families)} families: "
                          f"{', '.join(entry.families)}) acting as "
-                         f"{side} — the pivot zone backs the level"))
+                         f"{side} — pivot backs the level"))
     # overhead headwind: a concentration strictly between entry and
     # the first pool target (targets are pools; pools_* are nearest
     # first, so [0] is the trade's first objective)

@@ -539,11 +539,13 @@ class PaperExecutor(Executor):
                          or 0.0, 100.0)
             stop = _pos_fin(getattr(pos, "active_stop", None))
             _dir = _direction(pos.direction) or 0
-            if stop is None or not entry or _dir == 0 or (
-                    (entry - stop) * _dir <= 0):
-                # Junk/wrong-side stop (exec9b) fabricated
-                # risk_money ~= entry x volume.
+            if stop is None or not entry or _dir == 0:
                 stop = None
+            # A stop beyond entry on the profit side is a
+            # trail locked in profit (battery53), not junk:
+            # it stays the reported sl with zero remaining
+            # risk.  (Exec9b's wrong-side nulling hid the
+            # trail modify_sl was judged against.)
             out.append(Position(
                 ticket=ticket, symbol=_pos_sym,
                 direction=_dir,
@@ -551,7 +553,7 @@ class PaperExecutor(Executor):
                 sl=stop, magic=meta.magic,
                 alert_id=meta.alert_id, open_time=meta.open_time,
                 risk_money=self._money(
-                    abs(entry - stop), volume)
+                    max((entry - stop) * _dir, 0.0), volume)
                 if stop is not None else 0.0))
         return out
 

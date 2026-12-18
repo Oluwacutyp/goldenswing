@@ -506,7 +506,10 @@ def test_point_digits_mismatch_refused():
 def test_ticklogger_spread_recomputed_duplicates_ancient(tmp_path):
     logger = TickLogger(tmp_path, symbol="XAUUSD")
     tick = {"time": NOW, "bid": 4000.0, "ask": 4000.3,
-            "spread": 0.01, "tick_volume": 1.5, "symbol": "XAUUSD"}
+            "spread": 0.3, "tick_volume": 1.5, "symbol": "XAUUSD"}
+    # A divergent spread claim is corrupt, never silently
+    # recomputed-and-warehoused (feed9c supersedes feed4a).
+    assert logger.log({**tick, "spread": 0.01}) is False
     assert logger.log(tick) is True
     assert logger.log(dict(tick)) is False  # exact duplicate
     ancient = {**tick, "time": datetime(2020, 1, 1,

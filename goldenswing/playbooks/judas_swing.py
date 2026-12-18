@@ -503,6 +503,25 @@ class _Engine:
         return eng
 
 
+def _facts_for_mode(setup: dict, exit_mode: str) -> dict:
+    """Setup facts describing the arm actually traded.
+
+    In ladder mode the signal's targets are the ladder legs, so
+    the declared ``target`` fact must name TP1 — leaving the
+    frozen fixed-1.5R target there stapled control geometry
+    onto a ladder trade, and the emission/live fact gate
+    (correctly) dropped every ladder candidate.  The fixed
+    target stays on the record as ``control_target``.
+    """
+    facts = dict(setup)
+    if exit_mode == "ladder" and setup.get("ladder"):
+        tp1 = setup["ladder"].get("tp1")
+        if tp1 is not None:
+            facts["control_target"] = setup["target"]
+            facts["target"] = tp1
+    return facts
+
+
 def _to_signal(setup: dict, timestamp, exit_mode: str = "control"
                ) -> GoldenSignal:
     d = setup["direction"]
@@ -519,7 +538,7 @@ def _to_signal(setup: dict, timestamp, exit_mode: str = "control"
         entry_zone=(setup["entry"], setup["entry"]),
         entry_ref=setup["entry"], invalidation=setup["invalidation"],
         targets=targets, atr=setup["atr"])
-    sig.live_context = dict(setup)
+    sig.live_context = _facts_for_mode(setup, exit_mode)
     return sig
 
 
@@ -651,7 +670,7 @@ class JudasSwingPlaybook(Playbook):
                 out.append(Candidate(
                     playbook=self.name, outcome=outcome,
                     base_score=SLEEVE_BASE_SCORE, thesis=thesis,
-                    context=dict(setup)))
+                    context=_facts_for_mode(setup, mode)))
         return out
 
     def check_live_signal(self, signal, ctx: EngineContext,

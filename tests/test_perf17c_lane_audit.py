@@ -176,7 +176,10 @@ def test_tick_logger_rows_and_refusals(tmp_path):
     assert logger.dropped_foreign == 1
     assert logger.log({**tick,
                        "time": base + timedelta(seconds=2),
-                       "bid": 3695.0, "ask": 3695.2}) is True
+                       # mid claim coherent with the new
+                       # quote (feed9c divergent-claim guard)
+                       "bid": 3695.0, "ask": 3695.2,
+                       "mid": 3695.1}) is True
     logger.close()
     day = base.strftime("%Y%m%d")
     rows = (tmp_path / "ticks" / f"mt5_ticks_{day}.csv") \

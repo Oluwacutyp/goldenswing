@@ -5105,13 +5105,17 @@ class TickPump:
                 # Junk tick = absent evidence, reported once per
                 # spin through on_error, never delivered, never
                 # fatal (see _sound_tick).
+                # Non-dict junk (list/str) is unsound too —
+                # dict.get on it raised TypeError OUTSIDE
+                # the guards and killed the pump (battery53).
+                _fields = tick if isinstance(tick, dict) else {}
                 _report(ValueError(
                     "unsound tick ignored: bid="
-                    + _safe_repr(dict.get(tick, "bid"))
+                    + _safe_repr(dict.get(_fields, "bid"))
                     + " ask="
-                    + _safe_repr(dict.get(tick, "ask"))
+                    + _safe_repr(dict.get(_fields, "ask"))
                     + " symbol="
-                    + _safe_repr(dict.get(tick, "symbol"))))
+                    + _safe_repr(dict.get(_fields, "symbol"))))
                 idle_spins += 1
                 self._idle(on_idle)
                 _maybe_reconnect()

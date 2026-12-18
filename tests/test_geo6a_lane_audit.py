@@ -266,8 +266,11 @@ def test_string_bool_decimal_huge_denormal_entry_refused(bad):
     assert assess_r_floor(
         **{**R, "entry_fill": bad})["decision"] == "refuse"
     assert assess_geometry(**{**G, "entry": bad}).refused
-    assert assess_entry_friction(
-        entry=bad, stop=3690.0, spread_price=0.24).refused
+    # Exact Decimal entry: friction measures it (exec9c
+    # sizing shape); every other shape refuses there too.
+    friction = assess_entry_friction(
+        entry=bad, stop=3690.0, spread_price=0.24)
+    assert friction.refused is not isinstance(bad, Decimal)
 
 
 def test_masked_numpy_never_trades():

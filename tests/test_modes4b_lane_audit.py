@@ -185,10 +185,14 @@ def test_row_classification_executed_script_token_only():
                 f"code.exe --reuse-window {SCRIPT}"):
         row = _proc_row(cmd=cmd)
         assert not sup(row) and not eng(row), cmd
-    # Fate flag only as first token after the script.
-    assert sup(_proc_row(cmd=f"{SUP_CMD} --journal x --engine-child"))
-    assert sup(_proc_row(cmd=f"{SUP_CMD} -- --engine-child"))
-    assert not eng(_proc_row(cmd=f"{SUP_CMD} --symbol --engine-child"))
+    # Fate flag only as first token after the script; a
+    # later --engine-child is an argv main() rejects at the
+    # console — a ghost row, neither fate (modes9a).
+    for cmd in (f"{SUP_CMD} --journal x --engine-child",
+                f"{SUP_CMD} -- --engine-child",
+                f"{SUP_CMD} --symbol --engine-child"):
+        row = _proc_row(cmd=cmd)
+        assert not sup(row) and not eng(row), cmd
 
 
 # --------------------------------------------------------------- markers

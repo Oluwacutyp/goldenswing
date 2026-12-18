@@ -50,7 +50,14 @@ def test_fin_refuses_hostile_float_and_decimal():
         def __float__(self):
             return 100.0
     assert _fin(Evil()) is None
-    assert _fin(Decimal(5)) is None
+    # Exact Decimal is a producer number shape (exec9c);
+    # a Decimal subclass with a lying __float__ refuses.
+    assert _fin(Decimal(5)) == 5.0
+
+    class LyingDecimal(Decimal):
+        def __float__(self):
+            return 1e9
+    assert _fin(LyingDecimal(5)) is None
     assert _fin(5) == 5.0
 
 

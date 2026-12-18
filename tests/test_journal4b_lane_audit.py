@@ -239,7 +239,8 @@ def test_eval_scripts_bounds_and_junk_snapshot():
     for mod in (E, P):
         assert mod._finite(HUGE) is None
         assert mod._pct(100.0) == "—" and mod._pct(-0.5) == "—"
-        assert mod._pct(0.5) == "50%"
+        # E prints one decimal, P none — both honest.
+        assert mod._pct(0.5) in ("50%", "50.0%")
         assert mod._r(1e308) == "—" and mod._r(1.5) == "+1.50R"
         text = mod.render({}, journal="j\n# evil", records=-1,
                           malformed="x")

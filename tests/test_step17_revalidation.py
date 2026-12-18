@@ -222,13 +222,14 @@ def test_runner_full_loop_close_identity_feeds_the_gate(tmp_path):
     # Losing close: the gate learns WHICH setup closed.
     runner._record_close(ticket, 1995.0, "stop",
                          {"reconciled_closed": 0})
-    # The gate stores identity CANONICALLY (exec7c: case /
-    # separator / homoglyph respellings are one identity on
-    # both the record and check sides), so "S1"/"S1@T1" land
-    # as "s1"/"s1@t1" — the raw spelling stays in
-    # _open_identity above.
-    assert runner.entry_gate._last_close_setup_key == "s1"
-    assert runner.entry_gate._last_close_trigger_key == "s1@t1"
+    # The gate stores identity CANONICALLY (exec7c/9c: case /
+    # separator / homoglyph / leet respellings are one
+    # identity on both the record and check sides), so
+    # "S1"/"S1@T1" land as "sl"/"slatl" (1 leet-folds to i,
+    # @ to a, i/l are one letter) — the raw spelling stays
+    # in _open_identity above.
+    assert runner.entry_gate._last_close_setup_key == "sl"
+    assert runner.entry_gate._last_close_trigger_key == "slatl"
     assert runner._open_identity == {}  # consumed by the close
 
 

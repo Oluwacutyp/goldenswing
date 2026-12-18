@@ -70,9 +70,15 @@ def _exact_num(v) -> float | None:
 
 
 def _frame_ok(df) -> bool:
+    # No "time" column required (battery53): simulate() never
+    # reads it and detect() needs it only for H1-bias
+    # alignment (guarded below, fail-closed without it).
+    # Requiring it made simulate() book a flat 0.0R on a plain
+    # OHLC frame instead of the gap-through-stop fill, and
+    # detect() dead on DatetimeIndex runner frames.
     try:
         from .base import sound_ohlc_frame
-        return bool(sound_ohlc_frame(df)) and "time" in df.columns
+        return bool(sound_ohlc_frame(df))
     except Exception:  # noqa: BLE001 - corrupt is absent
         return False
 
@@ -119,14 +125,26 @@ def detect(m15: pd.DataFrame, h1: pd.DataFrame | None = None, *,
     # H1 EMA200 bias, last completed H1 candle only.
     h1_bias = np.zeros(n, dtype=int)
     if h1 is not None and len(h1) and "time" in m15 and "time" in h1:
-        hc = h1["close"].to_numpy(float)
-        he = _ema(hc, 200)
-        avail = (pd.to_datetime(h1["time"], utc=True)
-                 + pd.Timedelta(hours=1)).to_numpy()
-        t = pd.to_datetime(m15["time"], utc=True).to_numpy()
-        idx = np.searchsorted(avail, t, side="right") - 1
-        ok = idx >= 0
-        h1_bias[ok] = np.sign(hc[idx[ok]] - he[idx[ok]]).astype(int)
+        try:
+            hc = h1["close"].to_numpy(float)
+            he = _ema(hc, 200)
+            avail = (pd.to_datetime(h1["time"], utc=True)
+                     + pd.Timedelta(hours=1)).to_numpy()
+            t = pd.to_datetime(m15["time"], utc=True).to_numpy()
+            # Junk/NaT/unsorted clocks cannot align causally:
+            # bias stays zero, which fails the bias gate closed
+            # rather than crashing or reading a future H1 bar.
+            if not (pd.isna(avail).any() or pd.isna(t).any()
+                    or (len(avail) > 1
+                        and bool((avail[1:] < avail[:-1]).any()))
+                    or (len(t) > 1
+                        and bool((t[1:] < t[:-1]).any()))):
+                idx = np.searchsorted(avail, t, side="right") - 1
+                ok = idx >= 0
+                h1_bias[ok] = np.sign(
+                    hc[idx[ok]] - he[idx[ok]]).astype(int)
+        except Exception:  # noqa: BLE001 - unreadable clock, no bias
+            h1_bias = np.zeros(n, dtype=int)
     # Confirmed pivots: (confirm_index, price, side) side +1 high.
     swings = []
     for i in range(strength, n - strength):

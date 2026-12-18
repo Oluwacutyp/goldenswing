@@ -204,7 +204,9 @@ def test_stops_level_pending_refused_pre_send_named():
 def test_stops_level_satisfied_places():
     fake = _fake(stops_level_points=100)
     ex = MT5Executor(mt5_module=fake, magic=260101)
-    res = ex.place_order(_req(stop_loss=3680.50, atr=1.0))
+    # Stop beyond the 0.10 stops level AND the friction
+    # bound (spread 0.24 needs >= 2.40 stop distance).
+    res = ex.place_order(_req(stop_loss=3683.0, atr=1.0))
     assert res.ok, res.message
 
 

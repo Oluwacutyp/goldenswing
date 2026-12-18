@@ -985,9 +985,17 @@ def _sound_candidate(cand, playbook_name, n_bars: int) -> bool:
             and not clean_text(exit_reason, limit=128):
         return False
     hold = _exact_bar_index(getattr(outcome, "hold_bars", None))
-    if hold is None or hold != exit_i - entry_i:
-        # hold_bars contradicting exit-entry fabricated the
-        # average-hold bookkeeping downstream (round9).
+    signal_i = _exact_bar_index(snap.get("index"))
+    if hold is None or signal_i is None or hold not in (
+            exit_i - entry_i, exit_i - signal_i):
+        # hold_bars contradicting the outcome's own bars
+        # fabricated the average-hold bookkeeping downstream
+        # (round9).  Two exact producer conventions exist:
+        # fill-based producers count exit-entry, while the
+        # canonical harness (simulate_signal/_v2, paper parity)
+        # counts exit-signal — a 72-bar timeout entered at
+        # signal+1 holds 72, not 71.  Either exact count is
+        # honest; any other number is forged.
         return False
     context = cand.context
     return isinstance(context, dict) \
@@ -2149,7 +2157,12 @@ def snapshot_trigger_context(ctx) -> dict:
             if ok:
                 raw[plain_key] = plain
             elif plain_key in ("direction",
-                               "trigger_direction"):
+                               "trigger_direction",
+                               "ttl", "ttl_bars"):
+                # Keep the raw dress (battery53): a Decimal
+                # ttl dropped here left its ttl_bars twin
+                # standing as an honest window — the twin
+                # check below must see it to poison both.
                 raw[plain_key] = value
     else:
         raw = {}
@@ -2160,7 +2173,7 @@ def snapshot_trigger_context(ctx) -> dict:
                 continue
             if key in ("zone", "entry", "stop", "target",
                        "invalidation", "direction",
-                       "trigger_direction"):
+                       "trigger_direction", "ttl", "ttl_bars"):
                 raw[key] = value
                 continue
             ok, plain = _bounded_plain(value)
@@ -2336,9 +2349,24 @@ def evaluate_all_playbooks(playbooks, bars, ctx) -> list[PlaybookVerdict]:
             type(pb).__name__
             if clean_text(type(pb).__name__) else "playbook")
         # Respelled twins ("qm_m5 ", "QM_M5", homoglyph) are
-        # the same playbook voting twice (round7); unnamed
-        # twins share their type attribution the same way.
-        norm_name = normalize_key(attribution)
+        # the same playbook voting twice (round7).  An unnamed
+        # but evaluable instance casts no vote — each is
+        # reported invalid (census7a: two unnamed fakes
+        # claiming a registered verdict are two roster
+        # defects, not one silently swallowed).  A junk
+        # non-playbook object (no evaluate at all) is not a
+        # roster member: repeated junk dedupes to one invalid
+        # note (play9c).  The same instance twice is still
+        # one playbook, evaluated exactly once.
+        if name:
+            norm_name = normalize_key(name)
+        else:
+            try:
+                evaluable = callable(getattr(pb, "evaluate", None))
+            except Exception:  # noqa: BLE001 - evil attr absent
+                evaluable = False
+            norm_name = "" if evaluable else normalize_key(
+                attribution)
         if id(pb) in seen_ids or (
                 norm_name and norm_name in seen_names):
             continue

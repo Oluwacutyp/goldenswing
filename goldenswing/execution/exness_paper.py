@@ -245,8 +245,11 @@ class ExnessPaperExecutor(PaperExecutor):
         except Exception:  # noqa: BLE001 — poisoned below
             balance = _fin(getattr(self, "_balance", None)) or 0.0
             equity, currency = 0.0, "USD"
+            # Poison inside the AccountState envelope
+            # (battery53): -1e18 clamped to 0.0 at
+            # construction, losing the poisoned sign.
             return AccountState(balance=balance, equity=equity,
-                                free_margin=-1e18,
+                                free_margin=-1e15,
                                 currency=currency,
                                 leverage=self._leverage)
         used = 0.0
@@ -271,8 +274,10 @@ class ExnessPaperExecutor(PaperExecutor):
                         getattr(pos, "volume", None))
                 except Exception:  # noqa: BLE001 — poisoned
                     used += 1e18
-        return AccountState(balance=balance, equity=equity,
-                            free_margin=equity - used,
+        return AccountState(
+            balance=balance, equity=equity,
+            free_margin=-1e15 if used >= 1e15
+            else equity - used,
                             currency=currency,
                             leverage=self._leverage)
 

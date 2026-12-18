@@ -428,8 +428,10 @@ def test_exness_duplicate_pending_ticket_reserves_once():
     # Same ticket twice in the queue is one order: reserve
     # once (max of the copies), not double-counted.
     ex = ExnessPaperExecutor(balance=2.5, leverage=2000.0)
-    pend = req(order_kind="limit", order_price=1995.0,
-               stop_loss=1985.0, take_profit=2015.0,
+    # Paper never rests limit orders (exec9b); a market
+    # order queues pending until the next bar — the same
+    # reservation/fill book these tests judge.
+    pend = req(stop_loss=1985.0, take_profit=2015.0,
                targets=[2015.0])
     assert ex.place_order(pend).ok is True
     ex._pending_orders.append(ex._pending_orders[0])
@@ -439,8 +441,10 @@ def test_exness_duplicate_pending_ticket_reserves_once():
 
 def test_exness_duplicate_pending_fills_once():
     ex = ExnessPaperExecutor(balance=12.0, leverage=2000.0)
-    pend = req(order_kind="limit", order_price=1995.0,
-               stop_loss=1985.0, take_profit=2015.0,
+    # Paper never rests limit orders (exec9b); a market
+    # order queues pending until the next bar — the same
+    # reservation/fill book these tests judge.
+    pend = req(stop_loss=1985.0, take_profit=2015.0,
                targets=[2015.0])
     assert ex.place_order(pend).ok is True
     ex._pending_orders.append(ex._pending_orders[0])
@@ -531,12 +535,13 @@ def test_composed_reservation_released_exactly_once():
     # bar, and the reservation is gone exactly once — the
     # next order is judged against free margin alone.
     ex = ExnessPaperExecutor(balance=2.5, leverage=2000.0)
-    pend = req(order_kind="limit", order_price=1995.0,
-               stop_loss=1985.0, take_profit=2015.0,
+    # Paper never rests limit orders (exec9b); a market
+    # order queues pending until the next bar — the same
+    # reservation/fill book these tests judge.
+    pend = req(stop_loss=1985.0, take_profit=2015.0,
                targets=[2015.0])
     assert ex.place_order(pend).ok is True
-    twin = req(alert_id="t2", order_kind="limit",
-               order_price=1995.0, stop_loss=1985.0,
+    twin = req(alert_id="t2", stop_loss=1985.0,
                take_profit=2015.0, targets=[2015.0])
     # Reserve $1.00 + new margin $1.00 + spread $0.20 > $2.50?
     # No: 2.20 <= 2.50 — use a third to prove the block.

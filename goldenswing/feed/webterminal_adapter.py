@@ -299,9 +299,13 @@ def _safe_detail(exc) -> str:
     detail = _JWT_RE.sub("<redacted>", detail)
     detail = _TOKEN_SHAPE_RE.sub("<redacted>", detail)
     detail = _COOKIE_RE.sub(r"\1\2<redacted>", detail)
+    # Quoted BEFORE leet/session/secret (battery53): the
+    # leet pattern also matches plain "password" and ate
+    # only the first quoted word, leaking the rest of a
+    # quoted multi-word secret verbatim.
+    detail = _QUOTED_KV_RE.sub(r"\1\2<redacted>", detail)
     detail = _LEET_KV_RE.sub(r"\1\2<redacted>", detail)
     detail = _SESSION_KV_RE.sub(r"\1\2<redacted>", detail)
-    detail = _QUOTED_KV_RE.sub(r"\1\2<redacted>", detail)
     detail = _BOT_TOKEN_RE.sub("<redacted>", detail)
     detail = _AWS_KEY_RE.sub("<redacted>", detail)
     return _SECRET_KV_RE.sub(r"\1\2<redacted>", detail)

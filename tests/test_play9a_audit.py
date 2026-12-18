@@ -78,6 +78,22 @@ def test_hold_bars_must_match_exit_minus_entry(hold):
     assert not _sound_candidate(cand(hold_bars=hold), "pb_a", 20)
 
 
+def test_hold_bars_signal_anchored_span_is_honest():
+    # Battery53: harness/market producers stamp hold as
+    # exit-signal (entry is the next bar's open), fill-anchored
+    # producers as exit-entry.  Both exact spans pass; a value
+    # between them is still forged.
+    assert _sound_candidate(
+        cand(entry_index=6, exit_index=10, hold_bars=5),
+        "pb_a", 20)  # exit - signal(5)
+    assert _sound_candidate(
+        cand(entry_index=6, exit_index=10, hold_bars=4),
+        "pb_a", 20)  # exit - entry
+    assert not _sound_candidate(
+        cand(entry_index=8, exit_index=10, hold_bars=3),
+        "pb_a", 20)  # neither span (2 nor 5)
+
+
 @pytest.mark.parametrize("context", [
     {"entry": 3000.0, "stop": 2990.0, "target": 3015.0,
      "direction": 1},

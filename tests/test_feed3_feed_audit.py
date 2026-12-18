@@ -284,13 +284,19 @@ def test_mt5_duplicate_columns_no_raw_crash():
     dup["spread"] = 24.0
     dup["real_volume"] = 0.0
     assert len(MT5Feed._clean_bars(dup)) == 1
+    # Identical duplicate column dedupes (feed3 honest
+    # shape); a DIVERGENT duplicate is ambiguous ticks and
+    # refuses named, never first-wins (feed8b/9a).
     fake.ticks = pd.DataFrame({
-        "time": [TS - 60], "bid": [3700.0], "bid2": [1.0],
+        "time": [TS - 60], "bid": [3700.0], "bid2": [3700.0],
         "ask": [3700.2], "volume": [1], "flags": [0]})
     fake.ticks.columns = ["time", "bid", "bid", "ask", "volume",
                           "flags"]
     out = _feed(fake).ticks_range(NOW - timedelta(hours=1), NOW)
     assert len(out) == 1 and out["bid"].iloc[0] == 3700.0
+    fake.ticks.iloc[0, 2] = 1.0
+    with pytest.raises(MT5Unavailable):
+        _feed(fake).ticks_range(NOW - timedelta(hours=1), NOW)
 
 
 def test_drop_forming_bar_junk_index_empty():

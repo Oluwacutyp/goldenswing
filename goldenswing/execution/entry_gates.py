@@ -122,19 +122,32 @@ def _canon_text(text: str) -> str:
     stripped, homoglyphs and leet folded, casefolded,
     whitespace / underscore / hyphen separators removed —
     respellings of one identity dedupe, never re-arm."""
-    decomposed = _leet_fold(
-        unicodedata.normalize("NFKD", str.__str__(text)))
-    kept = []
-    for c in decomposed:
-        if unicodedata.category(c) in ("Cf", "Mn", "Me"):
-            continue
-        c = _CONFUSABLES.get(c, c)
-        if c.isspace() or c in "_-":
-            continue
-        kept.append(c)
-    # i/l are one letter in identity space (exec9c:
-    # "fa1se"/"hot_sca1p" leet for false/hot_scalp).
-    return "".join(kept).casefold().replace("i", "l")
+    # Fixpoint over the WHOLE transform, not just the leet
+    # fold (battery53): separator removal puts a digit in
+    # word position ("hs-1" -> "hs1" -> "hsl" on re-canon),
+    # so a one-pass canon was not idempotent and
+    # _sanitize_state drifted stored identities away from
+    # the check side — same-thesis revalidation (Step 17)
+    # refused as a stranger.  Each pass only removes chars
+    # or folds leet/i to letters, so this terminates.
+    current = unicodedata.normalize("NFKD", str.__str__(text))
+    for _pass in range(8):
+        decomposed = _leet_fold(current)
+        kept = []
+        for c in decomposed:
+            if unicodedata.category(c) in ("Cf", "Mn", "Me"):
+                continue
+            c = _CONFUSABLES.get(c, c)
+            if c.isspace() or c in "_-":
+                continue
+            kept.append(c)
+        # i/l are one letter in identity space (exec9c:
+        # "fa1se"/"hot_sca1p" leet for false/hot_scalp).
+        folded = "".join(kept).casefold().replace("i", "l")
+        if folded == current:
+            return folded
+        current = folded
+    return current
 
 
 def _stored_float(value) -> float | None:
@@ -278,6 +291,20 @@ def _identity_key(value) -> str:
 
 
 def _fingerprint_key(value) -> str:
+    return _identity_key(value)
+
+
+def _state_identity_key(value) -> str:
+    """Re-canonicalize a STORED identity (battery53): the
+    unreadable sentinel is already canonical — running it
+    through _canon_text again drifted "<unreadable:list>"
+    to "<unreadable:llst>" (i->l fold), so the recorded
+    duplicate never matched the check-side sentinel and
+    the same unhashable trigger re-fired."""
+    if isinstance(value, str) \
+            and str.__str__(value).startswith("<unreadable:") \
+            and str.__str__(value).endswith(">"):
+        return str.__str__(value)
     return _identity_key(value)
 
 
@@ -519,8 +546,8 @@ class EntryGate:
             for key, seen in list(dict.items(fps)):
                 if not (isinstance(key, tuple) and len(key) == 2):
                     continue
-                canon = (_identity_key(key[0]),
-                         _identity_key(key[1]))
+                canon = (_state_identity_key(key[0]),
+                         _state_identity_key(key[1]))
                 stamp = _stored_float(seen)
                 if stamp is None or not _valid_now(stamp):
                     stamp = float("inf")  # never expires open
@@ -534,9 +561,9 @@ class EntryGate:
                 if stamp is not None and _valid_now(stamp) \
                 else self._max_seen
         self._last_close_won = self._last_close_won is True
-        self._last_close_setup_key = _identity_key(
+        self._last_close_setup_key = _state_identity_key(
             self._last_close_setup_key)
-        self._last_close_trigger_key = _identity_key(
+        self._last_close_trigger_key = _state_identity_key(
             self._last_close_trigger_key)
         if self._max_seen is not None:
             seen_max = _stored_float(self._max_seen)

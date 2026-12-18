@@ -283,6 +283,34 @@ def _strict_num(value) -> float | None:
     return v if math.isfinite(v) else None
 
 
+def _stored_num(value) -> float | None:
+    """Stored-value number for the two seams whose producers
+    legitimately dress numbers (battery53): account money
+    (size6b: a lying float subclass must read its STORED
+    $10, never its claimed $1e9 — and never crash the read)
+    and broker margin calc (size8b: np.float64 is the
+    feed's honest margin shape).  Base-class conversion
+    reads the stored double/int, so a lying __float__ hook
+    cannot mint value; Decimal/Fraction/str/bool and every
+    other dress stay corrupt here exactly as _strict_num.
+    Wire/result facts keep _strict_num (exec9a)."""
+    v = _strict_num(value)
+    if v is not None:
+        return v
+    if isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, float):
+            out = float.__float__(value)
+        elif isinstance(value, int):
+            out = float(int.__int__(value))
+        else:
+            return None
+    except OverflowError:
+        return None
+    return out if math.isfinite(out) else None
+
+
 def _finite_number(value) -> bool:
     return _strict_num(value) is not None
 
@@ -1809,7 +1837,7 @@ class MT5Executor(Executor):
                     order_type, symbol, v, px)
             except Exception:  # noqa: BLE001 — unknown margin
                 return None
-            m = _strict_num(raw)
+            m = _stored_num(raw)  # np.float64 honest (size8b)
             return m if m is not None \
                 and 0.01 <= m <= 1e15 else None
         margin = calc(vol)
@@ -2230,9 +2258,9 @@ class MT5Executor(Executor):
         # account's equity/margin_free go below zero; NaN/str/huge
         # are corrupt).  margin_free NaN used to fabricate 0.0 and
         # currency None/bytes fabricated "USD"/"b'EUR'".
-        balance = _strict_num(getattr(info, "balance", None))
-        equity = _strict_num(getattr(info, "equity", None))
-        free_margin = _strict_num(getattr(info, "margin_free", None))
+        balance = _stored_num(getattr(info, "balance", None))
+        equity = _stored_num(getattr(info, "equity", None))
+        free_margin = _stored_num(getattr(info, "margin_free", None))
         # Used margin (size6b): the field was never read, so
         # margin=999999 beside free==equity — money that
         # cannot exist — sized as a clean account.  Absent
@@ -2242,7 +2270,7 @@ class MT5Executor(Executor):
         # is inside equity).  Cent-level tolerance only —
         # the old $1 slack let free sit $0.99 above equity.
         margin_raw = getattr(info, "margin", None)
-        margin = _strict_num(margin_raw) \
+        margin = _stored_num(margin_raw) \
             if margin_raw is not None else None
         currency = _stored_str(getattr(info, "currency", None))
         # Impossible money (exec6a): 1e308 magnitudes sized
@@ -3354,6 +3382,20 @@ class MT5Executor(Executor):
             comment = safe_order_comment(f"GS:{alert_id}")
             tails = {alert_id, comment[3:] if comment[:3]
                      in ("GS_", "GS:") else comment}
+            # A layer is a second deal on the held parent
+            # thesis (battery53): same alert identity, often
+            # same lots/stop — the duplicate guard refused
+            # every legitimate layer as a retry, and the cap
+            # counted it as a new slot.  Exempt only when the
+            # parent row is actually in the book (same alert,
+            # symbol, direction); a layer claim with no parent
+            # keeps every guard.
+            if getattr(request, "is_layer", False) is True and any(
+                    getattr(row, "alert_id", "") in tails
+                    and row.symbol == request.symbol
+                    and row.direction == request.direction
+                    for row in book):
+                return None
             # Identical intent only: a distinct order under
             # the same alert (sell-limit beside sell-stop) is
             # legitimate; a retry of the SAME order is the
@@ -3497,13 +3539,23 @@ class MT5Executor(Executor):
             or self._drift_refusal(request, float(rounded["price"])) \
             or self._friction_refusal(
                 tick, float(rounded["price"]),
-                float(rounded["sl"])) \
-            or self._book_refusal(request)
+                float(rounded["sl"]))
         if refusal is not None:
             return refusal
+        # Margin BEFORE book (battery53): the book gate's
+        # orders_get read flipped login/leverage before the
+        # margin gate ever judged, so both margin passes saw
+        # the flipped account consistently and placed; and an
+        # unreadable/incoherent pending book died as
+        # order.unclassified in the book gate instead of the
+        # margin gate's named insufficient_margin.  The book
+        # cap/duplicate check still runs pre-send, after.
         refusal, identity = self._margin_gate(
             symbol, 1 if request.direction == 1 else -1,
             round(volume, 8), float(rounded["price"]))
+        if refusal is not None:
+            return refusal
+        refusal = self._book_refusal(request)
         if refusal is not None:
             return refusal
         return self._send_with_fillings(
@@ -3597,13 +3649,17 @@ class MT5Executor(Executor):
             or self._trade_mode_refusal(
                 symbol, 1 if request.direction > 0 else -1) \
             or self._friction_refusal(
-                tick, price, float(rounded["sl"])) \
-            or self._book_refusal(request)
+                tick, price, float(rounded["sl"]))
         if refusal is not None:
             return refusal
+        # Margin before book, as on the market path
+        # (battery53 flip/unclassified): book still pre-send.
         refusal, identity = self._margin_gate(
             symbol, 1 if request.direction > 0 else -1,
             round(volume, 8), price)
+        if refusal is not None:
+            return refusal
+        refusal = self._book_refusal(request)
         if refusal is not None:
             return refusal
         order_type = {

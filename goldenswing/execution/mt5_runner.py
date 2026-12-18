@@ -32491,6 +32491,10 @@ class MT5Runner:
             alert_id=_sig_alert_id(pb.name, sig),
             bar_index=int(sig.index), magic=self.cfg.magic,
             order_kind=kind,
+            # The send-boundary book gate must know a layer
+            # rides its parent (battery53: duplicate-identity
+            # refused every layer as a retry).
+            is_layer=is_layer is True,
             order_price=float(level) if kind != "market" else 0.0)
         # P3: park the decision context against the alert — the
         # fill (market now, pending later) consumes it into the
@@ -33204,6 +33208,7 @@ class MT5Runner:
                 volume=_lots, order_kind="limit",
                 order_price=_level, stop_loss=_sl,
                 take_profit=_tp, magic=self.cfg.magic,
+                is_layer=getattr(state, "is_layer", False) is True,
                 alert_id=getattr(state, "alert_id", ""))
 
         return self._place_pending_order(

@@ -269,6 +269,24 @@ def test_leet_identity_cannot_refire_dedup():
     assert gate2.check_new_entry(
         1_700_000_100.0, "fp",
         trigger_key="S1@T1") == (False, "duplicate")
+    # Battery53: separator removal also puts a digit in word
+    # position ("hs-1" -> "hs1" -> "hsl"); canon must be a
+    # fixpoint or _sanitize_state drifts the stored close
+    # identity and Step 17 revalidation refuses its own setup.
+    from goldenswing.execution.entry_gates import _canon_text
+    for raw in ("hot_scalp:hs-1", "hot_scalp:hs-1@trig-1",
+                "trigger-1", "S1@T1"):
+        assert _canon_text(_canon_text(raw)) == _canon_text(raw)
+    gate3 = EntryGate(EntryGateConfig(loss_cooldown_sec=300.0))
+    gate3.record_open(1_700_000_000.0, "fp-a",
+                      trigger_key="hot_scalp:hs-1@trig-1")
+    gate3.record_close(1_700_000_000.0, won=False,
+                       setup_key="hot_scalp:hs-1",
+                       trigger_key="hot_scalp:hs-1@trig-1")
+    assert gate3.check_new_entry(
+        1_700_000_040.0, "fp-b", setup_key="hot_scalp:hs-1",
+        trigger_key="hot_scalp:hs-1@trig-2") == (
+            True, "revalidated")
 
 
 def test_respelled_config_field_is_unreadable_not_unlimited():

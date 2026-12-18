@@ -225,11 +225,16 @@ def test_compact_oserror_is_rc2_not_traceback(tmp_path, monkeypatch):
 
 
 def test_compact_symlink_source_honest_still_works(tmp_path):
+    # Scripts9c supersedes: reading through a link compacts
+    # a journal the operator never named — refused, no dst.
+    # The real path still compacts honestly.
     real = _src(tmp_path, ['{"type":"open","seq":1}\n'], "real.jsonl")
     link = tmp_path / "link.jsonl"
     link.symlink_to(real)
     dst = tmp_path / "o.jsonl"
-    assert CJ.main([str(link), str(dst), *CUTOFF]) == 0
+    assert CJ.main([str(link), str(dst), *CUTOFF]) == 2
+    assert not dst.exists()
+    assert CJ.main([str(real), str(dst), *CUTOFF]) == 0
     assert json.loads(dst.read_text())["type"] == "open"
     assert not dst.is_symlink()
 

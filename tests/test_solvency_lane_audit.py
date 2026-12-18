@@ -190,7 +190,9 @@ def test_order_comment_sanitized_at_send_boundary():
     assert market.ok, market.message
     pending = ex.place_order(OrderRequest(
         symbol="XAUUSD", direction=-1, volume=0.01,
-        stop_loss=3741.01, entry_ref=3740.0, targets=[3707.33],
+        # Stop clears the friction bound at the pending
+        # price (spread 0.30 needs >= 3.00 distance).
+        stop_loss=3744.0, entry_ref=3740.0, targets=[3707.33],
         atr=5.0, alert_id=alert, magic=260101,
         order_kind="limit", order_price=3740.0))
     assert pending.ok, pending.message

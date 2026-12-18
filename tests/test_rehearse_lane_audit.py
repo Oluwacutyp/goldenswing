@@ -120,12 +120,16 @@ def test_pending_limit_and_stop_shapes_place_and_cancel():
     fake = _strict_fake(3733.88)
     ex = MT5Executor(mt5_module=fake, magic=260101)
     alert = "MT5-qm_m5_hier-2026-12-13 23:25:00+00:00"
-    # SELL_LIMIT above the bid (pullback to the QM level).
+    # SELL_LIMIT above the bid (pullback toward the QM level).
+    # Price 3738.0, not 3740.0: a 1.01 stop under a 0.24 spread
+    # is friction-refused at the send boundary (exec9a,
+    # spread/stop 0.238 > 0.10) — the shape rehearsal must use
+    # geometry the friction gate admits (3.01 stop, 0.080).
     limit = ex.place_order(OrderRequest(
         symbol="XAUUSDm", direction=-1, volume=0.01,
-        stop_loss=3741.01, entry_ref=3740.0, targets=[3707.33],
+        stop_loss=3741.01, entry_ref=3738.0, targets=[3707.33],
         take_profit=3707.33, atr=5.0, alert_id=alert, magic=260101,
-        order_kind="limit", order_price=3740.0))
+        order_kind="limit", order_price=3738.0))
     assert limit.ok, limit.message
     # SELL_STOP below the bid (breakdown through the neckline).
     stop = ex.place_order(OrderRequest(
