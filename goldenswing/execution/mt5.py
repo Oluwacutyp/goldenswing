@@ -38,6 +38,7 @@ from .executor import (
     _finite_positive,
     _integral,
     _num,
+    _safe_repr,
     _stored_str,
     snapshot_order_request,
 )
@@ -226,7 +227,10 @@ def _retcode_of(res) -> int | None:
     (outcome unknown — never retry, never raise)."""
     if res is None:
         return None
-    code = _integral(getattr(res, "retcode", None))
+    try:
+        code = _integral(getattr(res, "retcode", None))
+    except BaseException:  # noqa: BLE001 - unreadable result
+        return None
     return code if code is not None and 0 <= code < 2 ** 31 else None
 
 
@@ -262,8 +266,10 @@ def _strict_num(value) -> float | None:
     (account, spec, position, result-after-send) can crash on
     10**400.  Corrupt -> None; each site decides refusal /
     MT5Unavailable / unknown from there."""
-    if isinstance(value, bool) \
-            or not isinstance(value, (int, float)):
+    # Exact plain types only (exec9a): np.float64 IS a float
+    # subclass and Decimal/Fraction dress priced fills; the
+    # real terminal returns plain int/float, dress is corrupt.
+    if type(value) not in (int, float):
         return None
     try:
         import math
@@ -514,7 +520,10 @@ def _done_names_other(res, ticket_i: int) -> bool:
     unmoved while the book believes otherwise.  order 0/None
     makes no identity claim (some terminals leave it empty on
     SLTP/remove) and is not a mismatch."""
-    raw = getattr(res, "order", None)
+    try:
+        raw = getattr(res, "order", None)
+    except BaseException:  # noqa: BLE001 - unreadable result
+        return True
     named = _ticket_of(raw)
     if named is not None:
         return named != ticket_i
@@ -546,7 +555,7 @@ def _invalid_argument_error(mt5) -> tuple[str, str] | None:
     evidence."""
     try:
         err = mt5.last_error()
-    except Exception:  # noqa: BLE001 — diagnostic only
+    except BaseException:  # noqa: BLE001 — diagnostic only
         return None
     if isinstance(err, (tuple, list)):
         items = list(tuple.__iter__(err)) \
@@ -589,7 +598,10 @@ def _local_invalid_reason(field: str) -> str:
 
 
 def _res_comment(res) -> str:
-    comment = _stored_str(getattr(res, "comment", ""))
+    try:
+        comment = _stored_str(getattr(res, "comment", ""))
+    except BaseException:  # noqa: BLE001 - unreadable result
+        return ""
     return comment[:500] if comment else ""
 
 
@@ -606,12 +618,12 @@ def _last_error(mt5) -> str:
             for item in items[:4]:
                 text = _stored_str(item)
                 parts.append(text[:200] if text is not None
-                             else repr(item)[:200])
+                             else _safe_repr(item, 200))
             return "(" + ", ".join(parts) + ")"
         text = _stored_str(err)
         return text[:500] if text is not None \
-            else repr(err)[:500]
-    except Exception:  # noqa: BLE001 — diagnostic only
+            else _safe_repr(err, 500)
+    except BaseException:  # noqa: BLE001 — diagnostic only
         return "last_error unavailable"
 
 
@@ -1344,6 +1356,13 @@ def build_ladder(*, direction: int, entry_ref: float,
     # rungs = no ladder (single pending at full lots).
     step = _chase_num(volume_step)
     vmin = _chase_num(volume_min)
+    # A present-but-corrupt grid declaration (exec9a: step
+    # "0.01") read as "no grid" and returned unquantized rungs
+    # that die pre-send; 0/None is the only absent shape.
+    if (volume_step not in (None, 0, 0.0) and step is None) \
+            or (volume_min not in (None, 0, 0.0)
+                and vmin is None):
+        return []
     if step is not None and step > 0:
         dstep = Decimal(str(step))
         floor_min = vmin if vmin is not None and vmin > 0 else step
@@ -1455,7 +1474,8 @@ class MT5Executor(Executor):
         build_s = _stored_str(build)
         if build_s is None:
             build_i = _identity_int(build)
-            build_s = str(build_i) if build_i is not None else "?"
+            build_s = str(build_i) if build_i is not None \
+                and abs(build_i) < 10 ** 18 else "?"
         return True, f"connected (terminal build {build_s[:32]})"
 
     def shutdown(self) -> None:
@@ -1540,7 +1560,9 @@ class MT5Executor(Executor):
                 f"copy_rates_from_pos({symbol}) returned "
                 f"{type(rates).__name__} without rate fields")
         try:
-            df = pd.DataFrame(rates)
+            # Deep copy (exec9a): a read-only (CoW) source array
+            # must never be mutated through the returned frame.
+            df = pd.DataFrame(rates).copy(deep=True)
             for col in ("time", "open", "high", "low", "close",
                         "tick_volume"):
                 # String/bool cells are corrupt shapes, not
@@ -1774,9 +1796,12 @@ class MT5Executor(Executor):
                 or not _PRICE_MIN <= px <= _PRICE_MAX:
             return None
         mt5 = self._lib()
-        order_type = self._const(
-            mt5, "ORDER_TYPE_BUY" if direction == 1
-            else "ORDER_TYPE_SELL")
+        try:
+            order_type = self._const(
+                mt5, "ORDER_TYPE_BUY" if direction == 1
+                else "ORDER_TYPE_SELL")
+        except Exception:  # noqa: BLE001 - corrupt module enum
+            return None
 
         def calc(v):
             try:
@@ -1907,7 +1932,7 @@ class MT5Executor(Executor):
                 or not 0 < _login < 2 ** 63:
             return OrderResult(
                 False,
-                message=f"account login {_login!r} is not a "
+                message=f"account login {_safe_repr(_login)} is not a "
                         f"proven account — refused pre-send",
                 reason_code="order.not_demo")
         mode = getattr(acct, "trade_mode", None)
@@ -1915,15 +1940,86 @@ class MT5Executor(Executor):
                 and not (type(mode) is int and mode == 0):
             return OrderResult(
                 False,
-                message=f"account trade_mode {mode!r} is not "
+                message=f"account trade_mode {_safe_repr(mode)} is not "
                         f"proven demo (0) — refused pre-send, "
                         f"demo only without allow_live=True",
                 reason_code="order.not_demo")
         return None
 
+    @staticmethod
+    def _identity_of(acct):
+        """Pinned account identity (exec9a): login/currency/
+        trade_mode/leverage as one tuple.  The demo gate alone
+        let a demo-A -> demo-B switch between gate and send
+        (or mid-send) book a clean TAKE on a stranger account."""
+        if acct is None:
+            return None
+        return (getattr(acct, "login", None),
+                getattr(acct, "currency", None),
+                getattr(acct, "trade_mode", None),
+                getattr(acct, "leverage", None))
+
+    def _capture_identity(self):
+        """Pre-send identity for risk-reducing sends; None when
+        unreadable (a close must not die on an account read)."""
+        try:
+            return self._identity_of(self.account_state())
+        except Exception:  # noqa: BLE001 - identity unproven
+            return None
+
+    def _post_send_identity(self, expected, *, ticket=None,
+                            retcode=None, open_gate=False):
+        """Unknown-outcome result when the account identity
+        after a send is not the identity judged before it
+        (exec9a): the answer may belong to another account, so
+        DONE/reject alike are ambiguous, never booked clean."""
+        if expected is None:
+            return None
+        try:
+            acct = self.account_state()
+        except BaseException as exc:  # noqa: BLE001 - post-send
+            return OrderResult(
+                False, ticket=ticket,
+                message=f"account unreadable after send "
+                        f"({type(exc).__name__}) — outcome "
+                        f"unknown, reconcile against positions",
+                retcode=retcode,
+                reason_code="order.unknown_broker")
+        if open_gate:
+            demo = self._demo_refusal(acct)
+            if demo is not None:
+                return OrderResult(
+                    False, ticket=ticket,
+                    message=f"account no longer proven demo "
+                            f"after send ({demo.message}) — "
+                            f"outcome unknown, reconcile "
+                            f"against positions",
+                    retcode=retcode,
+                    reason_code="order.unknown_broker")
+        now = self._identity_of(acct)
+        if now != expected:
+            return OrderResult(
+                False, ticket=ticket,
+                message=f"account identity switched during "
+                        f"send ({expected} -> {now}) — "
+                        f"outcome unknown, reconcile against "
+                        f"positions",
+                retcode=retcode,
+                reason_code="order.unknown_broker")
+        return None
+
     def _margin_refusal(self, symbol: str, direction: int,
-                        volume: float, price: float) \
-            -> OrderResult | None:
+                        volume: float, price: float,
+                        expected=None) -> OrderResult | None:
+        return self._margin_gate(
+            symbol, direction, volume, price,
+            expected=expected)[0]
+
+    def _margin_gate(self, symbol: str, direction: int,
+                     volume: float, price: float,
+                     expected=None):
+        """(refusal, pinned identity) — see _margin_refusal
+        history below; identity pins gate -> send -> DONE."""
         """Free-margin gate at placement (size6b): placement
         itself had NO margin check — a $1 account, a corrupt
         account read and a NaN broker margin all sent to the
@@ -2015,36 +2111,32 @@ class MT5Executor(Executor):
 
         refusal, first = judge()
         if refusal is not None:
-            return refusal
+            return refusal, self._identity_of(first)
         refusal, second = judge()
         if refusal is not None \
                 and refusal.reason_code != \
                 "order.insufficient_margin":
-            return refusal
+            return refusal, self._identity_of(second)
         if refusal is not None:
             return refuse(
                 "margin state changed during gate: "
                 + refusal.message.removeprefix(
                     "insufficient margin: ").removesuffix(
-                    " — refused pre-send"))
-        if (first.login is not None
-                and second.login is not None
-                and first.login != second.login) \
-                or first.currency != second.currency \
-                or first.trade_mode != second.trade_mode \
-                or (first.leverage is not None
-                    and second.leverage is not None
-                    and first.leverage != second.leverage):
-            # Leverage flipping mid-gate (size8b) is an
-            # account-terms change: each pass judged margin
-            # under different terms than the send would get.
+                    " — refused pre-send")), \
+                self._identity_of(second)
+        first_id = self._identity_of(first)
+        second_id = self._identity_of(second)
+        if first_id != second_id or (
+                expected is not None and second_id != expected):
+            # Identity/terms flipping mid-gate or since the
+            # place gate (size8b/exec9a): each pass judged
+            # margin under different terms than the send
+            # would get, or on a different account entirely.
             return refuse(
                 f"account identity changed during gate "
-                f"(login {first.login} -> {second.login}, "
-                f"currency {first.currency} -> "
-                f"{second.currency}, leverage "
-                f"{first.leverage} -> {second.leverage})")
-        return None
+                f"({expected or first_id} -> {second_id})"), \
+                second_id
+        return None, second_id
 
     @staticmethod
     def _const(mt5, name: str) -> int:
@@ -2388,6 +2480,176 @@ class MT5Executor(Executor):
                     else "order.invalid_price")
         return None
 
+
+    @staticmethod
+    def _result_snapshot(res):
+        """Fill facts ONCE (exec7a TOCTOU): a flipping result
+        validated DONE/7001/2000.3 and booked 9999/1500.0 on
+        the re-reads.  Raising properties propagate to the
+        mid-send unknown-outcome handler (exec9a)."""
+        from types import SimpleNamespace as _NS
+
+        def _snap_id(name):
+            raw_id = getattr(res, name, None)
+            ident = _identity_int(raw_id)
+            if ident is not None:
+                return ident
+            # Present-but-corrupt id stays corrupt
+            # (sentinel), never absent-with-fallback.
+            return None if raw_id is None else -1
+
+        _twin = _respelled_attr(res, _RESULT_FIELDS)
+        return _NS(
+            retcode=None if _twin is not None
+            else _retcode_of(res),
+            order=_snap_id("order"),
+            deal=_snap_id("deal"),
+            price=_strict_num(getattr(res, "price", None)),
+            volume=_strict_num(getattr(res, "volume", None)),
+            comment=_res_comment(res))
+
+    @staticmethod
+    def _wire_snapshot(request) -> dict:
+        """The exact dict that may reach order_send (exec9a):
+        plain stored keys/values only, per-action key set,
+        exact int/float/str types, sane ranges, GTC only,
+        strict comment.  Extra/respelled keys (expiration,
+        Volume, comment+ZWSP), Decimal/Fraction/numpy dress,
+        type=99 and missing fields rode verbatim to the
+        terminal before — the wire itself is now judged.
+        Raises _PreSendRefusal (definitively not executed)."""
+        def refuse(field, detail):
+            raise _PreSendRefusal(OrderResult(
+                False,
+                message=f"wire request refused pre-send: "
+                        f"{field} {detail}",
+                reason_code=_local_invalid_reason(field)
+                if field in _INVALID_FIELD_REASON
+                else "order.invalid_request"))
+
+        if not isinstance(request, dict):
+            refuse("request", "is not a dict")
+        stored = {}
+        for key in dict.keys(request):
+            if type(key) is not str:
+                refuse("request", "carries a non-string key")
+            stored[key] = dict.__getitem__(request, key)
+        action = stored.get("action")
+        if type(action) is not int or action not in (1, 5, 6, 8):
+            refuse("action", f"{_safe_repr(action)} is not a "
+                             f"supported trade action")
+        allowed = {
+            1: {"action", "symbol", "volume", "type", "price",
+                "sl", "tp", "deviation", "magic", "comment",
+                "type_time", "type_filling", "position"},
+            5: {"action", "symbol", "volume", "type", "price",
+                "sl", "tp", "magic", "comment", "type_time",
+                "type_filling"},
+            6: {"action", "position", "symbol", "sl", "tp"},
+            8: {"action", "order"},
+        }[action]
+        extra = set(stored) - allowed
+        if extra:
+            refuse(min(extra),
+                   "is not a field this action may carry")
+        required = {
+            1: {"action", "symbol", "volume", "type", "price",
+                "deviation", "magic", "comment", "type_time",
+                "type_filling"},
+            5: {"action", "symbol", "volume", "type", "price",
+                "sl", "magic", "comment", "type_time",
+                "type_filling"},
+            6: {"action", "position", "symbol", "sl", "tp"},
+            8: {"action", "order"},
+        }[action]
+        if action == 1 and "position" not in stored:
+            required = required | {"sl"}
+        missing = required - set(stored)
+        if missing:
+            refuse(min(missing), "is missing")
+        out = {}
+        for key, value in stored.items():
+            if key in ("action", "type", "type_filling",
+                       "type_time", "deviation", "magic",
+                       "position", "order"):
+                if type(value) is not int:
+                    refuse(key, f"{_safe_repr(value)} is not "
+                                f"an exact int")
+                out[key] = value
+            elif key in ("volume", "price", "sl", "tp"):
+                if type(value) not in (int, float):
+                    refuse(key, f"{_safe_repr(value)} is not "
+                                f"a plain number")
+                num = float(value)
+                if not math.isfinite(num):
+                    refuse(key, "is not finite")
+                out[key] = num
+            elif key in ("symbol", "comment"):
+                text = _stored_str(value)
+                if text is None or type(value) is not str:
+                    refuse(key, "is not plain text")
+                out[key] = text
+            else:  # pragma: no cover - allowed set exhausted
+                refuse(key, "is not a wire field")
+        if action in (1, 5):
+            if _symbol_of(out["symbol"]) is None:
+                refuse("symbol", "is not a usable name")
+            if not 0 < out["volume"] <= 100_000:
+                refuse("volume", "outside sane lots")
+            if not _PRICE_MIN <= out["price"] <= _PRICE_MAX:
+                refuse("price", "outside sane price envelope")
+            for field in ("sl", "tp"):
+                if field in out and not (
+                        out[field] == 0
+                        or _PRICE_MIN <= out[field] <= _PRICE_MAX):
+                    refuse(field, "outside sane price envelope")
+            if "position" not in out and out.get("sl", 0) <= 0:
+                refuse("sl", "open with no stop-loss — never naked")
+            if out["type_time"] != 0:
+                refuse("type_time", "only GTC (0) may send")
+            if out["type_filling"] not in (0, 1, 2):
+                refuse("type_filling", "is not a filling mode")
+            import re as _re
+            if not _re.fullmatch(r"[A-Za-z0-9_]{1,24}",
+                                 out["comment"]):
+                refuse("comment", "is not strict alnum+underscore "
+                                  "<=24")
+            if action == 1:
+                if out["type"] not in (0, 1):
+                    refuse("type", "DEAL type is not BUY/SELL")
+                if not 0 <= out["deviation"] <= _DEVIATION_CAP:
+                    refuse("deviation", "outside sane points")
+            else:
+                if out["type"] not in (2, 3, 4, 5):
+                    refuse("type", "pending type is not "
+                                   "LIMIT/STOP")
+                if out["type_filling"] != 2:
+                    refuse("type_filling",
+                           "pending accepts RETURN only")
+            if "position" in out:
+                if not 0 < out["position"] < _MAX_ID:
+                    refuse("position", "is not a ticket")
+                if not 0 <= out["magic"] < _MAX_ID:
+                    refuse("magic", "outside MT5 range")
+            elif not 0 < out["magic"] < _MAX_ID:
+                refuse("magic", "open under manual/foreign "
+                                "identity 0 or corrupt")
+        elif action == 6:
+            if not 0 < out["position"] < _MAX_ID:
+                refuse("position", "is not a ticket")
+            if _symbol_of(out["symbol"]) is None:
+                refuse("symbol", "is not a usable name")
+            if not _PRICE_MIN <= out["sl"] <= _PRICE_MAX:
+                refuse("sl", "modify with no stop-loss — "
+                             "never naked")
+            if not (out["tp"] == 0
+                    or _PRICE_MIN <= out["tp"] <= _PRICE_MAX):
+                refuse("tp", "outside sane price envelope")
+        else:
+            if not 0 < out["order"] < _MAX_ID:
+                refuse("order", "is not a ticket")
+        return out
+
     def _order_send(self, mt5, request: dict,
                     pre_resend=None):
         """(res, note, exc): one order_send, plus deterministic
@@ -2400,44 +2662,26 @@ class MT5Executor(Executor):
         message into the journal.  Any other None/raise is an
         unknown outcome and is NEVER resent."""
         notes: list[str] = []
-        # Snapshot before each send (exec8a): a terminal/fake
-        # mutating the request dict (volume 50, magic foreign)
-        # then locally rejecting the comment carried the
-        # mutation into the deterministic resend.
-        current = dict(request)
+        # Wire-judged snapshot before each send (exec8a/9a):
+        # a terminal/fake mutating the request dict (volume
+        # 50, magic foreign) then locally rejecting the
+        # comment carried the mutation into the resend, and
+        # dress/extra keys rode to the terminal unjudged.
+        current = self._wire_snapshot(request)
         for _attempt in range(3):
             sent_snapshot = dict(current)
             try:
                 res = mt5.order_send(current)
-            except Exception as exc:  # noqa: BLE001 — caller shapes it
+                if res is not None:
+                    res = self._result_snapshot(res)
+            except BaseException as exc:  # noqa: BLE001
+                # Mid-send anything (exec9a): KeyboardInterrupt
+                # / SystemExit / a result object whose
+                # properties raise crashed AFTER the send,
+                # inviting a blind duplicate retry.  The
+                # outcome is unknown; the caller shapes it.
                 return None, "; ".join(notes), exc
             if res is not None:
-                # Snapshot fill facts ONCE (exec7a TOCTOU): a
-                # flipping result validated DONE/7001/2000.3
-                # and booked 9999/1500.0 on the re-reads.
-                from types import SimpleNamespace as _NS
-                def _snap_id(name, _res=res):
-                    raw_id = getattr(_res, name, None)
-                    ident = _identity_int(raw_id)
-                    if ident is not None:
-                        return ident
-                    # Present-but-corrupt id stays corrupt
-                    # (sentinel), never absent-with-fallback.
-                    return None if raw_id is None else -1
-                _twin = _respelled_attr(res, _RESULT_FIELDS)
-                res = _NS(
-                    retcode=None if _twin is not None
-                    else _retcode_of(res),
-                    order=_snap_id("order"),
-                    deal=_snap_id("deal"),
-                    price=_strict_num(getattr(res, "price", None)),
-                    volume=_strict_num(
-                        getattr(res, "volume", None)),
-                    comment=_res_comment(res))
-                # A corrupt raw retcode must stay distinguishable
-                # from a proven local rejection (res None):
-                # snapshot keeps retcode None on a non-None res,
-                # and _local_invalid requires res is None.
                 return res, "; ".join(notes), None
             if _retcode_of(res) is not None:
                 return res, "; ".join(notes), None
@@ -2459,7 +2703,21 @@ class MT5Executor(Executor):
             # on the local rejection rode the stale gate.
             if field in ("comment", "deviation") \
                     and pre_resend is not None:
-                _guard = pre_resend()
+                try:
+                    _guard = pre_resend()
+                except BaseException as exc:
+                    # Guard died before the resend (exec9a):
+                    # first send proven not executed, so this
+                    # is a named pre-send refusal, never a
+                    # crash the caller retries blind.
+                    raise _PreSendRefusal(OrderResult(
+                        False,
+                        message=f"pre-resend gate unreadable "
+                                f"({type(exc).__name__}: "
+                                f"{_safe_repr(str(exc))}) — "
+                                f"resend refused pre-send",
+                        reason_code="order.unclassified")) \
+                        from exc
                 if _guard is not None:
                     raise _PreSendRefusal(_guard)
             if field == "comment" \
@@ -2523,12 +2781,23 @@ class MT5Executor(Executor):
         never above requested (clamping 5.0 to the requested 0.01
         fabricated the tracked size; volume 0/NaN fell back to
         requested lots).  Anything else is unknown/rejected."""
+        if not isinstance(base, dict):
+            return OrderResult(
+                False, message="wire request is not a dict — "
+                               "refused pre-send",
+                reason_code="order.invalid_request")
         rounded = self._round_prices(dict(
             base, comment=safe_order_comment(base.get("comment"))))
         refusal = self._rounded_zero_refusal(base, rounded)
         if refusal is not None:
             return refusal
         base = rounded
+        # Wire shape judged before any gate/send (exec9a):
+        # dress/extra/missing fields refuse named, no send.
+        try:
+            self._wire_snapshot(dict(base, type_filling=2))
+        except _PreSendRefusal as _ref:
+            return _ref.result
         if "position" not in base:
             # Geometry on the ROUNDED dict actually sent
             # (exec8a): place judged an earlier rounding; a
@@ -2552,6 +2821,15 @@ class MT5Executor(Executor):
         self._validate_consts(mt5)
         requested = _strict_num(base.get("volume"))
         last: OrderResult | None = None
+        # Pinned identity (exec9a): from the place gate when
+        # carried, else captured at the first pre-send guard
+        # (direct open) or now (close).  Every guard and the
+        # post-send check judge against this one account.
+        pinned = margin_context[4] if margin_context \
+            and len(margin_context) > 4 else None
+        if "position" in base and pinned is None:
+            pinned = self._capture_identity()
+
         def _pre_send_guard():
             # Margin (which includes the demo leg) re-judged
             # immediately before EACH send attempt (size8b):
@@ -2559,11 +2837,38 @@ class MT5Executor(Executor):
             # the first send, or between filling-mode retries,
             # never rides the stale gate.  Opens only — closes
             # carry no margin context and reduce risk.
+            nonlocal pinned
             if margin_context is None:
-                return self._demo_refusal() \
-                    if "position" not in base else None
-            _sym, _dir, _vol, _px = margin_context
-            return self._margin_refusal(_sym, _dir, _vol, _px)
+                if "position" in base:
+                    return None
+                try:
+                    acct = self.account_state()
+                except Exception as exc:  # noqa: BLE001
+                    return OrderResult(
+                        False,
+                        message=f"account unreadable at send "
+                                f"boundary ({exc}) — refused "
+                                f"pre-send",
+                        reason_code="order.not_demo")
+                demo = self._demo_refusal(acct)
+                if demo is not None:
+                    return demo
+                now = self._identity_of(acct)
+                if pinned is not None and now != pinned:
+                    return OrderResult(
+                        False,
+                        message=f"account identity switched "
+                                f"before send ({pinned} -> "
+                                f"{now}) — refused pre-send",
+                        reason_code="order.not_demo")
+                pinned = now
+                return None
+            _sym, _dir, _vol, _px = margin_context[:4]
+            refusal, identity = self._margin_gate(
+                _sym, _dir, _vol, _px, expected=pinned)
+            if refusal is None:
+                pinned = identity
+            return refusal
 
         for filling in self._filling_modes(base["symbol"]):
             if "position" not in base:
@@ -2621,6 +2926,15 @@ class MT5Executor(Executor):
                                   f"request={request} result={res!r}"
                                   f"{suffix}",
                     reason_code="order.unknown_broker")
+            if retcode not in _RETRY_FILLING:
+                _mismatch = self._post_send_identity(
+                    pinned,
+                    ticket=_ticket_of(getattr(res, "order", None))
+                    or _ticket_of(base.get("position")),
+                    retcode=retcode,
+                    open_gate="position" not in base)
+                if _mismatch is not None:
+                    return _mismatch
             if retcode in _DONE_DEAL:
                 order_raw = getattr(res, "order", None)
                 # Order ticket only (exec8a): the DEAL ticket
@@ -2956,12 +3270,23 @@ class MT5Executor(Executor):
             if tick is not None else None
         tick_time = _exact_int(getattr(tick, "time", None)) \
             if tick is not None else None
+        # time_msc coherence (exec9a): a fresh `time` beside a
+        # month-old time_msc priced orders on a stale quote.
+        # Absent abstains (old struct); present must be the
+        # same instant, exact int milliseconds.
+        _msc_raw = getattr(tick, "time_msc", None) \
+            if tick is not None else None
+        _msc = _exact_int(_msc_raw) if _msc_raw is not None \
+            else None
+        _msc_ok = _msc_raw is None or (
+            _msc is not None and tick_time is not None
+            and abs(_msc - tick_time * 1000) <= 2000)
         import time as _time
         _now = _time.time()
         if tick is None or bid is None or bid < 1e-4 \
                 or ask is None or ask < bid or ask > 1e7 \
                 or ask - bid > 0.02 * bid \
-                or tick_time is None \
+                or tick_time is None or not _msc_ok \
                 or not _now - 7 * 86400 <= tick_time \
                 <= _now + 2 * 86400:
             return None, OrderResult(
@@ -3006,6 +3331,87 @@ class MT5Executor(Executor):
 
     def _magic_refusal(self, request) -> OrderResult | None:
         return self._magic_or_refusal(request)[1]
+
+    def _book_refusal(self, request) -> OrderResult | None:
+        """Book gate at the send boundary (exec9a): the
+        max_positions=3 cap and duplicate-identity were
+        runner-only, so a direct place_order opened a 4th
+        position, or a second order under an alert identity
+        already resting/open.  Positions + resting pendings
+        count (a pending is a position the market has not
+        handed over yet); an unreadable book refuses named."""
+        try:
+            book = list(self.positions()) \
+                + list(self.pending_orders())
+        except Exception as exc:  # noqa: BLE001 - book unreadable
+            return OrderResult(
+                False,
+                message=f"book unreadable at send boundary "
+                        f"({exc}) — refused pre-send",
+                reason_code="order.unclassified")
+        alert_id = _stored_str(getattr(request, "alert_id", ""))
+        if alert_id:
+            comment = safe_order_comment(f"GS:{alert_id}")
+            tails = {alert_id, comment[3:] if comment[:3]
+                     in ("GS_", "GS:") else comment}
+            # Identical intent only: a distinct order under
+            # the same alert (sell-limit beside sell-stop) is
+            # legitimate; a retry of the SAME order is the
+            # duplicate that must never send twice.
+            kind = getattr(request, "order_kind", "market")
+            for row in book:
+                if getattr(row, "alert_id", "") not in tails \
+                        or row.symbol != request.symbol \
+                        or row.direction != request.direction \
+                        or abs(row.volume
+                               - float(request.volume)) > 1e-9 \
+                        or row.sl is None \
+                        or abs(row.sl
+                               - float(request.stop_loss)) > 0.011:
+                    continue
+                if kind in ("limit", "stop"):
+                    price = float(request.order_price
+                                  or request.entry_ref)
+                    if getattr(row, "kind", None) != kind \
+                            or abs(row.price - price) > 0.011:
+                        continue
+                return OrderResult(
+                    False,
+                    message=f"alert identity {alert_id} "
+                            f"already in the book with the "
+                            f"same intent (ticket "
+                            f"{row.ticket}) — duplicate send "
+                            f"refused pre-send",
+                    reason_code="order.duplicate_trigger")
+        if len(book) >= 3:
+            return OrderResult(
+                False,
+                message=f"max_positions=3 reached "
+                        f"({len(book)} positions/pendings in "
+                        f"the book) — refused pre-send",
+                reason_code="order.limit_positions")
+        return None
+
+    @staticmethod
+    def _friction_refusal(tick, entry_price: float,
+                          sl: float) -> OrderResult | None:
+        """Friction bound at the send boundary (exec9a):
+        spread/stop > 0.10 refuses, setup stays alive.  The
+        runner judged it at decision time; a direct
+        place_order (or a spread blowing out since) sent
+        through it.  Judged on the rounded entry/stop and
+        the tick snapshot that prices the send."""
+        spread = float(tick.ask) - float(tick.bid)
+        stop_dist = abs(entry_price - sl)
+        if stop_dist <= 0 or spread <= 0.10 * stop_dist:
+            return None
+        return OrderResult(
+            False,
+            message=f"friction gate: spread {spread:.3f} is "
+                    f"{spread / stop_dist:.3f} of stop distance "
+                    f"{stop_dist:.3f} (> 0.10) — refused "
+                    f"pre-send, setup stays alive",
+            reason_code="risk.friction")
 
     def place_order(self, request: OrderRequest) -> OrderResult:
         """Open one position — dispatching on ``request.order_kind``.
@@ -3089,15 +3495,22 @@ class MT5Executor(Executor):
             or self._trade_mode_refusal(
                 symbol, 1 if request.direction == 1 else -1) \
             or self._drift_refusal(request, float(rounded["price"])) \
-            or self._margin_refusal(
-                symbol, 1 if request.direction == 1 else -1,
-                round(volume, 8), float(rounded["price"]))
+            or self._friction_refusal(
+                tick, float(rounded["price"]),
+                float(rounded["sl"])) \
+            or self._book_refusal(request)
+        if refusal is not None:
+            return refusal
+        refusal, identity = self._margin_gate(
+            symbol, 1 if request.direction == 1 else -1,
+            round(volume, 8), float(rounded["price"]))
         if refusal is not None:
             return refusal
         return self._send_with_fillings(
             base, margin_context=(
                 symbol, 1 if request.direction == 1 else -1,
-                round(volume, 8), float(rounded["price"])))
+                round(volume, 8), float(rounded["price"]),
+                identity))
 
     def _place_pending(self, request: OrderRequest,
                        kind: str, magic: int | None = None
@@ -3183,9 +3596,14 @@ class MT5Executor(Executor):
                 price, 0.0) \
             or self._trade_mode_refusal(
                 symbol, 1 if request.direction > 0 else -1) \
-            or self._margin_refusal(
-                symbol, 1 if request.direction > 0 else -1,
-                round(volume, 8), price)
+            or self._friction_refusal(
+                tick, price, float(rounded["sl"])) \
+            or self._book_refusal(request)
+        if refusal is not None:
+            return refusal
+        refusal, identity = self._margin_gate(
+            symbol, 1 if request.direction > 0 else -1,
+            round(volume, 8), price)
         if refusal is not None:
             return refusal
         order_type = {
@@ -3220,14 +3638,16 @@ class MT5Executor(Executor):
         # the gate above and here rode the stale snapshot.
         _dir = 1 if request.direction > 0 else -1
         refusal = self._margin_refusal(
-            symbol, _dir, round(volume, 8), price)
+            symbol, _dir, round(volume, 8), price,
+            expected=identity)
         if refusal is not None:
             return refusal
         try:
             res, note, exc = self._order_send(
                 mt5, base,
                 pre_resend=lambda: self._margin_refusal(
-                    symbol, _dir, round(volume, 8), price))
+                    symbol, _dir, round(volume, 8), price,
+                    expected=identity))
         except _PreSendRefusal as _ref:
             return _ref.result
         suffix = f" | {note}" if note else ""
@@ -3242,6 +3662,12 @@ class MT5Executor(Executor):
         if retcode is None:
             return self._no_retcode_result(mt5, res, suffix,
                                            request=base)
+        _mismatch = self._post_send_identity(
+            identity,
+            ticket=_ticket_of(getattr(res, "order", None)),
+            retcode=retcode, open_gate=True)
+        if _mismatch is not None:
+            return _mismatch
         if retcode in _DONE_PENDING:
             ticket = _ticket_of(getattr(res, "order", None))
             if ticket is None:
@@ -3448,7 +3874,11 @@ class MT5Executor(Executor):
         request = {
             "action": self._const(mt5, "TRADE_ACTION_REMOVE"),
             "order": ticket_i}
-        res, note, exc = self._order_send(mt5, request)
+        identity = self._capture_identity()
+        try:
+            res, note, exc = self._order_send(mt5, request)
+        except _PreSendRefusal as _ref:
+            return _ref.result
         suffix = f" | {note}" if note else ""
         if exc is not None:  # unknown outcome; caller reconciles
             return OrderResult(
@@ -3461,6 +3891,10 @@ class MT5Executor(Executor):
             return self._no_retcode_result(mt5, res, suffix,
                                            request=request,
                                            ticket=ticket_i)
+        _mismatch = self._post_send_identity(
+            identity, ticket=ticket_i, retcode=retcode)
+        if _mismatch is not None:
+            return _mismatch
         if retcode in _DONE_REMOVE:
             if _done_names_other(res, ticket_i):
                 return OrderResult(
@@ -3635,7 +4069,12 @@ class MT5Executor(Executor):
             if refusal is not None:
                 refusal.ticket = ticket_i
                 return refusal
-        res, note, exc = self._order_send(mt5, request)
+        identity = self._capture_identity()
+        try:
+            res, note, exc = self._order_send(mt5, request)
+        except _PreSendRefusal as _ref:
+            _ref.result.ticket = ticket_i
+            return _ref.result
         suffix = f" | {note}" if note else ""
         if exc is not None:  # unknown outcome
             return OrderResult(
@@ -3644,6 +4083,11 @@ class MT5Executor(Executor):
                         f"{type(exc).__name__}: {exc}{suffix}",
                 reason_code="order.unknown_broker")
         retcode = _retcode_of(res)
+        if retcode is not None:
+            _mismatch = self._post_send_identity(
+                identity, ticket=ticket_i, retcode=retcode)
+            if _mismatch is not None:
+                return _mismatch
         if retcode in _DONE_SLTP:
             # No identity check here (exec6a): the SLTP result's
             # order field semantics are not established (0, the

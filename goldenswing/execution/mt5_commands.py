@@ -96,11 +96,20 @@ def mt5_command(name: str, description: str):
 def mt5_router(owner_chat_id, owner_user_id=None, on_denied=None,
                ) -> CommandRouter:
     """CommandRouter bound to the MT5 registry (owner-gated), with
-    the persistent-menu button texts aliased to slash commands."""
+    the persistent-menu button texts aliased to slash commands.
+
+    Aliases come from the canonical table, never the mutable
+    MENU_ALIASES global (exec9c: mutating it retargeted the
+    Status menu tap to /pause).  The mirror recipient
+    (8858363750) is receive-only: the alerts owner gate
+    refuses it as an owner slot however respelled, and
+    indirect authorship (forwarded / via_bot / sender_chat)
+    never counts as the owner acting."""
     return CommandRouter(owner_chat_id=owner_chat_id,
                          owner_user_id=owner_user_id,
                          on_denied=on_denied,
-                         registry=MT5_COMMANDS, aliases=MENU_ALIASES)
+                         registry=MT5_COMMANDS,
+                         aliases=dict(_CANONICAL_MENU_ALIASES))
 
 
 def _today_utc() -> str:
@@ -272,6 +281,24 @@ MENU_ALIASES: dict[str, str] = {
     "▶️ resume": "/resume",
 }
 
+#: Immutable canonical alias table the router actually uses
+#: (exec9c): MENU_ALIASES stays importable for readers, but
+#: mutating it cannot retarget a menu tap.
+_CANONICAL_MENU_ALIASES: tuple = tuple(MENU_ALIASES.items())
+
+
+def _menu_keyboard() -> dict:
+    """Deep copy of the persistent menu (exec9c: the shared
+    dict handed out by reference let one caller rewrite
+    every later menu)."""
+    return {
+        "keyboard": [[dict(btn) for btn in row]
+                     for row in MENU_KEYBOARD["keyboard"]],
+        "resize_keyboard": True,
+        "one_time_keyboard": False,
+        "is_persistent": True,
+    }
+
 
 #: Callback actions with no argument, and with a token argument.
 _MT5_CALLBACK_PLAIN = frozenset({
@@ -344,6 +371,30 @@ def _int_arg(args, default: int, lo: int, hi: int) -> int | None:
     return value
 
 
+def _stored_dict(value) -> dict:
+    """Stored items of a dict as a plain dict, else {}
+    (exec9c: a list/str vitals or config read crashed the
+    screen on .get; a lying dict subclass claimed states
+    its stored content denied)."""
+    if not isinstance(value, dict):
+        return {}
+    return dict(list(dict.items(value))[:128])
+
+
+def _stored_rows(value) -> list[dict]:
+    """Stored dict rows of a list/tuple, else [] (exec9c:
+    a string book iterated characters into .get crashes;
+    non-dict rows are absent, never rendered as positions)."""
+    if isinstance(value, list):
+        items = list(list.__iter__(value))
+    elif isinstance(value, tuple):
+        items = list(tuple.__iter__(value))
+    else:
+        return []
+    return [_stored_dict(row) for row in items[:64]
+            if isinstance(row, dict)]
+
+
 def _feed_truth(ctx: CommandContext) -> dict:
     """The runner's reconciled feed truth (Runtime Truth item 1),
     or {} when no runner / an old runner is attached — the feed
@@ -355,7 +406,7 @@ def _feed_truth(ctx: CommandContext) -> dict:
     if not callable(fn):
         return {}
     try:
-        return fn() or {}
+        return _stored_dict(fn())
     except Exception:
         return {}
 
@@ -378,10 +429,10 @@ def _screen_state(ctx: CommandContext) -> tuple[str, str]:
         vitals_fn = getattr(ctrl, "account_vitals", None)
         if callable(vitals_fn):
             try:
-                v = vitals_fn() or {}
+                v = _stored_dict(vitals_fn())
             except Exception:
                 v = {}
-            if v.get("ok") and v.get("halted"):
+            if v.get("ok") is True and v.get("halted") is True:
                 return "⛔", "HALTED"
         cfg_fn = getattr(ctrl, "get_live_config", None)
         cfg = None
@@ -390,14 +441,15 @@ def _screen_state(ctx: CommandContext) -> tuple[str, str]:
                 cfg = cfg_fn()
             except Exception:
                 cfg = None
-        if cfg is not None and cfg.get("paused"):
+        if _stored_dict(cfg).get("paused") is True:
             return "⏸️", "PAUSED"
     tick_state = _feed_truth(ctx).get("tick_state")
     if tick_state == "closed_expected":
         return "🌙", "MARKET CLOSED"
     if tick_state in ("stale", "no_ticks"):
         return "🟡", "STALE"
-    if not (ctx.feed_status or {}).get("ok"):
+    if _stored_dict(getattr(ctx, "feed_status", None)) \
+            .get("ok") is not True:
         return "🟡", "STALE"
     return "🟢", "LIVE"
 
@@ -462,26 +514,35 @@ def _status_trade_scan(ctx: CommandContext, today: str):
 
 
 
-def _fin(value, default=0.0) -> float:
-    """Finite float or default — status never prints nan/inf."""
-    try:
-        v = float(value)
-    except (TypeError, ValueError):
-        return default
-    return v if math.isfinite(v) else default
-
-
 def _maybe(value) -> float | None:
     """Finite float or None: unknown stays unknown (desk2 lane —
     NaN entry/SL rendered as 0.0 dressed corrupt data as a real
-    price).  Booleans are not numbers here."""
-    if isinstance(value, bool) or value is None:
-        return None
+    price).  Booleans are not numbers here.  Stored values
+    only (exec9c): float() invoked a hostile __float__ and
+    coerced "3700"/True into prices; exact Decimal measures."""
+    from decimal import Decimal
+    from fractions import Fraction
+    if type(value) is Decimal:
+        return float(value) if value.is_finite() else None
     try:
-        v = float(value)
-    except (TypeError, ValueError):
+        if isinstance(value, float):
+            v = float.__float__(value)
+        elif isinstance(value, int) \
+                and not isinstance(value, bool):
+            v = float(int.__int__(value))
+        elif isinstance(value, Fraction):
+            v = Fraction.__float__(value)
+        else:
+            return None
+    except Exception:  # noqa: BLE001 - hostile conversion
         return None
     return v if math.isfinite(v) else None
+
+
+def _fin(value, default=0.0) -> float:
+    """Finite float or default — status never prints nan/inf."""
+    v = _maybe(value)
+    return v if v is not None else default
 
 
 def _fmt_price(value) -> str:
@@ -521,7 +582,7 @@ def _position_lines(ctx: CommandContext,
     as before.  A failed live read is unknown, never flat; a
     foreign position is tagged foreign, manual-adopted only when
     adoption actually happened (desk2 lane)."""
-    live = list(getattr(ctx, "live_positions", None) or [])
+    live = _stored_rows(getattr(ctx, "live_positions", None))
     lines: list[str] = []
     if live:
         for p in live:
@@ -543,7 +604,7 @@ def _position_lines(ctx: CommandContext,
                 f"@ {_fmt_price(entry)} sl {_fmt_price(stop)} "
                 f"now ≈{_r_now(ctx, p.get('direction'), entry, stop)}"
                 f"{_tag}")
-            layers = p.get("layers") or []
+            layers = _stored_rows(p.get("layers"))
             if len(layers) > 1:
                 legs = " + ".join(
                     f"{ly.get('playbook', '?')} @ "
@@ -557,8 +618,9 @@ def _position_lines(ctx: CommandContext,
         return [(f"⚠️ open positions unknown — live read failed: "
                  f"{err}. The terminal could not be asked.")]
     from ..execution.reporting import open_positions
-    journal_opens = opens if opens is not None else (
-        open_positions(ctx.journal) if ctx.journal else [])
+    journal_opens = _stored_rows(opens) if opens is not None else (
+        _stored_rows(open_positions(ctx.journal))
+        if ctx.journal else [])
     if not journal_opens:
         # Designed empty state (design absorption #6): what this
         # screen holds, and what puts something here — never a
@@ -580,7 +642,7 @@ def _position_lines(ctx: CommandContext,
 
 def _pending_lines(ctx: CommandContext) -> list[str]:
     """Resting LIMIT / STOP orders the engine is responsible for."""
-    pendings = list(getattr(ctx, "pending_orders", None) or [])
+    pendings = _stored_rows(getattr(ctx, "pending_orders", None))
     if not pendings:
         # Designed empty state (design absorption #6).
         return ["➖ nothing resting — no pending orders.  A "
@@ -616,26 +678,33 @@ def _config_text(ctx: CommandContext) -> str:
                 "Safe keys: max_layers, manipulation_filter, "
                 "monthly_target, "
                 "playbook.<name>.")
-    cfg = ctrl.get_live_config()
-    _k = cfg.get('risk_pct')
-    _mt = cfg.get('monthly_target')
-    _mt_s = (f"{float(_mt):,.2f}" if _mt is not None
+    try:
+        cfg = _stored_dict(ctrl.get_live_config())
+    except Exception:  # noqa: BLE001 - unreadable config
+        cfg = {}
+    _k = _maybe(cfg.get('risk_pct'))
+    _mt = _maybe(cfg.get('monthly_target'))
+    _mt_s = (f"{_mt:,.2f}" if _mt is not None
              else "off (no target line)")
     lines = [fmt_section("⚙️", "MT5 LIVE CONFIG (safe keys only):"), "",
              f"`sizing` = "
              f"{fmt_code('dynamic: lots = max(broker min, floor((k x equity x C x S) / (stop_ticks x tick_value))); k = ' + (str(_k) if _k is not None else '?') + ' (proposed coefficient, not a gate); C = 1.0 (confidence definition pending)')} ",
              f"`max_layers` = {fmt_code(cfg.get('max_layers'))}",
              f"`manipulation_filter` = "
-             f"{fmt_code('on' if cfg.get('manipulation_filter') else 'off')}",
+             f"{fmt_code('on' if cfg.get('manipulation_filter') is True else 'off')}",
              "`pending_validity` = "
              f"{fmt_code('conviction re-judged every bar — no bar expiry')}",
              f"`monthly_target` = {fmt_code(_mt_s)} "
              f"(display-only: desk / recap progress line)",
-             f"`paused` = {fmt_code('yes' if cfg.get('paused') else 'no')}",
+             f"`paused` = {fmt_code('yes' if cfg.get('paused') is True else 'no')}",
              "", fmt_section("🎯", "Playbooks:")]
-    for name, enabled in (cfg.get("playbooks") or {}).items():
-        mark = "✅" if enabled else "⏸️"
-        lines.append(f"  {mark} {name}: {'on' if enabled else 'off'}")
+    for name, enabled in _stored_dict(
+            cfg.get("playbooks")).items():
+        if not isinstance(name, str):
+            continue
+        on = enabled is True
+        mark = "✅" if on else "⏸️"
+        lines.append(f"  {mark} {name}: {'on' if on else 'off'}")
     lines += ["", "Change with `/set <key> <value>` (confirm required).",
               "Pause is not a `/set` key — use ⏸️ Pause / ▶️ Resume."]
     return "\n".join(lines)
@@ -649,7 +718,7 @@ def _mt5_start(ctx: CommandContext, args: list[str]) -> CommandResult:
         text=("🤖 GoldenSwing MT5 engine — use the menu below, or /help "
               "for the full command list.  Status / position / pending "
               "messages carry their own action buttons."),
-        reply_markup=MENU_KEYBOARD)
+        reply_markup=_menu_keyboard())
 
 
 @mt5_command("/menu", "re-show the persistent bottom menu")
@@ -658,7 +727,7 @@ def _mt5_menu(ctx: CommandContext, args: list[str]) -> CommandResult:
         text=("📋 MT5 menu — 📊 Status / 📈 Positions / ⏳ Pendings / "
               "🎯 Playbooks / ⚙️ Config / 📊 Trades / 📦 Harvest / "
               "⏸️ Pause / ▶️ Resume."),
-        reply_markup=MENU_KEYBOARD)
+        reply_markup=_menu_keyboard())
 
 
 @mt5_command("/playbooks", "per-playbook state: executing, on/off, signal counts")
@@ -667,14 +736,19 @@ def _mt5_playbooks(ctx: CommandContext, args: list[str]) -> CommandResult:
     enabled: dict[str, bool] = {}
     counts: dict[str, int] = {}
     if ctrl is not None:
-        enabled = (ctrl.get_live_config().get("playbooks") or {})
-        counts = (ctrl.blocked_stats().get("signal_counts") or {})
+        try:
+            enabled = _stored_dict(_stored_dict(
+                ctrl.get_live_config()).get("playbooks"))
+            counts = _stored_dict(_stored_dict(
+                ctrl.blocked_stats()).get("signal_counts"))
+        except Exception:  # noqa: BLE001 - unreadable control
+            enabled, counts = {}, {}
     lines = [fmt_section("🎯", "MT5 PLAYBOOKS"),
              f"all {len(EXECUTE_PLAYBOOK_NAMES)} playbooks are live "
              "and executing — there is "
              "no shadow tier (owner order 2026-12-10)", ""]
     for name in EXECUTE_PLAYBOOK_NAMES:
-        on = enabled.get(name, True)
+        on = enabled.get(name, True) is True
         mark = "✅" if on else "⏸️"
         lines.append(f"  {mark} {name}: executing, "
                      f"{'on' if on else 'off'}, "
@@ -1434,7 +1508,7 @@ def _mt5_assess(ctx: CommandContext, args: list[str]) -> CommandResult:
 
 @mt5_command("/position", "open MT5 positions with layers")
 def _mt5_position(ctx: CommandContext, args: list[str]) -> CommandResult:
-    live = list(getattr(ctx, "live_positions", None) or [])
+    live = _stored_rows(getattr(ctx, "live_positions", None))
     if live:
         state = f" — 🟢 {len(live)} open"
     elif getattr(ctx, "live_positions_error", None):
@@ -1452,7 +1526,7 @@ def _mt5_position(ctx: CommandContext, args: list[str]) -> CommandResult:
 
 @mt5_command("/pending", "resting MT5 pending LIMIT / STOP orders")
 def _mt5_pending(ctx: CommandContext, args: list[str]) -> CommandResult:
-    pendings = list(getattr(ctx, "pending_orders", None) or [])
+    pendings = _stored_rows(getattr(ctx, "pending_orders", None))
     state = (f" — ⏳ {len(pendings)} resting" if pendings
              else " — ➖ none resting")
     lines = [fmt_section("⏳", "MT5 PENDING ORDERS:") + state, ""]

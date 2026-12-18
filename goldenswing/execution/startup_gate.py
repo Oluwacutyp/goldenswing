@@ -197,16 +197,39 @@ _CONFUSABLES = {
 }
 
 
+_LEET = {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+         "7": "t", "8": "b", "@": "a", "$": "s"}
+
+
 def _norm_token(value) -> str:
     """Respelled token normalized (exec6c/7c): NFKD, format/
-    combining chars stripped, homoglyphs folded, casefold,
+    combining chars stripped, homoglyphs and leet folded
+    (exec9c: a "cl0se" journal record vanished from the
+    scan and a broker-open divergence PASSed), casefold,
     separators removed — "cl\\u2060ose", "clo\\u0301se" and
     "cl_ose" are the same word wearing a costume, never a
-    different record."""
+    different record.  Leet folds only in word position."""
     if not isinstance(value, str):
         return ""
-    decomposed = unicodedata.normalize(
-        "NFKD", str.__str__(value))
+    raw = unicodedata.normalize("NFKD", str.__str__(value))
+    # Fixpoint: a fold can put a neighbour in word position
+    # ("S1@T1"); the canon must be idempotent or stored
+    # identities drift on re-canonicalization.
+    for _pass in range(4):
+        folded = []
+        for i, c in enumerate(raw):
+            if c in _LEET:
+                prev = raw[i - 1] if i else ""
+                nxt = raw[i + 1] if i + 1 < len(raw) else ""
+                if (prev.isalpha() and not nxt.isdigit()) or \
+                        (nxt.isalpha() and not (
+                            prev.isalpha() or prev.isdigit())):
+                    c = _LEET[c]
+            folded.append(c)
+        if "".join(folded) == raw:
+            break
+        raw = "".join(folded)
+    decomposed = raw
     kept = []
     for c in decomposed:
         if unicodedata.category(c) in ("Cf", "Mn", "Me"):
@@ -329,12 +352,17 @@ def _scan_journal_tail(path: Path,
         # it as a note PASSed a broker-open divergence.
         _near = [k for k in rec
                  if (_norm_token(k) in ("type", "ticket")
+                     or _norm_token(k).replace("l", "i")
+                     in ("type", "ticket")
                      or _norm_token(k).startswith("ticket")
                      or _norm_token(k).startswith("type"))
                  and k not in ("type", "ticket")]
         _type_raw = rec.get("type")
         _type = _norm_token(_type_raw) \
             if isinstance(_type_raw, str) else None
+        if _type is not None and _type not in ("open", "close") \
+                and _type.replace("l", "i") in ("open", "close"):
+            _near.append("type")   # l-for-i respelling (exec9c)
         if _near or (_type in ("open", "close")
                      and _type_raw.strip().lower() != _type):
             scan.bad_lines += 1
@@ -534,7 +562,8 @@ def _frame_corruption(frames: dict, now: datetime) -> str | None:
     and honest stale history stays a gap.  Present-but-
     unreadable is corruption, never freshness."""
     for key in dict.keys(frames):
-        if _norm_token(key) in ("h1", "h4", "d1") \
+        # Leet-folded forms (exec9c): H1->hi, H4->ha, D1->di.
+        if _norm_token(key) in ("hi", "ha", "di", "hl", "dl") \
                 and key not in ("H1", "H4", "D1"):
             return f"frames carry respelled clock key {key!r}"
     for tf in ("H4", "D1", "H1"):
@@ -594,6 +623,55 @@ def _parse_gap_stamp(value, now: datetime) -> datetime | None:
     return ts
 
 
+def _demo_proof(executor) -> str | None:
+    """Why the executor's account is not proven demo, or None.
+
+    Demo-only is a hard invariant (exec9c): the gate PASSed
+    a real (trade_mode=2) account — entries open on real
+    money.  ``allow_live`` is deliberately NOT consulted
+    here; it is not wired into this gate.  An executor with
+    no account_state at all is the legacy seam (the runner's
+    own demo gate owns it); a present report must prove
+    demo exactly: trade_mode exactly int 0, no respelled
+    twin field, connected not False, login positive when
+    reported."""
+    fn = getattr(executor, "account_state", None)
+    if fn is None:
+        return None
+    if not callable(fn):
+        return "demo proof unreadable: account_state not callable"
+    acct = fn()
+    if isinstance(acct, dict):
+        stored = dict(list(dict.items(acct))[:64])
+        for key in list(dict.keys(stored)):
+            if isinstance(key, str) and key != "trade_mode" \
+                    and _norm_token(key) == "trademode":
+                return ("demo proof ambiguous: respelled "
+                        f"trade_mode twin {key!r}")
+        mode = dict.get(stored, "trade_mode", None)
+        login = dict.get(stored, "login", None)
+        connected = dict.get(stored, "connected", None)
+        has_login = "login" in stored
+        has_connected = "connected" in stored
+    elif acct is not None:
+        mode = getattr(acct, "trade_mode", None)
+        login = getattr(acct, "login", None)
+        connected = getattr(acct, "connected", None)
+        has_login = hasattr(acct, "login")
+        has_connected = hasattr(acct, "connected")
+    else:
+        return "demo proof unreadable: account_state is None"
+    if type(mode) is not int or mode != 0:
+        return (f"demo proof failed: trade_mode={mode!r} is "
+                "not proven demo (0) — demo-only, entries "
+                "blocked")
+    if has_connected and connected is not True:
+        return "demo proof failed: account not connected"
+    if has_login and (type(login) is not int or login <= 0):
+        return "demo proof failed: account login unproven"
+    return None
+
+
 def run_startup_gate(*, journal_path, symbol: str, magic: int,
                      executor, frames: dict, on_alert=None,
                      now: datetime | None = None) -> GateVerdict:
@@ -639,9 +717,24 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
         _corrupt = _frame_corruption(frames, now)
         if _corrupt is not None:
             raise TypeError(f"frames corrupt: {_corrupt}")
+        _demo = _demo_proof(executor)
+        if _demo is not None:
+            raise TypeError(_demo)
         gate_dir = journal_path.parent / "startup_gate"
         gate_journal = gate_dir / "gate_journal.jsonl"
+        # Autostart authority inheritance (exec9c): a
+        # symlinked gate dir/journal inherits another
+        # directory's recovery/halt state wholesale — the
+        # gate state must be this journal's own.
+        if gate_dir.is_symlink() or gate_journal.is_symlink():
+            raise TypeError(
+                "startup gate state path is a symlink — "
+                "gate authority must not be inherited")
         gate_dir.mkdir(parents=True, exist_ok=True)
+        if gate_dir.is_symlink() or gate_journal.is_symlink():
+            raise TypeError(
+                "startup gate state path is a symlink — "
+                "gate authority must not be inherited")
         scan = _scan_journal_tail(journal_path)
         recovery = _RunnerRecovery(gate_dir, gate_journal, scan)
         gap_tracker = GapTracker(str(gate_dir))
@@ -707,11 +800,20 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                               getattr(p, "volume", None),
                               getattr(p, "symbol", None)))
             positions = [row for row in _snap if row[1] == magic]
+            if len(positions) > 3:
+                # Hard invariant max_positions=3 (exec9c):
+                # four magic positions PASSed with entries
+                # open on an already over-cap book.
+                raise TypeError(
+                    f"broker shows {len(positions)} open "
+                    "positions beyond max_positions=3 — "
+                    "entries blocked until the book is "
+                    "back inside the cap")
             for _p, _m, _ticket, _vol, _sym in positions:
                 if _exact_ticket(_ticket) is None:
                     raise TypeError(
                         f"broker ticket unreadable: {_ticket!r}")
-                if _vol is not None and (
+                if _vol is None or (
                         type(_vol) not in (int, float)
                         or not math.isfinite(
                             float.__float__(_vol)
@@ -722,8 +824,9 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                         f"broker volume unreadable: {_vol!r}")
                 _sym_text = str.__str__(_sym) \
                     if isinstance(_sym, str) else _sym
-                if _sym is not None and _sym_text != symbol:
+                if _sym is None or _sym_text != symbol:
                     # Exec6c: a position in another instrument
+                    # (or with no symbol at all, exec9c)
                     # returned for this symbol is broker-state
                     # corruption, not agreement.
                     raise TypeError(
@@ -770,7 +873,7 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                     raise TypeError(
                         "broker pending ticket unreadable: "
                         f"{_pticket!r}")
-                if _pvol is not None and (
+                if _pvol is None or (
                         type(_pvol) not in (int, float)
                         or not math.isfinite(
                             float.__float__(_pvol)
@@ -782,7 +885,7 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                         f"{_pvol!r}")
                 _psym_text = str.__str__(_psym) \
                     if isinstance(_psym, str) else _psym
-                if _psym is not None and _psym_text != symbol:
+                if _psym is None or _psym_text != symbol:
                     raise TypeError(
                         "broker pending symbol unreadable: "
                         f"{_psym!r}")
@@ -791,6 +894,13 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
             if len(_pending_tickets) != len(_pendings):
                 raise TypeError(
                     "broker pendings carry duplicate tickets")
+            if broker_tickets & _pending_tickets:
+                # One ticket both open and resting (exec9c)
+                # is double exposure wearing one identity.
+                raise TypeError(
+                    "broker ticket(s) duplicate across "
+                    "positions and pendings: "
+                    f"{sorted(broker_tickets & _pending_tickets)}")
             unresolved = _unresolved_divergences(str(gate_journal))
             divergent = []
             for _pos, _m, _ticket, _vol, _sym in positions:

@@ -41,6 +41,7 @@ from __future__ import annotations
 import math
 import numbers
 from dataclasses import dataclass
+from decimal import Decimal
 from fractions import Fraction
 
 # Geo8: constants exported for readers; judgment reads the
@@ -172,13 +173,19 @@ def _finite(value) -> float | None:
     numeric string is a corrupt shape, not a producer price —
     same contract as geometry_floor._finite (risk/sizing lane
     2026-12-13: entry=True/stop=0.5/spread=0.01 passed the gate).
-    Geo5: only a real number counts — Decimal and a hostile
+    Geo5: only a real number counts — a hostile
     ``__float__`` object passed here while every sibling gate
-    refused them; the hostile hook is never invoked.  Geo6:
+    refused it; the hostile hook is never invoked.  Geo6:
     judged on the STORED value — a float/int/Fraction/numpy
     subclass claiming a tame spread while storing a wide one
     converts through the base class; a custom ``numbers.Real``
     registration has no stored value and is refused."""
+    if type(value) is Decimal:
+        # Exact Decimal is the sizing path's own number shape
+        # (exec9c, the tick-tier precedent): refusing it
+        # refused every Decimal-dressed entry unmeasured.  A
+        # Decimal subclass (lying __float__) stays refused.
+        return float(value) if value.is_finite() else None
     if isinstance(value, bool) \
             or not isinstance(value, numbers.Real):
         return None

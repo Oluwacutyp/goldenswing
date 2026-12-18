@@ -69,6 +69,7 @@ from .manager import (
     _fin,
     _integral,
     _pos_fin,
+    _symbol_ok,
 )
 
 
@@ -90,16 +91,41 @@ _CONFUSABLES = {
 }
 
 
+_LEET = {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+         "7": "t", "8": "b", "@": "a", "$": "s"}
+
+
 def _canon(value, *, separators: bool = True) -> str:
     """One canonical identity spelling (exec7c): NFKD,
-    format/combining chars stripped, homoglyphs folded,
-    casefolded; separators removed unless kept.  Stored
-    text only — a str subclass whose strip()/lower() lies
-    cannot mint a new identity."""
+    format/combining chars stripped, homoglyphs and leet
+    folded (exec9c: "fa1se" re-enabled a disabled flag,
+    "h0t_scalp" bypassed playbook lists), casefolded;
+    separators removed unless kept.  Leet folds only in
+    word position, so numeric identities keep their digits
+    and the fold is idempotent.  Stored text only — a str
+    subclass whose strip()/lower() lies cannot mint a new
+    identity."""
     if not isinstance(value, str):
         return ""
-    decomposed = unicodedata.normalize(
-        "NFKD", str.__str__(value))
+    raw = unicodedata.normalize("NFKD", str.__str__(value))
+    # Fixpoint: a fold can put a neighbour in word position
+    # ("S1@T1"); the canon must be idempotent or stored
+    # identities drift on re-canonicalization.
+    for _pass in range(4):
+        folded = []
+        for i, c in enumerate(raw):
+            if c in _LEET:
+                prev = raw[i - 1] if i else ""
+                nxt = raw[i + 1] if i + 1 < len(raw) else ""
+                if (prev.isalpha() and not nxt.isdigit()) or \
+                        (nxt.isalpha() and not (
+                            prev.isalpha() or prev.isdigit())):
+                    c = _LEET[c]
+            folded.append(c)
+        if "".join(folded) == raw:
+            break
+        raw = "".join(folded)
+    decomposed = raw
     kept = []
     for c in decomposed:
         if unicodedata.category(c) in ("Cf", "Mn", "Me"):
@@ -108,7 +134,8 @@ def _canon(value, *, separators: bool = True) -> str:
         if c.isspace() or (separators and c in "_-"):
             continue
         kept.append(c)
-    return "".join(kept).casefold()
+    # i/l are one letter in identity space (exec9c).
+    return "".join(kept).casefold().replace("i", "l")
 
 
 def _flag(value, default: bool = True) -> bool:
@@ -1016,6 +1043,10 @@ class TickManager:
         # one shape in the stepper and booked another here.
         try:
             _targets = getattr(request, "targets", None)
+            # Capture BEFORE the snapshot replaces the request
+            # (exec9c: reading playbook off the snapshot, which
+            # has none, silently dropped the layer identity).
+            _req_playbook = getattr(request, "playbook", "")
             request = OrderRequest(
                 symbol=getattr(request, "symbol", None),
                 direction=getattr(request, "direction", None),
@@ -1032,7 +1063,6 @@ class TickManager:
                 bar_index=getattr(request, "bar_index", 0),
                 is_scalp=getattr(request, "is_scalp", False)
                 is True)
-            _req_playbook = getattr(request, "playbook", "")
         except Exception:  # noqa: BLE001 - unreadable request
             _req_playbook = ""
         pos = self._stepper.open(ticket=ticket, request=request,
@@ -1048,8 +1078,7 @@ class TickManager:
             if _vol_raw is not None else None
         symbol = getattr(request, "symbol", None)
         if tkt is None or d is None or volume is None \
-                or not isinstance(symbol, str) \
-                or not any(c.isascii() and c.isalnum() for c in symbol):
+                or not _symbol_ok(symbol):
             # No honest identity/direction/size to manage: the
             # degenerate-marked position is returned unbooked.
             # Size5c: oversize/sub-minimum volume used to be
@@ -1553,8 +1582,7 @@ class TickManager:
         bar = -1 if entry_bar is None else _integral(entry_bar)
         if tkt is None or _direction(direction) is None \
                 or vol is None or entry is None \
-                or not isinstance(symbol, str) or not symbol.strip() \
-                or not any(c.isascii() and c.isalnum() for c in symbol) \
+                or not _symbol_ok(symbol) \
                 or bar is None or bar < -1:
             # entry_bar inf used to raise OverflowError past the
             # ValueError journal-and-skip contract; str/True were
@@ -2176,7 +2204,10 @@ class TickManager:
         # and a tick >50% from entry is a corrupt print — the
         # broker SL, not this tick, owns a real gap that size.
         volume = min(volume, orig, _VOLUME_MAX)
-        if (price - entry) * d > entry * _STOP_DIST_MAX_REL:
+        if (price - entry) * d >= entry * _STOP_DIST_MAX_REL:
+            # Exactly half the entry favourable is foreign
+            # scale too (exec9c: a 1850 tick on a 3700 short
+            # minted a chandelier lock at fabricated R).
             # Favourable corrupt print only: an adverse gap
             # through the stop already netted above and must
             # never be silenced by this guard.

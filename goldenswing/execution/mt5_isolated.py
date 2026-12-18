@@ -81,6 +81,33 @@ _DEFAULT_TIMEOUT = 60.0
 _MAX_LINE = 64 * 1024 * 1024
 
 
+_SECRET_KEY_NORMS = frozenset((
+    "password", "passwd", "secret", "token", "apitoken",
+    "apikey", "credential", "credentials", "auth"))
+
+
+def _redact_args(value, _depth=0):
+    """Kill-report args with secrets removed (exec9b): a
+    connect/hello death printed the MT5 password to console,
+    marker file and journal callback verbatim."""
+    if _depth > 8:
+        return "<...>"
+    if isinstance(value, dict):
+        return {
+            k: ("<redacted>" if isinstance(k, str)
+                and _key_norm(k) in _SECRET_KEY_NORMS
+                else _redact_args(v, _depth + 1))
+            for k, v in list(dict.items(value))[:64]}
+    if isinstance(value, (list, tuple)):
+        items = list(list.__iter__(value)) \
+            if isinstance(value, list) \
+            else list(tuple.__iter__(value))
+        return [_redact_args(v, _depth + 1) for v in items[:64]]
+    if isinstance(value, str):
+        return str.__str__(value)[:200]
+    return value
+
+
 class NativeCallKilled(RuntimeError):
     """A native call hard-killed the worker mid-call.
 
@@ -92,12 +119,12 @@ class NativeCallKilled(RuntimeError):
     def __init__(self, method: str, args, pid: int | None,
                  reason: str) -> None:
         self.method = method
-        self.args = args
+        self.call_args = _redact_args(args)
         self.pid = pid
         self.reason = reason
         super().__init__(
-            f"native call {method}({args!r}) killed the worker "
-            f"(pid {pid}): {reason}")
+            f"native call {method}({self.call_args!r}) killed "
+            f"the worker (pid {pid}): {reason}")
 
 
 class _DuplicateKeyError(ValueError):
@@ -362,7 +389,16 @@ class _WorkerClient:
         # request went out carrying the second's config.
         cfg = feed_cfg if feed_cfg is not None else self._feed_cfg
         if cfg is not None and method.startswith("feed."):
-            req["feed_cfg"] = cfg
+            # Password rides hello/connect only (exec9b): it
+            # rode EVERY feed.* envelope, and the worker
+            # replaced its cfg credentials from any tick call.
+            # The stored cfg keeps it for a respawn hello; the
+            # wire copy is redacted and the worker preserves
+            # its existing credentials.
+            wire_cfg = dict(cfg)
+            if wire_cfg.get("password") is not None:
+                wire_cfg["password"] = None
+            req["feed_cfg"] = wire_cfg
         try:
             self._proc.stdin.write(
                 (json.dumps(req) + "\n").encode("utf-8"))
@@ -492,8 +528,9 @@ class _WorkerClient:
         runner-wired callback (journal).  Best-effort throughout
         — reporting must never raise into the caller."""
         stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        text = (f"mt5_NATIVE_KILL {exc.method}({exc.args!r}) "
-                f"pid={exc.pid}: {exc.reason}")
+        text = (f"mt5_NATIVE_KILL {exc.method}"
+                f"({exc.call_args!r}) pid={exc.pid}: "
+                f"{exc.reason}")
         try:
             print(f"MT5: native call killed the worker — {text} "
                   "— worker respawns on the next call", flush=True)
@@ -604,6 +641,7 @@ def _frame_from_wire(data) -> pd.DataFrame:
                        or len(r) != len(columns) for r in rows) \
                 or any(not isinstance(c, str) or not c
                        or len(c) > 64 for c in columns) \
+                or not columns \
                 or len({_key_norm(c) for c in columns}) \
                 != len(columns) \
                 or any(c not in _FRAME_COLUMNS for c in columns):
@@ -627,6 +665,28 @@ def _frame_from_wire(data) -> pd.DataFrame:
             raise RuntimeError(
                 "worker dataframe index incoherent — bars "
                 "unknown, never fabricated")
+        # time/flags cells are labels, never containers
+        # (exec9b: {"allow_live": true} rode in a flags cell).
+        for col in ("time", "flags"):
+            if col in columns:
+                pos = columns.index(col)
+                for row in rows:
+                    cell = row[pos]
+                    if col == "time":
+                        ok = cell is None or (
+                            isinstance(cell, str)
+                            and len(cell) <= 64) or (
+                            isinstance(cell, (int, float))
+                            and not isinstance(cell, bool)
+                            and math.isfinite(cell))
+                    else:
+                        ok = cell is None or (
+                            type(cell) is int
+                            and abs(cell) <= 2 ** 31)
+                    if not ok:
+                        raise RuntimeError(
+                            f"worker dataframe {col} corrupt "
+                            "— bars unknown")
         frame = pd.DataFrame(rows, columns=columns, index=idx)
         for col in frame.columns:
             if col in ("open", "high", "low", "close",
@@ -638,6 +698,27 @@ def _frame_from_wire(data) -> pd.DataFrame:
                         f"worker dataframe {col} corrupt — "
                         "bars unknown")
                 frame[col] = values
+        # Every price column carries the envelope alone
+        # (exec9b: a close-only frame at 1e12 / -5, or a
+        # bid-only frame, bypassed the OHLC-set checks).
+        for col in ("open", "high", "low", "close", "bid",
+                    "ask"):
+            if col in columns and (
+                    bool((frame[col] < 1e-4).any())
+                    or bool((frame[col] > 1e7).any())):
+                raise RuntimeError(
+                    f"worker dataframe {col} outside price "
+                    "envelope — bars unknown")
+        for col in ("volume", "real_volume", "tick_volume"):
+            if col in columns and bool(
+                    (frame[col] > 1e15).any()):
+                raise RuntimeError(
+                    f"worker dataframe {col} absurd — bars "
+                    "unknown")
+        if "spread" in columns and bool(
+                (frame["spread"] > 1e7).any()):
+            raise RuntimeError(
+                "worker dataframe spread absurd — bars unknown")
         if {"open", "high", "low", "close"} <= set(columns):
             ohlc = frame[["open", "high", "low", "close"]]
             if bool((ohlc < 1e-4).any().any()) \
@@ -648,7 +729,9 @@ def _frame_from_wire(data) -> pd.DataFrame:
                              .max(axis=1)).any()) \
                     or bool((frame["low"]
                              > frame[["open", "close"]]
-                             .min(axis=1)).any()):
+                             .min(axis=1)).any()) \
+                    or bool((frame["high"]
+                             > frame["low"] * 10.0).any()):
                 raise RuntimeError(
                     "worker dataframe OHLC incoherent — bars "
                     "unknown, never fabricated")
@@ -660,7 +743,9 @@ def _frame_from_wire(data) -> pd.DataFrame:
                     "unknown")
         if {"bid", "ask"} <= set(columns) and (
                 bool((frame["bid"] < 1e-4).any())
-                or bool((frame["ask"] < frame["bid"]).any())):
+                or bool((frame["ask"] <= frame["bid"]).any())
+                or bool(((frame["ask"] - frame["bid"])
+                         > frame["bid"] * 0.02).any())):
             raise RuntimeError(
                 "worker dataframe bid/ask incoherent — ticks "
                 "unknown")
@@ -817,7 +902,18 @@ class IsolatedMT5Feed:
 
     def _sync_symbol(self) -> None:
         sym = self.client.last_symbol
-        if sym:
+        if not sym:
+            return
+        # Same instrument only (exec9b): a clean-shaped
+        # foreign reply symbol (EURUSD / XAUUSDJPY) flipped
+        # the traded instrument; broker gold variants
+        # (XAUUSDm / XAUUSD.r) are the honest sync.
+        current = getattr(self.cfg, "symbol", None)
+        gold = r"XAUUSD(?:[._-][A-Za-z0-9]{1,6}|[A-Za-z])?"
+        if isinstance(current, str) and (
+                sym == current
+                or (re.fullmatch(gold, current)
+                    and re.fullmatch(gold, sym))):
             self.cfg.symbol = sym
 
     def _call(self, method: str, args: dict | None = None,
@@ -890,6 +986,13 @@ class IsolatedMT5Feed:
              "warn_short": warn_short}))
 
     def bars_range(self, tf: str, start, end) -> pd.DataFrame:
+        tf, _c, _w = self._bars_args(tf, 1, True)
+        for bound in (start, end):
+            if not isinstance(bound, datetime):
+                raise TypeError(
+                    f"range bound {bound!r} is not a datetime")
+        if end < start:
+            raise TypeError("range end precedes start")
         return _frame_from_wire(self._call(
             "feed.bars_range",
             {"tf": tf, "start": start.isoformat(),
@@ -923,18 +1026,43 @@ class IsolatedMT5Feed:
         worker-side feed serves it from its disk cache when one is
         configured, fetching only the delta.  Same return shape as
         :meth:`goldenswing.feed.mt5.MT5Feed.warm_one`."""
+        tf, _c, _w = self._bars_args(tf, 1, True)
         return _frame_from_wire(self._call(
             "feed.warm_one", {"tf": tf}))
 
     def fetch_new_all(self, since_by_tf: dict | None = None, *,
                       tfs=None) -> dict[str, pd.DataFrame]:
-        since = {k: (v.isoformat() if hasattr(v, "isoformat")
-                     else str(v))
-                 for k, v in (since_by_tf or {}).items()}
+        if since_by_tf is not None and not isinstance(
+                since_by_tf, dict):
+            raise TypeError("since_by_tf is not a TF map")
+        since = {}
+        for k, v in dict.items(since_by_tf or {}):
+            if not isinstance(k, str) or not re.fullmatch(
+                    r"[A-Z][A-Z0-9]{0,7}", k):
+                raise TypeError(f"since TF {k!r} is corrupt")
+            if isinstance(v, datetime):
+                since[k] = v.isoformat()
+            elif isinstance(v, str) and len(v) <= 64:
+                since[k] = v
+            else:
+                raise TypeError(
+                    f"since stamp {v!r} is not a datetime")
+        tf_list = None
+        if tfs is not None:
+            if not isinstance(tfs, (list, tuple)):
+                raise TypeError("tfs is not a TF list")
+            tf_list = list(list.__iter__(tfs)) \
+                if isinstance(tfs, list) \
+                else list(tuple.__iter__(tfs))
+            if len(tf_list) > 64 or any(
+                    not isinstance(t, str) or not re.fullmatch(
+                        r"[A-Z][A-Z0-9]{0,7}", t)
+                    for t in tf_list) \
+                    or len(set(tf_list)) != len(tf_list):
+                raise TypeError("tfs roster is corrupt")
         return _frames_from_wire(self._call(
             "feed.fetch_new_all",
-            {"since_by_tf": since,
-             "tfs": list(tfs) if tfs is not None else None}))
+            {"since_by_tf": since, "tfs": tf_list}))
 
     def poll_status(self) -> dict:
         """Feed status, fail-closed at the wire seam (feed4c):
@@ -973,6 +1101,12 @@ class IsolatedMT5Feed:
                                symbol=self.cfg.symbol)
 
     def ticks_range(self, start, end) -> pd.DataFrame:
+        for bound in (start, end):
+            if not isinstance(bound, datetime):
+                raise TypeError(
+                    f"range bound {bound!r} is not a datetime")
+        if end < start:
+            raise TypeError("range end precedes start")
         return _frame_from_wire(self._call(
             "feed.ticks_range",
             {"start": start.isoformat(), "end": end.isoformat()}))
@@ -1135,14 +1269,25 @@ class IsolatedMT5Feed:
                     or (symbol is not None and psymbol != symbol) \
                     or type(direction) is not int \
                     or direction not in (1, -1) \
-                    or volume is None or not 0 < volume <= 10_000 \
+                    or volume is None \
+                    or not 0.001 <= volume <= 10_000 \
                     or entry is None \
                     or (d.get("sl") not in (None, 0) and sl is None) \
                     or (d.get("tp") not in (None, 0) and tp is None) \
+                    or (sl is not None
+                        and (entry - sl) * direction <= 0) \
                     or (tp is not None
                         and (tp - entry) * direction <= 0) \
                     or magic is None or not 0 <= magic < 2 ** 63 \
                     or comment is None or len(comment) > 258 \
+                    or not (d.get("open_time") is None
+                            or (type(d.get("open_time")) is int
+                                and 0 <= d.get("open_time")
+                                <= time.time() + 2 * 86400)
+                            or (isinstance(
+                                    d.get("open_time"), str)
+                                and len(d.get("open_time"))
+                                <= 64)) \
                     or _respelled_keys(d, (
                         "ticket", "symbol", "direction", "volume",
                         "entry_price", "sl", "tp", "magic",
@@ -1247,13 +1392,19 @@ class IsolatedMT5Executor:
                 or (ticket is not None and res.ticket != ticket) \
                 or res.retcode not in done_retcodes \
                 or (need_fill and (_wire_price(res.price) is None
-                                   or res.volume <= 0)) \
+                                   or res.volume < 0.001)) \
                 or (max_volume is not None
                     and res.volume > max_volume * (1 + 1e-9)):
             return cls._unknown(
                 what,
                 f"success reply without sane facts ({result!r})",
                 ticket if ticket is not None else res.ticket)
+        # Crossed/one-sided bid-ask evidence (exec9b) is
+        # stripped, never journalled as the judged tick.
+        if res.bid is None or res.ask is None \
+                or res.ask <= res.bid \
+                or res.ask - res.bid > 0.02 * res.bid:
+            res.bid = res.ask = None
         return res
 
     def _send_call(self, method: str, args: dict, what: str,
@@ -1450,10 +1601,13 @@ class IsolatedMT5Executor:
                 or (symbol is not None and psymbol != symbol) \
                 or type(direction) is not int \
                 or direction not in (1, -1) \
-                or volume is None or not 0 < volume <= 10_000 \
+                or volume is None \
+                or not 0.001 <= volume <= 10_000 \
                 or entry is None \
                 or (d.get("sl") not in (None, 0) and sl is None) \
                 or (d.get("tp") not in (None, 0) and tp is None) \
+                or (sl is not None
+                    and (entry - sl) * direction <= 0) \
                 or (tp is not None
                     and (tp - entry) * direction <= 0) \
                 or magic is None or not 0 <= magic < 2 ** 63 \
@@ -1511,6 +1665,17 @@ class IsolatedMT5Executor:
             "place_order", need_fill=True,
             max_volume=float(wire.volume),
             done_retcodes=done)
+        if res.ok and placed_price is None:
+            # Foreign-scale market fill (exec9b): price 0.0001
+            # against a 4000 entry_ref booked as the fill.
+            ref = _wire_price(wire.entry_ref) or _wire_price(
+                wire.stop_loss)
+            if ref is not None and not (
+                    ref * 0.5 <= res.price <= ref * 1.5):
+                return self._unknown(
+                    "place_order",
+                    f"fill price {res.price} is foreign-scale "
+                    f"against reference {ref}", res.ticket)
         if res.ok and placed_price is not None and (
                 abs(res.price - placed_price)
                 > max(1e-6, placed_price * 1e-9)
@@ -1547,7 +1712,7 @@ class IsolatedMT5Executor:
                     or type(direction) is not int \
                     or direction not in (1, -1) \
                     or price is None or volume is None \
-                    or not 0 < volume <= 10_000 \
+                    or not 0.001 <= volume <= 10_000 \
                     or (d.get("sl") not in (None, 0) and sl is None) \
                     or (d.get("tp") not in (None, 0) and tp is None) \
                     or (sl is not None

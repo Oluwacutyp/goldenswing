@@ -117,6 +117,18 @@ def _stored_items(value) -> list | None:
     return None
 
 
+def _safe_repr(value, cap: int = 80) -> str:
+    """Bounded repr that cannot crash (exec9a): a huge int
+    (10**5000) in a message f-string raised ValueError from
+    the int->str digit limit inside OrderResult construction
+    and the demo gate — after the send."""
+    try:
+        text = repr(value)
+    except BaseException:  # noqa: BLE001 - unreadable shape
+        return f"<{type(value).__name__} unreadable>"
+    return text if len(text) <= cap else text[:cap] + "…"
+
+
 def _finite_positive(value) -> bool:
     v = _num(value)
     return v is not None and v > 0
@@ -172,7 +184,7 @@ def validate_order_request(request: OrderRequest) -> OrderResult | None:
     (size4c probe: validate(None) raised)."""
     try:
         return _validate_order_request(request)
-    except Exception:  # noqa: BLE001 - unreadable request shape
+    except BaseException:  # noqa: BLE001 - unreadable request shape
         return OrderResult(
             False, message="order request unreadable — refused",
             reason_code="order.invalid_request")
@@ -501,10 +513,23 @@ class OrderResult:
         # "ok"/len 2 over 20000 stored chars journalled the
         # stored junk; reason_code likewise.
         message = _stored_str(self.message)
+        if message:
+            # Control/format/surrogate injection (exec9a): a
+            # newline in a result message forged TAKE lines in
+            # journals/alerts.  Printable text only.
+            import unicodedata as _ud
+            message = "".join(
+                " " if _ud.category(c) in
+                ("Cc", "Cf", "Cs", "Zl", "Zp") else c
+                for c in message)
         self.message = message[:10_000] if message else ""
         reason = _stored_str(self.reason_code)
+        # Reason codes are a strict taxonomy shape (exec9a):
+        # "order.x\nTAKE" rode verbatim into funnel records.
+        import re as _re
         self.reason_code = reason if reason is not None \
-            and 1 <= len(reason) <= 64 else None
+            and _re.fullmatch(r"[a-z][a-z0-9_]*(\.[a-z0-9_]+)+",
+                              reason) else None
         for name in ("bid", "ask"):
             v = _num(getattr(self, name))
             setattr(self, name, v if v is not None
@@ -526,8 +551,8 @@ class OrderResult:
             self.ok = False
             self.message = (
                 f"contradictory result: ok with retcode "
-                f"{_raw_retcode!r:.80} / reason "
-                f"{_raw_reason!r:.80} "
+                f"{_safe_repr(_raw_retcode)} / reason "
+                f"{_safe_repr(_raw_reason)} "
                 f"— outcome unknown, reconcile "
                 f"({self.message})")[:10_000]
             self.reason_code = "order.unknown_broker"
@@ -551,7 +576,7 @@ def snapshot_order_request(request):
                    ("bar_index", 0), ("magic", 0),
                    ("comment", ""), ("order_kind", "market"),
                    ("order_price", 0.0), ("is_scalp", False))}
-    except Exception:  # noqa: BLE001 - unreadable request shape
+    except BaseException:  # noqa: BLE001 - unreadable request shape
         return OrderResult(
             False, message="order request unreadable — refused",
             reason_code="order.invalid_request")
@@ -617,7 +642,7 @@ def normalize_order_result(res) -> OrderResult:
     # __dict__ keys, separators/format/case folded.
     try:
         _attrs = vars(res)
-    except Exception:  # noqa: BLE001 - no __dict__, no twins
+    except BaseException:  # noqa: BLE001 - no __dict__, no twins
         _attrs = {}
     if isinstance(_attrs, dict):
         import unicodedata as _ud
@@ -666,7 +691,7 @@ def normalize_order_result(res) -> OrderResult:
         _reason_raw = getattr(res, "reason_code", None)
         bid = _num(getattr(res, "bid", None))
         ask = _num(getattr(res, "ask", None))
-    except Exception:  # noqa: BLE001 - unreadable result shape
+    except BaseException:  # noqa: BLE001 - unreadable result shape
         return OrderResult(
             False, message="executor result unreadable — refused",
             reason_code="order.result_unreadable")
@@ -809,11 +834,18 @@ class AccountState:
         # corrupt-zero, never a licence to oversize.
         for name in ("balance", "equity", "free_margin"):
             v = _num(getattr(self, name))
-            setattr(self, name, v if v is not None else 0.0)
+            # Magnitude envelope (exec9a): 1e308 money from a
+            # forged executor shape sized as a licence; the
+            # MT5 read caps at 1e15, the shared shape does too.
+            setattr(self, name, v if v is not None
+                    and abs(v) <= 1e15 else 0.0)
         if self.free_margin > self.equity + max(
                 0.01, abs(self.equity) * 1e-9):
             self.free_margin = 0.0
         currency = _stored_str(self.currency)
+        if currency is not None and len(currency) == 3 \
+                and currency.isascii() and currency.isalpha():
+            currency = currency.upper()
         self.currency = currency if currency is not None \
             and 1 <= len(currency) <= 8 \
             and all(33 <= ord(c) <= 126 for c in currency) else ""
@@ -921,7 +953,7 @@ class Executor(ABC):
         keeps the old (finite total, unstopped) shape."""
         try:
             positions = self.positions()
-        except Exception:  # noqa: BLE001 - book unreadable
+        except BaseException:  # noqa: BLE001 - book unreadable
             return math.inf, 1
         positions = _stored_items(positions)
         if positions is None:
@@ -958,7 +990,7 @@ class Executor(ABC):
                     self.symbol_spec(symbol_raw)
                 money = _num(sp.money_for_move(
                     abs(entry - sl), volume))
-            except Exception:  # noqa: BLE001 - spec unreadable
+            except BaseException:  # noqa: BLE001 - spec unreadable
                 money = None
             if money is None or money < 0 or \
                     (money == 0 and entry != sl):

@@ -77,14 +77,53 @@ _CONFUSABLES = {
 }
 
 
+_LEET = {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+         "7": "t", "8": "b", "@": "a", "$": "s"}
+
+
+def _leet_fold(decomposed: str) -> str:
+    """Leet digits/symbols inside a word are that word
+    (exec9c: "h0t_scalp" / "tr1gger" were fresh identities
+    that re-fired dedup).  A leet char folds only in word
+    position — preceded by a letter and not followed by a
+    digit, or followed by a letter at a word start — so
+    numeric identities (day/hour buckets, "t-1") keep their
+    digits and the fold is idempotent."""
+    # Fixpoint (exec9c): "S1@T1" folds @ only after 1->i
+    # lands; a non-idempotent canon drifts in state sanitize
+    # and refunds dedup/caps.
+    for _pass in range(4):
+        folded = _leet_fold_once(decomposed)
+        if folded == decomposed:
+            break
+        decomposed = folded
+    return decomposed
+
+
+def _leet_fold_once(decomposed: str) -> str:
+    out = []
+    for i, c in enumerate(decomposed):
+        if c in _LEET:
+            prev = decomposed[i - 1] if i else ""
+            nxt = decomposed[i + 1] if i + 1 < len(decomposed) \
+                else ""
+            if (prev.isalpha() and not nxt.isdigit()) or \
+                    (nxt.isalpha()
+                     and not (prev.isalpha() or prev.isdigit())):
+                c = _LEET[c]
+        out.append(c)
+    return "".join(out)
+
+
 def _canon_text(text: str) -> str:
     """One canonical identity spelling (exec7c): NFKD, format
     chars (zero-width, word joiner, soft hyphen, bidi
     controls, variation selectors) and combining marks
-    stripped, homoglyphs folded, casefolded, whitespace /
-    underscore / hyphen separators removed — respellings of
-    one identity dedupe, never re-arm."""
-    decomposed = unicodedata.normalize("NFKD", str.__str__(text))
+    stripped, homoglyphs and leet folded, casefolded,
+    whitespace / underscore / hyphen separators removed —
+    respellings of one identity dedupe, never re-arm."""
+    decomposed = _leet_fold(
+        unicodedata.normalize("NFKD", str.__str__(text)))
     kept = []
     for c in decomposed:
         if unicodedata.category(c) in ("Cf", "Mn", "Me"):
@@ -93,7 +132,9 @@ def _canon_text(text: str) -> str:
         if c.isspace() or c in "_-":
             continue
         kept.append(c)
-    return "".join(kept).casefold()
+    # i/l are one letter in identity space (exec9c:
+    # "fa1se"/"hot_sca1p" leet for false/hot_scalp).
+    return "".join(kept).casefold().replace("i", "l")
 
 
 def _stored_float(value) -> float | None:
@@ -123,7 +164,21 @@ _MISSING = object()
 
 def _cfg_field(cfg, name):
     """Config field or _MISSING; a raising property is present-
-    but-unreadable (None), never an AttributeError (size4c)."""
+    but-unreadable (None), never an AttributeError (size4c).
+    A respelled twin field (exec9c: ``max_daily_trade5``) is
+    present-but-unreadable too — reading it as missing made
+    the cap unlimited; beside the exact field it is an
+    ambiguous twin and likewise unreadable."""
+    try:
+        stored = vars(cfg)
+    except Exception:  # noqa: BLE001 - no stored fields
+        stored = None
+    if isinstance(stored, dict):
+        canon = _canon_text(name)
+        for key in list(dict.keys(stored)):
+            if isinstance(key, str) and key != name \
+                    and _canon_text(key) == canon:
+                return None
     try:
         return getattr(cfg, name, _MISSING)
     except Exception:  # noqa: BLE001 - unreadable config field
@@ -597,11 +652,20 @@ def session_multiplier(
         session in table  # noqa: B015 - hostility probe
         # Stored items + canonical keys (exec7c): a respelled
         # session key or a lying mapping read as missing.
-        canon_table = {_canon_text(k): v
-                       for k, v in list(dict.items(table))
-                       if isinstance(k, str)}
+        # Canon-duplicate keys (exec9c: {"ASIA": 0.1,
+        # "asia": 2.0} / leet twin) are one session wearing
+        # two spellings — the minimum governs, never the
+        # dict-order last writer oversizing the session.
+        canon_table: dict[str, list] = {}
+        for k, v in list(dict.items(table)):
+            if isinstance(k, str):
+                canon_table.setdefault(
+                    _canon_text(k), []).append(v)
         present = _canon_text(session) in canon_table
-        raw_mult = canon_table.get(_canon_text(session))
+        _raws = canon_table.get(_canon_text(session)) or []
+        _vals = [_stored_float(v) for v in _raws]
+        raw_mult = min(_vals) if _vals and all(
+            v is not None for v in _vals) else None
     except Exception:  # noqa: BLE001 - hostile mapping
         return min(fallback, 1.0)
     if not present:

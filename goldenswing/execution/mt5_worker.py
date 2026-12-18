@@ -62,6 +62,19 @@ from .mt5 import MT5Executor, sanitize_deviation, sanitize_magic
 
 _FEED_TUPLE_FIELDS = ("granularities", "auxiliary_tfs", "macro_tfs")
 
+_SECRET_KEY_NORMS = frozenset((
+    "password", "passwd", "secret", "token", "apitoken",
+    "apikey", "credential", "credentials", "auth"))
+
+
+def _key_norm(key) -> str:
+    import unicodedata
+    text = unicodedata.normalize("NFKC", key).casefold()
+    return "".join(c for c in text
+                   if c not in "_- ."
+                   and unicodedata.category(c)
+                   not in ("Mn", "Me", "Cf"))
+
 
 # ------------------------------------------------------------------ JSON
 _MAX_LINE = 64 * 1024 * 1024
@@ -128,7 +141,12 @@ def _json_safe(value, _depth=0):
                 else str(key)[:200]
             if key_s in out:
                 return None     # duplicate wire key: ambiguous
-            out[key_s] = _json_safe(item, _depth + 1)
+            # Secrets never ride a result (exec9b): a result
+            # dict carrying password/token leaked verbatim to
+            # parent consumers and journals.
+            out[key_s] = None if _key_norm(key_s) \
+                in _SECRET_KEY_NORMS else _json_safe(
+                    item, _depth + 1)
         return out
     if isinstance(value, (list, tuple)):
         items = list(list.__iter__(value)) \
@@ -137,12 +155,12 @@ def _json_safe(value, _depth=0):
         if len(items) > 1_000_000:
             return None
         return [_json_safe(v, _depth + 1) for v in items]
-    if is_dataclass(value):
+    if is_dataclass(value) and not isinstance(value, type):
         return _json_safe(asdict(value), _depth + 1)
-    try:
-        return str(value)[:10_000]
-    except Exception:  # noqa: BLE001 — unreadable object
-        return None
+    # Unknown shapes are absent, never str() (exec9b): a
+    # dying generator / arbitrary object rode as its repr
+    # string and read as a legitimate result downstream.
+    return None
 
 
 def _feed_cfg(data) -> MT5FeedConfig:
@@ -273,6 +291,17 @@ class _Worker:
                 for key in conn):
             raise TypeError("hello connect args corrupt")
         feed_cfg = _feed_cfg(feed_arg or {})
+        # One account identity (exec9b): feed demo evidence
+        # must never inherit onto an executor connected to a
+        # different login/server by explicit hello connect.
+        for field in ("login", "password", "server"):
+            feed_val = getattr(feed_cfg, field, None)
+            conn_val = conn.get(field)
+            if feed_val is not None and conn_val is not None \
+                    and feed_val != conn_val:
+                raise TypeError(
+                    f"hello connect {field} differs from feed "
+                    "cfg — one account identity only")
         mt5 = _load_mt5_module(args.get("mt5_module"),
                                kwargs_arg or {})
         self.feed = MT5Feed(feed_cfg, mt5_module=mt5)
@@ -321,26 +350,64 @@ class _Worker:
         if not isinstance(cfg_data, dict) or not cfg_data:
             raise TypeError("feed_cfg is not a non-empty object")
         if self.feed is not None:
-            self.feed.cfg = _feed_cfg(cfg_data)
+            new_cfg = _feed_cfg(cfg_data)
+            # Credential identity is hello/connect business
+            # (exec9b): a feed.* envelope flipping login/
+            # password/server re-pointed the next respawn /
+            # reconnect at another account.  A redacted
+            # password (None) preserves the existing one.
+            current = self.feed.cfg
+            for field in ("login", "server", "terminal_path"):
+                old = getattr(current, field, None)
+                new = getattr(new_cfg, field, None)
+                if old is not None and new is not None \
+                        and old != new:
+                    raise TypeError(
+                        f"feed_cfg {field} change refused — "
+                        "identity changes via hello/connect")
+                if new is None:
+                    setattr(new_cfg, field, old)
+            if new_cfg.password is None:
+                new_cfg.password = getattr(
+                    current, "password", None)
+            elif getattr(current, "password", None) is not None \
+                    and new_cfg.password != current.password:
+                raise TypeError(
+                    "feed_cfg password change refused — "
+                    "identity changes via hello/connect")
+            self.feed.cfg = new_cfg
 
     def _coerce_args(self, method: str, args: dict) -> dict:
         """JSON args -> the Python shapes the method expects."""
         if method == "feed.fetch_new_all":
             since = args.get("since_by_tf") or {}
+            import re as _re
             if not isinstance(since, dict) or any(
                     not isinstance(k, str)
-                    or not isinstance(v, str)
+                    or not _re.fullmatch(r"[A-Z][A-Z0-9]{0,7}", k)
+                    or not isinstance(v, str) or len(v) > 64
                     for k, v in since.items()):
                 raise TypeError("since_by_tf is not a TF map")
+            tfs = args.get("tfs")
+            if tfs is not None and (
+                    not isinstance(tfs, list) or len(tfs) > 64
+                    or any(not isinstance(t, str)
+                           or not _re.fullmatch(
+                               r"[A-Z][A-Z0-9]{0,7}", t)
+                           for t in tfs)
+                    or len(set(tfs)) != len(tfs)):
+                raise TypeError("tfs roster is corrupt")
             args = dict(args, since_by_tf={
                 k: pd.Timestamp(v) for k, v in since.items()})
         elif method in ("feed.ticks_range", "feed.bars_range"):
             if not isinstance(args.get("start"), str) \
                     or not isinstance(args.get("end"), str):
                 raise TypeError("range bounds are not ISO strings")
-            args = dict(args,
-                        start=datetime.fromisoformat(args["start"]),
-                        end=datetime.fromisoformat(args["end"]))
+            start = datetime.fromisoformat(args["start"])
+            end = datetime.fromisoformat(args["end"])
+            if end < start:
+                raise TypeError("range end precedes start")
+            args = dict(args, start=start, end=end)
         elif method == "executor.place_order":
             request = args.get("request")
             if not isinstance(request, dict):
@@ -378,19 +445,48 @@ class _Worker:
         if not isinstance(method, str) or not isinstance(args, dict):
             raise TypeError(f"unknown worker method {method!r}")
         args = self._coerce_args(method, dict(args))
-        # Public methods only (exec6a): executor.__init__ /
-        # feed._private dispatched by getattr name.
+        # Allowlist only (exec9b; exec6a barred privates):
+        # any other public attribute/method on the owned
+        # objects dispatched by name over the wire.
+        allowed = {
+            "feed": frozenset((
+                "available", "connect", "shutdown", "bars_for",
+                "bars", "bars_range", "warm_start_all",
+                "warm_tfs", "warm_one", "fetch_new_all",
+                "poll_status", "tick", "ticks_range",
+                "market_open", "order_margin", "account_state",
+                "open_positions")),
+            "executor": frozenset((
+                "connect", "shutdown", "ping", "copy_rates_h1",
+                "symbol_spec", "account_state", "positions",
+                "place_order", "pending_orders",
+                "cancel_pending", "modify_sl",
+                "sl_constraints", "close_position",
+                "close_all", "closing_deal")),
+        }
         for prefix, owner in (("feed.", self.feed),
                               ("executor.", self.executor)):
             if method.startswith(prefix):
                 name = method[len(prefix):]
-                if not name.isascii() or not name.isidentifier() \
-                        or name.startswith("_"):
+                if name not in allowed[prefix[:-1]]:
                     raise RuntimeError(
                         f"unknown worker method {method!r}")
                 if owner is None:
                     raise RuntimeError(
                         f"worker {prefix[:-1]} not built (no hello)")
+                if method == "executor.connect" \
+                        and self.feed is not None:
+                    cfg = self.feed.cfg
+                    for field in ("login", "password",
+                                  "server"):
+                        old = getattr(cfg, field, None)
+                        new = args.get(field)
+                        if old is not None and new is not None \
+                                and old != new:
+                            raise TypeError(
+                                f"executor connect {field} "
+                                "differs from feed cfg — one "
+                                "account identity only")
                 return getattr(owner, name)(**args)
         raise RuntimeError(f"unknown worker method {method!r}")
 
@@ -489,8 +585,22 @@ def main() -> int:
             if not isinstance(symbol, str) \
                     or not 1 <= len(symbol) <= 32:
                 symbol = None
+            error = f"{type(exc).__name__}: {exc}"
+            # Scrub the known credential + password= shapes
+            # (exec9b): a connect exception echoing the
+            # password rode the error reply to journals.
+            known_pw = getattr(
+                getattr(worker.feed, "cfg", None),
+                "password", None) if worker.feed else None
+            if isinstance(known_pw, str) and known_pw:
+                error = error.replace(known_pw, "<redacted>")
+            import re as _re
+            error = _re.sub(
+                r"(?i)(password|passwd|secret|token)"
+                r"(\s*[=:]\s*)\S+",
+                r"\1\2<redacted>", error)
             reply = {"id": req_id, "ok": False,
-                     "error": f"{type(exc).__name__}: {exc}"[:2000],
+                     "error": error[:2000],
                      "symbol": symbol}
         if not _write_line(out, json.dumps(reply)):
             break

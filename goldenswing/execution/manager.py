@@ -24,7 +24,9 @@ from __future__ import annotations
 
 import math
 import numbers
+import unicodedata
 from dataclasses import dataclass, field
+from decimal import Decimal
 from fractions import Fraction
 
 from ..backtest.harness import ExitConfig
@@ -43,6 +45,11 @@ def _fin(value) -> float | None:
     ``numbers.Real`` registration has no stored value and is
     refused, as are Decimal and hostile ``__float__`` objects
     (the hook is never invoked)."""
+    if type(value) is Decimal:
+        # Exact Decimal is a producer number shape (exec9c,
+        # the tick-tier precedent); a Decimal subclass with a
+        # lying __float__ stays refused below.
+        return float(value) if value.is_finite() else None
     if isinstance(value, bool) \
             or not isinstance(value, numbers.Real):
         return None
@@ -126,6 +133,60 @@ def _clean_targets(raw) -> tuple[float, ...]:
     # close classifier / profit-lock progress as a real pool.
     return tuple(t for t in (_pos_fin(x) for x in items[:64])
                  if t is not None and 1e-4 <= t <= 1e7)
+
+
+def _symbol_ok(value) -> bool:
+    """A broker symbol spelling (exec9c): exact ASCII
+    alphanumerics plus ``._-``, no padding — a homoglyph
+    respelling ("ХАUUSD") booked a position under a symbol
+    reconcile-by-symbol could never find."""
+    if not isinstance(value, str):
+        return False
+    text = str.__str__(value)
+    return 1 <= len(text) <= 32 and text == text.strip() \
+        and any(c.isascii() and c.isalpha() for c in text) \
+        and all(c.isascii() and (c.isalnum() or c in "._-")
+                for c in text)
+
+
+_BAR_CONFUSABLES = {
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u03bf": "o", "\u03b1": "a", "\u043d": "h",
+    "\u043a": "k", "\u043c": "m", "\u0442": "t",
+    "\u0432": "b", "\u0454": "e", "\u0455": "s",
+}
+_BAR_LEET = {"0": "o", "1": "i", "3": "e", "4": "a",
+             "5": "s", "7": "t", "8": "b", "@": "a", "$": "s"}
+
+
+def _bar_key(value) -> str:
+    """Canonical bar-field spelling (exec9c): homoglyph /
+    leet / separator respellings of open/high/low/close are
+    the same field — exact-key reads let a respelled bar
+    evade the protective stop entirely."""
+    if not isinstance(value, str):
+        return ""
+    decomposed = unicodedata.normalize(
+        "NFKD", str.__str__(value))
+    kept = []
+    for i, c in enumerate(decomposed):
+        if unicodedata.category(c) in ("Cf", "Mn", "Me"):
+            continue
+        if c in _BAR_LEET:
+            prev = decomposed[i - 1] if i else ""
+            nxt = decomposed[i + 1] \
+                if i + 1 < len(decomposed) else ""
+            if (prev.isalpha() and not nxt.isdigit()) or \
+                    (nxt.isalpha() and not (
+                        prev.isalpha() or prev.isdigit())):
+                c = _BAR_LEET[c]
+        c = _BAR_CONFUSABLES.get(c, c)
+        if c.isspace() or c in "_-":
+            continue
+        kept.append(c)
+    return "".join(kept).casefold().replace("i", "l")
 
 
 @dataclass
@@ -275,8 +336,7 @@ class ExitStepper:
                 or not 1e-4 <= fill <= 1e7 or stop_loss is None \
                 or not 1e-4 <= stop_loss <= 1e7 or volume is None \
                 or not 0.001 <= volume <= 100.0 or ebar is None \
-                or not isinstance(symbol, str) or not symbol.strip() \
-                or not any(c.isascii() and c.isalnum() for c in symbol) \
+                or not _symbol_ok(symbol) \
                 or (fill - stop_loss) * d <= fill * 1e-5 \
                 or (fill - stop_loss) * d > fill * 0.5:
             return self._degenerate(tkt, symbol, d, ebar)
@@ -374,15 +434,41 @@ class ExitStepper:
         # Stored bar fields (exec7c): a dict subclass whose
         # get() flips between the validity read and the stop
         # read judged one bar and dispatched on another.
-        o = _pos_fin(dict.get(bar, "open"))
-        h = _pos_fin(dict.get(bar, "high"))
-        l = _pos_fin(dict.get(bar, "low"))
-        c = _pos_fin(dict.get(bar, "close"))
-        bar_ok = None not in (o, h, l, c) and h >= l \
+        # Respelled keys (exec9c) are the same fields in
+        # costume: the protective adverse extreme reads them
+        # (most adverse of any duplicate spelling), but a
+        # respelled/duplicate bar is never a sane bar for
+        # partial/trail purposes.  Exactly half the entry
+        # favourable is foreign scale, not a bar (exec9c).
+        _fields: dict[str, list] = {}
+        _respelled = False
+        for _k, _v in list(dict.items(bar))[:64]:
+            _canon = _bar_key(_k)
+            if _canon in ("open", "hlgh", "low", "close"):
+                if _k != {"hlgh": "high"}.get(_canon, _canon):
+                    _respelled = True
+                _fields.setdefault(_canon, []).append(
+                    _pos_fin(_v))
+        if any(len(v) > 1 for v in _fields.values()):
+            _respelled = True
+
+        def _field(name, pick=None):
+            vals = [v for v in _fields.get(name, [])
+                    if v is not None]
+            if not vals:
+                return None
+            return pick(vals) if pick else vals[0]
+
+        o = _field("open")
+        h = _field("hlgh", max if d == -1 else None)
+        l = _field("low", min if d == 1 else None)
+        c = _field("close")
+        bar_ok = not _respelled and None not in (o, h, l, c) \
+            and h >= l \
             and max(o, h, l, c) <= 1e7 \
             and min(o, h, l, c) >= 1e-4 and l <= o <= h \
             and l <= c <= h \
-            and (h - entry if d == 1 else entry - l) <= entry * 0.5
+            and (h - entry if d == 1 else entry - l) < entry * 0.5
         # Corrupt bar: no partial/trail read and it does not
         # count toward the horizon.  Size5c: open/close outside
         # [low, high] means the extremes are fabricated (a 130

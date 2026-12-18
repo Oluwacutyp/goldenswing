@@ -260,7 +260,11 @@ class ExnessPaperExecutor(PaperExecutor):
         if tracked is None:
             used = 1e18
         else:
+            _seen_ids: set[int] = set()
             for pos in tracked:
+                if id(pos) in _seen_ids:
+                    continue
+                _seen_ids.add(id(pos))
                 try:
                     used += self.margin_for(
                         getattr(pos, "entry_price", None),
@@ -290,6 +294,13 @@ class ExnessPaperExecutor(PaperExecutor):
         refusal = validate_order_request(request)
         if refusal is not None:
             return refusal
+        if request.order_kind != "market":
+            return OrderResult(
+                False, message="paper executor does not rest "
+                               f"{request.order_kind} orders — "
+                               "refused, never converted to "
+                               "market",
+                reason_code="order.invalid_request")
         # Volume captured once, underlying value (size6b).
         _vol = _pos_fin(request.volume)
         if _vol is None or _vol < 1e-8:
@@ -435,6 +446,9 @@ class ExnessPaperExecutor(PaperExecutor):
         # absent, pending work consumed before callbacks, fills
         # re-validated and fill-through-stop closed immediately.
         valid = _valid_bar(bar)
+        if valid is not None and not self._bar_scale_ok(
+                valid[1], valid[4]):
+            valid = None
         if valid is not None and self._is_replay(valid[0], bar):
             # Redelivered/regressing bar (modes8b): protective
             # only, exactly like a corrupt bar — pending work
@@ -452,8 +466,8 @@ class ExnessPaperExecutor(PaperExecutor):
                         continue
                     so_price = self._stop_out_price(pos)
                     d = _direction(pos.direction)
-                    adverse = _pos_fin(bar.get(
-                        "low" if d == 1 else "high")) \
+                    adverse = _pos_fin(dict.get(
+                        bar, "low" if d == 1 else "high")) \
                         if d is not None else None
                     if so_price is not None and adverse is not None \
                             and ((d == 1 and adverse <= so_price)
@@ -463,7 +477,8 @@ class ExnessPaperExecutor(PaperExecutor):
                             pos, None,
                             self._exit_price(so_price, d),
                             "stop_out_blowup",
-                            _integral(bar.get("index")) or 0,
+                            _integral(dict.get(bar, "index"))
+                            or 0,
                             events)
                         if self._balance < 0:
                             self._balance = 0.0
@@ -584,7 +599,11 @@ class ExnessPaperExecutor(PaperExecutor):
         legs = []
         tracked = list(dict.values(self._tracked)) \
             if isinstance(self._tracked, dict) else []
+        _seen_leg_ids: set[int] = set()
         for leg in tracked:
+            if id(leg) in _seen_leg_ids:
+                continue
+            _seen_leg_ids.add(id(leg))
             _d = _direction(getattr(leg, "direction", None))
             _entry = _pos_fin(getattr(leg, "entry_price", None))
             _vol = _pos_fin(getattr(leg, "volume", None))

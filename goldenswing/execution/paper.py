@@ -239,8 +239,14 @@ def _snapshot_request(request) -> OrderRequest | None:
             targets = list(list.__iter__(targets_raw))[:64]
         elif isinstance(targets_raw, tuple):
             targets = list(tuple.__iter__(targets_raw))[:64]
-        else:
+        elif targets_raw is None or targets_raw == []:
             targets = []
+        else:
+            # Dying generator / foreign container (exec9b):
+            # silently dropping targets booked a different
+            # trade than the one requested.  Sentinel refuses
+            # in validation, named.
+            targets = [None]
         symbol = _field("symbol")
         alert = _field("alert_id", "")
         comment = _field("comment", "")
@@ -377,6 +383,35 @@ class PaperExecutor(Executor):
         last = _integral(getattr(self, "_last_bar_index", None))
         return last is not None and idx <= last
 
+    def _bar_scale_ok(self, o: float, c: float) -> bool:
+        """Foreign-scale bar guard (exec9b): a bar at 10
+        against a 4000 book filled/closed/manual-closed at
+        fabricated prices and minted equity.  Reference is
+        the last close, else open entries / pending refs;
+        a >50% jump from it is a foreign print, protective
+        only (mirrors the account_state last_close cap)."""
+        ref = None
+        if isinstance(self._last_close, dict):
+            ref = _pos_fin(dict.get(
+                self._last_close, self._book_symbol()))
+        if ref is None and isinstance(self._tracked, dict):
+            for pos in list(dict.values(self._tracked)):
+                ref = _pos_fin(getattr(pos, "entry_price", None))
+                if ref is not None:
+                    break
+        if ref is None and isinstance(
+                self._pending_orders, list):
+            for _t, req in list(list.__iter__(
+                    self._pending_orders)):
+                ref = _pos_fin(getattr(req, "entry_ref", None)) \
+                    or _pos_fin(getattr(req, "stop_loss", None))
+                if ref is not None:
+                    break
+        if ref is None:
+            return True
+        return ref * 0.5 <= o <= ref * 1.5 \
+            and ref * 0.5 <= c <= ref * 1.5
+
     def _note_bar(self, idx: int, bar=None) -> None:
         self._last_bar_index = idx
         key = _bar_time_key(dict.get(bar, "time")) \
@@ -432,7 +467,13 @@ class PaperExecutor(Executor):
                 if isinstance(self._tracked, dict) else []
         except Exception:  # noqa: BLE001 - unreadable book
             tracked = []
+        _seen_ids: set[int] = set()
         for pos in tracked:
+            # Aliased object under two tickets (exec9b)
+            # double-counted floating equity.
+            if id(pos) in _seen_ids:
+                continue
+            _seen_ids.add(id(pos))
             d = _direction(getattr(pos, "direction", None))
             entry = _pos_fin(getattr(pos, "entry_price", None))
             volume = _pos_fin(getattr(pos, "volume", None))
@@ -496,14 +537,22 @@ class PaperExecutor(Executor):
             entry = _pos_fin(getattr(pos, "entry_price", None)) or 0.0
             volume = min(_pos_fin(getattr(pos, "volume", None))
                          or 0.0, 100.0)
-            stop = pos.active_stop
+            stop = _pos_fin(getattr(pos, "active_stop", None))
+            _dir = _direction(pos.direction) or 0
+            if stop is None or not entry or _dir == 0 or (
+                    (entry - stop) * _dir <= 0):
+                # Junk/wrong-side stop (exec9b) fabricated
+                # risk_money ~= entry x volume.
+                stop = None
             out.append(Position(
                 ticket=ticket, symbol=_pos_sym,
-                direction=_direction(pos.direction) or 0,
+                direction=_dir,
                 volume=volume, entry_price=entry,
                 sl=stop, magic=meta.magic,
                 alert_id=meta.alert_id, open_time=meta.open_time,
-                risk_money=self._money(abs(entry - stop), volume)))
+                risk_money=self._money(
+                    abs(entry - stop), volume)
+                if stop is not None else 0.0))
         return out
 
     def place_order(self, request: OrderRequest) -> OrderResult:
@@ -519,6 +568,18 @@ class PaperExecutor(Executor):
         refusal = validate_order_request(request)
         if refusal is not None:
             return refusal
+        if request.order_kind != "market":
+            # Never convert a resting order to market
+            # (exec9b): limit/stop queued here filled at the
+            # next bar open regardless of order_price.  Paper
+            # is a market-fill simulation; pending kinds
+            # refuse named instead of converting.
+            return OrderResult(
+                False, message=f"paper executor does not rest "
+                               f"{request.order_kind} orders — "
+                               "refused, never converted to "
+                               "market",
+                reason_code="order.invalid_request")
         if not _is_book_symbol(self._book_symbol(),
                                request.symbol):
             return OrderResult(
@@ -772,6 +833,8 @@ class PaperExecutor(Executor):
             # stop level (the open is unreadable).
             return self._protective_advance(bar)
         idx, o, _h, _l, c = valid
+        if not self._bar_scale_ok(o, c):
+            return self._protective_advance(bar)
         if self._is_replay(idx, bar):
             # Redelivered/regressing bar (modes8b): absent for
             # fills, manual closes, partials, trail and the
@@ -903,6 +966,13 @@ class PaperExecutor(Executor):
                 or not _on_spec_grid(self._spec, req.volume) \
                 or ticket in self._tracked:
             return
+        if req.order_kind != "market":
+            events.append({"kind": "fill_refused",
+                           "ticket": ticket, "price": o,
+                           "reason": "pending order kind "
+                                     "never converts to "
+                                     "market (paper)"})
+            return
         if not _is_book_symbol(self._book_symbol(), req.symbol):
             # Imported/mutated foreign pending (modes8b) never
             # fills at the gold bar.
@@ -923,6 +993,14 @@ class PaperExecutor(Executor):
         d = req.direction
         fill = _pos_fin(o + d * self._half_spread)
         if fill is None:
+            return
+        _ref = _pos_fin(req.entry_ref) or _pos_fin(req.stop_loss)
+        if _ref is not None and not (
+                _ref * 0.5 <= fill <= _ref * 1.5):
+            events.append({"kind": "fill_refused",
+                           "ticket": ticket, "price": fill,
+                           "reason": "foreign-scale fill "
+                                     "against entry reference"})
             return
         # Exec6c gap-through-target: an open beyond the first
         # target is no longer the setup that was sized — the
@@ -1538,6 +1616,8 @@ def _sanitize_pending_order(item) -> tuple[int, OrderRequest] | None:
         return None
     if validate_order_request(request) is not None:
         return None
+    if request.order_kind != "market":
+        return None     # never rests, never converts (exec9b)
     entry_ref = _pos_fin(request.entry_ref)
     if entry_ref is not None and \
             (entry_ref - request.stop_loss) * request.direction <= 0:
