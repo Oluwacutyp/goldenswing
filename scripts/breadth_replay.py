@@ -32,8 +32,12 @@ def _json_safe(obj, _seen=None, _depth=0):
     None / first-wins, never a fabricated measurement."""
     if _depth > 50:
         return None
-    if type(obj) is bool or obj is None or type(obj) is str:
+    if type(obj) is bool or obj is None:
         return obj
+    if type(obj) is str:
+        # A secret-shaped string value never reaches the JSON
+        # report (census9c), whatever key carried it.
+        return "[redacted]" if _secret_shaped(obj) else obj
     if type(obj) is int:
         return obj if abs(obj) <= 10 ** 15 else None
     if type(obj) is float:
@@ -67,19 +71,38 @@ def _json_safe(obj, _seen=None, _depth=0):
     return None
 
 
+_SECRET_SHAPE = re.compile(
+    r"(?i)(pass\s*word|passwd|api[ _-]?key|secret|token|"
+    r"bearer|credential|cookie|authorization"
+    r"|\b(?:sk-(?:proj-)?|ghp_|gho_|github_pat_|glpat-|npm_"
+    r"|pypi-|hf_|xox[baprs]-)[A-Za-z0-9_-]{8,}"
+    r"|\bAKIA[0-9A-Z]{12,}|\bAIza[A-Za-z0-9_-]{20,}"
+    r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
+    r"[A-Za-z0-9_-]{4,}"
+    r"|\b[\w.+-]+@[\w-]+\.[\w.-]+\b"
+    r"|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+    r"|(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,})")
+
+
+def _secret_shaped(text):
+    return bool(_SECRET_SHAPE.search(text)) or any(
+        len(tok) >= 32 and tok.isalnum()
+        for tok in text.split())
+
+
 def _safe_label(value, fallback="row"):
     """One-line label (census7c): a row name carrying newline/
     bidi/secret text cannot fake a result row or echo a
-    secret into the report."""
+    secret into the report.  Census9c: provider/JWT/email/
+    long-token shapes carry no secret keyword and rendered
+    verbatim (truncated at 64 chars, still a leak)."""
     if type(value) is not str:
         return fallback
     clean = " ".join(
         "".join(c if c.isprintable() else " "
                 for c in value if c not in "=#").split())
-    if not clean or re.search(
-            r"(?i)(pass\s*word|passwd|api[ _-]?key|secret|"
-            r"token|bearer|credential|cookie|authorization)",
-            clean):
+    if not clean or _secret_shaped(clean):
         return fallback
     return clean[:64]
 
@@ -90,6 +113,11 @@ def _row_sound(s):
     halves recompose exp within rounding — a forged or
     NaN row is n/a, never a top earner."""
     if type(s) is not dict:
+        return False
+    # Extra keys ride into the JSON report unexamined
+    # (census9c); a measured row carries exactly its stats.
+    if not set(s) <= {"n", "n1", "n2", "exp", "total",
+                      "h1", "h2", "pf"}:
         return False
     n, n1, n2 = s.get("n"), s.get("n1"), s.get("n2")
     exp, total = s.get("exp"), s.get("total")
@@ -113,14 +141,19 @@ def _row_sound(s):
         v = s.get(key)
         if half_n and not fin(v, 1e6):
             return False
+        # An empty half carrying a number is forged dressing
+        # (census9c): stats() leaves it None.
+        if not half_n and v is not None:
+            return False
     pf = s.get("pf")
     if pf is not None and not (fin(pf, 1e6) and pf >= 0):
         return False
-    # pf agrees with the total's sign (census8c): pf is
-    # wins/losses, None only when there were no losses.
-    if total > 0.05 and pf is not None and pf < 1:
+    # pf agrees with the total's sign (census8c/9c): pf is
+    # wins/losses, None only when there were no losses, and
+    # pf == 1 exactly is a zero total, not a boundary pass.
+    if total > 0.05 and pf is not None and pf <= 1:
         return False
-    if total < -0.05 and (pf is None or pf > 1):
+    if total < -0.05 and (pf is None or pf >= 1):
         return False
     if pf == 0 and total >= -0.05:
         return False
@@ -138,16 +171,29 @@ _CONFUSABLES = str.maketrans({
     "\u03c1": "p", "\u03c4": "t"})
 
 
+def _label_ident(name, label):
+    # Identity from the full name, never the 64-char display
+    # truncation (census9c); zero-width/combining/leet
+    # respellings ("fl\\u200bag", "fla\\u0301g", "f1ag",
+    # "fIag") are the same row, not independent earners.
+    raw = name if type(name) is str and label != "row" \
+        else label
+    decomposed = unicodedata.normalize("NFKD", raw)
+    stripped = "".join(
+        c for c in decomposed
+        if unicodedata.category(c) not in ("Mn", "Cf"))
+    return unicodedata.normalize(
+        "NFKC", stripped).casefold().translate(
+        _CONFUSABLES).translate(str.maketrans({
+            "1": "l", "i": "l", "0": "o"}))
+
+
 def show(title, rows):
     print(f"\n== {_safe_label(title, 'results')}")
     seen = set()
     for name, s in rows:
         label = _safe_label(name)
-        # Aliased duplicates (case/fullwidth/homoglyph
-        # respellings) are one row, not independent earners
-        # (census8c).
-        ident = unicodedata.normalize("NFKC", label).casefold(
-        ).translate(_CONFUSABLES)
+        ident = _label_ident(name, label)
         if ident in seen:
             print(f"{label:28s} duplicate — counted once")
             continue

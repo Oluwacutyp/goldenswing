@@ -134,6 +134,8 @@ _SECRET_SHAPE = _re.compile(
     r"|(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,}"
     r"|\bAKIA[0-9A-Z]{16}\b"
     # Census8c provider-token shapes, email identity, UUID.
+    r"|\bauth\s*[:=]\s*\S+"
+    r"|-{3,}BEGIN [A-Z ]*PRIVATE KEY-{3,}"
     r"|\b(?:sk-(?:proj-)?|ghp_|gho_|github_pat_|glpat-|npm_"
     r"|pypi-|hf_|xox[baprs]-)[A-Za-z0-9_-]{8,}"
     r"|\bAIza[A-Za-z0-9_-]{20,}"
@@ -217,6 +219,15 @@ def _dressed_forged(text: str) -> bool:
                 return True
     return "".join(singles) in _DRESSED_FORGED
 
+def _squashed(text: str) -> str:
+    # Spaced/percent-encoded dressing (census9c), evidence
+    # parity: squashing reads the dressed secret whole.
+    decoded = _re.sub(
+        r"%([0-9a-fA-F]{2})",
+        lambda m: chr(int(m.group(1), 16)), text)
+    return _re.sub(r"\s+", "", decoded)
+
+
 def _is_secret_text(text: str) -> bool:
     if _dressed_forged(text):
         return True
@@ -224,7 +235,10 @@ def _is_secret_text(text: str) -> bool:
     if any(word in compact for word in _SECRET_WORDS):
         return True
     if _SECRET_SHAPE.search(text) \
-            or _SECRET_SHAPE.search(_fold(text)):
+            or _SECRET_SHAPE.search(_fold(text)) \
+            or _SECRET_SHAPE.search(_squashed(text)) \
+            or _re.search(r"AKIA[0-9A-Z]{12,}",
+                          _squashed(text)):
         return True
     return any(len(tok) >= 32 and tok.isalnum()
                for tok in text.split())
@@ -920,6 +934,28 @@ def _coverage_line(markers: dict) -> str:
 
 
 
+_ITEM_LEET = str.maketrans({
+    "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+    "7": "t", "8": "b", "@": "a", "$": "s", "l": "i",
+    "|": "i"})
+
+
+def _item_skeleton(text: str) -> str:
+    """Evidence-item identity past leet/encoded/separator
+    dress (census9b): "a1pha setup" is "alpha setup"."""
+    import html as _html
+    from urllib.parse import unquote as _unquote
+    p = text[:8192]
+    for _ in range(3):
+        q = _unquote(_html.unescape(p))
+        if q == p:
+            break
+        p = q
+    p = _fold(p).translate(_ITEM_LEET)
+    p = _re.sub(r"[\s_\-/+]+", ".", p)
+    return _re.sub(r"\.+", ".", p).strip(".!?;:,").casefold()
+
+
 def _grouped_evidence_section(items: list[dict],
                               groups) -> list[str]:
     """Evidence grouped by independent group (chart7b):
@@ -927,6 +963,16 @@ def _grouped_evidence_section(items: list[dict],
     and every item/detector/group is one cleaned line."""
     clean_items = []
     seen = set()
+    # Dissent wins (census9b, funnel parity): an item claimed
+    # both ways renders once, against — never as breadth.
+    dissent = set()
+    for it in list(items)[:200] if isinstance(
+            items, (list, tuple)) else []:
+        if isinstance(it, dict) \
+                and _get(it, "stance") == "contradictory":
+            name = _clean_text(_get(it, "item"), "", 256)
+            if name:
+                dissent.add(_item_skeleton(name))
     for it in list(items)[:200] if isinstance(
             items, (list, tuple)) else []:
         if not isinstance(it, dict):
@@ -943,8 +989,13 @@ def _grouped_evidence_section(items: list[dict],
                          "bar ts not recorded", 64)
         group = _clean_text(_get(it, "evidence_group"),
                             "ungrouped", 64)
-        identity = (item, stance, det, ts, group)
-        if identity in seen:
+        # Identity is the item skeleton (census9b): a leet/
+        # encoded twin in another group is one fact, and a
+        # supporting claim of a dissented item is dropped.
+        identity = _item_skeleton(item)
+        if identity in seen or (
+                stance == "supporting"
+                and identity in dissent):
             continue
         seen.add(identity)
         clean_items.append((group, stance, item, det, ts))

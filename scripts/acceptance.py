@@ -48,7 +48,19 @@ _SECRET_VALUE_RE = re.compile(
     r"|\b[a-z][a-z0-9+.-]*://[^\s/@:]+:[^\s/@]+@"
     r"|\b(?:token|secret|password|passwd|passphrase|"
     r"api[-_ ]?key|access[-_ ]?key|private[-_ ]?key|"
-    r"credential|session|cookie)\s+is\s+\S+")
+    r"credential|session|cookie)\s+is\s+\S+"
+    # Bare provider/JWT/email/long-token shapes carry no
+    # key=value spelling at all (census9c) and reached the
+    # verdict record verbatim.
+    r"|\b(?:sk-(?:proj-)?|ghp_|gho_|github_pat_|glpat-|npm_"
+    r"|pypi-|hf_|xox[baprs]-)[A-Za-z0-9_-]{8,}"
+    r"|\bAKIA[0-9A-Z]{12,}|\bAIza[A-Za-z0-9_-]{20,}"
+    r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
+    r"[A-Za-z0-9_-]{4,}"
+    r"|\b[\w.+-]+@[\w-]+\.[\w.-]+\b"
+    r"|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+    r"|\b(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{32,}\b")
 
 
 def _redact_secret_values(text: str) -> str:

@@ -46,8 +46,10 @@ state the open question instead of resolving it by guess.
 """
 from __future__ import annotations
 
+import html as _html
 import re as _re
 import unicodedata as _unicodedata
+from urllib.parse import unquote as _unquote
 
 #: Census families that carry a judgment read by measurement
 #: (execution/census_reads.py).  Empty since the 2026-12-12
@@ -1616,15 +1618,34 @@ _HOMOGLYPHS = str.maketrans({
     "ρ": "p", "τ": "t", "ν": "v", "κ": "k"})
 
 
+_LEET = str.maketrans({
+    "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+    "7": "t", "8": "b", "@": "a", "$": "s", "l": "i",
+    "|": "i"})
+_ESCAPE = _re.compile(r"\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
+
+
 def _fold(v):
-    """Text folded past respelling (census8b) for duplicate
-    identity: a homoglyph/fullwidth twin is one input."""
-    p = _unicodedata.normalize("NFKD", v).translate(_HOMOGLYPHS)
+    """Text folded past respelling (census8b/9b) for duplicate
+    identity: a homoglyph/fullwidth/leet/encoded twin
+    ("a1pha", "alpha%20input", "alpha  input.") is one
+    input, never a second shared decision input."""
+    p = v[:8192]
+    for _ in range(3):
+        q = _unquote(_ESCAPE.sub(
+            lambda m: chr(int(m.group(1) or m.group(2), 16)),
+            _html.unescape(p)))
+        if q == p:
+            break
+        p = q
+    p = _unicodedata.normalize("NFKD", p).translate(_HOMOGLYPHS)
     p = "".join(
         ch for ch in p
         if _unicodedata.category(ch) not in ("Cf", "Mn", "Me")
         and ch not in "\u034f\u115f\u1160\uffa0")
-    return p.strip().casefold()
+    p = p.strip().casefold().translate(_LEET)
+    p = _re.sub(r"[\s_\-/+]+", ".", p)
+    return _re.sub(r"\.+", ".", p).strip(".!?;:,")
 
 
 def _token_list(values):

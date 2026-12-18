@@ -54,10 +54,12 @@ the funnel on and off over the same drive).
 """
 from __future__ import annotations
 
+import html as _html
 import math
 import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
+from urllib.parse import unquote as _unquote
 
 # Census6b: every identity/verdict read below goes through the
 # STORED value of a subclass (str.__str__ / dict.items /
@@ -84,22 +86,57 @@ _HOMOGLYPHS = str.maketrans({
     "ρ": "p", "τ": "t", "ν": "v", "κ": "k"})
 
 
+
+#: Leet dress (census9b): digit/symbol lookalikes and the
+#: i/l/1 class collapse to one skeleton — "g4te.s0lvency",
+#: "a1pha" and "alpha" name the same thing they spell.
+#: Refusal/identity recognition only; a respelled fill
+#: still never mints an order (exact labels mint).
+_LEET = str.maketrans({
+    "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+    "7": "t", "8": "b", "@": "a", "$": "s", "l": "i",
+    "|": "i"})
+
+
+def _decode_dress(p):
+    """Percent/HTML-entity/literal-escape dress decoded
+    (bounded, census9b): "gate%2esolvency", "gate&#46;…"
+    and r"gate\u002e…" are the code they encode."""
+    for _ in range(3):
+        q = _html.unescape(p)
+        q = _re_escape.sub(
+            lambda m: chr(int(m.group(1) or m.group(2), 16)), q)
+        q = _unquote(q)
+        if q == p:
+            break
+        p = q
+    return p
+
+_re_escape = re.compile(
+    r"\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
+
+
 def _fold_label(v):
-    """A label folded past respelling (census8b): NFKC
-    (fullwidth), homoglyphs, format/combining dress
-    (zero-width, word joiner, soft hyphen, accents) and case
-    all collapse — a respelled refusal/code/open still names
+    """A label folded past respelling (census8b/9b): NFKC
+    (fullwidth), homoglyphs, format/combining dress, case,
+    leet/encoded dress and separator dress (``gate_solvency``
+    / ``gate solvency`` / ``alpha  setup.``) all collapse to
+    one skeleton — a respelled refusal/code/open still names
     the thing it spells.  Used for REFUSAL-side recognition
-    and contradiction checks, never to mint a fill."""
+    and contradiction/identity checks, never to mint a fill."""
     p = _plain(v)
     if p is None:
         return None
+    p = _decode_dress(p[:8192])
     p = unicodedata.normalize("NFKD", p).translate(_HOMOGLYPHS)
     p = "".join(
         ch for ch in p
         if unicodedata.category(ch) not in ("Cf", "Mn", "Me")
         and ch not in "\u034f\u115f\u1160\uffa0")
-    return p.strip().casefold()
+    p = p.strip().casefold().translate(_LEET)
+    p = re.sub(r"[\s_\-/+]+", ".", p)
+    p = re.sub(r"\.+", ".", p)
+    return p.strip(".!?;:,")
 
 
 #: A key stored twice with different values (an evil str
@@ -183,8 +220,10 @@ def _clean_text(v, cap=500):
 
 
 _SECRET_RE = re.compile(
-    r"(?i)\b(bot_token|api_key|apikey|password|secret|token)"
-    r"(\s*[:=]\s*)\S+"
+    r"(?i)\b(bot_token|api[-_ ]?key|apikey|password|passwd"
+    r"|secret|token|auth|cookie|credential"
+    r"|private[-_ ]?key)(\s*[:=]\s*)\S+"
+    r"|-{3,}BEGIN [A-Z ]*PRIVATE KEY-{3,}(\s+\S+)?"
     r"|(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,}"
     r"|/bot[^/\s]+/")
 
@@ -504,6 +543,15 @@ TERMINAL_ORDER_REFUSALS = ("refused_in_order_path", "rejected")
 ORDERED_RESULTS = ("filled", "placed_pending", "layer_filled",
                    "layer_pending")
 
+#: Folded-skeleton -> canonical (census9b): the skeleton
+#: collapses separators and the i/l class, so comparisons
+#: against canonical labels go through their own folds.
+_TERMINAL_FOLDS = {_fold_label(k): k
+                   for k in TERMINAL_ORDER_REFUSALS}
+_CODE_FOLDS = {_fold_label(k): k for k in _CODE_TO_CATEGORY}
+_SHELF_FOLDS = frozenset(_fold_label(k) for k in (
+    "path.setup_registered", "path.pullback_watch"))
+
 
 def _norm_label(v):
     """A label folded past respelling, for REFUSAL-side
@@ -559,7 +607,9 @@ def terminal_decision(decision: dict | None) -> dict | None:
             out.pop(key, None)
         if _norm_label(dec.get("result")) != "refused" \
                 and _norm_label(dec.get("order_result")) \
-                not in TERMINAL_ORDER_REFUSALS + ("refused",):
+                not in _TERMINAL_FOLDS \
+                and _norm_label(dec.get("order_result")) \
+                != "refused":
             out["result"] = None
             out["order_result"] = None
             return out
@@ -572,8 +622,9 @@ def terminal_decision(decision: dict | None) -> dict | None:
         return out
     ores = _norm_label(dec.get("order_result"))
     result = _plain(dec.get("result"))
-    if ores in TERMINAL_ORDER_REFUSALS or ores == "refused":
-        out["order_result"] = ores
+    if ores in _TERMINAL_FOLDS or ores == "refused":
+        out["order_result"] = _TERMINAL_FOLDS.get(
+            ores, "refused")
         if result != "refused":
             out["analytical_result"] = result
             out["result"] = "refused"
@@ -606,7 +657,9 @@ def decision_bucket(decision: dict | None) -> str:
     if _twin_keys(dec):
         if _norm_label(dec.get("result")) == "refused" \
                 or _norm_label(dec.get("order_result")) \
-                in TERMINAL_ORDER_REFUSALS + ("refused",):
+                in _TERMINAL_FOLDS \
+                or _norm_label(dec.get("order_result")) \
+                == "refused":
             return "refused"
         return "unresolved"
     if any(dec.get(k) is _AMBIGUOUS for k in (
@@ -614,7 +667,9 @@ def decision_bucket(decision: dict | None) -> str:
             "execution_eligible")):
         if _norm_label(dec.get("result")) == "refused" \
                 or _norm_label(dec.get("order_result")) \
-                in TERMINAL_ORDER_REFUSALS + ("refused",):
+                in _TERMINAL_FOLDS \
+                or _norm_label(dec.get("order_result")) \
+                == "refused":
             return "refused"
         return "unresolved"
     result = _plain(dec.get("result"))
@@ -624,7 +679,9 @@ def decision_bucket(decision: dict | None) -> str:
     # ordered, refusal erased.  Refusal is terminal.
     if _norm_label(dec.get("result")) == "refused" \
             or _norm_label(dec.get("order_result")) \
-            in TERMINAL_ORDER_REFUSALS + ("refused",):
+            in _TERMINAL_FOLDS \
+            or _norm_label(dec.get("order_result")) \
+            == "refused":
         return "refused"
     if ores in ORDERED_RESULTS:
         # A respelled refusal code beside a fill minted
@@ -638,10 +695,8 @@ def decision_bucket(decision: dict | None) -> str:
                 or (dec.get("execution_eligible") is not None
                     and not isinstance(
                         dec.get("execution_eligible"), bool)) \
-                or _norm_label(raw_code) in (
-                    "path.setup_registered",
-                    "path.pullback_watch") \
-                or _norm_label(raw_code) in _CODE_TO_CATEGORY \
+                or _norm_label(raw_code) in _SHELF_FOLDS \
+                or _norm_label(raw_code) in _CODE_FOLDS \
                 or (raw_code not in (None, "")
                     and code is None) \
                 or (code is not None
@@ -1483,9 +1538,10 @@ def classify_reason(reason: str) -> str:
 
     def hit(*phrases):
         for phrase in phrases:
+            phrase = _fold_label(phrase) or phrase
             for m in re.finditer(
-                    r"(?<![a-z0-9_])" + re.escape(phrase)
-                    + r"(?![a-z0-9_])", low):
+                    r"(?<![a-z0-9])" + re.escape(phrase)
+                    + r"(?![a-z0-9])", low):
                 before = low[max(0, m.start() - 24):m.start()]
                 after = low[m.end():m.end() + 8]
                 if re.search(

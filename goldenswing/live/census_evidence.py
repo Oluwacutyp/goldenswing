@@ -712,8 +712,12 @@ def census_snapshot(*, frame: pd.DataFrame | None, tf: str,
     if type(h1_frame) is pd.DataFrame \
             and len(h1_frame) > _EVIDENCE_WINDOW:
         h1_frame = h1_frame.iloc[-_EVIDENCE_WINDOW:]
+    # Each detector gets its OWN frame copy (census9b): a
+    # callback mutating the shared frame's index to 2099
+    # poisoned every sibling section while bar_ts kept the
+    # honest stamp — recorded evidence from a future frame.
     try:
-        breakers, mitigation = blocks_snapshot(frame)
+        breakers, mitigation = blocks_snapshot(frame.copy())
     except Exception as exc:  # noqa: BLE001 — section fails alone
         un = _unavailable(
             f"detector failed ({_exc_name(exc)})")
@@ -728,14 +732,19 @@ def census_snapshot(*, frame: pd.DataFrame | None, tf: str,
                  "family carries decision weight "
                  "(execution/census_reads.py, measured)",
         "chart_patterns": _section(
-            chart_patterns_snapshot, frame, cfg),
+            chart_patterns_snapshot, frame.copy(), cfg),
         "premium_discount": _section(
-            premium_discount_snapshot, frame),
+            premium_discount_snapshot, frame.copy()),
         "breaker_blocks": breakers,
         "mitigation_blocks": mitigation,
         "relative_strength": _section(
-            relative_strength_snapshot, h1_frame, dxy_frame, cfg),
-        "candles": _section(candles_snapshot, frame)}
+            relative_strength_snapshot,
+            h1_frame.copy()
+            if type(h1_frame) is pd.DataFrame else h1_frame,
+            dxy_frame.copy()
+            if type(dxy_frame) is pd.DataFrame else dxy_frame,
+            cfg),
+        "candles": _section(candles_snapshot, frame.copy())}
 
 
 def census_unavailable(reason: str) -> dict:

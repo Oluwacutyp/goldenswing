@@ -16,6 +16,7 @@ import inspect
 import math
 import re
 from dataclasses import dataclass, field
+from types import MappingProxyType
 
 import numpy as np
 import pandas as pd
@@ -241,6 +242,11 @@ _PIN_SEAMS = ("candidates", "live_signal", "check_context",
               "import_state", "evaluate", "_tactical_pattern")
 _PIN_MISSING = object()
 _PINNED_IDENTITY: dict = {}
+#: Dunders whose later addition rewires construction/reads
+#: under the pinned identity (census9a).
+_PIN_DUNDERS = ("__getattribute__", "__getattr__",
+                "__setattr__", "__delattr__", "__init__",
+                "__new__", "__init_subclass__")
 
 
 def _pin_value(value):
@@ -248,10 +254,17 @@ def _pin_value(value):
         return ("__hunting__", frozenset(value.excluded),
                 dict(value.bonuses))
     if type(value) is dict or type(value).__name__ \
-            == "mappingproxy":
-        return dict(value)
-    if type(value) in (list, set, frozenset):
-        return type(value)(value)
+            == "mappingproxy" or type(value) in (
+            list, tuple, set, frozenset):
+        # Deep plain copy (census9a): a shallow copy aliased
+        # nested containers, so mutating the class's nested
+        # measured facts rewrote the pin to match.
+        try:
+            return _plain_copy(dict(value)
+                               if type(value).__name__
+                               == "mappingproxy" else value)
+        except Exception:  # noqa: BLE001 - unreadable pins bad
+            return _PIN_MISSING
     return value
 
 
@@ -263,10 +276,14 @@ def _pin_equal(current, pinned) -> bool:
         return type(current) is HuntingGround \
             and frozenset(current.excluded) == pinned[1] \
             and dict(current.bonuses) == pinned[2]
-    if type(pinned) is dict:
-        return (type(current) is dict
-                or type(current).__name__ == "mappingproxy") \
-            and dict(current) == pinned
+    if type(pinned) in (dict, list, tuple, set, frozenset):
+        try:
+            plain = _plain_copy(
+                dict(current) if type(current).__name__
+                == "mappingproxy" else current)
+        except Exception:  # noqa: BLE001
+            return False
+        return type(plain) is type(pinned) and plain == pinned
     return type(current) is type(pinned) and current == pinned
 
 
@@ -287,10 +304,19 @@ def _snapshot_pin(cls) -> dict:
     for seam, fn in list(cls.__dict__.items()):
         if seam.startswith("set_") and callable(fn):
             seams[seam] = getattr(cls, seam, None)
-    return {
-        "attrs": attrs, "seams": seams,
+    own = frozenset(
+        k for k in cls.__dict__
+        if k in _PIN_SEAMS or k in _PIN_DUNDERS
+        or k.startswith("set_"))
+    # Immutable pin (census9a): rewriting pin["attrs"] to
+    # match a renamed class resurrected it under an
+    # unregistered name; the pin is evidence, not a dial.
+    return MappingProxyType({
+        "attrs": MappingProxyType(attrs),
+        "seams": MappingProxyType(seams),
+        "own_seams": own,
         "descriptor_bad": _class_descriptor_backed(
-            cls, _IDENTITY_PIN_ATTRS + _PIN_SEAMS)}
+            cls, _IDENTITY_PIN_ATTRS + _PIN_SEAMS)})
 
 
 def _pin_ok_class(cls) -> bool:
@@ -299,6 +325,15 @@ def _pin_ok_class(cls) -> bool:
     never reached Playbook) is not an identity."""
     pin = _PINNED_IDENTITY.get(cls)
     if pin is None or pin["descriptor_bad"]:
+        return False
+    # Seams/dunders added after pinning were never wrapped
+    # or pinned (census9a): a new set_* threading seam or a
+    # lying __getattribute__ executed as the pinned playbook.
+    own = frozenset(
+        k for k in cls.__dict__
+        if k in _PIN_SEAMS or k in _PIN_DUNDERS
+        or k.startswith("set_"))
+    if own != pin.get("own_seams", own):
         return False
     try:
         for attr, pinned in pin["attrs"].items():
@@ -316,6 +351,13 @@ def _pin_ok_class(cls) -> bool:
 def _identity_ok(pb) -> bool:
     try:
         if not _pin_ok_class(type(pb)):
+            return False
+        # Instance seam shadowing (census9a): consumers call
+        # the instance attribute, so a shadowed
+        # check_live_signal/candidates/evaluate bypassed the
+        # pinned class seam while identity read clean.
+        if any(k in _PIN_SEAMS or k.startswith("set_")
+               for k in getattr(pb, "__dict__", {})):
             return False
         pin_attrs = _PINNED_IDENTITY[type(pb)]["attrs"]
         for attr in _GATE_IDENTITY_ATTRS:
@@ -347,6 +389,78 @@ def _identity_ok(pb) -> bool:
     except Exception:  # noqa: BLE001 - unreadable identity
         return False
 
+
+
+def _restore_pin_identity(pb) -> None:
+    """Undo a callback's identity mutation (census9a).
+
+    A scan/check/state callback that rewrites the class's
+    measured identity must not brick the playbook forever
+    nor leave the mutated declaration live for the next
+    scan: restore the pinned attrs/seams, drop seams added
+    after pinning and instance shadows.  The emission that
+    was minted under the mutation is still dropped by the
+    caller — restoring is not absolution."""
+    cls = type(pb)
+    pin = _PINNED_IDENTITY.get(cls)
+    if pin is None:
+        return
+    try:
+        for attr, pinned in pin["attrs"].items():
+            try:
+                current = getattr(cls, attr, _PIN_MISSING)
+                if _pin_equal(current, pinned):
+                    continue
+                if pinned is _PIN_MISSING:
+                    if attr in cls.__dict__:
+                        delattr(cls, attr)
+                elif type(pinned) is tuple and len(pinned) == 3 \
+                        and pinned[0] == "__hunting__":
+                    if type(current) is HuntingGround:
+                        current.excluded = set(pinned[1])
+                        current.bonuses = dict(pinned[2])
+                    else:
+                        setattr(cls, attr, HuntingGround(
+                            excluded=set(pinned[1]),
+                            bonuses=dict(pinned[2])))
+                else:
+                    setattr(cls, attr, _pin_value(pinned)
+                            if type(pinned) in (
+                                dict, list, tuple, set,
+                                frozenset) else pinned)
+            except Exception:  # noqa: BLE001,S110 - best effort
+                pass
+        own = pin.get("own_seams", frozenset())
+        for seam, pinned in pin["seams"].items():
+            try:
+                if seam not in own and seam in cls.__dict__:
+                    delattr(cls, seam)
+                elif getattr(cls, seam, None) is not pinned:
+                    if pinned is None and seam in cls.__dict__:
+                        delattr(cls, seam)
+                    elif pinned is not None:
+                        setattr(cls, seam, pinned)
+            except Exception:  # noqa: BLE001,S110
+                pass
+        for key in list(cls.__dict__):
+            if (key in _PIN_SEAMS or key in _PIN_DUNDERS
+                    or key.startswith("set_")) \
+                    and key not in own:
+                try:
+                    delattr(cls, key)
+                except Exception:  # noqa: BLE001,S110
+                    pass
+        inst = getattr(pb, "__dict__", {})
+        for key in list(inst):
+            if key in _PIN_SEAMS or key.startswith("set_") or (
+                    key in pin["attrs"] and not (
+                        key == "name"
+                        and pin["attrs"][key] == "base")
+                    and not _pin_equal(
+                        inst[key], pin["attrs"][key])):
+                inst.pop(key, None)
+    except Exception:  # noqa: BLE001,S110 - never crash a seam
+        pass
 
 def _positive_price(value) -> float | None:
     # Absurd-price bound (gold trades in the thousands; the
@@ -1123,10 +1237,14 @@ def _wrap_candidates(fn):
             return []
         if type(getattr(self, "name", None)) is not str \
                 or self.name != name_before \
-                or bound.arguments["ctx"].df is not df_before:
-            # Renaming itself (or swapping the chart) during
+                or bound.arguments["ctx"].df is not df_before \
+                or not _identity_ok(self):
+            # Renaming itself (or swapping the chart, or
+            # rewriting the measured gate/geometry) during
             # the scan executes as another playbook / on bars
-            # nobody validated (census7a).
+            # nobody validated (census7a/9a).  Restore the
+            # pinned declaration; the emission still drops.
+            _restore_pin_identity(self)
             self.last_error = "playbook identity changed in scan"
             return []
         ctx = bound.arguments.get("ctx")
@@ -1209,7 +1327,9 @@ def _wrap_live_signal(fn):
         if type(out) is not list:
             self.last_error = "live_signal() returned no plain list"
             return []
-        if getattr(self, "name", None) != name_before:
+        if getattr(self, "name", None) != name_before \
+                or not _identity_ok(self):
+            _restore_pin_identity(self)
             self.last_error = "playbook identity changed in scan"
             return []
         t = bound.arguments.get("t")
@@ -1350,6 +1470,11 @@ def _wrap_import_state(fn):
                     del self.__dict__[seam]
             except Exception:  # noqa: BLE001,S110
                 pass
+        # Measured identity (target_r/shape/...) is not in
+        # _IDENTITY_ATTRS: a state callback restamping it
+        # persisted past warm resume (census9a).
+        if not _identity_ok(self):
+            _restore_pin_identity(self)
         processed = getattr(self, "_processed", -1)
         if type(processed) not in _EXACT_INTS \
                 or not -1 <= int(processed) <= 10 ** 6:
@@ -1416,10 +1541,16 @@ def _wrap_frame_setter(fn):
             self.last_error = f"{type(exc).__name__}: {exc}"
             return None
         try:
-            return fn(self, *args, **kwargs)
+            out = fn(self, *args, **kwargs)
         except Exception as exc:  # noqa: BLE001 - fail closed
             self.last_error = f"{type(exc).__name__}: {exc}"
             return None
+        if not _identity_ok(self):
+            _restore_pin_identity(self)
+            self.last_error = \
+                "playbook identity changed in setter"
+            return None
+        return out
     wrapper._gs_seam_wrapped = _SEAM_WRAPPED
     return wrapper
 
@@ -1437,6 +1568,7 @@ def _wrap_check(fn):
         except Exception as exc:  # noqa: BLE001 - fail closed
             return False, f"context check error: {exc}"
         if not _identity_ok(self):
+            _restore_pin_identity(self)
             return False, "playbook identity changed in check"
         if type(out) is tuple and len(out) == 2 \
                 and type(out[0]) is bool \
@@ -1456,8 +1588,16 @@ def _wrap_check(fn):
 def _wrap_export_state(fn):
     @functools.wraps(fn)
     def wrapper(self):
+        if not _identity_ok(self):
+            self.last_error = "playbook identity shadowed"
+            return {}
         try:
             out = fn(self)
+            if not _identity_ok(self):
+                _restore_pin_identity(self)
+                self.last_error = \
+                    "playbook identity changed in export_state"
+                return {}
             return _plain_copy(out) if isinstance(out, dict) else {}
         except Exception as exc:  # noqa: BLE001 - fail closed
             self.last_error = f"{type(exc).__name__}: {exc}"
@@ -1733,7 +1873,12 @@ class Playbook(abc.ABC):
                     ch if 32 <= ord(ch) != 127 else " "
                     for ch in f"{type(exc).__name__}: {exc}")[:400],
                 trigger_context=trigger_ctx)
-        if getattr(self, "name", None) != name:
+        if getattr(self, "name", None) != name \
+                or not _identity_ok(self):
+            # Tactical callback rewrote the measured identity
+            # mid-evaluation (census9a): verdict minted under
+            # it is invalid; declaration restored.
+            _restore_pin_identity(self)
             return PlaybookVerdict(
                 playbook=name, status="invalid",
                 direction=direction, score=0.0,
@@ -2386,7 +2531,11 @@ def evaluate_all_playbooks(playbooks, bars, ctx) -> list[PlaybookVerdict]:
             # trigger direction (census7a).
             verdict = pb.evaluate(
                 bars, snapshot_trigger_context(ctx))
-            if getattr(pb, "name", None) != name:
+            if getattr(pb, "name", None) != name or (
+                    isinstance(pb, Playbook)
+                    and not _identity_ok(pb)):
+                if isinstance(pb, Playbook):
+                    _restore_pin_identity(pb)
                 raise ValueError("identity changed in evaluation")
             if not _sound_verdict(verdict, name,
                                   trigger_direction):

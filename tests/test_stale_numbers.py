@@ -23,6 +23,7 @@ proves the guard catches it; the honest tree passes.
 from __future__ import annotations
 
 import ast
+import html
 import importlib.util
 import re
 import sys
@@ -55,8 +56,17 @@ _ONES = {"zero": 0, "one": 1, "two": 2, "three": 3, "four": 4,
 _TENS = {"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
          "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90}
 _NUM_WORD = "|".join(sorted(
-    list(_ONES) + list(_TENS) + ["hundred", "thousand", "and"],
+    list(_ONES) + list(_TENS)
+    + ["hundred", "thousand", "dozen", "and"],
     key=len, reverse=True))
+
+# Adjectives a count claim hides behind (census9c): "31 live
+# playbooks" named no noun-adjacent count and walked past.
+_GAP_ADJ = (
+    "live|registered|total|active|demo|current|distinct|"
+    "separate|named|listed|wired|connected|executable|"
+    "measured|real|individual|different|available|enabled|"
+    "running|production|strategy|pattern|evidence|unit")
 
 
 def _spelled_value(words: str):
@@ -72,6 +82,8 @@ def _spelled_value(words: str):
         elif w == "thousand":
             total += (current or 1) * 1000
             current = 0
+        elif w == "dozen":
+            current = (current or 1) * 12
         elif w == "and":
             continue
         else:
@@ -109,6 +121,14 @@ def _digit_claim(raw: str):
     and friends — NFKC folds fullwidth but not these) are the
     same count respelled; markdown/punctuation wrappers around
     a plain count are presentation, not respelling."""
+    # Markdown link first: wrapper stripping would eat its
+    # brackets and leave a non-count (census9c).
+    link = re.fullmatch(
+        r"\[([^\]]+)\]\([^)]*\)",
+        unicodedata.normalize(
+            "NFKC", raw.strip().translate(_INVISIBLE)))
+    if link:
+        return _digit_claim(link.group(1))
     token = raw.strip(
         "(*`_\"'[]{}<>).;:!?\u201c\u201d\u2018\u2019")
     if not token:
@@ -118,6 +138,44 @@ def _digit_claim(raw: str):
     if re.fullmatch(r"[0-9][0-9,]*", cleaned):
         return int(cleaned.replace(",", "")), raw != cleaned \
             and token != cleaned
+    # Census9c respellings: markdown link, approx/at-least/
+    # -ish dressing, scientific, hex/binary/octal, fraction,
+    # apostrophe grouping and mixed digit-spelled forms are
+    # the same count in a costume, never an honest count.
+    approx = re.fullmatch(r"[~\u2248](.+)", cleaned)
+    if approx:
+        inner = _digit_claim(approx.group(1))
+        return (inner[0], True) if inner else None
+    dressed = re.fullmatch(r"(.+?)(?:\+|ish)", cleaned,
+                           re.IGNORECASE)
+    if dressed and _digit_claim(dressed.group(1)) is not None:
+        return _digit_claim(dressed.group(1))[0], True
+    sci = re.fullmatch(
+        r"([0-9]+(?:\.[0-9]+)?)[eE]([+-]?[0-9]+)", cleaned)
+    if sci:
+        exp = int(sci.group(2))
+        if abs(exp) > 18:
+            return (10 ** 19 if exp > 0 else 0), True
+        return float(sci.group(1)) * 10 ** exp, True
+    radix = re.fullmatch(r"0[xX]([0-9a-fA-F]+)"
+                         r"|0[bB]([01]+)|0[oO]([0-7]+)", cleaned)
+    if radix:
+        for group, base in ((1, 16), (2, 2), (3, 8)):
+            if radix.group(group):
+                return int(radix.group(group), base), True
+    frac = re.fullmatch(r"([0-9][0-9,]*)/([0-9][0-9,]*)",
+                        cleaned)
+    if frac and int(frac.group(2).replace(",", "")):
+        return (int(frac.group(1).replace(",", ""))
+                / int(frac.group(2).replace(",", ""))), True
+    if re.fullmatch(r"[0-9]{1,3}(?:'[0-9]{3})+", cleaned):
+        return int(cleaned.replace("'", "")), True
+    mixed = re.fullmatch(
+        r"([0-9]+)-(" + "|".join(_ONES) + r")", cleaned,
+        re.IGNORECASE)
+    if mixed:
+        return (int(mixed.group(1))
+                + _ONES[mixed.group(2).lower()]), True
     digits = "".join(
         str(unicodedata.digit(c)) if c.isdigit() else c
         for c in cleaned)
@@ -136,28 +194,68 @@ def _digit_claim(raw: str):
     return None
 
 
-def _claims_before(text: str, noun: str):
-    """Every count claim immediately before ``noun``:
-    (value, raw, respelled) for digit / spelled / roman forms,
-    across line breaks and hyphenation.  Fullwidth or
-    zero-width digits are respelled: a count a reader cannot
-    read as written is not an honest count even when the
-    normalized value happens to match.  Noun-anchored: only
-    the text before each noun occurrence is examined, so
-    scanning every surface stays cheap."""
+def _noun_pattern(noun: str):
+    # A respelled noun is the same noun (census9c): zero-width
+    # or a hyphen between its letters ("play\u200bbooks",
+    # "play-books") does not un-name the roster.
+    return r"\b" + r"[\u200b\u200c\u200d\ufeff-]?".join(
+        re.escape(c) if c != " " else r"\s+"
+        for c in noun) + r"\b"
+
+
+def _normalized(text: str):
+    # HTML entities, fullwidth and invisible characters fold
+    # to the claim a reader (or renderer) sees (census9c).
+    return unicodedata.normalize(
+        "NFKC", html.unescape(text).translate(_INVISIBLE))
+
+
+def _merge_claims(*claim_lists):
+    merged, seen = [], set()
+    for claims in claim_lists:
+        for claim in claims:
+            if claim not in seen:
+                seen.add(claim)
+                merged.append(claim)
+    return merged
+
+
+def _claims_before_once(text: str, noun: str):
     claims = []
-    for m in re.finditer(r"\b" + re.escape(noun) + r"\b",
-                         text, re.IGNORECASE):
-        tail = text[max(0, m.start() - 100):m.start()]
+    for m in re.finditer(_noun_pattern(noun), text,
+                         re.IGNORECASE):
+        tail = text[max(0, m.start() - 120):m.start()]
+        # Direct claim, then the same claim behind one or two
+        # gap adjectives ("31 live playbooks", census9c).
+        gap = re.search(
+            r"([^^\s]+?)[\s-]+(?:(?:" + _GAP_ADJ
+            + r")[\s-]+){1,2}$", tail, re.IGNORECASE)
         token = re.search(r"([^\s]+?)(?:[\s-]+)$", tail)
-        if token:
-            raw = token.group(1)
-            digit = _digit_claim(raw)
-            if digit is not None:
-                claims.append((digit[0], raw, digit[1]))
+        found = False
+        for cand in (token, gap):
+            if cand:
+                raw = cand.group(1)
+                digit = _digit_claim(raw)
+                if digit is not None:
+                    claims.append((digit[0], raw, digit[1]))
+                    found = True
+                    break
+        if found:
+            continue
+        mixed = re.search(
+            r"\b((?:(?:" + _NUM_WORD + r")[\s-]+)+)"
+            r"([0-9]+)(?:[\s-]+(?:(?:" + _GAP_ADJ
+            + r")[\s-]+){0,2})$", tail, re.IGNORECASE)
+        if mixed:
+            base = _spelled_value(mixed.group(1))
+            if base is not None:
+                claims.append(
+                    (base + int(mixed.group(2)),
+                     mixed.group(0).strip(), True))
                 continue
         spelled = re.search(
-            r"\b((?:(?:" + _NUM_WORD + r")[\s-]+)+)$",
+            r"\b((?:(?:" + _NUM_WORD + r")[\s-]+)+)"
+            r"(?:(?:(?:" + _GAP_ADJ + r")[\s-]+){0,2})$",
             tail, re.IGNORECASE)
         if spelled:
             value = _spelled_value(spelled.group(1))
@@ -165,31 +263,82 @@ def _claims_before(text: str, noun: str):
                 claims.append((value,
                                spelled.group(1).strip(), False))
                 continue
-        roman = re.search(r"\b([IVXLCDM]{2,})(?:[\s-]+)$",
-                          tail)
+        roman = re.search(
+            r"\b([IVXLCDM]{2,}|[ivxlcdm]{3,})"
+            r"(?:[\s-]+(?:(?:"
+            + _GAP_ADJ + r")[\s-]+){0,2})$", tail)
         if roman:
-            value = _roman_value(roman.group(1))
+            value = _roman_value(roman.group(1).upper())
+            if value is not None:
+                claims.append((value, roman.group(1), False))
+    return claims
+
+
+def _claims_before(text: str, noun: str):
+    """Every count claim immediately before ``noun``:
+    (value, raw, respelled) for digit / spelled / roman forms,
+    across line breaks and hyphenation.  Fullwidth or
+    zero-width digits are respelled: a count a reader cannot
+    read as written is not an honest count even when the
+    normalized value happens to match.  Census9c: the claim
+    may hide behind gap adjectives, a respelled noun, HTML
+    entities or mixed spelled-digit forms; a normalized
+    second pass reads what a renderer would show.
+    Noun-anchored: only the text before each noun occurrence
+    is examined, so scanning every surface stays cheap."""
+    return _merge_claims(
+        _claims_before_once(text, noun),
+        _claims_before_once(_normalized(text), noun))
+
+
+def _claims_after_once(text: str, noun: str):
+    claims = []
+    for m in re.finditer(_noun_pattern(noun), text,
+                         re.IGNORECASE):
+        head = text[m.end():m.end() + 80]
+        sep = re.match(
+            r"\s*(?:[:=\u2014-]\s*|\(\s*|"
+            r"(?:numbering|totaling|totalling|counting)\s+)",
+            head, re.IGNORECASE)
+        if not sep:
+            continue
+        rest = head[sep.end():]
+        token = re.match(r"([^\s,;)]+)", rest)
+        if token:
+            digit = _digit_claim(token.group(1))
+            if digit is not None:
+                claims.append(
+                    (digit[0], token.group(1), digit[1]))
+                continue
+        spelled = re.match(
+            r"((?:" + _NUM_WORD + r")"
+            r"(?:[\s-]+(?:" + _NUM_WORD + r"))*)", rest,
+            re.IGNORECASE)
+        if spelled:
+            value = _spelled_value(spelled.group(1))
+            if value is not None:
+                claims.append((value,
+                               spelled.group(1).strip(), False))
+                continue
+        roman = re.match(r"([IVXLCDM]{2,}|[ivxlcdm]{3,})\b",
+                         rest)
+        if roman:
+            value = _roman_value(roman.group(1).upper())
             if value is not None:
                 claims.append((value, roman.group(1), False))
     return claims
 
 
 def _claims_after(text: str, noun: str):
-    """Count claims after the noun (census8c): "playbooks:
-    31", "playbooks (31)", "playbooks = 31" — the guard read
-    only before the noun, so the same false count walked past
-    by moving to the other side of it."""
-    claims = []
-    for m in re.finditer(
-            r"\b" + re.escape(noun) + r"\b\s*[:=\u2014-]\s*"
-            r"([^\s,;]+)|\b" + re.escape(noun)
-            + r"\b\s*\(\s*([^\s,;)]+)",
-            text, re.IGNORECASE):
-        raw = m.group(1) or m.group(2)
-        digit = _digit_claim(raw)
-        if digit is not None:
-            claims.append((digit[0], raw, digit[1]))
-    return claims
+    """Count claims after the noun (census8c/9c):
+    "playbooks: 31", "playbooks (thirty-one)",
+    "playbooks numbering 31" — the guard read only before
+    the noun, so the same false count walked past by moving
+    to the other side of it, in any spelling."""
+    return _merge_claims(
+        _claims_after_once(text, noun),
+        _claims_after_once(_normalized(text), noun))
+
 
 
 def _all_claims(text, noun):
@@ -257,89 +406,260 @@ def _readme_registry_errors(text, names):
 
 
 def _count_test_functions(root):
-    """(functions, files) from the AST, never regex over text:
-    a ``def test_`` inside a string/comment, nested in another
-    function, or under ``if False:`` is not a test pytest
-    collects; a top-level ``test_x = factory`` alias is.
+    """(functions, files) pytest would collect, from the AST.
 
-    Census8c: match what pytest actually collects — duplicate
-    defs in one scope are one test (the second overwrites),
-    methods of a plain non-Test class are never collected
-    (unittest.TestCase subclasses are, whatever their name),
-    a Test class defining __init__ is skipped, inherited
-    methods collect under the subclass, and test files in
-    subdirectories or named ``*_test.py`` collect too."""
+    Census8c matched duplicate defs, plain-class methods,
+    TestCase subclasses, __init__ skips, inheritance and
+    subdir/``*_test.py`` files.  Census9c: the counter still
+    diverged from collection both ways — imported,
+    conditional (``if``/``try``), nested-class and aliased
+    tests collect but were missed, while deleted, reassigned,
+    ``__test__ = False`` and hidden-directory tests were
+    counted but never collect.  The module namespace is now
+    walked in execution order, imports resolve against
+    sibling modules, and class aliases/nesting/inherited
+    ``__init__`` follow pytest's rules."""
     root = Path(root)
+
+    def _visible(p):
+        parts = p.relative_to(root).parts
+        return "__pycache__" not in parts and not any(
+            part.startswith(".") for part in parts)
+
     files = sorted(
         p for p in root.rglob("*.py")
         if (p.name.startswith("test_")
-            or p.name.endswith("_test.py"))
-        and "__pycache__" not in p.relative_to(root).parts)
+            or p.name.endswith("_test.py")) and _visible(p))
+    modules = {}
+    for p in sorted(root.rglob("*.py")):
+        if _visible(p):
+            modules.setdefault(p.stem, []).append(p)
+
+    _ns_cache = {}
+
+    def _resolve_module(name, near):
+        cands = modules.get(name) or []
+        for cand in cands:
+            if cand.parent == near.parent:
+                return cand
+        return cands[0] if cands else None
+
+    def _classify(value, ns, path):
+        if isinstance(value, ast.Name):
+            return ns.get(value.id, ("other",))
+        if isinstance(value, ast.Attribute):
+            if value.attr.startswith("test_"):
+                return ("func", True)
+            if value.attr.startswith("Test") or \
+                    value.attr == "TestCase":
+                mod = value.value.id if isinstance(
+                    value.value, ast.Name) else None
+                return ("imported_class", mod, value.attr)
+            return ("other",)
+        if isinstance(value, (ast.Lambda, ast.Call)):
+            return ("func", True)
+        if isinstance(value, ast.IfExp):
+            return _classify(value.body, ns, path)
+        return ("other",)
+
+    def _walk(stmts, ns, path):
+        for node in stmts:
+            if isinstance(node, (ast.FunctionDef,
+                                 ast.AsyncFunctionDef)):
+                ns[node.name] = ("func", True)
+            elif isinstance(node, ast.ClassDef):
+                ns[node.name] = ("class", node, path)
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                if isinstance(node, ast.Assign):
+                    targets, value = node.targets, node.value
+                else:
+                    targets, value = [node.target], node.value
+                if value is None:
+                    continue
+                for t in targets:
+                    if isinstance(t, ast.Name):
+                        ns[t.id] = _classify(value, ns, path)
+                    elif isinstance(t, ast.Attribute) \
+                            and t.attr == "__test__" \
+                            and isinstance(t.value, ast.Name) \
+                            and isinstance(value, ast.Constant) \
+                            and type(value.value) is bool:
+                        entry = ns.get(t.value.id)
+                        if entry and entry[0] == "func":
+                            ns[t.value.id] = ("func", value.value)
+                        elif entry and entry[0] == "class":
+                            ns[t.value.id] = (
+                                "class", entry[1], entry[2],
+                                value.value)
+                    elif isinstance(t, (ast.Tuple, ast.List)):
+                        for elt in t.elts:
+                            if isinstance(elt, ast.Name):
+                                ns[elt.id] = ("other",)
+            elif isinstance(node, ast.Delete):
+                for t in node.targets:
+                    if isinstance(t, ast.Name):
+                        ns.pop(t.id, None)
+            elif isinstance(node, ast.ImportFrom):
+                mod_name = (node.module or "").rsplit(
+                    ".", 1)[-1]
+                for alias in node.names:
+                    if alias.name == "*":
+                        target = _resolve_module(mod_name, path)
+                        if target is not None:
+                            for k, v in _namespace(
+                                    target).items():
+                                if k.startswith(("test_", "Test")):
+                                    ns.setdefault(k, v)
+                        continue
+                    asname = alias.asname or alias.name
+                    target = _resolve_module(mod_name, path)
+                    entry = None
+                    if target is not None:
+                        entry = _namespace(target).get(alias.name)
+                    if entry is not None:
+                        ns[asname] = entry
+                    elif alias.name.startswith("test_"):
+                        ns[asname] = ("func", True)
+                    elif alias.name.startswith("Test") \
+                            or alias.name == "TestCase":
+                        ns[asname] = ("imported_class",
+                                      mod_name, alias.name)
+                    else:
+                        ns[asname] = ("imported_class",
+                                      mod_name, alias.name)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    ns[alias.asname
+                       or alias.name.split(".")[0]] = ("other",)
+            elif isinstance(node, ast.If):
+                test = node.test
+                if isinstance(test, ast.Constant) \
+                        and type(test.value) is bool:
+                    _walk(node.body if test.value
+                          else node.orelse, ns, path)
+                elif isinstance(test, ast.Name) \
+                        and test.id == "TYPE_CHECKING":
+                    _walk(node.orelse, ns, path)
+                else:
+                    _walk(node.body, ns, path)
+                    _walk(node.orelse, ns, path)
+            elif isinstance(node, (ast.Try, ast.TryStar)):
+                _walk(node.body, ns, path)
+                for handler in node.handlers:
+                    _walk(handler.body, ns, path)
+                _walk(node.orelse, ns, path)
+                _walk(node.finalbody, ns, path)
+            elif isinstance(node, (ast.With, ast.AsyncWith,
+                                   ast.For, ast.AsyncFor,
+                                   ast.While)):
+                _walk(node.body, ns, path)
+                _walk(getattr(node, "orelse", []), ns, path)
+
+    def _namespace(path):
+        if path not in _ns_cache:
+            _ns_cache[path] = {}
+            try:
+                tree = ast.parse(
+                    path.read_text(errors="ignore"),
+                    filename=str(path))
+            except SyntaxError:
+                return _ns_cache[path]
+            _walk(tree.body, _ns_cache[path], path)
+        return _ns_cache[path]
+
+    def _resolve_class(entry, near):
+        """(class node, path, test_flag) or None."""
+        if entry[0] == "class":
+            flag = entry[3] if len(entry) > 3 else None
+            return entry[1], entry[2], flag
+        if entry[0] == "imported_class":
+            target = _resolve_module(entry[1] or "", near)
+            if target is not None:
+                inner = _namespace(target).get(entry[2])
+                if inner is not None:
+                    return _resolve_class(inner, target)
+        return None
+
+    def _base_entries(node, path):
+        ns = _namespace(path)
+        entries = []
+        for base in node.bases:
+            if isinstance(base, ast.Name):
+                entries.append((base.id, ns.get(base.id)))
+            elif isinstance(base, ast.Attribute):
+                entries.append((base.attr, _classify(
+                    base, ns, path)))
+        return entries
+
+    def _class_facts(node, path, seen=()):
+        """(methods, nested, has_init, test_flag, testcase)."""
+        if id(node) in seen:
+            return set(), [], False, None, False
+        seen = seen + (id(node),)
+        ns = {}
+        _walk(node.body, ns, path)
+        methods = {name for name, entry in ns.items()
+                   if name.startswith("test_")
+                   and entry[0] == "func" and entry[1]}
+        nested = [(name, entry) for name, entry in ns.items()
+                  if entry[0] in ("class", "imported_class")]
+        has_init = "__init__" in ns
+        test_flag = None
+        for stmt in node.body:
+            if isinstance(stmt, ast.Assign) and any(
+                    isinstance(t, ast.Name)
+                    and t.id == "__test__"
+                    for t in stmt.targets) and isinstance(
+                    stmt.value, ast.Constant) \
+                    and type(stmt.value.value) is bool:
+                test_flag = stmt.value.value
+        testcase = False
+        for base_name, entry in _base_entries(node, path):
+            if base_name == "TestCase":
+                testcase = True
+            if entry is None:
+                continue
+            resolved = _resolve_class(entry, path)
+            if resolved is None:
+                continue
+            b_methods, _b_nested, b_init, b_flag, b_case = \
+                _class_facts(resolved[0], resolved[1], seen)
+            methods |= b_methods
+            has_init = has_init or b_init
+            if test_flag is None:
+                test_flag = b_flag
+            testcase = testcase or b_case
+        return methods, nested, has_init, test_flag, testcase
+
+    def _class_count(name, entry, near, seen=()):
+        resolved = _resolve_class(entry, near)
+        if resolved is None:
+            return 0
+        node, path, outer_flag = resolved
+        if id(node) in seen:
+            return 0
+        methods, nested, has_init, test_flag, testcase = \
+            _class_facts(node, path)
+        if outer_flag is False or test_flag is False:
+            return 0
+        if not testcase and not (
+                name.startswith("Test") and not has_init):
+            return 0
+        total = len(methods)
+        for nested_name, nested_entry in nested:
+            total += _class_count(
+                nested_name, nested_entry, path,
+                seen + (id(node),))
+        return total
+
     funcs = 0
     for p in files:
-        tree = ast.parse(p.read_text(errors="ignore"),
-                         filename=str(p))
-        defined = set()
-        classes = {}
-        for node in tree.body:
-            if isinstance(node, (ast.FunctionDef,
-                                 ast.AsyncFunctionDef)) \
-                    and node.name.startswith("test_"):
-                defined.add(node.name)
-            elif isinstance(node, ast.ClassDef):
-                classes[node.name] = node
-            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
-                targets = node.targets \
-                    if isinstance(node, ast.Assign) \
-                    else [node.target]
-                for t in targets:
-                    if isinstance(t, ast.Name) \
-                            and t.id.startswith("test_"):
-                        defined.add(t.id)
-        funcs += len(defined)
-
-        def _base_names(node):
-            names = []
-            for base in node.bases:
-                if isinstance(base, ast.Name):
-                    names.append(base.id)
-                elif isinstance(base, ast.Attribute):
-                    names.append(base.attr)
-            return names
-
-        def _testcase_derived(node, seen=(), classes=classes):
-            for base in _base_names(node):
-                if base == "TestCase":
-                    return True
-                parent = classes.get(base)
-                if parent is not None and base not in seen \
-                        and _testcase_derived(
-                            parent, seen + (base,)):
-                    return True
-            return False
-
-        def _collectable(node):
-            if _testcase_derived(node):
-                return True
-            return node.name.startswith("Test") and not any(
-                isinstance(s, ast.FunctionDef)
-                and s.name == "__init__"
-                for s in node.body)
-
-        def _methods(node, seen=(), classes=classes):
-            names = {s.name for s in node.body
-                     if isinstance(s, (ast.FunctionDef,
-                                       ast.AsyncFunctionDef))
-                     and s.name.startswith("test_")}
-            for base in _base_names(node):
-                parent = classes.get(base)
-                if parent is not None and base not in seen:
-                    names |= _methods(parent, seen + (base,))
-            return names
-
-        for node in classes.values():
-            if _collectable(node):
-                funcs += len(_methods(node))
+        for name, entry in _namespace(p).items():
+            if name.startswith("test_") \
+                    and entry[0] == "func" and entry[1]:
+                funcs += 1
+            elif entry[0] in ("class", "imported_class"):
+                funcs += _class_count(name, entry, p)
     return funcs, len(files)
 
 
@@ -377,6 +697,15 @@ def _readme_test_count_errors(text, funcs, files):
             errors.append(
                 f"test-count: claim {raw!r} ({value}) test "
                 f"files, tree carries {files}")
+    # "99 tests in total" is the same claim with the noun
+    # shortened (census9c).
+    for value, raw, respelled in (
+            _claims_before(text, "tests")
+            + _claims_after(text, "tests")):
+        if respelled or value != funcs:
+            errors.append(
+                f"test-count: claim {raw!r} ({value}) tests, "
+                f"tree carries {funcs}")
     return errors
 
 
@@ -390,7 +719,22 @@ def _readme_census_errors(text, recorded, voting):
     total = len(recorded | voting)
     errors += _claim_errors(text, "evidence families", total,
                             "census")
-    none_votes = bool(re.search(r"None\s+votes\b", text))
+    # "99 families recorded" drops the adjective and the
+    # claim with it (census9c); the honest evidence-families
+    # claim reads through the gap adjective as the same 8.
+    for value, raw, respelled in (
+            _claims_before(text, "families")
+            + _claims_after(text, "families")):
+        if respelled or value != total:
+            errors.append(
+                f"census: claim {raw!r} ({value}) families, "
+                f"tree carries {total}")
+    # None-votes in any dress (census9c): "No family votes"
+    # after a family earns one is the same stale inverse.
+    none_votes = bool(re.search(
+        r"\b(?:none|no\s+(?:family|families|one)|zero|"
+        r"not\s+one)\b[^.\n]{0,30}?\bvot(?:e|es|ing)\b",
+        text, re.IGNORECASE))
     if voting and none_votes:
         errors.append(
             "census: README says 'None votes' but voting "
@@ -489,6 +833,21 @@ def _stale_count_hits(surfaces, root, expected=None):
                     hits.append(
                         f"{p.relative_to(root)}: stale count "
                         f"{raw!r} {noun}")
+        # Hyphenated singular is a roster claim at any scale
+        # (census9c): "100-playbook roster" is not an
+        # evaluation count like "719 playbook evaluations".
+        for m in re.finditer(
+                r"([^\s]+?)-playbook\b",
+                _normalized(text), re.IGNORECASE):
+            digit = _digit_claim(m.group(1))
+            value = digit[0] if digit else _spelled_value(
+                m.group(1))
+            if value is not None and (
+                    value in banned or (
+                        value >= 20 and value != expected)):
+                hits.append(
+                    f"{p.relative_to(root)}: stale count "
+                    f"{m.group(1)!r} playbook")
         norm = " ".join(unicodedata.normalize(
             "NFKC", text.translate(_INVISIBLE)).split())
         for m in re.finditer(r"\ball\s+(\d[\d,]*)\s+playbooks\b",

@@ -309,6 +309,17 @@ def _dressed_forged(text: str) -> bool:
                 return True
     return "".join(singles) in _DRESSED_FORGED
 
+def _squashed(text: str) -> str:
+    # Spaced/percent-encoded dressing (census9c):
+    # "s k - p r o j - X", "sk%2Dproj%2DX", "AKIA X" and
+    # "owner @ example.com" are the same secret with the
+    # separators dressed; squashing reads it whole.
+    decoded = re.sub(
+        r"%([0-9a-fA-F]{2})",
+        lambda m: chr(int(m.group(1), 16)), text)
+    return re.sub(r"\s+", "", decoded)
+
+
 def _text(value) -> str:
     # Only real text renders: numbers/bool/objects stringified
     # ("nan", "inf", a 5000-digit int crash) are absent data.
@@ -332,6 +343,9 @@ def _text(value) -> str:
     if _dressed_forged(clean) \
             or _SECRET_TEXT.search(clean) \
             or _SECRET_TEXT.search(folded) \
+            or _SECRET_TEXT.search(_squashed(clean)) \
+            or re.search(r"AKIA[0-9A-Z]{12,}",
+                         _squashed(clean)) \
             or any(len(tok) >= 32 and (
                        tok.isalnum()
                        or (all(c.isalnum() or c in "_-."
@@ -424,9 +438,25 @@ def render_evidence_section(model) -> str:
             # Separator/accent respellings are one identity
             # (web8c): alpha_pb / alpha-pb / alpha pb /
             # \u00e1lpha_pb counted four playbooks.
+            # Leet/encoded dress is the same identity too
+            # (census9b): a1pha_pb beside alpha_pb counted
+            # two playbooks on the roster.
+            _decoded = name
+            for _ in range(3):
+                _q = html.unescape(_decoded)
+                _q = re.sub(
+                    r"%([0-9a-fA-F]{2})",
+                    lambda m: chr(int(m.group(1), 16)), _q)
+                if _q == _decoded:
+                    break
+                _decoded = _q
             _nfkd = unicodedata.normalize(
                 "NFKD", _skeleton(unicodedata.normalize(
-                    "NFKC", name)).casefold())
+                    "NFKC", _decoded)).casefold().translate(
+                    str.maketrans({
+                        "0": "o", "1": "i", "3": "e", "4": "a",
+                        "5": "s", "7": "t", "8": "b", "@": "a",
+                        "$": "s", "l": "i", "|": "i"})))
             ident = re.sub(
                 r"[^a-z0-9]+", "_", "".join(
                     c for c in _nfkd
@@ -530,8 +560,23 @@ def render_evidence_section(model) -> str:
             return ""
         seen, out_items = set(), []
         for v in seq:
-            if isinstance(v, str) and _canon(v) not in seen:
-                seen.add(_canon(v))
+            if not isinstance(v, str):
+                continue
+            # Leet/encoded twin is one shared input (9b).
+            ident = re.sub(
+                r"[^a-z0-9]+", ".",
+                unicodedata.normalize(
+                    "NFKD", _skeleton(html.unescape(
+                        re.sub(r"%([0-9a-fA-F]{2})",
+                               lambda m: chr(
+                                   int(m.group(1), 16)),
+                               _canon(v))))).casefold(
+                    ).translate(str.maketrans({
+                        "0": "o", "1": "i", "3": "e", "4": "a",
+                        "5": "s", "7": "t", "8": "b", "@": "a",
+                        "$": "s", "l": "i", "|": "i"}))).strip(".")
+            if ident and ident not in seen:
+                seen.add(ident)
                 out_items.append(f"<li>{_text(v)}</li>")
         return "".join(out_items)
 

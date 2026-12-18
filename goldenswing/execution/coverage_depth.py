@@ -71,13 +71,15 @@ from __future__ import annotations
 
 import math
 import re
-import unicodedata
 from datetime import datetime, timedelta, timezone
 
 from .funnel import (
     _AMBIGUOUS,
     decision_bucket,
     terminal_decision,
+)
+from .funnel import (
+    _fold_label as _funnel_fold,
 )
 
 #: The canonical sessions (reader/session_timeframes.SESSIONS —
@@ -181,28 +183,12 @@ def _plain(v):
     return str.__str__(v) if isinstance(v, str) else None
 
 
-_HOMOGLYPHS = str.maketrans({
-    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
-    "у": "y", "х": "x", "і": "i", "ј": "j", "ѕ": "s",
-    "һ": "h", "ԁ": "d", "А": "a", "В": "b", "Е": "e",
-    "К": "k", "М": "m", "Н": "h", "О": "o", "Р": "p",
-    "С": "c", "Т": "t", "Х": "x", "α": "a", "ο": "o",
-    "ρ": "p", "τ": "t", "ν": "v", "κ": "k"})
-
-
 def _fold_label(v):
-    """Label folded past respelling (census8b): fullwidth,
-    homoglyph, combining/format dress and case collapse —
-    a respelled "open"/"avoidable" still names itself."""
-    p = _plain(v)
-    if p is None:
-        return None
-    p = unicodedata.normalize("NFKD", p).translate(_HOMOGLYPHS)
-    p = "".join(
-        ch for ch in p
-        if unicodedata.category(ch) not in ("Cf", "Mn", "Me")
-        and ch not in "\u034f\u115f\u1160\uffa0")
-    return p.strip().casefold()
+    """Label folded past respelling (census8b/9b): the funnel
+    skeleton — fullwidth, homoglyph, leet/encoded and
+    separator dress collapse, so a respelled "0pen" /
+    "av01dable" still names itself.  One skeleton truth."""
+    return _funnel_fold(v)
 
 
 def _snap(v) -> dict:
@@ -783,7 +769,7 @@ def _diversity(counts: dict) -> dict | None:
     hhi = sum(s * s for s in shares.values())
     top = max(shares, key=lambda k: shares[k])
     return {"total": total, "contributors": len(shares),
-            "top": top, "top_share": round(shares[top], 4),
+            "top": top, "top_share": shares[top],
             "hhi": round(hhi, 4),
             "effective_n": round(1.0 / hhi, 2) if hhi else None}
 
@@ -815,8 +801,8 @@ def _expectancy_rows(outcomes: list[dict], key: str) -> list[dict]:
     return [{"name": name, "closed": len(rs),
              "total_r": round(sum(rs), 2),
              "expectancy": round(sum(rs) / len(rs), 3),
-             "win_rate": round(
-                 sum(1 for r in rs if r > 0) / len(rs), 3)}
+             "win_rate": sum(1 for r in rs if r > 0)
+             / len(rs)}
             for name, rs in sorted(
                 groups.items(),
                 key=lambda kv: -len(kv[1]))]
@@ -845,8 +831,8 @@ def measure(state: dict, *, registered=(), missed=(),
             "playbooks_present": len(slot["playbooks"]),
             "candidates": cand,
             "terminal": dict(slot["terminal"]),
-            "participation": (round(
-                slot["terminal"]["ordered"] / cand, 4)
+            "participation": (
+                slot["terminal"]["ordered"] / cand
                 if cand else None),
             "present": slot["evaluations"] > 0,
         })
@@ -877,8 +863,8 @@ def measure(state: dict, *, registered=(), missed=(),
             "route": routes.get(name, "unregistered"),
             "class": cls, "evaluations": ev,
             "no_setup": slot["outcomes"].get("no_setup", 0),
-            "no_setup_share": (round(
-                slot["outcomes"].get("no_setup", 0) / ev, 4)
+            "no_setup_share": (
+                slot["outcomes"].get("no_setup", 0) / ev
                 if ev else None),
             "candidates": cand, "terminal": dict(slot["terminal"]),
             "top_refusal_code": top_code,
@@ -939,7 +925,8 @@ def measure(state: dict, *, registered=(), missed=(),
         if oc:
             row["counterfactual_outcomes"][oc] = \
                 row["counterfactual_outcomes"].get(oc, 0) + 1
-        if _fold_label(m.get("avoidability")) == "avoidable":
+        if _fold_label(m.get("avoidability")) \
+                == _fold_label("avoidable"):
             row["avoidable"] += 1
             if cf_r is not None:
                 row["avoidable_cost_r"] += cf_r
@@ -1002,6 +989,26 @@ def measure_records(records, **kw) -> dict:
     return measure(state, **kw)
 
 
+def _pct(share) -> str:
+    """A share as a percent that never dresses across a
+    boundary (census9b): 9999/10000 is 99.99%, never 100%;
+    1/10000 is 0.01%, never 0%.  Exact 0/1 keep 0%/100%."""
+    f = _stored_number(share)
+    if f is None or not math.isfinite(f):
+        return "?%"
+    if f <= 0.0:
+        return "0%"
+    if f >= 1.0:
+        return "100%"
+    pct = f * 100.0
+    if pct < 0.01:
+        return "<0.01%"
+    if pct > 99.99:
+        return ">99.99%"
+    text = f"{pct:.2f}".rstrip("0").rstrip(".")
+    return f"{text}%"
+
+
 def _verdict_line(report: dict) -> str:
     ev = report["evaluations"]
     if not ev:
@@ -1025,7 +1032,7 @@ def _verdict_line(report: dict) -> str:
     if div:
         line += (f" · takes behave like {div['effective_n']} "
                  f"equal playbooks (top: {div['top']} "
-                 f"{div['top_share']:.0%})")
+                 f"{_pct(div['top_share'])})")
     elif cand:
         line += " · candidates fired but nothing ordered yet"
     return line + "."
@@ -1063,8 +1070,8 @@ def _sanitize_report(report) -> dict:
             "playbooks_present": min(
                 _count(row.get("playbooks_present")), ev),
             "candidates": cand, "terminal": terminal,
-            "participation": (round(
-                terminal["ordered"] / cand, 4) if cand else None),
+            "participation": (
+                terminal["ordered"] / cand if cand else None),
             "present": ev > 0})
     for name in SESSIONS + ("unknown",):
         if name not in seen_sessions:
@@ -1250,7 +1257,7 @@ def render_lines(report: dict) -> list[str]:
     for s in report["sessions"]:
         if not s["present"]:
             continue
-        part = (f" · {s['participation']:.0%} of candidates "
+        part = (f" · {_pct(s['participation'])} of candidates "
                 "ordered" if s["participation"] is not None
                 else " · no candidate constructed")
         lines.append(
@@ -1324,7 +1331,7 @@ def render_lines(report: dict) -> list[str]:
             lines.append(
                 f"  diversity by {label}: takes behave like "
                 f"{d['effective_n']} equal {label}s "
-                f"(top {d['top']} {d['top_share']:.0%} of "
+                f"(top {d['top']} {_pct(d['top_share'])} of "
                 f"{d['total']})")
     missed = report["missed"]
     if missed["total"]:
@@ -1358,7 +1365,9 @@ def _reason(row) -> str:
         if p is None:
             continue
         values.append(p)
-    if "open" in values:
+    # "still_open" / "open." name an open exit too (census9b):
+    # any separator token spelling open is open.
+    if any("open" in (v or "").split(".") for v in values):
         return "open"
     return values[0] if values else ""
 

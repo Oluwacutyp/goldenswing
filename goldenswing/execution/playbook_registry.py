@@ -33,7 +33,9 @@ from __future__ import annotations
 import abc
 import copy
 import re
+import threading
 import unicodedata
+import weakref
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -354,6 +356,56 @@ def _exact_name(name) -> str | None:
     return name if type(name) is str else None
 
 
+def _junk(value) -> str:
+    """Bounded, content-free description of a junk value for
+    error text (census9a): echoing ``repr(value)`` leaked
+    whatever a hostile/secret-bearing object chose to print,
+    unbounded, into journals and messages."""
+    name = type(value).__name__
+    name = "".join(ch if ch.isalnum() or ch == "_" else "_"
+                   for ch in name)[:32]
+    return f"<{name or 'object'}>"
+
+
+#: Leet squash (census9a): the kill switch already reads
+#: names respelling-insensitively (mt5_config _kill_names),
+#: so a declaration that only differs from a reserved /
+#: registered name by leet digits shadows it in every such
+#: read while the census counts a distinct playbook.
+_LEET = str.maketrans({"0": "o", "1": "l", "2": "z",
+                       "3": "e", "4": "a", "5": "s",
+                       "6": "g", "7": "t", "8": "b",
+                       "9": "g"})
+
+
+def _leet_squash(name: str) -> str:
+    return name.translate(_LEET)
+
+
+def _leet_variants(name: str) -> tuple[str, ...]:
+    """Both readings of ``1`` (i and l), mirroring the kill
+    switch's squash: arr1val_zone and hot_sca1p are the
+    reserved names they respell."""
+    folded = _leet_squash(name)
+    if "1" not in name:
+        return (folded,)
+    return (folded, name.translate(
+        {**_LEET, ord("1"): "i"}))
+
+
+_RESERVED_SQUASH: frozenset = frozenset(
+    v for n in RESERVED_PLAYBOOK_NAMES
+    for v in _leet_variants(n))
+
+#: Squash -> exact declared name, for every spec ever
+#: declared in this process: a second declaration whose
+#: squash collides under a different spelling is a respelled
+#: twin, never an additive earner.  Same exact name (replace,
+#: copy, pickle revival) is the same declaration.
+_DECLARED_SQUASH: dict = {}
+_DECLARED_LOCK = threading.Lock()
+
+
 def _clean_text(value, *, limit: int) -> bool:
     """Declared prose: exact text, bounded, no control chars
     (descriptions/premises are journalled and messaged
@@ -417,9 +469,9 @@ def _validate_gate_attrs(label: str, obj) -> None:
             or not _clean_text(description, limit=4000) \
             or not _clean_text(context_description, limit=4000):
         raise ValueError(
-            f"{label}: junk gate attrs regime={regime!r} "
-            f"session={session!r} "
-            f"live_threshold={threshold!r}")
+            f"{label}: junk gate attrs regime={_junk(regime)} "
+            f"session={_junk(session)} "
+            f"live_threshold={_junk(threshold)}")
     # Hunting-ground CONTENTS are gate data: a bogus dimension
     # never matches (dead declaration), a NaN/huge bonus
     # fabricates confluence score, a text bonus crashes the
@@ -476,6 +528,20 @@ _SPEC_FIELDS = frozenset({
     "clocks"})
 
 
+#: External spec pins (census9a): id(spec) -> (weakref, pin).
+_SPEC_PINS: dict = {}
+
+
+def _register_spec_pin(spec) -> None:
+    pin = MappingProxyType({
+        field: spec.__dict__[field] for field in _SPEC_FIELDS})
+    key = id(spec)
+    _SPEC_PINS[key] = (
+        weakref.ref(spec, lambda _ref, k=key:
+                    _SPEC_PINS.pop(k, None)), pin)
+    object.__setattr__(spec, "_pinned", pin)
+
+
 @dataclass(frozen=True)
 class PlaybookSpec:
     """One registered playbook: identity, class, native clock,
@@ -511,18 +577,63 @@ class PlaybookSpec:
         return f"{(self.trigger_tf or self.native_tf).lower()}_trigger_fire"
 
     def __getattribute__(self, name):
-        # Pinned facts (census8a): frozen only stops normal
+        # Pinned facts (census8a/9a): frozen only stops normal
         # assignment — object.__setattr__ on the registry
-        # spec rerouted a native playbook onto the H1 roster
-        # and un-exempted its pendings while partitions and
-        # counts stayed put.  Field reads answer the
-        # validated declaration, never the mutated dict.
+        # spec rerouted a native playbook onto the H1 roster,
+        # and a shallow copy ALIASED the pin dict, so mutating
+        # the copy's pin rerouted the registry spec itself.
+        # The pin lives outside the instance (keyed by
+        # identity, weakref-cleaned); field reads answer the
+        # validated declaration, never the mutated dict, a
+        # replaced _pinned, or a copy's shared pin.
         if name in _SPEC_FIELDS:
-            pinned = object.__getattribute__(
-                self, "__dict__").get("_pinned")
-            if pinned is not None:
-                return pinned[name]
+            entry = _SPEC_PINS.get(id(self))
+            if entry is not None and entry[0]() is self:
+                return entry[1][name]
         return object.__getattribute__(self, name)
+
+    def __copy__(self):
+        clone = object.__new__(type(self))
+        clone.__dict__.update(self.__dict__)
+        _register_spec_pin(clone)
+        return clone
+
+    def __deepcopy__(self, memo):
+        clone = object.__new__(type(self))
+        memo[id(self)] = clone
+        clone.__dict__.update({
+            k: (v if k == "playbook_class"
+                else copy.deepcopy(v, memo))
+            for k, v in self.__dict__.items()
+            if k != "_pinned"})
+        _register_spec_pin(clone)
+        return clone
+
+    def __getstate__(self):
+        return {f: getattr(self, f) for f in _SPEC_FIELDS}
+
+    def __setstate__(self, state):
+        # Pickle resurrection revalidates (census9a): a forged
+        # state rerouted a registered playbook to a different
+        # contract-valid route without __post_init__ ever
+        # running.  Exact field set, full validation, and a
+        # registered name must revive as the registry spec.
+        if type(state) is not dict \
+                or set(state) != set(_SPEC_FIELDS):
+            raise ValueError(
+                "PlaybookSpec state is not a declaration")
+        self.__dict__.clear()
+        self.__dict__.update(state)
+        self.__post_init__()
+        registry = globals().get("_BY_NAME")
+        if registry is not None:
+            declared = registry.get(self.name)
+            if declared is not None and any(
+                    getattr(self, f) != getattr(declared, f)
+                    for f in _SPEC_FIELDS):
+                raise ValueError(
+                    f"{self.name}: revived spec is not the "
+                    f"registry declaration")
 
     #: Setup-lifecycle contract (owner rulings 2026-10-30 §1):
     #: how many native-clock bars a scan-detected candidate stays
@@ -654,8 +765,11 @@ class PlaybookSpec:
                 or self.name.endswith("_native"):
             raise ValueError(
                 f"playbook name must be bounded snake_case text "
-                f"outside the route namespace: {self.name!r}")
-        if self.name in RESERVED_PLAYBOOK_NAMES:
+                f"outside the route namespace: {_junk(self.name)}")
+        if self.name in RESERVED_PLAYBOOK_NAMES \
+                or any(v in _RESERVED_SQUASH
+                       or v.endswith("_native")
+                       for v in _leet_variants(self.name)):
             raise ValueError(
                 f"{self.name}: reserved route/connected name")
         cls = self.playbook_class
@@ -724,7 +838,7 @@ class PlaybookSpec:
                 or cls_live is not True:
             raise ValueError(
                 f"{self.name}: playbook_class declares "
-                f"name={cls_name!r} live={cls_live!r}")
+                f"name={_junk(cls_name)} live={_junk(cls_live)}")
         # The class attrs the gates read are declarations too:
         # a bogus regime/session scope never fires (dead-live),
         # a NaN/over-100 live_threshold never admits (scores
@@ -733,7 +847,7 @@ class PlaybookSpec:
         _validate_gate_attrs(self.name, cls)
         if type(self.route) is not str or self.route not in ROUTES:
             raise ValueError(
-                f"{self.name}: undeclared route {self.route!r}")
+                f"{self.name}: undeclared route {_junk(self.route)}")
         for field_name in ("native_tf", "refinement_tf",
                            "trigger_tf"):
             value = getattr(self, field_name)
@@ -741,7 +855,7 @@ class PlaybookSpec:
                 continue
             if type(value) is not str or value not in KNOWN_TFS:
                 raise ValueError(
-                    f"{self.name}: {field_name} {value!r} is not "
+                    f"{self.name}: {field_name} {_junk(value)} is not "
                     f"a known clock")
         # Route/clock contract: the scheduled scans run
         # hardcoded clocks per route, so home clocks that
@@ -759,7 +873,7 @@ class PlaybookSpec:
                 or _TF_INDEX[eff_trigger] \
                 > _TF_INDEX[self.native_tf]:
             raise ValueError(
-                f"{self.name}: route {self.route!r} clock "
+                f"{self.name}: route {_junk(self.route)} clock "
                 f"contract is native={want_native} "
                 f"trigger={want_trigger} "
                 f"refinement={want_refinement}, declared "
@@ -788,17 +902,17 @@ class PlaybookSpec:
                 or not (0.0 <= self.chase_skip_atr <= 2.0):
             raise ValueError(
                 f"{self.name}: chase_skip_atr "
-                f"{self.chase_skip_atr!r}")
+                f"{_junk(self.chase_skip_atr)}")
         if type(self.entry_thesis) is not str \
                 or self.entry_thesis not in ("limit", "market"):
             raise ValueError(
-                f"{self.name}: entry_thesis {self.entry_thesis!r}")
+                f"{self.name}: entry_thesis {_junk(self.entry_thesis)}")
         if type(self.management_horizon) is not str \
                 or self.management_horizon not in (
                     "scalp", "intraday", "swing"):
             raise ValueError(
                 f"{self.name}: management_horizon "
-                f"{self.management_horizon!r}")
+                f"{_junk(self.management_horizon)}")
         if type(self.flip_premise) is not str \
                 or (self.flip_premise
                     and not _clean_text(self.flip_premise,
@@ -814,7 +928,10 @@ class PlaybookSpec:
                 or any(type(x) is not str or len(x) > 48
                        or not _NAME_RE.fullmatch(x)
                        for x in studies) \
-                or len(set(studies)) != len(studies):
+                or len(set(studies)) != len(studies) \
+                or len({v for x in studies
+                        for v in _leet_variants(x)}) != sum(
+                    len(_leet_variants(x)) for x in studies):
             raise ValueError(
                 f"{self.name}: chart_studies must be a tuple of "
                 f"study names")
@@ -872,7 +989,7 @@ class PlaybookSpec:
                     > _TF_INDEX[declared["context_tf"]]):
             raise ValueError(
                 f"{self.name}: clocks overrides contradict the "
-                f"declared fields or role ordering: {clocks!r}")
+                f"declared fields or role ordering: {_junk(clocks)}")
         # The seams the runner calls must exist on the class
         # AND the instance: a junk override (candidates=None
         # assigned after class creation, an __init__ shadowing
@@ -906,7 +1023,7 @@ class PlaybookSpec:
         except Exception as exc:  # noqa: BLE001 - refuse, never crash import
             raise ValueError(
                 f"{self.name}: playbook_class() construction "
-                f"failed: {exc!r}") from None
+                f"failed: {_junk(exc)}") from None
         try:
             inst_name, inst_live = instance.name, instance.live
             if (instance.name, instance.live) != (
@@ -924,7 +1041,7 @@ class PlaybookSpec:
                                     "check_live_signal")):
             raise ValueError(
                 f"{self.name}: instance declares "
-                f"name={inst_name!r} live={inst_live!r} or a "
+                f"name={_junk(inst_name)} live={_junk(inst_live)} or a "
                 f"junk seam")
         _validate_gate_attrs(f"{self.name} instance", instance)
         # Instance gate attrs must EQUAL the class declaration,
@@ -940,7 +1057,7 @@ class PlaybookSpec:
             if type(inst_v) is not type(cls_v) or inst_v != cls_v:
                 raise ValueError(
                     f"{self.name}: instance shadows {attr} "
-                    f"{inst_v!r} != class {cls_v!r}")
+                    f"{_junk(inst_v)} != class {_junk(cls_v)}")
         if instance.hunting_ground is not cls.hunting_ground:
             raise ValueError(
                 f"{self.name}: instance replaces hunting_ground")
@@ -961,16 +1078,27 @@ class PlaybookSpec:
                 or post_live is not True or not post_seams:
             raise ValueError(
                 f"{self.name}: construction restamped the class "
-                f"name={post_name!r} live={post_live!r}")
+                f"name={_junk(post_name)} live={_junk(post_live)}")
         _validate_gate_attrs(self.name, cls)
         if not _pin_ok_class(cls):
             raise ValueError(
                 f"{self.name}: construction restamped the "
                 f"pinned identity/seams")
+        # Leet-twin declaration (census9a): check-and-record
+        # atomically, so two respelled twins constructed
+        # concurrently cannot both declare.
+        variants = _leet_variants(self.name)
+        with _DECLARED_LOCK:
+            for variant in variants:
+                prior = _DECLARED_SQUASH.get(variant)
+                if prior is not None and prior != self.name:
+                    raise ValueError(
+                        f"{self.name}: leet respelling of the "
+                        f"declared playbook {prior}")
+            for variant in variants:
+                _DECLARED_SQUASH[variant] = self.name
         # Pin the validated facts (see __getattribute__).
-        object.__setattr__(self, "_pinned", {
-            field: self.__dict__[field]
-            for field in _SPEC_FIELDS})
+        _register_spec_pin(self)
 
 
 #: The registry, in canonical display order: the H1-clocked roster
@@ -2002,7 +2130,7 @@ def management_policy_for_horizon(horizon: str) -> tuple[str, int]:
         # An object whose __eq__ answers True to "scalp" is
         # not a declared horizon.
         raise ValueError(
-            f"unknown management horizon {horizon!r}")
+            f"unknown management horizon {_junk(horizon)}")
     if horizon == "scalp":
         return ("standard_scalp_v1",
                 MANAGEMENT_POLICIES["standard_scalp_v1"])
@@ -2013,7 +2141,7 @@ def management_policy_for_horizon(horizon: str) -> tuple[str, int]:
         return "standard_v1", MANAGEMENT_POLICIES["standard_v1"]
     # A junk declared horizon is a declaration error, never a
     # silent intraday management of a scalp/swing thesis.
-    raise ValueError(f"unknown management horizon {horizon!r}")
+    raise ValueError(f"unknown management horizon {_junk(horizon)}")
 
 
 def management_policy_for(name: str) -> tuple[str, int]:

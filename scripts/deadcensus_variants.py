@@ -379,26 +379,56 @@ def _declared_shapes():
             + ["fib_ext_on_hier_m1"])
 
 
+def _row_time_key(t):
+    # The same instant respelled (space/T separator, Z vs
+    # +00:00) is the same setup (census9c).
+    text = str(t).strip().replace(" ", "T", 1)
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    return text
+
+
+def _row_dir_key(d):
+    if type(d) is bool:
+        return None
+    if type(d) is int and d in (1, -1):
+        return d
+    if type(d) is str and d.strip() in ("1", "-1", "+1"):
+        return int(d.strip())
+    if _dir_ok(d):
+        return int(d.item())
+    return None
+
+
 def _dedupe_rows(rows):
     """Duplicate setup rows counted once (census7c): the same
     (time, direction, stop, price) twice inflated the funnel
     and read as two independent setups.  Census8c: stop/price
-    jitter within a tick is the same setup respelled."""
+    jitter within a tick is the same setup respelled.
+    Census9c: a jitter chain (90.00/90.05/90.10) anchors on
+    every seen row, dropped ones included, so the chain
+    cannot walk a duplicate past the tick window; time and
+    direction respellings fold; a NaN stop/price row is junk
+    and never counted at all."""
     seen, out = [], []
     for row in rows or []:
         if not isinstance(row, (list, tuple)) or len(row) < 4:
             continue
         t, d, stop, price = row[:4]
-        if any(str(st) == str(t) and sd == d
-               and _fin(ss) is not None
-               and _fin(stop) is not None
-               and abs(float(ss) - float(stop)) <= 0.05
-               and _fin(sp) is not None
-               and _fin(price) is not None
-               and abs(float(sp) - float(price)) <= 0.05
-               for st, sd, ss, sp in seen):
+        direction = _row_dir_key(d)
+        if direction is None or _fin(stop) is None \
+                or _fin(price) is None:
             continue
-        seen.append((t, d, stop, price))
+        key = (_row_time_key(t), direction,
+               float(stop), float(price))
+        duplicate = any(
+            st == key[0] and sd == key[1]
+            and abs(ss - key[2]) <= 0.05
+            and abs(sp - key[3]) <= 0.05
+            for st, sd, ss, sp in seen)
+        seen.append(key)
+        if duplicate:
+            continue
         out.append(row)
     return out
 
@@ -415,7 +445,9 @@ def _report_errors(out):
     declared = _declared_shapes()
     for shape in out:
         if shape not in declared:
-            errors.append(f"undeclared shape in report: {shape}")
+            # Never echo the undeclared name: it is untrusted
+            # text headed for the INCONCLUSIVE print (9c).
+            errors.append("undeclared shape in report")
     known_variants = set(VARIANTS) | {
         "r15_control", "ext1272", "ext1618", "structural"}
     for shape in declared:
@@ -424,11 +456,37 @@ def _report_errors(out):
             errors.append(f"declared shape missing: {shape}")
             continue
         setups = entry.get("_setups")
-        if type(setups) is not int or setups < 0:
+        if type(setups) is not int or not 0 <= setups <= 10 ** 7:
             errors.append(f"{shape}: setups not counted")
             continue
+        # Extra entry keys ride into the written report
+        # unexamined (census9c) — a "_note" carrying a secret
+        # was accepted verbatim.  Funnel/producer are counts.
+        for key in entry:
+            if key not in known_variants and key not in (
+                    "_setups", "_funnel", "_producer"):
+                errors.append(f"{shape}: undeclared entry key")
+        funnel = entry.get("_funnel")
+        if funnel is not None and (
+                type(funnel) is not dict or any(
+                    k not in known_variants
+                    or type(v) is not int
+                    or not 0 <= v <= setups
+                    for k, v in funnel.items())):
+            errors.append(f"{shape}: funnel not counts")
+        producer = entry.get("_producer")
+        if producer is not None and (
+                type(producer) is not dict or any(
+                    type(k) is not str
+                    or not k.replace("_", "").isalpha()
+                    or not (type(v) is bool
+                            or (type(v) is int
+                                and 0 <= v <= 10 ** 7))
+                    for k, v in producer.items())):
+            errors.append(f"{shape}: producer not counts")
         variants = [v for v in entry
-                    if not v.startswith("_")]
+                    if type(v) is str
+                    and not v.startswith("_")]
         if not variants:
             # Even a zero-setup shape carries its variant rows
             # in an honest report (census8c).
@@ -438,10 +496,16 @@ def _report_errors(out):
             row = entry[variant]
             if variant not in known_variants:
                 errors.append(
-                    f"{shape}/{variant}: undeclared variant")
+                    f"{shape}: undeclared variant")
                 continue
             if type(row) is not dict:
                 errors.append(f"{shape}/{variant}: junk row")
+                continue
+            if not set(row) <= {"n", "exp", "total", "pf",
+                                "h1", "h2", "nonfinite",
+                                "censored"}:
+                errors.append(
+                    f"{shape}/{variant}: undeclared row key")
                 continue
             n = row.get("n")
             if type(n) is not int or not 0 <= n <= setups:
@@ -461,6 +525,17 @@ def _report_errors(out):
                     errors.append(
                         f"{shape}/{variant}: n=0 row carries "
                         "a forged measurement")
+                dropped = sum(
+                    row.get(k) for k in ("nonfinite", "censored")
+                    if type(row.get(k)) is int
+                    and row.get(k) >= 0)
+                if any(type(row.get(k)) is not int
+                       or row.get(k) < 0
+                       for k in ("nonfinite", "censored")) \
+                        or dropped > setups:
+                    errors.append(
+                        f"{shape}/{variant}: dropped counts "
+                        "past setups")
                 continue
             def _ok(v, cap=1e6):
                 return type(v) in (int, float) \
@@ -477,11 +552,11 @@ def _report_errors(out):
             if pf is not None and not (_ok(pf) and pf >= 0):
                 errors.append(
                     f"{shape}/{variant}: pf not sound ({pf!r})")
-            elif total > 0.05 and pf is not None and pf < 1:
+            elif total > 0.05 and pf is not None and pf <= 1:
                 errors.append(
                     f"{shape}/{variant}: pf {pf!r} under a "
                     "positive total")
-            elif total < -0.05 and (pf is None or pf > 1):
+            elif total < -0.05 and (pf is None or pf >= 1):
                 errors.append(
                     f"{shape}/{variant}: pf {pf!r} over a "
                     "negative total")
@@ -489,19 +564,41 @@ def _report_errors(out):
                 errors.append(
                     f"{shape}/{variant}: pf 0 over a "
                     "non-negative total")
-            for key in ("h1", "h2"):
-                v = row.get(key)
-                if v is not None and not _ok(v):
+            # Halves must exist and recompose exp (census9c):
+            # summ() splits by trade order, h1 empty only at
+            # n == 1; forged finite halves (999/999) and
+            # missing halves both rode past a finite check.
+            h1, h2 = row.get("h1"), row.get("h2")
+            n1 = n // 2
+            if (n1 and not _ok(h1)) or not _ok(h2) \
+                    or (not n1 and h1 is not None):
+                errors.append(
+                    f"{shape}/{variant}: halves missing or "
+                    f"not finite ({h1!r}/{h2!r})")
+            else:
+                recomposed = ((h1 * n1 if n1 else 0)
+                              + h2 * (n - n1)) / n
+                if abs(recomposed - exp) > 0.002:
                     errors.append(
-                        f"{shape}/{variant}: {key} not "
-                        f"finite ({v!r})")
+                        f"{shape}/{variant}: halves "
+                        f"{h1!r}/{h2!r} do not recompose "
+                        f"exp {exp!r}")
+            # Dropped/censored rows are part of the setup
+            # count (census9c): n + nonfinite + censored past
+            # setups mints trades that never existed.
+            dropped = 0
             for key in ("nonfinite", "censored"):
                 v = row.get(key)
-                if v is not None and (
-                        type(v) is not int or v < 0):
+                if type(v) is not int or v < 0:
                     errors.append(
                         f"{shape}/{variant}: {key} not a "
                         f"count ({v!r})")
+                else:
+                    dropped += v
+            if n + dropped > setups:
+                errors.append(
+                    f"{shape}/{variant}: n+nonfinite+censored "
+                    f"past setups={setups}")
         if setups and not measured:
             errors.append(
                 f"{shape}: {setups} setups, zero measured "
