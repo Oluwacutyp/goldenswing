@@ -246,10 +246,14 @@ def instrument_ok(ctx, instruments, label: str) -> tuple[bool, str]:
 #: one.  Stable plain fields (every real producer) read equal.
 _SIGNAL_ATTRS = ("direction", "index", "entry_ref",
                  "invalidation", "broker_stop", "targets",
-                 "kind", "score", "atr", "timestamp")
+                 "kind", "score", "atr", "timestamp",
+                 "entry_zone", "factors", "live_context",
+                 "sweep_index")
 _SIGNAL_DEFAULTS = {"broker_stop": 0.0, "atr": 0.0,
                     "targets": None, "kind": None,
-                    "timestamp": None}
+                    "timestamp": None, "entry_zone": None,
+                    "factors": None, "live_context": None,
+                    "sweep_index": None}
 
 
 def _same_value(a, b) -> bool:

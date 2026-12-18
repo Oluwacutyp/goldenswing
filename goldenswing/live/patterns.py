@@ -69,8 +69,53 @@ def _swings(df: pd.DataFrame, n: int = SWING_N):
     return find_swings(_arr(df, "high"), _arr(df, "low"), n)
 
 def _lookback_ok(v) -> bool:
-    return isinstance(v, int) and not isinstance(v, bool) \
-        and 1 <= v <= 10000
+    return type(v) is int and 1 <= v <= 10000
+
+
+def _exact_dir(v) -> int:
+    return v if type(v) is int and v in (1, -1) else 0
+
+
+def _finite_pos(v) -> float | None:
+    if isinstance(v, bool) or not isinstance(
+            v, (int, float, np.integer, np.floating)):
+        return None
+    out = float(v)
+    return out if np.isfinite(out) and 0 < out <= 1e12 else None
+
+
+def _clock(df):
+    """(asi8 stamps, median step ns) or (None, None).
+
+    A readable clock must be strictly increasing: duplicate /
+    descending stamps are a corrupt feed, and every positional
+    detector would otherwise read future bars as past (play9b).
+    Frames with no clock at all read (None, None) and stay
+    positional-only; a clock claim that is unreadable is junk.
+    """
+    stamps = None
+    if isinstance(df.index, pd.DatetimeIndex):
+        stamps = df.index
+    elif "time" in df.columns:
+        raw = df["time"]
+        if list(df.columns).count("time") != 1:
+            return False, None
+        if pd.api.types.is_datetime64_any_dtype(raw):
+            stamps = pd.DatetimeIndex(raw)
+        else:
+            return False, None
+    if stamps is None:
+        return None, None
+    if stamps.hasnans or not stamps.is_monotonic_increasing \
+            or stamps.has_duplicates:
+        return False, None
+    asi8 = stamps.asi8
+    step = int(np.median(np.diff(asi8))) if len(asi8) > 1 else None
+    return asi8, step
+
+
+def _frame_ok(df) -> bool:
+    return _sound_ohlc(df) and _clock(df)[0] is not False
 
 
 def _sound_ohlc(df) -> bool:
@@ -125,8 +170,17 @@ def structure_event(df: pd.DataFrame, *, trend: int = 0,
     omitted it is inferred from the frame's bar spacing (M5 bars get
     SCALP, not the D1/H4/H1 default).
     """
-    if df is None or len(df) < 2 * SWING_N + 5:
+    if df is None or not _frame_ok(df) \
+            or len(df) < 2 * SWING_N + 5 \
+            or not (type(trend) is int and trend in (-1, 0, 1)):
         return _absent("not enough bars for structure")
+    if config is not None and not all(
+            isinstance(getattr(config, attr, None), (int, float))
+            and not isinstance(getattr(config, attr, None), bool)
+            and np.isfinite(getattr(config, attr))
+            for attr in ("break_body_wick_min", "displacement_body_mult",
+                         "atr_mult", "body_range_min")):
+        return _absent("unreadable structure config")
     highs, lows = _swings(df)
     if len(highs) < 2 or len(lows) < 2:
         return _absent("fewer than 2 confirmed swings per side")
@@ -184,7 +238,8 @@ def _latest_first_break(faster: pd.DataFrame, trend: int,
     circle.  Callers pass the RAW swing bias here and correct once;
     the corrected bias is never fed back into this scan.
     """
-    if faster is None or len(faster) < 35:
+    if faster is None or not _frame_ok(faster) or len(faster) < 35 \
+            or not _lookback_ok(lookback):
         return None
     start = max(2 * SWING_N + 5, len(faster) - lookback)
     latest = None
@@ -232,7 +287,8 @@ def trend_bias(df: pd.DataFrame, *, swing_n: int = SWING_N,
     against the slow clock it read from.  Without ``faster`` the
     behaviour is exactly the old swing read.
     """
-    if df is None or len(df) < 2 * swing_n + 5:
+    if df is None or not _frame_ok(df) or not _lookback_ok(swing_n) \
+            or swing_n > 50 or len(df) < 2 * swing_n + 5:
         return {"bias": 0, "detail": "not enough bars",
                 "base_bias": 0, "overturn": 0, "overturn_kind": None,
                 "base_detail": "not enough bars"}
@@ -257,6 +313,22 @@ def trend_bias(df: pd.DataFrame, *, swing_n: int = SWING_N,
         return {"bias": base, "detail": detail, "base_bias": base,
                 "overturn": 0, "overturn_kind": None,
                 "base_detail": detail}
+    # A faster frame from another era (future bars, or a dead
+    # feed a week behind) never overturns today's bias (play9b).
+    slow_clock, slow_step = _clock(df)
+    fast_clock, fast_step = _clock(faster) \
+        if faster is not None and _frame_ok(faster) else (False, None)
+    if slow_clock is not None:
+        if fast_clock is None or fast_clock is False:
+            return {"bias": base, "detail": detail, "base_bias": base,
+                    "overturn": 0, "overturn_kind": None,
+                    "base_detail": detail}
+        ahead = int(fast_clock[-1]) - int(slow_clock[-1])
+        if ahead > max(slow_step or 0, fast_step or 0) \
+                or ahead < -96 * 3600 * 10**9:
+            return {"bias": base, "detail": detail, "base_bias": base,
+                    "overturn": 0, "overturn_kind": None,
+                    "base_detail": detail}
     event = _latest_first_break(faster, base, lookback=faster_lookback)
     if event is None or int(event["direction"]) != -base:
         return {"bias": base, "detail": detail, "base_bias": base,
@@ -282,7 +354,7 @@ def order_blocks(df: pd.DataFrame, *, lookback: int = 60) -> list[dict]:
     that then pushes 0.5 ATR beyond it.
     """
     if not _lookback_ok(lookback) or df is None \
-            or len(df) < 25 or not _sound_ohlc(df):
+            or len(df) < 25 or not _frame_ok(df):
         return []
     sub = df.tail(lookback)
     o, h, l, c = (_arr(sub, k) for k in ("open", "high", "low", "close"))
@@ -395,7 +467,8 @@ def fvg_list(df: pd.DataFrame, *, lookback: int = 120) -> list[dict]:
     support/resistance.  BPR: a bullish + bearish FVG overlapping
     (balanced price range = strong level).
     """
-    if df is None or len(df) < 5:
+    if df is None or not _lookback_ok(lookback) \
+            or not _frame_ok(df) or len(df) < 5:
         return []
     sub = df.tail(lookback)
     h, l, c = (_arr(sub, k) for k in ("high", "low", "close"))
@@ -445,6 +518,8 @@ def fvg_list(df: pd.DataFrame, *, lookback: int = 120) -> list[dict]:
 def unfilled_fvgs(df: pd.DataFrame, *, direction: int | None = None,
                   lookback: int = 120) -> list[dict]:
     """Unfilled FVGs (optionally one direction) — the entry levels."""
+    if direction is not None and _exact_dir(direction) == 0:
+        return []
     return [f for f in fvg_list(df, lookback=lookback)
             if not f["filled"] and (direction is None
                                     or f["direction"] == direction)]
@@ -460,15 +535,16 @@ def liquidity_pools(df: pd.DataFrame, *, tol_atr: float = 0.5,
     Buy-side liquidity sits above equal highs; sell-side below
     equal lows.  Pools are where stops rest — and where sweeps hunt.
     """
-    if df is None or len(df) < 10:
+    if df is None or not _frame_ok(df) or len(df) < 10:
         return []
     # Degenerate params are no evidence: tol=inf pooled every
     # swing into one fake pool; lookback<=0 tail()s the wrong end.
-    if tol_atr is None or not np.isfinite(tol_atr) or tol_atr < 0:
+    tol = _finite_pos(tol_atr) if tol_atr != 0 else 0.0
+    if tol is None or tol > 10.0 or not _lookback_ok(lookback) \
+            or type(min_points) is not int \
+            or not 3 <= min_points <= 1000:
         return []
-    if lookback is None or lookback <= 0:
-        return []
-    min_points = max(3, int(min_points or 3))
+    tol_atr = tol
     atr = _atr(df)
     if not np.isfinite(atr) or atr <= 0:
         return []
@@ -506,10 +582,13 @@ def detect_sweep(df: pd.DataFrame, level: float, *, direction: int,
     a sweep above a high (+1 push) sets up a SHORT (-1).
     A wick alone (no close back inside) is not a sweep.
     """
-    if df is None or len(df) < 2:
+    if df is None or not _frame_ok(df) or len(df) < 2 \
+            or _exact_dir(direction) == 0 \
+            or _finite_pos(level) is None:
         return _absent("not enough bars for sweep")
-    a = atr if atr is not None else _atr(df)
-    if a <= 0:
+    level = _finite_pos(level)
+    a = _finite_pos(atr) if atr is not None else _atr(df)
+    if a is None or a <= 0:
         return _absent("ATR unmeasurable")
     h, l, c = (_arr(df, k) for k in ("high", "low", "close"))
     for i in range(len(df) - 1, max(0, len(df) - 6), -1):
@@ -538,7 +617,11 @@ def detect_displacement(df: pd.DataFrame, *, direction: int,
     """Violent move: >= min_atr x ATR in <= window bars, with an
     FVG left behind.  Displacement without an FVG is drift, not
     institutional sponsorship."""
-    if df is None or len(df) < window + 2:
+    if df is None or not _frame_ok(df) \
+            or _exact_dir(direction) == 0 \
+            or not _lookback_ok(window) or window > 1000 \
+            or _finite_pos(min_atr) is None or min_atr > 100.0 \
+            or len(df) < window + 2:
         return _absent("not enough bars for displacement")
     atr = _atr(df)
     if atr <= 0:
@@ -571,7 +654,8 @@ def detect_qm(df: pd.DataFrame, *, lookback: int = 120) -> dict:
     (right shoulder), break below the neckline (low between head
     and right shoulder).  Mirror for longs.  Returns the most
     recent completed QM, or absent."""
-    if df is None or len(df) < 30:
+    if df is None or not _frame_ok(df) or not _lookback_ok(lookback) \
+            or len(df) < 30:
         return _absent("not enough bars for QM")
     sub = df.tail(lookback)
     highs, lows = find_swings(_arr(sub, "high"), _arr(sub, "low"),
@@ -597,9 +681,13 @@ def detect_qm(df: pd.DataFrame, *, lookback: int = 120) -> dict:
                 continue
             neckline = min(p for _, p in neck)
             closes = _arr(sub, "close")
-            trig = [i for i in range(shoulder_i + 1, len(sub))
+            # Sequence: the shoulder swing confirms at
+            # shoulder_i+SWING_N; a break before that close is
+            # not a QM break, and a later close back through
+            # the head invalidates the completed QM (play9b).
+            trig = [i for i in range(shoulder_i + SWING_N, len(sub))
                     if closes[i] < neckline]
-            if trig:
+            if trig and not np.any(closes[trig[0]:] > head_p):
                 return {"present": True, "score": 70.0,
                         "invalidation": float(head_p),
                         "detail": f"short QM head {head_p:.1f} "
@@ -623,9 +711,9 @@ def detect_qm(df: pd.DataFrame, *, lookback: int = 120) -> dict:
                 continue
             neckline = max(p for _, p in neck)
             closes = _arr(sub, "close")
-            trig = [i for i in range(shoulder_i + 1, len(sub))
+            trig = [i for i in range(shoulder_i + SWING_N, len(sub))
                     if closes[i] > neckline]
-            if trig:
+            if trig and not np.any(closes[trig[0]:] < head_p):
                 return {"present": True, "score": 70.0,
                         "invalidation": float(head_p),
                         "detail": f"long QM head {head_p:.1f} "
@@ -645,10 +733,12 @@ def premium_discount(df: pd.DataFrame, *, lookback: int = 120) -> dict:
     displacement leg — the optimal trade entry on the retrace.
     """
     if not _lookback_ok(lookback) or df is None \
-            or len(df) < 10 or not _sound_ohlc(df):
+            or len(df) < 10 or not _frame_ok(df):
         return {"eq": None, "detail": "not enough bars"}
     sub = df.tail(lookback)
     hi, lo = float(sub["high"].max()), float(sub["low"].min())
+    if not hi > lo:
+        return {"eq": None, "detail": "flat range: no premium/discount"}
     eq = (hi + lo) / 2.0
     last = float(sub["close"].iloc[-1])
     # Last displacement leg: the largest 5-bar move in the window.
@@ -684,7 +774,8 @@ def amd_phase(df: pd.DataFrame, *, lookback: int = 120) -> dict:
     displacement + BOS after a sweep.  AMD is the NARRATIVE the
     state machine maps to — never a gate on its own.
     """
-    if df is None or len(df) < 30:
+    if df is None or not _frame_ok(df) or not _lookback_ok(lookback) \
+            or len(df) < 30:
         return {"phase": "unknown", "detail": "not enough bars"}
     sub = df.tail(lookback)
     atr = _atr(df)
@@ -695,14 +786,22 @@ def amd_phase(df: pd.DataFrame, *, lookback: int = 120) -> dict:
         older = float(np.nanmean(atrs.iloc[-28:-14]))
         compressed = older > 0 and recent < 0.75 * older
     h, l, c = (_arr(sub, k) for k in ("high", "low", "close"))
-    hi, lo = float(np.max(h)), float(np.min(l))
     swept = None
+    # The swept range is the range BEFORE the sweep bar: testing
+    # against a window maximum that includes the sweep bar itself
+    # made manipulation/distribution unreachable (play9b), and
+    # int(sub.index[i]) crashed on a DatetimeIndex / rewound on a
+    # tail() window.  Positions only.
     for i in range(len(sub) - 1, max(0, len(sub) - 20), -1):
+        if i < 10 or atr <= 0:
+            continue
+        hi = float(np.max(h[:i]))
+        lo = float(np.min(l[:i]))
         if h[i] >= hi + 0.25 * atr and c[i] < hi:
-            swept = ("high", float(h[i]), int(sub.index[i]))
+            swept = ("high", float(h[i]), int(i))
             break
         if l[i] <= lo - 0.25 * atr and c[i] > lo:
-            swept = ("low", float(l[i]), int(sub.index[i]))
+            swept = ("low", float(l[i]), int(i))
             break
     if swept is not None:
         # Displacement after the sweep?
@@ -729,7 +828,8 @@ def inducement_level(df: pd.DataFrame, *, direction: int) -> dict:
     must be taken before the true move.  Longs: the last lower
     low swept (sell-side inducement).  Shorts: the last higher
     high swept (buy-side inducement)."""
-    if df is None or len(df) < 10:
+    if df is None or not _frame_ok(df) or len(df) < 10 \
+            or _exact_dir(direction) == 0:
         return _absent("not enough bars for inducement")
     highs, lows = _swings(df)
     if direction > 0:
@@ -770,29 +870,38 @@ def smt_divergence(xau: pd.DataFrame, other: pd.DataFrame,
     higher low (or vice versa) at the same swing — divergence at
     the turning point.  Returns direction implied for XAU.
     """
-    if xau is None or other is None or len(xau) < 10 \
-            or len(other) < 10:
+    if xau is None or other is None or not _frame_ok(xau) \
+            or not _frame_ok(other) or len(xau) < 10 \
+            or len(other) < 10 or type(name) is not str or not name:
         return _absent("not enough bars for SMT")
+    x_clock, x_step = _clock(xau)
+    o_clock, _o_step = _clock(other)
+    # Divergence is a same-moment read: a stale/future
+    # correlated frame diverges from another era (play9b).
+    if x_clock is not None and o_clock is not None and \
+            abs(int(x_clock[-1]) - int(o_clock[-1])) > \
+            max(x_step or 0, 96 * 3600 * 10**9):
+        return _absent("SMT frames are not contemporaneous")
     _, x_lows = _swings(xau)
     _, o_lows = _swings(other)
     _, x_highs = _swings(xau)
     _, o_highs = _swings(other)
-    if len(x_lows) >= 2 and len(o_lows) >= 2:
-        if x_lows[-1][1] < x_lows[-2][1] \
-                and o_lows[-1][1] > o_lows[-2][1]:
-            return {"present": True, "score": 65.0,
-                    "invalidation": None,
-                    "detail": f"SMT bullish divergence vs {name}: "
-                    "XAU lower low, other higher low",
-                    "direction": 1}
-    if len(x_highs) >= 2 and len(o_highs) >= 2:
-        if x_highs[-1][1] > x_highs[-2][1] \
-                and o_highs[-1][1] < o_highs[-2][1]:
-            return {"present": True, "score": 65.0,
-                    "invalidation": None,
-                    "detail": f"SMT bearish divergence vs {name}: "
-                    "XAU higher high, other lower high",
-                    "direction": -1}
+    if len(x_lows) >= 2 and len(o_lows) >= 2 \
+            and x_lows[-1][1] < x_lows[-2][1] \
+            and o_lows[-1][1] > o_lows[-2][1]:
+        return {"present": True, "score": 65.0,
+                "invalidation": None,
+                "detail": f"SMT bullish divergence vs {name}: "
+                "XAU lower low, other higher low",
+                "direction": 1}
+    if len(x_highs) >= 2 and len(o_highs) >= 2 \
+            and x_highs[-1][1] > x_highs[-2][1] \
+            and o_highs[-1][1] < o_highs[-2][1]:
+        return {"present": True, "score": 65.0,
+                "invalidation": None,
+                "detail": f"SMT bearish divergence vs {name}: "
+                "XAU higher high, other lower high",
+                "direction": -1}
     return _absent(f"no SMT divergence vs {name}")
 
 
@@ -863,10 +972,21 @@ def session_label(ts) -> dict:
 def volume_confirm(df: pd.DataFrame, *, ratio_min: float = 1.5) -> dict:
     """Volume spike on the last bar: tick volume >= ratio x the
     20-bar mean.  Confirmation context, never a gate."""
-    if df is None or "volume" not in df.columns or len(df) < 21:
+    if df is None or not _frame_ok(df) \
+            or "volume" not in df.columns or len(df) < 21 \
+            or _finite_pos(ratio_min) is None:
+        return {"present": False, "score": 0.0,
+                "detail": "no volume data"}
+    v_dtype = df["volume"].dtype
+    if not pd.api.types.is_numeric_dtype(v_dtype) \
+            or pd.api.types.is_bool_dtype(v_dtype) \
+            or pd.api.types.is_complex_dtype(v_dtype):
         return {"present": False, "score": 0.0,
                 "detail": "no volume data"}
     v = _arr(df.tail(21), "volume")
+    if not np.all(np.isfinite(v)) or np.any(v < 0):
+        return {"present": False, "score": 0.0,
+                "detail": "corrupt volume data"}
     mean = float(np.mean(v[:-1]))
     if mean <= 0:
         return {"present": False, "score": 0.0,

@@ -369,27 +369,35 @@ def htf_gate(setup: dict, d1_bias: int, h4_bias: int,
     (both — the audit's gate).  Missing setup facts fail closed
     (no gate, no trade).  A zero bias (SMA not warm) never agrees.
     """
-    try:
-        d = int(setup["direction"])
-    except (KeyError, TypeError, ValueError):
+    # Exact facts only (play9b): bool/text coercion forged a
+    # direction and bias agreement; unknown mode fails closed.
+    if type(setup) is not dict or mode not in (
+            "htf", "d1", "fresh", "htf_fresh"):
         return False
-    if d not in (1, -1):
+    d = setup.get("direction")
+    _ints = (int, np.int64, np.int32)
+    if type(d) not in _ints or int(d) not in (1, -1):
         return False
+    d = int(d)
+    biases_ok = type(d1_bias) in _ints and type(h4_bias) in _ints \
+        and int(d1_bias) in (1, -1, 0) and int(h4_bias) in (1, -1, 0)
+    if biases_ok:
+        d1_bias, h4_bias = int(d1_bias), int(h4_bias)
+    else:
+        d1_bias = h4_bias = 0
     if mode == "htf":
-        return int(d1_bias) == d and int(h4_bias) == d
+        return biases_ok and d1_bias == d and h4_bias == d
     if mode == "d1":
-        return int(d1_bias) == d
-    try:
-        formed = int(setup["zone_formed_idx"])
-        inv = int(setup["inversion_idx"])
-    except (KeyError, TypeError, ValueError):
+        return biases_ok and d1_bias == d
+    formed = setup.get("zone_formed_idx")
+    inv = setup.get("inversion_idx")
+    if type(formed) not in _ints or type(inv) not in _ints \
+            or formed < 0 or inv < 0:
         return False
     fresh = 0 <= inv - formed <= HTF_FRESH_BARS
     if mode == "fresh":
         return fresh
-    if mode == "htf_fresh":
-        return fresh and int(d1_bias) == d and int(h4_bias) == d
-    raise ValueError(f"unknown htf_gate mode {mode!r}")
+    return fresh and biases_ok and d1_bias == d and h4_bias == d
 
 
 def family_measurement(df, candidates: list) -> dict:
@@ -409,19 +417,28 @@ def family_measurement(df, candidates: list) -> dict:
     holds: list[int] = []
     reach_1r = 0
     reach_1_5r = 0
+    if type(candidates) not in (list, tuple):
+        candidates = []
     for cand in candidates:
-        s = cand.context
-        try:
-            entry = float(s["entry"])
-            stop = float(s["stop"])
-            d = int(s["direction"])
-        except (KeyError, TypeError, ValueError):
+        s = getattr(cand, "context", None)
+        if type(s) is not dict:
             continue
+        entry, stop, d = s.get("entry"), s.get("stop"), \
+            s.get("direction")
+        if type(entry) not in (int, float) \
+                or type(stop) not in (int, float) \
+                or type(d) is not int or d not in (1, -1) \
+                or not np.isfinite([entry, stop]).all() \
+                or entry <= 0 or stop <= 0:
+            continue
+        entry, stop = float(entry), float(stop)
         risk = (entry - stop) * d
         if risk <= 0:
             continue
-        t = int(cand.entry_index)
-        e = int(cand.exit_index)
+        t = getattr(cand, "entry_index", None)
+        e = getattr(cand, "exit_index", None)
+        if type(t) is not int or type(e) is not int or t < 0:
+            continue
         if e <= t or e >= len(c):
             continue
         seg_h = h[t + 1:e + 1]

@@ -91,6 +91,7 @@ from goldenswing.live.atr import atr_series
 from goldenswing.playbooks.base import sound_ohlc_frame
 from goldenswing.playbooks.market_maker import Context, Pool, stats
 from goldenswing.playbooks.owner_method import Trigger
+from goldenswing.playbooks.signal_sanity import clean_text
 from goldenswing.playbooks.sweep_reclaim import detect as sr_detect
 
 WINDOWS = MappingProxyType(
@@ -121,7 +122,7 @@ def _finite_pos(value) -> float | None:
         else None
 
 
-def _snapshot_trigger(tr, n: int):
+def _snapshot_trigger(tr, n: int, closes=None):
     """Plain Trigger snapshot or None: exact side, in-frame
     index (negative used to wrap bias/arrival reads to the
     frame tail), finite prices, stop/target on their own
@@ -138,18 +139,34 @@ def _snapshot_trigger(tr, n: int):
         zone = getattr(tr, "zone", (0.0, 0.0))
     except Exception:  # noqa: BLE001 - junk trigger absent
         return None
-    if type(kind) is not str or not kind or d == 0 \
+    # Kind is journalled attribution: newline/huge/
+    # whitespace kinds inject fake journal lines (round9).
+    if not clean_text(kind) or d == 0 \
             or entry is None or stop is None or target is None \
             or type(index) not in _EXACT_INTS \
             or not 0 <= int(index) < n \
             or not entry * 1e-9 < (entry - stop) * d <= entry \
             or not entry * 1e-9 < (target - entry) * d <= entry:
         return None
+    if closes is not None:
+        # Entry is the trigger bar's trade, not a price
+        # 25% away wearing its stop/target (round9; the
+        # strict band's 5%-of-price entry bound).
+        bar_close = _finite_pos(closes[int(index)])
+        if bar_close is None \
+                or abs(entry - bar_close) > 0.05 * bar_close:
+            return None
     if type(zone) in (list, tuple) and len(zone) == 2 \
             and _finite_pos(zone[0]) is not None \
-            and _finite_pos(zone[1]) is not None:
+            and _finite_pos(zone[1]) is not None \
+            and float(zone[0]) <= float(zone[1]) \
+            and float(zone[1]) - float(zone[0]) <= entry \
+            and entry * 0.5 <= float(zone[0]) \
+            and float(zone[1]) <= entry * 2:
         plain_zone = (float(zone[0]), float(zone[1]))
     else:
+        # Inverted/far zone is absent, never a validity
+        # window the sequence respects (round9).
         plain_zone = (0.0, 0.0)
     return Trigger(kind, int(index), d, entry, stop, target,
                    plain_zone)
@@ -159,7 +176,7 @@ def _sound_trigger(tr, n: int) -> bool:
     return _snapshot_trigger(tr, n) is not None
 
 
-def _dedupe_triggers(triggers, n: int):
+def _dedupe_triggers(triggers, n: int, closes=None):
     """Sound triggers, exact duplicates collapsed: the same
     trigger fed twice is one vote, not two entries."""
     out, seen = [], set()
@@ -168,7 +185,7 @@ def _dedupe_triggers(triggers, n: int):
     except Exception:  # noqa: BLE001 - evil iterable absent
         return []
     for raw in presented[:100_000]:
-        tr = _snapshot_trigger(raw, n)
+        tr = _snapshot_trigger(raw, n, closes)
         if tr is None:
             continue
         # Kind is a label, not identity: the same geometry
@@ -374,7 +391,7 @@ def sweep_reclaim_triggers(m15, h1) -> list[Trigger]:
         out.append(Trigger("sweep_reclaim", index, d,
                            entry, float(stop),
                            float(entry + d * 1.5 * risk)))
-    return _dedupe_triggers(out, len(c))
+    return _dedupe_triggers(out, len(c), c)
 
 
 def _ohlc(m15):
@@ -413,7 +430,8 @@ def sequence_triggers(m15, ctx: Context, triggers, *,
     no_struct, trigger_only, bias_all_align}."""
     funnel = {"trigger": 0, "expired_bias": 0, "expired_arrival": 0,
               "expired_opposite_bos": 0, "expired_post": 0,
-              "expired_invalidated": 0, "entered": 0}
+              "expired_invalidated": 0, "expired_duplicate": 0,
+              "entered": 0}
     ctx = _snapshot_ctx(m15, ctx)
     if type(window) is not str or window not in WINDOWS \
             or type(order) is not str or order not in (
@@ -429,7 +447,7 @@ def sequence_triggers(m15, ctx: Context, triggers, *,
     atr = atr_series(arr[1], arr[2], c)
     bias_arr = ctx.bias if ablate == "bias_all_align" else ctx.bias_htf
     out: list[Trigger] = []
-    triggers = _dedupe_triggers(triggers, len(m15))
+    triggers = _dedupe_triggers(triggers, len(m15), c)
     for tr in triggers:
         t, d = tr.index, tr.direction
         funnel["trigger"] += 1
@@ -478,7 +496,9 @@ def sequence_triggers(m15, ctx: Context, triggers, *,
             funnel["expired_invalidated"] += 1; continue
         if any(o.index == entry_bar and o.direction == d
                for o in out):
-            continue  # one opportunity, one vote
+            # One opportunity, one vote — counted as what
+            # it is, not vanished from the funnel (round9).
+            funnel["expired_duplicate"] += 1; continue
         out.append(Trigger(tr.kind + "_seq", entry_bar, d, entry,
                            float(tr.stop),
                            float(entry + d * 1.5 * risk)))
@@ -507,6 +527,8 @@ def context_alone_sequenced(m15, ctx: Context, window: str = "base"):
         if killed or struct_bar is None or confirm_bar is None:
             continue
         e = max(struct_bar, confirm_bar)
+        if (ctx.bias_htf[t:e + 1] == -d).any():
+            continue  # bias flipped against while forming
         if (e, d) in seen or not np.isfinite(atr[e]) or atr[e] <= 0:
             continue
         if _finite_pos(c[e]) is None:
@@ -599,7 +621,11 @@ def mm2_triggers(m15, ctx: Context, pools: list[Pool], *,
     ablate in {"", no_dol (HTF SMA bias instead), no_location,
     binary_location, no_inducement, no_confirm_struct}.
     entry_mode in {retest, displacement}."""
-    funnel0 = {"pool": len(pools or []), "swept": 0,
+    try:
+        presented_pools = list(pools) if pools is not None else []
+    except Exception:  # noqa: BLE001 - evil pool roster absent
+        presented_pools = []
+    funnel0 = {"pool": len(presented_pools), "swept": 0,
                "expired_bias": 0, "expired_location": 0,
                "expired_inducement": 0,
                "expired_displacement": 0, "expired_retest": 0,
@@ -612,12 +638,8 @@ def mm2_triggers(m15, ctx: Context, pools: list[Pool], *,
             or entry_mode not in ("retest", "displacement") \
             or ctx is None:
         return [], funnel0
-    try:
-        presented = list(pools) if pools is not None else []
-    except Exception:  # noqa: BLE001 - evil pool roster absent
-        presented = []
     pools = []
-    for pl in presented[:100_000]:
+    for pl in presented_pools[:100_000]:
         # Snapshot once (round8): a flipping pool answered
         # one level at validation, another in the scan.
         side = _exact_dir(getattr(pl, "side", None))
@@ -630,7 +652,7 @@ def mm2_triggers(m15, ctx: Context, pools: list[Pool], *,
             continue
         pools.append(Pool(level=level, side=side,
                           avail=int(avail),
-                          kind=kind if type(kind) is str
+                          kind=kind if clean_text(kind)
                           else ""))
     # exact duplicate pools are one pool, not two votes
     _seen_pools, _uniq = set(), []
@@ -819,7 +841,7 @@ def mm2_triggers(m15, ctx: Context, pools: list[Pool], *,
         if not entered:
             funnel["expired_retest"] += 1
     # Respelled duplicate pools emit one entry, not two votes.
-    deduped = _dedupe_triggers(out, len(c))
+    deduped = _dedupe_triggers(out, len(c), c)
     funnel["entered"] = len(deduped)
     return deduped, funnel
 
@@ -904,10 +926,12 @@ def validity_sequence_triggers(m15, ctx: Context, triggers, *,
                     "expired_opposite_bos": 0,
                     "expired_invalidated": 0,
                     "expired_consumed": 0,
-                    "expired_opposing_disp": 0, "entered": 0,
+                    "expired_opposing_disp": 0,
+                    "expired_duplicate": 0, "entered": 0,
                     "wait_median": None, "wait_p90": None,
                     "wait_max": None}
-    triggers = _dedupe_triggers(triggers, len(m15))
+    triggers = _dedupe_triggers(
+        triggers, len(m15), m15["close"].to_numpy(float))
     c = m15["close"].to_numpy(float)
     o = m15["open"].to_numpy(float)
     h = m15["high"].to_numpy(float)
@@ -919,6 +943,7 @@ def validity_sequence_triggers(m15, ctx: Context, triggers, *,
     funnel = {"trigger": 0, "expired_bias": 0, "expired_arrival": 0,
               "expired_opposite_bos": 0, "expired_invalidated": 0,
               "expired_consumed": 0, "expired_opposing_disp": 0,
+              "expired_duplicate": 0,
               "entered": 0, "wait_bars": []}
     for tr in triggers:
         t, d = tr.index, tr.direction
@@ -979,7 +1004,7 @@ def validity_sequence_triggers(m15, ctx: Context, triggers, *,
             funnel["expired_invalidated"] += 1; continue
         if any(o.index == entry_bar and o.direction == d
                for o in out):
-            funnel["expired_invalidated"] += 1; continue
+            funnel["expired_duplicate"] += 1; continue
         out.append(Trigger(tr.kind + "_vseq", entry_bar, d, entry,
                            float(tr.stop),
                            float(entry + d * 1.5 * risk)))
@@ -1038,11 +1063,13 @@ def conviction_sequence_triggers(m15, ctx: Context, triggers, *,
             or ctx is None:
         return [], {"trigger": 0, "killed_conviction": 0,
                     "killed_invalidated": 0,
-                    "killed_consumed": 0, "entered": 0,
+                    "killed_consumed": 0, "killed_duplicate": 0,
+                    "entered": 0,
                     "wait_median": None, "wait_p90": None,
                     "wait_max": None}, []
     threshold = float(threshold)
-    triggers = _dedupe_triggers(triggers, len(m15))
+    triggers = _dedupe_triggers(
+        triggers, len(m15), m15["close"].to_numpy(float))
     c = m15["close"].to_numpy(float); o = m15["open"].to_numpy(float)
     h = m15["high"].to_numpy(float); lo = m15["low"].to_numpy(float)
     atr = atr_series(h, lo, c)
@@ -1052,6 +1079,7 @@ def conviction_sequence_triggers(m15, ctx: Context, triggers, *,
     journal: list[dict] = []
     funnel = {"trigger": 0, "killed_conviction": 0,
               "killed_invalidated": 0, "killed_consumed": 0,
+              "killed_duplicate": 0,
               "entered": 0, "wait_bars": []}
     for tr in triggers:
         t, d = tr.index, tr.direction
@@ -1072,6 +1100,7 @@ def conviction_sequence_triggers(m15, ctx: Context, triggers, *,
         bias_state = int(bias_arr[t])
         buffer_warned = progress_warned = False
         disp_for_counted = disp_against_counted = False
+        opp_bos_counted = False
         zone_counted = False
         flip_counted = establish_counted = False
         entry_bar = None
@@ -1099,7 +1128,10 @@ def conviction_sequence_triggers(m15, ctx: Context, triggers, *,
                 if bd == d and not struct_seen:
                     struct_seen = True
                     conv += 2.0; ev.append((k, "structure_bos", 2.0))
-                elif bd == -d:
+                elif bd == -d and not opp_bos_counted:
+                    # Repeated opposite BOS is one structural
+                    # fact, not a per-bar conviction farm.
+                    opp_bos_counted = True
                     conv -= 2.5; ev.append((k, "opposite_bos", -2.5))
             if not confirm_seen:
                 pat = _confirm_arrays(o, h, lo, c, k, d)
@@ -1136,28 +1168,39 @@ def conviction_sequence_triggers(m15, ctx: Context, triggers, *,
                 entry_bar = k; break
             if conv <= -2.0:
                 dead = "killed_conviction"; break
+        # Journal AFTER final disposition: a deduped or
+        # entry-invalidated trigger journalled "entered"
+        # attributed its evidence to a trade that never
+        # emitted (round9).
+        if entry_bar is None:
+            outcome = dead or "killed_conviction"
+            funnel[outcome] += 1
+        else:
+            entry = float(c[entry_bar])
+            risk = (entry - tr.stop) * d
+            if _finite_pos(entry) is None \
+                    or not np.isfinite(atr[entry_bar]) \
+                    or atr[entry_bar] <= 0 \
+                    or risk < 0.2 * atr[entry_bar]:
+                outcome = "killed_invalidated"
+                funnel[outcome] += 1
+            elif any(o.index == entry_bar and o.direction == d
+                     for o in out):
+                outcome = "duplicate"
+                funnel["killed_duplicate"] += 1
+            else:
+                outcome = "entered"
+                out.append(Trigger(
+                    tr.kind + "_cseq", entry_bar, d, entry,
+                    float(tr.stop),
+                    float(entry + d * 1.5 * risk)))
+                funnel["entered"] += 1
+                funnel["wait_bars"].append(entry_bar - t)
         journal.append({"kind": tr.kind, "trigger_bar": t, "dir": d,
-                        "outcome": "entered" if entry_bar else dead,
+                        "outcome": outcome,
                         "entry_bar": entry_bar,
                         "conviction": round(conv, 2),
                         "evidence": ev})
-        if entry_bar is None:
-            funnel[dead or "killed_conviction"] += 1; continue
-        entry = float(c[entry_bar])
-        risk = (entry - tr.stop) * d
-        if _finite_pos(entry) is None \
-                or not np.isfinite(atr[entry_bar]) \
-                or atr[entry_bar] <= 0 \
-                or risk < 0.2 * atr[entry_bar]:
-            funnel["killed_invalidated"] += 1; continue
-        if any(o.index == entry_bar and o.direction == d
-               for o in out):
-            funnel["killed_invalidated"] += 1; continue
-        out.append(Trigger(tr.kind + "_cseq", entry_bar, d, entry,
-                           float(tr.stop),
-                           float(entry + d * 1.5 * risk)))
-        funnel["entered"] += 1
-        funnel["wait_bars"].append(entry_bar - t)
     w = funnel.pop("wait_bars")
     funnel["wait_median"] = float(np.median(w)) if w else None
     funnel["wait_p90"] = float(np.percentile(w, 90)) if w else None

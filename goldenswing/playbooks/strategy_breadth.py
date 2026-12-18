@@ -50,6 +50,7 @@ from goldenswing.live.atr import atr_series
 from goldenswing.playbooks.base import sound_ohlc_frame
 from goldenswing.playbooks.market_maker import asof_series, stats
 from goldenswing.playbooks.owner_method import bos_events, direction_series, swings
+from goldenswing.playbooks.signal_sanity import clean_text
 
 SPREAD = 0.24
 
@@ -515,7 +516,7 @@ def candle_marginal(m15, triggers):
                       _exact_dir(getattr(t, "direction", None)),
                       _finite_pos(getattr(t, "stop", None)))
         if d == 0 or stop is None or type(i) is not int \
-                or type(getattr(t, "kind", None)) is not str \
+                or not clean_text(getattr(t, "kind", None)) \
                 or i < 0 \
                 or i >= len(m15) - 2 or not np.isfinite(atr[i]) \
                 or atr[i] <= 0 or _finite_pos(c[i]) is None \

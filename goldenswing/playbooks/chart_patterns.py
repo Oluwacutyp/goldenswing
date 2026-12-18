@@ -31,6 +31,7 @@ never bar count; search window is a detection bound, recorded).
 from __future__ import annotations
 
 import numpy as np
+import pandas as pd
 
 from goldenswing.live.atr import atr_series
 from goldenswing.playbooks.market_maker import asof_series
@@ -46,6 +47,13 @@ def _line(j0, p0, j1, p1, x):
 
 def chart_pattern2_trades(h1, h4):
     """Breakout/confirmation entries on H1. dict variant -> trades."""
+    # Corrupt / missing frames are no pattern (play9b): a NaN
+    # close poisoned polyfit/percentiles into fabricated
+    # breakouts, and a missing H4 frame crashed the scan.
+    from goldenswing.playbooks.base import sound_ohlc_frame
+    if not sound_ohlc_frame(h1) or not sound_ohlc_frame(h4) \
+            or "time" not in h1.columns or "time" not in h4.columns:
+        return {}
     h = h1["high"].to_numpy(float); lo = h1["low"].to_numpy(float)
     o = h1["open"].to_numpy(float); c = h1["close"].to_numpy(float)
     atr = atr_series(h, lo, c)
@@ -56,6 +64,16 @@ def chart_pattern2_trades(h1, h4):
     alt = [(i, p, k) for i, p, k in sw]
     bias4 = asof_series(h4, direction_series(h4).astype(float), "H4",
                         h1["time"])
+    # A dead H4 feed's last bias does not vote forever (play9b).
+    _ends = pd.DatetimeIndex(
+        pd.to_datetime(h4["time"], utc=True)).asi8 + 4 * 3600 * 10**9
+    _q = pd.DatetimeIndex(
+        pd.to_datetime(h1["time"], utc=True)).asi8 + 3600 * 10**9
+    _j = np.searchsorted(_ends, _q, side="right") - 1
+    _age_h = np.where(_j >= 0,
+                      (_q - _ends[np.maximum(_j, 0)])
+                      / (3600 * 10**9), np.inf)
+    bias4 = np.where(_age_h <= 100.0, bias4, np.nan)
     out = {}
     fired = set()
 
@@ -288,7 +306,7 @@ def earner_triggers(name, h1, h4):
     subclass + registry line in registered_earners (parent ships).
     """
     from goldenswing.playbooks.owner_method import Trigger
-    variant = EARNERS.get(name) if isinstance(name, str) else None
+    variant = EARNERS.get(name) if type(name) is str else None
     if variant is None:
         return []  # unknown earner vocabulary: named refusal
     trades = chart_pattern2_trades(h1, h4).get(variant, [])

@@ -65,6 +65,99 @@ def _cache_put(cache: dict, key, value) -> None:
 CRITERIA = ("displacement", "structure_break", "fvg_left",
             "sweep_before", "first_touch", "location", "htf_align")
 
+_EXACT_NUM = (int, float, np.int64, np.int32, np.float64, np.float32)
+
+
+def _exact_num(v) -> float | None:
+    if type(v) not in _EXACT_NUM:
+        return None
+    out = float(v)
+    return out if np.isfinite(out) else None
+
+
+def _exact_int(v) -> int | None:
+    if type(v) in (int, np.int64, np.int32):
+        return int(v)
+    return None
+
+
+def _frame_ok(df) -> bool:
+    try:
+        from .base import sound_ohlc_frame
+        return bool(sound_ohlc_frame(df)) and "time" in df.columns
+    except Exception:  # noqa: BLE001 - corrupt is absent
+        return False
+
+
+def _sim_frame_ok(df) -> bool:
+    """Frame a setup may simulate on: finite positive OHLC with
+    high >= low and a time column.  Open/close containment is
+    formation's gate (_frame_ok in find_setups); the measured
+    simulate pipeline historically ran on frames whose open
+    sits outside the mutated range in fixtures/replays, and
+    simulate reads open only for gap-through-stop fills."""
+    try:
+        if type(df) is not pd.DataFrame or len(df) == 0:
+            return False
+        cols = list(df.columns)
+        if any(cols.count(c) != 1 for c in
+               ("time", "open", "high", "low", "close")):
+            return False
+        arrs = {}
+        for c in ("open", "high", "low", "close"):
+            dtype = df[c].dtype
+            if dtype.kind not in "fiu":
+                return False
+            arrs[c] = df[c].to_numpy(dtype=float)
+        return bool(np.all(
+            np.isfinite(arrs["open"]) & np.isfinite(arrs["high"])
+            & np.isfinite(arrs["low"]) & np.isfinite(arrs["close"])
+            & (arrs["open"] > 0) & (arrs["high"] > 0)
+            & (arrs["low"] > 0) & (arrs["close"] > 0)
+            & (arrs["high"] >= arrs["low"])))
+    except Exception:  # noqa: BLE001 - corrupt is absent
+        return False
+
+
+def _setup_ok(setup, n_bars: int) -> dict | None:
+    """Plain validated copy of a setup dict, or None (play9b:
+    direction 7 / inverted zone / forged mid / negative ATR /
+    future formed minted R in simulate/breaker/evaluate)."""
+    if type(setup) is not dict:
+        return None
+    d = _exact_int(setup.get("direction"))
+    top = _exact_num(setup.get("top"))
+    bottom = _exact_num(setup.get("bottom"))
+    mid = _exact_num(setup.get("mid"))
+    atr = _exact_num(setup.get("atr"))
+    formed = _exact_int(setup.get("formed"))
+    if d not in (1, -1) or None in (top, bottom, mid, atr, formed):
+        return None
+    if not 0 < bottom < top <= 1e12 or not 0 < atr <= top:
+        return None
+    if abs(mid - (top + bottom) / 2.0) > 1e-6 * max(top, 1.0):
+        return None
+    if not 0 <= formed < n_bars:
+        return None
+    ob_bar = _exact_int(setup.get("ob_bar", formed))
+    if ob_bar is None or not 0 <= ob_bar <= formed:
+        return None
+    pos = _exact_num(setup.get("pos", 0.5))
+    if pos is None or not -1.0 <= pos <= 2.0:
+        return None
+    ev = setup.get("evidence", {})
+    if type(ev) is not dict:
+        return None
+    clean_ev = {}
+    for k, v in ev.items():
+        if type(k) is not str or _exact_int(v) not in (0, 1):
+            return None
+        clean_ev[k] = int(v)
+    return {"direction": d, "top": top, "bottom": bottom,
+            "mid": mid, "atr": atr, "formed": formed,
+            "ob_bar": ob_bar, "pos": pos, "evidence": clean_ev,
+            "kind": setup.get("kind")}
+
 
 def load(tf: str, root="~/workspace/gs-mt5-export-20261211"):
     import os
@@ -73,6 +166,10 @@ def load(tf: str, root="~/workspace/gs-mt5-export-20261211"):
 
 
 def wilder_atr(df: pd.DataFrame, period: int = 14) -> np.ndarray:
+    n = len(df) if hasattr(df, "__len__") else 0
+    if _exact_int(period) is None or not 1 <= period <= 10000 \
+            or not _frame_ok(df) or n == 0:
+        return np.zeros(n)
     h = df["high"].to_numpy(float); lo = df["low"].to_numpy(float)
     c = df["close"].to_numpy(float)
     pc = np.roll(c, 1); pc[0] = c[0]
@@ -91,8 +188,17 @@ def confirmed_swings(h, lo, n=SWING_N):
     window bar finite positive (builtin max/min silently skip a
     NaN neighbour, which would confirm on corrupt evidence)."""
     highs, lows = [], []
-    if n < 1 or len(h) != len(lo):
+    if _exact_int(n) is None or n < 1 or n > 10000:
         return highs, lows
+    try:
+        h_arr, lo_arr = np.asarray(h), np.asarray(lo)
+    except (TypeError, ValueError):
+        return highs, lows
+    if h_arr.dtype.kind not in "fiu" or lo_arr.dtype.kind not in "fiu" \
+            or h_arr.ndim != 1 or lo_arr.ndim != 1 \
+            or len(h_arr) != len(lo_arr):
+        return highs, lows
+    h, lo = h_arr.astype(float), lo_arr.astype(float)
 
     def _clean(window) -> bool:
         return all(np.isfinite(v) and v > 0 for v in window)
@@ -123,6 +229,9 @@ def _last_swing_arr(idx_arr, price_arr, t, n=SWING_N):
 
 def htf_bias_series(htf: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
     """HH/HL vs LH/LL bias per HTF bar (causal, confirmed swings)."""
+    if not _frame_ok(htf):
+        return np.array([], dtype="datetime64[ns]"), \
+            np.array([], dtype=int)
     h = htf["high"].to_numpy(float); lo = htf["low"].to_numpy(float)
     highs, lows = confirmed_swings(h, lo)
     bias = np.zeros(len(htf), dtype=int)
@@ -143,8 +252,35 @@ def htf_bias_series(htf: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _bias_at(times, bias, ts) -> int:
-    j = int(np.searchsorted(times, ts, side="right")) - 1
-    return int(bias[j]) if j >= 0 else 0
+    """Bias of the last CLOSED HTF bar at ``ts`` (play9b).
+
+    HTF stamps are bar opens: the bar stamped at ``ts`` is still
+    forming then, so its swing read is future knowledge; and a
+    bias whose bar closed days ago is a dead feed, not a vote.
+    Step is inferred from the HTF clock itself."""
+    try:
+        stamps = pd.DatetimeIndex(pd.to_datetime(times, utc=True))
+        bias = np.asarray(bias)
+        if len(stamps) < 2 or len(stamps) != len(bias) \
+                or stamps.hasnans \
+                or not stamps.is_monotonic_increasing \
+                or stamps.has_duplicates:
+            return 0
+        asi8 = stamps.asi8
+        step = int(np.median(np.diff(asi8)))
+        if step <= 0:
+            return 0
+        closed = asi8 + step
+        ts_ns = int(pd.Timestamp(ts).tz_convert("UTC").value) \
+            if pd.Timestamp(ts).tzinfo is not None else \
+            int(pd.Timestamp(ts).tz_localize("UTC").value)
+        j = int(np.searchsorted(closed, ts_ns, side="right")) - 1
+        if j < 0 or ts_ns - int(closed[j]) > 100 * 3600 * 10**9:
+            return 0
+        out = int(bias[j])
+        return out if out in (1, -1) else 0
+    except (TypeError, ValueError, IndexError, AttributeError):
+        return 0
 
 
 def find_setups(df: pd.DataFrame, htf: pd.DataFrame | None = None,
@@ -163,6 +299,9 @@ def find_setups(df: pd.DataFrame, htf: pd.DataFrame | None = None,
     on M15.  Breaker measured WORSE loose — breaker producers
     keep the gate.
     """
+    if type(displacement_gate) is not bool or not _frame_ok(df) \
+            or (htf is not None and not _frame_ok(htf)):
+        return []
     o = df["open"].to_numpy(float); h = df["high"].to_numpy(float)
     lo = df["low"].to_numpy(float); c = df["close"].to_numpy(float)
     times = df["time"].to_numpy()
@@ -181,6 +320,8 @@ def find_setups(df: pd.DataFrame, htf: pd.DataFrame | None = None,
         if displacement_gate and \
                 bodies[i] < max(1.0 * atr[i], 1.5 * avg_body):
             continue
+        if c[i] == o[i]:
+            continue  # a doji displaces nothing (play9b)
         d = 1 if c[i] > o[i] else -1
         # Structure break: CLOSE beyond last confirmed swing.
         swing = _last_swing_arr(hi_idx, hi_px, i - 1) if d > 0 \
@@ -199,6 +340,8 @@ def find_setups(df: pd.DataFrame, htf: pd.DataFrame | None = None,
         if j is None:
             continue
         top, bottom = float(h[j]), float(lo[j])
+        if not 0 < bottom < top:
+            continue
         # --- evidence ---
         # Displacement: body vs ATR + little overlap (close beyond
         # prior bar range in direction).
@@ -251,7 +394,10 @@ def find_setups(df: pd.DataFrame, htf: pd.DataFrame | None = None,
 def _m5_confirm(m5, ts_from, d, top, bottom):
     """First M5 rejection/CHoCH after ts_from: M5 close back out of
     zone in direction after trading into it. Returns (ts, close)."""
-    if m5 is None:
+    if m5 is None or not _sim_frame_ok(m5) \
+            or _exact_int(d) not in (1, -1) \
+            or _exact_num(top) is None or _exact_num(bottom) is None \
+            or not 0 < bottom < top:
         return None
     _k = _frame_key(m5)
     cache = _M5_CACHE.get(_k) if _k else None
@@ -284,6 +430,11 @@ def _next_liquidity(df, entry_bar, entry_price, d):
     """First confirmed swing extreme beyond entry in trade
     direction, known at entry bar (swing i known at i+SWING_N).
     None when no such pool exists in the frame."""
+    if not _frame_ok(df) or _exact_int(d) not in (1, -1) \
+            or _exact_int(entry_bar) is None \
+            or not 0 <= entry_bar < len(df) \
+            or _exact_num(entry_price) is None or entry_price <= 0:
+        return None
     _k = _frame_key(df)
     cache = _DF_CACHE.get(("swings", _k)) if _k else None
     if cache is None:
@@ -309,6 +460,18 @@ def simulate_setup(df, setup, *, entry_mode="proximal", rr=2.0,
     Setup dies (no trade) on close through far extreme before fill.
     Returns dict with r, touch, entry bar, or None.
     """
+    if not _sim_frame_ok(df):
+        return None
+    setup = _setup_ok(setup, len(df))
+    if setup is None or entry_mode not in (
+            "proximal", "midpoint", "confirm") \
+            or target_mode not in ("fixed", "liquidity",
+                                   "liquidity_max") \
+            or _exact_num(rr) is None or not 0 < rr <= 100.0 \
+            or _exact_int(horizon) is None \
+            or not 1 <= horizon <= 100000 \
+            or (m5 is not None and not _sim_frame_ok(m5)):
+        return None
     _k = _frame_key(df)
     cache = _DF_CACHE.get(_k) if _k else None
     if cache is None:
@@ -407,6 +570,8 @@ def breaker_setups(df, ob_setups):
     OB), displacement through (break bar body), FVG in break move,
     location for flipped direction, HTF alignment for flipped
     direction (recomputed by caller evidence swap)."""
+    if not _sim_frame_ok(df) or type(ob_setups) not in (list, tuple):
+        return []
     o = df["open"].to_numpy(float); h = df["high"].to_numpy(float)
     lo = df["low"].to_numpy(float); c = df["close"].to_numpy(float)
     atr = wilder_atr(df)
@@ -414,7 +579,16 @@ def breaker_setups(df, ob_setups):
     hi_idx, hi_px = _swing_arrays(highs)
     lo_idx, lo_px = _swing_arrays(lows)
     out = []
-    for s in ob_setups:
+    seen = set()
+    for raw in ob_setups:
+        s = _setup_ok(raw, len(df))
+        if s is None:
+            continue
+        key = (s["direction"], s["top"], s["bottom"], s["formed"],
+               s["ob_bar"])
+        if key in seen:
+            continue  # one zone, one breaker (play9b)
+        seen.add(key)
         d = s["direction"]
         later = c[s["formed"] + 1:]
         hits = np.nonzero(later < s["bottom"] if d > 0
@@ -441,7 +615,8 @@ def breaker_setups(df, ob_setups):
                     "displacement": int(body >= 1.0 * atr[k]),
                     "structure_break": int(mss),
                     "fvg_left": int(fvg),
-                    "sweep_before": s["evidence"]["sweep_before"],
+                    "sweep_before": s["evidence"].get(
+                        "sweep_before", 0),
                     "location": int(pos > 0.5 if nd < 0 else pos < 0.5),
                     "htf_align": 0,  # filled by caller with HTF
                 },
@@ -451,7 +626,17 @@ def breaker_setups(df, ob_setups):
 
 
 def stats(rs):
-    rs = [r for r in rs if r is not None]
+    if type(rs) not in (list, tuple):
+        return {"n": 0}
+    clean = []
+    for r in rs:
+        if r is None:
+            continue
+        v = _exact_num(r)
+        if v is None or abs(v) > 1e6:
+            return {"n": 0}  # NaN/inf/text R is no measurement
+        clean.append(v)
+    rs = clean
     if not rs:
         return {"n": 0}
     a = np.array(rs)
@@ -466,9 +651,23 @@ def stats(rs):
 def evaluate(df, setups, *, entry_mode="proximal", m5=None, rr=2.0,
              target_mode="fixed"):
     """Non-overlap trades with per-trade evidence + touch count."""
+    if not _sim_frame_ok(df) or type(setups) not in (list, tuple):
+        return []
+    clean, seen = [], set()
+    for raw in setups:
+        s = _setup_ok(raw, len(df))
+        if s is None or any(k not in s["evidence"]
+                            for k in CRITERIA if k != "first_touch"):
+            continue
+        key = (s["direction"], s["top"], s["bottom"], s["formed"],
+               s["ob_bar"])
+        if key in seen:
+            continue
+        seen.add(key)
+        clean.append(s)
     trades = []
     busy_until = -1
-    for s in sorted(setups, key=lambda x: x["formed"]):
+    for s in sorted(clean, key=lambda x: x["formed"]):
         if s["formed"] <= busy_until:
             continue
         res = simulate_setup(df, s, entry_mode=entry_mode, m5=m5,
@@ -491,6 +690,15 @@ def evaluate(df, setups, *, entry_mode="proximal", m5=None, rr=2.0,
 
 
 def summarize(df, trades):
+    if not _sim_frame_ok(df) or type(trades) not in (list, tuple):
+        return {"all": {"n": 0}}
+    trades = [t for t in trades if type(t) is dict
+              and _exact_int(t.get("bar")) is not None
+              and _exact_int(t.get("score")) is not None
+              and _exact_int(t.get("touch")) is not None
+              and type(t.get("evidence")) is dict
+              and all(_exact_int(t["evidence"].get(k)) in (0, 1)
+                      for k in CRITERIA)]
     half = len(df) // 2
     out = {"all": stats([t["r"] for t in trades])}
     out["h1"] = stats([t["r"] for t in trades if t["bar"] < half])

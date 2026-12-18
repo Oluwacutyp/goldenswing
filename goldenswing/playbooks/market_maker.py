@@ -76,12 +76,14 @@ Original cells reported unchanged beside them.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
 
 from goldenswing.live.atr import atr_series
+from goldenswing.playbooks.base import sound_ohlc_frame
 from goldenswing.playbooks.owner_method import (
     Trigger,
     bos_events,
@@ -91,12 +93,121 @@ from goldenswing.playbooks.owner_method import (
     simulate,
     swings,
 )
+from goldenswing.playbooks.signal_sanity import clean_text
 
 DUR = {"M5": 5, "M15": 15, "H1": 60, "H4": 240, "D1": 1440}
 
 
+_EXACT_NUMBERS = (int, float, np.float16, np.float32,
+                  np.float64, np.int8, np.int16, np.int32,
+                  np.int64, np.uint8, np.uint16, np.uint32,
+                  np.uint64)
+_EXACT_INTS = (int, np.int8, np.int16, np.int32, np.int64,
+               np.uint8, np.uint16, np.uint32, np.uint64)
+_MM_ABLATES = ("", "no_bias", "no_premium_discount",
+               "no_inducement", "no_displacement", "no_retest",
+               "no_confirm_struct", "fixed_target",
+               "any_swing_pool")
+
+
+def _exact_dir(value) -> int:
+    if type(value) not in _EXACT_NUMBERS:
+        return 0
+    out = float(value)
+    return int(out) if out in (1.0, -1.0) else 0
+
+
+def _finite_pos(value):
+    if type(value) not in _EXACT_NUMBERS:
+        return None
+    out = float(value)
+    return out if math.isfinite(out) and 0 < out <= 10 ** 7 \
+        else None
+
+
+def _timed_frame(df) -> bool:
+    """Plain frame with one real datetime ``time`` column
+    and no duplicate columns (round9): junk structure is
+    absent, never a KeyError into the earner scan.  Bar
+    VALUES stay tolerant here — build_context's corrupt-bar
+    reference behaviour is pinned (coldstart lane)."""
+    if type(df) is not pd.DataFrame:
+        return False
+    cols = list(df.columns)
+    if len(cols) != len(set(cols)) \
+            or cols.count("time") != 1 \
+            or any(cols.count(c) != 1 for c in
+                   ("open", "high", "low", "close")):
+        return False
+    dtype = df["time"].dtype
+    return isinstance(dtype, pd.DatetimeTZDtype) or (
+        isinstance(dtype, np.dtype) and dtype.kind == "M")
+
+
+def _empty_context() -> Context:
+    return Context(bias=np.zeros(0, dtype=int),
+                   keylevel=np.zeros(0, dtype=bool), struct={},
+                   bos_by_bar={},
+                   dealing_mid=np.zeros(0, dtype=float),
+                   bias_htf=np.zeros(0, dtype=int))
+
+
+def _snapshot_pools(pools, n: int):
+    """Plain deduped pools or []: junk side/level/avail and
+    respelled duplicates are one pool, not two votes."""
+    try:
+        presented = list(pools) if pools is not None else []
+    except Exception:  # noqa: BLE001 - evil roster absent
+        return []
+    out, seen = [], set()
+    for pl in presented[:100_000]:
+        side = _exact_dir(getattr(pl, "side", None))
+        level = _finite_pos(getattr(pl, "level", None))
+        avail = getattr(pl, "avail", None)
+        kind = getattr(pl, "kind", "")
+        if side == 0 or level is None \
+                or type(avail) not in _EXACT_INTS \
+                or not 0 <= int(avail) < n:
+            continue
+        key = (side, level, int(avail))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(Pool(level=level, side=side,
+                        avail=int(avail),
+                        kind=kind if clean_text(kind) else ""))
+    return out
+
+
+def _dedupe_trigger_roster(trig):
+    """Exact-geometry duplicates collapsed, order kept:
+    the same trigger minted by two swing levels is one
+    vote (round9)."""
+    out, seen = [], set()
+    for t in trig:
+        key = (t.index, t.direction, t.stop, t.target)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(t)
+    return out
+
+
 def asof_series(htf: pd.DataFrame, values: np.ndarray, tf: str,
                 times: pd.Series) -> np.ndarray:
+    if type(tf) is not str or tf not in DUR \
+            or not _timed_frame(htf) \
+            or type(times) is not pd.Series \
+            or not (isinstance(times.dtype, pd.DatetimeTZDtype)
+                    or (isinstance(times.dtype, np.dtype)
+                        and times.dtype.kind == "M")):
+        return np.zeros(0, dtype=float)
+    try:
+        values = np.asarray(values, dtype=float)
+    except (TypeError, ValueError):
+        return np.full(len(times), np.nan)
+    if values.shape != (len(htf),):
+        return np.full(len(times), np.nan)
     end = (htf["time"] + pd.Timedelta(minutes=DUR[tf])).to_numpy()
     q = (times + pd.Timedelta(minutes=15)).to_numpy()
     idx = np.searchsorted(end, q, side="right") - 1
@@ -116,13 +227,29 @@ class Context:
     bias_htf: np.ndarray = None  # H4+H1 align (amendment)
 
     def struct_ok(self, i: int, d: int) -> bool:
+        if type(i) not in _EXACT_INTS or _exact_dir(d) == 0 \
+                or type(self.bos_by_bar) is not dict:
+            return False
+        i, d = int(i), _exact_dir(d)
         last = None
         for k in range(max(0, i - 3), i + 1):  # 12 M5 bars = 4 M15
-            for bd in self.bos_by_bar.get(k, []):
-                last = bd
+            bucket = self.bos_by_bar.get(k, [])
+            if type(bucket) not in (list, tuple):
+                return False
+            for bd in bucket:
+                last = _exact_dir(bd)
         return last == d
 
     def ok_seq(self, df, i: int, d: int) -> bool:
+        if type(i) not in _EXACT_INTS or _exact_dir(d) == 0:
+            return False
+        i, d = int(i), _exact_dir(d)
+        try:
+            if i < 0 or i >= len(self.bias_htf) \
+                    or i >= len(self.keylevel):
+                return False
+        except Exception:  # noqa: BLE001 - junk ctx absent
+            return False
         # Amendment (labelled, rationale in record): composition as
         # SEQUENCE not simultaneity — HTF bias, key level visited
         # within prior 12 bars, confirm+struct within prior 4.
@@ -135,12 +262,23 @@ class Context:
         return conf and self.struct_ok(i, d)
 
     def ok(self, df, i: int, d: int) -> bool:
+        if type(i) not in _EXACT_INTS or _exact_dir(d) == 0:
+            return False
+        i, d = int(i), _exact_dir(d)
+        try:
+            if i < 0 or i >= len(self.bias) \
+                    or i >= len(self.keylevel):
+                return False
+        except Exception:  # noqa: BLE001 - junk ctx absent
+            return False
         return (self.bias[i] == d and self.keylevel[i]
                 and confirmation_candle(df, i, d) is not None
                 and self.struct_ok(i, d))
 
 
 def build_context(m15, m5, h1, h4) -> Context:
+    if not all(_timed_frame(f) for f in (m15, m5, h1, h4)):
+        return _empty_context()
     d15 = direction_series(m15)
     d1 = asof_series(h1, direction_series(h1).astype(float), "H1",
                      m15["time"])
@@ -255,6 +393,8 @@ def build_context(m15, m5, h1, h4) -> Context:
 # ---------------- Part 1 triggers ----------------
 
 def gen_triggers(m15) -> list[Trigger]:
+    if not sound_ohlc_frame(m15):
+        return []
     h = m15["high"].to_numpy(float); lo = m15["low"].to_numpy(float)
     c = m15["close"].to_numpy(float); o = m15["open"].to_numpy(float)
     atr = atr_series(h, lo, c)
@@ -418,14 +558,47 @@ def gen_triggers(m15) -> list[Trigger]:
                 if (c[k] - o[k]) * d > 0:
                     break
         i = j + 1
-    return trig
+    return _dedupe_trigger_roster(trig)
 
 
 def run_cell(m15, triggers, spread=0.24):
-    """Non-overlap one-at-a-time; returns (stats, trades)."""
+    """Non-overlap one-at-a-time; returns (stats, trades).
+    Junk triggers/spread are absent, never a crash or a
+    fabricated R (round9)."""
+    if not sound_ohlc_frame(m15) \
+            or type(spread) not in _EXACT_NUMBERS \
+            or not math.isfinite(float(spread)) \
+            or not 0 <= float(spread) <= 100:
+        return {"n": 0}, []
+    try:
+        presented = list(triggers) if triggers is not None else []
+    except Exception:  # noqa: BLE001 - evil roster absent
+        return {"n": 0}, []
+    closes = m15["close"].to_numpy(float)
+    clean = []
+    for raw in presented[:100_000]:
+        kind = getattr(raw, "kind", None)
+        index = getattr(raw, "index", None)
+        d = _exact_dir(getattr(raw, "direction", None))
+        entry = _finite_pos(getattr(raw, "entry", None))
+        stop = _finite_pos(getattr(raw, "stop", None))
+        target = _finite_pos(getattr(raw, "target", None))
+        if not clean_text(kind) or d == 0 or entry is None \
+                or stop is None or target is None \
+                or type(index) not in _EXACT_INTS \
+                or not 0 <= int(index) < len(closes) \
+                or abs(entry - closes[int(index)]) \
+                > 0.05 * closes[int(index)] \
+                or not entry * 1e-9 < (entry - stop) * d <= entry \
+                or not entry * 1e-9 < (target - entry) * d \
+                <= entry:
+            continue
+        clean.append(Trigger(kind, int(index), d, entry, stop,
+                             target))
     trades = []
     busy_until = -1
-    for t in sorted(triggers, key=lambda x: x.index):
+    for t in sorted(_dedupe_trigger_roster(clean),
+                    key=lambda x: x.index):
         if t.index <= busy_until:
             continue
         r = simulate(m15, t, spread=spread)
@@ -437,9 +610,20 @@ def run_cell(m15, triggers, spread=0.24):
 
 
 def stats(rs):
-    if not rs:
+    try:
+        presented = list(rs) if rs is not None else []
+    except Exception:  # noqa: BLE001 - evil roster absent
         return {"n": 0}
-    a = np.array(rs, float)
+    clean = []
+    for v in presented[:100_000]:
+        if type(v) not in _EXACT_NUMBERS \
+                or not math.isfinite(float(v)) \
+                or abs(float(v)) > 1e6:
+            return {"n": 0}
+        clean.append(float(v))
+    if not clean:
+        return {"n": 0}
+    a = np.array(clean, float)
     half = len(a) // 2
     wins = a[a > 0].sum(); losses = -a[a < 0].sum()
     return {"n": len(a), "exp": round(float(a.mean()), 3),
@@ -460,6 +644,10 @@ class Pool:
 
 
 def gen_pools(m15, d1, any_swing=False) -> list[Pool]:
+    if not sound_ohlc_frame(m15) or not sound_ohlc_frame(d1) \
+            or not _timed_frame(m15) or not _timed_frame(d1) \
+            or type(any_swing) is not bool:
+        return []
     h = m15["high"].to_numpy(float); lo = m15["low"].to_numpy(float)
     c = m15["close"].to_numpy(float)
     atr = atr_series(h, lo, c)
@@ -500,11 +688,31 @@ def gen_pools(m15, d1, any_swing=False) -> list[Pool]:
             if k < len(m15):
                 pools.append(Pool(float(h[idxs].max()), 1, k, name))
                 pools.append(Pool(float(lo[idxs].min()), -1, k, name))
-    return pools
+    return _snapshot_pools(pools, len(m15))
 
 
 def mm_triggers(m15, ctx: Context, pools: list[Pool],
                 ablate: str = "", bias_arr=None) -> list[Trigger]:
+    # Ablate is stamped into the trigger kind: junk text
+    # is not an ablation, it is forged attribution.
+    if not sound_ohlc_frame(m15) or type(ablate) is not str \
+            or ablate not in _MM_ABLATES or ctx is None:
+        return []
+    try:
+        bias = np.asarray(
+            bias_arr if bias_arr is not None else ctx.bias)
+        mid_arr = np.asarray(ctx.dealing_mid, dtype=float)
+        bos = ctx.bos_by_bar
+    except Exception:  # noqa: BLE001 - junk ctx absent
+        return []
+    if bias.shape != (len(m15),) or bias.dtype == bool \
+            or not np.issubdtype(bias.dtype, np.integer) \
+            or not set(np.unique(bias).tolist()) <= {-1, 0, 1} \
+            or mid_arr.shape != (len(m15),) \
+            or np.isinf(mid_arr).any() \
+            or type(bos) is not dict:
+        return []
+    pools = _snapshot_pools(pools, len(m15))
     h = m15["high"].to_numpy(float); lo = m15["low"].to_numpy(float)
     c = m15["close"].to_numpy(float); o = m15["open"].to_numpy(float)
     atr = atr_series(h, lo, c)
@@ -532,11 +740,9 @@ def mm_triggers(m15, ctx: Context, pools: list[Pool],
                 break
             ext = h[i:rec + 1].max() if pool.side > 0 \
                 else lo[i:rec + 1].min()
-            if ablate != "no_bias" and \
-                    (bias_arr if bias_arr is not None
-                     else ctx.bias)[rec] != d:
+            if ablate != "no_bias" and bias[rec] != d:
                 break
-            mid = ctx.dealing_mid[rec]
+            mid = mid_arr[rec]
             if ablate != "no_premium_discount" and np.isfinite(mid) \
                     and (c[rec] - mid) * d > 0:
                 break
@@ -590,4 +796,4 @@ def mm_triggers(m15, ctx: Context, pools: list[Pool],
                     emit(k, c[k])
                     break
             break
-    return out
+    return _dedupe_trigger_roster(out)

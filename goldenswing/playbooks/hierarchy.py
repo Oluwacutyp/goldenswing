@@ -88,7 +88,7 @@ from .market_maker import gen_triggers
 from .owner_method import Trigger, bos_events, bos_events_levels, simulate, swings
 from .owner_shape import SLEEVE_BASE_SCORE, OwnerShapePlaybook, floor_legs
 from .qm_m5 import QMM5Playbook
-from .signal_sanity import facts_keys_ok
+from .signal_sanity import clean_text, facts_keys_ok
 from .strategy_breadth import ichimoku_trades
 from .sweep_reversal import SweepReversalPlaybook
 
@@ -1498,6 +1498,16 @@ class _HierarchyBase(Playbook):
                 or _finite_pos(self.target_r) is None:
             self.last_error = "unknown hierarchy vocabulary"
             return []
+        instrument = getattr(ctx, "instrument", None) \
+            if ctx is not None else None
+        if type(instrument) is not str \
+                or instrument not in ("XAUUSD", "GC=F"):
+            # Generation, not only check_live_signal (round9):
+            # hierarchy minted gold candidates on EURUSD.
+            self.last_error = (
+                "validated instrument is gold, got "
+                f"{instrument!r}")
+            return []
         scan_tf = "M1" if self.trigger_kind == "m1_bos_close" \
             else "M5"
         scandf = _norm(ctx.df)
@@ -1539,6 +1549,16 @@ class _HierarchyBase(Playbook):
                  for df in need.values() if df is not None}
         if len(aware) > 1:
             self.last_error = "mixed naive/aware frame clocks"
+            return []
+        if aware == {False}:
+            # A naive clock crashed the scan (datetime64 end
+            # searchsorted against a Timestamp raises TypeError,
+            # which the wrapper re-raises as a caller error) —
+            # fail closed with evidence instead (round9).  The
+            # measured/live clocks are tz-aware; naive was
+            # never a minting shape.
+            self.last_error = "naive frame clocks: hierarchy " \
+                "measured on tz-aware clocks"
             return []
         # live scan windows (tail), warmup preserved by size
         tail = self._scan_tail
@@ -1918,17 +1938,23 @@ class _HierarchyBase(Playbook):
                     or _finite_pos(entry) is None:
                 continue
             risk = (entry - stop) * d
-            if not math.isfinite(risk) or risk <= 0 \
+            if not math.isfinite(risk) \
+                    or risk <= entry * 1e-9 or risk > entry \
                     or self.spread / risk > 0.10:
+                # Epsilon risk at spread=0 passed the friction
+                # ratio and minted degenerate geometry the
+                # emission filter then dropped after
+                # active_until was set (round9).
                 continue
             if setup_target is not None:
                 target = float(setup_target)
-                if (target - entry) * d <= 0:
+                if (target - entry) * d <= entry * 1e-9:
                     continue
             else:
                 target = entry + d * self.target_r * risk
             if _finite_pos(target) is None \
-                    or (target - entry) * d <= 0:
+                    or (target - entry) * d <= entry * 1e-9 \
+                    or (target - entry) * d > entry:
                 continue
             if sim_spec is None:
                 sdf, sidx, stimeout, sentry = \
@@ -1944,9 +1970,23 @@ class _HierarchyBase(Playbook):
                     continue
                 sim = {"r": -self.spread / risk, "exit": sidx,
                        "why": "open"}
-            if not math.isfinite(float(sim["r"])):
+            # Validate the sim result BEFORE active_until:
+            # a junk exit/R/why was dropped by the emission
+            # filter only after blocking every later honest
+            # setup, and int()/float() coercion fabricated
+            # indices from bool/text (round9; earner parity).
+            if not isinstance(sim, dict):
                 continue
-            exit_idx, why = int(sim["exit"]), str(sim["why"])
+            sim_r = sim.get("r")
+            sim_exit = sim.get("exit")
+            if type(sim_r) not in (int, float) \
+                    or not math.isfinite(float(sim_r)) \
+                    or abs(float(sim_r)) > 1e6 \
+                    or type(sim_exit) is not int \
+                    or not sidx <= sim_exit < len(sdf) \
+                    or not clean_text(sim.get("why"), limit=128):
+                continue
+            exit_idx, why = sim_exit, sim["why"]
             if why in ("timeout", "data_end") \
                     and exit_idx == len(sdf) - 1 \
                     and sidx + 1 + stimeout > len(sdf):
@@ -1961,7 +2001,9 @@ class _HierarchyBase(Playbook):
                 _ss(m5, fr["M1"].end[i], "left"),
                 len(m5.c) - 1)
             atr_i = float(atr[atr_idx])
-            if not math.isfinite(atr_i) or atr_i <= 0:
+            if not math.isfinite(atr_i) or atr_i <= 0 \
+                    or atr_i > entry \
+                    or atr_i <= entry * 1e-9:
                 continue
             active_until = exit_idx
             legs = floor_legs(entry, stop, target, d, atr_i)

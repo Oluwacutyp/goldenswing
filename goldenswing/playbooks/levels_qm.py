@@ -180,6 +180,12 @@ def h4_swing_lows(h4_df) -> list[tuple[int, float]]:
     once bar i+3 has closed; that causality is enforced by the
     caller (see :func:`h4_level_context`), not here.
     """
+    try:
+        from .base import sound_ohlc_frame
+        if not sound_ohlc_frame(h4_df):
+            return []
+    except Exception:  # noqa: BLE001 - corrupt is absent
+        return []
     low = h4_df["low"].to_numpy(dtype=float)
     out: list[tuple[int, float]] = []
     for i in range(SWING_N_H4, len(low) - SWING_N_H4):

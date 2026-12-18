@@ -85,7 +85,7 @@ from .market_maker import build_context, gen_pools, gen_triggers
 from .owner_method import Trigger, simulate
 from .owner_shape import SLEEVE_BASE_SCORE, floor_legs
 from .sequence_composition import conviction_sequence_triggers, mm2_triggers
-from .signal_sanity import facts_keys_ok, snapshot_signal
+from .signal_sanity import clean_text, facts_keys_ok, snapshot_signal
 from .strategy_breadth import chart_pattern_trades, ichimoku_trades, structure_states
 from .sweep_reclaim import detect as sweep_detect
 from .sweep_reclaim import simulate as sweep_simulate
@@ -360,6 +360,14 @@ class _EarnerBase(Playbook):
         if not self._identity_ok():
             self.last_error = "instance identity shadowed"
             return []
+        if ctx is None or not _gold_ctx_ok(ctx):
+            # Generation, not only check_live_signal: earners
+            # minted gold candidates on an EURUSD context and
+            # only the later gate refused (round9).
+            self.last_error = (
+                "validated instrument is gold, got "
+                f"{getattr(ctx, 'instrument', None)!r}")
+            return []
         frame = _norm(ctx.df)
         if frame is None or len(frame) < 320:
             return []
@@ -473,7 +481,10 @@ class _EarnerBase(Playbook):
             if exit_raw is None \
                     or not i <= exit_raw < len(frame) \
                     or r_raw is None or abs(r_raw) > 1e6 \
-                    or type(sim.get("why")) is not str:
+                    or not clean_text(sim.get("why"), limit=128):
+                # A junk why was dropped by the emission
+                # filter AFTER active_until was set, blocking
+                # every later honest trigger (round9).
                 continue
             exit_idx, why = exit_raw, sim["why"]
             if (why == "timeout" and exit_idx == len(frame) - 1
@@ -597,11 +608,15 @@ class _ConvictionSeqBase(_EarnerBase):
                if t.kind == self.trigger_kind]
         seq, _funnel, journal = conviction_sequence_triggers(
             scan, ctx, raw, threshold=3.0)
-        entered = {j["entry_bar"]: j for j in journal
+        # Keyed by (bar, direction): two opposite triggers
+        # completing on one bar must not cross-attribute
+        # conviction evidence (round9).
+        entered = {(j["entry_bar"], j["dir"]): j
+                   for j in journal
                    if j["outcome"] == "entered"}
         pairs = []
         for trig in seq:
-            j = entered.get(trig.index, {})
+            j = entered.get((trig.index, trig.direction), {})
             pairs.append((trig, {
                 "trigger": self.trigger_kind,
                 "trigger_bar_offset": (trig.index
@@ -832,7 +847,7 @@ class SweepReclaimAPlaybook(_EarnerBase):
             if cand.outcome.exit_reason != "open":
                 r_sweep = _finite_number(sweep_simulate(
                     frame, sig, spread=self.spread))
-                if r_sweep is not None:
+                if r_sweep is not None and abs(r_sweep) <= 1e6:
                     cand.outcome.r_net = r_sweep
         return out
 
@@ -1165,6 +1180,7 @@ class _ObMidpointBase(_EarnerBase):
                 self.last_error = f"{type(exc).__name__}: {exc}"
                 continue
             if res and _finite_number(res.get("r")) is not None \
+                    and abs(float(res["r"])) <= 1e6 \
                     and isinstance(res.get("exit_bar"), int) \
                     and not isinstance(res.get("exit_bar"), bool) \
                     and cand.signal_index <= res["exit_bar"] \
@@ -1331,6 +1347,11 @@ class _RosterHierBase(_EarnerBase):
         if not self._identity_ok():
             self.last_error = "instance identity shadowed"
             return []
+        if ctx is None or not _gold_ctx_ok(ctx):
+            self.last_error = (
+                "validated instrument is gold, got "
+                f"{getattr(ctx, 'instrument', None)!r}")
+            return []
         frame = _norm(ctx.df)
         if frame is None or len(frame) < 40:
             return []
@@ -1445,12 +1466,45 @@ class _RosterHierBase(_EarnerBase):
             sig.entry_ref = entry
             sig.invalidation = stop
             sig.targets = list(targets)
-            sig.factors = _plain_copy(
+            # Round9: the copied inner signal carried its
+            # broker_stop/atr/score/timestamp/zone unchecked
+            # under this earner's name, and the copied outcome
+            # its entry/hold — normalize to the composed
+            # candidate's own facts or drop it at emission.
+            broker = _finite_number(
+                getattr(sig, "broker_stop", None))
+            sig.broker_stop = broker if broker is not None \
+                and 0 < broker <= 10 ** 7 \
+                and entry * 1e-9 < (entry - broker) * d <= entry \
+                else stop
+            atr_v = _finite_number(getattr(sig, "atr", None))
+            sig.atr = atr_v if atr_v is not None \
+                and 0 <= atr_v <= entry else 0.0
+            sig.score = SLEEVE_BASE_SCORE
+            sig.timestamp = times[i]
+            sig.entry_zone = (entry, entry)
+            sig.sweep_index = None
+            factors = _plain_copy(
                 getattr(sig, "factors", []) or [])
+            sig.factors = factors if type(factors) is list \
+                and len(factors) <= 32 and all(
+                    clean_text(f) for f in factors) \
+                else [self.name]
             sig.live_context = _plain_copy(context)
             outcome = copy.copy(cand.outcome)
             outcome.signal = sig
             outcome.r_net = r_inner
+            entry_i = _exact_bar_index(
+                getattr(cand.outcome, "entry_index", None))
+            outcome.entry_index = entry_i if entry_i is not None \
+                and i <= entry_i <= exit_i else i
+            outcome.exit_index = exit_i
+            outcome.hold_bars = exit_i - outcome.entry_index
+            if not clean_text(
+                    getattr(outcome, "exit_reason", None),
+                    limit=128):
+                outcome.exit_reason = "open" \
+                    if exit_i == len(frame) - 1 else "timeout"
             out.append(Candidate(
                 playbook=self.name, outcome=outcome,
                 base_score=SLEEVE_BASE_SCORE,

@@ -80,6 +80,9 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 
+import numpy as np
+import pandas as pd
+
 from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
 from ..backtest.harness import Outcome
@@ -150,6 +153,14 @@ def asia_pool_context(df) -> tuple[list, list]:
     """
     from ..reader.session_timeframes import session_of
 
+    try:
+        from .base import sound_ohlc_frame
+        if not sound_ohlc_frame(df) \
+                or not isinstance(df.index, pd.DatetimeIndex):
+            return [None] * (len(df) if hasattr(df, "__len__") else 0), \
+                [None] * (len(df) if hasattr(df, "__len__") else 0)
+    except Exception:  # noqa: BLE001 - corrupt is absent
+        return [], []
     h = df["high"].to_numpy(dtype=float)
     l = df["low"].to_numpy(dtype=float)
     hi: list = [None] * len(df)
@@ -191,6 +202,16 @@ def h4_swing_levels(df) -> list[tuple[int, float]]:
     import numpy as np
     import pandas as pd
 
+    try:
+        from .base import sound_ohlc_frame
+        if not sound_ohlc_frame(df) \
+                or not isinstance(df.index, pd.DatetimeIndex) \
+                or df.index.hasnans \
+                or not df.index.is_monotonic_increasing \
+                or df.index.has_duplicates:
+            return []
+    except Exception:  # noqa: BLE001 - corrupt is absent
+        return []
     h4 = df.resample("4h").agg(
         {"open": "first", "high": "max", "low": "min", "close": "last"})
     hh = h4["high"].to_numpy(dtype=float)
@@ -231,34 +252,45 @@ def level_gate(setup: dict, asia_high, asia_low,
     available within ``HTF_ZONE_FRESH_BARS`` of confirmation and no
     later than confirmation.  Missing setup facts fail closed.
     """
-    try:
-        top = float(setup["fvg_top"])
-        bottom = float(setup["fvg_bottom"])
-        confirm = int(setup["confirm_idx"])
-    except (KeyError, TypeError, ValueError):
+    # Exact facts only (play9b): text/bool coercion and an
+    # infinite ATR made every band "at the level".
+    if type(setup) is not dict or mode not in (
+            "session", "htf", "either"):
         return False
-    try:
-        a = float(atr)
-    except (TypeError, ValueError):
+    top, bottom = setup.get("fvg_top"), setup.get("fvg_bottom")
+    confirm = setup.get("confirm_idx")
+    if type(top) not in (int, float) \
+            or type(bottom) not in (int, float) \
+            or type(confirm) is not int or confirm < 0 \
+            or type(atr) not in (int, float) \
+            or not np.isfinite([top, bottom, atr]).all():
         return False
-    if a <= 0 or top < bottom:
+    top, bottom, a = float(top), float(bottom), float(atr)
+    if a <= 0 or a > 1e6 or not 0 < bottom <= top:
         return False
     tol = LEVEL_TOL_ATR * a
 
     def _at_session() -> bool:
         for level in (asia_high, asia_low):
-            if level is None:
+            if type(level) not in (int, float) \
+                    or not np.isfinite(level) or level <= 0:
                 continue
-            try:
-                lv = float(level)
-            except (TypeError, ValueError):
-                continue
+            lv = float(level)
             if _band_distance(bottom, top, lv) <= tol:
                 return True
         return False
 
     def _at_htf() -> bool:
-        for avail, price in (swings or []):
+        if type(swings) not in (list, tuple):
+            return False
+        for item in swings:
+            if type(item) not in (list, tuple) or len(item) != 2:
+                continue
+            avail, price = item
+            if type(avail) is not int or avail < 0 \
+                    or type(price) not in (int, float) \
+                    or not np.isfinite(price) or price <= 0:
+                continue
             if avail > confirm:
                 continue
             if confirm - avail > HTF_ZONE_FRESH_BARS:
@@ -273,7 +305,7 @@ def level_gate(setup: dict, asia_high, asia_low,
         return _at_htf()
     if mode == "either":
         return _at_session() or _at_htf()
-    raise ValueError(f"unknown level_gate mode {mode!r}")
+    return False  # unknown mode: fail closed, never raise
 
 
 @dataclass

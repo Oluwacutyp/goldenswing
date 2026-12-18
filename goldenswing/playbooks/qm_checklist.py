@@ -101,19 +101,40 @@ def checklist_evidence(touch, o, h, l, c, *, timestamp=None,
     ``h4_level`` marks QM-level proximity to an H4 swing.
     Pure: no I/O, no state, no expiry.
     """
-    # Forged/respelled facts abstain (play7b): exact direction,
-    # ordered in-frame indices, tags as a real sequence.
-    d = touch.direction if type(touch.direction) is int \
-        and touch.direction in (-1, 1) else 0
-    ti, bi = touch.touch_index, touch.break_index
-    tags = touch.tags if isinstance(
-        touch.tags, (list, tuple)) else []
+    # Forged/respelled facts abstain (play7b/play9b): exact
+    # direction, ordered in-frame indices, tags as a real
+    # sequence, finite positive level/target, equal-length
+    # finite price arrays.  Junk abstains, never raises.
+    abstain = {"conviction": 0.0, "evidence": {},
+               "wait_bars": 0, "session": None, "rejection": False}
+    try:
+        arrays = [np.asarray(x) for x in (o, h, l, c)]
+    except (TypeError, ValueError):
+        return abstain
+    if any(a.dtype.kind not in "fiu" or a.ndim != 1
+           for a in arrays) \
+            or len({len(a) for a in arrays}) != 1:
+        return abstain
+    o, h, l, c = (a.astype(float) for a in arrays)
+    if not all(np.all(np.isfinite(a)) and np.all(a > 0)
+               for a in (o, h, l, c)):
+        return abstain
+    d = getattr(touch, "direction", None)
+    d = d if type(d) is int and d in (-1, 1) else 0
+    ti = getattr(touch, "touch_index", None)
+    bi = getattr(touch, "break_index", None)
+    tags = getattr(touch, "tags", None)
+    tags = tags if type(tags) in (list, tuple) else []
+    qm_level = getattr(touch, "qm_level", None)
+    target_r = getattr(touch, "target_r", None)
     ev: dict[str, float] = {}
     if d == 0 or type(ti) is not int or type(bi) is not int \
-            or not bi < ti < len(c) or ti < 0:
-        return {"conviction": 0.0, "evidence": {},
-                "wait_bars": 0, "session": None,
-                "rejection": False}
+            or not -100000 <= bi < ti < len(c) \
+            or type(qm_level) not in (int, float) \
+            or not np.isfinite(qm_level) or qm_level <= 0 \
+            or type(target_r) not in (int, float) \
+            or not np.isfinite(target_r):
+        return abstain
     if "sweep_head" in tags:
         ev["sweep_head"] = WEIGHTS["sweep_head"]
     else:
@@ -121,8 +142,8 @@ def checklist_evidence(touch, o, h, l, c, *, timestamp=None,
     if "displacement_break" in tags:
         ev["displacement_break"] = WEIGHTS["displacement_break"]
     # FVG in the break leg (p2 -> break), 3-bar gap in direction.
-    p2 = touch.p2_index if type(touch.p2_index) is int \
-        and 0 <= touch.p2_index <= bi else bi
+    _p2 = getattr(touch, "p2_index", None)
+    p2 = _p2 if type(_p2) is int and 0 <= _p2 <= bi else bi
     for k in range(p2 + 2, bi + 1):
         if (d == -1 and h[k] < l[k - 2]) or (d == 1 and l[k] > h[k - 2]):
             ev["fvg_break_leg"] = WEIGHTS["fvg_break_leg"]
@@ -132,10 +153,10 @@ def checklist_evidence(touch, o, h, l, c, *, timestamp=None,
     if 0 <= ti < len(c):
         body = abs(c[ti] - o[ti])
         if d == -1:
-            rej = (h[ti] >= touch.qm_level and c[ti] < touch.qm_level
+            rej = (h[ti] >= qm_level and c[ti] < qm_level
                    and (h[ti] - max(o[ti], c[ti])) > body)
         else:
-            rej = (l[ti] <= touch.qm_level and c[ti] > touch.qm_level
+            rej = (l[ti] <= qm_level and c[ti] > qm_level
                    and (min(o[ti], c[ti]) - l[ti]) > body)
         if rej:
             ev["rejection_candle"] = WEIGHTS["rejection_candle"]
@@ -145,7 +166,7 @@ def checklist_evidence(touch, o, h, l, c, *, timestamp=None,
         ev["htf_against"] = WEIGHTS["htf_against"]
     if h4_level is True:
         ev["h4_level"] = WEIGHTS["h4_level"]
-    if np.isfinite(touch.target_r) and touch.target_r >= 2.0:
+    if np.isfinite(target_r) and target_r >= 2.0:
         ev["target_2r"] = WEIGHTS["target_2r"]
     wait = ti - bi
     if wait <= 4:
@@ -188,8 +209,8 @@ def conviction_score_delta(conviction: float) -> float:
     2 points per conviction unit.  Evidence, never a gate."""
     # Junk conviction is no evidence (0), never a NaN score:
     # np.clip(NaN) is NaN and poisoned the QM signal score.
-    if isinstance(conviction, bool) or not isinstance(
-            conviction, (int, float)) \
+    if type(conviction) not in (int, float) \
+            or abs(conviction) > 1e6 \
             or not np.isfinite(conviction):
         return 0.0
     return float(np.clip(2.0 * conviction, -6.0, 6.0))

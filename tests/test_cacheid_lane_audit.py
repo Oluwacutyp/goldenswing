@@ -113,10 +113,10 @@ def test_ob_cache_content_key_bounded_no_nan_leak():
     nan_df = obframe()
     nan_df.loc[nan_df.index[-1], "close"] = np.nan
     for _ in range(5):
-        ob.simulate_setup(nan_df, dict(setup))
-    # One entry per distinct content — the NaN edge used to leak
-    # one entry per call.
-    assert len(ob._DF_CACHE) == 3
+        # play9b: a corrupt frame is refused before caching, so
+        # the NaN edge neither leaks nor enters the cache at all.
+        assert ob.simulate_setup(nan_df, dict(setup)) is None
+    assert len(ob._DF_CACHE) == 2
     for i in range(40):
         ob.simulate_setup(obframe(float(i + 1)), dict(setup))
     assert len(ob._DF_CACHE) <= ob._CACHE_MAX

@@ -62,6 +62,21 @@ def _ema(x: np.ndarray, n: int) -> np.ndarray:
     return out
 
 
+def _exact_num(v) -> float | None:
+    if type(v) not in (int, float, np.int64, np.float64):
+        return None
+    out = float(v)
+    return out if np.isfinite(out) else None
+
+
+def _frame_ok(df) -> bool:
+    try:
+        from .base import sound_ohlc_frame
+        return bool(sound_ohlc_frame(df)) and "time" in df.columns
+    except Exception:  # noqa: BLE001 - corrupt is absent
+        return False
+
+
 def _grade(score: float) -> str:
     return "A+" if score >= 80 else "A" if score >= 65 else "B"
 
@@ -73,12 +88,31 @@ def detect(m15: pd.DataFrame, h1: pd.DataFrame | None = None, *,
            stop_atr: float = 2.0, target_r: float = 2.0,
            min_score: float = 0.0) -> list[ReclaimSignal]:
     """Scored sweep-reclaim signals on M15 bars (confirmed close)."""
+    # Junk params / corrupt frames are no signal (play9b):
+    # strength=-1 crashed, inverted depth/stop/target and a
+    # NaN min_score silently chose a different measured shape.
+    if not _frame_ok(m15) or (h1 is not None and not _frame_ok(h1)) \
+            or type(strength) is not int or not 1 <= strength <= 50 \
+            or type(reclaim_bars) is not int \
+            or not 0 <= reclaim_bars <= 1000 \
+            or type(cooldown) is not int or not 0 <= cooldown <= 10000 \
+            or type(bias) is not bool:
+        return []
+    _nums = [_exact_num(v) for v in
+             (depth_min, depth_max, stop_atr, target_r, min_score)]
+    if None in _nums or not 0 <= depth_min <= depth_max <= 100.0 \
+            or not 0 < stop_atr <= 100.0 \
+            or not 0 < target_r <= 100.0 \
+            or not 0 <= min_score <= 100.0:
+        return []
     o = m15["open"].to_numpy(float)
     h = m15["high"].to_numpy(float)
     lo = m15["low"].to_numpy(float)
     c = m15["close"].to_numpy(float)
     vol = (m15["volume"].to_numpy(float) if "volume" in m15
            else np.ones(len(m15)))
+    if not np.all(np.isfinite(vol)) or np.any(vol < 0):
+        vol = np.ones(len(m15))  # corrupt volume: no relvol evidence
     atr = np.asarray(atr_series(h, lo, c), dtype=float)
     ema200 = _ema(c, 200)
     n = len(m15)
@@ -192,6 +226,21 @@ def detect(m15: pd.DataFrame, h1: pd.DataFrame | None = None, *,
 def simulate(m15: pd.DataFrame, sig: ReclaimSignal, *,
              hold: int = 64, spread: float = SPREAD_GOLD) -> float:
     """R outcome, stop-first same bar, spread charged in R."""
+    # Forged signal/params book no R (play9b).
+    if not _frame_ok(m15) or not isinstance(sig, ReclaimSignal) \
+            or type(hold) is not int or not 1 <= hold <= 100000 \
+            or _exact_num(spread) is None or not 0 <= spread <= 100.0 \
+            or type(sig.index) is not int \
+            or not 0 <= sig.index < len(m15) \
+            or type(sig.direction) is not int \
+            or sig.direction not in (1, -1):
+        return 0.0
+    _px = [_exact_num(v) for v in
+           (sig.entry, sig.stop, sig.target, sig.level, sig.extreme)]
+    if None in _px or min(_px) <= 0 \
+            or (sig.stop - sig.entry) * sig.direction >= 0 \
+            or (sig.target - sig.entry) * sig.direction <= 0:
+        return 0.0
     h = m15["high"].to_numpy(float)
     lo = m15["low"].to_numpy(float)
     c = m15["close"].to_numpy(float)
