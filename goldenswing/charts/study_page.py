@@ -127,14 +127,9 @@ def _price(x):
 
 
 def _redact_compound(clean: str) -> str:
-    # Compound keys (web8c): client_secret=/refresh_token=
-    # slipped the shared redactor's word boundary.
-    import re as _re
-    return _re.sub(
-        r"(?i)\b(?:[A-Za-z0-9]+[_-])*(?:password|passwd|"
-        r"secret|token|api[-_]?key|private[-_]?key)"
-        r"(?:[_-][A-Za-z0-9]+)*\s*[:=]\s*\S+",
-        "[redacted]", clean)
+    # One compound/encoded secret redactor (web9c): the tv
+    # seam's, so study/reader/tv cannot drift apart.
+    return tv_page._redact_compound(clean)
 
 
 def _text(x, cap=128) -> str:
@@ -1372,6 +1367,40 @@ def build_chart_page(cfg: dict) -> str:
     theme = _THEMES[dark]
     header = _get(cfg, "header") if isinstance(
         _get(cfg, "header"), dict) else {}
+    if isinstance(_get(cfg, "header"), dict):
+        # Forged header stamp (web9c): a future/unparseable
+        # timestamp dressed stale bars as current at the page
+        # seam, bypassing build_render_model's stamp check.
+        _ts_raw = _get(header, "timestamp")
+        _ts_ok = ""
+        if isinstance(_ts_raw, str):
+            from datetime import datetime as _dt2
+            from datetime import timezone as _tz2
+            _cand = _text(_ts_raw, 64)
+            _parsed2 = None
+            for _fmt2 in ("%Y-%m-%d %H:%M UTC", "%Y-%m-%d %H:%M",
+                          "%Y-%m-%d"):
+                try:
+                    _parsed2 = _dt2.strptime(_cand, _fmt2)
+                    break
+                except ValueError:
+                    continue
+            if _parsed2 is None:
+                try:
+                    _parsed2 = _dt2.fromisoformat(
+                        _cand.replace("Z", "+00:00"))
+                    if _parsed2.tzinfo is not None:
+                        _parsed2 = _parsed2.astimezone(
+                            _tz2.utc).replace(tzinfo=None)
+                except ValueError:
+                    _parsed2 = None
+            if _parsed2 is not None and _parsed2.year >= 2000 \
+                    and (_parsed2 - _dt2.now(_tz2.utc).replace(
+                        tzinfo=None)).total_seconds() <= 120:
+                _ts_ok = _cand
+        header = dict(header)
+        header["timestamp"] = _ts_ok
+        cfg["header"] = header
     ledger = [_text(x, 500)
               for x in _seq(_get(cfg, "ledger"), 50)
               if isinstance(x, str)]
@@ -1847,7 +1876,8 @@ def build_bento_model(stats: dict, *, kind: str,
     else:
         model["target"] = None
     if equity is not None and balance is not None \
-            and balance > 0 and equity < balance * 0.5 \
+            and balance > 0 \
+            and equity < balance * (1.0 - limit) \
             and drawdown is not None and drawdown < limit \
             and not halted:
         # Equity collapsed vs balance beside "15% of room"
@@ -2151,7 +2181,10 @@ def build_bento_page(model: dict) -> str:
             model["trades_sub"] or ""):
         model["trades_sub"] = "closed" if _trades_n else \
             "nothing closed"
-    if _equity is not None and _equity < 0 \
+    if _equity is not None and (
+            _equity < 0 or (
+                _balance is not None and _balance > 0
+                and _equity < _balance * (1.0 - _limit))) \
             and model["drawdown"] is not None \
             and model["drawdown"] < _limit \
             and _get(model, "halted") is not True:

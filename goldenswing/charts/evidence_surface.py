@@ -121,6 +121,23 @@ def _state_of(row: dict) -> str:
         return "unvalidated"
     if "UNCERTAIN" in norm:
         return "uncertain"
+    # Contradicting qualifiers beat a MEASURED lead (web9c):
+    # not-measured / withdrawn / zero-trade / impossible-rate
+    # notes rendered Measured. A headline superseded by a
+    # re-measure stays measured: superseded alone is not a
+    # retraction of this note.
+    if any(phrase in norm for phrase in (
+            "NOT MEASURED", "NO MEASUREMENT", "WITHDRAWN",
+            "RETRACTED", "DO NOT CITE", "0 TRADES",
+            "N 0", "ZERO TRADES")):
+        return "uncertain"
+    _rates = [float(v) for v in re.findall(
+        r"(\d+(?:\.\d+)?)\s*%", notes)]
+    _exps = [float(v) for v in re.findall(
+        r"(?i)exp\s*\+?(\d+(?:\.\d+)?)", notes)]
+    if any(v > 100 for v in _rates) or any(
+            v > 10 for v in _exps):
+        return "uncertain"
     if norm.startswith("MEASURED"):
         # REGISTERED alone is not a measurement (chart6b).
         return "measured"
@@ -210,6 +227,9 @@ _SECRET_TEXT = re.compile(
     # Census8c provider-token shapes with no keyword beside
     # them, an email identity, and a UUID: all rendered
     # verbatim in a detector/note field before.
+    r"|signing[ _-]?key|auth[ _-]?key|access[ _-]?key"
+    r"|passphrase|passcode|mnemonic|seed[ _-]?phrase"
+    r"|\b(?:otp|totp)\b|pass[-_./|]word"
     r"|\b(?:sk-(?:proj-)?|ghp_|gho_|github_pat_|glpat-|npm_"
     r"|pypi-|hf_|xox[baprs]-)[A-Za-z0-9_-]{8,}"
     r"|\bAIza[A-Za-z0-9_-]{20,}"
@@ -344,6 +364,10 @@ def _text(value) -> str:
             or _SECRET_TEXT.search(clean) \
             or _SECRET_TEXT.search(folded) \
             or _SECRET_TEXT.search(_squashed(clean)) \
+            or _SECRET_TEXT.search(
+                _squashed(clean).casefold().translate(
+                    str.maketrans({"@": "a", "0": "o",
+                                   "1": "i", "3": "e"}))) \
             or re.search(r"AKIA[0-9A-Z]{12,}",
                          _squashed(clean)) \
             or any(len(tok) >= 32 and (

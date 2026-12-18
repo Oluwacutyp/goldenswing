@@ -116,21 +116,42 @@ def _plain(value):
     return str.__str__(value) if isinstance(value, str) else None
 
 
-def _redact_compound(clean: str) -> str:
-    # Compound keys (web8c): client_secret=/refresh_token=
-    # slipped the shared redactor's word boundary.
-    return re.sub(
-        r"(?i)\b(?:[A-Za-z0-9]+[_-])*(?:password|passwd|"
-        r"secret|token|api[-_]?key|private[-_]?key)"
-        r"(?:[_-][A-Za-z0-9]+)*\s*[:=]\s*\S+",
-        "[redacted]", clean)
+_COMPOUND_SECRET_RE = re.compile(
+    r"(?i)\b(?:[A-Za-z0-9]+[_-])*(?:password|passwd|pwd|"
+    r"secret|token|api[-_]?key|private[-_]?key|"
+    r"signing[-_]?key|auth[-_]?key|access[-_]?key|"
+    r"seed[-_]?phrase|credentials?|passphrase|passcode|"
+    r"mnemonic|totp|otp|privkey|bearer|jwt|private)"
+    r"(?:[_-][A-Za-z0-9]+)*\s*(?:[:=]|%3[dDaA]|&equals;|"
+    r"&colon;|\\u003[dD]|\\x3[dD])\s*\S+")
 
-# Respelled secret/claim scrub (chart8c): leet (t0ken=, T4KE),
-# homoglyph/fullwidth, zero-width-threaded, percent-encoded and
-# hex/base64 claim words rode free-text labels into page JSON
-# while the exact spellings were redacted.  Fold every token
-# before judging it; honest identifiers (live_scalp, hot_scalp)
-# compact to a longer word and stay.
+
+def _redact_compound(clean: str) -> str:
+    # Compound/encoded keys (web8c/web9c): client-secret,
+    # p%40ssword, api%5Fkey, pass-word, signing-key shapes
+    # are the same credential claim as the plain key and
+    # slipped the shared redactor's word boundary. Fold
+    # percent-encoding, entities and split spellings first.
+    import html as _html
+    import unicodedata as _ud
+    folded = _ud.normalize("NFKC", clean)
+    for _ in range(3):
+        decoded = _html.unescape(folded)
+        decoded = re.sub(
+            r"%([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16))
+            if 32 <= int(m.group(1), 16) < 127 else m.group(0),
+            decoded)
+        if decoded == folded:
+            break
+        folded = decoded
+    folded = re.sub(
+        r"(?i)\bpass[-_./|]word\b", "password", folded)
+    folded = re.sub(
+        r"(?i)\bpass[-_./|]wd\b", "passwd", folded)
+    return _COMPOUND_SECRET_RE.sub("[redacted]", folded)
+
+
 _HOMOGLYPHS = str.maketrans({
     "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
     "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i",
@@ -1216,6 +1237,26 @@ def _fresh_line(tf: str, freshness) -> str:
                     ).total_seconds() <= 120:
                 bits.append(f"last bar {stamp[:64]}")
     quality = _plain(_get(row, "quality"))
+    if quality in ("healthy", "ok") and bits:
+        # Healthy over an ancient last bar (web9c) is a forged
+        # all-clear: freshness is judged against the clock.
+        from datetime import datetime as _dt2
+        _age = None
+        try:
+            _p = _dt2.fromisoformat(
+                bits[0][len("last bar "):].replace(
+                    "Z", "+00:00"))
+            if _p.tzinfo is None:
+                _p = _p.replace(tzinfo=timezone.utc)
+            _age = (_dt2.now(timezone.utc) - _p).total_seconds()
+        except ValueError:
+            _age = None
+        _tf_s = _TF_MINUTES_C.get(tf, 60) * 60 \
+            if isinstance(tf, str) else 3600
+        if _age is None or _age > max(2 * _tf_s, 86400):
+            quality = "stale"
+    elif quality in ("healthy", "ok"):
+        quality = "unknown"
     if quality in ("healthy", "degraded", "halt", "ok",
                    "stale", "missing", "unknown", "closed"):
         bits.append(f"data {quality}")
@@ -1767,6 +1808,18 @@ def _clean_cfg(cfg: dict) -> dict:
     and any extra key (a path, a token) disclosed in the HTML.
     Only the drawn shapes ride, each field validated."""
     out = {"bars": clean_bar_dicts(_get(cfg, "bars"))}
+    if out["bars"]:
+        # Mixed-scale splice (web9c): a foreign-scale head
+        # (majority EURUSD bars) welded to gold tail bars drew
+        # both series. The last drawn close anchors the scale;
+        # bars outside its factor-2 band are another series.
+        _last_close = _exact(out["bars"][-1].get("close"))
+        if _last_close:
+            out["bars"] = [
+                b for b in out["bars"]
+                if _exact(b.get("close")) is not None
+                and _last_close / 2 <= b["close"]
+                <= _last_close * 2]
     volume = _clean_points(_get(cfg, "volume"))
     out["volume"] = [pt for pt in volume
                      if 0 < pt["value"] <= 1e15] or None
@@ -1979,12 +2032,48 @@ def _clean_cfg(cfg: dict) -> dict:
             out["priceRange"] = None
     # Fresh line is the runner's own shape or absent
     # (web8c): "LIVE NOW" forged freshness over any bars.
+    _fresh = out["header"]["fresh"] or ""
     if not re.fullmatch(
             r"(last bar [0-9TZ:+.\- ]{4,64})?"
             r"( · data (healthy|degraded|halt|ok|stale|"
             r"missing|unknown|closed))?",
-            out["header"]["fresh"] or ""):
+            _fresh):
         out["header"]["fresh"] = ""
+    elif _fresh:
+        # Fresh stamp cross-checked vs drawn bars (web9c): a
+        # future stamp, or "healthy" over ancient bars, forged
+        # freshness in runner shape. The stamp must name the
+        # last drawn bar (within a day) and healthy/ok needs
+        # a recent last bar.
+        import time as _time
+        _m = re.match(r"last bar ([0-9TZ:+.\- ]{4,64}?)"
+                      r"(?: · data (\w+))?$", _fresh)
+        _quality = _m.group(2) if _m else None
+        _stamp_ts = None
+        if _m:
+            from datetime import datetime as _dt
+            _raw = _m.group(1).strip()
+            try:
+                _parsed = _dt.fromisoformat(
+                    _raw.replace("Z", "+00:00"))
+                if _parsed.tzinfo is None:
+                    _parsed = _parsed.replace(
+                        tzinfo=timezone.utc)
+                _stamp_ts = _parsed.timestamp()
+            except ValueError:
+                _stamp_ts = None
+        _last_ts = (out["bars"][-1].get("time")
+                    if out["bars"] else None)
+        _now = _time.time()
+        if _stamp_ts is None or _stamp_ts > _now + 120 \
+                or _last_ts is None \
+                or abs(_stamp_ts - _last_ts) > 86400:
+            out["header"]["fresh"] = ""
+        elif _quality in ("healthy", "ok") and (
+                _now - _last_ts > 2 * 86400):
+            out["header"]["fresh"] = (
+                _fresh.rsplit(" · data ", 1)[0]
+                + " · data stale")
     out["volumePane"] = _get(cfg, "volumePane") is True
     for key, lo, hi in (("rightOffset", 0, 50),
                         ("topMargin", 0.0, 0.9)):

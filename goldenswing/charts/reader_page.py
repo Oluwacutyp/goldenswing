@@ -37,7 +37,13 @@ from pathlib import Path
 
 from ..features.divergence import rsi_wilder
 from .safe_json import clean_bar_dicts, dumps_for_html, exact_number, redact_secret_text
-from .tv_page import _claim_symbol, _scale_ok, _scrub_claims, _spacing_ok
+from .tv_page import (
+    _claim_symbol,
+    _redact_compound,
+    _scale_ok,
+    _scrub_claims,
+    _spacing_ok,
+)
 
 _ASSETS = Path(__file__).resolve().parent / "assets"
 _LWC_BUNDLE = _ASSETS / "lightweight-charts.standalone.production.js"
@@ -74,11 +80,7 @@ def _text(value, cap=256):
                     for c in str.__str__(value)[:8192])
     # Compound keys (web8c): client_secret=/refresh_token=
     # slipped the shared redactor's word boundary.
-    clean = re.sub(
-        r"(?i)\b(?:[A-Za-z0-9]+[_-])*(?:password|passwd|"
-        r"secret|token|api[-_]?key|private[-_]?key)"
-        r"(?:[_-][A-Za-z0-9]+)*\s*[:=]\s*\S+",
-        "[redacted]", " ".join(clean.split()))
+    clean = _redact_compound(" ".join(clean.split()))
     return redact_secret_text(_scrub_claims(clean))[:cap]
 
 

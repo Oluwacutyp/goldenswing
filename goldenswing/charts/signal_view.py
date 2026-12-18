@@ -722,6 +722,11 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
     if decision_score is not None and not \
             0 <= decision_score <= 100:
         decision_score = None
+    if score is not None and decision_score is not None \
+            and abs(score - decision_score) > 0.51:
+        # Spliced pair (web9c): legacy and decision scores
+        # from two signals — neither is this signal's score.
+        score = decision_score = None
     targets = _price_list(targets)
     direction = _direction(direction)
     if not direction:

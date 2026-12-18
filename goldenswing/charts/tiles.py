@@ -80,7 +80,9 @@ def _text(x, cap=256):
         c if unicodedata.category(c) not in
         ("Cc", "Cf", "Cs", "Zl", "Zp") and ord(c) != 127 else " "
         for c in clean)
-    return redact_secret_text(clean[:cap])[:cap].replace(
+    from .tv_page import _redact_compound
+    return redact_secret_text(
+        _redact_compound(clean[:cap]))[:cap].replace(
         "$", r"\$")
 
 

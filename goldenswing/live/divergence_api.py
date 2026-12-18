@@ -52,7 +52,8 @@ import re
 import stat
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from itertools import islice
 
 from goldenswing.live.journal_lock import append_journal_record
 from goldenswing.live.monitor import JOURNAL_RECORD_VERSION
@@ -234,17 +235,34 @@ def _normalize_divergence_seq(value) -> int:
 
 _FIELD_CAPS = {"reason": 2000}
 
+# Bidi override/isolate controls (web9a): provenance carrying
+# them renders as a different string than it stores.
+_BIDI_CONTROLS = frozenset(
+    "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e"
+    "\u2066\u2067\u2068\u2069")
+
+_CREDENTIAL_TEXT_RE = re.compile(
+    r"(?i)\b(bearer\s+|authorization\s*[:=]\s*"
+    r"(?:bearer\s+|basic\s+)?|cookie\s*[:=]\s*"
+    r"|(?:[a-z0-9]+[_-])*(?:api[_-]?key|access[_-]?token"
+    r"|refresh[_-]?token|auth[_-]?token|token|secret"
+    r"|password|passwd|credential|passcode|passphrase"
+    r"|private[_-]?key)\d*\s*[:=]\s*)\S+"
+    r"|(\b)eyj[a-z0-9_-]{8,}\.[a-z0-9_-]+\.[a-z0-9_-]+")
+
 
 def _validate_str_field(name: str, value) -> str:
     # Stored text only (web8a): strip()/__len__/__iter__ claims
     # let a subclass journal a different trade, a control-laden
-    # 6000-char reason, or a fabricated actor.
-    value = _stored_str(value)
+    # 6000-char reason, or a fabricated actor. The read is
+    # bounded at cap+1 (web9a): a megabyte field was copied
+    # whole before its length was ever checked.
+    cap = _FIELD_CAPS.get(name, 256)
+    value = _stored_str(value, cap + 1)
     if value is None or not value.strip():
         raise ValidationError(
             f"field '{name}': must be a non-empty string, "
             f"got {_safe_repr(value)}")
-    cap = _FIELD_CAPS.get(name, 256)
     if len(value) > cap:
         raise ValidationError(
             f"field '{name}': longer than {cap} characters")
@@ -252,11 +270,13 @@ def _validate_str_field(name: str, value) -> str:
     # crash, never provenance: ESC/NUL/newline in a trade_id or
     # actor lands in the journal, dashboard and logs verbatim,
     # and a surrogate dies in the fingerprint's utf-8 encode
-    # as a 500 (web4c).  A reason may keep \n/\t.
+    # as a 500 (web4c).  A reason may keep \n/\t. Bidi controls
+    # are the same shape in printable dress (web9a).
     allowed = "\n\t" if name == "reason" else ""
     for c in value:
-        if (ord(c) < 32 or 127 <= ord(c) <= 159
-                or 0xD800 <= ord(c) <= 0xDFFF) and c not in allowed:
+        if ((ord(c) < 32 or 127 <= ord(c) <= 159
+                or 0xD800 <= ord(c) <= 0xDFFF)
+                and c not in allowed) or c in _BIDI_CONTROLS:
             raise ValidationError(
                 f"field '{name}': control characters are not allowed")
     return value.strip()
@@ -265,9 +285,23 @@ def _validate_str_field(name: str, value) -> str:
 _MAX_JOURNAL_LINE = 4_000_000
 
 
+def _strict_journal_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate key")
+        obj[key] = value
+    return obj
+
+
+def _reject_journal_constant(name):
+    raise ValueError(f"non-finite {name}")
+
+
 def _validate_journal_path(journal_path) -> str:
-    journal_path = _stored_str(journal_path)
-    if journal_path is None or not journal_path.strip() \
+    journal_path = _stored_str(journal_path, 4097)
+    if journal_path is None or len(journal_path) > 4096 \
+            or not journal_path.strip() \
             or "\x00" in journal_path:
         raise ValidationError(
             f"journal_path must be a non-empty string, "
@@ -322,7 +356,16 @@ def _read_journal_records(journal_path: str) -> list[dict]:
                 if not line:
                     continue
                 try:
-                    d = json.loads(line)
+                    # Strict lines (web9a): duplicate keys were
+                    # last-wins, so a clearance naming seq 99
+                    # then seq 1 closed the active seq 1, and
+                    # bare NaN/Infinity constants parsed as
+                    # numbers. An ambiguous line is corrupt:
+                    # skipped, leaving the divergence active.
+                    d = json.loads(
+                        line,
+                        object_pairs_hook=_strict_journal_object,
+                        parse_constant=_reject_journal_constant)
                 except (json.JSONDecodeError, RecursionError,
                         ValueError):
                     continue
@@ -411,13 +454,31 @@ def list_active_divergences(journal_path: str) -> list[dict]:
     def _display(value, cap: int):
         """A bounded printable string for the dashboard, or None:
         journal junk (a dict note, a NaN detected_at, a 1MB
-        string) must not ride into the JSON response (web4c)."""
-        value = _stored_str(value, cap)
+        string) must not ride into the JSON response (web4c).
+        Credential-shaped text is redacted here too (web9a):
+        the core list echoed it whole and only the terminal
+        seam cleaned it, so any other consumer leaked it."""
+        value = _stored_str(value, cap + 64)
         if value is None:
             return None
-        return "".join(
+        text = "".join(
             c if c.isprintable() or c in "\n\t" else "?"
             for c in value)
+        text = _CREDENTIAL_TEXT_RE.sub(
+            lambda m: m.group(1) + "[redacted]", text)
+        return text[:cap]
+
+    def _detected(value):
+        text = _stored_str(value, 64)
+        if text is None:
+            return None
+        try:
+            parsed = datetime.fromisoformat(
+                text.replace("Z", "+00:00")
+                .replace("z", "+00:00"))
+        except ValueError:
+            return None
+        return text if 1900 <= parsed.year <= 2100 else None
 
     active: dict[str, dict] = {}
     for rec in _read_journal_records(journal_path):
@@ -438,8 +499,8 @@ def list_active_divergences(journal_path: str) -> list[dict]:
                     "divergence_seq": seq,
                     "event": _display(rec.get("event"), 128),
                     "note": _display(rec.get("note"), 2000) or "",
-                    "detected_at": _display(
-                        rec.get("detected_at"), 64),
+                    "detected_at": _detected(
+                        rec.get("detected_at")),
                 }
         elif (rec.get("type") == "review"
                 and rec.get("event") == DIVERGENCE_CLEARED
@@ -494,11 +555,12 @@ def _validate_broker_state(value) -> dict:
                 raise BrokerUnavailable(
                     "broker recheck payload has a non-finite number")
             return stored_f
-        stored_s = _stored_str(item)
+        stored_s = _stored_str(item, _BROKER_MAX_STR + 1)
         if stored_s is not None:
             if len(stored_s) > _BROKER_MAX_STR or any(
                     ord(c) < 32 or 127 <= ord(c) <= 159
                     or 0xD800 <= ord(c) <= 0xDFFF
+                    or c in _BIDI_CONTROLS
                     for c in stored_s):
                 raise BrokerUnavailable(
                     "broker recheck payload has a corrupt string")
@@ -510,11 +572,23 @@ def _validate_broker_state(value) -> dict:
             return [clean(v, depth + 1) for v in stored_seq]
         if isinstance(item, dict):
             out = {}
-            for k, v in dict.items(item):
-                stored_k = _stored_str(k)
+            # Snapshot first (web9a): a dict mutated by another
+            # thread mid-iteration raised a raw RuntimeError
+            # out of the recheck (500, claim left) instead of
+            # the retryable BrokerUnavailable.
+            try:
+                items = list(islice(dict.items(item),
+                                _BROKER_MAX_NODES + 1))
+            except RuntimeError:
+                raise BrokerUnavailable(
+                    "broker recheck payload mutated during "
+                    "validation") from None
+            for k, v in items:
+                stored_k = _stored_str(k, 129)
                 if stored_k is None or len(stored_k) > 128 or any(
                         ord(c) < 32 or 127 <= ord(c) <= 159
                         or 0xD800 <= ord(c) <= 0xDFFF
+                        or c in _BIDI_CONTROLS
                         for c in stored_k):
                     raise BrokerUnavailable(
                         "broker recheck payload has a corrupt key")
@@ -678,8 +752,9 @@ def _acquire_claim(claims_dir: str, idempotency_key: str, fingerprint: str,
     (holder died — flock is OS-released on death): delete and proceed.
     Raises PendingOperation if a live holder still holds the flock when
     the deadline expires."""
-    claims_dir = _stored_str(claims_dir)
-    if claims_dir is None or not claims_dir.strip() \
+    claims_dir = _stored_str(claims_dir, 4097)
+    if claims_dir is None or len(claims_dir) > 4096 \
+            or not claims_dir.strip() \
             or "\x00" in claims_dir:
         raise ValidationError(
             f"claims_dir must be a non-empty string, "
@@ -767,6 +842,35 @@ def _acquire_trade_lock(claims_dir: str, trade_id: str,
                       "resolution for this trade")
 
 
+def _plain_instant(value):
+    """A datetime rebuilt from its STORED fields as a plain
+    aware datetime, or None (web9a): a subclass year claim
+    passed validation while the stored 1999 instant was
+    journaled as cleared_at provenance."""
+    if not isinstance(value, datetime):
+        return None
+    try:
+        fields = [getattr(datetime, name).__get__(value)
+                  for name in ("year", "month", "day", "hour",
+                               "minute", "second", "microsecond")]
+        tz = datetime.tzinfo.__get__(value)
+        if tz is None:
+            return None
+        offset = value.utcoffset()
+        if offset is None or not isinstance(offset, timedelta):
+            return None
+        plain_offset = timedelta(
+            days=timedelta.days.__get__(offset),
+            seconds=timedelta.seconds.__get__(offset),
+            microseconds=timedelta.microseconds.__get__(offset))
+        if not -timedelta(hours=24) < plain_offset \
+                < timedelta(hours=24):
+            return None
+        return datetime(*fields, tzinfo=timezone(plain_offset))
+    except Exception:  # noqa: BLE001 — evil tzinfo is junk
+        return None
+
+
 # ---------------------------------------------------------------------------
 # Core logic (HTTP-free)
 # ---------------------------------------------------------------------------
@@ -807,17 +911,15 @@ def resolve_divergence_provenance(
         # A junk/naive/ancient stamp is fabricated provenance:
         # it used to crash on .isoformat() after the broker
         # recheck (claim left behind) or land tz-less (web4c).
-        try:
-            aware = isinstance(now, datetime) \
-                and now.tzinfo is not None \
-                and now.utcoffset() is not None \
-                and 2000 <= now.year <= 2100
-        except Exception:  # noqa: BLE001 — evil tzinfo is junk
-            aware = False
-        if not aware:
+        # Stored fields only (web9a): a subclass year claim
+        # journaled the stored ancient instant.
+        plain_now = _plain_instant(now)
+        if plain_now is None \
+                or not 2000 <= plain_now.year <= 2100:
             raise ValidationError(
                 "field 'now': must be a timezone-aware datetime "
                 f"in [2000, 2100], got {_safe_repr(now)}")
+        now = plain_now
     if fetch_broker_state is not None \
             and not callable(fetch_broker_state):
         raise BrokerUnavailable(
@@ -863,8 +965,8 @@ def resolve_divergence_provenance(
     # claim and return the winner's result as "duplicate" — never a
     # second append.
     if claims_dir is not None:
-        claims_dir = _stored_str(claims_dir)
-        if claims_dir is None:
+        claims_dir = _stored_str(claims_dir, 4097)
+        if claims_dir is None or len(claims_dir) > 4096:
             raise ValidationError(
                 "claims_dir must be a non-empty string")
     if claims_dir is None:
@@ -922,6 +1024,30 @@ def resolve_divergence_provenance(
                 "no broker state source provided for recheck")
         broker = _validate_broker_state(broker)
 
+        # TOCTOU recheck (web9a): the fetch callback (or an
+        # external journal writer) could append its own
+        # clearance during the recheck; appending ours on the
+        # stale CAS doubled the clearance. Re-decide
+        # idempotency and the active seq immediately before
+        # the append, still under claim + trade lock.
+        again = _idempotency_outcome()
+        if again is not None:
+            claim.release(remove_claim=True)
+            return again
+        active_seq = _find_active_divergence_seq(journal_path,
+                                                 trade_id)
+        if active_seq is None:
+            claim.release(remove_claim=True)
+            raise NoActiveDivergence(
+                f"no active divergence for trade_id "
+                f"{_safe_repr(trade_id)}")
+        if active_seq != seq:
+            claim.release(remove_claim=True)
+            raise StaleDivergence(
+                f"stale divergence_seq for trade_id "
+                f"{_safe_repr(trade_id)}: active divergence is "
+                f"seq {active_seq}, got {seq}")
+
         # (f) Append the clearance. The claim file STAYS if this raises
         # (unknown outcome — a retry reclaims it and idempotency decides).
         now = now or datetime.now(timezone.utc)
@@ -941,6 +1067,15 @@ def resolve_divergence_provenance(
             "broker_state": broker,
         }
         journal_seq = append_journal_record(journal_path, record)
+        if _record_seq(journal_seq) is None \
+                or _record_seq(journal_seq) > 2 ** 53 - 1:
+            # A junk append return ("2", True, a huge int)
+            # forged the reported journal_seq (web9a). The
+            # outcome is unknown: claim STAYS, retry decides
+            # via idempotency.
+            raise RuntimeError(
+                "journal append returned no valid seq")
+        journal_seq = _record_seq(journal_seq)
         claim.release(remove_claim=True)
         return {
             "status": "resolved",
@@ -993,7 +1128,7 @@ def _resolve_actor(actor_from_token, token: str) -> str | None:
     different stored credential, and a dict subclass whose
     items() raised escaped as a 500 with a traceback log.
     """
-    token = _stored_str(token)
+    token = _stored_str(token, 4097)
     if not token or len(token) > 4096 or any(
             not 33 <= ord(c) <= 126 for c in token):
         return None  # empty/space/control never authenticates
@@ -1010,15 +1145,21 @@ def _resolve_actor(actor_from_token, token: str) -> str | None:
         # lookup / first-match return leaks match position
         # through timing on a network-facing compare.
         matched = None
+        matches = 0
         for configured, actor in dict.items(actor_from_token):
-            configured = _stored_str(configured)
+            configured = _stored_str(configured, 4097)
             if not configured or len(configured) > 4096:
                 continue
             if hmac.compare_digest(
                     configured.encode("utf-8"), token_bytes):
                 matched = actor
-        return _actor(matched) if matched is not None else None
-    configured = _stored_str(actor_from_token)
+                matches += 1
+        # One credential naming two actors is ambiguous config
+        # (web9a, evil-hash duplicate keys): never pick one.
+        if matches != 1:
+            return None
+        return _actor(matched)
+    configured = _stored_str(actor_from_token, 4097)
     if configured is not None:
         if not configured or len(configured) > 4096:
             return None
@@ -1031,6 +1172,9 @@ def _resolve_actor(actor_from_token, token: str) -> str | None:
             return None
         return _actor(actor)
     return None
+
+
+_AUTH_ABSENT = object()
 
 
 def handle_resolve_request(
@@ -1054,18 +1198,38 @@ def handle_resolve_request(
         # partition()-lying value invented the credential.
         # Duplicate Authorization under any case is ambiguous
         # framing even when identical, as at the terminal seam.
-        auth = None
+        # Body snapshot BEFORE the verifier callback runs
+        # (web9a): the verifier received no body, but a closure
+        # over it could mutate trade_id during authentication
+        # and the post-auth snapshot read the mutated request.
+        # Errors still report after auth, preserving order.
+        body = {}
+        body_error = None
+        if not isinstance(body_json, dict):
+            body_error = "field 'body': must be a JSON object"
+        else:
+            for key, value in dict.items(body_json):
+                stored_key = _stored_str(key, 65)
+                if stored_key is None or len(stored_key) > 64 \
+                        or stored_key in body:
+                    body_error = "field 'body': bad field name"
+                    break
+                body[stored_key] = value
+        # Sentinel, not None (web9a): a duplicate Authorization
+        # whose first copy was non-string stored None and the
+        # second copy was accepted as the only credential.
+        auth = _AUTH_ABSENT
         if isinstance(headers, dict):
             for key, value in dict.items(headers):
-                key = _stored_str(key)
-                if key is not None and \
+                key = _stored_str(key, 65)
+                if key is not None and len(key) <= 64 and \
                         key.lower() == "authorization":
-                    if auth is not None:
+                    if auth is not _AUTH_ABSENT:
                         return 401, {"status": "error",
                                      "error": "unauthorized"}
-                    auth = _stored_str(value)
+                    auth = _stored_str(value, 4104)
         actor = None
-        if auth is not None:
+        if isinstance(auth, str):
             scheme, sep, rest = auth.partition(" ")
             if sep and scheme.lower() == "bearer":
                 actor = _resolve_actor(actor_from_token, rest)
@@ -1075,16 +1239,8 @@ def handle_resolve_request(
         # Body: stored snapshot of exactly the 4 required fields.
         # A dict subclass inventing contains/iter/getitem claims
         # over an empty stored body manufactured a clearance.
-        if not isinstance(body_json, dict):
-            return 400, {"status": "error",
-                         "error": "field 'body': must be a JSON object"}
-        body = {}
-        for key, value in dict.items(body_json):
-            stored_key = _stored_str(key)
-            if stored_key is None or stored_key in body:
-                return 400, {"status": "error",
-                             "error": "field 'body': bad field name"}
-            body[stored_key] = value
+        if body_error is not None:
+            return 400, {"status": "error", "error": body_error}
         missing = [f for f in REQUIRED_FIELDS if f not in body]
         if missing:
             return 400, {"status": "error",

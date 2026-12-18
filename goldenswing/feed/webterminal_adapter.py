@@ -32,12 +32,14 @@ Honest gaps carried in the open, same as ``MT5Feed._frame``:
 """
 from __future__ import annotations
 
+import html as _html
 import logging
 import math
 import numbers
 import re
 import threading
 import time
+import unicodedata
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -208,6 +210,9 @@ def _fin(value):
 _SECRET_KV_RE = re.compile(
     r"(?i)\b((?:[A-Za-z0-9]+[_-])*(?:bot_token|api[-_]?key|"
     r"apikey|access_token|auth_token|private[-_]?key|"
+    r"signing[-_]?key|auth[-_]?key|access[-_]?key|"
+    r"seed[-_]?phrase|credentials?|passphrase|passcode|"
+    r"mnemonic|totp|otp|privkey|bearer|jwt|private|"
     r"password|passwd|pwd|secret|token)"
     r"(?:[_-][A-Za-z0-9]+)*)"
     r"(\s*(?:[:=]|%3[dDaA]|&#0*61;|&#x0*3[dD];|\bis\b)\s*"
@@ -244,6 +249,9 @@ _SESSION_KV_RE = re.compile(
 _QUOTED_KV_RE = re.compile(
     r"(?i)\b((?:[A-Za-z0-9]+[_-])*(?:bot_token|api[-_]?key|"
     r"apikey|access_token|auth_token|private[-_]?key|"
+    r"signing[-_]?key|auth[-_]?key|access[-_]?key|"
+    r"seed[-_]?phrase|credentials?|passphrase|passcode|"
+    r"mnemonic|totp|otp|privkey|bearer|jwt|private|"
     r"password|passwd|pwd|secret|token)"
     r"(?:[_-][A-Za-z0-9]+)*)"
     r"([\"']?\s*(?:[:=]|%3[dDaA])\s*)"
@@ -262,6 +270,57 @@ _AUTH_SCHEME_RE = re.compile(
     r"(?i)\bAuthorization\s*[:=]\s*"
     r"(?:Basic|Bearer|Digest|Token|ApiKey)\b.*")
 _PCT_LETTER_RE = re.compile(r"%([0-9A-Fa-f]{2})")
+
+_HOMOGLYPHS = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u043a": "k",
+    "\u043c": "m", "\u043d": "h", "\u0442": "t",
+    "\u0432": "b", "\u03bf": "o", "\u03b1": "a",
+    "\u03b5": "e", "\u03b9": "i", "\u03ba": "k",
+    "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
+    "\u03c7": "x"})
+_SECRET_WORDS_FOLD = (
+    "password", "passwd", "secret", "token", "credential",
+    "credentials", "passphrase", "passcode", "mnemonic",
+    "bearer", "private", "privkey", "apikey")
+_SPLIT_KEY_RE = re.compile(
+    "(?i)\\b(?:" + "|".join(
+        "[-_./| ]?".join(word) for word in _SECRET_WORDS_FOLD)
+    + ")\\b")
+_ESCAPE_RE = re.compile(
+    r"\\(?:u([0-9A-Fa-f]{4})|x([0-9A-Fa-f]{2}))")
+
+
+def _fold_secret_text(detail: str) -> str:
+    """One spelling for secret keys (web9c): homoglyph /
+    fullwidth / combining-mark, percent/entity/escape-encoded
+    and separator-split (pass-word) keys are the same claim
+    as password=, and rode the detail verbatim."""
+    detail = unicodedata.normalize("NFKD", detail).translate(
+        _HOMOGLYPHS)
+    detail = "".join(
+        c for c in detail
+        if unicodedata.category(c) != "Mn")
+    for _ in range(3):
+        decoded = _html.unescape(detail)
+        decoded = _ESCAPE_RE.sub(
+            lambda m: chr(int(m.group(1) or m.group(2), 16)),
+            decoded)
+        if decoded == detail:
+            break
+        detail = decoded
+
+    def _spaced(m):
+        joined = m.group(0).replace(" ", "")
+        return joined if joined.casefold() in (
+            _SECRET_WORDS_FOLD) else m.group(0)
+
+    detail = re.sub(r"\b(?:[A-Za-z] ){3,}[A-Za-z]\b",
+                    _spaced, detail)
+    return _SPLIT_KEY_RE.sub(
+        lambda m: re.sub(r"[-_./| ]", "", m.group(0)), detail)
 
 
 def _safe_detail(exc) -> str:
@@ -283,13 +342,13 @@ def _safe_detail(exc) -> str:
         # (feed9c): %25 -> %, then %3D -> = for the redactor.
         decoded = _PCT_LETTER_RE.sub(
             lambda m: chr(int(m.group(1), 16))
-            if chr(int(m.group(1), 16)).isalnum()
-            or chr(int(m.group(1), 16)) in "%=:"
+            if 32 <= int(m.group(1), 16) < 127
             else m.group(0),
             detail)
         if decoded == detail:
             break
         detail = decoded
+    detail = _fold_secret_text(detail)
     detail = " ".join(detail.split())[:200]
     detail = _AUTH_SCHEME_RE.sub("Authorization <redacted>",
                                   detail)
@@ -312,6 +371,25 @@ def _safe_detail(exc) -> str:
 
 
 _MISSING = object()
+
+
+def _scale_ok(symbol, price) -> bool:
+    """Price at the named instrument's scale (web9c, tv
+    parity): EURUSD-scale prints under XAUUSD (or gold under
+    a major) are a foreign series, never this symbol's."""
+    if not isinstance(symbol, str) or price is None:
+        return True
+    up = str.__str__(symbol).upper()
+    if up.startswith(("XAU", "GOLD", "GC")):
+        return 50.0 <= price <= 100000.0
+    if up.startswith(("EURUSD", "GBPUSD", "AUDUSD", "NZDUSD",
+                      "USDCAD", "USDCHF")):
+        return 0.1 <= price <= 10.0
+    if up.startswith("USDJPY"):
+        return 10.0 <= price <= 1000.0
+    if up.startswith("XAG"):
+        return 5.0 <= price <= 1000.0
+    return True
 
 
 def _valid_symbol(value) -> bool:
@@ -631,6 +709,8 @@ def candles_to_frame(candles: Sequence[CandleLike],
                 or not lo <= o <= h or not lo <= cl <= h \
                 or vol is None or spread is None \
                 or real_vol is None \
+                or not _scale_ok(
+                    expected_symbol or rec_symbol, cl) \
                 or spread > cl * 1000:
             # Spread points wider than the price itself at
             # digits=3 (web8c: 9,999,999 points beside 4300)
@@ -827,6 +907,9 @@ def tick_to_dict(tick: TickLike,
                 min(DIVERGENT_DUPLICATE_FLOOR, bid)) \
             or stamp is None \
             or not EPOCH_FLOOR <= stamp < EPOCH_CEILING:
+        raise ValueError(
+            f"corrupt web-terminal tick: {type(tick).__name__}")
+    if not _scale_ok(expected_symbol or symbol, bid):
         raise ValueError(
             f"corrupt web-terminal tick: {type(tick).__name__}")
     # Spread points contradicting the quote is a corrupt/

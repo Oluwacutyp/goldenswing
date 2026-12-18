@@ -76,7 +76,7 @@ import re
 import socket
 import time
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import islice
 from threading import BoundedSemaphore, Lock, Thread
@@ -156,14 +156,19 @@ def _finite_num(value):
 
 
 def _clean_text(value, cap):
-    """Bounded printable text or None (controls/surrogates out)."""
-    stored = _stored_str(value, cap)
+    """Bounded printable text or None (controls/surrogates out).
+
+    Redaction runs on a window past the cap, then truncates
+    (web9a): capping first cut a credential straddling the cap
+    to a fragment too short for the redaction pattern, and its
+    first characters rode to the browser."""
+    stored = _stored_str(value, cap + 64)
     if stored is None:
         return None
     clean = "".join(c if c.isprintable()
                     and not 0xD800 <= ord(c) <= 0xDFFF else " "
                     for c in stored).strip()
-    return redact_secret_text(clean) or None
+    return redact_secret_text(clean)[:cap].rstrip() or None
 
 
 def _clean_studies(raw):
@@ -193,6 +198,7 @@ def _clean_studies(raw):
             out["zone"] = {"top": top, "bottom": bottom}
     seen_nearby = set()
     _nearby_sides = {}
+    _nearby_tiers = {}
     _nearby_conflict = set()
     for z in _seq_snapshot(_dict_get(raw, "nearby"), 50) or []:
         if not isinstance(z, dict):
@@ -215,7 +221,15 @@ def _clean_studies(raw):
             # Same level claimed support AND resistance:
             # neither claim is the measured side.
             _nearby_conflict.add(row["level"])
+        if row["side"] and row["tier"] and _nearby_tiers.get(
+                (row["level"], row["side"]), row["tier"]) \
+                != row["tier"]:
+            # Same level+side claimed MAJOR and MINOR (web9a):
+            # neither tier is the measured one.
+            _nearby_conflict.add(row["level"])
         _nearby_sides[row["level"]] = row["side"]
+        if row["side"] and row["tier"]:
+            _nearby_tiers[(row["level"], row["side"])] = row["tier"]
         out["nearby"].append(row)
     if _nearby_conflict:
         out["nearby"] = [r for r in out["nearby"]
@@ -236,7 +250,8 @@ def _clean_studies(raw):
                 _range[0] <= _ote[0] and _ote[1] <= _range[1]):
             _ote = None  # OTE outside its range is forged
         levels = []
-        _seen_frac = set()
+        _seen_frac = {}
+        _frac_conflict = set()
         for item in _seq_snapshot(
                 _dict_get(fib, "levels"), 20) or []:
             pair = _seq_snapshot(item, 2)
@@ -245,15 +260,23 @@ def _clean_studies(raw):
                     _finite_num(pair[1])
                 if frac is not None and price is not None \
                         and 0.0 <= frac <= 2.0 \
-                        and 0 < price <= 1e7 \
-                        and frac not in _seen_frac:
+                        and 0 < price <= 1e7:
                     if _range is not None:
                         _span = _range[1] - _range[0]
                         if not (_range[0] - 0.25 * _span <= price
                                 <= _range[1] + 0.25 * _span):
                             continue
-                    _seen_frac.add(frac)
+                    if frac in _seen_frac:
+                        # One frac at two prices (web9a) is a
+                        # contradiction, not a first-wins level.
+                        if _seen_frac[frac] != price:
+                            _frac_conflict.add(frac)
+                        continue
+                    _seen_frac[frac] = price
                     levels.append([frac, price])
+        if _frac_conflict:
+            levels = [lv for lv in levels
+                      if lv[0] not in _frac_conflict]
         out["fib"] = {"levels": levels,
                       "range": _range, "ote": _ote}
     return out
@@ -329,12 +352,15 @@ def _bounded_payload(value, _depth: int = 0, _budget=None):
         try:
             items = islice(dict.items(value), 64)
             for k, v in items:
-                key = _clean_text(k, 64)
-                # Secret/path-shaped keys never ride, at any depth:
-                # a nested {"token": ...} inside a structure group
-                # disclosed exactly what the whitelist exists to stop.
-                if key is not None and _sensitive_key(key):
+                # The sensitive check reads the FULL key (web9a):
+                # truncating to 64 first let "aaa...token" ride
+                # under its innocuous truncated spelling. A key
+                # past the read bound is dropped outright.
+                stored_key = _stored_str(k, 4097)
+                if stored_key is None or len(stored_key) > 4096 \
+                        or _sensitive_key(stored_key):
                     continue
+                key = _clean_text(stored_key, 64)
                 # First wins on a truncated-key collision.
                 if key is not None and key not in out:
                     out[key] = _bounded_payload(
@@ -588,13 +614,41 @@ def _parse_iso(value):
     return dt
 
 
+def _plain_instant(value):
+    """A datetime rebuilt from its STORED fields as a plain
+    aware datetime, or None (web9a): a subclass overriding
+    __sub__/year/tzinfo claimed a fresh instant over a stale
+    stored one, and the freshness math believed the claim."""
+    if not isinstance(value, datetime):
+        return None
+    try:
+        fields = [getattr(datetime, name).__get__(value)
+                  for name in ("year", "month", "day", "hour",
+                               "minute", "second", "microsecond")]
+        tz = datetime.tzinfo.__get__(value)
+        if tz is None:
+            return datetime(*fields, tzinfo=timezone.utc)
+        offset = value.utcoffset()
+        if offset is None:
+            return datetime(*fields, tzinfo=timezone.utc)
+        if not isinstance(offset, timedelta):
+            return None
+        plain_offset = timedelta(
+            days=timedelta.days.__get__(offset),
+            seconds=timedelta.seconds.__get__(offset),
+            microseconds=timedelta.microseconds.__get__(offset))
+        if not -timedelta(hours=24) < plain_offset \
+                < timedelta(hours=24):
+            return None
+        return datetime(*fields, tzinfo=timezone(plain_offset))
+    except Exception:  # noqa: BLE001 — evil tzinfo is junk
+        return None
+
+
 def compute_status(*, server_time: str, market_open: bool,
                    last_bars: dict, now: datetime | None = None) -> dict:
     """Freshness payload: per-TF last bar, age, and stale flag."""
-    if not isinstance(now, datetime):
-        now = datetime.now(timezone.utc)
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
+    now = _plain_instant(now) or datetime.now(timezone.utc)
     # Tri-state: exactly True open, exactly False closed, anything
     # else UNKNOWN (None) — bool("false")/junk collapsed to False
     # fabricated a CLOSED market the calendar never reported.
@@ -740,10 +794,16 @@ def _clean_divergences(rows):
     # Stored length/slice only: a list subclass claiming
     # len()==10000 (or 0) forged the banner total.
     stored_total = _stored_len(rows)
+    if stored_total > 100000:
+        return None  # provider corruption, not a banner
     out = []
-    seen = set()
-    duplicates = 0
-    for row in _seq_snapshot(rows, _DIVERGENCE_CAP):
+    seen = {}
+    # Exact total (web9a): scanning only the render cap counted
+    # duplicates past it into the total (501 copies of one row
+    # read "showing 1 of 2, truncated") and never validated the
+    # rows beyond the cap. Scan every stored row (bounded
+    # above), render the first _DIVERGENCE_CAP unique.
+    for row in _seq_snapshot(rows, stored_total):
         if not isinstance(row, dict):
             return None
         trade_id = _stored_str(_dict_get(row, "trade_id"))
@@ -757,23 +817,28 @@ def _clean_divergences(rows):
                 or seq is None \
                 or not 0 <= seq <= 2 ** 53 - 1:
             return None
-        if (trade_id, seq) in seen:
-            # One divergence, however often the provider repeats
-            # it: duplicates inflated the banner and stacked
-            # resolve buttons for a single clearance.
-            duplicates += 1
-            continue
-        seen.add((trade_id, seq))
         detected = _stored_str(_dict_get(row, "detected_at"), 64)
-        out.append({
+        cleaned = {
             "trade_id": trade_id,
             "divergence_seq": seq,
             "event": _clean_text(_dict_get(row, "event"), 64),
             "note": _clean_text(_dict_get(row, "note"), 512) or "",
             "detected_at": detected
             if detected is not None
-            and _parse_iso(detected) is not None else None})
-    total = stored_total - duplicates
+            and _parse_iso(detected) is not None else None}
+        identity = (trade_id, seq)
+        if identity in seen:
+            # One divergence, however often the provider repeats
+            # it: exact duplicates dedup, but the same identity
+            # carrying a different note/event is a contradiction
+            # (web9a) — provider corruption, never first-wins.
+            if seen[identity] != cleaned:
+                return None
+            continue
+        seen[identity] = cleaned
+        if len(out) < _DIVERGENCE_CAP:
+            out.append(cleaned)
+    total = len(seen)
     return {"divergences": out, "total": total,
             "truncated": total > len(out)}
 
@@ -785,13 +850,17 @@ _REQUEST_DEADLINE_S = 30.0
 _HEADER_NAME_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 _SINGLETON_HEADERS = ("Host", "Content-Length", "Transfer-Encoding",
                       "Authorization", "Content-Type", "Origin",
-                      "Referer", "Expect", "Sec-Fetch-Site")
+                      "Referer", "Expect", "Sec-Fetch-Site",
+                      "Sec-Fetch-Mode", "Sec-Fetch-Dest",
+                      "Sec-Fetch-User")
 # Hop-by-hop Connection tokens naming a framing/credential header
 # ask intermediaries to strip that header — a parser differential
 # against this server, which reads it. Refuse the shape.
 _HOP_HEADERS = {"host", "content-length", "transfer-encoding",
                 "authorization", "content-type", "origin",
-                "referer", "expect", "sec-fetch-site"}
+                "referer", "expect", "sec-fetch-site",
+                "sec-fetch-mode", "sec-fetch-dest",
+                "sec-fetch-user"}
 
 
 def _deadline_s() -> float:
@@ -941,9 +1010,24 @@ def _ctype_json_ok(ctype) -> bool:
                 or seen_charset:
             return False
         seen_charset = True
-        if value.strip().strip('"').lower() != "utf-8":
+        # Exactly utf-8, bare or one quoted pair (web9a):
+        # strip('"') accepted '""utf-8""' respellings.
+        value = value.strip().lower()
+        if value.startswith('"') or value.endswith('"'):
+            value = value[1:-1] if len(value) >= 2 \
+                and value.startswith('"') \
+                and value.endswith('"') else ""
+        if value != "utf-8":
             return False
     return True
+
+
+# Bidi override/isolate controls (web9a): provenance text
+# carrying them renders as a different string than it stores —
+# a spoofing shape in the journal, dashboard and logs.
+_BIDI_CONTROLS = frozenset(
+    "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e"
+    "\u2066\u2067\u2068\u2069")
 
 
 def _auth_shape_ok(auth) -> bool:
@@ -1090,6 +1174,20 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             fetch_site = self.headers.get("Sec-Fetch-Site")
             if fetch_site is not None and fetch_site.strip().lower() \
                     not in ("same-origin", "none"):
+                return 403, "origin not allowed"
+            # Navigation dress (web9a): a form/navigation drive
+            # names itself Mode: navigate / Dest: document /
+            # User: ?1 even from a same-origin page; the
+            # dashboard's fetch is cors/same-origin, dest empty.
+            fetch_mode = self.headers.get("Sec-Fetch-Mode")
+            if fetch_mode is not None and fetch_mode.strip().lower() \
+                    not in ("cors", "same-origin"):
+                return 403, "origin not allowed"
+            fetch_dest = self.headers.get("Sec-Fetch-Dest")
+            if fetch_dest is not None and fetch_dest.strip().lower() \
+                    not in ("", "empty"):
+                return 403, "origin not allowed"
+            if self.headers.get("Sec-Fetch-User") is not None:
                 return 403, "origin not allowed"
             if not _ctype_json_ok(self.headers.get("Content-Type")):
                 return 415, "body must be JSON"
@@ -1735,9 +1833,11 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                         not isinstance(body["reason"], str)
                         or not body["reason"].strip()
                         or len(body["reason"]) > 2000
-                        or any((ord(c) < 32 or 127 <= ord(c) <= 159
-                                or 0xD800 <= ord(c) <= 0xDFFF)
-                               and c not in "\n\t"
+                        or any(((ord(c) < 32
+                                 or 127 <= ord(c) <= 159
+                                 or 0xD800 <= ord(c) <= 0xDFFF)
+                                and c not in "\n\t")
+                               or c in _BIDI_CONTROLS
                                for c in body["reason"]))) \
                     or ("idempotency_key" in body and (
                         not isinstance(body["idempotency_key"], str)
@@ -1754,6 +1854,13 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             # API keys, user agents — into whatever the hook
             # logs, and duplicate-case names collapsed last-wins.
             headers = {"Authorization": auth}
+            # Snapshot the identity the reply is judged against
+            # BEFORE the hook runs (web9a): the hook receives
+            # the body dict itself and could mutate it, then
+            # relay a clearance naming the mutated trade as if
+            # it were the client's request.
+            expected = {k: body.get(k) for k in (
+                "trade_id", "divergence_seq", "idempotency_key")}
             try:
                 code, payload = hook(headers, body)
             except Exception:  # noqa: BLE001 — never leak internals
@@ -1771,11 +1878,16 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             # Whitelist + bound the hook's reply: extra keys a
             # hook bug attached (paths, secrets) and unbounded
             # strings/ints never ride to the browser.
-            clean = {k: _bounded_payload(_dict_get(payload, k))
-                     for k in
-                     ("status", "error", "journal_seq", "trade_id",
-                      "divergence_seq", "idempotency_key", "actor",
-                      "channel") if dict.__contains__(payload, k)}
+            # Read each reply field ONCE (web9a): bounding one
+            # read and validating a second let a payload mutated
+            # between reads relay the unvalidated value.
+            raw_reply = {k: _dict_get(payload, k) for k in
+                         ("status", "error", "journal_seq",
+                          "trade_id", "divergence_seq",
+                          "idempotency_key", "actor", "channel")
+                         if dict.__contains__(payload, k)}
+            clean = {k: _bounded_payload(v)
+                     for k, v in raw_reply.items()}
             # Reply identity/vocabulary (web7a): a hook reply
             # naming another trade/seq, inventing a status, or
             # pairing 200 with error / 403 with resolved is a
@@ -1794,12 +1906,11 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             # actor that cleaning had to redact were all relayed
             # as success. Fields present must be exact; seqs
             # relay as JSON integers, not 2.0.
-            raw_reply = {k: _dict_get(payload, k) for k in clean}
             if _stored_str(raw_reply.get("status")) != status:
                 consistent = False
             if "trade_id" in raw_reply:
                 if _stored_str(raw_reply["trade_id"]) \
-                        != body.get("trade_id"):
+                        != expected["trade_id"]:
                     consistent = False
                 else:
                     clean["trade_id"] = _stored_str(
@@ -1807,7 +1918,7 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             if "divergence_seq" in raw_reply:
                 reply_seq = _stored_int(raw_reply["divergence_seq"])
                 if reply_seq is None \
-                        or reply_seq != body.get("divergence_seq"):
+                        or reply_seq != expected["divergence_seq"]:
                     consistent = False
                 else:
                     clean["divergence_seq"] = reply_seq
@@ -1822,14 +1933,20 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                         # clearance's seq (real core shape).
                         if status != "duplicate":
                             consistent = False
-                    elif journal_seq is None or journal_seq < 1:
+                    elif journal_seq is None \
+                            or not 1 <= journal_seq <= 2 ** 53 - 1:
+                        # Past JS safe-integer the seq relays as
+                        # null beside "resolved" (web9a).
                         consistent = False
                     else:
                         clean["journal_seq"] = journal_seq
-                if "idempotency_key" in raw_reply and \
-                        _stored_str(raw_reply["idempotency_key"]) \
-                        != body.get("idempotency_key"):
-                    consistent = False
+                if "idempotency_key" in raw_reply:
+                    if _stored_str(raw_reply["idempotency_key"]) \
+                            != expected["idempotency_key"]:
+                        consistent = False
+                    else:
+                        clean["idempotency_key"] = _stored_str(
+                            raw_reply["idempotency_key"])
                 for field in ("actor", "channel"):
                     if field in raw_reply:
                         value = _stored_str(raw_reply[field])
@@ -1847,6 +1964,7 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                             != error or any(
                                 ord(c) < 32 or 127 <= ord(c) <= 159
                                 or 0xD800 <= ord(c) <= 0xDFFF
+                                or c in _BIDI_CONTROLS
                                 for c in error):
                         consistent = False
             if not consistent:

@@ -980,6 +980,28 @@ class LifecycleStudy:
             exit_ts = None  # exit stamp before fill: corrupt
         object.__setattr__(self, "fill_ts", fill_ts)
         object.__setattr__(self, "exit_ts", exit_ts)
+        # Scale splice (web9c): a foreign-scale plan beside a
+        # real fill (EURUSD 1.08 entry/zone/stop/targets next
+        # to a 4300 gold fill) is another series — plan levels
+        # absent, the fill itself stays. Zone judged vs entry
+        # too, so a spliced zone cannot dress the plan.
+        _fill = self.fill_price
+        if _fill is not None and self.entry_ref is not None \
+                and not _fill / 2 <= self.entry_ref <= _fill * 2:
+            object.__setattr__(self, "entry_ref", None)
+            object.__setattr__(self, "structural_stop", None)
+            object.__setattr__(self, "targets", ())
+            object.__setattr__(self, "entry_zone", None)
+        elif self.entry_zone is not None:
+            _anchor = _fill if _fill is not None \
+                else self.entry_ref
+            if _anchor is not None and not (
+                    _anchor / 2 <= self.entry_zone[0]
+                    and self.entry_zone[1] <= _anchor * 2):
+                object.__setattr__(self, "entry_zone", None)
+        if _fill is not None and self.exit_price is not None \
+                and not _fill / 2 <= self.exit_price <= _fill * 2:
+            object.__setattr__(self, "exit_price", None)
 
         def _in_life(ts, partial=False):
             # ts == 0 is the adopted-position leg book. A stop

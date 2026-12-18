@@ -43,8 +43,8 @@ import html
 import math
 import re
 import unicodedata
-from datetime import date
-from itertools import islice
+from datetime import date, timedelta
+from itertools import islice, pairwise
 
 from .safe_json import dumps_strict
 
@@ -170,6 +170,17 @@ def _label(value):
     if _threaded_secret(label) or any(
             _encoded_word(tok) for tok in label.split()):
         return None
+    # Rot13 / reversed / atbash spellings (web9b).
+    for _tok in re.findall(r"[A-Za-z]+", label):
+        _low = _tok.casefold()
+        if _low.translate(str.maketrans(
+                "abcdefghijklmnopqrstuvwxyz",
+                "nopqrstuvwxyzabcdefghijklm")) in _FORGED_WORDS \
+                or _low.translate(str.maketrans(
+                    "abcdefghijklmnopqrstuvwxyz",
+                    "zyxwvutsrqponmlkjihgfedcba")) in _FORGED_WORDS \
+                or _low[::-1] in _FORGED_WORDS - {"live"}:
+            return None
     # Provider/owner-id shapes are not split names (chart8b).
     if re.search(
             r"(?i)(?:\b(?:sk-(?:proj-|live-)?|ghp_|gho_"
@@ -223,7 +234,13 @@ _HOMOGLYPHS = str.maketrans({
     "\u0432": "b", "\u03bf": "o", "\u03b1": "a",
     "\u03b5": "e", "\u03b9": "i", "\u03ba": "k",
     "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
-    "\u03c7": "x"})
+    "\u03c7": "x",
+    "\u0166": "t", "\u0167": "t", "\u0141": "l",
+    "\u0142": "l", "\u01ac": "t", "\u023d": "l",
+    "\u0418": "n", "\u0438": "n",
+    "\u13a2": "t", "\u13aa": "a", "\u13e6": "k",
+    "\u13ac": "e", "\ua4c4": "t", "\ua4ee": "a",
+    "\ua4d7": "k", "\ua4f0": "e", "\ua4e1": "l"})
 
 
 _LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
@@ -254,6 +271,13 @@ def _encoded_word(tok: str) -> bool:
                 tok + "=" * (-len(tok) % 4), validate=True))
         except Exception:  # noqa: BLE001, S110 — not base64
             pass
+    if len(tok) >= 8 and re.fullmatch(
+            r"[A-Z2-7]+={0,6}", tok):
+        try:
+            decoded.append(base64.b32decode(
+                tok + "=" * (-len(tok) % 8)))
+        except Exception:  # noqa: BLE001, S110 — not base32
+            pass
     for raw in decoded:
         try:
             text = raw.decode("ascii").casefold()
@@ -267,10 +291,20 @@ def _encoded_word(tok: str) -> bool:
 
 def _threaded_secret(text: str) -> bool:
     """Secret threaded as short spaced chunks (web8b)."""
+    toks = [t.strip(",;()[]{}<>\"'") for t in text.split()]
+    for a, b in pairwise(toks):
+        if len(a) >= 16 and len(b) >= 16 and all(
+                any(c.isdigit() for c in t)
+                and any(c.isalpha() for c in t)
+                and (any(c in t for c in "+/=")
+                     or (any(c.isupper() for c in t)
+                         and any(c.islower() for c in t)))
+                for t in (a, b)):
+            return True
     run = []
     for tok in text.split() + [""]:
         clean = tok.strip(",;()[]{}<>\"'")
-        if clean.isalnum() and 3 <= len(clean) <= 6:
+        if clean.isalnum() and 3 <= len(clean) <= 8:
             run.append(clean)
             continue
         if len(run) >= 6 and sum(len(t) for t in run) >= 32 \
@@ -290,23 +324,43 @@ def _opaque_token(tok: str) -> bool:
     tok = tok.strip(",;()[]{}<>\"'")
     if len(tok) >= 32 and tok.isalnum():
         return True
+    if len(tok) >= 24 and tok.isalnum() and any(
+            c.isdigit() for c in tok) and any(
+            c.isupper() for c in tok) and any(
+            c.islower() for c in tok):
+        return True
+    if len(tok) >= 32 and re.fullmatch(
+            r"[A-Za-z0-9_-]+", tok) and any(
+            c in tok for c in "-_") and any(
+            c.isdigit() for c in tok) and any(
+            c.isupper() for c in tok) and any(
+            c.islower() for c in tok):
+        return True
     if len(tok) >= 32 and re.fullmatch(
             r"[A-Za-z0-9+/=_\-]+", tok) and any(
             c in tok for c in "+/=") and any(
             c.isdigit() for c in tok) and any(
             c.isalpha() for c in tok):
         return True  # standard base64 (web8b)
-    if not re.fullmatch(r"[A-Za-z0-9._\-:]+", tok):
+    if not re.fullmatch(r"[A-Za-z0-9._\-:|~;,+]+", tok):
         return False
-    segments = re.split(r"[._\-:]", tok)
+    segments = re.split(r"[._\-:|~;,+]", tok)
     joined = "".join(segments)
+    if len(segments) >= 16 and max(
+            len(seg) for seg in segments) <= 2 \
+            and len(joined) >= 24 and any(
+            c.isdigit() for c in joined) and any(
+            c.isalpha() for c in joined):
+        return True  # single-char threading (web9b)
     return (len(joined) >= 32 and len(segments) >= 3
             and any(c.isdigit() for c in joined)
             and any(c.isalpha() for c in joined)
             and (min(len(seg) for seg in segments) >= 4
                  or (len(segments) >= 4
                      and 2 <= min(len(seg) for seg in segments)
-                     and max(len(seg) for seg in segments) <= 6)))
+                     and max(len(seg) for seg in segments) <= 6)
+                 or (len(segments) >= 16
+                     and max(len(seg) for seg in segments) <= 2)))
 
 
 def _cls(v: float) -> str:
@@ -319,8 +373,8 @@ def _cls(v: float) -> str:
 
 def _fmt_exp(v: float) -> str:
     dec = 3
-    while dec < 12 and v != 0 and round(v, dec) in (
-            0.0, 0.5, -0.5, 1.0, -1.0) \
+    while dec < 12 and v != 0 and round(v, dec) * 2 == int(
+            round(v, dec) * 2) \
             and round(v, dec) != v:
         dec += 2
     return f"{v:+.{dec}f}R"
@@ -331,7 +385,8 @@ def _pct(rate: float) -> str:
     dressed 100.0% (nor a real share dressed 0.0%, web8b)."""
     dec = 0
     while dec < 7 and 0.0 < rate < 1.0 and float(
-            f"{rate:.{dec}%}".rstrip("%")) in (0.0, 100.0):
+            f"{rate:.{dec}%}".rstrip("%")) in (0.0, 50.0, 100.0) \
+            and float(f"{rate:.{dec}%}".rstrip("%")) != rate * 100:
         dec += 1
     return f"{rate:.{dec}%}"
 
@@ -346,10 +401,12 @@ def _split_table(title: str, split) -> str:
     rows = [r for r in rows if r[0] is not None]
     _seen: dict = {}
     for _lab, _v in rows:
-        _seen[_lab] = _seen.get(_lab, 0) + 1
+        _key = unicodedata.normalize("NFKC", _lab).casefold()
+        _seen[_key] = _seen.get(_key, 0) + 1
     # Two distinct splits truncating to one label are ambiguous:
     # neither renders under the shared name (web5b).
-    rows = sorted((r for r in rows if _seen[r[0]] == 1),
+    rows = sorted((r for r in rows if _seen[
+        unicodedata.normalize("NFKC", r[0]).casefold()] == 1),
                   key=lambda kv: kv[0])[:500]
     if not rows:
         return ""
@@ -684,11 +741,15 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
         for _k in _split:
             _lab = _label(_k)
             if _lab is not None:
-                _labels[_lab] = _labels.get(_lab, 0) + 1
+                _key = unicodedata.normalize(
+                    "NFKC", _lab).casefold()
+                _labels[_key] = _labels.get(_key, 0) + 1
         _clean[_sk] = {}
         for _k, _v in islice(_split.items(), 500):
             _lab = _label(_k)
-            if _lab is None or _labels.get(_lab) != 1:
+            if _lab is None or _labels.get(
+                    unicodedata.normalize(
+                        "NFKC", _lab).casefold()) != 1:
                 continue
             _e = _expectancy(_v.get("expectancy"))
             _w = _rate(_v.get("win_rate"))
@@ -720,7 +781,8 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
                 str.__str__(day).strip()[:32])
         except ValueError:
             parsed = None
-        if parsed is not None and parsed <= date.today():
+        if parsed is not None and date.today() \
+                - timedelta(days=3660) <= parsed <= date.today():
             day_ok = parsed.isoformat()
     day_line = f" · {day_ok}" if day_ok else ""
     return f"""<!DOCTYPE html>
