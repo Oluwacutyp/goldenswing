@@ -887,6 +887,35 @@ def _bounded_cap(value, canonical: float) -> float:
     return min(out, canonical)
 
 
+def _bounded_cap_exact(value, canonical: float) -> Fraction:
+    """Cap constant judged exact (geo9b): dress a hair under
+    the canonical cap rounded onto it in float and marketed
+    at exactly the cap; looser dress falls back canonical."""
+    exact = _chase_exact(value)
+    canon = Fraction(str(canonical))
+    if exact is None or exact <= 0:
+        return canon
+    return min(exact, canon)
+
+
+def _safe_chase_repr(value) -> str:
+    """Reason repr with secret shapes redacted (geo9b): a
+    secret-shaped corrupt input rode verbatim into the
+    selection reason and journal."""
+    import re as _re
+
+    text = _safe_repr(value)
+    if _re.search(
+            r"(?i)(sk-[A-Za-z0-9]|ghp_[A-Za-z0-9]|"
+            r"github_pat_|AKIA[0-9A-Z]{12}|xox[baprs]-|"
+            r"AIza[A-Za-z0-9_-]{10}|-----BEGIN|"
+            r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b|"
+            r"(password|passwd|token|secret|api[_-]?key)"
+            r"\s*[:=])", text):
+        return "'<redacted>'"
+    return text
+
+
 def _atr_measurable(atr, price, entry_ref) -> float | None:
     """ATR usable for chase arithmetic, else None (geo4b/geo5b).
 
@@ -933,7 +962,7 @@ def _chase_capped(direction, price, entry_ref, atr) -> bool:
         chase_e = dir_v * (price_e - entry_e)
         if measurable is None or atr_e is None:
             return chase_e > 0
-        cap = Fraction(_bounded_cap(_MARKET_CHASE_CAP_ATR, 0.50))
+        cap = _bounded_cap_exact(_MARKET_CHASE_CAP_ATR, 0.50)
         return chase_e > cap * atr_e
     if measurable is None:
         return dir_v * (price_v - entry_v) > 0
@@ -1017,10 +1046,14 @@ def select_order_type(*, direction: int, price: float,
     if dir_v is None or price_v is None:
         return ("invalid", 0.0,
                 (f"degenerate selection inputs: direction "
-                 f"{direction!r}, price {price!r}"))
+                 f"{_safe_chase_repr(direction)}, price "
+                 f"{_safe_chase_repr(price)}"))
     price_exact_in = _chase_exact(price)
     direction, price = dir_v, price_v
     if intent_family is not None:
+        # Exact stored intent only (geo6 pin, kept geo9b):
+        # respelled intent — leet/encoded/homoglyph, limit
+        # or market — never canonicalizes into a thesis.
         intent_family = str.__str__(intent_family) \
             if isinstance(intent_family, str) else None
         if intent_family not in ("market", "limit"):
@@ -1037,8 +1070,8 @@ def select_order_type(*, direction: int, price: float,
     if _skip is None or not 0.0 <= _skip <= 2.0:
         return ("invalid", 0.0,
                 ("chase skip declaration corrupt: "
-                 f"{chase_skip_atr!r} — bucket unmeasurable, "
-                 "no order"))
+                 f"{_safe_chase_repr(chase_skip_atr)} — bucket "
+                 "unmeasurable, no order"))
     skip_exact_in = _chase_exact(chase_skip_atr)
     chase_skip_atr = _skip
     entry_exact_in = _chase_exact(entry_ref)
@@ -1061,6 +1094,13 @@ def select_order_type(*, direction: int, price: float,
         return ("invalid", 0.0,
                 ("entry_ref outside the price envelope — no "
                  "level to select against"))
+    if not price * 0.5 <= entry_v <= price * 2.0:
+        # Foreign-scale entry (geo9b): a level a factor-100
+        # off the price scale rested an absurd limit/stop
+        # on another instrument's scale, named corrupt.
+        return ("invalid", 0.0,
+                ("entry_ref foreign scale vs price — no "
+                 "level to select against"))
     entry_ref = entry_v
     atr_measurable = _atr_measurable(atr, price, entry_ref)
     tol = (_bounded_cap(_AT_LEVEL_ATR, 0.25) * atr_measurable
@@ -1070,7 +1110,7 @@ def select_order_type(*, direction: int, price: float,
     # hair beyond a boundary never rounds onto it in float.
     price_e, entry_e, atr_e = (price_exact_in, entry_exact_in,
                                _chase_exact(atr))
-    tol_e = (Fraction(_bounded_cap(_AT_LEVEL_ATR, 0.25)) * atr_e
+    tol_e = (_bounded_cap_exact(_AT_LEVEL_ATR, 0.25) * atr_e
              if atr_measurable is not None and atr_e is not None
              else Fraction(0))
     if zone is not None:
@@ -1086,6 +1126,13 @@ def select_order_type(*, direction: int, price: float,
             return ("invalid", 0.0,
                     "corrupt zone — the zone-failed check cannot "
                     "run, no order selected blind")
+        if not price * 0.5 <= bottom or not top <= price * 2.0:
+            # Foreign-scale zone (geo9b) vacated the
+            # zone-failed check into an at-level market.
+            return ("invalid", 0.0,
+                    ("corrupt zone foreign scale vs price — "
+                     "the zone-failed check cannot run, no "
+                     "order selected blind"))
         bottom_e, top_e = (_chase_exact(zone_s.get("bottom")),
                            _chase_exact(zone_s.get("top")))
         zone_failed = (
@@ -1208,15 +1255,20 @@ def select_order_type(*, direction: int, price: float,
                 # A present-but-corrupt POC/node is unproven
                 # thickness; a missing POC invents nothing
                 # (geo7 pin).
+                # Snapshot each level once (geo9b): re-reading
+                # a shared dress element between the corrupt
+                # check and the thickness read judged two
+                # different values.
+                _levels_snap = [(_chase_num(v), _chase_exact(v))
+                                for v in levels_raw]
                 corrupt_level = nodes_corrupt or any(
-                    _chase_num(v) is None or _chase_num(v) <= 0
-                    for v in levels_raw)
+                    v_v is None or v_v <= 0
+                    for v_v, _v_e in _levels_snap)
                 # Exact thickness (geo8b): POC/node a hair
                 # beyond tol is not thick; ==tol is.
                 thick = corrupt_level
                 if not thick:
-                    for v in levels_raw:
-                        v_e, v_v = _chase_exact(v), _chase_num(v)
+                    for v_v, v_e in _levels_snap:
                         if v_e is not None \
                                 and price_e is not None:
                             thick = abs(price_e - v_e) <= tol_e

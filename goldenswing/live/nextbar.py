@@ -242,6 +242,27 @@ def _cap_floor(value, canonical: float, hi: float) -> float:
         else canonical
 
 
+def _cap_ceiling_exact(value, canonical: float) -> Fraction:
+    """Ceiling cap judged exact (geo9b): dress a hair under
+    the canonical bound rounded onto it in float."""
+    exact = _exact_frac(value)
+    canon = Fraction(str(canonical))
+    if exact is None or exact <= 0:
+        return canon
+    return min(exact, canon)
+
+
+def _cap_floor_exact(value, canonical: float,
+                     hi: float) -> Fraction:
+    """Floor threshold judged exact (geo9b)."""
+    exact = _exact_frac(value)
+    canon = Fraction(str(canonical))
+    if exact is None or not canon <= exact <= Fraction(
+            str(hi)):
+        return canon
+    return exact
+
+
 @dataclass
 class NextBarDecision:
     """Result of the decisive next-bar test."""
@@ -262,6 +283,24 @@ def _body_wick(bar: dict) -> float:
     body = abs(c - o)
     wick = (h - max(o, c)) + (min(o, c) - l)
     return body / wick if wick > 0 else float("inf")
+
+
+def _body_wick_exact(raw_bar: dict):
+    """Exact body/wick from the bar's stored dress (geo9b):
+    at gold scale float wick arithmetic rounded a hair-
+    under-1.2 bar onto the confirm floor.  None = no dress
+    to judge (float verdict stands) or corrupt."""
+    vals = {k: _exact_frac(raw_bar.get(k))
+            for k in ("open", "high", "low", "close")}
+    if any(v is None for v in vals.values()):
+        return None
+    o, h, lo, c = (vals["open"], vals["high"], vals["low"],
+                   vals["close"])
+    body = abs(c - o)
+    wick = (h - max(o, c)) + (min(o, c) - lo)
+    if wick <= 0:
+        return None
+    return body / wick
 
 
 def _is_doji(bar: dict, atr: float) -> bool:
@@ -287,10 +326,19 @@ def is_high_vol(atr: float, atr_avg: float, *,
     if news is True or (isinstance(news, np.bool_)
                         and bool(np.bool_.__bool__(news))):
         return True
+    # Exact killzone only (geo6 pin, kept geo9b): a
+    # respelled killzone is not the killzone.
     if isinstance(session_killzone, str) \
             and str.__str__(session_killzone) == "ny_killzone":
         return True
     atr_v, avg_v = _strict_num(atr), _strict_num(atr_avg)
+    atr_e, avg_e = _exact_frac(atr), _exact_frac(atr_avg)
+    if atr_e is not None and avg_e is not None and avg_e > 0:
+        # Exact boundary (geo9b): dress a hair over 1.5x
+        # rounded onto it in float and skipped the fast
+        # path; ==1.5x honest stays False.
+        return atr_e > _cap_floor_exact(
+            HIGH_VOL_ATR_MULT, 1.5, 10.0) * avg_e
     return atr_v is not None and avg_v is not None \
         and avg_v > 0 and atr_v > _cap_floor(
             HIGH_VOL_ATR_MULT, 1.5, 10.0) * avg_v
@@ -353,6 +401,22 @@ def decide_next_bar(attempt: dict, next_bar: dict, *, edge: float,
                              and fvg_bottom is not None
                              and fvg_bottom <= fvg_top)
     swing_ok = swing_level is None or _price(swing_level) is not None
+    _zone_low_e = _exact_frac(zone_low)
+    _zone_high_e = _exact_frac(zone_high)
+    # Foreign-scale references (geo9b): an edge a factor-100
+    # off the bar's price scale read every close as beyond
+    # it and minted institutional.  Edge/zone/FVG/swing must
+    # sit on the bar's own scale.
+    _close_v = bar.get("close")
+    def _same_scale(v):
+        return v is None or (_close_v is not None
+                             and _close_v * 0.5 <= v
+                             <= _close_v * 2.0)
+    scale_ok = _same_scale(edge_v) and _same_scale(zone_low_v) \
+        and _same_scale(zone_high_v) and _same_scale(fvg_top) \
+        and _same_scale(fvg_bottom) \
+        and _same_scale(_price(swing_level)
+                        if swing_level is not None else None)
     if score is None or not 0.0 <= score <= 100.0 \
             or any(v is None for v in bar.values()) \
             or len(bar) < 4 \
@@ -363,7 +427,7 @@ def decide_next_bar(attempt: dict, next_bar: dict, *, edge: float,
             or edge_v is None or atr_v is None \
             or not edge_v * 1e-5 < atr_v <= edge_v * 0.5 \
             or not dir_ok or not waits_ok or not zone_ok \
-            or not fvg_ok or not swing_ok:
+            or not fvg_ok or not swing_ok or not scale_ok:
         out.decision, out.reason = "invalidate", \
             "chase_unmeasurable"
         out.log = ("next-bar test unmeasurable: degenerate "
@@ -402,7 +466,7 @@ def decide_next_bar(attempt: dict, next_bar: dict, *, edge: float,
             close_e is not None and near_e is not None
             and atr_e is not None and atr_e > 0
             and (close_e - near_e) * breakout_dir
-            > Fraction(_cap_ceiling(MISSED_FVG_ATR, 1.0)) * atr_e)
+            > _cap_ceiling_exact(MISSED_FVG_ATR, 1.0) * atr_e)
         if missed_e or (close_e is None
                         and dist_fvg > _cap_ceiling(
                             MISSED_FVG_ATR, 1.0)):
@@ -431,6 +495,14 @@ def decide_next_bar(attempt: dict, next_bar: dict, *, edge: float,
         band_lo = zone_low - 0.25 * atr
         band_hi = zone_high + 0.25 * atr
         inside_band = band_lo <= close <= band_hi
+        _zl_e, _zh_e = _zone_low_e, _zone_high_e
+        if close_e is not None and atr_e is not None \
+                and _zl_e is not None and _zh_e is not None:
+            # Exact band (geo9b): dress close a hair outside
+            # the band rounded inside it into retail.
+            _quarter = Fraction(1, 4) * atr_e
+            inside_band = _zl_e - _quarter <= close_e \
+                <= _zh_e + _quarter
         inside_opposite = inside_band and \
             (edge - close) * breakout_dir > 0
     else:
@@ -470,21 +542,28 @@ def decide_next_bar(attempt: dict, next_bar: dict, *, edge: float,
     if close_e is not None and edge_e is not None \
             and atr_e is not None and atr_e > 0:
         close_beyond = (close_e - edge_e) * breakout_dir \
-            >= Fraction(_cap_floor(
-                NEXT_CLOSE_BEYOND_ATR, 0.25, 2.0)) * atr_e
+            >= _cap_floor_exact(
+                NEXT_CLOSE_BEYOND_ATR, 0.25, 2.0) * atr_e
     else:
         close_beyond = beyond >= _cap_floor(
             NEXT_CLOSE_BEYOND_ATR, 0.25, 2.0)
     if close_beyond:
-        body_ok = bw >= _cap_floor(NEXT_BODY_WICK_MIN, 1.2, 10.0) and \
-            (close - float(next_bar["open"])) * breakout_dir > 0
+        _bw_e = _body_wick_exact(bar_s) \
+            if bar_s is not None else None
+        body_ok = ((_bw_e >= _cap_floor_exact(
+                        NEXT_BODY_WICK_MIN, 1.2, 10.0)
+                    if _bw_e is not None
+                    else bw >= _cap_floor(
+                        NEXT_BODY_WICK_MIN, 1.2, 10.0))
+                   and (close - float(next_bar["open"]))
+                   * breakout_dir > 0)
         bos_ok = swing_level is None or \
             (close - swing_level) * breakout_dir > 0
         # Exact volume floor (geo8b): dress a hair under
         # 1.2 rounded onto the confirm floor in float.
         vol_ok = vol_ratio is None or (
-            vol_e >= Fraction(str(_cap_floor(
-                NEXT_VOLUME_MIN, 1.2, 10.0)))
+            vol_e >= _cap_floor_exact(
+                NEXT_VOLUME_MIN, 1.2, 10.0)
             if vol_e is not None else vol_ratio >= _cap_floor(
                 NEXT_VOLUME_MIN, 1.2, 10.0))
         fvg_ok = True
@@ -552,6 +631,26 @@ def decide_m5_pair(attempt: dict, m5_bar1: dict, m5_bar2: dict,
     they disagree, the test waits — the caller maps that to
     INVALIDATE in the fast path (max 2 M5 bars, never a 3rd
     M5 bar and never an M15 wait)."""
+    # One bar counted twice (geo9b): the same bar object
+    # aliased into both slots, or two bars carrying the
+    # same timestamp, is ONE bar — it cannot agree with
+    # itself into a decisive pair.
+    if m5_bar1 is m5_bar2:
+        return NextBarDecision(
+            decision="wait", reason="m5_duplicate_bar",
+            log="M5 pair is one aliased bar counted twice, "
+                "no decisive outcome")
+    _b1_s, _b2_s = _stored_dict(m5_bar1), _stored_dict(m5_bar2)
+    if _b1_s is not None and _b2_s is not None:
+        for _ts_key in ("ts", "time", "timestamp"):
+            _t1, _t2 = _b1_s.get(_ts_key), _b2_s.get(_ts_key)
+            if _t1 is not None and _t2 is not None and (
+                    _t1 is _t2 or (type(_t1) is type(_t2)
+                                   and _t1 == _t2)):
+                return NextBarDecision(
+                    decision="wait", reason="m5_duplicate_bar",
+                    log="M5 pair bars share one timestamp, "
+                        "no decisive outcome")
     # Snapshot once (geo6b): a container flipping between the
     # two bars cannot agree with itself into institutional.
     attempt = _stored_dict(attempt) or {}

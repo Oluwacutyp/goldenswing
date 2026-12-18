@@ -174,6 +174,24 @@ def _exact_frac(value) -> Fraction | None:
     return None
 
 
+
+def _index_strictly_increasing(index) -> bool:
+    """One bar, one timestamp, in order (geo9b): the break
+    bar duplicated under its own timestamp held itself into
+    a confirmed break and lifted the chase block."""
+    for prev, cur in zip(index, index[1:]):  # noqa: RUF007
+        if isinstance(prev, bool) or isinstance(cur, bool):
+            return False
+        try:
+            ok = prev < cur
+        except Exception:  # noqa: BLE001 - uncomparable
+            return False
+        if ok is not True and not (
+                isinstance(ok, np.bool_) and bool(ok)):
+            return False
+    return True
+
+
 def _stored_frame(frame, cols=("open", "high", "low", "close")):
     """(index, arrays) from the frame's STORED data (geo7b):
     a DataFrame subclass whose __getitem__/columns/__len__
@@ -193,7 +211,8 @@ def _stored_frame(frame, cols=("open", "high", "low", "close")):
         stored_index = pd.DataFrame.__dict__["index"].__get__(
             frame, pd.DataFrame)
         index = pd.Index.to_list(stored_index)
-        if len(index) != n:
+        if len(index) != n \
+                or not _index_strictly_increasing(index):
             return None
         arrays = {}
         for col in cols:
@@ -233,6 +252,16 @@ def _cap_ceiling(value, canonical: float) -> float:
     out = _strict_num(value)
     return out if out is not None and 0.0 < out <= canonical \
         else canonical
+
+
+def _cap_ceiling_exact(value, canonical: float) -> Fraction:
+    """Ceiling cap judged exact (geo9b): dress a hair under
+    the canonical tolerance rounded onto it in float."""
+    exact = _exact_frac(value)
+    canon = Fraction(str(canonical))
+    if exact is None or exact <= 0:
+        return canon
+    return min(exact, canon)
 
 
 def _cap_floor(value, canonical: float, hi: float) -> float:
@@ -341,12 +370,48 @@ def _lookback_bars(tf: str) -> int:
     # mark) folds to the clock it spells — it must not shrink
     # the M5 lookback to the H1 default and age out the test.
     if isinstance(tf, str):
-        folded = unicodedata.normalize("NFKC", str.__str__(tf))
+        import html as _html
+        import re as _re
+        import urllib.parse as _url
+
+        raw = str.__str__(tf)
+        for _ in range(3):
+            prev = raw
+            raw = _url.unquote(_html.unescape(raw))
+            raw = _re.sub(
+                r"\\u([0-9a-fA-F]{4})",
+                lambda m: chr(int(m.group(1), 16)), raw)
+            if raw == prev:
+                break
+        folded = unicodedata.normalize("NFKC", raw).lower()
+        # Homoglyph clock letters (geo9b): Cyrillic em in
+        # "М15" read unknown and shrank the lookback to H1.
+        folded = folded.translate(str.maketrans({
+            "\u043c": "m", "\u043d": "h", "\u0442": "t",
+            "\u0432": "b", "\u0430": "a", "\u0435": "e",
+            "\u043e": "o", "\u0440": "p", "\u0441": "c",
+            "\u0445": "x", "\u0443": "y", "\u0456": "i",
+            "\u0455": "s"}))
         folded = unicodedata.normalize("NFD", folded)
         folded = "".join(
             ch for ch in folded
             if unicodedata.category(ch) not in ("Mn", "Me", "Cf"))
         tf = "".join(ch for ch in folded.upper() if ch.isalnum())
+        # Leet digits in the count (geo9b): "Ml5"/"M1S"/"Hl"
+        # spell M15/M15/H1 — the count letters fold to the
+        # digits they dress as, unit letters untouched.
+        _leet_digit = {"I": "1", "L": "1", "S": "5", "O": "0",
+                       "Z": "2", "G": "6", "B": "8"}
+        _m = _re.fullmatch(r"(MN|MIN|HR|M|H|D|W)(.+)", tf)
+        _r = _re.fullmatch(r"(.+?)(MN|MIN|HR|M|H|D|W)", tf)
+        if _m is not None and not _m.group(2).isdigit():
+            tf = _m.group(1) + "".join(
+                _leet_digit.get(ch, ch) for ch in _m.group(2))
+        elif _r is not None and not _r.group(1).isdigit() \
+                and any(ch.isdigit() for ch in _r.group(1)):
+            tf = "".join(
+                _leet_digit.get(ch, ch) for ch in _r.group(1)) \
+                + _r.group(2)
     else:
         tf = ""
     # Generic/reversed clocks (geo8b): "5m"/"M05"/"5min"/
@@ -438,6 +503,18 @@ def chase_blocked(df, direction: int, entry_ref: float,
                 or not np.all(low <= np.minimum(o, c)):
             raise ValueError("corrupt OHLC bars")
         levels = _key_levels(o, h, low, c, index)
+        # Foreign-scale entry (geo9b): an entry a factor-100
+        # off the frame's price scale sat nowhere near any
+        # level and slipped the chase check unblocked.
+        _last_close = _strict_num(float(c[-1])) if len(c) \
+            else None
+        if _last_close is None or not (
+                _last_close * 0.5 <= entry_ref
+                <= _last_close * 2.0):
+            return True, (
+                "chase unmeasurable: entry foreign scale vs "
+                "frame close — waiting, no chase selected "
+                "blind")
     except Exception:  # noqa: BLE001 - corrupt frame, fail closed
         return True, ("chase unmeasurable: corrupt entry-clock "
                       "frame — waiting for the retest / real leg")
@@ -449,7 +526,7 @@ def chase_blocked(df, direction: int, entry_ref: float,
         if entry_e is not None and atr_e is not None
         else entry_ref * 1e-5 < atr_raw <= entry_ref * 0.5)
     atr = atr_raw if atr_ok else 0.0
-    tol_e = (Fraction(_cap_ceiling(CHASE_TOLERANCE_ATR, 0.25))
+    tol_e = (_cap_ceiling_exact(CHASE_TOLERANCE_ATR, 0.25)
              * atr_e if atr_ok and atr_e is not None
              else Fraction(0))
     for lv in levels:

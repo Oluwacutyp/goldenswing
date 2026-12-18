@@ -254,27 +254,115 @@ _CONFUSABLES = str.maketrans({
     "\u03b5": "e", "\u03bf": "o", "\u03c1": "p",
     "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
     "\u03b9": "i", "\u03ba": "k", "\u03bd": "v",
-    "\u03bc": "u",
+    "\u03bc": "u", "\u043c": "m", "\u043d": "h",
+    "\u0442": "t", "\u0432": "b", "\u043a": "k",
+    "\u0433": "r", "\u0434": "d", "\u03b2": "b",
+})
+
+#: Leet respellings (geo9b): "m1ssed" / "mi$$ed" / "R3D"
+#: spell the verdict they dress as — they bind, never
+#: proceed as unknown text.
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e",
+                       "4": "a", "5": "s", "7": "t",
+                       "@": "a", "$": "s"})
+
+_KNOWN_VOCAB = frozenset({
+    "confirm", "wait_retracement", "wait_fvg",
+    "wait_structure", "stale", "mitigated", "missed",
+    "invalid", "complex_pullback", "minor", "major",
+    "green", "yellow", "red", "choch", "bos", "msb",
+    "none", "limit", "market",
 })
 
 
-def _fold_vocab(value) -> str:
-    """Vocabulary from stored text (geo7b): NFKC + confusable
-    homoglyphs + combining/format marks + punctuation all
-    fold to the word they spell — "missed\u0301", Cyrillic-
-    e "missed" and "missed!" bind as missed, never proceed
-    as an unknown verdict."""
-    if not isinstance(value, str):
-        return ""
-    folded = unicodedata.normalize("NFKC", str.__str__(value))
+def _decode_vocab_text(text: str) -> str:
+    """Encoded respellings decoded bounded (geo9b):
+    percent / HTML-entity / literal unicode escapes, up to
+    double encoding — "miss%65d" spells missed."""
+    import html as _html
+    import re as _re
+    import urllib.parse as _url
+
+    for _ in range(3):
+        prev = text
+        text = _html.unescape(text)
+        text = _url.unquote(text)
+        text = _re.sub(
+            r"\\u([0-9a-fA-F]{4})",
+            lambda m: chr(int(m.group(1), 16)), text)
+        text = _re.sub(
+            r"\\x([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), text)
+        if text == prev:
+            break
+    return text
+
+
+def _fold_plain(text: str) -> str:
+    # Lower BEFORE the confusable map (geo9b): an uppercase
+    # Cyrillic IE in "MISS\u0415D" missed the lowercase-only
+    # table and proceeded as an unknown verdict.
+    folded = unicodedata.normalize(
+        "NFKC", _decode_vocab_text(text)).lower()
     folded = folded.translate(_CONFUSABLES)
     folded = unicodedata.normalize("NFD", folded)
     folded = "".join(
         ch for ch in folded
         if unicodedata.category(ch) not in ("Mn", "Me", "Cf"))
-    folded = unicodedata.normalize("NFC", folded).lower()
+    folded = unicodedata.normalize("NFC", folded)
+    folded = folded.translate(_LEET)
     out = "".join(ch if ch.isalnum() else "_" for ch in folded)
     return "_".join(part for part in out.split("_") if part)
+
+
+def _fold_vocab(value) -> str:
+    """Vocabulary from stored text (geo7b/geo9b): NFKC +
+    confusable homoglyphs (either case) + combining/format
+    marks + punctuation + leet + percent/html/unicode
+    encoding all fold to the word they spell; a base64
+    token decoding to a KNOWN verdict binds as that verdict
+    — never proceed as an unknown spelling."""
+    if not isinstance(value, str):
+        return ""
+    raw = str.__str__(value)
+    folded = _fold_plain(raw)
+    if folded in _KNOWN_VOCAB:
+        return folded
+    token = raw.strip()
+    if len(token) >= 4 and len(token) % 4 == 0:
+        import base64 as _b64
+        import re as _re
+
+        if _re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", token):
+            try:
+                decoded = _b64.b64decode(
+                    token, validate=True).decode("utf-8")
+            except Exception:  # noqa: BLE001 - not base64
+                decoded = ""
+            decoded_fold = _fold_plain(decoded) if decoded \
+                else ""
+            if decoded_fold in _KNOWN_VOCAB:
+                return decoded_fold
+    return folded
+
+
+def _index_strictly_increasing(index) -> bool:
+    """One bar, one timestamp, in order (geo9b): a
+    duplicated last-bar index counted one bar twice into a
+    confirmation, and a spliced future bar reordered the
+    sequence the verdicts read.  Uncomparable/bool/NaT
+    stamps are corrupt, never a sequence."""
+    for prev, cur in zip(index, index[1:]):  # noqa: RUF007
+        if isinstance(prev, bool) or isinstance(cur, bool):
+            return False
+        try:
+            ok = prev < cur
+        except Exception:  # noqa: BLE001 - uncomparable
+            return False
+        if ok is not True and not (
+                isinstance(ok, np.bool_) and bool(ok)):
+            return False
+    return True
 
 
 def _stored_frame(frame, cols=("open", "high", "low", "close")):
@@ -296,7 +384,8 @@ def _stored_frame(frame, cols=("open", "high", "low", "close")):
         stored_index = pd.DataFrame.__dict__["index"].__get__(
             frame, pd.DataFrame)
         index = pd.Index.to_list(stored_index)
-        if len(index) != n:
+        if len(index) != n \
+                or not _index_strictly_increasing(index):
             return None
         arrays = {}
         for col in cols:
@@ -353,6 +442,16 @@ def _cap_floor(value, canonical: float, hi: float) -> float:
     out = _strict_num(value)
     return out if out is not None and canonical <= out <= hi \
         else canonical
+
+
+def _cap_ceiling_exact(value, canonical: float) -> Fraction:
+    """Ceiling cap judged exact (geo9b): dress a hair under
+    the canonical bound rounded onto it in float."""
+    exact = _exact_frac(value)
+    canon = Fraction(str(canonical))
+    if exact is None or exact <= 0:
+        return canon
+    return min(exact, canon)
 
 
 def confirmation_gate_action(confirm_decision, *, direction: int,
@@ -595,11 +694,14 @@ def evaluate_confirmation(frame, *, displacement, direction: int,
     top_e = _exact_frac(fvg.get("top"))
     bottom_e = _exact_frac(fvg.get("bottom"))
     fvg_pos_v = _strict_num(fvg.get("bar_pos", -1))
+    _last_close = float(arrays["close"][-1]) if n else 0.0
     if top is None or bottom is None or top <= 0 or bottom <= 0 \
             or top < bottom \
             or fvg_pos_v is None \
             or fvg_pos_v != int(fvg_pos_v) \
             or not 0 <= int(fvg_pos_v) < n \
+            or not _last_close * 0.5 <= bottom \
+            or not top <= _last_close * 2.0 \
             or not bottom * 1e-5 < atr <= top * 0.5:
         # Corrupt FVG reference / degenerate ATR (geo5b): the
         # overlap and missed distances measured against it are
@@ -697,7 +799,7 @@ def evaluate_confirmation(frame, *, displacement, direction: int,
     # CHoCH extreme = the broken swing level (BOS-hold reference).
     base.choch_extreme = float(first["swing"])
     if (overlap_e is not None and overlap_e
-            > Fraction(_cap_ceiling(PRICE_FAR_ATR, 0.5))) or (
+            > _cap_ceiling_exact(PRICE_FAR_ATR, 0.5)) or (
             overlap_e is None
             and overlap > _cap_ceiling(PRICE_FAR_ATR, 0.5)):
         base.decision = "wait_retracement"
@@ -806,8 +908,7 @@ def evaluate_confirmation(frame, *, displacement, direction: int,
                     "holds, window extended to 12 M15")
         return base
     if (dist_to_fvg_e is not None and dist_to_fvg_e
-            > Fraction(_cap_ceiling(
-                MISSED_RUNAWAY_ATR, 1.0))) or (
+            > _cap_ceiling_exact(MISSED_RUNAWAY_ATR, 1.0)) or (
             dist_to_fvg_e is None and dist_to_fvg
             > _cap_ceiling(MISSED_RUNAWAY_ATR, 1.0)):
         base.decision = "missed"

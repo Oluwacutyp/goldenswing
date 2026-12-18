@@ -242,6 +242,103 @@ def _cfg_field(cfg, name, default=None):
     return getattr(cfg, name, default)
 
 
+def _fold_kind(value) -> str:
+    """Leg-kind vocabulary from stored text (geo9b): leet /
+    encoded / homoglyph respellings fold to the kind they
+    spell — "htf_anch0r" binds as the anchor, so the M5
+    leg never selects over it.  Digits that are part of a
+    kind (m5) are not leet-folded away."""
+    if not isinstance(value, str):
+        return ""
+    import html as _html
+    import re as _re
+    import unicodedata as _ud
+    import urllib.parse as _url
+
+    raw = str.__str__(value)
+    for _ in range(3):
+        prev = raw
+        raw = _url.unquote(_html.unescape(raw))
+        raw = _re.sub(r"\\u([0-9a-fA-F]{4})",
+                      lambda m: chr(int(m.group(1), 16)), raw)
+        if raw == prev:
+            break
+    folded = _ud.normalize("NFKC", raw).lower()
+    folded = folded.translate(str.maketrans({
+        "\u0430": "a", "\u0435": "e", "\u043e": "o",
+        "\u0440": "p", "\u0441": "c", "\u0445": "x",
+        "\u0443": "y", "\u0456": "i", "\u0455": "s",
+        "\u043c": "m", "\u043d": "h", "\u0442": "t",
+        "\u043a": "k", "\u0433": "r",
+        "0": "o", "3": "e", "4": "a", "7": "t",
+        "@": "a", "$": "s"}))
+    folded = _ud.normalize("NFD", folded)
+    folded = "".join(
+        ch for ch in folded
+        if _ud.category(ch) not in ("Mn", "Me", "Cf"))
+    out = "".join(ch if ch.isalnum() else "_" for ch in folded)
+    return "_".join(part for part in out.split("_") if part)
+
+
+def _clock_minutes(value):
+    """Clock text to minutes, respellings folded (geo9b):
+    "Ml5" / Cyrillic-em "М15" / encoded clocks measure the
+    clock they spell.  None = unknown clock."""
+    if not isinstance(value, str):
+        return None
+    import html as _html
+    import re as _re
+    import unicodedata as _ud
+    import urllib.parse as _url
+
+    raw = str.__str__(value)
+    for _ in range(3):
+        prev = raw
+        raw = _url.unquote(_html.unescape(raw))
+        raw = _re.sub(r"\\u([0-9a-fA-F]{4})",
+                      lambda m: chr(int(m.group(1), 16)), raw)
+        if raw == prev:
+            break
+    folded = _ud.normalize("NFKC", raw).lower()
+    folded = folded.translate(str.maketrans({
+        "\u043c": "m", "\u043d": "h", "\u0442": "t",
+        "\u0430": "a", "\u0435": "e", "\u043e": "o",
+        "\u0440": "p", "\u0441": "c", "\u0445": "x",
+        "\u0443": "y", "\u0456": "i", "\u0455": "s"}))
+    folded = _ud.normalize("NFD", folded)
+    folded = "".join(
+        ch for ch in folded
+        if _ud.category(ch) not in ("Mn", "Me", "Cf"))
+    tf = "".join(ch for ch in folded.upper() if ch.isalnum())
+    _leet_digit = {"I": "1", "L": "1", "S": "5", "O": "0",
+                   "Z": "2", "G": "6", "B": "8"}
+    match = _re.fullmatch(r"(MN|MIN|HR|M|H|D|W)(.+)", tf)
+    if match is not None and not match.group(2).isdigit():
+        tf = match.group(1) + "".join(
+            _leet_digit.get(ch, ch) for ch in match.group(2))
+    match = _re.fullmatch(
+        r"(?:(MN|M|H|D|W)(\d+)|(\d+)(MN|MIN|M|HR|H|D|W))", tf)
+    if match is None:
+        return None
+    unit = match.group(1) or match.group(4)
+    count = int(match.group(2) or match.group(3))
+    per = {"M": 1, "MIN": 1, "H": 60, "HR": 60, "D": 1440,
+           "W": 10080, "MN": 43200}[unit]
+    return count * per if count > 0 else None
+
+
+def _secret_shaped(text) -> bool:
+    import re as _re
+
+    return isinstance(text, str) and bool(_re.search(
+        r"(?i)(sk-[A-Za-z0-9]|ghp_[A-Za-z0-9]|"
+        r"github_pat_|AKIA[0-9A-Z]{12}|xox[baprs]-|"
+        r"AIza[A-Za-z0-9_-]{10}|-----BEGIN|"
+        r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b|"
+        r"(password|passwd|token|secret|api[_-]?key)"
+        r"\s*[:=])", text))
+
+
 def _snapshot_frame(frame, keep_extra=False):
     """Plain frame copied from validated OHLC arrays, read
     once (geo6b), or None: a lying/masked frame cannot
@@ -262,6 +359,20 @@ def _snapshot_frame(frame, keep_extra=False):
         stored_index = pd.DataFrame.__dict__["index"].__get__(
             frame, pd.DataFrame)
         index = pd.Index.to_list(stored_index)
+        # One bar, one timestamp, in order (geo9b): a
+        # duplicated/spliced bar counted twice into armed
+        # structure.
+        for _prev, _cur in zip(index, index[1:]):  # noqa: RUF007
+            if isinstance(_prev, bool) \
+                    or isinstance(_cur, bool):
+                return None
+            try:
+                _ok = _prev < _cur
+            except Exception:  # noqa: BLE001 - uncomparable
+                return None
+            if _ok is not True and not (
+                    isinstance(_ok, np.bool_) and bool(_ok)):
+                return None
         arrays = {}
         extra_cols = []
         if keep_extra:
@@ -1188,6 +1299,13 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
                              and risk <= mid * _RISK_REL_MIN):
         corrupt = True
         risk = risk if math.isfinite(risk) and risk > 0 else 0.0
+    # Snapshot exact geometry BEFORE the hierarchy container
+    # runs (geo9b): a hierarchy generator mutating the shared
+    # stop Fraction pair mid-scan repriced risk after the
+    # float validation.
+    _mid_e0, _stop_e0, _spread_e0 = (_exact_frac(entry_mid),
+                                     _exact_frac(stop),
+                                     _exact_frac(spread))
     # Hierarchy: bounded consumption, never an unbounded drain.
     raw_prices: list = []
     stored_prices = _stored_items(hierarchy_prices)
@@ -1217,6 +1335,15 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
     prices = [_price(v) for v in raw_prices]
     if any(v is None for v in prices):
         corrupt = True
+    if mid is not None and (
+            any(v is not None and not mid * 0.5 <= v <= mid * 2.0
+                for v in prices)
+            or (stop_f is not None
+                and not mid * 0.5 <= stop_f <= mid * 2.0)):
+        # Foreign-scale objective/stop (geo9b): a factor-100
+        # hierarchy level selected as a planned target on
+        # another instrument's scale.
+        corrupt = True
     # The anchor rides the kinds, not a position: a stored
     # hierarchy from before this lane carries no kinds at
     # all, and a length-mismatched kinds list is a caller
@@ -1229,7 +1356,7 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
         # Stored kind text only (geo6b): iteration claiming
         # an HTF anchor over stored m5 kinds, or a str
         # subclass claiming "htf_anchor", never anchors.
-        kinds_s = [str.__str__(k) if isinstance(k, str) else None
+        kinds_s = [_fold_kind(k) if isinstance(k, str) else None
                    for k in stored_kinds]
         if all(k in ("m5", "htf", "htf_anchor")
                for k in kinds_s) \
@@ -1243,9 +1370,7 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
         # the near leg to select over the HTF objective.
         corrupt = True
     pairs = list(zip(prices, kinds, raw_prices))
-    mid_e, stop_e, spread_e = (_exact_frac(entry_mid),
-                               _exact_frac(stop),
-                               _exact_frac(spread))
+    mid_e, stop_e, spread_e = _mid_e0, _stop_e0, _spread_e0
     entry_e = (mid_e + d * spread_e / 2
                if mid_e is not None and spread_e is not None
                and d != 0 else None)
@@ -1265,14 +1390,21 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
     if anchor_idx is not None:
         src = _stored_dict(htf_objective) or {}
         tf_raw = src.get("timeframe")
-        tf = str.__str__(tf_raw) \
-            if isinstance(tf_raw, str) else None
+        # Respelled clock/provenance binds (geo9b): "Ml5" /
+        # "m15_sw1ng_h1gh" spell the M15 anchor they dress.
+        _tf_minutes = _clock_minutes(tf_raw)
+        tf = {15: "M15", 60: "H1"}.get(_tf_minutes)
         source_raw = src.get("source")
-        source = str.__str__(source_raw) \
+        source = _fold_kind(source_raw) \
             if isinstance(source_raw, str) else None
+        if source is not None:
+            source = source.replace("sw1ng", "swing") \
+                .replace("h1gh", "high")
         swing_ts = src.get("swing_ts")
         if isinstance(swing_ts, str):
             swing_ts = str.__str__(swing_ts)
+            if _secret_shaped(swing_ts):
+                swing_ts = "<redacted>"
         expected_source = (
             f"{tf.lower()}_swing_"
             f"{'high' if d > 0 else 'low'}"

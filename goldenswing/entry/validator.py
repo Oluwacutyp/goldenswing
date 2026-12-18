@@ -12,6 +12,7 @@ is noise. The two together are a trade.
 """
 from __future__ import annotations
 
+import base64
 import math
 import re
 import unicodedata
@@ -76,19 +77,79 @@ _NP_SCALARS = frozenset({
     np.uint8, np.uint16, np.uint32, np.uint64})
 
 
+_SECRET_RE = re.compile(
+    r"(?i)(api[_-]?key|password|passwd|secret|token|bearer)"
+    r"\s*[:=]?\s*\S+"
+    r"|\b(?:sk-|ghp_|github_pat_|AKIA|xox[bap]-)[A-Za-z0-9_-]+"
+    r"|\b[0-9a-fA-F]{32,}\b")
+
+
 def _clean_detail(v) -> str:
     if type(v) is not str:
         return ""
     from ..finite import _clean_str
-    return _clean_str(v[:500])
+    # Secret-shaped detail never journals (geo9c).
+    return _clean_str(_SECRET_RE.sub("[redacted]", v[:500]))
+
+
+_KNOWN_KINDS = frozenset({
+    "sr_flip", "ob_retest", "liquidity_retest", "breakout",
+    "turtle_soup", "v_reversal", "rejection_wick",
+    "engulfing", "close_back", "bearish_body", "bullish_body",
+    "none", "open", "high", "low", "close", "volume",
+    "rejection", "pin_bar", "morning_star", "evening_star",
+    "tweezer_bottom", "tweezer_top", "inside_bar_breakout",
+    "three_soldiers", "three_crows", "bos", "choch",
+    "failed_retest", "hh_hl", "ll_lh", "displacement",
+    "volume_spike", "sweep_reclaim", "fvg_reaction"})
+_LEET = str.maketrans({
+    "0": "o", "1": "i", "2": "z", "3": "e", "4": "a",
+    "5": "s", "6": "g", "7": "t", "8": "b", "9": "g",
+    "@": "a", "$": "s", "!": "i", "+": "t"})
+_ROT13 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz",
+    "nopqrstuvwxyzabcdefghijklm")
+
+
+def _fold_kind(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", text).strip("_")
 
 
 def _canonical_kind(v) -> str:
     """Kind spelling folded for respelling detection only:
     zero-width/BOM/fullwidth/combining variants of a real
-    kind are that kind attempted, never a fresh kind."""
+    kind are that kind attempted, never a fresh kind.
+    Leet/encoded spellings too (geo9c: "sr_fl1p" rested a
+    limit, "cl0se" hid the close column)."""
     if type(v) is not str:
         return ""
+    # Encoded known kind (base64/hex/percent/rot13).
+    raw = v.strip()
+    candidates = []
+    if "%" in raw:
+        candidates.append(re.sub(
+            r"%([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), raw))
+    if re.fullmatch(r"[0-9a-fA-F]{4,}", raw) \
+            and len(raw) % 2 == 0:
+        try:
+            candidates.append(
+                bytes.fromhex(raw).decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    if re.fullmatch(r"[A-Za-z0-9+/=_-]{4,}", raw):
+        try:
+            candidates.append(base64.b64decode(
+                raw + "=" * (-len(raw) % 4)).decode("ascii"))
+        except Exception:  # noqa: BLE001,S110 — not base64
+            pass
+    candidates.append(raw.lower().translate(_ROT13))
+    for cand in candidates:
+        if cand.isascii() and re.fullmatch(
+                r"[A-Za-z0-9_ -]+", cand):
+            folded = _fold_kind(cand.lower())
+            if folded in _KNOWN_KINDS:
+                return folded
     text = unicodedata.normalize("NFD", v)
     text = "".join(
         c for c in text
@@ -96,7 +157,17 @@ def _canonical_kind(v) -> str:
         not in ("Cf", "Cc", "Mn", "Me"))
     text = unicodedata.normalize("NFKC", text)
     text = text.lower().translate(_CONFUSABLES)
-    return re.sub(r"[^a-z0-9]+", "_", text).strip("_")
+    name = _fold_kind(text)
+    if name not in _KNOWN_KINDS:
+        for variant in (name.translate(_LEET),
+                        _fold_kind(text.translate(_LEET))):
+            if variant in _KNOWN_KINDS:
+                return variant
+            alt = variant.replace("i", "l", 1) \
+                if "1" in name else variant
+            if alt in _KNOWN_KINDS:
+                return alt
+    return name
 
 
 def _stored_seq(v, limit=10000):
@@ -168,6 +239,8 @@ def _bar_snapshot(o, h, l, c):
     if any(v is None for v in vals):
         return None
     o, h, l, c = vals
+    if h - l <= max(vals) * 1e-5:
+        return None  # epsilon-range bar is not a candle
     return vals if h >= max(o, c) and l <= min(o, c) else None
 
 
@@ -176,8 +249,9 @@ def _valid_bar(o, h, l, c) -> bool:
     if vals is None:
         return False
     # Epsilon-range bar is not a candle (geo8c: a 4e-9-range
-    # bar confirmed a rejection on ratio arithmetic alone).
-    return vals[1] - vals[2] > max(vals) * 1e-6
+    # bar confirmed a rejection on ratio arithmetic alone;
+    # geo9c: a 2-tick 0.02-range bar at 3690 did too).
+    return vals[1] - vals[2] > max(vals) * 1e-5
 
 
 def _level_atr_snapshot(level, atr):
@@ -321,8 +395,12 @@ def choose_entry_type(setup_kind: str, validation: CandleValidation) -> EntryTyp
         # Suffixed/prefixed known kinds are that kind
         # attempted (geo8c: "sr_flip1"/"x_sr_flip" rested a
         # limit through the strong-validation default).
+        # Digit-inserted known kind ("sr2flip", geo9c) is
+        # that kind attempted too.
+        compact_nodigit = re.sub(r"[0-9]+", "", compact)
         if canon in (patient_kinds | aggressive_kinds) \
                 or compact in known_compact \
+                or compact_nodigit in known_compact \
                 or any(k in compact for k in known_compact) \
                 or not setup_kind.isascii():
             return EntryType.MARKET_ON_CONFIRM
@@ -495,7 +573,11 @@ _FVG_MAX_AGE_BARS = FVG_MAX_AGE_BARS
 def _sound_bar_label(v) -> bool:
     """Journalable bar label (geo8c: list/bool labels
     confirmed and crashed label consumers downstream)."""
-    return type(v) in (int, str) or (
+    if type(v) is str:
+        # Secret-shaped / unbounded labels never journal
+        # (geo9c).
+        return len(v) <= 128 and not _SECRET_RE.search(v)
+    return type(v) is int or (
         type(v) is float and math.isfinite(v)) or \
         type(v).__name__ in ("Timestamp", "datetime", "date")
 
@@ -756,7 +838,9 @@ def _sound_label(labels, pos):
         lab = labels[pos]
     except Exception:  # noqa: BLE001
         return pos
-    if type(lab) in (int, str):
+    if type(lab) is int or (type(lab) is str
+                            and len(lab) <= 128
+                            and not _SECRET_RE.search(lab)):
         return lab
     if type(lab) is float and math.isfinite(lab):
         return lab
@@ -1111,11 +1195,12 @@ def confirm_at_poi(frame, direction: int, poi_bottom: float,
     if poi_bottom > poi_top:
         raise ValueError(
             f"inverted POI band: bottom {poi_bottom} > top {poi_top}")
-    if poi_top - poi_bottom <= max(1e-9, poi_bottom * 1e-6) \
-            or poi_top > poi_bottom * 2.0:
+    if poi_top - poi_bottom <= max(1e-9, poi_bottom * 1e-5) \
+            or poi_top > poi_bottom * 1.25:
         # Zero/epsilon-width band is not a zone (geo7c), and
-        # neither is a band wider than the price itself
-        # (geo8c: 100-1e7 confirmed on trivial overlap).
+        # neither is an absurdly wide band (geo8c: 100-1e7
+        # confirmed on trivial overlap; geo9c tightens the
+        # width cap to 25% of the band bottom).
         return POIConfirmation(False, "none", None,
                                "degenerate POI band",
                                shapes=[], bar_indices={})

@@ -44,9 +44,11 @@ re-priced.
 from __future__ import annotations
 
 import array
+import html
 import itertools
 import math
 import numbers
+import re
 import unicodedata
 from collections import deque
 from dataclasses import dataclass, field
@@ -152,6 +154,41 @@ def _stored_str(value) -> str | None:
     out = str.__str__(value)
     return out if type(out) is str else None
 
+
+_SECRET_RE = re.compile(
+    r"(?i)(?:sk-[A-Za-z0-9_-]{8,}|bearer\s+\S+|"
+    r"(?:api[_-]?key|token|secret|password|passwd)\s*[:=]\s*\S+|"
+    r"\b[A-Fa-f0-9]{32,}\b|\b[A-Za-z0-9_+/=-]{40,}\b)")
+
+
+def _scrub_text(text: str) -> str:
+    """Secret-shaped substrings never ride a journaled
+    reason/detail/label (geo9): a forged detail or extension
+    source carrying a credential shape is redacted, the
+    verdict itself unchanged."""
+    return _SECRET_RE.sub("[redacted]", text)
+
+
+def _num_text(value: float, places: int = 2,
+              boundary: float | None = None,
+              exact: bool = False) -> str:
+    """Boundary-honest rendering (geo9): 1.4999R must not
+    print as 1.50R beside a 1.50R floor, and a sub-cent
+    price must not print as the floor price.  Values whose
+    short form does not dress across the boundary keep it;
+    dressed values print the deciding precision."""
+    dressed = boundary is not None \
+        and round(value, places) == round(boundary, places) \
+        and abs(value - boundary) > 1e-12
+    sub_cent = exact and abs(value * 100
+                             - round(value * 100)) > 1e-6
+    if not dressed and not sub_cent:
+        return f"{value:.{places}f}"
+    text = f"{value:.10f}".rstrip("0")
+    if "." in text:
+        whole, frac = text.split(".")
+        text = whole + "." + frac.ljust(places, "0")
+    return text
 
 def _price(value) -> float | None:
     out = _num(value)
@@ -362,7 +399,8 @@ def _machinery_snapshot():
     captures the snapshot and the module dict, so replacing
     this function itself mid-judgment changes nothing."""
     names = (
-        "_num", "_stored_str", "_price", "_direction",
+        "_num", "_stored_str", "_scrub_text", "_num_text",
+        "_price", "_direction",
         "_stored_iter", "_bounded_seq", "_bounded_seqs",
         "_prices_from_seq", "_price_list", "_snapshot_value",
         "_run_snapshot_checks", "_snapshot_values",
@@ -482,11 +520,26 @@ _HOMOGLYPHS = str.maketrans({
 
 
 def _canonical_key(key: str) -> str:
-    """A field name with every respelling folded away:
-    fullwidth (NFKC), homoglyphs, zero-width/BOM, case,
-    underscores/spaces/hyphens — "tp_1", "TP1", "tp1\\u200b"
-    and "ｔｐ１" all canonicalize to "tp1"."""
-    folded = unicodedata.normalize("NFKC", key) \
+    """A field name with every respelling folded away (geo9):
+    percent/entity/literal-escape decoding, fullwidth and
+    circled forms (NFKC), homoglyphs, combining marks and
+    format characters, case, leet (tpI/tp|/leg5/fracti0ns),
+    and punctuation — every respelling of a known journal
+    field canonicalizes to the field itself, so a respelled
+    duplicate beside the real field is a forged journal."""
+    folded = key
+    for _ in range(3):
+        decoded = html.unescape(re.sub(
+            r"%([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), folded))
+        decoded = re.sub(
+            r"\\u([0-9A-Fa-f]{4})|\\x([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1) or m.group(2), 16)),
+            decoded)
+        if decoded == folded:
+            break
+        folded = decoded
+    folded = unicodedata.normalize("NFKD", folded) \
         .translate(str.maketrans({
             "а": "a", "е": "e", "о": "o", "р": "p",
             "с": "c", "у": "y", "х": "x", "А": "A",
@@ -495,8 +548,14 @@ def _canonical_key(key: str) -> str:
             "Т": "T", "Х": "X", "ο": "o", "ρ": "p",
             "τ": "t", "ν": "v", "ι": "i", "κ": "k",
         })).casefold()
-    return "".join(ch for ch in folded
-                   if ch not in "_- .\u200b\u200c\u200d\ufeff")
+    leet = str.maketrans({
+        "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+        "7": "t", "8": "b", "@": "a", "$": "s", "|": "i",
+        "!": "i", "l": "i"})
+    return "".join(
+        ch for ch in folded.translate(leet)
+        if ch.isalnum()
+        and not unicodedata.category(ch).startswith("M"))
 
 
 def _prepare_extensions(values):
@@ -592,7 +651,10 @@ def _extension_levels(values=None, prepared=_JUNK
         # zero-width/BOM/homoglyph/fullwidth respelling of the
         # family name, is not the family.
         if source is None or not source.isascii() \
-                or any(ord(ch) < 32 for ch in source):
+                or any(ord(ch) < 32 for ch in source) \
+                or _SECRET_RE.search(source):
+            # A credential-shaped provenance label is not a
+            # source family (geo9): dropped, never journaled.
             continue
         src = source.strip().lower()
         if price is None or len(src) > 128 or not any(
@@ -750,8 +812,8 @@ def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
         return {"decision": "trade", "first_target": first,
                 "first_net_r": first_r, "planned_target": first,
                 "planned_net_r": first_r,
-                "reason": f"r_floor: first target {first:.2f} pays "
-                          f"{first_r:.2f}R net >= {floor_f:.2f}R "
+                "reason": f"r_floor: first target {_num_text(first, exact=True)} pays "
+                          f"{_num_text(first_r, boundary=floor_f)}R net >= {_num_text(floor_f)}R "
                           f"(1.50R is the conservative fallback (the hot-scalp planner standard, owner order 2026-12-07, ticket 646323819) — NOT Paul's/Nina's number: no record settles one.)"}
     for t in ahead[1:]:
         net_r = _net_r(attainable=attainable, stop=stop_f,
@@ -760,11 +822,11 @@ def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
             return {"decision": "plan_further",
                     "first_target": first, "first_net_r": first_r,
                     "planned_target": t, "planned_net_r": net_r,
-                    "reason": f"r_floor: first target {first:.2f} "
-                              f"pays {first_r:.2f}R net < "
-                              f"{floor_f:.2f}R — planning to "
-                              f"the further target {t:.2f} "
-                              f"({net_r:.2f}R net) instead"}
+                    "reason": f"r_floor: first target {_num_text(first, exact=True)} "
+                              f"pays {_num_text(first_r, boundary=floor_f)}R net < "
+                              f"{_num_text(floor_f)}R — planning to "
+                              f"the further target {_num_text(t, exact=True)} "
+                              f"({_num_text(net_r, boundary=floor_f)}R net) instead"}
     # No declared target clears: extend to the nearest REAL
     # level beyond the first target that does (owner live
     # 2026-12-14).  The sub-floor first target is dropped as
@@ -772,9 +834,7 @@ def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
     # ladder spacing is measured from the planned target.
     extensions = sorted(
         ((p, s) for p, s in _extension_levels(
-            extension_levels,
-            prepared=None if prepared_ext is _JUNK
-            else prepared_ext)
+            extension_levels, prepared=prepared_ext)
          if (p - first) * d > 0),
         key=lambda ps: (ps[0] - attainable) * d) \
         if first_r >= floor_f - 0.25 else []
@@ -795,17 +855,17 @@ def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
                     "planned_target": price,
                     "planned_net_r": net_r,
                     "extension_source": source,
-                    "reason": f"r_floor: first target {first:.2f} "
-                              f"pays {first_r:.2f}R net < "
-                              f"{floor_f:.2f}R — extending to "
-                              f"the real level {price:.2f} "
-                              f"({source}, {net_r:.2f}R net) "
+                    "reason": f"r_floor: first target {_num_text(first, exact=True)} "
+                              f"pays {_num_text(first_r, boundary=floor_f)}R net < "
+                              f"{_num_text(floor_f)}R — extending to "
+                              f"the real level {_num_text(price, exact=True)} "
+                              f"({source}, {_num_text(net_r, boundary=floor_f)}R net) "
                               f"instead of refusing"}
     return {"decision": "refuse", "first_target": first,
             "first_net_r": first_r, "planned_target": None,
             "planned_net_r": 0.0,
-            "reason": f"r_floor: first target {first:.2f} pays "
-                      f"{first_r:.2f}R net < {floor_f:.2f}R "
+            "reason": f"r_floor: first target {_num_text(first, exact=True)} pays "
+                      f"{_num_text(first_r, boundary=floor_f)}R net < {_num_text(floor_f)}R "
                       f"and no further target or real extension "
                       f"level clears the floor — "
                       f"no trade at this target (1.50R is the conservative fallback (the hot-scalp planner standard, owner order 2026-12-07, ticket 646323819) — NOT Paul's/Nina's number: no record settles one.)"}
@@ -896,8 +956,8 @@ def assess_tp1_qualification(*, entry: float, stop: float,
                 "planned_target": first,
                 "planned_net_r": first_r,
                 "reason": f"tp1_qualification: first target "
-                          f"{first:.2f} pays {first_r:.2f}R "
-                          f">= the family {floor_f:.2f}R "
+                          f"{_num_text(first, exact=True)} pays {_num_text(first_r, boundary=floor_f)}R "
+                          f">= the family {_num_text(floor_f)}R "
                           f"qualification floor (the 1.50R "
                           f"invariant still governs the "
                           f"ladder and the order path)"}
@@ -905,8 +965,8 @@ def assess_tp1_qualification(*, entry: float, stop: float,
             "first_net_r": first_r, "planned_target": None,
             "planned_net_r": 0.0,
             "reason": f"tp1_qualification: first target "
-                      f"{first:.2f} pays {first_r:.2f}R < "
-                      f"the family {floor_f:.2f}R "
+                      f"{_num_text(first, exact=True)} pays {_num_text(first_r, boundary=floor_f)}R < "
+                      f"the family {_num_text(floor_f)}R "
                       f"qualification floor — skipped, "
                       f"not re-targeted"}
 
@@ -1344,10 +1404,14 @@ def hold_policy_decision(*, thesis_intact: bool,
     confidence field is invented (none honest exists at order
     time — C stays x1.0).
     """
-    thesis = bool(thesis_intact)
-    structure = bool(structure_intact)
-    closed_through = bool(closed_through_invalidation)
-    valid = bool(within_validity)
+    # Exact bools only (geo9): "false"/1/object() truthiness
+    # dress held a pullback exit on a dead thesis, and a
+    # raising __bool__ crashed the policy.  Anything but the
+    # exact True/False the contract promises fails closed.
+    thesis = thesis_intact is True
+    structure = structure_intact is True
+    closed_through = closed_through_invalidation is not False
+    valid = within_validity is True
     hold = thesis and structure and not closed_through and valid
     if hold:
         reason = ("hold policy: thesis intact + zone/structure "
@@ -1369,17 +1433,41 @@ def hold_policy_decision(*, thesis_intact: bool,
 
 # ------------------------------------- 4. re-entry anchor
 def _anchor_from_band(*, top, bottom, tf: str, kind: str):
+    # Stored prices only (geo9): a string top / bool bottom /
+    # 1e308 band minted an anchor from corrupt shapes.
+    top_f = _price(top)
+    bottom_f = _price(bottom)
+    if top_f is None or bottom_f is None or top_f <= bottom_f:
+        return None
+    tf_text = _stored_str(tf)
+    kind_text = _stored_str(kind)
+    if tf_text is None or not tf_text.isascii() \
+            or not 0 < len(tf_text) <= 16 \
+            or kind_text is None or not kind_text.isascii() \
+            or not 0 < len(kind_text) <= 64 \
+            or _SECRET_RE.search(kind_text):
+        return None
+    return {"top": top_f, "bottom": bottom_f, "tf": tf_text,
+            "kind": kind_text}
+
+
+def _stored_dict(value) -> dict:
+    """A dict's stored items as a plain dict (no get callback),
+    or {} — a lying/raising dict subclass reads as stored."""
+    if not isinstance(value, dict):
+        return {}
     try:
-        top_f = float(top)
-        bottom_f = float(bottom)
-    except (TypeError, ValueError):
+        return {k: v for k, v in dict.items(value)
+                if type(k) is str}
+    except Exception:  # noqa: BLE001 - hostile dict subclass
+        return {}
+
+
+def _safe_attr(obj, name):
+    try:
+        return getattr(obj, name, None)
+    except Exception:  # noqa: BLE001 - raising property
         return None
-    if not (math.isfinite(top_f) and math.isfinite(bottom_f)):
-        return None
-    if top_f <= bottom_f:
-        return None
-    return {"top": top_f, "bottom": bottom_f, "tf": str(tf or "H1"),
-            "kind": str(kind)}
 
 
 def resolve_reentry_anchor(*, playbook, signal=None, ctx=None,
@@ -1409,9 +1497,9 @@ def resolve_reentry_anchor(*, playbook, signal=None, ctx=None,
     the setup carries no anchor at all (fail closed: no
     re-entry on unproven ground).
     """
-    ctx_d = dict(ctx or {})
-    lc = dict(getattr(signal, "live_context", None) or {}
-              or ctx_d.get("live_context") or {})
+    ctx_d = _stored_dict(ctx)
+    lc = _stored_dict(_safe_attr(signal, "live_context")) \
+        or _stored_dict(ctx_d.get("live_context"))
     # 1. Explicit anchor, stamped by the route.
     # Slice S4 (audit §3(f)/§4(f)): the stamp's third
     # home is the signal's live_context itself — family
@@ -1423,10 +1511,11 @@ def resolve_reentry_anchor(*, playbook, signal=None, ctx=None,
     # precedence 1 means it to.  The explicit stamp wins
     # wherever it lives; the VOL stamp is the resolved
     # coil anchor itself, so VOL's outcome is unchanged.
-    for src in (ctx_d.get("reentry_anchor"),
-                getattr(signal, "reentry_anchor", None),
-                lc.get("reentry_anchor")):
-        if isinstance(src, dict) and src.get("top") is not None \
+    for raw_src in (ctx_d.get("reentry_anchor"),
+                    _safe_attr(signal, "reentry_anchor"),
+                    lc.get("reentry_anchor")):
+        src = _stored_dict(raw_src)
+        if src.get("top") is not None \
                 and src.get("bottom") is not None:
             anchor = _anchor_from_band(
                 top=src.get("top"), bottom=src.get("bottom"),
@@ -1434,13 +1523,13 @@ def resolve_reentry_anchor(*, playbook, signal=None, ctx=None,
                 kind=src.get("kind") or "explicit")
             if anchor is not None:
                 return anchor
-    tf = str(lc.get("formation_tf")
-             or lc.get("management_context_timeframe")
-             or ctx_d.get("clock_tf") or "H1")
+    tf = _stored_str(lc.get("formation_tf")
+                     or lc.get("management_context_timeframe")
+                     or ctx_d.get("clock_tf")) or "H1"
     # 2. Session range (IB high/low).
-    day = lc.get("day") or {}
-    rng = day.get("range") if isinstance(day, dict) else None
-    if isinstance(rng, dict) and rng.get("high") is not None \
+    day = _stored_dict(lc.get("day"))
+    rng = _stored_dict(day.get("range"))
+    if rng.get("high") is not None \
             and rng.get("low") is not None:
         anchor = _anchor_from_band(top=rng.get("high"),
                                    bottom=rng.get("low"), tf=tf,
@@ -1448,8 +1537,8 @@ def resolve_reentry_anchor(*, playbook, signal=None, ctx=None,
         if anchor is not None:
             return anchor
     # 3. Vol coil.
-    coil = lc.get("coil")
-    if isinstance(coil, dict) and coil.get("high") is not None \
+    coil = _stored_dict(lc.get("coil"))
+    if coil.get("high") is not None \
             and coil.get("low") is not None:
         anchor = _anchor_from_band(top=coil.get("high"),
                                    bottom=coil.get("low"), tf=tf,
@@ -1457,8 +1546,8 @@ def resolve_reentry_anchor(*, playbook, signal=None, ctx=None,
         if anchor is not None:
             return anchor
     # 4. Value area (VAH/VAL).
-    value = lc.get("value")
-    if isinstance(value, dict) and value.get("vah") is not None \
+    value = _stored_dict(lc.get("value"))
+    if value.get("vah") is not None \
             and value.get("val") is not None:
         anchor = _anchor_from_band(top=value.get("vah"),
                                    bottom=value.get("val"), tf=tf,
@@ -1468,51 +1557,70 @@ def resolve_reentry_anchor(*, playbook, signal=None, ctx=None,
     # 5. QM level / neckline.
     if lc.get("qm_level") is not None \
             and lc.get("neckline") is not None:
-        try:
-            anchor = _anchor_from_band(
-                top=max(float(lc["qm_level"]),
-                        float(lc["neckline"])),
-                bottom=min(float(lc["qm_level"]),
-                           float(lc["neckline"])),
-                tf=tf, kind="qm_level")
-        except (TypeError, ValueError):
-            anchor = None
+        qm = _price(lc["qm_level"])
+        neck = _price(lc["neckline"])
+        anchor = _anchor_from_band(
+            top=max(qm, neck), bottom=min(qm, neck),
+            tf=tf, kind="qm_level") \
+            if qm is not None and neck is not None else None
         if anchor is not None:
             return anchor
     # 6. The signal's own entry zone (a real band).
-    zone = getattr(signal, "entry_zone", None)
-    if zone is not None:
-        try:
-            lo, hi = float(zone[0]), float(zone[1])
-        except (TypeError, ValueError, IndexError):
-            lo = hi = None
+    zone = _bounded_seq(_safe_attr(signal, "entry_zone"), cap=2)
+    if zone is not None and len(zone) == 2:
+        lo, hi = _price(zone[0]), _price(zone[1])
         if lo is not None and hi is not None and hi > lo:
             anchor = _anchor_from_band(top=hi, bottom=lo, tf=tf,
                                        kind="entry_zone")
             if anchor is not None:
                 return anchor
     # 7. The setup's own invalidation zone (entry <-> stop).
-    entry_ref = getattr(signal, "entry_ref", None)
+    entry_ref = _safe_attr(signal, "entry_ref")
     if entry_ref is None:
         entry_ref = ctx_d.get("entry_ref")
-    invalidation = getattr(signal, "invalidation", None)
+    invalidation = _safe_attr(signal, "invalidation")
     if invalidation is None:
         invalidation = ctx_d.get("invalidation")
     if entry_ref is not None and invalidation is not None:
-        try:
-            anchor = _anchor_from_band(
-                top=max(float(entry_ref), float(invalidation)),
-                bottom=min(float(entry_ref), float(invalidation)),
-                tf=str(ctx_d.get("clock_tf") or tf),
-                kind="invalidation_zone")
-        except (TypeError, ValueError):
-            anchor = None
+        ref_f = _price(entry_ref)
+        inv_f = _price(invalidation)
+        anchor = _anchor_from_band(
+            top=max(ref_f, inv_f), bottom=min(ref_f, inv_f),
+            tf=ctx_d.get("clock_tf") or tf,
+            kind="invalidation_zone") \
+            if ref_f is not None and inv_f is not None else None
         if anchor is not None:
             return anchor
     return None
 
 
 # --------------------------------------- 5. single geometry
+def _clean_geometry(value, depth=0):
+    """Deep plain copy of a geometry record (geo9): nested
+    legs cannot be mutated after the verdict through an
+    aliased container, secret-shaped strings never journal,
+    and hostile/deep shapes degrade to plain junk values."""
+    if depth > 6:
+        return None
+    if isinstance(value, dict):
+        return {k: _clean_geometry(v, depth + 1)
+                for k, v in _stored_dict(value).items()}
+    seq = _stored_iter(value)
+    if seq is not None:
+        items = list(itertools.islice(seq, 65))
+        if len(items) > 64:
+            return None
+        return [_clean_geometry(v, depth + 1) for v in items]
+    if isinstance(value, str):
+        text = _stored_str(value)
+        return _scrub_text(text)[:500] if text is not None else None
+    if type(value) in (int, float, bool, type(None)):
+        return value if type(value) is not float \
+            or math.isfinite(value) else None
+    num = _num(value)
+    return num
+
+
 def resolve_decision_geometry(*, trigger_geometry,
                               executed_geometry) -> dict:
     """One geometry source for the decision AND the execution.
@@ -1524,12 +1632,11 @@ def resolve_decision_geometry(*, trigger_geometry,
     the ladder (§2) are computed on it — and the trigger
     geometry rides as evidence, never as the decision number.
     Both are carried on the journal record with the executed
-    one marked as the decision geometry.
+    one marked as the decision geometry.  Records are deep
+    plain snapshots (geo9), never aliased caller containers.
     """
     return {"decision_geometry": "executed",
-            "decision": (dict(executed_geometry)
-                         if isinstance(executed_geometry, dict)
-                         else {}),
-            "evidence": (dict(trigger_geometry)
-                         if isinstance(trigger_geometry, dict)
-                         else {})}
+            "decision": _clean_geometry(executed_geometry)
+            if isinstance(executed_geometry, dict) else {},
+            "evidence": _clean_geometry(trigger_geometry)
+            if isinstance(trigger_geometry, dict) else {}}

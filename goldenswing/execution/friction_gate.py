@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import math
 import numbers
+import re
 from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
@@ -111,7 +112,7 @@ class FrictionAssessment:
         detail = dict.get(stored, "detail")
         dict.__setitem__(
             stored, "detail",
-            str.__str__(detail)[:500]
+            _scrub_text(str.__str__(detail))[:500]
             if isinstance(detail, str) else "")
         if dict.get(stored, "refused") is not True \
                 and not _pass_consistent(stored):
@@ -135,7 +136,7 @@ class FrictionAssessment:
                     or not _pass_consistent(stored)
             if name == "detail":
                 detail = dict.get(stored, "detail")
-                return str.__str__(detail)[:500] \
+                return _scrub_text(str.__str__(detail))[:500] \
                     if isinstance(detail, str) else ""
             return _finite(dict.get(stored, name))
         return object.__getattribute__(self, name)
@@ -166,6 +167,41 @@ def _pass_consistent(stored: dict) -> bool:
         and abs(ratio - spread / stop) <= 1e-12 * max(1.0, ratio)
 
 
+_SECRET_RE = re.compile(
+    r"(?i)(?:sk-[A-Za-z0-9_-]{8,}|bearer\s+\S+|"
+    r"(?:api[_-]?key|token|secret|password|passwd)\s*[:=]\s*\S+|"
+    r"\b[A-Fa-f0-9]{32,}\b|\b[A-Za-z0-9_+/=-]{40,}\b)")
+
+
+def _scrub_text(text: str) -> str:
+    """Secret-shaped substrings never ride a journaled
+    reason/detail/label (geo9): a forged detail or extension
+    source carrying a credential shape is redacted, the
+    verdict itself unchanged."""
+    return _SECRET_RE.sub("[redacted]", text)
+
+
+def _num_text(value: float, places: int = 2,
+              boundary: float | None = None,
+              exact: bool = False) -> str:
+    """Boundary-honest rendering (geo9): 1.4999R must not
+    print as 1.50R beside a 1.50R floor, and a sub-cent
+    price must not print as the floor price.  Values whose
+    short form does not dress across the boundary keep it;
+    dressed values print the deciding precision."""
+    dressed = boundary is not None \
+        and round(value, places) == round(boundary, places) \
+        and abs(value - boundary) > 1e-12
+    sub_cent = exact and abs(value * 100
+                             - round(value * 100)) > 1e-6
+    if not dressed and not sub_cent:
+        return f"{value:.{places}f}"
+    text = f"{value:.10f}".rstrip("0")
+    if "." in text:
+        whole, frac = text.split(".")
+        text = whole + "." + frac.ljust(places, "0")
+    return text
+
 def _finite(value) -> float | None:
     """float(value) when it is a real, finite number, else None.
 
@@ -185,7 +221,13 @@ def _finite(value) -> float | None:
         # (exec9c, the tick-tier precedent): refusing it
         # refused every Decimal-dressed entry unmeasured.  A
         # Decimal subclass (lying __float__) stays refused.
-        return float(value) if value.is_finite() else None
+        if not value.is_finite():
+            return None
+        out = float(value)
+        # Decimal('1E+999999') is finite as a Decimal and
+        # overflows to inf as a float (geo9): never journal
+        # or compare an infinite spread/entry.
+        return out if math.isfinite(out) else None
     if isinstance(value, bool) \
             or not isinstance(value, numbers.Real):
         return None
@@ -213,7 +255,9 @@ def _finite(value) -> float | None:
 def _safe_repr(value) -> str:
     # Exact plain types only (geo6): a subclass repr claims
     # whatever it wants journaled; name the type instead.
-    if type(value) in (int, float, str, bool, type(None)):
+    if type(value) is str:
+        return repr(_scrub_text(value))[:80]
+    if type(value) in (int, float, bool, type(None)):
         return repr(value)[:80]
     return f"<{type(value).__name__}>"
 
@@ -321,8 +365,8 @@ def assess_entry_friction(*, entry, stop, spread_price=None,
         return _Fric(
             refused=True, stop_distance=stop_distance,
             spread_price=spread,
-            detail=f"friction gate: spread {spread:.2f} beyond "
-                   f"half the entry price {entry_f:.2f} — "
+            detail=f"friction gate: spread {_num_text(spread, exact=True)} beyond "
+                   f"half the entry price {_num_text(entry_f, exact=True)} — "
                    "corrupt quote, no order")
     ratio = spread / stop_distance
     if not math.isfinite(ratio) or ratio > 0.10:
@@ -333,10 +377,10 @@ def assess_entry_friction(*, entry, stop, spread_price=None,
             refused=True, spread_price=spread,
             stop_distance=stop_distance,
             ratio=ratio if math.isfinite(ratio) else None,
-            detail=f"friction gate: spread {spread:.2f} "
+            detail=f"friction gate: spread {_num_text(spread, exact=True)} "
                    f"({spread_src}) / stop distance "
-                   f"{stop_distance:.2f} = "
-                   f"{ratio:.3f} > "
+                   f"{_num_text(stop_distance, exact=True)} = "
+                   f"{_num_text(ratio, 3, boundary=0.10)} > "
                    f"{0.10:.2f} — entry refused, "
                    "setup stays alive for reevaluation")
     # Epsilon floors (size4c): ratio alone admits an epsilon
@@ -361,6 +405,6 @@ def assess_entry_friction(*, entry, stop, spread_price=None,
     return _Fric(
         refused=False, spread_price=spread,
         stop_distance=stop_distance, ratio=ratio,
-        detail=f"friction ok: spread {spread:.2f} ({spread_src}) "
-               f"/ stop {stop_distance:.2f} = {ratio:.3f} <= "
+        detail=f"friction ok: spread {_num_text(spread, exact=True)} ({spread_src}) "
+               f"/ stop {_num_text(stop_distance, exact=True)} = {_num_text(ratio, 3, boundary=0.10)} <= "
                f"{0.10:.2f}")

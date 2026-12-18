@@ -63,6 +63,7 @@ the setup is more likely dead than alive), not a fit.
 """
 from __future__ import annotations
 
+import base64
 import json
 import math
 import re
@@ -72,6 +73,7 @@ from decimal import Decimal
 from fractions import Fraction
 from functools import lru_cache
 from itertools import islice
+from types import MappingProxyType
 
 #: Conviction below this = the setup is dead.  Doctrine, not a
 #: fit: at 0.35 the evidence says the setup is roughly twice as
@@ -154,6 +156,47 @@ _AGE_TOKENS = frozenset({
     "age", "ages", "aged", "aging", "elapsed", "stale",
     "staleness", "ttl", "expiry", "expire", "expires",
     "lifetime", "timeout", "waited", "waiting"})
+# Known vocabulary for leet/encoded respelling folds (geo9c):
+# "4g3"/"YWdl" argued as fresh clock voices, "structur3"
+# voted twice, "a1ive": false restored alive, "b0ttom" hid
+# the zone.  A respelling that folds to a known word IS that
+# word; unknown names keep their own identity untouched.
+_KNOWN_NAMES = frozenset({
+    "bias_alignment", "structure", "opposing_displacement",
+    "level_integrity", "invalidation_breach",
+    "distance_approach", "session", "volatility", "rescore",
+    "regime", "absorption", "candle_patterns",
+    "geometry_incoherence", "liquidity", "unknown",
+    "direction", "level", "invalidation", "zone", "target",
+    "atr", "frames", "entry_tf", "price", "current_score",
+    "score_floor", "placed_score", "regime_direction",
+    "age_bars", "bars_in_zone", "touches", "extra", "kind",
+    "hour_utc", "atr_ratio", "recent_move_atr",
+    "bottom", "top", "low", "high", "open", "close",
+    "volume", "vol", "o", "h", "l", "c", "v",
+    "closing_price", "opening_price",
+    "prior", "log_odds", "bars_judged", "alive",
+    "conviction", "movers", "last_movers", "weights",
+    "outcomes", "limit", "stop",
+    "false", "no", "dead", "off", "killed", "inactive",
+    "closed", "true", "yes", "live", "active", "open_",
+}) | _AGE_NAMES | _AGE_TOKENS
+_LEET = str.maketrans({
+    "0": "o", "1": "i", "2": "z", "3": "e", "4": "a",
+    "5": "s", "6": "g", "7": "t", "8": "b", "9": "g",
+    "@": "a", "$": "s", "!": "i", "+": "t"})
+_ROT13 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz",
+    "nopqrstuvwxyzabcdefghijklm")
+
+
+def _leet_variants(name: str):
+    yield name.translate(_LEET)
+    # _LEET already mapped 1->i; rebuild the 1->l reading.
+    if "1" in name:
+        yield name.translate(
+            str.maketrans({**{c: _LEET[ord(c)] for c in "023456789@$!+"},
+                           "1": "l"}))
 
 
 def _fin(v):
@@ -204,15 +247,29 @@ def _dress_num(v):
     try:
         if type(v) in (Decimal, Fraction):
             f = float(v)
-        elif isinstance(v, str):
-            text = str.__str__(v).strip()
+        elif isinstance(v, (str, bytes, bytearray)):
+            # Bytes/unicode dress (geo9c): b"-3", a unicode
+            # minus, accounting "(3)" and trailing "3-" all
+            # restored a dead record alive.
+            text = bytes(v).decode("ascii") \
+                if isinstance(v, (bytes, bytearray)) \
+                else str.__str__(v)
+            text = unicodedata.normalize("NFKC", text).strip()
+            text = text.replace("\u2212", "-")
+            neg = False
+            if text.startswith("(") and text.endswith(")"):
+                neg, text = True, text[1:-1].strip()
+            if text.endswith("-") and len(text) > 1:
+                neg, text = True, text[:-1].strip()
             if text.endswith("%"):
                 f = float(text[:-1]) / 100.0
             else:
                 f = float(text)
+            if neg:
+                f = -abs(f)
         else:
             return None
-    except (ValueError, OverflowError):
+    except (ValueError, OverflowError, UnicodeDecodeError):
         return None
     return f if math.isfinite(f) else None
 
@@ -310,8 +367,8 @@ def _canonical_values(record, name):
     ``name`` — respelled critical keys ("alive\u200b": false)
     were ignored and the dead marker never capped."""
     return [v for k, v in record.items()
-            if isinstance(k, str)
-            and _canonical_name(k) == name]
+            if _key_text(k) is not None
+            and _canonical_name(_key_text(k)) == name]
 
 
 def _pos(v):
@@ -366,8 +423,54 @@ def _canonical_name(v) -> str:
         # subclass __eq__/__hash__ never touches the cache,
         # and the producer vocabulary is a few dozen names
         # re-canonicalized ~600k times in one QM scan.
-        return _canonical_name_plain(str.__str__(v))
+        text = str.__str__(v)
+        if text not in _KNOWN_NAMES:
+            decoded = _decoded_known(text)
+            if decoded is not None:
+                return decoded
+        return _canonical_name_plain(text)
     return "unknown"
+
+
+@lru_cache(maxsize=8192)
+def _decoded_known(text: str):
+    """Encoded spelling of a known word, or None (geo9c):
+    base64/hex/percent/rot13 "age" argued with force as a
+    fresh producer.  Only a decode landing exactly on the
+    known vocabulary folds; anything else is its own name."""
+    raw = text.strip()
+    if not raw or len(raw) > _MAX_NAME:
+        return None
+    candidates = []
+    if "%" in raw:
+        try:
+            candidates.append(re.sub(
+                r"%([0-9a-fA-F]{2})",
+                lambda m: chr(int(m.group(1), 16)), raw))
+        except ValueError:
+            pass
+    if re.fullmatch(r"[0-9a-fA-F]{4,}", raw) \
+            and len(raw) % 2 == 0:
+        try:
+            candidates.append(bytes.fromhex(raw).decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    if re.fullmatch(r"[A-Za-z0-9+/=_-]{4,}", raw) \
+            and any(c.isalpha() for c in raw):
+        try:
+            padded = raw + "=" * (-len(raw) % 4)
+            candidates.append(base64.b64decode(
+                padded, validate=False).decode("ascii"))
+        except Exception:  # noqa: BLE001,S110 — not base64
+            pass
+    candidates.append(raw.lower().translate(_ROT13))
+    for cand in candidates:
+        if cand and cand.isascii() and re.fullmatch(
+                r"[A-Za-z0-9_ -]+", cand):
+            name = _canonical_name_plain(cand)
+            if name in _KNOWN_NAMES or name == "age":
+                return name
+    return None
 
 
 @lru_cache(maxsize=8192)
@@ -388,6 +491,17 @@ def _canonical_name_plain(v: str) -> str:
     tokens = [t.rstrip("0123456789") for t in name.split("_")]
     if any(t in _AGE_TOKENS for t in tokens):
         return "age"
+    # Leet respelling of a known word is that word (geo9c).
+    if name not in _KNOWN_NAMES and any(
+            c in name for c in "0123456789"):
+        for variant in _leet_variants(name):
+            if variant in _KNOWN_NAMES:
+                return "age" if variant in _AGE_NAMES \
+                    or variant in _AGE_TOKENS else variant
+            vtokens = [t.rstrip("0123456789")
+                       for t in variant.split("_")]
+            if any(t in _AGE_TOKENS for t in vtokens):
+                return "age"
     return name
 
 
@@ -410,6 +524,14 @@ def _canonical_name_slow(v: str):
     text = text.lower().translate(_CONFUSABLES)
     if not text.isascii():
         return None
+    # Symbol leet ("@ge", "sr_fl!p" shape): fold only when
+    # the reading lands on a known word (geo9c).
+    if any(c in text for c in "@$!+"):
+        folded = re.sub(
+            r"[^a-z0-9]+", "_",
+            text.translate(_LEET)).strip("_")
+        if folded in _KNOWN_NAMES:
+            return folded
     name = re.sub(r"[^a-z0-9]+", "_", text).strip("_")
     if not name or len(name) > _MAX_NAME:
         return None
@@ -424,17 +546,30 @@ def _weight_key(k):
     """Canonical weight-dict key or None: non-str/empty/
     overlong keys are dropped, never folded into the
     "unknown" producer's weight."""
-    if not isinstance(k, str):
+    text = _key_text(k)
+    if text is None:
         return None
-    name = _canonical_name(k)
+    name = _canonical_name(text)
     if name == "unknown" \
-            and str.__str__(k).strip().lower() != "unknown":
+            and text.strip().lower() != "unknown":
         return None
     return name
 
 
+_SECRET_RE = re.compile(
+    r"(?i)(api[_-]?key|password|passwd|secret|token|bearer)"
+    r"\s*[:=]?\s*\S+"
+    r"|\b(?:sk-|ghp_|github_pat_|AKIA|xox[bap]-)[A-Za-z0-9_-]+"
+    r"|\b[0-9a-fA-F]{32,}\b")
+
+
 def _detail(v) -> str:
-    return _clean_text(v[:_MAX_DETAIL]) if type(v) is str else ""
+    if type(v) is not str:
+        return ""
+    # Secret-shaped detail never journals (geo9c: an
+    # api_key in evidence detail printed in the kill line).
+    return _clean_text(
+        _SECRET_RE.sub("[redacted]", v[:_MAX_DETAIL]))
 
 
 def _evidence_items(evidence) -> list:
@@ -451,11 +586,18 @@ def _evidence_items(evidence) -> list:
         return []
     stored = _stored_seq(evidence)
     if stored is not None:
-        return stored
+        # Copies (geo9c): the caller's Evidence object forged
+        # after the snapshot must not rewrite the reading.
+        return [_copy_evidence(x) if isinstance(x, Evidence)
+                else x for x in stored]
     out = []
     try:
         for item in evidence:
-            out.append(item)
+            # Copy AT YIELD (geo9c): a generator mutating the
+            # reading it just yielded flipped a kill to support
+            # before the judge read the collected list.
+            out.append(_copy_evidence(item)
+                       if isinstance(item, Evidence) else item)
             if len(out) >= _MAX_EVIDENCE:
                 break
     except Exception:  # noqa: BLE001 — broken stream: keep
@@ -638,7 +780,9 @@ DEFAULT_WEIGHTS: dict[str, float] = {
     "liquidity": 0.8,
     "age": 0.0,
 }
-_DEFAULT_WEIGHTS = dict(DEFAULT_WEIGHTS)
+_DEFAULT_WEIGHTS = MappingProxyType(
+    dict(DEFAULT_WEIGHTS))  # geo9c: mutating the private
+# defaults re-weighted every fresh judge
 
 
 @dataclass
@@ -1021,6 +1165,15 @@ class ValidityState:
         # "false" / numpy False were ignored and log_odds
         # alone resurrected the setup).
         def _dead_marker(v):
+            if isinstance(v, (list, tuple)):
+                stored = _stored_seq(v, 4)
+                return bool(stored) and len(stored) == 1 \
+                    and _dead_marker(stored[0])
+            if isinstance(v, (bytes, bytearray)):
+                try:
+                    v = bytes(v).decode("ascii")
+                except UnicodeDecodeError:
+                    return False
             if v is False:
                 return True
             if type(v) in (int, float) and v == 0:
@@ -1419,13 +1572,16 @@ def _ctx_snapshot(ctx: dict) -> dict:
             for k, v in _stored_items(ctx, 10000)}
 
 
-def _registry() -> tuple:
+def _registry(_shipped=None) -> tuple:
     """Shipped producers always gather (geo8c: clearing the
     public registry removed the breach producer and a
     breached setup argued support); registered extras join
     them, identity-deduped.  Removing an extra from
-    ``_PRODUCERS`` still unregisters it."""
-    out = list(_SHIPPED_PRODUCERS)
+    ``_PRODUCERS`` still unregisters it.  The shipped tuple
+    is captured as a default at import (geo9c: rebinding
+    ``_SHIPPED_PRODUCERS = ()`` removed them all)."""
+    out = list(_shipped if _shipped is not None
+               else _SHIPPED_PRODUCERS)
     try:
         extras = list(_PRODUCERS)
     except Exception:  # noqa: BLE001 — forged registry
@@ -1577,9 +1733,84 @@ def _geometry_kill(ctx):
     if _zone_corrupt(ctx.get("zone")):
         return "zone bounds duplicate or ambiguous"
     bottom, top = _zone_bounds(ctx.get("zone"))
-    if bottom is not None and top is not None \
-            and top - bottom <= bottom * 1e-6:
+    if bottom is None or top is None:
+        # Dress bounds (geo9c): an inverted zone in string
+        # dress abstained instead of incohering.
+        db, dt = _zone_bounds_dress(ctx.get("zone"))
+        if db is not None and dt is not None \
+                and dt - db <= db * 1e-6:
+            return "zone inverted or zero-width"
+        return None
+    if top - bottom <= bottom * 1e-6:
         return "zone inverted or zero-width"
+    # Absurd width / foreign scale (geo9c): a 100-10000 zone
+    # argued level support on trivial overlap, and a cents-
+    # scale 36.9-37 zone read "intact" against a 3690 price.
+    atr = _atr(ctx)
+    if atr is not None and top - bottom > 20.0 * atr:
+        return "zone absurdly wide"
+    if bottom > level * 2.0 or top < level / 2.0:
+        return "zone foreign scale vs level"
+    return None
+
+
+def _zone_bounds_dress(zone):
+    """Zone bounds reading numeric dress, or (None, None)."""
+    if isinstance(zone, dict):
+        vals = {}
+        for k, v in _stored_items(zone, 16):
+            text = _key_text(k)
+            if text is not None:
+                name = {"low": "bottom", "high": "top"}.get(
+                    _canonical_name(text),
+                    _canonical_name(text))
+                vals[name] = v
+        raw = (vals.get("bottom"), vals.get("top"))
+    else:
+        stored = _stored_seq(zone, 4)
+        raw = tuple(stored) if stored is not None \
+            and len(stored) == 2 else (None, None)
+    out = []
+    for v in raw:
+        f = _pos(v)
+        if f is None:
+            dress = _dress_num(v)
+            f = dress if dress is not None and dress > 0 \
+                else None
+        out.append(f)
+    return out[0], out[1]
+
+
+def _dress_breach(ctx):
+    """Breach fact in numeric dress, or None (geo9c): price
+    "3670" through invalidation abstained the breach producer
+    while rescore argued support.  Dress is honored only in
+    the dead direction, as in restore."""
+    d = _dir(ctx.get("direction"))
+    if d is None:
+        return None
+    price_raw, inv_raw = ctx.get("price"), ctx.get("invalidation")
+    price, inv = _pos(price_raw), _pos(inv_raw)
+    dress = False
+    if price is None:
+        cand = _dress_num(price_raw)
+        if cand is not None and cand > 0:
+            price, dress = cand, True
+    if inv is None:
+        cand = _dress_num(inv_raw)
+        if cand is not None and cand > 0:
+            inv, dress = cand, True
+    if not dress or price is None or inv is None:
+        return None
+    level = _pos(ctx.get("level"))
+    if level is not None and (level - inv) * d <= 0:
+        return None
+    if (inv - price) * d > 0:
+        return Evidence(
+            "invalidation_breach", -1.0,
+            f"close {price:.2f} through invalidation "
+            f"{inv:.2f} (dress read)",
+            force=-4.0)
     return None
 
 
@@ -1640,6 +1871,9 @@ def gather_evidence(ctx: dict) -> list:
             "invalidation_breach", -1.0,
             "duplicate canonical context keys — corrupt record",
             force=-4.0)]
+    breach = _dress_breach(ctx)
+    if breach is not None:
+        return [breach]
     incoherent = _geometry_kill(ctx)
     if incoherent is not None:
         # Named geometry evidence, not a breach claim:
@@ -1658,7 +1892,7 @@ def gather_evidence(ctx: dict) -> list:
     # Extra readings snapshot before producers run: a
     # producer mutating the caller's extra list (reentrancy)
     # must not inject readings into this gather.
-    extra_snapshot = [_sound_evidence(e)
+    extra_snapshot = [_copy_evidence(e)
                       for e in _evidence_items(ctx.get("extra"))
                       if isinstance(e, Evidence)]
     out: list = []
@@ -1670,7 +1904,10 @@ def gather_evidence(ctx: dict) -> list:
             # a crashed read is not evidence against the setup
             ev = None
         if isinstance(ev, Evidence):
-            out.append(_sound_evidence(ev))
+            # Copy (geo9c): a later producer mutating the
+            # object an earlier producer returned flipped its
+            # reading before the judge saw the gather.
+            out.append(_copy_evidence(ev))
     out.extend(extra_snapshot)
     return out
 
@@ -2351,3 +2588,4 @@ def _age(ctx: dict):
 
 #: Shipped producers, frozen at import (geo8c registry).
 _SHIPPED_PRODUCERS = tuple(_PRODUCERS)
+_registry.__defaults__ = (_SHIPPED_PRODUCERS,)

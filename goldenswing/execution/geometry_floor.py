@@ -75,6 +75,7 @@ import array
 import itertools
 import math
 import numbers
+import re
 from collections import deque
 from dataclasses import dataclass
 from fractions import Fraction
@@ -156,7 +157,7 @@ class GeometryAssessment:
         detail = dict.get(stored, "detail")
         dict.__setitem__(
             stored, "detail",
-            str.__str__(detail)[:500]
+            _scrub_text(str.__str__(detail))[:500]
             if isinstance(detail, str) else "")
         if dict.get(stored, "refused") is not True \
                 and not _pass_consistent(stored):
@@ -181,7 +182,7 @@ class GeometryAssessment:
                     or not _pass_consistent(stored)
             if name == "detail":
                 detail = dict.get(stored, "detail")
-                return str.__str__(detail)[:500] \
+                return _scrub_text(str.__str__(detail))[:500] \
                     if isinstance(detail, str) else ""
             return _finite(dict.get(stored, name))
         return object.__getattribute__(self, name)
@@ -233,6 +234,41 @@ def _pass_consistent(stored: dict) -> bool:
         <= 1e-12 * max(1.0, rng_x)
 
 
+_SECRET_RE = re.compile(
+    r"(?i)(?:sk-[A-Za-z0-9_-]{8,}|bearer\s+\S+|"
+    r"(?:api[_-]?key|token|secret|password|passwd)\s*[:=]\s*\S+|"
+    r"\b[A-Fa-f0-9]{32,}\b|\b[A-Za-z0-9_+/=-]{40,}\b)")
+
+
+def _scrub_text(text: str) -> str:
+    """Secret-shaped substrings never ride a journaled
+    reason/detail/label (geo9): a forged detail or extension
+    source carrying a credential shape is redacted, the
+    verdict itself unchanged."""
+    return _SECRET_RE.sub("[redacted]", text)
+
+
+def _num_text(value: float, places: int = 2,
+              boundary: float | None = None,
+              exact: bool = False) -> str:
+    """Boundary-honest rendering (geo9): 1.4999R must not
+    print as 1.50R beside a 1.50R floor, and a sub-cent
+    price must not print as the floor price.  Values whose
+    short form does not dress across the boundary keep it;
+    dressed values print the deciding precision."""
+    dressed = boundary is not None \
+        and round(value, places) == round(boundary, places) \
+        and abs(value - boundary) > 1e-12
+    sub_cent = exact and abs(value * 100
+                             - round(value * 100)) > 1e-6
+    if not dressed and not sub_cent:
+        return f"{value:.{places}f}"
+    text = f"{value:.10f}".rstrip("0")
+    if "." in text:
+        whole, frac = text.split(".")
+        text = whole + "." + frac.ljust(places, "0")
+    return text
+
 def _finite(value) -> float | None:
     """float(value) when it is a real, finite number, else None.
 
@@ -276,7 +312,9 @@ def _price(value) -> float | None:
 def _safe_repr(value) -> str:
     # Exact plain types only (geo6): a subclass repr claims
     # whatever it wants journaled; name the type instead.
-    if type(value) in (int, float, str, bool, type(None)):
+    if type(value) is str:
+        return repr(_scrub_text(value))[:80]
+    if type(value) in (int, float, bool, type(None)):
         return repr(value)[:80]
     return f"<{type(value).__name__}>"
 
@@ -368,7 +406,8 @@ def _machinery_snapshot():
     fails closed.  The checker closure captures the
     snapshot, so replacing this function changes nothing."""
     names = (
-        "_finite", "_price", "_safe_repr", "_direction",
+        "_finite", "_scrub_text", "_num_text", "_price",
+        "_safe_repr", "_direction",
         "_stored_iter", "_nearest_target", "_clean",
         "_x_text", "_revalidated", "_pass_consistent",
         "_machinery_snapshot", "GeometryAssessment",
@@ -494,7 +533,7 @@ def assess_geometry(*, entry, invalidation, targets=None,
         return _Geo(
             refused=True, **measured,
             detail="geometry floor: a geometry leg beyond "
-                   f"{100.0:.0f}x ATR (invalidation {inv_x:.2f}x, "
+                   f"{100.0:.0f}x ATR (invalidation {_num_text(inv_x, boundary=0.30)}x, "
                    f"target {tgt_x}) — corrupt geometry, no order")
     if declared == "corrupt":
         return _Geo(
@@ -518,7 +557,7 @@ def assess_geometry(*, entry, invalidation, targets=None,
         return _Geo(
             refused=True, **measured,
             detail=f"geometry floor: invalidation distance "
-                   f"{inv_signed:.2f} = {inv_x:.2f}x ATR < "
+                   f"{_num_text(inv_signed, exact=True)} = {_num_text(inv_x, boundary=0.30)}x ATR < "
                    f"{0.30:.2f}x ATR — the stop "
                    "fits inside noise, no order")
     if declared == "none":
@@ -526,8 +565,8 @@ def assess_geometry(*, entry, invalidation, targets=None,
             refused=False, atr=atr_f, inv_distance=inv_signed,
             inv_x=inv_x, range_distance=inv_signed,
             range_x=inv_x,
-            detail=f"geometry ok: invalidation {inv_signed:.2f} "
-                   f"= {inv_x:.2f}x ATR >= "
+            detail=f"geometry ok: invalidation {_num_text(inv_signed, exact=True)} "
+                   f"= {_num_text(inv_x, boundary=0.30)}x ATR >= "
                    f"{0.30:.2f}x ATR; no declared "
                    "target (target check skipped)")
     if declared == "wrong_side":
@@ -541,16 +580,16 @@ def assess_geometry(*, entry, invalidation, targets=None,
         return _Geo(
             refused=True, **measured,
             detail=f"geometry floor: target distance "
-                   f"{tgt_signed:.2f} = {tgt_x:.2f}x ATR < "
+                   f"{_num_text(tgt_signed, exact=True)} = {_num_text(tgt_x, boundary=1.00)}x ATR < "
                    f"{1.00:.2f}x ATR — the target fits "
                    "inside noise, no order")
     return _Geo(
         refused=False, **measured,
-        detail=f"geometry ok: invalidation {inv_signed:.2f} = "
-               f"{inv_x:.2f}x ATR >= {0.30:.2f}x "
-               f"ATR; target {tgt_signed:.2f} = {tgt_x:.2f}x ATR "
+        detail=f"geometry ok: invalidation {_num_text(inv_signed, exact=True)} = "
+               f"{_num_text(inv_x, boundary=0.30)}x ATR >= {0.30:.2f}x "
+               f"ATR; target {_num_text(tgt_signed, exact=True)} = {_num_text(tgt_x, boundary=1.00)}x ATR "
                f">= {1.00:.2f}x ATR; range "
-               f"{range_x:.2f}x ATR")
+               f"{_num_text(range_x)}x ATR")
 
 
 def _clean(value):
@@ -560,9 +599,10 @@ def _clean(value):
     return out
 
 
-def _x_text(value) -> str:
+def _x_text(value, boundary=None) -> str:
     out = _clean(value)
-    return f"{out:.2f}x ATR" if out is not None else "not measured"
+    return f"{_num_text(out, boundary=boundary)}x ATR" \
+        if out is not None else "not measured"
 
 
 def _revalidated(geo) -> GeometryAssessment:
@@ -605,9 +645,9 @@ def floor_verdict_line(geo: GeometryAssessment) -> str:
     """
     geo = _revalidated(geo)
     legs = (
-        f"invalidation {_x_text(geo.inv_x)} "
+        f"invalidation {_x_text(geo.inv_x, 0.30)} "
         f"(floor {0.30:.2f}x ATR), "
-        f"target {_x_text(geo.tgt_x)} "
+        f"target {_x_text(geo.tgt_x, 1.00)} "
         f"(floor {1.00:.2f}x ATR)")
     if geo.refused is not False:
         detail = geo.detail if isinstance(geo.detail, str) else ""

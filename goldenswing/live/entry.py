@@ -177,6 +177,10 @@ def evaluate_smt(direction: int, *, dxy_frame=None,
             return None
         return pd.DataFrame(arrays, index=index)
 
+    if silver_frame is not None and silver_frame is dxy_frame:
+        # One identity counted twice (geo9b): the same frame
+        # aliased as DXY and silver cancelled its own fail.
+        silver_frame = None
     dxy_frame = _smt_snapshot(dxy_frame) \
         if dxy_frame is not None else None
     silver_frame = _smt_snapshot(silver_frame) \
@@ -477,27 +481,115 @@ _CONFUSABLES = str.maketrans({
     "\u03b5": "e", "\u03bf": "o", "\u03c1": "p",
     "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
     "\u03b9": "i", "\u03ba": "k", "\u03bd": "v",
-    "\u03bc": "u",
+    "\u03bc": "u", "\u043c": "m", "\u043d": "h",
+    "\u0442": "t", "\u0432": "b", "\u043a": "k",
+    "\u0433": "r", "\u0434": "d", "\u03b2": "b",
+})
+
+#: Leet respellings (geo9b): "m1ssed" / "mi$$ed" / "R3D"
+#: spell the verdict they dress as — they bind, never
+#: proceed as unknown text.
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e",
+                       "4": "a", "5": "s", "7": "t",
+                       "@": "a", "$": "s"})
+
+_KNOWN_VOCAB = frozenset({
+    "confirm", "wait_retracement", "wait_fvg",
+    "wait_structure", "stale", "mitigated", "missed",
+    "invalid", "complex_pullback", "minor", "major",
+    "green", "yellow", "red", "choch", "bos", "msb",
+    "none", "limit", "market",
 })
 
 
-def _fold_vocab(value) -> str:
-    """Vocabulary from stored text (geo7b): NFKC + confusable
-    homoglyphs + combining/format marks + punctuation all
-    fold to the word they spell — "missed\u0301", Cyrillic-
-    e "missed" and "missed!" bind as missed, never proceed
-    as an unknown verdict."""
-    if not isinstance(value, str):
-        return ""
-    folded = unicodedata.normalize("NFKC", str.__str__(value))
+def _decode_vocab_text(text: str) -> str:
+    """Encoded respellings decoded bounded (geo9b):
+    percent / HTML-entity / literal unicode escapes, up to
+    double encoding — "miss%65d" spells missed."""
+    import html as _html
+    import re as _re
+    import urllib.parse as _url
+
+    for _ in range(3):
+        prev = text
+        text = _html.unescape(text)
+        text = _url.unquote(text)
+        text = _re.sub(
+            r"\\u([0-9a-fA-F]{4})",
+            lambda m: chr(int(m.group(1), 16)), text)
+        text = _re.sub(
+            r"\\x([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), text)
+        if text == prev:
+            break
+    return text
+
+
+def _fold_plain(text: str) -> str:
+    # Lower BEFORE the confusable map (geo9b): an uppercase
+    # Cyrillic IE in "MISS\u0415D" missed the lowercase-only
+    # table and proceeded as an unknown verdict.
+    folded = unicodedata.normalize(
+        "NFKC", _decode_vocab_text(text)).lower()
     folded = folded.translate(_CONFUSABLES)
     folded = unicodedata.normalize("NFD", folded)
     folded = "".join(
         ch for ch in folded
         if unicodedata.category(ch) not in ("Mn", "Me", "Cf"))
-    folded = unicodedata.normalize("NFC", folded).lower()
+    folded = unicodedata.normalize("NFC", folded)
+    folded = folded.translate(_LEET)
     out = "".join(ch if ch.isalnum() else "_" for ch in folded)
     return "_".join(part for part in out.split("_") if part)
+
+
+def _fold_vocab(value) -> str:
+    """Vocabulary from stored text (geo7b/geo9b): NFKC +
+    confusable homoglyphs (either case) + combining/format
+    marks + punctuation + leet + percent/html/unicode
+    encoding all fold to the word they spell; a base64
+    token decoding to a KNOWN verdict binds as that verdict
+    — never proceed as an unknown spelling."""
+    if not isinstance(value, str):
+        return ""
+    raw = str.__str__(value)
+    folded = _fold_plain(raw)
+    if folded in _KNOWN_VOCAB:
+        return folded
+    token = raw.strip()
+    if len(token) >= 4 and len(token) % 4 == 0:
+        import base64 as _b64
+        import re as _re
+
+        if _re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", token):
+            try:
+                decoded = _b64.b64decode(
+                    token, validate=True).decode("utf-8")
+            except Exception:  # noqa: BLE001 - not base64
+                decoded = ""
+            decoded_fold = _fold_plain(decoded) if decoded \
+                else ""
+            if decoded_fold in _KNOWN_VOCAB:
+                return decoded_fold
+    return folded
+
+
+def _index_strictly_increasing(index) -> bool:
+    """One bar, one timestamp, in order (geo9b): a
+    duplicated last-bar index counted one bar twice into a
+    confirmation, and a spliced future bar reordered the
+    sequence the verdicts read.  Uncomparable/bool/NaT
+    stamps are corrupt, never a sequence."""
+    for prev, cur in zip(index, index[1:]):  # noqa: RUF007
+        if isinstance(prev, bool) or isinstance(cur, bool):
+            return False
+        try:
+            ok = prev < cur
+        except Exception:  # noqa: BLE001 - uncomparable
+            return False
+        if ok is not True and not (
+                isinstance(ok, np.bool_) and bool(ok)):
+            return False
+    return True
 
 
 def _stored_frame(frame, cols=("open", "high", "low", "close")):
@@ -519,7 +611,8 @@ def _stored_frame(frame, cols=("open", "high", "low", "close")):
         stored_index = pd.DataFrame.__dict__["index"].__get__(
             frame, pd.DataFrame)
         index = pd.Index.to_list(stored_index)
-        if len(index) != n:
+        if len(index) != n \
+                or not _index_strictly_increasing(index):
             return None
         arrays = {}
         for col in cols:
@@ -637,6 +730,35 @@ def _cap_ceiling(value, canonical: float) -> float:
         else canonical
 
 
+def _cap_ceiling_exact(value, canonical: float) -> Fraction:
+    """Ceiling cap judged exact (geo9b): dress a hair under
+    the canonical bound rounded onto it in float."""
+    exact = _exact_frac(value)
+    canon = Fraction(str(canonical))
+    if exact is None or exact <= 0:
+        return canon
+    return min(exact, canon)
+
+
+def _safe_label(value) -> str:
+    """Echoed label with secret shapes redacted (geo9b): a
+    secret-shaped zone tf / kind / strength rode verbatim
+    into the plan log and journal."""
+    import re as _re
+
+    text = str.__str__(value) if isinstance(value, str) \
+        else "?"
+    if _re.search(
+            r"(?i)(sk-[A-Za-z0-9]|ghp_[A-Za-z0-9]|"
+            r"github_pat_|AKIA[0-9A-Z]{12}|xox[baprs]-|"
+            r"AIza[A-Za-z0-9_-]{10}|-----BEGIN|"
+            r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b|"
+            r"(password|passwd|token|secret|api[_-]?key)"
+            r"\s*[:=])", text):
+        return "<redacted>"
+    return text[:64]
+
+
 def _invalidate(plan: EntryPlan, reason: str, log: str) -> EntryPlan:
     """An invalid plan carries NO ladder: tp1/tp2/tp3/rr/lots are
     cleared so no consumer can trade the geometry of a plan the
@@ -725,6 +847,52 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     conf_decision = _canonical_decision(conf_decision_raw)
     conf_kind = str.__str__(conf_kind_raw) \
         if isinstance(conf_kind_raw, str) else "none"
+    # Snapshot every shared scalar BEFORE any generator
+    # container runs (geo9b): a flags generator mutating the
+    # shared FVG-top Fraction pair mid-scan repriced the
+    # entry geometry after validation.  Plain float/exact
+    # copies judge; the mutated claim never reaches a read.
+    def _snap_scalar(raw):
+        return (_strict_num(raw), _exact_frac(raw),
+                _is_dress(raw))
+    _fvg_snap = {k: _snap_scalar(fvg[k])
+                 for k in ("top", "bottom", "ce") if k in fvg}
+    _sweep_s0 = _stored_dict(sweep)
+    _sweep_wick_raw = _sweep_s0.get("wick") if _sweep_s0 \
+        else None
+    _sweep_snap = _snap_scalar(_sweep_wick_raw) \
+        if _sweep_wick_raw is not None else None
+    _choch_snap = _snap_scalar(choch_extreme) \
+        if choch_extreme is not None else None
+    _bars_since_snap = _strict_num(bars_since_raw)
+    _retraced_snap = _exact_bool(retraced_raw)
+    _zone_s0 = _stored_dict(zone)
+    if _zone_s0 is not None:
+        _zone_snap = (_zone_s0.get("tier", "MAJOR"),
+                      _zone_s0.get("tf", "?"),
+                      _zone_s0.get("level", 0.0))
+    elif zone is not None:
+        _zone_snap = (_stored_attr(zone, "tier", "MAJOR"),
+                      _stored_attr(zone, "tf", "?"),
+                      _stored_attr(zone, "level", 0.0))
+    else:
+        _zone_snap = ("MAJOR", "?", 0.0)
+    _disp_s0 = _stored_dict(displacement)
+    if _disp_s0 is not None:
+        _disp_snap = (_disp_s0.get("strength"),
+                      _strict_num(_disp_s0.get("move_atr", 0.0)))
+    elif displacement is not None:
+        _disp_snap = (getattr(displacement, "strength", None),
+                      _strict_num(getattr(
+                          displacement, "move_atr", 0.0)))
+    else:
+        _disp_snap = (None, None)
+    _smt_snap = evaluate_smt(direction, dxy_frame=dxy_frame,
+                             silver_frame=silver_frame)
+    _opp_snap = None
+    _opp_items0 = _stored_items(opposite_levels)
+    if _opp_items0 is not None and len(_opp_items0) <= 10000:
+        _opp_snap = [_snap_scalar(v) for v in _opp_items0]
     flags_items = _stored_items(flags_raw)
     flags_truncated = False
     if flags_items is not None and len(flags_items) > 10000:
@@ -806,23 +974,34 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
             "unmeasurable, no entry")
     if breakout_edge is not None:
         breakout_edge = _strict_num(breakout_edge)
-        if breakout_edge is None or breakout_edge <= 0:
+        if breakout_edge is None or breakout_edge <= 0 \
+                or not last_close * 0.5 <= breakout_edge \
+                <= last_close * 2.0:
             return _invalidate(plan, "corrupt breakout edge",
                                "STATE 5: breakout edge unreadable "
                                "— no entry")
     if fvg:
-        fvg_top = _strict_num(fvg.get("top", last_close))
-        fvg_bottom = _strict_num(fvg.get("bottom", last_close))
+        fvg_top = _fvg_snap["top"][0] if "top" in _fvg_snap \
+            else last_close
+        fvg_bottom = _fvg_snap["bottom"][0] \
+            if "bottom" in _fvg_snap else last_close
         if fvg_top is None or fvg_bottom is None \
                 or fvg_top <= 0 or fvg_bottom <= 0 \
-                or fvg_top < fvg_bottom:
+                or fvg_top < fvg_bottom \
+                or not last_close * 0.5 <= fvg_bottom \
+                or not fvg_top <= last_close * 2.0:
+            # Foreign-scale FVG (geo9b) is corrupt geometry:
+            # a factor-100 band plans a limit on another
+            # instrument's scale.
             return _invalidate(plan, "corrupt FVG geometry",
                                "STATE 5: FVG top/bottom unreadable "
                                "or inverted — no entry")
-        fvg_top_e = _exact_frac(fvg.get("top", last_close))
-        fvg_bottom_e = _exact_frac(fvg.get("bottom", last_close))
-        fvg_ce = _strict_num(
-            fvg.get("ce", (fvg_top + fvg_bottom) / 2.0))
+        fvg_top_e = _fvg_snap["top"][1] if "top" in _fvg_snap \
+            else Fraction(last_close)
+        fvg_bottom_e = _fvg_snap["bottom"][1] \
+            if "bottom" in _fvg_snap else Fraction(last_close)
+        fvg_ce = _fvg_snap["ce"][0] if "ce" in _fvg_snap \
+            else (fvg_top + fvg_bottom) / 2.0
         if fvg_ce is None or not fvg_bottom <= fvg_ce <= fvg_top:
             return _invalidate(plan, "corrupt FVG CE",
                                "STATE 5: FVG CE outside the zone "
@@ -830,7 +1009,7 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     else:
         fvg_top = fvg_bottom = fvg_ce = last_close
         fvg_top_e = fvg_bottom_e = Fraction(last_close)
-    bars_since_v = _strict_num(bars_since_raw)
+    bars_since_v = _bars_since_snap
     if bars_since_v is None or bars_since_v != int(bars_since_v) \
             or bars_since_v < 0:
         # String crashed, NaN/negative silently re-armed the
@@ -842,7 +1021,7 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     bars_since = int(bars_since_v)
     # Exact True only: "false"/1 read truthy, suppressing the
     # market confirm and bypassing the no-chase retraced leg.
-    retraced = _exact_bool(retraced_raw)
+    retraced = _retraced_snap
 
     # --- Entry type. ---
     if breakout_edge is not None:
@@ -887,8 +1066,8 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
                 and fvg_bottom_e is not None
                 and atr_e is not None and atr_e > 0 else None)
             if (dist_edge_e is not None and dist_edge_e
-                    <= Fraction(_cap_ceiling(
-                        MARKET_EDGE_MAX_ATR, 0.25))) or (
+                    <= _cap_ceiling_exact(
+                        MARKET_EDGE_MAX_ATR, 0.25)) or (
                     dist_edge_e is None and dist_edge
                     <= _cap_ceiling(MARKET_EDGE_MAX_ATR, 0.25)):
                 # Leaving? last close farther from the FVG than
@@ -920,8 +1099,8 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
             and atr_e is not None and atr_e > 0 else None)
         if (not retraced and plan.entry_type == "market"
                 and ((dist_fvg_e is not None and dist_fvg_e
-                      > Fraction(_cap_ceiling(
-                          NO_CHASE_ATR, 1.0)))
+                      > _cap_ceiling_exact(
+                          NO_CHASE_ATR, 1.0))
                      or (dist_fvg_e is None and dist_fvg
                          > _cap_ceiling(NO_CHASE_ATR, 1.0)))):
             plan.valid = False
@@ -935,8 +1114,10 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     # LIMIT entries only; market/stop never nest (they fire now).
     if plan.entry_type == "limit" and (m5_frame is not None
                                        or m1_frame is not None):
-        nested = _nested_entry(m5_frame, m1_frame, fvg, direction,
-                               atr)
+        nested = _nested_entry(
+            m5_frame, m1_frame,
+            {"top": fvg_top, "bottom": fvg_bottom},
+            direction, atr)
         if nested is not None:
             plan.nested = True
             plan.nested_tf = nested["tf"]
@@ -954,8 +1135,7 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     # SL buffer re-judged as a floor (geo6b): a shrunken
     # buffer puts the stop inside the invalidation.
     sl_buffer = _cap_floor(SL_BUFFER_ATR, 0.25, 5.0)
-    sweep_s = _stored_dict(sweep)
-    sweep_wick = sweep_s.get("wick") if sweep_s else None
+    sweep_wick = _sweep_wick_raw
     if plan.nested and plan.nested_extreme is not None:
         plan.stop = float(plan.nested_extreme) - direction \
             * sl_buffer * atr
@@ -964,7 +1144,7 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     else:
         cands = []
         if sweep_wick is not None:
-            wick = _strict_num(sweep_wick)
+            wick = _sweep_snap[0]
             if wick is None or wick <= 0:
                 return _invalidate(plan, "corrupt sweep wick",
                                    "STATE 5: sweep wick unreadable "
@@ -973,7 +1153,7 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
         if fvg:
             cands.append(fvg_bottom if direction > 0 else fvg_top)
         if choch_extreme is not None:
-            choch_v = _strict_num(choch_extreme)
+            choch_v = _choch_snap[0]
             if choch_v is None or choch_v <= 0:
                 return _invalidate(plan, "corrupt CHoCH extreme",
                                    "STATE 5: CHoCH extreme "
@@ -1007,20 +1187,23 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     # hair inside 0.5/3.0 ATR rounded onto the floor/ceiling
     # in float.  Dress inputs judge exact; honest float
     # geometry keeps its float verdict.
-    _dress = _atr_dress or _breakout_dress or any(
-        _is_dress(v) for v in (
-            sweep_wick, choch_extreme, breakout_edge,
-            fvg.get("top") if fvg else None,
-            fvg.get("bottom") if fvg else None))
+    _dress = _atr_dress or _breakout_dress or (
+        _sweep_snap is not None and _sweep_snap[2]) or (
+        _choch_snap is not None and _choch_snap[2]) or any(
+        snap[2] for snap in _fvg_snap.values())
     _risk_e = None
     if _dress and atr_e is not None and atr_e > 0 \
             and plan.stop is not None:
         _cand_e = []
-        for _raw in (sweep_wick,
-                     fvg.get("bottom") if direction > 0
-                     else fvg.get("top") if fvg else None,
-                     choch_extreme, breakout_edge):
-            _e = _exact_frac(_raw) if _raw is not None else None
+        _fvg_edge_snap = _fvg_snap.get(
+            "bottom" if direction > 0 else "top") if fvg \
+            else None
+        for _e in (
+                _sweep_snap[1] if _sweep_snap else None,
+                _fvg_edge_snap[1] if _fvg_edge_snap else None,
+                _choch_snap[1] if _choch_snap else None,
+                _exact_frac(breakout_edge)
+                if breakout_edge is not None else None):
             if _e is not None:
                 _cand_e.append(_e)
         if _cand_e and not plan.nested:
@@ -1084,14 +1267,16 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
                 plan, "corrupt opposite levels container",
                 "STATE 5: opposite levels unreadable — no entry")
     opp_raw = None
-    for lv in (opp_items or []):
-        lv_v = _strict_num(lv)
+    _opp_pairs = _opp_snap if _opp_snap is not None else [
+        (_strict_num(lv), _exact_frac(lv), _is_dress(lv))
+        for lv in (opp_items or [])]
+    for lv_v, _lv_e, _lv_dress in _opp_pairs:
         if lv_v is None or lv_v <= 0:
             continue  # a corrupt level is absent, never coerced
         if (lv_v - entry) * direction > 0:
             if opp is None or abs(lv_v - entry) < abs(opp - entry):
                 opp = lv_v
-                opp_raw = lv
+                opp_raw = (_lv_e, _lv_dress)
     tp1 = entry + direction * risk
     two_r = entry + direction * 2 * risk
     three_r = entry + direction * 3 * risk
@@ -1107,8 +1292,9 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     plan.rr_tp2 = abs(tp2 - entry) / risk if risk > 0 else 0.0
     # Exact R:R (geo8b): dress opposite level a hair under
     # 2R rounded onto 2.0 in float and planned.
-    if opp is not None and tp2 == opp and _is_dress(opp_raw):
-        _opp_e = _exact_frac(opp_raw)
+    if opp is not None and tp2 == opp and opp_raw is not None \
+            and opp_raw[1]:
+        _opp_e = opp_raw[0]
         _risk_for_rr = _risk_e if _risk_e is not None \
             else Fraction(risk)
         if _opp_e is not None and _risk_for_rr > 0:
@@ -1137,17 +1323,7 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
                if _exact_bool(late_confirm) else ""))
     # --- Sizing multipliers (margin shield is runner-owned). ---
     mult = 1.0
-    zone_s = _stored_dict(zone)
-    if zone_s is not None:
-        tier_raw = zone_s.get("tier", "MAJOR")
-        zone_tf_raw = zone_s.get("tf", "?")
-        zone_level_raw = zone_s.get("level", 0.0)
-    elif zone is not None:
-        tier_raw = _stored_attr(zone, "tier", "MAJOR")
-        zone_tf_raw = _stored_attr(zone, "tf", "?")
-        zone_level_raw = _stored_attr(zone, "level", 0.0)
-    else:
-        tier_raw, zone_tf_raw, zone_level_raw = "MAJOR", "?", 0.0
+    tier_raw, zone_tf_raw, zone_level_raw = _zone_snap
     tier = _fold_vocab(tier_raw).upper() or "MAJOR"
     if tier == "MINOR":
         mult *= _cap_ceiling(MINOR_SIZE_MULT, 0.5)
@@ -1165,8 +1341,7 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
         if tier_mult is not None and tier_mult > 0:
             mult = min(mult, tier_mult)
         plan.flags.append(f"risk_tier_{risk_tier_s.lower()}")
-    smt = evaluate_smt(direction, dxy_frame=dxy_frame,
-                       silver_frame=silver_frame)
+    smt = _smt_snap
     plan.smt = smt
     if smt["status"] == "fail":
         mult *= _cap_ceiling(SMT_FAIL_SIZE_MULT, 0.8)
@@ -1213,27 +1388,18 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     zone_txt = ""
     if zone is not None:
         zone_level_v = _strict_num(zone_level_raw)
-        zone_tf = str.__str__(zone_tf_raw) \
+        zone_tf = _safe_label(zone_tf_raw) \
             if isinstance(zone_tf_raw, str) else "?"
         zone_txt = (f"{zone_tf} "
                     f"{zone_level_v if zone_level_v is not None else 0.0:.1f}")
     sweep_txt = ""
-    sweep_wick_v = _strict_num(sweep_wick)
+    sweep_wick_v = _sweep_snap[0] if _sweep_snap else None
     if sweep_wick_v is not None:
         sweep_txt = f"sweep {sweep_wick_v:.1f}"
-    disp_s = _stored_dict(displacement)
     disp_txt = ""
-    if disp_s is not None:
-        strength_raw = disp_s.get("strength")
-        move_v = _strict_num(disp_s.get("move_atr", 0.0))
-    elif displacement is not None:
-        strength_raw = getattr(displacement, "strength", None)
-        move_v = _strict_num(
-            getattr(displacement, "move_atr", 0.0))
-    else:
-        strength_raw, move_v = None, None
+    strength_raw, move_v = _disp_snap
     if isinstance(strength_raw, str) and strength_raw:
-        disp_txt = (f"displacement {str.__str__(strength_raw)} "
+        disp_txt = (f"displacement {_safe_label(strength_raw)} "
                     f"{move_v if move_v is not None else 0.0:.1f} ATR")
     nested_txt = ""
     if plan.nested:
@@ -1245,7 +1411,7 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
                       f"surgical entry {entry:.1f}")
     plan.log = (
         f"STATE 5 Entry: HTF zone {zone_txt} -> {sweep_txt} -> "
-        f"{disp_txt} -> {conf_kind.upper()}+FVG "
+        f"{disp_txt} -> {_safe_label(conf_kind).upper()}+FVG "
         f"{fvg_bottom:.1f}-{fvg_top:.1f} -> entry "
         f"{plan.entry_type} {entry:.1f} -> SL {plan.stop:.1f} "
         f"(sweep extreme + {sl_buffer} ATR buffer) -> "

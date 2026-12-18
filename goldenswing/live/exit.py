@@ -29,10 +29,12 @@ exit R is measured against that locked SL, never a moved one.
 
 from __future__ import annotations
 
+import base64
 import math
 import re
 import unicodedata
 from fractions import Fraction
+from types import MappingProxyType
 
 from ..finite import sanitize_finite
 
@@ -68,11 +70,33 @@ _ALIASES = {
     "timeout_exit": "time_stop",
     "time_exit": "time_stop",
     "invalidation_hit": "invalidation",
+    # Geo9c synonyms split the vocabulary the same way.
+    "stop_loss_hit": "sl",
+    "sl_triggered": "sl",
+    "trailing_stop": "sl",
+    "target": "tp3",
+    "profit_target": "tp3",
+    "tp1_hit": "tp1",
+    "tp2_hit": "tp2",
+    "tp3_hit": "tp3",
+    "take_profit_1": "tp1",
+    "take_profit_2": "tp2",
+    "take_profit_3": "tp3",
+    "thesis_invalidated": "invalidation",
+    "invalidation_exit": "invalidation",
+    "manual_exit": "manual",
+    "panic_close": "panic",
+    "scalp_cap_hit": "scalp_cap",
+    "expired": "time_stop",
+    "expiry": "time_stop",
+    "time_expired": "time_stop",
+    "breakeven_hit": "sl_breakeven",
+    "be_stop": "sl_breakeven",
 }
 # Frozen private copies (geo8c: mutating _ALIASES relabelled
 # a stop as a take-profit in the journal).
 _EXIT_REASONS = tuple(EXIT_REASONS)
-_ALIASES_FROZEN = dict(_ALIASES)
+_ALIASES_FROZEN = MappingProxyType(dict(_ALIASES))
 
 
 #: Cyrillic/Greek lookalikes that imitate Latin reason text.
@@ -106,7 +130,76 @@ def _canonical_reason(v) -> str:
     text = text.lower().translate(_CONFUSABLES)
     if not text.isascii():
         return "unknown"
-    return re.sub(r"[^a-z0-9]+", "_", text).strip("_")
+    name = re.sub(r"[^a-z0-9]+", "_", text).strip("_")
+    # Leet/encoded known word is that word (geo9c: "s1" /
+    # "st0p" / base64 "sl" split the journal vocabulary, and
+    # leet journal keys hid wrong-side geometry).
+    if name not in _KNOWN_WORDS:
+        for variant in (name.translate(_LEET),
+                        re.sub(r"[^a-z0-9]+", "_",
+                               text.translate(_LEET)).strip("_")):
+            if variant in _KNOWN_WORDS:
+                return variant
+            alt = variant.replace("i", "l", 1) \
+                if "1" in name else variant
+            if alt in _KNOWN_WORDS:
+                return alt
+        decoded = _decoded_known(name)
+        if decoded is not None:
+            return decoded
+    return name
+
+
+_KNOWN_WORDS = frozenset(_EXIT_REASONS) | frozenset(_ALIASES) \
+    | frozenset({
+        "direction", "regime", "entry", "zone", "sweep",
+        "displacement", "confirm", "management", "opposing",
+        "entry_tier", "tp_adjustment", "atr_regime",
+        "atr_ratio", "late_confirm", "high_vol",
+        "complex_pullback", "narrative", "price",
+        "entry_price", "stop_loss", "invalidation",
+        "target", "tp", "take_profit", "fraction", "r",
+        "bottom", "top", "low", "high"})
+_LEET = str.maketrans({
+    "0": "o", "1": "i", "2": "z", "3": "e", "4": "a",
+    "5": "s", "6": "g", "7": "t", "8": "b", "9": "g",
+    "@": "a", "$": "s", "!": "i", "+": "t"})
+_ROT13 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz",
+    "nopqrstuvwxyzabcdefghijklm")
+_SECRET_RE = re.compile(
+    r"(?i)(api[_-]?key|password|passwd|secret|token\s*=|bearer)"
+    r"|\b(?:sk-|ghp_|github_pat_|AKIA|xox[bap]-)"
+    r"|\b[0-9a-fA-F]{32,}\b"
+    r"|^[A-Za-z0-9-]{40,}$")
+
+
+def _decoded_known(name: str):
+    """Encoded known word or None (geo9c)."""
+    candidates = []
+    if re.fullmatch(r"[0-9a-f]{4,}", name) \
+            and len(name) % 2 == 0:
+        try:
+            candidates.append(
+                bytes.fromhex(name).decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    # Base64 is case-sensitive: the canonical fold already
+    # lower-cased it, so also try the padded lower form only
+    # when it decodes onto a known word.
+    if re.fullmatch(r"[a-z0-9+/=_-]{3,}", name):
+        try:
+            candidates.append(base64.b64decode(
+                name + "=" * (-len(name) % 4)).decode("ascii"))
+        except Exception:  # noqa: BLE001,S110 — not base64
+            pass
+    candidates.append(name.translate(_ROT13))
+    for cand in candidates:
+        folded = re.sub(
+            r"[^a-z0-9]+", "_", cand.lower()).strip("_")
+        if folded in _KNOWN_WORDS:
+            return folded
+    return None
 
 
 def _num(v):
@@ -171,9 +264,27 @@ def _stored_items(d, limit=1000):
 def normalize_exit_reason(reason: str) -> str:
     """Canonical exit reason.  Unknown reasons pass through
     lower-cased (never silently re-labelled as something else)."""
+    # Secret-shaped reason never journals verbatim (geo9c).
+    if isinstance(reason, str) and _SECRET_RE.search(
+            str.__str__(reason).strip()):
+        return "unknown"
+    if isinstance(reason, str) and "%" in reason:
+        decoded = re.sub(
+            r"%([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)),
+            str.__str__(reason))
+        if _canonical_reason(decoded) in _KNOWN_WORDS:
+            reason = decoded
     r = _canonical_reason(reason)
     if not r:
         return "unknown"
+    # Digit-dressed target/stop (geo9c: "tp_1", "tp01",
+    # "sl1" were fresh vocabulary).
+    m = re.fullmatch(r"tp0*([123])", r.replace("_", ""))
+    if m:
+        return f"tp{m.group(1)}"
+    if re.fullmatch(r"sl[0-9]*", r):
+        return "sl"
     if r in _EXIT_REASONS:
         return r
     if r in _ALIASES_FROZEN:
@@ -206,8 +317,13 @@ def partial_r(*, entry_price: float, stop: float, direction: int,
     if not all(1e-4 <= v <= 1e7
                for v in (entry_price, stop, exit_price)):
         return 0.0
+    # Foreign-scale prices (geo9c): an exit at 369 against a
+    # 3690 entry (cents dress) minted -332R of fiction.
+    if not 0.5 <= exit_price / entry_price <= 2.0 \
+            or not 0.5 <= stop / entry_price <= 2.0:
+        return 0.0
     risk = (entry_price - stop) * direction
-    if risk <= max(1e-9, abs(entry_price) * 1e-6):
+    if risk <= max(1e-9, abs(entry_price) * 1e-5):
         return 0.0
     out = (exit_price - entry_price) * direction / risk
     # Absurd R is corrupt geometry, not expectancy (geo7c:
@@ -248,8 +364,10 @@ def realized_r(partials, final_r: float) -> float:
     for p in items:
         if not isinstance(p, dict):
             raise TypeError(f"partial is not a dict: {p!r}")
+        if dict.__len__(p) > 10000:
+            raise ValueError("partial dict too large")
         fields = {}
-        for k, v in _stored_items(p):
+        for k, v in _stored_items(p, 10000):
             canon = _canonical_reason(k) \
                 if isinstance(k, str) else None
             if canon in ("fraction", "r"):
@@ -265,7 +383,7 @@ def realized_r(partials, final_r: float) -> float:
             raise ValueError(f"partial fraction out of range: {frac}")
         total_frac += frac
         total += frac * r
-    if total_frac > 1.0 + 1e-9:
+    if total_frac > 1.0 + 1e-12:
         raise ValueError(
             f"partial fractions sum to {total_frac:.3f} > 1.0")
     final_r = _num(final_r)
@@ -346,7 +464,12 @@ def build_journal_entry(state_payload: dict, *, reason: str,
             stored_parts = []
         for part in stored_parts:
             if isinstance(part, dict):
-                partials_snap.append(dict(_stored_items(part)))
+                # Never truncate (geo9c: fraction/r past the
+                # 1000th junk key silently dropped banking).
+                if dict.__len__(part) > 10000:
+                    partials_corrupt = True
+                partials_snap.append(
+                    dict(_stored_items(part, 10000)))
             else:
                 partials_corrupt = True
     if hasattr(state_payload, "payload"):
@@ -366,7 +489,9 @@ def build_journal_entry(state_payload: dict, *, reason: str,
     payload: dict = {}
     payload_corrupt = False
     if isinstance(raw_payload, dict):
-        for k, v in _stored_items(raw_payload):
+        if dict.__len__(raw_payload) > 10000:
+            payload_corrupt = True
+        for k, v in _stored_items(raw_payload, 10000):
             canon = _canonical_reason(k) \
                 if isinstance(k, str) else None
             key = canon if canon in _known_keys else k
@@ -440,7 +565,7 @@ def build_journal_entry(state_payload: dict, *, reason: str,
         else:
             clean_partials.append({"fraction": frac, "r": r})
     if sum(part["fraction"] for part in clean_partials) \
-            > 1.0 + 1e-9:
+            > 1.0 + 1e-12:
         partials_corrupt = True  # over-banked journal
     if partials_corrupt:
         clean_partials = []
@@ -471,8 +596,8 @@ def build_journal_entry(state_payload: dict, *, reason: str,
             "tp": "target", "tp1": "target",
             "take_profit": "target"}
         fields: dict = {}
-        geometry_corrupt = False
-        for k, v in _stored_items(raw_entry):
+        geometry_corrupt = dict.__len__(raw_entry) > 10000
+        for k, v in _stored_items(raw_entry, 10000):
             canon = _field_aliases.get(
                 _canonical_reason(k)
                 if isinstance(k, str) else "")
