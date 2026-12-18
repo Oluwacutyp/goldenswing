@@ -103,6 +103,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import html
 import math
 import re
 import unicodedata
@@ -180,6 +181,9 @@ _R_MAX = 1e6
 
 
 def _fin(v) -> float | None:
+    from decimal import Decimal
+    if type(v) is Decimal:
+        return float(v) if v.is_finite() else None
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
     try:
@@ -395,6 +399,10 @@ def episode_key(pair: dict) -> str:
         return "hour:"
     pair = _dict(pair)
     sit = pair.get("situation_id")
+    from decimal import Decimal
+    if type(sit) is Decimal and sit.is_finite() \
+            and sit == int(sit) and abs(sit) <= 10 ** 18:
+        return f"sit:{int(sit)}"
     if isinstance(sit, bool):
         pass
     elif isinstance(sit, int) and abs(int.__int__(sit)) <= 10 ** 18:
@@ -407,7 +415,22 @@ def episode_key(pair: dict) -> str:
         # Separator spellings are one episode ("sit_1" /
         # "situation_1" split from 1), and a signed id keeps
         # its sign ("-1" collided with 1) -- judge5c.
-        raw = _word(sit, 128).strip()
+        # Encoded spellings are the id they encode
+        # (judge9b: "%31%36" / "&#49;6" minted a second
+        # episode beside situation 16).
+        _decoded = sit
+        for _ in range(3):
+            _next = html.unescape(_decoded)
+            _next = re.sub(
+                r"%([0-9A-Fa-f]{2})",
+                lambda m: chr(int(m.group(1), 16)), _next)
+            _next = re.sub(
+                r"\\u([0-9A-Fa-f]{4})",
+                lambda m: chr(int(m.group(1), 16)), _next)
+            if _next == _decoded:
+                break
+            _decoded = _next
+        raw = _word(_decoded, 128).strip()
         sign = "-" if raw.startswith("-") else ""
         canon = _canon_label(raw.lstrip("-+"))
         for prefix in ("situation", "sit"):
@@ -420,6 +443,11 @@ def episode_key(pair: dict) -> str:
         # Underscore-grouped digits are the same id:
         # "1_000" manufactured a second episode beside
         # situation 1000 (judge7b holdout leakage shape).
+        if re.fullmatch(r"\d+(?:-\d+)+", canon):
+            # Hyphen-grouped digits are one id
+            # ("1-6" is situation 16, judge9b; "1.0"
+            # stays the numeric respelling below).
+            canon = canon.replace("-", "")
         if canon.replace("_", "").isdigit() \
                 and canon[0].isdigit():
             canon = canon.replace("_", "")
@@ -592,7 +620,8 @@ def _dedupe_pairs(pairs: list[dict]) -> list[dict]:
     copies under forged situation ids manufactured effective
     n and holdout wins (journal4c).  Empty-identity rows keep
     their coverage rows, as in build_pairs."""
-    seen: set = set()
+    seen: dict = {}
+    ambiguous: set = set()
     out: list[dict] = []
     for pair in pairs:
         # Instant identity (judge5c): offset respellings are
@@ -600,11 +629,24 @@ def _dedupe_pairs(pairs: list[dict]) -> list[dict]:
         # two.  The old string key did the reverse both ways.
         ident = _identity(pair.get("ts"), pair.get("playbook"))
         if ident is not None:
+            sig = (_exact_str(pair.get("outcome")),
+                   _fin(pair.get("realized_r")),
+                   _canon_label(pair.get("structure")),
+                   _canon_label(pair.get("rel_dir")),
+                   _exact_str(pair.get("judgment_decision")))
             if ident in seen:
+                if seen[ident] != sig:
+                    # Contradictory copies void the
+                    # candidate whole (judge9b): first
+                    # voice minted a measured cell beside
+                    # its own contradiction.
+                    ambiguous.add(ident)
                 continue
-            seen.add(ident)
+            seen[ident] = sig
         out.append(pair)
-    return out
+    return [p for p in out
+            if _identity(p.get("ts"), p.get("playbook"))
+            not in ambiguous]
 
 
 # ------------------------------------------------------------ measurement
@@ -921,6 +963,54 @@ def _cell_servable(cell) -> tuple:
     return priors, eff_n
 
 
+def _sub_cells_consistent(cal) -> bool:
+    """Sub-cells are subsets of their parent, jointly
+    (judge9b): two copied family sub-cells each claiming
+    the parent's whole eff_n minted proven cells from one
+    body of evidence.  Per (parent, dimension) the
+    sub-cells' eff_n/raw n cannot exceed the parent, and
+    every sub-cell key names its parent and dimension."""
+    cal = _dict(cal)
+    cells = cal.get("cells")
+    subs = cal.get("sub_cells")
+    if subs is None:
+        return True
+    if not isinstance(subs, dict) \
+            or not isinstance(cells, dict):
+        return False
+    totals: dict = {}
+    for raw_key, raw_sub in dict.items(subs):
+        key = _exact_str(raw_key)
+        sub = _dict(raw_sub)
+        if key is None or not sub:
+            return False
+        pooled = _exact_str(sub.get("pooled_into"))
+        if pooled is None or pooled not in cells:
+            return False
+        prefix = pooled + "@"
+        if not key.startswith(prefix):
+            return False
+        dim, sep, _value = key[len(prefix):].partition("=")
+        if not sep or dim not in ("family", "tf", "regime") \
+                or not _value:
+            return False
+        base = _dict(dict.get(cells, pooled))
+        base_eff = _eff_n(base.get("eff_n"))
+        base_n = _eff_n(base.get("n"))
+        sub_eff = _eff_n(sub.get("eff_n"))
+        sub_n = _eff_n(sub.get("n"))
+        if base_eff is None or sub_eff is None:
+            return False
+        slot = totals.setdefault((pooled, dim), [0.0, 0.0])
+        slot[0] += sub_eff
+        slot[1] += sub_n or 0.0
+        if slot[0] > base_eff + 1e-9 or (
+                base_n is not None
+                and slot[1] > base_n + 1e-9):
+            return False
+    return True
+
+
 # ------------------------------------------------------------ the provider
 class PriorsProvider:
     """The one priors source the assessor consults.
@@ -1013,6 +1103,8 @@ class PriorsProvider:
             if any(_exact_str(k) not in _valid_cells
                    for k in _cells):
                 return False
+        if not _sub_cells_consistent(cal):
+            return False
         stated = cal.get("stated_priors")
         if stated is not None:
             priors = _priors(stated)
@@ -1394,6 +1486,27 @@ def _fold(state: dict, records: list[dict]) -> None:
                      else [])
     state["pairs"] = [p for p in state["pairs"]
                       if _valid_compact_pair(p)]
+    # Contradictory stored copies void the candidate
+    # (judge9b); identical copies are one pair.
+    _pair_sigs: dict = {}
+    _pair_ambiguous: set = set()
+    _deduped_pairs = []
+    for _p in state["pairs"]:
+        _k = _fold_key(_p.get("ts"), _p.get("playbook"))
+        _sig = (_exact_str(_p.get("outcome")),
+                _fin(_p.get("realized_r")),
+                _canon_label(_p.get("structure")),
+                _canon_label(_p.get("rel_dir")))
+        if _k in _pair_sigs:
+            if _pair_sigs[_k] != _sig:
+                _pair_ambiguous.add(_k)
+            continue
+        _pair_sigs[_k] = _sig
+        _deduped_pairs.append(_p)
+    state["pairs"] = [
+        _p for _p in _deduped_pairs
+        if _fold_key(_p.get("ts"), _p.get("playbook"))
+        not in _pair_ambiguous]
     shadows = state["shadows"]
     # A carried shadow whose key contradicts its own
     # ts/playbook joins nothing (judge5c: a forged shadow
@@ -1420,6 +1533,12 @@ def _fold(state: dict, records: list[dict]) -> None:
     done_keys = []
     known = {_fold_key(p.get("ts"), p.get("playbook"))
              for p in state["pairs"]}
+    # Contradictory shadow/recon copies in the window
+    # grade nothing (judge9b): first-voice-wins let a
+    # forged take/+1R stand beside its contradiction.
+    _shadow_sigs: dict = {}
+    _recon_sigs: dict = {}
+    _poisoned: set = set(_pair_ambiguous)
     for row in records:
         if _exact_str(row.get("type")) in (
                 "judgment", "judgment_shadow"):
@@ -1427,6 +1546,18 @@ def _fold(state: dict, records: list[dict]) -> None:
                     or not _word(row.get("playbook")):
                 continue  # empty identity joins nothing
             key = _fold_key(row.get("ts"), row.get("playbook"))
+            _judgment = _dict(row.get("judgment"))
+            _sig = (_exact_str(_judgment.get("decision")),
+                    _fin(_judgment.get("expected_r")),
+                    _fin(_judgment.get("confidence")))
+            if key in _shadow_sigs \
+                    and _shadow_sigs[key] != _sig:
+                _poisoned.add(key)
+                shadows.pop(key, None)
+                continue
+            _shadow_sigs.setdefault(key, _sig)
+            if key in _poisoned:
+                continue
             if key not in shadows and key not in known:
                 try:
                     shadows[key] = copy.deepcopy(row)
@@ -1443,7 +1574,21 @@ def _fold(state: dict, records: list[dict]) -> None:
             continue
         key = _fold_key(row.get("judged_ts"),
                         row.get("playbook"))
-        if key in known:
+        _rsig = (_fin(row.get("realized_r")),
+                 _fin(row.get("move")),
+                 _fin(row.get("entry")),
+                 _fin(row.get("direction")))
+        if key in _recon_sigs and _recon_sigs[key] != _rsig:
+            _poisoned.add(key)
+            state["pairs"] = [
+                _p for _p in state["pairs"]
+                if _fold_key(_p.get("ts"),
+                             _p.get("playbook")) != key]
+            known.discard(key)
+            shadows.pop(key, None)
+            continue
+        _recon_sigs.setdefault(key, _rsig)
+        if key in _poisoned or key in known:
             continue
         shadow = shadows.get(key)
         if shadow is None:
@@ -1537,6 +1682,40 @@ def cycle(state: dict, records: list[dict], *, now=None,
             if isinstance(window, dict) else None
     except Exception:  # noqa: BLE001 - uncopyable window
         window = None
+    # Journaled stamps/meta are not a secret channel
+    # (judge9b): secret-shaped text redacts whole.
+    _secret_re = re.compile(
+        r"(?i)\b(token|secret|password|passwd|pwd|"
+        r"api[_\- ]?key|authorization|bearer)\s*"
+        r"(?:[:=]|\bis\b)?\s*\S+"
+        r"|\b(?:sk|pk)-[A-Za-z0-9_-]{6,}"
+        r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
+        r"|\bAKIA[0-9A-Z]{12,}"
+        r"|\bxox[baprs]-[A-Za-z0-9-]{6,}")
+
+    def _redact_deep(value, _depth=0):
+        if _depth > 16:
+            return None
+        if isinstance(value, str):
+            return _secret_re.sub(
+                "<redacted>", str.__str__(value)[:4096])
+        if isinstance(value, dict):
+            return {
+                _secret_re.sub("<redacted>", str.__str__(k))
+                if isinstance(k, str) else k:
+                _redact_deep(v, _depth + 1)
+                for k, v in dict.items(value)}
+        if isinstance(value, (list, tuple)):
+            return [_redact_deep(v, _depth + 1)
+                    for v in _seq(value, 10000) or []]
+        return value
+
+    if isinstance(bar, str):
+        bar = _redact_deep(bar)
+    if isinstance(run_id, str):
+        run_id = _redact_deep(run_id)
+    if window is not None:
+        window = _redact_deep(window)
     state["last_cycle_bar"] = bar
     out: list[dict] = []
     body = calibrate(state["pairs"])
@@ -1641,6 +1820,8 @@ def _strict_state_body(calibration, verdict) -> bool:
         total_eff += eff_n
     if not servable or total_n != counts["n_classed"] \
             or total_eff > counts["n_classed"]:
+        return False
+    if not _sub_cells_consistent(cal):
         return False
     for raw_sub in dict.values(sub_cells):
         sub = _dict(raw_sub)

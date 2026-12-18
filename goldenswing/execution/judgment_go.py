@@ -24,12 +24,14 @@ never hand-edited, never committed as a blob.
 """
 from __future__ import annotations
 
+import html
 import json
 import math
 import os
 import re
 import subprocess
 import sys
+import unicodedata
 
 from .judgment import (
     _KNOWN_READ_NAMES,
@@ -65,6 +67,9 @@ def _seq(v, cap):
 
 
 def _fin(v):
+    from decimal import Decimal
+    if type(v) is Decimal:
+        return float(v) if v.is_finite() else None
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
     try:
@@ -153,7 +158,31 @@ def _jsonable(value, _seen=None, _depth=0):
             return None
         out = {}
         _canon_seen = set()
-        for k, v in dict.items(value):
+        # Snapshot before any callback (isoformat/item)
+        # can mutate siblings (judge9b), and the EXACT
+        # spelling wins over a respelling whatever the
+        # order ({"Direction": -1, "direction": 1} read
+        # -1 in Go, 1 in Python).
+        _items = list(dict.items(value))
+
+        def _canon_of(key):
+            text = html.unescape(key)
+            text = re.sub(
+                r"%([0-9A-Fa-f]{2})",
+                lambda m: chr(int(m.group(1), 16)), text)
+            text = unicodedata.normalize("NFKD", text)
+            text = "".join(
+                ch for ch in text
+                if unicodedata.category(ch)
+                not in ("Cf", "Mn", "Me"))
+            return "".join(
+                ch for ch in unicodedata.normalize(
+                    "NFKC", text).lower() if ch.isalnum())
+
+        _items.sort(key=lambda kv: 0 if isinstance(kv[0], str)
+                    and str.__str__(kv[0])
+                    == _canon_of(str.__str__(kv[0])) else 1)
+        for k, v in _items:
             if isinstance(k, str):
                 key = str.__str__(k)
             elif type(k) is bool:
@@ -171,8 +200,7 @@ def _jsonable(value, _seen=None, _depth=0):
             # so {"direction": 1, "Direction": -1} read -1 in
             # Go and 1 in Python.  First voice wins, by
             # alphanumeric skeleton.
-            _canon = "".join(
-                ch for ch in key.lower() if ch.isalnum())
+            _canon = _canon_of(key)
             if _canon in _canon_seen:
                 continue
             _canon_seen.add(_canon)
@@ -460,9 +488,14 @@ def _validate_go_verdict(verdict, candidate_direction=None) -> None:
     # verdict, never evidence.
     _secret = re.compile(
         r"(?i)\b(token|secret|password|passwd|pwd|"
-        r"api[_-]?key|authorization|bearer)\s*[:=]?\s+\S+"
-        r"|\b(token|secret|password|passwd|pwd|"
-        r"api[_-]?key|authorization|bearer)\s*[:=]\s*\S+")
+        r"api[_\- ]?key|authorization|bearer)\s*"
+        r"(?:[:=]|\bis\b)?\s*\S+"
+        r"|\b(?:sk|pk)-[A-Za-z0-9_-]{6,}"
+        r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
+        r"|\bAKIA[0-9A-Z]{12,}"
+        r"|\bxox[baprs]-[A-Za-z0-9-]{6,}"
+        r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
+        r"[A-Za-z0-9_-]{4,}")
 
     def _scan_secret(value, _depth=0):
         if _depth > 32:
@@ -471,7 +504,11 @@ def _validate_go_verdict(verdict, candidate_direction=None) -> None:
             if _secret.search(str.__str__(value)):
                 bad("verdict secret-shaped text")
         elif isinstance(value, dict):
-            for _v in dict.values(value):
+            for _k, _v in dict.items(value):
+                # Keys journal too (judge9b).
+                if isinstance(_k, str) and _secret.search(
+                        str.__str__(_k)):
+                    bad("verdict secret-shaped text")
                 _scan_secret(_v, _depth + 1)
         elif isinstance(value, (list, tuple)):
             for _v in _seq(value, 10000) or []:
@@ -479,9 +516,15 @@ def _validate_go_verdict(verdict, candidate_direction=None) -> None:
 
     _scan_secret(verdict)
     from .judgment_brain import _contradicts
-    if _contradicts(reason, {"decision": decision,
-                              "direction": direction}):
-        bad("reason contradicts decision")
+    # Basis text journals beside the reason (judge9b):
+    # a basis instructing against the decision is the
+    # same forged verdict.
+    for _text in (reason, verdict.get("confidence_basis"),
+                  verdict.get("expected_r_basis")):
+        if isinstance(_text, str) and _contradicts(
+                _text, {"decision": decision,
+                        "direction": direction}):
+            bad("reason contradicts decision")
     conf = _fin(verdict.get("confidence"))
     if conf is None or not 0.0 <= conf \
             <= CONFIDENCE_UNCALIBRATED_CAP:
@@ -577,6 +620,10 @@ def _validate_go_verdict(verdict, candidate_direction=None) -> None:
                     or note is None or not note.strip() \
                     or len(note) > 512:
                 bad("structure.reads entry")
+            from .judgment_brain import _contradicts as _contra
+            if _contra(note, {"decision": decision,
+                              "direction": direction}):
+                bad("structure.reads note contradicts")
             seen.add(name)
             reads.append((name, int(read_dir_f)))
         present = len(reads)

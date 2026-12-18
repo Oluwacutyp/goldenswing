@@ -78,6 +78,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 import unicodedata
 import weakref
 from dataclasses import dataclass, field
@@ -176,12 +177,28 @@ _CONFUSABLES = str.maketrans({
 })
 
 
+#: Secret-shaped text never journals (judge9a): a playbook /
+#: status / cell name carrying "api_key=..." rode the record.
+_SECRET_RE = re.compile(
+    r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|"
+    r"password|passwd|secret|token|authorization)\b"
+    r"\s*[:=]\s*\S+|\bbearer\s+\S+"
+    r"|\b(?:sk|ghp|gho|xox[baprs])-[A-Za-z0-9_-]{8,}")
+
+
+def _redact_secrets(text: str) -> str:
+    return _SECRET_RE.sub(
+        lambda m: f"{m.group(1)}=[redacted]"
+        if m.group(1) else "[redacted]", text)
+
+
 def _identity(v) -> str | None:
     """One identity for a cell name's spellings: NFKD,
     homoglyphs folded, invisible/combining marks stripped,
     casefolded, separators unified to ``_``."""
     if type(v) is not str or len(v) > 128:
         return None
+    v = _redact_secrets(v)
     text = unicodedata.normalize("NFKD", v).translate(_CONFUSABLES)
     text = "".join(
         ch for ch in text
@@ -248,9 +265,20 @@ def _stored_seq(value):
 
 def _clean_text(v: str) -> str:
     if not any(0xD800 <= ord(c) <= 0xDFFF for c in v):
-        return v
+        return _redact_secrets(v)
     from ..finite import _clean_str
-    return _clean_str(v)
+    return _redact_secrets(_clean_str(v))
+
+
+def _trunc(v: float, places: int) -> float:
+    """Render toward zero at ``places`` decimals (judge9a):
+    rounding dressed a score just under its bin edge as the
+    edge itself (36.9799999 journaled 36.98 in Q1), and a
+    99.9999 score as 100.0.  The epsilon keeps exact
+    decimals (33.221) from truncating a digit short."""
+    scale = 10 ** places
+    return math.floor(v * scale + 1e-9) / scale \
+        if v >= 0 else -math.floor(-v * scale + 1e-9) / scale
 
 
 #: Measured order_block cells.  Each entry: (n, win_rate, expectancy).
@@ -714,9 +742,9 @@ class ConvictionResult:
                 "a measurement")
         return sanitize_finite({
             "playbook": sound.playbook,
-            "score": round(sound.score, 3),
-            "conviction": round(sound.conviction, 4),
-            "multiplier": round(sound.multiplier, 4),
+            "score": _trunc(sound.score, 3),
+            "conviction": _trunc(sound.conviction, 4),
+            "multiplier": _trunc(sound.multiplier, 4),
             "bin": sound.bin_label,
             "n": sound.n,
             "status": sound.status,

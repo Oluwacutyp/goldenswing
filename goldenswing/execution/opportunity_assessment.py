@@ -104,7 +104,12 @@ def deduplicate_evidence(pieces: list[str]) -> list[EvidenceGroup]:
             "\u0430": "a", "\u0435": "e", "\u043e": "o",
             "\u0440": "p", "\u0441": "c", "\u0445": "x",
             "\u0443": "y", "\u0455": "s", "\u0456": "i",
-            "\u0458": "j", "\u04bb": "h"}
+            "\u0458": "j", "\u04bb": "h",
+            # Greek homoglyphs (judge9c new dress).
+            "\u03b1": "a", "\u03b5": "e", "\u03bf": "o",
+            "\u03c1": "p", "\u03c4": "t", "\u03bd": "v",
+            "\u03ba": "k", "\u03b9": "i", "\u03c7": "x",
+            "\u03c5": "u", "\u03b7": "n"}
         text = "".join(
             _confusable.get(c, c) for c in text
             if unicodedata.category(c) not in ("Cf", "Mn"))
@@ -112,7 +117,17 @@ def deduplicate_evidence(pieces: list[str]) -> list[EvidenceGroup]:
             "".join(c if c.isalnum() else " " for c in text)
             .split())
         compact = display.replace("_", "")
-        return _known.get(compact, display)
+        if compact in _known:
+            return _known[compact]
+        # Leet respelling of a KNOWN piece is that piece
+        # ("trend1ine", judge9c); unknown words keep theirs.
+        for _one in ("i", "l"):
+            leet = compact.translate(str.maketrans(
+                {"0": "o", "1": _one, "3": "e", "4": "a",
+                 "5": "s", "7": "t"}))
+            if leet in _known:
+                return _known[leet]
+        return display
 
     _raw = (list.__getitem__(pieces, slice(256))
             if isinstance(pieces, list)
@@ -125,7 +140,15 @@ def deduplicate_evidence(pieces: list[str]) -> list[EvidenceGroup]:
             # "directional_confirmation") is not evidence: it
             # minted a second group under the real group's
             # name (judge8c).
-            if canon in ("pressure", "directional_confirmation"):
+            if canon in ("pressure", "directional_confirmation",
+                         "directional", "confirmation",
+                         "structure", "other", "evidence"):
+                continue
+            # Secret-shaped pieces are not evidence and must
+            # not render as a group name (judge9c).
+            if any(word in canon for word in (
+                    "token", "secret", "password", "apikey",
+                    "credential", "bearer")):
                 continue
             if canon:
                 _seen.setdefault(canon.replace("_", ""), canon)
@@ -142,10 +165,13 @@ def deduplicate_evidence(pieces: list[str]) -> list[EvidenceGroup]:
             name="pressure", kind="pressure", members=pressure))
     rest = sorted(set(pieces) - set(DIRECTIONAL_GROUP)
                   - set(PRESSURE_PIECES))
-    for p in rest:
+    # Evidence flood (judge9c): 256 invented pieces minted
+    # 256 "independent" groups.  Unknown evidence is capped;
+    # the measured directional/pressure groups always land.
+    for p in rest[:30]:
         groups.append(EvidenceGroup(
             name=p, kind="other", members=[p]))
-    return groups
+    return groups[:32]
 
 
 @dataclass
@@ -216,24 +242,53 @@ def assess_opportunity(*, playbook: str, direction: int,
     def _price(v):
         if isinstance(v, (bool, str, bytes)):
             return None
+        # Stored value only (judge9c lying __float__).
         try:
-            f = float(v)
-        except Exception:  # noqa: BLE001 - hostile __float__
+            if isinstance(v, float):
+                f = float.__float__(v)
+            elif isinstance(v, int):
+                f = float(int.__int__(v))
+            elif type(v).__module__.startswith(
+                    ("numpy", "fractions", "decimal")):
+                f = float(v)
+            else:
+                return None
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001
             return None
         return f if math.isfinite(f) and 1e-4 <= f <= 1e7 else None
 
     def _name(v):
-        return v if isinstance(v, str) and 0 < len(v.strip()) <= 128 \
+        return v if type(v) is str and 0 < len(v.strip()) <= 128 \
             and "\x00" not in v else None
+
+    def _redact(v, cap=500):
+        if type(v) is not str:
+            return ""
+        import re as _re
+        return _re.sub(
+            r"(?i)\b(?:token|secret|password|passwd|pwd|"
+            r"api[_\- ]?key|authorization|bearer|credential)"
+            r"\s*(?:[:=])\s*\S+"
+            r"|\b(?:sk|pk)-[A-Za-z0-9_-]{6,}",
+            "<redacted>", v[:cap])
+
+    def _stored(value, cap):
+        if isinstance(value, list):
+            return list.__getitem__(value, slice(cap))
+        if isinstance(value, tuple):
+            return list(tuple.__getitem__(value, slice(cap)))
+        return None
 
     problems: list[str] = []
     pb = _name(playbook)
     if pb is None:
         problems.append("playbook is not a bounded name")
         pb = "invalid"
-    d = direction if isinstance(direction, int) \
+    d = int.__int__(direction) if isinstance(direction, int) \
         and not isinstance(direction, bool) \
-        and direction in (1, -1) else 0
+        and int.__int__(direction) in (1, -1) else 0
     if d == 0:
         problems.append("direction is not exactly +/-1")
     entry_f = _price(entry)
@@ -268,11 +323,11 @@ def assess_opportunity(*, playbook: str, direction: int,
                         "epsilon-close to entry")
     targets_f: list[float] = []
     if targets is not None:
-        if not isinstance(targets, (list, tuple)) \
-                or len(targets) > 64:
+        _stored_targets = _stored(targets, 65)
+        if _stored_targets is None or len(_stored_targets) > 64:
             problems.append("targets is not a short list of prices")
         else:
-            for t in targets:
+            for t in _stored_targets:
                 tf = _price(t)
                 if tf is None:
                     problems.append(
@@ -300,6 +355,11 @@ def assess_opportunity(*, playbook: str, direction: int,
                 continue
             _ladder.append(t)
         targets_f = _ladder
+    if d and entry_f and stop_f and targets_f \
+            and abs(entry_f - stop_f) > entry_f * 1e-5 and max(
+            abs(t - entry_f) / abs(entry_f - stop_f)
+            for t in targets_f) > 1000.0:
+        problems.append("target R is foreign-scale")
     for flag_name, flag in (
             ("first_touch_declared", first_touch_declared),
             ("lower_tf_confirmed", lower_tf_confirmed),
@@ -311,28 +371,40 @@ def assess_opportunity(*, playbook: str, direction: int,
 
     try:
         conv = conviction_for(pb, session_s, regime_s)
-    except Exception:  # noqa: BLE001 - unmeasured, never a crash
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - unmeasured
         conv = None
     if not isinstance(conv, dict):
         conv = None
     else:
-        conv = dict(conv)
+        # Stored entries, secret keys dropped (judge9c).
+        conv = {
+            k: (_redact(v) if type(v) is str else v)
+            for k, v in list(dict.items(conv))[:64]
+            if type(k) is str and not any(
+                word in k.lower().replace("_", "")
+                for word in ("token", "secret", "password",
+                             "apikey", "credential"))}
     evidence = deduplicate_evidence(confluence_pieces)
-    factors = [f for f in v2_factors[:256]
-               if isinstance(f, Factor)] \
-        if isinstance(v2_factors, (list, tuple)) else []
+    _stored_factors = _stored(v2_factors, 256) or []
+    factors = [f for f in _stored_factors
+               if isinstance(f, Factor)]
     try:
         survivors, merged = dedupe_cross_category(factors)
-    except Exception:  # noqa: BLE001 - junk factors, no evidence
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - junk factors
         survivors, merged = [], []
-    def _note(m):
-        try:
-            return str(m)[:500]
-        except Exception:  # noqa: BLE001 - lying __str__
-            return ""
-    merged = [_note(m) for m in merged[:64]
-              if isinstance(m, str)] \
-        if isinstance(merged, (list, tuple)) else []
+    if isinstance(survivors, list):
+        survivors = list.__getitem__(survivors, slice(256))
+    elif isinstance(survivors, tuple):
+        survivors = list(tuple.__getitem__(survivors, slice(256)))
+    else:
+        survivors = []
+    _stored_merged = _stored(merged, 64) or []
+    merged = [_redact(m) for m in _stored_merged
+              if type(m) is str]
 
     # Risk: the desk's classifier, from the grounded factors —
     # never from the conviction score.  A caller-supplied
@@ -350,20 +422,28 @@ def assess_opportunity(*, playbook: str, direction: int,
         _classified = classify_trade_risk(_proposal)
         class_f = _classified.risk_class \
             if _classified.risk_class in _severity else "HIGH"
-        reasons_f = [r for r in _classified.factors
-                     if isinstance(r, str)][:64]
-    except Exception:  # noqa: BLE001 - unreadable risk is HIGH
+        _factors = _stored(_classified.factors, 64) or []
+        reasons_f = [_redact(r) for r in _factors
+                     if type(r) is str]
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - unreadable risk
         class_f, reasons_f = "HIGH", ["degenerate_geometry"]
     if risk_reasons is not None \
-            or not isinstance(risk_class, str) \
+            or type(risk_class) is not str \
             or risk_class != "MEDIUM":
         supplied_reasons = None
-        if isinstance(risk_reasons, (list, tuple)) \
-                and len(risk_reasons) <= 64 and all(
-                    isinstance(r, str) and 0 < len(r) <= 500
-                    for r in risk_reasons):
-            supplied_reasons = list(risk_reasons)
-        if not isinstance(risk_class, str) \
+        # Stored content, ONE pass: a stateful list yielded
+        # "ok" to the check and a secret to the record
+        # (judge9c).
+        _stored_reasons = _stored(risk_reasons, 65)
+        if _stored_reasons is not None \
+                and len(_stored_reasons) <= 64 and all(
+                    type(r) is str and 0 < len(r) <= 500
+                    for r in _stored_reasons):
+            supplied_reasons = [_redact(r)
+                                for r in _stored_reasons]
+        if type(risk_class) is not str \
                 or risk_class not in _severity \
                 or supplied_reasons is None:
             class_f = "HIGH"
@@ -388,7 +468,9 @@ def assess_opportunity(*, playbook: str, direction: int,
         try:
             return first_touch_validated(
                 pb, session_s, regime_s) is True
-        except Exception:  # noqa: BLE001 - unvalidated = wait
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - wait
             return False
 
     if problems:
@@ -399,8 +481,10 @@ def assess_opportunity(*, playbook: str, direction: int,
     else:
         entry_decision = "wait_for_confirmation"
     conv_score = conv.get("score") if conv else None
+    if type(conv_score) in (int, float):
+        conv_score = float(conv_score)
     if isinstance(conv_score, bool) \
-            or not isinstance(conv_score, (int, float)) \
+            or not isinstance(conv_score, float) \
             or not math.isfinite(conv_score) \
             or not 0.0 <= conv_score <= 100.0:
         # Conviction is a 0-100 calibrated score; 1e308/-5

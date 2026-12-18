@@ -380,6 +380,22 @@ def _exact_str(value):
     return str.__str__(value) if isinstance(value, str) else None
 
 
+#: Secret-shaped text never journals (judge9a): a read note /
+#: session / journaled block carrying "api_key=..." rode the
+#: verdict record verbatim.
+_SECRET_RE = re.compile(
+    r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|"
+    r"password|passwd|secret|token|authorization)\b"
+    r"\s*[:=]\s*\S+|\bbearer\s+\S+"
+    r"|\b(?:sk|ghp|gho|xox[baprs])-[A-Za-z0-9_-]{8,}")
+
+
+def _redact_secrets(text: str) -> str:
+    return _SECRET_RE.sub(
+        lambda m: f"{m.group(1)}=[redacted]"
+        if m.group(1) else "[redacted]", text)
+
+
 def _seq_items(value, cap):
     """Underlying items of a list/tuple, or None: a lying
     list subclass __iter__/__len__ never forges evidence."""
@@ -456,7 +472,7 @@ def _note_text(value, default: str) -> str:
     forged note object crashed the measurement (judge5a)."""
     value = _exact_str(value)
     if value is not None and value.strip():
-        return value[:512]
+        return _redact_secrets(value)[:512]
     return default
 
 
@@ -497,8 +513,8 @@ def _clean_reads(reads) -> list:
                 contradicted.add(name)
             continue
         note = _exact_str(note)
-        out[name] = (name, d, note[:512] if note is not None
-                     else "")
+        out[name] = (name, d, _redact_secrets(note)[:512]
+                     if note is not None else "")
     return list(out.values())
 
 
@@ -525,7 +541,8 @@ def _deep(value, _depth=0, _seen=None):
         value = float.__float__(value)
         return value if math.isfinite(value) else None
     if isinstance(value, str):
-        return str.__str__(value).replace("\x00", "")[:4096]
+        return _redact_secrets(
+            str.__str__(value).replace("\x00", ""))[:4096]
     if _depth > 12:
         return {} if isinstance(value, dict) else []
     _seen = set() if _seen is None else _seen
@@ -562,6 +579,12 @@ def _clean_chart_reads(chart_reads) -> dict:
     """Per-TF chart reads as plain data: a forged read object
     whose to_dict raises / returns junk is absent evidence,
     never a crash and never an unjournalable record."""
+    if isinstance(chart_reads, dict) \
+            and dict.__len__(chart_reads) > 64:
+        # Oversized container is absent evidence, never a
+        # truncated scan that drops a late dissenting TF
+        # (judge9a container truncation).
+        return {}
     out = {}
     # Snapshot the entries before any to_dict callback:
     # a forged read mutating the container mid-scan must
@@ -574,7 +597,10 @@ def _clean_chart_reads(chart_reads) -> dict:
         try:
             plain = read.to_dict() \
                 if hasattr(read, "to_dict") else read
-        except Exception:  # noqa: BLE001, S112 - forged read
+        except (Exception, SystemExit):  # noqa: BLE001, S112
+            # A forged callback raising SystemExit is absent
+            # evidence, not a process exit (judge9a);
+            # KeyboardInterrupt still propagates.
             continue
         if isinstance(plain, dict):
             # One identity per clock: " d1 " / "D1" / a
@@ -603,8 +629,65 @@ def _enum(value, allowed, default):
 def _word_or_none(value):
     value = _exact_str(value)
     if value is not None and value.strip():
-        return value.strip()[:128]
+        return _redact_secrets(value.strip())[:128]
     return None
+
+
+def _chart_biases(cleaned: dict) -> dict:
+    """TF -> stated bias from cleaned chart reads.  A bias
+    field that is not exactly -1/0/+1 is a contradictory
+    stated field, recorded as None so it cannot agree."""
+    out = {}
+    for tf, read in _dict(cleaned).items():
+        if tf not in _ALL_TFS or not isinstance(read, dict):
+            continue
+        read = _dict(read)
+        if "bias" not in read:
+            continue
+        bias = _exact_f(read.get("bias"))
+        out[tf] = int(bias) if bias in (-1.0, 0.0, 1.0) else None
+    return out
+
+
+def _tf_chart_consistent(agg, direction, cleaned,
+                         oversized=False) -> bool:
+    """The TF aggregate against the per-TF chart reads it
+    summarises (judge9a): agree/conflict are relative to the
+    candidate direction, so every stated chart bias must sit
+    on its own side of the aggregate — a dissenting chart
+    read omitted from, or flipped inside, the aggregate is
+    dissent dropped.  No stated biases (snapshot aggregate,
+    hand-built reads) keeps the aggregate-only contract."""
+    if oversized:
+        return False
+    if not direction:
+        return True
+    biases = _chart_biases(cleaned)
+    if not biases:
+        return True
+    agg = _dict(agg)
+    sides = {}
+    for key in ("agree", "conflict"):
+        vals = agg.get(key)
+        if isinstance(vals, (set, frozenset)):
+            vals = list(vals) if len(vals) <= 64 else None
+        else:
+            vals = _seq_items(vals, 64)
+        if vals is None:
+            return False
+        sides[key] = {_canon_label(v).upper()
+                      for v in vals if isinstance(v, str)}
+    for tf, bias in biases.items():
+        if bias is None:
+            return False
+        if bias == direction and tf not in sides["agree"]:
+            return False
+        if bias == -direction and tf not in sides["conflict"]:
+            return False
+        if bias == 0 and (tf in sides["agree"]
+                          or tf in sides["conflict"]):
+            return False
+    return True
 
 
 def _parse_regime_label(label) -> dict:
@@ -895,7 +978,7 @@ def _chart_bars(frame) -> list[dict]:
                 "c": round(prices[3], 2),
             })
         return _clean_bars(out)
-    except Exception:  # noqa: BLE001 - a frame that cannot be
+    except (Exception, SystemExit):  # noqa: BLE001
         # read as candles is no chart, never a crash: the
         # reaction reads are absent with it, and the chart
         # is absent with them.
@@ -1056,23 +1139,41 @@ class DecisionStructure:
         out = {
             "displacement": _enum(self.displacement, _DISP,
                                   "absent"),
-            "displacement_direction": _direction(
-                self.displacement_direction),
-            "displacement_atr": _bounded_f(self.displacement_atr, 0.0, 1e4),
+            # Absent reaction, absent fields (judge9a): a
+            # stated direction/closes/retracement behind an
+            # "absent" reaction journaled a measurement the
+            # record denies making.
+            "displacement_direction": (
+                _direction(self.displacement_direction)
+                if _enum(self.displacement, _DISP, "absent")
+                != "absent" else 0),
+            "displacement_atr": (
+                _bounded_f(self.displacement_atr, 0.0, 1e4)
+                if _enum(self.displacement, _DISP, "absent")
+                != "absent" else None),
             "acceptance": _enum(self.acceptance, _ACC, "absent"),
-            "acceptance_direction": _direction(
-                self.acceptance_direction),
+            "acceptance_direction": (
+                _direction(self.acceptance_direction)
+                if _enum(self.acceptance, _ACC, "absent")
+                != "absent" else 0),
             "acceptance_closes": (
                 int(_closes)
-                if _closes is not None
+                if _enum(self.acceptance, _ACC, "absent")
+                != "absent"
+                and _closes is not None
                 and _closes == int(_closes)
                 and 0 <= _closes <= 1000
                 else 0),
             "follow_through": _enum(self.follow_through, _FT,
                                     "absent"),
-            "follow_through_direction": _direction(
-                self.follow_through_direction),
-            "retracement_frac": _bounded_f(self.retracement_frac, 0.0, 100.0),
+            "follow_through_direction": (
+                _direction(self.follow_through_direction)
+                if _enum(self.follow_through, _FT, "absent")
+                != "absent" else 0),
+            "retracement_frac": (
+                _bounded_f(self.retracement_frac, 0.0, 100.0)
+                if _enum(self.follow_through, _FT, "absent")
+                != "absent" else None),
             "phase": _enum(self.phase, _PHASES, "unknown"),
             "bias_d1": _bias(self.bias_d1),
             "bias_h4": _bias(self.bias_h4),
@@ -1298,9 +1399,23 @@ def measure_decision_structure(*, candidate: dict,
         # Corrupt geometry (negative/huge prices, stop on the
         # profit side, no direction) is no trade to judge —
         # the reaction organ never measures it (judge5a).
-        reaction = _measure_reaction(
-            entry_frame, entry=entry, stop=stop,
-            direction=direction)
+        try:
+            reaction = _measure_reaction(
+                entry_frame, entry=entry, stop=stop,
+                direction=direction)
+        except (Exception, SystemExit):  # noqa: BLE001
+            # A forged frame callback is absent reaction
+            # evidence, never a process exit (judge9a).
+            reaction = {
+                "displacement": "absent",
+                "displacement_direction": 0,
+                "displacement_atr": None,
+                "acceptance": "absent",
+                "acceptance_direction": 0,
+                "acceptance_closes": 0,
+                "follow_through": "absent",
+                "follow_through_direction": 0,
+                "retracement_frac": None}
         structure.displacement = reaction["displacement"]
         structure.displacement_direction = reaction[
             "displacement_direction"]
@@ -1429,12 +1544,19 @@ def measure_decision_structure(*, candidate: dict,
         confluence = {}
         confluence_source = "absent"
     chart_reads = _dict(reader.get("chart_reads"))
+    _chart_oversized = isinstance(
+        _dict(reader).get("chart_reads"), dict) and \
+        dict.__len__(_dict(reader).get("chart_reads")) > 64
     structure.chart_reads = _clean_chart_reads(chart_reads)
     structure.tf_agreement = _deep(tf_agreement)
     structure.confluence = _deep(confluence)
     majority = _direction(tf_agreement.get("majority"))
     if majority and _tf_agreement_votes(
-            tf_agreement, majority, direction):
+            tf_agreement, majority, direction) and (
+            tf_agreement_source != "reader"
+            or _tf_chart_consistent(
+                tf_agreement, direction,
+                structure.chart_reads, _chart_oversized)):
         reads.append(("tf_agreement", majority,
                       _note_text(tf_agreement.get("note"),
                                  "TF majority agrees")))
@@ -1591,6 +1713,30 @@ def verdict_from_structure(structure: DecisionStructure,
         # structure is the evidence the verdict read.
         structure = _snapshot_structure(structure)
     direction = _direction(candidate.get("direction"))
+    # Plain nested fields materialised BEFORE chart-read
+    # callbacks run (judge9a): the cleaned chart reads are
+    # evidence the TF aggregate is checked against, and a
+    # callback mutating the caller's nested dicts mid-check
+    # must not rewrite the evidence being judged.
+    _chart_oversized = isinstance(
+        structure.chart_reads, dict) and \
+        dict.__len__(structure.chart_reads) > 64
+    structure.tf_agreement = _deep(_dict(structure.tf_agreement))
+    structure.confluence = _deep(_dict(structure.confluence))
+    if isinstance(structure.situation, dict):
+        structure.situation = _deep(structure.situation)
+    if isinstance(structure.market_context, dict):
+        structure.market_context = _deep(
+            structure.market_context)
+    if isinstance(structure.census, dict):
+        structure.census = _deep(structure.census)
+    if isinstance(structure.anchor, dict):
+        structure.anchor = _deep(structure.anchor)
+    structure.bars = _clean_bars(structure.bars)
+    if isinstance(structure.reads, (list, tuple)):
+        structure.reads = list(structure.reads)
+    structure.chart_reads = _clean_chart_reads(
+        structure.chart_reads)
     # A reversal candidate (PlaybookSpec.reversal, carried on the
     # candidate by the runner): the trade is entered BECAUSE price
     # turned at the zone/level, so disagreement with recent
@@ -1629,6 +1775,11 @@ def verdict_from_structure(structure: DecisionStructure,
         _disp_dir = _direction(structure.displacement_direction)
         if name == "displacement":
             state = _disp_state
+            if state == "absent" and (_disp_dir
+                                      or _atr is not None):
+                # Absent displacement with a stated leg is
+                # a contradictory read (judge9a).
+                return False
             if state == "none":
                 return False
             if state in ("weak", "strong") and _disp_dir != d:
@@ -1641,6 +1792,10 @@ def verdict_from_structure(structure: DecisionStructure,
                 return False
         elif name == "acceptance":
             state = _enum(structure.acceptance, _ACC, "absent")
+            if state == "absent" and (
+                    _direction(structure.acceptance_direction)
+                    or (_closes is not None and _closes != 0)):
+                return False
             if state in ("accepted", "forming") and _direction(
                     structure.acceptance_direction) != d:
                 return False
@@ -1662,6 +1817,11 @@ def verdict_from_structure(structure: DecisionStructure,
         elif name == "follow_through":
             state = _enum(structure.follow_through, _FT,
                           "absent")
+            if state == "absent" and (
+                    _direction(
+                        structure.follow_through_direction)
+                    or _retr is not None):
+                return False
             if state == "held" and _direction(
                     structure.follow_through_direction) != d:
                 return False
@@ -1696,6 +1856,14 @@ def verdict_from_structure(structure: DecisionStructure,
                 if majority != d or not _tf_agreement_votes(
                         agg, majority, direction or d):
                     return False
+                _mc = _dict(structure.market_context)
+                if _mc.get("tf_agreement_source") \
+                        != "snapshot" and not \
+                        _tf_chart_consistent(
+                            agg, direction,
+                            structure.chart_reads,
+                            _chart_oversized):
+                    return False
         elif name == "confluence":
             conf = _dict(structure.confluence)
             if conf and _confluence_votes(
@@ -1713,14 +1881,22 @@ def verdict_from_structure(structure: DecisionStructure,
         "bias_h4": _bias(structure.bias_h4),
         "displacement": _enum(structure.displacement, _DISP,
                               "absent"),
-        "displacement_direction": _direction(
-            structure.displacement_direction),
-        "displacement_atr": _bounded_f(structure.displacement_atr, 0.0, 1e4),
+        "displacement_direction": (
+            _direction(structure.displacement_direction)
+            if _enum(structure.displacement, _DISP, "absent")
+            != "absent" else 0),
+        "displacement_atr": (
+            _bounded_f(structure.displacement_atr, 0.0, 1e4)
+            if _enum(structure.displacement, _DISP, "absent")
+            != "absent" else None),
         "acceptance": _enum(structure.acceptance, _ACC,
                             "absent"),
         "follow_through": _enum(structure.follow_through, _FT,
                                 "absent"),
-        "retracement_frac": _bounded_f(structure.retracement_frac, 0.0, 100.0),
+        "retracement_frac": (
+            _bounded_f(structure.retracement_frac, 0.0, 100.0)
+            if _enum(structure.follow_through, _FT, "absent")
+            != "absent" else None),
         "session": _word_or_none(structure.session),
         "adr_pct": _bounded_f(structure.adr_pct, 0.0, 10000.0),
         "asymmetry_total": _bounded_f(structure.asymmetry_total, -1e6, 1e6),
@@ -2103,6 +2279,11 @@ def evaluate_judgment(*, candidate: dict, decision: dict | None,
     fed each aggregate (``tf_agreement_source`` /
     ``confluence_source`` on the market-context block), so
     a reader-less verdict never claims a reader read it."""
+    # Snapshot the decision BEFORE any foreign callback
+    # (chart-read to_dict, frame iterrows) runs: a callback
+    # mutating the caller's decision dict rewrote the
+    # journaled floor after measurement (judge9a TOCTOU).
+    decision = _snapshot_plain(decision)
     structure = measure_decision_structure(
         candidate=candidate, evidence=evidence,
         context=context, frames=frames, entry_tf=entry_tf,

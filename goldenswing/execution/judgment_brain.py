@@ -53,6 +53,9 @@ only — they gate no trade decision.
 """
 from __future__ import annotations
 
+import base64
+import binascii
+import html
 import ipaddress
 import json
 import math
@@ -103,6 +106,70 @@ def _exact_str(value):
     return str.__str__(value) if isinstance(value, str) else None
 
 
+def _decode_encoded(text: str) -> str:
+    """Entity/percent/literal-escape spellings are the
+    words they encode (judge9b: "&#66;uy" / "%42uy" /
+    r"\u0042uy" instructed past the phrase list), and a
+    canonical base64/hex token that decodes to plain
+    words rides as its own clause ("QnV5" is "Buy")."""
+    for _ in range(3):
+        decoded = html.unescape(text)
+        decoded = re.sub(
+            r"%([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = re.sub(
+            r"\\u([0-9A-Fa-f]{4})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = re.sub(
+            r"\\x([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        if decoded == text:
+            break
+        text = decoded
+    extras = []
+    for token in re.findall(r"[A-Za-z0-9+/=_-]{4,}", text):
+        raw = None
+        if re.fullmatch(r"(?:[0-9A-Fa-f]{2}){3,}", token) \
+                and any(c.isdigit() for c in token):
+            try:
+                raw = bytes.fromhex(token)
+            except ValueError:
+                raw = None
+        elif len(token) % 4 == 0 and re.fullmatch(
+                r"[A-Za-z0-9+/]+={0,2}", token):
+            try:
+                raw = base64.b64decode(token, validate=True)
+            except (binascii.Error, ValueError):
+                raw = None
+            if raw is not None and base64.b64encode(
+                    raw).decode() != token:
+                raw = None
+        if raw is None:
+            continue
+        try:
+            word = raw.decode("ascii")
+        except UnicodeDecodeError:
+            continue
+        if re.fullmatch(r"[A-Za-z][A-Za-z .'-]*", word):
+            extras.append(word)
+    if extras:
+        text = text + ". " + ". ".join(extras) + "."
+    return text
+
+
+_SECRET_TEXT = re.compile(
+    r"(?i)\b(token|secret|password|passwd|pwd|credential|"
+    r"api[_\- ]?key|authorization|bearer)\s*"
+    r"(?:[:=]|\bis\b)?\s*\S+"
+    r"|\b(?:sk|pk)-[A-Za-z0-9_-]{6,}"
+    r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
+    r"|\bAKIA[0-9A-Z]{12,}"
+    r"|\bxox[baprs]-[A-Za-z0-9-]{6,}"
+    r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
+    r"[A-Za-z0-9_-]{4,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
+
+
 #: Homoglyph/leet folding for contradiction text: "t\u0430ke it"
 #: and "t4ke it" are the imperative a reader sees.
 _CONFUSABLES = str.maketrans({
@@ -116,6 +183,11 @@ _CONFUSABLES = str.maketrans({
     "\u0406": "i", "\u0404": "e", "\u042f": "r",
     "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
     "\u03bd": "v", "\u03b5": "e", "\u0280": "r", "\u1d07": "e",
+    "\u03b2": "b", "\u0392": "b", "\u03c5": "u", "\u03a5": "y",
+    "\u03c7": "x", "\u03c9": "w", "\u03ba": "k", "\u03bc": "u",
+    "\u03b7": "n", "\u03b9": "i", "\u03bb": "l", "\u03c8": "y",
+    "\u03b6": "z", "\u03be": "x", "\u03b8": "o", "\u03c0": "n",
+    "\u03c3": "o", "\u03c2": "s", "\u03b3": "y", "\u03b4": "d",
     "\u1d05": "d", "0": "o", "1": "l", "3": "e", "4": "a",
     "5": "s", "7": "t", "8": "b", "2": "z",
 })
@@ -415,6 +487,13 @@ def _draft_explanation(structure: dict, verdict: dict,
         return None
     if len(encoded) > MAX_REPLY_BYTES * 16:
         return None
+    # Evidence is not a secret channel (judge9b): a
+    # secret-shaped string in the structure/verdict rides
+    # to the endpoint in the prompt — drafting refuses
+    # whole and the code reason stands.
+    if _SECRET_TEXT.search(_decode_encoded(
+            encoded.decode("utf-8", "replace"))):
+        return None
     request = urllib.request.Request(
         url.rstrip("/") + "/chat/completions",
         data=encoded,
@@ -498,12 +577,8 @@ def _draft_explanation(structure: dict, verdict: dict,
                    or ord(c) in (127, 0x85, 0x2028, 0x2029)
                    or unicodedata.category(c) == "Cf"
                    for c in explanation) \
-            or re.search(
-                r"(?i)\b(token|secret|password|passwd|pwd|"
-                r"api[_-]?key|authorization|bearer)\s*[:=]?\s+\S+"
-                r"|\b(token|secret|password|passwd|pwd|"
-                r"api[_-]?key|authorization|bearer)\s*[:=]\s*\S+",
-                explanation):
+            or _SECRET_TEXT.search(
+                _decode_encoded(explanation)):
         # Control/escape bytes are not plain words — they
         # ride into journals and terminals verbatim.
         return None
@@ -525,7 +600,8 @@ def _contradicts(text: str, verdict: dict) -> bool:
     text = _exact_str(text)
     if text is None:
         return True
-    folded = unicodedata.normalize("NFKD", text).translate(
+    folded = unicodedata.normalize(
+        "NFKD", _decode_encoded(text)).translate(
         _CONFUSABLES)
     folded = "".join(
         " " if unicodedata.category(ch) == "Cf" else ch
@@ -535,7 +611,7 @@ def _contradicts(text: str, verdict: dict) -> bool:
     # Sentence/clause boundaries survive as a marker token
     # (judge7b): "evidence was mixed. Buy." is an imperative
     # opening a sentence, not a word after "mixed".
-    folded = re.sub(r"[.!?;:,\n\r\u2014\u2013]",
+    folded = re.sub(r"[.!?;:,\n\r\u2014\u2013/|()\[\]{}<>]",
                     " zzsentzz ", folded)
     low = " " + re.sub(
         r"[^a-z ]", " ",
@@ -680,7 +756,12 @@ def _contradicts(text: str, verdict: dict) -> bool:
     # "the open held" are descriptions, not instructions.
     _intro = {"should", "must", "please", "and", "then",
               "now", "so", "you", "we", "lets", "let", "go",
-              "zzsentzz"}
+              "zzsentzz", "instead", "however", "nonetheless",
+              "nevertheless", "but", "yet", "still",
+              "actually", "just", "really", "simply",
+              "therefore", "thus", "hence", "otherwise",
+              "meanwhile", "finally", "ultimately",
+              "basically", "frankly", "clearly", "obviously"}
     def _imperative(i):
         return i == 0 or tokens[i - 1] in _intro
 
@@ -790,6 +871,25 @@ def _contradicts(text: str, verdict: dict) -> bool:
                         i + 1 >= len(tokens)
                         or tokens[i + 1] in _objects):
                 return True
+    # Spaced-letter runs anywhere ("passed. B-u-y",
+    # "t a k e i t") are the instruction (judge9b).
+    _run = []
+    for tok in tokens + ["zzsentzz"]:
+        if len(tok) == 1:
+            _run.append(tok)
+            continue
+        if len(_run) >= 3:
+            _word = "".join(_run)
+            if decision == "abstain" and _word in (
+                    "buy", "sell", "take", "enter", "long",
+                    "short", "trade", "takeit", "buynow",
+                    "sellnow", "golong", "goshort"):
+                return True
+            if decision == "take" and _word in (
+                    "pass", "skip", "exit", "wait", "flat",
+                    "stayout", "stayflat"):
+                return True
+        _run = []
     # Spaced-letter imperatives ("t a k e i t") squash to the
     # same instruction.
     squashed = low.replace(" ", "")

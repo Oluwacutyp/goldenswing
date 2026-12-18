@@ -49,7 +49,10 @@ state — same inputs, same records out.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import copy
+import hashlib
 import math
 import re
 import unicodedata
@@ -103,6 +106,9 @@ class BookJudgmentConfig:
 
 def _exact_f(value):
     """Exact int/float, never bool/string, finite — else None."""
+    from decimal import Decimal
+    if type(value) is Decimal:
+        return float(value) if value.is_finite() else None
     if isinstance(value, bool) \
             or not isinstance(value, (int, float)):
         return None
@@ -237,11 +243,41 @@ def _vocab_word(value, known) -> str:
         leet = word.translate(_LEET)
         if leet in known:
             return leet
+        # A canonical base64 spelling of a known word is
+        # that word (judge9b: "Y29tcGV0aW5n" is competing).
+        raw = _exact_str(value)
+        if raw is not None:
+            token = raw.strip()
+            if len(token) >= 4 and len(token) % 4 == 0 \
+                    and re.fullmatch(
+                        r"[A-Za-z0-9+/]+={0,2}", token):
+                try:
+                    decoded = base64.b64decode(
+                        token, validate=True)
+                except (binascii.Error, ValueError):
+                    decoded = b""
+                if base64.b64encode(decoded).decode() == token:
+                    try:
+                        plain = decoded.decode("ascii")
+                    except UnicodeDecodeError:
+                        plain = ""
+                    if _canon_word(plain) in known:
+                        return _canon_word(plain)
     return word
 
 
 def _canon_tf(value):
-    word = _canon_word(value).upper()
+    word = _canon_word(value).upper().replace("_", "")
+    # Alias clocks are the same clock (judge9b: "1h" /
+    # "60m" / "H-1" / "h01" presented no configuration,
+    # hiding the coverage gap they should have named).
+    word = re.sub(r"^([A-Z])0+(\d)$", r"\1\2", word)
+    alias = {"1H": "H1", "60M": "H1", "60MIN": "H1",
+             "2H": "H2", "120M": "H2", "4H": "H4",
+             "240M": "H4", "1D": "D1", "24H": "D1",
+             "15MIN": "M15", "5MIN": "M5", "30MIN": "M30",
+             "3MIN": "M3", "1MIN": "M1"}
+    word = alias.get(word, word)
     return word if word in _TF_ORDER else None
 
 
@@ -344,13 +380,14 @@ def _s1_view(scenario: dict) -> dict | None:
 _SECRET_TEXT = re.compile(
     r"(?i)\b(?:t[0o]ken|s3cret|p[a4]ssw[o0]rd|passwd|pwd|"
     r"api[_\- ]?key|authorization|bearer|credential)"
-    r"\s*(?:[:=]|%3d)\s*\S+"
-    r"|\b(?:t[0o]ken|s3cret|password|passwd|pwd|"
-    r"api[_\- ]?key|authorization|bearer)\s+\S+"
+    r"\s*(?:[:=]|%3d|\bis\b)?\s*\S+"
     r"|\b(?:sk|pk)-[A-Za-z0-9_-]{6,}"
     r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
+    r"|\bAKIA[0-9A-Z]{12,}"
+    r"|\bxox[baprs]-[A-Za-z0-9-]{6,}"
     r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
-    r"[A-Za-z0-9_-]{4,}")
+    r"[A-Za-z0-9_-]{4,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
 
 
 def _redact(text):
@@ -486,7 +523,15 @@ def _sid_of(scenario):
     if sid is None:
         return None
     sid = _visible(sid).strip()
-    return sid if sid and len(sid) <= 512 else None
+    if not sid or len(sid) > 512:
+        return None
+    if _SECRET_TEXT.search(_decode_encoded(sid)):
+        # A secret-shaped id never journals verbatim
+        # (judge9b); the hash keeps identities distinct.
+        digest = hashlib.sha256(
+            sid.encode("utf-8", "replace")).hexdigest()[:8]
+        return f"redacted-{digest}"
+    return sid
 
 
 def _sid_key(scenario):
@@ -927,7 +972,7 @@ def configurations_of(situation: dict) -> list[dict]:
                 or len(phase) > 64:
             continue
         phase = "_".join(
-            _visible(phase).lower().split())
+            _redact(_visible(phase)).lower().split())
         if not phase or len(phase) > 64:
             continue
         out.append({
@@ -1054,6 +1099,10 @@ def _cycle_identity(value):
     A bool is no identity at all."""
     if isinstance(value, bool) or value is None:
         return None
+    from decimal import Decimal
+    if type(value) is Decimal:
+        return ("num", float(value)) \
+            if value.is_finite() else None
     if isinstance(value, (int, float)):
         num = _exact_f(value)
         return ("num", num) if num is not None else None
@@ -1085,6 +1134,18 @@ def _cycle_identity(value):
         if canon.startswith(prefix + "_"):
             canon = canon[len(prefix) + 1:]
             break
+    # Radix / separator respellings are one cycle
+    # (judge9b: replaying situation 1 as "0x1" / "0b1"
+    # advanced coverage persistence to a fabricated gap).
+    _radix = {"0x": 16, "0o": 8, "0b": 2}.get(canon[:2])
+    if _radix is not None and len(canon) > 2:
+        try:
+            return ("num", float(int(
+                canon[2:].replace("_", ""), _radix)))
+        except ValueError:
+            return ("word", canon)
+    if re.fullmatch(r"\d+(?:_\d+)+", canon):
+        canon = canon.replace("_", "")
     try:
         num = float(canon)
     except ValueError:
@@ -1408,6 +1469,15 @@ def evaluate_book(book, *, ts, situation_id=None,
         live_rows = []
         try:
             for sc in live_raw:
+                # Snapshot at yield (judge9b): a generator
+                # mutating an already-yielded scenario's
+                # nested s1 before the next yield rewrote
+                # the evidence being judged.
+                if isinstance(sc, dict):
+                    try:
+                        sc = copy.deepcopy(_dict(sc))
+                    except Exception:  # noqa: BLE001
+                        sc = _dict(sc)
                 live_rows.append(sc)
                 if len(live_rows) > 100000:
                     live_rows = []
@@ -1447,6 +1517,11 @@ def evaluate_book(book, *, ts, situation_id=None,
         rels = getattr(book, "relationships", None)
     except Exception:  # noqa: BLE001 - lying book
         rels = None
+    # Relationships as a bare list are the same pairings
+    # (judge9b: a list fell through to two lone takes).
+    if isinstance(rels, (list, tuple)):
+        rels = {str(i): rel for i, rel in enumerate(
+            _seq(rels, 10000) or [])}
     rels = _dict(rels)
     _rel_rows = []
     for key in sorted(rels, key=lambda k: _exact_str(k) or ""):
@@ -1475,26 +1550,34 @@ def evaluate_book(book, *, ts, situation_id=None,
         # must never fall through to two lone takes.
         kinds = {_vocab_word(
             v, {"competing", "competing_pair", "conflicting",
-                "opposing", "conflict", "versus", "vs",
-                "rival", "head_to_head", "opposite",
-                "competing_scenarios", "independent",
-                "aligned", "nested", "parent_child"})
+                "opposing", "opposed", "contesting",
+                "conflict", "versus", "vs", "against",
+                "rival", "rivalry", "head_to_head", "opposite",
+                "faceoff", "counter", "mirror", "inverse",
+                "antagonistic", "competing_scenarios",
+                "independent", "aligned", "nested",
+                "parent_child"})
             for k, v in rel.items()
             if _canon_word(k) == "kind"}
         if not rel or not kinds.intersection(
                 {"competing", "competing_pair", "conflicting",
-                 "opposing", "conflict", "versus", "vs",
-                 "rival", "head_to_head", "opposite",
+                 "opposing", "opposed", "contesting",
+                 "conflict", "versus", "vs", "against",
+                 "rival", "rivalry", "head_to_head",
+                 "opposite", "faceoff", "counter", "mirror",
+                 "inverse", "antagonistic",
                  "competing_scenarios"}):
             continue
         sides = []
         ambiguous = []
         for names in ({"a", "a_id", "scenario_a", "first",
                        "left", "side_a", "scenario_1",
-                       "first_scenario"},
+                       "first_scenario", "scenarioa", "id_a",
+                       "left_id", "one", "from", "first_id"},
                       {"b", "b_id", "scenario_b", "second",
                        "right", "side_b", "scenario_2",
-                       "second_scenario"}):
+                       "second_scenario", "scenariob", "id_b",
+                       "right_id", "two", "to", "second_id"}):
             values = [v for k, v in rel.items()
                       if _canon_word(k) in names]
             identities = {_identity_key(v) for v in values}
@@ -1508,7 +1591,9 @@ def evaluate_book(book, *, ts, situation_id=None,
             for k, v in rel.items():
                 if _canon_word(k) in (
                         "pair", "scenarios", "members",
-                        "sides", "scenario_ids"):
+                        "sides", "scenario_ids", "ids",
+                        "pair_ids", "endpoints",
+                        "participants", "both"):
                     listed = _seq(v, 10000)
                     if listed is not None and len(listed) == 2:
                         sides = list(listed)

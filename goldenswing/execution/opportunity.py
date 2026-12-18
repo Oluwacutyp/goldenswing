@@ -105,24 +105,62 @@ class Opportunity:
                 self.history = list(self.history) \
                     if isinstance(self.history, (list, tuple)) \
                     else []
-            except Exception:  # noqa: BLE001 — unreadable
+            except BaseException:  # noqa: BLE001
                 self.history = []
-        if not isinstance(detail, str):
-            detail = ""
         from ..finite import _clean_str
         self.history.append(
-            {"state": state, "ts": now.isoformat(),
-             "detail": _clean_str(detail[:500])})
+            {"state": state,
+             "ts": datetime.isoformat(now)
+             if isinstance(now, datetime) else None,
+             "detail": _clean_str(_redact(detail))})
 
 
 def _finite(value) -> float | None:
     if isinstance(value, (bool, str, bytes)):
         return None
+    # Stored value only: a lying float subclass read three
+    # times stored 1e308 as a score (judge9c).
     try:
-        f = float(value)
-    except Exception:  # noqa: BLE001 - hostile __float__
+        if isinstance(value, float):
+            f = float.__float__(value)
+        elif isinstance(value, int):
+            f = float(int.__int__(value))
+        elif type(value).__module__.startswith(
+                ("numpy", "fractions", "decimal")):
+            f = float(value)
+        else:
+            return None
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - hostile __float__
         return None
     return f if math.isfinite(f) else None
+
+
+_SECRET_TEXT = None
+
+
+def _redact(value, cap=500) -> str:
+    global _SECRET_TEXT
+    if type(value) is not str:
+        return ""
+    if _SECRET_TEXT is None:
+        import re as _re
+        _SECRET_TEXT = _re.compile(
+            r"(?i)\b(?:token|secret|password|passwd|pwd|"
+            r"api[_\- ]?key|authorization|bearer|credential)"
+            r"\s*(?:[:=])\s*\S+"
+            r"|\b(?:sk|pk)-[A-Za-z0-9_-]{6,}"
+            r"|\bgh[pousr]_[A-Za-z0-9]{10,}")
+    return _SECRET_TEXT.sub("<redacted>", value[:cap])
+
+
+def _stored_seq(value, cap):
+    if isinstance(value, list):
+        return list.__getitem__(value, slice(cap))
+    if isinstance(value, tuple):
+        return list(tuple.__getitem__(value, slice(cap)))
+    return None
 
 
 def _price(value) -> float | None:
@@ -131,7 +169,9 @@ def _price(value) -> float | None:
 
 
 def _name(value, *, allow_empty: bool = False) -> str | None:
-    if not isinstance(value, str) or len(value) > 512 \
+    # Exact stored string: a lying str subclass borrowed
+    # "M5"/"avoidable" by hash/eq (judge9c).
+    if type(value) is not str or len(value) > 512 \
             or "\x00" in value:
         return None
     if not allow_empty and not value.strip():
@@ -221,7 +261,7 @@ def classify(*, direction: int, invalidation: float,
     if breached:
         return (OPP_EXPIRED, False,
                 ("invalidation breached at execution: live price "
-                 f"through {inv:.2f} — "
+                 f"through {inv:.4f} — "
                  "overwhelming evidence, conviction collapsed"))
     if conv is not None and conv < 0.35:
         age = _finite(age_s)
@@ -230,7 +270,7 @@ def classify(*, direction: int, invalidation: float,
             re_evaluations, bool) and re_evaluations >= 0 else 0
         return (OPP_EXPIRED, True,
                 (f"validity conviction collapsed to "
-                 f"{conv:.2f} under re-judgment "
+                 f"{conv:.4f} under re-judgment "
                  f"(age {age}s, {re_evals} "
                  "re-evaluations — evidence, not the reason)"))
     return (OPP_AWAITING_CONFIRMATION, True,
@@ -295,10 +335,11 @@ class OpportunityTracker:
         atr_f = _finite(atr)
         atr_ok = atr_f is not None and 0.0 <= atr_f <= 1e7
         targets_f: list[float] = []
-        targets_ok = isinstance(targets, (list, tuple)) \
-            and len(targets) <= 64
+        _stored_targets = _stored_seq(targets, 65)
+        targets_ok = _stored_targets is not None \
+            and len(_stored_targets) <= 64
         if targets_ok:
-            for t in targets:
+            for t in _stored_targets:
                 tf = _price(t)
                 if tf is None or (d and entry_f is not None
                                   and (tf - entry_f) * d
@@ -351,6 +392,7 @@ class OpportunityTracker:
             problems.append("now is not a datetime")
         existing = self._live.get(k) if k is not None else None
         if not problems and existing is not None \
+                and type(existing.state) is str \
                 and existing.state != OPP_EXPIRED and (
                     existing.playbook != pb
                     or existing.direction != d
@@ -377,7 +419,8 @@ class OpportunityTracker:
                                 + "; ".join(problems))
             opp._record(OPP_EXPIRED, now_f, opp.validity_reason)
             return opp
-        if existing is not None and existing.state != OPP_EXPIRED:
+        if existing is not None and type(existing.state) is str \
+                and existing.state != OPP_EXPIRED:
             opp = existing
             # A forged count (junk/negative) must not crash
             # the order path or erase consumption evidence.
@@ -414,7 +457,8 @@ class OpportunityTracker:
             opp.expires_at = None
             if existing is not None:
                 opp.history.append(
-                    {"state": OPP_EXPIRED, "ts": now_f.isoformat(),
+                    {"state": OPP_EXPIRED,
+                     "ts": datetime.isoformat(now_f),
                      "detail": "re-opened after expiry: new cycle"})
             self._live[k] = opp
         now = now_f
@@ -461,7 +505,8 @@ class OpportunityTracker:
         if any.  A link is a journaled fact, never a gate."""
         k = _key(key)
         opp = self._live.get(k) if k is not None else None
-        if opp is not None and opp.state == OPP_AWAITING_CONFIRMATION:
+        if opp is not None and type(opp.state) is str \
+                and opp.state == OPP_AWAITING_CONFIRMATION:
             return opp
         return None
 
@@ -479,36 +524,80 @@ class OpportunityTracker:
         expired: list[Opportunity] = []
         if rejudge is None or not isinstance(now, datetime):
             return expired
+        # Snapshot every awaiting identity/geometry BEFORE
+        # any callback: a rejudge rewriting its own (or the
+        # next) opportunity's entry/direction/state applied
+        # its verdict to a trade nobody refused (judge9c).
+        fields = ("key", "playbook", "direction", "entry_ref",
+                  "invalidation", "targets", "trigger_tf",
+                  "state")
+        snapshot = {}
         for opp in list(self._live.values()):
-            if opp.state != OPP_AWAITING_CONFIRMATION:
+            if type(opp.state) is str \
+                    and opp.state == OPP_AWAITING_CONFIRMATION:
+                snapshot[id(opp)] = (
+                    opp, tuple(
+                        list(opp.targets)
+                        if attr == "targets"
+                        and isinstance(opp.targets, (list, tuple))
+                        else getattr(opp, attr, None)
+                        for attr in fields))
+
+        def _restore(opp, snap):
+            for attr, value in zip(fields, snap):
+                try:
+                    setattr(opp, attr,
+                            list(value) if attr == "targets"
+                            and isinstance(value, list)
+                            else value)
+                except BaseException:  # noqa: BLE001,S110
+                    pass
+
+        def _mutated(opp, snap):
+            current = tuple(
+                list(opp.targets)
+                if attr == "targets"
+                and isinstance(opp.targets, (list, tuple))
+                else getattr(opp, attr, None)
+                for attr in fields)
+            return current != snap
+
+        for opp, snap in snapshot.values():
+            if _mutated(opp, snap):
+                _restore(opp, snap)
                 continue
             try:
                 verdict = rejudge(opp)
-            except Exception:  # noqa: BLE001,S112 — read abstains
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001 - abstains
+                if _mutated(opp, snap):
+                    _restore(opp, snap)
                 continue
-            if opp.state != OPP_AWAITING_CONFIRMATION:
-                continue  # callback terminal-transitioned it
+            if _mutated(opp, snap):
+                _restore(opp, snap)
+                continue
             if verdict is None:
                 continue
-            try:
-                conviction, detail = verdict
-            except (TypeError, ValueError):
+            if isinstance(verdict, list):
+                verdict = list.__getitem__(verdict, slice(3))
+            elif isinstance(verdict, tuple):
+                verdict = list(tuple.__getitem__(
+                    verdict, slice(3)))
+            else:
                 continue
-            # Exact contract: a huge int crashed float(), and
-            # an out-of-range conviction clamped to maximum
-            # support (2.0 held forever).  Junk abstains —
-            # never expires, never holds.
+            if len(verdict) != 2:
+                continue
+            conviction, detail = verdict
             conv = _finite(conviction)
             if conv is None or not 0.0 <= conv <= 1.0:
                 continue
-            conviction = conv
             from ..finite import _clean_str
-            detail = _clean_str(detail[:500]) \
-                if isinstance(detail, str) else ""
+            detail = _clean_str(_redact(detail))
             opp.last_verdict = {
-                "conviction": round(conviction, 3),
+                "conviction": round(conv, 4),
                 "detail": detail}
-            if conviction < 0.35:
+            if conv < 0.35:
                 opp._record(OPP_EXPIRED, now, detail)
                 opp.validity_reason = detail
                 expired.append(opp)
@@ -686,13 +775,15 @@ def evaluate_counterfactual(*, direction: int, entry: float,
             outcome=CF_UNRESOLVED,
             note="stop wrong side of / epsilon-close to entry")
     tgts = []
-    if targets is not None and not isinstance(targets, (list, tuple)):
+    _stored_tgts = _stored_seq(targets, 65) \
+        if targets is not None else []
+    if _stored_tgts is None:
         return Counterfactual(outcome=CF_UNRESOLVED,
                               note="targets not a list")
-    if targets is not None and len(targets) > 64:
+    if len(_stored_tgts) > 64:
         return Counterfactual(outcome=CF_UNRESOLVED,
                               note="targets oversized")
-    for t in (targets or []):
+    for t in _stored_tgts:
         tf = _price(t)
         if tf is None or (tf - entry_f) * d <= entry_f * 1e-5:
             return Counterfactual(
@@ -720,6 +811,12 @@ def evaluate_counterfactual(*, direction: int, entry: float,
     tp1 = tgts[0] if tgts else None
     tp2 = tgts[1] if len(tgts) > 1 else None
     risk = abs(entry_f - stop_f) if stop_f is not None else None
+    if risk is not None and tgts and max(
+            abs((t - entry_f) / risk) for t in tgts) > 1000.0:
+        # Foreign-scale geometry minted a 9e6R win (judge9c).
+        return Counterfactual(
+            outcome=CF_UNRESOLVED,
+            note="target R is foreign-scale, not measurable")
 
     def _r(price: float) -> float | None:
         if risk is None or risk <= 0:
@@ -733,11 +830,13 @@ def evaluate_counterfactual(*, direction: int, entry: float,
                 note="missed_at is not a datetime")
         if missed_at.tzinfo is None:
             missed_at = missed_at.replace(tzinfo=timezone.utc)
-    if not isinstance(bars, (list, tuple)):
+    _stored_bars = _stored_seq(bars, 100001)
+    if _stored_bars is None or len(_stored_bars) > 100000:
         return Counterfactual(outcome=CF_UNRESOLVED,
-                              note="bars not a list")
+                              note="bars not a bounded list")
     usable = []
-    for bar in bars[:100000]:
+    _symbols = set()
+    for bar in _stored_bars:
         if not isinstance(bar, dict):
             continue
         ts = _bar_ts(bar)
@@ -758,8 +857,18 @@ def evaluate_counterfactual(*, direction: int, entry: float,
             # it marked the remainder at a price the bar
             # never traded (judge6c).
             continue
+        for _sym_key in ("symbol", "instrument", "ticker"):
+            _sym = dict.get(bar, _sym_key)
+            if type(_sym) is str and _sym.strip():
+                _symbols.add(_sym.strip().upper())
         usable.append({"ts": ts, "high": _h, "low": _l,
                        "close": _c})
+    if len(_symbols) > 1:
+        # Bars from two instruments walked as one market
+        # (judge9c foreign-symbol input).
+        return Counterfactual(
+            outcome=CF_UNRESOLVED,
+            note="bars carry conflicting symbols")
     # Chronological, one bar per instant (first wins): an
     # out-of-order / duplicate-instant list walked future
     # bars before past ones and let a respelled duplicate
@@ -840,6 +949,26 @@ def evaluate_counterfactual(*, direction: int, entry: float,
         _extend_excursion(bar)
         hit_s = _hit_stop(bar)
         hit_t1 = _hit(tp1, bar)
+        _crossed = bar["low"] < entry_f if d > 0 \
+            else bar["high"] > entry_f
+        if j == filled_idx and hit_t1 and not hit_s \
+                and _crossed:
+            # Fill-bar TP with a strict cross through the
+            # entry (judge9c): TP may have printed before
+            # price ever reached the limit — intra-bar
+            # order unknown, never a banked win.  An exact
+            # touch at the entry extreme keeps the
+            # established convention (judge8c fixture), and
+            # fill-bar STOP crosses the entry first.
+            return Counterfactual(
+                outcome=CF_AMBIGUOUS, entry_filled=True,
+                mae_r=mae, mfe_r=mfe,
+                bars_to_outcome=0,
+                entry_bar_ts=entry_ts,
+                exit_bar_ts=bar["ts"].isoformat(),
+                note=("fill bar also covered TP1 — TP may "
+                      "precede the fill, intra-bar order "
+                      "unknown"))
         if hit_s and hit_t1:
             return Counterfactual(
                 outcome=CF_AMBIGUOUS, entry_filled=True,
@@ -1013,6 +1142,11 @@ def classify_avoidability(*, reason_code: str,
                 ("counterfactual outcome unreadable — "
                  "nothing to judge yet"))
     _cf_r = _finite(getattr(counterfactual, "realized_r", None))
+    _cf_gross = _finite(
+        getattr(counterfactual, "realized_r_gross", None))
+    _mae = _finite(getattr(counterfactual, "mae_r", None))
+    _mfe = _finite(getattr(counterfactual, "mfe_r", None))
+    _bars_n = getattr(counterfactual, "bars_to_outcome", None)
     if (outcome in (CF_TP1_HIT, CF_TP2_HIT) and (
             getattr(counterfactual, "tp1_hit", None) is not True
             or getattr(counterfactual, "entry_filled", None)
@@ -1021,18 +1155,44 @@ def classify_avoidability(*, reason_code: str,
             is True
             or (outcome == CF_TP2_HIT and getattr(
                 counterfactual, "tp2_hit", None) is not True)
+            # A "win" at negative / foreign-scale R, or with
+            # excursion fields denying it, is contradictory
+            # (judge9c).
             or (getattr(counterfactual, "realized_r", None)
                 is not None
-                and (_cf_r is None or _cf_r < -1.0)))) \
+                and (_cf_r is None or not 0.0 < _cf_r <= 1000.0))
+            or (getattr(
+                counterfactual, "realized_r_gross", None)
+                is not None
+                and (_cf_gross is None
+                     or not 0.0 < _cf_gross <= 1000.0)))) \
             or (outcome == CF_STOP_HIT and (
                 getattr(counterfactual, "tp1_hit", None)
+                is True
+                or getattr(counterfactual, "tp2_hit", None)
                 is True
                 or getattr(counterfactual, "stop_hit", None)
                 is not True
                 or getattr(counterfactual, "entry_filled", None)
-                is not True)) \
-            or (outcome == CF_NO_ENTRY and getattr(
-                counterfactual, "entry_filled", None) is True):
+                is not True
+                or (getattr(counterfactual, "realized_r", None)
+                    is not None
+                    and (_cf_r is None
+                         or not -1000.0 <= _cf_r < 0.0)))) \
+            or (outcome == CF_NO_ENTRY and (
+                getattr(counterfactual, "entry_filled", None)
+                is True
+                or getattr(counterfactual, "tp1_hit", None)
+                is True
+                or getattr(counterfactual, "stop_hit", None)
+                is True
+                or getattr(counterfactual, "realized_r", None)
+                is not None)) \
+            or (_mae is not None and not -1000.0 <= _mae <= 0.0) \
+            or (_mfe is not None and not 0.0 <= _mfe <= 1000.0) \
+            or (_bars_n is not None
+                and (type(_bars_n) is not int
+                     or not 0 <= _bars_n <= 100000)):
         # Outcome claims a result its own fields deny
         # (judge7c forged CF read avoidable at -5R; judge8c:
         # tp2 without tp2_hit, a win with stop_hit, a stop
@@ -1110,8 +1270,10 @@ def classify_avoidability(*, reason_code: str,
                     "was wrong"))
         leg = ""
         if inv_x is not None and tgt_x is not None:
-            leg = (f" (invalidation {inv_x:.2f}x, target "
-                   f"{tgt_x:.2f}x ATR)")
+            # Boundary dressing (judge9c): 0.4999x rendered
+            # "0.50x" beside the floor it failed.
+            leg = (f" (invalidation {inv_x:.4f}x, target "
+                   f"{tgt_x:.4f}x ATR)")
         return (MISS_CORRECT_REFUSAL,
                 "the geometry floor refused a noise-sized "
                 "setup and the gate did its job — one winning "
@@ -1139,7 +1301,8 @@ def classify_avoidability(*, reason_code: str,
                 ("refused on a stale or degraded read; the "
                 "setup was valid and won"))
     return (MISS_AVOIDABLE,
-            f"refused as {reason_code} and the trade won")
+            ("refused under an unclassified reason code and "
+             "the trade won"))
 
 
 @dataclass
@@ -1170,30 +1333,52 @@ class MissedOpportunity:
     history: list = field(default_factory=list)
 
     def to_dict(self) -> dict:
+        def _num(value, cap=1e7):
+            v = _finite(value)
+            return v if v is not None and abs(v) <= cap else None
+
+        targets = _stored_seq(self.targets, 64) or []
         return {
-            "key": self.key, "playbook": self.playbook,
-            "direction": self.direction,
-            "entry": self.entry_ref,
-            "invalidation": self.invalidation,
-            "targets": list(self.targets[:64])
-            if isinstance(self.targets, (list, tuple))
-            else [],
-            "atr": self.atr, "trigger_tf": self.trigger_tf,
-            "score": self.score,
-            "desk_decision": self.desk_decision,
-            "desk_risk_class": self.desk_risk_class,
-            "reason_code": self.reason_code,
-            "reason_detail": self.reason_detail,
-            "missed_at": (self.missed_at.isoformat()
+            "key": _redact(self.key, 512),
+            "playbook": _redact(self.playbook, 512),
+            "direction": self.direction
+            if type(self.direction) is int
+            and self.direction in (1, -1, 0) else 0,
+            "entry": _num(self.entry_ref),
+            "invalidation": _num(self.invalidation),
+            "targets": [t for t in (_num(x) for x in targets)
+                        if t is not None],
+            "atr": _num(self.atr),
+            "trigger_tf": self.trigger_tf
+            if type(self.trigger_tf) is str
+            and len(self.trigger_tf) <= 16 else None,
+            "score": _num(self.score, 1000.0),
+            "desk_decision": _redact(self.desk_decision)
+            if type(self.desk_decision) is str else None,
+            "desk_risk_class": _redact(self.desk_risk_class)
+            if type(self.desk_risk_class) is str else None,
+            "reason_code": _redact(self.reason_code, 512),
+            "reason_detail": _redact(self.reason_detail),
+            "missed_at": (datetime.isoformat(self.missed_at)
                           if isinstance(self.missed_at, datetime)
                           else None),
-            "inv_x": self.inv_x, "tgt_x": self.tgt_x,
-            "levels_source": self.levels_source,
-            "state": self.state,
-            "counterfactual": (self.counterfactual.to_dict()
-                               if self.counterfactual else None),
-            "avoidability": self.avoidability,
-            "avoidability_reason": self.avoidability_reason,
+            "inv_x": _num(self.inv_x, 100.0),
+            "tgt_x": _num(self.tgt_x, 100.0),
+            "levels_source": _redact(self.levels_source, 128),
+            "state": self.state if type(self.state) is str
+            and self.state in ("open", "resolved") else "resolved",
+            "counterfactual": (
+                self.counterfactual.to_dict()
+                if isinstance(self.counterfactual,
+                              Counterfactual) else None),
+            "avoidability": self.avoidability
+            if type(self.avoidability) is str
+            and self.avoidability in (
+                MISS_AVOIDABLE, MISS_UNAVOIDABLE,
+                MISS_CORRECT_REFUSAL, MISS_PENDING)
+            else MISS_PENDING,
+            "avoidability_reason": _redact(
+                self.avoidability_reason),
         }
 
 
@@ -1222,11 +1407,12 @@ class MissedTracker:
 
     def open(self) -> list[MissedOpportunity]:
         return [m for m in self._missed.values()
-                if m.state == "open"]
+                if type(m.state) is str and m.state == "open"]
 
     def resolved(self) -> list[MissedOpportunity]:
         return [m for m in self._missed.values()
-                if m.state == "resolved"]
+                if type(m.state) is str
+                and m.state == "resolved"]
 
     def record_miss(self, *, key: str, playbook: str,
                     direction: int, entry_ref: float,
@@ -1260,10 +1446,11 @@ class MissedTracker:
             if invalidation is not None else None
         atr_f = _finite(atr)
         targets_f = []
-        targets_ok = isinstance(targets, (list, tuple)) \
-            and len(targets) <= 64
+        _stored_targets = _stored_seq(targets, 65)
+        targets_ok = _stored_targets is not None \
+            and len(_stored_targets) <= 64
         if targets_ok:
-            for t in targets:
+            for t in _stored_targets:
                 tf = _price(t)
                 if tf is None:
                     targets_ok = False
@@ -1295,6 +1482,19 @@ class MissedTracker:
                 and targets_f and all(
                     (t - entry_f) * d <= 0 for t in targets_f):
             valid = False
+        # Epsilon legs (judge9c): a miss whose stop/target
+        # sits inside quote noise can never resolve — it
+        # stayed open forever as pending evidence.
+        if valid and entry_f is not None and (
+                (inv_f is not None
+                 and abs(entry_f - inv_f) <= entry_f * 1e-5)
+                or any(abs(t - entry_f) <= entry_f * 1e-5
+                       for t in targets_f)):
+            valid = False
+        # Single reads (judge9c triple-read TOCTOU).
+        _score = _finite(score) if score is not None else None
+        _inv_x = _finite(inv_x) if inv_x is not None else None
+        _tgt_x = _finite(tgt_x) if tgt_x is not None else None
         miss = MissedOpportunity(
             key=k or "invalid",
             playbook=_name(playbook) or "invalid", direction=d,
@@ -1303,29 +1503,25 @@ class MissedTracker:
             atr=atr_f if atr_f is not None and atr_f >= 0 else 0.0,
             trigger_tf=_name(trigger_tf)
             if trigger_tf is not None else None,
-            score=(_finite(score)
-                   if _finite(score) is not None
-                   and abs(_finite(score)) <= 1000.0
-                   else None) if score is not None else None,
-            desk_decision=_name(desk_decision, allow_empty=True)
+            score=_score if _score is not None
+            and abs(_score) <= 1000.0 else None,
+            desk_decision=_redact(
+                _name(desk_decision, allow_empty=True) or "")
             if desk_decision is not None else None,
-            desk_risk_class=_name(desk_risk_class, allow_empty=True)
+            desk_risk_class=_redact(
+                _name(desk_risk_class, allow_empty=True) or "")
             if desk_risk_class is not None else None,
             reason_code=_name(reason_code) or "invalid",
-            reason_detail=reason_detail[:500]
-            if isinstance(reason_detail, str) else "",
+            reason_detail=_redact(reason_detail),
             missed_at=missed_at
             if isinstance(missed_at, datetime) else None,
-            inv_x=(_finite(inv_x)
-                   if _finite(inv_x) is not None
-                   and 0.0 <= _finite(inv_x) <= 100.0
-                   else None) if inv_x is not None else None,
-            tgt_x=(_finite(tgt_x)
-                   if _finite(tgt_x) is not None
-                   and 0.0 <= _finite(tgt_x) <= 100.0
-                   else None) if tgt_x is not None else None,
-            levels_source=_name(levels_source, allow_empty=True)
-            or "gs")
+            inv_x=_inv_x if _inv_x is not None
+            and 0.0 <= _inv_x <= 100.0 else None,
+            tgt_x=_tgt_x if _tgt_x is not None
+            and 0.0 <= _tgt_x <= 100.0 else None,
+            levels_source=_redact(
+                _name(levels_source, allow_empty=True) or "gs",
+                128))
         if not valid:
             miss.state = "resolved"
             miss.avoidability = MISS_UNAVOIDABLE
@@ -1336,8 +1532,9 @@ class MissedTracker:
             "state": "open",
             "ts": (miss.missed_at.isoformat()
                    if miss.missed_at is not None else None),
-            "detail": f"missed as {miss.reason_code}: "
-                      f"{miss.reason_detail}"})
+            "detail": _redact(
+                f"missed as {miss.reason_code}: "
+                f"{miss.reason_detail}")})
         self._missed[k] = miss
         return miss
 
@@ -1353,7 +1550,7 @@ class MissedTracker:
         miss = self._missed.get(k) if k is not None else None
         if miss is None:
             return None
-        if miss.state == "resolved":
+        if type(miss.state) is str and miss.state == "resolved":
             return miss  # Exec5: resolved is terminal
         cf = evaluate_counterfactual(
             direction=miss.direction, entry=miss.entry_ref,
@@ -1365,7 +1562,7 @@ class MissedTracker:
             reason_code=miss.reason_code, counterfactual=cf,
             inv_x=miss.inv_x, tgt_x=miss.tgt_x)
         miss.avoidability = verdict
-        miss.avoidability_reason = reason
+        miss.avoidability_reason = _redact(reason)
         if verdict != MISS_PENDING:
             miss.state = "resolved"
             miss.history.append({
@@ -1406,18 +1603,17 @@ class MissedTracker:
                 # __float__ passed the bound then added
                 # 1e308 (judge7c TOCTOU).
                 cost_r += realized
+        def _count(word):
+            return sum(1 for m in items
+                       if type(m.avoidability) is str
+                       and m.avoidability == word)
+
         return {
             "total": len(items),
-            "avoidable": sum(1 for m in items
-                             if m.avoidability == MISS_AVOIDABLE),
-            "unavoidable": sum(
-                1 for m in items
-                if m.avoidability == MISS_UNAVOIDABLE),
-            "correct_refusal": sum(
-                1 for m in items
-                if m.avoidability == MISS_CORRECT_REFUSAL),
-            "pending": sum(1 for m in items
-                           if m.avoidability == MISS_PENDING),
-            "avoidable_cost_r": round(cost_r, 2),
+            "avoidable": _count(MISS_AVOIDABLE),
+            "unavoidable": _count(MISS_UNAVOIDABLE),
+            "correct_refusal": _count(MISS_CORRECT_REFUSAL),
+            "pending": _count(MISS_PENDING),
+            "avoidable_cost_r": round(cost_r, 4),
             "recent": [m.to_dict() for m in items[:8]],
         }

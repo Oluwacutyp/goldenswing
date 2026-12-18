@@ -177,7 +177,7 @@ class ThesisStateStore:
         if not isinstance(path, (str, Path)) or (
                 isinstance(path, str) and not path.strip()):
             raise ThesisStateError(
-                f"thesis state path {path!r} is not a file path")
+                "thesis state path is not a file path")
         self.path = Path(path)
 
     def exists(self) -> bool:
@@ -225,14 +225,12 @@ class ThesisStateStore:
                 f"(got {type(state).__name__})")
         if state.get("kind") != STATE_KIND:
             raise ThesisStateError(
-                f"thesis state kind is {state.get('kind')!r}, "
-                f"expected {STATE_KIND!r}")
+                "thesis state kind is not the keeper state kind")
         if type(state.get("version")) is not int \
                 or state.get("version") != STATE_VERSION:
             raise ThesisStateError(
-                f"thesis state version is "
-                f"{state.get('version')!r}, expected "
-                f"{STATE_VERSION}")
+                "thesis state version is not the keeper "
+                "state version")
         missing = [k for k in STATE_KEYS if k not in state]
         if missing:
             raise ThesisStateError(
@@ -259,7 +257,7 @@ class ThesisConfig:
             f = _fin(v)
             if f is None or f > hi or (f <= lo if open_lo else f < lo):
                 raise ValueError(
-                    f"thesis config {name} {v!r} is not in range")
+                    f"thesis config {name} is not in range")
         _bad("ttl_hours", self.ttl_hours, 0.0, 24.0 * 366,
              open_lo=True)
         _bad("min_margin", self.min_margin, 0.0, 1.0,
@@ -280,7 +278,7 @@ class ThesisConfig:
         if _count(self.range_challenge_limit) is None:
             raise ValueError(
                 "thesis config range_challenge_limit "
-                f"{self.range_challenge_limit!r} is not a count")
+                "is not a count")
 
 
 # ------------------------------------------------------------ exact seams
@@ -402,6 +400,22 @@ _CONFUSABLES = str.maketrans({
 })
 
 
+#: Secret-shaped text never journals (judge9a): SMT/posture
+#: text, playbook names and error messages carried
+#: "api_key=..." verbatim into the record.
+_SECRET_RE = re.compile(
+    r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|"
+    r"password|passwd|secret|token|authorization)\b"
+    r"\s*[:=]\s*\S+|\bbearer\s+\S+"
+    r"|\b(?:sk|ghp|gho|xox[baprs])-[A-Za-z0-9_-]{8,}")
+
+
+def _redact_secrets(text: str) -> str:
+    return _SECRET_RE.sub(
+        lambda m: f"{m.group(1)}=[redacted]"
+        if m.group(1) else "[redacted]", text)
+
+
 def _word(v, limit: int = 128) -> str | None:
     if not isinstance(v, str):
         return None
@@ -416,7 +430,7 @@ def _word(v, limit: int = 128) -> str | None:
                 if unicodedata.category(ch)
                 not in ("Cf", "Mn", "Me"))
     s = unicodedata.normalize("NFKC", s)
-    s = s.replace("\x00", "").strip()
+    s = _redact_secrets(s.replace("\x00", "")).strip()
     return s[:limit] if s else None
 
 
@@ -1518,14 +1532,35 @@ class ThesisKeeper:
 
         if not isinstance(state, dict):
             gap("state is not a record")
+        # Whitelist (judge9a): extra keys at every level
+        # restored and journaled verbatim — a secret-shaped
+        # key on the thesis/child/plan rode every event
+        # deepcopy.  The keeper writes exactly these keys.
+        if set(state) - {*STATE_KEYS, "kind", "version",
+                         "saved_ts"}:
+            gap("state carries keys the keeper never writes")
+        if state.get("kind") is not None \
+                and state.get("kind") != STATE_KIND:
+            gap("state kind is not the keeper state kind")
+        if state.get("version") is not None \
+                and state.get("version") != STATE_VERSION:
+            gap("state version is not the keeper state version")
         seq = state.get("seq")
-        if _count(seq) is None:
-            gap(f"'seq' is not a bounded count (got {seq!r})")
+        if type(seq) is not int or _count(seq) is None:
+            gap("'seq' is not a bounded count")
 
         def check_child(child, parent_id, parent_dir, where,
                         lo=None, hi=None, max_version=None):
             if not isinstance(child, dict):
                 gap(f"{where} is not a record")
+            if set(child) != {"playbook", "direction", "entry",
+                              "stop", "targets",
+                              "registered_ts", "thesis_id",
+                              "thesis_version"}:
+                gap(f"{where} carries keys the keeper "
+                    "never writes")
+            if type(child.get("direction")) is not int:
+                gap(f"{where} direction is unreadable")
             if child.get("thesis_id") != parent_id:
                 gap(f"{where} does not carry its parent link")
             if not _name(child.get("playbook")) \
@@ -1545,7 +1580,8 @@ class ThesisKeeper:
                     or (hi is not None and _reg > hi):
                 gap(f"{where} registered_ts is unreadable")
             _tv = child.get("thesis_version")
-            if _tv is not None and (_count(_tv) is None
+            if _tv is not None and (type(_tv) is not int
+                                    or _count(_tv) is None
                                     or _tv < 1
                                     or (max_version is not None
                                         and _tv > max_version)):
@@ -1560,11 +1596,29 @@ class ThesisKeeper:
         def check_thesis(t, where, statuses):
             if not isinstance(t, dict):
                 gap(f"{where} is not a thesis record")
+            if set(t) - {"id", "created_ts", "updated_ts",
+                         "scenario", "direction",
+                         "against_direction", "winner_p",
+                         "invalidation", "plan", "status",
+                         "version", "state", "supersedes",
+                         "revisions", "children", "peak_p",
+                         "standing_p", "standing",
+                         "closed_ts", "close_reason", "age_h",
+                         "range_challenges", "conviction",
+                         "conviction_prior",
+                         "conviction_log_odds",
+                         "conviction_cycles",
+                         "conviction_detail",
+                         "conviction_weights"}:
+                gap(f"{where} carries keys the keeper "
+                    "never writes")
             for key in ("id", "created_ts", "updated_ts",
                         "scenario", "direction", "status",
                         "version", "state", "invalidation",
                         "plan", "children", "revisions",
-                        "standing"):
+                        "standing", "against_direction",
+                        "winner_p", "peak_p", "standing_p",
+                        "supersedes"):
                 if key not in t:
                     gap(f"{where} missing '{key}'")
             tid = t.get("id")
@@ -1578,17 +1632,17 @@ class ThesisKeeper:
                 # thesis-1 (judge7a leading-zero lineage).
                 gap(f"{where} id is unreadable")
             if t.get("status") not in statuses:
-                gap(f"{where} status is {t.get('status')!r}")
+                gap(f"{where} status is unreadable")
             scenario = t.get("scenario")
             if scenario not in DIRECTIONAL:
-                gap(f"{where} scenario is {scenario!r}")
+                gap(f"{where} scenario is unreadable")
             direction = t.get("direction")
             expect = {"bullish": (1,), "bearish": (-1,),
                       "continuation": (1, -1), "reversal": (1, -1)}
-            if isinstance(direction, bool) \
+            if type(direction) is not int \
                     or direction not in expect[scenario]:
-                gap(f"{where} direction {direction!r} disagrees "
-                    f"with scenario {scenario!r}")
+                gap(f"{where} direction disagrees "
+                    "with scenario")
             created, updated = (_epoch(t.get("created_ts")),
                                 _epoch(t.get("updated_ts")))
             if created is None or updated is None or updated < created:
@@ -1606,12 +1660,19 @@ class ThesisKeeper:
             else:
                 if _closed_ts is None or _closed_ts < updated:
                     gap(f"{where} closed_ts is unreadable")
+                _reason = t.get("close_reason")
+                if not isinstance(_reason, str) \
+                        or not _reason.strip() \
+                        or len(_reason) > 2000 \
+                        or _redact_secrets(_reason) != _reason:
+                    gap(f"{where} close_reason is unreadable")
                 _bound = _closed_ts
             if t.get("state") not in ("intact", "weakened"):
-                gap(f"{where} state is {t.get('state')!r}")
-            if _count(t.get("version")) is None \
+                gap(f"{where} state is unreadable")
+            if type(t.get("version")) is not int \
+                    or _count(t.get("version")) is None \
                     or t["version"] < 1:
-                gap(f"{where} version is {t.get('version')!r}")
+                gap(f"{where} version is unreadable")
             for key in ("winner_p", "peak_p", "standing_p",
                         "conviction"):
                 if t.get(key) is not None \
@@ -1630,6 +1691,7 @@ class ThesisKeeper:
             if not isinstance(conds, list) or not conds \
                     or len(conds) > 16 or any(
                     not isinstance(c, dict)
+                    or set(c) != {"text", "trigger"}
                     or not isinstance(c.get("text"), str)
                     or c.get("trigger") not in _TRIGGERS
                     for c in conds):
@@ -1640,6 +1702,14 @@ class ThesisKeeper:
                     != _exp_inv:
                 gap(f"{where} invalidation mismatches scenario")
             plan = t.get("plan")
+            if isinstance(plan, dict) and set(plan) != {
+                    "direction", "entry_conditions",
+                    "invalidation", "entry",
+                    "invalidation_price", "target",
+                    "execution_method", "management_horizon",
+                    "playbook", "basis"}:
+                gap(f"{where} plan carries keys the keeper "
+                    "never writes")
             if not isinstance(plan, dict) \
                     or _direction(plan.get("direction")) != direction:
                 gap(f"{where} plan is unreadable")
@@ -1750,6 +1820,37 @@ class ThesisKeeper:
                     or _count(r.get("version")) is None
                     for r in revisions):
                 gap(f"{where} 'revisions' is not a list of records")
+            for r in revisions:
+                if type(r.get("version")) is not int:
+                    gap(f"{where} revision version unreadable")
+                if r["kind"] == "weakened":
+                    _ev = r.get("evidence")
+                    if set(r) != {"version", "ts", "kind",
+                                  "evidence"} \
+                            or not isinstance(_ev, dict) \
+                            or set(_ev) - {
+                                "p_before", "p_after", "peak_p",
+                                "scenarios_before",
+                                "scenarios_after", "winner",
+                                "winner_p", "margin", "inputs",
+                                "facts",
+                                "analytical_confidence",
+                                "evidence_quality"}:
+                        gap(f"{where} revision evidence "
+                            "unreadable")
+                    _facts = _ev.get("facts")
+                    if _facts is not None and (
+                            not isinstance(_facts, list)
+                            or len(_facts) > 16 or any(
+                                not isinstance(f, str)
+                                or len(f) > 512
+                                or _redact_secrets(f) != f
+                                for f in _facts)):
+                        gap(f"{where} revision facts unreadable")
+                elif set(r) != {"version", "ts", "kind",
+                                "p_after", "peak_p"}:
+                    gap(f"{where} revision carries keys the "
+                        "keeper never writes")
             _rev_keys = [(r["version"], float(r["ts"]), r["kind"])
                          for r in revisions]
             if len(_rev_keys) != len(set(_rev_keys)):
@@ -1778,6 +1879,10 @@ class ThesisKeeper:
             standing = t.get("standing")
             if not isinstance(standing, dict):
                 gap(f"{where} 'standing' is not a record")
+            if set(standing) != {"scenarios", "winner",
+                                 "margin", "regime"}:
+                gap(f"{where} standing carries keys the "
+                    "keeper never writes")
             scen = standing.get("scenarios")
             if scen is not None and (not isinstance(scen, dict)
                     or any(k not in SCENARIOS or _prob(v) is None
@@ -1792,6 +1897,10 @@ class ThesisKeeper:
                     len(scen) == len(SCENARIOS)
                     and abs(sum(scen.values()) - 1.0) > 0.01):
                 gap(f"{where} standing scenarios do not sum")
+            if isinstance(scen, dict) and any(
+                    _prob(v) is not None and _prob(v) > 0.80
+                    for v in scen.values()):
+                gap(f"{where} standing scenario unreachable")
             if standing.get("winner") is not None and \
                     standing.get("winner") not in SCENARIOS:
                 gap(f"{where} standing winner is unreadable")
@@ -1820,6 +1929,19 @@ class ThesisKeeper:
             if _peak is not None and _stand_p is not None \
                     and _peak < _stand_p - 0.002:
                 gap(f"{where} peak_p below standing_p")
+            _winner_p = _prob(t.get("winner_p"))
+            if _winner_p is not None and _peak is not None \
+                    and _winner_p > _peak + 0.002:
+                # winner_p is the scenario p of a cycle the
+                # peak already absorbed; above peak it blocks
+                # every decisive rival (judge9a).
+                gap(f"{where} winner_p above peak_p")
+            if standing.get("winner") == scenario \
+                    and _winner_p is not None \
+                    and _stand_p is not None and abs(
+                        _winner_p - _stand_p) > 0.002:
+                gap(f"{where} winner_p disagrees with "
+                    "standing_p")
             if isinstance(scen, dict) \
                     and scenario in scen \
                     and _stand_p is not None and abs(
@@ -1865,14 +1987,53 @@ class ThesisKeeper:
             if t.get("conviction_cycles") is not None and \
                     _count(t.get("conviction_cycles")) is None:
                 gap(f"{where} conviction_cycles unreadable")
+            _age = t.get("age_h")
+            if _age is not None and (
+                    _fin(_age) is None or _fin(_age) < 0
+                    or _fin(_age) > max(
+                        0.0, (_bound - created) / 3600.0) + 0.01):
+                gap(f"{where} age_h is unreadable")
+            _rc = t.get("range_challenges")
+            if _rc is not None and (type(_rc) is not int
+                                    or _count(_rc) is None):
+                gap(f"{where} range_challenges unreadable")
+            _conv_keys = ("conviction", "conviction_prior",
+                          "conviction_log_odds",
+                          "conviction_cycles",
+                          "conviction_detail")
+            _conv_present = [k for k in _conv_keys
+                             if t.get(k) is not None]
+            if _conv_present and len(_conv_present) != len(
+                    _conv_keys):
+                # Rejudgment writes the whole conviction
+                # state or none of it (judge9a partial state
+                # restored a conviction with no log-odds).
+                gap(f"{where} conviction state partial")
+            _detail = t.get("conviction_detail")
+            if _detail is not None and (
+                    not isinstance(_detail, str)
+                    or len(_detail) > 500
+                    or _redact_secrets(_detail) != _detail):
+                gap(f"{where} conviction_detail unreadable")
+            if t.get("conviction_cycles") is not None and \
+                    type(t.get("conviction_cycles")) is not int:
+                gap(f"{where} conviction_cycles unreadable")
             _cw = t.get("conviction_weights")
             if _cw is not None:
                 _weights = _cw.get("weights") \
                     if isinstance(_cw, dict) else None
-                if not isinstance(_weights, dict) or any(
-                        not isinstance(k, str)
-                        or _fin(v) is None or abs(_fin(v)) > 10.0
+                if set(_cw) - {"weights", "outcomes"} \
+                        or not isinstance(_weights, dict) \
+                        or any(
+                        k not in ("scenario_probability",
+                                  "winner_agreement",
+                                  "range_challenges", "age")
+                        or _fin(v) is None
+                        or not 0.0 <= _fin(v) <= 4.0
+                        or (k == "age" and _fin(v) != 0.0)
                         for k, v in _weights.items()):
+                    # Age weight is 0.0, never a clock expiry
+                    # in weight dress (owner 2026-12-12).
                     gap(f"{where} conviction_weights unreadable")
                 if isinstance(_cw, dict) and _cw.get(
                         "outcomes") is not None and _count(
@@ -1952,10 +2113,13 @@ class ThesisKeeper:
             if any(ts is not None and ts > _epoch(_saved) + 300.0
                    for ts in _stamps):
                 gap("thesis timestamps after saved_ts")
-        # seq must cover every issued id, else the next thesis
-        # reuses an id (restore collision).
-        if ids and int(seq) < max(int(i[7:]) for i in ids):
-            gap("'seq' is behind issued thesis ids")
+        # seq is exactly the issued count: every creation
+        # increments it and lands in active/history, so a
+        # gap is lineage the keeper never wrote (judge9a).
+        if int(seq) != len(ids) or (
+                ids and int(seq)
+                < max(int(i[7:]) for i in ids)):
+            gap("'seq' contradicts issued thesis ids")
         if _epoch(state.get("last_emit")) is None:
             gap("'last_emit' is not an epoch timestamp")
         # last_emit stamps a cycle the keeper ran: it never
@@ -1969,9 +2133,16 @@ class ThesisKeeper:
                for _t in _all_theses], default=0.0)
         if _epoch(state.get("last_emit")) > _emit_bound:
             gap("'last_emit' after every thesis")
-        if _count(state.get("range_challenges")) is None:
-            gap(f"'range_challenges' is "
-                f"{state.get('range_challenges')!r}")
+        _created_bound = max(
+            [_epoch(_t.get("created_ts")) or 0.0
+             for _t in _all_theses], default=0.0)
+        if _epoch(state.get("last_emit")) < _created_bound:
+            # Creation stamps last_emit; before it, a
+            # heartbeat fires on the first maintained cycle.
+            gap("'last_emit' before thesis creation")
+        if type(state.get("range_challenges")) is not int \
+                or _count(state.get("range_challenges")) is None:
+            gap("'range_challenges' is not a count")
         orphans = state.get("last_orphans")
         if not isinstance(orphans, list) or len(orphans) > 10000:
             gap("'last_orphans' is not a bounded list")
@@ -1979,6 +2150,10 @@ class ThesisKeeper:
         if not isinstance(close, dict):
             gap("'orphan_close' is not a record")
         if orphans or close:
+            if set(close) != {"thesis_id", "status", "reason",
+                              "ts"}:
+                gap("orphan_close carries keys the keeper "
+                    "never writes")
             _ctid = close.get("thesis_id")
             if not (isinstance(_ctid, str)
                     and _ctid.startswith("thesis-")
@@ -2001,15 +2176,23 @@ class ThesisKeeper:
             if _parent is None \
                     or _parent.get("status") \
                     != close.get("status") \
+                    or close.get("reason") \
+                    != _parent.get("close_reason") \
                     or _epoch(close.get("ts")) != _epoch(
                         _parent.get("closed_ts")):
                 gap("orphan_close contradicts history")
             _orphan_keys = set()
             for i, orphan in enumerate(orphans):
+                if orphan not in (
+                        _parent.get("children") or []):
+                    # Orphans are the closed thesis's own
+                    # children, copied at close (judge9a:
+                    # a forged orphan gated as registered).
+                    gap(f"orphan #{i} was never a child of "
+                        "the closed thesis")
                 check_child(
                     orphan, close.get("thesis_id"),
-                    _direction(orphan.get("direction"))
-                    if isinstance(orphan, dict) else 0,
+                    _direction(_parent.get("direction")),
                     f"orphan #{i}",
                     lo=_epoch(_parent.get("created_ts")),
                     hi=_epoch(_parent.get("closed_ts")),
@@ -2021,12 +2204,22 @@ class ThesisKeeper:
                     gap(f"duplicate orphan #{i}")
                 _orphan_keys.add(_ok)
         pending = state.get("pending_supersedes")
+        if pending is not None:
+            _pend_parent = next(
+                (t for t in history
+                 if t.get("id") == pending), None)
+            if _pend_parent is None \
+                    or _pend_parent.get("status") \
+                    != "superseded" \
+                    or not history \
+                    or history[-1].get("id") != pending:
+                gap("'pending_supersedes' lineage unreadable")
         if pending is not None and not (
                 isinstance(pending, str)
                 and pending.startswith("thesis-")
                 and pending[7:].isdigit()
                 and str(int(pending[7:])) == pending[7:]):
-            gap(f"'pending_supersedes' is {pending!r}")
+            gap("'pending_supersedes' is unreadable")
 
     def restore(self, state: dict) -> dict:
         """Rebuild this keeper from a validated snapshot and
@@ -2303,14 +2496,18 @@ class ThesisKeeper:
                                              ts)
         if child is None or not is_new or self.active is None:
             return None
-        self._persist()
-        return {
+        # Event materialised BEFORE the persist callback
+        # (judge9a): a store mutating the keeper during save
+        # rewrote the journaled child/thesis id.
+        event = {
             "event": "thesis_child_registered", "ts": ts,
             "thesis_id": self.active["id"],
             "version": self.active["version"],
             "scenario": self.active["scenario"],
             "direction": self.active["direction"],
             "child": copy.deepcopy(child)}
+        self._persist()
+        return event
 
     def child_link(self, *, playbook: str = "", direction: int = 0,
                    entry=None, stop=None) -> dict | None:
@@ -2643,6 +2840,19 @@ class ThesisKeeper:
         candidate = _plain_state(candidate)
         if not _valid_assessment(assessment):
             return []  # forged assessment: no mutation at all
+        # Canonicalise (judge9a): the validator's rounding
+        # tolerance let a stated margin dress across the
+        # creation boundary (0.0796 stated 0.0806 created a
+        # thesis the honest assessment never funded).  The
+        # keeper moves on the assessment recomputed from its
+        # stated inputs — honest assessments reproduce
+        # themselves exactly.
+        _inputs = _dict(assessment.get("inputs"))
+        assessment = assess_market(
+            context={k: _inputs.get(k) for k in (
+                "regime", "posture", "day_type", "adr_pct",
+                "adr_state", "smt")},
+            flow=_dict(_inputs.get("flow")))
         try:
             # Config from STORED fields, read once: a flipping
             # property validated at 0.08 and created theses

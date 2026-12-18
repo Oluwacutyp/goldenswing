@@ -18,6 +18,7 @@ measures the judgment core, it never steers it.
 from __future__ import annotations
 
 import math
+import unicodedata
 
 #: Forward horizons (hours) at which a shadow judgment is reconciled.
 HORIZONS_H: tuple[int, ...] = (1, 4)
@@ -53,10 +54,15 @@ MIN_STOP_DIST_ATR_FRAC = 0.02
 
 
 def _exact_f(value):
-    """A real measured number: exact int/float, never bool,
-    never a numeric string, finite — else None.  Coercion
-    here fabricated outcomes (True was a price, "3900" a
-    measurement, NaN a hit/miss by comparison accident)."""
+    """A real measured number: exact int/float/Decimal,
+    never bool, never a numeric string, finite — else
+    None.  Coercion here fabricated outcomes (True was a
+    price, "3900" a measurement, NaN a hit/miss by
+    comparison accident); a Decimal is the number it
+    states (judge9b type-dress)."""
+    from decimal import Decimal
+    if type(value) is Decimal:
+        return float(value) if value.is_finite() else None
     if isinstance(value, bool) \
             or not isinstance(value, (int, float)):
         return None
@@ -92,6 +98,34 @@ def _dict(value):
             or dict.__len__(value) > 10000:
         return {}
     return dict(dict.items(value))
+
+
+_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0443": "y", "\u0445": "x", "\u043a": "k",
+    "\u043c": "m", "\u043d": "h", "\u0442": "t", "\u0432": "b",
+    "\u0456": "i", "\u0458": "j", "\u0455": "s", "\u0454": "e",
+    "\u044f": "r", "\u03b1": "a", "\u03bf": "o", "\u03c1": "p",
+    "\u03c4": "t", "\u03bd": "v", "\u03b5": "e", "\u03b2": "b",
+    "\u03c5": "u", "\u03c7": "x", "\u03ba": "k", "\u03bc": "u",
+})
+
+
+def _canon_key(value) -> str:
+    """Slot/band identity: fullwidth and homoglyph
+    respellings are the same key (judge9b: a fullwidth
+    band split the bucket, a fullwidth "n" carried a
+    second count beside the real one)."""
+    if not isinstance(value, str):
+        return ""
+    text = unicodedata.normalize(
+        "NFKD", str.__str__(value)).translate(_CONFUSABLES)
+    text = "".join(
+        ch for ch in text
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
+    return "".join(
+        ch for ch in unicodedata.normalize(
+            "NFKC", text).lower() if ch.isalnum())
 
 
 def _clean_slot(slot):
@@ -190,9 +224,7 @@ def _slot_ok(slot) -> bool:
     slot = _dict(slot)
     # Respelled duplicate voices void the slot (judge8b):
     # {"n": 1, "N": 100} carried two counts.
-    _canon = ["".join(ch for ch in str.__str__(k).lower()
-                      if ch.isalnum())
-              if isinstance(k, str) else None
+    _canon = [_canon_key(k) if isinstance(k, str) else None
               for k in slot]
     if None in _canon or len(_canon) != len(set(_canon)):
         return False
@@ -253,10 +285,9 @@ def calibration_add(buckets: dict, *, confidence: float,
     # A respelled band key already present splits the
     # bucket (judge8b): refuse the fold whole rather than
     # start a second, divergent slot for one band.
-    _band_canon = "".join(ch for ch in band if ch.isalnum())
+    _band_canon = _canon_key(band)
     if any(isinstance(k, str)
-           and "".join(ch for ch in str.__str__(k)
-                       if ch.isalnum()) == _band_canon
+           and _canon_key(k) == _band_canon
            and str.__str__(k) != band
            for k in dict.keys(buckets)):
         return buckets
@@ -303,8 +334,7 @@ def calibration_view(buckets: dict) -> dict:
     _band_voices = {}
     for _k in dict.keys(buckets):
         if isinstance(_k, str):
-            _c = "".join(ch for ch in str.__str__(_k)
-                         if ch.isalnum())
+            _c = _canon_key(_k)
             _band_voices[_c] = _band_voices.get(_c, 0) + 1
     _dup_bands = {c for c, n in _band_voices.items() if n > 1}
     for band, raw_slot in sorted(
@@ -313,8 +343,8 @@ def calibration_view(buckets: dict) -> dict:
             if isinstance(kv[0], str) else ""):
         band = str.__str__(band) if isinstance(band, str) else band
         slot = _clean_slot(raw_slot)
-        if band not in known or slot is None or "".join(
-                ch for ch in band if ch.isalnum()) in _dup_bands:
+        if band not in known or slot is None \
+                or _canon_key(band) in _dup_bands:
             continue
         n = slot["n"]
         if not n:

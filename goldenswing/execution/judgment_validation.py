@@ -40,7 +40,11 @@ judgment out-decides the gate stack; it promotes nothing.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
+import html
+import re
 import json
 import math
 import unicodedata
@@ -91,6 +95,9 @@ _PRICE_MAX = 1e15
 
 
 def _fin(v) -> float | None:
+    from decimal import Decimal
+    if type(v) is Decimal:
+        return float(v) if v.is_finite() else None
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
     try:
@@ -167,6 +174,43 @@ def _prob01(v) -> float | None:
     return f if f is not None and 0.0 <= f <= 1.0 else None
 
 
+def _decode_encoded(text: str) -> str:
+    """Percent/entity/literal-escape spellings are the
+    word they encode (judge9b: "gate%2Efriction" and
+    "%38" scored a hard refusal as executed)."""
+    for _ in range(3):
+        decoded = html.unescape(text)
+        decoded = re.sub(
+            r"%([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = re.sub(
+            r"\\u([0-9A-Fa-f]{4})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        if decoded == text:
+            break
+        text = decoded
+    return text
+
+
+def _b64_word(text: str) -> str:
+    """A canonical base64 token decoding to a plain word
+    is that word ("OA==" is category 8, judge9b)."""
+    if len(text) < 4 or len(text) % 4 \
+            or not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", text):
+        return ""
+    try:
+        raw = base64.b64decode(text, validate=True)
+    except (binascii.Error, ValueError):
+        return ""
+    if base64.b64encode(raw).decode() != text:
+        return ""
+    try:
+        word = raw.decode("ascii")
+    except UnicodeDecodeError:
+        return ""
+    return word if re.fullmatch(r"[A-Za-z0-9_.-]+", word) else ""
+
+
 def _word(v, limit: int = 256) -> str:
     v = _exact_str(v)
     if v is None or len(v) > 100000:
@@ -185,7 +229,8 @@ def _canon_label(v) -> str:
     if v is None or len(v) > 100000:
         return ""
     text = unicodedata.normalize(
-        "NFKD", v.replace("\x00", "")).translate(_CONFUSABLES)
+        "NFKD", _decode_encoded(
+            v.replace("\x00", ""))).translate(_CONFUSABLES)
     text = "".join(
         ch for ch in text
         if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
@@ -203,7 +248,14 @@ def _display_name(v) -> str:
     v = _exact_str(v)
     if v is None or len(v) > 100000:
         return ""
-    text = v.translate(_CONFUSABLES).replace("\x00", "").strip()
+    text = _decode_encoded(v).translate(
+        _CONFUSABLES).replace("\x00", "").strip()
+    if re.search(
+            r"(?i)\b(token|secret|password|passwd|pwd|"
+            r"api[_\- ]?key|authorization|bearer)\s*"
+            r"(?:[:=]|\bis\b)?\s*\S+"
+            r"|\b(?:sk|pk)-[A-Za-z0-9_-]{6,}", text):
+        return "<redacted>"
     if len(text) <= 256:
         return text
     digest = hashlib.sha256(
@@ -345,6 +397,21 @@ def _category_of(shadow: dict) -> int | None:
         # hard-risk refusal to executed (judge7b).
         # Roman-numeral category ("\u2167" is 8) is the same
         # category (judge8b).
+        # Radix/base64 spellings are the same category:
+        # "0x8" / "0b1000" / "OA==" waved a hard-risk
+        # refusal through as executed (judge9b).
+        _radix = {"0x": 16, "0o": 8, "0b": 2}.get(text[:2])
+        if _radix is not None and len(text) > 2:
+            try:
+                _num = int(text[2:].replace("_", ""), _radix)
+            except ValueError:
+                _num = None
+            if _num is not None and 1 <= _num <= 10:
+                return _num
+        _decoded = _b64_word(code.strip())
+        if _decoded and _decoded != text:
+            return _category_of(
+                {"gate_reason_code": _decoded})
         _roman = {"i": 1, "ii": 2, "iii": 3, "iv": 4, "v": 5,
                   "vi": 6, "vii": 7, "viii": 8, "ix": 9,
                   "x": 10}
@@ -496,6 +563,7 @@ def build_pairs(records: list[dict],
     # first-seen verdict is the one that grades (intel4c).
     seen_judged: dict = {}
     loser_idx: set = set()
+    ambiguous_keys: set = set()
     duplicate_idx: set = set()
     for idx, row in enumerate(records):
         row = _dict(row)
@@ -512,7 +580,13 @@ def build_pairs(records: list[dict],
                _category_of(row))
         if key in seen_judged:
             if seen_judged[key] != sig:
+                # Contradictory duplicates grade NOTHING
+                # (judge9b, the recon rule of judge8b):
+                # first-voice-wins let a forged take stand
+                # beside its abstain contradiction.
                 loser_idx.add(idx)
+                if key is not None:
+                    ambiguous_keys.add(key)
             elif key is not None:
                 # Identical duplicate rows are ONE candidate
                 # (judge4a: copies manufactured coverage and
@@ -539,7 +613,7 @@ def build_pairs(records: list[dict],
             # produced by it — the pair stays pending, exactly
             # as the calibration fold already treated it.
             outcome = None
-        if idx in loser_idx:
+        if idx in loser_idx or key in ambiguous_keys:
             outcome = {"_ambiguous": True}
         # Exact bounded R only: "2", True, NaN/inf, 10**400
         # (OverflowError) and 1e308 are excluded outcomes,
@@ -647,16 +721,28 @@ def _segment_stats(pairs: list[dict]) -> dict[str, Any]:
              if isinstance(p, dict)]
     # One candidate identity counts once (journal4c):
     # duplicated pair rows manufactured bar-clearing n.
-    seen_ids: set = set()
+    seen_ids: dict = {}
+    ambiguous_ids: set = set()
     unique: list[dict] = []
     for pair in pairs:
         ident = _identity(pair.get("ts"), pair.get("playbook"))
         if ident is not None:
+            sig = (_canon_label(pair.get("judgment_decision")),
+                   _canon_label(pair.get("gate")),
+                   _fin(pair.get("realized_r")),
+                   _fin(pair.get("expected_r")),
+                   _fin(pair.get("confidence")))
             if ident in seen_ids:
+                if seen_ids[ident] != sig:
+                    # Contradictory copies void the
+                    # candidate whole (judge9b).
+                    ambiguous_ids.add(ident)
                 continue
-            seen_ids.add(ident)
+            seen_ids[ident] = sig
         unique.append(pair)
-    pairs = unique
+    pairs = [p for p in unique
+             if _identity(p.get("ts"), p.get("playbook"))
+             not in ambiguous_ids]
     done = [p for p in pairs
             if not p.get("r_excluded")
             and _fin(p.get("realized_r")) is not None

@@ -52,7 +52,12 @@ PROVEN_TIER2_EDGE_R = 0.30
 def _get(obj, name, default=None):
     try:
         return getattr(obj, name, default)
-    except Exception:  # noqa: BLE001 - forged property
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - forged property
+        # A property raising SystemExit is forged evidence,
+        # never a crash into scoring (judge9c); the operator's
+        # own interrupt still propagates.
         return default
 
 
@@ -60,10 +65,16 @@ def _exact_int(value) -> int | None:
     if isinstance(value, bool) \
             or not isinstance(value, numbers.Integral):
         return None
-    try:
-        return int(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
+    # Stored value only: a lying int subclass __int__ must
+    # not mint an index/count (judge9c).
+    if isinstance(value, int):
+        return int.__int__(value)
+    if type(value).__module__.startswith("numpy"):
+        try:
+            return int(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return None
 
 
 def _finite_r(value) -> float | None:
@@ -72,8 +83,17 @@ def _finite_r(value) -> float | None:
     if isinstance(value, bool) \
             or not isinstance(value, numbers.Real):
         return None
+    # Stored value only (judge9c lying __float__).
     try:
-        out = float(value)
+        if isinstance(value, float):
+            out = float.__float__(value)
+        elif isinstance(value, int):
+            out = float(int.__int__(value))
+        elif type(value).__module__.startswith(
+                ("numpy", "fractions")):
+            out = float(value)
+        else:
+            return None
     except (TypeError, ValueError, OverflowError):
         return None
     return out if math.isfinite(out) and abs(out) <= 1000.0 \
@@ -83,8 +103,11 @@ def _finite_r(value) -> float | None:
 def _level_word(value) -> str:
     """A context level is an exact bounded word: str()-coercing
     junk minted levels no state ever measured (judge8c)."""
+    # A level is a plain word: "token=..." / "a:b" levels
+    # leaked secrets into bonuses/journal and broke the
+    # "dim:level" persistence spelling (judge9c).
     if type(value) is str and 0 < len(value) <= 64 \
-            and value == value.strip():
+            and all(c.isalnum() or c in "_-" for c in value):
         return value
     return "unknown"
 
@@ -124,9 +147,8 @@ def _htf_of(state, direction: int) -> str:
 DIMENSIONS: dict[str, object] = {
     "session": lambda s, d: _level_word(_get(s, "session")),
     "killzone": lambda s, d: (
-        "killzone" if _get(s, "killzone") is True
-        else "off-killzone"
-        if _get(s, "killzone") is False else "unknown"),
+        "killzone" if (kz := _get(s, "killzone")) is True
+        else "off-killzone" if kz is False else "unknown"),
     "vol_regime": lambda s, d: _level_word(_get(s, "vol_regime")),
     "trend": lambda s, d: _level_word(_get(s, "trend")),
     "htf": _htf_of,
@@ -169,6 +191,12 @@ def measure_map(outcomes: list, states: list) -> dict[str, dict[str, dict]]:
     Returns ``{dim: {level: cell_dict}}``.  Halves split by signal-bar
     order (first half vs second half of the window).
     """
+    if isinstance(outcomes, (list, tuple)) \
+            and len(outcomes) > 1000000:
+        # Truncating the outcome list could drop the losing
+        # tail and mint a proven cell from the winners
+        # (judge9c container truncation): no map at all.
+        return {dim: {} for dim in DIMENSIONS}
     state_list = _stored(states, 10 ** 7)
     # Sound outcomes only, one identity per trade: the same
     # outcome object listed 30x minted a 30-sample proven cell
@@ -193,24 +221,34 @@ def measure_map(outcomes: list, states: list) -> dict[str, dict[str, dict]]:
             continue
         entry = _exact_int(_get(o, "entry_index"))
         exit_ = _exact_int(_get(o, "exit_index"))
-        if entry is not None and exit_ is not None:
-            trade = (index, entry, exit_, direction)
-            if trade in seen_trades:
-                continue
-            seen_trades.add(trade)
-        sound.append((index, direction, r_net))
+        # Identity even without entry/exit: copies lacking
+        # them minted a 30-sample cell from one signal bar
+        # (judge9c).
+        trade = (index, entry, exit_, direction)
+        if trade in seen_trades:
+            continue
+        seen_trades.add(trade)
+        # Snapshot the levels NOW: a later outcome's property
+        # mutating this bar's state must not re-bucket a
+        # trade already read (judge9c mid-scan mutation).
+        levels = {}
+        for dim, fn in DIMENSIONS.items():
+            try:
+                levels[dim] = _level_word(
+                    fn(state_list[index], direction))
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001
+                levels[dim] = "unknown"
+        sound.append((index, direction, r_net, levels))
     sound.sort(key=lambda row: row[0])
     half_cut = len(sound) // 2
     result: dict[str, dict[str, CellStats]] = {
         dim: {} for dim in DIMENSIONS}
-    for i, (index, direction, r_net) in enumerate(sound):
-        s = state_list[index]
+    for i, (index, direction, r_net, levels) in enumerate(sound):
         half = 0 if i < half_cut else 1
-        for dim, fn in DIMENSIONS.items():
-            try:
-                level = _level_word(fn(s, direction))
-            except Exception:  # noqa: BLE001 - corrupt state
-                level = "unknown"
+        for dim in DIMENSIONS:
+            level = levels[dim]
             cell = result[dim].setdefault(level, CellStats())
             cell.n += 1
             cell.total_r += r_net
@@ -236,16 +274,15 @@ class HuntingGround:
     bonuses: dict[tuple[str, str], float] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
-        excluded = sorted(
-            f"{d}:{l}" for d, l in _stored(
-                list(self.excluded)
-                if isinstance(self.excluded, (set, frozenset))
-                else [], 4096)
-            if d in DIMENSIONS and _level_word(l) == l)
+        raw_excluded = self.excluded if isinstance(
+            self.excluded, (set, frozenset, list, tuple)) else []
+        excluded = sorted({
+            f"{d}:{l}" for d, l in raw_excluded
+            if type(d) is str and type(l) is str
+            and d in DIMENSIONS and _level_word(l) == l})
         bonuses = {}
         if isinstance(self.bonuses, dict):
-            for key, bonus in list(
-                    dict.items(self.bonuses))[:4096]:
+            for key, bonus in list(dict.items(self.bonuses)):
                 if isinstance(key, tuple) and len(key) == 2:
                     dim, lvl = key
                     value = _finite_r(bonus)
@@ -266,7 +303,12 @@ class HuntingGround:
         if not isinstance(d, dict):
             return hg
         stored = dict(dict.items(d))
-        for item in _stored(stored.get("excluded"), 4096):
+        # Scan every stored exclusion: truncating at 4096
+        # junk entries hid a real exclusion past the slice
+        # and the playbook fired there (judge9c).
+        raw_excluded = stored.get("excluded")
+        for item in raw_excluded if isinstance(
+                raw_excluded, (list, tuple)) else []:
             if type(item) is not str or len(item) > 128:
                 continue
             dim, sep, lvl = item.partition(":")
@@ -275,8 +317,7 @@ class HuntingGround:
                 hg.excluded.add((dim, lvl))
         raw_bonuses = stored.get("bonuses")
         if isinstance(raw_bonuses, dict):
-            for key, bonus in list(
-                    dict.items(raw_bonuses))[:4096]:
+            for key, bonus in list(dict.items(raw_bonuses)):
                 if type(key) is not str or len(key) > 128:
                     continue
                 dim, sep, lvl = key.partition(":")
@@ -299,10 +340,10 @@ def derive_hunting_ground(map_data: dict[str, dict[str, dict]],
     if overall is None or not isinstance(map_data, dict):
         # overall=-inf made every cell "proven" (judge8c).
         return hg
-    for dim, levels in list(dict.items(map_data))[:64]:
+    for dim, levels in list(dict.items(map_data)):
         if dim not in DIMENSIONS or not isinstance(levels, dict):
             continue
-        for level, c in list(dict.items(levels))[:4096]:
+        for level, c in list(dict.items(levels)):
             if _level_word(level) != level \
                     or not isinstance(c, dict):
                 continue
@@ -314,11 +355,35 @@ def derive_hunting_ground(map_data: dict[str, dict[str, dict]],
             if n is None or avg is None or half1_n is None \
                     or half2_n is None or n < MIN_CELL_N \
                     or half1_n < 0 or half2_n < 0 \
-                    or half1_n + half2_n > n:
+                    or half1_n + half2_n != n:
                 continue
+            # Contradictory cell (judge9c): avg_r claiming
+            # +1R while total/wins/halves say -1R minted a
+            # bonus; the halves must weigh to the average
+            # and any total/wins present must agree.
+            h1 = _finite_r(cell.get("half1_avg_r")) \
+                if half1_n else None
+            h2 = _finite_r(cell.get("half2_avg_r")) \
+                if half2_n else None
+            if (half1_n and h1 is None) \
+                    or (half2_n and h2 is None):
+                continue
+            weighted = ((h1 or 0.0) * half1_n
+                        + (h2 or 0.0) * half2_n) / n
+            if abs(weighted - avg) > 1e-6 + 1e-6 * abs(avg):
+                continue
+            if cell.get("total_r") is not None:
+                total = _finite_r(cell.get("total_r"))
+                if total is None or abs(total - avg * n) \
+                        > 1e-4 + 1e-6 * abs(avg * n):
+                    continue
+            if cell.get("wins") is not None:
+                wins = _exact_int(cell.get("wins"))
+                if wins is None or not 0 <= wins <= n \
+                        or (avg > 0 and wins == 0) \
+                        or (avg < 0 and wins == n):
+                    continue
             if avg < EXCLUDE_MAX_AVG_R:
-                h1 = _finite_r(cell.get("half1_avg_r"))
-                h2 = _finite_r(cell.get("half2_avg_r"))
                 if h1 is not None and h2 is not None \
                         and h1 < 0 and h2 < 0 \
                         and half1_n >= 10 and half2_n >= 10:
@@ -336,8 +401,10 @@ def context_levels(states: list, signal_index: int,
     """The context levels of one signal bar, for hunting-ground
     checks and bonus lookup.  Missing state -> empty (no bonuses,
     no exclusions)."""
-    state_list = _stored(states, 10 ** 7)
     index = _exact_int(signal_index)
+    state_list = _stored(
+        states, (index + 1) if index is not None
+        and 0 <= index <= 10 ** 7 else 0)
     d = _exact_int(direction)
     # A negative index wrapped to the LAST (future) state and
     # a float index crashed the gate (judge8c).
@@ -350,6 +417,8 @@ def context_levels(states: list, signal_index: int,
     for dim, fn in DIMENSIONS.items():
         try:
             out[dim] = _level_word(fn(s, d))
-        except Exception:  # noqa: BLE001 - corrupt state
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - corrupt state
             out[dim] = "unknown"
     return out
