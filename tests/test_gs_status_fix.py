@@ -283,9 +283,17 @@ def test_risk_reset_state_override_still_clears(tmp_path):
     import risk_reset
 
     state = tmp_path / "mt5_risk_state.json"
-    state.write_text(json.dumps({
-        "halted": True, "halt_reason": "6 consecutive losses (limit 6)",
-        "halt_causes": ["consecutive_losses"]}), encoding="utf-8")
+    # Full writer-shaped state (risk9a: a partial object
+    # missing core fields is a state_corrupt halt, not the
+    # consecutive-losses latch this override contract names).
+    from goldenswing.execution.risk import RiskGuards
+    guards = RiskGuards(state)
+    guards._state.update(
+        halted=True,
+        halt_reason="6 consecutive losses (limit 6)",
+        halt_causes=["consecutive_losses"],
+        consecutive_losses=6)
+    guards._save()
     journal = tmp_path / "trade_journal.jsonl"
     rc = risk_reset.main(["--state", str(state),
                           "--journal", str(journal),

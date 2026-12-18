@@ -142,7 +142,11 @@ class _SendExec:
 
 # --- composed happy path: strict FakeMT5 terminal ------------------
 def test_composed_strict_terminal_happy_and_comment(tmp_path):
-    fake = FakeMT5(base_price=2000.0, stops_level_points=50)
+    # One account, one money truth: the terminal balance
+    # matches the gate runner's feed read (67500), or the
+    # money-disagreement gate refuses the send (risk9b).
+    fake = FakeMT5(base_price=2000.0, stops_level_points=50,
+                   balance=67500.0)
     executor = MT5Executor(mt5_module=fake, magic=260101)
     r = _gate_runner(tmp_path)
     res = r._place_order_gated(executor, _req())

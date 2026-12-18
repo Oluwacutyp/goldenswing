@@ -77,7 +77,11 @@ def test_compact_valid_cutoff_still_works(tmp_path):
 # --- risk_reset: kill honored, blank reason refused -----------------
 def test_risk_reset_kill_honored_when_not_halted(tmp_path):
     state = tmp_path / "state.json"
-    state.write_text(json.dumps({"halted": False}))
+    # Full writer-shaped unhalted state: {"halted": false}
+    # alone is a partial object and latches state_corrupt
+    # (risk9a) — not the not-halted shape under test.
+    from goldenswing.execution.risk import RiskGuards
+    RiskGuards(state)._save()
     kill = tmp_path / "KILL"
     kill.write_text("stop")
     rc = risk_reset.main(["--reason", "operator restart",

@@ -136,9 +136,14 @@ def test_fresh_gate_measure_zero_holdout_unmeasured_not_crash():
     mod = _load("forecast_fresh_gate")
     rng = np.random.default_rng(0)
     n = 400
+    # An honest H1 clock: a positional index states no
+    # clock and measure refuses it (round9).
+    idx = pd.date_range("2025-01-01", periods=n, freq="h",
+                        tz="UTC")
     X = pd.DataFrame(rng.normal(size=(n, 4)),
-                     columns=list("abcd"))
-    y_up = pd.Series((np.arange(n) % 2).astype(float))
+                     columns=list("abcd"), index=idx)
+    y_up = pd.Series((np.arange(n) % 2).astype(float),
+                     index=idx)
     y_dn = 1.0 - y_up
     train = np.zeros(n, bool)
     train[:300] = True

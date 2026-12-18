@@ -105,14 +105,17 @@ def test_ece_subset_omission_never_within_band():
 
 
 def test_battery_uncontested_leader_crowns_nobody():
-    def cell():
-        return {"horizon": 24, "method": "x", "verdict": {
+    def cell(method):
+        # The cell's stated method must match its key (the
+        # producer stamps it so); a mismatched cell is a
+        # forged slice and wins nothing.
+        return {"horizon": 24, "method": method, "verdict": {
             "state": "within_band", "firm": True,
             "segment": "holdout", "n": 60, "fails": [],
             "unmeasured": []}}
     result = {
-        "cells": {"24|f1-empirical": cell(),
-                  "24|f2-trained": cell()},
+        "cells": {"24|f1-empirical": cell("f1-empirical"),
+                  "24|f2-trained": cell("f2-trained")},
         # Both within band but the head-to-head says NOT
         # contested: a leader that never contested the cell
         # cannot crown a winner.

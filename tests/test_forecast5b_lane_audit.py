@@ -204,7 +204,18 @@ def test_magnitude_block_registered_canonical_only():
         24: {"up": 90.0, "dn": 10.0},
         "24": {"up": 10.0, "dn": 90.0}})
     assert set(out) == {"24"}
-    assert out["24"]["side"] == "up"  # first statement wins
+    # Round9: the horizon stated twice with contradictory
+    # ranks is unscored — first-wins by dict order let the
+    # forger choose the statement (pinned both orders in
+    # forecast9a).  Alias keys alone mint nothing, and one
+    # honest canonical statement still reads its side.
+    assert out["24"]["side"] is None
+    assert out["24"]["move_pressure"] is None
+    assert C.magnitude_block(
+        {"024": {"up": 90.0, "dn": 10.0},
+         "999": {"up": 90.0, "dn": 10.0}}) == {}
+    honest = C.magnitude_block({24: {"up": 90.0, "dn": 10.0}})
+    assert honest["24"]["side"] == "up"
 
 
 def test_book_view_shows_base_only_evidence():

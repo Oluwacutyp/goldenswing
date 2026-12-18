@@ -37,7 +37,8 @@ from goldenswing.forecast.trained import (
     GRAD_MIN_N, ProbabilityBook, TrainedOutlook, needs_retrain,
     retrain_accrual, train_trained)
 from goldenswing.forecast.validation import (
-    battery_block_for, battery_summary, validate)
+    METHOD_F1, METHOD_F2, battery_block_for, battery_summary,
+    validate)
 from tests.test_forecast_mt5 import _frames as _mtf_frames
 from tests.test_forecast_trained import _frames
 from tests.test_mt5_runner import _runner
@@ -207,8 +208,12 @@ def test_ensemble_accrual_agrees_with_needs_training(
 
 # ── 1b. battery summary: the winner rule + the block ────────────
 
-def _cell(state: str, firm: bool, n: int = 80) -> dict:
-    return {"horizon": H, "method": "fake",
+def _cell(state: str, firm: bool, n: int = 80,
+          method: str = METHOD_F2) -> dict:
+    # The cell states its real method, as validate() writes
+    # it: battery_summary (round9) reads a cell whose method
+    # contradicts its key as forged and crowns nobody.
+    return {"horizon": H, "method": method,
             "verdict": {"state": state, "firm": firm,
                         "segment": "holdout" if firm else "pooled",
                         "n": n, "fails": [] if state == "within_band"
@@ -224,10 +229,9 @@ def _result(cells: dict, h2h: dict) -> dict:
 
 
 def test_battery_summary_winner_rule():
-    from goldenswing.forecast.validation import (
-        METHOD_F1, METHOD_F2)
     both = _result(
-        {f"{H}|{METHOD_F1}": _cell("within_band", True),
+        {f"{H}|{METHOD_F1}": _cell("within_band", True,
+                                   method=METHOD_F1),
          f"{H}|{METHOD_F2}": _cell("within_band", True)},
         {str(H): {"leader": METHOD_F2, "contested": True}})
     s = battery_summary(both, generated_at="2026-01-01 00:00:00",
@@ -237,7 +241,8 @@ def test_battery_summary_winner_rule():
     assert s["scored_rows"] == 160 and s["trigger"] == "f2_retrain"
 
     f1_only = _result(
-        {f"{H}|{METHOD_F1}": _cell("within_band", False),
+        {f"{H}|{METHOD_F1}": _cell("within_band", False,
+                                   method=METHOD_F1),
          f"{H}|{METHOD_F2}": _cell("insufficient_data", False,
                                    n=3)},
         {str(H): {"leader": None, "contested": False}})
@@ -246,6 +251,7 @@ def test_battery_summary_winner_rule():
 
     neither = _result(
         {f"{H}|{METHOD_F1}": _cell("insufficient_data", False,
+                                   method=METHOD_F1,
                                    n=3),
          f"{H}|{METHOD_F2}": _cell("outside_band", False)},
         {str(H): {"leader": None, "contested": False}})
@@ -259,8 +265,6 @@ def test_battery_summary_winner_rule():
 
 
 def test_battery_block_only_on_firm_outside_band():
-    from goldenswing.forecast.validation import (
-        METHOD_F1, METHOD_F2)
     firm = battery_summary(_result(
         {f"{H}|{METHOD_F2}": _cell("outside_band", True)},
         {}), generated_at="2026-01-02 00:00:00")
@@ -395,10 +399,9 @@ def test_threshold_retrain_then_battery_end_to_end(
 # ── 1d. graduation: flips only on a pass; battery can hold ──────
 
 def _firm_block_summary() -> dict:
-    from goldenswing.forecast.validation import (
-        METHOD_F1, METHOD_F2)
     return battery_summary(_result(
-        {f"{H}|{METHOD_F1}": _cell("within_band", True),
+        {f"{H}|{METHOD_F1}": _cell("within_band", True,
+                                   method=METHOD_F1),
          f"{H}|{METHOD_F2}": _cell("outside_band", True)},
         {str(H): {"leader": METHOD_F1, "contested": True}}),
         generated_at="2026-01-04 00:00:00", trigger="f2_retrain")
@@ -416,7 +419,6 @@ def test_graduation_holds_under_firm_battery_block(tmp_path):
     assert not ok and block is not None
     assert info["battery_block"]["state"] == "outside_band"
     # A provisional failure never holds.
-    from goldenswing.forecast.validation import METHOD_F2
     prov = battery_summary(_result(
         {f"{H}|{METHOD_F2}": _cell("outside_band", False)}, {}))
     ok, _info, block = runner._forecast_graduation(book, prov, H)

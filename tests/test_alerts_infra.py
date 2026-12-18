@@ -213,13 +213,19 @@ def test_risk_reset_requires_reason_and_journals(tmp_path):
     repo = Path(__file__).resolve().parents[1]
     state = tmp_path / "risk.json"
     journal = tmp_path / "j.jsonl"
-    # A real latched halt carries its causes: a causeless
-    # {"halted": true} is a legacy peak-era shape that
-    # RiskGuards voids at load, so the script would (rightly)
-    # report nothing to reset and never journal.
-    state.write_text(json.dumps(
-        {"halted": True, "halt_reason": "test halt",
-         "halt_causes": ["consecutive_losses"]}))
+    # A real latched halt is a full writer-shaped state with
+    # its causes: a causeless {"halted": true} is a legacy
+    # peak-era shape RiskGuards voids at load, and a partial
+    # object missing core fields latches state_corrupt
+    # (risk9a) — neither is the consecutive-losses halt this
+    # reset contract is about.
+    from goldenswing.execution.risk import RiskGuards
+    guards = RiskGuards(state)
+    guards._state.update(
+        halted=True, halt_reason="test halt",
+        halt_causes=["consecutive_losses"],
+        consecutive_losses=6)
+    guards._save()
     r = subprocess.run(
         [sys.executable, "scripts/risk_reset.py", "--reason", "tail event",
          "--state", str(state), "--journal", str(journal)],

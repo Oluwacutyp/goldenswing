@@ -83,8 +83,13 @@ def test_unreadable_halt_flag_fails_closed(tmp_path):
 
 def test_legacy_peak_halt_still_voided(tmp_path):
     p = tmp_path / "risk.json"
-    p.write_text(json.dumps({"halted": True, "halt_causes": [],
-                             "halt_reason": "21% from peak"}))
+    # Otherwise-valid writer state with empty causes: the
+    # peak-era shape.  A partial object missing core fields
+    # is state_corrupt under risk9a and stays halted.
+    guards = RiskGuards(p)
+    guards._state.update(halted=True, halt_causes=[],
+                         halt_reason="21% from peak")
+    guards._save()
     g = RiskGuards(p)
     assert not g.halted
     assert g.legacy_halt_voided == "21% from peak"

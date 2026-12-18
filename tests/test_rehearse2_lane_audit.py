@@ -170,7 +170,13 @@ def test_owner_night_sequence_across_restarts(tmp_path):
 
     # Qualified candidate (qm_m5, the live geometry) places
     # against the strict fake; request is terminal-shaped and
-    # the fill/pending alert mirrors to the recipient.
+    # the fill/pending alert mirrors to the recipient.  The
+    # broker fake carries the SAME owner money as the feed
+    # (equity 56.14, balance 24.70): its 10000 default beside
+    # the feed read is exactly the stale/foreign disagreement
+    # the risk9b send gate refuses.
+    fake.balance = 24.70
+    fake.equity = 56.14
     sig = SimpleNamespace(
         direction=-1, score=34.3, entry_ref=3733.88,
         invalidation=3741.01,

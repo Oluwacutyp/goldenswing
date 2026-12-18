@@ -229,8 +229,16 @@ def test_acceptance_out_aliasing_work_journal_refused(
 
 # ------------------------------------------------------------ risk_reset
 def _risk_state(path, halted=False):
-    path.write_text(json.dumps(
-        {"halted": halted, "halt_reason": f"x {ANSI}EVIL{BIDI}"}))
+    # Full writer-shaped state: a partial object missing core
+    # fields latches state_corrupt at load (risk9a), which
+    # would mask the label/symlink/hardlink shapes under test.
+    from goldenswing.execution.risk import RiskGuards
+    guards = RiskGuards(path)
+    guards._state.update(
+        halted=halted,
+        halt_reason=f"x {ANSI}EVIL{BIDI}",
+        halt_causes=["consecutive_losses"] if halted else [])
+    guards._save()
 
 
 def test_risk_ancestor_symlink_refused(tmp_path, capsys):

@@ -182,8 +182,17 @@ def test_risk_reset_load_cleared_halt_is_journaled(tmp_path):
     import risk_reset as rr
 
     state = tmp_path / "state.json"
-    state.write_text(json.dumps(
-        {"halted": True, "halt_reason": "probe halt"}))
+    # The legacy shape is an otherwise-valid writer state
+    # with NO halt_causes field (risk9a pin); a partial
+    # object missing core fields is state_corrupt instead
+    # and never reaches the legacy void.
+    from goldenswing.execution.risk import RiskGuards
+    guards = RiskGuards(state)
+    guards._state.update(halted=True, halt_reason="probe halt")
+    guards._save()
+    raw = json.loads(state.read_text())
+    del raw["halt_causes"]
+    state.write_text(json.dumps(raw))
     journal = tmp_path / "journal.jsonl"
     rc = rr.main(["--reason", "operator reviewed",
                   "--state", str(state),
@@ -191,6 +200,90 @@ def test_risk_reset_load_cleared_halt_is_journaled(tmp_path):
     assert rc == 0
     assert json.loads(state.read_text())["halted"] is False
     assert "operator reviewed" in journal.read_text()
+
+
+def test_risk_reset_partial_state_corrupt_halt_resettable(
+        tmp_path, monkeypatch):
+    # Composed deadlock (battery57): risk9a latches a partial
+    # state object state_corrupt "until human reset", but
+    # risk_reset refused on load_error — the sanctioned human
+    # exit could never clear the halt it exists to clear.
+    # The engine gate stays fail-closed; the operator's
+    # journaled reset is the exit, naming the load error.
+    import risk_reset as rr
+
+    from goldenswing.execution.risk import RiskGuards
+
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"halted": False}))
+    guards = RiskGuards(state)
+    assert guards.halted
+    assert "state_corrupt" in guards.state["halt_causes"]
+    journal = tmp_path / "journal.jsonl"
+    rc = rr.main(["--reason", "operator reviewed partial state",
+                  "--state", str(state),
+                  "--journal", str(journal)])
+    assert rc == 0
+    assert json.loads(state.read_text())["halted"] is False
+    reloaded = RiskGuards(state)
+    assert not reloaded.halted and reloaded.load_error is None
+    note = journal.read_text()
+    assert "operator reviewed partial state" in note
+    assert "missing_day" in note
+
+    # Narrowness: invalid fields beside NO latch are still
+    # refused — nothing resettable, kill untouched, no
+    # "nothing to reset" success dressed over invalid state.
+    guards = RiskGuards(state)
+    guards._save()
+    raw = json.loads(state.read_text())
+    raw["peak_drawdown_pct"] = -1.0
+    state.write_text(json.dumps(raw))
+    kill = tmp_path / "KILL"
+    kill.write_text("stop")
+    rc = rr.main(["--reason", "operator reviewed",
+                  "--state", str(state),
+                  "--journal", str(journal),
+                  "--kill-switch", "--kill-path", str(kill)])
+    assert rc == 2 and kill.exists()
+
+    # A reset whose save fails is not a cleared halt: no
+    # success report, no journaled rationale, file untouched.
+    # (Monkeypatched: this box runs as root, chmod cannot
+    # make the save fail.)
+    stuck = tmp_path / "stuck.json"
+    stuck.write_text(json.dumps({"halted": False}))
+    journal2 = tmp_path / "journal2.jsonl"
+    monkeypatch.setattr(
+        RiskGuards, "reset_halt",
+        lambda self: setattr(self, "save_error", "disk full"))
+    rc = rr.main(["--reason", "operator reviewed",
+                  "--state", str(stuck),
+                  "--journal", str(journal2)])
+    assert rc == 2
+    assert not journal2.exists()
+    assert json.loads(stuck.read_text()) == {"halted": False}
+    monkeypatch.undo()
+
+    # Same honesty on the load-void path: a legacy halt the
+    # load voids in memory but cannot persist is not a
+    # journaled clearance — the file still carries it.
+    legacy = tmp_path / "legacy.json"
+    guards = RiskGuards(legacy)
+    guards._state.update(halted=True, halt_reason="peak era")
+    guards._save()
+    raw = json.loads(legacy.read_text())
+    del raw["halt_causes"]
+    legacy.write_text(json.dumps(raw))
+    monkeypatch.setattr(
+        RiskGuards, "_save",
+        lambda self: setattr(self, "save_error", "disk full"))
+    rc = rr.main(["--reason", "operator reviewed",
+                  "--state", str(legacy),
+                  "--journal", str(journal2)])
+    assert rc == 2
+    assert not journal2.exists()
+    assert json.loads(legacy.read_text())["halted"] is True
 
 
 # ------------------------------------------------------ autostart

@@ -377,7 +377,21 @@ def test_except_return_census():
     # tree truth; the reason/surface assertions below verify
     # every handler (each single reasoned, each multi
     # surfacing) — no handler is exempted by the recount.
-    assert len(ending) == 247
+    # 251 on b94e29e (battery57, census red on pristine):
+    # +4 net ending handlers since 9d16050, all
+    # single-statement (105 -> 109; multi 119, bare-raise
+    # 8, raise-ending 22, break 1 unchanged;
+    # 109 + 119 + 22 + 1 = 251).  The new singles are the
+    # risk9b stop-identity guards, each fail-closed or
+    # absent-as-no-match: _fold_field_name undecodable
+    # bytes -> "" (gained its reason comment this lane),
+    # _respelled_stop_attr unreadable stored attrs -> False
+    # (exact stop reads beside it still halt),
+    # _kill_switch_at_dispatch unreadable -> True (present),
+    # and the _halt_check unknown -> True (halted).
+    # Recounted exactly from tree truth; the reason/surface
+    # assertions below verify every handler.
+    assert len(ending) == 251
     breaks = [n for n in ending
               if isinstance(n.body[-1], ast.Break)]
     assert len(breaks) == 1
@@ -447,7 +461,10 @@ def test_except_return_census():
     # enumerated above, reasoned in place (asserted below).
     # 105 on 9d16050 (battery55): +1 net single since
     # c22341c, reasoned in place (asserted below).
-    assert len(single) == 105
+    # 109 on b94e29e (battery57): +4 net singles, the
+    # risk9b stop-identity guards enumerated in the census
+    # note above, each reasoned in place (asserted below).
+    assert len(single) == 109
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (

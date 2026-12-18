@@ -490,7 +490,10 @@ def test_train_save_bundle_atomic_on_failure(tmp_path, monkeypatch):
 
     monkeypatch.setattr(tf.joblib, "dump", bad_dump)
     with pytest.raises(RuntimeError):
-        tf._save_bundle({"x": 1}, out)
+        # A bundle in the producer's shape: unknown fields
+        # are refused before the dump (round9), so the
+        # atomicity probe states a known field.
+        tf._save_bundle({"models": {}}, out)
     assert out.read_text() == "old-model"
     assert [p.name for p in tmp_path.iterdir()] == ["models.joblib"]
 

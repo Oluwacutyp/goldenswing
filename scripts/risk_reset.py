@@ -282,14 +282,33 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     raw_halted = raw_state.get("halted") is True
     guards = RiskGuards(state_path, RiskConfig())
-    if getattr(guards, "load_error", None):
-        print(f"risk state unreadable: {guards.load_error}")
-        return 2
     st = guards.state
     if not isinstance(st.get("halted"), bool):
         print(f"risk state halted flag is not a boolean: "
               f"{st.get('halted')!r}; refusing to guess")
         return 2
+    load_error = getattr(guards, "load_error", None)
+    if load_error and not st.get("halted") and not raw_halted:
+        # Invalid fields beside no latch: nothing here is a
+        # human-resettable halt, and reporting "nothing to
+        # reset" would dress an invalid state as checked-ok.
+        print(f"risk state unreadable: {load_error}")
+        return 2
+    load_note = ""
+    if load_error:
+        # A field-invalid / partial state latches state_corrupt
+        # fail-closed "until human reset" (risk9a) — this
+        # script IS that human reset.  Refusing on load_error
+        # deadlocked the exit: the engine halted forever and
+        # the sanctioned reset would not clear it.  The strict
+        # pre-read above still refuses degenerate JSON
+        # untouched; here the operator's journaled reason
+        # clears the latch and the load error is named in
+        # the journal, since the reset save replaces the
+        # invalid file with a well-formed one.
+        load_note = redact_secret_text(
+            _clean(load_error))[:300]
+        print(f"risk state load error: {load_note}")
     print(f"halted: {st.get('halted')}")
     halt_reason = redact_secret_text(_clean(
         st.get("halt_reason") or "(none)"))[:300]
@@ -301,8 +320,25 @@ def main(argv: list[str] | None = None) -> int:
         except OSError as exc:
             print(f"halt NOT cleared (state write failed): {exc}")
             return 2
+        if getattr(guards, "save_error", None):
+            # reset_halt's save swallows write failures into
+            # save_error; claiming "halt cleared" then would
+            # leave the latched file on disk behind a success
+            # report and a journaled rationale.
+            print("halt NOT cleared (state write failed): "
+                  f"{guards.save_error}")
+            return 2
         print("halt cleared.")
-        actions.append("halt cleared")
+        actions.append(
+            f"halt cleared (load error: {load_note})"
+            if load_note else "halt cleared")
+    elif raw_halted and getattr(guards, "save_error", None):
+        # Load voided/rolled in memory but could not persist
+        # it: the file still carries the latch, so journaling
+        # a clearance would dress an unsaved clear as done.
+        print("halt NOT cleared (state write failed): "
+              f"{guards.save_error}")
+        return 2
     elif raw_halted:
         # The guards load itself voided/rolled the latched
         # halt (legacy cause / new trading day): that is a
@@ -310,7 +346,10 @@ def main(argv: list[str] | None = None) -> int:
         # reset" — name it and journal the rationale.
         print("halt was latched in the state file and was "
               "cleared by the guards load (legacy/day roll).")
-        actions.append("halt cleared by load roll/void")
+        actions.append(
+            "halt cleared by load roll/void"
+            + (f" (load error: {load_note})" if load_note
+               else ""))
     else:
         print("halt is not latched.")
 

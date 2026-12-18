@@ -15,6 +15,8 @@ from goldenswing.forecast.governance import evaluate_gates, live_use_decision
 from goldenswing.forecast.outlook import _apply_trained, _graduation_ok, build_outlook
 from goldenswing.forecast.trading import permutation_control
 from goldenswing.forecast.validation import (
+    METHOD_F1,
+    METHOD_F2,
     battery_block_for,
     battery_summary,
     build_scored_rows,
@@ -205,8 +207,11 @@ def test_validation_relabelled_interval_coverage_unmeasured():
     assert rows[0]["interval_low"] == 3900.0
 
 
-def _cell(state, firm, n=80, fails=None):
-    return {"horizon": 24, "method": "fake",
+def _cell(state, firm, n=80, fails=None, method=METHOD_F2):
+    # Real method stated, as validate() writes it:
+    # battery_summary (round9) treats a cell whose method
+    # contradicts its key as forged.
+    return {"horizon": 24, "method": method,
             "verdict": {"state": state, "firm": firm,
                         "segment": "holdout" if firm else "pooled",
                         "n": n, "unmeasured": [],
@@ -222,6 +227,7 @@ def _result(cells, h2h=None):
 def test_battery_summary_forged_cells_never_win():
     forged = _result({
         "24|f1-empirical": _cell("within_band", False, n=0,
+                                 method=METHOD_F1,
                                  fails=["ece"]),
         "24|f2-trained": _cell("within_band", False, n=0,
                                fails=["ece"])},
@@ -230,7 +236,8 @@ def test_battery_summary_forged_cells_never_win():
     assert entry["winner"] == "insufficient_data"
     # Both honestly within but leader junk: no default winner.
     both = _result({
-        "24|f1-empirical": _cell("within_band", False),
+        "24|f1-empirical": _cell("within_band", False,
+                                 method=METHOD_F1),
         "24|f2-trained": _cell("within_band", True)},
         {"24": {"leader": "junk", "contested": True}})
     assert battery_summary(both)["horizons"]["24"]["winner"] \

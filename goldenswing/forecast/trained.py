@@ -1963,6 +1963,41 @@ class TrainedOutlook:
             if shadow is not None:
                 shadow["trained_at"] = artifact.get("trained_at")
                 shadow["train_window"] = window
+            if probs is not None:
+                tview = (book_view.get(str(h)) or {}).get(
+                    "trained") or {}
+                live_n = _exact_count(tview.get("n")) or 0
+                basis = (
+                    f"trained estimator {ARTIFACT_VERSION}, "
+                    f"isotonic-calibrated on "
+                    f"{_exact_count(entry.get('oof_n')) or 0} out-of-fold "
+                    f"rows; live book n={live_n}")
+                ece_v = _exact_unit(tview.get("ece"))
+                if ece_v is not None:
+                    basis += f", ECE {ece_v}"
+                # Stated n is the calibration evidence behind
+                # the probabilities (out-of-fold rows the
+                # isotonic fit saw), not the live book count —
+                # live_n=0 with no book view made _probs_ok
+                # reject every graduated substitution.
+                probs_field: dict[str, Any] = {
+                    "state": "calibrated",
+                    "n": (_exact_count(entry.get("oof_n")) or 0) or live_n,
+                    "up": probs["up"], "dn": probs["dn"],
+                    "neutral": probs["neutral"],
+                    "large_up": large.get("up"),
+                    "large_dn": large.get("dn"),
+                    "basis": basis}
+            else:
+                cal = entry.get("calibration") or {}
+                reason = cal.get("reason") or (
+                    "trained estimator has no out-of-fold "
+                    "calibration fit")
+                probs_field = {
+                    "state": "uncalibrated",
+                    "reason": reason,
+                    "oof_n": cal.get("oof_n"),
+                }
             try:
                 quantiles = entry["quantiles"]
                 exc_models = entry["exc_models"]
@@ -1988,7 +2023,57 @@ class TrainedOutlook:
             if not qs_raw[0] <= qs_raw[1] <= qs_raw[2] \
                     or any(abs(q) > 1000.0 for q in qs_raw):
                 # Crossed/absurd quantiles are a model
-                # contradiction, never sorted into shape.
+                # contradiction, never sorted into shape
+                # (round9) — but the horizon is STATED
+                # unavailable, never silently absent: a
+                # calibrated horizon vanishing here took its
+                # shadow (and any graduation path) with it,
+                # and an uncalibrated one broke the F2 rule
+                # that it names itself with its reason.
+                # Estimation fields stay None with the reason
+                # named (the F1 unavailable shape), so the
+                # fields can never substitute whole; the
+                # shadow probabilities still ride and resolve.
+                deadband_v = _f(entry.get("deadband_pct"))
+                out[h] = {
+                    "fields": {
+                        "direction": None,
+                        "point_price": None,
+                        "interval": None,
+                        "expected_move_usd": None,
+                        "expected_move_pct": None,
+                        "fav_excursion_usd": None,
+                        "adv_excursion_usd": None,
+                        "probabilities": probs_field,
+                        "method": TRAINED_METHOD,
+                        "n": _exact_count(
+                            entry.get("n_train")) or 0,
+                        "deadband_pct": (
+                            _r(deadband_v, 3)
+                            if deadband_v is not None
+                            and deadband_v >= 0 else None),
+                        "barriers": None, "scenario": None,
+                        "invalidation": None,
+                        "unavailable_reason": (
+                            "trained quantile models crossed "
+                            f"(q{int(_Q_LO * 100)} "
+                            f"{qs_raw[0]:.3f} / median "
+                            f"{qs_raw[1]:.3f} / "
+                            f"q{int(_Q_HI * 100)} "
+                            f"{qs_raw[2]:.3f} pct): point and "
+                            "interval withheld, never sorted "
+                            "into shape"),
+                        "trained_at": artifact.get(
+                            "trained_at"),
+                        "train_window": window,
+                    },
+                    "shadow": shadow,
+                    "meta": {"version": ARTIFACT_VERSION,
+                             "trained_at": artifact.get(
+                                 "trained_at"),
+                             "trained_through": artifact.get(
+                                 "trained_through"),
+                             "train_window": window}}
                 continue
             q_lo, med, q_hi = qs_raw
             if q_lo <= -100.0 or med <= -100.0:
@@ -2040,42 +2125,8 @@ class TrainedOutlook:
                 "unavailable_reason": None,
                 "trained_at": artifact.get("trained_at"),
                 "train_window": window,
+                "probabilities": probs_field,
             }
-            if probs is not None:
-                tview = (book_view.get(str(h)) or {}).get(
-                    "trained") or {}
-                live_n = _exact_count(tview.get("n")) or 0
-                basis = (
-                    f"trained estimator {ARTIFACT_VERSION}, "
-                    f"isotonic-calibrated on "
-                    f"{_exact_count(entry.get('oof_n')) or 0} out-of-fold "
-                    f"rows; live book n={live_n}")
-                ece_v = _exact_unit(tview.get("ece"))
-                if ece_v is not None:
-                    basis += f", ECE {ece_v}"
-                # Stated n is the calibration evidence behind
-                # the probabilities (out-of-fold rows the
-                # isotonic fit saw), not the live book count —
-                # live_n=0 with no book view made _probs_ok
-                # reject every graduated substitution.
-                fields["probabilities"] = {
-                    "state": "calibrated",
-                    "n": (_exact_count(entry.get("oof_n")) or 0) or live_n,
-                    "up": probs["up"], "dn": probs["dn"],
-                    "neutral": probs["neutral"],
-                    "large_up": large.get("up"),
-                    "large_dn": large.get("dn"),
-                    "basis": basis}
-            else:
-                cal = entry.get("calibration") or {}
-                reason = cal.get("reason") or (
-                    "trained estimator has no out-of-fold "
-                    "calibration fit")
-                fields["probabilities"] = {
-                    "state": "uncalibrated",
-                    "reason": reason,
-                    "oof_n": cal.get("oof_n"),
-                }
             if atr is not None and atr > 0:
                 try:
                     spec = spec_for(h)

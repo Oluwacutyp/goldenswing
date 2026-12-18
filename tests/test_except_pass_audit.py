@@ -249,7 +249,15 @@ def test_except_pass_census_is_the_benign_set_only():
     # taken-unknown; the pass drops only a failure OF that
     # booking so the original BaseException propagates).
     # Every site reason-carrying, asserted below.
-    assert len(sites) == 54
+    # 55 on b94e29e (battery57, census red on pristine):
+    # +1 since a4667d4, recounted from tree truth — the
+    # risk9b halt_check wiring guard in
+    # _place_order_gated_locked (an executor that refuses
+    # the hook assignment still faces the gate refusal
+    # passes that just ran; the pass drops only the
+    # retry-boundary hook install).  All 55 sites
+    # reason-carrying, asserted below.
+    assert len(sites) == 55
     for node in sites:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (

@@ -846,6 +846,8 @@ def _fold_field_name(value) -> str:
         try:
             value = bytes(value).decode("utf-8", "strict")
         except (UnicodeDecodeError, ValueError):
+            # Undecodable bytes state no field name, so
+            # they never respell-match a canonical field.
             return ""
     if not isinstance(value, str):
         return ""
