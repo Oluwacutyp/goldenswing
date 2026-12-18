@@ -124,8 +124,16 @@ def test_new_thesis_cannot_predate_previous_close():
     keeper.update(jt.assess_market(context=UP, flow={}),
                   ts=5000.0)
     snap = keeper.snapshot()
+    # Mirror _close exactly: a closed thesis always carries
+    # its close_reason and the matching orphan_close record
+    # (judge9 restore refuses a reason-less close as forged).
+    reason = "invalidation observed: regime direction turns down"
     snap["history"] = [dict(snap["active"], status="invalidated",
-                            closed_ts=6000.0)]
+                            closed_ts=6000.0,
+                            close_reason=reason)]
+    snap["orphan_close"] = {
+        "thesis_id": snap["active"]["id"],
+        "status": "invalidated", "reason": reason, "ts": 6000.0}
     snap["active"] = None
     restored = jt.ThesisKeeper()
     restored.restore(snap)

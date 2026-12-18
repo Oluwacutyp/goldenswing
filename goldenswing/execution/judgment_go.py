@@ -179,9 +179,14 @@ def _jsonable(value, _seen=None, _depth=0):
                 ch for ch in unicodedata.normalize(
                     "NFKC", text).lower() if ch.isalnum())
 
-        _items.sort(key=lambda kv: 0 if isinstance(kv[0], str)
+        # Demote ONLY respelled string keys: a non-string key
+        # (1/True/1.0) stringifies exactly, so promoting an
+        # exact string twin ahead of it would break first-voice
+        # ({1: "long", "1": "short"} must stay "long"); stable
+        # sort keeps insertion order among exact voices.
+        _items.sort(key=lambda kv: 1 if isinstance(kv[0], str)
                     and str.__str__(kv[0])
-                    == _canon_of(str.__str__(kv[0])) else 1)
+                    != _canon_of(str.__str__(kv[0])) else 0)
         for k, v in _items:
             if isinstance(k, str):
                 key = str.__str__(k)

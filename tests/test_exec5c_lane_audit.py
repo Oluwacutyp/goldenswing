@@ -135,11 +135,18 @@ def c7b():
     t.record_miss(key="k2", playbook="p", direction=1, entry_ref=100.0,
                   invalidation=90.0, targets=[110.0], atr=1.0, trigger_tf="M15",
                   reason_code="desk.x", missed_at=datetime(2026,1,1,tzinfo=timezone.utc))
-    win = [{"time": "2026-01-01T01:00:00Z", "high": 111.0, "low": 99.0, "close": 110.0}]
+    # Honest sequence: fill bar first, TP bar second. A single
+    # bar crossing the entry AND covering TP1 is ambiguous
+    # (judge9c: TP may precede the fill), so it stays pending
+    # and a later resolve legitimately judges it — that is not
+    # a re-resolve overwrite.
+    win = [{"time": "2026-01-01T01:00:00Z", "high": 101.0, "low": 99.0, "close": 100.5},
+           {"time": "2026-01-01T02:00:00Z", "high": 111.0, "low": 101.0, "close": 110.0}]
     lose = [{"time": "2026-01-01T01:00:00Z", "high": 101.0, "low": 89.0, "close": 90.0}]
     t.resolve("k2", win); first = t.get("k2").avoidability
     t.resolve("k2", lose); m = t.get("k2")
-    return (m.avoidability == first and len(m.history) == 2,
+    return (first == "avoidable" and m.avoidability == first
+            and m.state == "resolved" and len(m.history) == 2,
             f"first={first} after_reresolve={m.avoidability} history={len(m.history)}")
 
 # 8 lifecycle ledger: ticket-only close unattributed + alert close double-counts

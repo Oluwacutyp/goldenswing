@@ -420,6 +420,21 @@ def test_go_exact_key_wins_over_respelled():
          "direction": 1}) == {"direction": 1}
 
 
+def test_go_nonstring_key_keeps_first_voice():
+    # Exact-spelling promotion must not jump an exact string
+    # twin ahead of an earlier non-string key that stringifies
+    # to it; first voice still governs type collisions, while
+    # a respelled string still loses to the exact voice.
+    assert jg._jsonable({1: "long", "1": "short"}) == \
+        {"1": "long"}
+    assert jg._jsonable({"1": "short", 1: "long"}) == \
+        {"1": "short"}
+    assert jg._jsonable({"１": "short", 1: "long"}) == \
+        {"1": "long"}
+    assert jg._jsonable({True: "long", "true": "short"}) == \
+        {"True": "long"}
+
+
 def test_go_jsonable_callback_cannot_mutate_sibling():
     parent = {"direction": 1}
 
