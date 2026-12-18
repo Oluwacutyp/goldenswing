@@ -88,6 +88,7 @@ def main(argv: list[str] | None = None) -> int:
                                         pb.live_threshold)
     book = [o for o in raw_book
             if _fin(o.r_net) is not None
+            and abs(float(o.r_net)) <= 1e6
             and type(o.exit_index).__name__
             in ("int", "int64", "int32")
             and 0 <= o.exit_index < len(df)]

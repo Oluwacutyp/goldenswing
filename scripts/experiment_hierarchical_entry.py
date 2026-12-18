@@ -68,41 +68,77 @@ def simulate_hierarchical(sig, df_h1) -> object | None:
         zone = [float(v) for v in sig.entry_zone]
     except (TypeError, ValueError):
         return None
-    if len(zone) != 2 or not all(math.isfinite(v) and v > 0
-                                 for v in zone):
+    if len(zone) != 2 or not isinstance(
+            sig.entry_zone, (list, tuple)) or not all(
+            type(v) in (int, float) and math.isfinite(v)
+            and 50 <= v <= 20000 for v in sig.entry_zone):
+        # scripts9b: Decimal/string zone claims, foreign
+        # scale, and epsilon ATR (stop inside the spread).
         return None
     atr = sig.atr
     if isinstance(atr, bool) or not isinstance(atr, (int, float)) \
-            or not math.isfinite(float(atr)) or atr <= 0:
+            or not math.isfinite(float(atr)) or atr <= 0.24:
         return None
     if isinstance(sig.index, bool) \
             or not isinstance(sig.index, int) \
             or not 0 <= sig.index < len(df_h1):
         return None
     z_lo, z_hi = sorted(zone)
-    if z_hi <= z_lo:
+    if z_hi - z_lo < 0.01:
         return None
     t_sig = df_h1.index[sig.index]
     # the signal is known at the CLOSE of its H1 bar
     search_start = t_sig + pd.Timedelta(hours=1)
+    # scripts9b: pre-bars give a causal ATR at an early touch.
     m5 = fetch_ltf_window(t_sig + pd.Timedelta(hours=1), "M5",
-                          bars_before=0,
+                          bars_before=14,
                           bars_after=MAX_WAIT_H1 * 12 + 12)
     if len(m5) < 3:
         return None
-    m5 = m5[m5.index >= search_start]
-    if len(m5) < 3:
+    _start_pos = int(m5.index.searchsorted(search_start))
+    if len(m5) - _start_pos < 3:
+        return None
+    # scripts9b: the M5 tape itself — duplicate/unsorted
+    # stamps, NaN/impossible/foreign-scale bars, wrong
+    # spacing, or bars past the declared 24h wait fabricate
+    # the patient entry.
+    if (not isinstance(m5.index, pd.DatetimeIndex)
+            or m5.index.has_duplicates
+            or not m5.index.is_monotonic_increasing
+            or m5.index.max() > search_start
+            + pd.Timedelta(hours=MAX_WAIT_H1 + 1)):
+        return None
+    _steps = sorted(
+        v / 60.0 for v in m5.index.to_series().diff(
+        ).dt.total_seconds().dropna())
+    if len(_steps) >= 19 and (_steps[0] < 5 or (
+            _steps[len(_steps) // 2] if len(_steps) % 2 else
+            (_steps[len(_steps) // 2 - 1]
+             + _steps[len(_steps) // 2]) / 2) != 5):
+        return None
+    try:
+        _o = m5["open"].to_numpy(float)
+        _h = m5["high"].to_numpy(float)
+        _l = m5["low"].to_numpy(float)
+        _c = m5["close"].to_numpy(float)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not (np.isfinite(_o).all() and np.isfinite(_h).all()
+            and np.isfinite(_l).all() and np.isfinite(_c).all()
+            and (_c >= 50).all() and (_c <= 20000).all()
+            and (_h >= _c).all() and (_l <= _c).all()
+            and (_h >= _l).all() and (_o >= _l).all()
+            and (_o <= _h).all()):
         return None
 
     low = m5["low"].to_numpy()
     high = m5["high"].to_numpy()
-    # first M5 bar that touches the zone
+    # First M5 bar whose range INTERSECTS the zone
+    # (scripts9b: one-sided low <= zone_hi "touched" a zone
+    # far above price on bar one — a fill that never traded).
     touch = None
-    for i in range(len(m5)):
-        if d == 1 and low[i] <= z_hi:
-            touch = i
-            break
-        if d == -1 and high[i] >= z_lo:
+    for i in range(_start_pos, len(m5)):
+        if low[i] <= z_hi and high[i] >= z_lo:
             touch = i
             break
     if touch is None or touch + 1 >= len(m5):
@@ -121,9 +157,14 @@ def simulate_hierarchical(sig, df_h1) -> object | None:
     tr = np.maximum(h - l, np.maximum(abs(h - np.roll(c, 1)),
                                       abs(l - np.roll(c, 1))))
     tr[0] = h[0] - l[0]
-    sig2.atr = float(pd.Series(tr).rolling(14).mean().iloc[-1])
-    if not math.isfinite(sig2.atr) or sig2.atr <= 0:
+    # scripts9b: ATR known at entry only — iloc[-1] read
+    # M5 bars up to 24h AFTER the entry (lookahead stop
+    # buffer).  Bars through the touch bar are known.
+    if touch < 13:
         return None  # <14 M5 bars: ATR undefined, not a trade
+    sig2.atr = float(pd.Series(tr).rolling(14).mean().iloc[touch])
+    if not math.isfinite(sig2.atr) or sig2.atr <= 0.24:
+        return None
     return simulate_signal_v2(m5, sig2)
 
 

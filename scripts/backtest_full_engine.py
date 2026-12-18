@@ -171,6 +171,37 @@ def missing_backtest_data(data_dir: Path | None = None) -> list[str]:
     return [name for name in BACKTEST_CSVS if not _present(name)]
 
 
+_SECRET_KEY_PARTS = (
+    "token", "secret", "password", "passwd", "passphrase",
+    "apikey", "accesskey", "authorization", "auth",
+    "credential", "privatekey", "bearer", "cookie", "session",
+    "jwt", "signature", "otp", "pwd")
+
+
+def _secret_key_name(key) -> bool:
+    text = "".join(ch for ch in str(key).casefold()
+                   if ch.isalnum())
+    return any(part in text for part in _SECRET_KEY_PARTS)
+
+
+_SECRET_TEXT_RE = re.compile(
+    r"(?i)[A-Za-z0-9_-]*?(?:token|secret|password|passwd|"
+    r"passphrase|pwd|api[-_]?key|access[-_]?key|"
+    r"private[-_]?key|authorization|auth|credential|cookie|"
+    r"session|jwt|signature|otp)[A-Za-z0-9_-]*"
+    r"\s*[\"']?\s*[:=]\s*[\"']?(?:(?:Basic|Bearer)\s+)?[^\s\"',}]+"
+    r"|\b(?:Bearer|Basic)\s+\S+"
+    r"|\b[a-z][a-z0-9+.-]*://[^\s/@:]+:[^\s/@]+@"
+    r"|\b(?:token|secret|password|passwd|passphrase|"
+    r"api[-_ ]?key|access[-_ ]?key|private[-_ ]?key|"
+    r"credential|session|cookie)\s+is\s+\S+"
+    r"|\b\d{5,}:[A-Za-z0-9_-]{20,}")
+
+
+def _redact_secret_text(text) -> str:
+    return _SECRET_TEXT_RE.sub("[redacted]", str(text))
+
+
 def _json_safe(obj, _seen=None, _depth=0):
     """Strict-JSON copy: non-finite/lying/Decimal/set values
     become None or plain, cycles/depth bombs become None —
@@ -179,31 +210,43 @@ def _json_safe(obj, _seen=None, _depth=0):
         return None
     if type(obj) is bool:
         return obj
-    if type(obj) is int or type(obj).__name__ in (
-            "int64", "int32", "uint64"):
-        return int(obj) if abs(int(obj)) <= 10 ** 15 else None
-    if type(obj) is float or type(obj).__name__ in (
-            "float64", "float32"):
-        v = float(obj)
+    # Real numpy scalars only: a class NAMED float64/int64
+    # claiming another value booked its claim (scripts9a).
+    if type(obj) is int or (type(obj).__module__ == "numpy"
+                            and type(obj).__name__ in (
+                                "int64", "int32", "uint64")):
+        v = int(obj.item()) if type(obj) is not int else obj
+        return v if abs(v) <= 10 ** 15 else None
+    if type(obj) is float or (type(obj).__module__ == "numpy"
+                              and type(obj).__name__ in (
+                                  "float64", "float32")):
+        v = float(obj.item()) if type(obj) is not float else obj
         return v if math.isfinite(v) else None
     if type(obj) is str:
         return obj
-    if isinstance(obj, dict):
+    if type(obj) is dict:
         _seen = set() if _seen is None else _seen
         if id(obj) in _seen:
             return None
         _seen.add(id(obj))
-        out = {str(k)[:128]: _json_safe(v, _seen, _depth + 1)
-               for k, v in obj.items()}
+        out = {}
+        for k, v in obj.items():
+            key = str(k)[:128]
+            if key in out:
+                continue  # truncation collision: first wins
+            if _secret_key_name(key):
+                out[key] = "[redacted]"
+                continue
+            out[key] = _json_safe(v, _seen, _depth + 1)
         _seen.discard(id(obj))
         return out
-    if isinstance(obj, (list, tuple, set, frozenset)):
+    if type(obj) in (list, tuple, set, frozenset):
         _seen = set() if _seen is None else _seen
         if id(obj) in _seen:
             return None
         _seen.add(id(obj))
-        items = sorted(obj, key=repr) if isinstance(
-            obj, (set, frozenset)) else obj
+        items = sorted(obj, key=repr) if type(obj) in (
+            set, frozenset) else obj
         out = [_json_safe(v, _seen, _depth + 1) for v in items]
         _seen.discard(id(obj))
         return out
@@ -267,9 +310,11 @@ def format_notify_message(report: dict | None, out_dir, *, error=None,
         lines = ["❌ Backtest failed", "",
                  f"📁 out: `{out_dir}`"]
         if error is not None:
-            lines.append(f"error: `{str(error)[:300]}`")
+            lines.append(
+                f"error: `{_redact_secret_text(error)[:300]}`")
         if error_tail:
-            lines += ["", "last lines:", error_tail[-1500:]]
+            lines += ["", "last lines:",
+                      _redact_secret_text(error_tail)[-1500:]]
         lines += ["",
                   "The run itself errored, not the engine. "
                   "Re-run with /backtest or the script."]
@@ -297,7 +342,9 @@ def format_notify_message(report: dict | None, out_dir, *, error=None,
         return str(v) if type(v) is int and 0 <= v <= 10 ** 9 \
             else "n/a"
     def clean(v):
-        return " ".join(str(v).splitlines()).replace("`", "'")[:80]
+        return " ".join(
+            _redact_secret_text(v).splitlines()
+        ).replace("`", "'")[:80]
     win_rate = trades.get("win_rate")
     pb_txt = clean(window.get("only_playbook") or "all executing")
     lines = [
@@ -316,11 +363,11 @@ def format_notify_message(report: dict | None, out_dir, *, error=None,
          f"`{num(trades, 'open_at_end_unrealized_r', '+.2f')}R`, "
          f"not in totals)"),
         (f"win rate: {_progress_bar(win_rate)} "
-         f"{num(trades, 'win_rate', '.1%', 0.0, 1.0)}"),
+         f"{num(trades, 'win_rate', '.2%', 0.0, 1.0)}"),
         (f"total: `{num(trades, 'total_r', '+.2f')}R` · "
          f"`${num(trades, 'total_dollar', '+,.2f')}` · "
          f"avg `{num(trades, 'avg_r', '+.3f')}R` · "
-         f"PF `{num(trades, 'profit_factor', '.2f', 0.0)}` · "
+         f"PF `{num(trades, 'profit_factor', '.3f', 0.0)}` · "
          f"MaxDD `{num(trades, 'max_drawdown_r', '.2f', 0.0)}R`"),
         "",
         "🎯 Per-Playbook",
@@ -547,9 +594,17 @@ def _load_csv(path: Path) -> pd.DataFrame:
     print a results report as if measured; an empty file
     crashed on index[0]."""
     import stat as _stat
-    if Path(path).is_symlink() or not _stat.S_ISREG(
-            Path(path).lstat().st_mode):
+    _p = Path(path)
+    _abs = _p if _p.is_absolute() else Path.cwd() / _p
+    if _p.is_symlink() or any(
+            a.is_symlink() for a in _abs.parents) \
+            or not _stat.S_ISREG(_p.lstat().st_mode) \
+            or _p.lstat().st_nlink > 1:
         raise ValueError(f"{path.name}: not a regular file")
+    with open(path, encoding="utf-8") as _fh:
+        _header = _fh.readline().strip().split(",")
+    if len(_header) != len(set(_header)):
+        raise ValueError(f"{path.name}: duplicate columns")
     df = pd.read_csv(path)
     ts_col = "ts" if "ts" in df.columns else "Datetime"
     if ts_col not in df.columns:
@@ -559,6 +614,14 @@ def _load_csv(path: Path) -> pd.DataFrame:
     if missing:
         raise ValueError(f"{path.name}: missing columns {missing}")
     df = df.rename(columns={ts_col: "timestamp"})
+    if df["timestamp"].dtype.kind in "fiu" or not df[
+            "timestamp"].astype(str).str.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}([T ][0-9]{2}:[0-9]{2}"
+            r"(:[0-9]{2}(\.[0-9]+)?)?(Z|[+-][0-9]{2}:?[0-9]{2})?)?"
+            ).all():
+        # Numeric epoch read as 1970 bars; slash dates parse
+        # to a window the export never named (scripts9a).
+        raise ValueError(f"{path.name}: non-ISO timestamps")
     df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True,
                                      errors="coerce")
     if df["timestamp"].isna().any():
@@ -609,6 +672,15 @@ def _resample_open(df: pd.DataFrame, key: pd.DatetimeIndex) -> pd.DataFrame:
 
 
 def _resample(df: pd.DataFrame, tf: str) -> pd.DataFrame:
+    # Duplicate/shuffled/tz-naive bars aggregated into HTF
+    # bars that never happened in that order (scripts9a);
+    # the caller's frame is never mutated (copy below).
+    if not isinstance(df.index, pd.DatetimeIndex) \
+            or df.index.tz is None or df.index.hasnans \
+            or df.index.has_duplicates \
+            or not df.index.is_monotonic_increasing:
+        raise ValueError("resample frame is not a clean "
+                         "UTC timeline")
     idx = df.index
     if tf == "H4":
         key = idx.floor("4h")
@@ -1348,7 +1420,21 @@ def _validate_journal(records: list) -> None:
     """
     seen_closes: set[int] = set()
     seen_opens: dict[int, dict] = {}
+    seen_exact: set[str] = set()
     for i, r in enumerate(records):
+        # An exact-duplicate row is one record aliased, not a
+        # layer: it double-counted volume (scripts9a).
+        try:
+            _exact = json.dumps(r, sort_keys=True, default=str)
+        except (TypeError, ValueError):
+            _exact = None
+        if _exact is not None and _exact in seen_exact \
+                and isinstance(r, dict) \
+                and r.get("type") in ("open", "close"):
+            raise ValueError(
+                f"journal record {i}: exact duplicate row")
+        if _exact is not None:
+            seen_exact.add(_exact)
         if not isinstance(r, dict):
             raise ValueError(  # noqa: TRY004 - journal domain error
                 f"journal record {i} is not an object")
@@ -1365,7 +1451,7 @@ def _validate_journal(records: list) -> None:
                     or volume is None or volume <= 0 \
                     or not isinstance(r.get("playbook"), str) \
                     or not r["playbook"].strip():
-                raise ValueError(f"journal open record {i} unsound: {r!r}")
+                raise ValueError(f"journal open record {i} unsound")
             # Layer opens share a ticket but must agree on the
             # trade's identity; a divergent second open rewrites
             # direction/playbook/entry under the first's totals.
@@ -1383,7 +1469,7 @@ def _validate_journal(records: list) -> None:
                     or (r.get("pnl_money") is not None
                         and _finite(r.get("pnl_money")) is None) \
                     or not isinstance(r.get("reason"), str):
-                raise ValueError(f"journal close record {i} unsound: {r!r}")
+                raise ValueError(f"journal close record {i} unsound")
             if ticket in seen_closes:
                 raise ValueError(
                     f"journal close record {i}: duplicate close "
@@ -1391,7 +1477,7 @@ def _validate_journal(records: list) -> None:
             seen_closes.add(ticket)
         elif kind in ("note", "signal"):
             if kind == "note" and not isinstance(r.get("text", ""), str):
-                raise ValueError(f"journal note record {i} unsound: {r!r}")
+                raise ValueError(f"journal note record {i} unsound")
         else:
             raise ValueError(
                 f"journal record {i} unknown type {kind!r}")
@@ -1415,9 +1501,18 @@ def analyze(journal_path: Path, runner, stats: dict,
     for line in journal_path.read_text().splitlines():
         if not line.strip():
             continue
+        def _no_dup(pairs):
+            obj = {}
+            for k, v in pairs:
+                if k in obj:
+                    raise ValueError(f"duplicate key {k!r}")
+                obj[k] = v
+            return obj
+
         try:
             records.append(json.loads(
-                line, parse_constant=_reject_constant))
+                line, parse_constant=_reject_constant,
+                object_pairs_hook=_no_dup))
         except ValueError as exc:
             raise ValueError(f"unsound journal line: {exc}") from exc
     _validate_journal(records)

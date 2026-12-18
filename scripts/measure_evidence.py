@@ -94,7 +94,7 @@ def _strict_int(text):
     """Plain ASCII int only: int() also accepts 1_0 and unicode
     digits, respellings a shell history should not mint."""
     if type(text) is not str or not _re.fullmatch(
-            r"[+-]?[0-9]{1,18}", text):
+            r"-?(0|[1-9][0-9]{0,17})", text):
         raise argparse.ArgumentTypeError(
             f"not a plain integer: {text!r}")
     return int(text)
@@ -103,9 +103,10 @@ def _strict_int(text):
 def _strict_float(text):
     """Plain ASCII decimal only: float() also accepts nan/inf
     words, 1_0 and unicode digits; 1e999 overflows to inf."""
+    # Canonical decimal only: +0.30 / .30 / 3e-1 / 00.30 are
+    # respellings of the spread assumption (scripts9a).
     if type(text) is not str or not _re.fullmatch(
-            r"[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)"
-            r"([eE][+-]?[0-9]{1,3})?", text):
+            r"-?(0|[1-9][0-9]*)(\.[0-9]+)?", text):
         raise argparse.ArgumentTypeError(
             f"not a plain number: {text!r}")
     value = float(text)
@@ -137,7 +138,11 @@ class _NoOrderExec:
 
 def _load(path: Path) -> pd.DataFrame:
     path = Path(path)
-    if path.is_symlink() or (path.exists() and not path.is_file()):
+    _abs = path if path.is_absolute() else Path.cwd() / path
+    if path.is_symlink() or any(
+            a.is_symlink() for a in _abs.parents) or (
+            path.exists() and (not path.is_file()
+                               or path.stat().st_nlink > 1)):
         raise ValueError(f"{path}: symlinked/non-regular input")
     with open(path, encoding="utf-8") as _fh:
         _header = _fh.readline().strip().split(",")
@@ -145,6 +150,19 @@ def _load(path: Path) -> pd.DataFrame:
         # read_csv mangles duplicate columns to open.1 and the
         # first silently wins — ambiguous evidence.
         raise ValueError(f"{path}: duplicate columns {_header}")
+    # Raw stamp spelling, before parse_dates normalises a
+    # slash date into an ISO-looking instant (scripts9a).
+    import csv as _csv
+    with open(path, encoding="utf-8", newline="") as _fh:
+        _rows = list(_csv.DictReader(_fh))
+    _raw_ts = [r.get("ts", "") for r in _rows]
+    if not _raw_ts or not all(
+            _re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}([T ][0-9]{2}:[0-9]{2}"
+                r"(:[0-9]{2}(\.[0-9]+)?)?"
+                r"(Z|[+-][0-9]{2}:?[0-9]{2})?)?", s or "")
+            for s in _raw_ts):
+        raise ValueError(f"{path}: non-ISO timestamps")
     df = pd.read_csv(path, parse_dates=["ts"])
     if len(df) == 0:
         raise ValueError(f"{path}: no bars")
@@ -163,6 +181,14 @@ def _load(path: Path) -> pd.DataFrame:
                     or (df["open"] > df["high"]).any()
                     or (df["open"] < df["low"]).any()):
         raise ValueError(f"{path}: impossible OHLC")
+    # Slash/compact/epoch stamps parse to instants the export
+    # never named (01/02 is Jan 2 here, Feb 1 to a human).
+    if df["ts"].dtype.kind in "fiu" or not df["ts"].astype(
+            str).str.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}([T ][0-9]{2}:[0-9]{2}"
+            r"(:[0-9]{2}(\.[0-9]+)?)?(Z|[+-][0-9]{2}:?[0-9]{2})?)?"
+            ).all():
+        raise ValueError(f"{path}: non-ISO timestamps")
     df["ts"] = pd.to_datetime(df["ts"], utc=True, errors="coerce")
     if df["ts"].isna().any() or df["ts"].duplicated().any():
         raise ValueError(f"{path}: duplicate/empty timestamps")
@@ -204,7 +230,7 @@ def measure(m5: pd.DataFrame, m15: pd.DataFrame, *, window: int,
             step: int, horizon_bars: int, spread: float) -> dict:
     if type(window) is not int or type(step) is not int \
             or type(horizon_bars) is not int \
-            or type(spread).__name__ not in ("int", "float"):
+            or type(spread) not in (int, float):
         raise ValueError(
             "window/step/horizon_bars must be plain ints and "
             f"spread a plain number, got {window!r}/{step!r}/"

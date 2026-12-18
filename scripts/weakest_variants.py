@@ -139,14 +139,17 @@ def simulate(direction, entry, stop, inval, target_r, h, l, c, start,
             return (c[k] - entry) / risk - SPREAD / risk
         if direction == -1 and c[k] > inval:
             return (entry - c[k]) / risk - SPREAD / risk
+        # scripts9b: gap-through stop, exit at nearest extreme.
         if direction == 1:
             if l[k] <= stop:
-                return -1.0 - SPREAD / risk
+                return (min(stop, h[k]) - entry) / risk \
+                    - SPREAD / risk
             if h[k] >= target:
                 return target_r - SPREAD / risk
         else:
             if h[k] >= stop:
-                return -1.0 - SPREAD / risk
+                return (entry - max(stop, l[k])) / risk \
+                    - SPREAD / risk
             if l[k] <= target:
                 return target_r - SPREAD / risk
     return None

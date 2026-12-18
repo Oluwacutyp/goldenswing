@@ -54,6 +54,13 @@ MIN_CLASS_BARS = 30
 def _fit_entry(df, Xv, atr, horizon: int) -> dict:
     if type(horizon) is not int:
         raise ValueError("horizon is not an exact bar count")
+    _xv = np.asarray(Xv)
+    _atr = np.asarray(atr)
+    if _xv.ndim != 2 or _xv.shape[0] != len(df) \
+            or _atr.shape != (len(df),):
+        raise ValueError(
+            "feature/atr rows do not align with the "
+            "training frame")
     spec = spec_for(horizon)
     labels = build_labels_for_horizon(df, atr, horizon)
     known = labels["y_up"].notna().to_numpy()
@@ -161,6 +168,10 @@ def _validate_features(Xv, atr, columns=None) -> None:
         raise ValueError("feature frame has an all-NaN column")
     if np.isinf(atr).any() or (atr < 0).any():
         raise ValueError("atr carries infinite/negative values")
+    # All-NaN / zero / partly-NaN ATR labels every bar from a
+    # volatility that was never measured (scripts9a).
+    if np.isnan(atr).any() or (atr <= 0).any():
+        raise ValueError("atr carries NaN/zero values")
 
 
 def _save_bundle(bundle: dict, out: Path) -> None:
@@ -208,8 +219,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="bundle path (default: "
                          "data/forecast_models.joblib)")
     args = ap.parse_args(argv)
-    if args.out is not None and str(args.out).strip() \
-            in ("", "-", "."):
+    if args.out is not None and (
+            str(args.out).strip() in ("", "-", ".")
+            or "-" in args.out.parts):
         print("--out must not be blank or '-'", file=sys.stderr)
         return 2
     out = args.out if args.out is not None else (

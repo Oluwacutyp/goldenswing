@@ -61,6 +61,9 @@ def _validate_ohlc(df: pd.DataFrame, label: str) -> pd.DataFrame:
     non-positive bars used to measure as a reading (or crash)."""
     if df.empty:
         raise ValueError(f"{label}: no bars")
+    if not isinstance(df.index, pd.DatetimeIndex) \
+            or df.index.tz is None or df.index.hasnans:
+        raise ValueError(f"{label}: index is not a UTC timeline")
     if df.index.has_duplicates or not df.index.is_monotonic_increasing:
         raise ValueError(f"{label}: duplicate/unsorted timestamps")
     if df.index.isna().any():
@@ -91,12 +94,22 @@ def _input_refusal(path) -> None:
     claims to be (stale cache redirected, FIFO blocks)."""
     import stat as _stat
     p = Path(path)
-    if p.is_symlink() or not _stat.S_ISREG(p.lstat().st_mode):
+    _abs = p if p.is_absolute() else Path.cwd() / p
+    if p.is_symlink() or any(
+            a.is_symlink() for a in _abs.parents) \
+            or not _stat.S_ISREG(p.lstat().st_mode) \
+            or p.lstat().st_nlink > 1:
         raise ValueError(f"{p.name}: not a regular file")
 
 def load() -> pd.DataFrame:
     _input_refusal(DATA)
+    with open(DATA, encoding="utf-8") as _fh:
+        _header = _fh.readline().strip().split(",")
+    if len(_header) != len(set(_header)):
+        raise ValueError(f"{DATA.name}: duplicate columns")
     df = pd.read_csv(DATA, parse_dates=["ts"])
+    if df["ts"].dtype.kind in "fiu":
+        raise ValueError(f"{DATA.name}: numeric timestamps")
     df["ts"] = pd.to_datetime(df["ts"], utc=True, errors="coerce")
     df = df.set_index("ts")  # no silent sort of a shuffled export
     if df.index.tz is None:
@@ -145,16 +158,16 @@ def main(argv: list[str] | None = None) -> int:
             seen.add(key)
             if type(getattr(c, "signal_index", None)) is int \
                     and 0 <= c.signal_index < len(df) \
-                    and getattr(c, "direction", None) in (1, -1):
+                    and type(getattr(c, "direction", None)) is int \
+                    and c.direction in (1, -1):
                 cands.append(c)
         rs = [c.outcome.r_net for c in cands]
         s = summarize(rs)
         # Halves (by signal bar): stability check, not part of the rule.
         def _finite_r(c):
             r = c.outcome.r_net
-            return float(r) if isinstance(r, (int, float)) \
-                and not isinstance(r, bool) \
-                and np.isfinite(r) else None
+            return float(r) if type(r) in (int, float) \
+                and abs(r) <= 1e6 and np.isfinite(r) else None
         first = [r for c in cands if c.signal_index < mid
                  for r in [_finite_r(c)] if r is not None]
         second = [r for c in cands if c.signal_index >= mid
@@ -162,8 +175,10 @@ def main(argv: list[str] | None = None) -> int:
         ok, reason = promotion_verdict(s)
         verdicts[pb.name] = ok
         total_trades += s["trades"]
-        print(f"{pb.name}: trades={s['trades']} win={s['win_rate']:.0%} "
-              f"total_R={s['total_r']:+.1f} PF={(f"{s['pf']:.2f}" if np.isfinite(s['pf']) else 'n/a')} "
+        # PF 1.096 rendered 1.10 beside the 1.10 bar read as
+        # clearing it (scripts9a); show deciding digits.
+        print(f"{pb.name}: trades={s['trades']} win={s['win_rate']:.1%} "
+              f"total_R={s['total_r']:+.1f} PF={(f"{s['pf']:.3f}" if np.isfinite(s['pf']) else 'n/a')} "
               f"avg_R={s['avg_r']:+.2f} maxDD={s['max_dd_r']:.1f}R "
               f"first_half_R={sum(first):+.1f} "
               f"second_half_R={sum(second):+.1f} -> "

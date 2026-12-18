@@ -101,6 +101,16 @@ def load(tf: str) -> pd.DataFrame:
     if path.is_symlink() or (path.exists() and not path.is_file()):
         raise ValueError(f"{path}: symlinked/non-regular input")
     df = pd.read_csv(path, parse_dates=["time"])
+    # scripts9b: pandas mangles a duplicate header to close.1,
+    # so duplicated() never fired — the impostor first close,
+    # a respelled/homoglyph twin, or a secret-shaped extra
+    # column measured beside the honest series.  Exact export
+    # columns only.
+    if not {"time", "open", "high", "low", "close"} <= set(
+            df.columns) or not set(df.columns) <= {
+            "time", "open", "high", "low", "close", "volume",
+            "real_volume", "spread"}:
+        raise ValueError(f"{tf}: missing/duplicate/extra columns")
     times = pd.DatetimeIndex(df["time"])
     if not len(df) or not times.is_monotonic_increasing:
         # Sorting a shuffled export is lookahead with extra steps.
@@ -117,7 +127,8 @@ def load(tf: str) -> pd.DataFrame:
         times = pd.DatetimeIndex(df["time"])
     for col in ("open", "high", "low", "close"):
         vals = df[col].to_numpy(float)
-        if not np.isfinite(vals).all() or (vals <= 0).any():
+        if not np.isfinite(vals).all() or (vals < 50).any() \
+                or (vals > 20000).any():
             raise ValueError(f"{path}: corrupt {col} values")
     if (df["high"] < df["low"]).any() \
             or (df["close"] > df["high"]).any() \
@@ -125,6 +136,23 @@ def load(tf: str) -> pd.DataFrame:
             or (df["open"] > df["high"]).any() \
             or (df["open"] < df["low"]).any():
         raise ValueError(f"{path}: impossible OHLC")
+    # scripts9b: wrong-timeframe spacing and a forming last
+    # bar (close still future) are not this measurement.
+    _tf_min = {"M1": 1, "M5": 5, "M15": 15, "H1": 60, "H4": 240, "D1": 1440}[tf]
+    _times_utc = pd.DatetimeIndex(
+        pd.to_datetime(df["time"], utc=True))
+    _steps = sorted(
+        s / 60.0 for s in _times_utc.to_series().diff(
+        ).dt.total_seconds().dropna())
+    if _times_utc.isna().any() or (
+            len(_times_utc) and _times_utc.max()
+            + pd.Timedelta(minutes=_tf_min)
+            > pd.Timestamp.now(tz="UTC")) or (
+            len(_steps) >= 19 and (_steps[0] < _tf_min or (
+                _steps[len(_steps) // 2] if len(_steps) % 2 else
+                (_steps[len(_steps) // 2 - 1]
+                 + _steps[len(_steps) // 2]) / 2) != _tf_min)):
+        raise ValueError(f"{path}: forming or wrong-spacing bars")
     return df.set_index("time")
 
 

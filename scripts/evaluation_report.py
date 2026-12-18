@@ -52,12 +52,28 @@ from goldenswing.execution.evaluation import (
     evaluate_records,
 )
 
+_SECRET_VALUE_RE = re.compile(
+    r"(?i)[A-Za-z0-9_-]*?(?:token|secret|password|passwd|"
+    r"passphrase|pwd|api[-_]?key|access[-_]?key|"
+    r"private[-_]?key|authorization|auth|credential|cookie|"
+    r"session|jwt|signature|otp)[A-Za-z0-9_-]*"
+    r"\s*[\"']?\s*[:=]\s*[\"']?(?:(?:Basic|Bearer)\s+)?[^\s\"',}]+"
+    r"|\b(?:Bearer|Basic)\s+\S+"
+    r"|\b[a-z][a-z0-9+.-]*://[^\s/@:]+:[^\s/@]+@"
+    r"|\b(?:token|secret|password|passwd|passphrase|"
+    r"api[-_ ]?key|access[-_ ]?key|private[-_ ]?key|"
+    r"credential|session|cookie)\s+is\s+\S+"
+    r"|\b\d{5,}:[A-Za-z0-9_-]{20,}")
+
+
+def _redact_secrets(text: str) -> str:
+    return _SECRET_VALUE_RE.sub("[redacted]", text)
 
 def _one_line(value) -> str:
     """One markdown line fragment: journal paths and journal-born
     stamps must not inject headings, ANSI escapes, backtick
     fences or forged verdict lines; length is capped."""
-    text = str(value)
+    text = _redact_secrets(str(value))
     text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text)
     text = re.sub(r"\x1b.", "", text)
     # Format/bidi/zero-width characters (Cf) visually forge
@@ -225,14 +241,20 @@ def _count(value):
 
 def _r(value) -> str:
     v = _finite(value)
-    return "—" if v is None else f"{v:+.2f}R"
+    if v is None:
+        return "—"
+    # Epsilon R rendered +0.00R beside a ready verdict is
+    # threshold dressing; show the digits that decide it.
+    if 0 < abs(v) < 0.005:
+        return f"{v:+.6f}R"
+    return f"{v:+.2f}R"
 
 
 def _pct(value) -> str:
     v = _finite(value)
     if v is None or not 0.0 <= v <= 1.0:
         return "—"
-    return f"{v:.0%}"
+    return f"{v:.1%}"
 
 
 def _honest_verdict(row, take, abstain) -> tuple[str, str]:
@@ -378,7 +400,13 @@ def main(argv: list[str] | None = None) -> int:
         print("--json path must not be blank")
         return 1
     journal_path = Path(args.journal)
-    if not journal_path.is_file():
+    _journal_abs = (journal_path if journal_path.is_absolute()
+                    else Path.cwd() / journal_path)
+    if journal_path.is_symlink() or any(
+            a.is_symlink() for a in _journal_abs.parents) or (
+            journal_path.exists()
+            and journal_path.stat().st_nlink > 1) \
+            or not journal_path.is_file():
         # Missing, a directory, or a FIFO (open would block
         # forever): none of them is a journal to evaluate.
         print(f"cannot read journal {_one_line(args.journal)}: "

@@ -84,8 +84,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="report path (default: repo "
                          "FORECAST_HORIZONS.md)")
     args = ap.parse_args(argv)
-    if args.out is not None and str(args.out).strip() \
-            in ("", "-", "."):
+    if args.out is not None and (
+            str(args.out).strip() in ("", "-", ".")
+            or "-" in args.out.parts):
         # Blank minted a file named ' '; '-' is stdout by
         # convention, not a literal report file (scripts8a).
         print("--out must not be blank or '-'", file=sys.stderr)

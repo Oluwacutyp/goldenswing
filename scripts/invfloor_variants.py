@@ -179,11 +179,23 @@ def _select_rows(rows, inv_f, tgt_f=1.00):
     of inv_x/tgt_x/fric FAILS the floor -- unknown geometry never
     passes a floor by absence."""
     out = []
+    seen = set()
     for r in rows or []:
+        if not isinstance(r, dict):
+            continue
         inv_x, tgt_x, fric = (_fin(r.get("inv_x")), _fin(r.get("tgt_x")),
                               _fin(r.get("fric")))
         if inv_x is None or tgt_x is None or fric is None:
             continue
+        # scripts9b: aliased copies of one trade (same object
+        # or identical fields) are one sample — 90 copies
+        # cleared every n>=30 leg and loosened the floor.
+        _pb = r.get("pb")
+        _key = (_pb if type(_pb) is str else None,
+                _fin(r.get("r")), inv_x, tgt_x, fric)
+        if _key in seen:
+            continue
+        seen.add(_key)
         if inv_x >= inv_f and tgt_x >= tgt_f and fric <= 0.10:
             out.append(r)
     return out
@@ -203,6 +215,11 @@ def _variant_summaries(rows):
         # loosen the invalidation floor.  Every leg n>=30.
         s["passes"] = bool(
             inv_f < 0.50
+            # scripts9b: corrupt R dropped from any leg
+            # censors the comparison.
+            and not s.get("nonfinite")
+            and not cur.get("nonfinite")
+            and not admitted.get("nonfinite")
             and s.get("n", 0) >= 30 and cur.get("n", 0) >= 30
             and admitted.get("n", 0) >= 30
             and s.get("exp_r") is not None

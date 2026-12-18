@@ -109,18 +109,20 @@ def _r_stats(rs: list[float]) -> dict:
         curve += r
         peak = max(peak, curve)
         max_dd = max(max_dd, peak - curve)
+    # Zero trades: rates are undefined (None), never 0.0
+    # dressed as a measured breakeven.  PF/total keep 4
+    # decimals: 1.096 stored as 1.1 / -0.001 as -0.0 read as
+    # clearing/breakeven (scripts9a).
     return {
         "trades": len(rs),
-        "win_rate": round(len(wins) / len(rs), 4) if rs else 0.0,
-        "total_r": round(sum(rs), 2),
-        "avg_r": round(sum(rs) / len(rs), 3) if rs else 0.0,
-        # No losses + wins: PF is undefined, not inf (invalid JSON
-        # and a fake perfect score).  None says so.
-        "profit_factor": round(gross_win / gross_loss, 2)
-        if gross_loss > 0 else (None if gross_win > 0 else 0.0),
-        "max_drawdown_r": round(max_dd, 2),
-        "gross_win_r": round(gross_win, 2),
-        "gross_loss_r": round(-gross_loss, 2),
+        "win_rate": round(len(wins) / len(rs), 4) if rs else None,
+        "total_r": round(sum(rs), 4),
+        "avg_r": round(sum(rs) / len(rs), 4) if rs else None,
+        "profit_factor": round(gross_win / gross_loss, 4)
+        if gross_loss > 0 else None,
+        "max_drawdown_r": round(max_dd, 4),
+        "gross_win_r": round(gross_win, 4),
+        "gross_loss_r": round(-gross_loss, 4),
         "nonfinite_dropped": dropped,
     }
 
@@ -343,7 +345,19 @@ def main(argv=None) -> int:
     hold_bars: list[int] = []
     for pb in playbooks:
         t_pb = time.monotonic()
-        cands = pb.candidates(ctx)
+        raw_cands = pb.candidates(ctx)
+        # Distinct copies of one signal counted as many
+        # trades (validate/pq already dedupe; this copy did
+        # not — scripts9a).
+        cands, _seen_cands = [], set()
+        for c in raw_cands:
+            _key = (getattr(c, "signal_index", None),
+                    getattr(c, "direction", None))
+            if id(c) in _seen_cands or _key in _seen_cands:
+                continue
+            _seen_cands.add(id(c))
+            _seen_cands.add(_key)
+            cands.append(c)
         rs = []
         gated_rs = []
         for c in cands:
@@ -353,11 +367,11 @@ def main(argv=None) -> int:
             rs.append(oc.r_net)
             all_rs.append(oc.r_net)
             exit_reasons[str(oc.exit_reason)] += 1
-            partials += 1 if getattr(oc, "partial_taken", False) else 0
-            if isinstance(oc.hold_bars, (int, float)) \
-                    and not isinstance(oc.hold_bars, bool) \
+            partials += 1 if getattr(
+                oc, "partial_taken", False) is True else 0
+            if type(oc.hold_bars) in (int, float) \
                     and math.isfinite(oc.hold_bars) \
-                    and oc.hold_bars >= 0:
+                    and 0 <= oc.hold_bars <= 1e6:
                 hold_bars.append(int(oc.hold_bars))
             # Live gate 0b: range playbooks fire ONLY when the
             # hierarchy verdict regime == "range".  candidates()
@@ -373,8 +387,10 @@ def main(argv=None) -> int:
             "exit_reasons": dict(Counter(
                 str(c.outcome.exit_reason) for c in cands
                 if c.outcome is not None)),
-            "partial_taken": sum(1 for c in cands if c.outcome is not None
-                                 and getattr(c.outcome, "partial_taken", False)),
+            "partial_taken": sum(
+                1 for c in cands if c.outcome is not None
+                and getattr(c.outcome, "partial_taken",
+                            False) is True),
             # Regime-gated: what the live engine could actually take.
             "gated_signals": len(gated_rs),
             "gated": _r_stats(gated_rs),
@@ -517,11 +533,15 @@ def main(argv=None) -> int:
                                 for p in per_pb.values()),
             "gated_total_r": round(sum(p["gated"]["total_r"]
                                        for p in per_pb.values()), 2),
-            "gated_win_rate": round(
-                sum(p["gated"]["win_rate"] * p["gated"]["trades"]
-                    for p in per_pb.values())
-                / max(1, sum(p["gated"]["trades"]
-                             for p in per_pb.values())), 4),
+            "gated_win_rate": (
+                round(
+                    sum((p["gated"]["win_rate"] or 0.0)
+                        * p["gated"]["trades"]
+                        for p in per_pb.values())
+                    / sum(p["gated"]["trades"]
+                          for p in per_pb.values()), 4)
+                if sum(p["gated"]["trades"]
+                       for p in per_pb.values()) else None),
         },
         "exit_reasons": dict(exit_reasons),
         "partial_taken": partials,

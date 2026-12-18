@@ -286,7 +286,7 @@ def build_telegram_summary(report: dict) -> str:
     # them "n/a" (unmeasured), never nan/inf/150%.
     def _num(key, fmt, lo=None, hi=None):
         v = t.get(key)
-        if isinstance(v, bool) or not isinstance(v, (int, float)) \
+        if type(v) not in (int, float) \
                 or not math.isfinite(v) \
                 or (lo is not None and v < lo) \
                 or (hi is not None and v > hi):
@@ -295,8 +295,7 @@ def build_telegram_summary(report: dict) -> str:
 
     def _count(key):
         v = t.get(key)
-        return str(v) if isinstance(v, int) \
-            and not isinstance(v, bool) and v >= 0 else "n/a"
+        return str(v) if type(v) is int and v >= 0 else "n/a"
 
     prov = report.get("data_provenance", {})
     tfs = ", ".join(
@@ -311,9 +310,12 @@ def build_telegram_summary(report: dict) -> str:
         if type(hits) is not int or type(den) is not int \
                 or not 0 <= hits <= den or den <= 0 \
                 or type(rate) not in (int, float) \
-                or not math.isfinite(rate) or not 0 <= rate <= 1:
+                or not math.isfinite(rate) or not 0 <= rate <= 1 \
+                or abs(rate - hits / den) > 0.01:
+            # A rate inconsistent with its own hits/denominator
+            # rendered 0/10 as 100% (scripts9a).
             return f"{str(k).upper()} n/a"
-        return f"{str(k).upper()} {hits}/{den} ({rate:.0%})"
+        return f"{str(k).upper()} {hits}/{den} ({hits / den:.1%})"
     tp_line = " | ".join(_tp(k, v) for k, v in tp.items()) \
         if isinstance(tp, dict) else "n/a"
     tp_line = tp_line or "n/a"
@@ -330,7 +332,7 @@ def build_telegram_summary(report: dict) -> str:
                 or type(wr) not in (int, float) \
                 or not math.isfinite(wr) or not 0 <= wr <= 1:
             return f"{name}: n/a"
-        return f"{name}: {trades} trades, {total:+.2f}R, WR {wr:.0%}"
+        return f"{name}: {trades} trades, {total:+.2f}R, WR {wr:.1%}"
     reg_line = "\n".join(_reg(r, d) for r, d in sorted(
         reg.items(), key=lambda kv: str(kv[0]))) \
         if isinstance(reg, dict) else "n/a"
@@ -344,8 +346,8 @@ def build_telegram_summary(report: dict) -> str:
         f"Ticks: {w['ticks']:,} ({prov.get('ticks', '?')})\n"
         f"Trades closed: {_count('closed')} (open at end: "
         f"{_count('open_at_end')})\n"
-        f"Win rate: {_num('win_rate', '.1%', 0.0, 1.0)} | "
-        f"PF: {_num('profit_factor', '.2f', 0.0)} | "
+        f"Win rate: {_num('win_rate', '.2%', 0.0, 1.0)} | "
+        f"PF: {_num('profit_factor', '.3f', 0.0)} | "
         f"Expectancy: {_num('avg_r', '+.3f')}R | Max DD: "
         f"{_num('max_drawdown_r', '.2f')}R\n"
         f"Total: {_num('total_r', '+.2f')}R "

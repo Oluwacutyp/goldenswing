@@ -56,6 +56,13 @@ MACHINERY_COUNTS = {
 
 
 def _close(a: float, b: float, tol: float = 0.005) -> bool:
+    # Exact plain numbers only: bool/Decimal claiming the
+    # canary numbers is not the anchor reproducing (9c).
+    import math
+
+    if type(a) not in (int, float) or type(b) not in (int, float) \
+            or not math.isfinite(a) or not math.isfinite(b):
+        return False
     return abs(a - b) <= tol
 
 
@@ -67,6 +74,8 @@ def _journal_refusal(journal: Path, force: bool) -> str | None:
     even constructed.  Without --force the journal must live under
     the repo data dir and must not already hold a previous run.
     """
+    if str(journal).strip() in ("-", "--"):
+        return "--journal must not be dash"
     if journal.is_dir():
         return f"--journal {journal} is a directory"
     absolute = journal if journal.is_absolute() \

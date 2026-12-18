@@ -61,8 +61,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="journal path (default: "
                              "data/trade_journal.jsonl)")
     args = parser.parse_args(_argv_guard(parser, argv))
-    if args.journal is not None and not args.journal.strip():
-        parser.error("journal path must not be blank")
+    if args.journal is not None and (
+            not args.journal.strip()
+            or args.journal.strip() in ("-", "--")):
+        parser.error("journal path must not be blank/dash")
     path = Path(args.journal) if args.journal else \
         REPO_ROOT / "data" / "trade_journal.jsonl"
     _absolute = path if path.is_absolute() else Path.cwd() / path

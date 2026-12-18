@@ -157,7 +157,9 @@ def _latency_records(path):
         return int(token)
 
     out = []
-    if not path.is_file() or path.is_symlink():
+    _abs = path if path.is_absolute() else Path.cwd() / path
+    if not path.is_file() or path.is_symlink() or any(
+            a.is_symlink() for a in _abs.parents):
         return out
     with open(path, encoding="utf-8", errors="replace") as fh:
         while True:
@@ -181,7 +183,11 @@ def _latency_records(path):
                 continue
             if type(rec) is dict \
                     and rec.get("type") == "command_latency":
-                out.append(rec)
+                # Known fields only: extra secret-shaped
+                # fields rode the printed demo records (9c).
+                out.append({k: rec[k] for k in (
+                    "type", "command", "outcome",
+                    "latency_s", "ts", "seq") if k in rec})
     return out
 
 

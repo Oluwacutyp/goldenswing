@@ -53,15 +53,22 @@ def load(tf):
     if src.is_symlink() or not _stat.S_ISREG(src.lstat().st_mode):
         raise ValueError(f"{tf}: not a regular export file")
     df = pd.read_csv(src, parse_dates=["time"])
-    if df.columns.duplicated().any() or not {
-            "time", "open", "high", "low", "close"} <= set(
-            df.columns):
-        raise ValueError(f"{tf}: missing/duplicate columns")
+    # scripts9b: pandas mangles a duplicate header to close.1,
+    # so duplicated() never fired — the impostor first close,
+    # a respelled/homoglyph twin, or a secret-shaped extra
+    # column measured beside the honest series.  Exact export
+    # columns only.
+    if not {"time", "open", "high", "low", "close"} <= set(
+            df.columns) or not set(df.columns) <= {
+            "time", "open", "high", "low", "close", "volume",
+            "real_volume", "spread"}:
+        raise ValueError(f"{tf}: missing/duplicate/extra columns")
     times = pd.DatetimeIndex(pd.to_datetime(df["time"], utc=True))
     if (not len(df) or times.has_duplicates
             or not times.is_monotonic_increasing
             or times.isna().any()
-            or times.max() > pd.Timestamp.now(tz="UTC")):
+            or times.max() + pd.Timedelta(minutes={"M1": 1, "M5": 5, "M15": 15, "H1": 60, "H4": 240, "D1": 1440}[tf])
+            > pd.Timestamp.now(tz="UTC")):
         raise ValueError(f"{tf}: duplicate/unsorted/future stamps")
     vals = df[["open", "high", "low", "close"]].to_numpy(
         dtype=float)
@@ -69,6 +76,20 @@ def load(tf):
             or (vals[:, 1] < vals[:, [0, 2, 3]].max(axis=1)).any()
             or (vals[:, 2] > vals[:, [0, 1, 3]].min(axis=1)).any()):
         raise ValueError(f"{tf}: impossible OHLC")
+    # scripts9b: foreign-scale tape (EURUSD ~1.08, BTC ~90000)
+    # in a gold file, bars of another timeframe wearing this
+    # filename (spacing median/min), and a forming last bar
+    # (close still future) are not this measurement.
+    _tf_min = {"M1": 1, "M5": 5, "M15": 15, "H1": 60, "H4": 240, "D1": 1440}[tf]
+    _steps = sorted(
+        s / 60.0 for s in times.to_series().diff(
+        ).dt.total_seconds().dropna())
+    if (vals < 50).any() or (vals > 20000).any() or (
+            len(_steps) >= 19 and (_steps[0] < _tf_min or (
+                _steps[len(_steps) // 2] if len(_steps) % 2 else
+                (_steps[len(_steps) // 2 - 1]
+                 + _steps[len(_steps) // 2]) / 2) != _tf_min)):
+        raise ValueError(f"{tf}: foreign-scale or wrong-spacing bars")
     df = df.assign(time=times.tz_localize(None))
     return df.set_index("time")
 
@@ -181,14 +202,18 @@ def simulate(o, h, l, c, t, d, atr):
     target = entry + d * 1.5 * risk
     end = min(len(c) - 1, t + HOLD)
     for k in range(t + 1, end + 1):
+        # scripts9b: a bar opening beyond the stop fills at
+        # its open (gap), never at the stop price (-1R).
         if d == 1:
             if l[k] <= stop:
-                return -1.0 - SPREAD / risk
+                return (min(stop, o[k]) - entry) / risk \
+                    - SPREAD / risk
             if h[k] >= target:
                 return 1.5 - SPREAD / risk
         else:
             if h[k] >= stop:
-                return -1.0 - SPREAD / risk
+                return (entry - max(stop, o[k])) / risk \
+                    - SPREAD / risk
             if l[k] <= target:
                 return 1.5 - SPREAD / risk
     return d * (c[end] - entry) / risk - SPREAD / risk
@@ -238,6 +263,12 @@ def _verdict(a, ag, base):
     if not (_n_ok(a.get("n")) and _n_ok(ag.get("n"))
             and _n_ok(base.get("n"))):
         return "noise/thin"
+    # scripts9b: corrupt R dropped upstream censors the
+    # sample — survivors cannot mint EARNS/INVERTS.
+    for _leg in (a, ag, base):
+        _nf = _leg.get("nonfinite", 0)
+        if type(_nf) is not int or _nf != 0:
+            return "noise/thin"
     exp, ag_exp, base_exp = (_fin(a.get("exp")),
                              _fin(ag.get("exp")),
                              _fin(base.get("exp")))

@@ -135,6 +135,57 @@ def _idx_ok(i, n):
         return False
     return type(n) is int and 0 <= v < n
 
+def _short_outcome(df, start_idx, entry, inv, targets):
+    """Short R outcome or None (scripts9b seam).
+
+    The inline main divided by epsilon risk (timeout/target
+    minted ~1e11R), accepted a stop on the wrong side of a
+    short (+1R), foreign-scale prices and stale far targets,
+    and booked gap-through stops at the stop price.  Risk
+    floor is the live friction gate: spread 0.24 / risk
+    <= 0.10.  Stop-first, 72-bar timeout, cost applied by
+    the caller as before.
+    """
+    if (not _idx_ok(start_idx, len(df))
+            or _fin(entry) is None or _fin(inv) is None):
+        return None
+    entry, inv = float(entry), float(inv)
+    risk = inv - entry
+    if not (50 <= entry <= 20000 and 50 <= inv <= 20000
+            and risk >= 2.4):
+        return None
+    tgts = []
+    for t in targets or []:
+        if _fin(t) is None or not 50 <= float(t) <= 20000 \
+                or not entry - 10 * risk <= float(t) < entry:
+            return None
+        tgts.append(float(t))
+    try:
+        o = df["open"].to_numpy(float)
+        hi = df["high"].to_numpy(float)
+        lo = df["low"].to_numpy(float)
+        cl = df["close"].to_numpy(float)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not (np.isfinite(o).all() and np.isfinite(hi).all()
+            and np.isfinite(lo).all() and np.isfinite(cl).all()
+            and (cl >= 50).all() and (cl <= 20000).all()
+            and (hi >= cl).all() and (lo <= cl).all()
+            and (hi >= lo).all() and (o >= lo).all()
+            and (o <= hi).all()):
+        return None
+    if start_idx >= len(df) - 1:
+        return None
+    for k in range(start_idx, min(start_idx + 72, len(df))):
+        if hi[k] >= inv:
+            return (entry - max(inv, o[k])) / risk
+        for t in tgts:
+            if lo[k] <= t:
+                return (entry - t) / risk
+    end = min(start_idx + 71, len(df) - 1)
+    return (entry - cl[end]) / risk
+
+
 def main() -> int:
     print("loading H1 ...", flush=True)
     df = load_oanda("H1", START, END)
@@ -174,46 +225,20 @@ def main() -> int:
         # simulate each on H1 data from entry time
         # (simplified: enter at LTF price, stop at H1 inv, H1 targets)
         results = []
+        invalid = 0
         for e in entries:
-            # find H1 bar containing entry_time
             try:
                 h1_idx = df.index.get_indexer([e["entry_time"]],
                                               method="ffill")[0]
             except Exception:
+                invalid += 1
                 continue
-            if h1_idx < 0 or h1_idx >= len(df) - 1:
-                continue
-            # walk H1 bars from entry: stop first, then targets
-            d = -1
-            entry = e["entry_px"]
-            risk = abs(entry - e["inv"]) \
-                if _fin(entry) is not None and _fin(e["inv"]) is not None else 0.0
-            if not risk > 0:
-                continue
-            r = 0.0
-            outcome = None
-            for k in range(h1_idx, min(h1_idx + 72, len(df))):
-                hi, lo = df["high"].iloc[k], df["low"].iloc[k]
-                if hi >= e["inv"]:  # stop hit
-                    # fill at stop (conservative)
-                    exit_px = e["inv"] if df["open"].iloc[k] < e["inv"] \
-                        else df["open"].iloc[k]
-                    r = (entry - exit_px) / risk * d * -1  # short: profit when price drops
-                    r = (entry - exit_px) / risk  # for short, entry > exit = profit
-                    # careful: r = (entry - exit)/risk for short
-                    outcome = r
-                    break
-                # check targets (first pool below)
-                for t in e["targets"]:
-                    if lo <= t:
-                        r = (entry - t) / risk
-                        outcome = r
-                        break
-                if outcome is not None:
-                    break
+            outcome = _short_outcome(
+                df, int(h1_idx), e["entry_px"], e["inv"],
+                e["targets"])
             if outcome is None:
-                # timeout: mark to market at last bar
-                outcome = (entry - df["close"].iloc[min(h1_idx + 71, len(df) - 1)]) / risk
+                invalid += 1
+                continue
             results.append(outcome)
         if results:
             rs = np.array(results)
@@ -223,7 +248,8 @@ def main() -> int:
             net = (np.prod(1 + 0.01 * rs) - 1) * 100 if len(rs) else 0.0
             _loss = abs(rs[rs < 0].sum()) if len(rs) else 0.0
             pf = rs[rs > 0].sum() / _loss if _loss else None
-            print(f"  {ltf} hierarchical: n={len(rs)} net={net:.1f}% "
+            print(f"  {ltf} hierarchical: n={len(rs)} "
+                  f"invalid={invalid + _nf + _cen} net={net:.1f}% "
                   f"PF={pf if pf is None else round(pf, 2)} win={np.mean(rs > 0):.0%} "
                   f"avgR={rs.mean():.3f}", flush=True)
         else:

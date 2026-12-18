@@ -74,6 +74,7 @@ def _check_frame(df, name):
             or any(type(c) is not str or c not in _allowed
                    for c in df.columns) \
             or not isinstance(df.index, pd.DatetimeIndex) \
+            or df.index.tz is None \
             or df.index.hasnans or df.index.has_duplicates:
         raise ValueError(f"{name}: corrupt/respelled frame shape")
     if not df.index.is_monotonic_increasing:
@@ -105,7 +106,13 @@ def _check_frame(df, name):
         if (_vals < 0).any() or _vals.map(
                 lambda v: v == float("inf")).any():
             raise ValueError(f"{name}: corrupt {_extra}")
-    if (df[["open", "high", "low", "close"]] <= 0).any().any() \
+    # Foreign-scale / epsilon prices are not gold bars:
+    # 1e11 or 1e-9 "close" graded a different instrument.
+    if (df[["open", "high", "low", "close"]] < 0.01).any().any() \
+            or (df[["open", "high", "low", "close"]]
+                > 1e6).any().any() \
+            or (df[["open", "high", "low", "close"]]
+                <= 0).any().any() \
             or (df["volume"] < 0).any() \
             or (df["high"] < df["low"]).any() \
             or (df["open"] > df["high"]).any() \
@@ -543,6 +550,16 @@ _JSON_STR_VOCAB = {
 }
 
 
+_JSON_RATE_KEYS = {
+    "auc_up", "auc_dn", "auc", "pooled_auc", "ece", "ece_up",
+    "ece_dn", "hit_rate", "base_up", "base_dn", "refused_ratio"}
+_JSON_COUNT_KEYS = {
+    "n", "n_scored", "abstained", "fit_failures", "fired",
+    "fired_up", "fired_dn", "refused", "n_signals", "n_refused",
+    "n_holdout", "blocks_evaluated", "block_bars",
+    "fresh_rows_graded", "horizon"}
+
+
 def _json_safe(obj, _seen=None, _depth=0, _key=None):
     """JSON-safe copy: non-finite floats become None, numpy
     scalars become plain, cycles/depth bombs become None
@@ -550,14 +567,32 @@ def _json_safe(obj, _seen=None, _depth=0, _key=None):
     if _depth > 50:
         return None
     if type(obj) is bool:
-        return obj
+        # live_allowed is the only bool claim; a bool under a
+        # count key is dressing, not a count (scripts9a).
+        return obj if _key in (None, "live_allowed",
+                               "refused") else None
     if type(obj) is int or (isinstance(obj, np.integer)
                             and type(obj).__module__ == "numpy"):
-        return int(obj) if abs(int(obj)) <= 10 ** 15 else None
+        v = int(obj)
+        if abs(v) > 10 ** 15 or _key == "live_allowed":
+            return None
+        # 1 under live_allowed / -5 under n / 999 under
+        # hit_rate read as verdicts they never were.
+        if _key in _JSON_RATE_KEYS:
+            return float(v) if 0 <= v <= 1 else None
+        if _key in _JSON_COUNT_KEYS:
+            return v if v >= 0 else None
+        return v
     if type(obj) is float or (isinstance(obj, np.floating)
                               and type(obj).__module__ == "numpy"):
         v = float(obj)
-        return v if math.isfinite(v) else None
+        if not math.isfinite(v) or _key == "live_allowed":
+            return None
+        if _key in _JSON_RATE_KEYS:
+            return v if 0.0 <= v <= 1.0 else None
+        if _key in _JSON_COUNT_KEYS:
+            return v if v >= 0 else None
+        return v
     if type(obj) is dict:
         _seen = set() if _seen is None else _seen
         if id(obj) in _seen:
@@ -686,8 +721,9 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--out", action=_OnceAction, type=Path, default=None)
     args = ap.parse_args(argv)
-    if args.out is not None and str(args.out).strip() \
-            in ("", "-", "."):
+    if args.out is not None and (
+            str(args.out).strip() in ("", "-", ".")
+            or "-" in args.out.parts):
         print("--out must not be blank or '-'", file=sys.stderr)
         return 2
     if _out_overwrites_input(args.out):

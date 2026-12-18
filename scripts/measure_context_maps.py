@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import tempfile
 from pathlib import Path
@@ -20,6 +21,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from types import SimpleNamespace as NS
+
+import pandas as pd
 
 from goldenswing.backtest.data import REPO_ROOT, load_gold_h1, load_peers
 from goldenswing.confluence import ConfluenceEngine
@@ -90,8 +93,25 @@ def _book_outcomes(engine: ConfluenceEngine, ctx: EngineContext,
                    pb) -> list:
     """The playbook's traded book: live-book path for the anchor,
     greedy shadow path for sleeves (their live_threshold is 0)."""
-    cands = [c for c in pb.candidates(ctx)
-             if c.base_score >= pb.live_threshold]
+    # Distinct copies of one signal are one trade; exact
+    # score/threshold types only (bool/NaN comparisons hid
+    # junk candidates in the book — scripts9a).
+    if type(pb.live_threshold) not in (int, float):
+        return []
+    cands, seen = [], set()
+    for c in pb.candidates(ctx):
+        if type(c.base_score) not in (int, float) \
+                or not c.base_score >= pb.live_threshold:
+            continue
+        key = (getattr(c, "signal_index", None),
+               getattr(c, "direction", None),
+               getattr(getattr(c, "outcome", None),
+                       "exit_index", None))
+        if id(c) in seen or key in seen:
+            continue
+        seen.add(id(c))
+        seen.add(key)
+        cands.append(c)
     return ConfluenceEngine._greedy(
         [c.outcome for c in cands], pb.live_threshold)
 
@@ -108,12 +128,17 @@ def _overall_avg_r(outs) -> float | None:
             continue
         seen.add(id(o))
         v = o.r_net
-        if type(v).__name__ not in ("int", "float", "int64",
-                                    "int32", "float64", "float32"):
-            return None
-        try:
-            value = float(v)
-        except (TypeError, ValueError, OverflowError):
+        # Exact stored types only: a class named float/float64
+        # claiming another value through __float__ is not R.
+        if type(v) in (int, float):
+            try:
+                value = float(v)
+            except OverflowError:
+                return None
+        elif type(v).__module__ == "numpy" and type(v).__name__ in (
+                "float64", "float32", "int64", "int32"):
+            value = float(v.item())
+        else:
             return None
         if not math.isfinite(value) or abs(value) > 1e6:
             return None
@@ -145,6 +170,30 @@ def main(argv: list[str] | None = None) -> int:
     df = load_gold_h1()
     if len(df) < 2:
         print("INCONCLUSIVE: fewer than 2 H1 bars")
+        return 3
+    # Future/corrupt bars featurized as a context map before
+    # the index check ever ran (scripts9a).
+    from datetime import datetime, timedelta, timezone
+    try:
+        _cols = df[["open", "high", "low", "close"]] \
+            .to_numpy(dtype=float)
+        _last = df.index[-1].to_pydatetime()
+        if _last.tzinfo is None:
+            _last = _last.replace(tzinfo=timezone.utc)
+        _bad = (not isinstance(df.index, pd.DatetimeIndex)
+                or df.index.hasnans
+                or df.index.has_duplicates
+                or not df.index.is_monotonic_increasing
+                or not all(math.isfinite(v)
+                           for v in _cols.ravel())
+                or (_cols <= 0).any() or (_cols > 1e6).any()
+                or _last > datetime.now(timezone.utc)
+                + timedelta(days=1))
+    except Exception:  # noqa: BLE001 - corrupt frame
+        _bad = True
+    if _bad:
+        print("INCONCLUSIVE: H1 frame is future/corrupt — "
+              "no context map is stated")
         return 3
     peers = load_peers()
     states = read_and_featurize(df, peers)

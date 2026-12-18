@@ -65,8 +65,8 @@ def _out_refusal(path):
     """Symlink/ancestor/non-regular/hardlink report destinations
     refuse: write_text truncates through every one of them."""
     path = Path(path)
-    if not str(path).strip():
-        return "refusing blank report path"
+    if not str(path).strip() or str(path).strip() in ("-", "--"):
+        return "refusing blank/dash report path"
     absolute = path if path.is_absolute() else Path.cwd() / path
     if any(a.is_symlink() for a in absolute.parents):
         return f"refusing symlinked ancestor for report path {path}"
@@ -140,7 +140,10 @@ def run_shadow(*, csv_path: str | Path, preset: str = "swing",
     if _refusal is not None:
         raise ValueError(_refusal)
     _csv = Path(csv_path)
-    if _csv.is_symlink() or (_csv.exists() and not _csv.is_file()):
+    _csv_abs = _csv if _csv.is_absolute() else Path.cwd() / _csv
+    if str(_csv).strip() in ("-", "--") or _csv.is_symlink() \
+            or any(a.is_symlink() for a in _csv_abs.parents) \
+            or (_csv.exists() and not _csv.is_file()):
         raise ValueError(f"{csv_path}: symlinked/non-regular input")
     try:
         if _journal.exists() and _csv.exists() \

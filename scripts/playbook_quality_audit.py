@@ -99,6 +99,30 @@ def _indexed(df):
 from math import isfinite as _isfinite
 
 
+def _exact_float(x):
+    """Stored float or None: exact int/float, or a real numpy
+    scalar read via .item().  A class NAMED float/float64 whose
+    __float__ claims a value it does not store passed the old
+    type-name check and booked its claim (scripts9a)."""
+    if type(x) in (int, float):
+        try:
+            return float(x)
+        except OverflowError:
+            return None
+    if type(x).__module__ == "numpy" and type(x).__name__ in (
+            "float64", "float32", "int64", "int32"):
+        return float(x.item())
+    return None
+
+
+def _exact_int(x):
+    if type(x) is int:
+        return x
+    if type(x).__module__ == "numpy" and type(x).__name__ in (
+            "int64", "int32"):
+        return int(x.item())
+    return None
+
 def _finite_rs(rs):
     """(clean, nonfinite, censored): finite numeric R only.
 
@@ -114,13 +138,8 @@ def _finite_rs(rs):
         # Exact plain numbers, |R| capped: a lying float subclass
         # minted via __float__, Decimal/str coerced, 1e308s
         # overflowed exp/total to inf in the JSON.
-        if type(r).__name__ not in ("int", "float", "int64",
-                                    "int32", "float64", "float32"):
-            nonfinite += 1
-            continue
-        try:
-            v = float(r)
-        except (TypeError, ValueError, OverflowError):
+        v = _exact_float(r)
+        if v is None:
             nonfinite += 1
             continue
         if not _isfinite(v) or abs(v) > 1e6:
@@ -133,23 +152,20 @@ def _finite_rs(rs):
 def _fin(x):
     """Finite plain float or None; bool/str/lying subclass and
     absurd magnitudes never coerced into geometry."""
-    if type(x).__name__ not in ("int", "float", "int64", "int32",
-                                "float64", "float32"):
-        return None
-    try:
-        v = float(x)
-    except (TypeError, ValueError, OverflowError):
+    v = _exact_float(x)
+    if v is None:
         return None
     return v if _isfinite(v) and abs(v) <= 1e12 else None
 
 
 def _dir_ok(d):
-    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+    v = _exact_int(d)
+    return v is not None and v in (1, -1)
 
 
 def _idx_ok(i, n):
-    return (type(i).__name__ in ("int", "int64", "int32")
-            and 0 <= int(i) < n)
+    v = _exact_int(i)
+    return v is not None and type(n) is int and 0 <= v < n
 
 def _summ(rs):
     rs, _nf, _cen = _finite_rs(rs)
@@ -272,6 +288,31 @@ def main(argv: list[str] | None = None) -> int:
             print(f"INCONCLUSIVE: {tf} time is not strictly "
                   "increasing — a shuffled export is lookahead.")
             return 3
+        # Future/NaN/impossible bars measured as an audit
+        # (pq_variants already refused; this copy did not).
+        from datetime import datetime, timedelta, timezone
+        try:
+            _cols = df[["open", "high", "low", "close"]] \
+                .to_numpy(dtype=float)
+            _last = times[-1].to_pydatetime()
+            if _last.tzinfo is None:
+                _last = _last.replace(tzinfo=timezone.utc)
+            _bad = (times.hasnans
+                    or not np.isfinite(_cols).all()
+                    or (_cols <= 0).any() or (_cols > 1e6).any()
+                    or (df["high"] < df["low"]).any()
+                    or (df["open"] > df["high"]).any()
+                    or (df["open"] < df["low"]).any()
+                    or (df["close"] > df["high"]).any()
+                    or (df["close"] < df["low"]).any()
+                    or _last > datetime.now(timezone.utc)
+                    + timedelta(days=1))
+        except Exception:  # noqa: BLE001 - corrupt frame
+            _bad = True
+        if _bad:
+            print(f"INCONCLUSIVE: {tf} frame is future/NaN/"
+                  "impossible — no audit is stated.")
+            return 3
     frames = {tf: _indexed(df) for tf, df in raw.items()}
     m15_times = pd.DatetimeIndex(raw["M15"]["time"])
     span_days = (m15_times[-1] - m15_times[0]).days
@@ -329,6 +370,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _audit_one(spec, frames, states, months) -> dict:
+    if type(months) not in (int, float) \
+            or not math.isfinite(months) or months <= 0:
+        raise ValueError("months is not a positive duration")
     pb = spec.playbook_class()
     if hasattr(pb, "set_frames"):
         params = inspect.signature(pb.set_frames).parameters
@@ -361,26 +405,36 @@ def _audit_one(spec, frames, states, months) -> dict:
         if id(c) in seen_cands:
             continue  # same candidate object twice double-counts
         seen_cands.add(id(c))
-        unique_candidates += 1
         sig = c.outcome.signal
+        # Junk identity (out-of-range index, bool direction,
+        # truthy-string context) is not a candidate: counting
+        # it kept total_candidates > 0 over zero measured
+        # trades and rc0 dressed the empty audit (scripts9a).
+        _clock_len = len(frames[clock])
+        if not _idx_ok(getattr(c, "signal_index", None),
+                       _clock_len) \
+                or not _dir_ok(getattr(sig, "direction", None)):
+            continue
         try:
             ok_ctx, _ = pb.check_context(c, ctx)
         except Exception:  # noqa: BLE001
             ok_ctx = False
+        ok_ctx = ok_ctx is True
         if _fin(sig.entry_ref) is not None:
-            entry = float(sig.entry_ref)
-        elif sig.entry_zone and all(
+            entry = _fin(sig.entry_ref)
+        elif sig.entry_zone and len(sig.entry_zone) == 2 and all(
                 _fin(v) is not None for v in sig.entry_zone):
-            entry = sum(float(v) for v in sig.entry_zone) \
-                / len(sig.entry_zone)
+            entry = sum(_fin(v) for v in sig.entry_zone) / 2
         else:
             continue
-        key = (getattr(c, "signal_index", None),
-               getattr(sig, "direction", None), entry)
+        if entry <= 0:
+            continue
+        key = (_exact_int(c.signal_index),
+               _exact_int(sig.direction), entry)
         if key in seen_cands:
-            unique_candidates -= 1
             continue  # distinct copy of one signal (scripts8a)
         seen_cands.add(key)
+        unique_candidates += 1
         geo = assess_geometry(
             entry=entry, invalidation=sig.invalidation,
             targets=sig.targets, direction=sig.direction,

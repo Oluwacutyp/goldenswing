@@ -63,6 +63,30 @@ OUT=Path("/home/hatch/workspace/gs-playbook-quality-verify/variants.json")
 from math import isfinite as _isfinite
 
 
+def _exact_float(x):
+    """Stored float or None: exact int/float, or a real numpy
+    scalar read via .item().  A class NAMED float/float64 whose
+    __float__ claims a value it does not store passed the old
+    type-name check and booked its claim (scripts9a)."""
+    if type(x) in (int, float):
+        try:
+            return float(x)
+        except OverflowError:
+            return None
+    if type(x).__module__ == "numpy" and type(x).__name__ in (
+            "float64", "float32", "int64", "int32"):
+        return float(x.item())
+    return None
+
+
+def _exact_int(x):
+    if type(x) is int:
+        return x
+    if type(x).__module__ == "numpy" and type(x).__name__ in (
+            "int64", "int32"):
+        return int(x.item())
+    return None
+
 def _finite_rs(rs):
     """(clean, nonfinite, censored): finite numeric R only.
 
@@ -78,13 +102,8 @@ def _finite_rs(rs):
         # Exact plain numbers, |R| capped: a lying float subclass
         # minted via __float__, Decimal/str coerced, 1e308s
         # overflowed exp/total to inf in the JSON.
-        if type(r).__name__ not in ("int", "float", "int64",
-                                    "int32", "float64", "float32"):
-            nonfinite += 1
-            continue
-        try:
-            v = float(r)
-        except (TypeError, ValueError, OverflowError):
+        v = _exact_float(r)
+        if v is None:
             nonfinite += 1
             continue
         if not _isfinite(v) or abs(v) > 1e6:
@@ -99,23 +118,20 @@ def _finite_rs(rs):
 def _fin(x):
     """Finite plain float or None; bool/str/lying subclass and
     absurd magnitudes never coerced into geometry."""
-    if type(x).__name__ not in ("int", "float", "int64", "int32",
-                                "float64", "float32"):
-        return None
-    try:
-        v = float(x)
-    except (TypeError, ValueError, OverflowError):
+    v = _exact_float(x)
+    if v is None:
         return None
     return v if _isfinite(v) and abs(v) <= 1e12 else None
 
 
 def _dir_ok(d):
-    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+    v = _exact_int(d)
+    return v is not None and v in (1, -1)
 
 
 def _idx_ok(i, n):
-    return (type(i).__name__ in ("int", "int64", "int32")
-            and 0 <= int(i) < n)
+    v = _exact_int(i)
+    return v is not None and type(n) is int and 0 <= v < n
 
 def summ(rs):
     rs, _nf, _cen = _finite_rs(rs)
@@ -136,8 +152,8 @@ def simulate(direction, entry, stop, inval, target_r, h,l,c, start, max_hold=96)
             or _fin(stop) is None or _fin(inval) is None
             or _fin(target_r) is None or not float(target_r) > 0
             or not _idx_ok(start, len(c))
-            or type(max_hold).__name__ not in ("int", "int64", "int32")
-            or int(max_hold) <= 0):
+            or _exact_int(max_hold) is None
+            or _exact_int(max_hold) <= 0):
         return None
     # NaN bars: every comparison is False, so a corrupt window
     # read as a timeout (censored) instead of refusing.
@@ -152,7 +168,9 @@ def simulate(direction, entry, stop, inval, target_r, h,l,c, start, max_hold=96)
             and (h >= c).all() and (l <= c).all()
             and (h >= l).all()):
         return None
-    direction = int(direction)
+    direction = _exact_int(direction)
+    max_hold = _exact_int(max_hold)
+    start = _exact_int(start)
     entry, stop, inval = float(entry), float(stop), float(inval)
     target_r = float(target_r)
     risk=(entry-stop)*direction
@@ -168,11 +186,14 @@ def simulate(direction, entry, stop, inval, target_r, h,l,c, start, max_hold=96)
     for k in range(start+1, min(start+max_hold+1,len(c))):
         if direction==1 and c[k]<inval: return (c[k]-entry)/risk - SPREAD/risk
         if direction==-1 and c[k]>inval: return (entry-c[k])/risk - SPREAD/risk
+        # scripts9b: gap-through stop, exit at nearest extreme.
         if direction==1:
-            if l[k]<=stop: return -1.0-SPREAD/risk
+            if l[k]<=stop:
+                return (min(stop,h[k])-entry)/risk-SPREAD/risk
             if h[k]>=target: return target_r-SPREAD/risk
         else:
-            if h[k]>=stop: return -1.0-SPREAD/risk
+            if h[k]>=stop:
+                return (entry-max(stop,l[k]))/risk-SPREAD/risk
             if l[k]<=target: return target_r-SPREAD/risk
     return None
 
@@ -285,8 +306,14 @@ def main(argv=None) -> int:
                     and len(sig.entry_zone)==2 \
                     and all(_fin(v) is not None
                             for v in sig.entry_zone):
-                entry=sum(float(v) for v in sig.entry_zone)/2
-            stop=_fin(sig.broker_stop) or _fin(sig.invalidation)
+                entry=sum(_fin(v) for v in sig.entry_zone)/2
+            # broker_stop 0.0 fell through to invalidation:
+            # a zero stop dressed as the invalidation stop.
+            stop=_fin(sig.broker_stop)
+            if stop is None:
+                stop=_fin(sig.invalidation)
+            if stop is not None and stop <= 0:
+                continue
             inval=_fin(sig.invalidation)
             if (not _idx_ok(idx,len(c)) or not _dir_ok(d)
                     or entry is None or stop is None

@@ -36,10 +36,11 @@ def load_ohlc(path):
     import csv
     import math
     import re
-    from datetime import datetime, timezone
+    from datetime import datetime, timedelta, timezone
 
     ts, o, h, l, c = [], [], [], [], []
     prev = None
+    prev_close = None
     with open(path, newline="") as f:
         reader = csv.reader(f)
         try:
@@ -73,6 +74,12 @@ def load_ohlc(path):
                 raise ValueError(
                     f"row {i}: timestamps not strictly "
                     "increasing (duplicate/out-of-order bar)")
+            if stamp > datetime.now(timezone.utc) \
+                    + timedelta(days=1):
+                # Future bars dressed as a current reading
+                # (scripts9c).
+                raise ValueError(
+                    f"row {i}: future-stamped bar")
             prev = stamp
             vals = []
             for k in ("open", "high", "low", "close"):
@@ -84,9 +91,18 @@ def load_ohlc(path):
                         f"row {i}: {k} is not a plain "
                         f"ASCII number: {text!r}")
                 vals.append(float(text))
-            if not all(math.isfinite(v) and v > 0 for v in vals):
+            if not all(math.isfinite(v) and 0.01 <= v <= 1e6
+                       for v in vals):
+                # Epsilon/huge prices are a foreign scale,
+                # not gold bars (scripts9c).
                 raise ValueError(
-                    f"row {i}: non-finite/non-positive OHLC")
+                    f"row {i}: OHLC outside sane price scale")
+            if prev_close is not None and not (
+                    0.1 <= vals[3] / prev_close <= 10.0):
+                raise ValueError(
+                    f"row {i}: close jumps a foreign scale "
+                    f"({prev_close} -> {vals[3]})")
+            prev_close = vals[3]
             if vals[1] < max(vals[0], vals[3]) or \
                     vals[2] > min(vals[0], vals[3]):
                 raise ValueError(
@@ -132,8 +148,27 @@ def simulate(zones_events, o, h, l, c, mode, min_pen_atr=0.0, offset_atr=0.0):
             raise ValueError(
                 f'{_name} must be finite and >= 0, got {_val!r}')
     n = len(c)
+    if not (len(o) == len(h) == len(l) == n):
+        raise ValueError("OHLC series length mismatch")
     results = []
     for zone, touch_idx in zones_events:
+        # Type dress refused (scripts9c): direction "1" fell
+        # into the bearish branch and minted R; Decimal/str
+        # zone prices crashed or claimed stored values.
+        if type(getattr(zone, "direction", None)) is not int \
+                or zone.direction not in (1, -1) \
+                or type(getattr(zone, "top", None)) \
+                not in (int, float) \
+                or type(getattr(zone, "bottom", None)) \
+                not in (int, float) \
+                or not _math.isfinite(zone.top) \
+                or not _math.isfinite(zone.bottom) \
+                or not zone.top > zone.bottom > 0:
+            raise ValueError(f"degenerate zone: {zone!r}")
+        if type(touch_idx) is not int \
+                or not 0 <= touch_idx < n:
+            raise ValueError(
+                f"touch index out of range: {touch_idx!r}")
         a = atr(h, l, c, touch_idx)
         if a <= 0:
             continue
@@ -154,6 +189,16 @@ def simulate(zones_events, o, h, l, c, mode, min_pen_atr=0.0, offset_atr=0.0):
                 min_pen = min_pen_atr * a
                 filled = (l[touch_idx] <= edge - min_pen) if zone.direction == 1 \
                     else (h[touch_idx] >= edge + min_pen)
+            # Gap-through: the touch bar must actually trade
+            # the limit price.  A bar gapping far beyond the
+            # zone never traded the edge, yet filled there
+            # and booked +1.5R on recovery (scripts9c).
+            if not l[touch_idx] <= limit <= h[touch_idx]:
+                continue
+            if zone.direction == 1 and c[touch_idx] < zone.bottom:
+                continue
+            if zone.direction == -1 and c[touch_idx] > zone.top:
+                continue
             if not filled:
                 continue  # missed: queue never cleared / level never reached
             entry_px = limit
@@ -225,6 +270,17 @@ def simulate(zones_events, o, h, l, c, mode, min_pen_atr=0.0, offset_atr=0.0):
 
 
 def summarize(name, rs):
+    import math as _math
+
+    if type(name) is not str or not name.strip() \
+            or len(name) > 80:
+        raise ValueError(f"unreadable summary name: {name!r}")
+    rs = list(rs)
+    if any(type(r) not in (int, float)
+           or not _math.isfinite(r) or abs(r) > 1e6
+           for r in rs):
+        # NaN/inf/bool R printed as a PF reading (scripts9c).
+        raise ValueError("degenerate R in summary")
     n = len(rs)
     if not n:
         print(f"{name}: no trades")

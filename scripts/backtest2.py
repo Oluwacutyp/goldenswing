@@ -13,7 +13,9 @@ OUT = Path(__file__).resolve().parents[1] / "BACKTEST2.md"
 
 
 def _main(argv: list[str] | None = None) -> int:
+    _abs_out = OUT if OUT.is_absolute() else Path.cwd() / OUT
     if OUT.is_symlink() or OUT.is_dir() \
+            or any(a.is_symlink() for a in _abs_out.parents) \
             or (OUT.exists() and not OUT.is_file()) \
             or (OUT.exists() and OUT.stat().st_nlink > 1):
         print(f"{OUT} is a symlink/directory/FIFO/hardlink — refusing",
@@ -24,7 +26,9 @@ def _main(argv: list[str] | None = None) -> int:
     # exited 0 over a failed backtest (scripts8a).
     if rc is None:
         return 0
-    return rc if type(rc) is int else 2
+    # 256/-256 wrap to shell success 0; a delegate rc outside
+    # the byte range is a failed run, never a wrapped PASS.
+    return rc if type(rc) is int and 0 <= rc <= 255 else 2
 
 
 if __name__ == "__main__":

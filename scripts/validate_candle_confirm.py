@@ -40,6 +40,9 @@ def _validate_ohlc(df: pd.DataFrame, label: str) -> pd.DataFrame:
     non-positive bars used to measure as a reading (or crash)."""
     if df.empty:
         raise ValueError(f"{label}: no bars")
+    if not isinstance(df.index, pd.DatetimeIndex) \
+            or df.index.tz is None or df.index.hasnans:
+        raise ValueError(f"{label}: index is not a UTC timeline")
     if df.index.has_duplicates or not df.index.is_monotonic_increasing:
         raise ValueError(f"{label}: duplicate/unsorted timestamps")
     if df.index.isna().any():
@@ -70,12 +73,22 @@ def _input_refusal(path) -> None:
     claims to be (stale cache redirected, FIFO blocks)."""
     import stat as _stat
     p = Path(path)
-    if p.is_symlink() or not _stat.S_ISREG(p.lstat().st_mode):
+    _abs = p if p.is_absolute() else Path.cwd() / p
+    if p.is_symlink() or any(
+            a.is_symlink() for a in _abs.parents) \
+            or not _stat.S_ISREG(p.lstat().st_mode) \
+            or p.lstat().st_nlink > 1:
         raise ValueError(f"{p.name}: not a regular file")
 
 def load(path: Path) -> pd.DataFrame:
     _input_refusal(path)
+    with open(path, encoding="utf-8") as _fh:
+        _header = _fh.readline().strip().split(",")
+    if len(_header) != len(set(_header)):
+        raise ValueError(f"{path.name}: duplicate columns")
     df = pd.read_csv(path, parse_dates=["ts"])
+    if df["ts"].dtype.kind in "fiu":
+        raise ValueError(f"{path.name}: numeric timestamps")
     # No silent sort: a shuffled export is corrupt, sorting it
     # fabricates a causal sample.  Mixed-offset respellings
     # normalise to UTC so duplicate instants collide.
@@ -101,9 +114,9 @@ def _row(label: str, s: dict) -> str:
     trades = s.get("total_trades")
     trades = trades if type(trades) is int and trades >= 0 else "n/a"
     return (f"  {label}: trades={trades} "
-            f"win={num('win_rate', '.1f', 0.0, 100.0)}% "
+            f"win={num('win_rate', '.2f', 0.0, 100.0)}% "
             f"total_R={num('total_R', '+.1f')} "
-            f"PF={num('profit_factor', '.2f', 0.0)} "
+            f"PF={num('profit_factor', '.3f', 0.0)} "
             f"avg_R={num('avg_R', '+.2f')} "
             f"maxDD={num('max_drawdown_R', '.1f', 0.0)}R")
 
@@ -170,7 +183,7 @@ def main(argv: list[str] | None = None) -> int:
         losses = [r for r in rs if r <= 0]
         pf = (sum(wins) / abs(sum(losses))) if losses and sum(losses) \
             else None  # wins-only PF is undefined, never inf
-        pf_txt = f"{pf:.2f}" if pf is not None else "n/a"
+        pf_txt = f"{pf:.3f}" if pf is not None else "n/a"
         print(f"  {label}: trades={len(rs)} censored={censored} "
               f"win={100.0 * len(wins) / len(rs):.1f}% "
               f"total_R={sum(rs):+.1f} PF={pf_txt} "

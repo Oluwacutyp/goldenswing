@@ -63,7 +63,8 @@ def _sample_path(style) -> Path:
 def forecast_note_for(signal, probs: pd.DataFrame | None) -> charts.ForecastNote | None:
     """Ensemble context from the Phase-6 OOF probabilities, if the
     signal bar has an out-of-fold row."""
-    if probs is None or signal.index not in probs.index:
+    if probs is None or type(signal.index) is not int \
+            or signal.index not in probs.index:
         return None
     if probs.columns.duplicated().any() \
             or probs.index.duplicated().any():
@@ -77,15 +78,20 @@ def forecast_note_for(signal, probs: pd.DataFrame | None) -> charts.ForecastNote
     if col not in probs.columns:
         return None
     series = probs[col].dropna()
-    series = series[[isinstance(v, (int, float))
-                     and not isinstance(v, bool)
+    series = series[[type(v).__module__ in ("builtins", "numpy")
+                     and type(v).__name__ in (
+                         "int", "float", "int64", "float64")
                      and math.isfinite(float(v))
                      and 0.0 <= float(v) <= 1.0
                      for v in series]]
     if len(series) == 0:
         return None
     raw_p = probs.loc[signal.index, col]
-    if isinstance(raw_p, bool):
+    if type(raw_p).__module__ not in ("builtins", "numpy") \
+            or type(raw_p).__name__ not in (
+                "int", "float", "int64", "float64"):
+        # A string/Decimal/np.bool_ prob claiming a number
+        # is type dress, not ensemble evidence (scripts9c).
         return None
     try:
         p = float(raw_p)

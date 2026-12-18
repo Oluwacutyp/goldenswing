@@ -201,8 +201,14 @@ def _total_r(m: dict) -> float:
 
 def _trades(m: dict):
     n = m.get("trades")
-    return (int(n) if type(n).__name__ in
-            ("int", "int64", "int32") else None)
+    # scripts9b: exact stored int only — a class NAMED int64
+    # with a lying __int__ claimed a sample it never had.
+    if type(n) is int:
+        return n
+    if (type(n).__module__ == "numpy"
+            and type(n).__name__ in ("int64", "int32")):
+        return int(n.item())
+    return None
 
 
 def _row(label: str, m: dict) -> str:
@@ -229,15 +235,19 @@ def verdict(b: dict, f: dict) -> tuple[str, str]:
             _fin(b.get("max_dd_pct")), _fin(f.get("max_dd_pct")),
             _pf_value(b.get("pf")), _pf_value(f.get("pf"))]
     if any(v is None for v in vals):
-        return "INVALID", ("non-finite/negative book metric: "
-                            f"base={b!r} filtered={f!r}")[:200]
-    if (("trades" in b and not _trades(b))
-            or ("trades" in f and not _trades(f))):
-        # Zero-trade baseline/filtered is missing evidence, not
-        # a book the other side "improves" on.
+        # scripts9b: metric values are never echoed — a
+        # secret-shaped label in a book dict rode into reports.
+        return "INVALID", "non-finite/negative book metric"
+    _tb, _tf = _trades(b), _trades(f)
+    if ("trades" in b and (_tb is None or _tb < 30)) or (
+            "trades" in f and (_tf is None or _tf < 30)):
+        # scripts9b: a stated negative/one-trade/junk-count
+        # book is missing evidence, not a book the other
+        # side "improves" on (30 = the wire sample bar).
+        # Absent trades is the legacy book shape (pinned).
         return "INCONCLUSIVE", (
-            f"trades base={b.get('trades')!r} "
-            f"filtered={f.get('trades')!r}: no measured book")
+            "trades below the 30-trade sample bar: "
+            "no measured book")
     d_ret = vals[1] - vals[0]
     d_pf = vals[5] - vals[4]
     if d_ret >= 1.0 and d_pf >= -0.05:

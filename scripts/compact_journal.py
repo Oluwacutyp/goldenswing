@@ -238,7 +238,8 @@ def _respelled_load_bearing(rec: dict) -> bool:
         # recognizes (journal8c): damaged — kept verbatim and
         # reported, never dropped and never clean.
         folded = _fold_word(typ).replace("-", "_").replace(
-            " ", "_").translate(_LEET)
+            " ", "_").replace(".", "_").replace(
+            "/", "_").replace("\\", "_").translate(_LEET)
         if folded in DROP_TYPE_STRS:
             return True
     return False
@@ -577,6 +578,17 @@ def _scan(src: Path, cutoff: str, total: int) -> dict:
                         RecursionError):
                     rec = None
                 if not isinstance(rec, dict):
+                    # A damaged line carrying a duplicate /
+                    # decreasing seq is tampering, not a
+                    # warning: compaction must not launder
+                    # the chain clean (scripts9c).  The seq
+                    # token is read bounded, never echoed
+                    # beyond its number.
+                    _m = re.search(
+                        rb'"seq"\s*:\s*(-?[0-9]{1,18})', line)
+                    if _m:
+                        note_seq(
+                            {"seq": int(_m.group(1))}, lineno)
                     decisions.append(_DAMAGED)
                     damaged_n += 1
                     kept_n += 1
@@ -774,6 +786,17 @@ def main(argv: list[str] | None = None) -> int:
         args.keep_days = 3
 
     src, dst = Path(args.src), Path(args.dst)
+    if str(src).strip() in ("-", "--") \
+            or str(dst).strip() in ("-", "--"):
+        print("source/destination must not be dash")
+        return 2
+    _src_abs = src if src.is_absolute() else Path.cwd() / src
+    if src.is_symlink() or any(
+            a.is_symlink() for a in _src_abs.parents):
+        # Reading through a link compacts a journal the
+        # operator never named (scripts9c).
+        print(f"source is/under a symlink: {src}")
+        return 2
     if not src.is_file():
         print(f"source not found: {src}")
         return 2

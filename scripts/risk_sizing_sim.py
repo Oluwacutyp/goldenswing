@@ -39,8 +39,16 @@ def r_stream(path=None):
     refusal (ValueError), never a silently thinned population
     the sizing verdict then pretends was the market."""
     path = Path(path) if path is not None else EXP
-    if path.is_symlink() or not path.is_file():
+    _abs = path if path.is_absolute() else Path.cwd() / path
+    if str(path).strip() in ("-", "--") or path.is_symlink() \
+            or any(a.is_symlink() for a in _abs.parents) \
+            or not path.is_file():
         raise ValueError(f"export CSV not found: {path}")
+    with open(path, newline="") as fh:
+        # DictReader silently skips blank rows: a thinned
+        # population dressed as the export (scripts9c).
+        if any(not line.strip() for line in fh):
+            raise ValueError("export CSV has a blank row")
     with open(path, newline="") as fh:
         reader = csv.DictReader(fh)
         fields = reader.fieldnames or []
@@ -65,16 +73,33 @@ def r_stream(path=None):
             "warmup + 40-bar horizon needs at least 241")
     bars = []
     prev_time = None
+    prev_close = None
+    import re as _re
+
     for i, r in enumerate(rows):
-        try:
-            o, h, low, c = (float(r["open"]), float(r["high"]),
-                            float(r["low"]), float(r["close"]))
-        except (TypeError, ValueError):
+        # Extra fields (restkey), blank rows and respelled
+        # floats (1_00 / unicode digits) silently thinned or
+        # re-priced the population (scripts9c).
+        if None in r or any(
+                r.get(k) is None or not str(r[k]).strip()
+                for k in ("time", "open", "high", "low",
+                          "close")):
             raise ValueError(
-                f"export row {i + 2} is not numeric") from None
-        if not all(_fin(v) is not None and v > 0
+                f"export row {i + 2} is blank/extra-field")
+        if any(not _re.fullmatch(
+                r"[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)"
+                r"([eE][+-]?[0-9]{1,3})?", r[k])
+               for k in ("open", "high", "low", "close")):
+            raise ValueError(
+                f"export row {i + 2} is not a plain "
+                "ASCII number")
+        o, h, low, c = (float(r["open"]), float(r["high"]),
+                        float(r["low"]), float(r["close"]))
+        if not all(_fin(v) is not None and 0.01 <= v <= 1e6
                    for v in (o, h, low, c)) or h < low \
-                or o > h or o < low or c > h or c < low:
+                or o > h or o < low or c > h or c < low \
+                or (prev_close is not None and not (
+                    0.1 <= c / prev_close <= 10.0)):
             raise ValueError(
                 f"export row {i + 2} is not a real bar "
                 f"(o={o} h={h} l={low} c={c})")
@@ -102,6 +127,7 @@ def r_stream(path=None):
                 f"row {i + 2} ({stamp}) — "
                 "a shuffled export is lookahead")
         prev_time = instant
+        prev_close = c
         bars.append((o, h, low, c))
     closes = [b[3] for b in bars]
     ema = closes[0]
@@ -196,6 +222,11 @@ def _idx_ok(i, n):
             and 0 <= int(i) < n)
 
 def kelly_fast(hist,mult=0.25):
+    if type(hist) not in (list, tuple):
+        # A string history iterated characters, all dropped,
+        # and read as a cold-start book (scripts9c).
+        raise ValueError(f"kelly history is not a list: "
+                         f"{type(hist).__name__}")
     hist,_nf,_cen=_finite_rs(hist)
     n=len(hist)
     if n<20: return 0.01
@@ -213,11 +244,12 @@ def kelly_fast(hist,mult=0.25):
     return min(max(mult*full,0.005),0.02)
 
 def frac(variant,hist,equity,peak,streak):
-    if not isinstance(variant,str):
+    if type(variant) is not str:
         raise TypeError(f"unknown sizing variant {variant!r}")
     if variant.startswith("flat_"):
         import re as _re
-        if not _re.fullmatch(r"flat_\d+(\.\d+)?", variant):
+        if not _re.fullmatch(
+                r"flat_(0|[1-9]\d*)(\.\d+)?", variant):
             raise ValueError(
                 f"unknown sizing variant {variant!r}")
         v=float(variant[5:])

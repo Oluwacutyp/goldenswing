@@ -42,7 +42,13 @@ _SECRET_VALUE_RE = re.compile(
     r"\s*[\"']?\s*[:=]\s*[\"']?(?:(?:Basic|Bearer)\s+)?[^\s\"',}]+"
     r"|\b(?:Bearer|Basic)\s+\S+"
     r"|\bbot\d{5,}:[A-Za-z0-9_-]{10,}"
-    r"|\b\d{5,}:[A-Za-z0-9_-]{20,}")
+    r"|\b\d{5,}:[A-Za-z0-9_-]{20,}"
+    # URL userinfo and "password is X" carry the secret with
+    # no key=value spelling at all (scripts9a).
+    r"|\b[a-z][a-z0-9+.-]*://[^\s/@:]+:[^\s/@]+@"
+    r"|\b(?:token|secret|password|passwd|passphrase|"
+    r"api[-_ ]?key|access[-_ ]?key|private[-_ ]?key|"
+    r"credential|session|cookie)\s+is\s+\S+")
 
 
 def _redact_secret_values(text: str) -> str:
@@ -203,12 +209,36 @@ def _derive_verdict(verdict) -> tuple[str, dict]:
         return type(v) is str and bool(v.strip()) \
             and not _SECRET_VALUE_RE.search(v)
 
+    # A future-dated as_of is a run that never happened;
+    # unparseable stamps stay the cycle's provenance check
+    # to judge (neighbour pins), future ISO dates fail here.
+    def _real_as_of(v):
+        if not _named(v):
+            return False
+        text = v.strip()
+        if not re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+                r"([T ][0-9]{2}:[0-9]{2}(:[0-9]{2})?"
+                r"(\.[0-9]+)?(Z|[+-][0-9]{2}:?[0-9]{2})?)?",
+                text):
+            return True
+        try:
+            from datetime import datetime, timedelta, timezone
+            stamp = datetime.fromisoformat(
+                text.replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        return stamp <= datetime.now(timezone.utc) \
+            + timedelta(days=1)
+
     provenance = (
         _named(verdict.get("run_id"))
         and _named(verdict.get("commit"))
         and verdict["commit"].strip().casefold() != "unknown"
         and type(verdict.get("dirty_tree")) is bool
-        and _named(verdict.get("as_of")))
+        and _real_as_of(verdict.get("as_of")))
     all_ok = all(type(c) is dict and not _has_dup_keys(c)
                  and c.get("ok") is True
                  and type(c.get("detail")) is str
@@ -307,6 +337,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"work dir refused (symlink or not a directory): "
               f"{_one_line(args.work_dir)}")
         return 2
+    _m1_abs = (args.m1_dir if args.m1_dir.is_absolute()
+               else Path.cwd() / args.m1_dir)
+    if args.m1_dir.is_symlink() or any(
+            a.is_symlink() for a in _m1_abs.parents):
+        # A symlinked M1 dir reads whatever it points at as
+        # the acceptance evidence (scripts9a).
+        print(f"m1 dir refused (symlink): "
+              f"{_one_line(args.m1_dir)}")
+        return 2
     if args.m1_dir.exists() and not args.m1_dir.is_dir():
         print(f"m1 dir is not a directory: {_one_line(args.m1_dir)}")
         return 2
@@ -316,6 +355,18 @@ def main(argv: list[str] | None = None) -> int:
     work_dir = args.work_dir or Path(
         tempfile.mkdtemp(prefix="gs-acceptance-"))
     out = args.out or (work_dir / "acceptance_verdict.json")
+    try:
+        _out_resolved = out.resolve()
+        _m1_resolved = args.m1_dir.resolve()
+        _inside_m1 = (_out_resolved == _m1_resolved
+                      or _m1_resolved in _out_resolved.parents)
+    except OSError:
+        _inside_m1 = False
+    if _inside_m1:
+        # The verdict overwriting an M1 evidence file destroys
+        # the input the cycle measured (scripts9a).
+        print("--out is inside the M1 data dir; refusing")
+        return 2
     # The verdict must never overwrite the cycle's own evidence
     # (journal / risk state / KILL in the work dir), by spelling
     # or by hardlink alias.

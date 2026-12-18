@@ -207,10 +207,18 @@ def _ece(probs: np.ndarray, labels: np.ndarray, n_bins: int = 10
     |mean prob - hit rate|."""
     probs = np.asarray(probs, dtype=object)
     labels = np.asarray(labels, dtype=object)
+    # Exact bin count: a class named int claiming 10 while
+    # storing 9999 binned the calibration claim away (9a).
+    if type(n_bins) is int:
+        bins = n_bins
+    elif type(n_bins).__module__ == "numpy" and type(
+            n_bins).__name__ in ("int64", "int32"):
+        bins = int(n_bins.item())
+    else:
+        return None
     if (probs.ndim != 1 or labels.ndim != 1
             or len(probs) == 0 or len(probs) != len(labels)
-            or type(n_bins).__name__ not in ("int", "int64", "int32")
-            or not 1 <= int(n_bins) <= 1000):
+            or not 1 <= bins <= 1000):
         return None
     if any(_fin(p) is None or not 0.0 <= float(p) <= 1.0
            for p in probs):
@@ -220,7 +228,7 @@ def _ece(probs: np.ndarray, labels: np.ndarray, n_bins: int = 10
         return None
     probs = np.array([float(p) for p in probs])
     labels = np.array([float(y) for y in labels])
-    n_bins = int(n_bins)
+    n_bins = bins
     edges = np.linspace(0.0, 1.0, n_bins + 1)
     total = 0.0
     for b in range(n_bins):
@@ -312,8 +320,17 @@ def _load_tick_spreads(paths: list[Path]) -> pd.Series:
         d["time"] = pd.to_datetime(d["time"], utc=True,
                                    errors="coerce")
         d["spread"] = pd.to_numeric(d["spread"], errors="coerce")
+        # A future tick is not evidence, and a foreign-scale
+        # spread (points read as price) refuses everything;
+        # exact-duplicate rows are one tick aliased, counted
+        # once in the median (scripts9a).
+        from datetime import datetime, timedelta, timezone
+        _future = d["time"] > pd.Timestamp(
+            datetime.now(timezone.utc) + timedelta(days=1))
         bad = (~np.isfinite(d["spread"])) | (d["spread"] < 0) \
-            | d["time"].isna()
+            | (d["spread"] > 100.0) | d["time"].isna() | _future
+        d = d[~bad].drop_duplicates(subset=["time", "spread"])
+        bad = pd.Series(False, index=d.index)
         if bad.any():
             print(f"tick spreads dropped (negative/non-finite/"
                   f"bad time): {int(bad.sum())} in {path}")
@@ -453,6 +470,19 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"duplicate input file {_a} / {_b} — "
                       f"refusing", file=sys.stderr)
                 return 2
+    _m1_abs = (args.m1_dir if args.m1_dir.is_absolute()
+               else Path.cwd() / args.m1_dir)
+    if args.m1_dir.is_symlink() or any(
+            a.is_symlink() for a in _m1_abs.parents) \
+            or not args.m1_dir.is_dir():
+        print(f"--m1-dir {args.m1_dir} is not a plain "
+              f"directory — refusing", file=sys.stderr)
+        return 2
+    for _tick in args.tick_file:
+        if _tick.exists() and not _tick.is_file():
+            print(f"--tick-file {_tick} is not a file — "
+                  f"refusing", file=sys.stderr)
+            return 2
     if _out_refused(args.out,
                     [*args.tick_file, args.bar_spread_file]):
         print(f"--out {args.out} is a symlink/directory/input "
@@ -690,7 +720,7 @@ def main(argv: list[str] | None = None) -> int:
     # A FAILED look-ahead guard is a failed gate run even when
     # the gates themselves read live_allowed: rc0 there told
     # automation the forecast was proven on leaked data.
-    return 0 if verdict["live_allowed"] and guard_ok else 1
+    return 0 if verdict["live_allowed"] is True and guard_ok else 1
 
 
 if __name__ == "__main__":

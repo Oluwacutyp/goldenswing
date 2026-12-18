@@ -78,11 +78,21 @@ def _graded(cands, n_bars):
     forged entry_index (bool/negative/wrap/out-of-range) and
     non-string exit reasons never book; open-at-end counted."""
     graded, open_n, invalid, seen = [], 0, 0, set()
+    seen_entries = set()
     for c in cands or []:
         if id(c) in seen:
             invalid += 1
             continue
         seen.add(id(c))
+        # scripts9b: distinct copies of one candidate (same
+        # entry bar, per-playbook non-overlap) are one trade —
+        # 30 copies used to clear the n>=30 wire bar.
+        _entry = getattr(c, "entry_index", None)
+        if type(_entry) is int:
+            if _entry in seen_entries:
+                invalid += 1
+                continue
+            seen_entries.add(_entry)
         oc = getattr(c, "outcome", None)
         idx = getattr(c, "entry_index", None)
         if oc is None or type(idx) is not int \
@@ -117,8 +127,12 @@ def load_frames(export_dir):
         # (+01 spelling) must collide after UTC normalisation,
         # not dedupe away as if it were the verbatim repeat.
         df = pd.read_csv(hits[0], dtype={"time": str})
-        df = df[["time", "open", "high", "low", "close",
-                 "volume"]]
+        # scripts9b: pandas mangles a duplicate header to
+        # close.1 — exact columns only, no impostor/twin/extra.
+        if list(df.columns) != ["time", "open", "high", "low",
+                                "close", "volume"]:
+            raise ValueError(
+                f"{tf}: columns {list(df.columns)} are not exact")
         # the export repeats month-boundary bars verbatim;
         # exact duplicates only, divergent prints stay (and
         # _norm then refuses the frame, honestly)
@@ -138,16 +152,28 @@ def load_frames(export_dir):
                 or not df["time"].is_monotonic_increasing:
             raise ValueError(
                 f"{tf}: times not strictly increasing in {hits[0]}")
-        horizon = datetime.now(timezone.utc) + timedelta(days=1)
+        # scripts9b: the horizon used to be now+1day, so a
+        # forming (even tomorrow-stamped) bar measured as
+        # history; wrong-timeframe spacing likewise.
         if len(df) and df["time"].iloc[-1].to_pydatetime() \
-                + timedelta(minutes=_TF_MINUTES[tf]) > horizon:
-            # Future/forming last bar: its close has not happened.
+                + timedelta(minutes=_TF_MINUTES[tf]) \
+                > datetime.now(timezone.utc):
             raise ValueError(f"{tf}: future/forming bar in {hits[0]}")
+        _steps = sorted(
+            v / 60.0 for v in df["time"].diff(
+            ).dt.total_seconds().dropna())
+        if len(_steps) >= 19 and (_steps[0] < _TF_MINUTES[tf] or (
+                _steps[len(_steps) // 2] if len(_steps) % 2 else
+                (_steps[len(_steps) // 2 - 1]
+                 + _steps[len(_steps) // 2]) / 2)
+                != _TF_MINUTES[tf]):
+            raise ValueError(f"{tf}: wrong-spacing bars in {hits[0]}")
         for col in ("open", "high", "low", "close"):
             vals = pd.to_numeric(df[col], errors="coerce")
             if vals.isna().any() \
                     or not vals.map(math.isfinite).all() \
-                    or (vals <= 0).any():
+                    or (vals < 50).any() or (vals > 20000).any():
+                # scripts9b: foreign-scale tape is not gold.
                 raise ValueError(
                     f"{tf}: corrupt {col} in {hits[0]}")
         vol = pd.to_numeric(df["volume"], errors="coerce")

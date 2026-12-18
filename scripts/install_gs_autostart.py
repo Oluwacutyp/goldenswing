@@ -112,7 +112,11 @@ def install() -> int:
             type(state) is not str or state not in (
                 "present", "installed", "repaired",
                 "skipped-absent", "failed")
-            for state in results.values()):
+            for state in results.values()) or results.get(
+            "GoldenSwing") == "skipped-absent":
+        # skipped-absent is Devon-only in self_install; a
+        # GoldenSwing skipped-absent is a forged/partial
+        # result reading as a healthy install (scripts9c).
         print("self-install returned no verifiable results",
               file=sys.stderr)
         return 1

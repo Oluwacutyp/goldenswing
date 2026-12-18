@@ -86,6 +86,16 @@ def load_csv(path: Path) -> pd.DataFrame:
         raise ValueError(f"{path.name}: non-finite OHLCV values")
     if (df[["open", "high", "low", "close"]] <= 0).any().any():
         raise ValueError(f"{path.name}: non-positive prices")
+    # scripts9b: instrument scale from the claimed filename —
+    # EURUSD tape in the gold file (or gold in the silver
+    # file) used to sail into a HOLDS/KILLED verdict.
+    _px = df[["open", "high", "low", "close"]]
+    if "XAU" in path.name and ((_px < 50).any().any()
+                               or (_px > 20000).any().any()):
+        raise ValueError(f"{path.name}: not gold-scale bars")
+    if "XAG" in path.name and ((_px < 5).any().any()
+                               or (_px > 500).any().any()):
+        raise ValueError(f"{path.name}: not silver-scale bars")
     if df.columns.duplicated().any():
         raise ValueError(f"{path.name}: duplicate columns")
     if (df["high"] < df[["open", "close", "low"]].max(axis=1)).any() \

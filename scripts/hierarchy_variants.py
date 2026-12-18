@@ -442,14 +442,22 @@ def simulate_m5(fr, entry_idx, d, entry, stop):
     target = entry + d * 1.5 * risk
     end = min(entry_idx + 288, len(m5.c) - 1)
     for k in range(entry_idx + 1, end + 1):
+        # scripts9b: gap-through stop — the whole bar beyond
+        # the stop never traded at the stop price; booking
+        # -1R pretends it filled there.  Exit at the bar
+        # extreme nearest the stop (best possible fill).
         if d > 0:
             if m5.lo[k] <= stop:
-                return -1.0 - SPREAD / risk, m5.end[k]
+                _exit = min(stop, m5.h[k])
+                return (_exit - entry) / risk - SPREAD / risk, \
+                    m5.end[k]
             if m5.h[k] >= target:
                 return 1.5 - SPREAD / risk, m5.end[k]
         else:
             if m5.h[k] >= stop:
-                return -1.0 - SPREAD / risk, m5.end[k]
+                _exit = max(stop, m5.lo[k])
+                return (entry - _exit) / risk - SPREAD / risk, \
+                    m5.end[k]
             if m5.lo[k] <= target:
                 return 1.5 - SPREAD / risk, m5.end[k]
     return (m5.c[end] - entry) * d / risk - SPREAD / risk, m5.end[end]

@@ -65,6 +65,9 @@ def _validate_frame(df: pd.DataFrame, label: str) -> pd.DataFrame:
     meaningless reading."""
     if df.empty:
         raise ValueError(f"{label}: no bars")
+    if not isinstance(df.index, pd.DatetimeIndex) \
+            or df.index.tz is None or df.index.hasnans:
+        raise ValueError(f"{label}: index is not a UTC timeline")
     if df.index.has_duplicates:
         raise ValueError(f"{label}: duplicate timestamps")
     if not df.index.is_monotonic_increasing:
@@ -95,14 +98,24 @@ def _input_refusal(path) -> None:
     claims to be (stale cache redirected, FIFO blocks)."""
     import stat as _stat
     p = Path(path)
-    if p.is_symlink() or not _stat.S_ISREG(p.lstat().st_mode):
+    _abs = p if p.is_absolute() else Path.cwd() / p
+    if p.is_symlink() or any(
+            a.is_symlink() for a in _abs.parents) \
+            or not _stat.S_ISREG(p.lstat().st_mode) \
+            or p.lstat().st_nlink > 1:
         raise ValueError(f"{p.name}: not a regular file")
 
 def load_h1(paths: list[Path]) -> pd.DataFrame:
     frames = []
     for path in paths:
         _input_refusal(path)
+        with open(path, encoding="utf-8") as _fh:
+            _header = _fh.readline().strip().split(",")
+        if len(_header) != len(set(_header)):
+            raise ValueError(f"H1 {path.name}: duplicate columns")
         df = pd.read_csv(path, parse_dates=["ts"])
+        if df["ts"].dtype.kind in "fiu":
+            raise ValueError(f"H1 {path.name}: numeric timestamps")
         df["ts"] = pd.to_datetime(df["ts"], utc=True,
                                   errors="coerce")
         df = df.set_index("ts")  # shuffled export refuses below
@@ -150,8 +163,8 @@ def _breakdown(label: str, cands) -> None:
         print(f"  {label}: no trades")
         return
     s = summarize([c.outcome.r_net for c in cands])
-    print(f"  {label}: trades={s['trades']} win={s['win_rate']:.0%} "
-          f"total_R={s['total_r']:+.1f} PF={(f"{s['pf']:.2f}" if np.isfinite(s['pf']) else 'n/a')} "
+    print(f"  {label}: trades={s['trades']} win={s['win_rate']:.1%} "
+          f"total_R={s['total_r']:+.1f} PF={(f"{s['pf']:.3f}" if np.isfinite(s['pf']) else 'n/a')} "
           f"avg_R={s['avg_r']:+.2f}")
 
 
@@ -207,8 +220,8 @@ def report(label: str, d1: pd.DataFrame) -> dict:
     print(f"{label}: daily bars={len(d1)} window: "
           f"{d1.index[0].date()} -> {d1.index[-1].date()} "
           f"({years:.2f} years)")
-    print(f"  qm_d1: trades={s['trades']} win={s['win_rate']:.0%} "
-          f"total_R={s['total_r']:+.1f} PF={(f"{s['pf']:.2f}" if np.isfinite(s['pf']) else 'n/a')} "
+    print(f"  qm_d1: trades={s['trades']} win={s['win_rate']:.1%} "
+          f"total_R={s['total_r']:+.1f} PF={(f"{s['pf']:.3f}" if np.isfinite(s['pf']) else 'n/a')} "
           f"avg_R={s['avg_r']:+.2f} maxDD={s['max_dd_r']:.1f}R "
           f"first_half_R={sum(first):+.1f} "
           f"second_half_R={sum(second):+.1f} -> "
@@ -267,7 +280,13 @@ def report(label: str, d1: pd.DataFrame) -> dict:
 def load_native_d1(path: Path) -> pd.DataFrame:
     """Native MT5 D1 export: time,open,high,low,close,volume,..."""
     _input_refusal(path)
+    with open(path, encoding="utf-8") as _fh:
+        _header = _fh.readline().strip().split(",")
+    if len(_header) != len(set(_header)):
+        raise ValueError("native D1: duplicate columns")
     df = pd.read_csv(path, parse_dates=["time"])
+    if df["time"].dtype.kind in "fiu":
+        raise ValueError("native D1: numeric timestamps")
     df["time"] = pd.to_datetime(df["time"], utc=True,
                                 errors="coerce")
     df = df.set_index("time")  # shuffled export refuses below

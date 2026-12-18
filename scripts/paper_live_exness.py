@@ -188,7 +188,55 @@ def build_runner() -> LiveRunner:
     return runner
 
 
-def main(argv: list[str] | None = None) -> None:
+_SUMMARY_COUNTS = ("bars", "signals", "alerts", "executed",
+                   "shadow", "gated", "stale_polls",
+                   "hierarchy_blocked")
+
+
+def _print_summary(summary) -> int:
+    """Exact summary shape or failure: an error/secret-key/
+    NaN-balance summary printed item-by-item and exited 0
+    dressed failure (and credentials) as a healthy tick
+    (scripts9c).  Known scalar fields only."""
+    if type(summary) is not dict or not (
+            set(_SUMMARY_COUNTS)
+            | {"paper_balance", "performance"}) <= set(summary) \
+            or any(type(k) is not str or any(
+                w in k.lower() for w in (
+                    "token", "secret", "password", "api_key",
+                    "credential", "error"))
+                for k in summary):
+        print("paper summary unreadable — refusing to "
+              "report success")
+        return 1
+    for key in _SUMMARY_COUNTS:
+        if type(summary[key]) is not int or summary[key] < 0:
+            print(f"paper summary {key} unreadable")
+            return 1
+    balance = summary["paper_balance"]
+    if type(balance) not in (int, float) \
+            or not math.isfinite(balance) \
+            or not -1e9 <= balance <= 1e9:
+        print("paper summary balance unreadable")
+        return 1
+    perf = summary["performance"]
+    overall = perf.get("overall") if type(perf) is dict else None
+    if type(overall) is not dict \
+            or type(overall.get("trades")) is not int \
+            or overall["trades"] < 0 \
+            or type(overall.get("total_r")) not in (int, float) \
+            or not math.isfinite(overall["total_r"]):
+        print("paper summary performance unreadable")
+        return 1
+    for key in _SUMMARY_COUNTS:
+        print(f"{key}: {summary[key]}")
+    print(f"paper_balance: {balance}")
+    print(f"performance: {overall['trades']} trades, "
+          f"{overall['total_r']:+.2f}R")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="GoldenSwing $12 Exness-model paper loop "
                     "(side-by-side)", allow_abbrev=False)
@@ -214,19 +262,15 @@ def main(argv: list[str] | None = None) -> None:
     if args.once:
         print("exness12 paper --once: one cron tick, "
               f"journal {JOURNAL_PATH}")
-        summary = runner.run_paper_once(
-            feed, state_store_path=STATE_STORE_PATH, poll_commands=False)
-        for key, value in summary.items():
-            print(f"{key}: {value}")
-        return
+        return _print_summary(runner.run_paper_once(
+            feed, state_store_path=STATE_STORE_PATH,
+            poll_commands=False))
     print("exness12 paper loop starting: live OANDA XAU/USD feed, "
           "Exness paper executor, "
           f"journal {JOURNAL_PATH}")
-    summary = runner.run_paper_loop(feed, max_bars=args.max_bars,
-                                    poll_commands=False)
-    for key, value in summary.items():
-        print(f"{key}: {value}")
+    return _print_summary(runner.run_paper_loop(
+        feed, max_bars=args.max_bars, poll_commands=False))
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

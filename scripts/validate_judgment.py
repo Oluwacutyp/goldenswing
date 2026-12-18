@@ -46,9 +46,12 @@ def _same_path(a: str, b: str) -> bool:
 def _ascii_int(text):
     """CLI int, ASCII spelling only: int() also accepts unicode
     digits and underscores (scripts7c)."""
-    body = text[1:] if text[:1] in ("+", "-") else text
+    # +4 / 01 are respellings of a horizon the operator did
+    # not spell (scripts9a); plain canonical digits only.
+    body = text
     if not body or len(body) > 18 or not all(
-            "0" <= c <= "9" for c in body):
+            "0" <= c <= "9" for c in body) \
+            or (len(body) > 1 and body[0] == "0"):
         raise argparse.ArgumentTypeError(
             f"not an ASCII integer: {text!r}")
     return int(text)
@@ -117,8 +120,16 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return 2
     _journal = Path(args.journal)
-    if _journal.is_symlink() or (_journal.exists()
-                                  and not _journal.is_file()):
+    _journal_abs = (_journal if _journal.is_absolute()
+                    else Path.cwd() / _journal)
+    if _journal.is_symlink() or any(
+            p.is_symlink() for p in _journal_abs.parents) or (
+            _journal.exists() and (
+                not _journal.is_file()
+                or _journal.stat().st_nlink > 1)):
+        # Ancestor-symlink / hardlink journal reads another
+        # file as the evidence (validate_forecast already
+        # refused both; this copy did not — scripts9a).
         print("--journal is not a regular file", file=sys.stderr)
         return 2
     if args.out is not None and _same_path(args.out, args.journal):

@@ -547,15 +547,21 @@ def simulate_target(fr, entry_idx, d, entry, stop, target):
         return None, None  # stale fill never traded (scripts8b)
     end = min(entry_idx + 288, len(m5.c) - 1)
     for k in range(entry_idx + 1, end + 1):
+        # scripts9b: gap-through stop exits at the bar extreme
+        # nearest the stop, never a fabricated -1R fill.
         if d > 0:
             if m5.lo[k] <= stop:
-                return -1.0 - SPREAD / risk, m5.end[k]
+                _exit = min(stop, m5.h[k])
+                return (_exit - entry) / risk - SPREAD / risk, \
+                    m5.end[k]
             if m5.h[k] >= target:
                 return (target - entry) / risk - SPREAD / risk, \
                     m5.end[k]
         else:
             if m5.h[k] >= stop:
-                return -1.0 - SPREAD / risk, m5.end[k]
+                _exit = max(stop, m5.lo[k])
+                return (entry - _exit) / risk - SPREAD / risk, \
+                    m5.end[k]
             if m5.lo[k] <= target:
                 return (entry - target) / risk - SPREAD / risk, \
                     m5.end[k]

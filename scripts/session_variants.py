@@ -64,25 +64,57 @@ def _bias_asof(m15: pd.DataFrame, h4: pd.DataFrame) -> pd.Series:
     right = pd.DataFrame(
         {"t": pd.DatetimeIndex(h4["t"]) + pd.Timedelta(hours=4),
          "bias": list(h4["bias"])})
+    # scripts9b: merge_asof needs sorted keys, but the result
+    # must align to the CALLER's row order — shuffled M15 rows
+    # used to receive the sorted bias sequence on wrong bars.
+    # Duplicate H4 stamps are ambiguous (last-wins), refuse.
+    if right["t"].duplicated().any() or right["t"].isna().any():
+        raise ValueError("duplicate/NaT H4 bias stamps")
+    left = left.assign(_pos=range(len(left)))
     merged = pd.merge_asof(left.sort_values("t"),
                            right.sort_values("t"),
                            on="t", direction="backward")
-    return merged["bias"]
+    return merged.sort_values("_pos")["bias"].reset_index(drop=True)
 
 
 def _validate(df: pd.DataFrame, tf: str) -> None:
     if not len(df):
         raise ValueError(f"{tf}: empty frame")
+    # scripts9b: duplicate header mangled to close.1, respelled
+    # twin, secret extra, foreign scale, wrong spacing and a
+    # forming last bar all measured as gold session tape.
+    if not set(df.columns) <= {
+            "time", "t", "open", "high", "low", "close", "volume",
+            "real_volume", "spread"}:
+        raise ValueError(f"{tf}: duplicate/extra columns")
     for col in ("open", "high", "low", "close"):
         vals = pd.to_numeric(df[col], errors="coerce")
         if vals.isna().any() or not vals.map(math.isfinite).all() \
-                or (vals <= 0).any():
+                or (vals < 50).any() or (vals > 20000).any():
             raise ValueError(f"{tf}: corrupt {col} values")
-    if (df["high"] < df["low"]).any():
-        raise ValueError(f"{tf}: high < low")
+    if (df["high"] < df["low"]).any() \
+            or (df["close"] > df["high"]).any() \
+            or (df["close"] < df["low"]).any() \
+            or (df["open"] > df["high"]).any() \
+            or (df["open"] < df["low"]).any():
+        raise ValueError(f"{tf}: impossible OHLC")
     if df["t"].isna().any() or df["t"].duplicated().any() \
             or not df["t"].is_monotonic_increasing:
         raise ValueError(f"{tf}: times not strictly increasing")
+    _tf_min = {"M15": 15, "H4": 240}.get(tf)
+    if _tf_min is None:
+        raise ValueError(f"unknown timeframe {tf!r}")
+    _steps = sorted(
+        v / 60.0 for v in pd.DatetimeIndex(df["t"]).to_series(
+        ).diff().dt.total_seconds().dropna())
+    if len(_steps) >= 19 and (_steps[0] < _tf_min or (
+            _steps[len(_steps) // 2] if len(_steps) % 2 else
+            (_steps[len(_steps) // 2 - 1]
+             + _steps[len(_steps) // 2]) / 2) != _tf_min):
+        raise ValueError(f"{tf}: wrong-spacing bars")
+    if pd.DatetimeIndex(df["t"]).max() + pd.Timedelta(
+            minutes=_tf_min) > pd.Timestamp.now(tz="UTC"):
+        raise ValueError(f"{tf}: forming/future last bar")
 
 
 def main() -> int:

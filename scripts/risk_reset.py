@@ -113,7 +113,9 @@ def main(argv: list[str] | None = None) -> int:
     for flag, value in (("--state", args.state),
                         ("--journal", args.journal),
                         ("--kill-path", args.kill_path)):
-        if value is not None and not value.strip():
+        if value is not None and (
+                not value.strip()
+                or value.strip() in ("-", "--")):
             # An empty --state used to fall back to the DEFAULT
             # live state file — resetting a file never named.
             print(f"{flag} must not be empty")
@@ -123,6 +125,13 @@ def main(argv: list[str] | None = None) -> int:
               "refusing to report success for an action not taken")
         return 2
     reason = _clean(args.reason)
+    from goldenswing.charts.safe_json import redact_secret_text
+    if redact_secret_text(reason) != reason:
+        # A secret-shaped rationale (bare bot-token shape
+        # included) must never reach the journal (scripts9c).
+        print("--reason is secret-shaped; refusing, "
+              "nothing cleared")
+        return 2
     if not reason:
         # A blank rationale defeats the journaled-reason contract.
         print("--reason must say why the halt is being cleared")
@@ -230,12 +239,34 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("non-finite number")
         return value
 
+    def _bounded_int(token):
+        # An absurd int token bypassed the strict pre-read
+        # and RiskGuards quarantined (moved) the state —
+        # the halt cleared by quarantine (scripts9c).
+        if len(token.lstrip("-")) > 30:
+            raise ValueError("integer token absurdly long")
+        return int(token)
+
     try:
+        if raw_text.count("{") + raw_text.count("[") > 64:
+            raise ValueError("state JSON nested absurdly deep")
         raw_state = json.loads(
             raw_text, object_pairs_hook=_no_dupes,
             parse_constant=lambda tok: (_ for _ in ()).throw(
                 ValueError(tok)),
-            parse_float=_finite)
+            parse_float=_finite, parse_int=_bounded_int)
+        _stack = [raw_state]
+        while _stack:
+            _node = _stack.pop()
+            if isinstance(_node, str):
+                if any(0xD800 <= ord(ch) <= 0xDFFF
+                       for ch in _node):
+                    raise ValueError("lone surrogate in state")
+            elif isinstance(_node, dict):
+                _stack.extend(_node.keys())
+                _stack.extend(_node.values())
+            elif isinstance(_node, list):
+                _stack.extend(_node)
     except ValueError as exc:
         print(f"risk state is not strict JSON ({exc}); "
               "refusing, file untouched")
@@ -260,8 +291,8 @@ def main(argv: list[str] | None = None) -> int:
               f"{st.get('halted')!r}; refusing to guess")
         return 2
     print(f"halted: {st.get('halted')}")
-    halt_reason = _clean(
-        st.get("halt_reason") or "(none)")[:300]
+    halt_reason = redact_secret_text(_clean(
+        st.get("halt_reason") or "(none)"))[:300]
     print(f"halt_reason: {halt_reason}")
     actions: list[str] = []
     if st.get("halted"):

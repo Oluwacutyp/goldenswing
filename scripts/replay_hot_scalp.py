@@ -264,6 +264,11 @@ def _read_frame(path: Path, tf: str) -> pd.DataFrame:
                               format="mixed")
     df.index.name = "time"
     lowered = {str(c).strip().lower(): str(c) for c in df.columns}
+    # scripts9b: duplicate header mangled to close.1 / secret
+    # extra column rode along beside the honest series.
+    if not set(lowered) <= {"open", "high", "low", "close",
+                            "volume", "real_volume", "spread"}:
+        raise ValueError(f"{path}: duplicate/extra columns")
     missing = [c for c in ("open", "high", "low", "close") if c not in lowered]
     if missing:
         raise ValueError(f"{path}: missing OHLC columns {missing}")
@@ -286,14 +291,27 @@ def _read_frame(path: Path, tf: str) -> pd.DataFrame:
                         ("builtins", "numpy")
                         and _math.isfinite(float(v))).all():
             raise ValueError(f"{path}: non-finite {col} values")
-    if (df[["open", "high", "low", "close"]] <= 0).any().any() \
+    if (df[["open", "high", "low", "close"]] < 50).any().any() \
+            or (df[["open", "high", "low", "close"]] > 20000).any().any() \
             or (df["volume"] < 0).any():
+        # scripts9b: foreign-scale tape is not gold.
         raise ValueError(f"{path}: non-positive price / "
                          "negative volume")
     # Explicitly reject impossible or malformed bars instead of training on them.
     if ((df["high"] < df[["open", "close", "low"]].max(axis=1)) |
             (df["low"] > df[["open", "close", "high"]].min(axis=1))).any():
         raise ValueError(f"{path}: contains invalid OHLC ranges")
+    # scripts9b: bars of another timeframe wearing this tf.
+    if tf not in TF_MINUTES:
+        raise ValueError(f"unknown timeframe {tf!r}")
+    _steps = sorted(
+        v / 60.0 for v in df.index.to_series().diff(
+        ).dt.total_seconds().dropna())
+    if len(_steps) >= 19 and (_steps[0] < TF_MINUTES[tf] or (
+            _steps[len(_steps) // 2] if len(_steps) % 2 else
+            (_steps[len(_steps) // 2 - 1]
+             + _steps[len(_steps) // 2]) / 2) != TF_MINUTES[tf]):
+        raise ValueError(f"{path}: wrong-spacing bars for {tf}")
     return df
 
 
@@ -304,6 +322,10 @@ def _read_ticks(path: Path) -> pd.DataFrame:
     df = pd.read_csv(path)
     tcol = _time_column(df.columns)
     lower = {str(c).strip().lower(): str(c) for c in df.columns}
+    # scripts9b: duplicate bid mangled to bid.1 / extra column.
+    if not set(lower) <= {"bid", "ask", "volume", "time",
+                            "timestamp", "datetime", "date", "ts"}:
+        raise ValueError(f"{path}: duplicate/extra tick columns")
     for col in ("bid", "ask"):
         if col not in lower:
             raise ValueError(f"{path}: missing {col} column")
@@ -316,9 +338,13 @@ def _read_ticks(path: Path) -> pd.DataFrame:
     if not df["time"].is_monotonic_increasing:
         raise ValueError(f"{path}: tick timestamps not increasing")
     import math as _math
+    # scripts9b: gold scale + sane spread (ask 100 over bid
+    # is not a gold tick, whatever the timestamps say).
     sound = df["bid"].map(_math.isfinite) \
         & df["ask"].map(_math.isfinite) \
-        & (df["bid"] > 0) & (df["ask"] >= df["bid"])
+        & (df["bid"] >= 50) & (df["ask"] <= 20000) \
+        & (df["ask"] >= df["bid"]) \
+        & ((df["ask"] - df["bid"]) <= 10)
     if not sound.all():
         # Censoring corrupt rows silently rewrites the tick
         # history the replay claims to have consumed.

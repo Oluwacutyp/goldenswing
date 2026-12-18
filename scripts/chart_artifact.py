@@ -95,7 +95,11 @@ def _write_summary(path, summary: dict) -> None:
             return text
         if isinstance(value, dict):
             out = {}
-            for k, v in list(dict.items(value))[:256]:
+            if len(value) > 256:
+                # Silent truncation dropped summary entries
+                # while claiming a complete record (9c).
+                raise ValueError("summary exceeds bounds")
+            for k, v in list(dict.items(value)):
                 if not isinstance(k, str):
                     raise ValueError(  # noqa: TRY004
                         "summary key must be text")
@@ -106,9 +110,11 @@ def _write_summary(path, summary: dict) -> None:
                 out[key] = _clean(v, depth + 1)
             return out
         if isinstance(value, (list, tuple)):
-            items = list.__getitem__(value, slice(None, 1000)) \
+            if len(value) > 1000:
+                raise ValueError("summary exceeds bounds")
+            items = list.__getitem__(value, slice(None)) \
                 if isinstance(value, list) else list(
-                    tuple.__getitem__(value, slice(None, 1000)))
+                    tuple.__getitem__(value, slice(None)))
             return [_clean(v, depth + 1) for v in items]
         raise ValueError("summary value is not strict JSON")
 
@@ -190,7 +196,8 @@ def _prepare_work(out: Path) -> Path:
 
 def _path_arg(value: str) -> Path:
     value = str.__str__(value) if isinstance(value, str) else ""
-    if not value.strip() or "\x00" in value:
+    if not value.strip() or "\x00" in value \
+            or value.strip() in ("-", "--"):
         raise argparse.ArgumentTypeError(
             "path must not be blank (blank once meant the cwd, "
             "whose ./work the demo would clear)")

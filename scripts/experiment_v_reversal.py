@@ -136,6 +136,48 @@ def _idx_ok(i, n):
         return False
     return type(n) is int and 0 <= v < n
 
+def _short_outcome(df, start_idx, entry, stop):
+    """V-top short R outcome or None (scripts9b seam).
+
+    Inline main divided the timeout by epsilon risk, booked
+    +1R when the stop sat below a short entry (hi >= stop on
+    bar one), and booked gap-through stops at -1R.  Risk
+    floor is the live friction gate (0.24 / risk <= 0.10);
+    target 2R, stop-first, 72-bar timeout, cost by caller.
+    """
+    if (not _idx_ok(start_idx, len(df))
+            or _fin(entry) is None or _fin(stop) is None):
+        return None
+    entry, stop = float(entry), float(stop)
+    risk = stop - entry
+    if not (50 <= entry <= 20000 and 50 <= stop <= 20000
+            and risk >= 2.4):
+        return None
+    try:
+        o = df["open"].to_numpy(float)
+        hi = df["high"].to_numpy(float)
+        lo = df["low"].to_numpy(float)
+        cl = df["close"].to_numpy(float)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not (np.isfinite(o).all() and np.isfinite(hi).all()
+            and np.isfinite(lo).all() and np.isfinite(cl).all()
+            and (cl >= 50).all() and (cl <= 20000).all()
+            and (hi >= cl).all() and (lo <= cl).all()
+            and (hi >= lo).all() and (o >= lo).all()
+            and (o <= hi).all()):
+        return None
+    if start_idx >= len(df) - 1:
+        return None
+    for k in range(start_idx, min(start_idx + 72, len(df))):
+        if hi[k] >= stop:
+            return (entry - max(stop, o[k])) / risk
+        if lo[k] <= entry - 2 * risk:
+            return 2.0
+    end = min(start_idx + 71, len(df) - 1)
+    return (entry - cl[end]) / risk
+
+
 def main() -> int:
     print("loading H1 ...", flush=True)
     df = load_oanda("H1", START, END)
@@ -146,24 +188,13 @@ def main() -> int:
         return 3
 
     results = []
-    for s in setups:
-        entry = s["entry"]
-        stop = s["stop"]
-        risk = abs(entry - stop)
-        if _fin(entry) is None or _fin(stop) is None or not risk > 0:
-            continue
-        r = None
-        for k in range(s["index"], min(s["index"] + 72, len(df))):
-            hi, lo = df["high"].iloc[k], df["low"].iloc[k]
-            if hi >= stop:
-                r = (entry - stop) / risk  # stopped = -1R
-                break
-            if lo <= entry - 2 * risk:  # 2R target
-                r = 2.0
-                break
+    invalid = 0
+    for s_ in setups:
+        r = _short_outcome(df, s_["index"], s_["entry"],
+                           s_["stop"])
         if r is None:
-            r = (entry - df["close"].iloc[min(s["index"] + 71,
-                                             len(df) - 1)]) / risk
+            invalid += 1
+            continue
         results.append(r - 0.02)  # cost
 
     if results:
@@ -172,7 +203,7 @@ def main() -> int:
         net = (np.prod(1 + 0.01 * rs) - 1) * 100 if len(rs) else 0.0
         _loss = abs(rs[rs < 0].sum()) if len(rs) else 0.0
         pf = rs[rs > 0].sum() / _loss if _loss else None
-        print(f"V-TOP SHORT: n={len(rs)} net={net:.1f}% PF={pf if pf is None else round(pf, 2)} "
+        print(f"V-TOP SHORT: n={len(rs)} invalid={invalid + _nf + _cen} net={net:.1f}% PF={pf if pf is None else round(pf, 2)} "
               f"win={np.mean(rs > 0):.0%} avgR={rs.mean():.3f}", flush=True)
     else:
         print("no V-top setups found", flush=True)

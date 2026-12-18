@@ -29,8 +29,14 @@ def _exit_code(rc) -> int:
     verdict and must not exit 0 (scripts8c)."""
     if rc is None:
         return 0
-    if type(rc) is int:
+    if type(rc) is int and 0 <= rc <= 255:
         return rc
+    if type(rc) is int:
+        # 256 truncates to OS exit 0 — failure dressed as
+        # success for cron/systemd (scripts9c).
+        print(f"live runner exit code out of range: {rc}",
+              file=sys.stderr)
+        return 1
     print(f"live runner returned an unreadable verdict: "
           f"{type(rc).__name__}", file=sys.stderr)
     return 1

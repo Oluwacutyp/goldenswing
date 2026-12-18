@@ -34,10 +34,11 @@ def load_h1(path):
     import csv
     import math
     import re
-    from datetime import datetime, timezone
+    from datetime import datetime, timedelta, timezone
 
     ts, o, h, l, c = [], [], [], [], []
     prev = None
+    prev_close = None
     with open(path, newline="") as f:
         reader = csv.reader(f)
         try:
@@ -71,6 +72,12 @@ def load_h1(path):
                 raise ValueError(
                     f"row {i}: timestamps not strictly "
                     "increasing (duplicate/out-of-order bar)")
+            if stamp > datetime.now(timezone.utc) \
+                    + timedelta(days=1):
+                # Future bars dressed as a current reading
+                # (scripts9c).
+                raise ValueError(
+                    f"row {i}: future-stamped bar")
             prev = stamp
             vals = []
             for k in ("open", "high", "low", "close"):
@@ -82,9 +89,18 @@ def load_h1(path):
                         f"row {i}: {k} is not a plain "
                         f"ASCII number: {text!r}")
                 vals.append(float(text))
-            if not all(math.isfinite(v) and v > 0 for v in vals):
+            if not all(math.isfinite(v) and 0.01 <= v <= 1e6
+                       for v in vals):
+                # Epsilon/huge prices are a foreign scale,
+                # not gold bars (scripts9c).
                 raise ValueError(
-                    f"row {i}: non-finite/non-positive OHLC")
+                    f"row {i}: OHLC outside sane price scale")
+            if prev_close is not None and not (
+                    0.1 <= vals[3] / prev_close <= 10.0):
+                raise ValueError(
+                    f"row {i}: close jumps a foreign scale "
+                    f"({prev_close} -> {vals[3]})")
+            prev_close = vals[3]
             if vals[1] < max(vals[0], vals[3]) or \
                     vals[2] > min(vals[0], vals[3]):
                 raise ValueError(
@@ -99,6 +115,14 @@ def resample(ts, o, h, l, c, n):
     """Causal OHLC resample: every n H1 bars -> 1 bar."""
     if type(n) is not int or n < 1:
         raise ValueError(f"resample width must be a positive int, got {n!r}")
+    import math as _math
+
+    if not (len(ts) == len(o) == len(h) == len(l) == len(c)):
+        raise ValueError("resample series length mismatch")
+    if any(type(v) not in (int, float)
+           or not _math.isfinite(v) or v <= 0
+           for series in (o, h, l, c) for v in series):
+        raise ValueError("resample bars are not plain prices")
     ts2, o2, h2, l2, c2 = [], [], [], [], []
     for i in range(0, len(c) - n + 1, n):
         ts2.append(ts[i])
@@ -117,6 +141,18 @@ def atr(h, l, c, i, n=14):
 
 
 def run(tf_name, o, h, l, c, buf_mults=(0.25, 0.5, 0.75, 1.0)):
+    import math as _math
+
+    if type(tf_name) is not str or not tf_name.strip() \
+            or len(tf_name) > 40:
+        raise ValueError(f"unreadable timeframe: {tf_name!r}")
+    if any(type(bm) not in (int, float)
+           or not _math.isfinite(bm) or not 0 < bm <= 10
+           for bm in buf_mults):
+        raise ValueError(
+            f"degenerate buffer multipliers: {buf_mults!r}")
+    if not (len(o) == len(h) == len(l) == len(c)):
+        raise ValueError("OHLC series length mismatch")
     n = len(c)
     tracker = FVGTracker(max_age_bars=60)
     events = []
@@ -169,6 +205,14 @@ def run(tf_name, o, h, l, c, buf_mults=(0.25, 0.5, 0.75, 1.0)):
             pen = (l[ti] <= edge - 0.05*a) if z.direction == 1 \
                 else (h[ti] >= edge + 0.05*a)
             if not pen:
+                continue
+            # Gap-through bar never traded the edge: no
+            # fill at the claimed limit price (scripts9c).
+            if not l[ti] <= edge <= h[ti]:
+                continue
+            if z.direction == 1 and c[ti] < z.bottom:
+                continue
+            if z.direction == -1 and c[ti] > z.top:
                 continue
             entry = edge
             stop = extreme - buf if z.direction == 1 else extreme + buf

@@ -408,10 +408,11 @@ def _load(path: str) -> pd.DataFrame:
             src.lstat().st_mode):
         raise ValueError(f"{path}: not a regular feed file")
     df = pd.read_csv(src)
-    if df.columns.duplicated().any() or not {
-            "ts", "open", "high", "low", "close",
-            "volume"} <= set(df.columns):
-        raise ValueError(f"{path}: missing/duplicate columns")
+    # scripts9b: duplicate header mangled to close.1 — exact
+    # columns only, no impostor/twin/secret extra.
+    if list(df.columns) != ["ts", "open", "high", "low",
+                            "close", "volume"]:
+        raise ValueError(f"{path}: missing/duplicate/extra columns")
     df["ts"] = pd.to_datetime(df["ts"], utc=True)
     df = df.set_index("ts")
     if (not len(df) or df.index.has_duplicates
@@ -421,11 +422,29 @@ def _load(path: str) -> pd.DataFrame:
     cols = df[["open", "high", "low", "close", "volume"]]
     vals = cols.to_numpy(dtype=float)
     if (not np.isfinite(vals).all()
-            or (vals[:, :4] <= 0).any()
+            or (vals[:, :4] < 50).any()
+            or (vals[:, :4] > 20000).any()
             or (vals[:, 4] < 0).any()
             or (vals[:, 1] < vals[:, [0, 2, 3]].max(axis=1)).any()
             or (vals[:, 2] > vals[:, [0, 1, 3]].min(axis=1)).any()):
         raise ValueError(f"{path}: impossible OHLCV")
+    # scripts9b: spacing/forming from the claimed filename TF.
+    _tf_min = next((m for tok, m in (("_M5_", 5), ("_M15_", 15),
+                                     ("_H1_", 60), ("_H4_", 240))
+                    if tok in path), None)
+    if _tf_min is None:
+        return cols  # generic seam name; main feeds claim a TF
+    _steps = sorted(
+        v / 60.0 for v in df.index.to_series().diff(
+        ).dt.total_seconds().dropna())
+    if len(_steps) >= 19 and (_steps[0] < _tf_min or (
+            _steps[len(_steps) // 2] if len(_steps) % 2 else
+            (_steps[len(_steps) // 2 - 1]
+             + _steps[len(_steps) // 2]) / 2) != _tf_min):
+        raise ValueError(f"{path}: wrong-spacing bars")
+    if df.index.max() + pd.Timedelta(minutes=_tf_min) \
+            > pd.Timestamp.now(tz="UTC"):
+        raise ValueError(f"{path}: forming/future last bar")
     return cols
 
 

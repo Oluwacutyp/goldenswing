@@ -108,6 +108,11 @@ def _earns(solo: dict, s: dict) -> bool:
                 and type(x).__name__ in ("int64", "int32")):
             return int(x.item())
         return None
+    # scripts9b: dropped corrupt R censors either leg.
+    for _leg in (solo, s):
+        _nf = _leg.get("nonfinite", 0)
+        if type(_nf) is not int or _nf != 0:
+            return False
     solo_exp = _fin(solo.get("exp"))
     solo_n = _n(solo.get("n"))
     exp, h1, h2 = _fin(s.get("exp")), _fin(s.get("h1")), _fin(s.get("h2"))

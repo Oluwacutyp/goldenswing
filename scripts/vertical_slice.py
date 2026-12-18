@@ -100,10 +100,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"--out-dir refused (symlink or not a "
                   f"directory): {args.out_dir}", file=sys.stderr)
             return 2
+    # Exact decision instant only: date-only / space / no-Z /
+    # padded spellings named a different instant than typed.
     if not re.fullmatch(
-            r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
-            r"([T ][0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]{1,6})?)?Z?)?",
-            args.as_of.strip()):
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}"
+            r":[0-9]{2}Z",
+            args.as_of):
         # "now"/"2026" parse into instants the operator never
         # named; the decision instant must be spelled out.
         print(f"--as-of must be an ISO date/datetime: "
@@ -137,6 +139,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     for tf, df in frames.items():
         if df is None or len(df) == 0 or "close" not in df.columns \
+                or df.index.has_duplicates \
+                or df.index.hasnans \
                 or not df.index.is_monotonic_increasing:
             print(f"frame {tf} is empty/corrupt", file=sys.stderr)
             return 1

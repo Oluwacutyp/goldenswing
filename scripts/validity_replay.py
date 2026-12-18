@@ -57,15 +57,22 @@ def load(tf):
     if src.is_symlink() or not _stat.S_ISREG(src.lstat().st_mode):
         raise ValueError(f"{tf}: not a regular export file")
     df = pd.read_csv(src, parse_dates=["time"])
-    if df.columns.duplicated().any() or not {
-            "time", "open", "high", "low", "close"} <= set(
-            df.columns):
-        raise ValueError(f"{tf}: missing/duplicate columns")
+    # scripts9b: pandas mangles a duplicate header to close.1,
+    # so duplicated() never fired — the impostor first close,
+    # a respelled/homoglyph twin, or a secret-shaped extra
+    # column measured beside the honest series.  Exact export
+    # columns only.
+    if not {"time", "open", "high", "low", "close"} <= set(
+            df.columns) or not set(df.columns) <= {
+            "time", "open", "high", "low", "close", "volume",
+            "real_volume", "spread"}:
+        raise ValueError(f"{tf}: missing/duplicate/extra columns")
     times = pd.DatetimeIndex(pd.to_datetime(df["time"], utc=True))
     if (not len(df) or times.has_duplicates
             or not times.is_monotonic_increasing
             or times.isna().any()
-            or times.max() > pd.Timestamp.now(tz="UTC")):
+            or times.max() + pd.Timedelta(minutes={"M1": 1, "M5": 5, "M15": 15, "H1": 60, "H4": 240, "D1": 1440}[tf])
+            > pd.Timestamp.now(tz="UTC")):
         raise ValueError(f"{tf}: duplicate/unsorted/future stamps")
     vals = df[["open", "high", "low", "close"]].to_numpy(
         dtype=float)
@@ -73,6 +80,20 @@ def load(tf):
             or (vals[:, 1] < vals[:, [0, 2, 3]].max(axis=1)).any()
             or (vals[:, 2] > vals[:, [0, 1, 3]].min(axis=1)).any()):
         raise ValueError(f"{tf}: impossible OHLC")
+    # scripts9b: foreign-scale tape (EURUSD ~1.08, BTC ~90000)
+    # in a gold file, bars of another timeframe wearing this
+    # filename (spacing median/min), and a forming last bar
+    # (close still future) are not this measurement.
+    _tf_min = {"M1": 1, "M5": 5, "M15": 15, "H1": 60, "H4": 240, "D1": 1440}[tf]
+    _steps = sorted(
+        s / 60.0 for s in times.to_series().diff(
+        ).dt.total_seconds().dropna())
+    if (vals < 50).any() or (vals > 20000).any() or (
+            len(_steps) >= 19 and (_steps[0] < _tf_min or (
+                _steps[len(_steps) // 2] if len(_steps) % 2 else
+                (_steps[len(_steps) // 2 - 1]
+                 + _steps[len(_steps) // 2]) / 2) != _tf_min)):
+        raise ValueError(f"{tf}: foreign-scale or wrong-spacing bars")
     df = df.assign(time=times.tz_localize(None))
     return df.reset_index(drop=True)
 
@@ -161,7 +182,10 @@ def outcome(h1, fill_i, d, level, inv, target):
         hit_stop = lo[j] <= inv if d > 0 else hi[j] >= inv
         hit_tgt = hi[j] >= target if d > 0 else lo[j] <= target
         if hit_stop:
-            return -1.0 - cost_r, j
+            # scripts9b: gap-through stop exits at the bar
+            # extreme nearest the stop, not a fabricated -1R.
+            _exit = min(inv, hi[j]) if d > 0 else max(inv, lo[j])
+            return (_exit - level) * d / risk - cost_r, j
         if hit_tgt:
             # Actual target distance, not a hardcoded 1.5R: a
             # target 0.1R away used to book 1.5R (scripts8b).

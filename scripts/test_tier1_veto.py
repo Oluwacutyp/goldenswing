@@ -33,10 +33,11 @@ def load_h1(path):
     import csv
     import math
     import re
-    from datetime import datetime, timezone
+    from datetime import datetime, timedelta, timezone
 
     ts, o, h, l, c = [], [], [], [], []
     prev = None
+    prev_close = None
     with open(path, newline="") as f:
         reader = csv.reader(f)
         try:
@@ -70,6 +71,12 @@ def load_h1(path):
                 raise ValueError(
                     f"row {i}: timestamps not strictly "
                     "increasing (duplicate/out-of-order bar)")
+            if stamp > datetime.now(timezone.utc) \
+                    + timedelta(days=1):
+                # Future bars dressed as a current reading
+                # (scripts9c).
+                raise ValueError(
+                    f"row {i}: future-stamped bar")
             prev = stamp
             vals = []
             for k in ("open", "high", "low", "close"):
@@ -81,9 +88,18 @@ def load_h1(path):
                         f"row {i}: {k} is not a plain "
                         f"ASCII number: {text!r}")
                 vals.append(float(text))
-            if not all(math.isfinite(v) and v > 0 for v in vals):
+            if not all(math.isfinite(v) and 0.01 <= v <= 1e6
+                       for v in vals):
+                # Epsilon/huge prices are a foreign scale,
+                # not gold bars (scripts9c).
                 raise ValueError(
-                    f"row {i}: non-finite/non-positive OHLC")
+                    f"row {i}: OHLC outside sane price scale")
+            if prev_close is not None and not (
+                    0.1 <= vals[3] / prev_close <= 10.0):
+                raise ValueError(
+                    f"row {i}: close jumps a foreign scale "
+                    f"({prev_close} -> {vals[3]})")
+            prev_close = vals[3]
             if vals[1] < max(vals[0], vals[3]) or \
                     vals[2] > min(vals[0], vals[3]):
                 raise ValueError(
@@ -97,6 +113,14 @@ def load_h1(path):
 def resample(ts, o, h, l, c, n):
     if type(n) is not int or n < 1:
         raise ValueError(f'resample width must be a positive int, got {n!r}')
+    import math as _math
+
+    if not (len(ts) == len(o) == len(h) == len(l) == len(c)):
+        raise ValueError("resample series length mismatch")
+    if any(type(v) not in (int, float)
+           or not _math.isfinite(v) or v <= 0
+           for series in (o, h, l, c) for v in series):
+        raise ValueError("resample bars are not plain prices")
     ts2, o2, h2, l2, c2 = [], [], [], [], []
     for i in range(0, len(c) - n + 1, n):
         ts2.append(ts[i]); o2.append(o[i])
