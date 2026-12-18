@@ -46,7 +46,7 @@ _KIND_TO_PLAYBOOK = {
 DEFAULT_MAGIC = 260101
 
 _NUMERIC_RE = re.compile(
-    r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$")
+    r"^[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?$")
 _INVISIBLE = frozenset(
     "\u00ad\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c"
     "\u202d\u202e\u2060\u2066\u2067\u2068\u2069\ufeff")
@@ -123,6 +123,47 @@ def _ascii_token(value, limit: int) -> str | None:
     return text
 
 
+def _sizing_float(value) -> float | None:
+    """A sizing/account number by stored numeric value
+    (size9c): string dress (plain or respelled digits) is not
+    an account fact and never sizes; Decimal/Fraction bind."""
+    if isinstance(value, str):
+        return None
+    return _exact_float(value)
+
+
+def _sizing_result_ok(lots, risk_money, spec,
+                      risk_distance, budget) -> bool:
+    """Cross-check a sizing result against the broker spec
+    and tick geometry (size9c): a forged result claiming cap
+    lots at zero risk, off-grid lots, epsilon past VOLUME_MAX
+    or a risk claim contradicting geometry never places.
+    Min-lot override past budget still trades (owner rule)."""
+    vals = [_sizing_float(getattr(spec, f, None)) for f in (
+        "volume_min", "volume_max", "volume_step",
+        "tick_size", "tick_value")]
+    if any(v is None or v <= 0 for v in vals):
+        return False
+    vol_min, vol_max, step, tick_size, tick_value = vals
+    if vol_max < vol_min or step > vol_max:
+        return False
+    d = Decimal
+    lots_d, step_d = d(str(lots)), d(str(step))
+    if lots_d < d(str(vol_min)) or lots_d > d(str(vol_max)):
+        return False
+    if lots_d % step_d != 0:
+        return False
+    expected = (d(str(risk_distance)) / d(str(tick_size))
+                * d(str(tick_value)) * lots_d)
+    risk_d = d(str(risk_money))
+    if expected <= 0 or risk_d < expected * d("0.99") \
+            or risk_d > expected * d("1.01") + d("0.01"):
+        return False
+    return not (budget is not None
+                and risk_money > budget + 1e-9
+                and lots_d != d(str(vol_min)))
+
+
 #: Unforgeable snapshot marker (win7b): the old ``True`` marker
 #: could be carried by any flipping alert object, bypassing the
 #: snapshot entirely — claim key and order identity diverged and
@@ -137,7 +178,7 @@ def _safe_cfg_label(value) -> str:
         text = str(value)
     except BaseException:  # noqa: BLE001 — label only
         text = f"<{type(value).__name__}>"
-    return _label(text, 32)
+    return _redact_text(_label(text, 32))
 
 
 def _snapshot_alert(alert):
@@ -417,7 +458,7 @@ class ExecutionCallbackHandler:
                         f"(score {_score_txt}) — logged for "
                         "learning.")
                 self._finish_action(key, success=True)
-                return text
+                return _redact_text(text)
             if action in (AlertAction.EXECUTE, AlertAction.PAPER):
                 if self._place_owner == threading.get_ident():
                     # Re-entrant placement from inside place_order:
@@ -544,13 +585,36 @@ class ExecutionCallbackHandler:
         risk_distance = abs(entry - stop)
         acct = executor.account_state()
         try:
-            balance = _fin(getattr(acct, "balance", None))
+            balance = _sizing_float(getattr(acct, "balance", None))
             currency = _label(getattr(acct, "currency", None), 16)
+            equity_raw = getattr(acct, "equity", None)
+            free_raw = getattr(acct, "free_margin", None)
         except Exception:  # noqa: BLE001 — junk account shape
             balance, currency = None, ""
+            equity_raw = free_raw = None
         if balance is None or balance <= 0:
             return self._refuse(alert, label,
                                 "account balance not finite positive", journal=journal)
+        # Equity/free-margin dress (size9c): sizing on balance
+        # while equity is in drawdown risked the whole remaining
+        # equity; junk equity or negative free margin beside a
+        # phantom balance refuses.  Absent fields (legacy stub
+        # shape) keep the balance base; present fields bind.
+        if equity_raw is not None:
+            equity = _sizing_float(equity_raw)
+            if equity is None or equity <= 0:
+                return self._refuse(
+                    alert, label,
+                    "account equity not finite positive",
+                    journal=journal)
+            balance = min(balance, equity)
+        if free_raw is not None:
+            free_margin = _sizing_float(free_raw)
+            if free_margin is None or free_margin < 0:
+                return self._refuse(
+                    alert, label,
+                    "account free margin unreadable/negative",
+                    journal=journal)
         ctx = self._context_for(alert)
         # Config re-validated at use (size5a): risk_pct/fixed_lots
         # mutated after construction (5, "0.01", True, 10**400)
@@ -605,11 +669,13 @@ class ExecutionCallbackHandler:
                     alert, label,
                     _label(getattr(result, "verdict", None), 128)
                     or "sizing declined", journal=journal)
-            lots = _exact_float(getattr(result, "lots", None))
-            realized = _exact_float(
+            lots = _sizing_float(getattr(result, "lots", None))
+            realized = _sizing_float(
                 getattr(result, "realized_risk", None))
             if lots is None or lots <= 0 or realized is None \
-                    or realized < 0:
+                    or realized < 0 or not _sizing_result_ok(
+                        lots, realized, spec, risk_distance,
+                        balance * risk_pct):
                 return self._refuse(
                     alert, label, "sizing result unreadable", journal=journal)
             sizing = SizingResult(lots, realized, "")
@@ -645,9 +711,12 @@ class ExecutionCallbackHandler:
                     alert, label,
                     f"fixed lots {fixed} floors below the "
                     f"broker minimum {vol_min}", journal=journal)
-            risk_money = _exact_float(
+            risk_money = _sizing_float(
                 spec.money_for_move(risk_distance, lots))
-            if risk_money is None or risk_money < 0:
+            if risk_money is None or risk_money < 0 \
+                    or not _sizing_result_ok(
+                        lots, risk_money, spec, risk_distance,
+                        None):
                 return self._refuse(
                     alert, label, "fixed-lots risk unreadable", journal=journal)
             sizing = SizingResult(lots, risk_money, "")
@@ -669,11 +738,13 @@ class ExecutionCallbackHandler:
                     alert, label,
                     _label(getattr(sizing, "reason", None), 256)
                     or "sizing declined", journal=journal)
-            lots = _exact_float(getattr(sizing, "lots", None))
-            risk_money = _exact_float(
+            lots = _sizing_float(getattr(sizing, "lots", None))
+            risk_money = _sizing_float(
                 getattr(sizing, "risk_money", None))
             if lots is None or lots <= 0 or risk_money is None \
-                    or risk_money < 0:
+                    or risk_money < 0 or not _sizing_result_ok(
+                        lots, risk_money, spec, risk_distance,
+                        balance * risk_pct):
                 return self._refuse(
                     alert, label, "sizing result unreadable", journal=journal)
             sizing = SizingResult(lots, risk_money, "")
@@ -796,7 +867,7 @@ class ExecutionCallbackHandler:
             text += (f" ⚠️ journal log_open failed "
                      f"({type(exc).__name__}) — order IS placed; "
                      "duplicate tap blocked.")
-        return True, text, True
+        return True, _redact_text(text), True
 
     def _refuse(self, alert, label: str, reason: str,
                 journal=None):

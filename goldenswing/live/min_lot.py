@@ -43,10 +43,15 @@ margin insufficient for min lot risk".
 
 from __future__ import annotations
 
+import base64
+import binascii
+import html
 import math
+import re
 import unicodedata
 from decimal import Decimal
 from fractions import Fraction
+from urllib.parse import unquote
 
 MIN_LOT = 0.01
 XAUUSD_OZ_PER_LOT = 100.0
@@ -60,6 +65,54 @@ HALT_ALLOWANCE_PCT = 0.15
 FIXED_LOTS_EQUITY_PCT = 0.10
 UNREALISTIC_TARGET_PCT = 0.50
 FAST_GROWTH_MODES = frozenset({"FAST_GROWTH", "FIXED_LOTS"})
+
+
+def _numpy_base(v):
+    """The numpy scalar class in v's MRO, or None: a subclass
+    defined elsewhere with a lying item() reads stored."""
+    for cls in type(v).__mro__:
+        if cls.__module__ == "numpy" and cls.__name__ != "bool_":
+            return cls
+    return None
+
+
+_SECRET_RE = re.compile(
+    r"(?i)(bearer\s+\S+|sk-[A-Za-z0-9_\-]{8,}"
+    r"|(?:api[_\- ]?key|token|password|passwd|secret)"
+    r"\s*[:=]\s*\S+)")
+
+
+def _redact(text: str) -> str:
+    """Secret-shaped text never renders (size9b): a forged
+    decision log carried credentials into /status."""
+    return _SECRET_RE.sub("[redacted]", text)
+
+
+def _money_text(v: float) -> str:
+    """$ amount with the deciding digit (size9b): sub-cent
+    and fractional-cent amounts showed $20.00 < $20.00 and
+    $15.004 as $15.00 beside the halt flag."""
+    if v == 0:
+        return "$0.00"
+    if abs(v) < 10000 and abs(v * 100 - round(v * 100)) > 1e-9:
+        return "$" + f"{v:.6f}".rstrip("0").rstrip(".")
+    return f"${v:.2f}"
+
+
+def _pct_text(frac: float) -> str:
+    """Percent with the deciding digit near a decision
+    boundary (10/15/50%): 15.004% rendered 15% beside
+    'exceeds', 14.996% rendered 15% without it."""
+    pct = frac * 100
+    if not math.isfinite(pct):
+        return "inf%"
+    for bound in (10.0, 15.0, 50.0, 100.0):
+        if pct != bound and (pct - bound) * (round(pct) - bound) <= 0 \
+                and abs(pct - bound) < 0.5:
+            return f"{pct:.3f}".rstrip("0").rstrip(".") + "%"
+    if pct != 0 and abs(pct) < 0.5:
+        return f"{pct:.3f}".rstrip("0").rstrip(".") + "%"
+    return f"{pct:.0f}%"
 
 
 def _plain(v) -> float | None:
@@ -83,14 +136,17 @@ def _plain(v) -> float | None:
             if len(Decimal.as_tuple(v).digits) > 64:
                 return None
             out = float(Decimal.__str__(v))
-        elif type(v) is Fraction:
-            if v.numerator.bit_length() > 8192 \
-                    or v.denominator.bit_length() > 8192:
+        elif isinstance(v, Fraction):
+            # Stored numerator/denominator (size9b): a subclass
+            # property/__float__ claiming $1e9 must not steer,
+            # and honest Fraction dress is not abandoned.
+            num = Fraction.numerator.fget(v)
+            den = Fraction.denominator.fget(v)
+            if num.bit_length() > 8192 or den.bit_length() > 8192:
                 return None
-            out = v.numerator / v.denominator
-        elif type(v).__module__ == "numpy" \
-                and type(v).__name__ != "bool_":
-            item = v.item()
+            out = num / den
+        elif _numpy_base(v) is not None:
+            item = _numpy_base(v).item(v)
             if type(item) not in (int, float):
                 return None
             out = float(item)
@@ -98,7 +154,7 @@ def _plain(v) -> float | None:
             return None
     except (OverflowError, ValueError, ZeroDivisionError):
         return None
-    return out if math.isfinite(out) else None
+    return (out + 0.0) if math.isfinite(out) else None
 
 
 _MODE_CONFUSABLES = {
@@ -111,22 +167,77 @@ _MODE_CONFUSABLES = {
     "\u041d": "H", "\u041a": "K", "\u041c": "M",
     "\u0412": "B", "\u0405": "S", "\u0455": "S",
     "0": "O",
+    # Leet (size9b): F1XED_LOT5 / FA5T_GR0W7H bypassed the
+    # one-trade guard while still accepting the minimum.
+    "1": "I", "3": "E", "4": "A", "5": "S", "7": "T",
+    "8": "B", "@": "A", "$": "S", "!": "I",
+    # Greek / Turkish / Cherokee lookalikes (size9b).
+    "\u0391": "A", "\u0392": "B", "\u0395": "E",
+    "\u0396": "Z", "\u0397": "H", "\u0399": "I",
+    "\u039a": "K", "\u039c": "M", "\u039d": "N",
+    "\u03a1": "P", "\u03a4": "T", "\u03a7": "X",
+    "\u0394": "D", "\u03a6": "F", "\u03b1": "A",
+    "\u03b5": "E", "\u03b9": "I", "\u03ba": "K",
+    "\u03c1": "P", "\u03c4": "T",
+    "\u03c7": "X", "\u0130": "I", "\u0131": "I",
+    "\u0408": "J", "\u0458": "J",
+    "\u13aa": "A", "\u13df": "C", "\u13ac": "E",
+    "\u13bb": "H", "\u13a5": "V",
 }
 
 
+def _decode_mode(text: str) -> str:
+    """Bounded encoded-mode decoding (size9b): %-encoding,
+    HTML entities, literal \\uXXXX and whole-token
+    base64/hex spellings of FIXED_LOTS bypassed the guard."""
+    for _ in range(3):
+        decoded = html.unescape(unquote(text))
+        decoded = re.sub(
+            r"\\u([0-9a-fA-F]{4})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = re.sub(
+            r"\\x([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        if decoded == text:
+            break
+        text = decoded
+    token = text.strip()
+    squashed = re.sub(r"[^A-Za-z0-9+/=]", "", token)
+    if len(squashed) >= 8 and squashed == token:
+        for decoder in (lambda t: bytes.fromhex(t),
+                        lambda t: base64.b64decode(
+                            t, validate=True)):
+            try:
+                raw = decoder(squashed)
+                plain = raw.decode("ascii")
+            except (ValueError, binascii.Error,
+                    UnicodeDecodeError):
+                continue
+            if plain.isprintable() and any(
+                    ch.isalpha() for ch in plain):
+                return plain
+    return text
+
+
+_KNOWN_MODES = ("", "PERCENT", "FAST_GROWTH", "FIXED_LOTS")
+_SQUASHED_MODES = {"PERCENT": "PERCENT",
+                   "FASTGROWTH": "FAST_GROWTH",
+                   "FIXEDLOTS": "FIXED_LOTS"}
+
+
 def _canon_mode(mode) -> str | None:
-    """Canonical mode word (size7a): respellings of FIXED_LOTS
-    (zero-width, hyphen/space separators, fullwidth) previously
-    missed FAST_GROWTH_MODES and bypassed the one-trade guard
-    while still accepting the minimum.  Size8a: homoglyphs
-    (Cyrillic I/O), tab/dot/slash separators and digit-0-for-O
-    bypassed it the same way — every non-alphanumeric run is
-    one separator, lookalikes fold to their Latin twin."""
+    """Canonical mode word (size7a/8a/9b): respellings of
+    FIXED_LOTS (leet, Greek/Turkish homoglyphs, encoded,
+    separator-free) previously missed FAST_GROWTH_MODES and
+    bypassed the one-trade guard while accepting."""
     if mode is None:
         return ""
     if not isinstance(mode, str):
         return None
-    text = unicodedata.normalize("NFKC", str.__str__(mode))
+    text = str.__str__(mode)
+    if len(text) > 128:
+        return None
+    text = unicodedata.normalize("NFKC", _decode_mode(text))
     kept = []
     for ch in text:
         if unicodedata.category(ch) in ("Cf", "Mn", "Me"):
@@ -136,7 +247,8 @@ def _canon_mode(mode) -> str | None:
     text = "".join(kept).upper()
     while "__" in text:
         text = text.replace("__", "_")
-    return text.strip("_")
+    text = text.strip("_")
+    return _SQUASHED_MODES.get(text.replace("_", ""), text)
 
 
 def _finite(v) -> bool:
@@ -184,8 +296,11 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
         else _plain(margin_required)
     _open_ok = not isinstance(open_trades, bool) \
         and isinstance(open_trades, int) \
-        and int.__int__(open_trades) >= 0
-    _shield_bad = mode is None or not _open_ok or (
+        and 0 <= int.__int__(open_trades) <= 100000
+    # Unknown mode (size9b): an unrecognised word accepted
+    # past every guard and describe then rendered n/a — the
+    # accept was not a decision this layer can emit.
+    _shield_bad = mode not in _KNOWN_MODES or not _open_ok or (
         free_margin is not None and (_free is None or _free < 0)) or (
         margin_required is not None
         and (_req is None or _req < 0)) or (
@@ -201,9 +316,12 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
     _past_money = any(
         v is not None and v > 1e15
         for v in (_sl, _target, _equity, _free, _req))
+    # Sub-tick SL / sub-cent equity (size9b): denormal reads
+    # accepted with $0.00 / inf% evidence — a corrupt account
+    # read, not a setup the doctrine must never abandon.
     if _shield_bad or _past_money or _sl is None \
             or _target is None \
-            or _equity is None or _equity <= 0 or _sl <= 0 \
+            or _equity is None or _equity < 0.01 or _sl < 0.01 \
             or _target < 0:
         return {"decision": "skip", "lots": 0.0, "min_risk": 0.0,
                 "min_risk_pct": float("inf"),
@@ -231,8 +349,8 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
     warnings = []
     if target_pct > UNREALISTIC_TARGET_PCT:
         warnings.append(
-            f"target risk ${target_risk:.2f} = "
-            f"{target_pct * 100:.0f}% equity, unrealistic, "
+            f"target risk {_money_text(target_risk)} = "
+            f"{_pct_text(target_pct)} equity, unrealistic, "
             f"using fixed-lots 0.01 + margin shield, max 1 "
             f"trade, timing-based")
     if min_risk > target_risk:
@@ -247,8 +365,8 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
         equity > 0 and min_risk > HALT_ALLOWANCE_PCT * equity)
     if exceeds_allowance:
         warnings.append(
-            f"min lot risk ${min_risk:.2f} = "
-            f"{pct * 100:.0f}% equity exceeds the 15% halt "
+            f"min lot risk {_money_text(min_risk)} = "
+            f"{_pct_text(pct)} equity exceeds the 15% halt "
             f"allowance — trading the 0.01 minimum per the "
             f"2026-10-24 ruling; the halt bounds further "
             f"trading, not this loss")
@@ -263,8 +381,8 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
         return {**base, "decision": "skip", "lots": 0.0,
                 "log": ("margin shield: free margin "
                         f"insufficient for min lot risk "
-                        f"(${free_margin:.2f} < "
-                        f"${min_risk:.2f})")}
+                        f"({_money_text(free_margin)} < "
+                        f"{_money_text(min_risk)})")}
     if margin_required is not None and margin_required > 0 \
             and free_margin is None:
         # Required margin known, free margin unknown: the
@@ -274,15 +392,15 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
         return {**base, "decision": "skip", "lots": 0.0,
                 "log": ("margin shield: free margin unknown "
                         "against margin required "
-                        f"${margin_required:.2f} — cover "
+                        f"{_money_text(margin_required)} — cover "
                         "unverifiable")}
     if margin_required is not None and free_margin is not None \
             and free_margin < margin_required:
         return {**base, "decision": "skip", "lots": 0.0,
                 "log": ("margin shield: free margin "
                         f"insufficient for margin required "
-                        f"(${free_margin:.2f} < "
-                        f"${margin_required:.2f})")}
+                        f"({_money_text(free_margin)} < "
+                        f"{_money_text(margin_required)})")}
     # One trade at a time on the fixed-lots floor.
     if open_trades >= 1 and mode in FAST_GROWTH_MODES:
         return {**base, "decision": "skip", "lots": 0.0,
@@ -291,21 +409,23 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
                         f"{open_trades} open")}
     if min_risk <= target_risk:
         return {**base, "decision": "accept", "lots": None,
-                "log": (f"min lot risk ${min_risk:.2f} <= "
-                        f"target ${target_risk:.2f}, normal "
+                "log": (f"min lot risk {_money_text(min_risk)} <= "
+                        f"target {_money_text(target_risk)}, normal "
                         "sizing")}
     if pct > FIXED_LOTS_EQUITY_PCT \
             and mode in FAST_GROWTH_MODES:
         return {**base, "decision": "accept",
                 "lots": MIN_LOT,
-                "log": (f"min lot floor, risk ${min_risk:.2f} "
-                        f"exceeds ${target_risk:.2f} target, "
+                "log": (f"min lot floor, risk "
+                        f"{_money_text(min_risk)} "
+                        f"exceeds {_money_text(target_risk)} target, "
                         f"fixed-lots mode, accepting with "
                         f"margin shield, max 1 trade")}
     return {**base, "decision": "accept", "lots": MIN_LOT,
-            "log": (f"min lot floor, risk ${min_risk:.2f} "
-                    f"exceeds ${target_risk:.2f} target "
-                    f"({pct * 100:.0f}% equity), accepting "
+            "log": (f"min lot floor, risk "
+                    f"{_money_text(min_risk)} "
+                    f"exceeds {_money_text(target_risk)} target "
+                    f"({_pct_text(pct)} equity), accepting "
                     f"0.01 lots per the 2026-10-24 ruling")}
 
 
@@ -317,7 +437,7 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
     equity_plain = _plain(equity)
     if not isinstance(decision, dict) or not decision \
             or dict.__len__(decision) > 512 \
-            or equity_plain is None or equity_plain <= 0 \
+            or equity_plain is None or equity_plain < 0.01 \
             or equity_plain > 1e15:
         return "Risk: min lot n/a"
     # Stored dict values / stored numbers only (size6a), each
@@ -343,6 +463,20 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
             return dict.__getitem__(decision, key)
         except KeyError:
             return None
+    # Forged guards/warnings (size9b): max_trades=99 beside
+    # a rendered 'max 1 trade, margin shield ON' claim.
+    if dict.__contains__(decision, "guards"):
+        guards = _get("guards")
+        if not isinstance(guards, dict) or dict(guards) != {
+                "max_trades": 1, "no_layering": True,
+                "no_scaling_in": True, "margin_shield": True}:
+            return "Risk: min lot n/a"
+    if dict.__contains__(decision, "warnings"):
+        warns = _get("warnings")
+        if type(warns) is not list or len(warns) > 20 or not all(
+                isinstance(w, str) and len(str.__str__(w)) <= 500
+                for w in warns):
+            return "Risk: min lot n/a"
     verdict = _get("decision")
     verdict = str.__str__(verdict) if isinstance(verdict, str) \
         else None
@@ -358,6 +492,8 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
     if verdict == "skip":
         if lots_raw is not None and lots != 0.0:
             return "Risk: min lot n/a"
+        if not math.isfinite(min_risk) or min_risk > 1e15:
+            return "Risk: min lot n/a"
         log = _get("log")
         # One status line (size8a): a forged log carried
         # newlines + a megabyte of text into /status.
@@ -366,7 +502,7 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
             for ch in str.__str__(log)[:200]) \
             if isinstance(log, str) else "skipped"
         return (f"SKIP: min lot risk "
-                f"${min_risk:.2f} — {log_text}")
+                f"{_money_text(min_risk)} — {_redact(log_text)}")
     pct_raw = _get("min_risk_pct")
     pct_plain = _plain(pct_raw)
     if pct_plain is None and isinstance(pct_raw, float) \
@@ -394,17 +530,21 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
             or str.__str__(mode_raw) != mode \
             or pct_plain is None or min_risk <= 0 \
             or (lots_raw is not None and lots != MIN_LOT) \
+            or (dict.__contains__(decision, "lots")
+                and lots_raw is None and min_risk > target) \
             or type(exceeds) is not bool \
             or exceeds != (min_risk
                            > HALT_ALLOWANCE_PCT * equity_plain) \
             or not math.isclose(pct_plain, min_risk / equity_plain,
-                                rel_tol=0.01, abs_tol=1e-9):
+                                rel_tol=0.001, abs_tol=1e-12):
         return "Risk: min lot n/a"
+    # Rendered pct derives from min_risk/equity, never the
+    # stored pct claim (size9b boundary dressing).
     line = (f"Risk: min lot 0.01 risks "
-            f"${min_risk:.2f} "
-            f"({pct_plain * 100:.0f}% equity "
-            f"${equity_plain:.2f}), target "
-            f"${target:.2f}, mode "
+            f"{_money_text(min_risk)} "
+            f"({_pct_text(min_risk / equity_plain)} equity "
+            f"{_money_text(equity_plain)}), target "
+            f"{_money_text(target)}, mode "
             f"{mode}, margin shield ON, max 1 trade")
     if exceeds:
         line += (" — exceeds the 15% halt allowance "

@@ -43,7 +43,7 @@ def r_stream(path=None):
     if str(path).strip() in ("-", "--") or path.is_symlink() \
             or any(a.is_symlink() for a in _abs.parents) \
             or not path.is_file():
-        raise ValueError(f"export CSV not found: {path}")
+        raise ValueError("export CSV not found")  # size9c: path may be secret-shaped, never echoed
     with open(path, newline="", encoding="utf-8-sig") as fh:
         # DictReader silently skips blank rows: a thinned
         # population dressed as the export (scripts9c).
@@ -55,14 +55,29 @@ def r_stream(path=None):
         if len(fields) != len(set(fields)):
             # DictReader last-wins: a duplicated close column
             # silently replaced the first claim (scripts8a).
+            raise ValueError("export CSV duplicate columns")
+        # Respelled twin of a required column (size9c): a
+        # second contradictory read of close/open/... beside
+        # the exact column is ambiguous, never an extra.
+        import unicodedata as _ud
+        def _fold_col(name):
+            folded = _ud.normalize("NFKD", str(name))
+            folded = "".join(
+                ch for ch in folded
+                if _ud.category(ch) not in ("Cf", "Mn", "Me"))
+            return "".join(
+                ch for ch in folded.casefold()
+                if ch.isalnum())
+        _folded = [_fold_col(f) for f in fields]
+        if len(_folded) != len(set(_folded)):
             raise ValueError(
-                f"export CSV duplicate columns {fields}: {path}")
+                "export CSV respelled twin columns")
         missing = [c for c in ("time", "open", "high", "low",
                                "close")
                    if c not in fields]
         if missing:
             raise ValueError(
-                f"export CSV missing columns {missing}: {path}")
+                f"export CSV missing columns {missing}")
         rows = list(reader)
     if len(rows) > 2_000_000:
         raise ValueError(f"export CSV implausibly large: "
@@ -101,20 +116,24 @@ def r_stream(path=None):
                 or (prev_close is not None and not (
                     0.1 <= c / prev_close <= 10.0)):
             raise ValueError(
-                f"export row {i + 2} is not a real bar "
-                f"(o={o} h={h} l={low} c={c})")
+                f"export row {i + 2} is not a real bar")
         stamp = r.get("time")
         # Instants, not spellings: mixed-offset stamps sort
         # lexicographically while running backwards in time,
         # and a missing/future stamp is not a bar time (8a).
         from datetime import datetime, timedelta, timezone
+        if not isinstance(stamp, str) or not stamp.isascii() \
+                or ":" not in stamp:
+            # Date-only / respelled-digit stamps are not bar
+            # times (size9c).
+            raise ValueError(
+                f"export row {i + 2} time is not a bar stamp")
         try:
             instant = datetime.fromisoformat(
                 str(stamp).strip().replace("Z", "+00:00"))
         except ValueError:
             raise ValueError(
-                f"export row {i + 2} time is not ISO: "
-                f"{stamp!r}") from None
+                f"export row {i + 2} time is not ISO") from None
         if instant.tzinfo is None:
             instant = instant.replace(tzinfo=timezone.utc)
         if instant > datetime.now(timezone.utc) \
@@ -124,7 +143,7 @@ def r_stream(path=None):
         if prev_time is not None and instant <= prev_time:
             raise ValueError(
                 f"export time not strictly increasing at "
-                f"row {i + 2} ({stamp}) — "
+                f"row {i + 2} — "
                 "a shuffled export is lookahead")
         prev_time = instant
         prev_close = c
@@ -201,6 +220,15 @@ def _fin(x):
     """Finite float or None; exact plain/numpy numbers only — a
     float subclass lies through __float__ (stored -5 claims
     +999) and can flip between check and use (scripts7c)."""
+    if type(x).__name__ in ("Decimal", "Fraction") \
+            and type(x).__module__ in ("decimal", "fractions"):
+        # Honest dress binds (size9c): Decimal losses dropped
+        # as junk read an all-loss book as cold start.
+        try:
+            v = float(x)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return v if _isfinite(v) else None
     if type(x).__module__ not in ("builtins", "numpy") \
             or type(x).__name__ not in (
                 "int", "float", "int64", "int32",
@@ -227,19 +255,30 @@ def kelly_fast(hist,mult=0.25):
         # and read as a cold-start book (scripts9c).
         raise ValueError(f"kelly history is not a list: "
                          f"{type(hist).__name__}")
+    if len(hist)>200_000: return 0.01
     hist,_nf,_cen=_finite_rs(hist)
+    if _nf or _cen:
+        # Unreadable rows never vanish (size9c): 20 wins beside
+        # 100 NaN losses minted the cap from a censored book.
+        return 0.005
     n=len(hist)
     if n<20: return 0.01
     if _fin(mult) is None or not float(mult)>0: return 0.005
-    mult=float(mult)
-    wins=[r for r in hist if r>0]; losses=[-r for r in hist if r<=0]
+    mult=min(float(mult),1.0)
+    # Decided trades only, like live kelly_fraction (size9c):
+    # breakevens counted as zero-size losses diluted the
+    # average loss and padded one win to the cap.
+    wins=[r for r in hist if r>0]; losses=[-r for r in hist if r<0]
+    decided=len(wins)+len(losses)
+    if decided==0: return 0.005
+    if decided<20: return 0.01
     if not wins: return 0.005
-    if not losses or sum(losses)==0: full=len(wins)/n
+    if not losses: full=len(wins)/decided
     elif _fin(sum(wins)) is None or _fin(sum(losses)) is None:
         return 0.005
     else:
         b=(sum(wins)/len(wins))/(sum(losses)/len(losses))
-        p=len(wins)/n; full=p-(1-p)/b
+        p=len(wins)/decided; full=p-(1-p)/b
     if _fin(full) is None: return 0.005
     return min(max(mult*full,0.005),0.02)
 
@@ -267,10 +306,11 @@ def frac(variant,hist,equity,peak,streak):
             or float(equity)<0.925*float(peak)):
         f*=0.5
     if variant=="streak_throttle":
-        if not (type(streak).__module__ in ("builtins", "numpy") and type(streak).__name__ in ("int", "int64", "int32")) \
-                or int(streak)<0:
+        _streak=_fin(streak)
+        if _streak is None or _streak!=int(_streak) \
+                or _streak<0 or isinstance(streak,bool):
             raise ValueError(f"bad streak {streak!r}")
-        if streak>=3: f*=0.5
+        if _streak>=3: f*=0.5
     return f
 
 
@@ -297,6 +337,9 @@ def _duplicate_flag(argv, flags):
 
 
 def main(argv=None):
+    if argv is not None and type(argv) not in (list, tuple):
+        print('argv is not a list — refusing', file=sys.stderr)
+        return 2
     if _duplicate_flag(argv, ('--export',)):
         print('duplicate flag — refusing',
               file=sys.stderr)
@@ -307,7 +350,12 @@ def main(argv=None):
     ap.add_argument("--export", default=None,
                     help="MT5 M15 export CSV "
                          f"(default: {EXP})")
-    args = ap.parse_args(argv)
+    try:
+        args = ap.parse_args(argv)
+    except SystemExit as exc:
+        # rc contract (size9c): respelled/missing flags and
+        # --help are return codes, never an escaping exit.
+        return exc.code if type(exc.code) is int else 2
     if args.export is not None and args.export.strip() in ("", "-"):
         print("--export must not be blank")
         return 2

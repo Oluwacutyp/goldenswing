@@ -121,27 +121,27 @@ def test_sizing_result_ok_requires_coherent_fields():
 
 # ------------------------------------------------------------- Kelly
 def test_kelly_respelled_twin_key_row_skipped():
-    rows = ([{"r_net": 2.0, "r_net\u200b": -1.0}] * 10
-            + [{"r_net": -1.0}] * 10)
+    rows = ([{"r_net": 2.0, "r_net\u200b": -1.0} for _ in range(10)]
+            + [{"r_net": -1.0} for _ in range(10)])
     ev = kelly_fraction(rows, cap=0.02)
     # Twin rows are contradictory evidence: only 10 decided remain,
     # below min_n, so cold start — never the cap on forged wins.
     assert ev["source"] == "cold_start" and ev["skipped"] == 10
-    rows2 = ([{"r_net": 2.0, "R-NET": -1.0}] * 10
-             + [{"r_net": -1.0}] * 10)
+    rows2 = ([{"r_net": 2.0, "R-NET": -1.0} for _ in range(10)]
+             + [{"r_net": -1.0} for _ in range(10)])
     assert kelly_fraction(rows2, cap=0.02)["skipped"] == 10
 
 
 def test_kelly_contradictory_win_field_row_skipped():
-    rows = ([{"r_net": 2.0, "win": False}] * 10
-            + [{"r_net": -1.0, "win": True}] * 10)
+    rows = ([{"r_net": 2.0, "win": False} for _ in range(10)]
+            + [{"r_net": -1.0, "win": True} for _ in range(10)])
     ev = kelly_fraction(rows, cap=0.02)
     assert ev["source"] == "cold_start" and ev["skipped"] == 20
-    rows2 = ([{"r_net": 2.0, "result": "loss"}] * 10
-             + [{"r_net": -1.0, "result": "win"}] * 10)
+    rows2 = ([{"r_net": 2.0, "result": "loss"} for _ in range(10)]
+             + [{"r_net": -1.0, "result": "win"} for _ in range(10)])
     assert kelly_fraction(rows2, cap=0.02)["skipped"] == 20
-    honest = ([{"r_net": 2.0, "win": True}] * 10
-              + [{"r_net": -1.0, "win": False}] * 10)
+    honest = ([{"r_net": 2.0, "win": True} for _ in range(10)]
+              + [{"r_net": -1.0, "win": False} for _ in range(10)])
     assert kelly_fraction(honest, cap=0.02)["win_rate"] == 0.5
 
 
@@ -156,8 +156,10 @@ def test_kelly_rows_list_mutated_mid_iteration_not_counted():
     Mutating.__name__ = "float64"
     rows[0] = {"r_net": Mutating()}
     ev = kelly_fraction(rows, cap=0.02)
-    assert ev["n"] == 20 and ev["win_rate"] == 0.0
-    assert ev["fraction"] == pytest.approx(0.005)
+    # size9a: fake-numpy dress refused, item() never called, row absent
+    assert ev["n"] == 19 and ev["win_rate"] is None and len(rows) == 20
+    assert ev["source"] == "cold_start"
+    assert ev["fraction"] == pytest.approx(0.01)
 
 
 def test_kelly_unbounded_generator_cold_starts():
@@ -195,9 +197,10 @@ def test_pool_external_stop_snapshot_not_reread():
             self.n += 1
             return 4304.0 if self.n == 1 else 6000.0
     Flip.__name__ = "float64"
-    pool.book_external_stop("a", Flip())
-    # Only the validated 4304 tightening books: raw 40 + reserve.
-    assert pool.consumption() > Dec(40)
+    # size9a: fake-numpy dress refused outright (named); nothing books.
+    with pytest.raises(ValueError):
+        pool.book_external_stop("a", Flip())
+    assert pool.consumption() == Dec("50.0")
 
 
 def test_pool_degenerate_tick_and_budget_envelope():

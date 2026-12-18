@@ -87,6 +87,8 @@ import math
 import numbers
 import re
 from dataclasses import asdict, dataclass, field
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -151,17 +153,55 @@ def _exact_int(v) -> bool:
 
 
 def _num(v) -> float | None:
-    """Finite float for an honest int/float, else None.
+    """Finite float at its STORED value, else None (size9b).
 
-    Bool is never a measurement, a numeric string never parses,
-    and a huge int (float() OverflowError) is absent, not inf."""
-    if isinstance(v, bool) or not isinstance(v, numbers.Real):
+    Bool is never a measurement, a numeric string never
+    parses, a huge int is absent not inf, and a lying
+    subclass __float__ (entry stored 2000 claiming 9999)
+    never steers describe/payload coherence."""
+    if isinstance(v, bool):
         return None
     try:
-        f = float(v)
-    except (OverflowError, ValueError):
+        if isinstance(v, float):
+            f = float.__float__(v)
+        elif isinstance(v, int):
+            if int.__int__(v).bit_length() > 4096:
+                return None
+            f = float(int.__int__(v))
+        elif isinstance(v, Decimal):
+            if len(Decimal.as_tuple(v).digits) > 64:
+                return None
+            f = float(Decimal.__str__(v))
+        elif isinstance(v, Fraction):
+            num = Fraction.numerator.fget(v)
+            den = Fraction.denominator.fget(v)
+            if num.bit_length() > 8192 or den.bit_length() > 8192:
+                return None
+            f = num / den
+        elif any(cls.__module__ == "numpy"
+                 and cls.__name__ != "bool_"
+                 for cls in type(v).__mro__):
+            base = next(cls for cls in type(v).__mro__
+                        if cls.__module__ == "numpy")
+            item = base.item(v)
+            if type(item) not in (int, float):
+                return None
+            f = float(item)
+        else:
+            return None
+    except (OverflowError, ValueError, ZeroDivisionError):
         return None
-    return f if math.isfinite(f) else None
+    return (f + 0.0) if math.isfinite(f) else None
+
+
+_SECRET_RE = re.compile(
+    r"(?i)(bearer\s+\S+|sk-[A-Za-z0-9_\-]{8,}"
+    r"|(?:api[_\- ]?key|token|password|passwd|secret)"
+    r"\s*[:=]\s*\S+)")
+
+
+def _redact(text: str) -> str:
+    return _SECRET_RE.sub("[redacted]", text)
 
 
 def _is_num(v) -> bool:
@@ -171,7 +211,7 @@ def _is_num(v) -> bool:
 def _single_line(v, default: str = "") -> str:
     if not isinstance(v, str):
         return default
-    text = " ".join(v.split())
+    text = _redact(" ".join(str.__str__(v).split()))
     return text[:200] if text else default
 
 
@@ -229,6 +269,57 @@ _DICT_KEYS = frozenset({
     "last_exit_journal", "supply", "demand",
 })
 
+def _valid_min_lot(d) -> bool:
+    """Persisted min-lot decision coherence (size9b): a
+    forged accept (lots=50, min_risk=-5, secret log) rode
+    an ENTRY payload and rendered as approved sizing."""
+    if not isinstance(d, dict) or not d:
+        return isinstance(d, dict)
+    decision = d.get("decision")
+    if decision not in ("accept", "skip"):
+        return False
+    lots = d.get("lots")
+    if lots is not None:
+        lots_v = _num(lots)
+        if lots_v is None or lots_v not in (0.0, 0.01):
+            return False
+        if decision == "accept" and lots_v != 0.01:
+            return False
+        if decision == "skip" and lots_v != 0.0:
+            return False
+    for key in ("min_risk", "target_risk"):
+        if key in d:
+            v = _num(d[key])
+            if v is None or v < 0 or v > 1e15:
+                return False
+    if "min_risk_pct" in d:
+        v = d["min_risk_pct"]
+        # Unreadable-account skip journals pct=inf.
+        if not (isinstance(v, float)
+                and float.__float__(v) == float("inf")):
+            pct = _num(v)
+            if pct is None or pct < 0:
+                return False
+    # Unknown-mode skip journals its canonical word.
+    if "mode" in d and d["mode"] not in (
+            "", "PERCENT", "FAST_GROWTH", "FIXED_LOTS") and (
+            decision != "skip"
+            or not isinstance(d["mode"], str)):
+        return False
+    if "exceeds_halt_allowance" in d and type(
+            d["exceeds_halt_allowance"]) is not bool:
+        return False
+    if "guards" in d and d["guards"] != {
+            "max_trades": 1, "no_layering": True,
+            "no_scaling_in": True, "margin_shield": True}:
+        return False
+    if "warnings" in d:
+        warns = d["warnings"]
+        if type(warns) is not list or len(warns) > 20 or not all(
+                isinstance(w, str) for w in warns):
+            return False
+    return "log" not in d or isinstance(d["log"], str)
+
 
 def _valid_value(v, *, json_strict: bool, depth: int = 0) -> bool:
     """Sane JSON-shaped value: no bytes/sets/objects, no
@@ -263,6 +354,8 @@ def _valid_subdict(d, *, json_strict: bool = False,
                 continue
             if not _valid_subdict(v, json_strict=json_strict,
                                   context=k, depth=depth + 1):
+                return False
+            if k == "min_lot" and not _valid_min_lot(v):
                 return False
             # A non-empty FVG with a missing leg is poison, not
             # a partial level to guess at.
@@ -299,6 +392,16 @@ def _valid_subdict(d, *, json_strict: bool = False,
             # None = absent (sanitize_finite writes it for a
             # non-finite reading); bool/str is poison.
             if v is not None and not _is_num(v):
+                return False
+            # Sizing ranges (size9b): lots=50 beside a 0.01
+            # minimum and size_mult=100 persisted as fact.
+            if v is not None and k == "lots":
+                lv = _num(v)
+                if lv < 0.01 or lv > 50 or abs(
+                        lv * 100 - round(lv * 100)) > 1e-9:
+                    return False
+            if v is not None and k == "size_mult" \
+                    and not 0 < _num(v) <= 1.0:
                 return False
             continue
         if k in _INT_KEYS:
@@ -400,7 +503,7 @@ class NarrativeState:
             self.narrative = []
         self.narrative = [x for x in self.narrative
                           if isinstance(x, str)]
-        self.narrative.append(msg)
+        self.narrative.append(_redact(str.__str__(msg)))
         if len(self.narrative) > 50:
             self.narrative = self.narrative[-50:]
 

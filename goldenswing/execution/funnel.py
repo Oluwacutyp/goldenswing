@@ -179,7 +179,95 @@ def _clean_text(v, cap=500):
                 if (ch.isprintable() or ch == " ")
                 and unicodedata.category(ch) != "Cf"
                 and ch not in "\u034f\u115f\u1160\uffa0").strip()
-    return p[:cap] or None
+    return _redact_secrets(p)[:cap] or None
+
+
+_SECRET_RE = re.compile(
+    r"(?i)\b(bot_token|api_key|apikey|password|secret|token)"
+    r"(\s*[:=]\s*)\S+"
+    r"|(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,}"
+    r"|/bot[^/\s]+/")
+
+
+def _redact_secrets(text):
+    """Secret shapes never ride a funnel record (size9c):
+    sizing/margin text is rendered downstream, and a token
+    shape in a reason/evidence/overlay field is not fact."""
+    if not isinstance(text, str):
+        return text
+    return _SECRET_RE.sub(
+        lambda m: (f"{m.group(1)}{m.group(2)}<redacted>"
+                   if m.group(1) else "<redacted>"), text)
+
+
+#: Sizing/margin fields a decision/overlay may carry as fact,
+#: with their sane ranges.  Junk dress (string/bool/NaN/huge/
+#: negative lots) is dropped, never recorded as fact (size9c).
+_SIZING_RANGES = {
+    "lots": (0.0, 1000.0), "volume": (0.0, 1000.0),
+    "risk_money": (0.0, 1e12), "realized_risk": (0.0, 1e12),
+    "margin": (0.0, 1e12), "balance": (0.0, 1e12),
+    "equity": (-1e12, 1e12), "free_margin": (-1e12, 1e12),
+    "risk_pct": (0.0, 1.0), "fraction": (0.0, 1.0),
+    "kelly_fraction": (0.0, 1.0),
+}
+_VERDICT_KEYS = frozenset({
+    "result", "order_result", "reason_code",
+    "execution_eligible", "analytical_result"})
+
+
+def _fold_key(key):
+    folded = _fold_label(key)
+    if folded is None:
+        return None
+    return "".join(ch for ch in folded if ch.isalnum())
+
+
+def _twin_keys(snap):
+    """Respelled twins of verdict/sizing keys (size9c): a
+    second contradictory read of result/lots/... beside the
+    exact key — the record is ambiguous, never clean fact."""
+    twins = []
+    for key in snap:
+        if key in _VERDICT_KEYS or key in _SIZING_RANGES:
+            continue
+        folded = _fold_key(key)
+        if folded and any(
+                folded == _fold_key(k)
+                for k in _VERDICT_KEYS | set(_SIZING_RANGES)):
+            twins.append(key)
+    return twins
+
+
+def _sanitize_sizing(value, depth=0):
+    """Deep-copy with sizing fields validated and secrets
+    redacted (size9c); other shapes keep _safe_copy rules."""
+    out = _safe_copy(value, depth)
+    if isinstance(value, dict) and isinstance(out, dict):
+        for key in list(out):
+            if key in _SIZING_RANGES:
+                num = _num(_snap(value).get(key))
+                lo, hi = _SIZING_RANGES[key]
+                out[key] = num if num is not None \
+                    and lo <= num <= hi else None
+            elif isinstance(out[key], (dict, list)):
+                out[key] = _sanitize_sizing(
+                    _snap(value).get(key), depth + 1)
+            elif isinstance(out[key], str):
+                out[key] = _redact_secrets(out[key])
+                if _fold_key(key) in (
+                        "token", "secret", "password",
+                        "apikey", "bot_token"):
+                    out[key] = "<redacted>"
+    elif isinstance(value, (list, tuple)) \
+            and isinstance(out, list):
+        rows = _rows(value)
+        out = [_sanitize_sizing(rows[i], depth + 1)
+               if i < len(rows) else item
+               for i, item in enumerate(out)]
+    elif isinstance(out, str):
+        out = _redact_secrets(out)
+    return out
 
 
 def _num(v):
@@ -231,7 +319,7 @@ def _safe_copy(v, depth=0):
     if v is None or isinstance(v, bool):
         return v
     if isinstance(v, str):
-        return _plain(v)[:10000]
+        return _redact_secrets(_plain(v)[:10000])
     if isinstance(v, int):
         out = int.__int__(v)
         return out if abs(out) <= 10 ** 15 else None
@@ -455,7 +543,26 @@ def terminal_decision(decision: dict | None) -> dict | None:
     if not isinstance(decision, dict):
         return None
     dec = _snap(decision)
-    out = {k: _safe_copy(v) for k, v in dec.items()}
+    out = {k: _sanitize_sizing(v) for k, v in dec.items()}
+    for key in list(out):
+        if key in _SIZING_RANGES:
+            num = _num(dec.get(key))
+            lo, hi = _SIZING_RANGES[key]
+            out[key] = num if num is not None \
+                and lo <= num <= hi else None
+    twins = _twin_keys(dec)
+    if twins:
+        # Ambiguous verdict/sizing identity (size9c): neither
+        # the exact claim nor its respelled twin survives as
+        # an order; the bucket is unresolved.
+        for key in twins:
+            out.pop(key, None)
+        if _norm_label(dec.get("result")) != "refused" \
+                and _norm_label(dec.get("order_result")) \
+                not in TERMINAL_ORDER_REFUSALS + ("refused",):
+            out["result"] = None
+            out["order_result"] = None
+            return out
     if dec.get("result") is _AMBIGUOUS \
             or dec.get("order_result") is _AMBIGUOUS:
         # Ambiguous verdict identity: neither label survives,
@@ -496,6 +603,12 @@ def decision_bucket(decision: dict | None) -> str:
     take); refusal recognition is respell-tolerant.
     """
     dec = _snap(decision)
+    if _twin_keys(dec):
+        if _norm_label(dec.get("result")) == "refused" \
+                or _norm_label(dec.get("order_result")) \
+                in TERMINAL_ORDER_REFUSALS + ("refused",):
+            return "refused"
+        return "unresolved"
     if any(dec.get(k) is _AMBIGUOUS for k in (
             "result", "order_result", "reason_code",
             "execution_eligible")):
@@ -1313,7 +1426,7 @@ def assessment_block(*, outcome: str,
             if rows:
                 block[key] = rows
             continue
-        block[key] = _safe_copy(value)
+        block[key] = _sanitize_sizing(value)
     return block
 
 

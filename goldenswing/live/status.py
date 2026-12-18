@@ -37,6 +37,8 @@ from __future__ import annotations
 
 import math
 import re
+from decimal import Decimal
+from fractions import Fraction
 
 STATE_NAMES = {
     0: "IDLE", 1: "HTF_ZONE_APPROACH", 2: "LIQUIDITY_SWEEP",
@@ -63,14 +65,53 @@ def _finite(value) -> float | None:
             v = float(int.__int__(value))
         except OverflowError:
             return None
-    elif type(value).__module__ == "numpy":
+    elif isinstance(value, Decimal):
         try:
-            v = float(value)
-        except (TypeError, ValueError, OverflowError):
+            v = float(Decimal.__str__(value))
+        except (ValueError, OverflowError):
             return None
+    elif isinstance(value, Fraction):
+        num = Fraction.numerator.fget(value)
+        den = Fraction.denominator.fget(value)
+        if num.bit_length() > 8192 or den.bit_length() > 8192:
+            return None
+        v = num / den
+    elif _numpy_base(value) is not None:
+        item = _numpy_base(value).item(value)
+        if type(item) not in (int, float):
+            return None
+        v = float(item)
     else:
         return None
-    return v if math.isfinite(v) else None
+    return (v + 0.0) if math.isfinite(v) else None
+
+
+def _numpy_base(value):
+    for cls in type(value).__mro__:
+        if cls.__module__ == "numpy" and cls.__name__ != "bool_":
+            return cls
+    return None
+
+
+_SECRET_RE = re.compile(
+    r"(?i)(bearer\s+\S+|sk-[A-Za-z0-9_\-]{8,}"
+    r"|(?:api[_\- ]?key|token|password|passwd|secret)"
+    r"\s*[:=]\s*\S+)")
+
+
+def _copy_value(value, depth=0):
+    """Bounded deep copy of stored containers (size9b):
+    build_snapshot aliased nested plan/min_lot dicts, so a
+    caller mutation after the snapshot rewrote the desk."""
+    if depth > 8:
+        return None
+    if isinstance(value, dict):
+        return {k: _copy_value(v, depth + 1)
+                for k, v in list(dict.items(value))[:512]}
+    if type(value) in (list, tuple):
+        return [_copy_value(v, depth + 1)
+                for v in list(value)[:512]]
+    return value
 
 
 def _dict(value) -> dict:
@@ -80,7 +121,7 @@ def _dict(value) -> dict:
     if not isinstance(value, dict):
         return {}
     try:
-        return dict(dict.items(value))
+        return _copy_value(value)
     except Exception:  # noqa: BLE001 — unreadable = absent
         return {}
 
@@ -97,9 +138,13 @@ def _v(value, fmt="{:.1f}", default="n/a"):
 
 def _money(value):
     v = _finite(value)
-    if v is None:
+    if v is None or abs(v) > 1e15:
         return "n/a"
     sign = "+" if v >= 0 else "-"
+    if v != 0 and abs(v) < 10000 \
+            and abs(v * 100 - round(v * 100)) > 1e-9:
+        amt = f"{abs(v):.6f}".rstrip("0").rstrip(".")
+        return f"{sign}${amt}"
     return f"{sign}${abs(v):.2f}"
 
 
@@ -117,6 +162,28 @@ def _direction(value) -> int | None:
     return value if type(value) is int and value in (1, -1) \
         else None
 
+def _lots_text(value) -> str:
+    """Broker lots or n/a (size9b): 0.01 rendered 0.0,
+    -5/1e308/0.015 rendered as fact."""
+    v = _finite(value)
+    if v is None or v < 0.01 or v > 50 \
+            or abs(v * 100 - round(v * 100)) > 1e-9:
+        return "n/a"
+    return f"{v:.2f}"
+
+
+def _price_text(value) -> str:
+    v = _finite(value)
+    if v is None or v <= 0 or v > 1e6:
+        return "n/a"
+    return f"{v:.2f}".rstrip("0").rstrip(".") \
+        if abs(v * 100 - round(v * 100)) <= 1e-9 else f"{v:.1f}"
+
+
+def _bounded(value, lo, hi):
+    v = _finite(value)
+    return v if v is not None and lo <= v <= hi else None
+
 
 _SEPARATORS = re.compile(
     r"[\x00-\x1f\x7f\u0085\u2028\u2029\u202a-\u202e"
@@ -128,7 +195,9 @@ def _text(value, default="n/a") -> str:
     never a lying __str__), separators/bidi/control folded so
     a field cannot forge status rows, length capped."""
     if type(value) is str:
-        text = _SEPARATORS.sub(" ", value).strip()[:300]
+        text = _SECRET_RE.sub(
+            "[redacted]",
+            _SEPARATORS.sub(" ", value).strip())[:300]
         return text if text else default
     if type(value) is bool:
         return str(value)
@@ -310,8 +379,8 @@ def format_trade_status(snap: dict) -> str:
     mgmt = _dict(s.get("management"))
     plan = _dict(tr.get("plan"))
     style = tr.get("style") or mgmt.get("style") or "n/a"
-    lines.append(f"Trade: {d_txt} {_v(tr.get('lots'))} @ "
-                 f"{_v(tr.get('entry_price'))}, "
+    lines.append(f"Trade: {d_txt} {_lots_text(tr.get('lots'))} @ "
+                 f"{_price_text(tr.get('entry_price'))}, "
                  f"entry type {_text(tr.get('entry_type'))}, "
                  f"entry time {_text(tr.get('entry_time'))}, "
                  f"fill {_text(tr.get('fill_status'))}, "
@@ -319,13 +388,22 @@ def format_trade_status(snap: dict) -> str:
     # Sizing formula, rendered with its live inputs (owner ruling
     # 2026-10-24): the authorized risk is k x equity x C, C held
     # at 1.0 — no honest confidence field exists at order time.
-    _k = (_finite(tr.get("risk_pct")) or 0.0) / 100.0
-    _eq = _finite(_dict(s.get("margin")).get("equity")) or 0.0
-    lines.append(f"Size: lots {_v(tr.get('lots'))}, multiplier "
-                 f"{_v(mgmt.get('size_mult') or plan.get('size_mult'))}x, "
+    _risk_pct = _bounded(tr.get("risk_pct"), 0.0, 1e6)
+    _k = (_risk_pct or 0.0) / 100.0
+    _eq = _bounded(_dict(s.get("margin")).get("equity"),
+                   0.0, 1e15) or 0.0
+    _mult_raw = mgmt.get("size_mult")
+    if _mult_raw is None:
+        _mult_raw = plan.get("size_mult")
+    _mult = _bounded(_mult_raw, 0.0, 1.0)
+    _mult_txt = (f"{_mult:.2f}".rstrip("0").rstrip(".")
+                 if _mult else "n/a")
+    _risk_usd = _bounded(tr.get("risk_usd"), 0.0, 1e15)
+    lines.append(f"Size: lots {_lots_text(tr.get('lots'))}, "
+                 f"multiplier {_mult_txt}x, "
                  f"reason {_text(tr.get('size_reason', mgmt.get('confirm_kind')))}, "
-                 f"$ risk {_money(tr.get('risk_usd'))} "
-                 f"(k {_k} x ${_eq:.2f} equity x C 1.0)")
+                 f"$ risk {_money(_risk_usd)} "
+                 f"(k {_k:g} x ${_eq:.2f} equity x C 1.0)")
     # Min-lot floor: the min order is 0.01 lots; SL is
     # invalidation, never shrunk to fit a risk target.
     ml = _dict(s.get("min_lot"))
@@ -481,10 +559,10 @@ def format_trade_desk(snap: dict) -> str | None:
     d_txt = "LONG" if direction == 1 else (
         "SHORT" if direction == -1 else "trade")
     verdict = f"Verdict: {d_txt}"
-    if _finite(tr.get("lots")) is not None:
-        verdict += f" {_v(tr.get('lots'), '{:.2f}')}"
-    if _finite(tr.get("entry_price")) is not None:
-        verdict += f" @ {_v(tr.get('entry_price'))}"
+    if _lots_text(tr.get("lots")) != "n/a":
+        verdict += f" {_lots_text(tr.get('lots'))}"
+    if _price_text(tr.get("entry_price")) != "n/a":
+        verdict += f" @ {_price_text(tr.get('entry_price'))}"
     if _finite(cur.get("price")) is not None:
         verdict += f", now {_v(cur.get('price'))}"
     if _finite(cur.get("pnl_r")) is not None:

@@ -153,27 +153,27 @@ def test_sizing_result_ok_rejects_lying_lots():
 
 # ------------------------------------------------------------- Kelly
 def test_kelly_lying_params_and_rows():
-    wins = [{"r_net": 2.0}] * 20
+    wins = [{"r_net": 2.0} for _ in range(20)]
     # Stored cap 0.02 binds; the claimed cap 1.0 must not lift it.
     assert kelly_fraction(wins, cap=LF(0.02, 1.0))["fraction"] <= 0.02
-    losses = [{"r_net": -1.0}] * 20
+    losses = [{"r_net": -1.0} for _ in range(20)]
     assert kelly_fraction(
         losses, cap=0.02, floor=LF(0.005, 0.02))["fraction"] == 0.005
     # Stored r_net -1 is a loss population, not claimed +10 wins.
-    ev = kelly_fraction([{"r_net": LF(-1, 10)}] * 20, cap=0.02)
+    ev = kelly_fraction([{"r_net": LF(-1, 10)} for _ in range(20)], cap=0.02)
     assert ev["win_rate"] == 0.0 and ev["fraction"] == 0.005
     # A dict subclass whose __getitem__ fabricates wins: stored
     # r_net is the population.
     class LRow(dict):
         def __getitem__(self, key):
             return 10.0
-    ev = kelly_fraction([LRow(r_net=-1.0)] * 20, cap=0.02)
+    ev = kelly_fraction([LRow(r_net=-1.0) for _ in range(20)], cap=0.02)
     assert ev["win_rate"] == 0.0
     # min_n stored 20: one win is still cold start.
     ev = kelly_fraction([{"r_net": 2.0}], cap=0.02, min_n=LI(20, 1))
     assert ev["source"] == "cold_start"
     # Honest Fraction / numpy r_net and cap read at face value.
-    ev = kelly_fraction([{"r_net": Fraction(2)}] * 20,
+    ev = kelly_fraction([{"r_net": Fraction(2)} for _ in range(20)],
                         cap=Fraction(2, 100))
     assert ev["win_rate"] == 1.0 and ev["fraction"] <= 0.02
 

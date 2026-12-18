@@ -101,8 +101,8 @@ def _runner_stub(**cfg_kw):
     runner.cfg = NS(risk_pct=0.02, margin_buffer_pct=5.0,
                     margin_shield_pct=40.0, **cfg_kw)
     runner.journal = NS(
-        performance=lambda: NS(rows=[{"playbook": "hot_scalp",
-                                     "r_net": 2.0}] * 30),
+        performance=lambda: NS(rows=[{"playbook": "hot_scalp", "r_net": 2.0}
+                                     for _ in range(30)]),
         log_note=lambda *a, **k: None)
     runner.guards = NS(state={"consecutive_losses": 0})
     runner._alignment = NS(golden_swing=True)

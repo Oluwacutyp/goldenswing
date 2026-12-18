@@ -83,12 +83,18 @@ runner owns submission and journaling.
 
 from __future__ import annotations
 
+import base64
+import codecs
+import html
 import math
+import re
+import sys
 import threading
 import unicodedata
+import urllib.parse
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from decimal import ROUND_FLOOR, Decimal
+from decimal import Decimal, localcontext
 from fractions import Fraction
 
 #: Friction reserve fraction kept from every stop-tightening refund.
@@ -116,10 +122,16 @@ _KELLY_ROW_CAP = 200_000
 
 
 def _tick_ok(tick_size: Decimal, tick_value: Decimal) -> bool:
+    # Ratio at high precision (size9a): a 64-digit tick_value just
+    # past the ratio ceiling rounded INTO the envelope at the
+    # default 28-digit context.
+    with localcontext() as ctx:
+        ctx.prec = 60
+        ratio = tick_value / tick_size if tick_size else None
     return (_TICK_SIZE_MIN <= tick_size <= _TICK_SIZE_MAX
             and _TICK_VALUE_MIN <= tick_value <= _TICK_VALUE_MAX
-            and _TICK_RATIO_MIN <= tick_value / tick_size
-            <= _TICK_RATIO_MAX)
+            and ratio is not None
+            and _TICK_RATIO_MIN <= ratio <= _TICK_RATIO_MAX)
 
 
 def _read_twice(getter) -> Decimal:
@@ -134,12 +146,45 @@ def _read_twice(getter) -> Decimal:
     return first
 
 
+def _read_twice_opt(getter):
+    """_read_twice for an optional field (VOLUME_LIMIT): None and
+    a value are different reads; a flipping limit that showed
+    None first silently dropped the broker ceiling (size9a)."""
+    first = getter()
+    second = getter()
+    first_d = None if first is None else D(first)
+    second_d = None if second is None else D(second)
+    if first_d != second_d:
+        raise ValueError("flipping spec field")
+    return first_d
+
+
+def _snapshot_twice(read):
+    """Two full passes over a spec/constraints snapshot (size9a):
+    per-field double-reads pass an A,A,B,B flipping getter — the
+    pair sized at A while every later reader (margin gate,
+    journal) sees B.  The whole tuple must repeat."""
+    first = read()
+    second = read()
+    if first != second:
+        raise ValueError("flipping spec snapshot")
+    return first
+
+
 def _numpy_plain(x):
-    """Plain float/int for a numpy scalar, else None.  Module-name
-    check, never an import: live sizing must not drag numpy in.
+    """Plain float/int for a numpy scalar, else None.  Identity
+    check against the loaded numpy module, never an import: live
+    sizing must not drag numpy in.  A module-NAME check alone
+    (size9a) let any class spoof ``__module__ = "numpy"`` and run
+    a user callback from item() mid-judgment — minting risk_money
+    and appending forged Kelly wins while the cap was read.
     numpy bool_ is not a number (size6a)."""
     if type(x).__module__ != "numpy" \
             or type(x).__name__ == "bool_":
+        return None
+    module = sys.modules.get("numpy")
+    if module is None \
+            or getattr(module, type(x).__name__, None) is not type(x):
         return None
     try:
         v = x.item()
@@ -221,7 +266,9 @@ def D(x) -> Decimal:
             if x.numerator.bit_length() > 8192 \
                     or x.denominator.bit_length() > 8192:
                 raise ValueError("sizing fraction too many bits")
-            out = Decimal(x.numerator) / Decimal(x.denominator)
+            with localcontext() as ctx:
+                ctx.prec = 60
+                out = Decimal(x.numerator) / Decimal(x.denominator)
         else:
             v = _numpy_plain(x)
             if v is None:
@@ -263,13 +310,19 @@ class VolumeConstraints:
         lim = None
         if limit is not None:
             lim = D(limit)
+            if lim < 0:
+                # A negative ceiling is corrupt evidence, never
+                # a constraints object a caller might trust
+                # outside size_for_risk's envelope (size9a).
+                raise ValueError(f"negative volume limit: {limit!r}")
             if lim == 0:
                 lim = None
-        return cls(
-            min_volume=_read_twice(lambda: spec.volume_min),
-            max_volume=_read_twice(lambda: spec.volume_max),
-            step=_read_twice(lambda: spec.volume_step),
-            limit=lim)
+        min_v, max_v, step_v = _snapshot_twice(lambda: (
+            _read_twice(lambda: spec.volume_min),
+            _read_twice(lambda: spec.volume_max),
+            _read_twice(lambda: spec.volume_step)))
+        return cls(min_volume=min_v, max_volume=max_v,
+                   step=step_v, limit=lim)
 
 
 def quantize_down(raw: Decimal, step: Decimal) -> Decimal:
@@ -292,8 +345,15 @@ def quantize_down(raw: Decimal, step: Decimal) -> Decimal:
         # Denormal step quantized through context rounding to a
         # non-step lot count; past-money raw is not lots (size7a).
         raise ValueError(f"degenerate quantize inputs: {raw}/{step}")
-    steps = (raw / step).to_integral_value(rounding=ROUND_FLOOR)
-    return steps * step
+    # Exact step-count (size9a): Decimal division at the default
+    # 28-digit context rounded a raw a hair below a step multiple
+    # UP to that multiple — quantize_down emitted lots ABOVE raw.
+    # Fraction arithmetic on Decimals is exact at any digit count.
+    steps = Fraction(raw) // Fraction(step)
+    with localcontext() as ctx:
+        ctx.prec = len(str(abs(steps))) \
+            + len(Decimal.as_tuple(step).digits) + 10
+        return Decimal(steps) * step
 
 
 @dataclass
@@ -357,87 +417,36 @@ class SizingResult:
             coherent = raw < lots and realized >= risk
         else:
             coherent = lots <= raw and realized <= risk
-        return (0 < lots <= _VOL_CEIL and raw >= 0 and risk > 0
-                and realized >= 0 and drag == risk - realized
-                and coherent)
+        # Zero realized risk under positive lots, past-money risk
+        # and sub-floor lots are shapes size_for_risk cannot emit
+        # (size9a) — forged evidence, never an order.
+        with localcontext() as ctx:
+            ctx.prec = 60
+            drag_ok = drag == risk - realized
+        return (_VOL_MIN_FLOOR <= lots <= _VOL_CEIL and raw >= 0
+                and 0 < risk <= _MONEY_MAX and realized > 0
+                and drag_ok and coherent)
 
     @property
     def estimated_stop_exposure(self) -> Decimal:
         """Alias for realized_risk under its honest name: the
         exposure at the stop if the trade is placed at these lots.
-        Final loss can exceed it (gaps/slippage)."""
-        return self.realized_risk
+        Final loss can exceed it (gaps/slippage).  Stored value
+        only (size9a): a Decimal subclass lying in __float__
+        journaled a fabricated exposure through float() here."""
+        value = self.realized_risk
+        if isinstance(value, Decimal) and value.is_finite():
+            return Decimal(Decimal.__str__(value))
+        return D(value)
 
 
-def size_for_risk(risk_money, stop_distance, spec, *,
-                  constraints: VolumeConstraints | None = None,
-                  open_volume=Decimal(0)) -> SizingResult:
-    """Lots for one layer: risk_money / (stop ticks * tick value),
-    step-quantized down, limit- and min-checked.
-
-    ``spec`` is live/risk.py's SymbolSpec (floats) — converted via
-    D() at the boundary; all arithmetic after that is Decimal.
-
-    Below-minimum rule (owner ruling 2026-10-24): when the
-    step-quantized size falls below the broker minimum, the result
-    is sized AT the minimum with ``min_override=True`` — the
-    engine trades, never abandons.  The caller journals the flag
-    and the estimated stop exposure on every such record.
-    """
+def _size_arith(risk_money, stop_distance, tick_size,
+                tick_value, cons, open_vol) -> SizingResult:
+    # Arithmetic at 60-digit precision (size9a): the default
+    # 28-digit context rounded realized risk / drag at the
+    # boundary, so an honest result could read realized >
+    # risk (or drag != risk - realized) and fail its own ok.
     zero = Decimal(0)
-    try:
-        # Caller scalars snapshotted BEFORE any spec/constraints
-        # getter runs (size8a): open_volume was read after the
-        # tick getters, and a tick_value property that erased
-        # the caller's open-volume cell sized 10 lots into
-        # 0.01 of VOLUME_LIMIT headroom.
-        risk_money = D(risk_money)
-        stop_distance = D(stop_distance)
-        open_vol = D(open_volume)
-        # Supplied-but-falsy constraints (0/""/[]/False) are junk,
-        # not "use the spec": the old `or` silently dropped a
-        # supplied ceiling and sized at VOLUME_MAX (size4d).
-        if constraints is None:
-            cons = VolumeConstraints.from_spec(spec)
-        else:
-            # Constraints snapshotted BEFORE the spec tick reads
-            # and re-read for consistency (size7a): a tick getter
-            # mutating cons.max_volume, or a flipping cons getter,
-            # previously widened the ceiling after validation.
-            _lim = constraints.limit
-            cons = VolumeConstraints(
-                _read_twice(lambda: constraints.min_volume),
-                _read_twice(lambda: constraints.max_volume),
-                _read_twice(lambda: constraints.step),
-                D(_lim) if _lim is not None else None)
-        tick_size = _read_twice(lambda: spec.tick_size)
-        tick_value = _read_twice(lambda: spec.tick_value)
-    except Exception:  # noqa: BLE001 - unreadable input declines
-        return SizingResult("decline_nonpositive", None, zero,
-                            zero, zero, zero)
-    # Degenerate broker constraints decline, never emit: min > max
-    # previously floored UP past VOLUME_MAX (60 lots on a 50 cap),
-    # inf risk sized at the cap, inf stop floored to the minimum
-    # with infinite realized risk (sizing lane 2026-12-13).
-    # Sub-tick stop (size5a): a stop distance below one price
-    # tick is unrepresentable geometry — $20 over a 0.001 stop
-    # (tick 0.01) sized VOLUME_MAX while spread alone exceeds
-    # the stop many times over.  Decline, never mint max lots
-    # from an epsilon denominator.  Exactly one tick still sizes.
-    if risk_money <= 0 or risk_money > _MONEY_MAX \
-            or stop_distance < tick_size \
-            or stop_distance > _MONEY_MAX \
-            or not _tick_ok(tick_size, tick_value) \
-            or cons.min_volume < _VOL_MIN_FLOOR \
-            or cons.max_volume < cons.min_volume \
-            or cons.max_volume > _VOL_CEIL \
-            or cons.step < _VOL_MIN_FLOOR \
-            or cons.step > _VOL_CEIL \
-            or (cons.limit is not None
-                and not 0 <= cons.limit <= _VOL_CEIL) \
-            or not 0 <= open_vol <= _VOL_CEIL:
-        return SizingResult("decline_nonpositive", None, zero,
-                            risk_money, zero, zero)
     ticks = stop_distance / tick_size
     risk_per_lot = ticks * tick_value
     # Arithmetic past float range declines, never crashes/emits
@@ -502,6 +511,127 @@ def size_for_risk(risk_money, stop_distance, spec, *,
                         risk_money - realized)
 
 
+
+def size_for_risk(risk_money, stop_distance, spec, *,
+                  constraints: VolumeConstraints | None = None,
+                  open_volume=Decimal(0)) -> SizingResult:
+    """Lots for one layer: risk_money / (stop ticks * tick value),
+    step-quantized down, limit- and min-checked.
+
+    ``spec`` is live/risk.py's SymbolSpec (floats) — converted via
+    D() at the boundary; all arithmetic after that is Decimal.
+
+    Below-minimum rule (owner ruling 2026-10-24): when the
+    step-quantized size falls below the broker minimum, the result
+    is sized AT the minimum with ``min_override=True`` — the
+    engine trades, never abandons.  The caller journals the flag
+    and the estimated stop exposure on every such record.
+    """
+    zero = Decimal(0)
+    try:
+        # Caller scalars snapshotted BEFORE any spec/constraints
+        # getter runs (size8a): open_volume was read after the
+        # tick getters, and a tick_value property that erased
+        # the caller's open-volume cell sized 10 lots into
+        # 0.01 of VOLUME_LIMIT headroom.
+        risk_money = D(risk_money)
+        stop_distance = D(stop_distance)
+        open_vol = D(open_volume)
+        # Supplied-but-falsy constraints (0/""/[]/False) are junk,
+        # not "use the spec": the old `or` silently dropped a
+        # supplied ceiling and sized at VOLUME_MAX (size4d).
+        if constraints is None:
+            cons = VolumeConstraints.from_spec(spec)
+        else:
+            # Constraints snapshotted BEFORE the spec tick reads
+            # and re-read for consistency (size7a): a tick getter
+            # mutating cons.max_volume, or a flipping cons getter,
+            # previously widened the ceiling after validation.
+            # The limit is double-read too (size9a): it was read
+            # once, so a flipping limit showed None and dropped
+            # the ceiling.  Whole-tuple two-pass (size9a) catches
+            # A,A,B,B getters the per-field double-read passes.
+            _min, _max, _step, _lim = _snapshot_twice(lambda: (
+                _read_twice(lambda: constraints.min_volume),
+                _read_twice(lambda: constraints.max_volume),
+                _read_twice(lambda: constraints.step),
+                _read_twice_opt(lambda: constraints.limit)))
+            cons = VolumeConstraints(_min, _max, _step, _lim)
+        tick_size, tick_value = _snapshot_twice(lambda: (
+            _read_twice(lambda: spec.tick_size),
+            _read_twice(lambda: spec.tick_value)))
+    except Exception:  # noqa: BLE001 - unreadable input declines
+        return SizingResult("decline_nonpositive", None, zero,
+                            zero, zero, zero)
+    # Degenerate broker constraints decline, never emit: min > max
+    # previously floored UP past VOLUME_MAX (60 lots on a 50 cap),
+    # inf risk sized at the cap, inf stop floored to the minimum
+    # with infinite realized risk (sizing lane 2026-12-13).
+    # Sub-tick stop (size5a): a stop distance below one price
+    # tick is unrepresentable geometry — $20 over a 0.001 stop
+    # (tick 0.01) sized VOLUME_MAX while spread alone exceeds
+    # the stop many times over.  Decline, never mint max lots
+    # from an epsilon denominator.  Exactly one tick still sizes.
+    if risk_money <= 0 or risk_money > _MONEY_MAX \
+            or stop_distance < tick_size \
+            or stop_distance > _MONEY_MAX \
+            or not _tick_ok(tick_size, tick_value) \
+            or cons.min_volume < _VOL_MIN_FLOOR \
+            or cons.max_volume < cons.min_volume \
+            or cons.max_volume > _VOL_CEIL \
+            or cons.step < _VOL_MIN_FLOOR \
+            or cons.step > _VOL_CEIL \
+            or (cons.limit is not None
+                and not 0 <= cons.limit <= _VOL_CEIL) \
+            or not 0 <= open_vol <= _VOL_CEIL:
+        return SizingResult("decline_nonpositive", None, zero,
+                            risk_money, zero, zero)
+    with localcontext() as ctx:
+        ctx.prec = 60
+        return _size_arith(risk_money, stop_distance, tick_size,
+                           tick_value, cons, open_vol)
+
+
+# Leet fold, mirroring the tick book's _canon (exec9c/size9a):
+# "r_n3t" / "w1n" / "alert1d" respelled verdict fields past the
+# twin check while the tick book already folded them.
+_LEET = {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+         "7": "t", "8": "b", "@": "a", "$": "s"}
+
+# Extra homoglyphs for verdict words only (size9a): Greek iota /
+# omega / epsilon / tau / upsilon and Armenian lookalikes in a
+# field name are a respelling, never a distinct field.  The pool
+# identity table stays the tick book's exact mirror.
+_ROW_CONFUSABLES = {
+    "\u03b9": "i", "\u03c9": "w", "\u03b5": "e", "\u03c4": "t",
+    "\u03c5": "u", "\u03bd": "n", "\u0578": "n", "\u0585": "o",
+    "\u0565": "e", "\u0561": "a", "\u056b": "i", "\u056c": "l",
+    "\u0574": "m", "\u0575": "y", "\u057c": "r", "\u057d": "u",
+    "\u057f": "t",
+}
+
+
+def _leet_fold(text: str) -> str:
+    # Word-position leet only, fixpoint (tick _canon shape), so
+    # numeric identities keep their digits and the fold is
+    # idempotent.
+    for _pass in range(4):
+        folded = []
+        for i, c in enumerate(text):
+            if c in _LEET:
+                prev = text[i - 1] if i else ""
+                nxt = text[i + 1] if i + 1 < len(text) else ""
+                if (prev.isalpha() and not nxt.isdigit()) or \
+                        (nxt.isalpha() and not (
+                            prev.isalpha() or prev.isdigit())):
+                    c = _LEET[c]
+            folded.append(c)
+        if "".join(folded) == text:
+            break
+        text = "".join(folded)
+    return text
+
+
 def _canon_row_key(key) -> str:
     if not isinstance(key, str):
         return ""
@@ -509,11 +639,67 @@ def _canon_row_key(key) -> str:
     # Homoglyph fold (size8a): Cyrillic/Greek lookalikes in a
     # verdict key ("w\u0456n") canon'd to a non-ASCII string
     # that matched nothing.  _KEY_CONFUSABLES is the pool's
-    # fold table, resolved at call time.
+    # fold table, resolved at call time.  Leet + i/l fold
+    # (size9a) mirror the tick book: "w1n" and "win" are one
+    # verdict word ("wln"), never two.
+    text = _leet_fold(text)
     return "".join(
-        _KEY_CONFUSABLES.get(ch, ch) for ch in text.casefold()
+        _ROW_CONFUSABLES.get(
+            ch, _KEY_CONFUSABLES.get(ch, ch))
+        for ch in text.casefold()
         if ch.isalnum()
-        and unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
+        and unicodedata.category(ch) not in ("Cf", "Mn", "Me")
+    ).replace("i", "l")
+
+
+def _canon_variants(key) -> set:
+    """Canon of a key/result plus its encoded respellings
+    (size9a): percent-, HTML-entity-, unicode-escape-, base64-,
+    hex- and ROT13-encoded verdict words ("r%5fnet",
+    "cl9uZXQ=", "725f6e6574", "e_arg") evaded the twin check
+    while naming the same field.  Bounded: keys are already
+    length-capped by the caller."""
+    if not isinstance(key, str):
+        return set()
+    text = str.__str__(key)
+    variants = {_canon_row_key(text)}
+    decoded = [urllib.parse.unquote(text), html.unescape(text),
+               codecs.decode(text, "rot_13")]
+    if "\\u" in text or "\\x" in text:
+        try:
+            decoded.append(
+                text.encode("ascii", "ignore")
+                .decode("unicode_escape"))
+        except (UnicodeDecodeError, ValueError):
+            pass
+    stripped = text.strip()
+    if re.fullmatch(r"[0-9a-fA-F]{4,}", stripped) \
+            and len(stripped) % 2 == 0:
+        try:
+            decoded.append(bytes.fromhex(stripped).decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    if re.fullmatch(r"[A-Za-z0-9+/=_-]{4,}", stripped):
+        try:
+            padded = stripped + "=" * (-len(stripped) % 4)
+            decoded.append(
+                base64.b64decode(padded, validate=False)
+                .decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    for cand in decoded:
+        if cand and cand != text and len(cand) <= 128:
+            variants.add(_canon_row_key(cand))
+    return variants
+
+
+# Verdict field canons under _canon_row_key (win -> "wln",
+# alert_id -> "alertld" after the i/l fold).
+_VERDICT_KEYS = frozenset(
+    {"rnet", "wln", "result", "pnlmoney", "alertld"})
+_RESULT_WIN = frozenset(
+    {"wln", "wlnner", "proflt", "tp", "takeproflt"})
+_RESULT_LOSS = frozenset({"loss", "loser", "sl", "stoploss"})
 
 
 def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
@@ -607,6 +793,8 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
         broken = rows is not None
     _seen = 0
     _seen_alerts = set()
+    _seen_rows = set()
+    _seen_row_refs = []
     while True:
         _seen += 1
         if _seen > _KELLY_ROW_CAP:
@@ -634,6 +822,17 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
             # __float__.  Non-dict rows are unreadable evidence.
             if not isinstance(r, dict):
                 raise TypeError("row not a dict")
+            # Aliased row object (size9a): [row] * 20 minted the
+            # Kelly cap from ONE trade — the same dict object
+            # cannot be twenty journal rows.  Distinct dicts with
+            # identical values stay distinct trades.
+            if id(r) in _seen_rows:
+                raise TypeError("aliased row object")
+            _seen_rows.add(id(r))
+            # Retain the reference: a streamed row freed after
+            # reading lets the next dict reuse its id, which
+            # would false-positive as aliasing (size9a).
+            _seen_row_refs.append(r)
             # Row shape cap (size8a): a 200k-key row cost >1s of
             # twin scanning per row on the order path; honest
             # PerformanceBook rows carry ~11 short keys.
@@ -652,9 +851,7 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
                 # r_net while only the exact key was checked.
                 if _k not in ("r_net", "win", "result",
                               "pnl_money", "alert_id") and \
-                        _canon_row_key(_k) in (
-                            "rnet", "win", "result", "pnlmoney",
-                            "alertid"):
+                        _canon_variants(_k) & _VERDICT_KEYS:
                     raise TypeError("respelled verdict twin")
             raw_r = dict.__getitem__(r, "r_net")
             value = _plain_float(raw_r)
@@ -668,14 +865,19 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
                     raise TypeError("win field contradicts r_net")
             if dict.__contains__(r, "result"):
                 _res = dict.__getitem__(r, "result")
-                if not isinstance(_res, str):
+                if not isinstance(_res, str) \
+                        or len(str.__str__(_res)) > 128:
                     raise TypeError("result field unreadable")
-                _res = _canon_row_key(_res)
-                if (_res == "win") != (value > 0) and \
-                        _res in ("win", "loss", "breakeven"):
-                    raise TypeError(
-                        "result field contradicts r_net")
-                if _res == "breakeven" and value != 0:
+                # Synonym/leet/encoded verdicts (size9a):
+                # "l0ss"/"loser"/"sl" over a positive r_net (and
+                # "w1n"/"winner"/"tp" over a negative) evaded the
+                # exact-word contradiction check.
+                _res_variants = _canon_variants(_res)
+                if (_res_variants & _RESULT_WIN and value <= 0) \
+                        or (_res_variants & _RESULT_LOSS
+                            and value >= 0) \
+                        or ("breakeven" in _res_variants
+                            and value != 0):
                     raise TypeError(
                         "result field contradicts r_net")
             if dict.__contains__(r, "pnl_money"):
@@ -693,16 +895,30 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
             if dict.__contains__(r, "alert_id"):
                 _aid = dict.__getitem__(r, "alert_id")
                 _aid_key = None
-                if isinstance(_aid, (str, int)) \
-                        and not isinstance(_aid, bool) and (
-                            not isinstance(_aid, str)
-                            or len(str.__str__(_aid)) <= 256):
+                if _aid is None or (isinstance(_aid, str)
+                                    and str.__str__(_aid) == ""):
+                    _aid_key = None  # honestly unknown identity
+                elif isinstance(_aid, str):
+                    if len(str.__str__(_aid)) > 512:
+                        raise TypeError("alert_id too long")
+                    # Separator-only identity folds empty and
+                    # raises in _layer_key (size9a): junk, never
+                    # a dedupe-free pass.
                     _aid_key = _layer_key(_aid)
-                elif type(_aid) is float \
-                        and math.isfinite(_aid) \
-                        and _aid == int(_aid) \
-                        and abs(_aid) <= 10 ** 18:
-                    _aid_key = str(int(_aid))
+                elif isinstance(_aid, bool):
+                    raise TypeError("alert_id unreadable")
+                else:
+                    # Numeric dress (size9a): Decimal/Fraction/
+                    # float-subclass/numpy alert ids evaded the
+                    # dedupe entirely — the same id x20 in
+                    # Decimal dress minted the cap.  D() reads
+                    # the stored value; junk types raise there
+                    # and the row is absent evidence.
+                    _aid_dec = D(_aid)
+                    with localcontext() as _ctx:
+                        _ctx.prec = 60
+                        _aid_norm = _aid_dec.normalize()
+                    _aid_key = _layer_key(format(_aid_norm, "f"))
                 # One alert, one closed trade (size8a): the same
                 # alert_id x20 (duplicate-close shape) minted
                 # the Kelly cap from a single win.  Unknown /
@@ -829,10 +1045,13 @@ class _PoolLayer:
                 or stop > _MONEY_MAX \
                 or not _tick_ok(tick_size, tick_value):
             raise ValueError("unreadable layer fields")
-        dist = (entry - stop) * D(int.__int__(self.direction))
-        if dist <= 0:
-            return Decimal(0)
-        return lots * (dist / tick_size) * tick_value
+        with localcontext() as ctx:
+            ctx.prec = 60
+            dist = (entry - stop) \
+                * D(int.__int__(self.direction))
+            if dist <= 0:
+                return Decimal(0)
+            return lots * (dist / tick_size) * tick_value
 
 
 _KEY_CONFUSABLES = {
@@ -891,19 +1110,28 @@ def _layer_key(layer_id) -> str:
     # addition is the duplicate-booking suffix: "same#dup2"
     # is a distinct leg of identity "same", never identity
     # "same-dup2", so the suffix is preserved verbatim.
+    # Size9a: exec9c widened the tick canon again (leet fold,
+    # i/l fold, whitespace strip) and the pool never followed —
+    # "alert-i"/"alert-l" and "fa1se"/"false" are ONE trigger
+    # there and were two pool legs here.  Mirror it exactly.
+    # The #dup suffix itself respells ("#DUP2", "#dup02",
+    # trailing separator): one leg, never three.
     suffix = ""
-    hash_at = text.rfind("#dup")
-    if hash_at >= 0 and text[hash_at + 4:].isdigit() \
-            and text[hash_at + 4:]:
-        suffix = "#dup" + str(int(text[hash_at + 4:]))
-        text = text[:hash_at]
-    decomposed = unicodedata.normalize("NFKD", text)
+    dup_match = re.search(r"#dup(\d+)[^A-Za-z0-9]*$", text,
+                          re.IGNORECASE)
+    if dup_match:
+        suffix = "#dup" + str(int(dup_match.group(1)))
+        text = text[:dup_match.start()]
+    decomposed = _leet_fold(unicodedata.normalize("NFKD", text))
     kept = []
     for c in decomposed:
         if unicodedata.category(c) in ("Cf", "Mn", "Me"):
             continue
-        kept.append(_KEY_CONFUSABLES.get(c, c))
-    folded = "".join(kept).casefold()
+        c = _KEY_CONFUSABLES.get(c, c)
+        if c.isspace():
+            continue
+        kept.append(c)
+    folded = "".join(kept).casefold().replace("i", "l")
     out = []
     i = 0
     while i < len(folded):
@@ -930,7 +1158,14 @@ def _layer_key(layer_id) -> str:
         if part.isdigit():
             part = part.lstrip("0") or "0"
         parts.append(part)
-    return "-".join(parts) + suffix
+    key = "-".join(parts) + suffix
+    if not parts and text:
+        # Separator/whitespace-only identity (size9a): "---"
+        # folded to "" and could book/release the honest
+        # empty-alert_id leg.  The empty STRING stays a bookable
+        # identity; junk that folds empty raises.
+        raise ValueError("layer id folds empty")
+    return key
 
 
 def _pool_direction(value) -> int | None:
@@ -1016,7 +1251,11 @@ class RiskPool:
         try:
             # Capped at the money ceiling (size7a): a 1e308
             # budget minted infinite headroom in Decimal form.
-            return min(_MONEY_MAX, max(Decimal(0), D(self.budget)))
+            # getattr (size9a): an unpickled/__new__ pool has no
+            # budget attribute and crashed every read instead of
+            # failing closed at zero.
+            return min(_MONEY_MAX, max(
+                Decimal(0), D(getattr(self, "budget", None))))
         except ValueError:
             return Decimal(0)
 
@@ -1070,6 +1309,67 @@ class RiskPool:
             seen.add(id(layer))
         return layers
 
+    def _ledger_snapshot(self, sane):
+        """Atomicity snapshot before any external read (size9a):
+        a spec getter reentering the pool removed a booked leg
+        (or inflated the budget) while authorize priced the new
+        layer, and the ceiling check then ran against the erased
+        ledger.  Fingerprint + restore make authorize /
+        book_filled / stop moves atomic against callbacks."""
+        layers = {}
+        for key, layer in dict.items(sane):
+            layers[key] = (layer, layer.lots, layer.entry,
+                           layer.stop, layer.direction,
+                           layer.tick_size, layer.tick_value,
+                           layer.accounted)
+        return (sane, layers,
+                getattr(self, "budget", None),
+                getattr(self, "friction_frac", None),
+                "budget" in self.__dict__,
+                "friction_frac" in self.__dict__)
+
+    def _ledger_changed(self, snap) -> bool:
+        sane, layers, budget, friction, _hb, _hf = snap
+        if getattr(self, "_layers", None) is not sane:
+            return True
+        if getattr(self, "budget", None) is not budget \
+                or getattr(self, "friction_frac", None) \
+                is not friction:
+            return True
+        if dict.__len__(sane) != len(layers):
+            return True
+        for key, saved in layers.items():
+            layer = dict.get(sane, key)
+            if layer is not saved[0]:
+                return True
+            current = (layer, layer.lots, layer.entry, layer.stop,
+                       layer.direction, layer.tick_size,
+                       layer.tick_value, layer.accounted)
+            if any(a is not b for a, b in zip(current, saved)):
+                return True
+        return False
+
+    def _ledger_restore(self, snap) -> None:
+        sane, layers, budget, friction, had_budget, had_friction \
+            = snap
+        for saved in layers.values():
+            layer = saved[0]
+            (layer.lots, layer.entry, layer.stop, layer.direction,
+             layer.tick_size, layer.tick_value,
+             layer.accounted) = saved[1:]
+        dict.clear(sane)
+        for key, saved in layers.items():
+            dict.__setitem__(sane, key, saved[0])
+        self._layers = sane
+        if had_budget:
+            self.budget = budget
+        else:
+            self.__dict__.pop("budget", None)
+        if had_friction:
+            self.friction_frac = friction
+        else:
+            self.__dict__.pop("friction_frac", None)
+
     def consumption(self) -> Decimal:
         with self._locked():
             return self._consumption_locked()
@@ -1096,7 +1396,9 @@ class RiskPool:
                 accounted = D(layer.accounted)
             except Exception:  # noqa: BLE001 - raw risk stands
                 accounted = raw
-            total += max(Decimal(0), accounted, raw)
+            with localcontext() as ctx:
+                ctx.prec = 60
+                total += max(Decimal(0), accounted, raw)
         return min(Decimal("1.7976931348623157e308"),
                    max(Decimal(0), total))
 
@@ -1131,6 +1433,10 @@ class RiskPool:
             if math.isinf(out):
                 return math.copysign(1.7976931348623157e308, out)
             return out if math.isfinite(out) else 0.0
+        # One consumption snapshot (size9a): state() recomputed
+        # consumption per field, so consumed/headroom could
+        # journal two different ledgers if a layer field mutated
+        # between the reads.
         with self._locked():
             sane = self._sane_layers()
             layers = {k: {"lots": _f(v.lots),
@@ -1139,11 +1445,12 @@ class RiskPool:
                           "accounted": _f(v.accounted)}
                       for k, v in dict.items(sane)} \
                 if sane is not None else {}
-            return {"budget": _f(self._sane_budget()),
-                    "consumed": _f(self._consumption_locked()),
-                    "headroom": _f(max(
-                        Decimal(0), self._sane_budget()
-                        - self._consumption_locked())),
+            budget = self._sane_budget()
+            consumed = self._consumption_locked()
+            return {"budget": _f(budget),
+                    "consumed": _f(consumed),
+                    "headroom": _f(max(Decimal(0),
+                                       budget - consumed)),
                     "layers": layers}
 
     # ------------------------------------------------ writes
@@ -1185,11 +1492,23 @@ class RiskPool:
         if any(_pool_direction(layer.direction) != direction_v
                for layer in dict.values(sane)):
             return False
+        # Atomic against callbacks (size9a, extending order7c):
+        # snapshot BEFORE every external read — a spec getter
+        # that removed a booked leg or inflated the budget while
+        # pricing passed the old after-reads check, because the
+        # erasure was already in the "before" picture.
+        snap = self._ledger_snapshot(sane)
         try:
             lots_d, entry_d, stop_d = D(lots), D(entry), D(stop)
-            tick_size = _read_twice(lambda: spec.tick_size)
-            tick_value = _read_twice(lambda: spec.tick_value)
+            tick_size, tick_value = _snapshot_twice(lambda: (
+                _read_twice(lambda: spec.tick_size),
+                _read_twice(lambda: spec.tick_value)))
         except Exception:  # noqa: BLE001 - unreadable layer books nothing
+            if self._ledger_changed(snap):
+                self._ledger_restore(snap)
+            return False
+        if self._ledger_changed(snap):
+            self._ledger_restore(snap)
             return False
         if not _tick_ok(tick_size, tick_value) \
                 or not _pool_geometry_ok(
@@ -1202,21 +1521,16 @@ class RiskPool:
                            tick_value=tick_value,
                            accounted=Decimal(0))
         layer.accounted = layer.raw_risk()
-        # Order7c reentrancy: a spec getter reentering the pool
-        # booked the real leg under this key while it was being
-        # priced, and the outer setitem overwrote it with the
-        # smaller leg (consumption 1250 -> 12.5).  Re-validate
-        # the ledger AFTER every external read and after the
-        # consumption sum; a changed ledger refuses, never
-        # overwrites or double-books past the ceiling.
-        before = {k: id(v) for k, v in dict.items(sane)}
         consumption = self._consumption_locked()
-        sane_now = self._sane_layers()
-        if sane_now is not sane or dict.__contains__(sane, key) \
-                or {k: id(v) for k, v in dict.items(sane)} \
-                != before:
+        if self._ledger_changed(snap) \
+                or dict.__contains__(sane, key):
+            self._ledger_restore(snap)
             return False
-        if consumption + layer.accounted > self._sane_budget():
+        with localcontext() as ctx:
+            ctx.prec = 60
+            over = consumption + layer.accounted \
+                > self._sane_budget()
+        if over:
             return False
         dict.__setitem__(sane, key, layer)
         return True
@@ -1253,11 +1567,21 @@ class RiskPool:
         if any(_pool_direction(layer.direction) != direction_v
                for layer in dict.values(sane)):
             return False
+        # Atomic against callbacks (size9a, authorize shape):
+        # a spec getter erasing a leg mid-pricing is rolled
+        # back and the fill books nothing.
+        snap = self._ledger_snapshot(sane)
         try:
             lots_d, entry_d, stop_d = D(lots), D(entry), D(stop)
-            tick_size = _read_twice(lambda: spec.tick_size)
-            tick_value = _read_twice(lambda: spec.tick_value)
+            tick_size, tick_value = _snapshot_twice(lambda: (
+                _read_twice(lambda: spec.tick_size),
+                _read_twice(lambda: spec.tick_value)))
         except Exception:  # noqa: BLE001 - unreadable layer
+            if self._ledger_changed(snap):
+                self._ledger_restore(snap)
+            return False
+        if self._ledger_changed(snap):
+            self._ledger_restore(snap)
             return False
         if not _tick_ok(tick_size, tick_value) \
                 or not _pool_geometry_ok(
@@ -1270,10 +1594,9 @@ class RiskPool:
                            tick_value=tick_value,
                            accounted=Decimal(0))
         layer.accounted = layer.raw_risk()
-        # Order7c reentrancy, authorize shape: never overwrite
-        # a leg a spec getter booked under this key mid-pricing.
-        sane_now = self._sane_layers()
-        if sane_now is not sane or dict.__contains__(sane, key):
+        if self._ledger_changed(snap) \
+                or dict.__contains__(sane, key):
+            self._ledger_restore(snap)
             return False
         dict.__setitem__(sane, key, layer)
         return True
@@ -1303,7 +1626,20 @@ class RiskPool:
             raise ValueError(
                 f"unreadable pool ledger for layer {layer_id}")
         layer = self._get_layer(sane, layer_id)
-        new_stop_d = D(new_stop)  # junk stop: ValueError, by contract
+        # Atomic against callbacks (size9a): a stop object whose
+        # read reentered the pool and removed a leg refunded
+        # against an erased ledger.
+        snap = self._ledger_snapshot(sane)
+        try:
+            new_stop_d = D(new_stop)  # junk: ValueError, by contract
+        except ValueError:
+            if self._ledger_changed(snap):
+                self._ledger_restore(snap)
+            raise
+        if self._ledger_changed(snap):
+            self._ledger_restore(snap)
+            raise ValueError(
+                f"pool ledger changed mid-move for {layer_id}")
         if new_stop_d < Decimal("1e-4"):
             # A zero/negative stop is not a price: for a short it
             # read as risk fully released and refunded the pool
@@ -1361,8 +1697,9 @@ class RiskPool:
         # friction_frac=-100 refunded 100x the tightening and
         # minted full headroom under a still-open layer.
         try:
-            friction = min(Decimal(1),
-                           max(Decimal(0), D(self.friction_frac)))
+            friction = min(Decimal(1), max(
+                Decimal(0),
+                D(getattr(self, "friction_frac", None))))
         except ValueError:
             friction = FRICTION_FRAC
         # Order6c: a refund is earned ONLY by a raw-risk
@@ -1373,14 +1710,16 @@ class RiskPool:
         # each time reconcile re-synced the unchanged broker
         # stop, minting the reserve as headroom.  A profit-side
         # epsilon tighten (raw already 0) refunded it too.
-        if new_risk < old_raw:
-            layer.accounted = max(
-                new_risk,
-                old - (Decimal(1) - friction)
-                * (old_raw - new_risk))
-        else:
-            layer.accounted = old
-        return old - layer.accounted
+        with localcontext() as ctx:
+            ctx.prec = 60
+            if new_risk < old_raw:
+                layer.accounted = max(
+                    new_risk,
+                    old - (Decimal(1) - friction)
+                    * (old_raw - new_risk))
+            else:
+                layer.accounted = old
+            return old - layer.accounted
 
     def book_external_stop(self, layer_id: str, new_stop) -> Decimal:
         with self._locked():
@@ -1406,7 +1745,17 @@ class RiskPool:
             raise ValueError(
                 f"unreadable pool ledger for layer {layer_id}")
         layer = self._get_layer(sane, layer_id)
-        new_stop_d = D(new_stop)
+        snap = self._ledger_snapshot(sane)
+        try:
+            new_stop_d = D(new_stop)
+        except ValueError:
+            if self._ledger_changed(snap):
+                self._ledger_restore(snap)
+            raise
+        if self._ledger_changed(snap):
+            self._ledger_restore(snap)
+            raise ValueError(
+                f"pool ledger changed mid-move for {layer_id}")
         entry = D(layer.entry)
         if new_stop_d <= 0 or entry <= 0 \
                 or abs(entry - new_stop_d) > entry / 2:
