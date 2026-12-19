@@ -20,7 +20,13 @@ from goldenswing.execution import signal_log as S
 from goldenswing.live.market_hours import trading_day
 
 SECRET = "SECRETVAL8BZZZ"
-NOW = datetime.now(timezone.utc)
+# Fixed clock inside one trading day: NOW-1h crossed the
+# 18:00 ET trading-day open whenever the suite ran in the
+# first hour after it, so TS fell in the PREVIOUS trading
+# day and the summary for DAY honestly excluded the close
+# (battery58).  The summary filter was right; the fixture
+# clock was not.
+NOW = datetime(2026, 1, 15, 15, 0, tzinfo=timezone.utc)
 TS = (NOW - timedelta(hours=1)).isoformat()
 DAY = trading_day(NOW).isoformat()
 OPEN = {"type": "open", "playbook": "pb", "alert_id": "a1",

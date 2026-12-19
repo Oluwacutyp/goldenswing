@@ -192,8 +192,12 @@ def _num_text(value: float, places: int = 2,
     dressed = boundary is not None \
         and round(value, places) == round(boundary, places) \
         and abs(value - boundary) > 1e-12
-    sub_cent = exact and abs(value * 100
-                             - round(value * 100)) > 1e-6
+    # Overflow (battery58): value*100 is inf at 1e308 and
+    # round(inf) raised OverflowError out of the refusal
+    # detail — a huge finite spread must still refuse in
+    # words.  Sub-cent precision only exists at price scale.
+    sub_cent = exact and abs(value) < 1e15 and abs(
+        value * 100 - round(value * 100)) > 1e-6
     if not dressed and not sub_cent:
         return f"{value:.{places}f}"
     text = f"{value:.10f}".rstrip("0")

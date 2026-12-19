@@ -1206,6 +1206,56 @@ def _studies_cfg(studies, panel_frame, view, times, frames):
     return aux, lines, sub, ledger, extra
 
 
+def _parse_fresh_stamp(stamp, ref_ts=None):
+    """Parse a freshness stamp in either runner shape: full
+    ISO, or the yearless "%m-%d %H:%M" the role headers have
+    always carried.  Yearless stamps take the year that lands
+    closest to ``ref_ts`` (the drawn last bar) when given,
+    else the current year, stepping back a year when that
+    would put the stamp in the future (battery58: the cfg
+    sanitizer parsed only ISO, so every honest yearless
+    stamp read as forged and the header freshness vanished).
+    Returns an aware datetime or None."""
+    from datetime import datetime as _dt
+    if not isinstance(stamp, str):
+        return None
+    stamp = stamp.strip()
+    try:
+        parsed = _dt.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        parsed = None
+    if parsed is not None:
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed
+    try:
+        base = _dt.strptime(stamp, "%m-%d %H:%M")
+    except ValueError:
+        return None
+    now = _dt.now(timezone.utc)
+    years = {now.year, now.year - 1}
+    if ref_ts is not None:
+        try:
+            years.add(_dt.fromtimestamp(
+                float(ref_ts), timezone.utc).year)
+        except (OverflowError, OSError, ValueError):
+            pass
+    cands = []
+    for year in years:
+        try:
+            cands.append(base.replace(
+                year=year, tzinfo=timezone.utc))
+        except ValueError:
+            continue
+    if not cands:
+        return None
+    if ref_ts is not None:
+        return min(cands, key=lambda c: abs(
+            c.timestamp() - float(ref_ts)))
+    past = [c for c in cands if c <= now]
+    return max(past) if past else min(cands)
+
+
 def _fresh_line(tf: str, freshness) -> str:
     """The SPEC §8.4 freshness stamp for one role's header.
     Only the runner's own shapes ride: a real, non-future
@@ -1218,39 +1268,20 @@ def _fresh_line(tf: str, freshness) -> str:
     last = _plain(_get(row, "last_bar"))
     if last is not None:
         stamp = last.strip()
-        parsed = None
         from datetime import datetime as _dt
-        try:
-            parsed = _dt.fromisoformat(stamp.replace("Z", "+00:00"))
-        except ValueError:
-            try:
-                parsed = _dt.strptime(stamp, "%m-%d %H:%M").replace(
-                    year=_dt.now(timezone.utc).year)
-            except ValueError:
-                parsed = None
-        if parsed is not None:
-            if parsed.tzinfo is None:
-                parsed = parsed.replace(tzinfo=timezone.utc)
-            from datetime import datetime as _dt
-            if parsed.year >= 2000 and (
-                    parsed - _dt.now(timezone.utc)
-                    ).total_seconds() <= 120:
-                bits.append(f"last bar {stamp[:64]}")
+        parsed = _parse_fresh_stamp(stamp)
+        if parsed is not None and parsed.year >= 2000 and (
+                parsed - _dt.now(timezone.utc)
+                ).total_seconds() <= 120:
+            bits.append(f"last bar {stamp[:64]}")
     quality = _plain(_get(row, "quality"))
     if quality in ("healthy", "ok") and bits:
         # Healthy over an ancient last bar (web9c) is a forged
         # all-clear: freshness is judged against the clock.
         from datetime import datetime as _dt2
-        _age = None
-        try:
-            _p = _dt2.fromisoformat(
-                bits[0][len("last bar "):].replace(
-                    "Z", "+00:00"))
-            if _p.tzinfo is None:
-                _p = _p.replace(tzinfo=timezone.utc)
-            _age = (_dt2.now(timezone.utc) - _p).total_seconds()
-        except ValueError:
-            _age = None
+        _p = _parse_fresh_stamp(bits[0][len("last bar "):])
+        _age = ((_dt2.now(timezone.utc) - _p).total_seconds()
+                if _p is not None else None)
         _tf_s = _TF_MINUTES_C.get(tf, 60) * 60 \
             if isinstance(tf, str) else 3600
         if _age is None or _age > max(2 * _tf_s, 86400):
@@ -2049,21 +2080,14 @@ def _clean_cfg(cfg: dict) -> dict:
         _m = re.match(r"last bar ([0-9TZ:+.\- ]{4,64}?)"
                       r"(?: · data (\w+))?$", _fresh)
         _quality = _m.group(2) if _m else None
-        _stamp_ts = None
-        if _m:
-            from datetime import datetime as _dt
-            _raw = _m.group(1).strip()
-            try:
-                _parsed = _dt.fromisoformat(
-                    _raw.replace("Z", "+00:00"))
-                if _parsed.tzinfo is None:
-                    _parsed = _parsed.replace(
-                        tzinfo=timezone.utc)
-                _stamp_ts = _parsed.timestamp()
-            except ValueError:
-                _stamp_ts = None
         _last_ts = (out["bars"][-1].get("time")
                     if out["bars"] else None)
+        _stamp_ts = None
+        if _m:
+            _parsed = _parse_fresh_stamp(
+                _m.group(1).strip(), ref_ts=_last_ts)
+            _stamp_ts = (_parsed.timestamp()
+                         if _parsed is not None else None)
         _now = _time.time()
         if _stamp_ts is None or _stamp_ts > _now + 120 \
                 or _last_ts is None \

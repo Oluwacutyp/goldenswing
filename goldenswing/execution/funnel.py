@@ -1544,11 +1544,16 @@ def classify_reason(reason: str) -> str:
                     + r"(?![a-z0-9])", low):
                 before = low[max(0, m.start() - 24):m.start()]
                 after = low[m.end():m.end() + 8]
+                # Folded text (census8b): separators are "."
+                # and leet folds l->i, so "not friction" reads
+                # "not.friction" and "=false" reads "=faise" —
+                # the negation check must speak the folded
+                # dialect or it never fires (battery58).
                 if re.search(
-                        r"\b(not|no|never|without|isnt|isn't|"
-                        r"non)[\s_-]*$", before) \
-                        or after.startswith(("=false",
-                                             "= false")):
+                        r"(?<![a-z0-9])(not|no|never|without|"
+                        r"isnt|isn't|non)[\s_.\-]*$", before) \
+                        or after.startswith(("=false", "= false",
+                                             "=faise", "=.faise")):
                     continue
                 return True
         return False

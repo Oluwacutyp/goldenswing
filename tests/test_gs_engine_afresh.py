@@ -308,6 +308,14 @@ def test_full_warmup_status_order_on_fake_mt5(tmp_path, monkeypatch,
 
     monkeypatch.setattr(_mh, "xauusd_market_open",
                         lambda dt: True)
+    # The Friday-close gate reads the same weekend wall clock
+    # (battery58: regime.session refusal) — same override,
+    # same reason; the gate itself is covered by
+    # test_entry_gates.
+    import goldenswing.execution.mt5_runner as _mr
+
+    monkeypatch.setattr(_mr, "is_friday_close",
+                        lambda now, hour=None: False)
     feed, executor = runner.feed, runner.executor
     # Fresh tick again before the order leg (see _pull_fresh_tick
     # above): status rendering may itself have aged the tick.

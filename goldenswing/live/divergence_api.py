@@ -294,8 +294,18 @@ def _strict_journal_object(pairs):
     return obj
 
 
-def _reject_journal_constant(name):
-    raise ValueError(f"non-finite {name}")
+def _journal_constant(name):
+    """Bare NaN/Infinity constants parse to their float value
+    (battery58): rejecting the whole line hid an active
+    divergence whose DISPLAY field carried NaN
+    (detected_at) — fail-open by invisibility.  Deciding
+    fields still refuse non-finite values where they are
+    read (seq via _record_seq, needs_review via `is True`,
+    clearance seq via _closes_active), so a NaN seq still
+    decides nothing (web9a) while the row stays visible and
+    its display fields sanitize to None (web4c)."""
+    return {"NaN": float("nan"), "Infinity": float("inf"),
+            "-Infinity": float("-inf")}[name]
 
 
 def _validate_journal_path(journal_path) -> str:
@@ -358,14 +368,16 @@ def _read_journal_records(journal_path: str) -> list[dict]:
                 try:
                     # Strict lines (web9a): duplicate keys were
                     # last-wins, so a clearance naming seq 99
-                    # then seq 1 closed the active seq 1, and
-                    # bare NaN/Infinity constants parsed as
-                    # numbers. An ambiguous line is corrupt:
-                    # skipped, leaving the divergence active.
+                    # then seq 1 closed the active seq 1. An
+                    # ambiguous line is corrupt: skipped,
+                    # leaving the divergence active.  Bare
+                    # NaN/Infinity constants parse as floats
+                    # and are refused by the deciding-field
+                    # readers (see _journal_constant).
                     d = json.loads(
                         line,
                         object_pairs_hook=_strict_journal_object,
-                        parse_constant=_reject_journal_constant)
+                        parse_constant=_journal_constant)
                 except (json.JSONDecodeError, RecursionError,
                         ValueError):
                     continue

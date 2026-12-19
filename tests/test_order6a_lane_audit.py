@@ -165,7 +165,12 @@ def test_composed_live_order_happy_taken(tmp_path):
     feed.connect()
     r = _runner(tmp_path, feed=feed, executor=FakeExecutor())
     r._stack = TimeframeStack.from_frames(feed.warm_start_all())
-    r._last_tick = {"mid": 2000.0, "bid": 1999.85, "ask": 2000.15}
+    # Preserve _runner's weekend clock pin (tick "time"):
+    # overwriting it drops the evaluation clock to the
+    # Saturday stack/wall clock and the market-closed
+    # calendar rightly refuses every order (battery58).
+    r._last_tick = {**(r._last_tick or {}), "mid": 2000.0,
+                    "bid": 1999.85, "ask": 2000.15}
     r._build_chart = lambda *a, **k: (None, [])
     r._build_signal_view = lambda *a, **k: (None, None)
     r._send_alert = lambda *a, **k: None
@@ -377,7 +382,10 @@ def _live_runner(tmp_path, result):
     ex.place_order = place
     r = _runner(tmp_path, feed=feed, executor=ex)
     r._stack = TimeframeStack.from_frames(feed.warm_start_all())
-    r._last_tick = {"mid": 2000.0, "bid": 1999.85, "ask": 2000.15}
+    # Preserve _runner's weekend clock pin — see the
+    # composed happy-path tick above (battery58).
+    r._last_tick = {**(r._last_tick or {}), "mid": 2000.0,
+                    "bid": 1999.85, "ask": 2000.15}
     r.notes = []
     r.journal.log_note = r.notes.append
     # Rendering is not the seam under audit; keep the run tight.
@@ -387,6 +395,28 @@ def _live_runner(tmp_path, result):
     r._send_alert = lambda *a, **k: r.alerts.append(
         a[0] if a else "")
     return r
+
+
+def test_live_runner_preserves_weekend_clock_pin(tmp_path,
+                                                  monkeypatch):
+    # Battery58: _runner pins a midweek tick when the real
+    # market is closed; _live_runner overwriting _last_tick
+    # without the pin dropped the evaluation clock to the
+    # Saturday stack and the market-closed calendar refused
+    # every live order (63 reds across order6a-9a).  Simulate
+    # the closed market any day: the pin must survive.
+    import goldenswing.live.market_hours as mh
+    monkeypatch.setattr(mh, "xauusd_market_open",
+                        lambda *a, **k: False)
+    r = _live_runner(tmp_path, lambda req, out: out)
+    # Restore the real calendar before dispatch: the pin is a
+    # midweek instant, so the honest calendar reads it open.
+    monkeypatch.undo()
+    assert r._last_tick.get("time")
+    assert r._last_tick["mid"] == 2000.0
+    stats = {}
+    r._place_live_order(PB, _live_sig(), stats)
+    assert stats.get("executed", 0) == 1
 
 
 def _live_sig():

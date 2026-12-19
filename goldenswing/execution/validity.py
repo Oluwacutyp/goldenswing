@@ -463,7 +463,12 @@ def _decoded_known(text: str):
                 padded, validate=False).decode("ascii"))
         except Exception:  # noqa: BLE001,S110 — not base64
             pass
-    candidates.append(raw.lower().translate(_ROT13))
+    # Rot13 only with enough letters to be a respelling: a
+    # 1-2 letter plain name ("b") rot13s onto a known voice
+    # ("o", the open-price key) and was renamed to it
+    # (battery58) — short names keep their own identity.
+    if len(raw) >= 3:
+        candidates.append(raw.lower().translate(_ROT13))
     for cand in candidates:
         if cand and cand.isascii() and re.fullmatch(
                 r"[A-Za-z0-9_ -]+", cand):

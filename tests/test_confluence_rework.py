@@ -478,7 +478,13 @@ def test_point3_fresh_h4_poi_absorption_produces_layer1_authorization_without_st
         departure_atr=2.5, swing_ts="2026-10-18T00:00:00+00:00")
     runner._structural_zones = [zone]
     runner._stack = SimpleNamespace(frames=frames)
-    runner._last_tick = {"mid": 4114.0, "spread": 0.3}
+    runner._last_tick = {"mid": 4114.0, "spread": 0.3,
+                         # Tick clock = frame clock (Wed 13:00 UTC):
+                         # a timeless tick fell back to the wall
+                         # clock, so the Friday-close gate refused
+                         # these orders whenever the suite ran
+                         # Fri >= 15:00 ET (battery58).
+                         "time": "2026-10-21T13:00:00+00:00"}
     h1 = frames["H1"]
     sig = SimpleNamespace(
         direction=1, score=72.0, entry_ref=4114.0,
@@ -702,7 +708,13 @@ def _drive_floor(tmp_path, *, verdict_extra, fake):
         departure_atr=2.5, swing_ts="2026-10-18T00:00:00+00:00")
     runner._structural_zones = [zone]
     runner._stack = SimpleNamespace(frames=frames)
-    runner._last_tick = {"mid": 4114.0, "spread": 0.3}
+    runner._last_tick = {"mid": 4114.0, "spread": 0.3,
+                         # Tick clock = frame clock (Wed 13:00 UTC):
+                         # a timeless tick fell back to the wall
+                         # clock, so the Friday-close gate refused
+                         # these orders whenever the suite ran
+                         # Fri >= 15:00 ET (battery58).
+                         "time": "2026-10-21T13:00:00+00:00"}
     runner._score_for = lambda **kw: fake
     h1 = frames["H1"]
     sig = SimpleNamespace(

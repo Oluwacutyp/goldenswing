@@ -343,7 +343,12 @@ def test_pending_layer_fills_onto_position(tmp_path):
 def _signal_path_runner(tmp_path, h1):
     runner = _runner(tmp_path)
     runner._stack = SimpleNamespace(frames={"H1": h1})
-    runner._last_tick = {"mid": 102.0, "bid": 101.95, "ask": 102.05}
+    # Time pinned midweek (battery58): a timeless tick reads
+    # the wall clock and a weekend run refused the retest
+    # order at the Friday-close gate, not the filter.
+    runner._last_tick = {"time": "2026-10-14T12:00:00+00:00",
+                         "mid": 102.0, "bid": 101.95,
+                         "ask": 102.05}
     runner._build_chart = lambda *a, **k: (None, None)
     runner._send_alert = lambda *a, **k: None
     return runner

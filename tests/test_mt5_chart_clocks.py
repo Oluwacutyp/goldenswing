@@ -395,17 +395,24 @@ class TestProvenance:
         frames = _frames()
         cc = chart_clocks_for(playbook="h1_trigger",
                               route="h1_roster", entry_clock="M15")
-        fresh = {"H1": {"last_bar": "11-09 07:00",
-                        "quality": "healthy"},
-                 "H4": {"last_bar": "11-09 04:00", "quality": ""},
-                 "M15": {"last_bar": "11-09 07:45", "quality": ""}}
+        # Honest stamps (battery58): the old fixture claimed
+        # 11-09 bars over frames ending 11-04 and "healthy"
+        # weeks later — exactly the forged freshness web9c
+        # refuses.  Stamps name each frame's real last bar;
+        # quality is a word that survives its own age.
+        def _stamp(tf):
+            return frames[tf].index[-1].strftime("%m-%d %H:%M")
+        fresh = {"H1": {"last_bar": _stamp("H1"),
+                        "quality": "degraded"},
+                 "H4": {"last_bar": _stamp("H4"), "quality": ""},
+                 "M15": {"last_bar": _stamp("M15"), "quality": ""}}
         pages = tv_page.build_role_pages(
             frames=frames, lifecycle=_lc(), playbook="h1_trigger",
             entry_clock="M15", clocks=cc, freshness=fresh)
-        assert "last bar 11-09 07:00" in pages[0]
-        assert "data healthy" in pages[0]
+        assert f"last bar {_stamp('H1')}" in pages[0]
+        assert "data degraded" in pages[0]
         assert _cfg(pages[1])["header"]["fresh"] \
-            == "last bar 11-09 04:00"
+            == f"last bar {_stamp('H4')}"
 
     def test_png_stamps_carry_clocks(self):
         from goldenswing.charts import screenshot

@@ -1497,6 +1497,17 @@ def _wrap_frame_setter(fn):
         # earner shape with m15_df/m1_df).  Only body errors
         # fail closed.
         signature.bind(self, *args, **kwargs)
+        if not _identity_ok(self):
+            # A shadow that predates the setter is not the
+            # setter's doing: restoring here absolved it and
+            # the next scan minted under the pinned name
+            # (battery58: lying hierarchy vocabulary set
+            # before set_frames traded the original shape).
+            # Refuse without restoring, like the other seams;
+            # only a mutation DURING the setter body (below)
+            # is restored.
+            self.last_error = "playbook identity shadowed"
+            return None
 
         def clean(value):
             if type(value) is pd.DataFrame:

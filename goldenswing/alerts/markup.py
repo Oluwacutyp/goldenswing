@@ -105,9 +105,18 @@ _JOINER_INVISIBLE_RE = re.compile(
 # them into a fabricated token either (tg9c: "T\u200bAKE" /
 # "T\u2060AKE" cleaned to a rendered TAKE the source never
 # showed as one word): it becomes a space, like the joiners.
+# Only the invisible/format subset spaces: C0 controls, DEL/C1
+# and lone surrogates are transport poison and still DROP
+# exactly as the statuslat pin holds ("a\x00b" -> "ab",
+# "hi\ud800there" -> "hithere") — tg9c's fabricated-token
+# concern is the invisible dress a reader cannot see.
 _UNCLEAN_JOINER_RE = re.compile(
-    "(?<=[A-Za-z0-9])" + _UNCLEAN_RE.pattern +
-    "+(?=[A-Za-z0-9])")
+    "(?<=[A-Za-z0-9])"
+    "[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e"
+    "\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f"
+    "\u2800\u3164\ufeff\uffa0\ufff9-\ufffb"
+    "\U000e0000-\U000e007f]+"
+    "(?=[A-Za-z0-9])")
 
 # Strong secret shapes never ride the final Telegram boundary,
 # whatever producer handed them over (tg9c): labelled values,
@@ -151,16 +160,42 @@ def _claim_tokens(text: str) -> list[str]:
             for tok in re.findall(r"[a-z0-9@$|]+", folded)]
 
 
+_STRONG_CLAIM_HEADS = frozenset({
+    "take", "filled", "execute", "executed", "closed",
+    "verdict", "rejected", "refused"})
+_CLAIM_COMPLEMENTS = frozenset({
+    "filled", "taken", "long", "short", "buy", "sell",
+    "now", "live", "signal", "executed", "closed"})
+
+
 def _is_claim_line(text: str) -> bool:
     """A verdict/claim line in any dress (tg9c): TAKE / NOT
     TAKEN / FILLED / LIVE / SIGNAL opening the line, past a
-    leading emoji/marker and leet/fullwidth respelling."""
+    leading emoji/marker and leet/fullwidth respelling.
+
+    Weak heads (live/signal/long/short/buy/sell) are ordinary
+    title words too — "🎯 Live Setup" is the hub's own section
+    header, not a LIVE claim (battery58): they claim only with
+    a verdict complement ("LIVE filled", "SIGNAL LONG") or a
+    claim separator ("LIVE — ...", "LIVE: ...").  Strong
+    verdict verbs claim on their own."""
     tokens = _claim_tokens(text)
     if not tokens:
         return False
     heads = {head.translate(_LEET_FOLD) for head in _CLAIM_HEADS}
-    return tokens[0] in heads or tokens[:2] == [
-        "not", "taken".translate(_LEET_FOLD)]
+    if tokens[:2] == ["not", "taken".translate(_LEET_FOLD)]:
+        return True
+    if tokens[0] not in heads:
+        return False
+    strong = {h.translate(_LEET_FOLD)
+              for h in _STRONG_CLAIM_HEADS}
+    if tokens[0] in strong or len(tokens) == 1:
+        return True
+    complements = {c.translate(_LEET_FOLD)
+                   for c in _CLAIM_COMPLEMENTS}
+    if tokens[1] in complements:
+        return True
+    return any(sep in text for sep in ("—", "–", ":", " - "))
 
 
 def _exact_text(text) -> str | None:

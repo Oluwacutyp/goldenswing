@@ -134,7 +134,11 @@ def test_place_live_order_uses_buffered_stop_and_tracks(tmp_path):
     # Honest tick under evaluation, as _on_tick sets it: since
     # geo5b selection refuses named on a missing tick instead of
     # fabricating an at-level price from entry_ref.
-    runner._last_tick = {"mid": 2000.0, "bid": 1999.85,
+    # Time pinned midweek (battery58): a timeless tick reads
+    # the wall clock, so a weekend run refused the order at
+    # the Friday-close gate — the same pin _runner applies.
+    runner._last_tick = {"time": "2026-10-14T12:00:00+00:00",
+                         "mid": 2000.0, "bid": 1999.85,
                          "ask": 2000.15}
     sig = SimpleNamespace(direction=1, score=80.0, entry_ref=2000.0,
                           invalidation=1990.0, targets=[2030.0],

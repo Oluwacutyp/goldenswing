@@ -193,7 +193,9 @@ def test_live_owner_inversion_far_entry_not_clean_take(tmp_path):
     r = _live_runner(tmp_path, lambda req, out: OrderResult(
         True, ticket=out.ticket, price=3670.7, volume=req.volume,
         retcode=10008))
-    r._last_tick = {"mid": 3670.7, "bid": 3670.55, "ask": 3670.85}
+    # Keep _live_runner's weekend clock pin (battery58).
+    r._last_tick = {**(r._last_tick or {}), "mid": 3670.7,
+                    "bid": 3670.55, "ask": 3670.85}
     sig = NS(direction=-1, score=80.0, entry_ref=3670.7,
              invalidation=3699.4, targets=[3621.0], atr=10.0,
              index=100)
@@ -211,7 +213,9 @@ def test_live_owner_killzone_clean_fill_still_taken(tmp_path):
     r = _live_runner(tmp_path, lambda req, out: OrderResult(
         True, ticket=out.ticket, price=3719.9, volume=req.volume,
         retcode=10009))
-    r._last_tick = {"mid": 3719.9, "bid": 3719.75, "ask": 3720.05}
+    # Keep _live_runner's weekend clock pin (battery58).
+    r._last_tick = {**(r._last_tick or {}), "mid": 3719.9,
+                    "bid": 3719.75, "ask": 3720.05}
     sig = NS(direction=-1, score=80.0, entry_ref=3719.9,
              invalidation=3730.6, targets=[3696.2], atr=10.0,
              index=100)

@@ -448,7 +448,9 @@ def test_owner_killzone_far_never_clean_take(tmp_path):
     r = _live_runner(tmp_path, lambda req, out: OrderResult(
         True, ticket=out.ticket, price=3719.9, volume=req.volume,
         retcode=10009))
-    r._last_tick = {"mid": 3600.0, "bid": 3599.85, "ask": 3600.15}
+    # Keep _live_runner's weekend clock pin (battery58).
+    r._last_tick = {**(r._last_tick or {}), "mid": 3600.0,
+                    "bid": 3599.85, "ask": 3600.15}
     sig = NS(direction=-1, score=80.0, entry_ref=3719.9,
              invalidation=3730.6, targets=[3696.2], atr=10.0,
              index=100)
