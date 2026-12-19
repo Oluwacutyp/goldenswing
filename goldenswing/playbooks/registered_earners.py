@@ -710,7 +710,8 @@ class _EarnerBase(Playbook):
         ctx_df = getattr(ctx, "df", None) \
             if ctx is not None else None
         if signal is not None and ctx_df is not None \
-                and not frame_scale_ok(entry, ctx_df):
+                and not frame_scale_ok(entry, ctx_df,
+                               index=getattr(signal, "index", None)):
             return False, "entry off the chart scale"
         target_r = _finite_number(self.target_r)
         if target_r is None or target_r <= 0:
@@ -1309,7 +1310,8 @@ class _ObMidpointBase(_EarnerBase):
         ctx_df = getattr(ctx, "df", None) \
             if ctx is not None else None
         if signal is not None and ctx_df is not None \
-                and not frame_scale_ok(entry, ctx_df):
+                and not frame_scale_ok(entry, ctx_df,
+                               index=getattr(signal, "index", None)):
             return False, "entry off the chart scale"
         if (target - entry) * d < 2.0 * risk - 1e-6 * risk:
             return False, (

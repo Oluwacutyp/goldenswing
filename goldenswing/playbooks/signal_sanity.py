@@ -395,14 +395,18 @@ def instrument_ok(ctx, instruments, label: str) -> tuple[bool, str]:
     return True, ""
 
 
-def frame_scale_ok(entry, df) -> bool:
+def frame_scale_ok(entry, df, index=None) -> bool:
     """Entry on the chart's own price scale (round10): a
     foreign-scale entry (1.08) stapled to a 3700 gold chart
     is coherent geometry for a different instrument.  The
-    band is generous — half to twice the frame's median
-    close — so resting limits and gaps stay honest; only a
-    different scale refuses.  No readable close column is
-    no scale anchor: refuse."""
+    band is generous — half to twice the SIGNAL BAR's close
+    (the frame median is only the no-index fallback) — so
+    resting limits and gaps stay honest; only a different
+    scale refuses.  Anchoring to the whole-frame median
+    erased historical candidates whenever price had moved
+    >2x across the frame (gold 2000 -> 4300: every old touch
+    read "foreign") and judged a bar by future closes.  No
+    readable close column is no scale anchor: refuse."""
     price = fin_pos(entry)
     if price is None or df is None:
         return False
@@ -416,7 +420,12 @@ def frame_scale_ok(entry, df) -> bool:
         finite = closes[np.isfinite(closes) & (closes > 0)]
         if not len(finite):
             return False
-        median = float(np.median(finite))
+        if type(index) is int and 0 <= index < len(closes) \
+                and math.isfinite(closes[index]) \
+                and closes[index] > 0:
+            median = float(closes[index])
+        else:
+            median = float(np.median(finite))
     except (KeyboardInterrupt, GeneratorExit):
         raise
     except BaseException:  # noqa: BLE001
@@ -702,7 +711,8 @@ def signal_sane(signal, ctx=None) -> tuple[bool, str]:
         # it is meaningless.  0 stays readable (unmeasured is
         # the owner band's refusal, not sanity's).
         return False, "signal ATR unmeasured"
-    if df is not None and not frame_scale_ok(entry, df):
+    if df is not None and not frame_scale_ok(
+            entry, df, index=bar_index(snap.get("index"))):
         # Foreign-scale entry on this chart (round10).
         return False, "signal entry off the chart scale"
     # The rest of the surface downstream reads (round10):

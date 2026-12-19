@@ -137,7 +137,10 @@ def _num(v) -> float | None:
                        np.int64, np.uint8, np.uint16, np.uint32,
                        np.uint64):
         return None
-    f = float(v)
+    try:
+        f = float(v)
+    except OverflowError:  # huge int is absent, never a crash
+        return None
     return f if math.isfinite(f) else None
 
 
@@ -281,11 +284,15 @@ def chain_score(state: NarrativeState) -> float:
     disp = state.displacement \
         if type(state.displacement) is dict else {}
     move = _num(disp.get("move_atr"))
-    if disp.get("valid") is True and facts_secret_free(disp) \
-            and move is not None and 0.0 <= move <= 10.0:
-        links += 1
-    else:
+    if move is None or not 0.0 <= move <= 10.0 \
+            or not facts_secret_free(disp):
         move = 0.0
+    elif disp.get("valid") is True:
+        # The LINK counts only on exact True; the measured
+        # displacement size earns its points either way
+        # (valid=1/"true" is not a confirmed link, but the
+        # move itself was still measured).
+        links += 1
     confirm = state.confirm \
         if type(state.confirm) is dict else {}
     if facts_secret_free(confirm) and confirm.get("decision") in (

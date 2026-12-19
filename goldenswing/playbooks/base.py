@@ -956,10 +956,14 @@ def _bounded_facts(value, _depth=0, _budget=None) -> bool:
     if type(value) is str:
         # Journalled verbatim: control/format text injects
         # fake journal lines, credential text leaks (round10).
+        # Newline/tab ride: honest assessment renders are
+        # multiline prose (owner_shape); other C0/DEL control
+        # text is journal injection.  Banning \n dropped every
+        # owner_shape candidate at emission (battery59).
         return len(value) <= 10000 \
             and not secret_shaped(value) \
-            and all(ord(ch) >= 32 and ord(ch) != 127
-                    for ch in value)
+            and all(ch in "\n\t" or (ord(ch) >= 32
+                    and ord(ch) != 127) for ch in value)
     if type(value) in _EXACT_NUMBERS:
         return _finite_number(value) is not None
     if type(value) in (datetime.datetime, datetime.date,
@@ -1489,17 +1493,31 @@ def _wrap_candidates(fn):
         except (KeyboardInterrupt, GeneratorExit):
             raise
         except BaseException:  # noqa: BLE001 - no scale anchor
+            _closes = None
             scale_median = None
 
         def _scale_ok(cand):
             # Foreign-scale entry on this chart (round10);
             # unset entry geometry stays the older contract.
+            # Anchor is the SIGNAL BAR's close, never the
+            # whole-frame median: price moving >2x across a
+            # long frame (gold 2000 -> 4300) made every
+            # historical touch read foreign-scale, and the
+            # median judges a bar by future closes.
             entry = _positive_price(getattr(
                 cand.outcome.signal, "entry_ref", None))
-            return entry is None or (
-                scale_median is not None
-                and 0.5 * scale_median <= entry
-                <= 2.0 * scale_median)
+            if entry is None:
+                return True
+            anchor = scale_median
+            idx = _exact_bar_index(getattr(
+                cand.outcome.signal, "index", None))
+            if _closes is not None and idx is not None \
+                    and 0 <= idx < len(_closes) \
+                    and np.isfinite(_closes[idx]) \
+                    and _closes[idx] > 0:
+                anchor = float(_closes[idx])
+            return anchor is not None \
+                and 0.5 * anchor <= entry <= 2.0 * anchor
         return _filter_emitted(
             self, out,
             lambda c: _sound_candidate(c, self.name, n_bars)
@@ -1583,7 +1601,10 @@ def _wrap_live_signal(fn):
             entry = _positive_price(
                 getattr(sig, "entry_ref", None))
             if entry is not None \
-                    and not frame_scale_ok(entry, df):
+                    and not frame_scale_ok(
+                        entry, df,
+                        index=_exact_bar_index(
+                            getattr(sig, "index", None))):
                 return False
             try:
                 stamp = getattr(sig, "timestamp", None)
@@ -2579,7 +2600,8 @@ def _bounded_plain(value, _budget=None, _depth=0):
         plain = str.__str__(value)
         return (len(plain) <= 1000
                 and not secret_shaped(plain)
-                and all(ord(ch) >= 32 and ord(ch) != 127
+                and all(ch in "\n\t" or (ord(ch) >= 32
+                        and ord(ch) != 127)
                         for ch in plain)), plain
     if isinstance(value, bool):
         return True, bool(value)

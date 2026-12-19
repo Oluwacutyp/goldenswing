@@ -49,6 +49,7 @@ def _sig(**kw):
 def _state(**kw):
     base = {"index": 10, "timestamp": "t", "close": 100.0, "atr": 1.0,
             "trend": "up", "bias": 1, "killzone": True,
+            "session": "london",
             "bull_disp_3": 1.3, "bear_disp_3": 0.0}
     base.update(kw)
     return MarketState(**base)

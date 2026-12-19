@@ -569,8 +569,10 @@ const model = {
   rsi: [{time: t + 60, value: 55}, {time: t, value: 50},
         {time: t + 120, value: 150}],
   markers: [
-    {time: t, position: "belowBar", color: "#26a69a",
+    {time: t + 120, position: "belowBar", color: "#26a69a",
      shape: "arrowUp", text: "entry"},
+    {time: t + 60, position: "belowBar", color: "#26a69a",
+     shape: "arrowUp", text: "orphan on a dropped bar"},
     {time: t, position: "moon", color: "evil", shape: "star",
      text: "junk"}],
 };

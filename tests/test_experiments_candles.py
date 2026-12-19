@@ -103,7 +103,7 @@ def test_three_push_up():
 # ------------------------------------------------------------ context
 def test_context_cells():
     st = _blank_state(10, trend="up", bias=1, killzone=True,
-                      atr_percentile=80.0)
+                      session="london", atr_percentile=80.0)
     ctx = _context(st, 1)
     assert ctx["trend_align"] == "with"
     assert ctx["killzone"] is True

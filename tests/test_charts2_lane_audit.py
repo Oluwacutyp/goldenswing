@@ -96,8 +96,10 @@ def test_studies_params_and_corrupt_bars():
         assert out is not None
         for arr in out.values():
             assert np.isfinite(arr[30:]).all()
-    vwap = studies.study_series(f.assign(volume=-100.0), "vwap")
-    assert np.isnan(vwap["vwap"]).all()
+    # All-NaN study is absent (None = not computable), never
+    # NaN geometry dressed as a drawn VWAP (battery59).
+    assert studies.study_series(
+        f.assign(volume=-100.0), "vwap") is None
     assert studies.study_series(
         pd.concat([f, f[["close"]]], axis=1), "ema_pair") is None
 

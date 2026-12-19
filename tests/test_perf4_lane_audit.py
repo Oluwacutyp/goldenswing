@@ -273,7 +273,8 @@ def test_coil_memo_copy_isolation_and_squeeze():
     (True, 101.0, 99.0, 100.0, False),
     (NAN, 101.0, 99.0, 100.0, False),
     (100.0, INF, 99.0, 100.0, False),
-    ("100", 101.0, 99.0, 100.0, True),
+    # String geometry is absent, never coerced (round10).
+    ("100", 101.0, 99.0, 100.0, False),
     (None, 101.0, 99.0, 100.0, False),
     (-100.0, 101.0, 99.0, 100.0, False),
     (100.0, 101.0, 99.0, 0.0, False),

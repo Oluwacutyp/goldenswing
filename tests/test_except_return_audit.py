@@ -391,7 +391,14 @@ def test_except_return_census():
     # and the _halt_check unknown -> True (halted).
     # Recounted exactly from tree truth; the reason/surface
     # assertions below verify every handler.
-    assert len(ending) == 251
+    # 254 on d74f3b7 (battery59, census red on pristine): +3 net
+    # ending handlers since b94e29e, all single-statement
+    # (109 -> 112; multi 119, bare-raise 8, raise-ending 22,
+    # break 1 unchanged; 112 + 119 + 22 + 1 = 254).  The three
+    # are undecodable-bytes guards (_fold_env_key -> (),
+    # _env_text_value -> None, playbook-name bytes -> continue),
+    # each absent-as-no-match, reasoned in place this lane.
+    assert len(ending) == 254
     breaks = [n for n in ending
               if isinstance(n.body[-1], ast.Break)]
     assert len(breaks) == 1
@@ -464,7 +471,9 @@ def test_except_return_census():
     # 109 on b94e29e (battery57): +4 net singles, the
     # risk9b stop-identity guards enumerated in the census
     # note above, each reasoned in place (asserted below).
-    assert len(single) == 109
+    # 112 on d74f3b7 (battery59): +3 undecodable-bytes
+    # singles enumerated in the census note above.
+    assert len(single) == 112
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (

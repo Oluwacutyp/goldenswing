@@ -2249,8 +2249,13 @@ class MarketReader:
             w = slice(max(0, t - 50), t + 1)
             hw = _price_array(high)[w]
             lw = _price_array(low)[w]
+            # Absent close: the window's own bars are still
+            # evidence, bounded by the absolute price guard —
+            # an empty band nuked an honest range to NaN
+            # beside a corrupt close (battery59).
             _band = (close / _SCALE_RATIO, close * _SCALE_RATIO) \
-                if math.isfinite(close) else (np.inf, -np.inf)
+                if math.isfinite(close) else \
+                (_ABS_PRICE_MIN, _ABS_PRICE_MAX)
             hw = hw[np.isfinite(hw) & (hw >= _band[0])
                     & (hw <= _band[1])]
             lw = lw[np.isfinite(lw) & (lw >= _band[0])
@@ -2629,8 +2634,13 @@ class MarketReader:
             _w = slice(max(0, t - 50), t + 1)
             _hw = high[_w]
             _lw = low[_w]
+            # Absent close: the window's own bars are still
+            # evidence, bounded by the absolute price guard —
+            # an empty band nuked an honest range to NaN
+            # beside a corrupt close (battery59).
             _band = (close / _SCALE_RATIO, close * _SCALE_RATIO) \
-                if math.isfinite(close) else (np.inf, -np.inf)
+                if math.isfinite(close) else \
+                (_ABS_PRICE_MIN, _ABS_PRICE_MAX)
             _hw = _hw[np.isfinite(_hw) & (_hw >= _band[0])
                       & (_hw <= _band[1])]
             _lw = _lw[np.isfinite(_lw) & (_lw >= _band[0])

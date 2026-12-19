@@ -195,8 +195,8 @@ def test_all_nan_inf_frame_unavailable_dup_cols():
 
 def test_volume_inf_window0_state_index():
     f = frame().assign(volume=np.inf)
-    assert studies.study_series(f, "vwap")["vwap"] is not None
-    assert np.isnan(studies.study_series(f, "vwap")["vwap"]).all()
+    # Inf volume: VWAP absent (None), never all-NaN geometry.
+    assert studies.study_series(f, "vwap") is None
     p = payload(view_html(frames={"H1": f}))
     assert all(b[5] is None for b in p["tfs"]["H1"]["bars"])
     # window=0 must not mean "whole frame"

@@ -110,8 +110,12 @@ def test_snapshot_pools_sorted_ties():
     prices = [4310.0, 4305.0, 4305.0, 4320.0, 4301.0, 4305.0,
               4330.0, 4302.0, 4290.0, 4295.0, 4295.0, 4280.0,
               4299.0, 4295.0, 4270.0, 4298.0, 4300.0]
-    pools = [LiquidityPool(price=p, side="bsl", strength=1,
-                           created_at=i)
+    # Side coherence (live invariant: bsl rests above the
+    # close, ssl below — a crossed pool is swept/cleared):
+    # the fixture names each pool's side by its price.
+    pools = [LiquidityPool(price=p,
+                           side="bsl" if p > 4300.0 else "ssl",
+                           strength=1, created_at=i)
              for i, p in enumerate(prices)]
     pools[3].swept_at = 99  # excluded even though nearest-ish
     reader = MarketReader()

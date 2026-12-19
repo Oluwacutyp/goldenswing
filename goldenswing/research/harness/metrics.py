@@ -186,7 +186,12 @@ def compute_relative_degradation(reference_exp: float,
     on the reference itself being positive.
     """
     ref, later = finite_number(reference_exp), finite_number(later_exp)
-    if ref is None or later is None:
+    if ref is None or later is None \
+            or abs(ref) > 1e6 or abs(later) > 1e6:
+        # Expectancy magnitude bound (the metrics/sample cap):
+        # a forged 1e308 later beside an epsilon reference
+        # short-circuited to 1.0 without ever being read
+        # (battery59).
         raise ValueError(
             f"degradation inputs must be finite exact, got "
             f"{reference_exp!r} -> {later_exp!r}")

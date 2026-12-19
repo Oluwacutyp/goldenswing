@@ -114,11 +114,16 @@ def test_snapshot_huge_ints_absent_not_crash():
 
 
 def test_snapshot_forged_structures_absent_or_canonical():
+    class NearEvilFloat(float):
+        def __float__(self):
+            return 3690.0
+
     s = _snap(
         pools=[LiquidityPool(3690.0, EvilStr("junk"), 1, 0),
                LiquidityPool(1e308, "bsl", 1, 0),
                LiquidityPool(3690.0, "ssl", 10 ** 30, 0),
-               LiquidityPool(EvilFloat(3690.0), "ssl", 1, 0)],
+               LiquidityPool(EvilFloat(3690.0), "ssl", 1, 0),
+               LiquidityPool(NearEvilFloat(1.0), "ssl", 1, 0)],
         fvgs=[FairValueGap(3710.0, 3705.0, EvilInt(999), 0),
               FairValueGap(3705.0, 3705.0, 1, 0)],  # zero width
         obs=[OrderBlock(3710.0, 3705.0, 1, 0, candle_index=99),
@@ -129,10 +134,13 @@ def test_snapshot_forged_structures_absent_or_canonical():
         last_event=StructureEvent(1, EvilStr("junk"), 1, 3700.0),
         last_sweep=SweepEvent(1, 3700.0, 1e308, 1))
     assert s.pools_above == []
-    # Only the canonicalized evil-float pool survives, as plain
-    # float 1.0 (its __float__), never the lying object itself.
+    # Only the near-scale canonicalized evil-float pool
+    # survives, as plain float 3690.0 (its __float__), never
+    # the lying object itself.  The far-scale 1.0 canonical
+    # value beside a 3700 close is foreign geometry: absent
+    # (near-ref scale guard, battery59).
     assert [(p.price, type(p.price), p.side) for p in s.pools_below] == \
-        [(1.0, float, "ssl")]
+        [(3690.0, float, "ssl")]
     assert s.active_fvgs == []
     assert [(o.top, o.bottom) for o in s.active_obs] == [(3705.0, 3705.0)]
     assert s.active_flips == [] and s.recent_swing_highs == []

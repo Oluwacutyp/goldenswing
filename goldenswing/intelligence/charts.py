@@ -753,9 +753,19 @@ class ChartSpec:
                    clean.price_end)
             if key in seen_ov or any(
                     k[0] == clean.kind and k[1] == clean.timestamp
+                    and abs(k[2] - clean.price) <= 0.01
+                    and (k[3] is None and clean.price_end is None
+                         or k[3] is not None
+                         and clean.price_end is not None
+                         and abs(k[3] - clean.price_end) <= 0.01)
                     for k in seen_ov):
                 # Epsilon-priced twins are one marker stated
-                # twice, counted as two annotations.
+                # twice, counted as two annotations.  Same kind
+                # and timestamp at genuinely different prices
+                # (two levels formed on one bar) are two
+                # markers — the builder's _add dedupe rule;
+                # spec construction must not refuse its own
+                # builder's output (battery59).
                 raise ValueError("spec overlay duplicate")
             seen_ov.add(key)
             if clean.kind in ("entry", "stop", "target", "zone"):

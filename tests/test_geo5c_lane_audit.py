@@ -202,6 +202,12 @@ def _ctx(n=40):
     df = pd.DataFrame(
         {"open": [3700.0] * n, "high": [3701.0] * n,
          "low": [3699.0] * n, "close": [3700.0] * n}, index=idx)
+    if n > 10:
+        # The sound setup's own bars: bar 8 breaks below the
+        # 3667.9 pre-range low (close through the edge), bar
+        # 10 retests it (high back to the edge, close below).
+        df.iloc[8] = [3670.0, 3671.0, 3665.0, 3666.0]
+        df.iloc[10] = [3667.0, 3668.5, 3665.0, 3667.0]
     return EngineContext(df=df, states=[], years=2.0,
                          instrument="XAUUSD")
 
@@ -214,7 +220,7 @@ def _signal(entry=3667.9, zone=(3667.9, 3667.9), index=10,
         direction=direction, score=60.0, kind="killzone_open",
         factors=["killzone_open"], entry_zone=zone,
         entry_ref=entry, invalidation=invalidation,
-        targets=[3640.0], atr=5.0)
+        targets=[3649.75], atr=5.0)
     return sig
 
 
@@ -223,7 +229,9 @@ def _facts(**over):
              "retest_idx": 10, "direction": -1,
              "pre_low": 3667.9, "pre_high": 3671.5,
              "entry": 3667.9, "stop": 3680.0,
-             "invalidation": 3675.0, "target": 3640.0}
+             "invalidation": 3675.0,
+             # producer shape: target = entry - 1.5R, atr fact
+             "target": 3649.75, "atr": 5.0}
     facts.update(over)
     return facts
 

@@ -185,7 +185,13 @@ def test_nearest_toctou_zone_materialized_plain():
             return 3710.0 if self.n == 1 else float("inf")
 
     flip = Flip()
+    # Construction admits exact-plain evidence only: the duck
+    # zone is absent from the stored state, never read.
     ms = _state(active_fvgs=[flip])
+    assert ms.active_fvgs == [] and flip.n == 0
+    # Assigned after construction, nearest materializes the
+    # first validated read as a plain zone (TOCTOU-safe).
+    ms.active_fvgs = [flip]
     got = ms.nearest_fvg(1)
     assert got is not flip
     assert type(got) is FairValueGap

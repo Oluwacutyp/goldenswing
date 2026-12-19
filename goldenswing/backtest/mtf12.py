@@ -491,7 +491,8 @@ def _secret_shaped(text) -> bool:
 #: |R| at or below this is floating dust, not a win/loss: epsilon
 #: wins dressed a book as 100% / PF-inf on 2e-15R total (bt10b).
 _EPS_R = 1e-9
-_MAX_SUMMARY_TRADES = 10_000_000
+# Ten million summary trades: a flood bound, not a balance.
+_MAX_SUMMARY_TRADES = 10 ** 7
 
 
 def _trade_identity(t: dict, value: float):

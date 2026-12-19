@@ -197,26 +197,38 @@ def test_fvg_limit_forged_tracker_params_and_dup_zones():
 
 # ------------------------------------------- turtle / judas restore
 
+# Exact producer geometry on the frame's own bars (round10):
+# sweep bar 90's real OHLC, entry the FVG near edge / swept
+# level, stop sweep extreme - 0.25 ATR, target 1.5R, expiry
+# confirm + 12.  Approximate levels are forged dressing now.
+_B90 = {k: float(FR[k].iloc[90])
+        for k in ("open", "high", "low", "close")}
+_STOP90 = _B90["low"] - 0.25 * 5.0
+_TARGET90 = (C - 1) + 1.5 * ((C - 1) - _STOP90)
 _TURTLE = {"sweep_idx": 90, "direction": 1, "phase": "armed",
-           "sweep_level": C - 5, "sweep_high": C + 5,
-           "sweep_low": C - 10, "sweep_close": C,
-           "sweep_open": C - 1, "sweep_extreme": C - 10,
-           "opp_extreme": C + 5, "trigger_level": C,
+           "sweep_level": C - 1, "sweep_high": _B90["high"],
+           "sweep_low": _B90["low"], "sweep_close": _B90["close"],
+           "sweep_open": _B90["open"],
+           "sweep_extreme": _B90["low"],
+           "opp_extreme": _B90["high"],
+           "trigger_level": _B90["close"],
            "trigger_idx": 92, "confirm_idx": 94,
            "fvg_top": C - 1, "fvg_bottom": C - 3,
-           "fvg_formed_idx": 93, "entry": C - 1, "stop": C - 10,
-           "invalidation": C - 3, "target": C + 12, "atr": 5.0,
-           "expiry_bar": 103}
+           "fvg_formed_idx": 93, "entry": C - 1, "stop": _STOP90,
+           "invalidation": C - 3, "target": _TARGET90, "atr": 5.0,
+           "expiry_bar": 106}
 
 _JUDAS = {"sweep_idx": 90, "direction": 1, "phase": "armed",
-          "sweep_level": C, "sweep_high": C + 5,
-          "sweep_low": C - 10, "sweep_close": C - 1,
-          "sweep_open": C - 2, "sweep_extreme": C - 10,
-          "opp_extreme": C + 5, "trigger_level": C - 1,
+          "sweep_level": C - 1, "sweep_high": _B90["high"],
+          "sweep_low": _B90["low"], "sweep_close": _B90["close"],
+          "sweep_open": _B90["open"],
+          "sweep_extreme": _B90["low"],
+          "opp_extreme": _B90["high"],
+          "trigger_level": _B90["close"],
           "sweep_session": "london", "trigger_idx": 92,
-          "confirm_idx": 94, "entry": C, "stop": C - 10,
-          "invalidation": C - 10, "target": C + 15, "atr": 5.0,
-          "expiry_bar": 103}
+          "confirm_idx": 94, "entry": C - 1, "stop": _STOP90,
+          "invalidation": _B90["low"], "target": _TARGET90,
+          "atr": 5.0, "expiry_bar": 106}
 
 
 def test_turtle_sane_restored_emits_and_passes_own_gate():
@@ -288,6 +300,66 @@ def _sig(t=50, entry=None, **kw):
             "atr": 5.0}
     base.update(kw)
     return GoldenSignal(**base)
+
+
+_AUCTION_HYP = {"auction_value_acceptance": "value_acceptance",
+                "auction_value_rejection": "value_rejection_rotation",
+                "auction_lvn_traversal": "lvn_traversal"}
+_SESSION_HYP = {"session_opening_breakout": "opening_range_breakout",
+                "session_opening_failure": "opening_range_failure",
+                "session_drive_reversal": "opening_drive_reversal",
+                "session_asia_sweep": "asia_range_play"}
+
+def _honest_sig(pb, sig):
+    """Stamp sig as pb's own producer does (round10 identity +
+    setup facts); generic families keep the plain sane shape."""
+    e = sig.entry_ref
+    if pb.name in _AUCTION_HYP:
+        sig.kind, sig.score = pb.name, 64.0
+        sig.live_context = {
+            "family": "auction_value",
+            "hypothesis": _AUCTION_HYP[pb.name],
+            "formation_tf": "H1", "trigger_tf": "M15",
+            "entry_tf": "M15", "expected_hold_bars": 16,
+            "situation_id": "sit-1",
+            "volume_basis": "tick_volume",
+            "value": {"poc": e, "vah": e + 5.0, "val": e - 5.0,
+                      "day_key": "2026-01-05", "bars": 10,
+                      "volume_basis": "tick_volume",
+                      "migration": None},
+            "probe": {"probe_ts": "2026-01-05",
+                      "extreme_price": e, "ref": {},
+                      "outside_closes": 2},
+            "invalidation_terms": ["close back inside"]}
+    elif pb.name in _SESSION_HYP:
+        sig.kind, sig.score = pb.name, 64.0
+        sig.live_context = {
+            "family": "session_range",
+            "hypothesis": _SESSION_HYP[pb.name],
+            "formation_tf": "H1", "trigger_tf": "M15",
+            "entry_tf": "M15", "situation_id": None,
+            "opening_type": "open_drive",
+            "day": {"day_key": "2026-01-05",
+                    "range": {"high": e + 2.0, "low": e - 2.0,
+                              "width": 4.0, "mid": e,
+                              "bar_ts": "2026-01-05"},
+                    "asia": {"high": e + 1.0, "low": e - 1.0,
+                             "mid": e, "width": 2.0, "bars": 7}},
+            "invalidation_terms": ["close back inside"]}
+    elif pb.name == "narrative":
+        sig.kind, sig.score = "narrative", 70.0
+        sig.live_context = {
+            "narrative_state": 5, "narrative": "ENTRY LONG",
+            "zone": {"level": e},
+            "sweep": {"wick": e - 10.0, "edge": e},
+            "displacement": {"valid": True, "move_atr": 2.0},
+            "confirm": {"decision": "confirm"}}
+    elif pb.name == "sweep_reversal":
+        sig.kind = "sweep_reversal"
+        sig.sweep_index = sig.index - 3
+    elif pb.name == "levels_h4_sup_buy":
+        sig.kind = pb.name
+    return sig
 
 
 _FACT_CASES = {
@@ -367,40 +439,83 @@ def _fact_case(name):
     return t, e, facts
 
 
-def _bad_variants(t, e):
-    return {
-        "atr0": _sig(t, e, atr=0.0),
-        "atr_huge": _sig(t, e, atr=1e6),
-        "atr_huge_entry_far": _sig(
-            t, e + 10000, invalidation=e + 9990,
-            targets=[e + 10015], atr=1e6),
-        "kind_empty": _sig(t, e, kind=""),
-        "kind_space": _sig(t, e, kind="   "),
-        "ts_junk": _sig(t, e, timestamp="junk"),
-        "ts_future": _sig(t, e, timestamp=FR.index[299]),
-        "risk_huge": _sig(t, e, invalidation=1.0),
-    }
+def _bad_variants(sane):
+    # Band defects mutated onto the honest signal, so the
+    # refusal is the defect under test, not identity.
+    e = sane.entry_ref
+    out = {}
+    for label, mut in (
+            ("atr0", {"atr": 0.0}),
+            ("atr_huge", {"atr": 1e6}),
+            ("atr_huge_entry_far",
+             {"entry_ref": e + 10000, "invalidation": e + 9990,
+              "targets": [e + 10015], "atr": 1e6}),
+            ("kind_empty", {"kind": ""}),
+            ("kind_space", {"kind": "   "}),
+            ("ts_junk", {"timestamp": "junk"}),
+            ("ts_future", {"timestamp": FR.index[299]}),
+            ("risk_huge", {"invalidation": 1.0})):
+        sig = copy.deepcopy(sane)
+        for k, v in mut.items():
+            setattr(sig, k, v)
+        out[label] = sig
+    return out
+
+
+def _honest_fact_case(name):
+    """Round10 fact gates bind kind/score/facts to the
+    frame's own bars: the sane case is the producer's own
+    shape on those bars, never an invented level."""
+    if name in ("TurtleSoupPlaybook", "JudasSwingPlaybook"):
+        pb = getattr(P, name)()
+        rec = _TURTLE if name == "TurtleSoupPlaybook" else _JUDAS
+        pb.import_state({"processed": 99, "engine": {
+            "pending": {"90": dict(rec)}, "tracker": None}})
+        out = _live(pb)
+        assert len(out) == 1, name
+        return out[0], copy.deepcopy(out[0].live_context)
+    if name == "InversionPlaybook":
+        top = 3695.0  # bar 49 closed through it, bar 50 retested
+        sig = _sig(50, top, kind="inversion", score=60.0,
+                   invalidation=top - 2, targets=[top + 6])
+        facts = {"zone_formed_idx": 40, "inversion_idx": 49,
+                 "retest_idx": 50, "direction": 1,
+                 "zone_top": top, "zone_bottom": top - 2,
+                 "entry": top, "stop": top - 4,
+                 "invalidation": top - 2, "target": top + 6,
+                 "atr": 5.0}
+        return sig, facts
+    if name == "KillzoneOpenPlaybook":
+        edge = 3682.0  # london breakout bar 30, retest bar 31
+        sig = _sig(31, edge, kind="killzone_open", score=60.0,
+                   invalidation=edge - 2, targets=[edge + 6])
+        facts = {"session": "london", "breakout_idx": 30,
+                 "retest_idx": 31, "direction": 1,
+                 "pre_low": edge - 4, "pre_high": edge,
+                 "entry": edge, "stop": edge - 4,
+                 "invalidation": edge - 2, "target": edge + 6,
+                 "atr": 5.0}
+        return sig, facts
+    return None
 
 
 @pytest.mark.parametrize("name", sorted(_FACT_CASES))
 def test_fact_gate_families_carry_owner_band(name):
-    t, e, facts = _fact_case(name)
     pb = getattr(P, name)()
-    sane = _sig(t, e)
-    if name == "FVGEdgeM15Playbook":
-        sane = _sig(t, e, invalidation=e - 4.5, targets=[e + 6.75])
-    if name == "MacdMomentumPlaybook":
-        sane = _sig(t, e, targets=[e + 5, e + 10, e + 15])
+    honest = _honest_fact_case(name)
+    if honest is not None:
+        sane, facts = honest
+    else:
+        t, e, facts = _fact_case(name)
+        sane = _sig(t, e)
+        if name == "FVGEdgeM15Playbook":
+            sane = _sig(t, e, invalidation=e - 4.5,
+                        targets=[e + 6.75])
+        if name == "MacdMomentumPlaybook":
+            sane = _sig(t, e, targets=[e + 5, e + 10, e + 15])
     ok, reason = pb.check_live_signal(sane, CTX, copy.deepcopy(facts))
     assert ok, (name, reason)
-    for label, sig in _bad_variants(t, e).items():
-        if name == "FVGEdgeM15Playbook" and label in (
-                "atr0", "atr_huge", "kind_empty", "kind_space",
-                "ts_junk", "ts_future"):
-            sig = _sig(t, e, invalidation=e - 4.5,
-                       targets=[e + 6.75],
-                       atr=sig.atr, kind=sig.kind,
-                       timestamp=sig.timestamp)
+    for label, sig in _bad_variants(sane).items():
         ok, reason = pb.check_live_signal(
             sig, CTX, copy.deepcopy(facts))
         assert ok is False, (name, label)
@@ -410,13 +525,13 @@ def test_fact_gate_families_carry_owner_band(name):
 @pytest.mark.parametrize("name", _BAND_ONLY)
 def test_band_families_atr_forgery_and_whitespace_kind(name):
     pb = getattr(P, name)()
-    ok, reason = pb.check_live_signal(_sig(), CTX, None)
+    sane = _honest_sig(pb, _sig())
+    ok, reason = pb.check_live_signal(sane, CTX, None)
     assert ok, (name, reason)
     for label in ("atr_huge", "atr_huge_entry_far", "kind_space"):
-        sig = _bad_variants(50, E)[label]
+        sig = _bad_variants(sane)[label]
         ok, reason = pb.check_live_signal(sig, CTX, None)
         assert ok is False, (name, label)
-
 
 def test_registry_unchanged():
     assert len(PLAYBOOK_REGISTRY) == 139

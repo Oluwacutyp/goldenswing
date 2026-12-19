@@ -178,7 +178,8 @@ def test_sane_persisted_records_still_restore_and_emit():
     pb = P.RetracementTrapPlaybook()
     pb.import_state({"processed": 99, "engine": {"pending": [
         {"direction": 1, "level": C - 1, "extreme": C - 5,
-         "swing_idx": 90, "break_idx": 98, "deadline": 103}],
+         # Producer deadline is break + RECLAIM_BARS (3).
+         "swing_idx": 90, "break_idx": 98, "deadline": 101}],
         "consumed": [5]}})
     assert len(_live(pb)) == 1
     # Inversion sane inverted zone emits.
@@ -346,44 +347,103 @@ def _sig(**kw):
     return GoldenSignal(**base)
 
 
+_AUCTION_HYP = {"auction_value_acceptance": "value_acceptance",
+                "auction_value_rejection": "value_rejection_rotation",
+                "auction_lvn_traversal": "lvn_traversal"}
+_SESSION_HYP = {"session_opening_breakout": "opening_range_breakout",
+                "session_opening_failure": "opening_range_failure",
+                "session_drive_reversal": "opening_drive_reversal",
+                "session_asia_sweep": "asia_range_play"}
+
+def _honest_sig(pb, sig):
+    """Stamp sig as pb's own producer does (round10 identity +
+    setup facts); generic families keep the plain sane shape."""
+    e = sig.entry_ref
+    if pb.name in _AUCTION_HYP:
+        sig.kind, sig.score = pb.name, 64.0
+        sig.live_context = {
+            "family": "auction_value",
+            "hypothesis": _AUCTION_HYP[pb.name],
+            "formation_tf": "H1", "trigger_tf": "M15",
+            "entry_tf": "M15", "expected_hold_bars": 16,
+            "situation_id": "sit-1",
+            "volume_basis": "tick_volume",
+            "value": {"poc": e, "vah": e + 5.0, "val": e - 5.0,
+                      "day_key": "2026-01-05", "bars": 10,
+                      "volume_basis": "tick_volume",
+                      "migration": None},
+            "probe": {"probe_ts": "2026-01-05",
+                      "extreme_price": e, "ref": {},
+                      "outside_closes": 2},
+            "invalidation_terms": ["close back inside"]}
+    elif pb.name in _SESSION_HYP:
+        sig.kind, sig.score = pb.name, 64.0
+        sig.live_context = {
+            "family": "session_range",
+            "hypothesis": _SESSION_HYP[pb.name],
+            "formation_tf": "H1", "trigger_tf": "M15",
+            "entry_tf": "M15", "situation_id": None,
+            "opening_type": "open_drive",
+            "day": {"day_key": "2026-01-05",
+                    "range": {"high": e + 2.0, "low": e - 2.0,
+                              "width": 4.0, "mid": e,
+                              "bar_ts": "2026-01-05"},
+                    "asia": {"high": e + 1.0, "low": e - 1.0,
+                             "mid": e, "width": 2.0, "bars": 7}},
+            "invalidation_terms": ["close back inside"]}
+    elif pb.name == "narrative":
+        sig.kind, sig.score = "narrative", 70.0
+        sig.live_context = {
+            "narrative_state": 5, "narrative": "ENTRY LONG",
+            "zone": {"level": e},
+            "sweep": {"wick": e - 10.0, "edge": e},
+            "displacement": {"valid": True, "move_atr": 2.0},
+            "confirm": {"decision": "confirm"}}
+    elif pb.name == "sweep_reversal":
+        sig.kind = "sweep_reversal"
+        sig.sweep_index = sig.index - 3
+    elif pb.name == "levels_h4_sup_buy":
+        sig.kind = pb.name
+    return sig
+
+
 def test_check_live_signal_owner_band():
     ctx = EngineContext(df=FR, states=STATES, years=1.0,
                         instrument="XAUUSD")
     e = float(FR.close.iloc[50])
-    bad = {
-        "score_huge": _sig(score=1e9), "score_neg": _sig(score=-50.0),
-        "atr0": _sig(atr=0.0), "eps_target": _sig(targets=[e + 1e-9]),
-        "targets_unsorted": _sig(targets=[e + 30, e + 5]),
-        "entry_far": _sig(entry_ref=e + 10000,
-                          invalidation=e + 9990,
-                          targets=[e + 10015]),
-        "risk_huge": _sig(invalidation=1.0),
-        "ts_future": _sig(timestamp=FR.index[199]),
-        "ts_junk": _sig(timestamp="junk"),
-        "kind_empty": _sig(kind=""),
-    }
     for name in BAND_CLASSES:
         pb = getattr(P, name)()
-        # levels_h4_sup_buy verifies its own identity: the
-        # sane signal carries the kind its producer stamps
-        # (kind="x" is a foreign signal and refuses by name);
-        # the band cases below keep refusing on their own
-        # defect either way.
-        sane = _sig(kind=pb.name) \
-            if name == "LevelsH4SupBuyPlaybook" else _sig()
+        # Round10 fact-gate families verify their own
+        # identity/facts: the sane signal carries the
+        # kind/score/facts its producer stamps (kind="x" is
+        # a foreign signal and refuses by name), and every
+        # band defect below mutates that honest signal, so
+        # the refusal is the band defect under test.
+        sane = _honest_sig(pb, _sig())
         ok, reason = pb.check_live_signal(sane, ctx, None)
         assert ok, (name, "sane signal refused", reason)
+        bad = {}
+        for label, mut in (
+                ("score_huge", {"score": 1e9}),
+                ("score_neg", {"score": -50.0}),
+                ("atr0", {"atr": 0.0}),
+                ("eps_target", {"targets": [e + 1e-9]}),
+                ("targets_unsorted", {"targets": [e + 30, e + 5]}),
+                ("entry_far", {"entry_ref": e + 10000,
+                               "invalidation": e + 9990,
+                               "targets": [e + 10015]}),
+                ("risk_huge", {"invalidation": 1.0}),
+                ("ts_future", {"timestamp": FR.index[199]}),
+                ("ts_junk", {"timestamp": "junk"}),
+                ("kind_empty", {"kind": ""})):
+            sig = copy.deepcopy(sane)
+            for k, v in mut.items():
+                setattr(sig, k, v)
+            bad[label] = sig
         for label, sig in bad.items():
-            if name == "LevelsH4SupBuyPlaybook" \
-                    and label != "kind_empty":
-                # Carry the producer kind so the refusal is
-                # the band defect under test, not identity.
-                sig = copy.copy(sig)
-                sig.kind = pb.name
             ok, reason = pb.check_live_signal(sig, ctx, None)
             assert ok is False, (name, label)
             assert isinstance(reason, str) and reason
-
 
 # ------------------------------------------- respelled vocabulary
 

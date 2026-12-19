@@ -493,6 +493,17 @@ def _index_call(journal, name):
         return False, None  # fall back to scan (risk9c)
 
 
+def _idless_reemit_shape(t: dict) -> bool:
+    if {"ticket", "score", "volume", "risk_money",
+            "hold_bars", "opened_ts"} <= set(t):
+        return False  # folded row: identity already decided
+    stamp = t.get("closed_ts") or t.get("ts")
+    if not stamp:
+        return False
+    return _finite(t.get("r_net")) is not None \
+        or _finite(t.get("pnl_money")) is not None
+
+
 def _dedupe_trades(trades: list[dict]) -> list[dict]:
     """One grade per duplicated row: an exact re-emit of a
     closed trade (same identity AND same economics/stamps)
@@ -508,10 +519,16 @@ def _dedupe_trades(trades: list[dict]) -> list[dict]:
             continue
         seen_ids.add(id(t))
         key = _trade_key(t)
-        if key is None:
+        if key is None and _idless_reemit_shape(t):
             # Identityless exact re-emit (copy, not only
             # alias) is one trade, not a minted sample
             # (jrnl9b: idless/bool-id copies tripled wins).
+            # Only a RAW row carrying a stamp and finite
+            # economics can be a re-emit: bare unknown rows
+            # are distinct trades (journal2), and folded
+            # rows already passed the identity fold — two
+            # identical anonymous journal closes are two
+            # trades there (tradebook), never re-collapsed.
             try:
                 key = ("idless", repr(sorted(
                     (str(k), repr(v)) for k, v in t.items())))

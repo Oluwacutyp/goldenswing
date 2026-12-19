@@ -1522,6 +1522,8 @@ def _fold_env_key(key) -> tuple:
         try:
             text = bytes(key).decode("utf-8", "strict")
         except (UnicodeDecodeError, ValueError):
+            # Undecodable bytes are not a name: absent, never
+            # respell-matches an env authority.
             return ()
     elif isinstance(key, str):
         text = str.__str__(key)
@@ -1706,6 +1708,8 @@ def _env_text_value(raw):
         try:
             return bytes(raw).decode("ascii", "strict")
         except (UnicodeDecodeError, ValueError):
+            # Undecodable env bytes are absent text, never a
+            # guessed value.
             return None
     return None
 
@@ -3009,6 +3013,8 @@ class MT5RunnerConfig:
                         text = bytes(n).decode(
                             "utf-8", "strict").strip()
                     except (UnicodeDecodeError, ValueError):
+                        # Undecodable name bytes name no
+                        # playbook: skipped, never matched.
                         continue
                 elif isinstance(n, str):
                     if len(n) > 128:

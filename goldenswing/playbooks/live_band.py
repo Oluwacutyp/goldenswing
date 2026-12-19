@@ -62,11 +62,15 @@ _SECRET_RE = re.compile(
     r"|\bsk-[A-Za-z0-9_-]{8,}"
     r"|\bAKIA[A-Z0-9]{16}\b"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----", re.IGNORECASE)
+# Compared against normalize_key output, which folds
+# separators/leet away (round10): the folded forms are the
+# identities that can actually arrive — underscored-only
+# entries never matched (battery59).
 _SECRET_KEYS = {
-    "api_key", "apikey", "access_token", "auth_token", "token",
-    "password", "passwd", "private_key", "client_secret",
+    "apikey", "accesstoken", "authtoken", "token",
+    "password", "passwd", "privatekey", "clientsecret",
     "authorization", "credential", "credentials", "secret",
-    "secret_key",
+    "secretkey",
 }
 
 
@@ -190,10 +194,15 @@ def live_band_ok(signal, ctx) -> tuple[bool, str]:
             return False, "signal entry zone degenerate"
         zlo, zhi = fin_pos(zone[0]), fin_pos(zone[1])
         if zlo is None or zhi is None or zlo > zhi \
-                or not zlo <= entry <= zhi \
-                or zhi - zlo > entry:
+                or zhi - zlo > entry \
+                or max(zlo - entry, entry - zhi, 0.0) > atr:
             # An inverted/foreign zone (silver levels stapled
-            # to a gold entry) is not this trade's zone.
+            # to a gold entry) is not this trade's zone.  The
+            # entry itself may sit just outside the setup zone:
+            # honest producers enter on the confirmation close
+            # beyond the zone edge (sweep_reversal sr_flip,
+            # trend_impulse_pullback), within an ATR of it —
+            # containment dead-lived their own candidates.
             return False, "signal entry zone degenerate"
     index0 = bar_index(snap["index"])
     sweep = snap["sweep_index"]

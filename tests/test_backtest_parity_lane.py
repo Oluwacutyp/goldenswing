@@ -12,24 +12,32 @@ from goldenswing.playbooks.strategy_breadth import simulate as sb_sim
 from goldenswing.playbooks.sweep_reclaim import ReclaimSignal
 from goldenswing.playbooks.sweep_reclaim import simulate as sw_sim
 
-# long entry 100 stop 90 target 120; next bar gaps open 80
-DF = pd.DataFrame({"open": [100.0, 80.0], "high": [100.0, 85.0],
-                   "low": [100.0, 75.0], "close": [100.0, 82.0]})
-TRIG = Trigger(kind="fvg", index=0, direction=1, entry=100.0,
-               stop=90.0, target=120.0)
-LIVE_R = -2.024  # (80-100)/10 - 0.24/10
+# long entry 200 stop 190 target 220 (risk 5% of entry, the
+# honest scale); next bar gaps open 180
+DF = pd.DataFrame({"open": [200.0, 180.0], "high": [200.0, 185.0],
+                   "low": [200.0, 175.0], "close": [200.0, 182.0]})
+TRIG = Trigger(kind="fvg", index=0, direction=1, entry=200.0,
+               stop=190.0, target=220.0)
+LIVE_R = -2.024  # (180-200)/10 - 0.24/10
 
 
 def test_gap_stop_fills_at_open_every_simulator():
     assert om_sim(DF, TRIG)["r"] == LIVE_R
-    assert sb_sim(DF, 0, 1, 90.0) == LIVE_R
-    sig = ReclaimSignal(index=0, direction=1, entry=100.0, stop=90.0,
-                        target=120.0, level=95.0, extreme=89.0,
-                        score=1.0, grade="A", components={})
+    assert sb_sim(DF, 0, 1, 190.0) == LIVE_R
+    # Producer-coherent signal: components sum to the score,
+    # grade is the score's own grade.
+    sig = ReclaimSignal(
+        index=0, direction=1, entry=200.0, stop=190.0,
+        target=220.0, level=195.0, extreme=189.0,
+        score=100.0, grade="A+",
+        components={"depth": 15.0, "reclaim_close": 20.0,
+                    "wick": 15.0, "freshness": 10.0,
+                    "relvol": 10.0, "displacement": 15.0,
+                    "condition": 10.0, "cleanliness": 5.0})
     assert sw_sim(DF, sig) == LIVE_R
     out = simulate_ladder(DF.high.to_numpy(float),
                           DF.low.to_numpy(float),
-                          DF.close.to_numpy(float), TRIG, 130.0,
+                          DF.close.to_numpy(float), TRIG, 230.0,
                           open_=DF.open.to_numpy(float))
     assert out["r"] == LIVE_R
 

@@ -2300,7 +2300,8 @@ class _HierarchyBase(Playbook):
         ctx_df = getattr(ctx, "df", None) \
             if ctx is not None else None
         if signal is not None and ctx_df is not None \
-                and not frame_scale_ok(entry, ctx_df):
+                and not frame_scale_ok(entry, ctx_df,
+                               index=getattr(signal, "index", None)):
             return False, "entry off the chart scale"
         # The context dict cannot vouch for a different
         # signal: stored facts must match the claimed one.

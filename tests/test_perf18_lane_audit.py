@@ -258,12 +258,19 @@ def test_normalize_key_parity_corpus():
         text = unicodedata.normalize("NFKD", text)
         text = "".join(ch for ch in text
                        if unicodedata.category(ch)
-                       not in ("Mn", "Cf"))
-        return text.strip()
+                       not in ("Mn", "Cf", "Cc", "Cs"))
+        # Separators and leet are respelling, not identity
+        # (round10): "stop_loss" / "directi0n" fold onto the
+        # same fact key as their plain spelling.
+        text = text.translate(str.maketrans(
+            {"0": "o", "1": "i", "3": "e", "4": "a",
+             "5": "s", "7": "t", "@": "a", "$": "s"}))
+        return "".join(ch for ch in text if ch.isalnum())
 
     for key in ("direction", "Direction", " direction ",
                 "directi\u043en", "directi\u041en",
                 "stop_loss", "STOP_LOSS", "a\u200bb",
+                "directi0n", "direc_tion", "stop-loss",
                 "\uff44irection", "caf\u00e9", "", "  ",
                 _EvilStr("direction"), None, 7):
         assert normalize_key(key) == ref(key), key

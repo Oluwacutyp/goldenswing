@@ -40,6 +40,7 @@ def test_modes_share_one_detector():
 def _state(killzone=True, bull_disp=1.3, bear_disp=0.0) -> MarketState:
     return MarketState(index=10, timestamp="t", close=100.0, atr=1.0,
                        trend="up", bias=1, killzone=killzone,
+                       session="london" if killzone else "off",
                        bull_disp_3=bull_disp, bear_disp_3=bear_disp)
 
 

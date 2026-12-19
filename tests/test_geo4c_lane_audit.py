@@ -200,68 +200,71 @@ from goldenswing.playbooks.killzone_open import (
 
 
 def _kz_arrays():
-    o = np.array([100.0] * 60)
-    h = np.array([101.0, 116.0] + [116.0] * 58)
-    l = np.array([99.0] * 60)
-    c = np.array([100.0, 115.0] + [115.0] * 58)
+    # Honest scale: entry 1000, risk 50 (5% — the simulator's
+    # corruption band); tp1 1075 = 1.5R, tp2 1125 = 2.5R.
+    o = np.array([1000.0] * 60)
+    h = np.array([1010.0, 1080.0] + [1080.0] * 58)
+    l = np.array([990.0] * 60)
+    c = np.array([1000.0, 1075.0] + [1075.0] * 58)
     return o, h, l, c
 
 
 def test_killzone_r_multiple_recomputed_from_price():
-    bad = LadderDeclaration(tp1=115.0, tp2=125.0, runner=135.0, legs=[
-        {"role": "tp1", "price": 115.0, "fraction": 0.5,
+    bad = LadderDeclaration(tp1=1075.0, tp2=1125.0, runner=1175.0,
+                            legs=[
+        {"role": "tp1", "price": 1075.0, "fraction": 0.5,
          "r_multiple": 100.0},
-        {"role": "tp2", "price": 125.0, "fraction": 0.25,
+        {"role": "tp2", "price": 1125.0, "fraction": 0.25,
          "r_multiple": 2.5}])
-    res = simulate_ladder_exit(1, 100.0, 90.0, 92.0, bad,
+    res = simulate_ladder_exit(1, 1000.0, 950.0, 960.0, bad,
                                *_kz_arrays(), 0, max_hold=48)
     assert res is not None and res[0] < 5
-    # 0.5*1.5 banked + 0.5 runner at 115 close - spread/risk
-    assert res[0] == pytest.approx(1.5 - 0.024)
+    # 0.5*1.5 banked + 0.5 runner at 1075 close - spread/risk
+    assert res[0] == pytest.approx(1.5 - 0.24 / 50.0)
 
 
 def test_killzone_behind_or_corrupt_leg_refused():
     o, h, l, c = _kz_arrays()
     for legs in (
-            [{"role": "tp1", "price": 90.0, "fraction": 0.5,
+            [{"role": "tp1", "price": 950.0, "fraction": 0.5,
               "r_multiple": 1.5},
-             {"role": "tp2", "price": 125.0, "fraction": 0.25,
+             {"role": "tp2", "price": 1125.0, "fraction": 0.25,
               "r_multiple": 2.5}],
             [{"role": "tp1", "price": NAN, "fraction": 0.5},
-             {"role": "tp2", "price": 125.0, "fraction": 0.25}],
-            [{"role": "tp1", "price": 125.0, "fraction": 0.5},
-             {"role": "tp2", "price": 115.0, "fraction": 0.25}],
-            [{"role": "tp1", "price": 115.0, "fraction": 0.9},
-             {"role": "tp2", "price": 125.0, "fraction": 0.9}],
-            [{"role": "tp1", "price": 115.0, "fraction": 0.5},
-             {"role": "tp1", "price": 125.0, "fraction": 0.25}],
+             {"role": "tp2", "price": 1125.0, "fraction": 0.25}],
+            [{"role": "tp1", "price": 1125.0, "fraction": 0.5},
+             {"role": "tp2", "price": 1075.0, "fraction": 0.25}],
+            [{"role": "tp1", "price": 1075.0, "fraction": 0.9},
+             {"role": "tp2", "price": 1125.0, "fraction": 0.9}],
+            [{"role": "tp1", "price": 1075.0, "fraction": 0.5},
+             {"role": "tp1", "price": 1125.0, "fraction": 0.25}],
     ):
-        lad = LadderDeclaration(tp1=115.0, tp2=125.0, runner=135.0,
+        lad = LadderDeclaration(tp1=1075.0, tp2=1125.0, runner=1175.0,
                                 legs=legs)
         assert simulate_ladder_exit(
-            1, 100.0, 90.0, 92.0, lad, o, h, l, c, 0,
+            1, 1000.0, 950.0, 960.0, lad, o, h, l, c, 0,
             max_hold=48) is None
 
 
 def test_killzone_corrupt_bar_voids():
     o, h, l, c = _kz_arrays()
     h[1] = NAN; c[1] = NAN
-    good = declare_nina_ladder(entry=100.0, stop=90.0, direction=1,
-                               levels_ahead=[115.0, 130.0])
-    assert simulate_ladder_exit(1, 100.0, 90.0, 92.0, good,
+    good = declare_nina_ladder(entry=1000.0, stop=950.0, direction=1,
+                               levels_ahead=[1075.0, 1150.0])
+    assert simulate_ladder_exit(1, 1000.0, 950.0, 960.0, good,
                                 o, h, l, c, 0, max_hold=48) is None
 
 
 def test_killzone_gap_leg_fills_at_open():
     o, h, l, c = _kz_arrays()
-    o[1:] = 130.0; h[1:] = 131.0; l[1:] = 129.0; c[1:] = 130.0
-    good = declare_nina_ladder(entry=100.0, stop=90.0, direction=1,
-                               levels_ahead=[115.0, 125.0])
-    res = simulate_ladder_exit(1, 100.0, 90.0, 92.0, good,
+    o[1:] = 1150.0; h[1:] = 1160.0; l[1:] = 1140.0; c[1:] = 1150.0
+    good = declare_nina_ladder(entry=1000.0, stop=950.0, direction=1,
+                               levels_ahead=[1075.0, 1125.0])
+    res = simulate_ladder_exit(1, 1000.0, 950.0, 960.0, good,
                                o, h, l, c, 0, max_hold=48)
-    # both legs gap-fill at 130: (0.5+0.25)*3R + 0.25*3R runner
+    # both legs gap-fill at 1150: (0.5+0.25)*3R + 0.25*3R runner
     assert res is not None
-    assert res[0] == pytest.approx(3.0 - 0.024)
+    assert res[0] == pytest.approx(3.0 - 0.24 / 50.0)
 
 
 # ----------------------------------------------------------------- fib
@@ -310,12 +313,19 @@ from goldenswing.playbooks.range_regime import simulate_range_exit
 
 
 def test_narrative_truncated_timeout_unmeasured():
-    df = df_bars([(100, 101, 99, 100)] * 6)
+    # Producer frames carry a datetime clock; a RangeIndex
+    # frame is not a narrative chart.
+    def _dated(rows):
+        df = df_bars(rows)
+        df.index = pd.date_range("2026-01-05", periods=len(rows),
+                                 freq="15min", tz="UTC")
+        return df
+    df = _dated([(100, 101, 99, 100)] * 6)
     assert _simulate_state5_ladder(
         df, sig(targets=[115.0, 125.0, 135.0])) is None
     # exit before the data ends is measured even when short
-    df = df_bars([(100, 101, 99, 100), (100, 101, 99, 100),
-                  (100, 136, 99, 135)] + [(135, 136, 134, 135)] * 3)
+    df = _dated([(100, 101, 99, 100), (100, 101, 99, 100),
+                 (100, 136, 99, 135)] + [(135, 136, 134, 135)] * 3)
     oc = _simulate_state5_ladder(df, sig(targets=[115.0, 125.0, 135.0]))
     assert oc is not None and oc.exit_reason == "tp3"
 

@@ -87,6 +87,66 @@ def _sig(**kw):
     return GoldenSignal(**base)
 
 
+_AUCTION_HYP = {"auction_value_acceptance": "value_acceptance",
+                "auction_value_rejection": "value_rejection_rotation",
+                "auction_lvn_traversal": "lvn_traversal"}
+_SESSION_HYP = {"session_opening_breakout": "opening_range_breakout",
+                "session_opening_failure": "opening_range_failure",
+                "session_drive_reversal": "opening_drive_reversal",
+                "session_asia_sweep": "asia_range_play"}
+
+def _honest_sig(pb, sig):
+    """Stamp sig as pb's own producer does (round10 identity +
+    setup facts); generic families keep the plain sane shape."""
+    e = sig.entry_ref
+    if pb.name in _AUCTION_HYP:
+        sig.kind, sig.score = pb.name, 64.0
+        sig.live_context = {
+            "family": "auction_value",
+            "hypothesis": _AUCTION_HYP[pb.name],
+            "formation_tf": "H1", "trigger_tf": "M15",
+            "entry_tf": "M15", "expected_hold_bars": 16,
+            "situation_id": "sit-1",
+            "volume_basis": "tick_volume",
+            "value": {"poc": e, "vah": e + 5.0, "val": e - 5.0,
+                      "day_key": "2026-01-05", "bars": 10,
+                      "volume_basis": "tick_volume",
+                      "migration": None},
+            "probe": {"probe_ts": "2026-01-05",
+                      "extreme_price": e, "ref": {},
+                      "outside_closes": 2},
+            "invalidation_terms": ["close back inside"]}
+    elif pb.name in _SESSION_HYP:
+        sig.kind, sig.score = pb.name, 64.0
+        sig.live_context = {
+            "family": "session_range",
+            "hypothesis": _SESSION_HYP[pb.name],
+            "formation_tf": "H1", "trigger_tf": "M15",
+            "entry_tf": "M15", "situation_id": None,
+            "opening_type": "open_drive",
+            "day": {"day_key": "2026-01-05",
+                    "range": {"high": e + 2.0, "low": e - 2.0,
+                              "width": 4.0, "mid": e,
+                              "bar_ts": "2026-01-05"},
+                    "asia": {"high": e + 1.0, "low": e - 1.0,
+                             "mid": e, "width": 2.0, "bars": 7}},
+            "invalidation_terms": ["close back inside"]}
+    elif pb.name == "narrative":
+        sig.kind, sig.score = "narrative", 70.0
+        sig.live_context = {
+            "narrative_state": 5, "narrative": "ENTRY LONG",
+            "zone": {"level": e},
+            "sweep": {"wick": e - 10.0, "edge": e},
+            "displacement": {"valid": True, "move_atr": 2.0},
+            "confirm": {"decision": "confirm"}}
+    elif pb.name == "sweep_reversal":
+        sig.kind = "sweep_reversal"
+        sig.sweep_index = sig.index - 3
+    elif pb.name == "levels_h4_sup_buy":
+        sig.kind = pb.name
+    return sig
+
+
 # ------------------------------------------- check_live_signal gate
 
 def test_check_live_signal_junk_refuses_never_raises():
@@ -185,8 +245,11 @@ def test_check_live_signal_string_facts_refused_not_raise():
 
 
 def test_check_live_signal_sane_signal_passes_generic_families():
-    # Families with no fact gate of their own: a sane signal passes,
-    # so the new geometry gate cannot dead-live them.
+    # A sane signal passes, so the geometry gate cannot
+    # dead-live them.  Round10 fact-gate families verify
+    # their own identity/facts: the sane signal carries the
+    # kind/score/facts its producer stamps (kind="x" is a
+    # foreign signal and refuses by name).
     for name in ("RangeSweepReclaimPlaybook",
                  "VolExpansionEscapePlaybook",
                  "TrendImpulsePullbackPlaybook",
@@ -196,11 +259,7 @@ def test_check_live_signal_sane_signal_passes_generic_families():
                  "LevelsH4SupBuyPlaybook", "NarrativePlaybook",
                  "SweepReversalPlaybook"):
         pb = getattr(P, name)()
-        # levels_h4_sup_buy verifies its own identity: the
-        # sane signal carries the kind its producer stamps
-        # (kind="x" is a foreign signal and refuses by name).
-        sig = _sig(kind=pb.name) \
-            if name == "LevelsH4SupBuyPlaybook" else _sig()
+        sig = _honest_sig(pb, _sig())
         ok, reason = pb.check_live_signal(sig, _ctx(), None)
         assert ok is True, (name, reason)
 
@@ -292,7 +351,7 @@ def test_narrative_live_signal_respects_t(monkeypatch):
     state.state = ENTRY
     state.direction = 1
     state.zone = {"level": 3690.0}
-    state.sweep = {"x": 1}
+    state.sweep = {"wick": 3685.0, "edge": 3690.0, "direction": 1}
     state.displacement = {"valid": True, "move_atr": 2.0}
     state.confirm = {"decision": "confirm"}
     state.freshness = {"effective_score": 80.0}
@@ -347,16 +406,19 @@ def test_judas_corrupt_armed_record_not_restored():
 
 def test_sane_armed_records_still_restore():
     turtle = P.TurtleSoupPlaybook()
-    rec = _armed_record(stop=3688.0, invalidation=3699.0,
-                        target=3718.0, fvg_top=3700.0,
+    # Exact producer geometry (round10): entry is the FVG
+    # near edge, invalidation the far edge, stop the sweep
+    # extreme - 0.25 ATR, target 1.5R, expiry confirm + 12.
+    rec = _armed_record(stop=3688.75, invalidation=3699.0,
+                        target=3716.875, fvg_top=3700.0,
                         fvg_bottom=3699.0, fvg_formed_idx=13)
     turtle.import_state({"processed": 20,
                          "engine": {"pending": {"10": rec}}})
     assert len(turtle.export_state()["engine"]["pending"]) == 1
     judas = P.JudasSwingPlaybook()
     rec = _armed_record(sweep_session="london", sweep_level=3700.0,
-                        entry=3700.0, stop=3688.0,
-                        invalidation=3690.0, target=3718.0)
+                        entry=3700.0, stop=3688.75,
+                        invalidation=3690.0, target=3716.875)
     judas.import_state({"processed": 20,
                         "engine": {"pending": {"10": rec}}})
     assert len(judas.export_state()["engine"]["pending"]) == 1

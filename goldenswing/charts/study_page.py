@@ -463,8 +463,11 @@ def build_render_model(df, state, signal=None, *, style="classic",
         "lines": [], "bands": [], "timeBands": [],
         "markers": [], "lineSeries": [], "ledger": list(
             annotation_lines),
+        # timestamp present from construction: the foreign-
+        # scale early return skipped the stamp assignment and
+        # shipped a header with no timestamp key (battery59).
         "header": {"instrument": instrument, "timeframe": timeframe,
-                   "style": style},
+                   "style": style, "timestamp": ""},
     }
     if style == "line":
         cfg["seriesType"] = "area"
