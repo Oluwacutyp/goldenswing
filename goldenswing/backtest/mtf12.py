@@ -460,10 +460,67 @@ _LONG_TOKEN_RE = re.compile(r"[A-Za-z0-9_\-]{40,}")
 def _secret_shaped(text) -> bool:
     """A label that carries credential-shaped material must never
     render into a report (bt9b): engine/gate/reject/hierarchy
-    labels are vocabulary, not a place to park a token."""
+    labels are vocabulary, not a place to park a token.  Encoded
+    spellings are the same token (bt10b): fullwidth, zero-width
+    split, percent-encoded and base64 labels normalize/decode
+    before the check, or the encoding is the leak."""
     plain = _plain_str(text)
-    return plain is None or bool(
-        _SECRET_RE.search(plain) or _LONG_TOKEN_RE.search(plain))
+    if plain is None:
+        return True
+    import base64
+    import unicodedata
+    import urllib.parse
+    norm = unicodedata.normalize("NFKC", plain)
+    norm = "".join(c for c in norm
+                   if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
+    norm = urllib.parse.unquote(norm)
+    if _SECRET_RE.search(norm) or _LONG_TOKEN_RE.search(norm):
+        return True
+    for tok in re.findall(r"[A-Za-z0-9+/=_-]{16,}", norm):
+        try:
+            decoded = base64.b64decode(
+                tok + "=" * (-len(tok) % 4), validate=False)
+            text_dec = decoded.decode("utf-8", "ignore")
+        except Exception:  # noqa: BLE001, S112 - undecodable label
+            continue
+        if _SECRET_RE.search(text_dec):
+            return True
+    return False
+
+
+#: |R| at or below this is floating dust, not a win/loss: epsilon
+#: wins dressed a book as 100% / PF-inf on 2e-15R total (bt10b).
+_EPS_R = 1e-9
+_MAX_SUMMARY_TRADES = 10_000_000
+
+
+def _trade_identity(t: dict, value: float):
+    """(dedupe key, order, conflict signature) or None.
+
+    A trade carrying any index must carry coherent causal
+    geometry — 0 <= signal < entry <= exit within a bounded
+    hold — or it is unmeasured: entry on/before the signal bar
+    is lookahead, a negative index wraps, an exit before entry
+    or a billion bars out is a future sample (bt10b).  Bare rows
+    (no index at all) key on value alone: a nonce/note field
+    dressed one bare trade as many samples.  The conflict
+    signature lets callers drop a duplicated identity whose
+    copies disagree instead of cherry-picking by list order."""
+    present = [k for k in ("signal_index", "entry_index",
+                           "exit_index") if k in t]
+    if not present:
+        return (("bare", value), None, (value, None))
+    sig_i = _index_key(t.get("signal_index"))
+    ent_i = _index_key(t.get("entry_index"))
+    exit_i = _index_key(t.get("exit_index")) \
+        if "exit_index" in t else None
+    if sig_i is None or ent_i is None or not 0 <= sig_i < ent_i \
+            or ("exit_index" in t and (
+                exit_i is None or exit_i < ent_i
+                or exit_i - sig_i > 1_000_000)):
+        return None
+    order = exit_i if exit_i is not None else ent_i
+    return (("id", sig_i, ent_i), order, (value, exit_i))
 
 
 def _index_key(value) -> int | None:
@@ -497,16 +554,6 @@ def _plain_trade(t) -> dict | None:
     return plain
 
 
-def _canon_value(v):
-    if isinstance(v, bool) or v is None or isinstance(v, str):
-        return (type(v).__name__, _plain_str(v) if isinstance(
-            v, str) else v)
-    fv = _fin(v)
-    if fv is not None:
-        return ("num", fv)
-    iv = _int_ok(v)
-    return ("int", iv) if iv is not None else ("repr", repr(v))
-
 
 def _summarize(trades: list[dict], risk_money: float) -> dict:
     """Aggregate over measurable trades only: a non-finite r_net is
@@ -524,9 +571,12 @@ def _summarize(trades: list[dict], risk_money: float) -> dict:
             items = list(trades) if trades is not None else []
         except TypeError:
             items = []
+    if len(items) > _MAX_SUMMARY_TRADES:
+        items = []            # flood: unmeasured, never truncated
     rows = []
     seen_ids: set[int] = set()
-    seen_keys: set = set()
+    by_key: dict = {}
+    conflicted: set = set()
     for seq, raw in enumerate(items):
         if not isinstance(raw, dict) or id(raw) in seen_ids:
             continue           # same trade object listed twice
@@ -537,23 +587,18 @@ def _summarize(trades: list[dict], risk_money: float) -> dict:
         r = _fin(t.get("r_net"))
         if r is None or abs(r) > MAX_R:
             continue           # unmeasured: never registers dedupe
-        sig_i = _index_key(t.get("signal_index"))
-        ent_i = _index_key(t.get("entry_index"))
-        exit_i = _index_key(t.get("exit_index"))
-        if sig_i is not None and ent_i is not None:
-            key = ("id", sig_i, ent_i)
-        else:
-            # No identity: an exact-content copy (under numeric
-            # type dress) is the same trade respelled.
-            key = ("exact", tuple(sorted(
-                (_vocab_key(k), _canon_value(v))
-                for k, v in t.items())))
-        if key in seen_keys:
+        ident = _trade_identity(t, r)
+        if ident is None:
+            continue           # incoherent geometry: unmeasured
+        key, order, sig = ident
+        if key in by_key:
+            if by_key[key] != sig:
+                conflicted.add(key)   # copies disagree: neither counts
             continue
-        seen_keys.add(key)
-        order = exit_i if exit_i is not None else (
-            ent_i if ent_i is not None else sig_i)
-        rows.append(((order is None, order or 0, seq), r))
+        by_key[key] = sig
+        rows.append((key, (order is None, order or 0, seq), r))
+    rows = [(order, r) for key, order, r in rows
+            if key not in conflicted]
     rows.sort(key=lambda row: row[0])
     rs = [r for _order, r in rows]
     if not rs:
@@ -561,8 +606,8 @@ def _summarize(trades: list[dict], risk_money: float) -> dict:
                 "win_rate": 0.0, "total_R": 0.0, "avg_R": 0.0,
                 "max_drawdown_R": 0.0, "profit_factor": 0.0,
                 "dollar_pnl": 0.0}
-    wins = [r for r in rs if r > 0]
-    losses = [r for r in rs if r < 0]
+    wins = [r for r in rs if r > _EPS_R]
+    losses = [r for r in rs if r < -_EPS_R]
     if losses:
         pf = math.fsum(wins) / abs(math.fsum(losses))
     elif wins:
@@ -582,7 +627,7 @@ def _summarize(trades: list[dict], risk_money: float) -> dict:
     if not math.isfinite(dollar):
         dollar = 0.0
     return {"total_trades": len(rs), "wins": len(wins),
-            "zero_r": sum(1 for r in rs if r == 0),
+            "zero_r": sum(1 for r in rs if abs(r) <= _EPS_R),
             "win_rate": 100.0 * len(wins) / len(rs),
             "total_R": float(total), "avg_R": float(total / len(rs)),
             "max_drawdown_R": float(max_dd), "profit_factor": float(pf),
@@ -920,7 +965,8 @@ def _check_summary(s, risk_money=None) -> dict:
         and math.isinf(float.__float__(pf_raw)) \
         and float.__float__(pf_raw) > 0 else _fin(pf_raw)
     zero_r = _int_ok(plain["zero_r"]) if "zero_r" in plain else None
-    if n is None or n < 0 or any(v is None for v in vals.values()) \
+    if n is None or not 0 <= n <= _MAX_SUMMARY_TRADES \
+            or any(v is None for v in vals.values()) \
             or pf is None or pf < 0 \
             or ("zero_r" in plain and zero_r is None):
         raise ValueError("report summary numbers forged")
@@ -963,10 +1009,11 @@ def _check_summary(s, risk_money=None) -> dict:
     if dd < max(0.0, -total) - tol:
         raise ValueError("report summary drawdown forged")
     if wins == n:
-        if not math.isinf(pf) or total <= 0 or dd > tol:
+        if not math.isinf(pf) or total <= n * _EPS_R or dd > tol:
             raise ValueError("report summary all-win geometry forged")
     elif wins == 0:
-        if pf != 0.0 or total > tol or abs(dd + total) > tol:
+        if pf != 0.0 or total > tol or abs(dd + total) > tol or (
+                total < 0 and total >= -n * _EPS_R):
             raise ValueError("report summary no-win geometry forged")
     elif math.isinf(pf):
         # Wins beside zero-R trades only: without zero_r
@@ -985,9 +1032,14 @@ def _check_summary(s, risk_money=None) -> dict:
         else:
             gross_loss = abs(total) / abs(pf - 1.0)
             gross_win = pf * gross_loss
+            # DD >= largest single loss >= gross_loss/negatives:
+            # a DD below that is geometry no sequence produces
+            # (bt10b: PF2/+5R/5 losses beside DD 0 printed).
             if gross_win > wins * MAX_R + tol \
                     or gross_loss > neg_cap * MAX_R + tol \
-                    or dd > gross_loss + tol:
+                    or dd > gross_loss + tol \
+                    or (neg_cap > 0
+                        and dd < gross_loss / neg_cap - tol):
                 raise ValueError(
                     "report summary pf/drawdown geometry forged")
     out = {**plain, "total_trades": n, "wins": wins, **vals,

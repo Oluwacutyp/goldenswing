@@ -36,6 +36,7 @@ from ..intelligence.data import (
     MAX_FRAME_COLUMNS,
     plain_numeric_dtype,
     plain_tz,
+    redact_secrets,
     sound_bars,
 )
 
@@ -91,6 +92,11 @@ _HOMOGLYPHS = str.maketrans({
     "\u043d": "h", "\u0442": "t", "\u043a": "k", "\u0432": "b",
     "\u03bf": "o", "\u03b1": "a", "\u03b5": "e", "\u03c1": "p",
     "\u03c4": "t", "\u03bd": "v", "\u03ba": "k", "\u03c7": "x",
+    # Dotless-i / slashed-o / stroked-l / Armenian-o twins
+    # ("hıgh", "vølume", "cłose", "օpen") folded apart from
+    # the real column and served beside it (data10a).
+    "\u0131": "i", "\u00f8": "o", "\u0142": "l",
+    "\u0585": "o", "\u0251": "a", "\u0261": "g",
 })
 
 
@@ -114,19 +120,33 @@ def _norm_name(name) -> str:
         plain = str.__str__(name)
     else:
         plain = str(name)
-    for _ in range(3):
+    for _ in range(8):
         nxt = _unquote(_html.unescape(plain))
+        # Escape-encoded letters ("\\u006fpen", "\\x6fpen",
+        # quoted-printable "=6Fpen") are the letter wearing
+        # an encoding, one identity with it (data10a).
+        nxt = re.sub(r"\\u([0-9a-fA-F]{4})",
+                     lambda m: chr(int(m.group(1), 16)), nxt)
+        nxt = re.sub(r"\\x([0-9a-fA-F]{2})",
+                     lambda m: chr(int(m.group(1), 16)), nxt)
+        nxt = re.sub(
+            r"=([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16))
+            if chr(int(m.group(1), 16)).isalpha() else m.group(0),
+            nxt)
         if nxt == plain:
             break
         plain = nxt
-    s = unicodedata.normalize("NFKC", plain)
+    s = unicodedata.normalize("NFKD", plain)
     s = "".join(c for c in s
                 if unicodedata.category(c) not in ("Cf", "Cc", "Mn", "Me"))
     s = unicodedata.normalize("NFKD", s)
     s = "".join(c for c in s if not unicodedata.combining(c))
     s = s.translate(_HOMOGLYPHS).casefold().translate(_LEET)
     s = s.replace("i", "l")  # leet 1 is both i and l
-    return re.sub(r"[\s_\-./]+", "", s)
+    # Separator/quote/bracket dressing ("'open'", "[open]",
+    # "open:") is one identity with the plain name (data10a).
+    return re.sub(r"[\s_\-./:;|\"'()\[\]{}=]+", "", s)
 
 
 def _respelled_dup(columns) -> bool:
@@ -147,6 +167,44 @@ def _plain_columns(df: pd.DataFrame) -> pd.DataFrame:
 
 def _plain_path(path) -> Path:
     return Path(os.fsdecode(os.fspath(path)))
+
+
+def _label(path) -> str:
+    """Path for an error/log line, credential-shaped segments
+    redacted: a cache named "token=....csv" must not ride its
+    own refusal into the record (data10a)."""
+    return redact_secrets(str(path))
+
+
+#: Plausible median-close scale per known symbol (the modes
+#: bands): EURUSD/silver-scale bars under GC=F, or gold-scale
+#: bars under SI=F, are a foreign instrument served under
+#: this identity however clean their clock is (data10a).
+_SYMBOL_BAND = {"GC=F": (50.0, 1_000_000.0),
+                "SI=F": (5.0, 1_000.0),
+                "DX-Y.NYB": (20.0, 1_000.0)}
+#: Interior hole above this is missing tape, not calendar
+#: (the MTF loader's HOLE doctrine, data10a).
+_MAX_HOLE = pd.Timedelta(days=14)
+
+
+def _scale_ok(df: pd.DataFrame, symbol: str) -> bool:
+    band = _SYMBOL_BAND.get(symbol)
+    if band is None:
+        return True
+    if not len(df) or "close" not in df.columns:
+        return False
+    return band[0] <= float(df["close"].median()) <= band[1]
+
+
+def _hole_ok(df: pd.DataFrame) -> bool:
+    """No interior hole beyond calendar: two clusters split
+    by a 90-day gap have an H1 median step and are not the
+    claimed history (data10a)."""
+    if len(df) < 2:
+        return True
+    gaps = df.index[1:] - df.index[:-1]
+    return bool(len(gaps) and gaps.max() <= _MAX_HOLE)
 
 
 def _symlink_ancestor(path: Path) -> bool:
@@ -339,7 +397,7 @@ def _write_cache(df: pd.DataFrame, cache_path: Path) -> None:
             or not all(plain_numeric_dtype(df.iloc[:, i].dtype)
                        for i in range(len(df.columns))):
         logger.warning("refusing to cache unproven frame %s",
-                       cache_path)
+                       _label(cache_path))
         return
     # Only the cleaned OHLCV snapshot lands on disk: a frame
     # carrying a secret-shaped extra column, duplicate labels,
@@ -349,13 +407,13 @@ def _write_cache(df: pd.DataFrame, cache_path: Path) -> None:
     df = clean_bars(df)
     if not len(df):
         logger.warning("refusing to cache unproven frame %s",
-                       cache_path)
+                       _label(cache_path))
         return
     if cache_path.is_symlink() or _symlink_ancestor(cache_path) \
             or (cache_path.exists()
                 and not cache_path.is_file()):
         logger.warning("refusing to write cache through symlink %s",
-                       cache_path)
+                       _label(cache_path))
         return
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -364,7 +422,7 @@ def _write_cache(df: pd.DataFrame, cache_path: Path) -> None:
                     and not cache_path.is_file()):
             logger.warning(
                 "refusing to write cache through symlink %s",
-                cache_path)
+                _label(cache_path))
             return
         fd, tmp = tempfile.mkstemp(dir=cache_path.parent,
                                    prefix=cache_path.name + ".",
@@ -419,19 +477,19 @@ def _read_cache_csv(cache_path: Path) -> pd.DataFrame:
     hundreds of junk columns is corrupt tape (data8a)."""
     cache_path = _plain_path(cache_path)
     if cache_path.is_symlink() or _symlink_ancestor(cache_path):
-        raise ValueError(f"cache {cache_path} is not a regular file")
+        raise ValueError(f"cache {_label(cache_path)} is not a regular file")
     try:
         fd = os.open(cache_path, os.O_RDONLY | os.O_NOFOLLOW
                      | os.O_NONBLOCK)
     except OSError as exc:
         raise ValueError(
-            f"cache {cache_path} is not a regular file") from exc
+            f"cache {_label(cache_path)} is not a regular file") from exc
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1 \
                 or info.st_size > MAX_CSV_BYTES:
             raise ValueError(
-                f"cache {cache_path} is not a regular file")
+                f"cache {_label(cache_path)} is not a regular file")
         with os.fdopen(fd, "rb") as fh:
             raw = fh.read(MAX_CSV_BYTES + 1)
     except BaseException:
@@ -443,15 +501,15 @@ def _read_cache_csv(cache_path: Path) -> pd.DataFrame:
     if len(raw) > MAX_CSV_BYTES or b"\x00" in raw or any(
             len(line) > MAX_CSV_LINE
             for line in raw.split(b"\n")):
-        raise ValueError(f"cache {cache_path}: corrupt csv bytes")
+        raise ValueError(f"cache {_label(cache_path)}: corrupt csv bytes")
     text = raw.decode("utf-8-sig", errors="replace")
     header = next(_csv.reader(io.StringIO(text)), [])
     if len(header) > MAX_CSV_COLUMNS:
-        raise ValueError(f"cache {cache_path}: too many columns")
+        raise ValueError(f"cache {_label(cache_path)}: too many columns")
     if _respelled_dup(header):
         # Header names are untrusted bytes: a secret-shaped
         # duplicated header must not ride the error into logs.
-        raise ValueError(f"cache {cache_path}: duplicate columns")
+        raise ValueError(f"cache {_label(cache_path)}: duplicate columns")
     return pd.read_csv(io.BytesIO(raw), index_col=0)
 
 
@@ -588,6 +646,10 @@ def _load_oanda_h1() -> pd.DataFrame:
     # The ts column becomes the index; clean_bars parses the
     # stamp strings on its strict clock.
     df = _h1_bars(clean_bars(_read_cache_csv(VENDORED_OANDA_H1)))
+    if not _scale_ok(df, "GC=F") or not _hole_ok(df):
+        raise RuntimeError(
+            "vendored OANDA feed is foreign-scale or holed — "
+            "refusing to serve it as gold H1")
     if not _h1_spacing(df):
         raise RuntimeError(
             "vendored OANDA feed is not H1-spaced — refusing to "
@@ -633,7 +695,8 @@ def fetch_gold_h1(cache_path: Path = DEFAULT_CACHE) -> pd.DataFrame:
     # before touching columns/index (data8a); non-str/lying
     # labels are a named refusal, never a rename crash (bt8a).
     df = _clean_fetch(raw)
-    if not len(df) or not _h1_spacing(df):
+    if not len(df) or not _h1_spacing(df) \
+            or not _scale_ok(df, "GC=F") or not _hole_ok(df):
         raise RuntimeError(
             "yfinance returned no sound H1-spaced GC=F bars")
     _write_cache(df, Path(cache_path))
@@ -668,17 +731,21 @@ def load_gold_h1(cache_path: Path = DEFAULT_CACHE,
         try:
             df = _h1_bars(clean_bars(_read_cache_csv(cache_path)))
         except (OSError, ValueError, KeyError, TypeError) as exc:
-            logger.warning("GC=F cache unusable (%s); refetching", exc)
+            logger.warning("GC=F cache unusable (%s); refetching",
+                           redact_secrets(str(exc)))
             df = pd.DataFrame(columns=OHLCV)
-        if len(df) > 1000 and _h1_spacing(df):
+        if len(df) > 1000 and _h1_spacing(df) \
+                and _scale_ok(df, "GC=F") and _hole_ok(df):
             df.attrs["feed"] = "gcf_cache"
             return df
     try:
         df = fetch_gold_h1(cache_path)
     except Exception as exc:  # yfinance missing, or the fetch failed
+        # A vendor exception carrying a credential must not
+        # ride the warning log into the record (data10a).
         logger.warning(
             "GC=F fetch failed (%s); falling back to the vendored "
-            "OANDA H1 feed", exc)
+            "OANDA H1 feed", redact_secrets(str(exc)))
         if not VENDORED_OANDA_H1.exists():
             raise RuntimeError(
                 "no GC=F cache, yfinance fetch failed, and the "
@@ -709,7 +776,8 @@ def fetch_series_h1(symbol: str, cache_path: Path) -> pd.DataFrame | None:
         raw = yf.download(symbol, period="2y", interval="1h",
                           auto_adjust=False, progress=False, threads=False)
         df = _clean_fetch(raw)
-        if len(df) == 0 or not _h1_spacing(df):
+        if len(df) == 0 or not _h1_spacing(df) \
+                or not _scale_ok(df, symbol) or not _hole_ok(df):
             return None
         _write_cache(df, Path(cache_path))
         return df
@@ -741,7 +809,8 @@ def load_peer_h1(name: str, refresh: bool = False) -> pd.DataFrame | None:
             df = _h1_bars(clean_bars(_read_cache_csv(cache_path)))
             # The cache filename claims H1; the contents must
             # prove it (D1/M1/90-minute bars are not H1 peers).
-            if len(df) > 100 and _h1_spacing(df):
+            if len(df) > 100 and _h1_spacing(df) \
+                    and _scale_ok(df, symbol) and _hole_ok(df):
                 return df
         except Exception:
             pass

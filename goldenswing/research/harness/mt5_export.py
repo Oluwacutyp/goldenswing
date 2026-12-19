@@ -53,11 +53,15 @@ _SECRET_TEXT_RE = re.compile(
     r"signing[._\- ]?key|access[._\- ]?key|ssh[._\- ]?key|"
     r"master[._\- ]?key|pass[._\- ]?word|passphrase|"
     r"access[._\- ]?token|auth[._\- ]?token|seed[._\- ]?phrase|"
+    r"recovery[._\- ]?phrase|access[._\- ]?code|"
+    r"backup[._\- ]?code|verification[._\- ]?code|"
     r"token|secret|password|passwd|pwd|otp|jwt|mnemonic|"
+    r"hmac|passcode|private|signature|pin|"
     r"authorization|bearer|credential)[\"']?"
     r"(?:\s*[:=]\s*|\s+is\s+)|\bbearer\s+)\S+")
 _SECRET_SPACE_RE = re.compile(
-    r"(?i)\b(token|secret|password|passwd|passphrase|pwd|otp)"
+    r"(?i)\b(token|secret|password|passwd|passphrase|pwd|otp|"
+    r"hmac|passcode|private|signature)"
     r"\s+(\S+)")
 _TF_MINUTES = {"M1": 1, "M2": 2, "M3": 3, "M4": 4, "M5": 5,
                "M6": 6, "M10": 10, "M12": 12, "M15": 15,
@@ -74,20 +78,31 @@ _LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a",
                        "!": "i"})
 _SECRET_WORDS = {"token", "secret", "password", "passwd",
                  "passphrase", "credential", "authorization",
-                 "bearer", "key", "pwd", "otp", "jwt", "mnemonic"}
+                 "bearer", "key", "pwd", "otp", "jwt", "mnemonic",
+                 "hmac", "passcode", "private", "signature",
+                 "pin"}
 _SECRET_SHAPE_RE = re.compile(
     r"(?i:-----BEGIN [A-Z ]*PRIVATE KEY-----)\s*\S+"
+    r"|(?:sk-live-|sk-proj-)[A-Za-z0-9_-]{6,}"
     r"|\b(?:sk-|gh[pousr]_)[A-Za-z0-9_-]{8,}"
-    r"|\bgithub_pat_[A-Za-z0-9_]{8,}"
-    r"|\bAKIA[0-9A-Z]{12,}"
-    r"|\bxox[baprs]-[A-Za-z0-9-]{8,}"
-    r"|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+    r"|gh[pousr]_[A-Za-z0-9_-]{8,}"
+    r"|github_pat_[A-Za-z0-9_]{8,}"
+    r"|AKIA[0-9A-Z]{12,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{8,}"
+    r"|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
     r"|\b[0-9]{6,}:[A-Za-z0-9_-]{25,}\b")
 
 
 def _decode_encoded(text: str) -> str:
     """Percent/entity-encoded spellings are the same text:
     %74oken / &#116;oken / token%3D... (data9c)."""
+    text = re.sub(
+        r"\\u([0-9a-fA-F]{4})",
+        lambda m: chr(int(m.group(1), 16))
+        if not 0xD800 <= int(m.group(1), 16) <= 0xDFFF
+        else m.group(0), text)
+    text = re.sub(r"\\x([0-9a-fA-F]{2})",
+                  lambda m: chr(int(m.group(1), 16)), text)
     text = re.sub(r"%([0-9a-fA-F]{2})",
                   lambda m: chr(int(m.group(1), 16)), text)
     text = re.sub(r"&#x([0-9a-fA-F]+);",
@@ -130,8 +145,8 @@ def _encoded_secret_token(token: str) -> bool:
         if decoded.isprintable() and (
                 _SECRET_SHAPE_RE.search(decoded)
                 or re.search(
-                    r"(?i)(?:token|secret|password|api[_-]?key)"
-                    r"\s*[:=]", decoded)):
+                    r"(?i)(?:token|secret|password|api[_-]?key|"
+                    r"hmac|passcode)\s*[:=]", decoded)):
             return True
     return False
 
@@ -179,11 +194,48 @@ def _one_line(value) -> str:
     return text
 
 
+def _decoded_alias(text: str) -> str | None:
+    """Whole-label encoded alias (data10c): base64/hex/
+    quoted-printable ``dGltZQ==`` is the ``time`` column."""
+    token = text.strip()
+    candidates = []
+    if "=" in token and re.search(r"=[0-9A-Fa-f]{2}", token):
+        candidates.append(re.sub(
+            r"=([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), token))
+    if re.fullmatch(r"[0-9A-Fa-f]+", token) \
+            and len(token) % 2 == 0 and len(token) >= 4:
+        try:
+            candidates.append(
+                bytes.fromhex(token).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    if re.fullmatch(r"[A-Za-z0-9+/=_-]+", token) \
+            and len(token) >= 4:
+        padded = token.rstrip("=")
+        padded += "=" * (-len(padded) % 4)
+        try:
+            candidates.append(base64.b64decode(
+                padded, altchars=b"-_", validate=False,
+            ).decode("utf-8"))
+        except (binascii.Error, ValueError, UnicodeDecodeError):
+            pass
+    for decoded in candidates:
+        if decoded and decoded != token \
+                and decoded.isprintable() \
+                and re.fullmatch(r"[A-Za-z0-9_ .\-]+", decoded):
+            return decoded
+    return None
+
+
 def _canon_label(value: str) -> str:
     """Encoded/combining/separator respellings of a column or
     symbol label are that label (journal9c): "%74ime" beside
     "time" is a duplicate column, "Spread_USD" is the spread
     column respelled, never an unrelated extra."""
+    alias = _decoded_alias(str.__str__(value))
+    if alias is not None:
+        return _canon_label(alias)
     text = unicodedata.normalize(
         "NFKD", _decode_encoded(str.__str__(value)))
     text = "".join(
@@ -269,16 +321,54 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
     # (data8c TOCTOU): a member swapped for a symlink/hardlink
     # between glob and open is refused on the opened inode,
     # and the header/body are read from that one fd.
-    dir_fd = os.open(export_dir, os.O_RDONLY
-                     | getattr(os, "O_DIRECTORY", 0)
-                     | getattr(os, "O_NOFOLLOW", 0))
+    if os.name == "posix":
+        # Walk every ancestor by dir fd (data10c): opening
+        # the export dir by path followed an intermediate
+        # ancestor swapped for a symlink after the checks.
+        try:
+            dir_fd = os.open("/", os.O_RDONLY
+                             | getattr(os, "O_DIRECTORY", 0))
+            for _part in _absolute.parts[1:]:
+                _next = os.open(
+                    _part, os.O_RDONLY
+                    | getattr(os, "O_DIRECTORY", 0)
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = _next
+        except OSError as exc:
+            raise ValueError(
+                "export dir ancestor unusable/symlinked; "
+                "refusing to read through it") from exc
+    else:
+        dir_fd = os.open(export_dir, os.O_RDONLY
+                         | getattr(os, "O_DIRECTORY", 0)
+                         | getattr(os, "O_NOFOLLOW", 0))
     try:
         prefix = f"mt5-{timeframe}-"
+        _all = os.listdir(dir_fd)
         names = sorted(
-            name for name in os.listdir(dir_fd)
+            name for name in _all
             if name.startswith(prefix)
             and name.endswith(".csv")
             and "/" not in name)
+        # Respelled duplicate members (data10c): a case/
+        # suffix variant of the same timeframe export beside
+        # the honest file is a second, ambiguous member —
+        # silently ignoring it picked one history over the
+        # other.  Other timeframes stay welcome.
+        _folded_prefix = prefix.casefold()
+        _respelled = [
+            name for name in _all
+            if name not in names
+            and _redact_secrets(name).casefold().startswith(
+                _folded_prefix)
+            and ".csv" in name.casefold()]
+        if _respelled:
+            raise ValueError(
+                f"multiple ambiguous mt5-{timeframe}-*.csv "
+                "members (respelled duplicate present); "
+                "refusing to pick one")
         if not names:
             raise FileNotFoundError(
                 f"no mt5-{timeframe}-*.csv in {export_dir}")
@@ -289,7 +379,7 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
             # other export.
             raise ValueError(
                 f"multiple ambiguous mt5-{timeframe}-*.csv "
-                f"members in {export_dir}: {names}")
+                "members; refusing to pick one")
         for name in names:
             token = name[len(prefix):-len(".csv")]
             # Any letters in the tag are a symbol claim: a
@@ -298,9 +388,11 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
             letters = "".join(
                 ch for ch in token if ch.isalpha()).upper()
             if len(letters) >= 3 and letters not in _GOLD_TOKENS:
+                # Never echo the member name: the tag itself
+                # may carry the secret (data10c).
                 raise ValueError(
-                    f"{name}: foreign symbol {letters} in a "
-                    "gold export dir; refusing to relabel it")
+                    "foreign symbol in a gold export dir; "
+                    "refusing to relabel it")
         path = export_dir / names[-1]
         try:
             fd = os.open(names[-1],
@@ -310,19 +402,19 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
                          dir_fd=dir_fd)
         except OSError as exc:
             raise ValueError(
-                f"{names[-1]}: export member unreadable/"
-                "symlinked; refusing") from exc
+                f"{_redact_secrets(names[-1])}: export member "
+                "unreadable/symlinked; refusing") from exc
         try:
             st = os.fstat(fd)
             import stat as _stat
             if not _stat.S_ISREG(st.st_mode) \
                     or st.st_nlink > 1:
                 raise ValueError(
-                    f"{path.name}: hardlinked/not-regular "
+                    f"{_redact_secrets(path.name)}: hardlinked/not-regular "
                     "export file; refusing")
             if st.st_size > 512 * 1024 * 1024:
                 raise ValueError(
-                    f"{path.name}: export file too large")
+                    f"{_redact_secrets(path.name)}: export file too large")
             with os.fdopen(os.dup(fd), newline="",
                            encoding="utf-8") as fh:
                 header = next(csv.reader(fh), [])
@@ -330,11 +422,25 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
                     {_canon_label(h) for h in header}) \
                     != len(header):
                 raise ValueError(
-                    f"{path.name}: duplicate columns {header}")
+                    f"{_redact_secrets(path.name)}: duplicate "
+                    "columns")
             missing = [c for c in _REQUIRED if c not in header]
             if missing:
                 raise ValueError(
-                    f"{path.name}: missing columns {missing}")
+                    f"{_redact_secrets(path.name)}: missing columns {missing}")
+            # Truncated/extra-field rows (data10c): pandas
+            # padded a short row with NaN and shifted an
+            # extra-field row into the index; every row must
+            # carry exactly the header's field count.
+            os.lseek(fd, 0, os.SEEK_SET)
+            with os.fdopen(os.dup(fd), newline="",
+                           encoding="utf-8") as fh:
+                for _row in csv.reader(fh):
+                    if _row and len(_row) != len(header):
+                        raise ValueError(
+                            f"{_redact_secrets(path.name)}: "
+                            "row field count does not match "
+                            "header (truncated/extra fields)")
             os.lseek(fd, 0, os.SEEK_SET)
             with os.fdopen(os.dup(fd), newline="",
                            encoding="utf-8") as fh:
@@ -347,78 +453,110 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
     # by path let a swapped member load foreign bars after
     # validation (data9c TOCTOU).
     if df.empty:
-        raise ValueError(f"{path.name}: no bars")
+        raise ValueError(f"{_redact_secrets(path.name)}: no bars")
     # Full date+time instants only: a date-only stamp guessed
     # midnight and an epoch number guessed 1970.  Extra columns
     # are dropped, never handed downstream as measured data.
     if not df["time"].map(
             lambda v: isinstance(v, str) and ":" in v).all():
-        raise ValueError(f"{path.name}: timestamps must carry a time")
+        raise ValueError(f"{_redact_secrets(path.name)}: timestamps must carry a time")
     df = df[list(_REQUIRED)]
     times = pd.to_datetime(df["time"], utc=True, errors="coerce")
     # A future bar is not measured data (2099 stamps entered
     # the harness as history); one day of clock slack only.
+    # A bar stamped hours ahead is not measured data
+    # (data10c): two hours of clock skew, not a day.
     horizon = pd.Timestamp(
-        datetime.now(timezone.utc) + timedelta(days=1))
+        datetime.now(timezone.utc) + timedelta(hours=2))
     if times.isna().any() or (times.dt.year < 2000).any() \
             or (times > horizon).any():
-        raise ValueError(f"{path.name}: unparseable timestamps")
+        raise ValueError(f"{_redact_secrets(path.name)}: unparseable timestamps")
     index = pd.DatetimeIndex(times)
     if index.has_duplicates:
-        raise ValueError(f"{path.name}: duplicate timestamps")
+        raise ValueError(f"{_redact_secrets(path.name)}: duplicate timestamps")
     if not index.is_monotonic_increasing:
-        raise ValueError(f"{path.name}: timestamps not increasing")
+        raise ValueError(f"{_redact_secrets(path.name)}: timestamps not increasing")
     # Bars sit on the claimed timeframe grid: off-grid
     # seconds and dense M1 bars in an H4 file are not the
     # measured history the filename claims (data9c).
     if (index.second != 0).any() \
             or (index.microsecond != 0).any():
-        raise ValueError(f"{path.name}: bars off the time grid")
+        raise ValueError(f"{_redact_secrets(path.name)}: bars off the time grid")
+    # Bar opens sit on the timeframe grid (data10c): an
+    # M15 bar at :07 or an H4/D1 bar off the hour is not
+    # the claimed timeframe, however regular its spacing.
+    _tf = _TF_MINUTES[timeframe]
+    if _tf < 60:
+        _off = (index.minute % _tf != 0).any()
+    elif _tf == 10080:
+        _off = (index.dayofweek != 0).any() \
+            or (index.hour != 0).any() \
+            or (index.minute != 0).any()
+    elif _tf == 43200:
+        _off = (index.day != 1).any() \
+            or (index.hour != 0).any() \
+            or (index.minute != 0).any()
+    else:
+        _off = (index.minute != 0).any()
+    if _off:
+        raise ValueError(
+            f"{_redact_secrets(path.name)}: bars off the "
+            f"{timeframe} grid")
     if len(index) > 1:
         steps = np.diff(index.asi8) / 60_000_000_000
         tf_minutes = _TF_MINUTES[timeframe]
         if np.any(steps % tf_minutes != 0):
             raise ValueError(
-                f"{path.name}: bar spacing is not {timeframe}")
+                f"{_redact_secrets(path.name)}: bar spacing is not {timeframe}")
     for col in ("open", "high", "low", "close", "volume",
                 "real_volume", "spread"):
         series = df[col]
         if series.dtype == bool \
                 or not pd.api.types.is_numeric_dtype(series):
-            raise ValueError(f"{path.name}: {col} must be numeric")
+            raise ValueError(f"{_redact_secrets(path.name)}: {col} must be numeric")
         values = series.to_numpy(dtype=float, copy=True)
         if not np.all(np.isfinite(values)):
-            raise ValueError(f"{path.name}: {col} not finite")
+            raise ValueError(f"{_redact_secrets(path.name)}: {col} not finite")
         if col in ("open", "high", "low", "close") \
                 and (np.any(values < _GOLD_PRICE_MIN)
                      or np.any(values > _GOLD_PRICE_MAX)):
             # Epsilon / foreign-scale prices are not gold.
-            raise ValueError(f"{path.name}: {col} out of band")
+            raise ValueError(f"{_redact_secrets(path.name)}: {col} out of band")
         if col in ("volume", "real_volume", "spread") \
                 and np.any(values != np.round(values)):
             raise ValueError(
-                f"{path.name}: {col} is fractional — "
+                f"{_redact_secrets(path.name)}: {col} is fractional — "
                 "counts/points are integral")
         if col in ("volume", "real_volume") \
                 and (np.any(values < 0) or np.any(values > 1e15)):
-            raise ValueError(f"{path.name}: {col} out of band")
+            raise ValueError(f"{_redact_secrets(path.name)}: {col} out of band")
+        if col == "volume" and np.any(values == 0):
+            # No ticks, no bar (data10c): a zero-volume bar
+            # is fabricated history, not a measured close.
+            raise ValueError(
+                f"{_redact_secrets(path.name)}: volume is zero")
         # Spread in points: gold medians 240; 1e15 points is
         # $1e12/oz of fabricated friction, not a measurement.
         if col == "spread" and (np.any(values < 0)
                                 or np.any(values > 1e6)):
-            raise ValueError(f"{path.name}: {col} out of band")
+            raise ValueError(f"{_redact_secrets(path.name)}: {col} out of band")
     o, h, lo, c = (df[k].to_numpy(dtype=float, copy=True)
                    for k in ("open", "high", "low", "close"))
     if np.any(h < lo) or np.any(o < lo) or np.any(o > h) \
             or np.any(c < lo) or np.any(c > h):
-        raise ValueError(f"{path.name}: OHLC geometry impossible")
+        raise ValueError(f"{_redact_secrets(path.name)}: OHLC geometry impossible")
+    if np.any(h - lo > c):
+        # A range wider than the price itself is foreign/
+        # corrupt dressing (data10c), not a gold bar.
+        raise ValueError(
+            f"{_redact_secrets(path.name)}: bar range absurd")
     df = df.rename(columns={"volume": "tick_volume"})
     df.index = index
     df = df.drop(columns=["time"])
     df = df.assign(
         spread_usd=df["spread"] * XAUUSD_POINT_USD)
     if not np.all(np.isfinite(df["spread_usd"].to_numpy(dtype=float))):
-        raise ValueError(f"{path.name}: spread_usd not finite")
+        raise ValueError(f"{_redact_secrets(path.name)}: spread_usd not finite")
     df.attrs["source"] = _redact_secrets(str(path))
     df.attrs["timeframe"] = timeframe
     df.attrs["symbol"] = "XAUUSD"
@@ -542,7 +680,7 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
             # Sub-point risk (epsilon) prices friction at
             # spread/epsilon — a fabricated sample, not a trade.
             if risk < 0.001 or not math.isfinite(risk) \
-                    or risk > 1e7:
+                    or risk > 1e7 or risk > 0.5 * entry_ref:
                 skipped += 1
                 continue
             # Signal causality + decision_ts: the decision was
@@ -560,7 +698,9 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
             spread = None
             if has_spread:
                 spread = _plain_number(spread_values[entry_i])
-                if spread is None or not 0 <= spread <= 1e7:
+                # Zero measured spread is unrecorded friction
+                # (data10c), never a zero-cost sample.
+                if spread is None or not 0 < spread <= 1e7:
                     skipped += 1
                     continue
             # Read once: a flipping property must not validate

@@ -54,6 +54,30 @@ _GRAN_MINUTES = {"S5": 5 / 60, "S10": 10 / 60, "S15": 0.25,
 #: Interior gap above this is a data hole, not calendar
 #: (native loader's HOLE_DAYS doctrine).
 _HOLE = pd.Timedelta(days=14)
+#: Plausible median-close scale per instrument family (the
+#: modes bands, widened for gold): EUR-scale XAU_USD or
+#: gold-scale EUR_USD is a foreign instrument served under
+#: this identity (data10a).  Unknown families unjudged.
+_SCALE_BANDS = (("XAU", (50.0, 1_000_000.0)),
+                ("XAG", (2.0, 500.0)),
+                ("EURUSD", (0.1, 10.0)),
+                ("GBPUSD", (0.1, 10.0)),
+                ("AUDUSD", (0.1, 10.0)),
+                ("NZDUSD", (0.1, 10.0)),
+                ("USDCAD", (0.1, 10.0)),
+                ("USDCHF", (0.1, 10.0)),
+                ("USDJPY", (20.0, 500.0)))
+
+
+def _scale_ok(df: pd.DataFrame, instrument: str) -> bool:
+    compact = instrument.replace("_", "")
+    for prefix, band in _SCALE_BANDS:
+        if compact.startswith(prefix):
+            if not len(df) or "close" not in df.columns:
+                return False
+            return band[0] <= float(
+                df["close"].median()) <= band[1]
+    return True
 
 
 def _spacing_proves(df: pd.DataFrame, granularity: str) -> bool:
@@ -208,7 +232,10 @@ def fetch_oanda_range(instrument: str = INSTRUMENT,
             # information into the window dataset (bt8b).
             df = df[df.index + pd.Timedelta(
                 minutes=_GRAN_MINUTES[granularity]) <= end_ts]
-        frames.append(df)
+        # Snapshot the validated page: the normalize callback
+        # retaining its reference must not rewrite an already
+        # validated page on a later call (data10a).
+        frames.append(df.copy(deep=True))
         if len(df) < MAX_PER_REQUEST:
             break
         if end_ts is not None and df.index[-1] >= end_ts:
@@ -239,6 +266,10 @@ def fetch_oanda_range(instrument: str = INSTRUMENT,
             f"OANDA returned bars whose spacing does not prove "
             f"{granularity} for {instrument} — granularity "
             f"mismatch refused")
+    if len(out) and not _scale_ok(out, instrument):
+        raise ValueError(
+            f"OANDA returned foreign-scale bars for "
+            f"{instrument} — instrument mismatch refused")
     return out
 
 
@@ -289,9 +320,16 @@ def load_oanda(granularity: str, start: str, end: str,
         # swapped, corrupt) is not served — clip to the window
         # and require coverage of both ends within a calendar
         # gap (weekend/holiday), else refetch.
+        # Closed bars only from cache too: a poisoned cache
+        # holding the still-forming bar (window end in the
+        # future) served intrabar lookahead the fetch path
+        # already refused (data10a).
         df = df[(df.index >= start_ts) & (
             df.index + pd.Timedelta(
-                minutes=_GRAN_MINUTES[granularity]) <= end_ts)]
+                minutes=_GRAN_MINUTES[granularity]) <= end_ts) & (
+            df.index + pd.Timedelta(
+                minutes=_GRAN_MINUTES[granularity])
+            <= pd.Timestamp.now(tz="UTC"))]
         tol = pd.Timedelta(days=4)
         # Endpoints alone are a coverage lie: a cache clustered
         # at both ends with a multi-year interior hole, or
@@ -302,6 +340,7 @@ def load_oanda(granularity: str, start: str, end: str,
         if len(df) > 100 and df.index[0] <= start_ts + tol \
                 and df.index[-1] >= end_ts - tol \
                 and max_gap <= _HOLE \
+                and _scale_ok(df, INSTRUMENT) \
                 and _spacing_proves(df, granularity):
             return df
     df = fetch_oanda_range(INSTRUMENT, granularity, start, end)

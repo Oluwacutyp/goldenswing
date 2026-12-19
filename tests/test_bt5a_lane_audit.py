@@ -172,8 +172,10 @@ def test_equal_copy_dedupe_and_hold_derived():
     assert book_metrics([o, dup], 1.0)["trades"] == 1
     assert slice_stats([o, dup])["n"] == 1
     assert len(build_book([o, dup], 60.0)) == 1
-    # a genuinely different outcome (different R) is not a copy
-    assert book_metrics([o, oc(r=2.0)], 1.0)["trades"] == 2
+    # Same signal/entry with different R is one sample whose
+    # copies conflict: unmeasured, never two trades (bt10b
+    # supersedes the bt5a reading).
+    assert book_metrics([o, oc(r=2.0)], 1.0)["trades"] == 0
     # hold is derived from geometry, never the forged field
     assert book_metrics([oc(hold=99999)], 1.0)["avg_hold"] == 2.0
     # bare R rows keep a bounded declared hold

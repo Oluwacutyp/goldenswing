@@ -69,9 +69,9 @@ def _cr(ret=5.0, avg=0.1, trades=200, n=200, window=W, n_signals=200,
 def _vr(ret=25.0, dd=5.0, trades=200, window=W, n_signals=200, book=None):
     return ValResult(
         name="x", n_signals=n_signals,
-        book60=book if book is not None else _book(ret, dd=dd,
+        book60=book if book is not None else _book(ret, dd=dd, avg=0.15,
                                                    trades=trades),
-        book50=_book(ret, dd=dd, trades=trades),
+        book50=_book(ret, dd=dd, avg=0.15, trades=trades),
         shadow60=_shadow(0.1, trades), window=window)
 
 
@@ -478,8 +478,8 @@ def _anchor(ret, pf, avg, window=W):
 
 
 def test_features_report_completeness_and_anchor():
-    base = _cr(18.17, 0.08, trades=199, n=199, n_signals=199,
-               book=_book(18.17, pf=1.16, avg=0.08, trades=199,
+    base = _cr(18.17, 0.1, trades=199, n=199, n_signals=199,
+               book=_book(18.17, pf=1.16, avg=0.1, trades=199,
                           wins=100))
     fams = {fam: _cr() for fam in FAMILIES}
     r = AblationResult(bars=300, start=W[0], end=W[1],
@@ -503,8 +503,8 @@ def test_features_report_completeness_and_anchor():
 
 def test_context_aoc_report_peers_anchors_diag():
     wk = window_key(_df())
-    results = {"phase2": _anchor(18.17, 1.16, 0.08, window=wk),
-               "combo_a": _anchor(25.62, 1.22, 0.1, window=wk),
+    results = {"phase2": _anchor(18.17, 1.16, 0.1, window=wk),
+               "combo_a": _anchor(25.62, 1.22, 0.15, window=wk),
                "full_stack": _vr(window=wk)}
     for name in context_ablation.ADDITIONS:
         results[name] = _vr(window=wk)
@@ -515,8 +515,8 @@ def test_context_aoc_report_peers_anchors_diag():
     with pytest.raises(ValueError):
         context_ablation.build_context_report(
             drift, _df(), {"silver": True, "dollar": True})
-    bundle = {"results": {"phase2": _anchor(18.17, 1.16, 0.08, window=wk),
-                          "combo_a": _anchor(25.62, 1.22, 0.1, window=wk),
+    bundle = {"results": {"phase2": _anchor(18.17, 1.16, 0.1, window=wk),
+                          "combo_a": _anchor(25.62, 1.22, 0.15, window=wk),
                           "aoc": _vr(window=wk),
                           "patterns_ctx": _vr(window=wk),
                           "patterns_ctx+aoc": _vr(window=wk)},

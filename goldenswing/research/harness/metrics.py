@@ -87,10 +87,12 @@ class BacktestMetrics:
             # drawdown and a positive total unless all zero),
             # DD >= -total and DD <= gross loss.
             pf = self.profit_factor
+            if abs(total) > n * 1e6 or dd > n * 1e6:
+                raise ValueError("metrics magnitude forged")
             if dd < max(0.0, -total) - tol:
                 raise ValueError("metrics drawdown forged")
             if wins == n:
-                if pf is not None or total <= 0 or dd > tol:
+                if pf is not None or total <= n * 1e-9 or dd > tol:
                     raise ValueError("metrics all-win geometry forged")
             elif wins == 0:
                 if total > tol or abs(dd + total) > tol or (
@@ -110,6 +112,12 @@ class BacktestMetrics:
                         "profit_factor disagrees with total_r")
                 if pf_f != 1.0 and dd > abs(total) / abs(
                         pf_f - 1.0) + tol:
+                    raise ValueError("metrics drawdown forged")
+                # DD >= largest loss >= gross_loss/negatives
+                # (bt10b): PF2/+5R beside DD 0 is forged.
+                neg = n - wins
+                if pf_f != 1.0 and neg > 0 and dd < abs(total) / \
+                        abs(pf_f - 1.0) / neg - tol:
                     raise ValueError("metrics drawdown forged")
 
     def summary(self) -> str:
@@ -139,7 +147,7 @@ def compute_backtest(samples: list[TradeSample],
     n = len(net)
     if n == 0:
         return BacktestMetrics(0, 0, 0.0, 0.0, 0.0, None, 0.0, 0.0, 0.0)
-    wins = sum(1 for r in net if r > 0)
+    wins = sum(1 for r in net if r > 1e-9)
     gross_win = math.fsum(r for r in net if r > 0)
     gross_loss = abs(math.fsum(r for r in net if r < 0))
     # No losses: PF is undefined/absent, never inf.
@@ -182,7 +190,10 @@ def compute_relative_degradation(reference_exp: float,
         raise ValueError(
             f"degradation inputs must be finite exact, got "
             f"{reference_exp!r} -> {later_exp!r}")
-    if ref <= 0:
+    if ref <= 1e-6:
+        # Epsilon reference expectancy is no measured edge:
+        # (1e-15 -> 1.0) minted degradation -1e15 and passed
+        # the OOS gate as improvement (bt10b).
         return 1.0
     out = (ref - later) / ref
     if not math.isfinite(out):

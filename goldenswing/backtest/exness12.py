@@ -89,9 +89,9 @@ from ..live.revival import (VARIANTS as REVIVAL_VARIANTS, body_stop_level, find_
 from .harness import (_NoDupAction, _ascii_float, _dir_ok, _fin,
                       _frame_arrays, _int_ok, _plain_dict,
                       _plain_items, _plain_str, _pos, _vocab_key)
-from .mtf12 import (TF_MINUTES, _canon_value, _check_tf_frame,
+from .mtf12 import (TF_MINUTES, _EPS_R, _check_tf_frame,
                     _check_tz, _closed_pos, _frame_duration,
-                    _index_key, _plain_trade, _secret_shaped,
+                    _plain_trade, _secret_shaped, _trade_identity,
                     build_tf_frames, infer_tf, load_ohlc_csv,
                     session_of)
 from .real_trader import EMERGENCY_BARS, PATIENCE_BARS, causal_asia_arrays, daily_pools, detect_displacement, detect_sweep, killzone_of, limit_fill_scan
@@ -235,7 +235,9 @@ def _summarize_dollar(trades: list[dict]) -> dict:
     # Forged rows are unmeasured: |pnl| beyond any $12-book
     # reality overflowed sums to inf, and the same trade listed
     # twice (object or signal identity) counted twice.
-    rows, seen_ids, seen_keys = [], set(), set()
+    rows, seen_ids = [], set()
+    by_key: dict = {}
+    conflicted: set = set()
     for seq, t in enumerate(items):
         if not isinstance(t, dict) or id(t) in seen_ids:
             continue
@@ -248,33 +250,29 @@ def _summarize_dollar(trades: list[dict]) -> dict:
             # Unmeasured rows never register dedupe: a junk
             # first copy poisoned the honest trade (bt9b).
             continue
-        sig_i = _index_key(plain.get("signal_index"))
-        ent_i = _index_key(plain.get("entry_index"))
-        exit_i = _index_key(plain.get("exit_index"))
-        if sig_i is not None and ent_i is not None:
-            key = ("id", sig_i, ent_i)
-        else:
-            # No identity: an exact-content copy under type
-            # dress is one trade, not two samples (bt9b).
-            key = ("exact", tuple(sorted(
-                (_vocab_key(k), _canon_value(val))
-                for k, val in plain.items())))
-        if key in seen_keys:
+        ident = _trade_identity(plain, v)
+        if ident is None:
+            continue       # incoherent geometry: unmeasured (bt10b)
+        key, order, sig = ident
+        if key in by_key:
+            if by_key[key] != sig:
+                conflicted.add(key)
             continue
-        seen_keys.add(key)
-        order = exit_i if exit_i is not None else (
-            ent_i if ent_i is not None else sig_i)
-        rows.append(((order is None, order or 0, seq), plain, v))
+        by_key[key] = sig
+        rows.append((key, (order is None, order or 0, seq), plain, v))
+    rows = [(order, plain, v) for key, order, plain, v in rows
+            if key not in conflicted]
     # Drawdown follows trade chronology, never list order.
     rows.sort(key=lambda row: row[0])
     rows = [(plain, v) for _order, plain, v in rows]
     pnls = [v for _plain, v in rows]
     if not pnls:
         return dict(empty)
-    wins = [p for p in pnls if p > 0]
-    losses = [p for p in pnls if p <= 0]
-    if losses and math.fsum(losses) != 0:
-        pf = math.fsum(wins) / abs(math.fsum(losses))
+    wins = [p for p in pnls if p > _EPS_R]
+    losses = [p for p in pnls if p <= _EPS_R]
+    neg = [p for p in pnls if p < -_EPS_R]
+    if neg:
+        pf = math.fsum(wins) / abs(math.fsum(neg))
     elif wins:
         pf = float("inf")
     else:
@@ -1092,7 +1090,7 @@ def _check_dollar_summary(s) -> dict:
                 or abs(wins * vals["avg_win"]
                        + losses * vals["avg_loss"]
                        - vals["total_pnl"]) > tol \
-                or (wins > 0 and vals["avg_win"] <= 0) \
+                or (wins > 0 and vals["avg_win"] <= _EPS_R) \
                 or (wins == 0 and vals["avg_win"] != 0.0) \
                 or (losses > 0 and vals["avg_loss"] > 0) \
                 or (losses == 0 and vals["avg_loss"] != 0.0):
@@ -1110,6 +1108,9 @@ def _check_dollar_summary(s) -> dict:
                 < max(0.0, -vals["total_pnl"]) - tol \
                 or vals["max_drawdown_dollar"] \
                 > losses * abs(vals["avg_loss"]) + tol \
+                or (losses > 0 and vals["avg_loss"] < 0
+                    and vals["max_drawdown_dollar"]
+                    < abs(vals["avg_loss"]) - tol) \
                 or (wins == 0 and abs(
                     vals["max_drawdown_dollar"]
                     + vals["total_pnl"]) > tol) \

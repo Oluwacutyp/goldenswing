@@ -15,6 +15,8 @@ Monitor interaction: skipped cycles write no lines to checks.jsonl, so
 _sustained_degraded()'s window counter pauses naturally — neither advancing
 (false HALT) nor resetting (amnesty for a degrading strategy).
 """
+import base64
+import binascii
 import json
 import math
 import os
@@ -207,6 +209,39 @@ def check_data_health(latest_h4_close: datetime | None,
         latest_h4_close, now, timedelta(minutes=30))
     latest_d1_close = _close_or_none(
         latest_d1_close, now, timedelta(minutes=30))
+    # A close stamp must sit on a real grid (data10c): a
+    # forming bar stamped a minute ago, or a midday stamp
+    # dressed as the D1 close, is not a closed bar — it read
+    # "feed fresh" over a missing close.  Both honest caller
+    # conventions stand: ET-grid closes (17:00 ET D1) and
+    # UTC-stamped frames (00:00Z D1, 4h-UTC H4), each with
+    # five minutes of clock skew around the grid point.
+    def _skew(ts, step_s, anchor_s):
+        pos = (ts.timestamp() - anchor_s) % step_s
+        return min(pos, step_s - pos) <= 300
+    # A future stamp inside the skew tolerance is a clock
+    # ahead of ours, not a forming bar; a past off-grid
+    # stamp is the forged shape.
+    if latest_h4_close is not None \
+            and latest_h4_close <= now and not (
+            _skew(latest_h4_close, H4_SECONDS,
+                  _floor_4h(latest_h4_close).timestamp())
+            or _skew(latest_h4_close, H4_SECONDS, 0)):
+        latest_h4_close = None
+    if latest_d1_close is not None \
+            and latest_d1_close <= now:
+        _ny = latest_d1_close.astimezone(
+            ZoneInfo("America/New_York"))
+        _et_close = _ny.replace(hour=17, minute=0, second=0,
+                                microsecond=0)
+        # Yesterday's 17:00 ET is the other neighbour.
+        if abs((latest_d1_close - _et_close)
+               .total_seconds()) > 300 and not _skew(
+                latest_d1_close, 86400, 0) and abs(
+                (latest_d1_close
+                 - (_et_close - timedelta(days=1)))
+                .total_seconds()) > 300:
+            latest_d1_close = None
     # Calendar-closed is not a feed gap (2026-12-12 feed lane):
     # over the weekend / daily break no new H4/D1 bars exist, so
     # freshness is judged as of the last market close (17:00 ET),
@@ -383,31 +418,46 @@ _SECRET_RE = re.compile(
     r"signing[._\- ]?key|access[._\- ]?key|ssh[._\- ]?key|"
     r"master[._\- ]?key|pass[._\- ]?word|passphrase|"
     r"access[._\- ]?token|auth[._\- ]?token|seed[._\- ]?phrase|"
+    r"recovery[._\- ]?phrase|access[._\- ]?code|"
+    r"backup[._\- ]?code|verification[._\- ]?code|"
     r"token|secret|password|passwd|pwd|otp|jwt|mnemonic|"
+    r"hmac|passcode|private|signature|pin|"
     r"authorization|bearer|credential)[\"']?"
     r"(?:\s*[:=]\s*|\s+is\s+)|\bbearer\s+)\S+")
 _SECRET_SPACE_RE = re.compile(
-    r"(?i)\b(token|secret|password|passwd|passphrase|pwd|otp)"
+    r"(?i)\b(token|secret|password|passwd|passphrase|pwd|otp|"
+    r"hmac|passcode|private|signature)"
     r"\s+(\S+)")
 _LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a",
                        "5": "s", "7": "t", "@": "a", "$": "s",
                        "!": "i"})
 _SECRET_WORDS = {"token", "secret", "password", "passwd",
                  "passphrase", "credential", "authorization",
-                 "bearer", "key", "pwd", "otp", "jwt", "mnemonic"}
+                 "bearer", "key", "pwd", "otp", "jwt", "mnemonic",
+                 "hmac", "passcode", "private", "signature",
+                 "pin"}
 _SECRET_SHAPE_RE = re.compile(
     r"(?i:-----BEGIN [A-Z ]*PRIVATE KEY-----)\s*\S+"
+    r"|(?:sk-live-|sk-proj-)[A-Za-z0-9_-]{6,}"
     r"|\b(?:sk-|gh[pousr]_)[A-Za-z0-9_-]{8,}"
-    r"|\bgithub_pat_[A-Za-z0-9_]{8,}"
-    r"|\bAKIA[0-9A-Z]{12,}"
-    r"|\bxox[baprs]-[A-Za-z0-9-]{8,}"
-    r"|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+    r"|gh[pousr]_[A-Za-z0-9_-]{8,}"
+    r"|github_pat_[A-Za-z0-9_]{8,}"
+    r"|AKIA[0-9A-Z]{12,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{8,}"
+    r"|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
     r"|\b[0-9]{6,}:[A-Za-z0-9_-]{25,}\b")
 
 
 def _decode_encoded(text: str) -> str:
     """Percent/entity-encoded spellings are the same text:
     %74oken / &#116;oken / token%3D... (data9c)."""
+    text = re.sub(
+        r"\\u([0-9a-fA-F]{4})",
+        lambda m: chr(int(m.group(1), 16))
+        if not 0xD800 <= int(m.group(1), 16) <= 0xDFFF
+        else m.group(0), text)
+    text = re.sub(r"\\x([0-9a-fA-F]{2})",
+                  lambda m: chr(int(m.group(1), 16)), text)
     text = re.sub(r"%([0-9a-fA-F]{2})",
                   lambda m: chr(int(m.group(1), 16)), text)
     text = re.sub(r"&#x([0-9a-fA-F]+);",
@@ -425,6 +475,71 @@ def _fold_leet_tokens(text: str) -> str:
         return folded if folded in _SECRET_WORDS else token
     return re.sub(r"[A-Za-z0-9@$!]+", _sub, text)
 
+
+
+def _encoded_secret_token(token: str) -> bool:
+    """A base64/hex token decoding to a secret shape is that
+    secret (data10c), never an innocent reason word."""
+    candidates = []
+    if re.fullmatch(r"[0-9A-Fa-f]+", token) \
+            and len(token) % 2 == 0 and len(token) >= 24:
+        try:
+            candidates.append(bytes.fromhex(token))
+        except ValueError:
+            pass
+    padded = token.rstrip("=")
+    padded += "=" * (-len(padded) % 4)
+    try:
+        candidates.append(base64.b64decode(
+            padded, altchars=b"-_", validate=False))
+    except (binascii.Error, ValueError):
+        pass
+    for raw in candidates:
+        try:
+            decoded = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if decoded.isprintable() and (
+                _SECRET_SHAPE_RE.search(decoded)
+                or re.search(
+                    r"(?i)(?:token|secret|password|api[_-]?key|"
+                    r"hmac|passcode)\s*[:=]", decoded)):
+            return True
+    return False
+
+
+def _decoded_alias(text: str) -> str | None:
+    """Whole-key encoded alias (data10c): base64/hex/
+    quoted-printable ``b3Blbl9nYXA=`` is ``open_gap``."""
+    token = text.strip()
+    candidates = []
+    if "=" in token and re.search(r"=[0-9A-Fa-f]{2}", token):
+        candidates.append(re.sub(
+            r"=([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), token))
+    if re.fullmatch(r"[0-9A-Fa-f]+", token) \
+            and len(token) % 2 == 0 and len(token) >= 4:
+        try:
+            candidates.append(
+                bytes.fromhex(token).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    if re.fullmatch(r"[A-Za-z0-9+/=_-]+", token) \
+            and len(token) >= 4:
+        padded = token.rstrip("=")
+        padded += "=" * (-len(padded) % 4)
+        try:
+            candidates.append(base64.b64decode(
+                padded, altchars=b"-_", validate=False,
+            ).decode("utf-8"))
+        except (binascii.Error, ValueError, UnicodeDecodeError):
+            pass
+    for decoded in candidates:
+        if decoded and decoded != token \
+                and decoded.isprintable() \
+                and re.fullmatch(r"[A-Za-z0-9_ .\-]+", decoded):
+            return decoded
+    return None
 
 
 def _clean_reason(value) -> str:
@@ -447,6 +562,17 @@ def _clean_reason(value) -> str:
         if unicodedata.category(c) not in ("Cf", "Cs")
         and not unicodedata.category(c).startswith("M"))
     text = _fold_leet_tokens(text.translate(_HOMOGLYPHS))
+    # Encoded/split secret parity with the export modules
+    # (data10c): a base64/hex secret shape or "sk live ..."
+    # rode the gap reason into the alert and log verbatim.
+    text = re.sub(
+        r"[A-Za-z0-9+/=_-]{12,}",
+        lambda m: "<redacted>"
+        if _encoded_secret_token(m.group(0)) else m.group(0),
+        text)
+    text = re.sub(
+        r"(?i)\bsk[\s\-_.]*live[\s\-_.]*[A-Za-z0-9_-]{6,}",
+        "<redacted>", text)
     text = _SECRET_SHAPE_RE.sub("<redacted>", text)
     text = _SECRET_SPACE_RE.sub(
         lambda m: f"{m.group(1)}=<redacted>"
@@ -495,6 +621,9 @@ def _canon_key(key: str) -> str:
     # Compact identity: opengap / 0pen_gap / open-gap are one
     # respelled key, never a second state beside the first
     # or a silently dropped gap (data9c).
+    alias = _decoded_alias(str.__str__(key))
+    if alias is not None:
+        return _canon_key(alias)
     folded = unicodedata.normalize(
         "NFKD", _decode_encoded(str.__str__(key)))
     folded = "".join(
@@ -518,7 +647,11 @@ def _valid_gap_state(raw) -> dict | None:
     open_gap is repaired field-by-field (the gap itself is
     real); a non-dict / unparseable-start shape is corrupt."""
     raw = _stored_dict(raw)
-    if raw is None or _respelled(raw, ("open_gap",)):
+    if raw is None or set(raw) - {"open_gap"} \
+            or _respelled(raw, ("open_gap",)):
+        # Unknown keys are a second voice beside the state
+        # (data10c): silently dropping a "gap"/"token" key
+        # pretended the sidecar held only what we read.
         # A respelled duplicate ("open_gаp" beside open_gap)
         # is a second read of the gap state (modes7c).
         return None
@@ -526,7 +659,9 @@ def _valid_gap_state(raw) -> dict | None:
     if gap is None:
         return {"open_gap": None}
     gap = _stored_dict(gap)
-    if gap is None or _respelled(gap, (
+    if gap is None or set(gap) - {
+            "started_at", "h4_gap_bars", "heat_at_start_pct",
+            "alerted"} or _respelled(gap, (
             "started_at", "h4_gap_bars", "heat_at_start_pct",
             "alerted")):
         return None
@@ -556,6 +691,7 @@ class GapTracker:
         # honestly absent rather than pretended.
         self.disabled = False
         self.state_error: str | None = None
+        self._save_blocked = False
         # Stored path only: a str subclass claiming another
         # directory, and a Path subclass whose __fspath__ lies
         # (its stored path is not honestly readable), must not
@@ -591,10 +727,16 @@ class GapTracker:
                     "state_dir ancestor is a symlink"
         if not self.disabled:
             try:
-                os.makedirs(self.state_dir, exist_ok=True)
-                if os.path.islink(self.state_dir) \
-                        or not os.path.isdir(self.state_dir):
-                    raise NotADirectoryError(self.state_dir)
+                if os.name == "posix":
+                    # Create by dir fd (data10c): makedirs by
+                    # path followed an ancestor swapped for a
+                    # symlink after the checks above.
+                    os.close(self._open_state_dir(create=True))
+                else:
+                    os.makedirs(self.state_dir, exist_ok=True)
+                    if os.path.islink(self.state_dir) \
+                            or not os.path.isdir(self.state_dir):
+                        raise NotADirectoryError(self.state_dir)
             except OSError as exc:
                 self.disabled = True
                 self.state_error = f"state_dir unusable: {exc}"
@@ -612,16 +754,78 @@ class GapTracker:
             # "tracking never ran".
             self._save()
 
+    def _open_state_dir(self, create: bool = False) -> int:
+        """State dir pinned by fd, every ancestor O_NOFOLLOW
+        (data10c): an ancestor swapped for a symlink after
+        init cannot redirect gap state where the link points.
+        POSIX only; callers fall back to revalidation +
+        state_io where dir_fd is unavailable."""
+        absolute = Path(self.state_dir)
+        if not absolute.is_absolute():
+            absolute = Path.cwd() / absolute
+        dir_fd = os.open("/", os.O_RDONLY
+                         | getattr(os, "O_DIRECTORY", 0))
+        try:
+            for part in absolute.parts[1:]:
+                try:
+                    nxt = os.open(
+                        part, os.O_RDONLY
+                        | getattr(os, "O_DIRECTORY", 0)
+                        | getattr(os, "O_NOFOLLOW", 0),
+                        dir_fd=dir_fd)
+                except FileNotFoundError:
+                    if not create:
+                        raise
+                    os.mkdir(part, 0o700, dir_fd=dir_fd)
+                    nxt = os.open(
+                        part, os.O_RDONLY
+                        | getattr(os, "O_DIRECTORY", 0)
+                        | getattr(os, "O_NOFOLLOW", 0),
+                        dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = nxt
+        except BaseException:
+            os.close(dir_fd)
+            raise
+        return dir_fd
+
+    def _revalidate(self) -> bool:
+        """Ancestor/file symlink re-check before every write:
+        the init-time check alone let a post-init swap write
+        through the link (data10c)."""
+        absolute = Path(self.state_dir)
+        if not absolute.is_absolute():
+            absolute = Path.cwd() / absolute
+        if os.path.islink(self.state_dir) or any(
+                p.is_symlink() for p in absolute.parents) or \
+                os.path.islink(self.state_path) or \
+                os.path.islink(self.gap_path):
+            self.state_error = \
+                "gap state path is a symlink — not writing"
+            return False
+        return True
+
     def _load(self) -> dict:
         if os.path.exists(self.state_path):
             try:
                 # One nonblocking fd, fstat on the opened file
                 # (modes7c TOCTOU): stat-then-open let a FIFO
                 # swapped in between block the cycle forever.
-                fd = os.open(self.state_path,
-                             os.O_RDONLY
-                             | getattr(os, "O_NOFOLLOW", 0)
-                             | getattr(os, "O_NONBLOCK", 0))
+                if os.name == "posix":
+                    _dir_fd = self._open_state_dir()
+                    try:
+                        fd = os.open(
+                            "gap_state.json", os.O_RDONLY
+                            | getattr(os, "O_NOFOLLOW", 0)
+                            | getattr(os, "O_NONBLOCK", 0),
+                            dir_fd=_dir_fd)
+                    finally:
+                        os.close(_dir_fd)
+                else:
+                    fd = os.open(self.state_path,
+                                 os.O_RDONLY
+                                 | getattr(os, "O_NOFOLLOW", 0)
+                                 | getattr(os, "O_NONBLOCK", 0))
                 try:
                     _st = os.fstat(fd)
                     if not _stat.S_ISREG(_st.st_mode) \
@@ -667,36 +871,100 @@ class GapTracker:
             # never silently trust nonsense shapes.
             try:
                 if os.path.isfile(self.state_path) and \
+                        not os.path.islink(self.state_path) and \
                         os.path.getsize(self.state_path) <= 1_000_000:
-                    from ..state_io import quarantine
-                    quarantine(self.state_path)
+                    if os.name == "posix":
+                        _dir_fd = self._open_state_dir()
+                        try:
+                            for _n in range(100):
+                                _dst = "gap_state.corrupt" \
+                                    if _n == 0 else \
+                                    f"gap_state.corrupt.{_n}"
+                                try:
+                                    os.stat(_dst, dir_fd=_dir_fd,
+                                            follow_symlinks=False)
+                                except FileNotFoundError:
+                                    os.rename(
+                                        "gap_state.json", _dst,
+                                        src_dir_fd=_dir_fd,
+                                        dst_dir_fd=_dir_fd)
+                                    break
+                        finally:
+                            os.close(_dir_fd)
+                    else:
+                        from ..state_io import quarantine
+                        quarantine(self.state_path)
                 else:
-                    # Never move a directory / huge file that
-                    # happens to sit at the sidecar path.
+                    # Never move/overwrite a directory or huge
+                    # file at the sidecar path (data10c): the
+                    # next save truncated the evidence whole.
+                    self._save_blocked = True
                     self.state_error = (
                         "gap state path is not a sane file — "
                         "left in place, tracking in memory")
             except Exception as exc:  # noqa: BLE001
+                self._save_blocked = True
                 self.state_error = f"quarantine failed: {exc}"
         return {"open_gap": None}
 
     def _save(self):
-        if self.disabled:
+        if self.disabled or self._save_blocked:
             return
-        if os.path.islink(self.state_path):
-            self.state_error = "gap state file is a symlink"
+        if not self._revalidate():
             return
         try:
-            from ..state_io import atomic_write_json
-            atomic_write_json(self.state_path, self._state)
+            if os.name != "posix":
+                from ..state_io import atomic_write_json
+                atomic_write_json(self.state_path, self._state)
+                return
+            text = json.dumps(self._state, allow_nan=False)
+            dir_fd = self._open_state_dir()
+            tmp = None
+            try:
+                try:
+                    st = os.stat("gap_state.json", dir_fd=dir_fd,
+                                 follow_symlinks=False)
+                    if not _stat.S_ISREG(st.st_mode) \
+                            or st.st_nlink > 1:
+                        raise OSError(
+                            "gap state not a regular file")
+                except FileNotFoundError:
+                    pass
+                for _attempt in range(100):
+                    tmp = f".gap_state.{os.urandom(8).hex()}.tmp"
+                    try:
+                        fd = os.open(
+                            tmp, os.O_WRONLY | os.O_CREAT
+                            | os.O_EXCL
+                            | getattr(os, "O_NOFOLLOW", 0),
+                            0o600, dir_fd=dir_fd)
+                        break
+                    except FileExistsError:
+                        continue
+                else:
+                    raise OSError("cannot create gap state temp")
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, "gap_state.json",
+                           src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                tmp = None
+                os.fsync(dir_fd)
+            finally:
+                if tmp is not None:
+                    try:
+                        os.unlink(tmp, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+                os.close(dir_fd)
         except Exception as exc:  # noqa: BLE001 — never crash cycle
             self.state_error = f"gap state save failed: {exc}"
 
     def _log(self, event: GapEvent):
         if self.disabled:
             return
-        if os.path.islink(self.gap_path):
-            self.state_error = "gap log file is a symlink"
+        if not self._revalidate():
             return
         try:
             self._log_inner(event)
@@ -704,15 +972,46 @@ class GapTracker:
             self.state_error = f"gap log failed: {exc}"
 
     def _log_inner(self, event: GapEvent):
-        from ..state_io import append_jsonl
-        append_jsonl(self.gap_path, {
+        record = {
             "kind": event.kind, "started_at": event.started_at,
             "ended_at": event.ended_at,
             "duration_s": event.duration.total_seconds(),
             "h4_gap_bars": event.h4_gap_bars,
             "heat_at_start_pct": event.heat_at_start_pct,
             "reason": event.reason,
-        }, fsync=True)
+        }
+        if os.name != "posix":
+            from ..state_io import append_jsonl
+            append_jsonl(self.gap_path, record, fsync=True)
+            return
+        line = json.dumps(record, allow_nan=False) + "\n"
+        dir_fd = self._open_state_dir()
+        try:
+            fd = os.open(
+                "data_gaps.jsonl",
+                os.O_RDWR | os.O_CREAT | os.O_APPEND
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0),
+                0o600, dir_fd=dir_fd)
+            try:
+                st = os.fstat(fd)
+                if not _stat.S_ISREG(st.st_mode) \
+                        or st.st_nlink > 1:
+                    raise OSError("gap log not a regular file")
+                prefix = ""
+                if st.st_size > 0:
+                    # Torn final line stays one countable bad
+                    # line; the new record survives it.
+                    with os.fdopen(os.dup(fd), "rb") as fh:
+                        fh.seek(-1, os.SEEK_END)
+                        if fh.read(1) != b"\n":
+                            prefix = "\n"
+                os.write(fd, (prefix + line).encode("utf-8"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            os.close(dir_fd)
 
     def update(self, health: DataHealth, now: datetime,
                current_heat_pct: float,

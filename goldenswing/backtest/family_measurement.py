@@ -265,7 +265,8 @@ def summarize_family(rows) -> dict:
         items = []  # forged/lying container: stored rows only
     clean = []
     seen_ids: set[int] = set()
-    seen_keys: set = set()
+    by_key: dict = {}
+    conflicted: set = set()
     for r in items:
         if not isinstance(r, dict) or id(r) in seen_ids:
             continue
@@ -304,17 +305,33 @@ def summarize_family(rows) -> dict:
                 or vals["realized_r"] < -vals["mae_r"] - 1.5 \
                 or not isinstance(r.get("tp1_reached"), bool) \
                 or not isinstance(r.get("tp2_reached"), bool) \
-                or (r["tp2_reached"] and not r["tp1_reached"]):
+                or (r["tp2_reached"] and not r["tp1_reached"]) \
+                or (r["tp1_reached"] and vals["mfe_r"] <= 1e-9) \
+                or (r["exit_reason"] in ("target", "partial")
+                    and (vals["mfe_r"] <= 1e-9
+                         or vals["realized_r"] < -1.0)) \
+                or (r["exit_reason"] == "stop"
+                    and (vals["mae_r"] < 0.5
+                         or vals["realized_r"] > 0.5)):
+            # TP/target claims on zero MFE, a target exit at
+            # -1.4R, and a stop that never fell are forged
+            # geometry, not measurements (bt10b).
             continue
         # Dedupe registers only measurable rows: a junk first
         # copy poisoned the honest trade (bt9b).
         key = (_norm_playbook(playbook), sig_idx, entry_idx)
-        if key in seen_keys:
+        sig = (exit_idx, r["exit_reason"], risk,
+               vals["mfe_r"], vals["mae_r"], vals["realized_r"],
+               r["tp1_reached"], r["tp2_reached"])
+        if key in by_key:
+            if by_key[key] != sig:
+                conflicted.add(key)   # disagree: neither counts
             continue
-        seen_keys.add(key)
-        clean.append({**vals,
+        by_key[key] = sig
+        clean.append((key, {**vals,
                       "tp1_reached": r["tp1_reached"],
-                      "tp2_reached": r["tp2_reached"]})
+                      "tp2_reached": r["tp2_reached"]}))
+    clean = [row for key, row in clean if key not in conflicted]
     n = len(clean)
     if n == 0:
         return {"n": 0, "mean_mfe_r": 0.0, "mean_mae_r": 0.0,

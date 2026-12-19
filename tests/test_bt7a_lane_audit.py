@@ -431,7 +431,7 @@ def test_exness_forged_book_refused():
         exness12.format_report(r)
     r = _exness_result()
     r["blocked_summary"] = exness12._summarize_dollar(
-        [_exness_trade(signal_index=5, entry_index=6)])
+        [_exness_trade(signal_index=5, entry_index=6, exit_index=7)])
     with pytest.raises(ValueError):        # blocked > veto_blocked
         exness12.format_report(r)
     r = _exness_result()

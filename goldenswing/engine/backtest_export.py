@@ -31,6 +31,10 @@ TELEGRAM_MESSAGE_LIMIT = 4096
 #: 309-digit lie and poisons every aggregate it touches.
 _MAX_ABS = 1e15
 _MAX_COUNT = 10 ** 12
+#: A rendered report past this is a flood, not an export
+#: (data10c): refuse whole, never truncate into a partial
+#: record that still claims completeness.
+_MAX_REPORT_CHARS = 16_000_000
 
 
 # Separator/homoglyph respellings are the same secret name:
@@ -48,13 +52,18 @@ _SECRET_COMPACT_RE = re.compile(
     r"token|secret|password|passwd|passphrase|apikey|privatekey|"
     r"credential|authorization|bearer|session|cookie|signingkey|"
     r"accesskey|sshkey|masterkey|encryptionkey|seedphrase|"
-    r"mnemonic")
+    r"mnemonic|hmac|passcode|accesscode|backupcode|"
+    r"verificationcode|recoveryphrase|walletseed|masterseed|"
+    r"keystore")
 _SECRET_TEXT_RE = re.compile(
     r"(?i)([\"']?(?:api[._\- ]?key|private[._\- ]?key|"
     r"signing[._\- ]?key|access[._\- ]?key|ssh[._\- ]?key|"
     r"master[._\- ]?key|pass[._\- ]?word|passphrase|"
     r"access[._\- ]?token|auth[._\- ]?token|seed[._\- ]?phrase|"
+    r"recovery[._\- ]?phrase|access[._\- ]?code|"
+    r"backup[._\- ]?code|verification[._\- ]?code|"
     r"token|secret|password|passwd|pwd|otp|jwt|mnemonic|"
+    r"hmac|passcode|private|signature|pin|"
     r"authorization|bearer|credential)[\"']?"
     r"(?:\s*[:=]\s*|\s+is\s+)|\bbearer\s+)"
     r"\S+")
@@ -63,20 +72,33 @@ _LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a",
                        "!": "i"})
 _SECRET_WORDS = {"token", "secret", "password", "passwd",
                  "passphrase", "credential", "authorization",
-                 "bearer", "key", "pwd", "otp", "jwt", "mnemonic"}
+                 "bearer", "key", "pwd", "otp", "jwt", "mnemonic",
+                 "hmac", "passcode", "private", "signature",
+                 "pin"}
 _SECRET_SHAPE_RE = re.compile(
     r"(?i:-----BEGIN [A-Z ]*PRIVATE KEY-----)\s*\S+"
+    r"|(?:sk-live-|sk-proj-)[A-Za-z0-9_-]{6,}"
     r"|\b(?:sk-|gh[pousr]_)[A-Za-z0-9_-]{8,}"
-    r"|\bgithub_pat_[A-Za-z0-9_]{8,}"
-    r"|\bAKIA[0-9A-Z]{12,}"
-    r"|\bxox[baprs]-[A-Za-z0-9-]{8,}"
-    r"|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+    r"|gh[pousr]_[A-Za-z0-9_-]{8,}"
+    r"|github_pat_[A-Za-z0-9_]{8,}"
+    r"|AKIA[0-9A-Z]{12,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{8,}"
+    r"|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
     r"|\b[0-9]{6,}:[A-Za-z0-9_-]{25,}\b")
 
 
 def _decode_encoded(text: str) -> str:
     """Percent/entity-encoded spellings are the same text:
     %74oken / &#116;oken / token%3D... (data9c)."""
+    # Literal escape spellings are the same text (data10c):
+    # \u0074oken / \x74oken name the token field.
+    text = re.sub(
+        r"\\u([0-9a-fA-F]{4})",
+        lambda m: chr(int(m.group(1), 16))
+        if not 0xD800 <= int(m.group(1), 16) <= 0xDFFF
+        else m.group(0), text)
+    text = re.sub(r"\\x([0-9a-fA-F]{2})",
+                  lambda m: chr(int(m.group(1), 16)), text)
     text = re.sub(r"%([0-9a-fA-F]{2})",
                   lambda m: chr(int(m.group(1), 16)), text)
     text = re.sub(r"&#x([0-9a-fA-F]+);",
@@ -107,7 +129,8 @@ def _fold_secret_text(text: str) -> str:
 
 
 _SECRET_SPACE_RE = re.compile(
-    r"(?i)\b(token|secret|password|passwd|passphrase|pwd|otp)"
+    r"(?i)\b(token|secret|password|passwd|passphrase|pwd|otp|"
+    r"hmac|passcode|private|signature)"
     r"\s+(\S+)")
 
 
@@ -169,14 +192,60 @@ def _redact_secrets(text: str) -> str:
         _fold_secret_text(text))
 
 
+def _decoded_alias(text: str) -> str | None:
+    """Whole-key encoded alias (data10c): a base64/hex/
+    quoted-printable key decoding to a printable word is that
+    word (``dG9rZW4=`` / ``746f6b656e`` / ``=74oken`` = token,
+    ``dGltZQ==`` = time), never an innocent extra field.
+    Honest keys that merely look encoded decode to
+    non-printable bytes and stay themselves."""
+    token = text.strip()
+    candidates = []
+    if "=" in token and re.search(r"=[0-9A-Fa-f]{2}", token):
+        try:
+            candidates.append(re.sub(
+                r"=([0-9A-Fa-f]{2})",
+                lambda m: chr(int(m.group(1), 16)), token))
+        except ValueError:
+            pass
+    if re.fullmatch(r"[0-9A-Fa-f]+", token) \
+            and len(token) % 2 == 0 and len(token) >= 4:
+        try:
+            candidates.append(
+                bytes.fromhex(token).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    if re.fullmatch(r"[A-Za-z0-9+/=_-]+", token) \
+            and len(token) >= 4:
+        padded = token.rstrip("=")
+        padded += "=" * (-len(padded) % 4)
+        try:
+            candidates.append(base64.b64decode(
+                padded, altchars=b"-_", validate=False,
+            ).decode("utf-8"))
+        except (binascii.Error, ValueError, UnicodeDecodeError):
+            pass
+    for decoded in candidates:
+        if decoded and decoded != token \
+                and decoded.isprintable() \
+                and re.fullmatch(r"[A-Za-z0-9_ .\-]+", decoded):
+            return decoded
+    return None
+
+
 def _is_secret_key(canon: str) -> bool:
+    alias = _decoded_alias(canon)
+    if alias is not None and _is_secret_key(alias):
+        return True
     folded = _fold_secret_text(canon).casefold()
     compact = re.sub(r"[^a-z0-9]", "", folded)
     parts = set(re.split(r"[^a-z0-9]+", folded))
     return bool(_SECRET_COMPACT_RE.search(compact)) \
         or bool(parts & {"pwd", "otp", "totp", "jwt",
-                         "auth", "key"}) \
-        or compact in ("auth", "key")
+                         "auth", "key", "hmac", "passcode",
+                         "keystore", "mfa", "2fa"}) \
+        or compact in ("auth", "key", "private", "seed",
+                       "pin", "signature")
 _GOLD_SYMBOLS = {"XAUUSD", "XAUUSDM", "GOLD", "GC=F", "XAU"}
 _EPSILON = 1e-12
 
@@ -187,6 +256,9 @@ def _canon_key(key: str) -> str:
     (``r%5fnet``, ``r-n3t``, ``closed-ts``, ``sym-bol``) are
     that field, never a second voice beside it.  Leet folds
     vocabulary-only, so honest ids keep their spelling."""
+    alias = _decoded_alias(str.__str__(key))
+    if alias is not None:
+        return _canon_key(alias)
     text = " ".join(
         _fold_secret_text(str.__str__(key)).split()).casefold()
     compact = re.sub(r"[^a-z0-9]", "", text)
@@ -337,7 +409,16 @@ def _plain_int(v) -> int:
 _SYMBOL_KEYS = {"symbol", "instrument", "ticker", "pair",
                 "asset", "symbol_name", "underlying",
                 "instrument_id", "ticker_symbol", "contract",
-                "market_symbol", "sym"}
+                "market_symbol", "sym", "pair_name",
+                "symbol_code", "instrument_name",
+                "ticker_name", "asset_name", "pair_symbol",
+                "base_symbol", "quote_symbol"}
+#: Explicit price claims: a foreign-scale price (EURUSD 1.085,
+#: BTC 65000) under any *_price key is not gold history
+#: (data10c).  Bare entry/exit stay ambiguous (indices).
+_PRICE_KEYS = {"price", "entry_ref", "invalidation",
+               "fill_price", "avg_price", "mark_price"}
+_GOLD_PRICE_MIN, _GOLD_PRICE_MAX = 10.0, 20000.0
 _DATE_KEYS = {"closed_ts", "opened_ts", "ts", "exit_ts",
               "close_time", "exit_time", "entry_time",
               "open_time", "timestamp", "date", "time",
@@ -345,7 +426,11 @@ _DATE_KEYS = {"closed_ts", "opened_ts", "ts", "exit_ts",
               "close_ts", "open_ts", "exit_date", "entry_date",
               "trade_date", "datetime", "close_dt", "open_dt",
               "bar_time", "candle_time", "epoch", "unix_time",
-              "closed", "opened"}
+              "closed", "opened", "closed_on", "opened_on",
+              "exit_at", "entry_at", "created_at",
+              "updated_at", "trade_time", "close_date",
+              "open_date", "timestamp_ms", "ts_ms",
+              "epoch_ms", "unix_ts"}
 _KNOWN_KEYS = _SYMBOL_KEYS | _DATE_KEYS | {
     "r_net", "pnl", "pnl_money", "direction", "playbook",
     "reason", "score", "alert_id", "trade_id", "ticket",
@@ -372,23 +457,58 @@ def _check_row_truth(row: dict) -> None:
             canon = _canon_key(key).replace(" ", "_")
             if isinstance(raw, (dict, list)):
                 stack.append(raw)
-            if canon in _SYMBOL_KEYS and raw is not None and (
+            # Generalised claim shapes (data10c): pair_name /
+            # *_symbol, closed_on / *_at / *_date / *_time,
+            # and *_price are the same claims respelled.
+            is_symbol = canon in _SYMBOL_KEYS or canon.endswith(
+                ("_symbol", "_pair")) or canon.startswith(
+                ("symbol_", "pair_", "instrument_", "ticker_",
+                 "asset_"))
+            if is_symbol and raw is not None and (
                     not isinstance(raw, str)
                     or _canon_key(raw).upper().replace(" ", "")
                     not in _GOLD_SYMBOLS):
                 raise ValueError(
-                    f"trade row {key} {raw!r} is not gold; "
+                    f"trade row {key} "
+                    f"{_redact_secrets(str(raw))!r} is not gold; "
                     "refusing to export it as gold history")
-            if canon not in _DATE_KEYS or raw is None:
+            if (canon in _PRICE_KEYS
+                    or canon.endswith("_price")) \
+                    and raw is not None:
+                price = None
+                if isinstance(raw, (int, float)) \
+                        and not isinstance(raw, bool):
+                    price = float(raw)
+                elif isinstance(raw, str):
+                    try:
+                        price = float(raw.strip())
+                    except ValueError:
+                        price = None
+                if price is None or not math.isfinite(price) \
+                        or not _GOLD_PRICE_MIN <= price \
+                        <= _GOLD_PRICE_MAX:
+                    raise ValueError(
+                        f"trade row {key} "
+                        f"{_redact_secrets(str(raw))!r} is not a "
+                        "gold-scale price; refusing to export it")
+            is_date = canon in _DATE_KEYS or canon.endswith(
+                ("_at", "_on", "_date", "_time", "_ts",
+                 "_timestamp"))
+            if not is_date or raw is None:
                 continue
             ts = None
             if isinstance(raw, str) and raw.strip():
                 text = raw.strip()
-                if re.fullmatch(r"[0-9]{9,13}", text):
-                    # Epoch seconds/millis as a string is
-                    # still an instant claim (data9c).
+                if re.fullmatch(r"[0-9]{9,19}", text):
+                    # Epoch s/ms/us/ns as a string is still an
+                    # instant claim (data9c/data10c): scale by
+                    # magnitude, never ignore the long forms.
                     epoch = float(text)
-                    if epoch > 1e11:
+                    if epoch > 1e17:
+                        epoch /= 1e9
+                    elif epoch > 1e14:
+                        epoch /= 1e6
+                    elif epoch > 1e11:
                         epoch /= 1000.0
                     ts = datetime.fromtimestamp(
                         epoch, tz=timezone.utc)
@@ -403,24 +523,31 @@ def _check_row_truth(row: dict) -> None:
                         if years and (max(years) > horizon.year
                                       or min(years) < 1980):
                             raise ValueError(
-                                f"trade row {key} {raw!r} is "
-                                "not history") from None
+                                f"trade row {key} "
+                                f"{_redact_secrets(str(raw))!r} "
+                                "is not history") from None
                         if re.match(r"^[0-9]{4}[-/]", text):
                             raise ValueError(
-                                f"trade row {key} {raw!r} is not "
-                                "a real instant") from None
+                                f"trade row {key} "
+                                f"{_redact_secrets(str(raw))!r} "
+                                "is not a real instant") from None
                         continue
             elif isinstance(raw, (int, float)) \
                     and not isinstance(raw, bool):
                 epoch = float(raw)
-                if epoch > 1e11:  # milliseconds
+                if epoch > 1e17:  # nanoseconds
+                    epoch /= 1e9
+                elif epoch > 1e14:  # microseconds
+                    epoch /= 1e6
+                elif epoch > 1e11:  # milliseconds
                     epoch /= 1000.0
                 try:
                     ts = datetime.fromtimestamp(
                         epoch, tz=timezone.utc)
                 except (OverflowError, OSError, ValueError):
                     raise ValueError(
-                        f"trade row {key} {raw!r} is not "
+                        f"trade row {key} "
+                        f"{_redact_secrets(str(raw))!r} is not "
                         "history") from None
             if ts is None:
                 continue
@@ -428,7 +555,9 @@ def _check_row_truth(row: dict) -> None:
                 ts = ts.replace(tzinfo=timezone.utc)
             if ts > horizon or ts.year < 1980:
                 raise ValueError(
-                    f"trade row {key} {raw!r} is not history")
+                    f"trade row {key} "
+                    f"{_redact_secrets(str(raw))!r} is not "
+                    "history")
 
 
 def _rows(trades) -> list[dict]:
@@ -473,6 +602,20 @@ def _rows(trades) -> list[dict]:
                 raise ValueError(
                     "trade row carries a split secret shape; "
                     "refusing to export it")
+        # Halves split around a filler field (data10c): the
+        # ordered pair concatenation is the secret even when
+        # the whole-row join dresses it with other text.
+        if len(_strings) <= 64:
+            for _i, _a in enumerate(_strings):
+                for _j, _b in enumerate(_strings):
+                    if _i == _j:
+                        continue
+                    _pair = _a + _b
+                    if _SECRET_SHAPE_RE.search(_pair) \
+                            or _SECRET_SPLIT_RE.search(_pair):
+                        raise ValueError(
+                            "trade row carries a split secret "
+                            "shape; refusing to export it")
         direction = next(
             (v for k, v in row.items()
              if _canon_key(k) == "direction"), None)
@@ -496,6 +639,10 @@ def _rows(trades) -> list[dict]:
                     f"trade {kind} {aid!r} is not a scalar id")
             key = _canon_key(str(aid))
             try:
+                # Hex/octal respellings are the same id
+                # (data10c): 0x7 beside 7 is one trade twice.
+                key = str(int(key, 0)) if re.fullmatch(
+                    r"[+-]?0[xXoObB][0-9a-fA-F_]+", key) else key
                 num = float(key)
                 if num.is_integer() and abs(num) <= 10 ** 15:
                     key = str(int(num))
@@ -558,6 +705,12 @@ def summarize(trades: list[dict], *, period: str = "",
         if pnl is not None and r * pnl < 0:
             raise ValueError(
                 "trade r_net and pnl signs contradict")
+        # Zero geometry (data10c): a win/loss in R with $0
+        # PnL, or breakeven R with money made, is a forged
+        # row — PnL is R times a positive risk amount.
+        if pnl is not None and (r == 0.0) != (pnl == 0.0):
+            raise ValueError(
+                "trade r_net and pnl zero geometry contradicts")
     wins = [r for r in rs if r > 0]
     gross_win = sum(wins)
     gross_loss = abs(sum(r for r in rs if r <= 0))
@@ -611,9 +764,16 @@ def format_summary(summary: dict) -> str:
     that are not counts) is corrupt, never rendered as fact."""
     if not isinstance(summary, dict):
         raise ValueError("summary must be a dict")  # noqa: TRY004 - domain validation
-    summary = {str.__str__(k): v
-               for k, v in list(dict.items(summary))
-               if isinstance(k, str)}  # stored, never claimed
+    _items = list(dict.items(summary))
+    if any(not isinstance(k, str) for k, _v in _items):
+        raise ValueError("summary keys must be str")
+    summary = {str.__str__(k): v for k, v in _items}
+    # A respelled duplicate key is a second voice beside the
+    # rendered one (data10c), never silently dropped.
+    _canon = [_canon_key(k) for k in summary]
+    if len(_canon) != len(set(_canon)):
+        raise ValueError("summary carries a respelled duplicate "
+                         "key")
     values = {k: _finite(summary.get(k), k) for k in
               ("win_rate_pct", "total_r", "avg_r",
                "max_drawdown_r", "total_pnl")}
@@ -719,6 +879,12 @@ def format_summary(summary: dict) -> str:
         if pnl_unknown == 0 and total_r * values["total_pnl"] < 0:
             raise ValueError(
                 "summary total_pnl sign contradicts total_r")
+        if pnl_unknown == 0 and values["total_pnl"] == 0 \
+                and (n_wins == trades or n_wins == 0) \
+                and total_r != 0:
+            raise ValueError(
+                "summary total_pnl zero beside a one-sided "
+                "total_r")
         # Drawdown cannot exceed gross loss, which PF + total
         # determine: GL = total/(PF-1) for PF != 1.
         if pf != float("inf") and pf != 1:
@@ -770,14 +936,19 @@ def write_report(trades: list[dict], path: str | Path, *,
         raise ValueError(f"report path must be a path, got {path!r}")
     path = Path(str.__str__(path)) if isinstance(path, str) \
         else Path(path)
-    if _redact_secrets(path.name) != path.name or (
-            _is_secret_key(path.name) and (
-            "=" in path.name or ":" in path.name
-            or re.search(
-                r"(?i)(token|secret|password|api[._-]?key)"
-                r"[-_.][A-Za-z0-9]{8,}",
-                _fold_secret_text(path.name)))):
-        raise ValueError("report filename carries a secret")
+    # Every component, not just the leaf (data10c): a
+    # token-<secret> parent directory is part of the export
+    # path the owner is handed back.
+    for _component in path.parts:
+        if _redact_secrets(_component) != _component or (
+                _is_secret_key(_component) and (
+                "=" in _component or ":" in _component
+                or re.search(
+                    r"(?i)(token|secret|password|api[._-]?key|"
+                    r"hmac|passcode|private|signature)"
+                    r"[-_.][A-Za-z0-9]{8,}",
+                    _fold_secret_text(_component)))):
+            raise ValueError("report filename carries a secret")
     _refuse_symlinked_ancestors(path)
     if path.is_symlink() or path.is_dir() or (
             path.exists() and (not path.is_file()
@@ -787,16 +958,6 @@ def write_report(trades: list[dict], path: str | Path, *,
             "regular file")
     summary = summarize(rows, period=period, d1_bars=d1_bars,
                         d1_stale=d1_stale)
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise ValueError(
-            f"report parent {path.parent} unusable: {exc}"
-        ) from exc
-    _refuse_symlinked_ancestors(path)
-    if path.is_symlink() or (path.exists() and (
-            not path.is_file() or path.stat().st_nlink > 1)):
-        raise ValueError(f"report path {path} is a symlink")
     lines = ["# GoldenSwing backtest report", "",
              f"period: {_one_line(period) or '(unspecified)'}", "",
              "## Summary", "", format_summary(summary), "",
@@ -823,6 +984,10 @@ def write_report(trades: list[dict], path: str | Path, *,
                          indent=2, default=str, allow_nan=False),
               "```", ""]
     text = "\n".join(lines)
+    if len(text) > _MAX_REPORT_CHARS:
+        raise ValueError(
+            "report too large to export whole; refusing a "
+            "truncated/flood export")
     # Pin the parent directory by fd (data8c TOCTOU): an
     # ancestor swapped for a symlink after the checks above
     # cannot redirect the temp write or the replace.
@@ -835,10 +1000,24 @@ def write_report(trades: list[dict], path: str | Path, *,
         dir_fd = os.open("/", os.O_RDONLY
                          | getattr(os, "O_DIRECTORY", 0))
         for _part in _abs_parent.parts[1:]:
-            _next = os.open(
-                _part, os.O_RDONLY
-                | getattr(os, "O_DIRECTORY", 0)
-                | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
+            try:
+                _next = os.open(
+                    _part, os.O_RDONLY
+                    | getattr(os, "O_DIRECTORY", 0)
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=dir_fd)
+            except FileNotFoundError:
+                # Create missing parents by dir fd only
+                # (data10c): path mkdir(parents=True) followed
+                # an ancestor swapped for a symlink after the
+                # checks above and created directories where
+                # the link pointed.
+                os.mkdir(_part, 0o700, dir_fd=dir_fd)
+                _next = os.open(
+                    _part, os.O_RDONLY
+                    | getattr(os, "O_DIRECTORY", 0)
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=dir_fd)
             os.close(dir_fd)
             dir_fd = _next
     except OSError as exc:

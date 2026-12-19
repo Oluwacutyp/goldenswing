@@ -54,7 +54,7 @@ def _df(n=300, freq="1h", start="2025-01-06", price=100.0):
          "close": price, "volume": 1.0}, index=idx)
 
 
-def _book(ret=10.0, trades=20, avg=0.2, pf=1.5):
+def _book(ret=10.0, trades=20, avg=1.2, pf=1.5):
     return {"trades": trades, "win_rate": 50.0, "pf": pf,
             "return_pct": ret, "max_dd_pct": 5.0, "sharpe": 1.0,
             "avg_r": avg, "avg_hold": 5.0}
@@ -285,7 +285,7 @@ def test_mtf12_summarize_exact_dup_and_summary_consistency():
     assert mtf12._summarize(
         [{"r_net": 1.0}, {"r_net": 0.5}], 0.12)["total_trades"] == 2
     summ = {"total_trades": 20, "wins": 10, "win_rate": 50.0,
-            "total_R": 10.0, "avg_R": 0.5, "max_drawdown_R": 1.0,
+            "total_R": 10.0, "avg_R": 0.5, "max_drawdown_R": 2.0,
             "profit_factor": 0.5, "dollar_pnl": 1.2}
     with pytest.raises(ValueError):      # PF<1 cannot total +10R
         mtf12._check_summary(summ)

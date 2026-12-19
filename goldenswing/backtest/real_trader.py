@@ -1075,7 +1075,9 @@ def _report_slice(s) -> dict:
             gross_loss = abs(total) / abs(pf - 1.0)
             if pf * gross_loss > wins * MAX_R + tol \
                     or gross_loss > neg_cap * MAX_R + tol \
-                    or dd > gross_loss + tol:
+                    or dd > gross_loss + tol \
+                    or (neg_cap > 0
+                        and dd < gross_loss / neg_cap - tol):
                 raise ValueError("report PF/drawdown geometry forged")
     if out["dollar_pnl"] * total < 0 or (
             total == 0 and out["dollar_pnl"] != 0):
@@ -1175,10 +1177,15 @@ def format_report(result: dict) -> str:
                    "by_regime", "by_amd"):
         grp = result[_group]
         if sum(v["total_trades"] for v in grp.values()) \
-                != summary["total_trades"] or abs(
+                != summary["total_trades"] \
+                or sum(v["wins"] for v in grp.values()) \
+                != summary["wins"] or abs(
                 sum(v["total_R"] for v in grp.values())
                 - summary["total_R"]) \
-                > 1e-6 * max(1.0, abs(summary["total_R"])):
+                > 1e-6 * max(1.0, abs(summary["total_R"])) or abs(
+                sum(v["dollar_pnl"] for v in grp.values())
+                - summary["dollar_pnl"]) \
+                > 1e-6 * max(1.0, abs(summary["dollar_pnl"])):
             raise ValueError(
                 f"report {_group} does not partition ALL")
     if result["feasible_1unit"]["total_trades"] \
@@ -1214,7 +1221,9 @@ def format_report(result: dict) -> str:
         halves = {k: _report_slice(v)
                   for k, v in dict.items(grp)}
         if sum(v["total_trades"] for v in halves.values()) \
-                != summary["total_trades"] or abs(
+                != summary["total_trades"] \
+                or sum(v["wins"] for v in halves.values()) \
+                != summary["wins"] or abs(
                 sum(v["total_R"] for v in halves.values())
                 - summary["total_R"]) \
                 > 1e-6 * max(1.0, abs(summary["total_R"])):

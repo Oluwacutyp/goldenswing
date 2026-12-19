@@ -169,7 +169,7 @@ _FLEX_LETTERS = {
     "c": "c\u0441", "e": "e3\u0435\u03b5", "g": "g9",
     "h": "h\u04bb\u043d", "i": "i1!\u0456\u03b9\u0131",
     "k": "k\u043a\u03ba", "l": "l1\u0142", "m": "m\u043c",
-    "n": "n\u03b7", "o": "o0\u043e\u03bf\u00f8",
+    "n": "n\u03b7", "o": "o0\u043e\u03bf\u00f8\u0585",
     "p": "p\u0440\u03c1", "r": "r", "s": "s5$\u0455",
     "t": "t7\u0442\u03c4", "u": "u\u03c5", "v": "v\u03bd",
     "w": "w\u03c9", "x": "x\u0445\u03c7", "y": "y\u0443",
@@ -181,12 +181,13 @@ def _flex_key(key: str) -> str:
     # "api/key", "pass word" and an entity/percent-encoded
     # letter ("&#x74;oken") are the same credential key as
     # the plain spelling (reader10c).
-    sep = r"(?:[\s_.\-/]|%5f|%2d|%20|%2e|%2f)*"
+    sep = r"(?:[\s_.\-/]|%(?:25)*(?:5f|2d|20|2e|2f))*"
     letters = []
     for c in key.replace(" ", ""):
         cls = _FLEX_LETTERS.get(c, c)
         letters.append(
-            f"(?:[{cls}]|&#x?[0-9a-f]+;|%[0-9a-f]{{2}})")
+            f"(?:[{cls}]|&#x?[0-9a-f]+;|%(?:25)*[0-9a-f]{{2}}"
+            f"|\\\\u[0-9a-f]{{4}})")
     return sep.join(letters)
 
 
@@ -197,7 +198,7 @@ _SECRET_KEYS = (
     "credential", "passphrase", "passcode", "password", "passwd",
     "secret", "token", "cookie", "session", "bearer", "jwt",
     "auth")
-_SECRET_SEP = (r"(?:\s*[:=]\s*|%3[da]|%253[da]|%25253[da]"
+_SECRET_SEP = (r"(?:\s*[:=;|>]\s*|\uff1a\s*|%3[da]|%253[da]|%25253[da]"
                r"|&#(?:61|58);|&#x3[da];|&equals;"
                r"|\t+|\s*\n\s*|\s+(?:is|was)\s+"
                r"|\s+[-\u2013\u2014]\s+)")
@@ -210,7 +211,13 @@ _SECRET_TEXT_RE = re.compile(
     + r"(?:\"[^\"]*\"|'[^']*'|[\"']?[^\s\"',}]+)"
     r"|(?<![A-Za-z0-9_])(" + _flex_key("bearer")
     + r"(?:\s*[:=]\s*|\s+))[A-Za-z0-9._~+/=-]{4,}"
-    r"|(-----BEGIN [A-Z ]*PRIVATE KEY-----\s*)\S+"
+    r"|(-----BEGIN [A-Z ]*PRIVATE KEY-----)"
+    r"[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"
+    r"|\bya29\.[A-Za-z0-9_-]{10,}\b"
+    r"|\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b"
+    r"|\bshpat_[A-Za-z0-9]{16,}\b"
+    r"|\bpypi-[A-Za-z0-9_-]{16,}\b"
+    r"|\bdapi[0-9a-f]{16,}\b"
     r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}"
     r"\.[A-Za-z0-9_-]{4,}\b"
     r"|\b\d{6,}:[A-Za-z0-9_-]{30,}\b"
@@ -244,7 +251,16 @@ def redact_secrets(text: str) -> str:
     def _sub(m):
         prefix = next((g for g in m.groups() if g), "")
         return prefix + "[redacted]"
-    return _SECRET_TEXT_RE.sub(_sub, text)
+    out = _SECRET_TEXT_RE.sub(_sub, text)
+    if out == text:
+        # Fullwidth/math-bold key dressing ("ｔｏｋｅｎ=",
+        # "𝐭𝐨𝐤𝐞𝐧=") is the same credential key wearing
+        # NFKC respelling (data10a); honest respelled text
+        # with no secret in it keeps its original bytes.
+        folded = unicodedata.normalize("NFKC", text)
+        if folded != text and _SECRET_TEXT_RE.search(folded):
+            return _SECRET_TEXT_RE.sub(_sub, folded)
+    return out
 
 
 def safe_text(v, cap: int, *, allow_empty: bool = False,
@@ -262,8 +278,20 @@ def _decoded_name(plain: str) -> str:
     """Percent/entity-decoded name (bounded rounds): "%6fpen",
     "%256fpen" and "&#111;pen" are the column "open" wearing
     an encoding, one identity with it (data9a)."""
-    for _ in range(3):
+    for _ in range(8):
         nxt = _unquote(_html.unescape(plain))
+        # Escape-encoded letters are the letter wearing an
+        # encoding: "\\u006fpen", "\\x6fpen" and quoted-
+        # printable "=6Fpen" are "open" (data10a).
+        nxt = re.sub(r"\\u([0-9a-fA-F]{4})",
+                     lambda m: chr(int(m.group(1), 16)), nxt)
+        nxt = re.sub(r"\\x([0-9a-fA-F]{2})",
+                     lambda m: chr(int(m.group(1), 16)), nxt)
+        nxt = re.sub(
+            r"=([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16))
+            if chr(int(m.group(1), 16)).isalpha() else m.group(0),
+            nxt)
         if nxt == plain:
             break
         plain = nxt
@@ -276,17 +304,22 @@ def fold_key(name) -> str:
     ``" confidence"`` beside ``confidence`` is a duplicate,
     never a second fact (intel8b)."""
     plain = plain_str(name) if isinstance(name, str) else ""
+    # NFKD first: NFKC composed "w"+acute into a single
+    # precomposed letter the Mn strip then missed, so a
+    # combining-mark twin ("low\u0301") folded apart from
+    # "low" and served beside it (data10a).
     folded = unicodedata.normalize(
-        "NFKC", _decoded_name(plain or ""))
+        "NFKD", _decoded_name(plain or ""))
     folded = "".join(c for c in folded
                      if unicodedata.category(c)
-                     not in ("Cf", "Cc", "Cs", "Mn", "Me"))
+                     not in ("Cf", "Cc", "Cs", "Mn", "Me")
+                     and not unicodedata.combining(c))
     folded = folded.strip().casefold().translate(_CONFUSABLES)
     # Leet respellings are one identity too: "c0nfidence" /
     # "conf1dence" beside "confidence" is a shadow duplicate,
     # and "t0ken" is a credential key (intel9b).
     folded = folded.translate(_LEET)
-    return re.sub(r"[\s_\-.\/:;|\"'()\[\]{}]+", "", folded)
+    return re.sub(r"[\s_\-.\/:;|\"'()\[\]{}=]+", "", folded)
 
 
 def _plain_key(k, _depth=0):
@@ -834,9 +867,9 @@ def _regular_csv(path: Path) -> None:
     refused by name (a FIFO read hangs the loader forever).
     A missing file stays the honest FileNotFoundError."""
     if path.is_symlink():
-        raise ValueError(f"{path}: symlink csv refused")
+        raise ValueError(f"{_label(path)}: symlink csv refused")
     if path.exists() and not path.is_file():
-        raise ValueError(f"{path}: not a regular csv file")
+        raise ValueError(f"{_label(path)}: not a regular csv file")
 
 
 def _open_csv(path: Path):
@@ -852,21 +885,21 @@ def _open_csv(path: Path):
     by name instead of parsed into bars."""
     absolute = path if path.is_absolute() else Path.cwd() / path
     if any(parent.is_symlink() for parent in absolute.parents):
-        raise ValueError(f"{path}: symlink csv refused")
+        raise ValueError(f"{_label(path)}: symlink csv refused")
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW
                      | os.O_NONBLOCK)
     except FileNotFoundError:
         raise
     except OSError as e:
-        raise ValueError(f"{path}: csv refused ({e.strerror})") \
+        raise ValueError(f"{_label(path)}: csv refused ({e.strerror})") \
             from e
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
-            raise ValueError(f"{path}: not a regular csv file")
+            raise ValueError(f"{_label(path)}: not a regular csv file")
         if info.st_size > MAX_CSV_BYTES:
-            raise ValueError(f"{path}: csv too large")
+            raise ValueError(f"{_label(path)}: csv too large")
         with os.fdopen(fd, "rb") as fh:
             raw = fh.read(MAX_CSV_BYTES + 1)
     except BaseException:
@@ -878,7 +911,7 @@ def _open_csv(path: Path):
     if len(raw) > MAX_CSV_BYTES or b"\x00" in raw or any(
             len(line) > MAX_CSV_LINE
             for line in raw.split(b"\n")):
-        raise ValueError(f"{path}: corrupt csv bytes")
+        raise ValueError(f"{_label(path)}: corrupt csv bytes")
     return io.BytesIO(raw)
 
 
@@ -936,7 +969,8 @@ _CONFUSABLES = str.maketrans({
     "\u0432": "b", "\u043d": "h", "\u043c": "m", "\u0442": "t",
     "\u043a": "k", "\u0455": "s", "\u03b2": "b", "\u03b7": "n",
     "\u03c5": "u", "\u03c9": "w", "\u0131": "i", "\u0142": "l",
-    "\u00f8": "o",
+    "\u00f8": "o", "\u0585": "o", "\u0251": "a",
+    "\u0261": "g",
 })
 _LEET = str.maketrans({
     "0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t",
@@ -948,12 +982,18 @@ _LEET = str.maketrans({
 def _fold_header(name) -> str:
     plain = plain_str(name) if isinstance(name, str) else ""
     folded = unicodedata.normalize(
-        "NFKC", _decoded_name(plain or ""))
+        "NFKD", _decoded_name(plain or ""))
     folded = "".join(c for c in folded
                      if unicodedata.category(c)
-                     not in ("Cf", "Cc", "Cs", "Mn", "Me"))
-    return folded.strip().casefold().translate(
+                     not in ("Cf", "Cc", "Cs", "Mn", "Me")
+                     and not unicodedata.combining(c))
+    folded = folded.strip().casefold().translate(
         _CONFUSABLES).translate(_LEET).replace("i", "l")
+    # Separator/quote/bracket dressing is one identity:
+    # "o.p.e.n", "'open'" and "[open]" beside "open" were
+    # dropped-then-served by the csv loader while fold_key
+    # already refused them in frames (data10a).
+    return re.sub(r"[\s_\-./:;|\"'()\[\]{}=]+", "", folded)
 
 
 def _check_csv_headers(df, need, path) -> None:
@@ -962,15 +1002,15 @@ def _check_csv_headers(df, need, path) -> None:
     needed name without being it, is a poisoned csv."""
     headers = list(df.columns)
     if len(headers) > MAX_CSV_COLUMNS:
-        raise ValueError(f"{path}: too many csv columns")
+        raise ValueError(f"{_label(path)}: too many csv columns")
     folded = [_fold_header(h) for h in headers]
     if len(set(folded)) != len(folded) or any(
             f in need and h not in need
             for h, f in zip(headers, folded, strict=True)):
-        raise ValueError(f"{path}: respelled duplicate columns")
+        raise ValueError(f"{_label(path)}: respelled duplicate columns")
     missing = [c for c in need if c not in headers]
     if missing or df.columns.has_duplicates:
-        raise ValueError(f"{path}: missing columns {missing}")
+        raise ValueError(f"{_label(path)}: missing columns {missing}")
 
 
 def _strict_stamp_text(value):
@@ -991,17 +1031,56 @@ def _strict_stamp_text(value):
             return None
     return plain
 
+def _label(path) -> str:
+    """Path for an error/log line with credential-shaped
+    segments redacted: a cache file named "token=....csv"
+    must not ride its own refusal into the record (data10a)."""
+    return redact_secrets(str(path))
+
+
+def _gold_scale_ok(frame: pd.DataFrame) -> bool:
+    """Median close at gold scale (the modes GC=F band):
+    EURUSD/silver-scale bars in a gold file are a foreign
+    instrument served as XAUUSD (data10a)."""
+    if not len(frame) or "close" not in frame.columns:
+        return False
+    median = float(frame["close"].median())
+    return 50.0 <= median <= 1_000_000.0
+
+
+def _filename_granularity_ok(frame: pd.DataFrame, name: str,
+                             default_tf: str | None = None) -> bool:
+    """A filename claiming a timeframe must prove it: H1 bars
+    in the M5-named file (median step/grid) are a granularity
+    mismatch served as requested (data10a).  Too few bars to
+    judge, or no claim in the name, is not judged here."""
+    m = re.search(r"_(M1|M3|M5|M15|M30|H1|H2|H4|D1)_", name)
+    tf = m.group(1) if m else default_tf
+    if tf is None or len(frame) < 10:
+        return True
+    minutes = TF_MINUTES[tf]
+    diffs = frame.index.to_series().diff().dropna() \
+        .dt.total_seconds() / 60.0
+    if not len(diffs) or (diffs < 0.9 * minutes).any():
+        return False
+    if not 0.98 * minutes <= diffs.median() <= 1.02 * minutes:
+        return False
+    return not (minutes <= 60 and bool(
+        (frame.index.asi8
+         % int(minutes * 60 * 1_000_000_000) != 0).any()))
+
+
 def _load_oanda(path: Path) -> pd.DataFrame:
     path = _path_or_error(path, "oanda csv path")
     try:
         with _open_csv(path) as fh:
             df = pd.read_csv(fh)
     except pd.errors.EmptyDataError as e:
-        raise ValueError(f"{path}: empty csv") from e
+        raise ValueError(f"{_label(path)}: empty csv") from e
     need = ["ts", "open", "high", "low", "close", "volume"]
     _check_csv_headers(df, need, path)
     if not len(df):
-        raise ValueError(f"{path}: no rows")
+        raise ValueError(f"{_label(path)}: no rows")
     if df["ts"].dtype.kind in "fiu":
         # Epoch SECONDS (the raw terminal shape): read as ns
         # every bar landed in 1970.  Sane band only — a
@@ -1029,11 +1108,19 @@ def _load_oanda(path: Path) -> pd.DataFrame:
             & (df["ts"].dt.year >= 2000)
             & (df["ts"].dt.year <= 2100)]
     if not len(df):
-        raise ValueError(f"{path}: no parseable timestamps")
+        raise ValueError(f"{_label(path)}: no parseable timestamps")
     df = df.set_index("ts").sort_index(kind="stable")
     df = _dedupe_divergent(
         df[["open", "high", "low", "close", "volume"]])
-    return sound_bars(df)
+    out = sound_bars(df)
+    if len(out) and not _gold_scale_ok(out):
+        raise ValueError(
+            f"{_label(path)}: foreign-scale bars in gold file")
+    if not _filename_granularity_ok(out, path.name):
+        raise ValueError(
+            f"{_label(path)}: bars do not prove the filename "
+            "granularity")
+    return out
 
 
 def _load_m1(m1_dir: Path, start: pd.Timestamp,
@@ -1054,13 +1141,13 @@ def _load_m1(m1_dir: Path, start: pd.Timestamp,
                 with _open_csv(path) as fh:
                     d = pd.read_csv(fh)
             except pd.errors.EmptyDataError as e:
-                raise ValueError(f"{path}: empty csv") from e
+                raise ValueError(f"{_label(path)}: empty csv") from e
             need = ["timestamp", "open", "high", "low", "close"]
             _check_csv_headers(d, need, path)
             if len(d):
                 if d["timestamp"].dtype.kind not in "fiu":
                     raise ValueError(
-                        f"{path}: timestamp must be epoch ms numbers")
+                        f"{_label(path)}: timestamp must be epoch ms numbers")
                 stamps = pd.to_numeric(
                     d["timestamp"], errors="coerce").astype("float64")
                 # Epoch ms must be exact whole milliseconds on
@@ -1068,7 +1155,7 @@ def _load_m1(m1_dir: Path, start: pd.Timestamp,
                 # subsecond bar, never an M1 open.
                 if not bool(((stamps % 60000) == 0).all()):
                     raise ValueError(
-                        f"{path}: timestamp must be whole-minute "
+                        f"{_label(path)}: timestamp must be whole-minute "
                         "epoch ms")
                 d["ts"] = pd.to_datetime(d["timestamp"], unit="ms",
                                          utc=True, errors="coerce")
@@ -1079,7 +1166,7 @@ def _load_m1(m1_dir: Path, start: pd.Timestamp,
         month += pd.DateOffset(months=1)
     if not frames:
         raise FileNotFoundError(
-            f"no M1 data in {m1_dir} for {start}..{end} — "
+            f"no M1 data in {_label(m1_dir)} for {start}..{end} — "
             "M1 is real Dukascopy bid M1 (xauusd_bid_m1_YYYY_MM.csv, "
             "one file per month); point GS_M1_DATA_DIR at a directory "
             "holding those files, or place them in data/m1/")
@@ -1087,7 +1174,13 @@ def _load_m1(m1_dir: Path, start: pd.Timestamp,
     out = out[(out.index >= start) & (out.index <= end)]
     out["volume"] = 0  # Dukascopy bid file carries no volume
     out = _dedupe_divergent(out)
-    return sound_bars(out[["open", "high", "low", "close", "volume"]])
+    out = sound_bars(out[["open", "high", "low", "close", "volume"]])
+    if len(out) and not _gold_scale_ok(out):
+        raise ValueError("foreign-scale bars in gold M1 file")
+    if not _filename_granularity_ok(out, "", default_tf="M1"):
+        raise ValueError(
+            "M1 file bars do not prove the M1 granularity")
+    return out
 
 
 def _aggregate(lower: pd.DataFrame, rule: str, minutes: int,
@@ -1119,16 +1212,13 @@ def _aggregate(lower: pd.DataFrame, rule: str, minutes: int,
     rule = plain_str(rule)
     if mins is None or rule is None \
             or allowed.get(rule) != mins:
-        raise ValueError(f"unusable aggregate rule/minutes: "
-                         f"{rule!r}/{minutes!r}")
+        raise ValueError("unusable aggregate rule/minutes")
     declared = None
     if lower_minutes is not None:
         declared = exact_int(lower_minutes, 1, 1440)
         if declared is None or declared >= mins \
                 or mins % declared != 0:
-            raise ValueError(
-                f"unusable lower clock {lower_minutes!r} "
-                f"for {rule!r}")
+            raise ValueError("unusable lower clock")
     if as_of is not None:
         as_of = to_utc(as_of)
     lower = sound_bars(lower)

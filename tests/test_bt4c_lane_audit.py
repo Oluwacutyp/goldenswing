@@ -159,7 +159,7 @@ def test_suite_json_is_strict_json_and_tables_named_refusal():
     def book():
         return {"trades": 3, "win_rate": 100.0, "pf": INF,
                 "return_pct": 5.0, "max_dd_pct": 0.0, "sharpe": 1.0,
-                "avg_r": 1.0, "avg_hold": 5.0}
+                "avg_r": 2.0, "avg_hold": 5.0}
 
     def vr(name):
         return ValResult(

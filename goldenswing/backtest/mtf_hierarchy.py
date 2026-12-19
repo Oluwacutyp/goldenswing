@@ -48,7 +48,7 @@ import pandas as pd
 from ..entry.validator import confirm_at_poi
 from ..live.hierarchy import STACK_TFS, TF_MINUTES, TimeframeStack, evaluate_hierarchy
 from ..live.volume import volume_features
-from .harness import _fin, _int_ok, _plain_dict
+from .harness import _fin, _int_ok, _plain_dict, _vocab_key
 from .mtf12 import (
     MAX_BAND_REL,
     MIN_RISK_ABS,
@@ -705,7 +705,9 @@ def format_report(result: dict) -> str:
         # never enables it), NaN economics: forged, not measured.
         raise ValueError("hierarchy report needs a measured result")
     evaluated = result["evaluated_bars"]
-    if any(type(k) is not str or not k or any(
+    if len({_vocab_key(k) for k in counts
+            if type(k) is str}) != len(counts) \
+            or any(type(k) is not str or not k or any(
                c in k for c in "|\n\r#*`[]")
            or any(ord(c) < 32 for c in k)
            or len(k) > 64 or _secret_shaped(k)

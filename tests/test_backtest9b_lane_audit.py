@@ -276,7 +276,7 @@ def test_exness_report_secret_rejects_engine_and_cannot_open():
 # ----------------------------------------------------------- real trader
 def test_real_trader_slice_geometry_and_epsilon():
     honest = {"total_trades": 2, "wins": 1, "win_rate": 50.0,
-              "total_R": 1.0, "avg_R": 0.5, "max_drawdown_R": 0.5,
+              "total_R": 1.0, "avg_R": 0.5, "max_drawdown_R": 1.0,
               "profit_factor": 2.0, "dollar_pnl": 0.12}
     real_trader._report_slice(honest)
     for forged in (
@@ -425,7 +425,7 @@ def test_research_metrics_bundle_coherence():
             (10, 0, 0.0, -5.0, -0.5, 0.0, 0.0, -4.0, 1.0)):
         with pytest.raises(ValueError):
             BacktestMetrics(*forged)
-    mutated = BacktestMetrics(2, 1, 0.5, 1.0, 0.5, 2.0, 0.5, 1.2, 0.2)
+    mutated = BacktestMetrics(2, 1, 0.5, 1.0, 0.5, 2.0, 1.0, 1.2, 0.2)
     object.__setattr__(mutated, "total_r", 999999.0)
     with pytest.raises(ValueError):     # render revalidates
         mutated.summary()

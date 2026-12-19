@@ -1297,11 +1297,26 @@ MAX_ABS_R = 1e6
 MAX_HOLD_BARS = 1e6
 
 
+_EPS_R = 1e-9
+
+
 def _plain_key(p: dict):
-    """Identity of a trade for dedupe: signal bar, entry, exit, R,
-    score.  An equal copy (deepcopy) is the same trade listed
-    twice; a different R on the same bars is a different outcome."""
-    return (p["idx"], p["entry"], p["exit"], p["r"], p["score"])
+    """Identity of a trade for dedupe (bt10b): signal+entry bars.
+    An equal copy is the same trade listed twice, and so is a
+    copy with R/score/exit tweaked — tweaking R on the same
+    signal minted a second sample from one trade.  Bare rows
+    (no signal) key on R alone, as in mtf12._summarize."""
+    if p["idx"] is not None and p["entry"] is not None:
+        return ("id", p["idx"], p["entry"])
+    return ("bare", p["r"])
+
+
+def _plain_sig(p: dict):
+    """Conflict signature: copies of one identity that disagree
+    on outcome facts are unmeasured, never cherry-picked by
+    list order (bt10b)."""
+    return (p["exit"], p["r"], p["score"], p["direction"],
+            p["reason"])
 
 
 def _outcome_key(o):
@@ -1317,17 +1332,23 @@ def _measurable(outcomes) -> list[tuple[float, float | None]]:
     bounded declared hold.  Rows sort chronologically by exit so
     drawdown follows trade order, not list order."""
     out = []
-    seen: set = set()
+    seen_ids: set = set()
+    by_key: dict = {}
+    conflicted: set = set()
     for o in _plain_outcomes(outcomes):
-        p = _outcome_plain(o)
-        key = _plain_key(p)
-        if key in seen or id(o) in seen:
+        if id(o) in seen_ids:
             continue
-        seen.add(key)
-        seen.add(id(o))
+        seen_ids.add(id(o))
+        p = _outcome_plain(o)
         r = p["r"]
         if r is None or abs(r) > MAX_ABS_R or not _plain_geometry(p):
+            continue       # junk never registers dedupe (bt10b)
+        key = _plain_key(p)
+        if key in by_key:
+            if by_key[key] != _plain_sig(p):
+                conflicted.add(key)
             continue
+        by_key[key] = _plain_sig(p)
         idx, exit_idx = p["idx"], p["exit"]
         if idx is not None and exit_idx is not None:
             hold = float(exit_idx - idx)
@@ -1337,15 +1358,17 @@ def _measurable(outcomes) -> list[tuple[float, float | None]]:
             hold = declared if declared is not None \
                 and 0 <= declared <= MAX_HOLD_BARS else None
             order = (float("inf"), len(out))
-        out.append((order, r, hold))
+        out.append((key, order, r, hold))
+    out = [(order, r, hold) for key, order, r, hold in out
+           if key not in conflicted]
     out.sort(key=lambda row: row[0])
     return [(r, hold) for _order, r, hold in out]
 
 
 def _pf(rs: np.ndarray) -> float:
-    wins = rs[rs > 0]
-    losses = rs[rs <= 0]
-    if len(losses) and losses.sum() != 0:
+    wins = rs[rs > _EPS_R]
+    losses = rs[rs < -_EPS_R]
+    if len(losses):
         return float(wins.sum() / abs(losses.sum()))
     return float("inf") if len(wins) else 0.0
 
@@ -1377,14 +1400,19 @@ def book_metrics(outcomes: list[Outcome], years: float) -> dict:
     # are not a backtest window either — Sharpe reads absent (0)
     tpy = len(rs) / yrs if yrs is not None \
         and 1.0 / 366.0 <= yrs <= 200.0 else 0.0
-    sharpe = float(rs.mean() / rs.std(ddof=1) * math.sqrt(tpy)) \
-        if len(rs) > 1 and rs.std(ddof=1) > 0 and tpy > 0 else 0.0
-    if not math.isfinite(sharpe):
+    std = float(rs.std(ddof=1)) if len(rs) > 1 else 0.0
+    # Epsilon variance is dust, not consistency: 1R +/- 1e-12
+    # minted Sharpe 6e12 (bt10b).  Below the floor, and beyond
+    # any reportable magnitude, Sharpe reads absent (0).
+    sharpe = float(rs.mean() / std * math.sqrt(tpy)) \
+        if std > 1e-6 * max(1.0, abs(float(rs.mean()))) \
+        and tpy > 0 else 0.0
+    if not math.isfinite(sharpe) or abs(sharpe) > 1e6:
         sharpe = 0.0
     holds = [h for _, h in rows if h is not None]
     return {
         "trades": int(len(rs)),
-        "win_rate": float(np.mean(rs > 0) * 100.0),
+        "win_rate": float(np.mean(rs > _EPS_R) * 100.0),
         "pf": _pf(rs),
         "return_pct": return_pct,
         "max_dd_pct": float(dd.max() * 100.0),
@@ -1440,23 +1468,32 @@ def build_book(outcomes: list[Outcome], threshold: float) -> list[Outcome]:
     if th is None:
         return []
     usable = []
-    seen: set = set()
+    seen_ids: set = set()
+    by_key: dict = {}
+    conflicted: set = set()
     for o in _plain_outcomes(outcomes):
+        if id(o) in seen_ids:
+            continue
+        seen_ids.add(id(o))
         p = _outcome_plain(o)
-        key = _plain_key(p)
-        if key in seen or id(o) in seen:
-            continue  # aliased/equal-copy outcome is one trade
-        seen.add(key)
-        seen.add(id(o))
         idx, score = p["idx"], p["score"]
         exit_idx, r_net = p["exit"], p["r"]
         if idx is None or idx < 0 or score is None \
                 or exit_idx is None or exit_idx <= idx \
                 or r_net is None or abs(r_net) > MAX_ABS_R \
                 or not _plain_geometry(p):
+            continue       # junk never registers dedupe (bt10b)
+        key = _plain_key(p)
+        if key in by_key:
+            if by_key[key] != _plain_sig(p):
+                conflicted.add(key)
             continue
-        usable.append((idx, score, exit_idx,
+        by_key[key] = _plain_sig(p)
+        usable.append((key, idx, score, exit_idx,
                        _plain_outcome_copy(o, p)))
+    usable = [(idx, score, exit_idx, o)
+              for key, idx, score, exit_idx, o in usable
+              if key not in conflicted]
     book: list[Outcome] = []
     free_from = -1
     for idx, score, exit_idx, o in sorted(usable, key=lambda x: x[0]):
@@ -1589,8 +1626,9 @@ def _plain_dict(x) -> dict | None:
 
 def _pf_coherent(n: int, win_rate: float, avg_r: float, pf) -> bool:
     if pf == float("inf"):
-        # All-win, or wins beside exactly-zero-R trades.
-        return n > 0 and win_rate > 0.0 and avg_r > 0
+        # All-win, or wins beside exactly-zero-R trades; epsilon
+        # avg R is zero-R dressing, not a winning book (bt10b).
+        return n > 0 and win_rate > 0.0 and avg_r > _EPS_R
     pf_f = _fin(pf)
     if pf_f is None or pf_f < 0:
         return False
@@ -1657,6 +1695,29 @@ def _check_book_dict(b, cap: int, hold_cap: float = MAX_HOLD_BARS) -> dict:
             or (vals["return_pct"] == -100.0
                 and vals["max_dd_pct"] != 100.0)):
         raise ValueError("backtest report book forged")
+    if trades > 0:
+        # Geometry no sequence produces (bt10b): Sharpe beyond
+        # reportable magnitude, drawdown 0 beside losing trades
+        # (finite PF below all-win), avg_hold 0 for identified
+        # trades (entry after signal, exit at/after entry), and
+        # return beyond the Jensen bound (geometric mean of
+        # 1+1%*R factors cannot exceed their arithmetic mean).
+        if abs(vals["sharpe"]) > 1e6 or vals["avg_hold"] < 1.0 \
+                or (plain["pf"] != float("inf")
+                    and vals["win_rate"] < 100.0
+                    and (_fin(plain["pf"]) or 0.0) > 0
+                    and vals["max_dd_pct"] == 0.0) \
+                or (vals["avg_r"] < -_EPS_R
+                    and vals["max_dd_pct"] == 0.0):
+            raise ValueError("backtest report book forged")
+        mean_factor = 1.0 + RISK_PCT * vals["avg_r"]
+        if mean_factor > 0:
+            bound = min(math.expm1(min(
+                trades * math.log(mean_factor), 30.0)) * 100.0,
+                1e15)
+            if vals["return_pct"] > bound + 1e-6 * max(
+                    1.0, abs(bound)):
+                raise ValueError("backtest report book forged")
     pf = float("inf") if plain["pf"] == float("inf") \
         else _fin(plain["pf"])
     return {"trades": trades, **vals, "pf": pf}
@@ -1856,7 +1917,7 @@ def slice_stats(outcomes: list[Outcome]) -> dict:
         return {"n": 0, "win_rate": 0.0, "avg_r": 0.0, "pf": 0.0}
     rs = np.array([r for r, _ in rows])
     return {"n": int(len(rs)),
-            "win_rate": float(np.mean(rs > 0) * 100.0),
+            "win_rate": float(np.mean(rs > _EPS_R) * 100.0),
             "avg_r": float(rs.mean()), "pf": _pf(rs)}
 
 

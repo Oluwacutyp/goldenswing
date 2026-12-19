@@ -71,7 +71,7 @@ def _cr(ret=5.0, avg=0.1, trades=200, window=W, n_signals=200, book=None):
         window=window)
 
 
-def _vr(ret=25.0, pf=1.22, avg=0.1, trades=199, window=W):
+def _vr(ret=25.0, pf=1.22, avg=0.15, trades=199, window=W):
     return ValResult(
         name="x", n_signals=trades, book60=_book(ret, pf, avg, trades),
         book50=_book(ret, pf, avg, trades),
@@ -102,8 +102,8 @@ def test_sharpe_and_anchor_params_forged():
     for bad in ({"sharpe": float("nan")}, {"sharpe": float("inf")},
                 {"avg_hold": float("nan")}, {"avg_hold": -1.0}):
         assert verdict_for(base, _cr(book=_book() | bad)) == "UNMEASURED"
-    anchor = _cr(18.17, 0.08, trades=199, n_signals=199,
-                 book=_book(18.17, pf=1.16, avg=0.08, trades=199))
+    anchor = _cr(18.17, 0.1, trades=199, n_signals=199,
+                 book=_book(18.17, pf=1.16, avg=0.1, trades=199))
     check_anchor(anchor, 18.17, 1.16)                # clean anchor
     for args in ((float("nan"), 1.16), (18.17, float("nan")),
                  (18.17, -1.0), (-101.0, 1.16)):
@@ -156,8 +156,8 @@ def test_check_states_lying_timestamp_and_atr():
 
 # ------------------------------------------------------- report identity
 def _features_result():
-    base = _cr(18.17, 0.08, trades=199, n_signals=199,
-               book=_book(18.17, pf=1.16, avg=0.08, trades=199))
+    base = _cr(18.17, 0.1, trades=199, n_signals=199,
+               book=_book(18.17, pf=1.16, avg=0.1, trades=199))
     fams = {fam: _cr() for fam in FAMILIES}
     return AblationResult(
         bars=300, start=W[0], end=W[1], years=12.458 / 365.25,
@@ -185,8 +185,8 @@ def test_features_report_identity_and_window_tie():
 def test_context_aoc_report_identity_and_df_tie():
     df = _df(300)
     wk = window_key(df)
-    results = {"phase2": _vr(18.17, 1.16, 0.08, window=wk),
-               "combo_a": _vr(25.62, 1.22, 0.1, window=wk),
+    results = {"phase2": _vr(18.17, 1.16, 0.1, window=wk),
+               "combo_a": _vr(25.62, 1.22, 0.15, window=wk),
                "full_stack": _vr(window=wk)}
     for name in context_ablation.ADDITIONS:
         results[name] = _vr(window=wk)
@@ -198,8 +198,8 @@ def test_context_aoc_report_identity_and_df_tie():
         context_ablation.build_context_report(dup, df, {})
     with pytest.raises(ValueError):                  # df is not the window
         context_ablation.build_context_report(results, _df(10), {})
-    bundle = {"results": {"phase2": _vr(18.17, 1.16, 0.08, window=wk),
-                          "combo_a": _vr(25.62, 1.22, 0.1, window=wk),
+    bundle = {"results": {"phase2": _vr(18.17, 1.16, 0.1, window=wk),
+                          "combo_a": _vr(25.62, 1.22, 0.15, window=wk),
                           "aoc": _vr(window=wk),
                           "patterns_ctx": _vr(window=wk),
                           "patterns_ctx+aoc": _vr(window=wk)},

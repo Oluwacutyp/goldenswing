@@ -423,6 +423,21 @@ def book_consistent(book, count_key: str = "trades") -> bool:
     if win is not None and avg is not None and (
             (win == 0 and avg > 0) or (win == 100.0 and avg <= 0)):
         return False
+    if hold is not None and count and hold < 1.0:
+        return False        # identified trades hold >= 1 bar
+    if sharpe is not None and abs(sharpe) > 1e6:
+        return False
+    if dd is not None and dd == 0 and count and win is not None \
+            and win < 100.0 and pf is not None and pf > 0:
+        return False        # losing trades: the curve fell
+    if ret is not None and avg is not None and count:
+        mean_factor = 1.0 + 0.01 * avg
+        if mean_factor > 0:
+            bound = min(math.expm1(min(
+                count * math.log(mean_factor), 30.0)) * 100.0,
+                1e15)
+            if ret > bound + 1e-6 * max(1.0, abs(bound)):
+                return False    # beyond Jensen bound (bt10b)
     if ret is not None:
         if avg is not None and ((avg < 0 and ret >= 0)
                                 or (avg == 0 and ret > 0)):

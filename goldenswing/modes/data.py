@@ -162,6 +162,8 @@ _CONFUSABLES = str.maketrans({
     "\u0458": "j", "\u04bb": "h", "\u03bf": "o", "\u03b1": "a",
     "\u03b5": "e", "\u03b9": "i", "\u03ba": "k", "\u03bd": "v",
     "\u03c1": "p", "\u03c4": "t", "\u03c7": "x",
+    "\u0131": "i", "\u00f8": "o", "\u0142": "l",
+    "\u0585": "o", "\u0251": "a", "\u0261": "g",
 })
 
 
@@ -179,17 +181,30 @@ def _fold_header(name) -> str:
         plain = str.__str__(name)
     else:
         plain = ""
-    for _ in range(3):
+    for _ in range(8):
         nxt = _unquote(_html.unescape(plain))
+        nxt = re.sub(r"\\u([0-9a-fA-F]{4})",
+                     lambda m: chr(int(m.group(1), 16)), nxt)
+        nxt = re.sub(r"\\x([0-9a-fA-F]{2})",
+                     lambda m: chr(int(m.group(1), 16)), nxt)
+        nxt = re.sub(
+            r"=([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16))
+            if chr(int(m.group(1), 16)).isalpha() else m.group(0),
+            nxt)
         if nxt == plain:
             break
         plain = nxt
-    folded = unicodedata.normalize("NFKC", plain)
+    folded = unicodedata.normalize("NFKD", plain)
     folded = "".join(c for c in folded
                      if unicodedata.category(c)
-                     not in ("Cf", "Cc", "Cs", "Mn", "Me"))
-    return folded.strip().casefold().translate(
+                     not in ("Cf", "Cc", "Cs", "Mn", "Me")
+                     and not unicodedata.combining(c))
+    folded = folded.strip().casefold().translate(
         _CONFUSABLES).translate(_LEET).replace("i", "l")
+    # Separator/quote/bracket dressing is one identity
+    # ("o.p.e.n", "'open'", "[open]" beside "open", data10a).
+    return re.sub(r"[\s_\-./:;|\"'()\[\]{}=]+", "", folded)
 
 
 def _numeric_ohlcv(df: pd.DataFrame) -> bool:
@@ -248,6 +263,11 @@ def _spacing_proves_interval(df: pd.DataFrame,
     diffs = df.index.to_series().diff().dropna() \
         .dt.total_seconds() / 60.0
     if (diffs < 0.9 * minutes).any():
+        return False
+    # Interior hole beyond calendar: two clusters split by a
+    # 30-day gap have the interval median step and are not
+    # the claimed window's tape (data10a; MTF hole doctrine).
+    if diffs.max() > 14 * 24 * 60:
         return False
     if len(df) < 10:
         return bool(diffs.min() <= 1.1 * minutes)
