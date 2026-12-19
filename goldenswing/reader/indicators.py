@@ -363,6 +363,26 @@ def ema(values: np.ndarray, period: int) -> np.ndarray:
 def rolling_percentile(values: np.ndarray, window: int) -> np.ndarray:
     """Percentile (0..100) of each value within its trailing window,
     including itself.  Warm-up bars use whatever history exists."""
+    # perf19 exact-shape path: pandas rolling rank (method
+    # "max", pct) is counts/denom over the finite window
+    # values — the identical ratio the chunked matrix below
+    # computes (small-integer counts, same division).  Gated
+    # to exact float64 1-D, exact int window, finite-or-NaN
+    # (inf would take _float_array's absent verdict); every
+    # other shape keeps the canonical coercion below.
+    if type(values) is np.ndarray and values.ndim == 1 \
+            and values.dtype == np.float64 \
+            and type(window) is int and window >= 1 \
+            and not np.isinf(values).any():
+        n = len(values)
+        if n == 0:
+            return np.full(0, 50.0)
+        w = min(window, 1_000_000, max(n, 1))
+        rank = pd.Series(values).rolling(
+            w, min_periods=1).rank(
+                method="max", pct=True).to_numpy()
+        return np.where(np.isfinite(values),
+                        100.0 * rank, 50.0)
     values = _float_array(values)
     n = len(values)
     # Window past the frame is exactly window == n (trailing

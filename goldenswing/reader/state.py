@@ -181,6 +181,26 @@ def _copy_list(v):
 
 
 
+
+# perf19 exact-plain fast paths: when every stored field is an
+# exact plain type and already canonical/coherent, the
+# canonicalization below is the identity, so __post_init__
+# returns without it.  Type checks precede membership tests
+# (a lying subclass __eq__ is never consulted), subclass
+# instances fall through (stored-slot canonicalization wins),
+# and MarketState still copies its lists (_copy_list parity).
+# Anything non-exact takes the original body verbatim.
+def _exact_price(v):
+    return type(v) is float and 1e-12 <= v <= 1e12
+
+
+def _exact_bar(v):
+    return type(v) is int and -10**12 <= v <= 10**12
+
+
+def _exact_stamp(v):
+    return v is None or (type(v) is int and 0 <= v <= 10**12)
+
 @dataclass(frozen=True, slots=True)
 class SwingPoint:
     """A confirmed fractal swing."""
@@ -191,6 +211,16 @@ class SwingPoint:
     kind: str           # "high" | "low"
 
     def __post_init__(self):
+        if type(self) is SwingPoint:
+            try:
+                if _exact_price(self.price) \
+                        and _exact_bar(self.index) \
+                        and _exact_bar(self.confirmed_at) \
+                        and type(self.kind) is str \
+                        and self.kind in ("high", "low"):
+                    return
+            except AttributeError:
+                pass
         cls = SwingPoint
         _canon(self, cls, "price", _price(_stored(self, cls, "price")))
         _canon(self, cls, "index", _bar_index(_stored(self, cls, "index")))
@@ -214,6 +244,19 @@ class FlipLevel:
     active: bool = True
 
     def __post_init__(self):
+        if type(self) is FlipLevel:
+            try:
+                if _exact_price(self.price) \
+                        and type(self.direction) is int \
+                        and self.direction in (1, -1) \
+                        and type(self.broken_at) is int \
+                        and type(self.swing_index) is int \
+                        and 0 <= self.swing_index \
+                        <= self.broken_at <= 10**12 \
+                        and type(self.active) is bool:
+                    return
+            except AttributeError:
+                pass
         cls = FlipLevel
         price = _price(_stored(self, cls, "price"))
         broken = _bar_index(_stored(self, cls, "broken_at"))
@@ -243,6 +286,19 @@ class LiquidityPool:
     cleared_at: int | None = None
 
     def __post_init__(self):
+        if type(self) is LiquidityPool:
+            try:
+                if _exact_price(self.price) \
+                        and type(self.side) is str \
+                        and self.side in ("bsl", "ssl") \
+                        and type(self.strength) is int \
+                        and 0 <= self.strength <= 10**12 \
+                        and _exact_bar(self.created_at) \
+                        and _exact_stamp(self.swept_at) \
+                        and _exact_stamp(self.cleared_at):
+                    return
+            except AttributeError:
+                pass
         cls = LiquidityPool
         _canon(self, cls, "price", _price(_stored(self, cls, "price")))
         _canon(self, cls, "side",
@@ -277,6 +333,19 @@ class SweepEvent:
     direction: int      # +1 bullish (swept lows) | -1 bearish (swept highs)
 
     def __post_init__(self):
+        if type(self) is SweepEvent:
+            try:
+                if _exact_bar(self.index) \
+                        and _exact_price(self.level) \
+                        and _exact_price(self.extreme) \
+                        and type(self.direction) is int \
+                        and ((self.direction == 1
+                              and self.extreme < self.level)
+                             or (self.direction == -1
+                                 and self.extreme > self.level)):
+                    return
+            except AttributeError:
+                pass
         cls = SweepEvent
         level = _price(_stored(self, cls, "level"))
         extreme = _price(_stored(self, cls, "extreme"))
@@ -304,6 +373,17 @@ class StructureEvent:
     level: float        # the swing price that was broken
 
     def __post_init__(self):
+        if type(self) is StructureEvent:
+            try:
+                if _exact_bar(self.index) \
+                        and type(self.kind) is str \
+                        and self.kind in ("BOS", "CHOCH") \
+                        and type(self.direction) is int \
+                        and self.direction in (1, -1) \
+                        and _exact_price(self.level):
+                    return
+            except AttributeError:
+                pass
         cls = StructureEvent
         _canon(self, cls, "index",
                _bar_index(_stored(self, cls, "index")))
@@ -326,6 +406,18 @@ class FairValueGap:
     mitigated_at: int | None = None
 
     def __post_init__(self):
+        if type(self) is FairValueGap:
+            try:
+                if _exact_price(self.top) \
+                        and _exact_price(self.bottom) \
+                        and self.top > self.bottom \
+                        and type(self.direction) is int \
+                        and self.direction in (1, -1) \
+                        and _exact_bar(self.created_at) \
+                        and _exact_stamp(self.mitigated_at):
+                    return
+            except AttributeError:
+                pass
         cls = FairValueGap
         top = _price(_stored(self, cls, "top"))
         bottom = _price(_stored(self, cls, "bottom"))
@@ -388,6 +480,21 @@ class OrderBlock:
     mitigated_at: int | None = None
 
     def __post_init__(self):
+        if type(self) is OrderBlock:
+            try:
+                if _exact_price(self.top) \
+                        and _exact_price(self.bottom) \
+                        and self.top >= self.bottom \
+                        and type(self.direction) is int \
+                        and self.direction in (1, -1) \
+                        and type(self.created_at) is int \
+                        and 0 <= self.created_at <= 10**12 \
+                        and type(self.candle_index) is int \
+                        and 0 <= self.candle_index <= 10**12 \
+                        and _exact_stamp(self.mitigated_at):
+                    return
+            except AttributeError:
+                pass
         cls = OrderBlock
         top = _price(_stored(self, cls, "top"))
         bottom = _price(_stored(self, cls, "bottom"))
@@ -498,6 +605,121 @@ class MarketState:
     features: object = field(default=None, repr=False)
 
     def __post_init__(self):
+        # perf19 exact-plain fast path (see _exact_price):
+        # snapshot-coherent exact shape only; the 7 lists are
+        # still copied (_copy_list parity), everything else
+        # falls through to the canonicalization verbatim.
+        if type(self) is MarketState:
+            try:
+                t = self.index
+                if type(t) is int and 0 <= t <= 10**12 \
+                        and (_exact_price(self.close)
+                             or (type(self.close) is float
+                                 and _math.isnan(self.close))) \
+                        and type(self.atr) is float \
+                        and 0 <= self.atr <= 1e12 \
+                        and type(self.trend) is str \
+                        and self.trend in ("up", "down", "range") \
+                        and type(self.bias) is int \
+                        and self.bias in (-1, 0, 1) \
+                        and not (self.trend == "up"
+                                 and self.bias != 1) \
+                        and not (self.trend == "down"
+                                 and self.bias != -1) \
+                        and type(self.daily_trend) is str \
+                        and self.daily_trend in ("up", "down",
+                                                 "range") \
+                        and type(self.daily_bias) is int \
+                        and self.daily_bias in (-1, 0, 1) \
+                        and not (self.daily_trend == "up"
+                                 and self.daily_bias != 1) \
+                        and not (self.daily_trend == "down"
+                                 and self.daily_bias != -1) \
+                        and type(self.ema_stack) is int \
+                        and self.ema_stack in (-1, 0, 1) \
+                        and type(self.zone) is str \
+                        and self.zone in ("premium", "discount",
+                                          "equilibrium") \
+                        and type(self.eq_position) is float \
+                        and 0.0 <= self.eq_position <= 1.0 \
+                        and type(self.atr_percentile) is float \
+                        and 0.0 <= self.atr_percentile <= 100.0 \
+                        and type(self.vol_regime) is str \
+                        and self.vol_regime in ("compressed",
+                                                "normal",
+                                                "expanded") \
+                        and type(self.session) is str \
+                        and self.session in ("asia", "london",
+                                             "overlap", "newyork",
+                                             "off") \
+                        and type(self.killzone) is bool \
+                        and type(self.momentum) is float \
+                        and _math.isfinite(self.momentum) \
+                        and type(self.body_ratio) is float \
+                        and _math.isfinite(self.body_ratio) \
+                        and type(self.bull_disp_3) is float \
+                        and _math.isfinite(self.bull_disp_3) \
+                        and self.bull_disp_3 >= 0 \
+                        and type(self.bear_disp_3) is float \
+                        and _math.isfinite(self.bear_disp_3) \
+                        and self.bear_disp_3 >= 0:
+                    _ages_ok = True
+                    for _v in (self.structure_event_age,
+                               self.sweep_age, self.bull_disp_age,
+                               self.bear_disp_age,
+                               self.bull_disp_fvg_age,
+                               self.bear_disp_fvg_age,
+                               self.trend_since):
+                        if _v is not None and not (
+                                type(_v) is int and 0 <= _v <= t):
+                            _ages_ok = False
+                            break
+                    _pairs_ok = _ages_ok
+                    if _pairs_ok:
+                        for _hi, _lo in (
+                                (self.range_high, self.range_low),
+                                (self.session_high,
+                                 self.session_low)):
+                            if not ((_exact_price(_hi)
+                                     and _exact_price(_lo)
+                                     and _hi >= _lo)
+                                    or (type(_hi) is float
+                                        and type(_lo) is float
+                                        and _math.isnan(_hi)
+                                        and _math.isnan(_lo))):
+                                _pairs_ok = False
+                                break
+                    if _pairs_ok:
+                        _dh, _dl = (self.daily_swing_high,
+                                    self.daily_swing_low)
+                        _pairs_ok = (
+                            (_dh is None and _dl is None)
+                            or (_exact_price(_dh)
+                                and _exact_price(_dl)
+                                and _dh >= _dl)
+                            or (_dh is None and _exact_price(_dl))
+                            or (_dl is None
+                                and _exact_price(_dh)))
+                    if _pairs_ok:
+                        _lists = (self.recent_swing_highs,
+                                  self.recent_swing_lows,
+                                  self.pools_above,
+                                  self.pools_below,
+                                  self.active_fvgs,
+                                  self.active_obs,
+                                  self.active_flips)
+                        if all(type(_v) is list for _v in _lists):
+                            for _name, _v in zip(
+                                    ("recent_swing_highs",
+                                     "recent_swing_lows",
+                                     "pools_above", "pools_below",
+                                     "active_fvgs", "active_obs",
+                                     "active_flips"), _lists):
+                                object.__setattr__(
+                                    self, _name, list(_v))
+                            return
+            except AttributeError:
+                pass
         cls = MarketState
 
         def get(name):

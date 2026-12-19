@@ -65,6 +65,7 @@ import pandas as pd
 
 from ..backtest.harness import Outcome
 from ..contextmap import HuntingGround
+from ..frame_identity import frame_content_key
 from ..golden.detector import GoldenSignal
 from ..live.atr import atr_series
 from .base import (
@@ -283,6 +284,90 @@ def _gold_ctx_ok(ctx) -> bool:
     return ctx is None or (
         type(instrument) is str
         and instrument in ("XAUUSD", "GC=F"))
+
+
+# -- roster inner-candidate cache (perf19b) --------------------
+# qm_m5_hier ran a fourth full QM base scan per M5 close on
+# top of the hierarchy trio's three; the roster inner scan is
+# a pure function of (roster class, ctx, threaded frames) for
+# the live ctx shape, so an unchanged frame rescans for free.
+# Key recomputed every call (in-place mutation misses),
+# deepcopy stored and deepcopy returned on a hit (downstream
+# mutates signal fields; the first caller gets the original
+# list and cannot poison the store through it).  Bounded LRU.
+_ROSTER_CACHE: dict = {}
+_ROSTER_CACHE_MAX = 32
+
+
+def _roster_cache_key(outer_cls, roster_cls, ctx, threaded):
+    """Exact content key for the roster inner scan, or None
+    to compute fresh.  Non-empty ctx.states are an inner
+    input (fvg_midline reads them) and forecast/trap tables
+    are unkeyed inputs — either present computes fresh, as
+    does any unhashable/junk frame.  Threaded frames ride
+    the key whole (auction's formation frame is threaded
+    from _h1; the rest guard every other inner read)."""
+    try:
+        if not isinstance(roster_cls, type):
+            return None
+        states = ctx.states
+        if type(states) not in (list, tuple) or len(states) \
+                or ctx.forecast_table is not None \
+                or ctx.trap_features is not None:
+            return None
+        instrument = ctx.instrument
+        years = ctx.years
+        balance = ctx.start_balance
+        if type(instrument) is not str \
+                or type(years) not in (int, float) \
+                or type(balance) not in (int, float) \
+                or not math.isfinite(years) \
+                or not math.isfinite(balance):
+            return None
+        df_key = frame_content_key(ctx.df)
+        if df_key is None:
+            return None
+        parts = []
+        for tf, frame in threaded:
+            if frame is None:
+                parts.append((tf, None))
+                continue
+            if type(frame) is not pd.DataFrame:
+                return None
+            fk = frame_content_key(frame)
+            if fk is None:
+                return None
+            parts.append((tf, fk))
+        return (outer_cls, roster_cls, df_key, tuple(parts),
+                instrument, float(years), float(balance))
+    except Exception:  # noqa: BLE001 - unhashable: fresh
+        return None
+
+
+def _roster_inner_cached(key, build):
+    """Inner candidates via the cache: miss builds fresh
+    (original list returned, deepcopy stored), hit returns a
+    deepcopy of the store.  Junk inner shapes and uncopyable
+    candidate graphs are never cached."""
+    if key is None:
+        return build()
+    hit = _ROSTER_CACHE.get(key)
+    if hit is not None:
+        _ROSTER_CACHE[key] = _ROSTER_CACHE.pop(key)
+        try:
+            return copy.deepcopy(hit)
+        except Exception:  # noqa: BLE001 - store unreadable
+            _ROSTER_CACHE.pop(key, None)
+    inner = build()
+    if type(inner) is list:
+        try:
+            stored = copy.deepcopy(inner)
+        except Exception:  # noqa: BLE001 - uncopyable: fresh
+            return inner
+        while len(_ROSTER_CACHE) >= _ROSTER_CACHE_MAX:
+            _ROSTER_CACHE.pop(next(iter(_ROSTER_CACHE)))
+        _ROSTER_CACHE[key] = stored
+    return inner
 
 
 class _EarnerBase(Playbook):
@@ -1358,9 +1443,19 @@ class _RosterHierBase(_EarnerBase):
         if self._d1 is None or self._h4 is None:
             return []
         try:
-            pb = self.roster_cls()
-            self._thread_inner(pb)
-            inner = pb.candidates(ctx)
+            roster_cls = self.roster_cls
+            key = _roster_cache_key(
+                type(self), roster_cls, ctx,
+                (("D1", self._d1), ("H4", self._h4),
+                 ("M5", self._m5), ("M15", self._m15),
+                 ("H1", self._h1), ("M1", self._m1)))
+
+            def _build_inner():
+                pb = roster_cls()
+                self._thread_inner(pb)
+                return pb.candidates(ctx)
+
+            inner = _roster_inner_cached(key, _build_inner)
         except Exception as exc:  # noqa: BLE001 - journaled via last_error
             self.last_error = f"{type(exc).__name__}: {exc}"
             return []

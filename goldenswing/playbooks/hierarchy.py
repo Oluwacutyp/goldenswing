@@ -59,6 +59,7 @@ returns [] — hierarchy cannot be measured, never guessed.
 """
 from __future__ import annotations
 
+import hashlib
 import math
 from types import MappingProxyType
 from typing import ClassVar
@@ -68,7 +69,7 @@ import pandas as pd
 
 from ..backtest.harness import Outcome
 from ..contextmap import HuntingGround
-from ..frame_identity import frame_content_key
+from ..frame_identity import arrays_content_key, frame_content_key
 from ..golden.detector import GoldenSignal
 from ..heikin_ashi import heikin_ashi_arrays
 from ..live.atr import atr_series
@@ -343,6 +344,11 @@ _PREP_CACHE_MAX = 32
 _PREP_CACHE_BUDGETS = {
     "F": 16, "bos": 16, "bos_levels": 16, "atr": 16,
     "ind": 128, "candle": 128,
+    # perf19b: registry-base setup lists (QM trio / sweep /
+    # inversion / owner_shape) — small tuple lists, one entry
+    # per distinct content key; 32 covers several closes of
+    # every registry earner without evicting frame preps.
+    "registry": 32,
 }
 
 
@@ -415,6 +421,54 @@ def _prep_bos_levels(f: _F, fk=None):
                    lambda: bos_events_levels(f.df))
 
 
+def _end_eq(tf, times, end):
+    """Bar-end equality on the int64 clock (perf19b): True/False
+    when exact, None to keep the original object-array compare.
+
+    The rebuild + object equal was ~7ms of an 8.3ms cached
+    collector call on M15 (~23ms on M5).  Exact-Timestamp ends
+    compare by instant (asi8) identically — Timestamp equality
+    IS instant equality — provided awareness matches the df
+    clock (a naive end with the same wall stamps is not the
+    aware end, and its asi8 would collide).  Anything else
+    (junk, NaT, subclasses, mixed tz, non-ns clocks, overflow
+    range) returns None and the caller runs the original path
+    whole, verdict and exceptions unchanged."""
+    try:
+        if getattr(times.dtype, "unit", None) != "ns" \
+                and times.dtype != np.dtype("datetime64[ns]"):
+            return None
+        offset = TF_MIN[tf] * 60_000_000_000
+        asi8 = times.asi8
+        if len(asi8) and int(asi8[-1]) \
+                > np.iinfo(np.int64).max - offset:
+            return None  # original path owns the overflow
+        want = asi8 + offset
+        aware = times.tz is not None
+        if type(end) is pd.DatetimeIndex:
+            if len(end) != len(times):
+                return False
+            if (getattr(end.dtype, "unit", None) != "ns"
+                    and end.dtype != np.dtype("datetime64[ns]")) \
+                    or (end.tz is not None) != aware:
+                return None
+            return bool(np.array_equal(end.asi8, want))
+        if type(end) in (list, tuple) or (
+                type(end) is np.ndarray and end.ndim == 1
+                and end.dtype == object):
+            if len(end) != len(times):
+                return False
+            if not all(type(x) is pd.Timestamp
+                       and (x.tzinfo is not None) == aware
+                       for x in end):
+                return None
+            return bool(np.array_equal(
+                pd.DatetimeIndex(end).asi8, want))
+        return None
+    except Exception:  # noqa: BLE001 - original path decides
+        return None
+
+
 def _frame_sound(f, want_tf=None) -> bool:
     """Collector input guard: finite positive possible bars
     that ARE the frame's df bars, on the labelled clock.
@@ -461,14 +515,18 @@ def _frame_sound(f, want_tf=None) -> bool:
     if times.hasnans or times.has_duplicates \
             or not times.is_monotonic_increasing:
         return False
-    want_end = (times + pd.Timedelta(
-        minutes=TF_MIN[f.tf])).to_numpy()
-    try:
-        end_arr = np.asarray(end)
-    except (TypeError, ValueError):
-        return False
-    if end_arr.shape != want_end.shape \
-            or not np.array_equal(end_arr, want_end):
+    eq = _end_eq(f.tf, times, end)
+    if eq is None:
+        want_end = (times + pd.Timedelta(
+            minutes=TF_MIN[f.tf])).to_numpy()
+        try:
+            end_arr = np.asarray(end)
+        except (TypeError, ValueError):
+            return False
+        if end_arr.shape != want_end.shape \
+                or not np.array_equal(end_arr, want_end):
+            return False
+    elif not eq:
         return False
     return _spacing_ok(f.tf, df)
 
@@ -1202,6 +1260,80 @@ def candle_setups(f: _F, pattern: str, ha_candles: bool = False):
         lambda: _candle_setups_uncached(f, pattern, ha_candles)))
 
 
+def _end_content_key(end):
+    """Content hash of a base frame's bar-end array, or None
+    (compute fresh).  The setup tuples read f.end[i] verbatim,
+    tz spelling included, so the key names the dtype/tz as
+    well as the instants; junk or mixed-tz ends are unhashable
+    here and simply never cache."""
+    try:
+        if type(end) is pd.DatetimeIndex:
+            return (str(end.dtype), hashlib.blake2b(
+                end.asi8.tobytes(), digest_size=16).hexdigest())
+        if type(end) is np.ndarray and end.ndim == 1:
+            if end.dtype.kind == "M":
+                return (str(end.dtype), hashlib.blake2b(
+                    end.tobytes(), digest_size=16).hexdigest())
+            if end.dtype == object and len(end) \
+                    and type(end[0]) is pd.Timestamp:
+                tz = end[0].tzinfo
+                if all(type(x) is pd.Timestamp
+                       and x.tzinfo is tz for x in end):
+                    return (f"object:{tz}", hashlib.blake2b(
+                        pd.DatetimeIndex(end).asi8.tobytes(),
+                        digest_size=16).hexdigest())
+        return None
+    except Exception:  # noqa: BLE001 - unhashable: no cache
+        return None
+
+
+def _registry_cache_key(pb, fr):
+    """Exact content key for _registry_setups (perf19b), or
+    None to compute fresh.  Recomputed on every call, so an
+    in-place mutation of any input misses: full df hash of
+    every threaded frame (aux columns included — the reader
+    and sweep read volume, owner_shape reads threaded frames),
+    plus the base frame's c/end arrays the output tuples read
+    directly (no _frame_sound gate guards this path, so a
+    forged array must miss).  The QM hierarchy trio shares
+    base_cls/base_tf/base_route/spread, so one scan serves
+    all three trigger approaches."""
+    try:
+        base_cls = pb.base_cls
+        if not isinstance(base_cls, type) \
+                or type(pb.base_tf) is not str \
+                or pb.base_tf not in TF_MIN \
+                or type(pb.base_route) is not str \
+                or type(fr) is not dict \
+                or pb.base_tf not in fr:
+            return None
+        spread = pb.spread
+        threshold = base_cls.live_threshold
+        if type(spread) not in (int, float) \
+                or type(threshold) not in (int, float) \
+                or not math.isfinite(spread) \
+                or not math.isfinite(threshold):
+            return None
+        parts = []
+        for tf in TF_MIN:
+            if tf not in fr:
+                continue
+            fk = frame_content_key(fr[tf].df)
+            if fk is None:
+                return None
+            parts.append((tf, fk))
+        base_f = fr[pb.base_tf]
+        c_key = arrays_content_key(base_f.c)
+        end_key = _end_content_key(base_f.end)
+        if c_key is None or end_key is None:
+            return None
+        return (base_cls, pb.base_tf, pb.base_route,
+                float(spread), float(threshold),
+                tuple(parts), c_key, end_key)
+    except Exception:  # noqa: BLE001 - unhashable: fresh
+        return None
+
+
 class _HierarchyBase(Playbook):
     live = True
     live_threshold = 0.0
@@ -1290,6 +1422,23 @@ class _HierarchyBase(Playbook):
         return []
 
     def _registry_setups(self, fr):
+        # perf19b content-key cache: the QM trio ran the same
+        # full 10k-bar base scan three times per M5 close
+        # (~99s synthetic), sweep/inversion re-ran the H1
+        # reader scan on 11 of 12 closes.  Key recomputed
+        # every call (mutation misses), copy-out (the stored
+        # list is never the returned list; tuples immutable),
+        # unhashable computes fresh.  QM windowing is NOT
+        # byte-identical (ATR seed / aged-out touches) and is
+        # not done here.
+        key = _registry_cache_key(self, fr)
+        if key is None:
+            return self._registry_setups_uncached(fr)
+        return list(_cached(
+            ("registry", key),
+            lambda: list(self._registry_setups_uncached(fr))))
+
+    def _registry_setups_uncached(self, fr):
         """Hierarchy2 earners: the base playbook's own candidates
         on its native frame, measured gates (score, geometry,
         friction; H1-roster context), exact pipeline of

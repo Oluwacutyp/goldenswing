@@ -354,6 +354,51 @@ def _secret_skeletons(secret: str):
     return secret_skeleton, variant_skeletons
 
 
+@functools.lru_cache(maxsize=8)
+def _secret_gate(secret: str):
+    """(atbash skeleton, Caesar shifted skeleton pairs,
+    decoded-text prune bound, prune blob limit) — pure
+    function of the exact secret (perf19c).
+
+    The 25 shifted skeletons were rebuilt per _contains_secret
+    call, including every decoding recursion.  The prune bound
+    is the minimum alnum evidence any detection channel needs
+    from a decoded (latin-1) text: a variant substring needs
+    that variant's alnum count (percent/entity/escape decoding
+    only shrinks alnum count), and a skeleton channel (plain/
+    variant/Caesar/Atbash) needs ceil(skeleton/2) — a latin-1
+    char folds to at most 2 skeleton chars (ß->ss, ¾->34) and
+    a non-alnum latin-1 char folds to none.  A decoded text
+    below the bound can therefore only hide the secret one
+    decode deeper, and a deeper decode is at most 3/4 the
+    blob length, so when its longest blob is also within the
+    blob limit every deeper text stays below the bound too.
+    Short secrets get blob limit 0: only a text with no blob
+    at all prunes.  Mirror scope is untouched — this only
+    skips recursion that provably cannot fire."""
+    secret_skeleton, variant_skeletons = \
+        _secret_skeletons(secret)
+    atbash = secret_skeleton.translate(_ATBASH) \
+        if secret_skeleton else ""
+    shifted = tuple(
+        ("".join(_shift_text(ch, shift) if ch.isalpha()
+                 else ch for ch in secret_skeleton),
+         _shift_text(secret_skeleton, shift))
+        for shift in range(1, 26)) if secret_skeleton else ()
+    bound = min(
+        sum(ch.isalnum() for ch in variant)
+        for variant in _secret_variants_exact(secret))
+    skeleton_lens = [len(secret_skeleton)] \
+        if secret_skeleton else []
+    if variant_skeletons:
+        skeleton_lens.append(
+            min(len(v) for v in variant_skeletons))
+    if skeleton_lens:
+        bound = min(bound, (min(skeleton_lens) + 1) // 2)
+    blob_limit = (4 * (bound - 2)) // 3 if bound >= 7 else 0
+    return atbash, shifted, bound, blob_limit
+
+
 def _fold_secret_text(text: str) -> str:
     """Text as a secret-reader sees it: NFKD (fullwidth token
     spellings fold to ASCII), combining marks dropped,
@@ -502,27 +547,42 @@ def _contains_secret(text, token, _depth: int = 0) -> bool:
                 _ESCAPE_RE.sub(_unescape, exact), token):
             return True
     # Caesar / Atbash over the alnum skeleton: every shift
-    # is tried, the full token skeleton must land.
+    # is tried, the full token skeleton must land.  The
+    # shifted skeletons are cached per secret (perf19c);
+    # the strings searched are identical.
     secret_skeleton, _variants = _secret_skeletons(secret)
+    atbash, shifted, bound, blob_limit = _secret_gate(secret)
     if secret_skeleton:
         skeleton = re.sub(
             r"[^a-z0-9]", "", _fold_secret_text(exact))
-        if secret_skeleton.translate(_ATBASH) in skeleton:
+        if atbash in skeleton:
             return True
-        for shift in range(1, 26):
-            # Letters-only and letters+digits Caesar shapes:
-            # shift the short secret, search the skeleton.
-            letters_only = "".join(
-                _shift_text(ch, shift) if ch.isalpha() else ch
-                for ch in secret_skeleton)
-            if letters_only in skeleton or _shift_text(
-                    secret_skeleton, shift) in skeleton:
-                return True
+        # Letters-only and letters+digits Caesar shapes.
+        if any(letters_only in skeleton
+               or full in skeleton
+               for letters_only, full in shifted):
+            return True
     if _depth >= 2:
         return False
-    return any(
-        _contains_secret(decoded, token, _depth + 1)
-        for decoded in _decoded_blob_texts(exact))
+    # perf19c: decoded texts repeat heavily (54 from one
+    # caption, 2 unique) and most carry far less alnum
+    # evidence than any secret form needs.  Dedupe, then
+    # prune below the _secret_gate bound when no blob in
+    # the text is long enough to decode into evidence.
+    seen = set()
+    for decoded in _decoded_blob_texts(exact):
+        if decoded in seen:
+            continue
+        seen.add(decoded)
+        if bound and sum(
+                ch.isalnum() for ch in decoded) < bound \
+                and max((len(m.group()) for m in
+                         _BLOB_RE.finditer(decoded)),
+                        default=0) <= blob_limit:
+            continue
+        if _contains_secret(decoded, token, _depth + 1):
+            return True
+    return False
 
 
 _NON_ALNUM_BYTES = bytes(

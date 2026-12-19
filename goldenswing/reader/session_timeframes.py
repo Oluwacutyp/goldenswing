@@ -315,6 +315,133 @@ def _session_of_utc(now: datetime) -> tuple[str, str | None]:
     return session, killzone
 
 
+
+# perf19 offset-segment path: for an exact DatetimeIndex,
+# monotonic, no NaT, modern stamps, span <= 90 days, each
+# zone's UTC offset is piecewise constant with at most one
+# transition (post-2000 NY transition gaps are 127/238d,
+# London 148/217d, Tokyo none), found exactly by bisecting
+# scalar utcoffset() at bar stamps.  Bounds/killzone/day
+# keys are then pure int64-ns arithmetic on asi8+offset.
+# Anything outside the gate takes the original path
+# verbatim.  The candidate bound uses the offset at the
+# bar, so within a day of a transition it can err by the
+# 1h offset delta; tag_sessions scalar-fixes suspect bars
+# (within 36h of a transition) whose top-two bound margin
+# is <= 2h, so correctness needs only "bound error <= 1h"
+# (measured min suspect margin is 3h; zero bars in
+# practice).
+_DAY_NS = 86_400_000_000_000
+_MODERN_LO_NS = 946_684_800_000_000_000   # 2000-01-01 UTC
+_MODERN_HI_NS = 4_102_444_800_000_000_000  # 2100-01-01 UTC
+
+
+def _offset_segments(asi8, zone):
+    """(offset_ns array, transition bar index or None), or
+    None when an endpoint offset is not whole minutes."""
+    n = len(asi8)
+
+    def off_at(i):
+        off = pd.Timestamp(int(asi8[i]), unit="ns", tz="UTC") \
+            .astimezone(zone).utcoffset()
+        secs = int(off.total_seconds())
+        return secs * 1_000_000_000 if secs % 60 == 0 else None
+
+    o_first, o_last = off_at(0), off_at(n - 1)
+    if o_first is None or o_last is None:
+        return None
+    if o_first == o_last:
+        # Equal ends + at most one transition in the gated
+        # span => constant (one transition would move the
+        # endpoint offset).
+        return np.full(n, o_first, dtype=np.int64), None
+    lo, hi = 0, n - 1  # off(lo) == o_first, off(hi) != o_first
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if off_at(mid) == o_first:
+            lo = mid
+        else:
+            hi = mid
+    out = np.empty(n, dtype=np.int64)
+    out[:hi] = o_first
+    out[hi:] = o_last
+    return out, hi
+
+
+def _segment_gate(index):
+    """asi8 for the offset-segment path, else None."""
+    if type(index) is not pd.DatetimeIndex or len(index) == 0 \
+            or index.hasnans \
+            or not index.is_monotonic_increasing:
+        return None
+    asi8 = index.asi8
+    if asi8[0] < _MODERN_LO_NS or asi8[-1] > _MODERN_HI_NS \
+            or asi8[-1] - asi8[0] > 90 * _DAY_NS:
+        return None
+    return asi8
+
+
+def _tag_sessions_segment(index):
+    asi8 = _segment_gate(index)
+    if asi8 is None:
+        return None
+    offsets = {}
+    transitions = []
+    bounds = []
+    for zone, wall in ((TOKYO, ASIA_OPEN), (LONDON, LONDON_OPEN),
+                       (NEW_YORK, NY_OPEN),
+                       (LONDON, LONDON_CLOSE),
+                       (NEW_YORK, NY_CLOSE)):
+        if zone not in offsets:
+            seg = _offset_segments(asi8, zone)
+            if seg is None:
+                return None
+            offsets[zone] = seg[0]
+            if seg[1] is not None:
+                transitions.append(seg[1])
+        offset = offsets[zone]
+        midnight = (asi8 + offset) // _DAY_NS * _DAY_NS
+        cand = midnight + (wall.hour * 60 + wall.minute) \
+            * 60_000_000_000 - offset
+        bounds.append(np.where(cand > asi8, cand - _DAY_NS, cand))
+    stacked = np.column_stack(bounds)
+    pick = np.argmax(stacked, axis=1)
+    names = [SESSIONS[i] for i in pick]
+    ny_mins = ((asi8 + offsets[NEW_YORK])
+               // 60_000_000_000) % 1440
+    kzs = ["london_kz" if 120 <= m < 300
+           else "ny_kz" if 420 <= m < 600 else None
+           for m in ny_mins.tolist()]
+    if transitions:
+        # Margin guard: scalar-fix suspect bars whose top-two
+        # bound margin a <=1h candidate error could flip.
+        top2 = np.partition(stacked, -2, axis=1)[:, -2:]
+        margin = top2[:, 1] - top2[:, 0]
+        suspect = np.zeros(len(index), dtype=bool)
+        for hi in transitions:
+            lo_i = np.searchsorted(
+                asi8, asi8[hi] - 37 * 3_600_000_000_000)
+            hi_i = np.searchsorted(
+                asi8, asi8[hi] + 37 * 3_600_000_000_000)
+            suspect[lo_i:hi_i] = True
+        for i in np.flatnonzero(
+                suspect & (margin <= 2 * 3_600_000_000_000)):
+            names[i], kzs[i] = session_of(index[i])
+    return names, kzs
+
+
+def _trading_day_keys_segment(index):
+    asi8 = _segment_gate(index)
+    if asi8 is None:
+        return None
+    seg = _offset_segments(asi8, NEW_YORK)
+    if seg is None:
+        return None
+    ny_ns = asi8 + seg[0]
+    keys = (ny_ns + 6 * 3_600_000_000_000) // _DAY_NS * _DAY_NS
+    return pd.DatetimeIndex(keys)
+
+
 def tag_sessions(index) -> tuple[list[str], list[str | None]]:
     """Vectorised (session, killzone) labelling for a DatetimeIndex.
 
@@ -324,6 +451,9 @@ def tag_sessions(index) -> tuple[list[str], list[str | None]]:
     wall-clock window partition below, each window read on its
     own zone's clock.  Non-DatetimeIndex input keeps the scalar
     path.  NaT bars are ("off", None) — absent, never guessed."""
+    _segment = _tag_sessions_segment(index)
+    if _segment is not None:
+        return _segment
     names: list[str] = []
     kzs: list[str | None] = []
     if index is None or isinstance(index, (str, bytes, dict, set,
@@ -544,6 +674,9 @@ def trading_day_keys(index) -> pd.DatetimeIndex:
     live/day_context.trading_day_key — (NY wall + 6h) normalized —
     kept here so the reader/features layer needs no live import.
     NaT stays NaT."""
+    _segment = _trading_day_keys_segment(index)
+    if _segment is not None:
+        return _segment
     idx = _coerce_clock_index(index)
     if idx is None:
         return pd.DatetimeIndex([])

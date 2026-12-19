@@ -49,6 +49,7 @@ from __future__ import annotations
 import base64
 import functools
 import html
+import json
 import math
 import os
 import re
@@ -61,6 +62,7 @@ from decimal import Decimal, localcontext
 from fractions import Fraction
 from pathlib import Path
 
+from ..finite import sanitize_finite
 from ..live.market_hours import trading_day
 from ..state_io import atomic_write_json, loads_state_json, quarantine, read_state_text
 
@@ -933,6 +935,11 @@ class RiskGuards:
         self._local = threading.local()
         self._state = None
         self._fingerprint = None
+        # Serialized state of the last successful save
+        # (perf19c): an unchanged re-save is skipped only
+        # while this matches, the file fingerprint still
+        # matches, and no save error is outstanding.
+        self._last_saved_serialized = None
         # One day for the whole construction (risk7a): a
         # flipping clock answered today for the load's fresh
         # day and tomorrow for the roll, clearing a latched
@@ -1028,6 +1035,9 @@ class RiskGuards:
             return
         self._human_reset_reanchor = None
         self.load_error = None
+        # Adopted external state was not saved by us
+        # (perf19c): the next save always writes.
+        self._last_saved_serialized = None
         self._state = self._load()
         self._roll_periods()
         self._void_legacy_halt()
@@ -1524,6 +1534,32 @@ class RiskGuards:
                 f"defaults): {', '.join(sorted(set(invalid)))}")
         return state
 
+    def _serialized_state(self) -> str | None:
+        """The exact text atomic_write_json would persist, or
+        None when the state is not the plain shape this class
+        maintains (exact str keys; str/int/float/bool/None
+        values; halt_causes a list of str).  Exotic state is
+        never skip-eligible: the real save — wire-key check
+        included — always runs for it (perf19c)."""
+        state = self._state
+        if type(state) is not dict:
+            return None
+        for key, value in dict.items(state):
+            if type(key) is not str:
+                return None
+            if type(value) is list:
+                if any(type(item) is not str
+                       for item in list.__iter__(value)):
+                    return None
+            elif type(value) not in (str, int, float, bool,
+                                     type(None)):
+                return None
+        try:
+            return json.dumps(sanitize_finite(state), indent=1,
+                              allow_nan=False)
+        except Exception:  # noqa: BLE001 - real save decides
+            return None
+
     def _save(self) -> bool:
         """Persist state; a failed save never crashes the order
         path (risk5a — a dead disk / directory at the state path
@@ -1531,7 +1567,19 @@ class RiskGuards:
         landed in memory).  In-memory state stays authoritative
         for this process, the failure is named on save_error,
         and check_new_trade refuses new risk while persistence
-        is broken: an unpersisted anchor/halt is not a guard."""
+        is broken: an unpersisted anchor/halt is not a guard.
+
+        perf19c: note_equity/check_new_trade saved (temp file +
+        fsync + replace + dir fsync) on every call even when
+        nothing changed.  The write is skipped only when the
+        serialized state is byte-identical to the last
+        successful save, the file fingerprint still matches
+        that save (external deletion/replacement/aliasing all
+        move it), and no save error is outstanding — a failed
+        save always retries, and _save_failures never moves
+        on a skip, so check_new_trade verdicts are unchanged.
+        Nothing new exists to persist, so durability and the
+        file bytes are identical."""
         if self._alias_corrupt:
             # Never break an alias by saving through it
             # (risk9a): the other name would strand on stale
@@ -1542,6 +1590,14 @@ class RiskGuards:
                 "risk state file aliased (hardlink or swapped "
                 "symlink); save refused until human reset")
             return False
+        serialized = self._serialized_state()
+        if serialized is not None \
+                and serialized == getattr(
+                    self, "_last_saved_serialized", None) \
+                and self.save_error is None \
+                and self._fingerprint is not None \
+                and self._file_fingerprint() == self._fingerprint:
+            return True
         try:
             atomic_write_json(self.state_path, self._state,
                               indent=1)
@@ -1552,6 +1608,7 @@ class RiskGuards:
             return False
         self.save_error = None
         self._fingerprint = self._file_fingerprint()
+        self._last_saved_serialized = serialized
         return True
 
     def _guard_anchorless_halt(self) -> None:

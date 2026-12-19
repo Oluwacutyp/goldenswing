@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import bisect
 import datetime as _datetime
+import heapq
 import math
 import numbers
 import re as _re
@@ -391,6 +392,23 @@ def _scale_ok(high, low, close, geom_ok):
     with np.errstate(over="ignore", invalid="ignore"):
         ok &= high <= _SCALE_RATIO * low
     ok = ok.copy()
+    # perf19 sufficient condition: every bar geometrically
+    # sound and the whole frame inside one 5x band — the
+    # rolling reference median of accepted closes lies in
+    # [close.min(), close.max()], so no bar can leave the
+    # 5x band around it and the insort loop accepts all.
+    # NaN/inf/wide-range frames fall through verbatim.
+    if len(close) and ok.all() \
+            and type(high) is np.ndarray \
+            and type(low) is np.ndarray \
+            and type(close) is np.ndarray \
+            and high.dtype == np.float64 \
+            and low.dtype == np.float64 \
+            and close.dtype == np.float64:
+        c_lo = close.min()
+        if c_lo > 0 and high.max() <= _SCALE_RATIO * c_lo \
+                and low.min() >= close.max() / _SCALE_RATIO:
+            return ok
     window: deque = deque()
     ordered: list = []  # sorted window closes, median is O(1)
     for t in range(len(close)):
@@ -1201,7 +1219,14 @@ class MarketReader:
         _isfinite = math.isfinite
 
         states: list[MarketState] = []
-        _snapshot = self._snapshot
+        # perf19: the trusted snapshot is read()'s own fast
+        # path, used only when nothing has overridden or
+        # wrapped _snapshot (a wrap/subclass keeps the
+        # original snapshot verbatim).
+        _snapshot = self._snapshot_trusted \
+            if type(self) is MarketReader and getattr(
+                self._snapshot, "__func__", None) \
+            is MarketReader._snapshot else self._snapshot
         _add_pool = self._add_pool
         _make_ob = self._make_order_block
         _append_state = states.append
@@ -1536,24 +1561,37 @@ class MarketReader:
                 index=df.index)
         except Exception:  # noqa: BLE001
             return {}
-        # Last VALID close of the day: a corrupt final bar (NaN
-        # after the seam) must not erase the day's close / EMA
-        # tilt.  max/min already skip NaN; all-corrupt day = NaN.
-        def _last_valid(s):
-            v = s.dropna()
-            return v.iloc[-1] if len(v) else float("nan")
-
-        daily = df.groupby(bar_day).agg(
-            open=("open", "first"), high=("high", "max"),
-            low=("low", "min"), close=("close", _last_valid))
-        days = list(daily.index)
-        # copy=True: under pandas Copy-on-Write / pandas 3
-        # to_numpy() is READ-ONLY and the in-place masking
-        # below crashed engine startup (owner live
-        # 2026-12-17); pre-CoW it mutated the daily frame.
-        d_high = daily["high"].to_numpy(dtype=float, copy=True)
-        d_low = daily["low"].to_numpy(dtype=float, copy=True)
-        d_close = daily["close"].to_numpy(dtype=float, copy=True)
+        # perf19 segment reduce (bar_day is monotonic, gated
+        # above): identical to the groupby agg it replaces —
+        # max/min skip NaN (all-NaN day reads NaN via the
+        # -+inf substitution), close is the last VALID close
+        # of the day (a corrupt final bar must not erase the
+        # day's close / EMA tilt; inf counts, then the mask
+        # below absents it).  reduceat/where return fresh
+        # writable arrays, so the Copy-on-Write read-only
+        # to_numpy trap (owner live 2026-12-17) cannot bite;
+        # input columns are never mutated.
+        _h = df["high"].to_numpy(dtype=float)
+        _l = df["low"].to_numpy(dtype=float)
+        _c = df["close"].to_numpy(dtype=float)
+        _keys = bar_day.asi8
+        _starts = np.flatnonzero(np.concatenate(
+            ([True], _keys[1:] != _keys[:-1])))
+        days = [bar_day[_s] for _s in _starts]
+        d_high = np.maximum.reduceat(
+            np.where(np.isnan(_h), -np.inf, _h), _starts)
+        d_low = np.minimum.reduceat(
+            np.where(np.isnan(_l), np.inf, _l), _starts)
+        d_high = np.where(np.isneginf(d_high), np.nan, d_high)
+        d_low = np.where(np.isposinf(d_low), np.nan, d_low)
+        _ends = np.concatenate((_starts[1:], [len(_c)]))
+        _valid = np.flatnonzero(~np.isnan(_c))
+        _pos = np.searchsorted(_valid, _ends, side="left") - 1
+        d_close = np.full(len(_starts), np.nan)
+        if len(_valid):
+            _hit = (_pos >= 0) & (_valid[np.maximum(_pos, 0)]
+                                   >= _starts)
+            d_close[_hit] = _c[_valid[_pos[_hit]]]
         # Direct-caller seam (read() passes sound/NaN bars): an
         # inf/non-positive/inverted daily bar is absent — an inf
         # close broke every swing and flipped the daily trend.
@@ -2161,3 +2199,334 @@ class MarketReader:
             daily_swing_high, daily_swing_low, ema_stack,
             _sound_flips(flips, t), session, killzone,
             sess_hi, sess_lo)
+
+
+    def _snapshot_trusted(self, *, t, ts, close, atr, trend,
+                          swing_highs, swing_lows, pools, fvgs,
+                          obs, last_event, last_sweep, atr_pct,
+                          momentum, body, bull_disp, bear_disp,
+                          session, killzone, sess_hi, sess_lo,
+                          high, low, trend_since=None,
+                          bull_disp_age=None, bear_disp_age=None,
+                          bull_disp_fvg_age=None,
+                          bear_disp_fvg_age=None,
+                          daily_trend="range", daily_bias=0,
+                          daily_swing_high=None,
+                          daily_swing_low=None, ema_stack=0,
+                          flips=None, cfg=None, _range="unset"):
+        """perf19 trusted snapshot: read()'s private fast path.
+
+        Byte-identical to _snapshot for the exact shapes
+        read() itself constructs; ANY non-exact field falls
+        through to _snapshot verbatim (validation runs before
+        any clamp, so delegation sees the original values).
+        Read-path invariants the gate relies on: running
+        lists are active-only and append-ordered; dedup keys
+        are unique by construction (one pool mint per side
+        per bar, merges mutate in place; one FVG/OB/flip
+        mint per bar, created/broken stamp in every key;
+        swing indices unique per side), so latest-8 is the
+        reversed tail and pools need no dedup set — top-6 by
+        heapq.nsmallest on (price, seq) is the stable
+        sorted(...)[:6] incl. price ties.  Mutable
+        structures are always copied (they mutate later and
+        must not rewrite snapshots); swings/events are
+        frozen exact objects and are shared — normal
+        assignment still raises, only object.__setattr__
+        forgery could rewrite a shared swing, which no
+        reader/consumer path does.
+        """
+        def _orig():
+            return self._snapshot(
+                t=t, ts=ts, close=close, atr=atr, trend=trend,
+                swing_highs=swing_highs, swing_lows=swing_lows,
+                pools=pools, fvgs=fvgs, obs=obs,
+                last_event=last_event, last_sweep=last_sweep,
+                atr_pct=atr_pct, momentum=momentum, body=body,
+                bull_disp=bull_disp, bear_disp=bear_disp,
+                session=session, killzone=killzone,
+                sess_hi=sess_hi, sess_lo=sess_lo, high=high,
+                low=low, trend_since=trend_since,
+                bull_disp_age=bull_disp_age,
+                bear_disp_age=bear_disp_age,
+                bull_disp_fvg_age=bull_disp_fvg_age,
+                bear_disp_fvg_age=bear_disp_fvg_age,
+                daily_trend=daily_trend, daily_bias=daily_bias,
+                daily_swing_high=daily_swing_high,
+                daily_swing_low=daily_swing_low,
+                ema_stack=ema_stack, flips=flips, cfg=cfg,
+                _range=_range)
+
+        # ---- gate: exact read-path shapes only ----
+        if type(t) is not int or not 0 <= t <= _MAX_T \
+                or type(close) is not float \
+                or type(atr) is not float \
+                or type(atr_pct) is not float \
+                or type(momentum) is not float \
+                or type(body) is not float \
+                or type(bull_disp) is not float \
+                or type(bear_disp) is not float \
+                or type(sess_hi) is not float \
+                or type(sess_lo) is not float \
+                or type(killzone) is not bool \
+                or type(trend) is not str \
+                or trend not in ("up", "down", "range") \
+                or type(session) is not str \
+                or session not in ("asia", "london", "overlap",
+                                   "newyork", "off") \
+                or type(daily_trend) is not str \
+                or daily_trend not in ("up", "down", "range") \
+                or type(daily_bias) is not int \
+                or daily_bias not in (-1, 0, 1) \
+                or type(ema_stack) is not int \
+                or ema_stack not in (-1, 0, 1) \
+                or type(swing_highs) is not list \
+                or type(swing_lows) is not list \
+                or type(pools) is not list \
+                or type(fvgs) is not list \
+                or type(obs) is not list \
+                or type(flips) is not list \
+                or type(high) is not np.ndarray \
+                or high.ndim != 1 or high.dtype != np.float64 \
+                or type(low) is not np.ndarray \
+                or low.ndim != 1 or low.dtype != np.float64 \
+                or not (_range is None
+                        or (type(_range) is tuple
+                            and len(_range) == 2
+                            and type(_range[0]) is float
+                            and type(_range[1]) is float)) \
+                or not (daily_swing_high is None
+                        or type(daily_swing_high) is float) \
+                or not (daily_swing_low is None
+                        or type(daily_swing_low) is float):
+            return _orig()
+        if ts is not None:
+            if type(ts) is not pd.Timestamp \
+                    and type(ts) is not _datetime.datetime:
+                return _orig()
+            if ts.tzinfo is not None \
+                    and not _trusted_tz(ts.tzinfo):
+                return _orig()
+        for _age_v in (trend_since, bull_disp_age, bear_disp_age,
+                       bull_disp_fvg_age, bear_disp_fvg_age):
+            if _age_v is not None and not (
+                    type(_age_v) is int and 0 <= _age_v <= t):
+                return _orig()
+        # events: exact objects or absent; unsound -> None,
+        # exactly as _sound_event's exact path verdicts.
+        ev = last_event
+        if ev is not None:
+            if type(ev) is not StructureEvent \
+                    or type(ev.index) is not int \
+                    or type(ev.kind) is not str \
+                    or type(ev.direction) is not int \
+                    or type(ev.level) is not float:
+                return _orig()
+            if ev.direction not in (1, -1) \
+                    or not 0 <= ev.index <= t \
+                    or not _ABS_PRICE_MIN <= ev.level \
+                    <= _ABS_PRICE_MAX \
+                    or ev.kind not in ("BOS", "CHOCH"):
+                ev = None
+        sw = last_sweep
+        if sw is not None:
+            if type(sw) is not SweepEvent \
+                    or type(sw.index) is not int \
+                    or type(sw.direction) is not int \
+                    or type(sw.level) is not float \
+                    or type(sw.extreme) is not float:
+                return _orig()
+            if sw.direction not in (1, -1) \
+                    or not 0 <= sw.index <= t \
+                    or not _ABS_PRICE_MIN <= sw.level \
+                    <= _ABS_PRICE_MAX \
+                    or not _ABS_PRICE_MIN <= sw.extreme \
+                    <= _ABS_PRICE_MAX \
+                    or (sw.direction == 1 and not sw.extreme
+                        < sw.level * (1.0 - 1e-12)) \
+                    or (sw.direction == -1 and not sw.extreme
+                        > sw.level * (1.0 + 1e-12)):
+                sw = None
+        # swings: validate the shared tail-8.
+        sh = swing_highs[-8:]
+        sl = swing_lows[-8:]
+        for _tail, _kind in ((sh, "high"), (sl, "low")):
+            for _s in _tail:
+                if type(_s) is not SwingPoint \
+                        or type(_s.price) is not float \
+                        or not _ABS_PRICE_MIN <= _s.price \
+                        <= _ABS_PRICE_MAX \
+                        or type(_s.index) is not int \
+                        or type(_s.confirmed_at) is not int \
+                        or type(_s.kind) is not str \
+                        or _s.kind != _kind \
+                        or not 0 <= _s.index < _s.confirmed_at <= t:
+                    return _orig()
+        # pools: validate all, partition refs, heapq top-6.
+        _above_c = []
+        _below_c = []
+        if _ABS_PRICE_MIN <= close <= _ABS_PRICE_MAX:
+            for _seq, _p in enumerate(pools):
+                if type(_p) is not LiquidityPool \
+                        or type(_p.price) is not float \
+                        or not _ABS_PRICE_MIN <= _p.price \
+                        <= _ABS_PRICE_MAX \
+                        or type(_p.side) is not str \
+                        or _p.side not in ("bsl", "ssl") \
+                        or type(_p.strength) is not int \
+                        or not 1 <= _p.strength <= 1_000_000 \
+                        or type(_p.created_at) is not int \
+                        or not 0 <= _p.created_at <= t \
+                        or _p.swept_at is not None \
+                        or _p.cleared_at is not None:
+                    return _orig()
+                if _p.price > close:
+                    _above_c.append((_p.price, _seq, _p))
+                elif _p.price < close:
+                    _below_c.append((-_p.price, _seq, _p))
+        # zones: validate the latest-8 tail (original scans
+        # newest-first collecting valid actives; an invalid
+        # in the tail delegates wholesale).
+        for _g in fvgs[-8:]:
+            if type(_g) is not FairValueGap \
+                    or type(_g.top) is not float \
+                    or type(_g.bottom) is not float \
+                    or not _ABS_PRICE_MIN <= _g.top \
+                    <= _ABS_PRICE_MAX \
+                    or not _ABS_PRICE_MIN <= _g.bottom \
+                    <= _ABS_PRICE_MAX \
+                    or _g.top <= _g.bottom \
+                    or type(_g.direction) is not int \
+                    or _g.direction not in (1, -1) \
+                    or type(_g.created_at) is not int \
+                    or not 0 <= _g.created_at <= t \
+                    or _g.mitigated_at is not None:
+                return _orig()
+        for _o in obs[-8:]:
+            if type(_o) is not OrderBlock \
+                    or type(_o.top) is not float \
+                    or type(_o.bottom) is not float \
+                    or not _ABS_PRICE_MIN <= _o.top \
+                    <= _ABS_PRICE_MAX \
+                    or not _ABS_PRICE_MIN <= _o.bottom \
+                    <= _ABS_PRICE_MAX \
+                    or _o.top < _o.bottom \
+                    or type(_o.direction) is not int \
+                    or _o.direction not in (1, -1) \
+                    or type(_o.created_at) is not int \
+                    or not 0 <= _o.created_at <= t \
+                    or type(_o.candle_index) is not int \
+                    or not 0 <= _o.candle_index <= _o.created_at \
+                    or _o.mitigated_at is not None:
+                return _orig()
+        for _f in flips:
+            if type(_f) is not FlipLevel \
+                    or type(_f.price) is not float \
+                    or not _ABS_PRICE_MIN <= _f.price \
+                    <= _ABS_PRICE_MAX \
+                    or type(_f.direction) is not int \
+                    or _f.direction not in (1, -1) \
+                    or type(_f.broken_at) is not int \
+                    or type(_f.swing_index) is not int \
+                    or not 0 <= _f.swing_index <= _f.broken_at <= t \
+                    or _f.active is not True:
+                return _orig()
+
+        # ---- scalar clamps, replicated exactly ----
+        if not _ABS_PRICE_MIN <= close <= _ABS_PRICE_MAX:
+            close = float("nan")
+        if not 0 < atr <= _ABS_PRICE_MAX:
+            atr = 0.0
+        if (daily_trend == "up" and daily_bias != 1) or \
+                (daily_trend == "down" and daily_bias != -1):
+            daily_trend, daily_bias = "range", 0
+        if daily_swing_high is not None and not \
+                _ABS_PRICE_MIN <= daily_swing_high \
+                <= _ABS_PRICE_MAX:
+            daily_swing_high = None
+        if daily_swing_low is not None and not \
+                _ABS_PRICE_MIN <= daily_swing_low \
+                <= _ABS_PRICE_MAX:
+            daily_swing_low = None
+        if daily_swing_high is not None \
+                and daily_swing_low is not None \
+                and daily_swing_high < daily_swing_low:
+            daily_swing_high = daily_swing_low = None
+        momentum = (max(-1e6, min(1e6, momentum))
+                    if math.isfinite(momentum) else 0.0) or 0.0
+        body = (max(-1e6, min(1e6, body))
+                if math.isfinite(body) else 0.0) or 0.0
+        bull_disp = max(0.0, min(1e6, bull_disp)) \
+            if math.isfinite(bull_disp) else 0.0
+        bear_disp = max(0.0, min(1e6, bear_disp)) \
+            if math.isfinite(bear_disp) else 0.0
+        _shi = sess_hi if _ABS_PRICE_MIN <= sess_hi \
+            <= _ABS_PRICE_MAX else None
+        _slo = sess_lo if _ABS_PRICE_MIN <= sess_lo \
+            <= _ABS_PRICE_MAX else None
+        if (_shi is None) != (_slo is None) or (
+                _shi is not None and _slo is not None
+                and _shi < _slo):
+            _shi = _slo = None
+        sess_hi = _shi if _shi is not None else float("nan")
+        sess_lo = _slo if _slo is not None else float("nan")
+        if trend == "range":
+            trend_since = None
+        atr_pct = min(100.0, max(0.0, atr_pct)) \
+            if math.isfinite(atr_pct) else 50.0
+        above = [LiquidityPool(_x[2].price, _x[2].side,
+                               _x[2].strength, _x[2].created_at)
+                 for _x in heapq.nsmallest(6, _above_c)]
+        below = [LiquidityPool(_x[2].price, _x[2].side,
+                               _x[2].strength, _x[2].created_at)
+                 for _x in heapq.nsmallest(6, _below_c)]
+        r_hi = r_lo = None
+        if _range is not None:
+            _a, _b = _range
+            if _ABS_PRICE_MIN <= _a <= _ABS_PRICE_MAX \
+                    and _ABS_PRICE_MIN <= _b <= _ABS_PRICE_MAX \
+                    and _a >= _b:
+                r_hi, r_lo = _a, _b
+        if r_hi is None:
+            _w = slice(max(0, t - 50), t + 1)
+            _hw = high[_w]
+            _lw = low[_w]
+            _hw = _hw[np.isfinite(_hw)
+                      & (_hw >= _ABS_PRICE_MIN)
+                      & (_hw <= _ABS_PRICE_MAX)]
+            _lw = _lw[np.isfinite(_lw)
+                      & (_lw >= _ABS_PRICE_MIN)
+                      & (_lw <= _ABS_PRICE_MAX)]
+            r_hi = float(np.max(_hw)) if len(_hw) \
+                else float("nan")
+            r_lo = float(np.min(_lw)) if len(_lw) \
+                else float("nan")
+        if math.isfinite(r_hi) and math.isfinite(r_lo) \
+                and r_hi > r_lo and math.isfinite(close):
+            eq = min(1.0, max(0.0, (close - r_lo) / (r_hi - r_lo)))
+        else:
+            eq = 0.5
+        zone = "premium" if eq > 0.62 else \
+            "discount" if eq < 0.38 else "equilibrium"
+        vol = "compressed" if atr_pct < 30 else \
+            "expanded" if atr_pct > 72 else "normal"
+        return MarketState(
+            t, ts, close, atr, trend,
+            1 if trend == "up" else -1 if trend == "down" else 0,
+            sh, sl, ev, (t - ev.index) if ev else None,
+            above, below, sw, (t - sw.index) if sw else None,
+            [FairValueGap(_g.top, _g.bottom, _g.direction,
+                          _g.created_at)
+             for _g in reversed(fvgs[-8:])],
+            [OrderBlock(_o.top, _o.bottom, _o.direction,
+                        _o.created_at, _o.candle_index)
+             for _o in reversed(obs[-8:])],
+            r_hi, r_lo, eq, zone, atr_pct, vol,
+            momentum, body, bull_disp, bear_disp,
+            bull_disp_age, bear_disp_age,
+            bull_disp_fvg_age, bear_disp_fvg_age, trend_since,
+            daily_trend, daily_bias,
+            daily_swing_high, daily_swing_low, ema_stack,
+            [FlipLevel(_f.price, _f.broken_at, _f.direction,
+                       _f.swing_index, True) for _f in flips],
+            session, killzone, sess_hi, sess_lo)

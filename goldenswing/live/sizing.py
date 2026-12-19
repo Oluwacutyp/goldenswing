@@ -85,6 +85,7 @@ from __future__ import annotations
 
 import base64
 import codecs
+import functools
 import html
 import math
 import re
@@ -658,10 +659,31 @@ def _canon_variants(key) -> set:
     hex- and ROT13-encoded verdict words ("r%5fnet",
     "cl9uZXQ=", "725f6e6574", "e_arg") evaded the twin check
     while naming the same field.  Bounded: keys are already
-    length-capped by the caller."""
+    length-capped by the caller.
+
+    perf19c: rows repeat the same ~11 field names forever, and
+    the decode/fold scan was ~90% of kelly_fraction.  The scan
+    is a pure function of the stored string, so exact-str keys
+    within the caller's 128-char cap ride a bounded cache and
+    return a fresh copy of the cached frozenset (callers may
+    mutate their set; the cached one never escapes).  Str
+    subclasses bypass the cache entirely — their stored value
+    is read exactly as before, never keyed or retained — and
+    over-cap strings compute uncached, so retention stays
+    bounded by 8192 short field-name-shaped strings."""
+    if type(key) is str and len(key) <= 128:
+        return set(_canon_variants_exact(key))
     if not isinstance(key, str):
         return set()
-    text = str.__str__(key)
+    return _canon_variants_uncached(str.__str__(key))
+
+
+@functools.lru_cache(maxsize=8192)
+def _canon_variants_exact(text: str) -> frozenset:
+    return frozenset(_canon_variants_uncached(text))
+
+
+def _canon_variants_uncached(text: str) -> set:
     variants = {_canon_row_key(text)}
     decoded = [urllib.parse.unquote(text), html.unescape(text),
                codecs.decode(text, "rot_13")]

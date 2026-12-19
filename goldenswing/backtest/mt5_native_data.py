@@ -355,6 +355,44 @@ def _csv_numeric(series: pd.Series) -> pd.Series:
         and _NUMERIC_STR.match(v.strip()) else v)
 
 
+
+def _finite_between(series: pd.Series, lo: float, hi: float,
+                    lo_exclusive: bool = False) -> pd.Series:
+    """Bool mask identical to the per-element
+    ``pd.notna(v) and isfinite(v) and lo <= v <= hi`` map
+    (perf19): every mapped series here is _clean_numeric /
+    aggregation output, exact float64, so the numpy mask is
+    elementwise identical incl. NaN/+-inf/+-0/bounds.  Any
+    other dtype keeps the original map verbatim."""
+    if type(series) is pd.Series \
+            and series.dtype == np.float64:
+        a = series.to_numpy(dtype=float)
+        if lo_exclusive:
+            return pd.Series(
+                np.isfinite(a) & (a > lo) & (a <= hi),
+                index=series.index)
+        return pd.Series(
+            np.isfinite(a) & (a >= lo) & (a <= hi),
+            index=series.index)
+    if lo_exclusive:
+        return series.map(
+            lambda v: pd.notna(v) and math.isfinite(v)
+            and lo < v <= hi)
+    return series.map(
+        lambda v: pd.notna(v) and math.isfinite(v)
+        and lo <= v <= hi)
+
+
+def _at_least(series: pd.Series, lo: float) -> pd.Series:
+    """``pd.notna(v) and v >= lo`` map (no finiteness: an
+    inf spread passes here and dies on the close cap)."""
+    if type(series) is pd.Series \
+            and series.dtype == np.float64:
+        return pd.Series(series.to_numpy(dtype=float) >= lo,
+                         index=series.index)
+    return series.map(lambda v: pd.notna(v) and v >= lo)
+
+
 def _dedupe_columns(df: pd.DataFrame) -> pd.DataFrame:
     """Duplicate column names: first wins, never a crash."""
     try:
@@ -471,11 +509,8 @@ def dedupe_ticks(ticks_df: pd.DataFrame) -> pd.DataFrame:
         # on every later run.
         bid = _clean_numeric(df["bid"])
         ask = _clean_numeric(df["ask"])
-        df = df[bid.map(lambda v: pd.notna(v) and math.isfinite(v)
-                        and _MIN_PRICE <= v <= _MAX_PRICE)
-                & ask.map(lambda v: pd.notna(v)
-                          and math.isfinite(v)
-                          and _MIN_PRICE <= v <= _MAX_PRICE)
+        df = df[_finite_between(bid, _MIN_PRICE, _MAX_PRICE)
+                & _finite_between(ask, _MIN_PRICE, _MAX_PRICE)
                 # Locked/epsilon spread is degenerate
                 # (data9b, tick-log parity): a zero-width
                 # quote booked as a proven tick fakes free
@@ -562,19 +597,16 @@ def build_bars_from_ticks(ticks_df: pd.DataFrame, tf: str,
         df[c] = _clean_numeric(df[c])
     # Corrupt tick = absent; a sound bid with a corrupt/crossed ask
     # still builds its bar, its spread term is simply unmeasured.
-    df = df[df["bid"].map(lambda v: pd.notna(v) and math.isfinite(v)
-                          and _MIN_PRICE <= v <= _MAX_PRICE)]
+    df = df[_finite_between(df["bid"], _MIN_PRICE, _MAX_PRICE)]
     if not len(df):
         return pd.DataFrame(columns=["open", "high", "low", "close",
                                      "volume", "real_volume", "spread"])
     df["volume"] = df["volume"].where(
-        df["volume"].map(lambda v: pd.notna(v) and math.isfinite(v)
-                         and 0 <= v <= _MAX_VOLUME), 0.0)
+        _finite_between(df["volume"], 0, _MAX_VOLUME), 0.0)
     if "real_volume" in df.columns:
         _rv = _clean_numeric(df["real_volume"])
         df["real_volume"] = _rv.where(
-            _rv.map(lambda v: pd.notna(v) and math.isfinite(v)
-                    and 0 <= v <= _MAX_VOLUME), 0.0)
+            _finite_between(_rv, 0, _MAX_VOLUME), 0.0)
     # Exact re-sends count once (data9b): a chunk-boundary
     # duplicate tick doubled summed bar volume.  Distinct
     # same-second prints are real ticks, kept.
@@ -582,8 +614,7 @@ def build_bars_from_ticks(ticks_df: pd.DataFrame, tf: str,
                            "real_volume") if c in df.columns]
     df = df.drop_duplicates(subset=_subset)
     df["spread_tick"] = (df["ask"] - df["bid"]).where(
-        df["ask"].map(lambda v: pd.notna(v) and math.isfinite(v)
-                      and _MIN_PRICE <= v <= _MAX_PRICE)
+        _finite_between(df["ask"], _MIN_PRICE, _MAX_PRICE)
         & (df["ask"] >= df["bid"]) & (df["ask"] <= 2 * df["bid"])
         & ((df["ask"] - df["bid"]) >= _MIN_PRICE))
     df["bucket"] = _bucket_times(df["time"], tf,
@@ -598,10 +629,8 @@ def build_bars_from_ticks(ticks_df: pd.DataFrame, tf: str,
         "spread": grouped["spread_tick"].mean(),
     })
     if "real_volume" in df.columns:
-        rv = _clean_numeric(df["real_volume"])
-        df["real_volume"] = rv.where(
-            rv.map(lambda v: pd.notna(v) and math.isfinite(v)
-                   and 0 <= v <= _MAX_VOLUME), 0.0)
+        # Already clamped above; rows only dropped since, so
+        # a second clean+clamp is the identity (perf19).
         bars["real_volume"] = df.groupby("bucket")["real_volume"].sum()
     else:
         bars["real_volume"] = 0.0
@@ -619,13 +648,10 @@ def build_bars_from_ticks(ticks_df: pd.DataFrame, tf: str,
     # impossible total is unknown (NaN), never an inf bar field.
     for c in ("volume", "real_volume"):
         v = bars[c]
-        bars[c] = v.where(v.map(
-            lambda x: pd.notna(x) and math.isfinite(x)
-            and 0 <= x <= _MAX_VOLUME))
+        bars[c] = v.where(_finite_between(v, 0, _MAX_VOLUME))
     sp = bars["spread"]
-    bars["spread"] = sp.where(sp.map(
-        lambda x: pd.notna(x) and math.isfinite(x)
-        and _MIN_PRICE <= x <= _MAX_PRICE)
+    bars["spread"] = sp.where(
+        _finite_between(sp, _MIN_PRICE, _MAX_PRICE)
         & (sp <= bars["close"]))
     return bars.copy(deep=True)
 
@@ -750,14 +776,21 @@ def _normalize_bars(df: pd.DataFrame, source: str) -> pd.DataFrame:
         div_cols = [c for c in ("open", "high", "low", "close",
                                 "volume", "spread")
                     if c in out.columns]
-        ohlc = out[div_cols].apply(
-            lambda s: _clean_numeric(s)).to_numpy(dtype=float)
+        # OHLC already cleaned above (re-clean is identity);
+        # volume/spread still take the clean (perf19).
+        ohlc = np.column_stack([
+            out[c].to_numpy(dtype=float)
+            if c in ("open", "high", "low", "close")
+            else _clean_numeric(out[c]).to_numpy(dtype=float)
+            for c in div_cols])
         finite = np.isfinite(
             out[["open", "high", "low", "close"]]
             .to_numpy(dtype=float)).all(axis=1)
-        for ts in out.index[out.index.duplicated(keep=False)] \
-                .unique():
-            rows = ohlc[out.index == ts]
+        _dup = out.index.duplicated(keep=False)
+        _dup_index = out.index[_dup]
+        _dup_rows = ohlc[_dup]
+        for ts in _dup_index.unique():
+            rows = _dup_rows[_dup_index == ts]
             if len({tuple("nan" if math.isnan(v) else v for v in r)
                     for r in rows}) > 1:
                 raise ValueError(
@@ -769,10 +802,17 @@ def _normalize_bars(df: pd.DataFrame, source: str) -> pd.DataFrame:
             .drop(columns=["_finite"]).sort_index()
     # NaN comparisons are False: finiteness/positivity explicit, or
     # NaN/inf/negative bars sail through the geometry check.
-    bad = (~out[["open", "high", "low", "close"]].map(
-        lambda v: pd.notna(v) and math.isfinite(v)
-        and _MIN_PRICE <= v <= _MAX_PRICE)
-        .all(axis=1)
+    _ohlc = out[["open", "high", "low", "close"]]
+    if all(_ohlc[c].dtype == np.float64 for c in _ohlc.columns):
+        _a = _ohlc.to_numpy(dtype=float)
+        _sound = pd.Series(
+            (np.isfinite(_a) & (_a >= _MIN_PRICE)
+             & (_a <= _MAX_PRICE)).all(axis=1), index=out.index)
+    else:
+        _sound = _ohlc.map(
+            lambda v: pd.notna(v) and math.isfinite(v)
+            and _MIN_PRICE <= v <= _MAX_PRICE).all(axis=1)
+    bad = (~_sound
         | (out["high"] < out[["open", "close"]].max(axis=1) - 1e-9)
         | (out["low"] > out[["open", "close"]].min(axis=1) + 1e-9))
     if bool(bad.any()):
@@ -787,14 +827,10 @@ def _normalize_bars(df: pd.DataFrame, source: str) -> pd.DataFrame:
             continue
         vals = _clean_numeric(out[col])
         cap = _MAX_PRICE if col == "spread" else _MAX_VOLUME
-        floor_ok = (lambda v: v > 0) if col == "spread" \
-            else (lambda v: v >= 0)
-        out[col] = vals.where(vals.map(
-            lambda v, ok=floor_ok, cap=cap: pd.notna(v)
-            and math.isfinite(v) and ok(v) and v <= cap))
+        out[col] = vals.where(_finite_between(
+            vals, 0, cap, lo_exclusive=(col == "spread")))
     out["spread"] = out["spread"].where(
-        out["spread"].map(
-            lambda v: pd.notna(v) and v >= _MIN_PRICE)
+        _at_least(out["spread"], _MIN_PRICE)
         & (out["spread"] <= out["close"]))
     return out[["open", "high", "low", "close", "volume",
                 "real_volume", "spread"]].copy(deep=True)

@@ -1205,9 +1205,20 @@ def append_journal_record(journal_path: str, record: dict) -> int:
     journal_path = os.path.realpath(str(validate_state_path(
         journal_path, what="journal path")))
 
+    # perf19c: sanitize once, dumps twice.  The snapshot is
+    # plain/thawed data owned by this call (no caller alias,
+    # no callbacks left in it), and sanitize_finite is a pure
+    # deep copy, so re-sanitizing per seq produced the same
+    # dict both times.  Sanitizing the seq=0 stamped dict —
+    # not the bare snapshot — preserves the exact depth at
+    # which sanitize truncates deep nesting and drops any
+    # caller "seq" value before it is traversed, exactly as
+    # serialize(0) did; swapping the int seq in the sanitized
+    # copy keeps key position and every other byte identical.
+    sanitized = sanitize_finite({**snapshot, "seq": 0})
+
     def serialize(seq: int) -> str:
-        stamped = {**snapshot, "seq": seq}
-        line = json.dumps(sanitize_finite(stamped),
+        line = json.dumps({**sanitized, "seq": seq},
                           allow_nan=False) + "\n"
         if len(line) > _MAX_RECORD_CHARS:
             raise ValueError(
