@@ -182,6 +182,74 @@ def _copy_list(v):
 
 
 
+def _restore(obj, cls, state):
+    """__setstate__ body: restore (pickle/copy) bypasses
+    __init__/__post_init__, so a crafted state re-canonicalizes
+    exactly as construction would.  Handles the list form
+    (dataclass slots), (None, dict) and plain dict states;
+    missing fields take their dataclass defaults."""
+    from dataclasses import MISSING, fields
+
+    names = [f.name for f in fields(cls)]
+    if isinstance(state, (list, tuple)) and state and \
+            not isinstance(state[0], (dict, type(None))):
+        values = dict(zip(names, state))
+    elif isinstance(state, tuple):
+        values = dict(state[1] or {})
+    elif isinstance(state, dict):
+        values = dict(state)
+    else:
+        values = {}
+    for f in fields(cls):
+        if f.name in values:
+            value = values[f.name]
+        elif f.default is not MISSING:
+            value = f.default
+        elif f.default_factory is not MISSING:  # type: ignore
+            value = f.default_factory()  # type: ignore
+        else:
+            value = None
+        object.__setattr__(obj, f.name, value)
+    obj.__post_init__()
+
+
+def _trusted_tz_state(tz) -> bool:
+    """Exact zoneinfo/fixed-offset, or genuine pytz/dateutil
+    (never a subclass overriding utcoffset — it minted a
+    killzone clock in the session modules)."""
+    from datetime import timezone
+    from zoneinfo import ZoneInfo
+
+    if tz is None or type(tz) is timezone or type(tz) is ZoneInfo:
+        return True
+    try:
+        from dateutil import tz as _dtz
+
+        if type(tz) in (_dtz.tzfile, _dtz.tzutc, _dtz.tzoffset,
+                        _dtz.tzrange, _dtz.tzstr):
+            return True
+    except Exception:  # noqa: BLE001, S110
+        pass
+    try:
+        import pytz
+        import pytz.tzinfo
+
+        if type(tz) is pytz.UTC:
+            return True
+        if type(tz).__bases__ not in (
+                (pytz.tzinfo.DstTzInfo,),
+                (pytz.tzinfo.StaticTzInfo,)):
+            return False
+        return all(
+            getattr(type(tz), name) is getattr(
+                pytz.tzinfo.BaseTzInfo, name, None)
+            or getattr(type(tz), name) is getattr(
+                pytz.tzinfo.DstTzInfo, name, None)
+            for name in ("utcoffset", "dst", "tzname", "fromutc"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 # perf19 exact-plain fast paths: when every stored field is an
 # exact plain type and already canonical/coherent, the
 # canonicalization below is the identity, so __post_init__
@@ -210,11 +278,15 @@ class SwingPoint:
     confirmed_at: int   # bar where the fractal became knowable (index + n)
     kind: str           # "high" | "low"
 
+    def __setstate__(self, state):
+        _restore(self, SwingPoint, state)
+
     def __post_init__(self):
         if type(self) is SwingPoint:
             try:
                 if _exact_price(self.price) \
-                        and _exact_bar(self.index) \
+                        and type(self.index) is int \
+                        and 0 <= self.index <= 10**12 \
                         and _exact_bar(self.confirmed_at) \
                         and type(self.kind) is str \
                         and self.kind in ("high", "low"):
@@ -223,11 +295,15 @@ class SwingPoint:
                 pass
         cls = SwingPoint
         _canon(self, cls, "price", _price(_stored(self, cls, "price")))
-        _canon(self, cls, "index", _bar_index(_stored(self, cls, "index")))
-        _canon(self, cls, "confirmed_at",
-               _bar_index(_stored(self, cls, "confirmed_at")))
-        _canon(self, cls, "kind",
-               _enum(_stored(self, cls, "kind"), ("high", "low"), ""))
+        index = _bar_index(_stored(self, cls, "index"))
+        confirmed = _bar_index(_stored(self, cls, "confirmed_at"))
+        kind = _enum(_stored(self, cls, "kind"),
+                     ("high", "low"), "")
+        if index < 0:
+            kind = ""
+        _canon(self, cls, "index", index)
+        _canon(self, cls, "confirmed_at", confirmed)
+        _canon(self, cls, "kind", kind)
 
 
 @dataclass(slots=True)
@@ -242,6 +318,9 @@ class FlipLevel:
     direction: int       # -1: broken support -> resistance | +1: broken resistance -> support
     swing_index: int     # bar of the original swing point
     active: bool = True
+
+    def __setstate__(self, state):
+        _restore(self, FlipLevel, state)
 
     def __post_init__(self):
         if type(self) is FlipLevel:
@@ -285,6 +364,9 @@ class LiquidityPool:
     swept_at: int | None = None
     cleared_at: int | None = None
 
+    def __setstate__(self, state):
+        _restore(self, LiquidityPool, state)
+
     def __post_init__(self):
         if type(self) is LiquidityPool:
             try:
@@ -292,21 +374,26 @@ class LiquidityPool:
                         and type(self.side) is str \
                         and self.side in ("bsl", "ssl") \
                         and type(self.strength) is int \
-                        and 0 <= self.strength <= 10**12 \
-                        and _exact_bar(self.created_at) \
+                        and 1 <= self.strength <= 10**12 \
+                        and type(self.created_at) is int \
+                        and 0 <= self.created_at <= 10**12 \
                         and _exact_stamp(self.swept_at) \
                         and _exact_stamp(self.cleared_at):
                     return
             except AttributeError:
                 pass
         cls = LiquidityPool
-        _canon(self, cls, "price", _price(_stored(self, cls, "price")))
-        _canon(self, cls, "side",
-               _enum(_stored(self, cls, "side"), ("bsl", "ssl"), ""))
+        price = _price(_stored(self, cls, "price"))
+        side = _enum(_stored(self, cls, "side"),
+                     ("bsl", "ssl"), "")
         strength = _bar_index(_stored(self, cls, "strength"))
+        created = _bar_index(_stored(self, cls, "created_at"))
+        if _math.isnan(price) or strength < 1 or created < 0:
+            side = ""  # a pool of zero swings is no evidence
+        _canon(self, cls, "price", price)
+        _canon(self, cls, "side", side)
         _canon(self, cls, "strength", max(0, strength))
-        _canon(self, cls, "created_at",
-               _bar_index(_stored(self, cls, "created_at")))
+        _canon(self, cls, "created_at", created)
         _canon(self, cls, "swept_at",
                _stamp(_stored(self, cls, "swept_at")))
         _canon(self, cls, "cleared_at",
@@ -314,7 +401,8 @@ class LiquidityPool:
 
     @property
     def active(self) -> bool:
-        return _stored(self, LiquidityPool, "swept_at") is None \
+        return _stored(self, LiquidityPool, "side") in ("bsl", "ssl") \
+            and _stored(self, LiquidityPool, "swept_at") is None \
             and _stored(self, LiquidityPool, "cleared_at") is None
 
 
@@ -332,10 +420,14 @@ class SweepEvent:
     extreme: float      # wick extreme that took the liquidity
     direction: int      # +1 bullish (swept lows) | -1 bearish (swept highs)
 
+    def __setstate__(self, state):
+        _restore(self, SweepEvent, state)
+
     def __post_init__(self):
         if type(self) is SweepEvent:
             try:
-                if _exact_bar(self.index) \
+                if type(self.index) is int \
+                        and 0 <= self.index <= 10**12 \
                         and _exact_price(self.level) \
                         and _exact_price(self.extreme) \
                         and type(self.direction) is int \
@@ -352,9 +444,10 @@ class SweepEvent:
         direction = _direction(_stored(self, cls, "direction"))
         # Geometry: +1 swept lows (extreme below level), -1 swept
         # highs (extreme above level); anything else is absent.
-        if _math.isnan(level) or _math.isnan(extreme) or not (
-                (direction == 1 and extreme < level)
-                or (direction == -1 and extreme > level)):
+        if _bar_index(_stored(self, cls, "index")) < 0 \
+                or _math.isnan(level) or _math.isnan(extreme) \
+                or not ((direction == 1 and extreme < level)
+                        or (direction == -1 and extreme > level)):
             direction = 0
         _canon(self, cls, "index", _bar_index(_stored(self, cls, "index")))
         _canon(self, cls, "level", level)
@@ -372,10 +465,14 @@ class StructureEvent:
     direction: int      # +1 up break | -1 down break
     level: float        # the swing price that was broken
 
+    def __setstate__(self, state):
+        _restore(self, StructureEvent, state)
+
     def __post_init__(self):
         if type(self) is StructureEvent:
             try:
-                if _exact_bar(self.index) \
+                if type(self.index) is int \
+                        and 0 <= self.index <= 10**12 \
                         and type(self.kind) is str \
                         and self.kind in ("BOS", "CHOCH") \
                         and type(self.direction) is int \
@@ -387,10 +484,13 @@ class StructureEvent:
         cls = StructureEvent
         _canon(self, cls, "index",
                _bar_index(_stored(self, cls, "index")))
-        _canon(self, cls, "kind",
-               _enum(_stored(self, cls, "kind"), ("BOS", "CHOCH"), ""))
-        _canon(self, cls, "direction",
-               _direction(_stored(self, cls, "direction")))
+        kind = _enum(_stored(self, cls, "kind"),
+                     ("BOS", "CHOCH"), "")
+        direction = _direction(_stored(self, cls, "direction"))
+        if _bar_index(_stored(self, cls, "index")) < 0:
+            kind, direction = "", 0
+        _canon(self, cls, "kind", kind)
+        _canon(self, cls, "direction", direction)
         _canon(self, cls, "level", _price(_stored(self, cls, "level")))
 
 
@@ -405,6 +505,9 @@ class FairValueGap:
     created_at: int
     mitigated_at: int | None = None
 
+    def __setstate__(self, state):
+        _restore(self, FairValueGap, state)
+
     def __post_init__(self):
         if type(self) is FairValueGap:
             try:
@@ -413,7 +516,8 @@ class FairValueGap:
                         and self.top > self.bottom \
                         and type(self.direction) is int \
                         and self.direction in (1, -1) \
-                        and _exact_bar(self.created_at) \
+                        and type(self.created_at) is int \
+                        and 0 <= self.created_at <= 10**12 \
                         and _exact_stamp(self.mitigated_at):
                     return
             except AttributeError:
@@ -422,7 +526,8 @@ class FairValueGap:
         top = _price(_stored(self, cls, "top"))
         bottom = _price(_stored(self, cls, "bottom"))
         direction = _direction(_stored(self, cls, "direction"))
-        if _math.isnan(top) or _math.isnan(bottom) or top <= bottom:
+        if _math.isnan(top) or _math.isnan(bottom) or top <= bottom \
+                or _bar_index(_stored(self, cls, "created_at")) < 0:
             direction = 0
         _canon(self, cls, "top", top)
         _canon(self, cls, "bottom", bottom)
@@ -434,7 +539,8 @@ class FairValueGap:
 
     @property
     def active(self) -> bool:
-        return _stored(self, FairValueGap, "mitigated_at") is None
+        return _stored(self, FairValueGap, "direction") in (1, -1) \
+            and _stored(self, FairValueGap, "mitigated_at") is None
 
     @property
     def midpoint(self) -> float:
@@ -479,6 +585,9 @@ class OrderBlock:
     candle_index: int
     mitigated_at: int | None = None
 
+    def __setstate__(self, state):
+        _restore(self, OrderBlock, state)
+
     def __post_init__(self):
         if type(self) is OrderBlock:
             try:
@@ -517,7 +626,146 @@ class OrderBlock:
 
     @property
     def active(self) -> bool:
-        return _stored(self, OrderBlock, "mitigated_at") is None
+        return _stored(self, OrderBlock, "direction") in (1, -1) \
+            and _stored(self, OrderBlock, "mitigated_at") is None
+
+
+def _plain_evidence(item, cls):
+    """Validated plain copy of a stored evidence object, or
+    the item itself when exact with plain canonical fields;
+    None for junk.  Stored slots win over lying subclass
+    properties; reconstruction re-canonicalizes mutated
+    fields (a mutated price="junk" must read absent, never
+    crash a comparison)."""
+    if not isinstance(item, cls):
+        return None
+    from dataclasses import fields
+
+    try:
+        stored = {f.name: _stored(item, cls, f.name)
+                  for f in fields(cls)}
+        candidate = cls(**stored)
+    except Exception:  # noqa: BLE001
+        return None
+    if type(item) is cls and all(
+            type(v) in (float, int, str, bool, type(None))
+            and getattr(candidate, k) == v
+            for k, v in stored.items()):
+        return item
+    return candidate
+
+
+def _evidence_list(items, kind, index):
+    """Active, known-at-``index``, deduplicated evidence.
+
+    Future stamps (lookahead), mitigated/inactive zones,
+    wrong-kind swings, junk entries and duplicate voices
+    (the same swing repeated minting agreement) are absent.
+    Scan is capped; the tail past the cap is absent."""
+    spec = {
+        "swing_high": (SwingPoint, "high"),
+        "swing_low": (SwingPoint, "low"),
+        "pool": (LiquidityPool, None),
+        "fvg": (FairValueGap, None),
+        "ob": (OrderBlock, None),
+        "flip": (FlipLevel, None),
+    }[kind]
+    cls, want_kind = spec
+    if not isinstance(items, list) or index < 0:
+        return []
+    out = []
+    seen = set()
+    for raw in items[:512]:
+        item = _plain_evidence(raw, cls)
+        if item is None:
+            continue
+        if kind.startswith("swing"):
+            ok = item.kind == want_kind \
+                and 0 <= item.index <= item.confirmed_at <= index \
+                and not _math.isnan(item.price)
+            key = (item.index, item.kind, item.price)
+        elif kind == "pool":
+            ok = item.side in ("bsl", "ssl") \
+                and item.strength >= 1 \
+                and 0 <= item.created_at <= index \
+                and item.swept_at is None \
+                and item.cleared_at is None \
+                and not _math.isnan(item.price)
+            key = (item.price, item.side, item.created_at)
+        elif kind in ("fvg", "ob"):
+            ok = item.direction in (1, -1) \
+                and 0 <= item.created_at <= index \
+                and item.mitigated_at is None \
+                and not _math.isnan(item.top) \
+                and not _math.isnan(item.bottom)
+            if kind == "ob":
+                # candle metadata is not read by consumers
+                # (synthetic OBs carry a fixed candle stamp);
+                # created_at is the causal stamp.
+                ok = ok and item.candle_index >= 0
+            key = (item.top, item.bottom, item.direction,
+                   item.created_at)
+        else:  # flip
+            ok = item.active is True \
+                and item.direction in (1, -1) \
+                and 0 <= item.swing_index <= item.broken_at \
+                <= index and not _math.isnan(item.price)
+            key = (item.price, item.direction, item.broken_at)
+        if not ok or key in seen:
+            continue
+        seen.add(key)
+        out.append(item)
+    return out
+
+
+def _clean_event(item, cls, index):
+    """(event, age) known at ``index`` or (None, None): a
+    future/junk event is absent and its age is re-derived
+    from the event stamp, never a fresher claim."""
+    plain = _plain_evidence(item, cls)
+    if plain is None or index < 0:
+        return None, None
+    if cls is StructureEvent:
+        ok = plain.kind in ("BOS", "CHOCH") \
+            and plain.direction in (1, -1) \
+            and not _math.isnan(plain.level)
+    else:
+        ok = plain.direction in (1, -1) \
+            and not _math.isnan(plain.level) \
+            and not _math.isnan(plain.extreme)
+    if not ok or not 0 <= plain.index <= index:
+        return None, None
+    return plain, index - plain.index
+
+
+def _clean_timestamp(value):
+    """Real clock or None: a secret/junk string timestamp
+    must not ride into journals/repr; an exact pandas
+    Timestamp or plain datetime/date with a trusted zone
+    passes, a lying datetime subclass canonicalizes to its
+    stored fields."""
+    if value is None:
+        return None
+    from datetime import date, datetime
+
+    if type(value).__name__ == "Timestamp" and \
+            type(value).__module__.startswith("pandas"):
+        tz = getattr(value, "tzinfo", None)
+        return value if _trusted_tz_state(tz) else None
+    if isinstance(value, datetime):
+        g = lambda name: getattr(
+            datetime, name).__get__(value)
+        try:
+            plain = datetime(g("year"), g("month"), g("day"),
+                             g("hour"), g("minute"), g("second"),
+                             g("microsecond"), tzinfo=g("tzinfo"),
+                             fold=g("fold"))
+        except Exception:  # noqa: BLE001
+            return None
+        return plain if _trusted_tz_state(plain.tzinfo) else None
+    if type(value) is date:
+        return value
+    return None
 
 
 @dataclass(slots=True)
@@ -604,6 +852,9 @@ class MarketState:
     # Phase 2 in that case.
     features: object = field(default=None, repr=False)
 
+    def __setstate__(self, state):
+        _restore(self, MarketState, state)
+
     def __post_init__(self):
         # perf19 exact-plain fast path (see _exact_price):
         # snapshot-coherent exact shape only; the 7 lists are
@@ -653,6 +904,8 @@ class MarketState:
                                              "overlap", "newyork",
                                              "off") \
                         and type(self.killzone) is bool \
+                        and not (self.killzone and self.session
+                                 in ("off", "newyork")) \
                         and type(self.momentum) is float \
                         and _math.isfinite(self.momentum) \
                         and type(self.body_ratio) is float \
@@ -709,14 +962,35 @@ class MarketState:
                                   self.active_obs,
                                   self.active_flips)
                         if all(type(_v) is list for _v in _lists):
-                            for _name, _v in zip(
+                            for _name, _v, _kind in zip(
                                     ("recent_swing_highs",
                                      "recent_swing_lows",
                                      "pools_above", "pools_below",
                                      "active_fvgs", "active_obs",
-                                     "active_flips"), _lists):
+                                     "active_flips"), _lists,
+                                    ("swing_high", "swing_low",
+                                     "pool", "pool", "fvg", "ob",
+                                     "flip")):
                                 object.__setattr__(
-                                    self, _name, list(_v))
+                                    self, _name,
+                                    _evidence_list(
+                                        list(_v), _kind, t))
+                            _ev, _ev_age = _clean_event(
+                                self.last_structure_event,
+                                StructureEvent, t)
+                            object.__setattr__(
+                                self, "last_structure_event", _ev)
+                            object.__setattr__(
+                                self, "structure_event_age", _ev_age)
+                            _sw, _sage = _clean_event(
+                                self.last_sweep, SweepEvent, t)
+                            object.__setattr__(
+                                self, "last_sweep", _sw)
+                            object.__setattr__(
+                                self, "sweep_age", _sage)
+                            object.__setattr__(
+                                self, "timestamp",
+                                _clean_timestamp(self.timestamp))
                             return
             except AttributeError:
                 pass
@@ -729,6 +1003,8 @@ class MarketState:
             _canon(self, cls, name, value)
 
         index = _bar_index(get("index"))
+        if index < 0:
+            index = -1
         put("index", index)
         put("close", _price(get("close")))
         atr = _plain_float(get("atr"))
@@ -753,12 +1029,24 @@ class MarketState:
         put("daily_trend", daily_trend)
         put("daily_bias", daily_bias)
         put("ema_stack", _bias(get("ema_stack")))
-        for name in ("recent_swing_highs", "recent_swing_lows",
-                     "pools_above", "pools_below", "active_fvgs",
-                     "active_obs", "active_flips"):
-            put(name, _copy_list(get(name)))
-        for name in ("structure_event_age", "sweep_age",
-                     "bull_disp_age", "bear_disp_age",
+        for name, kind in (
+                ("recent_swing_highs", "swing_high"),
+                ("recent_swing_lows", "swing_low"),
+                ("pools_above", "pool"), ("pools_below", "pool"),
+                ("active_fvgs", "fvg"), ("active_obs", "ob"),
+                ("active_flips", "flip")):
+            put(name, _evidence_list(
+                _copy_list(get(name)), kind, index))
+        _ev, _ev_age = _clean_event(get("last_structure_event"),
+                                 StructureEvent, index)
+        put("last_structure_event", _ev)
+        put("structure_event_age", _ev_age)
+        _sw, _sage = _clean_event(get("last_sweep"),
+                                  SweepEvent, index)
+        put("last_sweep", _sw)
+        put("sweep_age", _sage)
+        put("timestamp", _clean_timestamp(get("timestamp")))
+        for name in ("bull_disp_age", "bear_disp_age",
                      "bull_disp_fvg_age", "bear_disp_fvg_age"):
             put(name, _age(get(name), index))
         put("trend_since", _age(get("trend_since"), index))
@@ -788,10 +1076,15 @@ class MarketState:
         put("vol_regime", _enum(get("vol_regime"),
                                 ("compressed", "normal", "expanded"),
                                 "normal"))
-        put("session", _enum(get("session"),
-                             ("asia", "london", "overlap",
-                              "newyork", "off"), "off"))
-        put("killzone", _plain_bool(get("killzone")))
+        session = _enum(get("session"),
+                        ("asia", "london", "overlap",
+                         "newyork", "off"), "off")
+        put("session", session)
+        # Killzones live in asia/london (London KZ, incl. DST
+        # gap weeks) and overlap (NY KZ); off/newyork plus a
+        # killzone flag is a forged clock.
+        put("killzone", _plain_bool(get("killzone"))
+            and session not in ("off", "newyork"))
         put("momentum", _signed(get("momentum")))
         put("body_ratio", _signed(get("body_ratio")))
         put("bull_disp_3", _magnitude(get("bull_disp_3")))

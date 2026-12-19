@@ -177,9 +177,17 @@ _FLEX_LETTERS = {
 
 
 def _flex_key(key: str) -> str:
-    return r"(?:[\s_-]|%5f|%2d|%20)*".join(
-        "".join(f"[{_FLEX_LETTERS.get(c, c)}]" for c in word)
-        for word in key.split())
+    # Optional dressing between EVERY letter: "tok.en",
+    # "api/key", "pass word" and an entity/percent-encoded
+    # letter ("&#x74;oken") are the same credential key as
+    # the plain spelling (reader10c).
+    sep = r"(?:[\s_.\-/]|%5f|%2d|%20|%2e|%2f)*"
+    letters = []
+    for c in key.replace(" ", ""):
+        cls = _FLEX_LETTERS.get(c, c)
+        letters.append(
+            f"(?:[{cls}]|&#x?[0-9a-f]+;|%[0-9a-f]{{2}})")
+    return sep.join(letters)
 
 
 _SECRET_KEYS = (
@@ -189,8 +197,10 @@ _SECRET_KEYS = (
     "credential", "passphrase", "passcode", "password", "passwd",
     "secret", "token", "cookie", "session", "bearer", "jwt",
     "auth")
-_SECRET_SEP = (r"(?:\s*[:=]\s*|%3[da]|%253[da]"
-               r"|&#(?:61|58);|&equals;)")
+_SECRET_SEP = (r"(?:\s*[:=]\s*|%3[da]|%253[da]|%25253[da]"
+               r"|&#(?:61|58);|&#x3[da];|&equals;"
+               r"|\t+|\s*\n\s*|\s+(?:is|was)\s+"
+               r"|\s+[-\u2013\u2014]\s+)")
 _SECRET_TEXT_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_])"
     r"([\"']?(?:"
@@ -210,7 +220,12 @@ _SECRET_TEXT_RE = re.compile(
     r"|\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}\b"
     r"|\bxox[baprs]-[A-Za-z0-9-]{10,}\b"
     r"|\bAIza[A-Za-z0-9_-]{35}\b"
-    r"|\bglpat-[A-Za-z0-9_-]{20,}\b")
+    r"|\bglpat-[A-Za-z0-9_-]{20,}\b"
+    r"|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b"
+    r"|\bwhsec_[A-Za-z0-9]{16,}\b"
+    r"|\b(?:hf|npm)_[A-Za-z0-9]{20,}\b"
+    r"|\b(?:xai-|gsk_)[A-Za-z0-9]{20,}\b"
+    r"|\bdop_v1_[a-f0-9]{32,}\b")
 # Markdown link/image (inline or reference-style, with its link
 # definition) or raw HTML: inert in escaped HTML, live in any
 # markdown/HTML consumer of the record (intel8b/9b).
@@ -271,7 +286,7 @@ def fold_key(name) -> str:
     # "conf1dence" beside "confidence" is a shadow duplicate,
     # and "t0ken" is a credential key (intel9b).
     folded = folded.translate(_LEET)
-    return re.sub(r"[\s_\-]+", "", folded)
+    return re.sub(r"[\s_\-.\/:;|\"'()\[\]{}]+", "", folded)
 
 
 def _plain_key(k, _depth=0):
@@ -391,6 +406,59 @@ def plain_tf(tf) -> str | None:
 def valid_tf(tf) -> bool:
     """Exact known timeframe string (unhashable junk is absent)."""
     return plain_tf(tf) is not None
+
+
+_CLAIM_SYMBOLS = frozenset({
+    "take", "live", "executed", "guaranteed", "golden", "hold",
+    "owner", "token", "password", "secret", "bearer", "apikey",
+    "auth", "credential", "cookie", "authorization"})
+
+
+def canonical_symbol(v) -> str | None:
+    """An instrument symbol in canonical form, or None: a
+    claim/secret word dressed as the instrument (TAKE), a
+    padded respelling, or junk text is not a symbol; case and
+    separator spellings (xauusd, XAU/USD) are the one symbol
+    XAUUSD (reader10c; charts' rule, one owner)."""
+    text = clean_text(v, 64)
+    if text is None or text != text.strip():
+        return None
+    compact = re.sub(r"[^a-z0-9]", "", text.casefold())
+    # Leet-fold the compact form for the claim check only.
+    folded = compact.translate(str.maketrans(
+        {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+         "7": "t", "@": "a", "$": "s"}))
+    if folded in _CLAIM_SYMBOLS or compact in _CLAIM_SYMBOLS:
+        return None
+    clean = text.replace("/", "").replace("_", "")
+    if not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._#+\-]{0,31}", clean):
+        return None
+    base, dot, suffix = clean.partition(".")
+    return base.upper() + dot + suffix
+
+
+_MAJOR_FX = ("EURUSD", "GBPUSD", "AUDUSD", "NZDUSD",
+             "USDCAD", "USDCHF")
+
+
+def symbol_scale_ok(symbol, price) -> bool:
+    """A price at the named instrument's scale: gold candles
+    under EURUSD (or FX/BTC-scale under XAUUSD) are another
+    series, never dressed as this one.  Unknown families and
+    absent prices are not judged here (reader10c)."""
+    if not isinstance(symbol, str) or price is None:
+        return True
+    up = re.sub(r"[^A-Z0-9]", "", symbol.upper())
+    if up.startswith(("XAU", "GOLD", "GC")):
+        return 200.0 <= price <= 30000.0
+    if up.startswith(_MAJOR_FX):
+        return 0.1 <= price <= 10.0
+    if up.startswith("USDJPY"):
+        return 20.0 <= price <= 500.0
+    if up.startswith("XAG"):
+        return 2.0 <= price <= 500.0
+    return True
 
 
 def finite_number(v) -> float | None:
@@ -872,6 +940,7 @@ _CONFUSABLES = str.maketrans({
 })
 _LEET = str.maketrans({
     "0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t",
+    "8": "b",
     "@": "a", "$": "s", "!": "i",
 })
 

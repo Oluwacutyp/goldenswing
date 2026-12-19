@@ -1,8 +1,169 @@
 """Causal indicator helpers (rolling, past-only windows)."""
 from __future__ import annotations
 
+import re as _re
+import unicodedata as _unicodedata
+
 import numpy as np
 import pandas as pd
+
+# Header identity (reader-9a/10a, shared with reader.py): a
+# respelled duplicate header ("Close", Cyrillic/fullwidth/
+# diacritic/padded/leet "c1ose", encoded "%63lose"/"&#99;lose"/
+# "\u0063lose", punctuated "(close)", bytes b"close", tuple
+# ("close", "x")) beside the honest column makes which column
+# is the price ambiguous.  Fold = decode + NFKD (diacritics
+# strip as Mn) + casefold + confusables + non-alphanumeric
+# stripping; leet digits are ambiguous (1 = l or i) so every
+# variant is checked.  Stored label text only, never eq/hash/
+# __str__ claims.
+_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i",
+    "\u0458": "j", "\u04bb": "h", "\u0455": "s", "\u0454": "e",
+    "\u03bf": "o", "\u03b1": "a", "\u03b5": "e", "\u03b9": "i",
+    "\u03ba": "k", "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
+    "\u03c7": "x", "\u03c5": "u", "\u03c9": "w", "\u0585": "o",
+    "\u0561": "a", "\u0565": "e", "\u056b": "i", "\u00f8": "o",
+    "\u0142": "l", "\u0111": "d", "\u0131": "i", "\u017f": "s",
+    "\u0251": "a", "\u00e6": "ae"})
+_SYMBOL_LEET = {"$": "s", "@": "a", "!": "i", "+": "t"}
+_LEET = {"0": "o", "1": "li", "3": "e", "4": "a", "5": "s",
+         "7": "t", "8": "b"}
+_OHLC = ("open", "high", "low", "close")
+_PCT_ENC = _re.compile(r"%([0-9a-fA-F]{2})")
+_ENT_ENC = _re.compile(r"&#(x[0-9a-fA-F]+|\d+);")
+_BS_ENC = _re.compile(r"\\(?:u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2}))")
+
+
+def _decode_label(s: str) -> str:
+    """Percent/entity/backslash encoded spellings decode
+    (repeatedly, for double encoding) before folding."""
+    for _ in range(3):
+        def _chr(m, base=16):
+            try:
+                return chr(int(m.group(1), base))
+            except (ValueError, OverflowError):
+                return m.group(0)
+        out = _PCT_ENC.sub(lambda m: _chr(m), s)
+        def _ent(m):
+            g = m.group(1)
+            try:
+                return chr(int(g[1:], 16) if g[0] == "x"
+                           else int(g, 10))
+            except (ValueError, OverflowError):
+                return m.group(0)
+        out = _ENT_ENC.sub(_ent, out)
+        out = _BS_ENC.sub(
+            lambda m: chr(int(m.group(1) or m.group(2), 16)), out)
+        if out == s:
+            break
+        s = out
+    return s
+
+
+def _fold_variants(name: str):
+    folded = _unicodedata.normalize("NFKD", _decode_label(name))
+    folded = "".join(
+        c for c in folded
+        if _unicodedata.category(c) not in ("Cf", "Cs", "Mn", "Me"))
+    folded = folded.strip().casefold().translate(_CONFUSABLES)
+    folded = "".join(c for c in folded
+                     if c.isalnum() or c in _SYMBOL_LEET)
+    if len(folded) not in (3, 4, 5, 6):
+        return [folded]
+    variants = [""]
+    for c in folded:
+        if c in _SYMBOL_LEET:
+            # Leet letter or punctuation dressing: "h!gh"
+            # and "close!" are both respellings.
+            opts = (_SYMBOL_LEET[c], "")
+        else:
+            opts = _LEET.get(c, c)
+        variants = [v + o for v in variants for o in opts][:128]
+    return variants
+
+
+def _label_texts(label):
+    """Stored texts inside a column label (str/bytes/tuple)."""
+    if isinstance(label, str):
+        return [str.__str__(label)]
+    if isinstance(label, (bytes, bytearray)):
+        return [bytes(label).decode("utf-8", "ignore")]
+    if isinstance(label, (tuple, list)):
+        texts = []
+        for part in label:
+            texts.extend(_label_texts(part))
+        return texts
+    return []
+
+
+def _plain_index(cols):
+    if type(cols) in (pd.Index, pd.MultiIndex):
+        return cols
+    try:
+        plain = object.__new__(pd.Index)
+        object.__getattribute__(plain, "__dict__").update(
+            object.__getattribute__(cols, "__dict__"))
+        if "_data" not in object.__getattribute__(plain, "__dict__"):
+            return cols
+        return plain
+    except Exception:  # noqa: BLE001
+        return cols
+
+
+def _header_positions(cols):
+    """{ohlc: position} from STORED label texts, else None.
+
+    A label folding to an OHLC name without being it is a
+    respelled duplicate — ambiguous, absent.  Non-OHLC extras
+    are fine."""
+    try:
+        labels = list(_plain_index(cols))
+    except Exception:  # noqa: BLE001
+        return None
+    positions = {}
+    for pos, label in enumerate(labels):
+        texts = _label_texts(label)
+        if len(texts) == 1 and isinstance(label, str) \
+                and texts[0] in _OHLC:
+            if texts[0] in positions:
+                return None  # duplicate OHLC, hash/eq aside
+            positions[texts[0]] = pos
+        elif any(v in _OHLC for text in texts
+                 for v in _fold_variants(text)):
+            return None  # respelled duplicate beside honest
+    return positions if len(positions) == len(_OHLC) else None
+
+
+def _header_ambiguous(cols) -> bool:
+    """A duplicate voice for a present OHLC column (exact
+    duplicate, or a respelled/encoded/bytes/tuple twin beside
+    the honest label) makes the frame's identity ambiguous —
+    every column is absent, as in reader.read().  A respelled
+    label with no honest twin is just an extra column."""
+    try:
+        labels = list(_plain_index(cols))
+    except Exception:  # noqa: BLE001
+        return True
+    exact = []
+    for label in labels:
+        texts = _label_texts(label)
+        if len(texts) == 1 and isinstance(label, str) \
+                and texts[0] in _OHLC:
+            exact.append(texts[0])
+    if len(exact) != len(set(exact)):
+        return True
+    present = set(exact)
+    for label in labels:
+        texts = _label_texts(label)
+        if len(texts) == 1 and isinstance(label, str) \
+                and texts[0] in _OHLC:
+            continue
+        if any(v in present for text in texts
+               for v in _fold_variants(text)):
+            return True
+    return False
 
 
 def _price_value(v) -> float:
@@ -123,7 +284,10 @@ def coerce_price_array(col: pd.Series) -> np.ndarray:
         return np.full(n, np.nan)
     if kind == "O":
         try:
-            return np.array([_price_value(v) for v in col], dtype=float)
+            # Materialize first: a value callback must not
+            # rewrite later elements before they are read.
+            return np.array([_price_value(v) for v in list(col)],
+                            dtype=float)
         except Exception:  # noqa: BLE001
             return np.full(n, np.nan)
     try:
@@ -160,7 +324,8 @@ def _float_array(values) -> np.ndarray:
             mask = np.ma.getmaskarray(values)
             return np.array(
                 [np.nan if m else _price_value(v)
-                 for v, m in zip(values.data, mask)], dtype=float)
+                 for v, m in zip(list(values.data), mask)],
+                dtype=float)
         try:
             out = _finite_copy(
                 np.asarray(values.data).view(np.ndarray))
@@ -192,7 +357,11 @@ def _float_array(values) -> np.ndarray:
         # price; bytes/bool/complex/datetime likewise absent.
         return np.full(len(arr), np.nan)
     if arr.dtype.kind in "OU":
-        return np.array([_price_value(v) for v in arr], dtype=float)
+        # Materialize first (callback TOCTOU, as above); a
+        # subclass __iter__ lie reads stored values via view.
+        return np.array(
+            [_price_value(v) for v in list(arr.view(np.ndarray))],
+            dtype=float)
     try:
         # Plain writeable copy, non-finite absent: returning
         # the caller's buffer let downstream masking mutate
@@ -203,16 +372,51 @@ def _float_array(values) -> np.ndarray:
         return np.full(len(arr), np.nan)
 
 
+def _snapshot_frame(df):
+    """Plain frame, deep-copied when an OHLC column carries
+    object dress: a value callback in one column must not
+    rewrite a not-yet-read column of the caller's frame
+    mid-extraction (reader.read() seam, reader-10a).
+    Numeric frames take no copy."""
+    if isinstance(df, pd.DataFrame):
+        df = _plain_frame(df)
+    if not isinstance(df, pd.DataFrame):
+        return df
+    try:
+        labels = list(_plain_index(df.columns))
+        for pos, label in enumerate(labels):
+            texts = _label_texts(label)
+            if len(texts) == 1 and isinstance(label, str) \
+                    and texts[0] in _OHLC \
+                    and df.iloc[:, pos].dtype.kind not in "fiu":
+                return pd.DataFrame(
+                    vars(df)["_mgr"].copy(deep=True))
+    except Exception:  # noqa: BLE001
+        return df
+    return df
+
+
 def _column(df, name: str) -> pd.Series:
     """One column as float; missing/non-numeric is absent (all-NaN),
-    never a crash in the live path."""
+    never a crash in the live path.  Extraction is by POSITION
+    of the exact stored label: a respelled/encoded duplicate
+    beside the honest column is ambiguous (absent, as in
+    reader.read()), and eq/hash-lying labels never shadow it."""
     if isinstance(df, pd.DataFrame):
         df = _plain_frame(df)
     try:
-        if not isinstance(df, pd.DataFrame) or name not in df.columns:
+        if not isinstance(df, pd.DataFrame) \
+                or isinstance(df.columns, pd.MultiIndex) \
+                or _header_ambiguous(df.columns):
             idx = df.index if isinstance(df, pd.DataFrame) else None
             return pd.Series(np.nan, index=idx, dtype=float)
-        col = df[name]
+        positions = [pos for pos, label
+                     in enumerate(list(_plain_index(df.columns)))
+                     if isinstance(label, str)
+                     and str.__str__(label) == name]
+        if len(positions) != 1:
+            return pd.Series(np.nan, index=df.index, dtype=float)
+        col = df.iloc[:, positions[0]]
         if isinstance(col, pd.Series):
             col = _plain_series(col)
     except Exception:  # noqa: BLE001
@@ -275,6 +479,7 @@ def _period(period, default: int) -> int:
 
 
 def true_range(df: pd.DataFrame) -> pd.Series:
+    df = _snapshot_frame(df)
     high, low, close = _column(df, "high"), _column(df, "low"), _column(df, "close")
     prev_close = close.shift(1)
     tr = pd.concat(
@@ -317,8 +522,7 @@ def atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
     is kept so every consumer reads one ruler.
     """
     from ..live.atr import atr_series as _canonical_atr_series
-    if isinstance(df, pd.DataFrame):
-        df = _plain_frame(df)
+    df = _snapshot_frame(df)
     if not isinstance(df, pd.DataFrame):
         return pd.Series(dtype=float)
 
@@ -417,6 +621,7 @@ def rolling_percentile(values: np.ndarray, window: int) -> np.ndarray:
 
 def body_ratio(df: pd.DataFrame, atr_s: pd.Series) -> np.ndarray:
     """Signed candle body in ATR units: (close-open)/ATR."""
+    df = _snapshot_frame(df)
     close = _column(df, "close").to_numpy(dtype=float)
     open_ = _column(df, "open").to_numpy(dtype=float)
     # Price-scale guard, as in true_range/atr: foreign-scale or

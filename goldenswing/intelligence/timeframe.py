@@ -25,7 +25,9 @@ import pandas as pd
 
 from .data import (
     MAX_PRICE,
+    MIN_PRICE,
     NINE_TFS,
+    canonical_symbol,
     clean_text,
     closed_bars,
     dropped_closed,
@@ -42,6 +44,7 @@ from .data import (
     redact_secrets,
     safe_text,
     sound_bars,
+    symbol_scale_ok,
     to_utc,
 )
 
@@ -262,6 +265,29 @@ def state_claim_ok(clean) -> bool:
     last_close = finite_number(clean.last_close)
     if last_close is not None and clean.atr > last_close:
         return False
+    # Canonical instrument at its own scale (reader10c): a
+    # claim word as symbol, a respelled xauusd, FX/BTC-scale
+    # prices under XAUUSD, an epsilon price/ATR, a bar count
+    # spanning more than the clock band, or evidence stamped
+    # impossibly before the counted bars grounds nothing.
+    if canonical_symbol(clean.symbol) != plain_str(clean.symbol):
+        return False
+    if last_close is None or last_close < MIN_PRICE \
+            or not symbol_scale_ok(clean.symbol, last_close):
+        return False
+    if clean.atr and clean.atr < MIN_PRICE:
+        return False
+    if clean.n_bars * mins > max(
+            (clean.as_of - pd.Timestamp("2000-01-01", tz="UTC")
+             ).total_seconds() / 60, 0):
+        return False
+    span = pd.Timedelta(minutes=max(
+        30 * 1440, clean.n_bars * mins * 30))
+    for item in (*clean.swings, *clean.levels):
+        if item["price"] < MIN_PRICE or not symbol_scale_ok(
+                clean.symbol, item["price"]) \
+                or item["ts"] < clean.last_close_ts - span:
+            return False
     for items, hi_kind, lo_kind in (
             (clean.swings, "high", "low"),
             (clean.levels, "resistance", "support")):
@@ -573,10 +599,10 @@ def get_timeframe_snapshot(
     """Independent snapshot of one timeframe at ``as_of`` (blueprint
     §4.1).  Reads ONLY that timeframe's own closed bars."""
     as_of = to_utc(as_of)
-    symbol = clean_text(symbol, 64)
-    if symbol is None or not symbol.strip():
-        raise ValueError(f"symbol must be non-empty text: {symbol!r}")
-    symbol = redact_secrets(symbol)
+    symbol = canonical_symbol(symbol)
+    if symbol is None:
+        raise ValueError(
+            f"symbol must be a canonical instrument: {symbol!r}")
     timeframe = plain_tf(timeframe)
     if timeframe is None:
         raise ValueError(f"unknown timeframe {timeframe!r}")
@@ -615,7 +641,10 @@ def get_timeframe_snapshot(
     # (M5 at :03, 1-minute bars filed as M5): a gap read,
     # never ok.
     defects = grid_defects(frame, timeframe)
-    gap = corrupt_recent > 0 or defects > 0
+    _closes = sorted(frame["close"].tolist())
+    foreign = not symbol_scale_ok(
+        symbol, _closes[len(_closes) // 2])
+    gap = corrupt_recent > 0 or defects > 0 or foreign
     provenance = (f"atr14, pivot-window 3, structure from own swings; "
                   f"bars {len(frame)}, source {SOURCE_BY_TF[timeframe]}"
                   + (f"; STALE last bar {last_ts} vs as_of {as_of}"
@@ -624,7 +653,9 @@ def get_timeframe_snapshot(
                      f"in last 64 closed bars, time compressed"
                      if corrupt_recent else "")
                   + (f"; GAP {defects} off-grid/overlapping bar(s) "
-                     f"for {timeframe}" if defects else ""))
+                     f"for {timeframe}" if defects else "")
+                  + ("; GAP foreign-scale bars for "
+                     f"{symbol}" if foreign else ""))
     return TimeframeState(
         symbol=symbol, timeframe=timeframe, as_of=as_of,
         last_close_ts=last_ts, last_close=float(frame["close"].iloc[-1]),

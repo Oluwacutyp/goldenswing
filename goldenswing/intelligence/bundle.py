@@ -64,6 +64,7 @@ from .data import (
     redact_secrets,
     safe_text,
     sound_bars,
+    symbol_scale_ok,
     to_utc,
 )
 from .relationships import (
@@ -451,6 +452,12 @@ class Bundle:
         if to_utc(setup_dict["formed_ts"]) > as_of:
             raise ValueError(
                 "bundle setup formed after as_of (lookahead)")
+        if not all(symbol_scale_ok(snap["symbol"], p) for p in (
+                setup_dict["entry"], setup_dict["stop"],
+                *setup_dict["targets"])):
+            raise ValueError(
+                "bundle setup geometry at a foreign scale "
+                "for its symbol")
         if snap["role_map"] != setup_dict["role_map"]:
             raise ValueError(
                 "bundle role_map != setup role_map (the setup "
@@ -664,6 +671,13 @@ class Bundle:
                     "direction", "entry", "stop"} <= set(rec):
                 raise ValueError(
                     "bundle setup record geometry partial")
+            if geometry_keys and not all(
+                    symbol_scale_ok(snap["symbol"], p) for p in (
+                        rec["entry"], rec["stop"],
+                        *rec.get("targets", []))):
+                raise ValueError(
+                    "bundle setup record geometry at a "
+                    "foreign scale for its symbol")
             if geometry_keys:
                 _d, _e, _st, clean_targets = _validate_geometry(
                     rec["direction"], rec["entry"], rec["stop"],

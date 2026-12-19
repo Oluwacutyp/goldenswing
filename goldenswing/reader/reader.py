@@ -20,7 +20,6 @@ import heapq
 import math
 import numbers
 import re as _re
-import unicodedata as _unicodedata
 from collections import deque
 from dataclasses import dataclass
 from decimal import Decimal
@@ -109,7 +108,12 @@ def _canon_int(v):
     if isinstance(v, bool) or not isinstance(v, numbers.Integral):
         return None
     try:
-        return int.__int__(v) if isinstance(v, int) else int(v)
+        # Stored value wins over a lying __int__ claim.
+        if isinstance(v, int):
+            return int.__int__(v)
+        if isinstance(v, np.integer):
+            return int(np.integer.__int__(v))
+        return int(v)
     except Exception:  # noqa: BLE001
         return None
 
@@ -123,13 +127,14 @@ def _canon_t(v):
 
 
 def _canon_str(v):
-    """Plain str for a string value, else None (lying __eq__
-    subclasses canonicalize to their real text)."""
+    """Plain str for a string value, else None.  Stored text
+    wins over a lying __str__/__eq__ claim (reader-10a: a
+    LieStr("range", claim="up") minted a bullish trend)."""
     if type(v) is str:
         return v
     if isinstance(v, str):
         try:
-            return str(v)
+            return str.__str__(v)
         except Exception:  # noqa: BLE001
             return None
     return None
@@ -175,64 +180,14 @@ from .state import (
     SwingPoint,
 )
 
-# Header identity (reader-9a): a respelled duplicate header
-# ("Close", Cyrillic/fullwidth/padded/leet "c1ose") beside the
-# honest column makes which column is the price ambiguous —
-# the intelligence/data CSV seam already refuses it, the reader
-# silently ignored the impostor.  Fold = NFKC + casefold +
-# confusables + separator/zero-width stripping; leet digits
-# are ambiguous (1 = l or i) so every variant is checked.
-_CONFUSABLES = str.maketrans({
-    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
-    "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i",
-    "\u0458": "j", "\u04bb": "h", "\u03bf": "o", "\u03b1": "a",
-    "\u03b5": "e", "\u03b9": "i", "\u03ba": "k", "\u03bd": "v",
-    "\u03c1": "p", "\u03c4": "t", "\u03c7": "x"})
-_LEET = {"0": "o", "1": "li", "3": "e", "4": "a", "5": "s",
-         "7": "t", "8": "b"}
-_OHLC = ("open", "high", "low", "close")
-
-
-def _fold_variants(name):
-    folded = _unicodedata.normalize("NFKC", name)
-    folded = "".join(
-        c for c in folded
-        if _unicodedata.category(c) not in ("Cf", "Cs", "Mn", "Me"))
-    folded = folded.strip().casefold().translate(_CONFUSABLES)
-    folded = "".join(c for c in folded if c not in "_-. /")
-    variants = [""]
-    for c in folded:
-        opts = _LEET.get(c, c)
-        variants = [v + o for v in variants for o in opts][:64]
-    return variants
-
-
-def _header_positions(cols):
-    """{ohlc: position} from STORED label texts, else None.
-
-    Stored text, never eq/hash claims: a hash-lying duplicate
-    "close" evaded duplicated()/count, and an eq-all label
-    could shadow the honest column in label lookup.  A label
-    folding to an OHLC name without being it is a respelled
-    duplicate — ambiguous, absent.  Non-OHLC extras are fine."""
-    try:
-        labels = list(cols)
-    except Exception:  # noqa: BLE001
-        return None
-    positions = {}
-    for pos, label in enumerate(labels):
-        if not isinstance(label, str):
-            continue
-        stored = _canon_str(label)
-        if stored is None:
-            return None
-        if stored in _OHLC:
-            if stored in positions:
-                return None  # duplicate OHLC, hash/eq aside
-            positions[stored] = pos
-        elif any(v in _OHLC for v in _fold_variants(stored)):
-            return None  # respelled duplicate beside honest
-    return positions if len(positions) == len(_OHLC) else None
+# Header identity (reader-9a/10a): shared with indicators
+# (the lower layer) so reader and indicator extraction judge
+# respelled/encoded/bytes/tuple duplicates identically.
+_CONFUSABLES = indicators._CONFUSABLES
+_LEET = indicators._LEET
+_OHLC = indicators._OHLC
+_fold_variants = indicators._fold_variants
+_header_positions = indicators._header_positions
 
 
 def _object_price(v):
@@ -272,9 +227,10 @@ def _price_array(values):
         mask = np.ma.getmaskarray(values)
         return np.array(
             [float("nan") if m else _object_price(v)
-             for v, m in zip(values.data, mask)], dtype=float)
+             for v, m in zip(list(values.data), mask)],
+            dtype=float)
     if isinstance(values, (list, tuple)):
-        seq = _items(values)
+        seq = list(_items(values))
         if any(isinstance(v, (list, tuple, dict, set, np.ndarray))
                for v in seq):
             return indicators._float_array(values)
@@ -282,8 +238,11 @@ def _price_array(values):
                         dtype=float)
     if isinstance(values, np.ndarray) and values.ndim == 1 \
             and values.dtype.kind in "OU":
-        return np.array([_object_price(v) for v in values],
-                        dtype=float)
+        # Stored values via base view (a subclass __iter__
+        # forged 9999s), materialized before any callback.
+        return np.array(
+            [_object_price(v)
+             for v in list(values.view(np.ndarray))], dtype=float)
     return indicators._float_array(values)
 
 
@@ -385,6 +344,19 @@ def _price_fin(v):
     return fv
 
 
+def _near_ref(price, ref) -> bool:
+    """Structure price inside the frame's 5x scale band around
+    the snapshot close (reader-10a): a 37000 pool/swing/zone
+    beside a 3700 close is foreign-scale dress, not a level.
+    ``ref=None`` is the direct-helper contract (no close to
+    judge against); a non-finite ref judges nothing sound."""
+    if ref is None:
+        return True
+    return math.isfinite(ref) and _ABS_PRICE_MIN <= ref \
+        <= _ABS_PRICE_MAX and ref / _SCALE_RATIO <= price \
+        <= ref * _SCALE_RATIO
+
+
 def _scale_ok(high, low, close, geom_ok):
     """Accepted-bar mask: geometry + magnitude seam (above)."""
     ok = geom_ok & (high <= _ABS_PRICE_MAX) \
@@ -430,7 +402,7 @@ def _scale_ok(high, low, close, geom_ok):
     return ok
 
 
-def _latest_active(items, n, t=None, kind=None):
+def _latest_active(items, n, t=None, kind=None, ref=None):
     """Latest ``n`` active zones, newest first, as validated
     plain FairValueGap/OrderBlock objects.
 
@@ -456,12 +428,16 @@ def _latest_active(items, n, t=None, kind=None):
         return []
     n = min(n, 1000)
     out = []
-    _seen = set()  # duplicate rows mint one zone, not many
+    # One zone per creation bar (reader-10a): the same bar
+    # dressed with other bounds/candle is a duplicate voice,
+    # and eight of them hid every honest zone in truncation.
+    _seen = set()
     _is_ob = kind == "ob"
-    # Dedup key drops the old type-name/candle constants: one
-    # call mints one zone class, so equality classes are equal.
-    for it in reversed(items if type(items) in (list, tuple)
-                       else _items(items)):
+    # Materialize before any attribute callback can append
+    # forged zones to the caller's list mid-scan.
+    _seq = list(items) if type(items) in (list, tuple) \
+        else _items(items)
+    for it in reversed(_seq):
         # perf16 exact-plain fast path: the read path's own
         # objects, validated inline with the identical bounds;
         # any non-exact field falls through to the full
@@ -486,11 +462,12 @@ def _latest_active(items, n, t=None, kind=None):
                     candle = it.candle_index
                     if type(candle) is not int:
                         pass  # fall through to canonicalization
-                    elif top < bottom or not 0 <= candle <= created:
+                    elif top < bottom or not 0 <= candle <= created \
+                            or not _near_ref(top, ref) \
+                            or not _near_ref(bottom, ref):
                         continue
                     else:
-                        _key = (top, bottom, direction, created,
-                                candle)
+                        _key = created
                         if _key not in _seen:
                             _seen.add(_key)
                             out.append(OrderBlock(
@@ -500,9 +477,10 @@ def _latest_active(items, n, t=None, kind=None):
                                 break
                         continue
                 else:
-                    if top <= bottom:
+                    if top <= bottom or not _near_ref(top, ref) \
+                            or not _near_ref(bottom, ref):
                         continue
-                    _key = (top, bottom, direction, created)
+                    _key = created
                     if _key not in _seen:
                         _seen.add(_key)
                         out.append(FairValueGap(
@@ -527,17 +505,20 @@ def _latest_active(items, n, t=None, kind=None):
         if _is_ob:
             candle = _canon_int(candle)
             if top_f < bottom_f or candle is None \
-                    or not 0 <= candle <= created:
+                    or not 0 <= candle <= created \
+                    or not _near_ref(top_f, ref) \
+                    or not _near_ref(bottom_f, ref):
                 continue
-            _key = (top_f, bottom_f, direction, created, candle)
+            _key = created
             if _key not in _seen:
                 _seen.add(_key)
                 out.append(OrderBlock(top_f, bottom_f, direction,
                                       created, candle))
         else:
-            if top_f <= bottom_f:  # a gap has width; OB may be flat
-                continue
-            _key = (top_f, bottom_f, direction, created)
+            if top_f <= bottom_f or not _near_ref(top_f, ref) \
+                    or not _near_ref(bottom_f, ref):
+                continue  # a gap has width; OB may be flat
+            _key = created
             if _key not in _seen:
                 _seen.add(_key)
                 out.append(FairValueGap(top_f, bottom_f, direction,
@@ -561,7 +542,7 @@ def _age(v, t):
         and 0 <= v <= t else None
 
 
-def _sound_event(ev, kinds, t):
+def _sound_event(ev, kinds, t, ref=None):
     """Validated plain StructureEvent/SweepEvent or None."""
     t = _canon_t(t)
     if t is None:
@@ -575,6 +556,7 @@ def _sound_event(ev, kinds, t):
                 and type(level) is float and type(kind) is str:
             if direction not in (1, -1) or not 0 <= idx <= t \
                     or not _ABS_PRICE_MIN <= level <= _ABS_PRICE_MAX \
+                    or not _near_ref(level, ref) \
                     or kind not in kinds:
                 return None
             return StructureEvent(idx, kind, direction, level)
@@ -586,6 +568,8 @@ def _sound_event(ev, kinds, t):
                 and type(extreme) is float:
             if direction not in (1, -1) or not 0 <= idx <= t \
                     or not _ABS_PRICE_MIN <= level <= _ABS_PRICE_MAX \
+                    or not _near_ref(level, ref) \
+                    or not _near_ref(extreme, ref) \
                     or not _ABS_PRICE_MIN <= extreme \
                     <= _ABS_PRICE_MAX \
                     or (direction == 1 and not extreme
@@ -603,7 +587,8 @@ def _sound_event(ev, kinds, t):
     idx, direction = _canon_int(idx), _canon_int(direction)
     level_f = _price_fin(level)
     if direction not in (1, -1) or idx is None \
-            or not 0 <= idx <= t or level_f is None:
+            or not 0 <= idx <= t or level_f is None \
+            or not _near_ref(level_f, ref):
         return None
     if kinds is not None:
         kind = _canon_str(kind)
@@ -611,7 +596,7 @@ def _sound_event(ev, kinds, t):
             return None
         return StructureEvent(idx, kind, direction, level_f)
     extreme_f = _price_fin(extreme)
-    if extreme_f is None or (
+    if extreme_f is None or not _near_ref(extreme_f, ref) or (
             direction == 1
             and not extreme_f < level_f * (1.0 - 1e-12)) or (
             direction == -1
@@ -620,20 +605,27 @@ def _sound_event(ev, kinds, t):
     return SweepEvent(idx, level_f, extreme_f, direction)
 
 
-def _sound_swings(items, kind, t, tail=None):
+def _sound_swings(items, kind, t, tail=None, ref=None):
     """Validated plain SwingPoints of one kind, order kept.
-    ``tail`` reads only the last N entries (the snapshot's
-    recent-8) without slicing a copy."""
+
+    One swing per bar index (reader-10a): the same index
+    dressed with other prices/confirmations is a duplicate
+    voice.  ``tail`` collects the last N sound unique swings
+    scanning past duplicates/invalid rows, so a tail window
+    full of duplicates cannot hide older honest swings."""
     t, kind = _canon_t(t), _canon_str(kind)
     if t is None or kind not in ("high", "low"):
         return []
-    seq = items if type(items) in (list, tuple) else _items(items)
     if tail is not None:
         tail = _canon_int(tail)
         if tail is None or tail <= 0:
             return []  # tail=0 is no swings, never all of them
-        if len(seq) > tail:
-            seq = seq[-tail:]
+    # Materialize before any attribute callback can append
+    # forged swings to the caller's list mid-scan.
+    seq = list(items) if type(items) in (list, tuple) \
+        else _items(items)
+    if tail is not None:
+        seq = seq[::-1]
     out = []
     _seen = set()
     for s in seq:
@@ -643,13 +635,14 @@ def _sound_swings(items, kind, t, tail=None):
             conf, k = s.confirmed_at, s.kind
             if type(price) is float and type(idx) is int \
                     and type(conf) is int and type(k) is str:
-                if k == kind \
+                if k == kind and idx not in _seen \
                         and _ABS_PRICE_MIN <= price <= _ABS_PRICE_MAX \
+                        and _near_ref(price, ref) \
                         and 0 <= idx < conf <= t:
-                    _key = (price, idx, conf)
-                    if _key not in _seen:
-                        _seen.add(_key)
-                        out.append(SwingPoint(price, idx, conf, kind))
+                    _seen.add(idx)
+                    out.append(SwingPoint(price, idx, conf, kind))
+                    if tail is not None and len(out) == tail:
+                        break
                 continue
         try:
             price, idx, conf, k = (s.price, s.index,
@@ -658,26 +651,37 @@ def _sound_swings(items, kind, t, tail=None):
             continue
         idx, conf = _canon_int(idx), _canon_int(conf)
         price_f = _price_fin(price)
-        if _canon_str(k) != kind or idx is None \
+        if _canon_str(k) != kind or idx is None or idx in _seen \
                 or conf is None or price_f is None \
+                or not _near_ref(price_f, ref) \
                 or not 0 <= idx < conf <= t:
             continue
-        _key = (price_f, idx, conf)
-        if _key not in _seen:
-            _seen.add(_key)
-            out.append(SwingPoint(price_f, idx, conf, kind))
+        _seen.add(idx)
+        out.append(SwingPoint(price_f, idx, conf, kind))
+        if tail is not None and len(out) == tail:
+            break
+    if tail is not None:
+        out.reverse()
     return out
 
 
-def _sound_flips(items, t):
-    """Validated plain active FlipLevels, order kept."""
+def _sound_flips(items, t, ref=None):
+    """Validated plain active FlipLevels, order kept.
+
+    One flip per break bar; a foreign-scale level beside
+    the close is absent."""
     t = _canon_t(t)
     if t is None:
         return []
+
+    def _coherent(price, direction):
+        return _near_ref(price, ref)
+
     out = []
     _seen = set()
-    for fl in (items if type(items) in (list, tuple)
-               else _items(items)):
+    _seq = list(items) if type(items) in (list, tuple) \
+        else _items(items)
+    for fl in _seq:
         # perf16 exact-plain fast path (identical bounds)
         if type(fl) is FlipLevel:
             price, direction = fl.price, fl.direction
@@ -685,15 +689,14 @@ def _sound_flips(items, t):
             if type(price) is float and type(direction) is int \
                     and type(broken) is int \
                     and type(swing_idx) is int:
-                if fl.active is True \
+                if fl.active is True and broken not in _seen \
                         and _ABS_PRICE_MIN <= price <= _ABS_PRICE_MAX \
                         and direction in (1, -1) \
+                        and _coherent(price, direction) \
                         and 0 <= swing_idx <= broken <= t:
-                    _key = (price, broken, direction, swing_idx)
-                    if _key not in _seen:
-                        _seen.add(_key)
-                        out.append(FlipLevel(price, broken, direction,
-                                             swing_idx, True))
+                    _seen.add(broken)
+                    out.append(FlipLevel(price, broken, direction,
+                                         swing_idx, True))
                 continue
         try:
             if fl.active is not True:
@@ -707,14 +710,14 @@ def _sound_flips(items, t):
         broken, swing_idx = (_canon_int(broken),
                              _canon_int(swing_idx))
         if price_f is None or direction not in (1, -1) \
-                or broken is None or swing_idx is None \
+                or broken is None or broken in _seen \
+                or swing_idx is None \
+                or not _coherent(price_f, direction) \
                 or not 0 <= swing_idx <= broken <= t:
             continue
-        _key = (price_f, broken, direction, swing_idx)
-        if _key not in _seen:
-            _seen.add(_key)
-            out.append(FlipLevel(price_f, broken, direction,
-                                 swing_idx, True))
+        _seen.add(broken)
+        out.append(FlipLevel(price_f, broken, direction,
+                             swing_idx, True))
     return out
 
 
@@ -768,6 +771,13 @@ class ReaderConfig:
                     iv = int.__int__(v)
                 elif isinstance(v, np.integer):
                     iv = int(np.integer.__int__(v))
+                elif isinstance(v, float):
+                    # Stored float wins over a lying __float__
+                    # claim for int fields (as _period).
+                    fv = float.__float__(v)
+                    if not math.isfinite(fv) or fv != int(fv):
+                        return default
+                    iv = int(fv)
                 else:
                     fv = float(v)
                     if not math.isfinite(fv) or fv != int(fv):
@@ -861,18 +871,6 @@ class MarketReader:
                     for k in range(i + 1, i + n + 1))
 
     def read(self, df: pd.DataFrame) -> list[MarketState]:
-        # Base-class sanitize: a subclass overriding sanitized()
-        # (or a junk cfg assigned post-init) must not bypass the
-        # degenerate-field defaults.  cfg is read ONCE: a
-        # flipping property returned fractal_n=2 to the isinstance
-        # check and 1000 to sanitized (reader-9a).
-        try:
-            _cfg = self.cfg
-        except Exception:  # noqa: BLE001
-            _cfg = None
-        cfg = ReaderConfig.sanitized(
-            _cfg if isinstance(_cfg, ReaderConfig)
-            else ReaderConfig())
         # Absent frame / absent OHLC columns / absent clock is
         # absent data — [], never a crash and never fabricated
         # states (a RangeIndex read as epoch-ns invented "asia"
@@ -923,6 +921,19 @@ class MarketReader:
                  for c in _OHLC}, index=df.index)
         except Exception:  # noqa: BLE001
             return []
+        # cfg is read ONCE, after the frame snapshot above: a
+        # flipping/mutating cfg property cannot rewrite the
+        # bars or return fractal_n=2 to one check and 1000 to
+        # another (reader-9a/10a).  Base-class sanitize: a
+        # subclass overriding sanitized() must not bypass the
+        # degenerate-field defaults.
+        try:
+            _cfg = self.cfg
+        except Exception:  # noqa: BLE001
+            _cfg = None
+        cfg = ReaderConfig.sanitized(
+            _cfg if isinstance(_cfg, ReaderConfig)
+            else ReaderConfig())
 
         def _col(frame, name):
             return _series_price_array(frame[name])
@@ -1547,6 +1558,14 @@ class MarketReader:
             if not isinstance(df.columns, pd.MultiIndex) else None
         if _positions is None:
             return {}
+        try:
+            # Snapshot object-dress columns before cfg/value
+            # callbacks can rewrite a not-yet-read column.
+            if any(df.iloc[:, _positions[c]].dtype.kind
+                   not in "fiu" for c in _OHLC):
+                df = pd.DataFrame(vars(df)["_mgr"].copy(deep=True))
+        except Exception:  # noqa: BLE001
+            return {}
         cfg = ReaderConfig.sanitized(cfg) \
             if isinstance(cfg, ReaderConfig) else ReaderConfig()
         # Float frame always: string prices groupby-max
@@ -1664,6 +1683,10 @@ class MarketReader:
         # price or a lying-junk side minted a phantom level, and
         # an inf ATR/tolerance fused a far pool into a real one,
         # destroying it.  Values are canonicalized once.
+        # Materialize existing pools before any price/cfg/pool
+        # callback can append a forged merge target.
+        _existing = list(_items(pools)) \
+            if isinstance(pools, list) else []
         if type(side) is not str:
             side = _canon_str(side)
         t = _canon_t(t)
@@ -1697,7 +1720,6 @@ class MarketReader:
             atr_f = _fin(atr_t)
             tol = tol_f * atr_f if atr_f is not None \
                 and atr_f > 0 else 0.0
-        _existing = _items(pools)  # stored, not __iter__ forgery
         for p in _existing:
             # perf17 exact-plain pool (identical bounds); any
             # non-exact field falls through to canonicalization.
@@ -1753,9 +1775,43 @@ class MarketReader:
                           open_: np.ndarray, high: np.ndarray,
                           low: np.ndarray, close: np.ndarray,
                           br: np.ndarray, cfg: ReaderConfig) -> OrderBlock | None:
+        # Materialize every input before any event/value/cfg
+        # callback can rewrite a not-yet-read input (a float
+        # callback in open_ rewrote high[4] to 9999).
+        def _snap_in(v):
+            if isinstance(v, (list, tuple)):
+                return list(_items(v))
+            if isinstance(v, np.ndarray) and v.dtype.kind in "OU":
+                return v.view(np.ndarray).copy()
+            if np.ma.isMaskedArray(v):
+                return v.copy()
+            if isinstance(v, pd.Series) and v.dtype.kind not in "fiu":
+                return list(v)
+            return v
+
+        open_, high, low, close, br = (
+            _snap_in(open_), _snap_in(high), _snap_in(low),
+            _snap_in(close), _snap_in(br))
         # Degenerate event/bar is absent: direction=True minted a
         # bullish OB, t past the arrays crashed, and a NaN-high
         # opposite candle minted a NaN-top zone.
+        # Materialize every input before any event/value/cfg
+        # callback can rewrite a not-yet-read input (a float
+        # callback in open_ rewrote high[4] to 9999).
+        def _snap_in(v):
+            if isinstance(v, (list, tuple)):
+                return list(_items(v))
+            if isinstance(v, np.ndarray) and v.dtype.kind in "OU":
+                return v.view(np.ndarray).copy()
+            if np.ma.isMaskedArray(v):
+                return v.copy()
+            if isinstance(v, pd.Series) and v.dtype.kind not in "fiu":
+                return list(v)
+            return v
+
+        open_, high, low, close, br = (
+            _snap_in(open_), _snap_in(high), _snap_in(low),
+            _snap_in(close), _snap_in(br))
         # perf17 exact-plain event; junk canonicalizes.
         if type(event) is StructureEvent \
                 and type(event.direction) is int \
@@ -1872,6 +1928,23 @@ class MarketReader:
         # canonicalization (junk verdicts unchanged).
         t_i = _canon_t(t)
         t = t_i if t_i is not None else 0
+        # Materialize every container before any attribute/
+        # value/cfg callback can append forged structures to
+        # the caller's lists mid-snapshot (reader-10a).
+        swing_highs = list(swing_highs) \
+            if type(swing_highs) in (list, tuple) \
+            else _items(swing_highs)
+        swing_lows = list(swing_lows) \
+            if type(swing_lows) in (list, tuple) \
+            else _items(swing_lows)
+        pools = list(pools) if type(pools) in (list, tuple) \
+            else _items(pools)
+        fvgs = list(fvgs) if type(fvgs) in (list, tuple) \
+            else _items(fvgs)
+        obs = list(obs) if type(obs) in (list, tuple) \
+            else _items(obs)
+        flips = list(flips) if type(flips) in (list, tuple) \
+            else _items(flips)
 
         # Timestamp: a real clock or None (tests pass None);
         # junk/NaT/lying-datetime-subclass is absent/canonical.
@@ -1916,6 +1989,8 @@ class MarketReader:
             atr_f = _fin(atr)
             atr = atr_f if atr_f is not None \
                 and 0 < atr_f <= _ABS_PRICE_MAX else 0.0
+        if not math.isfinite(close) or atr > _SCALE_RATIO * close:
+            atr = 0.0  # foreign-scale ATR beside the close
         if type(trend) is not str:
             trend = _canon_str(trend)
         trend = trend if trend in ("up", "down", "range") else "range"
@@ -1946,6 +2021,12 @@ class MarketReader:
                 daily_swing_low = None
         elif daily_swing_low is not None:
             daily_swing_low = _price_fin(daily_swing_low)
+        if daily_swing_high is not None \
+                and not _near_ref(daily_swing_high, close):
+            daily_swing_high = None
+        if daily_swing_low is not None \
+                and not _near_ref(daily_swing_low, close):
+            daily_swing_low = None
         if daily_swing_high is not None \
                 and daily_swing_low is not None \
                 and daily_swing_high < daily_swing_low:
@@ -1986,7 +2067,9 @@ class MarketReader:
             sess_lo_f = _price_fin(sess_lo)
         if (sess_hi_f is None) != (sess_lo_f is None) or (
                 sess_hi_f is not None and sess_lo_f is not None
-                and sess_hi_f < sess_lo_f):
+                and (sess_hi_f < sess_lo_f
+                     or not _near_ref(sess_hi_f, close)
+                     or not _near_ref(sess_lo_f, close))):
             sess_hi_f = sess_lo_f = None
         sess_hi = sess_hi_f if sess_hi_f is not None else float("nan")
         sess_lo = sess_lo_f if sess_lo_f is not None else float("nan")
@@ -2021,8 +2104,9 @@ class MarketReader:
                 or not 0 <= bear_disp_fvg_age <= t):
             bear_disp_fvg_age = _age(bear_disp_fvg_age, t)
 
-        last_event = _sound_event(last_event, ("BOS", "CHOCH"), t)
-        last_sweep = _sound_event(last_sweep, None, t)
+        last_event = _sound_event(
+            last_event, ("BOS", "CHOCH"), t, ref=close)
+        last_sweep = _sound_event(last_sweep, None, t, ref=close)
 
         # cfg: the read's already-sanitized config (perf3 —
         # re-sanitizing per bar dominated the snapshot).  Only
@@ -2048,12 +2132,6 @@ class MarketReader:
             else ReaderConfig().range_lookback
         range_lookback = min(range_lookback, 1_000_000)
 
-        if type(swing_highs) not in (list, tuple):
-            swing_highs = _items(swing_highs)
-        if type(swing_lows) not in (list, tuple):
-            swing_lows = _items(swing_lows)
-        if type(pools) not in (list, tuple):
-            pools = _items(pools)
         # Absent reads neutral 50, never NaN state; a finite
         # out-of-range percentile clamps to the 0..100 scale.
         if type(atr_pct) is float:
@@ -2083,6 +2161,7 @@ class MarketReader:
                                 and _ABS_PRICE_MIN <= price \
                                 <= _ABS_PRICE_MAX \
                                 and 1 <= strength <= 1_000_000 \
+                                and _near_ref(price, close) \
                                 and 0 <= created <= t:
                             _key = (price, side, strength, created)
                             if _key in _pool_seen:
@@ -2090,9 +2169,15 @@ class MarketReader:
                             _pool_seen.add(_key)
                             pool = LiquidityPool(
                                 price, side, strength, created)
-                            if price > close:
+                            # Side coherence: bsl rests above,
+                            # ssl below (eps as in sweep seam).
+                            if price > close and (
+                                    side == "bsl" or price
+                                    <= close * (1 + 1e-12)):
                                 _above_c.append(pool)
-                            elif price < close:
+                            elif price < close and (
+                                    side == "ssl" or price
+                                    >= close * (1 - 1e-12)):
                                 _below_c.append(pool)
                         continue
                 try:
@@ -2110,6 +2195,7 @@ class MarketReader:
                 if side not in ("bsl", "ssl") or price_f is None \
                         or strength is None \
                         or not 1 <= strength <= 1_000_000 \
+                        or not _near_ref(price_f, close) \
                         or created is None \
                         or not 0 <= created <= t:
                     continue
@@ -2118,9 +2204,13 @@ class MarketReader:
                     continue
                 _pool_seen.add(_key)
                 pool = LiquidityPool(price_f, side, strength, created)
-                if price_f > close:
+                if price_f > close and (
+                        side == "bsl"
+                        or price_f <= close * (1 + 1e-12)):
                     _above_c.append(pool)
-                elif price_f < close:
+                elif price_f < close and (
+                        side == "ssl"
+                        or price_f >= close * (1 - 1e-12)):
                     _below_c.append(pool)
         above = sorted(_above_c, key=_POOL_PRICE)[:6]
         below = sorted(_below_c, key=_POOL_PRICE, reverse=True)[:6]
@@ -2136,10 +2226,12 @@ class MarketReader:
             and _canon_str(_range) == "unset")
         if _unset:
             hs = [s.price
-                  for s in _sound_swings(swing_highs, "high", t)
+                  for s in _sound_swings(swing_highs, "high", t,
+                                         ref=close)
                   if s.index >= t - range_lookback]
             ls = [s.price
-                  for s in _sound_swings(swing_lows, "low", t)
+                  for s in _sound_swings(swing_lows, "low", t,
+                                         ref=close)
                   if s.index >= t - range_lookback]
             _range = (max(hs), min(ls)) if hs and ls else None
         r_hi = r_lo = None
@@ -2149,16 +2241,20 @@ class MarketReader:
         if _pair is not None and len(_pair) == 2:
             _hi_f, _lo_f = _price_fin(_pair[0]), _price_fin(_pair[1])
             if _hi_f is not None and _lo_f is not None \
-                    and _hi_f >= _lo_f:
+                    and _hi_f >= _lo_f \
+                    and _near_ref(_hi_f, close) \
+                    and _near_ref(_lo_f, close):
                 r_hi, r_lo = _hi_f, _lo_f
         if r_hi is None:
             w = slice(max(0, t - 50), t + 1)
             hw = _price_array(high)[w]
             lw = _price_array(low)[w]
-            hw = hw[np.isfinite(hw) & (hw >= _ABS_PRICE_MIN)
-                    & (hw <= _ABS_PRICE_MAX)]
-            lw = lw[np.isfinite(lw) & (lw >= _ABS_PRICE_MIN)
-                    & (lw <= _ABS_PRICE_MAX)]
+            _band = (close / _SCALE_RATIO, close * _SCALE_RATIO) \
+                if math.isfinite(close) else (np.inf, -np.inf)
+            hw = hw[np.isfinite(hw) & (hw >= _band[0])
+                    & (hw <= _band[1])]
+            lw = lw[np.isfinite(lw) & (lw >= _band[0])
+                    & (lw <= _band[1])]
             r_hi = float(np.max(hw)) if len(hw) else float("nan")
             r_lo = float(np.min(lw)) if len(lw) else float("nan")
         if math.isfinite(r_hi) and math.isfinite(r_lo) and r_hi > r_lo \
@@ -2183,21 +2279,24 @@ class MarketReader:
         return MarketState(
             t, ts, close, atr, trend,
             1 if trend == "up" else -1 if trend == "down" else 0,
-            _sound_swings(swing_highs, "high", t, tail=8),
-            _sound_swings(swing_lows, "low", t, tail=8),
+            _sound_swings(swing_highs, "high", t, tail=8,
+                          ref=close),
+            _sound_swings(swing_lows, "low", t, tail=8,
+                          ref=close),
             last_event,
             (t - last_event.index) if last_event else None,
             above, below, last_sweep,
             (t - last_sweep.index) if last_sweep else None,
-            _latest_active(fvgs, 8, t, "fvg"),
-            _latest_active(obs, 8, t, "ob"),
+            _latest_active(fvgs, 8, t, "fvg", ref=close),
+            _latest_active(obs, 8, t, "ob", ref=close),
             r_hi, r_lo, eq, zone, atr_pct, vol,
             momentum, body, bull_disp, bear_disp,
             bull_disp_age, bear_disp_age,
             bull_disp_fvg_age, bear_disp_fvg_age, trend_since,
             daily_trend, daily_bias,
             daily_swing_high, daily_swing_low, ema_stack,
-            _sound_flips(flips, t), session, killzone,
+            _sound_flips(flips, t, ref=close),
+            session, killzone,
             sess_hi, sess_lo)
 
 
@@ -2326,6 +2425,7 @@ class MarketReader:
                     or not 0 <= ev.index <= t \
                     or not _ABS_PRICE_MIN <= ev.level \
                     <= _ABS_PRICE_MAX \
+                    or not _near_ref(ev.level, close) \
                     or ev.kind not in ("BOS", "CHOCH"):
                 ev = None
         sw = last_sweep
@@ -2340,6 +2440,8 @@ class MarketReader:
                     or not 0 <= sw.index <= t \
                     or not _ABS_PRICE_MIN <= sw.level \
                     <= _ABS_PRICE_MAX \
+                    or not _near_ref(sw.level, close) \
+                    or not _near_ref(sw.extreme, close) \
                     or not _ABS_PRICE_MIN <= sw.extreme \
                     <= _ABS_PRICE_MAX \
                     or (sw.direction == 1 and not sw.extreme
@@ -2351,20 +2453,27 @@ class MarketReader:
         sh = swing_highs[-8:]
         sl = swing_lows[-8:]
         for _tail, _kind in ((sh, "high"), (sl, "low")):
+            _seen_idx = set()
             for _s in _tail:
                 if type(_s) is not SwingPoint \
                         or type(_s.price) is not float \
                         or not _ABS_PRICE_MIN <= _s.price \
                         <= _ABS_PRICE_MAX \
+                        or not _near_ref(_s.price, close) \
                         or type(_s.index) is not int \
+                        or _s.index in _seen_idx \
                         or type(_s.confirmed_at) is not int \
                         or type(_s.kind) is not str \
                         or _s.kind != _kind \
                         or not 0 <= _s.index < _s.confirmed_at <= t:
+                    # Duplicate/foreign voices delegate: the
+                    # original scans past them for honest ones.
                     return _orig()
+                _seen_idx.add(_s.index)
         # pools: validate all, partition refs, heapq top-6.
         _above_c = []
         _below_c = []
+        _pool_seen = set()
         if _ABS_PRICE_MIN <= close <= _ABS_PRICE_MAX:
             for _seq, _p in enumerate(pools):
                 if type(_p) is not LiquidityPool \
@@ -2378,8 +2487,17 @@ class MarketReader:
                         or type(_p.created_at) is not int \
                         or not 0 <= _p.created_at <= t \
                         or _p.swept_at is not None \
-                        or _p.cleared_at is not None:
+                        or _p.cleared_at is not None \
+                        or not _near_ref(_p.price, close) \
+                        or (_p.price, _p.side, _p.strength,
+                            _p.created_at) in _pool_seen \
+                        or (_p.side == "ssl" and _p.price
+                            > close * (1 + 1e-12)) \
+                        or (_p.side == "bsl" and _p.price
+                            < close * (1 - 1e-12)):
                     return _orig()
+                _pool_seen.add((_p.price, _p.side, _p.strength,
+                                _p.created_at))
                 if _p.price > close:
                     _above_c.append((_p.price, _seq, _p))
                 elif _p.price < close:
@@ -2387,6 +2505,7 @@ class MarketReader:
         # zones: validate the latest-8 tail (original scans
         # newest-first collecting valid actives; an invalid
         # in the tail delegates wholesale).
+        _seen_created = set()
         for _g in fvgs[-8:]:
             if type(_g) is not FairValueGap \
                     or type(_g.top) is not float \
@@ -2399,9 +2518,14 @@ class MarketReader:
                     or type(_g.direction) is not int \
                     or _g.direction not in (1, -1) \
                     or type(_g.created_at) is not int \
+                    or _g.created_at in _seen_created \
+                    or not _near_ref(_g.top, close) \
+                    or not _near_ref(_g.bottom, close) \
                     or not 0 <= _g.created_at <= t \
                     or _g.mitigated_at is not None:
                 return _orig()
+            _seen_created.add(_g.created_at)
+        _seen_created = set()
         for _o in obs[-8:]:
             if type(_o) is not OrderBlock \
                     or type(_o.top) is not float \
@@ -2416,9 +2540,14 @@ class MarketReader:
                     or type(_o.created_at) is not int \
                     or not 0 <= _o.created_at <= t \
                     or type(_o.candle_index) is not int \
+                    or _o.created_at in _seen_created \
+                    or not _near_ref(_o.top, close) \
+                    or not _near_ref(_o.bottom, close) \
                     or not 0 <= _o.candle_index <= _o.created_at \
                     or _o.mitigated_at is not None:
                 return _orig()
+            _seen_created.add(_o.created_at)
+        _seen_broken = set()
         for _f in flips:
             if type(_f) is not FlipLevel \
                     or type(_f.price) is not float \
@@ -2428,25 +2557,32 @@ class MarketReader:
                     or _f.direction not in (1, -1) \
                     or type(_f.broken_at) is not int \
                     or type(_f.swing_index) is not int \
+                    or _f.broken_at in _seen_broken \
+                    or not _near_ref(_f.price, close) \
                     or not 0 <= _f.swing_index <= _f.broken_at <= t \
                     or _f.active is not True:
                 return _orig()
+            _seen_broken.add(_f.broken_at)
 
         # ---- scalar clamps, replicated exactly ----
         if not _ABS_PRICE_MIN <= close <= _ABS_PRICE_MAX:
             close = float("nan")
         if not 0 < atr <= _ABS_PRICE_MAX:
             atr = 0.0
+        if not math.isfinite(close) or atr > _SCALE_RATIO * close:
+            atr = 0.0
         if (daily_trend == "up" and daily_bias != 1) or \
                 (daily_trend == "down" and daily_bias != -1):
             daily_trend, daily_bias = "range", 0
-        if daily_swing_high is not None and not \
-                _ABS_PRICE_MIN <= daily_swing_high \
-                <= _ABS_PRICE_MAX:
+        if daily_swing_high is not None and not (
+                _ABS_PRICE_MIN <= daily_swing_high
+                <= _ABS_PRICE_MAX
+                and _near_ref(daily_swing_high, close)):
             daily_swing_high = None
-        if daily_swing_low is not None and not \
-                _ABS_PRICE_MIN <= daily_swing_low \
-                <= _ABS_PRICE_MAX:
+        if daily_swing_low is not None and not (
+                _ABS_PRICE_MIN <= daily_swing_low
+                <= _ABS_PRICE_MAX
+                and _near_ref(daily_swing_low, close)):
             daily_swing_low = None
         if daily_swing_high is not None \
                 and daily_swing_low is not None \
@@ -2466,7 +2602,8 @@ class MarketReader:
             <= _ABS_PRICE_MAX else None
         if (_shi is None) != (_slo is None) or (
                 _shi is not None and _slo is not None
-                and _shi < _slo):
+                and (_shi < _slo or not _near_ref(_shi, close)
+                     or not _near_ref(_slo, close))):
             _shi = _slo = None
         sess_hi = _shi if _shi is not None else float("nan")
         sess_lo = _slo if _slo is not None else float("nan")
@@ -2485,18 +2622,19 @@ class MarketReader:
             _a, _b = _range
             if _ABS_PRICE_MIN <= _a <= _ABS_PRICE_MAX \
                     and _ABS_PRICE_MIN <= _b <= _ABS_PRICE_MAX \
-                    and _a >= _b:
+                    and _near_ref(_a, close) \
+                    and _near_ref(_b, close) and _a >= _b:
                 r_hi, r_lo = _a, _b
         if r_hi is None:
             _w = slice(max(0, t - 50), t + 1)
             _hw = high[_w]
             _lw = low[_w]
-            _hw = _hw[np.isfinite(_hw)
-                      & (_hw >= _ABS_PRICE_MIN)
-                      & (_hw <= _ABS_PRICE_MAX)]
-            _lw = _lw[np.isfinite(_lw)
-                      & (_lw >= _ABS_PRICE_MIN)
-                      & (_lw <= _ABS_PRICE_MAX)]
+            _band = (close / _SCALE_RATIO, close * _SCALE_RATIO) \
+                if math.isfinite(close) else (np.inf, -np.inf)
+            _hw = _hw[np.isfinite(_hw) & (_hw >= _band[0])
+                      & (_hw <= _band[1])]
+            _lw = _lw[np.isfinite(_lw) & (_lw >= _band[0])
+                      & (_lw <= _band[1])]
             r_hi = float(np.max(_hw)) if len(_hw) \
                 else float("nan")
             r_lo = float(np.min(_lw)) if len(_lw) \

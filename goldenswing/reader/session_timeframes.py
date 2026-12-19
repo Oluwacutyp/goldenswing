@@ -159,21 +159,39 @@ def _trusted_tz(tz) -> bool:
         return True
     if type(tz) is timezone or type(tz) is ZoneInfo:
         return True
-    # A spoofed __module__ = "pytz.evil" is not proof: only
-    # genuine pytz/dateutil tzinfo classes are trusted.
-    try:
-        import pytz.tzinfo
+    return _exact_tzlib(tz)
 
-        if isinstance(tz, pytz.tzinfo.BaseTzInfo):
+def _exact_tzlib(tz) -> bool:
+    """Genuine pytz/dateutil zone, not a lying subclass.
+
+    isinstance alone trusted a pytz subclass overriding
+    utcoffset (23:00 UTC read as a NY killzone).  dateutil
+    zones must be the exact classes; pytz zones are dynamic
+    subclasses of Dst/StaticTzInfo (or exact UTC) that must
+    not override the offset methods."""
+    try:
+        from dateutil import tz as _dtz
+
+        if type(tz) in (_dtz.tzfile, _dtz.tzutc, _dtz.tzoffset,
+                        _dtz.tzrange, _dtz.tzstr):
             return True
     except Exception:  # noqa: BLE001, S110
         pass
     try:
-        from dateutil import tz as _dtz
+        import pytz
+        import pytz.tzinfo
 
-        return isinstance(tz, (_dtz.tzfile, _dtz.tzutc,
-                               _dtz.tzoffset, _dtz.tzrange,
-                               _dtz.tzstr))
+        if type(tz) is pytz.UTC:
+            return True
+        bases = (pytz.tzinfo.DstTzInfo, pytz.tzinfo.StaticTzInfo)
+        if type(tz).__bases__ not in ((bases[0],), (bases[1],)):
+            return False
+        return all(
+            getattr(type(tz), name) is getattr(
+                pytz.tzinfo.BaseTzInfo, name, None)
+            or getattr(type(tz), name) is getattr(
+                pytz.tzinfo.DstTzInfo, name, None)
+            for name in ("utcoffset", "dst", "tzname", "fromutc"))
     except Exception:  # noqa: BLE001
         return False
 
@@ -535,15 +553,20 @@ def tag_sessions(index) -> tuple[list[str], list[str | None]]:
     else:
         try:
             iterator = iter(index)
-        except TypeError:
+        except Exception:  # noqa: BLE001
             return names, kzs
     # Cap: an infinite/huge generator must not hang the reader.
-    for _n, ts in enumerate(iterator):
-        if _n >= 1_000_000:
-            break
-        n, k = session_of(ts)
-        names.append(n)
-        kzs.append(k)
+    # A generator raising mid-stream keeps the honest prefix;
+    # the tail is absent, never a crash.
+    try:
+        for _n, ts in enumerate(iterator):
+            if _n >= 1_000_000:
+                break
+            n, k = session_of(ts)
+            names.append(n)
+            kzs.append(k)
+    except Exception:  # noqa: BLE001, S110
+        pass
     return names, kzs
 
 
@@ -563,9 +586,9 @@ def _clean_clock_value(value):
         import re
 
         _ISO_CLOCK_RE = re.compile(
-            r"^\d{4}[-/]\d{2}[-/]\d{2}"
-            r"([T ]\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?"
-            r"\s*(Z|z|[+-]\d{2}:?\d{2})?)?$")
+            r"^[0-9]{4}[-/][0-9]{2}[-/][0-9]{2}"
+            r"([T ][0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]{1,9})?)?"
+            r"\s*(Z|z|[+-][0-9]{2}:?[0-9]{2})?)?$")
     if value is None or value is pd.NaT:
         return None
     if isinstance(value, str):
@@ -772,8 +795,9 @@ def _secret_shaped(text: str) -> bool:
             r"|authorization|private[_-]?key)")
     if _SECRET_RE.search(text):
         return True
-    return any(len(tok) >= 32 and "_" not in tok
-               and "-" not in tok and ":" not in tok
+    # Separators do not launder a credential: a long token
+    # stays secret-shaped with _/-/. joins (urlsafe/JWT dress).
+    return any(sum(c.isalnum() for c in tok) >= 32
                for tok in text.split())
 
 
@@ -817,13 +841,43 @@ def _clean_tags(tags):
         if not isinstance(tag, str):
             continue
         text = _stored_str(tag)
-        if text is None or text in out:
+        if text is None:
+            continue
+        text = text.strip()
+        # Case/space respellings are one voice, not duplicates.
+        if text.lower() in {t.lower() for t in out}:
             continue
         if 0 < len(text) <= 128 and all(
                 32 <= ord(c) < 127 for c in text) \
                 and not _secret_shaped(text):
             out.append(text)
     return tuple(out)
+
+
+_RESERVED_TAG_RE = None
+
+
+def _reserved_tag(text: str) -> bool:
+    """Reserved context stems under respelling: separator
+    swaps (killzone=ny_kz, entry-clock:M5), leet (k1llzone,
+    sessi0n) and case/space dress must not mint context the
+    mapping fields refuse to claim."""
+    global _RESERVED_TAG_RE
+    if _RESERVED_TAG_RE is None:
+        import re
+
+        _RESERVED_TAG_RE = re.compile(
+            r"^(session|killzone|entry[-_ ]?clock|amd|playbook"
+            r"|direction|bias|in[-_ ]?killzone|side"
+            r"|trigger[-_ ]?tf|zone[-_ ]?tf|bias[-_ ]?tf)"
+            r"\s*[:=/_\.\- ]")
+    leet = text.strip().lower().translate(
+        str.maketrans("013457", "oieast"))
+    if _RESERVED_TAG_RE.match(leet):
+        return True
+    squashed = "".join(c for c in leet if c.isalnum())
+    return squashed in ("manipulationinkillzone",) or \
+        leet.startswith(("qm_ms keeps", "qm_di keeps"))
 
 
 @dataclass(frozen=True)
@@ -900,18 +954,22 @@ class SessionMapping:
                 "qm_d1 keeps D1 clock; session is annotation only")
         elif self.playbook:
             _expected.add(f"playbook:{self.playbook}")
-        _reserved = ("session:", "killzone:", "entry_clock:",
-                     "amd:", "playbook:", "direction:", "bias:",
-                     "bias_tf:", "zone_tf:", "trigger_tf:",
-                     "in_killzone:", "side:")
         object.__setattr__(self, "tags", tuple(
             t for t in _clean_tags(self.tags)
-            if t in _expected or not (
-                t.strip().lower().startswith(_reserved)
-                or t.strip().lower()
-                == "manipulation_in_killzone"
-                or t.strip().lower().startswith(
-                    ("qm_m5 keeps", "qm_d1 keeps")))))
+            if t in _expected or not _reserved_tag(t)))
+
+    def __setstate__(self, state) -> None:
+        # Restore (pickle/copy) bypasses __init__/__post_init__:
+        # a crafted state must re-canonicalize, never mint a
+        # killzone/clock the constructor would refuse.
+        if isinstance(state, tuple):
+            state = state[1] or {}
+        if not isinstance(state, dict):
+            state = {}
+        for name in ("session", "killzone", "bias_tf", "zone_tf",
+                     "trigger_tf", "amd_phase", "playbook", "tags"):
+            object.__setattr__(self, name, state.get(name))
+        self.__post_init__()
 
     @property
     def entry_clock(self) -> str:
@@ -1017,13 +1075,32 @@ def attach_session_context(signal, ts, *, amd_phase: str | None = None,
     ctx = {}
     if isinstance(existing, dict):
         try:
-            for key, val in dict.items(existing):
+            for _n, (key, val) in enumerate(dict.items(existing)):
+                if _n >= 256 or len(ctx) >= 64:
+                    break
                 plain = _stored_str(key)
-                name = plain if plain is not None else key
-                # Case/space shadow keys ("Session", " session ")
-                # must not sit beside the real session entry.
-                if isinstance(name, str) \
-                        and name.strip().lower() == "session":
+                if plain is None:
+                    continue  # non-text keys never journal
+                name = plain.strip()
+                # Shadow keys under case/space/leet/separator
+                # respelling ("sessi0n", "killzone", "direction")
+                # and credential keys/values must not ride
+                # beside the real session entry into a journal.
+                squashed = "".join(
+                    c for c in name.lower().translate(
+                        str.maketrans("013457", "oieast"))
+                    if c.isalnum())
+                if squashed in (
+                        "session", "killzone", "direction", "side",
+                        "bias", "entryclock", "inkillzone",
+                        "apikey", "token", "secret", "password",
+                        "passwd", "authorization", "privatekey",
+                        "credential", "credentials") or \
+                        squashed.startswith(
+                            ("apikey", "secret", "password")):
+                    continue
+                if isinstance(val, str) and _secret_shaped(
+                        _stored_str(val) or ""):
                     continue
                 if name not in ctx:
                     ctx[name] = val

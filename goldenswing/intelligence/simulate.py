@@ -401,6 +401,17 @@ def simulate_setup(setup: Setup, as_of: pd.Timestamp,
             f"window at {corrupt[0]} — time compressed, outcome "
             "cannot be recorded honestly")
     direction, entry, stop, targets = geometry
+    if len(frame):
+        # Foreign-scale replay bars (FX bars for a gold setup,
+        # an epsilon setup on gold bars) mint a fabricated
+        # fill/stop R, never an outcome (reader10c).
+        lo = float(frame["low"].min())
+        hi = float(frame["high"].max())
+        if hi < entry / 5 or lo > entry * 5:
+            raise ValueError(
+                "replay bars are at a foreign scale vs the "
+                "setup entry — outcome cannot be recorded "
+                "honestly")
     # A setup may carry no targets (some detector signals have no
     # pools ahead) — then the exit can only be the stop or expiry;
     # the simulation records that honestly instead of crashing.

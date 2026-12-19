@@ -357,11 +357,13 @@ def explain_relationships(
     # agreeing (intel9b): genuine clocks' pivot lists differ.
     seen_swings = {}
     for tf, st in list(valid.items()):
-        if st is None or not st.swings:
+        if st is None or not (st.swings or st.levels):
             continue
+        # Epsilon-respelled prices are the same copied voice
+        # (reader10c), and a copied level list likewise.
         sig = tuple(sorted(
-            (item["kind"], item["ts"], item["price"])
-            for item in st.swings))
+            (item["kind"], item["ts"], round(item["price"], 6))
+            for item in (*st.swings, *st.levels)))
         if sig in seen_swings:
             valid[tf] = None
             valid[seen_swings[sig]] = None

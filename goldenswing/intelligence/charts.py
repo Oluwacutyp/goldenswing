@@ -40,6 +40,7 @@ from .data import (
     MAX_PRICE,
     MAX_VOLUME,
     TF_MINUTES,
+    canonical_symbol,
     clean_text,
     closed_bars,
     dropped_closed,
@@ -52,6 +53,7 @@ from .data import (
     plain_str,
     plain_tf,
     sound_bars,
+    symbol_scale_ok,
     to_utc,
 )
 from .setup import copy_setup, validate_setup
@@ -111,23 +113,7 @@ def _text_ok(v, cap: int, *, allow_empty: bool = False,
 
 
 def _symbol_ok(v) -> str | None:
-    import unicodedata as _ud
-    text = clean_text(v, 64)
-    if text is None:
-        return None
-    if text != text.strip():
-        return None  # padded symbol is a respelled identity
-    clean = _ud.normalize("NFKC", text)
-    if _claim_symbol(clean):
-        return None  # TAKE/L1VE is not an instrument (chart8c)
-    clean = clean.replace("/", "").replace("_", "")
-    if not re.fullmatch(
-            r"[A-Za-z0-9][A-Za-z0-9._#+\-]{0,31}", clean):
-        return None
-    # Case is a respelling: xauusd is XAUUSD, canonicalized
-    # (a broker suffix after the dot keeps its case: XAUUSD.m).
-    base, dot, suffix = clean.partition(".")
-    return base.upper() + dot + suffix
+    return canonical_symbol(v)
 
 
 def _price_ok(v) -> float | None:
@@ -212,7 +198,7 @@ def _scrub_claims(clean: str) -> str:
     clean = re.sub(r"!?\[([^\]]*)\]\s*\([^)]*\)", r"\1",
                    clean)
     clean = re.sub(r"\[[0-9;]*m", "", clean)
-    toks = clean.split(" ")
+    toks = clean.split()
     out = []
     i = 0
     while i < len(toks):
@@ -248,7 +234,9 @@ def _scrub_claims(clean: str) -> str:
         # word beside them (chart9c): ghp_/sk-/xoxb-/telegram
         # bot/AKIA values rode labels verbatim.
         if re.match(r"(?i)(?:gh[pousr]_|github_pat_|"
-                    r"sk-(?:ant-)?|xox[baprs]-)"
+                    r"sk-(?:ant-)?|xox[baprs]-|"
+                    r"(?:sk|rk)_(?:live|test)_|whsec_|hf_|npm_|"
+                    r"xai-|gsk_|dop_v1_)"
                     r"[A-Za-z0-9_-]{4,}$", core) or re.match(
                     r"[0-9]{6,}:[A-Za-z0-9_-]{15,}$", core) \
                 or re.match(r"AKIA[0-9A-Z]{12,}$", core):
@@ -358,31 +346,8 @@ def _claim_symbol(clean: str) -> bool:
 
 
 
-_MAJOR_FX = ("EURUSD", "GBPUSD", "AUDUSD", "NZDUSD",
-             "USDCAD", "USDCHF")
-
-
 def _scale_ok(symbol, median) -> bool:
-    """Median close at the named instrument's scale (chart8c):
-    gold candles under EURUSD.m (or FX under XAUUSD) are
-    another series, never dressed as this one."""
-    if not isinstance(symbol, str) or median is None:
-        return True
-    # Separator spellings are the same instrument (chart9c):
-    # XAU/USD and EUR-USD escaped the family check because the
-    # symbol cleaner blanked them before judging scale.
-    up = re.sub(r"[^A-Z0-9]", "", symbol.upper())
-    if up.startswith(("XAU", "GOLD", "GC")):
-        # BTC-scale (67000) and JPY-scale (155) bars as gold
-        # sat inside the old 50-100000 band (chart9c).
-        return 200.0 <= median <= 30000.0
-    if up.startswith(_MAJOR_FX):
-        return 0.1 <= median <= 10.0
-    if up.startswith("USDJPY"):
-        return 20.0 <= median <= 500.0
-    if up.startswith("XAG"):
-        return 2.0 <= median <= 500.0
-    return True
+    return symbol_scale_ok(symbol, median)
 
 
 def _scrub_lines(text):

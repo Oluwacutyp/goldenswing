@@ -16,20 +16,39 @@ import pandas as pd
 
 
 def _real_tzlib(tz) -> bool:
-    """True only for genuine pytz/dateutil tzinfo classes."""
-    try:
-        import pytz.tzinfo
+    return _exact_tzlib(tz)
 
-        if isinstance(tz, pytz.tzinfo.BaseTzInfo):
+def _exact_tzlib(tz) -> bool:
+    """Genuine pytz/dateutil zone, not a lying subclass.
+
+    isinstance alone trusted a pytz subclass overriding
+    utcoffset (23:00 UTC read as a NY killzone).  dateutil
+    zones must be the exact classes; pytz zones are dynamic
+    subclasses of Dst/StaticTzInfo (or exact UTC) that must
+    not override the offset methods."""
+    try:
+        from dateutil import tz as _dtz
+
+        if type(tz) in (_dtz.tzfile, _dtz.tzutc, _dtz.tzoffset,
+                        _dtz.tzrange, _dtz.tzstr):
             return True
     except Exception:  # noqa: BLE001, S110
         pass
     try:
-        from dateutil import tz as _dtz
+        import pytz
+        import pytz.tzinfo
 
-        return isinstance(tz, (_dtz.tzfile, _dtz.tzutc,
-                               _dtz.tzoffset, _dtz.tzrange,
-                               _dtz.tzstr))
+        if type(tz) is pytz.UTC:
+            return True
+        bases = (pytz.tzinfo.DstTzInfo, pytz.tzinfo.StaticTzInfo)
+        if type(tz).__bases__ not in ((bases[0],), (bases[1],)):
+            return False
+        return all(
+            getattr(type(tz), name) is getattr(
+                pytz.tzinfo.BaseTzInfo, name, None)
+            or getattr(type(tz), name) is getattr(
+                pytz.tzinfo.DstTzInfo, name, None)
+            for name in ("utcoffset", "dst", "tzname", "fromutc"))
     except Exception:  # noqa: BLE001
         return False
 
@@ -160,14 +179,19 @@ def tag_sessions(index: pd.DatetimeIndex) -> tuple[list[str], list[bool]]:
     else:
         try:
             iterator = iter(index)
-        except TypeError:
+        except Exception:  # noqa: BLE001
             return names, kzs
     # Cap: an infinite/huge generator must not hang the reader;
-    # past the cap the tail is absent, never guessed.
-    for _n, ts in enumerate(iterator):
-        if _n >= 1_000_000:
-            break
-        n, k = session_of(ts)
-        names.append(n)
-        kzs.append(k)
+    # past the cap the tail is absent, never guessed.  A
+    # generator raising mid-stream keeps the honest prefix;
+    # the tail is absent, never a crash.
+    try:
+        for _n, ts in enumerate(iterator):
+            if _n >= 1_000_000:
+                break
+            n, k = session_of(ts)
+            names.append(n)
+            kzs.append(k)
+    except Exception:  # noqa: BLE001, S110
+        pass
     return names, kzs
