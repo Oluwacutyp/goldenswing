@@ -29,6 +29,7 @@ import functools
 import math
 import os
 import re
+import threading
 import time
 import unicodedata
 from dataclasses import dataclass, field
@@ -104,6 +105,46 @@ def _norm_word(raw) -> str:
     if type(raw) is not str:
         return ""
     return _canon_word(raw)
+
+
+def _fold_field(raw) -> str:
+    """Field name folded (exec10b): percent-encoding, leet,
+    separators, homoglyphs — a twin beside the exact field is
+    the same field in costume."""
+    if not isinstance(raw, str):
+        return ""
+    text = str.__str__(raw)
+    for _ in range(3):
+        decoded = re.sub(
+            r"%([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), text)
+        if decoded == text:
+            break
+        text = decoded
+    folded = "".join(
+        c for c in _canon_word(text) if c not in "_-. \t\x00")
+    leet = {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+            "7": "t", "8": "b", "@": "a", "$": "s", "l": "i"}
+    return "".join(leet.get(c, c) for c in folded)
+
+
+def _twin_fields(obj, known) -> list:
+    folds = {_fold_field(k) for k in known}
+    keys = []
+    try:
+        stored = object.__getattribute__(obj, "__dict__")
+    except Exception:  # noqa: BLE001
+        stored = None
+    if type(stored) is dict:
+        keys.extend(dict.keys(stored))
+    for klass in type(obj).__mro__:
+        try:
+            keys.extend(dict.keys(vars(klass)))
+        except Exception:  # noqa: BLE001,S112
+            continue
+    return [k for k in keys[:1024]
+            if not (type(k) is str and k in known)
+            and _fold_field(k) in folds]
 
 
 _BIDI_CONTROLS = frozenset(
@@ -652,6 +693,17 @@ def _signal_ok(signal, *, bar_t: int | None = None,
     current bar when the loop knows it (stale/future signals
     emitted and dispatched), inside the frame when known.
     Attribute reads that raise are unreadable, never a crash."""
+    # Exec10b: junk bounds (bar_t=True/"100", n_bars="200")
+    # passed or crashed the gate; respelled twin fields beside
+    # the signal identity are ambiguous, never a pass.
+    if bar_t is not None and (type(bar_t) is not int
+                              or bar_t < 0):
+        return False
+    if n_bars is not None and (type(n_bars) is not int
+                               or n_bars <= 0):
+        return False
+    if _twin_fields(signal, ("direction", "score", "index")):
+        return False
     try:
         direction = _exact_int(getattr(signal, "direction", None))
         score = _valid_score(getattr(signal, "score", None))
@@ -691,11 +743,14 @@ def _dispatch_ok(result) -> bool:
     # ("✅ NOT TAKEN", "📄 refused"), counted as a paper fill.
     # Placed truth carries the placed shape (lots @ price,
     # ticket) and no refusal wording anywhere.
-    lowered = text.casefold()
+    # Exec10b: refusal wording folded — "not\u200btaken",
+    # "NOT-TAKEN", homoglyph "refusеd" counted as a fill.
+    folded = _canon_word(text)
+    folded = "".join(c for c in folded if c not in "_-.")
     return text.startswith(("✅", "📄")) \
-        and "lots @" in lowered and "(ticket" in lowered \
-        and not any(word in lowered for word in (
-            "not taken", "refused", "unknown", "⛔"))
+        and "lots@" in folded and "(ticket" in folded \
+        and not any(word in folded for word in (
+            "nottaken", "refused", "unknown", "⛔"))
 
 
 _log = logging.getLogger(__name__)
@@ -3123,7 +3178,8 @@ class _LiveManager:
             getattr(self.notifier, method)(**kw)
         except Exception as exc:  # notifying never breaks management
             self.runner.journal.log_note(
-                f"position notify {method} failed: {exc}")
+                f"position notify {method} failed: "
+                f"{type(exc).__name__}")
 
     def _adopt(self, position, bar_index: int) -> None:
         # Snapshot once (exec7c): flipping position/alert
@@ -3140,7 +3196,14 @@ class _LiveManager:
             entry_price = getattr(position, "entry_price", None)
         except Exception:  # noqa: BLE001 - unreadable row
             return
-        if ticket is None or ticket in self.tracked:
+        if ticket is None or _twin_fields(position, (
+                "ticket", "alert_id", "symbol", "direction",
+                "volume", "entry_price")):
+            return
+        if type(self.tracked) is not dict:
+            self.tracked = dict(self.tracked) \
+                if isinstance(self.tracked, dict) else {}
+        if ticket in dict.keys(self.tracked):
             return
         _instrument = getattr(
             getattr(self.runner, "cfg", None), "instrument",
@@ -3151,7 +3214,8 @@ class _LiveManager:
         _alert_key = _canon_word(alert_id)
         if _alert_key and any(
                 _canon_word(getattr(p, "alert_id", ""))
-                == _alert_key for p in list(self.tracked.values())):
+                == _alert_key for p in list(
+                    dict.values(self.tracked))):
             return
         try:
             alert = self.runner._alerts.get(alert_id)
@@ -3188,11 +3252,37 @@ class _LiveManager:
             instrument=symbol)
 
     def on_bar(self, bar: dict, df: pd.DataFrame) -> None:
+        # Exec10b exactly-once management: a close/notify
+        # callback re-entering on_bar dispatched the same
+        # close twice (tracking deletes only after booking).
+        _lock = getattr(self, "_on_bar_lock", None)
+        if type(_lock) is not type(threading.Lock()):
+            _lock = threading.Lock()
+            self._on_bar_lock = _lock
+        if getattr(self, "_on_bar_active", False) is not False \
+                or not _lock.acquire(blocking=False):
+            try:
+                self.runner.journal.log_note(
+                    "live manager on_bar reentrant/duplicate "
+                    "refused — one management pass in flight")
+            except Exception:  # noqa: BLE001,S110
+                pass
+            return
+        self._on_bar_active = True
+        try:
+            return self._on_bar_locked(bar, df)
+        finally:
+            self._on_bar_active = False
+            _lock.release()
+
+    def _on_bar_locked(self, bar: dict, df: pd.DataFrame) -> None:
         # Size5c: a junk bar crashed management for every
         # position (KeyError on index); corrupt bar = absent.
         if not isinstance(bar, dict):
             return
-        bar_index = _exact_int(bar.get("index"))
+        bar_index = _exact_int(
+            dict.get(bar, "index") if isinstance(bar, dict)
+            else None)
         if bar_index is None or bar_index < 0:
             return
         # Exec6c: a junk/raising positions fetch read as "every
@@ -3203,7 +3293,8 @@ class _LiveManager:
             _raw_positions = self.mt5.positions()
         except Exception as exc:  # noqa: BLE001
             self.runner.journal.log_note(
-                f"positions fetch failed ({exc}) — tracking kept")
+                "positions fetch failed "
+                f"({type(exc).__name__}) — tracking kept")
             return
         if not isinstance(_raw_positions, (list, tuple)):
             self.runner.journal.log_note(
@@ -3215,11 +3306,26 @@ class _LiveManager:
         _rows = list(list.__iter__(_raw_positions)) \
             if isinstance(_raw_positions, list) \
             else list(tuple.__iter__(_raw_positions))
+        # Exec10b: an oversize book truncated at 256 read the
+        # rest as broker-closed and dropped their tracking —
+        # unknowable book keeps tracking, named.
+        if len(_rows) > 256:
+            self.runner.journal.log_note(
+                f"positions book oversize ({len(_rows)} rows) "
+                "— tracking kept, no fabricated closes")
+            return
         _own_magic = getattr(self.mt5, "magic", None)
         positions = {}
-        for p in _rows[:256]:
-            ticket = _exact_int(getattr(p, "ticket", None))
-            _magic = getattr(p, "magic", None)
+        for p in _rows:
+            try:
+                ticket = _exact_int(getattr(p, "ticket", None))
+                _magic = getattr(p, "magic", None)
+            except Exception:  # noqa: BLE001 - unreadable row
+                # One raising row crashed management for every
+                # position; the book is unknowable, keep it.
+                self.runner.journal.log_note(
+                    "positions row unreadable — tracking kept")
+                return
             if ticket is None or ticket <= 0 \
                     or type(_magic) is not int \
                     or type(_own_magic) is not int \
@@ -3232,7 +3338,7 @@ class _LiveManager:
         for ticket, p in positions.items():
             if ticket not in self.tracked:
                 self._adopt(p, bar_index)
-        for ticket in list(self.tracked):
+        for ticket in list(dict.keys(self.tracked)):
             pos = self.tracked[ticket]
             live = positions.get(ticket)
             if live is None:                    # closed by broker SL/TP
@@ -3252,7 +3358,7 @@ class _LiveManager:
             prev_trail = getattr(pos, "trail_level", None)
             for ev in self.stepper.step(pos, bar, bar_index):
                 _ev_kind = getattr(ev, "kind", None)
-                _ev_kind = str.__str__(_ev_kind) \
+                _ev_kind = _canon_word(_ev_kind) \
                     if isinstance(_ev_kind, str) else ""
                 if _ev_kind == "partial":
                     res = self.mt5.close_position(ticket, ev.volume)
@@ -3405,7 +3511,7 @@ class _LiveManager:
         # journaled twice and double-booked the streak (the
         # paper seam had the guard, this one did not).
         _seen = getattr(self, "_legacy_close_seen", None)
-        if not isinstance(_seen, set):
+        if type(_seen) is not set:
             _seen = self._legacy_close_seen = set()
         _ticket = getattr(pos, "ticket", None)
         _alert = _canon_word(getattr(pos, "alert_id", ""))
@@ -3487,7 +3593,8 @@ class _LiveManager:
             self.runner.guards.record_outcome(pnl, _bal, equity=_eq)
         except Exception as exc:  # noqa: BLE001 — flagged
             self._risk_outcome_unbooked = (
-                f"legacy close ticket {_ticket}: {exc}")
+                f"legacy close ticket {_ticket}: "
+                f"{type(exc).__name__}")
             try:
                 self.runner.journal.log_note(
                     "legacy close outcome not booked "

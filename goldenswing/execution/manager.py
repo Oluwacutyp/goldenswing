@@ -392,7 +392,11 @@ class ExitStepper:
             entry_price=fill, signal_bar=signal_bar,
             entry_bar=ebar if ebar is not None else signal_bar,
             invalidation=stop_loss, stop0=stop0, risk_price=risk,
-            targets=targets, partial_price=partial_price, atr=atr)
+            targets=targets, partial_price=partial_price, atr=atr,
+            # Exec10c: the scalp flag was dropped at open, so
+            # the scalp holding cap never saw a paper/manager
+            # scalp (tick manager re-stamped its own copy).
+            is_scalp=getattr(request, "is_scalp", False) is True)
 
     def step(self, pos: TrackedPosition, bar: dict,
              bar_index: int) -> list[ExitEvent]:
@@ -699,7 +703,8 @@ class ExitStepper:
             if isinstance(_reason, str):
                 _reason = str.__str__(_reason)
             if _reason not in (
-                    "stop", "trail", "timeout", "partial", "manual"):
+                    "stop", "trail", "timeout", "partial", "manual",
+                    "stop_out_blowup"):
                 return
             pos.volume = 0.0
             pos.closed = True

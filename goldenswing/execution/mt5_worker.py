@@ -70,10 +70,56 @@ _SECRET_KEY_NORMS = frozenset((
 def _key_norm(key) -> str:
     import unicodedata
     text = unicodedata.normalize("NFKC", key).casefold()
-    return "".join(c for c in text
+    # Homoglyph + leet folds (exec10c): pass\u0430word /
+    # p4ssword leaked past the secret-key set.
+    homoglyphs = {"\u0430": "a", "\u0435": "e", "\u043e": "o",
+                  "\u0440": "p", "\u0441": "c", "\u0445": "x",
+                  "\u0443": "y", "\u0456": "i", "\u0458": "j",
+                  "\u0455": "s", "\u04bb": "h", "\u043c": "m",
+                  "\u043d": "h", "\u0442": "t", "\u0432": "b",
+                  "\u043a": "k"}
+    leet = {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+            "7": "t", "8": "b", "@": "a", "$": "s"}
+    folded = []
+    for i, c in enumerate(text):
+        if c in leet:
+            prev = text[i - 1] if i else ""
+            nxt = text[i + 1] if i + 1 < len(text) else ""
+            if (prev.isalpha() and not nxt.isdigit()) or \
+                    (nxt.isalpha() and not (
+                        prev.isalpha() or prev.isdigit())):
+                c = leet[c]
+        folded.append(homoglyphs.get(c, c))
+    return "".join(c for c in folded
                    if c not in "_- ."
                    and unicodedata.category(c)
                    not in ("Mn", "Me", "Cf"))
+
+
+def _is_secret_key(key) -> bool:
+    """Compound secret keys too (exec10c): access_token /
+    client_secret / private_key / session_cookie rode
+    verbatim because only the bare nouns were listed."""
+    if not isinstance(key, str):
+        return False
+    norm = _key_norm(key)
+    return norm in _SECRET_KEY_NORMS or norm.endswith((
+        "token", "secret", "password", "passwd", "apikey",
+        "privatekey", "cookie", "credential", "credentials"))
+
+
+def _scrub_error(text: str, known_pw) -> str:
+    """Error-reply secret scrub (exec10c): the JSON-quoted
+    shape {"password": "..."} and compound keys
+    (client_secret=) rode past the bare password= regex."""
+    import re as _re
+    if isinstance(known_pw, str) and known_pw:
+        text = text.replace(known_pw, "<redacted>")
+    return _re.sub(
+        r"(?i)[\"']?[\w-]*?(?:p[a4]ssw[o0]rd|passwd|secret|"
+        r"token|api[_-]?key|private[_-]?key|credential\w*|"
+        r"cookie)[\"']?\s*[:=]\s*[\"']?[^\s\"']+",
+        "<redacted>", text)
 
 
 # ------------------------------------------------------------------ JSON
@@ -144,8 +190,8 @@ def _json_safe(value, _depth=0):
             # Secrets never ride a result (exec9b): a result
             # dict carrying password/token leaked verbatim to
             # parent consumers and journals.
-            out[key_s] = None if _key_norm(key_s) \
-                in _SECRET_KEY_NORMS else _json_safe(
+            out[key_s] = None if _is_secret_key(key_s) \
+                else _json_safe(
                     item, _depth + 1)
         return out
     if isinstance(value, (list, tuple)):
@@ -294,11 +340,17 @@ class _Worker:
         # One account identity (exec9b): feed demo evidence
         # must never inherit onto an executor connected to a
         # different login/server by explicit hello connect.
-        for field in ("login", "password", "server"):
-            feed_val = getattr(feed_cfg, field, None)
+        # One-sided identity too (exec10c): feed attach
+        # (login None) beside an explicit executor login
+        # connected the executor to an account the feed
+        # never proved; the terminal pin is identity too.
+        for field, feed_val in (
+                ("login", feed_cfg.login),
+                ("password", feed_cfg.password),
+                ("server", feed_cfg.server),
+                ("path", feed_cfg.terminal_path)):
             conn_val = conn.get(field)
-            if feed_val is not None and conn_val is not None \
-                    and feed_val != conn_val:
+            if conn_val is not None and conn_val != feed_val:
                 raise TypeError(
                     f"hello connect {field} differs from feed "
                     "cfg — one account identity only")
@@ -321,11 +373,18 @@ class _Worker:
         # feed cfg's (terminal pin + credentials) unless hello
         # carried explicit ones.
         feed_ok, feed_msg = self.feed.connect()
-        if not conn:
-            conn = {"path": feed_cfg.terminal_path,
-                    "login": feed_cfg.login,
-                    "password": feed_cfg.password,
-                    "server": feed_cfg.server}
+        conn = {"path": conn.get("path")
+                if conn.get("path") is not None
+                else feed_cfg.terminal_path,
+                "login": conn.get("login")
+                if conn.get("login") is not None
+                else feed_cfg.login,
+                "password": conn.get("password")
+                if conn.get("password") is not None
+                else feed_cfg.password,
+                "server": conn.get("server")
+                if conn.get("server") is not None
+                else feed_cfg.server}
         exec_ok, exec_msg = self.executor.connect(
             path=conn.get("path"), login=conn.get("login"),
             password=conn.get("password"), server=conn.get("server"))
@@ -357,7 +416,17 @@ class _Worker:
             # reconnect at another account.  A redacted
             # password (None) preserves the existing one.
             current = self.feed.cfg
-            for field in ("login", "server", "terminal_path"):
+            # Credential mint from absent (exec10c): login/
+            # server flipping None->value on a tick envelope
+            # re-pointed the next reconnect at an account
+            # hello never proved.  Any change refuses.
+            for field in ("login", "server"):
+                if getattr(new_cfg, field, None) != getattr(
+                        current, field, None):
+                    raise TypeError(
+                        f"feed_cfg {field} change refused — "
+                        "identity changes via hello/connect")
+            for field in ("terminal_path", "warmup_cache_dir"):
                 old = getattr(current, field, None)
                 new = getattr(new_cfg, field, None)
                 if old is not None and new is not None \
@@ -370,11 +439,22 @@ class _Worker:
             if new_cfg.password is None:
                 new_cfg.password = getattr(
                     current, "password", None)
-            elif getattr(current, "password", None) is not None \
-                    and new_cfg.password != current.password:
+            elif new_cfg.password != getattr(
+                    current, "password", None):
                 raise TypeError(
                     "feed_cfg password change refused — "
                     "identity changes via hello/connect")
+            # Symbol flip (exec10c): a tick envelope flipping
+            # XAUUSD->EURUSD fetched foreign bars as gold;
+            # only the broker gold-variant sync stands.
+            import re as _re
+            _gold = r"XAUUSD(?:[._-][A-Za-z0-9]{1,6}|[A-Za-z])?"
+            if new_cfg.symbol != current.symbol and not (
+                    _re.fullmatch(_gold, current.symbol or "")
+                    and _re.fullmatch(_gold, new_cfg.symbol)):
+                raise TypeError(
+                    "feed_cfg symbol change refused — foreign "
+                    "instrument never flips the book")
             self.feed.cfg = new_cfg
 
     def _coerce_args(self, method: str, args: dict) -> dict:
@@ -477,16 +557,25 @@ class _Worker:
                 if method == "executor.connect" \
                         and self.feed is not None:
                     cfg = self.feed.cfg
-                    for field in ("login", "password",
-                                  "server"):
-                        old = getattr(cfg, field, None)
+                    # Terminal pin + one-sided identity
+                    # (exec10c): path flipping to another
+                    # terminal install, or a login minted
+                    # where the feed attached, split the
+                    # one connection into two accounts.
+                    args = dict(args)
+                    for field, old in (
+                            ("login", cfg.login),
+                            ("password", cfg.password),
+                            ("server", cfg.server),
+                            ("path", cfg.terminal_path)):
                         new = args.get(field)
-                        if old is not None and new is not None \
-                                and old != new:
+                        if new is not None and new != old:
                             raise TypeError(
                                 f"executor connect {field} "
                                 "differs from feed cfg — one "
                                 "account identity only")
+                        if new is None:
+                            args[field] = old
                 return getattr(owner, name)(**args)
         raise RuntimeError(f"unknown worker method {method!r}")
 
@@ -592,13 +681,7 @@ def main() -> int:
             known_pw = getattr(
                 getattr(worker.feed, "cfg", None),
                 "password", None) if worker.feed else None
-            if isinstance(known_pw, str) and known_pw:
-                error = error.replace(known_pw, "<redacted>")
-            import re as _re
-            error = _re.sub(
-                r"(?i)(password|passwd|secret|token)"
-                r"(\s*[=:]\s*)\S+",
-                r"\1\2<redacted>", error)
+            error = _scrub_error(error, known_pw)
             reply = {"id": req_id, "ok": False,
                      "error": error[:2000],
                      "symbol": symbol}

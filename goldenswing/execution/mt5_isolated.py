@@ -94,8 +94,7 @@ def _redact_args(value, _depth=0):
         return "<...>"
     if isinstance(value, dict):
         return {
-            k: ("<redacted>" if isinstance(k, str)
-                and _key_norm(k) in _SECRET_KEY_NORMS
+            k: ("<redacted>" if _is_secret_key(k)
                 else _redact_args(v, _depth + 1))
             for k, v in list(dict.items(value))[:64]}
     if isinstance(value, (list, tuple)):
@@ -104,7 +103,13 @@ def _redact_args(value, _depth=0):
             else list(tuple.__iter__(value))
         return [_redact_args(v, _depth + 1) for v in items[:64]]
     if isinstance(value, str):
-        return str.__str__(value)[:200]
+        # Secret shapes inside a string value too (exec10c):
+        # a comment carrying password=... printed verbatim.
+        return re.sub(
+            r"(?i)[\w-]*?(?:p[a4]ssw[o0]rd|passwd|secret|"
+            r"token|api[_-]?key|private[_-]?key|cookie)"
+            r"[\"']?\s*[:=]\s*[\"']?[^\s\"']+",
+            "<redacted>", str.__str__(value))[:200]
     return value
 
 
@@ -164,14 +169,34 @@ def _key_norm(key) -> str:
                   "\u0455": "s", "\u04bb": "h", "\u043c": "m",
                   "\u043d": "h", "\u0442": "t", "\u0432": "b",
                   "\u043a": "k"}
+    leet = {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+            "7": "t", "8": "b", "@": "a", "$": "s"}
     out = []
-    for ch in text:
+    for i, ch in enumerate(text):
         if unicodedata.category(ch) in ("Mn", "Me", "Cf"):
             continue
         if ch in "_- .":
             continue
+        if ch in leet:
+            prev = text[i - 1] if i else ""
+            nxt = text[i + 1] if i + 1 < len(text) else ""
+            if (prev.isalpha() and not nxt.isdigit()) or \
+                    (nxt.isalpha() and not (
+                        prev.isalpha() or prev.isdigit())):
+                ch = leet[ch]
         out.append(homoglyphs.get(ch, ch))
     return "".join(out)
+
+
+def _is_secret_key(key) -> bool:
+    """Compound/leet secret keys (exec10c): access_token /
+    client_secret / p4ssword leaked through kill reports."""
+    if not isinstance(key, str):
+        return False
+    norm = _key_norm(key)
+    return norm in _SECRET_KEY_NORMS or norm.endswith((
+        "token", "secret", "password", "passwd", "apikey",
+        "privatekey", "cookie", "credential", "credentials"))
 
 
 def _plain_dict(value) -> dict | None:
@@ -459,9 +484,12 @@ class _WorkerClient:
                     f"worker reply corrupt in {method}: "
                     f"envelope keys {sorted(reply)!r}")
             symbol = _wire_symbol(reply.get("symbol"))
-            if symbol is not None:
-                self._last_symbol = symbol
             if reply.get("ok") is True:
+                # Error replies never sync (exec10c): a forged
+                # error carrying a gold variant flipped the
+                # parent cfg symbol on a failed call.
+                if symbol is not None:
+                    self._last_symbol = symbol
                 if "result" not in reply:
                     raise RuntimeError(
                         f"worker reply corrupt in {method}: "
@@ -534,19 +562,22 @@ class _WorkerClient:
         try:
             print(f"MT5: native call killed the worker — {text} "
                   "— worker respawns on the next call", flush=True)
-        except Exception:  # noqa: BLE001, S110 - console never breaks
+        except BaseException:  # noqa: BLE001, S110 - console never breaks
             pass
         if self.marker_path is not None:
             try:
                 Path(self.marker_path).write_text(
                     f"{stamp} {text}\n", encoding="utf-8",
                     errors="replace")
-            except Exception:  # noqa: BLE001, S110 - marker best-effort
+            except BaseException:  # noqa: BLE001, S110 - marker best-effort
                 pass
         if self.on_native_kill is not None:
             try:
                 self.on_native_kill(exc)
-            except Exception:  # noqa: BLE001, S110 - callback never breaks
+            except BaseException:  # noqa: BLE001, S110
+                # Exec10c: a callback BaseException replaced
+                # the named NativeCallKilled, inviting a blind
+                # retry of the killed call.
                 pass
 
     def stop(self) -> None:
@@ -1419,7 +1450,10 @@ class IsolatedMT5Executor:
             result = self._call(method, args)
         except NativeCallKilled:
             raise
-        except Exception as exc:  # noqa: BLE001 — post-send unknown
+        except BaseException as exc:  # noqa: BLE001 — post-send
+            # Exec10c twin of exec9a direct: an interrupt
+            # landing after the send is unknown-outcome once,
+            # never an escape inviting a blind retry.
             return self._unknown(
                 what, f"call raised {type(exc).__name__}: {exc}",
                 wire_kw.get("ticket"))
@@ -1671,7 +1705,7 @@ class IsolatedMT5Executor:
             ref = _wire_price(wire.entry_ref) or _wire_price(
                 wire.stop_loss)
             if ref is not None and not (
-                    ref * 0.5 <= res.price <= ref * 1.5):
+                    ref * 0.5 < res.price < ref * 1.5):
                 return self._unknown(
                     "place_order",
                     f"fill price {res.price} is foreign-scale "
@@ -1762,7 +1796,8 @@ class IsolatedMT5Executor:
         tp_v = _num(tp) if tp is not None else None
         if sl_v is None or not 1e-4 <= sl_v <= 1e7 or (
                 tp is not None
-                and (tp_v is None or not 1e-4 <= tp_v <= 1e7)):
+                and (tp_v is None or not 1e-4 <= tp_v <= 1e7
+                     or tp_v == sl_v)):
             return OrderResult(
                 False, ticket=ticket_i,
                 message=f"modify_sl refused: sl {sl!r} / tp {tp!r} "
@@ -1804,7 +1839,8 @@ class IsolatedMT5Executor:
                 reason_code="order.invalid_request")
         volume_v = _num(volume) if volume is not None else None
         if volume is not None and (volume_v is None
-                                   or not 0 < volume_v <= 10_000):
+                                   or not 0.001 <= volume_v
+                                   <= 10_000):
             return OrderResult(
                 False, ticket=ticket_i,
                 message=f"close volume {volume!r} is not a finite "
@@ -1825,7 +1861,7 @@ class IsolatedMT5Executor:
                            {"symbol": symbol}), "close_all")
         except NativeCallKilled:
             raise
-        except Exception as exc:  # noqa: BLE001 — post-send unknown
+        except BaseException as exc:  # noqa: BLE001 — post-send
             return [self._unknown(
                 "close_all",
                 f"call raised {type(exc).__name__}: {exc}")]

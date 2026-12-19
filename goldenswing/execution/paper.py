@@ -38,6 +38,7 @@ from .manager import (
     ExitEvent,
     ExitStepper,
     TrackedPosition,
+    _bar_key,
     _clean_targets,
     _direction,
     _fin,
@@ -98,6 +99,22 @@ def _alert_identity(value) -> str:
         return ""
     decomposed = unicodedata.normalize(
         "NFKD", str.__str__(value))
+    # Leet in word position (exec10c): "a1ert" is "alert"
+    # in costume and queued a second exposure.
+    _leet = {"0": "o", "1": "i", "3": "e", "4": "a",
+             "5": "s", "7": "t", "8": "b", "@": "a", "$": "s"}
+    _folded = []
+    for _i, _c in enumerate(decomposed):
+        if _c in _leet:
+            _prev = decomposed[_i - 1] if _i else ""
+            _nxt = decomposed[_i + 1] \
+                if _i + 1 < len(decomposed) else ""
+            if (_prev.isalpha() and not _nxt.isdigit()) or \
+                    (_nxt.isalpha() and not (
+                        _prev.isalpha() or _prev.isdigit())):
+                _c = _leet[_c]
+        _folded.append(_c)
+    decomposed = "".join(_folded)
     kept = []
     for c in decomposed:
         if unicodedata.category(c) in ("Cf", "Mn", "Me"):
@@ -114,7 +131,8 @@ def _alert_identity(value) -> str:
         if part.endswith(".0") and part[:-2].isalnum():
             part = part[:-2]
         parts.append(part)
-    return "-".join(parts)
+    # i/l are one glyph in identity costume (exec10c).
+    return "-".join(parts).replace("i", "l")
 
 
 _GOLD_SYMBOL_RE = re.compile(
@@ -280,7 +298,23 @@ def _snapshot_request(request) -> OrderRequest | None:
         return None
 
 
-def _valid_bar(bar) -> tuple[int, float, float, float, float] | None:
+def _field_canon(value) -> str:
+    """Canonical field spelling for import twins (exec10c):
+    a respelled duplicate (balanc3 / v0lume) beside the exact
+    field made the restored state ambiguous."""
+    if not isinstance(value, str):
+        return ""
+    return _bar_key(value)
+
+
+def _has_respelled_twin(raw: dict, known) -> bool:
+    canon = {_field_canon(k) for k in known}
+    return any(isinstance(k, str) and k not in known
+               and _field_canon(k) in canon
+               for k in list(dict.keys(raw))[:512])
+
+
+def _valid_bar(bar, book_symbol=None) -> tuple[int, float, float, float, float] | None:
     """(index, open, high, low, close) for a sane bar, else None.
 
     A corrupt bar is ABSENT (exec3 audit): a NaN bar used to fill
@@ -289,6 +323,18 @@ def _valid_bar(bar) -> tuple[int, float, float, float, float] | None:
     NaN index raised mid-pump after earlier fills had booked.
     """
     if not isinstance(bar, dict):
+        return None
+    # Respelled duplicate fields / foreign symbol (exec10c):
+    # {"open": 4000, "0pen": 10} filled at the exact spelling
+    # while the twin said foreign, a EURUSD bar filled the
+    # gold book, and respelled time/volume/index evaded the
+    # replay and corrupt-volume reads.  Protective-only.
+    if _has_respelled_twin(bar, (
+            "index", "time", "open", "high", "low", "close",
+            "volume", "symbol")):
+        return None
+    if "symbol" in bar and not _is_book_symbol(
+            book_symbol or "XAUUSD", dict.get(bar, "symbol")):
         return None
     idx = _integral(dict.get(bar, "index"))
     o, h, l, c = (_pos_fin(dict.get(bar, k))
@@ -409,8 +455,10 @@ class PaperExecutor(Executor):
                     break
         if ref is None:
             return True
-        return ref * 0.5 <= o <= ref * 1.5 \
-            and ref * 0.5 <= c <= ref * 1.5
+        # Exactly half / 1.5x is foreign scale too (exec10c,
+        # the exec9c stepper boundary): a -50% print booked.
+        return ref * 0.5 < o < ref * 1.5 \
+            and ref * 0.5 < c < ref * 1.5
 
     def _note_bar(self, idx: int, bar=None) -> None:
         self._last_bar_index = idx
@@ -448,7 +496,11 @@ class PaperExecutor(Executor):
             return
         try:
             callback(arg)
-        except Exception as exc:  # noqa: BLE001 - re-raised by advance()
+        except BaseException as exc:  # noqa: BLE001 - re-raised by advance()
+            # Exec10c: a callback BaseException aborted the
+            # pump mid-bar and silently ate the remaining
+            # pending fills/closes.  Defer it like any other
+            # callback error: state completes, then it raises.
             self._callback_errors.append(exc)
 
     def _meta_for(self, ticket: int) -> _Meta:
@@ -492,7 +544,7 @@ class PaperExecutor(Executor):
                             else entry) or entry
             # Exec6c: a mutated/imported last_close at 1e12
             # minted floating equity from nothing.
-            if last > 1e7 or abs(last - entry) > entry * 0.5:
+            if last > 1e7 or abs(last - entry) >= entry * 0.5:
                 last = entry
             pnl = self._pnl(d, entry, last, volume)
             if pnl is not None:
@@ -826,7 +878,7 @@ class PaperExecutor(Executor):
         through the bar.  Returns event dicts (fills/partials/closes).
         A corrupt bar is absent: no fills, closes, or last_close.
         """
-        valid = _valid_bar(bar)
+        valid = _valid_bar(bar, self._book_symbol())
         if valid is None:
             # Exec6c: a corrupt bar is absent for fills/closes,
             # but its adverse extreme never vetoes protection —
@@ -998,7 +1050,7 @@ class PaperExecutor(Executor):
             return
         _ref = _pos_fin(req.entry_ref) or _pos_fin(req.stop_loss)
         if _ref is not None and not (
-                _ref * 0.5 <= fill <= _ref * 1.5):
+                _ref * 0.5 < fill < _ref * 1.5):
             events.append({"kind": "fill_refused",
                            "ticket": ticket, "price": fill,
                            "reason": "foreign-scale fill "
@@ -1063,7 +1115,7 @@ class PaperExecutor(Executor):
     # ------------------------------------------------------------- pricing
     def _price_event(self, pos: TrackedPosition, ev: ExitEvent,
                      bar: dict, events: list[dict]) -> None:
-        valid = _valid_bar(bar)
+        valid = _valid_bar(bar, self._book_symbol())
         if valid is None:
             return
         idx, o, _h, _l, c = valid
@@ -1243,6 +1295,15 @@ class PaperExecutor(Executor):
         # Stored snapshot (exec7c): a dict subclass whose
         # get()/items() flip or raise mid-import.
         state = dict(dict.items(state))
+        # Respelled top-level twin (exec10c): {"balance":
+        # 10000, "balanc3": 5} restored ambiguous money.
+        # Ambiguous snapshot changes nothing.
+        if _has_respelled_twin(state, (
+                "balance", "next_ticket", "last_bar_index",
+                "last_bar_time", "tracked", "meta",
+                "pending_orders", "pending_closes",
+                "last_close")):
+            return
         tracked: dict[int, TrackedPosition] = {}
         raw_tracked = state.get("tracked")
         if isinstance(raw_tracked, dict):
@@ -1429,6 +1490,9 @@ class PaperExecutor(Executor):
         if not isinstance(raw, dict):
             return None
         raw = dict(dict.items(raw))
+        if _has_respelled_twin(
+                raw, {f.name for f in _dc_fields(TrackedPosition)}):
+            return None
         d = _direction(raw.get("direction"))
         volume = _pos_fin(raw.get("volume"))
         orig = _pos_fin(raw.get("orig_volume")) or volume
@@ -1574,6 +1638,10 @@ def _parse_ticket_key(key) -> int | None:
 
 def _sanitize_meta(raw: dict) -> _Meta:
     raw = dict(dict.items(raw))
+    if _has_respelled_twin(raw, (
+            "alert_id", "magic", "open_time", "banked_pnl",
+            "initial_risk_money", "final_reason")):
+        return _Meta()
     alert_id = raw.get("alert_id")
     magic = _integral(raw.get("magic"))
     banked = _fin(raw.get("banked_pnl"))
@@ -1599,6 +1667,8 @@ def _sanitize_pending_order(item) -> tuple[int, OrderRequest] | None:
     if tkt is None or not isinstance(raw, dict):
         return None
     known = {f.name for f in _dc_fields(OrderRequest)}
+    if _has_respelled_twin(raw, known):
+        return None
     kwargs = {k: v for k, v in list(dict.items(raw))
               if k in known}
     # Copied targets (modes8b): the imported request aliased

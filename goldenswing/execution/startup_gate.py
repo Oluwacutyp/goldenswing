@@ -85,9 +85,13 @@ _TF_MINUTES = {"H4": 240, "D1": 1440}
 
 
 _SECRET_RE = re.compile(
-    r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|"
-    r"bot[_-]?token|token|password|passwd|secret|authorization|"
-    r"private[_-]?key|credential\w*)\b\s*[:=]\s*\S+"
+    # Compound/leet/JSON-quoted shapes too (exec10c):
+    # client_secret= and {"password": "..."} rode verbatim
+    # because \bsecret\b never matches after an underscore
+    # and the quote broke the [:=] leg.
+    r"(?i)[\"']?[\w-]*?(?:p[a4]ssw[o0]rd|passwd|secret|"
+    r"token|api[_-]?key|private[_-]?key|credential\w*|"
+    r"cookie|authorization)[\"']?\s*[:=]\s*[\"']?[^\s\"']+"
     r"|\bbearer\s+\S+"
     r"|\b[0-9]{8,12}:[A-Za-z0-9_-]{30,}\b")
 
@@ -711,6 +715,8 @@ def _demo_proof(executor):
         money = {f: dict.get(stored, f) for f in
                  ("balance", "equity", "free_margin",
                   "margin_free", "margin") if f in stored}
+        currency = dict.get(stored, "currency", None)
+        has_currency = "currency" in stored
     elif acct is not None:
         try:
             attrs = object.__getattribute__(acct, "__dict__")
@@ -732,6 +738,8 @@ def _demo_proof(executor):
                  ("balance", "equity", "free_margin",
                   "margin_free", "margin")
                  if hasattr(acct, f)}
+        currency = getattr(acct, "currency", None)
+        has_currency = hasattr(acct, "currency")
     else:
         return "demo proof unreadable: account_state is None", None
     if type(mode) is not int or mode != 0:
@@ -771,6 +779,17 @@ def _demo_proof(executor):
             return (f"demo proof failed: account {fname} "
                     "unreadable — money unproven"), None
         parsed[fname] = num
+    # Negative balance / junk currency (exec10c): a blown
+    # balance under positive equity PASSed as proven demo.
+    balance = parsed.get("balance")
+    if balance is not None and balance < 0:
+        return ("demo proof failed: account balance negative "
+                "— blown book, entries blocked"), None
+    if has_currency and currency is not None and not (
+            isinstance(currency, str) and len(currency) == 3
+            and currency.isascii() and currency.isalpha()):
+        return ("demo proof failed: account currency "
+                "unreadable — money unproven"), None
     equity = parsed.get("equity")
     free = parsed.get("free_margin", parsed.get("margin_free"))
     margin = parsed.get("margin")
@@ -913,6 +932,7 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
             # validation read honestly and the filter/scan
             # reads with another position's identity.
             _snap = []
+            _missing = object()
             for p in _all:
                 _m = getattr(p, "magic", None)
                 if type(_m) is not int:
@@ -923,18 +943,25 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                         f"{type(_m).__name__}")
                 _snap.append((p, _m, getattr(p, "ticket", None),
                               getattr(p, "volume", None),
-                              getattr(p, "symbol", None)))
+                              getattr(p, "symbol", None),
+                              getattr(p, "direction", _missing),
+                              getattr(p, "entry_price", _missing),
+                              getattr(p, "sl", _missing),
+                              getattr(p, "tp", _missing)))
             positions = [row for row in _snap if row[1] == magic]
-            if len(positions) > 3:
-                # Hard invariant max_positions=3 (exec9c):
-                # four magic positions PASSed with entries
-                # open on an already over-cap book.
+            if len(_snap) > 3:
+                # Hard invariant max_positions=3 (exec9c;
+                # exec10c: foreign/manual magic counted too —
+                # four magic-0 positions PASSed and entries
+                # opened a fifth exposure on an over-cap book).
                 raise TypeError(
-                    f"broker shows {len(positions)} open "
+                    f"broker shows {len(_snap)} open "
                     "positions beyond max_positions=3 — "
                     "entries blocked until the book is "
                     "back inside the cap")
-            for _p, _m, _ticket, _vol, _sym in positions:
+            _ref_price = _last_price()
+            for (_p, _m, _ticket, _vol, _sym, _dir, _entry,
+                 _sl, _tp) in _snap:
                 if _exact_ticket(_ticket) is None:
                     raise TypeError(
                         "broker ticket unreadable: "
@@ -945,10 +972,41 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                             float.__float__(_vol)
                             if type(_vol) is float
                             else float(_vol))
-                        or not 0 < float(_vol) <= 100.0):
+                        or not 0.001 <= float(_vol) <= 100.0):
                     raise TypeError(
                         "broker volume unreadable: "
                         f"{type(_vol).__name__}")
+                # Junk/naked geometry (exec10c): direction 0,
+                # a foreign-scale entry, or no stop at all
+                # PASSed with entries open.  Present fields
+                # must be sane; a position row always carries
+                # direction/entry/sl in the broker shape.
+                # Absent attributes are the legacy row shape;
+                # present-but-junk/naked geometry blocks.
+                if (_dir is not _missing and (
+                        type(_dir) is not int
+                        or _dir not in (1, -1))) \
+                        or (_entry is not _missing and (
+                            type(_entry) not in (int, float)
+                            or not math.isfinite(float(_entry))
+                            or not 1e-4 <= float(_entry) <= 1e7
+                            or (_ref_price > 0 and not (
+                                _ref_price * 0.5 < float(_entry)
+                                < _ref_price * 1.5)))) \
+                        or (_sl is not _missing and (
+                            type(_sl) not in (int, float)
+                            or not math.isfinite(float(_sl))
+                            or not 1e-4 <= float(_sl) <= 1e7)) \
+                        or (_tp is not _missing
+                            and _tp is not None and (
+                                type(_tp) not in (int, float)
+                                or not math.isfinite(float(_tp))
+                                or not 1e-4 <= float(_tp)
+                                <= 1e7)):
+                    raise TypeError(
+                        "broker position geometry unreadable: "
+                        "direction/entry/stop unproven — "
+                        "entries blocked")
                 _sym_text = str.__str__(_sym) \
                     if isinstance(_sym, str) else _sym
                 if _sym is None or _sym_text != symbol:
@@ -959,8 +1017,8 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                     raise TypeError(
                         "broker symbol unreadable: "
                         f"{type(_sym).__name__}")
-            broker_tickets = {int(row[2]) for row in positions}
-            if len(broker_tickets) != len(positions):
+            broker_tickets = {int(row[2]) for row in _snap}
+            if len(broker_tickets) != len(_snap):
                 raise TypeError(
                     "broker positions carry duplicate tickets")
             # Risk8b: broker PENDINGS join the divergence scan
@@ -993,10 +1051,21 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                     _pending_rows.append(
                         (_pm, getattr(_p, "ticket", None),
                          getattr(_p, "volume", None),
-                         getattr(_p, "symbol", None)))
+                         getattr(_p, "symbol", None),
+                         getattr(_p, "direction", None),
+                         getattr(_p, "price", None),
+                         getattr(_p, "sl", None)))
             _pendings = [row for row in _pending_rows
                          if row[0] == magic]
-            for _pm, _pticket, _pvol, _psym in _pendings:
+            if len(_snap) + len(_pending_rows) > 3:
+                # Resting exposure counts (exec10c): pendings
+                # under any magic fill into the same book.
+                raise TypeError(
+                    "broker positions+pendings beyond "
+                    "max_positions=3 — entries blocked until "
+                    "the book is back inside the cap")
+            for (_pm, _pticket, _pvol, _psym, _pdir,
+                 _pprice, _psl) in _pending_rows:
                 if _exact_ticket(_pticket) is None:
                     raise TypeError(
                         "broker pending ticket unreadable: "
@@ -1007,7 +1076,7 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                             float.__float__(_pvol)
                             if type(_pvol) is float
                             else float(_pvol))
-                        or not 0 < float(_pvol) <= 100.0):
+                        or not 0.001 <= float(_pvol) <= 100.0):
                     raise TypeError(
                         "broker pending volume unreadable: "
                         f"{type(_pvol).__name__}")
@@ -1018,8 +1087,8 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                         "broker pending symbol unreadable: "
                         f"{type(_psym).__name__}")
             _pending_tickets = {int(row[1])
-                                for row in _pendings}
-            if len(_pending_tickets) != len(_pendings):
+                                for row in _pending_rows}
+            if len(_pending_tickets) != len(_pending_rows):
                 raise TypeError(
                     "broker pendings carry duplicate tickets")
             if broker_tickets & _pending_tickets:
@@ -1031,7 +1100,8 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                     f"{sorted(broker_tickets & _pending_tickets)}")
             unresolved = _unresolved_divergences(str(gate_journal))
             divergent = []
-            for _pos, _m, _ticket, _vol, _sym in positions:
+            for (_pos, _m, _ticket, _vol, _sym, _dir, _entry,
+                 _sl, _tp) in positions:
                 ticket = int(_ticket)
                 if ticket in scan.closed_tickets \
                         and str(ticket) not in unresolved:
@@ -1048,7 +1118,8 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                               "it in MT5 or clear the divergence"),
                         now=now)
                     divergent.append(str(ticket))
-            for _pm, _pticket, _pvol, _psym in _pendings:
+            for (_pm, _pticket, _pvol, _psym, _pdir,
+                 _pprice, _psl) in _pendings:
                 ticket = int(_pticket)
                 if ticket in scan.closed_tickets \
                         and str(ticket) not in unresolved \

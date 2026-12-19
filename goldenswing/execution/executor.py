@@ -132,7 +132,90 @@ def _safe_repr(value, cap: int = 80) -> str:
     return text if len(text) <= cap else text[:cap] + "…"
 
 
+_CONFUSE = {
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u03bf": "o", "\u03b1": "a", "\u043d": "h",
+    "\u043a": "k", "\u043c": "m", "\u0442": "t",
+    "\u0432": "b", "\u0454": "e", "\u0455": "s",
+    "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+    "7": "t", "@": "a", "$": "s"}
+
+
+def _fold_field_name(text) -> str:
+    """Canonical fold of a field name (exec10a): percent-
+    decoding (repeated), NFKC (fullwidth), casefold, homoglyph
+    and leet substitution, then alphanumerics only — so
+    ``directi0n`` / ``direct%69on`` / ``direction<ZWSP>`` /
+    fullwidth and homoglyph respellings all fold onto the
+    canonical field they twin."""
+    import unicodedata as _ud
+    from urllib.parse import unquote as _unquote
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", "ignore")
+    if not isinstance(text, str):
+        return ""
+    text = str.__str__(text)
+    for _ in range(3):
+        decoded = _unquote(text)
+        if decoded == text:
+            break
+        text = decoded
+    text = _ud.normalize("NFKC", text).casefold()
+    return "".join(
+        _CONFUSE.get(c, c) for c in text
+        if c.isalnum() and _ud.category(c)
+        not in ("Cf", "Mn", "Me", "Zl", "Zp"))
+
+
+def _twin_field(obj, canonical) -> str | None:
+    """A respelled twin of a canonical field on ``obj``
+    (exec10a): instance ``__dict__`` keys (str or bytes),
+    class-level attributes across the MRO, and ``__slots__``
+    names are all judged — a class-property ``retc0de`` beside
+    the canonical DONE retcode, or a ``directi0n`` on the
+    request, is ambiguous evidence, never ignored.  Exact
+    canonical names and dunders stand.  Returns the offender
+    (bounded), else None."""
+    folded = {_fold_field_name(name) for name in canonical}
+    exact = set(canonical)
+    keys: list = []
+    try:
+        attrs = vars(obj)
+    except Exception:  # noqa: BLE001 - no __dict__
+        attrs = None
+    if isinstance(attrs, dict):
+        keys.extend(dict.keys(attrs))
+    for klass in type(obj).__mro__:
+        try:
+            keys.extend(tuple(vars(klass)))
+        except Exception:  # noqa: BLE001,S110 - unreadable class
+            pass
+        try:
+            slots = klass.__dict__.get("__slots__")
+        except Exception:  # noqa: BLE001 - unreadable class
+            slots = None
+        if isinstance(slots, str):
+            keys.append(slots)
+        elif isinstance(slots, (list, tuple)):
+            keys.extend(slots)
+    for key in keys:
+        if type(key) is str and key in exact:
+            continue
+        if not isinstance(key, (str, bytes)):
+            continue
+        text = key.decode("utf-8", "ignore") \
+            if isinstance(key, bytes) else str.__str__(key)
+        if text.startswith("__") and text.endswith("__"):
+            continue
+        if _fold_field_name(text) in folded:
+            return text[:64]
+    return None
+
+
 _SECRET_RE = None
+_SECRET_RE2 = None
 
 
 def _redact_message(text: str) -> str:
@@ -151,8 +234,16 @@ def _redact_message(text: str) -> str:
     any-value leg; login/account redact only an explicit
     assignment (``account=...`` / ``account: ...``) or a bare
     digit-bearing identifier (``login 12345678`` — an MT5 login
-    is numeric), so ordinary wording after them stands."""
-    global _SECRET_RE
+    is numeric), so ordinary wording after them stands.
+
+    Exec10a: the plain-key leg missed quoted JSON keys
+    (``"password": "..."``), respelled keys (leet/homoglyph/
+    fullwidth/zero-width/separator-split), percent-encoded
+    assignments (``password%3D...``), ``api key``/``api.key``
+    and ``Authorization: Bearer ...`` — all rode verbatim.
+    Respelled keys redact only beside an assignment separator
+    (never the bare-space leg), so ordinary wording stands."""
+    global _SECRET_RE, _SECRET_RE2
     if _SECRET_RE is None:
         import re as _re
         _SECRET_RE = _re.compile(
@@ -161,6 +252,55 @@ def _redact_message(text: str) -> str:
             r"|\b(login|account)\b(\s*[:=]\s*)([^\s,;]+)"
             r"|\b(login|account)\b(\s+)([^\s,;]*\d[^\s,;]*)"
             r"|\b\d{6,}:[A-Za-z0-9_-]{20,}\b")
+        # Letter classes carrying each letter's respellings:
+        # leet, homoglyph and fullwidth forms.
+        _variants = {
+            "a": "aA@4\u0430\u03b1\uff41\uff21",
+            "b": "bB8\u0432\uff42\uff22",
+            "c": "cC\u0441\uff43\uff23",
+            "d": "dD\uff44\uff24",
+            "e": "eE3\u0435\u0454\uff45\uff25",
+            "f": "fF\uff46\uff26",
+            "g": "gG\uff47\uff27",
+            "h": "hH\u043d\uff48\uff28",
+            "i": "iI1!\u0456\uff49\uff29",
+            "j": "jJ\u0458\uff4a\uff2a",
+            "k": "kK\u043a\uff4b\uff2b",
+            "l": "lL\uff4c\uff2c",
+            "m": "mM\u043c\uff4d\uff2d",
+            "n": "nN\uff4e\uff2e",
+            "o": "oO0\u043e\u03bf\uff4f\uff2f",
+            "p": "pP\u0440\uff50\uff30",
+            "q": "qQ\uff51\uff31",
+            "r": "rR\uff52\uff32",
+            "s": "sS$5\u0455\uff53\uff33",
+            "t": "tT7\u0442\uff54\uff34",
+            "u": "uU\uff55\uff35",
+            "v": "vV\uff56\uff36",
+            "w": "wW\uff57\uff37",
+            "x": "xX\u0445\uff58\uff38",
+            "y": "yY\u0443\uff59\uff39",
+            "z": "zZ\uff5a\uff3a",
+        }
+        _gap = "[\\s._\\-\u200b-\u200d\ufeff]*"
+
+        def _key(word):
+            return _gap.join(
+                "[" + _re.escape(_variants[ch]) + "]"
+                for ch in word)
+
+        _keys = "|".join(_key(word) for word in (
+            "password", "passwd", "pwd", "token", "secret",
+            "apikey", "auth", "login", "account",
+            "authorization", "bearer", "privatekey"))
+        _sep = (r"\s*(?:[:=＝：]|%25(?:3[dD]|3[aA])"
+                r"|%3[dD]|%3[aA])\s*")
+        _value = r"(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+        _SECRET_RE2 = _re.compile(
+            r"(?P<prefix>[\"']?(?:"
+            + _keys
+            + r")[\"']?" + _sep + r")(?P<value>" + _value + r")"
+            r"|(?P<bearer>\b[Bb]earer\s+)(?P<bvalue>[^\s,;]+)")
 
     def _sub(m):
         for key, sep in ((1, 2), (4, 5), (7, 8)):
@@ -168,7 +308,18 @@ def _redact_message(text: str) -> str:
                 return f"{m.group(key)}{m.group(sep)}<redacted>"
         return "<redacted>"
 
-    return _SECRET_RE.sub(_sub, text)
+    def _sub2(m):
+        if m.group("bearer"):
+            return m.group("bearer") + "<redacted>"
+        return m.group("prefix") + "<redacted>"
+
+    # Bearer first: "Authorization: Bearer <secret>" would
+    # otherwise redact the word Bearer as the authorization
+    # value and leave the secret standing.
+    import re as _re
+    text = _re.sub(r"(?i)(\bbearer\s+)[^\s,;]+",
+                   r"\1<redacted>", text)
+    return _SECRET_RE2.sub(_sub2, _SECRET_RE.sub(_sub, text))
 
 
 def _finite_positive(value) -> bool:
@@ -234,6 +385,13 @@ def validate_order_request(request: OrderRequest) -> OrderResult | None:
             reason_code="order.invalid_request")
 
 
+_REQUEST_FIELDS = (
+    "symbol", "direction", "volume", "stop_loss", "entry_ref",
+    "take_profit", "targets", "atr", "risk_money", "alert_id",
+    "bar_index", "magic", "comment", "order_kind", "order_price",
+    "is_scalp", "is_layer")
+
+
 def _validate_order_request(request) -> OrderResult | None:
     """Degenerate-request refusal shared by every executor.
 
@@ -246,6 +404,15 @@ def _validate_order_request(request) -> OrderResult | None:
     Live-tick side checks stay with each executor; the
     entry-reference geometry (wrong-side / epsilon stop or TP)
     is judged here, where every executor shares it."""
+    # Respelled twin fields (exec10a): a directi0n / v0lume /
+    # encoded or class-level twin beside the canonical field is
+    # ambiguous evidence — the canonical long validated while
+    # its twin carried the short.  Refused, never ignored.
+    if _twin_field(request, _REQUEST_FIELDS) is not None:
+        return OrderResult(
+            False, message="order request carries a respelled "
+                           "twin field — refused",
+            reason_code="order.invalid_request")
     # One coherent read (exec7a TOCTOU): every field is read
     # ONCE into a local and judged from there — a flipping
     # property validated as a long and was re-read as a short
@@ -266,12 +433,12 @@ def _validate_order_request(request) -> OrderResult | None:
     if direction not in (1, -1) or isinstance(
             _raw["direction"], float):
         return OrderResult(
-            False, message=f"bad direction {_raw['direction']!r}",
+            False, message=f"bad direction {_safe_repr(_raw['direction'])}",
             reason_code="order.invalid_request")
     volume = _num(_raw["volume"])
     if volume is None or not _VOLUME_MIN <= volume <= _VOLUME_MAX:
         return OrderResult(
-            False, message=f"volume {_raw['volume']!r} outside sane "
+            False, message=f"volume {_safe_repr(_raw['volume'])} outside sane "
                            f"lot envelope "
                            f"[{_VOLUME_MIN}, {_VOLUME_MAX}]",
             reason_code="order.invalid_volume")
@@ -285,7 +452,7 @@ def _validate_order_request(request) -> OrderResult | None:
         _pv = _num(_raw[_pf])
         if _pv is not None and _pv > _PRICE_MAX:
             return OrderResult(
-                False, message=f"{_pf} {_pv!r} beyond sane "
+                False, message=f"{_pf} {_safe_repr(_pv)} beyond sane "
                                f"price magnitude 1e7",
                 reason_code="order.invalid_price")
     _targets = _stored_items(_raw["targets"])
@@ -297,7 +464,7 @@ def _validate_order_request(request) -> OrderResult | None:
     _sl = _num(_raw["stop_loss"])
     if _sl is None or _sl < _PRICE_MIN:
         return OrderResult(
-            False, message=f"stop_loss {_raw['stop_loss']!r} is not "
+            False, message=f"stop_loss {_safe_repr(_raw['stop_loss'])} is not "
                            f"a finite positive price — no naked "
                            f"positions",
             reason_code="order.invalid_stops")
@@ -305,7 +472,7 @@ def _validate_order_request(request) -> OrderResult | None:
     if _raw["take_profit"] is not None and \
             (_tp is None or _tp < _PRICE_MIN):
         return OrderResult(
-            False, message=f"take_profit {_raw['take_profit']!r} "
+            False, message=f"take_profit {_safe_repr(_raw['take_profit'])} "
                            f"is not a finite positive price",
             reason_code="order.invalid_stops")
     _sym = _stored_str(_raw["symbol"])
@@ -334,7 +501,7 @@ def _validate_order_request(request) -> OrderResult | None:
         is_fallback = order_price is None or _op == 0
         if not is_fallback and (_op is None or _op < _PRICE_MIN):
             return OrderResult(
-                False, message=f"order_price {order_price!r} is "
+                False, message=f"order_price {_safe_repr(order_price)} is "
                                f"not a finite positive pending "
                                f"price",
                 reason_code="order.invalid_price")
@@ -351,14 +518,14 @@ def _validate_order_request(request) -> OrderResult | None:
                 _op is None or _op < 0
                 or 0 < _op < _PRICE_MIN):
             return OrderResult(
-                False, message=f"order_price {order_price!r} is "
+                False, message=f"order_price {_safe_repr(order_price)} is "
                                f"not a finite non-negative price",
                 reason_code="order.invalid_price")
     magic = _integral(_raw["magic"])
     if magic is None or isinstance(_raw["magic"], float) \
             or magic < 0 or magic >= 2 ** 63:
         return OrderResult(
-            False, message=f"magic {_raw['magic']!r} is not a "
+            False, message=f"magic {_safe_repr(_raw['magic'])} is not a "
                            f"non-negative integer in MT5 range",
             reason_code="order.invalid_request")
     # Exec2 lane: the aux fields rode unchecked into pending
@@ -377,14 +544,14 @@ def _validate_order_request(request) -> OrderResult | None:
         if vn is None or vn < 0 or vn > cap or \
                 (aux == "entry_ref" and 0 < vn < _PRICE_MIN):
             return OrderResult(
-                False, message=f"{aux} {v!r} is not a finite "
+                False, message=f"{aux} {_safe_repr(v)} is not a finite "
                                f"non-negative number within "
                                f"sane magnitude {cap:g}",
                 reason_code="order.invalid_request")
     if _kind0 not in ("market", "limit", "stop"):
         return OrderResult(
             False, message=f"order_kind "
-                           f"{_kind0!r} is not "
+                           f"{_safe_repr(_kind0)} is not "
                            f"market/limit/stop",
             reason_code="order.invalid_request")
     targets = _stored_items(_raw["targets"])
@@ -433,17 +600,17 @@ def _validate_order_request(request) -> OrderResult | None:
             or bar_index < 0 or bar_index >= 2 ** 63:
         return OrderResult(
             False, message=f"bar_index "
-                           f"{_raw['bar_index']!r} is not a "
+                           f"{_safe_repr(_raw['bar_index'])} is not a "
                            f"non-negative integer",
             reason_code="order.invalid_request")
     if not isinstance(_raw["is_scalp"], bool):
         return OrderResult(
-            False, message=f"is_scalp {_raw['is_scalp']!r} is "
+            False, message=f"is_scalp {_safe_repr(_raw['is_scalp'])} is "
                            f"not a bool",
             reason_code="order.invalid_request")
     if not isinstance(_raw["is_layer"], bool):
         return OrderResult(
-            False, message=f"is_layer {_raw['is_layer']!r} is "
+            False, message=f"is_layer {_safe_repr(_raw['is_layer'])} is "
                            f"not a bool",
             reason_code="order.invalid_request")
     # Entry-reference geometry (size4c): a wrong-side stop/TP and
@@ -620,6 +787,17 @@ def snapshot_order_request(request):
     mutated after validation rode into the broker dict.  The
     send seam dispatches this snapshot, never the caller's
     object.  Returns the snapshot, or the refusal OrderResult."""
+    # Twin fields on the ORIGINAL (exec10a): the snapshot copy
+    # would drop the twin and validate clean.
+    try:
+        _twin = _twin_field(request, _REQUEST_FIELDS)
+    except Exception:  # noqa: BLE001 - unreadable request shape
+        _twin = "unreadable"
+    if _twin is not None:
+        return OrderResult(
+            False, message="order request carries a respelled "
+                           "twin field — refused",
+            reason_code="order.invalid_request")
     try:
         raw = {name: getattr(request, name, default)
                for name, default in (
@@ -691,67 +869,21 @@ def normalize_order_result(res) -> OrderResult:
         return OrderResult(
             False, message="executor result unreadable — refused",
             reason_code="order.result_unreadable")
-    # Respelled twin fields (order8a/9a): a "retcode\u200b" /
-    # "Ticket" / homoglyph / leet / fullwidth / percent-encoded
-    # twin, or a class-property twin, beside the canonical field
-    # is ambiguous evidence — the canonical DONE claim booked a
-    # clean TAKE while its twin carried the reject.  Judged on
-    # stored instance + class keys, every respelling folded.
-    import unicodedata as _ud
-    _canon = {"ok", "ticket", "price", "volume", "message",
-              "retcode", "reasoncode", "bid", "ask"}
-    _exact = ("ok", "ticket", "price", "volume", "message",
-              "retcode", "reason_code", "bid", "ask")
-    _confuse = {
-        "\u0430": "a", "\u0435": "e", "\u043e": "o",
-        "\u0440": "p", "\u0441": "c", "\u0445": "x",
-        "\u0443": "y", "\u0456": "i", "\u0458": "j",
-        "\u03bf": "o", "\u03b1": "a", "\u043d": "h",
-        "\u043a": "k", "\u043c": "m", "\u0442": "t",
-        "\u0432": "b", "\u0454": "e", "\u0455": "s",
-        "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
-        "7": "t", "@": "a", "$": "s"}
-
-    def _fold_field(text):
-        from urllib.parse import unquote as _unquote
-        for _ in range(3):
-            decoded = _unquote(text)
-            if decoded == text:
-                break
-            text = decoded
-        text = _ud.normalize("NFKC", text).casefold()
-        return "".join(
-            _confuse.get(c, c) for c in text
-            if c.isalnum() and _ud.category(c)
-            not in ("Cf", "Mn", "Me", "Zl", "Zp"))
-
-    _keys = []
-    try:
-        _attrs = vars(res)
-    except Exception:  # noqa: BLE001 - no __dict__, class only
-        _attrs = {}
-    if isinstance(_attrs, dict):
-        _keys.extend(dict.keys(_attrs))
-    for _klass in type(res).__mro__:
-        try:
-            _keys.extend(tuple(vars(_klass)))
-        except Exception:  # noqa: BLE001,S110 - unreadable class
-            pass
-    for _k in _keys:
-        if type(_k) is str and _k in _exact:
-            continue
-        if isinstance(_k, (str, bytes)):
-            _t = _k.decode("utf-8", "ignore") \
-                if isinstance(_k, bytes) else str.__str__(_k)
-            if _t.startswith("__") and _t.endswith("__"):
-                continue
-            if _fold_field(_t) in _canon:
-                return OrderResult(
-                    False,
-                    message="executor result carries a "
-                            "respelled twin field — "
-                            "outcome unknown, reconcile",
-                    reason_code="order.result_unreadable")
+    # Respelled twin fields (order8a/9a, exec10a shared fold):
+    # a "retcode<ZWSP>" / "Ticket" / homoglyph / leet /
+    # fullwidth / percent-encoded twin, or a class/slots twin,
+    # beside the canonical field is ambiguous evidence — the
+    # canonical DONE claim booked a clean TAKE while its twin
+    # carried the reject.
+    if _twin_field(res, ("ok", "ticket", "price", "volume",
+                         "message", "retcode", "reason_code",
+                         "bid", "ask")) is not None:
+        return OrderResult(
+            False,
+            message="executor result carries a "
+                    "respelled twin field — "
+                    "outcome unknown, reconcile",
+            reason_code="order.result_unreadable")
     try:
         ok = getattr(res, "ok", None)
         # Bare shapes (order8a): no ok claim at all (NS(),
@@ -907,6 +1039,13 @@ class AccountState:
     # refuses opens when either is False.
     trade_allowed: bool | None = None
     trade_expert: bool | None = None
+    # Exec10a: broker identity beyond the login number — the
+    # same login on a different server/company is a different
+    # account, and the identity pin must see the switch.
+    # None = not reported by this executor.
+    server: str | None = None
+    company: str | None = None
+    name: str | None = None
 
     def __post_init__(self):
         # Forged/corrupt account money (size6b): NaN balance,
@@ -962,6 +1101,17 @@ class AccountState:
             setattr(self, _name,
                     _v if _v is True or _v is False
                     or _v is None else False)
+        # Identity text (exec10a): stored plain text, bounded,
+        # printable — a lying str subclass or control-char
+        # server name is absent identity, never a pin value.
+        import unicodedata as _ud
+        for _name in ("server", "company", "name"):
+            _v = _stored_str(getattr(self, _name))
+            setattr(self, _name, _v[:128] if _v is not None
+                    and _v.strip() and all(
+                        _ud.category(c) not in
+                        ("Cc", "Cf", "Cs", "Zl", "Zp")
+                        for c in _v) else None)
 
 
 class Executor(ABC):
@@ -1049,6 +1199,16 @@ class Executor(ABC):
         unstopped = 0
         _absent = object()
         for p in positions:
+            # Twin-field row (exec10a): ambiguous book evidence
+            # poisons exposure like any unmeasurable row.
+            if _twin_field(p, ("ticket", "symbol", "direction",
+                               "volume", "entry_price", "sl",
+                               "tp", "magic", "alert_id",
+                               "open_time", "risk_money")) \
+                    is not None:
+                unstopped += 1
+                total = math.inf
+                continue
             sl_raw = getattr(p, "sl", _absent)
             if sl_raw is _absent:
                 unstopped += 1
@@ -1068,7 +1228,9 @@ class Executor(ABC):
                     or not _PRICE_MIN <= sl <= _PRICE_MAX \
                     or volume <= 0 or volume > 10_000 \
                     or direction not in (1, -1) \
-                    or isinstance(direction_raw, float):
+                    or isinstance(direction_raw, float) \
+                    or symbol_raw is None \
+                    or not 1 <= len(symbol_raw) <= 32:
                 unstopped += 1
                 total = math.inf
                 continue
