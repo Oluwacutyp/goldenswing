@@ -182,6 +182,20 @@ def test_send_gate_honest_demo_places_once():
         {"trade_mode": 0, "login": 123456},
         NS(trade_mode=0, login=123456, connected=True))
     assert res.ok is True and len(placed) == 1
+    # server=None is AccountState's not-reported identity
+    # (isolated/paper producers), not junk: demo still proves
+    # on login+connected+mode (battery60 — every isolated
+    # order refused).  Junk server text stays unknown.
+    res, placed = _gated(
+        {"trade_mode": 0, "login": 123456},
+        NS(trade_mode=0, login=123456, connected=True,
+           server=None))
+    assert res.ok is True and len(placed) == 1
+    res, placed = _gated(
+        {"trade_mode": 0, "login": 123456},
+        NS(trade_mode=0, login=123456, connected=True,
+           server=123))
+    assert res.ok is False and placed == []
 
 
 def test_send_gate_flipping_account_refused():

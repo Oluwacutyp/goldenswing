@@ -67,7 +67,7 @@ def pend_row(ticket=6001, **kw):
     d = {"ticket": ticket, "symbol": "XAUUSD", "type": 2,
          "volume_current": 0.01, "price_open": 1995.0,
          "sl": 1985.0, "tp": 2015.0, "magic": 260101,
-         "comment": "GS_t1"}
+         "comment": "GS_resting"}  # not the t1 thesis (exec9a duplicate gate)
     d.update(kw)
     return NS(**d)
 

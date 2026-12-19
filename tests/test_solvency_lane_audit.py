@@ -172,9 +172,14 @@ def test_order_comment_sanitized_at_send_boundary():
             # Pending rests (10008 PLACED); market fills (10009).
             placed = request.get("action") == \
                 FakeMT5.TRADE_ACTION_PENDING
+            # A resting pending (10008) has performed no
+            # deal: deal=0 (exec10a — a PLACED answer
+            # carrying a deal ticket is outcome-unknown,
+            # never a clean rest).  Market fill deals.
             return NS(retcode=10008 if placed else 10009,
                       comment="done", order=4242,
-                      deal=4242, price=request.get("price", 3733.88),
+                      deal=0 if placed else 4242,
+                      price=request.get("price", 3733.88),
                       volume=request.get("volume", 0.01))
 
         def last_error(self):

@@ -126,8 +126,13 @@ def test_legit_comment_retry_once_on_none_minus2():
 
 def test_legit_filling_retry_on_10030():
     fake = FakeMT5()
+    # Honest invalid-fill answer carries no order/deal/fill
+    # facts; a 10030 carrying a deal is unknown-outcome and
+    # never retries (exec10a).
     sent = _script(
-        fake, lambda r, n: _res(10030) if n == 1 else _res())
+        fake, lambda r, n: _res(10030, order=0, deal=0,
+                                price=0.0, volume=0.0)
+        if n == 1 else _res())
     out = MT5Executor(fake).place_order(_req())
     assert out.ok, out.message
     assert len(sent) == 2

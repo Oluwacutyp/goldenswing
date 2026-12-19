@@ -4326,6 +4326,14 @@ class MT5Feed:
             if divergent:
                 df = df[~df["time"].isin(divergent)] \
                     .reset_index(drop=True)
+        if "flags" in df.columns:
+            # Flags are an integral bitmask (real MT5 dtype is
+            # integer); _numeric_series floated them, so the
+            # isolated wire validator — exact-int flags only
+            # (exec9b) — read every honest tick frame corrupt
+            # and /export_all ticks died (battery60).  Rows
+            # here already proved integral 0..2**31 above.
+            df["flags"] = df["flags"].astype("int64")
         return df
 
     # ------------------------------------------------- account / positions

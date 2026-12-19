@@ -244,15 +244,20 @@ def test_worker_feed_cfg_only_on_feed_calls():
     for junk in ([], 0, "", False, {}):
         with pytest.raises((TypeError, ValueError)):
             worker._apply_feed_cfg(junk, "feed.tick")
-    worker._apply_feed_cfg({"symbol": "EURUSD"}, "feed.tick")
-    assert worker.feed.cfg.symbol == "EURUSD"
+    # Foreign-instrument flip on a tick envelope is refused
+    # (exec10c); only the broker gold-variant sync stands.
+    with pytest.raises((TypeError, ValueError)):
+        worker._apply_feed_cfg({"symbol": "EURUSD"}, "feed.tick")
+    assert worker.feed.cfg.symbol == "XAUUSD"
+    worker._apply_feed_cfg({"symbol": "XAUUSDm"}, "feed.tick")
+    assert worker.feed.cfg.symbol == "XAUUSDm"
     # Smuggled onto a benign/order op: refused, cfg untouched.
     with pytest.raises((TypeError, ValueError)):
         worker._apply_feed_cfg({"symbol": "GBPUSD"},
                                "executor.place_order")
     with pytest.raises((TypeError, ValueError)):
         worker._apply_feed_cfg({"symbol": "GBPUSD"}, "ping")
-    assert worker.feed.cfg.symbol == "EURUSD"
+    assert worker.feed.cfg.symbol == "XAUUSDm"
     worker._apply_feed_cfg(None, "executor.place_order")
 
 

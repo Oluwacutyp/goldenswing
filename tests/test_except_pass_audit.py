@@ -257,7 +257,21 @@ def test_except_pass_census_is_the_benign_set_only():
     # passes that just ran; the pass drops only the
     # retry-boundary hook install).  All 55 sites
     # reason-carrying, asserted below.
-    assert len(sites) == 55
+    # 60 on 02b0589 (battery60, census red on pristine):
+    # +5 net since b94e29e, recounted from tree truth.
+    # The new shapes are the exec10 dispatch guards, each
+    # dropping only a duplicate surfacing: the duplicate-
+    # dispatch journal note (stats + _last_layer_refusal
+    # already name the refusal), the market + pending
+    # dispatch-shape journal notes (the gate_geometry
+    # counter stands), and the two frozen desk-verdict
+    # write-backs (the local REJECT word / redacted
+    # reason+risk text stand).  All 60 sites re-read —
+    # observation/render/evidence/journal-down/frozen/
+    # re-raise only, every site reason-carrying, asserted
+    # below (the exec10 guards gained explicit reasons
+    # this lane).
+    assert len(sites) == 60
     for node in sites:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (

@@ -913,9 +913,17 @@ def test_dynamic_sizing_scales_with_equity_and_floors_at_minimum(
         assert detail["realized_risk"] <= \
             detail["authorized_risk"] + 1e-9
     # Wider stop at the same equity -> mechanically smaller.
+    # The wide stop stays inside the exec10b leg envelope
+    # (SL/TP legs <= 25% of the level; at this toy level
+    # 96.0 that cap is 24.0): the old stop=116.0 leg's 2R
+    # target at 56.0 sits 40.0 from entry — foreign-scale
+    # geometry at this price, correctly refused
+    # risk.geometry before sizing ever runs.  stop=101.0
+    # (buffered distance 5.50 vs 4.84) is wider, coherent,
+    # and sizes mechanically smaller (0.14 < 0.16).
     sub = tmp_path / "wide"
     sub.mkdir()
-    wide = _equity_runner(sub, monkeypatch, 10000.0, stop=116.0)
+    wide = _equity_runner(sub, monkeypatch, 10000.0, stop=101.0)
     wide._run_qm_m5(_m5_fixture(), {})
     assert 0 < wide.executor.orders[0]["volume"] < v10k
     # Invariance: the candidate's evidence is identical at every

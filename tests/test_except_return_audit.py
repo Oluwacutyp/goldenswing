@@ -398,7 +398,20 @@ def test_except_return_census():
     # are undecodable-bytes guards (_fold_env_key -> (),
     # _env_text_value -> None, playbook-name bytes -> continue),
     # each absent-as-no-match, reasoned in place this lane.
-    assert len(ending) == 254
+    # 257 on 02b0589 (battery60, census red on pristine): +3 net
+    # ending handlers since d74f3b7 = single 112 -> 113 +
+    # raise-ending 22 -> 24 (both new raise-endings are
+    # bare-raise, 8 -> 10); multi (119) and break (1)
+    # unchanged; 113 + 119 + 24 + 1 = 257.  The three are
+    # the exec10b adoption-stream guards: _adopt_rows
+    # StopIteration -> return rows (normal stream
+    # exhaustion, the new single) and the owner-stop
+    # propagations in _adopt_rows / _adopt_existing_pending
+    # (KeyboardInterrupt/SystemExit/GeneratorExit re-raised,
+    # never adopted as a named failure — the new bare
+    # raises).  Each gained its reason comment this lane;
+    # reason/surface assertions below verify every handler.
+    assert len(ending) == 257
     breaks = [n for n in ending
               if isinstance(n.body[-1], ast.Break)]
     assert len(breaks) == 1
@@ -408,7 +421,9 @@ def test_except_return_census():
                   and n.body[0].exc is None]
     # 8 on 10f7339 (battery43): +1 _check_risk_guards
     # NativeCallKilled propagation enumerated above.
-    assert len(bare_raise) == 8  # named propagations, all reasoned
+    # 10 on 02b0589 (battery60): +2 exec10b owner-stop
+    # propagations enumerated in the census note above.
+    assert len(bare_raise) == 10  # named propagations, all reasoned
 
     single = [n for n in ending if len(n.body) == 1 and isinstance(
         n.body[0], (ast.Return, ast.Continue))]
@@ -473,7 +488,10 @@ def test_except_return_census():
     # note above, each reasoned in place (asserted below).
     # 112 on d74f3b7 (battery59): +3 undecodable-bytes
     # singles enumerated in the census note above.
-    assert len(single) == 112
+    # 113 on 02b0589 (battery60): +1 _adopt_rows
+    # StopIteration stream-exhaustion single enumerated
+    # in the census note above, reasoned in place.
+    assert len(single) == 113
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (

@@ -309,7 +309,13 @@ def test_duration_huge_and_install_bytes_and_devon_file(
         lib, "run_ps",
         lambda script: _res(b"MISSING\n", stderr=b"err"))
     # Bytes stdout from a runner is decoded, never a crash.
+    # rc0 + stderr is partial evidence (scripts10c): neither
+    # status nor uninstall may read it as verified-missing.
     assert inst.status() == 1  # GoldenSwing missing: bad
+    assert inst.uninstall() == 1  # stderr: unverified, not absent
+    monkeypatch.setattr(
+        lib, "run_ps",
+        lambda script: _res(b"MISSING\n", stderr=b""))
     assert inst.uninstall() == 0  # verified missing both
 
     devon_file = tmp_path / "devonfile"

@@ -157,7 +157,9 @@ def test_healthy_account_places_market_and_pending():
     fake = FakeMT5(balance=100.0)
     ex = MT5Executor(fake)
     assert ex.place_order(req()).ok is True
-    assert ex.place_order(pend_req()).ok is True
+    # Distinct alert identity: a second order under t1 is a
+    # duplicate send at the book gate (exec9a), rightly refused.
+    assert ex.place_order(pend_req(alert_id="t2")).ok is True
     assert len(fake.sent) == 2
 
 

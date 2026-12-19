@@ -158,6 +158,22 @@ def test_composed_strict_terminal_happy_and_comment(tmp_path):
                for c in comment)
     assert comment == safe_order_comment("GS:MT5-fvg_midline-1") \
         or comment.startswith("GS_")
+    # Server proven by the feed read then lost (executor
+    # reports None) is an identity break mid-send: refused,
+    # never placed on the half-proven account.  (Never-
+    # reported server above places: None is AccountState's
+    # documented not-reported, not junk identity.)
+    r2 = _gate_runner(tmp_path)
+    r2.feed = NS(account_state=lambda: {
+        "trade_mode": 0, "equity": 67500.0, "balance": 67500.0,
+        "free_margin": 67500.0, "server": "Exness-Demo"})
+    fake2 = FakeMT5(base_price=2000.0, stops_level_points=50,
+                    balance=67500.0)
+    res2 = r2._place_order_gated(
+        MT5Executor(mt5_module=fake2, magic=260101), _req())
+    assert res2.ok is False
+    assert res2.reason_code == "path.demo_gate"
+    assert fake2.sent == []
 
 
 def test_composed_live_order_happy_taken(tmp_path):

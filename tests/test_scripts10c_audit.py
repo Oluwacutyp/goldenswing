@@ -268,6 +268,16 @@ def test_sanitize_one_line_redacts_secrets():
         f"phase token={MARK} Basic {MARK} session={MARK}")
     assert MARK not in out
     assert "phase" in out
+    # The Windows session id in a LIVE TWIN banner is a
+    # diagnostic, not a credential: it survives the log
+    # sanitizer, while session=<value> above still masks.
+    banner = rm._sanitize_one_line(
+        "pid 6140 (started 2026-12-08 09:02 UTC; session 1; "
+        "parent 4321); this supervisor: session unknown, "
+        "user unknown")
+    assert "session 1" in banner
+    assert "session unknown" in banner
+    assert "parent 4321" in banner
 
 
 # --------------------------------------------------- tick lock

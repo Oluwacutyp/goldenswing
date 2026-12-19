@@ -1754,10 +1754,30 @@ def _redact_text_secrets(line: str) -> str:
         r"(?:Basic|Bearer|Digest)\s+)\S+", r"\1***", line)
     line = re.sub(r"(?i)\b(Basic|Bearer|Digest)\s+\S+",
                   r"\1 ***", line)
+    # A bare "session <id>" in supervisor text is the
+    # Windows session id naming a LIVE TWIN target
+    # ("session 1; parent 4321", "session unknown") — a
+    # diagnostic, not a credential; masking it ate the
+    # banner's session evidence in the supervisor log.
+    # session=<value>, session_id=<value> and
+    # "session <non-numeric>" still redact.
+    def _session_sub(match):
+        suffix, sep, value = match.groups()
+        core = value.strip(";,)]")
+        if not suffix and ":" not in sep and "=" not in sep \
+                and (core.casefold() == "unknown"
+                     or (core.isdigit() and len(core) <= 6)):
+            return match.group(0)
+        return "session=***"
+
+    line = re.sub(
+        r"(?i)\bsession"
+        r"((?:[_-](?:id|key|token|secret|value|hash|code))*)"
+        r"(\s*[:=]\s*|\s+)(\S+)", _session_sub, line)
     line = re.sub(
         r"(?i)(token|secret|password|passwd|pwd"
         r"|api[-_]?key|credential|private[-_]?key"
-        r"|access[-_]?(?:key|token)|session|cookie|auth)"
+        r"|access[-_]?(?:key|token)|cookie|auth)"
         r"(?:[_-](?:id|key|token|secret|value|hash|code))*"
         r"(\s*[:=]\s*|\s+)\S+", r"\1=***", line)
     line = re.sub(r"(://[^/\s:@]+):[^/\s@]+@",

@@ -535,10 +535,14 @@ def test_k1_duplicate_pending_same_alert_refused(tmp_path):
     sig = NS(direction=1, atr=5.0, invalidation=1980.0,
              alert_id="dup-alert", score=80.0)
     pb = NS(name="test_pb")
+    # entry_ref is the resting level on every live pending
+    # request (exec10b coherence); without it the identity
+    # refusal fires before the duplicate check.
     request = OrderRequest(
         symbol=r.cfg.symbol, direction=1, volume=0.04,
-        order_kind="limit", order_price=1990.0, stop_loss=1980.0,
-        take_profit=2020.0, magic=r.cfg.magic, alert_id="dup-alert")
+        order_kind="limit", order_price=1990.0, entry_ref=1990.0,
+        stop_loss=1980.0, take_profit=2020.0, magic=r.cfg.magic,
+        alert_id="dup-alert")
     placed = []
     r._place_order_gated = lambda ex, req: placed.append(req) or \
         OrderResult(True, ticket=555, price=1990.0, volume=0.04)

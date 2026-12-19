@@ -31676,7 +31676,20 @@ class MT5Runner:
                         _demo_unknown = True
                         _money_unknown.append("currency")
                 _server = _get("server")
-                if _server is not _absent:
+                if _server is None:
+                    # AccountState.server None is the documented
+                    # "not reported by this executor" (exec10a),
+                    # not junk identity: MT5Executor emits it
+                    # whenever account_info carries no server,
+                    # and treating it as unknown refused every
+                    # proven-demo send (trade_mode 0,0) at the
+                    # demo gate.  Never-reported stays absent;
+                    # a server proven earlier in this send and
+                    # then lost is an identity break, refused.
+                    if "server" in _identity \
+                            or "server" in _seen_identity:
+                        _demo_unknown = True
+                elif _server is not _absent:
                     _srv = str.__str__(_server) \
                         if isinstance(_server, str) else ""
                     if _srv and len(_srv) <= 64:
@@ -32297,8 +32310,8 @@ class MT5Runner:
                         "duplicate/reentrant dispatch already "
                         "in progress — exactly one order per "
                         "trigger, no second order placed")
-                except Exception:  # noqa: BLE001,S110
-                    pass
+                except Exception:  # noqa: BLE001,S110 - journal
+                    pass  # down; stats + _last_layer_refusal stand
                 return None
             self._order_dispatch_active = True
             try:
@@ -32389,8 +32402,8 @@ class MT5Runner:
                     f"mt5: order refused {_pb_name(pb)}: dispatch "
                     "shape unreadable (stats/is_layer/entry_bar) "
                     "— no order placed")
-            except Exception:  # noqa: BLE001,S110
-                pass
+            except Exception:  # noqa: BLE001,S110 - journal
+                pass  # down; the gate_geometry counter stands
             if type(stats) is dict:
                 dict.__setitem__(
                     stats, "gate_geometry",
@@ -32710,8 +32723,8 @@ class MT5Runner:
                     _desk_decision.reason = (
                         "desk verdict unreadable/respelled — "
                         "refused named")
-                except Exception:  # noqa: BLE001,S110 - frozen verdict
-                    pass
+                except Exception:  # noqa: BLE001,S110 - frozen
+                    pass  # verdict; local _desk_word=REJECT stands
             _desk_reason = _safe_refusal_text(getattr(
                 _desk_decision, "reason", ""), 500) \
                 if _desk_decision is not None else ""
@@ -32723,8 +32736,8 @@ class MT5Runner:
                 try:
                     _desk_decision.reason = _desk_reason
                     _desk_decision.risk.risk_class = _desk_risk
-                except Exception:  # noqa: BLE001,S110
-                    pass
+                except Exception:  # noqa: BLE001,S110 - frozen
+                    pass  # verdict; local reason/risk text stands
             if _refuse_mutated():
                 return
             if _desk_decision is not None \
@@ -34456,8 +34469,8 @@ class MT5Runner:
                     f"mt5: pending refused {_pb_name(pb)}: "
                     "dispatch shape unreadable "
                     "(stats/is_layer/entry_bar) — no order placed")
-            except Exception:  # noqa: BLE001,S110
-                pass
+            except Exception:  # noqa: BLE001,S110 - journal
+                pass  # down; the gate_geometry counter stands
             if type(stats) is dict:
                 dict.__setitem__(
                     stats, "gate_geometry",
@@ -36005,11 +36018,11 @@ class MT5Runner:
         while True:
             try:
                 row = next(iterator)
-            except StopIteration:
+            except StopIteration:  # normal stream exhaustion
                 return rows
             except (KeyboardInterrupt, SystemExit,
                     GeneratorExit):
-                raise
+                raise  # owner stop / interpreter exit propagates
             except BaseException as exc:  # noqa: BLE001 — named
                 # Exec10b: a custom BaseException dying stream
                 # crashed startup unnamed; KI/SystemExit still
@@ -36053,7 +36066,7 @@ class MT5Runner:
         try:
             live = executor.pending_orders(self.cfg.symbol)
         except (KeyboardInterrupt, SystemExit, GeneratorExit):
-            raise
+            raise  # owner stop / interpreter exit propagates
         except BaseException as exc:  # noqa: BLE001 — named
             self._adopt_note(
                 "mt5: startup pending orders failed: "

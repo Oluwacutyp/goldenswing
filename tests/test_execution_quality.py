@@ -37,8 +37,16 @@ class ScriptedMT5(FakeMT5):
         rc = self.retcodes.pop(0) if self.retcodes else 10009
         if rc is None:
             return None
+        # Broker truth (exec10a): a deal ticket rides only a
+        # DONE fill (10009/10010).  A timeout / invalid-fill
+        # answer carrying a deal is execution evidence
+        # contradicting the retcode — outcome unknown, never
+        # a clean timeout or a filling retry (the retry
+        # duplicates the dealt order).  This fake used to
+        # stamp deal=7002 on every retcode.
         return SimpleNamespace(
-            retcode=rc, comment=f"rc{rc}", order=7001, deal=7002,
+            retcode=rc, comment=f"rc{rc}", order=7001,
+            deal=7002 if rc in (10009, 10010) else 0,
             price=float(request.get("price", 0.0)),
             volume=float(request.get("volume", 0.0)))
 
