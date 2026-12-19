@@ -538,8 +538,11 @@ def detect_breaks(frame, swings, *, fail_bars: int = 5
         tail = close[s.index + 2:]
         if len(tail) == 0:
             continue
+        _tol = max(1e-9, abs(_fin(s.price)) * 1e-12)
         if s.kind == "high":
-            above = tail > _fin(s.price)
+            # an epsilon close beyond the swing is not a
+            # break (chart9a; same tolerance as label/FVG)
+            above = tail > _fin(s.price) + _tol
             if not above.any():
                 continue
             j = s.index + 2 + int(np.argmax(above))
@@ -548,7 +551,7 @@ def detect_breaks(frame, swings, *, fail_bars: int = 5
                            "ts": _iso(df.index[j]),
                            "swing_bar": int(s.index)})
             window = close[j + 1: j + 1 + fail_bars]
-            back = window < _fin(s.price)
+            back = window < _fin(s.price) - _tol
             if back.any():
                 k = j + 1 + int(np.argmax(back))
                 events.append({"kind": "failed_break",
@@ -559,7 +562,7 @@ def detect_breaks(frame, swings, *, fail_bars: int = 5
                                "swing_bar": int(s.index),
                                "break_bar": int(j)})
         else:
-            below = tail < _fin(s.price)
+            below = tail < _fin(s.price) - _tol
             if not below.any():
                 continue
             j = s.index + 2 + int(np.argmax(below))
@@ -568,7 +571,7 @@ def detect_breaks(frame, swings, *, fail_bars: int = 5
                            "ts": _iso(df.index[j]),
                            "swing_bar": int(s.index)})
             window = close[j + 1: j + 1 + fail_bars]
-            back = window > _fin(s.price)
+            back = window > _fin(s.price) + _tol
             if back.any():
                 k = j + 1 + int(np.argmax(back))
                 events.append({"kind": "failed_break",
@@ -597,10 +600,12 @@ def detect_liquidity(frame, swings) -> list[dict]:
     close = df["close"].to_numpy(dtype=float)
     events: list[dict] = []
     for s in _clean_swings(swings, df):
+        _tol = max(1e-9, abs(_fin(s.price)) * 1e-12)
         if s.kind == "high":
             hits = np.where(
-                (high[s.index + 2:] > _fin(s.price))
-                & (close[s.index + 2:] < _fin(s.price)))[0]
+                (high[s.index + 2:] > _fin(s.price) + _tol)
+                & (close[s.index + 2:]
+                   < _fin(s.price) - _tol))[0]
             # Only a swing's most recent sweeps can survive the
             # final cap; collecting every hit of every swing is
             # the quadratic blowup on a long frame.
@@ -614,8 +619,9 @@ def detect_liquidity(frame, swings) -> list[dict]:
                                "swing_bar": int(s.index)})
         else:
             hits = np.where(
-                (low[s.index + 2:] < _fin(s.price))
-                & (close[s.index + 2:] > _fin(s.price)))[0]
+                (low[s.index + 2:] < _fin(s.price) - _tol)
+                & (close[s.index + 2:]
+                   > _fin(s.price) + _tol))[0]
             for h in hits[-_SWEEP_CAP:]:
                 j = s.index + 2 + int(h)
                 events.append({"kind": "sweep", "side": "below",
@@ -819,6 +825,14 @@ def volatility_regime(frame, *, period: int = 14, window: int = 50,
     """
     period = _count(period, 14, lo=1, hi=1000)
     window = _count(window, 50, lo=1, hi=5000)
+    if period < 2 or window < 2:
+        # period=1 / window=1: ATR vs itself fabricated a
+        # "normal" regime ratio of exactly 1.0 (chart9a)
+        period = max(period, 2)
+        window = max(window, 2)
+        _degenerate_cfg = True
+    else:
+        _degenerate_cfg = False
     expand = _fin(expand)
     contract = _fin(contract)
     if expand is None or not 1.0 < expand <= 100.0:
@@ -856,7 +870,8 @@ def volatility_regime(frame, *, period: int = 14, window: int = 50,
 
     _eps = max(1e-12, abs(float(close[-1])) * 1e-12) \
         if len(close) else 1e-12
-    if len(df) <= period or not np.isfinite(atr[-1]) \
+    if _degenerate_cfg or len(df) <= period \
+            or not np.isfinite(atr[-1]) \
             or atr[-1] <= _eps \
             or not np.isfinite(med[-1]) or med[-1] <= _eps:
         # One bar (or a flat frame) has no regime: ratio 1.0
@@ -1092,8 +1107,10 @@ def mtf_state(frame, *, tf: str) -> dict:
         top = band["prior"]["top"]
         bot = band["prior"]["bottom"]
         if top > bot:
+            # unclamped: clamping dressed a close far beyond
+            # the prior range as exactly at its top/bottom,
+            # hiding the breakout extent (chart9a)
             pos = (float(df["close"].iloc[-1]) - bot) / (top - bot)
-            pos = max(0.0, min(1.0, pos))
     vol = volatility_regime(df)
     return {"tf": tf, "available": True, "bars": int(len(df)),
             "last_ts": _iso(df.index[-1]),

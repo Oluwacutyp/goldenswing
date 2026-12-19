@@ -92,6 +92,35 @@ def _complete_png(png) -> bool:
         == struct.unpack(">I", tail[8:12])[0]
 
 
+def _payload_has_secret(data: bytes) -> bool:
+    """A secret assignment hiding in a chunk payload under an
+    innocent key (note\0token=...) is still a secret riding
+    the forwarded PNG (chart9a)."""
+    try:
+        text = data[:65536].decode("latin-1", "replace")
+    except Exception:  # noqa: BLE001 -- degenerate payload
+        return True
+    return redact_secret_text(text) != text
+
+
+def _text_chunk_secret(ctype: bytes, data: bytes) -> bool:
+    """Secret in a tEXt/iTXt plain value or a zTXt compressed
+    value (bounded decompress: a zip-bomb chunk is dropped,
+    never expanded whole)."""
+    if ctype == b"zTXt":
+        _key, sep, rest = data.partition(b"\x00")
+        if not sep or len(rest) < 2:
+            return True
+        try:
+            raw = zlib.decompressobj().decompress(
+                rest[1:], 65537)
+        except Exception:  # noqa: BLE001 -- corrupt zTXt
+            return True
+        return len(raw) > 65536 or _payload_has_secret(raw)
+    return _payload_has_secret(data)
+
+
+
 def stamp_png_text(png: bytes, fields: dict) -> bytes:
     """Insert tEXt chunks right after IHDR (provenance record).
 
@@ -109,7 +138,16 @@ def stamp_png_text(png: bytes, fields: dict) -> bytes:
         return png
     chunks = b""
     stamped_keys = set()
-    for key, value in list(fields.items())[:_MAX_TEXT_FIELDS]:
+    # provenance keys first: 32 junk fields ahead of
+    # Chart-Record silently dropped the record stamp itself
+    # at the field cap (chart9a)
+    _priority = ("Chart-Record", "Chart-Commit", "Chart-Run",
+                 "Chart-Clocks", "Chart-Studies", "Chart-Role",
+                 "Renderer", "Software")
+    _items = list(fields.items())
+    _items.sort(key=lambda kv: _priority.index(kv[0])
+                if kv[0] in _priority else len(_priority))
+    for key, value in _items[:_MAX_TEXT_FIELDS]:
         if type(key) is not str or is_secret_key(key):
             # a secret-bearing field name is never provenance:
             # stamp_png_text({"api_key": ...}) rode the PNG
@@ -165,24 +203,39 @@ def stamp_png_text(png: bytes, fields: dict) -> bytes:
             break
         chunk = tail[pos:pos + 12 + length]
         drop = False
-        if ctype in (b"tEXt", b"zTXt", b"iTXt") \
-                and length <= 65792:
-            data = bytes(tail[pos + 8:pos + 8 + length])
-            crc = struct.unpack(
-                ">I", tail[pos + 8 + length:pos + 12 + length])[0]
-            if zlib.crc32(ctype + data) & 0xFFFFFFFF == crc \
-                    and b"\x00" in data:
-                old_key = data.partition(b"\x00")[0].decode(
-                    "latin-1", "replace")
-                # zTXt/iTXt carry the same keyword before the
-                # NUL: a forged compressed/international stamp
-                # under our key survived beside the real tEXt,
-                # and a case/space-variant key is the same
-                # provenance claim to folding readers; a
-                # secret-bearing chunk is never provenance
-                # either (chart7a/8a)
-                drop = old_key.strip().casefold() in stamped_keys \
-                    or is_secret_key(old_key.strip())
+        if ctype == b"IHDR":
+            drop = True  # a second IHDR is a forged header
+        elif ctype in (b"tEXt", b"zTXt", b"iTXt"):
+            # Bad-CRC / oversize / NUL-less text chunks rode
+            # beside the real stamp for CRC-ignoring readers,
+            # and a secret VALUE under an innocent key rode
+            # whole (chart9a): any of those is dropped, not
+            # just a stamped/secret KEY with a valid CRC.
+            if length > 65792:
+                drop = True
+            else:
+                data = bytes(tail[pos + 8:pos + 8 + length])
+                crc = struct.unpack(
+                    ">I",
+                    tail[pos + 8 + length:pos + 12 + length])[0]
+                if zlib.crc32(ctype + data) & 0xFFFFFFFF != crc \
+                        or b"\x00" not in data:
+                    drop = True
+                else:
+                    old_key = data.partition(b"\x00")[0].decode(
+                        "latin-1", "replace")
+                    drop = old_key.strip().casefold() \
+                        in stamped_keys \
+                        or is_secret_key(old_key.strip()) \
+                        or _text_chunk_secret(ctype, data)
+        elif ctype not in (b"IDAT", b"PLTE", b"IEND", b"tRNS",
+                           b"cHRM", b"gAMA", b"iCCP", b"sBIT",
+                           b"sRGB", b"bKGD", b"hIST", b"pHYs",
+                           b"sPLT", b"tIME", b"eXIf"):
+            # an unknown/private chunk carrying a secret
+            # assignment is a smuggled payload, not image data
+            drop = length <= 65536 and _payload_has_secret(
+                bytes(tail[pos + 8:pos + 8 + length]))
         if not drop:
             kept += chunk
         pos += 12 + length
@@ -240,8 +293,11 @@ def read_png_text(png: bytes) -> dict:
                             and not is_secret_key(
                                 key.decode("latin-1").strip()):
                         seen_keys.add(folded)
+                        # a secret value under an innocent key
+                        # is never provenance either (chart9a)
                         out[key.decode("latin-1")] = \
-                            value.decode("latin-1")
+                            redact_secret_text(
+                                value.decode("latin-1"))
         pos += 12 + length
         if ctype == b"IEND":
             break

@@ -62,6 +62,7 @@ import json
 import math
 import re
 import threading
+import time
 import unicodedata
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -269,18 +270,48 @@ def bar_obs_id(tf: str, ts) -> str:
         return ""  # an implausible clock sources no bar
     if ts.tzinfo is None:
         ts = ts.tz_localize("UTC")
+    if ts.timestamp() > time.time() + 2 * 86400:
+        return ""  # a future bar sources nothing (chart9a)
     return f"bar:{tf}:{ts.isoformat()}"
+
+
+def _safe_id_text(value, cap=256):
+    """An id that is not itself a secret or a claim: a bare
+    token value or TAKE-LIVE as an alert/situation id rode
+    the record and PNG stamps whole (chart9a)."""
+    text = _text(value, cap)
+    if not text or "[redacted]" in text:
+        return ""
+    folded = "".join(ch for ch in text.upper().translate(
+        str.maketrans({"0": "O", "1": "I", "3": "E", "4": "A",
+                       "5": "S", "7": "T"})) if ch.isalnum())
+    if any(w in folded for w in (
+            "TAKE", "LIVE", "SIGNAL", "PASS", "TOKEN",
+            "SECRET", "PASSWORD")):
+        return ""
+    # a bare high-entropy value is a credential shape, not
+    # an id the runner mints (ids carry separators/words)
+    if len(text) >= 16 and text.isalnum() and any(
+            ch.isdigit() for ch in text) and any(
+            ch.isalpha() for ch in text):
+        return ""
+    return text
 
 
 def signal_obs_id(alert_id: str, as_of: str) -> str:
     """``signal:{alert_id}:{as_of_iso}`` — the signal itself."""
-    if not _text(alert_id, 256) \
+    if not _safe_id_text(alert_id) \
             or _parse_iso_clock(as_of) is None:
+        return ""
+    _as_of = _parse_iso_clock(as_of)
+    if _as_of.tzinfo is None:
+        _as_of = _as_of.tz_localize("UTC")
+    if _as_of.timestamp() > time.time() + 2 * 86400:
         return ""
     # Live alert ids embed a timestamp (colons) — sanitize the
     # separator instead of voiding the source id, which made
     # review reject every live chart (battery19).
-    safe = _text(alert_id, 256).replace(":", "_")
+    safe = _safe_id_text(alert_id).replace(":", "_")
     return f"signal:{safe}:{_text(as_of, 64)}"
 
 
@@ -288,14 +319,15 @@ def event_obs_id(kind: str, ts_epoch: float) -> str:
     """``event:{kind}:{epoch_ts}`` for one journaled event."""
     ts = _epoch(ts_epoch)
     if type(kind) is not str or kind not in (
-            "fill", "sl", "partial", "exit") or ts is None:
-        return ""
+            "fill", "sl", "partial", "exit") or ts is None \
+            or ts > time.time() + 2 * 86400:
+        return ""  # a future fill/exit never happened
     return f"event:{kind}:{ts:.3f}"
 
 
 def situation_obs_id(situation_id: str) -> str:
     """``situation:{situation_id}`` — state-derived, weaker."""
-    safe = _text(situation_id, 256).replace(":", "_")
+    safe = _safe_id_text(situation_id).replace(":", "_")
     return f"situation:{safe}" if safe else ""
 
 
@@ -610,6 +642,14 @@ def _nearby_by_level(studies) -> dict:
     return out
 
 
+def _clock_tf(value, default):
+    """A known timeframe or the default: free-text clocks
+    (TAKE/LIVE) stamped objects/panels with a forged panel
+    identity (chart9a)."""
+    tf = _text(value, 32).upper()
+    return tf if tf in _TIMEFRAMES else default
+
+
 def _frames_map(frames):
     """Owned-frame map keyed by canonical TF, FIRST key wins:
     {"H1": real, "\uff28\uff11": forged} normalized both to
@@ -662,10 +702,11 @@ def collect_chart_objects(*, lifecycle, context=None,
     sig_id = signal_obs_id(alert_id, as_of)
     sit_id = situation_obs_id(situation_id)
     if clocks is not None:
-        mgmt_tf = _text(getattr(clocks, "management_tf", ""), 32) \
-            or "H1"
-        ctx_tf = _text(getattr(clocks, "context_tf", ""), 32) or "H1"
-        entry_tf = _text(getattr(clocks, "entry_tf", ""), 32) or "M15"
+        mgmt_tf = _clock_tf(getattr(clocks, "management_tf", ""),
+                            "H1")
+        ctx_tf = _clock_tf(getattr(clocks, "context_tf", ""), "H1")
+        entry_tf = _clock_tf(getattr(clocks, "entry_tf", ""),
+                             "M15")
     else:
         mgmt_tf = ctx_tf = "H1"
         entry_tf = "M15"
@@ -1475,7 +1516,12 @@ def _bounded_json(value, _depth=0, _budget=None, _seen=None):
             return None
         _seen = _seen | {id(value)}
         out = {}
-        for k, val in list(value.items())[:64]:
+        _items = list(value.items())
+        _known = ("commit", "dirty_tree", "run_id", "renderer",
+                  "chart_id", "record_sha")
+        _items.sort(key=lambda kv: _known.index(kv[0])
+                    if kv[0] in _known else len(_known))
+        for k, val in _items[:64]:
             if type(k) is str and is_secret_key(k):
                 # provenance {"api_key": ...} rode the record
                 # sidecar whole; a secret field is not bounded
@@ -1565,17 +1611,52 @@ def build_artifact_record(*, chart_id: str, instrument: str,
                     "frame_end": _text(o.get("frame_end"), 64)})
         return out
 
+    _objects = _objects(objects)
+    _refused_list = _refused(refused)
+    # truncation must never hide dissent: refused/objects
+    # beyond the cap (or dropped non-dict entries) become a
+    # synthetic refused entry the review rejects on, instead
+    # of a PASS over a silently shortened record (chart9a)
+    _raw_refused = len(refused) if type(refused) in (
+        list, tuple) else 0
+    _raw_objects = len(objects) if type(objects) in (
+        list, tuple) else 0
+    if _raw_refused > len(_refused_list) \
+            or _raw_objects > len(_objects):
+        _refused_list.append({
+            "kind": "record", "role": "truncation",
+            "price": None,
+            "reason": "record truncation overflow: "
+                      f"{_raw_refused} refused / "
+                      f"{_raw_objects} objects exceeded caps"})
+    _instrument = _text(instrument, 32).upper()
+    _folded = "".join(ch for ch in _instrument.translate(
+        str.maketrans({"0": "O", "1": "I", "3": "E", "4": "A",
+                       "5": "S", "7": "T"})) if ch.isalnum())
+    if not re.fullmatch(
+            r"[A-Z0-9]{2,15}(?:[._/-][A-Z0-9]{1,10})?",
+            _instrument) or any(w in _folded for w in (
+                "TAKE", "LIVE", "PASS", "BUY", "SELL",
+                "SIGNAL")):
+        _instrument = "UNKNOWN"
+    _as_of = _text(as_of, 64) \
+        if _parse_iso_clock(as_of) is not None else ""
+    _renderer = _text(renderer, 64)
+    if not re.fullmatch(r"[A-Za-z0-9+._-]{1,64}", _renderer) \
+            or any(w in _renderer.upper() for w in (
+                "TAKE", "LIVE", "SIGNAL")):
+        _renderer = "unknown"
     record = {
-        "chart_id": _text(chart_id),
-        "instrument": _text(instrument),
+        "chart_id": _safe_id_text(chart_id) or "unknown",
+        "instrument": _instrument,
         "playbook": _text(playbook),
-        "tf": _text(tf),
-        "as_of": _text(as_of),
-        "renderer": _text(renderer),
+        "tf": _clock_tf(tf, "UNKNOWN"),
+        "as_of": _as_of,
+        "renderer": _renderer,
         "provenance": _bounded_json(provenance)
         if type(provenance) is dict else {},
-        "objects": _objects(objects),
-        "refused": _refused(refused),
+        "objects": _objects,
+        "refused": _refused_list,
         "panels": _panels(panels),
     }
     record["record_sha"] = record_sha(record)
@@ -1586,9 +1667,21 @@ def record_sha(record: dict) -> str:
     if type(record) is not dict:
         record = {}
     body = {k: v for k, v in record.items() if k != "record_sha"}
-    raw = json.dumps(_bounded_json(body), sort_keys=True,
-                     separators=(",", ":"),
-                     allow_nan=False).encode("utf-8")
+    # hash the FULL body: the bounded copy truncated strings
+    # at 512 and dicts at 64 keys, so a record altered only
+    # beyond a cap kept its sha (chart9a)
+    try:
+        raw = json.dumps(
+            body, sort_keys=True, separators=(",", ":"),
+            allow_nan=False,
+            default=lambda o: f"<{type(o).__name__}:{o!r}>",
+        ).encode("utf-8", "replace")
+    except (TypeError, ValueError, RecursionError):
+        raw = json.dumps(_bounded_json(body), sort_keys=True,
+                         separators=(",", ":"),
+                         allow_nan=False).encode("utf-8")
+    if len(raw) > 5_000_000:
+        raw = raw[:5_000_000] + str(len(raw)).encode()
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -1634,9 +1727,11 @@ def panels_for_trio(*, frames, lifecycle, context=None,
     """The trio's three panel records, ylims recomputed with the
     renderer's own functions and the scaffold-measured heights."""
     if clocks is not None:
-        mgmt_tf = _text(getattr(clocks, "management_tf", ""), 32) or "H1"
-        ctx_tf = _text(getattr(clocks, "context_tf", ""), 32) or "H1"
-        entry_tf = _text(getattr(clocks, "entry_tf", ""), 32) or "M15"
+        mgmt_tf = _clock_tf(getattr(clocks, "management_tf", ""),
+                            "H1")
+        ctx_tf = _clock_tf(getattr(clocks, "context_tf", ""), "H1")
+        entry_tf = _clock_tf(getattr(clocks, "entry_tf", ""),
+                             "M15")
     else:
         mgmt_tf = ctx_tf = "H1"
         entry_tf = "M15"
@@ -1718,9 +1813,12 @@ def panels_for_blueprint(*, frames, entry: float, stop: float,
     from .engine import _mt5_panel_ylim
 
     if clocks is not None:
-        panel_tfs = [_text(getattr(clocks, "management_tf", ""), 32) or "H4",
-                     _text(getattr(clocks, "context_tf", ""), 32) or "H1",
-                     _text(getattr(clocks, "entry_tf", ""), 32) or "M15"]
+        panel_tfs = [_clock_tf(getattr(clocks, "management_tf", ""),
+                               "H4"),
+                     _clock_tf(getattr(clocks, "context_tf", ""),
+                               "H1"),
+                     _clock_tf(getattr(clocks, "entry_tf", ""),
+                               "M15")]
     else:
         panel_tfs = ["H4", "H1", "M15"]
     roles = ["trade", "context", "entry"]

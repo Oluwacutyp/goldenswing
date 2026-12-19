@@ -303,6 +303,18 @@ def _sanitize_recap_stats(stats):
             r"session|api[_ -]?key)\s+\S+",
             r"\1=<redacted>",
             str.__str__(clean["month_label"]))[:64]
+        # Dressed secret/claim labels never ride clean stats
+        # (chart9b): "GNXR hunter2" / owner-id month labels.
+        from .signal_model import _safe_text as _sm_safe
+        if clean["month_label"] and not _sm_safe(
+                clean["month_label"], 64):
+            clean["month_label"] = ""
+    if isinstance(clean.get("halt_reason"), str) \
+            and clean["halt_reason"]:
+        from .signal_model import _safe_text as _sm_safe
+        if not _sm_safe(clean["halt_reason"], 256):
+            clean["halt_reason"] = (
+                "halt reason withheld — dressed secret or claim")
     for _field in ("pnl", "r_net", "trades", "wins", "losses",
                    "win_rate", "open_positions", "equity",
                    "balance", "drawdown_pct",
@@ -334,6 +346,20 @@ def _sanitize_recap_stats(stats):
         elif _rate > 0.0 and _parsed <= 0.0:
             _text = ">0%"
         model["win_rate_text"] = _text
+    # Drawdown boundary (chart9b): 14.9999% under a 15% halt
+    # rendered "15.0%" with "0.0% of room" — the halt dressed
+    # as reached, the room dressed as gone.
+    if _exact(dd) and _exact(limit) and 0 <= dd <= 1 \
+            and 0 < limit <= 0.5:
+        from .desk import _pct_boundary
+        model["drawdown_text"] = _pct_boundary(dd)
+        if model.get("halted"):
+            model["drawdown_state"] = "HALTED"
+        elif dd >= limit:
+            model["drawdown_state"] = "at / over the halt"
+        else:
+            model["drawdown_state"] = (
+                f"{_pct_boundary(limit - dd)} of room")
     # Corrupt-present balance: the model omits the sub-line;
     # name it unknown instead (honest absent stays absent).
     balance = plain.get("balance")

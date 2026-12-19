@@ -169,6 +169,10 @@ def drawdown_bar(ax, *, x0: float, x1: float, y: float, h: float,
         return
     halted = halted is True
     frac = max(0.0, min(1.0, dd / lim)) if lim > 0 else 0.0
+    if frac < 1.0:
+        # a 99.9%-of-halt fill touching the HALT tick reads
+        # as breached; only a reached limit fills the track
+        frac = min(frac, 0.99)
     breached = lim > 0 and dd >= lim
     bar_color = DOWN if (breached or halted) else BAR_IDLE
     ax.add_patch(_rect((x0, y), x1 - x0, h,
@@ -209,6 +213,8 @@ def target_bar(ax, *, x0: float, x1: float, y: float, h: float,
         return
     tick_label = _text(tick_label, 64)
     frac = max(0.0, min(1.0, pct_v / 100.0))
+    if frac < 1.0:
+        frac = min(frac, 0.99)  # not reached: never touches
     ax.add_patch(_rect((x0, y), x1 - x0, h,
                            facecolor=EDGE, edgecolor="none"))
     if frac > 0:

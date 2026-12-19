@@ -161,11 +161,12 @@ _HOMOGLYPHS = str.maketrans({
     "\u03ba": "k", "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
     "\u03c7": "x"})
 _CLAIM_WORDS = frozenset(
-    {"take", "live", "executed", "guaranteed"})
+    {"take", "live", "executed", "guaranteed", "golden"})
 _SECRET_WORDS = frozenset({
     "token", "password", "passwd", "pwd", "secret", "bearer",
     "apikey", "privatekey", "auth", "credential", "credentials",
-    "cookie", "authorization"})
+    "cookie", "authorization", "pin", "otp", "totp",
+    "mnemonic", "passphrase", "seedphrase"})
 _LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
          "@": "a", "$": "s"}
 
@@ -240,6 +241,30 @@ def _scrub_claims(clean: str) -> str:
         if folds & _CLAIM_WORDS or _encoded_claim(core):
             i += 1
             continue
+        # Provider-token shapes are credentials with no key
+        # word beside them (chart9c): ghp_/sk-/xoxb-/telegram
+        # bot/AKIA values rode labels verbatim.
+        if re.match(r"(?i)(?:gh[pousr]_|github_pat_|"
+                    r"sk-(?:ant-)?|xox[baprs]-)"
+                    r"[A-Za-z0-9_-]{4,}$", core) or re.match(
+                    r"[0-9]{6,}:[A-Za-z0-9_-]{15,}$", core) \
+                or re.match(r"AKIA[0-9A-Z]{12,}$", core):
+            out.append("[redacted]")
+            i += 1
+            continue
+        # Score dressing in free text (chart9c): "Score 9999"
+        # printed an unearned score beside the chart; a real
+        # score is 0-100 and stays.
+        if folds == {"score"} and i + 1 < len(toks):
+            _nxt = toks[i + 1].strip(",;()[]{}<>\"'")
+            try:
+                _sv = float(_nxt)
+            except ValueError:
+                _sv = None
+            if _sv is not None and not 0 <= _sv <= 100:
+                out.append(tok.rstrip(":="))
+                i += 2
+                continue
         # Adjacent halves: "ta ke", "pass word" (+ its value).
         if i + 1 < len(toks) and toks[i + 1]:
             pair = {a + b for a in folds
@@ -256,9 +281,34 @@ def _scrub_claims(clean: str) -> str:
             key_folds = _fold_variants(key)
             parts = {p for part in re.split(r"[_-]", key)
                      for p in _fold_variants(part)}
+            if key_folds == {"score"}:
+                _val = re.split(r"[:=]", core, maxsplit=1)[1]
+                try:
+                    _sv = float(_val.strip(",;()[]{}<>\"'"))
+                except ValueError:
+                    _sv = None
+                if _sv is not None and not 0 <= _sv <= 100:
+                    out.append("score")
+                    i += 1
+                    continue
             if (key_folds | parts) & _SECRET_WORDS:
                 out.append("[redacted]")
                 i += 1
+                # "Authorization: Basic <v>" / "Cookie: sid=<v>"
+                # / "secret: <v>": an empty value after the
+                # separator means the credential is the NEXT
+                # token(s) — scheme/cookie-pair/is forms carry
+                # it one token further (chart9c).
+                _val = re.split(r"[:=]", core, maxsplit=1)[1]
+                if not _val.strip(",;()[]{}<>\"'") \
+                        and i < len(toks) and toks[i]:
+                    _nf = _fold_variants(toks[i])
+                    i += 1
+                    if (_nf & {"basic", "bearer", "digest",
+                               "negotiate", "is", "was"}
+                            or "=" in toks[i - 1]) \
+                            and i < len(toks) and toks[i]:
+                        i += 1
                 continue
         if folds & _SECRET_WORDS:
             # "token <value>" / respelled bearer: the value is
@@ -266,7 +316,16 @@ def _scrub_claims(clean: str) -> str:
             out.append(tok)
             if i + 1 < len(toks) and toks[i + 1]:
                 out.append("[redacted]")
-                i += 2
+                # "token is <v>" / "Authorization Basic <v>" /
+                # "Cookie sid=<v>": the value sits one token
+                # past the filler/scheme/pair (chart9c).
+                _nf = _fold_variants(toks[i + 1])
+                _extra = 1 if (_nf & {"basic", "digest",
+                                      "negotiate", "is", "was",
+                                      ":", "=", "-"}
+                               or "=" in toks[i + 1]) else 0
+                i += 2 + _extra if i + 2 + _extra <= len(toks) \
+                    else 2
             else:
                 i += 1
             continue
@@ -306,15 +365,20 @@ def _scale_ok(symbol, median) -> bool:
     series, never dressed as this one (chart8c)."""
     if not isinstance(symbol, str) or median is None:
         return True
-    up = symbol.upper()
+    # Separator spellings are the same instrument (chart9c):
+    # XAU/USD and EUR-USD escaped the family check because the
+    # symbol cleaner blanked them before judging scale.
+    up = re.sub(r"[^A-Z0-9]", "", symbol.upper())
     if up.startswith(("XAU", "GOLD", "GC")):
-        return 50.0 <= median <= 100000.0
+        # BTC-scale (67000) and JPY-scale (155) bars as gold
+        # sat inside the old 50-100000 band (chart9c).
+        return 200.0 <= median <= 30000.0
     if up.startswith(_MAJOR_FX):
         return 0.1 <= median <= 10.0
     if up.startswith("USDJPY"):
-        return 10.0 <= median <= 1000.0
+        return 20.0 <= median <= 500.0
     if up.startswith("XAG"):
-        return 5.0 <= median <= 1000.0
+        return 2.0 <= median <= 500.0
     return True
 
 
@@ -366,6 +430,7 @@ def _symbol(value) -> str:
     clean = unicodedata.normalize("NFKC", plain).strip()
     if _claim_symbol(clean):
         return "unknown"  # TAKE/L1VE is not an instrument
+    clean = clean.replace("/", "").replace("_", "")
     return clean if re.fullmatch(
         r"[A-Za-z0-9][A-Za-z0-9._#+\-]{0,31}", clean) \
         else "unknown"
@@ -1790,7 +1855,8 @@ def _text_cap(value, cap=200):
     # secret straddling the boundary half-redacted (chart8c).
     return redact_secret_text(_scrub_claims(_redact_compound(
         "".join(c if c.isprintable()
-                and not 0xD800 <= ord(c) <= 0xDFFF else " "
+                and not 0xD800 <= ord(c) <= 0xDFFF
+                else "" if ord(c) in (0xAD, 0xFEFF) or 0x200B <= ord(c) <= 0x200F or 0x202A <= ord(c) <= 0x202E or 0x2060 <= ord(c) <= 0x2064 else " "
                 for c in plain[:8192]))))[:cap]
 
 
@@ -1839,6 +1905,13 @@ def _clean_cfg(cfg: dict) -> dict:
     and any extra key (a path, a token) disclosed in the HTML.
     Only the drawn shapes ride, each field validated."""
     out = {"bars": clean_bar_dicts(_get(cfg, "bars"))}
+    # Future bars are not the live edge (chart9c): the shared
+    # cleaner allows +2d broker tolerance; every page seam
+    # allows 120s of clock skew.
+    _now = int(time.time())
+    out["bars"] = [b for b in out["bars"]
+                   if not isinstance(b.get("time"), int)
+                   or b["time"] <= _now + 120]
     if out["bars"]:
         # Mixed-scale splice (web9c): a foreign-scale head
         # (majority EURUSD bars) welded to gold tail bars drew
@@ -2018,6 +2091,31 @@ def _clean_cfg(cfg: dict) -> dict:
         "arrow": _get(header, "arrow") if _get(header, "arrow") in (
             "▲ LONG", "▼ SHORT", "FLAT", "") else "",
         "fresh": _text_cap(_get(header, "fresh"))}
+    # FLAT / wrong-side plan lines (chart9c): a direct cfg
+    # drew entry/stop/target under a FLAT arrow, or a long
+    # stop above entry, as the trade's geometry.
+    _arrow = out["header"]["arrow"]
+    def _plan_kind(title):
+        _t = title.casefold()
+        for _k in ("entry", "stop", "target"):
+            if _t.startswith(_k):
+                return _k
+        return ""
+    if _arrow == "FLAT":
+        out["lines"] = [ln for ln in out["lines"]
+                        if not _plan_kind(ln["title"])]
+    elif _arrow in ("▲ LONG", "▼ SHORT"):
+        _long = _arrow.startswith("▲")
+        _entry = next((ln["price"] for ln in out["lines"]
+                       if _plan_kind(ln["title"]) == "entry"), None)
+        if _entry is not None:
+            out["lines"] = [
+                ln for ln in out["lines"]
+                if _plan_kind(ln["title"]) not in ("stop", "target")
+                or (ln["price"] != _entry
+                    and (ln["price"] < _entry if _long
+                         else ln["price"] > _entry)
+                    == (_plan_kind(ln["title"]) == "stop"))]
     out["ledger"] = _clean_ledger(_get(cfg, "ledger"))
     cc = _get(cfg, "candleColors")
     if isinstance(cc, dict):
@@ -2114,6 +2212,28 @@ def role_page(cfg, *, instrument: str, playbook: str,
         cfg = {}
     instrument = _symbol(instrument)
     cfg = _clean_cfg(cfg)
+    # Direct role_page bypass (chart9c): gold bars under an
+    # EURUSD title, or hourly bars under M1, drew as that
+    # instrument/clock — build_role_pages judged both, this
+    # seam must too.
+    if cfg["bars"]:
+        _closes = sorted(b["close"] for b in cfg["bars"]
+                         if _exact(b.get("close")))
+        _med = _closes[len(_closes) // 2] if _closes else None
+        _tf_plain = _plain(tf_label) or ""
+        if (_med is not None
+                and not _scale_ok(instrument, _med)) or \
+                not _spacing_ok(
+                    [b["time"] for b in cfg["bars"]
+                     if isinstance(b.get("time"), int)],
+                    _tf_plain if _tf_plain in _TF_MINUTES_C
+                    else ""):
+            return unavailable_page(
+                instrument=instrument, playbook=playbook,
+                score_line=score_line,
+                role_title=cfg["header"].get("role", ""),
+                tf_label=tf_label if isinstance(tf_label, str)
+                else "")
     ledger = cfg["ledger"]
     chart_h = max(120, PAGE_H - _HEADER_H - _ledger_height(ledger)
                   - _FOOTER_H)
@@ -2166,7 +2286,7 @@ def _html_escape(text) -> str:
     if not isinstance(text, str):
         return ""
     clean = redact_secret_text(_scrub_claims(_redact_compound(
-        "".join(c if c.isprintable() else " "
+        "".join(c if c.isprintable() else "" if ord(c) in (0xAD, 0xFEFF) or 0x200B <= ord(c) <= 0x200F or 0x202A <= ord(c) <= 0x202E or 0x2060 <= ord(c) <= 0x2064 else " "
                 for c in str.__str__(text)[:8192]))))
     return (clean[:512].replace("&", "&amp;").replace("<", "&lt;")
             .replace(">", "&gt;").replace('"', "&quot;")

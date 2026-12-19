@@ -55,10 +55,17 @@ _SECRET_WORDS = frozenset({
     "accesstoken", "refreshtoken", "clientsecret", "auth",
     "authkey", "accesskey", "signingkey", "jwt", "bearer",
     "otp", "totp", "otpcode", "mnemonic", "seedphrase",
-    "passcode", "passphrase", "privkey", "private"})
+    "passcode", "passphrase", "privkey", "private", "csrf",
+    "xsrf", "seed", "walletseed", "encryptionkey", "masterkey",
+    "sshkey", "deploykey", "licensekey", "activationkey",
+    "verificationcode", "sessionhash"})
 _SECRET_SUFFIXES = ("token", "secret", "password", "passwd",
                     "apikey", "privatekey", "credential",
-                    "passcode", "passphrase", "privkey")
+                    "passcode", "passphrase", "privkey", "csrf",
+                    "walletseed", "encryptionkey", "masterkey",
+                    "sshkey", "deploykey", "licensekey",
+                    "activationkey", "verificationcode",
+                    "sessionhash")
 _MEASURE_SUFFIXES = ("count", "total", "usage", "limit",
                      "used", "remaining", "budget")
 _HOMOGLYPHS = str.maketrans({
@@ -155,7 +162,9 @@ _REDACT_TRIGGERS = (
     "passwd", "credential", "passcode", "passphrase",
     "privkey", "private", "session", "api", "auth", "begin",
     "eyj", "cookie", "otp", "mnemonic", "seed", "akia",
-    "ghp_", "gho_", "sk-", "xox", "aiza", ":")
+    "ghp_", "gho_", "sk-", "xox", "aiza", ":", "csrf", "pwd",
+    "verification", "://", "response", "key", "code",
+    "t o", "p a s", "s e c", "b e a")
 
 
 def is_secret_key(key) -> bool:
@@ -200,20 +209,50 @@ def _is_secret_folded(folded: str) -> bool:
 #: NAME (session=london) are measurements, not secrets.
 # (separators in FOLDED spelling: leet folds 3->e, 0->o,
 # 1->i, 5->s, so %3D arrives as %ed, &#61; as &#6i;)
-_SEP = r"(?:\s*[:=]\s*|%e[da]|&#o*6i;|&#o*s8;|&#xo*e[da];)"
+_SEP = (r"(?:\s*[:=]\s*|%e[da]|%2se[da]|&#o*6i;|&#o*s8;"
+        r"|&#xo*e[da];|&equals;|&colon;)")
 _SECRET_WORD = (
-    r"(?:api[ _.-]?key|access[ _-]?token|refresh[ _-]?token|"
-    r"auth[ _-]?token|session[ _-]?(?:id|key|token)|"
-    r"private[ _-]?key|seed[ _-]?phrase|token|secret|"
-    r"password|passwd|credential|passcode|passphrase|"
-    r"privkey|mnemonic|cookie|otp|auth)")
+    r"(?:api[ _.-]*key|access[ _.-]*token|refresh[ _.-]*token|"
+    r"auth[ _.-]*token|session[ _.-]*(?:id|key|token|hash)|"
+    r"private[ _.-]*key|seed[ _.-]*phrase|wallet[ _.-]*seed|"
+    r"secret[ _.-]*key|verification[ _.-]*code|"
+    r"(?:encryption|master|ssh|deploy|license|activation|"
+    r"signing|client|app|consumer)[ _.-]*key|"
+    r"pass[ _.-]*word|pass[ _.-]*code|pass[ _.-]*phrase|"
+    r"token|secret|passwd|credential|privkey|mnemonic|"
+    r"cookie|csrf|xsrf|pwd|seed|otp|auth)")
 _SECRET_VALUE_RE = re.compile(
     r"\b(bearer(?:\s*[:=]\s*|\s+|%2o|\+))\S{4,}"
     r"|\b(authorization" + _SEP
     + r"(?:(?:basic|bearer|token)\s+)?)\S+"
     r"|\b((?:set-)?cookie" + _SEP + r")\S+"
-    r"|\b((?:[a-z0-9]+[_-])*" + _SECRET_WORD
-    + r"\d*s?(?![_-]?(?:count|total|usage|limit|used|"
+    # spaced-letter respelling (t o k e n = ...): the same
+    # assignment to every reader (chart9a)
+    r"|\b((?:t\s*o\s*k\s*e\s*n|p\s*a\s*s\s*s\s*w\s*o"
+    r"\s*r\s*d|s\s*e\s*c\s*r\s*e\s*t|a\s*p\s*i\s*k"
+    r"\s*e\s*y|b\s*e\s*a\s*r\s*e\s*r)\s*[:= ]\s*)\S{4,}"
+    # space-separated header value (X-Api-Key <value>): no
+    # separator glyph at all (chart9a)
+    r"|\b((?:x[ _.-]*)?(?:api[ _.-]*key|access[ _.-]*token|"
+    r"refresh[ _.-]*token|auth[ _.-]*token|csrf[ _.-]*token)"
+    r"\s+)\S{4,}"
+    r"|\b((?:otp|verification)[ _.-]*code\s*[:=]?\s*)\S+"
+    r"|\b((?:password|passwd|pwd|passcode)\s+is\s+)"
+    r"(?!(?:required|strict|policy|reset|changed|expired|"
+    r"invalid|incorrect|missing|empty|weak|strong)\b)\S{4,}"
+    # URL userinfo password (scheme://user:pass@host) and the
+    # Digest response hash: credentials with no secret word
+    # naming them (chart9a)
+    r"|([a-z][a-z0-9+.-]*://[^/\s:@]+:)[^/\s@]+(?=@)"
+    r"|\b(response\s*=\s*\"?)"
+    r"[a-z0-9]{16,}"
+    # glued/prefixed assignment (mysecret=, token123= in folded
+    # spelling tokeni2e, token_value=): the prefix, the
+    # leet-folded digit suffix and the _value/_hash tail are
+    # respellings, never a different field (chart9a)
+    r"|\b((?:[a-z0-9]+[_-])*[a-z0-9]*?" + _SECRET_WORD
+    + r"[0-9ieasto]{0,4}(?:[_-](?:value|hash|code))?"
+    r"(?![_-]?(?:count|total|usage|limit|used|"
     r"remaining|budget)\b)" + _SEP + r")\S+"
     r"|(-----begin [a-z ]*private key-----\s*)\S+"
     r"|\beyj[a-z0-9_-]{8,}\.[a-z0-9_-]{4,}\.[a-z0-9_-]{4,}\b"
@@ -245,7 +284,16 @@ def _fold_for_redact(text: str):
     return "".join(folded_chars), index_map
 
 
+_URL_USERINFO_RE = re.compile(
+    r"([A-Za-z][A-Za-z0-9+.-]*://[^/\s:@]+:)[^/\s@]+(?=@)")
+
+
 def redact_secret_text(text: str) -> str:
+    # URL userinfo first, on the ORIGINAL text: the leet fold
+    # turns "@" into "a", erasing the userinfo boundary the
+    # folded pattern would need (chart9a).
+    if "://" in text:
+        text = _URL_USERINFO_RE.sub(r"\1[redacted]", text)
     folded, index_map = _fold_for_redact(text)
     if not any(trigger in folded
                for trigger in _REDACT_TRIGGERS):
@@ -637,7 +685,10 @@ def clean_bar_dicts(bars) -> list:
         clean.update(zip(("open", "high", "low", "close"), ohlc))
         if dict.__contains__(bar, "volume"):
             vol = _finite(dict.get(bar, "volume"))
-            clean["volume"] = vol if vol is not None and 0 < vol <= 1e12 else 0.0
+            # corrupt volume is absent, never a fabricated 0
+            # the page then draws as a traded-flat bar (chart9a)
+            if vol is not None and 0 < vol <= 1e12:
+                clean["volume"] = vol
         # A bar dated far in the future is not a live bar
         # (2d broker-clock tolerance, as reader_page): drawing
         # it presents a fabricated future as the live edge.

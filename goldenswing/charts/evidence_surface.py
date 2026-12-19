@@ -131,12 +131,39 @@ def _state_of(row: dict) -> str:
             "RETRACTED", "DO NOT CITE", "0 TRADES",
             "N 0", "ZERO TRADES")):
         return "uncertain"
+    # A halt beside MEASURED is dissent, not a measurement
+    # headline (chart9b).
+    if any(phrase in norm for phrase in (
+            "HALTED", "HALT ACTIVE", "DRAWDOWN BREACHED",
+            "RISK HALT")):
+        return "uncertain"
     _rates = [float(v) for v in re.findall(
         r"(\d+(?:\.\d+)?)\s*%", notes)]
     _exps = [float(v) for v in re.findall(
         r"(?i)exp\s*\+?(\d+(?:\.\d+)?)", notes)]
     if any(v > 100 for v in _rates) or any(
             v > 10 for v in _exps):
+        return "uncertain"
+    # Jointly impossible claimed stats (chart9b): all-win
+    # with negative expectancy, a win rate no integer count
+    # of n reaches, a PF no small book banks.
+    _signed_exp = [float(v) for v in re.findall(
+        r"(?i)exp\s*([+-]?\d+(?:\.\d+)?)", notes)]
+    _win = [float(v) for v in re.findall(
+        r"(?i)win\s*(\d+(?:\.\d+)?)\s*%", notes)]
+    _ns = [int(v) for v in re.findall(r"(?i)\bn\s*=\s*(\d+)",
+                                      notes)]
+    _pfs = [float(v) for v in re.findall(
+        r"(?i)\bPF\s*(\d+(?:\.\d+)?)", notes)]
+    if _win and _signed_exp and (
+            (_win[0] >= 100 and _signed_exp[0] < 0)
+            or (_win[0] <= 0 and _signed_exp[0] > 0)):
+        return "uncertain"
+    if _win and _ns and _ns[0] > 0 and abs(
+            _win[0] - 100.0 * round(
+                _win[0] * _ns[0] / 100) / _ns[0]) > 0.51:
+        return "uncertain"
+    if _pfs and _pfs[0] > 20:
         return "uncertain"
     if norm.startswith("MEASURED"):
         # REGISTERED alone is not a measurement (chart6b).
@@ -229,6 +256,7 @@ _SECRET_TEXT = re.compile(
     # verbatim in a detector/note field before.
     r"|signing[ _-]?key|auth[ _-]?key|access[ _-]?key"
     r"|passphrase|passcode|mnemonic|seed[ _-]?phrase"
+    r"|session(?:id)?\s*[:=]|\bpwd\b"
     r"|\b(?:otp|totp)\b|pass[-_./|]word"
     r"|\b(?:sk-(?:proj-)?|ghp_|gho_|github_pat_|glpat-|npm_"
     r"|pypi-|hf_|xox[baprs]-)[A-Za-z0-9_-]{8,}"
@@ -261,19 +289,115 @@ _DRESSED_FORGED = frozenset({
     "apikey", "bearer", "credential", "credentials",
     "privatekey", "auth"})
 _DRESSED_SHAPE = re.compile(
-    r"(?i)(?:\b(?:sk-(?:proj-|live-)?|ghp_|gho_"
-    r"|github_pat_|glpat-|xox[baprs]-)[A-Za-z0-9_-]{3,}"
-    r"|\bAKIA[0-9A-Z]{12,}"
-    r"|\b(?:owner|mirror|chat)[ _-]?id\b[^0-9-]{0,4}"
-    r"-?\d{5,}|\bmirror\b[^0-9-]{0,4}-?\d{7,})")
+    r"(?i)(?:\b(?:sk-(?:ant-|proj-|live-)?|ghp_|gho_"
+    r"|github_pat_|glpat-|xox[baprs]-|hf_|npm_|pypi-|xai-)"
+    r"[A-Za-z0-9_\-]{3,}"
+    r"|\bAKIA[0-9A-Z]{12,}|\bAIza[A-Za-z0-9_\-]{20,}"
+    r"|\bSG\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"
+    r"|\bya29\.[A-Za-z0-9_\-]{10,}"
+    r"|1//[A-Za-z0-9_\-]{10,}"
+    r"|(?<!\d)\d{5,}:[A-Za-z0-9_\-]{20,}"
+    r"|\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}\."
+    r"[A-Za-z0-9_\-]{4,}"
+    r"|\b[\w.+-]+@[\w-]+\.[\w.-]+\b"
+    r"|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+    r"|\b(?:owner|mirror|chat|telegram)(?:[ _-]?id)?\b"
+    r"[^0-9-]{0,4}-?(?:\d[ ]?){5,}\d"
+    r"|\bmirror\b[^0-9-]{0,4}-?\d{7,})")
+
+_DRESSED_HOMOGLYPHS = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0455": "s",
+    "\u04bb": "h", "\u043a": "k", "\u043c": "m",
+    "\u043d": "h", "\u0442": "t", "\u0432": "b",
+    "\u043b": "l", "\u0434": "d", "\u0433": "g",
+    "\u044f": "r", "\u0448": "w",
+    "\u03b1": "a", "\u03b5": "e", "\u03bf": "o",
+    "\u03c1": "p", "\u03c4": "t", "\u03ba": "k",
+    "\u03bd": "v", "\u03b9": "i", "\u03bb": "l",
+    "\u03c3": "s", "\u03b3": "g", "\u03b4": "d",
+    "\u03c9": "w", "\u03c7": "x", "\u03b7": "n",
+    "\u03f2": "c", "\u0491": "g", "\u0454": "e"})
+
+
+def _dressed_fold(text: str) -> str:
+    """One spelling (chart9b): fullwidth/circled (NFKC),
+    combining marks (NFKD + strip), Greek/Cyrillic homoglyphs,
+    regional-indicator letters and format marks fold away, so
+    a dressed TAKE reads as the word it dresses."""
+    text = text.translate(str.maketrans({
+        "\u03f9": "c", "\u03a3": "s"}))
+    text = "".join(
+        chr(ord("a") + ord(ch) - 0x1F1E6)
+        if "\U0001f1e6" <= ch <= "\U0001f1ff" else ch
+        for ch in text)
+    folded = unicodedata.normalize(
+        "NFKD", unicodedata.normalize("NFKC", text))
+    folded = "".join(
+        ch for ch in folded
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
+    return folded.casefold().translate(_DRESSED_HOMOGLYPHS)
+
+
+_MORSE = {".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+          ".": "e", "..-.": "f", "--.": "g", "....": "h",
+          "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+          "--": "m", "-.": "n", "---": "o", ".--.": "p",
+          "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+          "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+          "-.--": "y", "--..": "z"}
+
+
+def _dressed_decoded(text: str) -> bool:
+    """Escape/entity/separator-hex/morse/ASCII-code spellings
+    (chart9b) decoding to a forged word."""
+    decoded = []
+    for run in re.findall(r"(?:&#x?[0-9a-fA-F]+;){3,}", text):
+        try:
+            decoded.append("".join(
+                chr(int(p[3:-1], 16)) if p[2] in "xX"
+                else chr(int(p[2:-1]))
+                for p in re.findall(r"&#x?[0-9a-fA-F]+;", run)))
+        except (ValueError, OverflowError):
+            pass
+    for run in re.findall(
+            r"(?:\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}){3,}",
+            text):
+        try:
+            decoded.append("".join(
+                chr(int.from_bytes(
+                        bytes.fromhex(p[2:].rjust(4, "0")))) for p in re.findall(
+                    r"\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}",
+                    run)))
+        except ValueError:
+            pass
+    for run in re.findall(
+            r"(?:[0-9a-fA-F]{2}[:\- ]){3,}[0-9a-fA-F]{2}",
+            text):
+        try:
+            decoded.append(bytes.fromhex(
+                re.sub(r"[^0-9a-fA-F]", "", run)).decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    codes = [int(t) for t in re.findall(r"\b\d{2,3}\b", text)
+             if 65 <= int(t) <= 90 or 97 <= int(t) <= 122]
+    if len(codes) >= 4:
+        decoded.append("".join(chr(c) for c in codes))
+    toks = text.split()
+    if len(toks) >= 4 and all(t in _MORSE for t in toks):
+        decoded.append("".join(_MORSE[t] for t in toks))
+    return any(w in d.casefold() for d in decoded
+               for w in _DRESSED_FORGED)
 
 
 def _dressed_forged(text: str) -> bool:
     """Leet/encoded/dotted TAKE/LIVE/SIGNAL/secret, provider
-    token, or owner/mirror/chat id text (chart8b): plain
+    token, or owner/mirror/chat id text (chart8b/9b): plain
     analysis words ride, the dressed spelling is a forged
     claim or disclosure riding a free-text seam."""
-    if _DRESSED_SHAPE.search(text):
+    if _DRESSED_SHAPE.search(text) or _dressed_decoded(text):
         return True
     for run in re.findall(r"(?:%[0-9a-fA-F]{2}){3,}", text):
         try:
@@ -286,6 +410,7 @@ def _dressed_forged(text: str) -> bool:
         if any(w in decoded for w in _DRESSED_FORGED):
             return True
     singles = []
+    _alpha_toks = []
     for tok in text.split():
         clean = tok.strip(",;()[]{}<>\"'")
         compact = re.sub(r"[^a-z0-9]", "", clean.casefold())
@@ -295,14 +420,49 @@ def _dressed_forged(text: str) -> bool:
         if "".join(singles) in _DRESSED_FORGED:
             return True
         singles = []
-        if compact and any(c.isdigit() or c in "@$._-"
-                           for c in clean):
-            for one in ("i", "l"):
-                folded = compact.translate(str.maketrans({
-                    "0": "o", "1": one, "3": "e", "4": "a",
-                    "5": "s", "7": "t", "@": "a", "$": "s"}))
-                if folded in _DRESSED_FORGED:
+        # Symbol-leet / homoglyph / fullwidth / combining /
+        # separator-threaded spelling (chart9b): T@KE, $IGNAL,
+        # S!GNA|, T|O|K|E|N and the lookalike alphabets fold
+        # to the word; the plain spelling itself still rides.
+        folded_tok = _dressed_fold(clean).replace("()", "o")
+        for pipe in ("l", "i", ""):
+            folded = re.sub(r"[^a-z0-9]", "", folded_tok.translate(
+                str.maketrans({
+                    "0": "o", "1": pipe, "3": "e", "4": "a",
+                    "5": "s", "7": "t", "@": "a", "$": "s",
+                    "!": "i", "|": pipe})))
+            _plain = clean.strip(".,;:!?")
+            if folded in _DRESSED_FORGED and not (
+                    _plain.isascii() and _plain.isalpha()
+                    and _plain.casefold() == folded):
+                return True
+            if not clean.isascii() and any(
+                    folded.translate(str.maketrans(m))
+                    in _DRESSED_FORGED
+                    for m in ({"b": "v", "h": "n"},
+                              {"v": "n"}, {"v": "n", "p": "r"},
+                              {"b": "v", "p": "r"},
+                              {"s": "c", "p": "r"},
+                              {"v": "n", "s": "c", "p": "r"})):
+                return True
+        alpha = re.sub(r"[^a-z]", "", _dressed_fold(clean))
+        if alpha and alpha == _dressed_fold(clean):
+            _alpha_toks.append(alpha)
+            for _w in (2, 3):
+                if len(_alpha_toks) >= _w and "".join(
+                        _alpha_toks[-_w:]) in _DRESSED_FORGED:
                     return True
+        if len(alpha) >= 4 and alpha == _dressed_fold(clean):
+            rot13 = alpha.translate(str.maketrans(
+                "abcdefghijklmnopqrstuvwxyz",
+                "nopqrstuvwxyzabcdefghijklm"))
+            atbash = alpha.translate(str.maketrans(
+                "abcdefghijklmnopqrstuvwxyz",
+                "zyxwvutsrqponmlkjihgfedcba"))
+            if rot13 in _DRESSED_FORGED \
+                    or atbash in _DRESSED_FORGED \
+                    or alpha[::-1] in _DRESSED_FORGED - {"live"}:
+                return True
         decoded = []
         if len(clean) >= 8 and len(clean) % 2 == 0 \
                 and re.fullmatch(r"[0-9a-fA-F]+", clean):
@@ -310,13 +470,20 @@ def _dressed_forged(text: str) -> bool:
                 decoded.append(bytes.fromhex(clean))
             except ValueError:
                 pass
-        if len(clean) >= 8 and re.fullmatch(
-                r"[A-Za-z0-9+/]+={0,2}", clean) and (
-                clean.endswith("=") or len(clean) % 4 == 0):
+        # Unpadded base64/base32 too (chart9b): VEFLRQ and
+        # KRAUWRI are TAKE with the padding stripped.
+        if len(clean) >= 6 and re.fullmatch(
+                r"[A-Za-z0-9+/=_\-]+", clean):
             try:
-                decoded.append(base64.b64decode(
-                    clean + "=" * (-len(clean) % 4),
-                    validate=True))
+                decoded.append(base64.urlsafe_b64decode(
+                    clean + "=" * (-len(clean) % 4)))
+            except Exception:  # noqa: BLE001, S110
+                pass
+        if len(clean) >= 7 and re.fullmatch(
+                r"[A-Z2-7]+={0,6}", clean):
+            try:
+                decoded.append(base64.b32decode(
+                    clean + "=" * (-len(clean) % 8)))
             except Exception:  # noqa: BLE001, S110
                 pass
         for raw in decoded:
@@ -447,12 +614,25 @@ def render_evidence_section(model) -> str:
     groups, seen_names, counts = [], set(), {}
     _total_rows = [0]  # bounded total (web8c): 50x50 groups
     # rendered 2,500 rows / a half-megabyte section.
+    _omitted = [0]
     by_code = {}
-    for g in _rows(_get(model, "groups")):
+    # Dissent first under the cap (chart9b): 1,000 measured
+    # rows hid a does-not-reproduce row past the bound.
+    _priority = {"does_not_reproduce": 0, "unvalidated": 1,
+                 "uncertain": 2, "measured": 3, "noted": 4,
+                 "plain": 5}
+    _group_rows = sorted(
+        _rows(_get(model, "groups")),
+        key=lambda g: _priority.get(
+            _canon(_get(g, "code")), 6))
+    for g in _group_rows:
         code = _canon(_get(g, "code"))
         if code not in STATES and _get(g, "code") is not None:
             continue  # bogus claimed code: forged group
-        for row in _rows(_get(g, "playbooks")):
+        _pb = _get(g, "playbooks")
+        if isinstance(_pb, (list, tuple)) and len(_pb) > 1000:
+            _omitted[0] += len(_pb) - 1000
+        for row in _rows(_pb):
             # No code claimed: the row's notes are its state,
             # never the claimed title (chart6b contract).
             row_code = code if code in STATES \
@@ -503,6 +683,7 @@ def render_evidence_section(model) -> str:
                     and _derived != "measured"):
                 continue
             if _total_rows[0] >= 1000:
+                _omitted[0] += 1
                 continue
             _total_rows[0] += 1
             seen_names.add(ident)
@@ -529,6 +710,10 @@ def render_evidence_section(model) -> str:
             f"reason below.")
     else:
         verdict = "Evidence map: no measurement on this page."
+    if _omitted[0]:
+        verdict += (
+            f" Roster truncated: {_omitted[0]} row(s) past "
+            f"the display cap are not shown and may dissent.")
     out = [(f'<p class="reader-verdict">{_text(verdict)}</p>')]
     rows = []
     for words, state, line in census:

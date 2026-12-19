@@ -366,11 +366,12 @@ _HOMOGLYPHS = str.maketrans({
     "\u03ba": "k", "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
     "\u03c7": "x"})
 _CLAIM_WORDS = frozenset(
-    {"take", "live", "executed", "guaranteed"})
+    {"take", "live", "executed", "guaranteed", "golden"})
 _SECRET_WORDS = frozenset({
     "token", "password", "passwd", "pwd", "secret", "bearer",
     "apikey", "privatekey", "auth", "credential", "credentials",
-    "cookie", "authorization"})
+    "cookie", "authorization", "pin", "otp", "totp",
+    "mnemonic", "passphrase", "seedphrase"})
 _LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
          "@": "a", "$": "s"}
 
@@ -445,6 +446,30 @@ def _scrub_claims(clean: str) -> str:
         if folds & _CLAIM_WORDS or _encoded_claim(core):
             i += 1
             continue
+        # Provider-token shapes are credentials with no key
+        # word beside them (chart9c): ghp_/sk-/xoxb-/telegram
+        # bot/AKIA values rode labels verbatim.
+        if re.match(r"(?i)(?:gh[pousr]_|github_pat_|"
+                    r"sk-(?:ant-)?|xox[baprs]-)"
+                    r"[A-Za-z0-9_-]{4,}$", core) or re.match(
+                    r"[0-9]{6,}:[A-Za-z0-9_-]{15,}$", core) \
+                or re.match(r"AKIA[0-9A-Z]{12,}$", core):
+            out.append("[redacted]")
+            i += 1
+            continue
+        # Score dressing in free text (chart9c): "Score 9999"
+        # printed an unearned score beside the chart; a real
+        # score is 0-100 and stays.
+        if folds == {"score"} and i + 1 < len(toks):
+            _nxt = toks[i + 1].strip(",;()[]{}<>\"'")
+            try:
+                _sv = float(_nxt)
+            except ValueError:
+                _sv = None
+            if _sv is not None and not 0 <= _sv <= 100:
+                out.append(tok.rstrip(":="))
+                i += 2
+                continue
         # Adjacent halves: "ta ke", "pass word" (+ its value).
         if i + 1 < len(toks) and toks[i + 1]:
             pair = {a + b for a in folds
@@ -461,9 +486,34 @@ def _scrub_claims(clean: str) -> str:
             key_folds = _fold_variants(key)
             parts = {p for part in re.split(r"[_-]", key)
                      for p in _fold_variants(part)}
+            if key_folds == {"score"}:
+                _val = re.split(r"[:=]", core, maxsplit=1)[1]
+                try:
+                    _sv = float(_val.strip(",;()[]{}<>\"'"))
+                except ValueError:
+                    _sv = None
+                if _sv is not None and not 0 <= _sv <= 100:
+                    out.append("score")
+                    i += 1
+                    continue
             if (key_folds | parts) & _SECRET_WORDS:
                 out.append("[redacted]")
                 i += 1
+                # "Authorization: Basic <v>" / "Cookie: sid=<v>"
+                # / "secret: <v>": an empty value after the
+                # separator means the credential is the NEXT
+                # token(s) — scheme/cookie-pair/is forms carry
+                # it one token further (chart9c).
+                _val = re.split(r"[:=]", core, maxsplit=1)[1]
+                if not _val.strip(",;()[]{}<>\"'") \
+                        and i < len(toks) and toks[i]:
+                    _nf = _fold_variants(toks[i])
+                    i += 1
+                    if (_nf & {"basic", "bearer", "digest",
+                               "negotiate", "is", "was"}
+                            or "=" in toks[i - 1]) \
+                            and i < len(toks) and toks[i]:
+                        i += 1
                 continue
         if folds & _SECRET_WORDS:
             # "token <value>" / respelled bearer: the value is
@@ -471,7 +521,16 @@ def _scrub_claims(clean: str) -> str:
             out.append(tok)
             if i + 1 < len(toks) and toks[i + 1]:
                 out.append("[redacted]")
-                i += 2
+                # "token is <v>" / "Authorization Basic <v>" /
+                # "Cookie sid=<v>": the value sits one token
+                # past the filler/scheme/pair (chart9c).
+                _nf = _fold_variants(toks[i + 1])
+                _extra = 1 if (_nf & {"basic", "digest",
+                                      "negotiate", "is", "was",
+                                      ":", "=", "-"}
+                               or "=" in toks[i + 1]) else 0
+                i += 2 + _extra if i + 2 + _extra <= len(toks) \
+                    else 2
             else:
                 i += 1
             continue
@@ -733,10 +792,30 @@ class ChartRead:
             self.poc = self.vah = self.val = None
             self.zones = []
         else:
-            _refs = sorted(
+            # Fib range/trendlines far from the swing anchor
+            # (chart9c): a 9999/1 fib range beside 3700 swings
+            # kept its midpoint level and OTE band as measured
+            # structure; the range itself anchored the check.
+            _swing_refs = sorted(
                 [p for _, p in self.swings_high]
-                + [p for _, p in self.swings_low]
-                + list(self.fib_range or ()))
+                + [p for _, p in self.swings_low])
+            if _swing_refs:
+                _sanchor = _swing_refs[len(_swing_refs) // 2]
+                def _sin(v):
+                    return v is not None and \
+                        _sanchor / 2 <= v <= _sanchor * 2
+                if self.fib_range is not None and not all(
+                        _sin(v) for v in self.fib_range):
+                    self.fib_range = None
+                    self.fib_levels = []
+                    self.ote_band = None
+                for _attr in ("trendline_high", "trendline_low"):
+                    _tl = getattr(self, _attr)
+                    if _tl is not None and not all(
+                            _sin(p) for _, p in _tl):
+                        setattr(self, _attr, None)
+            _refs = sorted(
+                _swing_refs + list(self.fib_range or ()))
             if _refs:
                 _anchor = _refs[len(_refs) // 2]
 

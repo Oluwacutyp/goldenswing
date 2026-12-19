@@ -321,7 +321,10 @@ _HOMOGLYPHS = str.maketrans({
     "\u0432": "b", "\u03bf": "o", "\u03b1": "a",
     "\u03b5": "e", "\u03b9": "i", "\u03ba": "k",
     "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
-    "\u03c7": "x",
+    "\u03c7": "x", "\u03f2": "c", "\u0491": "g", "\u03bb": "l", "\u03c3": "s",
+    "\u03b3": "g", "\u03b4": "d", "\u03c9": "w",
+    "\u03b7": "n", "\u043b": "l", "\u0434": "d",
+    "\u0433": "g", "\u044f": "r", "\u0448": "w",
     # Stroked / hooked / Cherokee / Lisu lookalikes (web9b).
     "\u0166": "t", "\u0167": "t", "\u0141": "l",
     "\u0142": "l", "\u01ac": "t", "\u023d": "l",
@@ -332,7 +335,7 @@ _HOMOGLYPHS = str.maketrans({
 
 
 _LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
-         "@": "a", "$": "s"}
+         "@": "a", "$": "s", "!": "i", "|": "l"}
 _SMALL_CAPS = str.maketrans({
     "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
     "\u1d05": "d", "\u1d07": "e", "\u0493": "f",
@@ -362,15 +365,20 @@ def _fold_text(text: str, leet_one: str = "i") -> str:
         chr(ord("a") + ord(ch) - 0x1F1E6)
         if "\U0001f1e6" <= ch <= "\U0001f1ff" else ch
         for ch in text)
-    folded = unicodedata.normalize("NFKC", text)
+    text = text.translate(str.maketrans({
+        "\u03f9": "c", "\u03a3": "s"}))
+    folded = unicodedata.normalize(
+        "NFKD", unicodedata.normalize("NFKC", text))
     folded = "".join(
         ch for ch in folded
         if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
     folded = folded.casefold().translate(_HOMOGLYPHS)
     folded = folded.translate(_SMALL_CAPS)
-    folded = folded.translate(str.maketrans(
-        {**_LEET, "1": leet_one}))
-    return re.sub(r"[_\-.]", " ", folded)
+    _leet = {**_LEET, "1": leet_one or "i",
+             "|": leet_one}
+    folded = folded.translate(str.maketrans(_leet))
+    folded = folded.replace("()", "o")
+    return re.sub(r"[_\-.*+]", " ", folded)
 
 
 def _encoded_word(tok: str) -> bool:
@@ -384,15 +392,15 @@ def _encoded_word(tok: str) -> bool:
             decoded.append(bytes.fromhex(tok))
         except ValueError:
             pass
-    if len(tok) >= 8 and re.fullmatch(
-            r"[A-Za-z0-9+/]+={0,2}", tok) and (
-            tok.endswith("=") or len(tok) % 4 == 0):
+    if len(tok) >= 6 and re.fullmatch(
+            r"[A-Za-z0-9+/=_\-]+", tok):
+        # Unpadded too (chart9b): VEFLRQ is TAKE stripped.
         try:
-            decoded.append(base64.b64decode(
-                tok + "=" * (-len(tok) % 4), validate=True))
+            decoded.append(base64.urlsafe_b64decode(
+                tok + "=" * (-len(tok) % 4)))
         except Exception:  # noqa: BLE001, S110 — not base64
             pass
-    if len(tok) >= 8 and re.fullmatch(
+    if len(tok) >= 7 and re.fullmatch(
             r"[A-Z2-7]+={0,6}", tok):
         try:
             decoded.append(base64.b32decode(
@@ -512,28 +520,52 @@ def _safe_text(value, cap=512):
     # (chart8b): plain analysis words ride, leet/encoded and
     # identity-shaped text is disclosure/forgery.
     if re.search(
-            r"(?i)(?:\b(?:sk-(?:proj-|live-)?|ghp_|gho_"
-            r"|github_pat_|glpat-|xox[baprs]-)"
-            r"[A-Za-z0-9_-]{3,}|\bAKIA[0-9A-Z]{12,}"
-            r"|\b(?:owner|mirror|chat)[ _-]?id\b"
-            r"[^0-9-]{0,4}-?\d{5,}"
+            r"(?i)(?:\b(?:sk-(?:ant-|proj-|live-)?|ghp_|gho_"
+            r"|github_pat_|glpat-|xox[baprs]-|hf_|npm_|pypi-"
+            r"|xai-)[A-Za-z0-9_-]{3,}"
+            r"|\bAKIA[0-9A-Z]{12,}|\bAIza[A-Za-z0-9_-]{20,}"
+            r"|\bSG\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+            r"|\bya29\.[A-Za-z0-9_-]{10,}"
+            r"|(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,}"
+            r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
+            r"[A-Za-z0-9_-]{4,}"
+            r"|\b[\w.+-]+@[\w-]+\.[\w.-]+\b"
+            r"|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+            r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+            r"|\b(?:owner|mirror|chat|telegram)"
+            r"(?:[ _-]?id)?\b[^0-9-]{0,4}-?(?:\d[ ]?){5,}\d"
             r"|\bmirror\b[^0-9-]{0,4}-?\d{7,}"
             r"|\bs[1i]gnal\b|\bv3rd[1i]ct\b"
             r"|(?:%[0-9a-fA-F]{2}){3,})", text):
         return None
-    for leet_one in ("i", "l"):
+    for leet_one in ("i", "l", ""):
         folded = _fold_text(text, leet_one)
         # Spaced single letters are the same word (chart7b):
         # "t a k e" / "t o k e n" rode past the word checks.
         folded = re.sub(r"\b(?:\w )+(\w)\b",
                         lambda m: m.group(0).replace(" ", ""),
                         folded)
+        _variants = [folded] + [
+            folded.translate(str.maketrans(m))
+            for m in ({"b": "v", "h": "n"}, {"v": "n"},
+                      {"v": "n", "p": "r"}, {"b": "v", "p": "r"},
+                      {"s": "c", "p": "r"},
+                      {"v": "n", "s": "c", "p": "r"})]
+        if any(re.search(
+                r"\b(take|live|signal|verdict|token|secret|"
+                r"password)\b", _v) for _v in _variants[1:]) \
+                and not text.isascii():
+            return None
         if re.search(r"\b(pass\s*word|passwd|pwd|api\s*key|"
                      r"secret|token|bearer|credential|cookie|"
-                     r"authorization|private\s*key|auth)\b",
+                     r"authorization|private\s*key|auth|"
+                     r"passphrase|mnemonic|seed\s*phrase|"
+                     r"otp|totp|signing\s*key|access\s*key|"
+                     r"auth\s*key|session)\b",
                      folded) \
-                or re.search(r"\b(take|live|executed|"
-                             r"guaranteed|owner)\b", folded):
+                or re.search(r"\b(take|live|signal|verdict|"
+                             r"executed|guaranteed|owner)\b",
+                             folded):
             return None
         # Split words are the same word (web8b): "TA-KE",
         # "tok-en", "t ake" fold to token pairs whose join
@@ -573,7 +605,47 @@ def _encoded_vocab(text: str) -> bool:
         decoded = "".join(chr(c) for c in codes).casefold()
         if any(w in decoded for w in _FORGED_WORDS):
             return True
-    return False
+    # Escape/entity/separator-hex/morse spellings (chart9b).
+    decoded_texts = []
+    for run in re.findall(r"(?:&#x?[0-9a-fA-F]+;){3,}", text):
+        try:
+            decoded_texts.append("".join(
+                chr(int(p[3:-1], 16)) if p[2] in "xX"
+                else chr(int(p[2:-1]))
+                for p in re.findall(r"&#x?[0-9a-fA-F]+;", run)))
+        except (ValueError, OverflowError):
+            pass
+    for run in re.findall(
+            r"(?:\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}){3,}",
+            text):
+        try:
+            decoded_texts.append("".join(
+                chr(int.from_bytes(
+                        bytes.fromhex(p[2:].rjust(4, "0")))) for p in re.findall(
+                    r"\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}",
+                    run)))
+        except ValueError:
+            pass
+    for run in re.findall(
+            r"(?:[0-9a-fA-F]{2}[:\- ]){3,}[0-9a-fA-F]{2}",
+            text):
+        try:
+            decoded_texts.append(bytes.fromhex(
+                re.sub(r"[^0-9a-fA-F]", "", run)).decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    _morse = {".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+              ".": "e", "..-.": "f", "--.": "g", "....": "h",
+              "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+              "--": "m", "-.": "n", "---": "o", ".--.": "p",
+              "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+              "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+              "-.--": "y", "--..": "z"}
+    _toks = text.split()
+    if len(_toks) >= 4 and all(t in _morse for t in _toks):
+        decoded_texts.append("".join(_morse[t] for t in _toks))
+    return any(w in d.casefold() for d in decoded_texts
+               for w in _FORGED_WORDS)
 
 
 def _ident(value, cap=32):
@@ -1094,6 +1166,8 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
         frames = {tf: dict.get(frames, tf) for tf in (
             "M1", "M3", "M5", "M15", "M30", "H1", "H2", "H4",
             "D1")}
+    _intake_truncated = isinstance(candidates, (list, tuple)) \
+        and len(candidates) > MAX_CANDIDATES
     raw = _plain_seq(candidates, MAX_CANDIDATES)
     rows, seen_ids, dedup, duplicates = [], set(), _TradeDedup(), 0
     for c in raw:
@@ -1186,7 +1260,7 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
             f"{_fmt_r(exp)} per trade on average, "
             f"{_pct_text(win_rate)} winners, "
             + ("no losing trade." if pf is None
-               else f"{pf:.2f}R banked for every 1R lost."))
+               else f"{_fmt_pf(pf)}R banked for every 1R lost."))
     elif n == 0:
         verdict_line = ("No finished trade to judge the route on — "
                         "nothing has closed yet.")
@@ -1203,6 +1277,19 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
             f"trade on average, {_pct_text(win_rate)} winners. "
             f"Hold — do not take "
             f"the next signal on this route's word alone.")
+    if _intake_truncated:
+        # Dissent past the intake cap is unseen (chart9b):
+        # a truncated book earns nothing, and says so.
+        if verdict == "TAKE":
+            verdict = "HOLD"
+            verdict_line = (
+                "Candidate intake was truncated at the cap — "
+                "the unseen remainder could dissent, so no "
+                "TAKE is earned on a partial book.")
+        else:
+            verdict_line += (
+                " Candidate intake was truncated at the cap; "
+                "rows past it were not judged.")
     if corrupt_closed or duplicates:
         verdict_line += (
             f" {corrupt_closed + duplicates} finished row(s) "
@@ -2815,7 +2902,10 @@ def build_signal_web_page(model) -> str:
         and total_r is not None else None
     derived_wr = wins / n if summary_ok and n \
         and wins is not None else None
-    earns = bool(summary_ok and n and n >= 10
+    _fully_listed = all(
+        g["count"] == len(g["candidates"])
+        for g in groups if g["code"] in _FINISHED)
+    earns = bool(summary_ok and _fully_listed and n and n >= 10
                  and derived_exp is not None
                  and derived_exp >= VERDICT_MIN_EXP
                  and derived_wr is not None
@@ -2824,7 +2914,14 @@ def build_signal_web_page(model) -> str:
                       or (pf is not None and pf >= VERDICT_MIN_PF)))
     claimed = _text(_get(model, "verdict"), 32)
     verdict = "TAKE" if claimed == "TAKE" and earns else "HOLD"
-    if claimed == "TAKE" and not earns:
+    if claimed == "TAKE" and not earns and not _fully_listed:
+        # A claimed unlisted remainder assumed all-winners
+        # minted TAKE (chart9b): truncation hides dissent.
+        verdict_line = (
+            "The candidate book is truncated — unlisted rows "
+            "cannot earn a TAKE here. Hold, and do not take "
+            "the next signal on this route's word alone.")
+    elif claimed == "TAKE" and not earns:
         verdict_line = ("The summary does not earn a TAKE on this "
                         "replay — hold, and do not take the next "
                         "signal on this route's word alone.")
@@ -3314,5 +3411,5 @@ if __name__ == "__main__":
     print(f"wrote {path}")
     print(f"verdict {model['verdict']}: n={s['n']} wins={s['wins']} "
           f"totalR={s['total_r']:+.2f} exp={s['expectancy']:+.3f} "
-          f"PF={s['profit_factor']:.2f}"
+          f"PF={_fmt_pf(s['profit_factor'])}"
           if s['profit_factor'] is not None else "PF=—")

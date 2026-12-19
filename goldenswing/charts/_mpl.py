@@ -42,11 +42,18 @@ def _finite_dim(x) -> float:
     """One finite exact-numeric patch dimension: an arbitrary
     ``__float__`` or lying float subclass is not geometry."""
     if type(x) not in (int, float, Decimal, Fraction):
-        # numpy scalars without importing numpy at module load
-        mod = type(x).__module__
-        if mod != "numpy" or type(x).__name__ in (
-                "bool_", "object_", "str_", "bytes_",
-                "datetime64", "timedelta64", "void"):
+        # numpy scalars without importing numpy at module
+        # load: isinstance against the LOADED numpy, never the
+        # forgeable __module__ string -- a class merely
+        # claiming module "numpy" with a lying __float__
+        # minted geometry (chart9a)
+        numpy = sys.modules.get("numpy")
+        if numpy is None or not isinstance(x, numpy.generic) \
+                or isinstance(x, (numpy.bool_, numpy.object_,
+                                   numpy.str_, numpy.bytes_,
+                                   numpy.datetime64,
+                                   numpy.timedelta64,
+                                   numpy.void)):
             raise ValueError("patch dimension is not a number")
     try:
         v = float(x)
@@ -132,13 +139,18 @@ def _check_patch_kwargs(kwargs):
         box = kwargs["boxstyle"]
         if type(box) is not str or not re.fullmatch(
                 r"(round|square|round4|sawtooth|roundtooth)"
-                r"(,[a-z_]+=[0-9.]+)*", box):
+                r"(,[a-z_]+=[0-9]+(?:\.[0-9]+)?)*", box):
             raise ValueError("patch boxstyle is not known")
+        for _param in re.findall(r"=[0-9]+(?:\.[0-9]+)?", box):
+            if float(_param[1:]) > 10.0:
+                # pad=999999 blew the patch geometry off the
+                # panel while claiming a drawn tile (chart9a)
+                raise ValueError("patch boxstyle is not known")
     for key in ("alpha", "linewidth", "zorder", "mutation_scale",
                 "angle", "mutation_aspect"):
         if key in kwargs and kwargs[key] is not None:
             v = _finite_dim(kwargs[key])
-            if key == "alpha" and not 0.0 < v <= 1.0:
+            if key == "alpha" and not 0.01 <= v <= 1.0:
                 raise ValueError("patch alpha outside 0-1")
             if key in ("linewidth", "mutation_scale",
                        "mutation_aspect") and v < 0:
@@ -172,7 +184,13 @@ def _check_patch_kwargs(kwargs):
                 raise ValueError(f"patch {key} channel outside 0-1")
     for key in ("facecolor", "edgecolor", "color"):
         v = kwargs.get(key)
-        if isinstance(v, tuple) and len(v) == 4 and v[3] == 0:
+        if isinstance(v, tuple) and len(v) == 4 and v[3] < 0.01:
+            raise ValueError(f"patch {key} is transparent")
+        if type(v) is str and v.startswith("#") \
+                and len(v) in (5, 9) \
+                and v[-2 if len(v) == 9 else -1:].strip("0") == "":
+            # alpha-hex (#RRGGBB00 / #RGBA0): invisible ink
+            # the string-colour check waved through (chart9a)
             raise ValueError(f"patch {key} is transparent")
         if type(v) is str:
             if v in ("none", "transparent"):
@@ -187,6 +205,18 @@ def _check_patch_kwargs(kwargs):
                 raise ValueError(f"patch {key} is not a colour")
         elif v is not None and not isinstance(v, tuple):
             raise ValueError(f"patch {key} is not a colour")
+    _face = kwargs.get("facecolor", kwargs.get("color"))
+    if _face in ("none", "transparent") or _face is None \
+            and kwargs.get("color") in ("none", "transparent"):
+        _edge = kwargs.get("edgecolor")
+        _lw = kwargs.get("linewidth")
+        _ls = kwargs.get("linestyle")
+        if _edge in (None, "none", "transparent") \
+                or (_lw is not None and _lw == 0) \
+                or _ls in ("none", "", " "):
+            # outline-only patch with a zero-width / no-style
+            # edge draws nothing while claiming the zone
+            raise ValueError("patch is invisible")
     for key in ("linestyle", "dashes"):
         if key in kwargs and kwargs[key] is not None:
             kwargs[key] = _check_dashes(kwargs[key],
@@ -228,6 +258,10 @@ def _check_dashes(v, *, pair):
         None if d is None else _finite_dim(d) for d in raw)
     if any(d is not None and d < 0 for d in clean):
         raise ValueError("patch dashes must be non-negative")
+    if clean and all(d == 0 for d in clean if d is not None) \
+            and any(d is not None for d in clean):
+        # an all-zero dash pattern is an invisible edge
+        raise ValueError("patch dashes are invisible")
     return (offset, clean) if pair else clean
 
 

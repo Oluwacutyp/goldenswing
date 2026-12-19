@@ -46,6 +46,7 @@ dressed as live.
 """
 from __future__ import annotations
 
+import base64 as _base64
 import hashlib
 import io
 import json
@@ -115,11 +116,105 @@ def _age_words(age) -> str:
     secs = _fin(age)
     if secs is None or secs < 0 or secs > 10 * 365.25 * 86400:
         return "age unknown"
+    # Never round across the unit boundary (chart9b):
+    # 89.9s is not 90s, 89.9m is not 90m.
     if secs < 90:
-        return f"{secs:.0f}s ago"
+        return f"{min(89, round(secs))}s ago"
     if secs < 5400:
-        return f"{secs / 60:.0f}m ago"
+        return f"{min(89, round(secs / 60))}m ago"
     return f"{secs / 3600:.1f}h ago"
+
+
+def _dressed_symbol_part(parts) -> bool:
+    """Rot13/reversed/atbash/encoded forged word as a symbol
+    part (chart9b): GNXR/EKAT/GZPV/VEFLRQ rendered a price
+    where TAKE/L1V3 were refused."""
+    forged = {"take", "live", "signal", "verdict", "token",
+              "secret", "password", "passwd", "bearer",
+              "credential", "owner", "executed", "guaranteed"}
+    for part in parts:
+        low = part.casefold()
+        if low.translate(str.maketrans(
+                "abcdefghijklmnopqrstuvwxyz",
+                "nopqrstuvwxyzabcdefghijklm")) in forged \
+                or low.translate(str.maketrans(
+                    "abcdefghijklmnopqrstuvwxyz",
+                    "zyxwvutsrqponmlkjihgfedcba")) in forged \
+                or low[::-1] in forged - {"live"}:
+            return True
+        decoded = []
+        if len(part) >= 6:
+            try:
+                decoded.append(_base64.urlsafe_b64decode(
+                    part + "=" * (-len(part) % 4)))
+            except Exception:  # noqa: BLE001, S110
+                pass
+        if len(part) >= 7:
+            try:
+                decoded.append(_base64.b32decode(
+                    part + "=" * (-len(part) % 8)))
+            except Exception:  # noqa: BLE001, S110
+                pass
+        for raw in decoded:
+            try:
+                word = raw.decode("ascii").casefold()
+            except UnicodeDecodeError:
+                continue
+            if word.isprintable() and any(
+                    w in word for w in forged):
+                return True
+    return False
+
+
+def _pct_boundary(value: float) -> str:
+    """A percent that never rounds across a boundary it has
+    not reached (chart9b drawdown): 14.9999% is not 15.0%,
+    and a hair of room is not 0.0%."""
+    pct = value * 100
+    dec = 1
+    while dec < 7:
+        shown = float(f"{value:.{dec}%}".rstrip("%"))
+        if shown == pct:
+            break
+        # Dressed when the shown figure is a coarser round
+        # number (15.0 / 0.0 / 100.0) the value has not hit.
+        if shown in (0.0, 100.0) or round(pct, dec) == round(
+                pct, dec - 1):
+            dec += 1
+            continue
+        break
+    return f"{value:.{dec}%}"
+
+def _sanitize_bento_model(model, stats):
+    """Desk-side honesty over the shared bento model
+    (chart9b): a dressed-secret halt reason and a drawdown
+    rounded across its halt never draw, on either rung."""
+    if not isinstance(model, dict):
+        return model
+    model = dict(model)
+    badge = model.get("halt_badge")
+    if isinstance(badge, str) and badge:
+        from .signal_model import _safe_text
+        reason = badge.removeprefix("RISK HALT ACTIVE — ")
+        if reason == badge:
+            reason = ""
+        clean = _safe_text(reason, 128) if reason else ""
+        model["halt_badge"] = (
+            "RISK HALT ACTIVE" + (f" — {clean}" if clean else ""))
+    if isinstance(stats, dict):
+        dd = _fin(dict.get(stats, "drawdown_pct"))
+        limit = _fin(dict.get(stats, "drawdown_limit"))
+        if dd is not None and limit is not None \
+                and 0 <= dd <= 1 and 0 < limit <= 0.5:
+            model["drawdown_text"] = _pct_boundary(dd)
+            if model.get("halted"):
+                model["drawdown_state"] = "HALTED"
+            elif dd >= limit:
+                model["drawdown_state"] = "at / over the halt"
+            else:
+                model["drawdown_state"] = (
+                    f"{_pct_boundary(limit - dd)} of room")
+    return model
 
 
 def ticker_line(ticker: dict) -> str:
@@ -198,7 +293,8 @@ def ticker_line(ticker: dict) -> str:
                         "PASSWORD", "TOKEN", "SECRET",
                         "APIKEY", "BEARER", "CREDENTIAL"))
                         or "TOKEN" in p or "SECRET" in p
-                        for p in _parts):
+                        for p in _parts) \
+                    and not _dressed_symbol_part(_parts):
                 symbol = _cand
     price = _fin(ticker.get("price"))
     if price is not None and not 0 < price <= _MAX_TICKER_PRICE:
@@ -337,6 +433,7 @@ def _render_desk_card_mpl(stats: dict, _model=None) -> bytes:
         # Caller built the model from the same stats: reuse it
         # verbatim so a lying dict cannot split the two rungs.
         has_ticker = _model.get("ticker_text") is not None
+    _model = _sanitize_bento_model(_model, stats)
     day = _model["day"]
     pnl = _model["pnl"] or 0.0
     trades = _model["trades"]
@@ -546,10 +643,12 @@ def render_desk_card(stats: dict) -> bytes:
     if not isinstance(stats, dict):
         stats = {}
     ticker = dict.get(stats, "ticker")
-    model = study_page.build_bento_model(
-        stats, kind="desk",
-        ticker_text=(ticker_line(ticker)
-                     if isinstance(ticker, dict) else None))
+    model = _sanitize_bento_model(
+        study_page.build_bento_model(
+            stats, kind="desk",
+            ticker_text=(ticker_line(ticker)
+                         if isinstance(ticker, dict) else None)),
+        stats)
     try:
         shot = study_page.render_bento_png(model)
         if shot is None:

@@ -135,7 +135,7 @@ def _redact_compound(clean: str) -> str:
 def _text(x, cap=128) -> str:
     if not isinstance(x, str):
         return ""
-    clean = "".join(c if c.isprintable() else " "
+    clean = "".join(c if c.isprintable() else "" if ord(c) in (0xAD, 0xFEFF) or 0x200B <= ord(c) <= 0x200F or 0x202A <= ord(c) <= 0x202E or 0x2060 <= ord(c) <= 0x2064 else " "
                     for c in str.__str__(x)[:8192])
     return redact_secret_text(tv_page._scrub_claims(
         _redact_compound(" ".join(clean.split()))))[:cap]
@@ -153,6 +153,7 @@ def _symbol(x) -> str:
     clean = _ud.normalize("NFKC", str.__str__(x)).strip()
     if tv_page._claim_symbol(clean):
         return ""  # TAKE/L1VE is not an instrument (chart8c)
+    clean = clean.replace("/", "").replace("_", "")
     return clean if _re.fullmatch(
         r"[A-Za-z0-9][A-Za-z0-9._#+\-]{0,31}", clean) else ""
 
@@ -1327,7 +1328,7 @@ _THEMES = {
 def _esc(text) -> str:
     if not isinstance(text, str):
         return ""
-    clean = "".join(c if c.isprintable() else " "
+    clean = "".join(c if c.isprintable() else "" if ord(c) in (0xAD, 0xFEFF) or 0x200B <= ord(c) <= 0x200F or 0x202A <= ord(c) <= 0x202E or 0x2060 <= ord(c) <= 0x2064 else " "
                     for c in str.__str__(text)[:8192])
     # Escaping is not redaction (web7c): a secret-shaped
     # instrument/title/ledger line printed verbatim, escaped.
@@ -1401,6 +1402,78 @@ def build_chart_page(cfg: dict) -> str:
         header = dict(header)
         header["timestamp"] = _ts_ok
         cfg["header"] = header
+    # Direct-page geometry/scale/clock (chart9c): gold bars
+    # under EURUSD, hourly bars as M1, a long stop above
+    # entry and an inverted/far zone all printed/drew as the
+    # plan — the builders judged these, this seam must too.
+    from .safe_json import clean_bar_dicts as _cbd0
+    _bars0 = _cbd0(_get(cfg, "bars"))
+    _closes0 = sorted(b["close"] for b in _bars0
+                      if _exact(b.get("close")))
+    _med0 = _closes0[len(_closes0) // 2] if _closes0 else None
+    _inst0 = _symbol(_get(header, "instrument"))
+    _tf0 = _tf(_get(header, "timeframe")) or _tf(_get(header, "tf"))
+    _forged0 = bool(_bars0) and (
+        (_med0 is not None
+         and not tv_page._scale_ok(_inst0, _med0))
+        or not tv_page._spacing_ok(
+            [b["time"] for b in _bars0
+             if isinstance(b.get("time"), int)], _tf0))
+    header = dict(header)
+    _d0 = _direction(_get(header, "direction"))
+    _entry0, _stop0 = _price(_get(header, "entry")), \
+        _price(_get(header, "stop"))
+    if _forged0:
+        cfg = dict(cfg)
+        cfg["bars"] = []
+        for _k in ("lines", "bands", "timeBands", "markers",
+                   "lineSeries", "edgeTags"):
+            cfg[_k] = []
+        cfg["volume"] = None
+        _entry0 = _stop0 = None
+        header["targets"] = []
+        header["zone"] = [None, None]
+        header["is_golden"] = False
+    if _d0 and _entry0 is not None and _stop0 is not None and (
+            _stop0 >= _entry0 if _d0 > 0 else _stop0 <= _entry0):
+        _stop0 = None
+    if not _d0:
+        _stop0 = None
+        header["targets"] = []
+    _raw_t0 = _get(header, "targets")
+    _tgts0 = []
+    if _d0 and _entry0 is not None and isinstance(
+            _raw_t0, (list, tuple)):
+        for _t in _seq(_raw_t0, 20):
+            _tp = _price(_t)
+            _prev = _tgts0[-1] if _tgts0 else _entry0
+            if _tp is not None and (
+                    _tp > _prev if _d0 > 0 else _tp < _prev):
+                _tgts0.append(_tp)
+    header["entry"], header["stop"] = _entry0, _stop0
+    header["targets"] = _tgts0
+    _zone0 = _get(header, "zone")
+    _zlo = _price(_zone0[0]) if isinstance(
+        _zone0, (list, tuple)) and len(_zone0) >= 2 else None
+    _zhi = _price(_zone0[1]) if isinstance(
+        _zone0, (list, tuple)) and len(_zone0) >= 2 else None
+    if _zlo is None or _zhi is None or not _zlo < _zhi or (
+            _entry0 is not None and not (
+                _entry0 / 2 <= _zlo and _zhi <= _entry0 * 2)) or (
+            _med0 is not None and not _forged0 and not (
+                _med0 / 2 <= _zlo and _zhi <= _med0 * 2)):
+        header["zone"] = [None, None]
+    else:
+        header["zone"] = [_zlo, _zhi]
+    _sv0 = _exact(_get(header, "score_value"))
+    header["score_value"] = _sv0 if _sv0 is not None and \
+        0 <= _sv0 <= 100 else None
+    if "direction" in header:
+        header["direction"] = _d0
+    _atr0 = _exact(_get(header, "atr"))
+    header["atr"] = _atr0 if _atr0 is not None and \
+        0 < _atr0 <= 1e6 else None
+    cfg["header"] = header
     ledger = [_text(x, 500)
               for x in _seq(_get(cfg, "ledger"), 50)
               if isinstance(x, str)]
@@ -1444,7 +1517,10 @@ def build_chart_page(cfg: dict) -> str:
                         f'font-size:22px">&nbsp;&nbsp;zone '
                         f'{_fmt(zone[0])}–{_fmt(zone[1])}</span>')
         score = _exact(_get(header, "score_value"))
-        score_txt = f"score {score:.0f}" if score is not None \
+        # 59.6 printed "score 60" dressed a sub-GOLDEN score
+        # as the threshold (chart9c): print the measured
+        # value, never a rounded-up one.
+        score_txt = f"score {score:g}" if score is not None \
             and 0 <= score <= 100 else "score —"
         header_html = (
             f'<div class="signal-hdr" style="background:{tint}">'

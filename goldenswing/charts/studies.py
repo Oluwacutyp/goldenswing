@@ -117,7 +117,12 @@ def asof_align(src_index, values, panel_index) -> np.ndarray:
     try:
         raw = np.asarray(values)
         if raw.dtype == object or raw.dtype == bool \
-                or np.issubdtype(raw.dtype, np.str_):
+                or np.issubdtype(raw.dtype, np.str_) \
+                or np.issubdtype(raw.dtype, np.complexfloating) \
+                or np.issubdtype(raw.dtype, np.datetime64) \
+                or np.issubdtype(raw.dtype, np.timedelta64):
+            # complex values cast to real silently discarded
+            # the imaginary part into a drawn study (chart9a)
             return out
         vals = raw.astype(float)
         vals = np.where(np.isfinite(vals) & (np.abs(vals) < 1e15),
@@ -134,12 +139,44 @@ def asof_align(src_index, values, panel_index) -> np.ndarray:
         return out
     order = np.argsort(src_ns, kind="stable")
     src_ns, vals = src_ns[order], vals[order]
-    last = np.ones(len(src_ns), dtype=bool)
-    last[:-1] = src_ns[1:] != src_ns[:-1]
-    src_ns, vals = src_ns[last], vals[last]
+    # conflicting duplicates at one stamp are ambiguous
+    # evidence: the stamp is absent, never whichever copy a
+    # sort left last (chart9a; identical re-delivery dedupes)
+    keep = np.ones(len(src_ns), dtype=bool)
+    i = 0
+    while i < len(src_ns):
+        j = i
+        while j + 1 < len(src_ns) and src_ns[j + 1] == src_ns[i]:
+            j += 1
+        if j > i:
+            group = vals[i:j + 1]
+            finite = group[np.isfinite(group)]
+            if len(finite) and not np.all(finite == finite[0]):
+                keep[i:j + 1] = False
+            else:
+                keep[i:j] = False
+        i = j + 1
+    src_ns, vals = src_ns[keep], vals[keep]
+    if len(src_ns) == 0:
+        return out
     pos = np.searchsorted(src_ns, panel_ns, side="right") - 1
     ok = (pos >= 0) & (panel_ns != np.iinfo(np.int64).min)
-    out[ok] = vals[pos[ok]]
+    if ok.any():
+        # a weeks-stale source value carried onto a current
+        # panel is not a current study: carry is bounded by
+        # the source clock's own interval (weekend-tolerant)
+        if len(src_ns) > 1:
+            gaps = np.diff(src_ns) / 1e9
+            gaps = gaps[gaps > 0]
+            interval = float(np.median(gaps)) if len(gaps) \
+                else 3600.0
+        else:
+            interval = 3600.0
+        max_age = max(10.0 * interval, 4 * 86400.0) * 1e9
+        age = panel_ns[ok] - src_ns[pos[ok]]
+        fresh = age <= max_age
+        idx_ok = np.where(ok)[0][fresh]
+        out[idx_ok] = vals[pos[idx_ok]]
     return out
 
 
@@ -271,12 +308,29 @@ def _study_series_impl(frame, kind: str, params: dict | None = None
         levels = _get(params, "levels")
         if not isinstance(levels, dict) or not levels:
             return None
+        _sound = _sound_mask(frame)
+        _close = _clean_series(frame, "close")
+        if _sound is not None and _close is not None:
+            _vals = _close.where(_sound).dropna()
+        elif _close is not None:
+            _vals = _close.dropna()
+        else:
+            _vals = None
+        _lo = float(_vals.min()) * 0.5 if _vals is not None \
+            and len(_vals) else None
+        _hi = float(_vals.max()) * 2.0 if _vals is not None \
+            and len(_vals) else None
         out = {}
         _seen = set()
         for name, price in list(dict.items(levels))[:64]:
             p = _fin(price)
             if p is None or not 0 < p <= 1e7 \
-                    or not isinstance(name, str):
+                    or not isinstance(name, str) \
+                    or (_lo is not None
+                        and not _lo <= p <= _hi):
+                # a foreign-scale level (EURUSD 1.08 or
+                # 9,999,999 on a gold frame) is not this
+                # trade's geometry (chart9a)
                 continue
             # Label is a level name, not a secret/verdict
             # channel; respelled duplicates are one level.
@@ -344,6 +398,16 @@ def study_levels(frame, kind: str) -> dict | None:
         if {"POC", "VAH", "VAL"} <= set(out) and not (
                 out["VAL"] <= out["POC"] <= out["VAH"]):
             return None
+        if set(out) == {"POC", "VAH", "VAL"}:
+            if not out["VAH"] > out["VAL"]:
+                return None  # zero-width value area is absent
+            _close = _clean_series(frame, "close")
+            _vals = _close.dropna() if _close is not None \
+                else None
+            if _vals is not None and len(_vals) and not (
+                    float(_vals.min()) * 0.5 <= out["VAL"]
+                    and out["VAH"] <= float(_vals.max()) * 2.0):
+                return None  # foreign-scale profile
         if set(out) != {"POC", "VAH", "VAL"}:
             return None  # partial profile is not a value area
         return out or None
@@ -371,6 +435,11 @@ def study_series(frame, kind: str, params: dict | None = None
     out = _study_series_impl(frame, kind, params)
     if not out or not isinstance(frame, pd.DataFrame):
         return out
+    if all(not np.isfinite(np.asarray(v, dtype=float)).any()
+           for v in out.values()):
+        # an all-NaN component set claimed a drawn study
+        # that never computed (warmup longer than the frame)
+        return None
     sound = _sound_mask(frame)
     if sound is None:
         return out

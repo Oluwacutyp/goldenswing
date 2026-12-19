@@ -263,10 +263,16 @@ def _instrument(x, default="XAUUSD"):
     text = _text(x, 32).upper()
     if not text:
         return default
+    # leet/separated respellings are the same claim (T4KEUSD,
+    # TA.KE, 5ELL): fold before the vocab check (chart9a)
+    folded = "".join(ch for ch in text.translate(str.maketrans(
+        {"0": "O", "1": "I", "3": "E", "4": "A", "5": "S",
+         "7": "T", "@": "A", "$": "S"})) if ch.isalnum())
     return text if re.fullmatch(
         r"[A-Z0-9]{2,15}(?:[._/-][A-Z0-9]{1,10})?", text) \
-        and not any(w in text for w in (
-            "TAKE", "LIVE", "PASS", "BUY", "SELL")) else "UNKNOWN"
+        and not any(w in folded for w in (
+            "TAKE", "LIVE", "PASS", "BUY", "SELL", "SIGNAL")) \
+        else "UNKNOWN"
 
 
 def _numeric_dtype(series) -> bool:
@@ -330,8 +336,12 @@ def _frame_usable(frame) -> bool:
             or len(frame.columns) > 64:
         return False
     idx = frame.index
-    if isinstance(idx, pd.DatetimeIndex) and (
-            idx.isna().any() or not idx.is_monotonic_increasing
+    if not isinstance(idx, pd.DatetimeIndex):
+        # a RangeIndex / string / epoch-int clock is not a bar
+        # clock: duplicate, descending and year-2099 string
+        # stamps all drew as an honest live edge (chart9a)
+        return False
+    if (idx.isna().any() or not idx.is_monotonic_increasing
             or idx.has_duplicates
             or not 1970 <= idx[0].year <= 2100
             or not 1970 <= idx[-1].year <= 2100
@@ -413,8 +423,9 @@ class ForecastNote:
         if rank is not None and 0.0 <= rank <= 100.0:
             top = 100.0 - rank
             shown_top = ("<0.1" if top < 0.05
-                         else f"{top:.1f}" if top < 1.0
-                         or top > 99.0 else f"{top:.0f}")
+                         else _boundary_fmt(top, 1)
+                         if top < 1.0 or top > 99.0
+                         else _boundary_fmt(top, 0))
             parts.append(f"rank: top {shown_top}% of bars")
         if not parts:
             return None
@@ -466,6 +477,22 @@ def _fmt(x: float) -> str:
         # that never existed (chart7a)
         return f"{v:.6g}"
     return f"{v:,.1f}"
+
+
+def _boundary_fmt(v, digits=2):
+    """Fixed-point text that never dresses a near-boundary
+    value as the boundary itself (1.4999 -> "1.50", 0.9996 ->
+    "1.000", top 99.96% -> "100.0"): when rounding would cross
+    an integer boundary the value has not reached, one more
+    digit carries the truth (chart9a)."""
+    text = f"{v:.{digits}f}"
+    if float(text) != v and text.endswith("0"):
+        # 1.4999 -> "1.50" and 0.9996 -> "1.000" both claim
+        # a boundary (the 1.50R floor, full retracement) the
+        # value has not reached; an exact boundary keeps its
+        # plain form
+        return f"{v:.{digits + 1}f}"
+    return text
 
 
 # ------------------------------------------------------------------- render
@@ -549,6 +576,40 @@ def _state_snapshot(state):
         session=getattr(state, "session", ""))
 
 
+def _align_state_ts(state, df, sig_i):
+    """The drawn bar's own time is the provenance: a state
+    timestamp years away from the signal bar (2099 over 2026
+    bars, or a stale stamp over fresh bars) dressed the chart
+    as another moment (chart9a). A stamp within one bar
+    interval of the signal bar (its close) stands."""
+    try:
+        bar_ts = df.index[sig_i]
+    except Exception:  # noqa: BLE001 -- degenerate frame/index
+        return state
+    raw = getattr(state, "timestamp", None)
+    ts = None
+    if isinstance(raw, (pd.Timestamp, datetime)):
+        try:
+            ts = pd.Timestamp(raw)
+        except (TypeError, ValueError, OverflowError):
+            ts = None
+    else:
+        ts = _parse_iso_clock(raw)
+    if ts is not None and not pd.isna(ts):
+        if ts.tzinfo is None and bar_ts.tzinfo is not None:
+            ts = ts.tz_localize("UTC")
+        elif ts.tzinfo is not None and bar_ts.tzinfo is None:
+            ts = ts.tz_convert("UTC").tz_localize(None)
+        gaps = np.diff(df.index.asi8) / 1e9
+        gaps = gaps[gaps > 0]
+        allowance = float(np.median(gaps)) if len(gaps) else 86400.0
+        if abs((ts - bar_ts).total_seconds()) <= max(
+                allowance, 60.0):
+            return state
+    state.timestamp = bar_ts
+    return state
+
+
 @_close_new_figs_on_error
 def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
            window: int = 120, margin: int = 12, features=None,
@@ -588,6 +649,7 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
     sig_i = _exact_int(getattr(state, "index", None))
     if sig_i is None or not 0 <= sig_i < len(df):
         raise ValueError("state index is outside the frame")
+    state = _align_state_ts(state, df, sig_i)
     start = max(0, sig_i - window + 1)
     end = sig_i + 1                       # bars drawn: [start, sig_i]
     x_lo, x_hi = start - 0.6, sig_i + margin + 0.4
@@ -880,7 +942,8 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
                 _seen_frac.add(frac_v)
                 ax.axhline(price_v, color="#8d6e00", linewidth=0.6,
                            linestyle=(0, (2, 3)), alpha=0.55, zorder=1)
-                ax.text(x_hi - 0.3, price_v, f"{frac_v:.3f} ",
+                ax.text(x_hi - 0.3, price_v,
+                        f"{_boundary_fmt(frac_v, 3)} ",
                         ha="right", va="bottom", fontsize=7,
                         color="#8d6e00")
 
@@ -1008,6 +1071,7 @@ def _render_signal(df: pd.DataFrame, state, signal=None, *, window: int = 64,
     sig_i = _exact_int(getattr(state, "index", None))
     if sig_i is None or not 0 <= sig_i < len(df):
         raise ValueError("state index is outside the frame")
+    state = _align_state_ts(state, df, sig_i)
     start = max(0, sig_i - window + 1)
     x_lo, x_hi = start - 0.6, sig_i + margin + 0.4
     view = df.iloc[start:sig_i + 1]
@@ -1074,7 +1138,8 @@ def _render_signal(df: pd.DataFrame, state, signal=None, *, window: int = 64,
         atr = _fin(getattr(signal, "atr", None))
         if atr is not None and atr > 0 and risk > 0 \
                 and math.isfinite(risk / atr) and risk / atr <= 1000:
-            risk_txt += f"    risk {_fmt(risk)} ({risk / atr:.2f}× ATR)"
+            risk_txt += (f"    risk {_fmt(risk)} "
+                             f"({_boundary_fmt(risk / atr)}× ATR)")
         axh.text(0.015, 0.36, risk_txt,
                  transform=axh.transAxes, va="top", ha="left",
                  fontsize=17, fontweight="bold", color=theme["down"])
@@ -1267,7 +1332,8 @@ def _annotation_lines(state, signal, forecast, instrument, mode) -> list[str]:
         ratio = risk / atr_v
         if math.isfinite(ratio) and ratio <= 1000:
             lines.append(
-                f"Risk dist {_fmt(risk)} ({ratio:.2f}x ATR)")
+                f"Risk dist {_fmt(risk)} "
+                f"({_boundary_fmt(ratio)}x ATR)")
         else:
             # a denormal ATR minted "infx ATR" geometry
             lines.append(f"Risk dist {_fmt(risk)}")
@@ -1275,12 +1341,17 @@ def _annotation_lines(state, signal, forecast, instrument, mode) -> list[str]:
     raw_factors = getattr(signal, "factors", None)
     factors = raw_factors if type(
         raw_factors) in (list, tuple) else ()
+    # the count is the TRUE total: capping the scan at 100
+    # first understated 1000 factors as "+92 more" and hid
+    # the dissent beyond the cap (chart9a)
+    total_factors = sum(1 for f in list(factors[:100000])
+                        if type(f) is str)
     factors = [_text(f, 256) for f in list(factors[:100])
                if type(f) is str]
     for f in factors[:8]:
         lines.append(f" • {f}")
-    if len(factors) > 8:
-        lines.append(f" • … +{len(factors) - 8} more")
+    if total_factors > 8:
+        lines.append(f" • … +{total_factors - 8} more")
     # Only the real ForecastNote: a duck-typed line() callback
     # returned a forged verdict and could mutate the render
     # machinery while doing it (chart8a).
@@ -1559,7 +1630,15 @@ def _mt5_edge_labels(ax, x_hi, specs: list[dict]) -> None:
     for s, o_px, a_px in zip(specs, orig, adj):
         a_val = ax.transData.inverted().transform((0, a_px))[1]
         _c = s.get("color")
-        color = _c if isinstance(_c, str) and (
+        # an alpha-hex colour (#RRGGBB00) is invisible ink and
+        # a 1pt label is not a label: both dressed a drawn
+        # level as labelled while nothing could be read
+        # (chart9a)
+        _alpha_ok = not (
+            isinstance(_c, str) and _c.startswith("#")
+            and len(_c) in (5, 9)
+            and _c[-2 if len(_c) == 9 else -1:].strip("0") == "")
+        color = _c if isinstance(_c, str) and _alpha_ok and (
             _c in ("k", "r", "g", "b", "c", "m", "y", "w",
                    "black", "red", "green", "blue", "white",
                    "gray", "grey", "orange", "purple")
@@ -1567,7 +1646,7 @@ def _mt5_edge_labels(ax, x_hi, specs: list[dict]) -> None:
                 and all(ch in "0123456789abcdefABCDEF"
                         for ch in _c[1:]))) else "#131722"
         size = _fin(s.get("size"))
-        size = size if size is not None and 1 <= size <= 72 else 9.0
+        size = size if size is not None and 7 <= size <= 72 else 9.0
         if abs(a_px - o_px) > 1.0:
             ax.plot([x_hi - 0.3, x_hi - 0.3],
                     [_fin(s["value"]), a_val],
@@ -1620,10 +1699,17 @@ def _swing_ts_text(value) -> str:
             ts = pd.Timestamp(value)
         except (TypeError, ValueError, OverflowError):
             return ""
-        return "" if pd.isna(ts) or not 1970 <= ts.year <= 2100 \
+        if pd.isna(ts) or not 1970 <= ts.year <= 2100:
+            return ""
+        _ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts
+        return "" if _ts.timestamp() > time.time() + 2 * 86400 \
             else ts.isoformat()
     ts = _parse_iso_clock(value)
-    return ts.isoformat() if ts is not None else ""
+    if ts is None:
+        return ""
+    _ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts
+    return "" if _ts.timestamp() > time.time() + 2 * 86400 \
+        else ts.isoformat()
 
 
 def zones_to_study_dicts(zones, entry: float, signal_zone, cap: int = 8) -> list[dict]:
@@ -1775,7 +1861,8 @@ def _mt5_fib(ax, x_hi, fib_levels, ote_band, theme) -> list[dict]:
         seen_frac.add(frac_v)
         ax.axhline(price_v, color="#8d6e00", linewidth=0.6,
                    linestyle=(0, (4, 3)), zorder=2)
-        specs.append({"value": price_v, "text": f" {frac_v:.3f} ",
+        specs.append({"value": price_v,
+                      "text": f" {_boundary_fmt(frac_v, 3)} ",
                       "color": "#8d6e00", "bold": False, "size": 7.5})
     if type(ote_band) in (list, tuple) and len(ote_band) >= 2:
         lo, hi = _price(ote_band[0]), _price(ote_band[1])
@@ -2453,7 +2540,9 @@ def _ts_to_pos(index, ts_epoch) -> int | None:
 
 def _role_scaffold(title: str, header: str):
     """Figure + price/volume axes in the alert visual language."""
-    theme = _THEMES["classic"]
+    # a copy: the shared theme dict let a callback recolour
+    # every later panel/render mid-flight (chart9a)
+    theme = dict(_THEMES["classic"])
     fig = _mpl().figure(figsize=_ROLE_FIGSIZE, dpi=_DPI)
     fig.patch.set_facecolor(theme["bg"])
     # Portrait fallback uses the same 1242x1500 canvas as the
@@ -3771,6 +3860,20 @@ def _fresh_str(tf: str, freshness) -> str:
         if parsed.timestamp() <= time.time() + 120:
             bits.append(f"last bar {_text(last, 64)}")
     quality = _text(row.get("quality"), 64)
+    if quality in ("healthy", "ok"):
+        # Healthy over an ancient last bar (or no stamp at
+        # all) is a forged all-clear on the mpl rung too:
+        # freshness is judged against the clock (chart9a,
+        # mirroring tv_page._fresh_line).
+        if parsed is None:
+            quality = "unknown"
+        else:
+            _tf_s = {"M1": 60, "M5": 300, "M15": 900,
+                     "M30": 1800, "H1": 3600, "H4": 14400,
+                     "D1": 86400}.get(tf, 3600)
+            if time.time() - parsed.timestamp() > max(
+                    2 * _tf_s, 86400):
+                quality = "stale"
     if quality in ("healthy", "degraded", "halt", "ok",
                    "stale", "missing", "unknown", "closed"):
         bits.append(f"data {quality}")
@@ -3907,23 +4010,42 @@ def last_chart_provenance() -> dict | None:
 
 def _chart_provenance(clocks, context, entry_study, *,
                       style: str) -> dict:
+    # TF/source/kind are whitelisted shapes, not free text: a
+    # claim word (TAKE/LIVE) in a clock field rode the PNG
+    # provenance stamp as the chart's own identity (chart9a)
+    def _tf(v):
+        t = _text(v, 32).upper()
+        return t if t in _TIMEFRAMES else "UNKNOWN" if t else ""
+
     studies = []
     for src in (context, entry_study):
         raw = getattr(src, "studies", None)
         for s in raw[:64] if type(raw) in (list, tuple) else ():
+            kind = _text(getattr(s, "kind", ""), 64).lower()
             studies.append({
-                "kind": _text(getattr(s, "kind", ""), 64),
-                "pane": _text(getattr(s, "pane", ""), 32),
-                "clock_tf": _text(getattr(s, "clock_tf", ""), 32),
+                "kind": kind if kind in (
+                    "bollinger", "atr_band", "vwap", "ao",
+                    "ema_pair", "trend_geometry",
+                    "volume_profile", "qm") else "unknown",
+                "pane": _text(getattr(s, "pane", ""), 32)
+                if _text(getattr(s, "pane", ""), 32) in (
+                    "price", "sub") else "price",
+                "clock_tf": _tf(getattr(s, "clock_tf", "")),
                 "label": _text(getattr(s, "label", ""), 128)})
-    return {"style": _text(style, 64), "clocks": {
-        "management_tf": _text(
-            getattr(clocks, "management_tf", ""), 32),
-        "context_tf": _text(getattr(clocks, "context_tf", ""), 32),
-        "entry_tf": _text(getattr(clocks, "entry_tf", ""), 32),
-        "formation_tf": _text(
-            getattr(clocks, "formation_tf", ""), 32),
-        "source": _text(getattr(clocks, "source", ""), 32),
+    source = _text(getattr(clocks, "source", ""), 64).lower()
+    return {"style": _text(style, 64)
+            if _text(style, 64) in (
+                "roles", "classic", "blueprint", "signal",
+                "signal-classic", "signal-blueprint")
+            else "unknown",
+            "clocks": {
+        "management_tf": _tf(getattr(clocks, "management_tf", "")),
+        "context_tf": _tf(getattr(clocks, "context_tf", "")),
+        "entry_tf": _tf(getattr(clocks, "entry_tf", "")),
+        "formation_tf": _tf(getattr(clocks, "formation_tf", "")),
+        "source": source if source.replace("_", "").isalnum()
+        and not any(w in source for w in (
+            "take", "live", "signal", "pass")) else "unknown",
         "context_hold": getattr(clocks, "context_hold", None)
         is True},
         "studies": studies}

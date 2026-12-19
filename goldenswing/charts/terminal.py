@@ -191,7 +191,7 @@ function cleanBars(rows){const byT=new Map();const poisoned=new Set();
 function ov(id){return document.getElementById(id).checked}
 function esc(x){return String(x==null?'':x).replace(/[&<>"']/g,
   c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
-function sec(x){return String(x==null?'':x).slice(0,500).replace(/\\b(?:[A-Za-z0-9]+[_-])*(password|passwd|secret|token|api[-_]?key|client_secret|refresh_token|signing[-_]?key|auth[-_]?key|access[-_]?key|seed[-_]?phrase|credentials?|passphrase|passcode|mnemonic|totp|otp|privkey|bearer|jwt|private)(?:[_-][A-Za-z0-9]+)*\\s*[:=]\\s*\\S+/gi,'$1=[redacted]').replace(/\\bpass[-_./|]word\\s*[:=]\\s*\\S+/gi,'password=[redacted]');}
+function sec(x){return String(x==null?'':x).slice(0,500).replace(/\\b(authorization|set-cookie|cookie)\\s*[: ]\\s*(?:(?:basic|bearer|digest|negotiate)\\s+)?\\S+/gi,'$1=[redacted]').replace(/\\b(?:[A-Za-z0-9]+[_-])*(password|passwd|secret|token|api[-_]?key|client_secret|refresh_token|signing[-_]?key|auth[-_]?key|access[-_]?key|seed[-_]?phrase|credentials?|passphrase|passcode|mnemonic|totp|otp|pin|privkey|bearer|jwt|private)(?:[_-][A-Za-z0-9]+)*\\s*[:=]\\s*\\S+/gi,'$1=[redacted]').replace(/\\bpass[-_./|]word\\s*[:=]\\s*\\S+/gi,'password=[redacted]').replace(/\\b(seed\\s+phrase|token|secret|password|passwd|pwd|auth|api[-_]?key|pin)\\s+(?:is\\s+|was\\s+)?\\S+/gi,'$1 [redacted]').replace(/\\b(?:gh[pousr]_|github_pat_|sk-(?:ant-)?|xox[baprs]-)[A-Za-z0-9_-]{4,}/g,'[redacted]').replace(/\\b\\d{6,}:[A-Za-z0-9_-]{15,}/g,'[redacted]');}
 function arr(x,cap){return Array.isArray(x)?x.slice(0,cap||500):[];}
 function fin(x){return typeof x==='number'&&isFinite(x);}
 function nearBars(v){if(!fin(v)||!bars.length)return false;const c=bars[bars.length-1][4];return v>=c/2&&v<=c*2;}
@@ -242,7 +242,7 @@ function draw(){if(!bars.length){ctx.clearRect(0,0,cv.clientWidth,cv.height);ret
       ctx.lineWidth=z.tier==='MAJOR'?1.2:0.7;ctx.setLineDash(z.tier==='MAJOR'?[]:[6,3]);
       ctx.beginPath();ctx.moveTo(0,Y(z.level));ctx.lineTo(W,Y(z.level));ctx.stroke();ctx.setLineDash([]);
       ctx.fillStyle=ctx.strokeStyle;ctx.font='11px monospace';
-      ctx.fillText((z.tier?z.tier+' ':'')+fmt(z.level),W-110,Y(z.level)-2);});}
+      ctx.fillText((z.tier?sec(z.tier).slice(0,32)+' ':'')+fmt(z.level),W-110,Y(z.level)-2);});}
     if(ov('ov-fib')&&studies.fib){arr(studies.fib.levels).forEach(l=>{if(!Array.isArray(l)||!fin(l[0])||!fin(l[1])||l[0]<0||l[0]>2||!nearBars(l[1]))return;ctx.strokeStyle='#8d6e00';ctx.lineWidth=0.7;ctx.setLineDash([4,3]);
       ctx.beginPath();ctx.moveTo(0,Y(l[1]));ctx.lineTo(W,Y(l[1]));ctx.stroke();ctx.setLineDash([]);
       ctx.fillStyle='#8d6e00';ctx.font='11px monospace';ctx.fillText(l[0].toFixed(3),W-70,Y(l[1])-2);});
@@ -261,7 +261,7 @@ function draw(){if(!bars.length){ctx.clearRect(0,0,cv.clientWidth,cv.height);ret
     if(ov('ov-srange')&&structure.session_range&&structure.session_range.prior&&fin(structure.session_range.prior.top)&&fin(structure.session_range.prior.bottom)&&structure.session_range.prior.top>structure.session_range.prior.bottom&&nearBars(structure.session_range.prior.top)&&nearBars(structure.session_range.prior.bottom)){
       const r=structure.session_range.prior;
       ctx.fillStyle='rgba(37,99,235,0.18)';ctx.fillRect(0,Y(r.top),W,Y(r.bottom)-Y(r.top));
-      lab((r.label||'session range')+' '+fmt(r.bottom)+' – '+fmt(r.top),Y(r.top)+14,'#1a5fd7',true);}
+      lab(sec(r.label||'session range').slice(0,64)+' '+fmt(r.bottom)+' – '+fmt(r.top),Y(r.top)+14,'#1a5fd7',true);}
     if(ov('ov-fvg')){arr(structure.fvgs).forEach(g=>{if(!g||!fin(g.top)||!fin(g.bottom)||!(g.top>g.bottom)||!nearBars(g.top)||!nearBars(g.bottom)||!Number.isInteger(g.created_bar))return;
       const a=Math.max(g.created_bar,lo),b=Math.min(g.mitigated_bar!=null?g.mitigated_bar:hi-1,hi-1);
       if(b<a)return;
@@ -272,13 +272,13 @@ function draw(){if(!bars.length){ctx.clearRect(0,0,cv.clientWidth,cv.height);ret
       ctx.beginPath();ctx.moveTo(0,Y(l.high));ctx.lineTo(W,Y(l.high));ctx.stroke();
       ctx.strokeStyle='#555555';
       ctx.beginPath();ctx.moveTo(0,Y(l.low));ctx.lineTo(W,Y(l.low));ctx.stroke();ctx.setLineDash([]);
-      lab((l.label_high||'session high')+' '+fmt(l.high),Y(l.high)-3,TXT);
-      lab((l.label_low||'session low')+' '+fmt(l.low),Y(l.low)+13,TXT);});}
+      lab(sec(l.label_high||'session high').slice(0,64)+' '+fmt(l.high),Y(l.high)-3,TXT);
+      lab(sec(l.label_low||'session low').slice(0,64)+' '+fmt(l.low),Y(l.low)+13,TXT);});}
     if(ov('ov-swings')){arr(structure.swings).forEach(s=>{if(!s||!nearBars(s.price))return;
       const x=s.bar;if(x<lo||x>=hi)return;
       const above=s.kind==='high';
       ctx.fillStyle=TXT;ctx.beginPath();ctx.arc(X(x),Y(s.price),3,0,7);ctx.fill();
-      ctx.font='11px monospace';ctx.fillText(s.label||'',X(x)-8,Y(s.price)+(above?-8:16));});}
+      ctx.font='11px monospace';ctx.fillText(sec(s.label||'').slice(0,64),X(x)-8,Y(s.price)+(above?-8:16));});}
     if(ov('ov-breaks')){arr(structure.breaks).forEach(b=>{if(!b||!nearBars(b.level))return;
       const x=b.bar;if(x<lo||x>=hi)return;
       const up=b.direction>0;
@@ -310,7 +310,7 @@ function draw(){if(!bars.length){ctx.clearRect(0,0,cv.clientWidth,cv.height);ret
       ctx.fillStyle='#2e7d32';ctx.font='bold 13px monospace';
       ctx.fillText('$',Math.min(last.x+4,W-20),last.y-6);
       ctx.fillStyle=TXT;ctx.font='11px monospace';
-      ctx.fillText(fin(p.target_price)?((p.target_label||'target')+' '+fmt(p.target_price)):'',Math.max(8,Math.min(last.x-140,W-170)),last.y+16);}}}
+      ctx.fillText(fin(p.target_price)?(sec(p.target_label||'target').slice(0,64)+' '+fmt(p.target_price)):'',Math.max(8,Math.min(last.x-140,W-170)),last.y+16);}}}
   if(hasVol){let vmax=0;for(let i=lo;i<hi;i++)vmax=Math.max(vmax,bars[i][5]||0);
     const vTop=priceH+6,vH=H-vTop-4;
     for(let i=lo;i<hi;i++){const b=bars[i];if(!b[5]||!vmax)continue;
@@ -547,6 +547,7 @@ def build_terminal_page(*, instrument: str = "XAUUSD") -> str:
         str.maketrans({"0": "o", "3": "e", "4": "a", "5": "s",
                        "7": "t", "1": "i"}))
     _fold_l = _fold.replace("i", "l", 1) if "1" in clean else _fold
+    clean = clean.replace("/", "").replace("_", "")
     if not re.fullmatch(
             r"[A-Za-z0-9][A-Za-z0-9._#+\-]{0,31}", clean) \
             or _fold in ("take", "live", "hold", "secret",

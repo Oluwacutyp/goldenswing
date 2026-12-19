@@ -120,6 +120,7 @@ def _symbol_ok(v) -> str | None:
     clean = _ud.normalize("NFKC", text)
     if _claim_symbol(clean):
         return None  # TAKE/L1VE is not an instrument (chart8c)
+    clean = clean.replace("/", "").replace("_", "")
     if not re.fullmatch(
             r"[A-Za-z0-9][A-Za-z0-9._#+\-]{0,31}", clean):
         return None
@@ -148,11 +149,12 @@ _HOMOGLYPHS = str.maketrans({
     "\u03ba": "k", "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
     "\u03c7": "x"})
 _CLAIM_WORDS = frozenset(
-    {"take", "live", "executed", "guaranteed"})
+    {"take", "live", "executed", "guaranteed", "golden"})
 _SECRET_WORDS = frozenset({
     "token", "password", "passwd", "pwd", "secret", "bearer",
     "apikey", "privatekey", "auth", "credential", "credentials",
-    "cookie", "authorization"})
+    "cookie", "authorization", "pin", "otp", "totp",
+    "mnemonic", "passphrase", "seedphrase"})
 _LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
          "@": "a", "$": "s"}
 
@@ -242,6 +244,30 @@ def _scrub_claims(clean: str) -> str:
         if folds & _CLAIM_WORDS or _encoded_claim(core):
             i += 1
             continue
+        # Provider-token shapes are credentials with no key
+        # word beside them (chart9c): ghp_/sk-/xoxb-/telegram
+        # bot/AKIA values rode labels verbatim.
+        if re.match(r"(?i)(?:gh[pousr]_|github_pat_|"
+                    r"sk-(?:ant-)?|xox[baprs]-)"
+                    r"[A-Za-z0-9_-]{4,}$", core) or re.match(
+                    r"[0-9]{6,}:[A-Za-z0-9_-]{15,}$", core) \
+                or re.match(r"AKIA[0-9A-Z]{12,}$", core):
+            out.append("[redacted]")
+            i += 1
+            continue
+        # Score dressing in free text (chart9c): "Score 9999"
+        # printed an unearned score beside the chart; a real
+        # score is 0-100 and stays.
+        if folds == {"score"} and i + 1 < len(toks):
+            _nxt = toks[i + 1].strip(",;()[]{}<>\"'")
+            try:
+                _sv = float(_nxt)
+            except ValueError:
+                _sv = None
+            if _sv is not None and not 0 <= _sv <= 100:
+                out.append(tok.rstrip(":="))
+                i += 2
+                continue
         # Adjacent halves: "ta ke", "pass word" (+ its value).
         if i + 1 < len(toks) and toks[i + 1]:
             pair = {a + b for a in folds
@@ -258,9 +284,34 @@ def _scrub_claims(clean: str) -> str:
             key_folds = _fold_variants(key)
             parts = {p for part in re.split(r"[_-]", key)
                      for p in _fold_variants(part)}
+            if key_folds == {"score"}:
+                _val = re.split(r"[:=]", core, maxsplit=1)[1]
+                try:
+                    _sv = float(_val.strip(",;()[]{}<>\"'"))
+                except ValueError:
+                    _sv = None
+                if _sv is not None and not 0 <= _sv <= 100:
+                    out.append("score")
+                    i += 1
+                    continue
             if (key_folds | parts) & _SECRET_WORDS:
                 out.append("[redacted]")
                 i += 1
+                # "Authorization: Basic <v>" / "Cookie: sid=<v>"
+                # / "secret: <v>": an empty value after the
+                # separator means the credential is the NEXT
+                # token(s) — scheme/cookie-pair/is forms carry
+                # it one token further (chart9c).
+                _val = re.split(r"[:=]", core, maxsplit=1)[1]
+                if not _val.strip(",;()[]{}<>\"'") \
+                        and i < len(toks) and toks[i]:
+                    _nf = _fold_variants(toks[i])
+                    i += 1
+                    if (_nf & {"basic", "bearer", "digest",
+                               "negotiate", "is", "was"}
+                            or "=" in toks[i - 1]) \
+                            and i < len(toks) and toks[i]:
+                        i += 1
                 continue
         if folds & _SECRET_WORDS:
             # "token <value>" / respelled bearer: the value is
@@ -268,7 +319,16 @@ def _scrub_claims(clean: str) -> str:
             out.append(tok)
             if i + 1 < len(toks) and toks[i + 1]:
                 out.append("[redacted]")
-                i += 2
+                # "token is <v>" / "Authorization Basic <v>" /
+                # "Cookie sid=<v>": the value sits one token
+                # past the filler/scheme/pair (chart9c).
+                _nf = _fold_variants(toks[i + 1])
+                _extra = 1 if (_nf & {"basic", "digest",
+                                      "negotiate", "is", "was",
+                                      ":", "=", "-"}
+                               or "=" in toks[i + 1]) else 0
+                i += 2 + _extra if i + 2 + _extra <= len(toks) \
+                    else 2
             else:
                 i += 1
             continue
@@ -308,15 +368,20 @@ def _scale_ok(symbol, median) -> bool:
     another series, never dressed as this one."""
     if not isinstance(symbol, str) or median is None:
         return True
-    up = symbol.upper()
+    # Separator spellings are the same instrument (chart9c):
+    # XAU/USD and EUR-USD escaped the family check because the
+    # symbol cleaner blanked them before judging scale.
+    up = re.sub(r"[^A-Z0-9]", "", symbol.upper())
     if up.startswith(("XAU", "GOLD", "GC")):
-        return 50.0 <= median <= 100000.0
+        # BTC-scale (67000) and JPY-scale (155) bars as gold
+        # sat inside the old 50-100000 band (chart9c).
+        return 200.0 <= median <= 30000.0
     if up.startswith(_MAJOR_FX):
         return 0.1 <= median <= 10.0
     if up.startswith("USDJPY"):
-        return 10.0 <= median <= 1000.0
+        return 20.0 <= median <= 500.0
     if up.startswith("XAG"):
-        return 5.0 <= median <= 1000.0
+        return 2.0 <= median <= 500.0
     return True
 
 
@@ -657,6 +722,13 @@ class ChartSpec:
         if self.timeframe is None:
             raise ValueError(f"unknown timeframe {self.timeframe!r}")
         self.as_of = to_utc(self.as_of)
+        # A future as_of dressed future candles as a fresh
+        # chart (chart9c): stale is judged against as_of, so
+        # as_of itself must not run ahead of the clock.
+        if self.as_of is not None and (
+                self.as_of - pd.Timestamp.now(tz="UTC")
+                ).total_seconds() > 120:
+            raise ValueError("spec as_of is in the future")
         self.candles = plain_list(self.candles)
         self.overlays = plain_list(self.overlays)
         if self.candles is None or self.overlays is None:
@@ -716,7 +788,6 @@ class ChartSpec:
                    clean.price_end)
             if key in seen_ov or any(
                     k[0] == clean.kind and k[1] == clean.timestamp
-                    and abs(k[2] - clean.price) <= 0.01
                     for k in seen_ov):
                 # Epsilon-priced twins are one marker stated
                 # twice, counted as two annotations.
@@ -760,6 +831,12 @@ class ChartSpec:
         if normalized:
             bars = {_candle_ts(c): c for c in normalized}
             for overlay in cleaned:
+                if overlay.kind in ("swing_high", "swing_low") \
+                        and overlay.timestamp not in bars:
+                    # A swing at a non-bar time is fabricated
+                    # structure (chart9c), not a measured pivot.
+                    raise ValueError(
+                        "spec swing marker is not on a candle")
                 if overlay.kind in ("swing_high", "swing_low") \
                         and overlay.timestamp in bars:
                     bar = bars[overlay.timestamp]

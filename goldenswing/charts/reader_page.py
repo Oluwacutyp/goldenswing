@@ -76,7 +76,10 @@ def _text(value, cap=256):
     # Bounded before scrubbing (a megabyte label is not
     # scanned whole); scrub before the cap so a respelled
     # secret cannot straddle the boundary (chart8c).
-    clean = "".join(c if c.isprintable() else " "
+    # Format chars (soft hyphen U+00AD, zero-width) are
+    # dropped, not spaced: spacing split pass\u00adword into
+    # "pass word=<v>" past the scrub (chart9c).
+    clean = "".join(c if c.isprintable() else "" if ord(c) in (0xAD, 0xFEFF) or 0x200B <= ord(c) <= 0x200F or 0x202A <= ord(c) <= 0x202E or 0x2060 <= ord(c) <= 0x2064 else " "
                     for c in str.__str__(value)[:8192])
     # Compound keys (web8c): client_secret=/refresh_token=
     # slipped the shared redactor's word boundary.
@@ -95,6 +98,7 @@ def _symbol(value) -> str:
         "NFKC", str.__str__(value)).strip()
     if _claim_symbol(clean):
         return ""  # TAKE/L1VE is not an instrument (chart8c)
+    clean = clean.replace("/", "").replace("_", "")
     return clean if re.fullmatch(
         r"[A-Za-z0-9][A-Za-z0-9._#+\-]{0,31}", clean) else ""
 
@@ -167,7 +171,7 @@ def _ts_of(index_value):
         4_102_444_800, int(time.time()) + 120) else None
 
 
-def _clean_reader(reader):
+def _clean_reader(reader, anchor=None):
     """Whitelisted reader surface model or None (web5b).
 
     The raw reader_model rode the page JSON whole — extra keys
@@ -192,6 +196,18 @@ def _clean_reader(reader):
             lo, hi = _price(ote[0]), _price(ote[1])
             if lo is not None and hi is not None and hi > lo:
                 ote_band = [lo, hi]
+        # Far POC/OTE beside the drawn bars (chart9c): a
+        # 1.08 POC in the reader table under gold bars (or a
+        # forged frame with no anchor at all, anchor=0) is
+        # another series' measurement, never this chart's.
+        _poc = _price(_get(r, "poc"))
+        if anchor is not None and not (
+                anchor and anchor / 2 <= (_poc or 0) <= anchor * 2):
+            _poc = None
+        if anchor is not None and ote_band is not None and not (
+                anchor and anchor / 2 <= ote_band[0]
+                and ote_band[1] <= anchor * 2):
+            ote_band = None
         bars_count = _get(r, "bars_count")
         rows.append({
             "tf": _tf(_get(r, "tf")),
@@ -205,7 +221,7 @@ def _clean_reader(reader):
             "phase": (_plain(_get(r, "phase"))
                       if _plain(_get(r, "phase")) in (
                           "trend", "range", "unknown") else ""),
-            "poc": _price(_get(r, "poc")),
+            "poc": _poc,
             "ote_band": ote_band,
             "reaction": _text(_get(r, "reaction"), 128),
             "bars_count": (int.__int__(bars_count)
@@ -494,7 +510,10 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
     return {
         "symbol": symbol, "tf": entry_clock, "title": title,
         "note": note, "bars": bars, "fib": fib,
-        "reader": _clean_reader(reader_model),
+        "reader": _clean_reader(
+            reader_model,
+            anchor=_anchor if _anchor is not None
+            else (0 if _forged_frame else None)),
         "trendlines": trendlines, "levels": levels,
         "rsi": rsi, "markers": markers,
     }
@@ -624,13 +643,31 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
                 # frac at a far price drew two fib ladders.
                 _fib.append({"frac": frac,
                              "price": _price(_get(f, "price"))})
-    _trend = []
+    # A fib ladder is monotonic in frac (chart9c): prices
+    # zig-zagging across fracs are two ladders welded.
+    _fib.sort(key=lambda f: f["frac"])
+    _mono, _dir = [], 0
+    for _f in _fib:
+        if _mono:
+            _step = _f["price"] - _mono[-1]["price"]
+            if _step and _dir and (_step > 0) != (_dir > 0):
+                continue
+            if _step:
+                _dir = 1 if _step > 0 else -1
+        _mono.append(_f)
+    _fib = _mono
+    _trend, _seen_trend = [], set()
     for t in _rows("trendlines", 20):
         if isinstance(t, dict):
             p1, p2 = _pt(_get(t, "p1")), _pt(_get(t, "p2"))
             if p1 and p2 and p2["time"] > p1["time"] \
                     and _in_scale(p1["price"]) \
                     and _in_scale(p2["price"]):
+                _tkey = (p1["time"], p2["time"],
+                         _text(_get(t, "label"), 64).casefold())
+                if _tkey in _seen_trend:
+                    continue  # conflicting twin trendline
+                _seen_trend.add(_tkey)
                 _trend.append({"p1": p1, "p2": p2,
                                "color": _color(_get(t, "color")),
                                "label": _text(_get(t, "label"), 64)})
@@ -726,7 +763,10 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
         "note": _text(_get(model, "note"), 1024),
         "bars": _bars,
         "fib": [] if _forged else _fib,
-        "reader": _clean_reader(_get(model, "reader")),
+        "reader": _clean_reader(
+            _get(model, "reader"),
+            anchor=_anchor if _anchor is not None
+            else (0 if _forged else None)),
         "trendlines": [] if _forged else _trend,
         "levels": [] if _forged else _levels,
         "rsi": [] if _forged else _rsi,
@@ -742,8 +782,8 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
                 "bcdca2a528db7c9b386918c99c544bde3eda3f0204"
                 "ec2d23a64411d4cb4686c9") or _hashlib.sha256(
                 _reader_bytes).hexdigest() != (
-                "5cad37e62444c8ce43191b8b8452e9365e7d68bafce99468"
-                "af6ee4d5b80426e3"):
+                "94015164544d716ed75d817408bc528f081d23f2e7afad4d"
+                "798d4c7a4de84482"):
             return None
         lwc_js = _lwc_bytes.decode("utf-8")
         reader_js = _reader_bytes.decode("utf-8")

@@ -40,6 +40,9 @@ def _is_np_bool(x):
 _SECRET_TEXT = _re.compile(
     r"(?i)(pass\s*word|passwd|api[ _-]?key|secret|token|bearer|"
     r"credential|cookie|authorization|private[ _-]?key"
+    r"|\bpwd\b|passphrase|mnemonic|seed[ _-]?phrase"
+    r"|\b(?:otp|totp)\b|signing[ _-]?key|access[ _-]?key"
+    r"|auth[ _-]?key|session(?:id)?\s*[:=]"
     r"|://|(?:^|\s)(?:/[\w.-]+){2,}|~/|\.\./"
     r"|\b[\w.-]+/[\w.-]+/[\w.-]+)")
 
@@ -73,19 +76,115 @@ _DRESSED_FORGED = frozenset({
     "apikey", "bearer", "credential", "credentials",
     "privatekey", "auth"})
 _DRESSED_SHAPE = _re.compile(
-    r"(?i)(?:\b(?:sk-(?:proj-|live-)?|ghp_|gho_"
-    r"|github_pat_|glpat-|xox[baprs]-)[A-Za-z0-9_-]{3,}"
-    r"|\bAKIA[0-9A-Z]{12,}"
-    r"|\b(?:owner|mirror|chat)[ _-]?id\b[^0-9-]{0,4}"
-    r"-?\d{5,}|\bmirror\b[^0-9-]{0,4}-?\d{7,})")
+    r"(?i)(?:\b(?:sk-(?:ant-|proj-|live-)?|ghp_|gho_"
+    r"|github_pat_|glpat-|xox[baprs]-|hf_|npm_|pypi-|xai-)"
+    r"[A-Za-z0-9_\-]{3,}"
+    r"|\bAKIA[0-9A-Z]{12,}|\bAIza[A-Za-z0-9_\-]{20,}"
+    r"|\bSG\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"
+    r"|\bya29\.[A-Za-z0-9_\-]{10,}"
+    r"|1//[A-Za-z0-9_\-]{10,}"
+    r"|(?<!\d)\d{5,}:[A-Za-z0-9_\-]{20,}"
+    r"|\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}\."
+    r"[A-Za-z0-9_\-]{4,}"
+    r"|\b[\w.+-]+@[\w-]+\.[\w.-]+\b"
+    r"|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+    r"|\b(?:owner|mirror|chat|telegram)(?:[ _-]?id)?\b"
+    r"[^0-9-]{0,4}-?(?:\d[ ]?){5,}\d"
+    r"|\bmirror\b[^0-9-]{0,4}-?\d{7,})")
+
+_DRESSED_HOMOGLYPHS = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0455": "s",
+    "\u04bb": "h", "\u043a": "k", "\u043c": "m",
+    "\u043d": "h", "\u0442": "t", "\u0432": "b",
+    "\u043b": "l", "\u0434": "d", "\u0433": "g",
+    "\u044f": "r", "\u0448": "w",
+    "\u03b1": "a", "\u03b5": "e", "\u03bf": "o",
+    "\u03c1": "p", "\u03c4": "t", "\u03ba": "k",
+    "\u03bd": "v", "\u03b9": "i", "\u03bb": "l",
+    "\u03c3": "s", "\u03b3": "g", "\u03b4": "d",
+    "\u03c9": "w", "\u03c7": "x", "\u03b7": "n",
+    "\u03f2": "c", "\u0491": "g", "\u0454": "e"})
+
+
+def _dressed_fold(text: str) -> str:
+    """One spelling (chart9b): fullwidth/circled (NFKC),
+    combining marks (NFKD + strip), Greek/Cyrillic homoglyphs,
+    regional-indicator letters and format marks fold away, so
+    a dressed TAKE reads as the word it dresses."""
+    text = text.translate(str.maketrans({
+        "\u03f9": "c", "\u03a3": "s"}))
+    text = "".join(
+        chr(ord("a") + ord(ch) - 0x1F1E6)
+        if "\U0001f1e6" <= ch <= "\U0001f1ff" else ch
+        for ch in text)
+    folded = _unicodedata.normalize(
+        "NFKD", _unicodedata.normalize("NFKC", text))
+    folded = "".join(
+        ch for ch in folded
+        if _unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
+    return folded.casefold().translate(_DRESSED_HOMOGLYPHS)
+
+
+_MORSE = {".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+          ".": "e", "..-.": "f", "--.": "g", "....": "h",
+          "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+          "--": "m", "-.": "n", "---": "o", ".--.": "p",
+          "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+          "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+          "-.--": "y", "--..": "z"}
+
+
+def _dressed_decoded(text: str) -> bool:
+    """Escape/entity/separator-hex/morse/ASCII-code spellings
+    (chart9b) decoding to a forged word."""
+    decoded = []
+    for run in _re.findall(r"(?:&#x?[0-9a-fA-F]+;){3,}", text):
+        try:
+            decoded.append("".join(
+                chr(int(p[3:-1], 16)) if p[2] in "xX"
+                else chr(int(p[2:-1]))
+                for p in _re.findall(r"&#x?[0-9a-fA-F]+;", run)))
+        except (ValueError, OverflowError):
+            pass
+    for run in _re.findall(
+            r"(?:\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}){3,}",
+            text):
+        try:
+            decoded.append("".join(
+                chr(int.from_bytes(
+                        bytes.fromhex(p[2:].rjust(4, "0")))) for p in _re.findall(
+                    r"\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}",
+                    run)))
+        except ValueError:
+            pass
+    for run in _re.findall(
+            r"(?:[0-9a-fA-F]{2}[:\- ]){3,}[0-9a-fA-F]{2}",
+            text):
+        try:
+            decoded.append(bytes.fromhex(
+                _re.sub(r"[^0-9a-fA-F]", "", run)).decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    codes = [int(t) for t in _re.findall(r"\b\d{2,3}\b", text)
+             if 65 <= int(t) <= 90 or 97 <= int(t) <= 122]
+    if len(codes) >= 4:
+        decoded.append("".join(chr(c) for c in codes))
+    toks = text.split()
+    if len(toks) >= 4 and all(t in _MORSE for t in toks):
+        decoded.append("".join(_MORSE[t] for t in toks))
+    return any(w in d.casefold() for d in decoded
+               for w in _DRESSED_FORGED)
 
 
 def _dressed_forged(text: str) -> bool:
     """Leet/encoded/dotted TAKE/LIVE/SIGNAL/secret, provider
-    token, or owner/mirror/chat id text (chart8b): plain
+    token, or owner/mirror/chat id text (chart8b/9b): plain
     analysis words ride, the dressed spelling is a forged
     claim or disclosure riding a free-text seam."""
-    if _DRESSED_SHAPE.search(text):
+    if _DRESSED_SHAPE.search(text) or _dressed_decoded(text):
         return True
     for run in _re.findall(r"(?:%[0-9a-fA-F]{2}){3,}", text):
         try:
@@ -98,6 +197,7 @@ def _dressed_forged(text: str) -> bool:
         if any(w in decoded for w in _DRESSED_FORGED):
             return True
     singles = []
+    _alpha_toks = []
     for tok in text.split():
         clean = tok.strip(",;()[]{}<>\"'")
         compact = _re.sub(r"[^a-z0-9]", "", clean.casefold())
@@ -107,14 +207,49 @@ def _dressed_forged(text: str) -> bool:
         if "".join(singles) in _DRESSED_FORGED:
             return True
         singles = []
-        if compact and any(c.isdigit() or c in "@$._-"
-                           for c in clean):
-            for one in ("i", "l"):
-                folded = compact.translate(str.maketrans({
-                    "0": "o", "1": one, "3": "e", "4": "a",
-                    "5": "s", "7": "t", "@": "a", "$": "s"}))
-                if folded in _DRESSED_FORGED:
+        # Symbol-leet / homoglyph / fullwidth / combining /
+        # separator-threaded spelling (chart9b): T@KE, $IGNAL,
+        # S!GNA|, T|O|K|E|N and the lookalike alphabets fold
+        # to the word; the plain spelling itself still rides.
+        folded_tok = _dressed_fold(clean).replace("()", "o")
+        for pipe in ("l", "i", ""):
+            folded = _re.sub(r"[^a-z0-9]", "", folded_tok.translate(
+                str.maketrans({
+                    "0": "o", "1": pipe, "3": "e", "4": "a",
+                    "5": "s", "7": "t", "@": "a", "$": "s",
+                    "!": "i", "|": pipe})))
+            _plain = clean.strip(".,;:!?")
+            if folded in _DRESSED_FORGED and not (
+                    _plain.isascii() and _plain.isalpha()
+                    and _plain.casefold() == folded):
+                return True
+            if not clean.isascii() and any(
+                    folded.translate(str.maketrans(m))
+                    in _DRESSED_FORGED
+                    for m in ({"b": "v", "h": "n"},
+                              {"v": "n"}, {"v": "n", "p": "r"},
+                              {"b": "v", "p": "r"},
+                              {"s": "c", "p": "r"},
+                              {"v": "n", "s": "c", "p": "r"})):
+                return True
+        alpha = _re.sub(r"[^a-z]", "", _dressed_fold(clean))
+        if alpha and alpha == _dressed_fold(clean):
+            _alpha_toks.append(alpha)
+            for _w in (2, 3):
+                if len(_alpha_toks) >= _w and "".join(
+                        _alpha_toks[-_w:]) in _DRESSED_FORGED:
                     return True
+        if len(alpha) >= 4 and alpha == _dressed_fold(clean):
+            rot13 = alpha.translate(str.maketrans(
+                "abcdefghijklmnopqrstuvwxyz",
+                "nopqrstuvwxyzabcdefghijklm"))
+            atbash = alpha.translate(str.maketrans(
+                "abcdefghijklmnopqrstuvwxyz",
+                "zyxwvutsrqponmlkjihgfedcba"))
+            if rot13 in _DRESSED_FORGED \
+                    or atbash in _DRESSED_FORGED \
+                    or alpha[::-1] in _DRESSED_FORGED - {"live"}:
+                return True
         decoded = []
         if len(clean) >= 8 and len(clean) % 2 == 0 \
                 and _re.fullmatch(r"[0-9a-fA-F]+", clean):
@@ -122,13 +257,20 @@ def _dressed_forged(text: str) -> bool:
                 decoded.append(bytes.fromhex(clean))
             except ValueError:
                 pass
-        if len(clean) >= 8 and _re.fullmatch(
-                r"[A-Za-z0-9+/]+={0,2}", clean) and (
-                clean.endswith("=") or len(clean) % 4 == 0):
+        # Unpadded base64/base32 too (chart9b): VEFLRQ and
+        # KRAUWRI are TAKE with the padding stripped.
+        if len(clean) >= 6 and _re.fullmatch(
+                r"[A-Za-z0-9+/=_\-]+", clean):
             try:
-                decoded.append(_base64.b64decode(
-                    clean + "=" * (-len(clean) % 4),
-                    validate=True))
+                decoded.append(_base64.urlsafe_b64decode(
+                    clean + "=" * (-len(clean) % 4)))
+            except Exception:  # noqa: BLE001, S110
+                pass
+        if len(clean) >= 7 and _re.fullmatch(
+                r"[A-Z2-7]+={0,6}", clean):
+            try:
+                decoded.append(_base64.b32decode(
+                    clean + "=" * (-len(clean) % 8)))
             except Exception:  # noqa: BLE001, S110
                 pass
         for raw in decoded:
@@ -337,7 +479,8 @@ def score_text(decision_score: float | None, *,
     # 0.9999 is not Score 1 and -0.0001 is not Score -0
     # (chart8b): digits show until rounding stops lying.
     dec = 0
-    while dec < 4 and round(v, dec) in (0.0, 1.0, -1.0) \
+    while dec < 6 and round(v, dec) in (
+            0.0, 1.0, -1.0, 100.0, -100.0) \
             and round(v, dec) != v:
         dec += 1
     return f"Score {v:.{dec}f}"
@@ -1443,26 +1586,26 @@ def context_study_from_state(state, *, entry: float, trigger: str = "",
         prev = None
         clean, seen_idx = [], set()
         for p in _plain_seq(points, 2000):
+            # Read index/price ONCE (chart9b): a flipping
+            # price property labelled EH over a stored 9999.
             idx = _exact_int(getattr(p, "index", None),
                              0, 10 ** 9 - 1)
-            if idx is None or idx in seen_idx \
-                    or _price(getattr(p, "price", None)) is None:
+            price = _price(getattr(p, "price", None))
+            if idx is None or idx in seen_idx or price is None:
                 continue
             seen_idx.add(idx)
-            clean.append(p)
-        for p in sorted(
-                clean,
-                key=lambda q: _exact_int(q.index, 0, 10 ** 9 - 1)
-                )[-500:]:
+            clean.append((idx, price))
+        for idx, price in sorted(clean)[-500:]:
             if prev is None:
                 lab = "H" if kind == "high" else "L"
             elif kind == "high":
-                lab = "HH" if _price(p.price) > prev else "EH" if _price(p.price) == prev else "LH"
+                lab = "HH" if price > prev else \
+                    "EH" if price == prev else "LH"
             else:
-                lab = "HL" if _price(p.price) > prev else "EL" if _price(p.price) == prev else "LL"
-            out.append((_exact_int(p.index, 0, 10 ** 9 - 1),
-                        _price(p.price), lab))
-            prev = _price(p.price)
+                lab = "HL" if price > prev else \
+                    "EL" if price == prev else "LL"
+            out.append((idx, price, lab))
+            prev = price
         return out
 
     _raw_index = _exact_int(getattr(state, "index", None),
@@ -1618,6 +1761,16 @@ def trade_label_specs(lc: LifecycleStudy, *, fmt) -> list[dict]:
         if ts is not None and level is not None:
             stop_events.append((ts, level))
     stop_events.sort(key=lambda e: e[0])
+    # Snapshot partials before any formatter callback runs
+    # (chart9b): fmt() injecting a leg mid-label minted a
+    # PARTIAL the position never banked.
+    partial_legs = []
+    for leg in _plain_seq(getattr(lc, "partials", ()), 1000):
+        price, vol = _price(getattr(leg, "price", None)), \
+            _fin(getattr(leg, "volume", None))
+        if price is not None and vol is not None \
+                and 0 < vol < 1e9:
+            partial_legs.append((price, vol))
 
     def fmt(v, _fmt=fmt):
         try:
@@ -1678,11 +1831,7 @@ def trade_label_specs(lc: LifecycleStudy, *, fmt) -> list[dict]:
         rank += offset
         specs.append(label_spec(
             t, f" T{rank} {fmt(t)} (planned)", "#2e7d32"))
-    for leg in _plain_seq(getattr(lc, "partials", ()), 1000):
-        price, vol = _price(getattr(leg, "price", None)), \
-            _fin(getattr(leg, "volume", None))
-        if price is None or vol is None or not 0 < vol < 1e9:
-            continue
+    for price, vol in partial_legs:
         specs.append(label_spec(
             price, f" PARTIAL {vol:g} @ {fmt(price)}", "#7e57c2"))
     if exit_price is not None:

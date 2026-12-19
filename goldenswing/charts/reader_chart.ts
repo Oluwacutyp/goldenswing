@@ -87,13 +87,45 @@ function _modelPrice(v: any): boolean {
   return _finiteNum(v) && v > 0 && v <= MAX_MODEL_PRICE;
 }
 function _modelTime(v: any): boolean {
-  // Future bars are not live (2d broker-clock tolerance).
+  // Future bars are not live (chart9c: 120s clock skew,
+  // the same bound every Python page seam allows).
   return Number.isInteger(v) && v >= MIN_MODEL_TIME &&
-    v <= Math.min(MAX_MODEL_TIME, Date.now() / 1000 + 2 * 86400);
+    v <= Math.min(MAX_MODEL_TIME, Date.now() / 1000 + 120);
 }
 function _modelText(v: any, cap: number): string {
   if (typeof v !== "string") return "";
-  return v.replace(/[\u0000-\u001f\u007f]/g, "").slice(0, cap);
+  // Labels are free text (chart9c): a secret assignment,
+  // provider token or TAKE/LIVE/GOLDEN claim in a level
+  // label drew on the chart verbatim.
+  return v.replace(/[\u0000-\u001f\u007f\u00ad\u200b-\u200f\ufeff]/g, "")
+    .replace(/\b(authorization|set-cookie|cookie)\s*[: ]\s*(?:(?:basic|bearer|digest|negotiate)\s+)?\S+/gi, "$1=[redacted]")
+    .replace(/\b(?:[A-Za-z0-9]+[_-])*(password|passwd|secret|token|api[-_]?key|credentials?|passphrase|mnemonic|totp|otp|pin|bearer|private)(?:[_-][A-Za-z0-9]+)*\s*[:=]\s*\S+/gi, "$1=[redacted]")
+    .replace(/\b(seed\s+phrase|token|secret|password|passwd|pwd|auth|pin)\s+(?:is\s+|was\s+)?\S+/gi, "$1 [redacted]")
+    .replace(/\b(?:gh[pousr]_|github_pat_|sk-(?:ant-)?|xox[baprs]-)[A-Za-z0-9_-]{4,}/g, "[redacted]")
+    .replace(/\b\d{6,}:[A-Za-z0-9_-]{15,}/g, "[redacted]")
+    .replace(/\bscore\s*[:=]?\s*(\d+(?:\.\d+)?)/gi,
+      (m: string, n: string) => (Number(n) >= 0 && Number(n) <= 100 ? m : "score"))
+    .replace(/\b(take|live|golden|executed|guaranteed)\b/gi, "")
+    .replace(/\s+/g, " ").trim().slice(0, cap);
+}
+function _modelScaleOk(symbol: any, median: number): boolean {
+  const up = String(symbol || "").toUpperCase()
+    .replace(/[^A-Z0-9]/g, "");
+  if (/^(XAU|GOLD|GC)/.test(up)) return median >= 200 && median <= 30000;
+  if (/^(EURUSD|GBPUSD|AUDUSD|NZDUSD|USDCAD|USDCHF)/.test(up))
+    return median >= 0.1 && median <= 10;
+  if (/^USDJPY/.test(up)) return median >= 20 && median <= 500;
+  if (/^XAG/.test(up)) return median >= 2 && median <= 500;
+  return true;
+}
+function _modelSpacingOk(times: number[], tf: string): boolean {
+  const mins = { D1: 1440, H4: 240, H2: 120, H1: 60, M30: 30,
+    M15: 15, M5: 5, M3: 3, M1: 1 }[tf];
+  if (!mins || times.length < 10) return true;
+  const gaps = [];
+  for (let i = 1; i < times.length; i++) gaps.push(times[i] - times[i - 1]);
+  gaps.sort((a, b) => a - b);
+  return gaps[Math.floor(gaps.length / 2)] === mins * 60;
 }
 function _modelColor(v: any, fallback: string): string {
   return typeof v === "string" &&
@@ -138,24 +170,56 @@ function sanitizeReaderModel(model: any): ReaderModel {
   }
   const bars = Array.from(barByTime.values())
     .sort((a, b) => a.time - b.time).slice(-MAX_MODEL_BARS);
+  // Foreign-scale / aliased-clock bars (chart9c): gold bars
+  // under EURUSD or hourly bars as M1 are another series —
+  // no bars, no overlays beside them.
+  const closes = bars.map((b) => b.close).sort((a, b) => a - b);
+  const anchor = closes.length
+    ? closes[Math.floor(closes.length / 2)] : null;
+  if (bars.length && anchor !== null &&
+      (!_modelScaleOk(_modelText(model.symbol, 32), anchor) ||
+       !_modelSpacingOk(bars.map((b) => b.time),
+                        _modelText(model.tf, 16)))) {
+    return { ...empty, symbol: _modelText(model.symbol, 32),
+             tf: _modelText(model.tf, 16),
+             title: _modelText(model.title, 200),
+             note: _modelText(model.note, 500) };
+  }
+  const _inScale = (p: number) => anchor === null ||
+    (p >= anchor / 2 && p <= anchor * 2);
+  const _inBars = (t: number) => !bars.length ||
+    (t >= bars[0].time && t <= bars[bars.length - 1].time);
   const fibByFrac = new Map<number, any>();
   const rawFib = Array.isArray(model.fib) ? model.fib.slice(0, 256) : [];
   for (const f of rawFib) {
     if (!f || typeof f !== "object" || !_finiteNum(f.frac) ||
         f.frac < 0 || f.frac > 1.2 || !_modelPrice(f.price) ||
+        !_inScale(f.price) ||
         fibByFrac.has(f.frac)) {
       continue;
     }
     fibByFrac.set(f.frac, { frac: f.frac, price: f.price });
   }
-  const fib = Array.from(fibByFrac.values())
-    .sort((a, b) => a.frac - b.frac).slice(0, MAX_MODEL_FIB);
+  const fib = [];
+  let fibDir = 0;
+  for (const f of Array.from(fibByFrac.values())
+      .sort((a, b) => a.frac - b.frac)) {
+    // A fib ladder is monotonic in frac (chart9c).
+    if (fib.length) {
+      const step = f.price - fib[fib.length - 1].price;
+      if (step && fibDir && (step > 0) !== (fibDir > 0)) continue;
+      if (step) fibDir = step > 0 ? 1 : -1;
+    }
+    fib.push(f);
+    if (fib.length >= MAX_MODEL_FIB) break;
+  }
   const levels: any[] = [];
   const seenLabels = new Set<string>();
   const rawLevels = Array.isArray(model.levels)
     ? model.levels.slice(0, 256) : [];
   for (const lv of rawLevels) {
-    if (!lv || typeof lv !== "object" || !_modelPrice(lv.price)) {
+    if (!lv || typeof lv !== "object" || !_modelPrice(lv.price) ||
+        !_inScale(lv.price)) {
       continue;
     }
     const label = _modelText(lv.label, 80);
@@ -175,6 +239,7 @@ function sanitizeReaderModel(model: any): ReaderModel {
     if (!tl || typeof tl !== "object" || !tl.p1 || !tl.p2) continue;
     if (!_modelTime(tl.p1.time) || !_modelTime(tl.p2.time) ||
         !_modelPrice(tl.p1.price) || !_modelPrice(tl.p2.price) ||
+        !_inScale(tl.p1.price) || !_inScale(tl.p2.price) ||
         tl.p2.time <= tl.p1.time) {
       continue;
     }
@@ -190,6 +255,7 @@ function sanitizeReaderModel(model: any): ReaderModel {
   const rawRsi = Array.isArray(model.rsi) ? model.rsi.slice(-20000) : [];
   for (const p of rawRsi) {
     if (!p || typeof p !== "object" || !_modelTime(p.time) ||
+        !_inBars(p.time) ||
         !_finiteNum(p.value) || p.value < 0 || p.value > 100) {
       continue;
     }
@@ -209,7 +275,8 @@ function sanitizeReaderModel(model: any): ReaderModel {
   const rawMarkers = Array.isArray(model.markers)
     ? model.markers.slice(0, 1024) : [];
   for (const m of rawMarkers) {
-    if (!m || typeof m !== "object" || !_modelTime(m.time)) continue;
+    if (!m || typeof m !== "object" || !_modelTime(m.time) ||
+        !_inBars(m.time)) continue;
     if (["aboveBar", "belowBar", "inBar"].indexOf(m.position) < 0 ||
         ["arrowUp", "arrowDown", "circle", "square"].indexOf(m.shape) < 0) {
       continue;

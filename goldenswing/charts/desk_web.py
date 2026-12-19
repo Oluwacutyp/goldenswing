@@ -183,13 +183,41 @@ def _label(value):
             return None
     # Provider/owner-id shapes are not split names (chart8b).
     if re.search(
-            r"(?i)(?:\b(?:sk-(?:proj-|live-)?|ghp_|gho_"
-            r"|github_pat_|glpat-|xox[baprs]-)"
-            r"[A-Za-z0-9_-]{3,}|\bAKIA[0-9A-Z]{12,}"
-            r"|\b(?:owner|mirror|chat)[ _-]?id\b"
-            r"[^0-9-]{0,4}-?\d{5,}"
+            r"(?i)(?:\b(?:sk-(?:ant-|proj-|live-)?|ghp_|gho_"
+            r"|github_pat_|glpat-|xox[baprs]-|hf_|npm_|pypi-"
+            r"|xai-)[A-Za-z0-9_-]{3,}"
+            r"|\bAKIA[0-9A-Z]{12,}|\bAIza[A-Za-z0-9_-]{20,}"
+            r"|\bSG\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+            r"|\bya29\.[A-Za-z0-9_-]{10,}"
+            r"|(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,}"
+            r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
+            r"[A-Za-z0-9_-]{4,}"
+            r"|\b[\w.+-]+@[\w-]+\.[\w.-]+\b"
+            r"|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+            r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+            r"|passphrase|mnemonic|seed[ _-]?phrase"
+            r"|signing[ _-]?key|access[ _-]?key|auth[ _-]?key"
+            r"|\b(?:otp|totp)\b|session(?:id)?\s*[:=]"
+            r"|\b(?:owner|mirror|chat|telegram)"
+            r"(?:[ _-]?id)?\b[^0-9-]{0,4}-?(?:\d[ ]?){5,}\d"
             r"|\bmirror\b[^0-9-]{0,4}-?\d{7,}"
-            r"|(?:%[0-9a-fA-F]{2}){3,})", label):
+            r"|(?:%[0-9a-fA-F]{2}){3,}"
+            r"|(?:&#x?[0-9a-fA-F]+;){3,}"
+            r"|(?:\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}){3,}"
+            r"|(?:[0-9a-fA-F]{2}[:\- ]){3,}[0-9a-fA-F]{2})",
+            label):
+        return None
+    _morse = {".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+              ".": "e", "..-.": "f", "--.": "g", "....": "h",
+              "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+              "--": "m", "-.": "n", "---": "o", ".--.": "p",
+              "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+              "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+              "-.--": "y", "--..": "z"}
+    _mtoks = label.split()
+    if len(_mtoks) >= 4 and all(t in _morse for t in _mtoks) \
+            and "".join(_morse[t] for t in _mtoks) \
+            in _FORGED_WORDS:
         return None
     _vocab = {"take", "live", "signal", "verdict", "hold",
               "executed",
@@ -197,14 +225,27 @@ def _label(value):
               "password", "passwd", "pwd", "bearer",
               "credential", "credentials", "cookie",
               "authorization", "auth", "apikey", "privatekey"}
-    for _leet_one in ("i", "l"):
+    for _leet_one in ("i", "l", ""):
         _compact_toks = [
-            re.sub(r"[^a-z0-9]", "", unicodedata.normalize(
-                "NFKC", tok).casefold().translate(
+            re.sub(r"[^a-z0-9]", "", "".join(
+                c for c in unicodedata.normalize(
+                    "NFKD", unicodedata.normalize(
+                        "NFKC", tok.replace("()", "o").translate(
+                        str.maketrans({"\u03f9": "c",
+                                       "\u03a3": "s"}))))
+                if unicodedata.category(c)
+                not in ("Cf", "Mn", "Me")).casefold().translate(
                 _HOMOGLYPHS).translate(str.maketrans(
-                    {**_LEET, "1": _leet_one})))
+                    {**_LEET, "1": _leet_one or "i", "|": _leet_one})))
             for tok in label.split()]
-        if any(t in _vocab for t in _compact_toks) or any(
+        if any(t in _vocab or any(
+                t.translate(str.maketrans(m)) in _vocab
+                for m in ({"b": "v", "h": "n"}, {"v": "n"},
+                          {"v": "n", "p": "r"},
+                          {"b": "v", "p": "r"},
+                          {"s": "c", "p": "r"},
+                          {"v": "n", "s": "c", "p": "r"}))
+                for t in _compact_toks) or any(
                 _compact_toks[i] + _compact_toks[i + 1] in _vocab
                 for i in range(len(_compact_toks) - 1)):
             return None
@@ -234,7 +275,10 @@ _HOMOGLYPHS = str.maketrans({
     "\u0432": "b", "\u03bf": "o", "\u03b1": "a",
     "\u03b5": "e", "\u03b9": "i", "\u03ba": "k",
     "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
-    "\u03c7": "x",
+    "\u03c7": "x", "\u03f2": "c", "\u0491": "g", "\u03bb": "l", "\u03c3": "s",
+    "\u03b3": "g", "\u03b4": "d", "\u03c9": "w",
+    "\u03b7": "n", "\u043b": "l", "\u0434": "d",
+    "\u0433": "g", "\u044f": "r", "\u0448": "w",
     "\u0166": "t", "\u0167": "t", "\u0141": "l",
     "\u0142": "l", "\u01ac": "t", "\u023d": "l",
     "\u0418": "n", "\u0438": "n",
@@ -244,7 +288,7 @@ _HOMOGLYPHS = str.maketrans({
 
 
 _LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
-         "@": "a", "$": "s"}
+         "@": "a", "$": "s", "!": "i", "|": "l"}
 _FORGED_WORDS = frozenset({
     "take", "live", "signal", "verdict", "executed",
     "guaranteed", "owner",
@@ -263,15 +307,15 @@ def _encoded_word(tok: str) -> bool:
             decoded.append(bytes.fromhex(tok))
         except ValueError:
             pass
-    if len(tok) >= 8 and re.fullmatch(
-            r"[A-Za-z0-9+/]+={0,2}", tok) and (
-            tok.endswith("=") or len(tok) % 4 == 0):
+    if len(tok) >= 6 and re.fullmatch(
+            r"[A-Za-z0-9+/=_\-]+", tok):
+        # Unpadded too (chart9b): VEFLRQ is TAKE stripped.
         try:
-            decoded.append(base64.b64decode(
-                tok + "=" * (-len(tok) % 4), validate=True))
+            decoded.append(base64.urlsafe_b64decode(
+                tok + "=" * (-len(tok) % 4)))
         except Exception:  # noqa: BLE001, S110 — not base64
             pass
-    if len(tok) >= 8 and re.fullmatch(
+    if len(tok) >= 7 and re.fullmatch(
             r"[A-Z2-7]+={0,6}", tok):
         try:
             decoded.append(base64.b32decode(
@@ -405,9 +449,10 @@ def _split_table(title: str, split) -> str:
         _seen[_key] = _seen.get(_key, 0) + 1
     # Two distinct splits truncating to one label are ambiguous:
     # neither renders under the shared name (web5b).
-    rows = sorted((r for r in rows if _seen[
-        unicodedata.normalize("NFKC", r[0]).casefold()] == 1),
-                  key=lambda kv: kv[0])[:500]
+    _unique_rows = [r for r in rows if _seen[
+        unicodedata.normalize("NFKC", r[0]).casefold()] == 1]
+    _total_rows = len(_unique_rows)
+    rows = sorted(_unique_rows, key=lambda kv: kv[0])[:500]
     if not rows:
         return ""
     def _row(k, v):
@@ -420,7 +465,12 @@ def _split_table(title: str, split) -> str:
         if exp is not None and win is not None and _closed \
                 and ((round(win * _closed) == 0 and exp > 0)
                      or (round(win * _closed) == _closed
-                         and exp < 0)):
+                         and exp < 0)
+                     # Mean beyond what the win share can bank
+                     # at the per-trade cap (chart9b).
+                     or exp > win * MAX_ABS_EXPECTANCY + 0.01
+                     or exp < -(1 - win)
+                     * MAX_ABS_EXPECTANCY - 0.01):
             exp = win = None  # impossible pair, never dressed
         return (
             f"<tr><td>{html.escape(k)}</td>"
@@ -430,7 +480,14 @@ def _split_table(title: str, split) -> str:
             f"<td>{'—' if win is None else _pct(win)}</td></tr>")
 
     body = "".join(_row(k, v) for k, v in rows)
-    return (f"<h2>{html.escape(title)}</h2><table><tr><th>Name</th>"
+    # Truncation is named (chart9b): alphabetical capping hid
+    # the worst split row past 500 with no sign it existed.
+    note = (f"<p class='sub'>Split table truncated: showing "
+            f"{len(rows)} of {_total_rows} rows — rows past "
+            f"the cap are not shown and may dissent.</p>"
+            if _total_rows > len(rows) else "")
+    return (f"<h2>{html.escape(title)}</h2>{note}<table>"
+            f"<tr><th>Name</th>"
             f"<th>Closed</th><th>Expectancy</th><th>Win rate</th>"
             f"</tr>{body}</table>")
 
@@ -571,6 +628,13 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
                 and exp < 0)):
         contradictions.append(
             "win rate and expectancy disagree in sign")
+    if exp is not None and win_rate is not None and (
+            exp > win_rate * MAX_ABS_EXPECTANCY + 0.01
+            or exp < -(1 - win_rate) * MAX_ABS_EXPECTANCY
+            - 0.01):
+        contradictions.append(
+            "expectancy magnitude exceeds what the win rate "
+            "can bank")
     if closed is None and exp not in (None, 0.0) and _had_stats:
         contradictions.append(
             "expectancy without a closed count")
@@ -763,7 +827,10 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
                 _w = None
             if _e is not None and _w is not None and _c and (
                     (round(_w * _c) == 0 and _e > 0)
-                    or (round(_w * _c) == _c and _e < 0)):
+                    or (round(_w * _c) == _c and _e < 0)
+                    or _e > _w * MAX_ABS_EXPECTANCY + 0.01
+                    or _e < -(1 - _w) * MAX_ABS_EXPECTANCY
+                    - 0.01):
                 _e = _w = None
             _clean[_sk][_lab] = {
                 "closed": _count_or_none(_v.get("closed")),
