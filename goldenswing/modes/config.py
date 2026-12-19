@@ -33,7 +33,9 @@ GOLDEN_THRESHOLD = 60.0
 _SECRET_ASSIGN_RE = re.compile(
     r"(?i)\b(token|secret|password|passwd|pwd|api[_-]?key|"
     r"private[_-]?key|credential|authorization|bearer)"
-    r"\s*[:=]\s*\S+")
+    r"\s*(?:[:=]|is)\s*\S+")
+_SECRET_SHAPE_RE = re.compile(r"\b(?:sk|ghp|gho|xox[baprs])[-_]"
+                              r"[A-Za-z0-9_\-]{8,}")
 
 
 def _safe_repr(v) -> str:
@@ -45,6 +47,7 @@ def _safe_repr(v) -> str:
     except Exception:  # noqa: BLE001 - refusal path
         text = f"<{type(v).__name__}>"
     text = _SECRET_ASSIGN_RE.sub(r"\1=<redacted>", text)
+    text = _SECRET_SHAPE_RE.sub("<redacted>", text)
     return text if len(text) <= 80 else text[:77] + "..."
 
 
@@ -112,11 +115,47 @@ class ModeConfig:
                                        "4": "a", "5": "s", "7": "t"})
                 _parts = [p.rstrip("0123456789").translate(_leet)
                           for p in v.split("_")]
-                if any(p in ("live", "demo", "paper", "prod",
-                             "production", "real") for p in _parts):
+                _auth = ("live", "demo", "paper", "prod",
+                         "production", "real", "mainnet", "testnet")
+                _suffix = ("trading", "trade", "mode", "money",
+                           "account", "only", "feed", "desk",
+                           "book", "exec", "execution")
+                def _claims(p, _auth=_auth, _suffix=_suffix):
+                    # Compound/plural/reversed/doubled dress is
+                    # the same claim (modes10b): livetrading,
+                    # lives, evil, liive.  lively/alive stay
+                    # honest: no authority word + known suffix.
+                    forms = {p, re.sub(r"(.)\1+", r"\1", p)}
+                    forms |= {f[:-1] for f in list(forms)
+                              if f.endswith("s")}
+                    forms |= {f[::-1] for f in list(forms)}
+                    return any(
+                        f in _auth
+                        or any(f == a + suf for a in _auth
+                               for suf in _suffix)
+                        or any(f == pre + a for a in _auth
+                               for pre in ("x", "go", "my"))
+                        for f in forms)
+                if any(_claims(p) for p in _parts):
                     raise ValueError(
                         "ModeConfig.name must not claim an "
                         f"authority mode, got {_safe_repr(v)}")
+        # Interval/period coherence: a bar longer than the whole
+        # fetch window (999d bars in a 1d period) can never yield
+        # a mode sample while reading as configured (modes10b).
+        _iv = re.fullmatch(r"([1-9][0-9]*)(m|h|d)", self.interval)
+        _per = re.fullmatch(r"([1-9][0-9]*)(d|mo|y)", self.period)
+        if _iv is not None and _per is not None:
+            _iv_min = int(_iv.group(1)) * {"m": 1, "h": 60,
+                                           "d": 1440}[_iv.group(2)]
+            _per_min = int(_per.group(1)) * {
+                "d": 1440, "mo": 30 * 1440,
+                "y": 365 * 1440}[_per.group(2)]
+            if _iv_min >= _per_min:
+                raise ValueError(
+                    "ModeConfig.interval must be shorter than "
+                    f"period, got {_safe_repr(self.interval)} / "
+                    f"{_safe_repr(self.period)}")
         # Snapshot each field once: a flipping property must
         # not validate one value and store another (modes7a).
         _exit_raw = self.exit_style
@@ -167,8 +206,12 @@ class ModeConfig:
                                  "must be kind names")
         if kinds is not None and (not kinds or len(kinds) > 256
                 or any(not isinstance(k, str)
-                       or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", k)
+                       or k not in ("continuation",
+                                    "sweep_reversal")
                        for k in kinds)):
+            # Detector vocabulary only: a typo kind blocks every
+            # signal while reading as a configured filter, the
+            # empty set in typo dress (modes10b).
             raise ValueError("ModeConfig.allowed_kinds entries must "
                              f"be non-empty kind names, got "
                              f"{_safe_repr(kinds)}")

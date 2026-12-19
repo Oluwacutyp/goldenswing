@@ -132,13 +132,60 @@ def _cap_below(threshold: float) -> float:
     return cap if cap < threshold else math.nextafter(threshold, 0.0)
 
 
+def _fold_token(v):
+    """Respelled identity folds to its canonical token: case,
+    separator and padding dress (Trend_Up / trend-up / trendup)
+    is the same phase/playbook, never an escape from a measured
+    mute (modes10b).  Stored text only (modes6a)."""
+    if not isinstance(v, str):
+        return v
+    folded = str.__str__(v).strip().casefold()
+    folded = folded.replace("-", "_").replace(" ", "_")
+    while "__" in folded:
+        folded = folded.replace("__", "_")
+    return folded.strip("_")
+
+
+_PHASE_FOLDED = {}
+for _raw, _group in _PHASE_GROUPS.items():
+    _PHASE_FOLDED[_fold_token(_raw)] = _group
+    _PHASE_FOLDED[_fold_token(_raw).replace("_", "")] = _group
+for _group in PHASE_GROUPS:
+    _PHASE_FOLDED[_fold_token(_group)] = _group
+
+
+def _fold_phase(v):
+    folded = _fold_token(v)
+    if isinstance(folded, str):
+        if folded in _PHASE_FOLDED:
+            return _PHASE_FOLDED[folded]
+        squashed = folded.replace("_", "")
+        if squashed in _PHASE_FOLDED:
+            return _PHASE_FOLDED[squashed]
+    return _plain_str(v)
+
+
+def _fold_playbook(v):
+    folded = _fold_token(v)
+    if isinstance(folded, str):
+        if folded in PLAYBOOKS:
+            return folded
+        squashed = folded.replace("_", "")
+        for pb in PLAYBOOKS:
+            if squashed == pb.replace("_", ""):
+                return pb
+    return _plain_str(v)
+
+
 def phase_group(raw: str | None) -> str:
     """Group a raw AMD phase label for the routing matrix."""
     if not isinstance(raw, str):
         return "unknown"
     # Stored label: a lying __eq__/__hash__ must not group
-    # "trend_up" as expansion (modes6a).
-    return _PHASE_GROUPS.get(str.__str__(raw), "unknown")
+    # "trend_up" as expansion (modes6a); respelled dress of a
+    # known label groups with it, never as unknown (modes10b).
+    folded = _fold_phase(raw)
+    return folded if folded in PHASE_GROUPS else "unknown"
 
 
 @dataclass(frozen=True)
@@ -324,8 +371,8 @@ def _plain_muted(muted):
         pair = _plain_seq(k) if isinstance(k, tuple) else None
         if pair is None or len(pair) != 2:
             return None
-        phase = _plain_str(pair[0])
-        playbook = _plain_str(pair[1])
+        phase = _fold_phase(pair[0])
+        playbook = _fold_playbook(pair[1])
         if phase not in PHASE_GROUPS \
                 or not isinstance(playbook, str) or not playbook:
             return None
@@ -372,7 +419,8 @@ class RouteTable:
         min_n = _plain_int(self.min_n)
         object.__setattr__(
             self, "min_n",
-            min_n if min_n is not None and min_n >= 1 else MUTE_MIN_N)
+            min_n if min_n is not None and min_n >= MUTE_MIN_N
+            else MUTE_MIN_N)
         # Stored entries: dict.copy/list.copy bypass a lying
         # subclass's items()/__iter__; plain str entries bypass
         # lying __eq__/__hash__ vocabulary matches (modes6a).
@@ -386,8 +434,8 @@ class RouteTable:
             pair = _plain_seq(k) if isinstance(k, tuple) else None
             if pair is None or len(pair) != 2:
                 continue
-            phase = _plain_str(pair[0])
-            playbook = _plain_str(pair[1])
+            phase = _fold_phase(pair[0])
+            playbook = _fold_playbook(pair[1])
             if phase not in PHASE_GROUPS \
                     or not isinstance(playbook, str) or not playbook:
                 continue
@@ -412,15 +460,15 @@ class RouteTable:
         for k in entries:
             pair = _plain_seq(k)
             if pair is not None and len(pair) == 2:
-                phase = _plain_str(pair[0])
-                playbook = _plain_str(pair[1])
+                phase = _fold_phase(pair[0])
+                playbook = _fold_playbook(pair[1])
                 if phase in PHASE_GROUPS \
                         and isinstance(playbook, str) and playbook:
                     plain_entries.append((phase, playbook))
         object.__setattr__(self, "muted", frozenset(plain_entries))
 
     def cap_for(self, phase_raw: str | None, playbook: str) -> float | None:
-        playbook = _plain_str(playbook)
+        playbook = _fold_playbook(playbook)
         if not isinstance(playbook, str):
             return None
         # Re-validate muted at call time: a forged muted set
@@ -448,8 +496,10 @@ def derive_route_table(cells: dict[tuple[str, str], CellStats],
     """Mute exactly the cells that are measured losers with enough
     sample: avg R < 0 AND n >= min_n.  Nothing else is touched."""
     plain_min = _plain_int(min_n)
-    min_n = plain_min if plain_min is not None and plain_min >= 1 \
-        else MUTE_MIN_N
+    # Sample floor is doctrine, not a caller knob: min_n=1 muted
+    # a cell on one trade (modes10b).
+    min_n = plain_min if plain_min is not None \
+        and plain_min >= MUTE_MIN_N else MUTE_MIN_N
     thr = _finite(golden_threshold)
     golden_threshold = thr if thr is not None and thr >= 0.001 else 60.0
     cells = _plain_dict(cells)
@@ -460,8 +510,8 @@ def derive_route_table(cells: dict[tuple[str, str], CellStats],
         pair = _plain_seq(key) if isinstance(key, tuple) else None
         if pair is None or len(pair) != 2:
             continue
-        phase = _plain_str(pair[0])
-        playbook = _plain_str(pair[1])
+        phase = _fold_phase(pair[0])
+        playbook = _fold_playbook(pair[1])
         if phase not in PHASE_GROUPS \
                 or not isinstance(playbook, str) or not playbook:
             continue
@@ -476,8 +526,16 @@ def derive_route_table(cells: dict[tuple[str, str], CellStats],
         # Snapshot each field once (flipping properties).
         n = _plain_int(getattr(c, "n", None))
         avg = _finite(getattr(c, "avg_r", None))
-        win = _finite(getattr(c, "win_rate", None))
-        total = _finite(getattr(c, "total_r", None))
+        win_raw = getattr(c, "win_rate", None)
+        total_raw = getattr(c, "total_r", None)
+        win = _finite(win_raw)
+        total = _finite(total_raw)
+        # Present-but-corrupt aggregates (NaN win, inf total,
+        # string dress) are corrupt evidence, not absent fields:
+        # they mint no mute (modes10b).
+        if (win_raw is not None and win is None) \
+                or (total_raw is not None and total is None):
+            continue
         if n is not None and n >= min_n and avg is not None \
                 and avg < 0.0 \
                 and _cell_consistent(n, win, avg, total):
@@ -501,8 +559,8 @@ def matrix_rows(cells: dict[tuple[str, str], CellStats]):
         pair = _plain_seq(k) if isinstance(k, tuple) else None
         if pair is None or len(pair) != 2:
             continue
-        phase = _plain_str(pair[0])
-        playbook = _plain_str(pair[1])
+        phase = _fold_phase(pair[0])
+        playbook = _fold_playbook(pair[1])
         if not isinstance(phase, str) \
                 or not isinstance(playbook, str):
             continue

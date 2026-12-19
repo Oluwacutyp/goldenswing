@@ -290,14 +290,26 @@ def _scale_ok(df: pd.DataFrame, symbol) -> bool:
     if band is None:
         return True
     try:
-        closes = df["close"].to_numpy(dtype=float)
-        finite = closes[pd.notna(closes)]
-        if not len(finite):
-            return False
-        median = float(pd.Series(finite).median())
+        # Every bar, not the median: a bimodal tape (half EURUSD,
+        # half gold) has a gold median and is still a foreign
+        # instrument spliced into the mode (modes10b).
+        seen = False
+        for col in ("open", "high", "low", "close"):
+            if col not in df.columns:
+                if col == "close":
+                    return False
+                continue
+            values = df[col].to_numpy(dtype=float)
+            finite = values[pd.notna(values)]
+            if not len(finite):
+                return False
+            seen = True
+            if not bool(((finite >= band[0])
+                         & (finite <= band[1])).all()):
+                return False
+        return seen
     except (TypeError, ValueError, AttributeError, KeyError):
         return False
-    return band[0] <= median <= band[1]
 
 
 def fetch_intraday(symbol: str, interval: str, period: str,

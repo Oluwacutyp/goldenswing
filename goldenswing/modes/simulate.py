@@ -130,12 +130,23 @@ def simulate_scalp(df: pd.DataFrame, sig: GoldenSignal, horizon: int = 8,
     hz = _int_ok(hz_raw)
     cost_f = _fin(_exact_num(cost))
     buffer_atr = _fin(_exact_num(stop_buffer_atr))
+    kind_raw = getattr(sig, "kind", None)
+    kind = str.__str__(kind_raw) if isinstance(kind_raw, str) \
+        else kind_raw
+    score = _fin(_exact_num(getattr(sig, "score", None)))
     if arrs is None or t is None or hz is None or hz < 1 \
             or hz > 1_000_000 \
+            or kind not in ("continuation", "sweep_reversal") \
+            or score is None or not 0.0 <= score <= 100.0 \
             or not _dir_ok(d_raw) or cost_f is None or cost_f < 0 \
+            or cost_f > 10_000.0 \
             or buffer_atr is None or buffer_atr < 0 \
+            or buffer_atr > 100.0 \
             or 0.0 < cost_f < 1e-4 \
             or 0.0 < buffer_atr < 1e-9:
+        # Junk kind/score minted outcomes the detector never
+        # emitted (score NaN snapshotted to 0); cost/buffer
+        # outside the config vocabulary likewise (modes10b).
         # Epsilon cost/buffer underflows to a zero-cost outcome
         # reading as real-cost (modes7a; cost floor is the
         # harness _MIN_COST quote-precision law, modes9c);

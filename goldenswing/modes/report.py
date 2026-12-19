@@ -326,8 +326,12 @@ def _book_row(label: str, b: dict, max_trades=None,
               max_hold=None) -> str:
     b = _plain_dict(b)
     trades = _count(b.get("trades"))
-    if trades is not None and max_trades is not None \
-            and trades > max_trades:
+    if trades is None:
+        # Stats without a measured trade count are fabricated
+        # evidence in every column (modes10b).
+        return (f"| {_md(label)} | n/a | n/a | n/a | n/a | "
+                "n/a | n/a | n/a | n/a |")
+    if max_trades is not None and trades > max_trades:
         # More book trades than signals simulated: the row is
         # fabricated, withheld whole (modes6a).
         return (f"| {_md(label)} | n/a | n/a | n/a | n/a | "
@@ -388,6 +392,16 @@ def _book_row(label: str, b: dict, max_trades=None,
         # Peak-to-trough drawdown is at least the end-to-end
         # loss: -50% return with 1% MaxDD is impossible.
         dd = None
+    sharpe = _num(b, "sharpe")
+    if sharpe is not None and (
+            (sharpe < -0.001 and ((avg is not None and avg > 0.001)
+                                  or (ret is not None
+                                      and ret > 0.001)))
+            or (sharpe > 0.001 and ((avg is not None
+                                     and avg < -0.001)
+                                    or (ret is not None
+                                        and ret < -0.001)))):
+        sharpe = None   # Sharpe sign against avg R / return
     hold = _num(b, "avg_hold", 0.0)
     if hold is not None and max_hold is not None \
             and hold > max_hold + 0.05:
@@ -398,7 +412,7 @@ def _book_row(label: str, b: dict, max_trades=None,
             f"{_fmt_pf(pf)} | "
             f"{_fmt(ret, '{:+.2f}') + '%' if ret is not None else 'n/a'} | "
             f"{_fmt(dd) + '%' if dd is not None else 'n/a'} | "
-            f"{_fmt(_num(b, 'sharpe'))} | "
+            f"{_fmt(sharpe)} | "
             f"{_fmt(avg, '{:+.3f}')} | "
             f"{_fmt(hold, '{:.1f}')} |")
 
@@ -486,7 +500,9 @@ def _parse_stamp(v):
         dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError:
         return None
-    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    # A naive stamp is absent, never localized by guess
+    # (modes10b; the data layer's clock doctrine).
+    return dt if dt.tzinfo else None
 
 
 def _window(start, end, years):
@@ -597,8 +613,10 @@ def _mode_section(r: ModeRun) -> list[str]:
     skipped = (n_filt - n_sim if n_filt is not None
                and n_sim is not None and n_filt >= n_sim else None)
     signals_bad = (
-        (n_scan is not None and n_filt is not None
-         and n_filt > n_scan)
+        (bars is not None and n_scan is not None
+         and n_scan > bars)
+        or (n_scan is not None and n_filt is not None
+            and n_filt > n_scan)
         or (n_scan is not None and n_sim is not None
             and n_sim > n_scan)
         or (n_filt is not None and n_sim is not None
@@ -633,6 +651,13 @@ def _mode_section(r: ModeRun) -> list[str]:
     if shadow60_raw_n is not None:
         book_max = min(x for x in (n_sim, shadow60_raw_n)
                        if x is not None)
+    _real_trades = _count(book.get("trades"))
+    _zero_trades = _count(book_zero.get("trades"))
+    if _real_trades is not None and _zero_trades is not None \
+            and _zero_trades < _real_trades:
+        # Same signals at zero cost cannot book fewer trades
+        # than at real cost (modes10b).
+        book_zero = {}
     shadow_win, shadow_avg, shadow_pf = _shadow_stats(shadow)
     _s60_win, shadow60_avg, _s60_pf = _shadow_stats(shadow60)
     lines = [
@@ -844,6 +869,17 @@ def _routing_section(st: RoutingStudy) -> list[str]:
                     f"{_fmt(avg_r, '{:+.3f}')}"
                     + (" **MUTED**" if muted else ""))
         lines.append(" | ".join(row) + " |")
+    for _book60, _book50_name in ((off60, "off50"),
+                                  (on60, "on50")):
+        _t60 = _count(_book60.get("trades"))
+        _book50 = off50 if _book50_name == "off50" else on50
+        _t50 = _count(_book50.get("trades"))
+        if _t60 is not None and _t50 is not None and _t50 < _t60:
+            # The @50 book is a superset of @60 (modes10b).
+            if _book50_name == "off50":
+                off50 = {}
+            else:
+                on50 = {}
     off60_max = min((x for x in (n_off, _count(
         off_shadow60.get("n"))) if x is not None), default=None)
     on60_max = min((x for x in (n_on, _count(

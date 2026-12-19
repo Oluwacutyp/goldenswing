@@ -246,14 +246,30 @@ def _engine_code_version() -> str:
         return _ENGINE_CODE_VERSION_CACHE
     head = "unknown"
     try:
+        import shutil
+
         root = Path(__file__).resolve().parent.parent
-        res = subprocess.run(["git", "rev-parse", "--short", "HEAD"],
-                             cwd=root, capture_output=True, text=True,
-                             env=_sanitize_spawn_env(None),
-                             encoding="utf-8", errors="replace",
-                             timeout=5, check=False)
-        if res.returncode == 0 and res.stdout.strip():
-            head = res.stdout.strip()
+        env = _sanitize_spawn_env(None)
+        # Never a bare "git" (scripts10c): CreateProcess
+        # searches the cwd (the repo root) before PATH, so a
+        # planted git.exe there ran at every start — the
+        # bare-powershell shape one binary over.  Resolve
+        # through the sanitized PATH only (absolute entries);
+        # no git there is "unknown", never a cwd fallback.
+        git = shutil.which(
+            "git.exe" if os.name == "nt" else "git",
+            path=env.get("PATH", ""))
+        if git:
+            res = subprocess.run(
+                [git, "rev-parse", "--short", "HEAD"],
+                cwd=root, capture_output=True, text=True,
+                env=env, encoding="utf-8", errors="replace",
+                timeout=5, check=False)
+            out = res.stdout.strip() \
+                if type(res.stdout) is str else ""
+            if res.returncode == 0 and re.fullmatch(
+                    r"[0-9a-f]{4,40}", out):
+                head = out
     except Exception:  # noqa: BLE001 - best-effort marker
         head = "unknown"
     _ENGINE_CODE_VERSION_CACHE = head
@@ -1090,14 +1106,43 @@ def _enable_faulthandler(journal_dir: Path) -> None:
 # ---------------------------------------------------------------
 
 
+def _write_fd_all(fd, data: bytes) -> None:
+    """os.write until all bytes land: a partial write tore
+    the pid/death marker into a record no reader could use
+    (scripts10c; the watchdog copy already loops)."""
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if type(written) is not int \
+                or not 0 < written <= len(view):
+            raise OSError("short write")
+        view = view[written:]
+
+
+def _ancestor_is_symlink(path: Path) -> bool:
+    absolute = path if path.is_absolute() \
+        else Path.cwd() / path
+    return any(a.is_symlink() for a in absolute.parents)
+
+
 def _open_append_regular(path):
     """Append-mode handle to a REGULAR file only: a symlink log
     writes through into its target, a FIFO log blocks the
     supervisor forever.  Raises OSError/ValueError on either;
     a missing file is created."""
     import stat as _stat
+    from pathlib import PosixPath, WindowsPath
 
+    if type(path) is not str and type(path) not in (
+            Path, PosixPath, WindowsPath):
+        raise ValueError(f"log path unreadable: {path!r:.80}")
     path = Path(path)
+    if _ancestor_is_symlink(path):
+        # A symlinked ancestor appends into the link target
+        # exactly like a symlinked final component — the
+        # lib/watchdog copies already refuse; this copy
+        # wrote through (scripts10c).
+        raise ValueError(f"log under symlinked ancestor: {path}")
     try:
         mode = os.lstat(path).st_mode
     except FileNotFoundError:
@@ -1112,6 +1157,20 @@ def _open_append_regular(path):
     if not _stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
         # A hardlinked log is its victim's other name:
         # appending writes through into that file.
+        fh.close()
+        raise ValueError(f"log is not a regular file: {path}")
+    # Identity recheck: a final component or ancestor swapped
+    # for a symlink between lstat and open (no O_NOFOLLOW on
+    # Windows) must not write through into the target.
+    try:
+        now = os.lstat(path)
+        swapped = _ancestor_is_symlink(path) \
+            or not _stat.S_ISREG(now.st_mode) \
+            or (now.st_dev, now.st_ino) != \
+            (info.st_dev, info.st_ino)
+    except OSError:
+        swapped = True
+    if swapped:
         fh.close()
         raise ValueError(f"log is not a regular file: {path}")
     return fh
@@ -1259,10 +1318,17 @@ def _sanitize_spawn_env(env) -> dict:
                 expanded = _expand(entry.strip().strip('"'))
                 for piece in expanded.split(sep):
                     piece = piece.strip().strip('"')
-                    if (piece.startswith("/")
-                            and not piece.startswith("//")) \
+                    if any(comp in (".", "..") for comp in
+                           re.split(r"[\\/]+", piece)):
+                        # C:\Windows\..\evil disguises a
+                        # different directory (scripts10c).
+                        continue
+                    if ((piece.startswith("/")
+                            and not piece.startswith("//")
+                            and os.name != "nt")
                             or re.match(r"^[A-Za-z]:[\\/]",
-                                        piece):
+                                        piece)):
+                        # On Windows /evil is drive-relative.
                         kept.append(piece)
             if not kept:
                 continue
@@ -1473,6 +1539,15 @@ def _validated_journal_value(value) -> str | None:
     # Drive-relative C:foo (colon not followed by a separator).
     if re.match(r"^[A-Za-z]:(?![\\/])", text):
         return None
+    # Root-relative \data\j.jsonl (and /data/j.jsonl on
+    # Windows): rooted on the process's current drive, so
+    # supervisor and engine journal to different files when
+    # their drives differ (scripts10c).  UNC \\host\share
+    # and POSIX /... stay honest.
+    if re.match(r"^\\(?!\\)", text):
+        return None
+    if os.name == "nt" and re.match(r"^/(?![/])", text):
+        return None
     # ADS / stray colon: only a drive colon at position 1 is legal.
     body = text[2:] if re.match(r"^[A-Za-z]:", text) else text
     if ":" in body:
@@ -1562,6 +1637,13 @@ def _write_supervisor_pid_file(pid_file: Path, run_id: str,
     var still carries the pid — print LOUD and continue."""
     tmp = None
     try:
+        if _ancestor_is_symlink(Path(pid_file)) \
+                or Path(pid_file).parent.is_symlink():
+            # Writing through a linked journal dir puts the
+            # record where the watchdog (ancestor-refusing)
+            # never reads it (scripts10c).
+            raise ValueError(
+                f"pid file under symlinked ancestor: {pid_file}")
         pid_file.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps({"pid": os.getpid(), "run_id": run_id,
                               "started_at": started_iso})
@@ -1583,7 +1665,7 @@ def _write_supervisor_pid_file(pid_file: Path, run_id: str,
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
                      0o644)
         try:
-            os.write(fd, payload.encode("utf-8"))
+            _write_fd_all(fd, payload.encode("utf-8"))
         finally:
             os.close(fd)
         for attempt in range(12):
@@ -1662,16 +1744,40 @@ def _remove_supervisor_pid_file(pid_file: Path,
               "may survive", flush=True)
 
 
+def _redact_text_secrets(line: str) -> str:
+    """Credential values masked in free text (scripts10c):
+    Basic/Digest authorization and session/cookie/auth
+    shapes rode marker/heartbeat/reason text into the
+    supervisor log, journal and alert unredacted."""
+    line = re.sub(
+        r"(?i)\b(Authorization\s*[:=]\s*"
+        r"(?:Basic|Bearer|Digest)\s+)\S+", r"\1***", line)
+    line = re.sub(r"(?i)\b(Basic|Bearer|Digest)\s+\S+",
+                  r"\1 ***", line)
+    line = re.sub(
+        r"(?i)(token|secret|password|passwd|pwd"
+        r"|api[-_]?key|credential|private[-_]?key"
+        r"|access[-_]?(?:key|token)|session|cookie|auth)"
+        r"(?:[_-](?:id|key|token|secret|value|hash|code))*"
+        r"(\s*[:=]\s*|\s+)\S+", r"\1=***", line)
+    line = re.sub(r"(://[^/\s:@]+):[^/\s@]+@",
+                  r"\1:***@", line)
+    return line
+
+
 def _sanitize_one_line(text, cap: int = 2000) -> str:
     """One printable line: ANSI escapes and Cf format chars
     (bidi/zero-width) stripped so marker/heartbeat/cmdline
-    text cannot forge supervisor lines visually or literally."""
-    line = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", str(text))
+    text cannot forge supervisor lines visually or literally.
+    Credential values are masked too (scripts10c)."""
+    line = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "",
+                  str(text)[:65536])
     line = re.sub(r"\x1b.", "", line)
     line = "".join(
         ch if unicodedata.category(ch) != "Cf"
         and (ord(ch) >= 32 or ch in "\t") and ord(ch) != 127
         else " " for ch in line)
+    line = _redact_text_secrets(line)
     line = " ".join(line.splitlines())[:cap]
     return line.replace("\r", " ").replace("\n", " ")
 
@@ -2019,7 +2125,8 @@ def _supervisor_give_up(journal_dir: Path, named: str,
             mode = os.lstat(death).st_mode
         except FileNotFoundError:
             mode = None
-        if mode is None or _stat.S_ISREG(mode):
+        if (mode is None or _stat.S_ISREG(mode)) \
+                and not _ancestor_is_symlink(death):
             # No O_TRUNC at open: a hardlinked death marker is
             # its victim's other name, and truncating first
             # destroyed the victim before any check could run.
@@ -2031,7 +2138,8 @@ def _supervisor_give_up(journal_dir: Path, named: str,
                 if _stat.S_ISREG(info.st_mode) \
                         and info.st_nlink <= 1:
                     os.ftruncate(fd, 0)
-                    os.write(fd, f"{stamp} {text}\n".encode())
+                    _write_fd_all(
+                        fd, f"{stamp} {text}\n".encode())
             finally:
                 os.close(fd)
     with contextlib.suppress(Exception):  # never raises
@@ -2254,14 +2362,7 @@ def _first_line(text: str) -> str:
             ch if unicodedata.category(ch) not in
             ("Cf", "Cc", "Zl", "Zp") else " "
             for ch in line).strip()
-        line = re.sub(
-            r"(?i)(token|secret|password|passwd|pwd"
-            r"|api[_-]?key|credential|auth)"
-            r"(?:[_-]?(?:key|token|secret|value))?"
-            r"(\s*[:=]\s*|\s+)\S+", r"\1=***", line)
-        line = re.sub(r"(?i)\bBearer\s+\S+", "Bearer ***", line)
-        line = re.sub(r"(://[^/\s:@]+):[^/\s@]+@",
-                      r"\1:***@", line)
+        line = _redact_text_secrets(line)
         if not line:
             continue
         if not first:
@@ -2793,7 +2894,11 @@ def _system_binary(name: str) -> str:
         root = value.strip().strip('"').rstrip("\\/")
         if re.fullmatch(r"[A-Za-z]:\\[^\\/:*?\"<>|]+"
                         r"(?:\\[^\\/:*?\"<>|]+)*", root) \
-                and _validated_journal_value(root) == root:
+                and _validated_journal_value(root) == root \
+                and not any(comp in (".", "..") for comp in
+                            root.split("\\")):
+            # C:\Windows\..\evil disguises a different root
+            # (scripts10c).
             return root + "\\" + relative
     return stem + ".exe"
 
@@ -3409,7 +3514,9 @@ def _cmdline_tokens(cmdline) -> list[str]:
 
 
 _SECRET_NAME_RE = re.compile(
-    r"(?i)password|passwd|token|secret|api[-_]?key|credential")
+    r"(?i)password|passwd|pwd|token|secret|api[-_]?key"
+    r"|credential|private[-_]?key|access[-_]?(?:key|token)"
+    r"|session|cookie|auth")
 
 
 def _redact_cmdline(cmdline) -> str:
@@ -3444,9 +3551,13 @@ def _redact_cmdline(cmdline) -> str:
         if m and _SECRET_NAME_RE.search(m.group(1)):
             out.append(f"{m.group(1)}=<redacted>")
             continue
-        if tok.casefold() == "bearer":
-            # Authorization: Bearer <token> — the token is
-            # the NEXT argv item, not a flag value.
+        if tok.casefold() in ("bearer", "basic", "digest") \
+                or re.fullmatch(
+                    r"(?i)authorization[:=]"
+                    r"(?:bearer|basic|digest)", tok):
+            # Authorization: Basic/Bearer/Digest <credential>
+            # — the credential is the NEXT argv item, not a
+            # flag value (scripts10c: only Bearer was covered).
             out.append(tok)
             redact_next = True
             continue
@@ -3564,8 +3675,13 @@ def _script_path_from_cmdline(cmdline: str) -> str | None:
 def _is_absolute_script_token(token: str) -> bool:
     """Absolute in either spelling: POSIX /..., Windows drive
     C:\\... or C:/..., UNC \\\\server\\share\\....  A drive-relative
-    C:foo and a plain relative scripts/run_mt5.py are NOT."""
-    return bool(re.match(r"^(?:[A-Za-z]:[\\/]|\\\\|/)", token))
+    C:foo and a plain relative scripts/run_mt5.py are NOT.
+    On Windows a single-slash /gs/... token is rooted on the
+    row's current drive — copy unproven, never absolute
+    (scripts10c)."""
+    if re.match(r"^(?:[A-Za-z]:[\\/]|\\\\|//)", token):
+        return True
+    return os.name != "nt" and token.startswith("/")
 
 
 def _canonical_script_path(value) -> str:
@@ -5189,6 +5305,11 @@ def _argv_guard(parser, argv) -> None:
     scheduler line carrying it recorded a successful start
     that started nothing.  Unknown flags stay argparse's."""
     tokens = list(argv)
+    if len(tokens) > 64 or any(
+            type(t) is str and len(t) > 8192 for t in tokens):
+        # Unbounded argv was a parse/log sink at the console
+        # (scripts10c); every honest start flag/value fits.
+        parser.error("too many/oversized arguments")
     seen: set[str] = set()
     skip_next = False
     for idx, tok in enumerate(tokens):

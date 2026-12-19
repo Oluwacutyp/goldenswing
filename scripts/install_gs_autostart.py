@@ -144,7 +144,10 @@ def uninstall() -> int:
         current = lib._clean_line(lib._result_text(verify,
                                                    "stdout"))
         verify_rc = lib._result_rc(verify)
-        if verify_rc != 0:
+        if verify_rc != 0 or lib._result_text(
+                verify, "stderr").strip():
+            # rc0 + MISSING + stderr is a partial answer,
+            # never verified-missing (scripts10c).
             # PS stderr can carry credentials; never echo it.
             print(f"{spec.name}: verify FAILED (exit {verify_rc})")
             failed = True
@@ -180,7 +183,9 @@ def status() -> int:
     for spec in _specs(devon_path=_devon_dir):
         res = lib.run_ps(lib.query_ps(spec))
         rc = lib._result_rc(res)
-        if rc != 0:
+        if rc != 0 or lib._result_text(res, "stderr").strip():
+            # rc0 + conforming + stderr is partial evidence,
+            # never healthy (scripts10c).
             print(f"{spec.name}: query FAILED (exit {rc})")
             bad = True
             continue

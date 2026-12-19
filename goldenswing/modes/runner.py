@@ -130,10 +130,35 @@ def signal_passes_mode(mode: ModeConfig, state: MarketState,
     # "sweep_reversal" through a continuation-only filter.
     kind = getattr(sig, "kind", None)
     kind = str.__str__(kind) if isinstance(kind, str) else kind
-    if not isinstance(kind, str) or not kind:
-        # Junk kind (list/123/None) must fail closed, not raise on
-        # an unhashable membership test or pass when unrestricted.
+    if kind not in ("continuation", "sweep_reversal"):
+        # Junk kind (list/123/None, or a kind the detector never
+        # emits) must fail closed, not raise on an unhashable
+        # membership test or pass when unrestricted (modes10b).
         return False
+    score = _finite(getattr(sig, "score", None))
+    if score is None or not 0.0 <= score <= 100.0:
+        return False
+    # A parseable signal stamp naming another instant than the
+    # state bar is a misattributed read, however the indexes
+    # agree; placeholder stamps carry no clock claim (modes10b).
+    def _stamp(v):
+        if v is None:
+            return None
+        try:
+            ts = pd.Timestamp(str.__str__(v)) \
+                if isinstance(v, str) else pd.Timestamp(v)
+        except (ValueError, TypeError, OverflowError):
+            return None
+        return None if pd.isna(ts) else ts
+    sig_ts = _stamp(getattr(sig, "timestamp", None))
+    state_ts = _stamp(getattr(state, "timestamp", None))
+    if sig_ts is not None and state_ts is not None:
+        if sig_ts.tzinfo is None and state_ts.tzinfo is not None:
+            sig_ts = sig_ts.tz_localize("UTC")
+        elif sig_ts.tzinfo is not None and state_ts.tzinfo is None:
+            state_ts = state_ts.tz_localize("UTC")
+        if int(sig_ts.value) != int(state_ts.value):
+            return False
     killzone_only = _plain_bool(getattr(mode, "killzone_only", None))
     if killzone_only is None:
         # 1 / "true" on a duck-typed mode switched the filter OFF.
@@ -222,11 +247,45 @@ def _own_peers(peers, gold):
                     aliased.add(seen_ids[id(v)])
             else:
                 seen_ids[id(v)] = k
+    # Peer identity at this seam too: a gold-scale frame in the
+    # silver slot, or an hourly peer under 15m gold, is fabricated
+    # RS agreement reading available (modes10b).  Unknown slots
+    # carry no scale claim; spacing must match gold's clock.
+    _peer_scale = {"silver": (5.0, 1_000.0),
+                   "dollar": (20.0, 1_000.0)}
+    def _peer_ok(k, v):
+        band = _peer_scale.get(k) if type(k) is str else None
+        if band is not None:
+            try:
+                closes = v["close"].to_numpy(dtype=float)
+                finite = closes[np.isfinite(closes)]
+            except (TypeError, ValueError, AttributeError,
+                    KeyError):
+                return False
+            if not len(finite) or not bool(
+                    ((finite >= band[0])
+                     & (finite <= band[1])).all()):
+                return False
+        if isinstance(gold, pd.DataFrame) \
+                and type(v.index) is pd.DatetimeIndex \
+                and type(gold.index) is pd.DatetimeIndex \
+                and len(v) >= 2 and len(gold) >= 2:
+            peer_step = float(pd.Series(v.index).diff().dropna()
+                              .dt.total_seconds().median())
+            gold_step = float(pd.Series(gold.index).diff().dropna()
+                              .dt.total_seconds().median())
+            if not (math.isfinite(peer_step)
+                    and math.isfinite(gold_step)
+                    and gold_step > 0
+                    and 0.9 * gold_step <= peer_step
+                    <= 1.1 * gold_step):
+                return False
+        return True
     own = {}
     available = {}
     for k, v in items:
         ok = isinstance(v, pd.DataFrame) and len(v) > 100 \
-            and k not in aliased
+            and k not in aliased and _peer_ok(k, v)
         available[k] = bool(ok)
         own[k] = v.copy(deep=True) if ok else None
     return own, available
@@ -234,7 +293,8 @@ def _own_peers(peers, gold):
 
 def _simulate(mode: ModeConfig, df: pd.DataFrame, signals, cost: float):
     cost_f = _finite(cost)
-    if cost_f is None or cost_f < 0 or 0.0 < cost_f < 1e-4:
+    if cost_f is None or cost_f < 0 or cost_f > 10_000.0 \
+            or 0.0 < cost_f < 1e-4:
         # Epsilon cost is a zero-cost book reading as real-cost
         # (harness quote-precision floor; exact 0 is honest).
         raise ValueError(f"cost must be finite and >= 0, got "

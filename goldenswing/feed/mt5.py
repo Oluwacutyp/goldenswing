@@ -215,17 +215,28 @@ def _margin_num(value) -> float | None:
 
 
 _SECRET_PATTERNS = (
-    re.compile(r"(?i)\b(password|passwd|pwd|token|secret|"
-               r"api[_-]?key|authorization|auth)\s*[:=]\s*\S+"),
-    re.compile(r"(?i)\bbearer\s+\S+"),
+    # Quoted JSON-ish keys and "password is X" / "pwd X"
+    # dress (feed10a audit: only bare key=value redacted).
+    re.compile(r"(?i)[\"']?(password|passwd|pwd|token|secret|"
+               r"api[_-]?key|authorization|auth)[\"']?\s*[:=]"
+               r"\s*[\"']?\S+"),
+    re.compile(r"(?i)\b(password|passwd|pwd|token|secret)"
+               r"\s+(?:is\s+)?\S+"),
+    re.compile(r"(?i)\b(?:bearer|basic)\s+\S+"),
     re.compile(r"\bghp_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bglpat-[A-Za-z0-9_-]{15,}\b"),
     re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\b(?:hf|npm|gsk)_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\b(?:pypi|xai)-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\bdop_v1_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bAIza[A-Za-z0-9_-]{20,}\b"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
     re.compile(r"\b\d{8,}:[A-Za-z0-9_-]{30,}\b"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
                r"\.[A-Za-z0-9_-]{5,}\b"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
 )
 
 
@@ -251,14 +262,36 @@ def _safe_text(value, *, secrets=(), limit=240) -> str:
             import base64
             import urllib.parse
             raw = plain.encode()
-            variants += [raw.hex(), raw.hex().upper(),
-                         base64.b64encode(raw).decode(),
-                         urllib.parse.quote(plain, safe="")]
+            # Unpadded/urlsafe base64, colon/space hex,
+            # \uXXXX and HTML-entity escapes, full percent
+            # encoding (feed10a audit: each rode past the
+            # exact/hex/b64 redaction).
+            b64 = base64.b64encode(raw).decode()
+            url_b64 = base64.urlsafe_b64encode(raw).decode()
+            variants += [
+                raw.hex(), raw.hex().upper(),
+                raw.hex(":"), raw.hex(" "),
+                b64, b64.rstrip("="),
+                url_b64, url_b64.rstrip("="),
+                urllib.parse.quote(plain, safe=""),
+                "".join(f"%{b:02x}" for b in raw),
+                "".join(f"%{b:02X}" for b in raw),
+                "".join(f"\\u{ord(c):04x}" for c in plain),
+                "".join(f"&#{ord(c)};" for c in plain),
+                "".join(f"&#x{ord(c):x};" for c in plain),
+            ]
         except Exception:  # noqa: BLE001, S110 - exact redacts
             pass
         for variant in variants:
             if variant:
                 text = text.replace(variant, "[redacted]")
+    # URL userinfo password and a whole PEM block (feed10a).
+    text = re.sub(r"(://[^/\s:@]+:)[^@\s]+@",
+                  r"\1[redacted]@", text)
+    text = re.sub(
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?"
+        r"-----END [A-Z ]*PRIVATE KEY-----",
+        "[redacted]", text, flags=re.DOTALL)
     for pattern in _SECRET_PATTERNS:
         text = pattern.sub("[redacted]", text)
     text = "".join(
@@ -274,9 +307,16 @@ def _safe_repr(value, *, secrets=(), limit=120) -> str:
     """Bounded redacted repr for broker/config values in
     logs and errors (feed9a audit); a lying __repr__ is
     still only ever shown flattened, capped and redacted."""
+    if type(value) in (int, float):
+        return repr(value)
     if isinstance(value, (int, float)) \
             and not isinstance(value, bool):
-        return repr(value)
+        # Numeric subclass (feed10a audit): its __repr__ is
+        # hostile text — show the stored value only.
+        stored = float.__float__(value) \
+            if isinstance(value, float) \
+            else int.__int__(value)
+        return repr(stored)
     try:
         text = repr(value)
     except Exception:  # noqa: BLE001 - hostile __repr__
@@ -291,11 +331,27 @@ _HOMOGLYPHS = {
     "\u0445": "x", "\u0443": "y", "\u043a": "k",
     "\u043c": "m", "\u043d": "h", "\u0442": "t",
     "\u0432": "b", "\u0455": "s", "\u0458": "j",
-    # Greek lookalikes (feed9a audit: b\u03b1lance served).
-    "\u03b1": "a", "\u03b5": "e", "\u03bf": "o",
-    "\u03b9": "i", "\u03c1": "p", "\u03c4": "t",
-    "\u03ba": "k", "\u03bd": "v", "\u03c7": "x",
-    "\u03c5": "y", "\u03bc": "u", "\u03b7": "n",
+    # Greek lookalikes (feed9a audit: b\u03b1lance served;
+    # feed10a: \u03b2id / \u03b2alance had no fold at all).
+    "\u03b1": "a", "\u03b2": "b", "\u03b3": "r",
+    "\u03b4": "d", "\u03b5": "e", "\u03b6": "z",
+    "\u03b7": "n", "\u03b8": "o", "\u03b9": "i",
+    "\u03ba": "k", "\u03bb": "a", "\u03bc": "u",
+    "\u03bd": "v", "\u03be": "e", "\u03bf": "o",
+    "\u03c0": "n", "\u03c1": "p", "\u03c3": "o",
+    "\u03c4": "t", "\u03c5": "y", "\u03c6": "o",
+    "\u03c7": "x", "\u03c8": "y", "\u03c9": "w",
+    # Latin small-caps / IPA lookalikes (feed10a audit).
+    "\u0251": "a", "\u026a": "i", "\u0299": "b",
+    "\u029f": "l",
+    "\u1d00": "a", "\u1d04": "c", "\u1d05": "d",
+    "\u1d07": "e", "\u0262": "g", "\u029c": "h",
+    "\u1d0a": "j", "\u1d0b": "k",
+    "\u1d0c": "l", "\u1d0d": "m", "\u0274": "n",
+    "\u1d0f": "o", "\u1d18": "p", "\u0280": "r",
+    "\ua731": "s", "\u1d1b": "t", "\u1d1c": "u",
+    "\u1d20": "v", "\u1d21": "w", "\u028f": "y",
+    "\u1d22": "z",
 }
 _LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
          "8": "b", "@": "a", "$": "s"}
@@ -311,6 +367,32 @@ def _key_variants(key) -> set:
     plain = _plain_str(key)
     if plain is None:
         return set()
+    # Encoded spellings (feed10a audit): %62id, %2562id,
+    # \u0062id and &#98;id beside bid were ignored twins.
+    # Decode bounded rounds before folding; an honest field
+    # name carries none of these escapes.
+    for _ in range(4):
+        decoded = re.sub(
+            r"\\u([0-9a-fA-F]{4})",
+            lambda m: chr(int(m.group(1), 16)), plain)
+        decoded = re.sub(
+            r"&#x([0-9a-fA-F]{1,6});",
+            lambda m: chr(int(m.group(1), 16))
+            if int(m.group(1), 16) <= 0x10FFFF else m.group(0),
+            decoded)
+        decoded = re.sub(
+            r"&#(\d{1,7});",
+            lambda m: chr(int(m.group(1)))
+            if int(m.group(1)) <= 0x10FFFF else m.group(0),
+            decoded)
+        try:
+            import urllib.parse
+            decoded = urllib.parse.unquote(decoded)
+        except Exception:  # noqa: BLE001, S110 - prior form
+            pass
+        if decoded == plain:
+            break
+        plain = decoded
     norm = unicodedata.normalize("NFKC", plain).casefold()
     norm = "".join(
         _HOMOGLYPHS.get(ch, ch) for ch in norm
@@ -337,9 +419,45 @@ def _respelled_key(keys, canonical) -> object:
     folded = set()
     for name in canonical:
         folded |= _key_variants(name)
-    # margin_free's word-order twin is the same field.
-    if "margin_free" in canonical:
-        folded.add("freemargin")
+    # Compound-alias twins (feed10a audit): bid_price /
+    # stop_loss / account_balance beside the canonical field
+    # is the same second claim in longer dress.  Curated, not
+    # affix-stripping: honest MT5 fields (margin_level,
+    # margin_initial beside margin, price_current beside
+    # price_open) must never read as twins.
+    _aliases = {
+        "bid": {"bidprice"}, "ask": {"askprice"},
+        "last": {"lastprice"},
+        "symbol": {"symbolname"}, "name": {"symbolname"},
+        "balance": {"accountbalance", "balanceusd",
+                    "balanceamount"},
+        "equity": {"accountequity", "equityvalue"},
+        "margin": {"usedmargin", "marginused"},
+        "margin_free": {"freemargin"},
+        "login": {"loginid", "accountlogin", "accountid"},
+        "server": {"servername"},
+        "trade_mode": {"trademodecode"},
+        "currency": {"currencycode", "accountcurrency"},
+        "leverage": {"accountleverage"},
+        "price_open": {"openprice", "entryprice"},
+        "open": {"openprice"}, "close": {"closeprice"},
+        "high": {"highprice"}, "low": {"lowprice"},
+        "sl": {"stoploss", "slprice"},
+        "tp": {"takeprofit", "tpprice"},
+        "volume": {"volumelots", "lots"},
+        "ticket": {"ticketid"},
+        "point": {"pointvalue", "pointsize"},
+        "digits": {"digitscount"},
+        "visible": {"isvisible"},
+        "select": {"selected", "isselected"},
+        "trade_contract_size": {"contractsize"},
+        "margin_initial": {"initialmargin"},
+        "connected": {"isconnected"},
+        "trade_allowed": {"tradingallowed"},
+        "time_msc": {"timems"},
+    }
+    for name in canonical:
+        folded |= _aliases.get(name, set())
     for key in keys:
         if type(key) is str and key in canonical:
             continue
@@ -458,6 +576,15 @@ def _plain_str(value) -> str | None:
     return str.__str__(value)
 
 
+def _junk_symbol_text(text) -> bool:
+    """Whitespace/control/bidi-format dress in a symbol or
+    server name (feed10a audit): XAUUSD+U+202E and a server
+    carrying a forged log line stood as config truth."""
+    import unicodedata
+    return any(c.isspace() or ord(c) < 32 or ord(c) == 127
+               or unicodedata.category(c) == "Cf"
+               for c in text)
+
 def _plain_dt(value):
     """Plain datetime rebuilt from the underlying fields, or
     None (feed6r audit): a datetime subclass whose
@@ -536,7 +663,8 @@ def _strict_json_load(f):
         out = {}
         for key, val in pairs:
             if key in out:
-                raise ValueError(f"duplicate JSON key {key!r}")
+                raise ValueError(
+                f"duplicate JSON key {_safe_repr(key)}")
             out[key] = val
         return out
 
@@ -799,8 +927,7 @@ class MT5FeedConfig:
 
         _plain_sym = _plain_str(self.symbol)
         _sym = _plain_sym.strip() if _plain_sym else ""
-        if not _sym or any(c.isspace() or ord(c) < 32
-                           for c in _sym):
+        if not _sym or _junk_symbol_text(_sym):
             _warn("symbol", self.symbol, "XAUUSD")
             self.symbol = "XAUUSD"
         else:
@@ -826,9 +953,16 @@ class MT5FeedConfig:
         for _attr in ("server", "terminal_path",
                       "warmup_cache_dir"):
             _val = _plain_str(getattr(self, _attr))
-            if _val is not None and _val.strip():
+            import unicodedata as _ud
+            _clean = _val is not None and bool(_val.strip()) \
+                and not any(ord(c) < 32 or ord(c) == 127
+                            or _ud.category(c) == "Cf"
+                            for c in _val)
+            if _clean:
                 setattr(self, _attr, _val.strip())
             else:
+                if _val is not None and _val.strip():
+                    _warn(_attr, _val, None)
                 setattr(self, _attr, None)
         _plain_pw = _plain_str(self.password)
         self.password = _plain_pw if _plain_pw else None
@@ -871,7 +1005,7 @@ class MT5FeedConfig:
                 if isinstance(_n, bool) \
                         or not isinstance(_n, int) \
                         or not 1 <= _n <= 100000:
-                    _warn(f"warm_bars[{_tf!r}]", _n,
+                    _warn(f"warm_bars[{_safe_repr(_tf)}]", _n,
                           _WARM_BARS.get(_tf, 2000))
                     _clean[_tf] = _WARM_BARS.get(_tf, 2000)
                 else:
@@ -1003,7 +1137,7 @@ class MT5Feed:
                 "the MetaTrader5 Python package is not importable here — "
                 "live MT5 feed requires a Windows host with the package "
                 "installed and an MT5 terminal logged in and active "
-                f"(import error: {exc})") from exc
+                f"(import error: {_safe_text(exc)})") from exc
         self._mt5 = mt5
         return mt5
 
@@ -1041,8 +1175,7 @@ class MT5Feed:
         True explicit override may name a non-gold series."""
         symbol = _plain_str(_cfg_attr(self.cfg, "symbol"))
         if not symbol or symbol != symbol.strip() \
-                or any(c.isspace() or ord(c) < 32
-                       for c in symbol):
+                or _junk_symbol_text(symbol):
             return None
         if _cfg_attr(self.cfg, "symbol_explicit", False) \
                 is not True and not _gold_symbol_name(symbol):
@@ -1247,11 +1380,26 @@ class MT5Feed:
         if _twin is not None:
             return ("account_info respelled duplicate field "
                     f"{_safe_repr(_twin)} — ambiguous identity")
+        if _respelled_attr(term, {"server", "connected"}) \
+                is not None:
+            return ("terminal_info respelled duplicate field "
+                    "— ambiguous identity")
         login = _exact_int(_attr(acct, "login"))
-        server = _plain_str(_attr(acct, "server")) \
-            or _plain_str(_attr(term, "server"))
-        server = server.strip() if server and server.strip() \
-            else None
+        _acct_server = _plain_str(_attr(acct, "server"))
+        _term_server = _plain_str(_attr(term, "server"))
+        _acct_server = _acct_server.strip() \
+            if _acct_server and _acct_server.strip() else None
+        _term_server = _term_server.strip() \
+            if _term_server and _term_server.strip() else None
+        # Account-vs-terminal divergence (feed10a audit):
+        # whichever claim matched cfg minted the identity
+        # while the other named another broker.
+        if _acct_server and _term_server \
+                and _acct_server != _term_server:
+            return ("account/terminal server divergence: "
+                    f"{_safe_repr(_acct_server)} vs "
+                    f"{_safe_repr(_term_server)}")
+        server = _acct_server or _term_server
         self._measured_login = login if login and 0 < login \
             <= 999_999_999_999 else None
         self._measured_server = server
@@ -1339,8 +1487,7 @@ class MT5Feed:
         # check then explicit (or the reverse) mid-select.
         explicit = _cfg_attr(self.cfg, "symbol_explicit") is True
         if not requested or not requested.strip() \
-                or any(c.isspace() or ord(c) < 32
-                       for c in requested):
+                or _junk_symbol_text(requested):
             return False, f"invalid symbol {_safe_repr(requested)}"
         if not explicit \
                 and not _gold_symbol_name(requested):
@@ -1444,20 +1591,27 @@ class MT5Feed:
         try:
             symbols = mt5.symbols_get()
         except Exception as exc:
-            return None, (f"symbol {_plain_str(_cfg_attr(self.cfg, 'symbol'))} not found; "
-                          f"symbols_get failed: {exc}")
-        if type(symbols) not in (list, tuple) or not symbols:
-            return None, (f"symbol {_plain_str(_cfg_attr(self.cfg, 'symbol'))} not found; terminal "
-                          "returned no symbols")
+            return None, (f"symbol {_safe_text(_plain_str(_cfg_attr(self.cfg, 'symbol')))} not found; "
+                          f"symbols_get failed: {_safe_text(exc)}")
+        if type(symbols) not in (list, tuple) or not symbols \
+                or len(symbols) > 100_000:
+            return None, (f"symbol {_safe_text(_plain_str(_cfg_attr(self.cfg, 'symbol')))} not found; terminal "
+                          "returned no usable symbols")
+        # A respelled-name row (feed10a audit) is ambiguous
+        # evidence, never the detected gold series.
         names = [n for n in (_plain_str(_attr(s, "name"))
-                             for s in symbols) if n is not None]
+                             for s in symbols
+                             if _respelled_attr(
+                                 s, {"name"}) is None)
+                 if n is not None]
         gold = [n for n in names if _gold_symbol_name(n)]
         if not gold:
             like = [n for n in names
                     if "XAU" in n.upper() or "GOLD" in n.upper()]
-            hint = (f" gold-like symbols: {', '.join(like[:10])}"
+            hint = (f" gold-like symbols: "
+                    f"{_safe_text(', '.join(like[:10]))}"
                     if like else "")
-            return None, (f"symbol {_plain_str(_cfg_attr(self.cfg, 'symbol'))} not found and no "
+            return None, (f"symbol {_safe_text(_plain_str(_cfg_attr(self.cfg, 'symbol')))} not found and no "
                           f"XAUUSD* symbol exists on this broker "
                           f"({len(names)} symbols).{hint} Pass the "
                           "broker's gold symbol with --symbol.")
@@ -1467,8 +1621,8 @@ class MT5Feed:
             chosen = "XAUUSDm"
         else:
             chosen = sorted(gold)[0]
-        return chosen, (f"symbol {_plain_str(_cfg_attr(self.cfg, 'symbol'))} not found, "
-                        f"using {chosen}")
+        return chosen, (f"symbol {_safe_text(_plain_str(_cfg_attr(self.cfg, 'symbol')))} not found, "
+                        f"using {_safe_text(chosen)}")
 
     def _calibrate_utc_offset(self) -> None:
         """Server->UTC offset from a fresh tick (seconds, server - UTC).
@@ -1749,7 +1903,8 @@ class MT5Feed:
         try:
             return self.connect()
         except Exception as exc:  # noqa: BLE001 - named, not raised
-            return False, f"reconnect failed: {exc}"
+            return False, \
+                f"reconnect failed: {_safe_text(exc)}"
 
     # --------------------------------------------------------------- bars
     @staticmethod
@@ -1773,12 +1928,13 @@ class MT5Feed:
                 and self._feed_symbol() != expected_symbol:
             raise MT5Unavailable(
                 "MT5 feed symbol changed during bar fetch "
-                f"({expected_symbol!r} -> "
-                f"{self._feed_symbol()!r})")
+                f"({_safe_repr(expected_symbol)} -> "
+                f"{_safe_repr(self._feed_symbol())})")
         if self._offset_seconds() != offset0:
             raise MT5Unavailable(
                 "MT5 UTC offset changed during bar fetch "
-                f"({offset0!r} -> {self._offset_seconds()!r})")
+                f"({_safe_repr(offset0)} -> "
+                f"{_safe_repr(self._offset_seconds())})")
 
     def _tf_const(self, tf: str) -> int:
         # Exact canonical const only: True/1.5 int()-truncated
@@ -1792,19 +1948,20 @@ class MT5Feed:
         # spacing floor in warm/fetch catches a mislabel.)
         plain_tf = self._plain_tf(tf)
         if plain_tf is None:
-            raise MT5Unavailable(f"invalid timeframe {tf!r}")
+            raise MT5Unavailable(
+                f"invalid timeframe {_safe_repr(tf)}")
         tf = plain_tf
         mt5 = self._lib()
-        const = _exact_int(_attr(mt5, f"TIMEFRAME_{tf}"))
+        const = _exact_int(_attr(mt5, f"TIMEFRAME_{_safe_text(tf)}"))
         if const is None or const not in _TF_CONSTS.values():
             raise MT5Unavailable(
-                f"MT5 TIMEFRAME_{tf} junk const: "
-                f"{_attr(mt5, f'TIMEFRAME_{tf}')!r}")
+                f"MT5 TIMEFRAME_{_safe_text(tf)} junk const: "
+                f"{_safe_repr(_attr(mt5, f'TIMEFRAME_{_safe_text(tf)}'))}")
         for other in _TF_CONSTS:
             if other != tf and _exact_int(
                     _attr(mt5, f"TIMEFRAME_{other}")) == const:
                 raise MT5Unavailable(
-                    f"MT5 TIMEFRAME_{tf} const {const} duplicates "
+                    f"MT5 TIMEFRAME_{_safe_text(tf)} const {const} duplicates "
                     f"TIMEFRAME_{other} — wrong clock")
         return const
 
@@ -1834,7 +1991,7 @@ class MT5Feed:
             df = pd.DataFrame(rates)
         except Exception as exc:
             raise MT5Unavailable(
-                f"MT5 rates unreadable: {exc}") from exc
+                f"MT5 rates unreadable: {_safe_text(exc)}") from exc
         # Divergent duplicate / respelled columns (feed9a
         # audit): first-wins served the ambiguous print.
         # Identical duplicates dedupe (feed3 shape);
@@ -1931,7 +2088,15 @@ class MT5Feed:
             return empty
         if not isinstance(df.index, pd.DatetimeIndex):
             return empty
+        # Extra columns/attrs never warehouse (feed10a
+        # audit): a note column carrying a token rode the
+        # cleaned frame downstream.  Selection + copy leave
+        # the caller's frame byte-identical (CoW).
+        df = df[[c for c in (
+            "open", "high", "low", "close", "volume",
+            "real_volume", "spread") if c in df.columns]]
         df = df.copy()
+        df.attrs = {}
         try:
             if df.index.tz is None:
                 df.index = df.index.tz_localize("UTC")
@@ -2168,7 +2333,7 @@ class MT5Feed:
             aligned = ((minutes == 0) | (minutes == 30)) \
                 & (seconds == 0)
         if not bool(aligned.all()):
-            return f"bar opens off the {tf} grid"
+            return f"bar opens off the {_safe_text(tf)} grid"
         return None
 
     def _frame_shape_error(self, tf: str, frame,
@@ -2213,7 +2378,7 @@ class MT5Feed:
             _diffs = frame.index.to_series().diff() \
                 .dt.total_seconds().dropna()
             if bool((_diffs < _TF_PERIOD_S[tf] - 1.0).any()):
-                return f"sub-{tf} bar spacing (off-grid)"
+                return f"sub-{_safe_text(tf)} bar spacing (off-grid)"
         if len(frame) >= 3:
             diffs = frame.index.to_series().diff() \
                 .dt.total_seconds().dropna()
@@ -2225,9 +2390,9 @@ class MT5Feed:
                 period = _TF_PERIOD_S[tf]
                 if float(diffs.median()) != period:
                     return (f"spacing {float(diffs.median()):.0f}s "
-                            f"is not {tf} ({period:.0f}s)")
+                            f"is not {_safe_text(tf)} ({period:.0f}s)")
                 if bool((diffs < period - 1.0).any()):
-                    return f"sub-{tf} bar spacing (off-grid)"
+                    return f"sub-{_safe_text(tf)} bar spacing (off-grid)"
                 # Splice gap (data5b audit): ancient bars
                 # welded to recent ones (median spacing still
                 # exact) warmed healthy with a month-long
@@ -2241,7 +2406,7 @@ class MT5Feed:
                 if float(diffs.max()) > max(5 * 86400.0,
                                             4.0 * period):
                     return (f"gap {float(diffs.max()):.0f}s in "
-                            f"{tf} series (spliced history)")
+                            f"{_safe_text(tf)} series (spliced history)")
         return None
 
     def _scale_error(self, frame) -> str | None:
@@ -2307,22 +2472,26 @@ class MT5Feed:
         mt5 = self._lib()
         symbol = _plain_str(symbol)
         if not symbol or not symbol.strip() \
-                or any(c.isspace() or ord(c) < 32 for c in symbol):
-            raise MT5Unavailable(f"invalid symbol {symbol!r}")
+                or _junk_symbol_text(symbol):
+            raise MT5Unavailable(
+                f"invalid symbol {_safe_repr(symbol)}")
         count_i = _exact_int(count)
         if count_i is None or not 1 <= count_i <= 100000:
-            raise MT5Unavailable(f"invalid bar count {count!r}")
+            raise MT5Unavailable(
+                f"invalid bar count {_safe_repr(count)}")
         count = count_i
         offset0 = self._offset_seconds()
         try:
             selected = mt5.symbol_select(symbol, True) is True
         except Exception as exc:
             raise MT5Unavailable(
-                f"symbol_select({symbol}) raised: {exc}") from exc
+                f"symbol_select({_safe_text(symbol)}) raised: "
+                    f"{_safe_text(exc)}") from exc
         self._check_bar_identity(_feed_symbol_expected, offset0)
         if not selected:
             raise MT5Unavailable(
-                f"symbol_select({symbol}) failed — the broker does not "
+                f"symbol_select({_safe_text(symbol)}) failed — "
+                "the broker does not "
                 "carry that symbol (check GS_DXY_SYMBOL)")
         # max_fetch_retries=0 (config-legal) made the loop run
         # zero attempts and fail without ever asking.
@@ -2339,7 +2508,8 @@ class MT5Feed:
                     symbol, self._tf_const(tf), 0, count)
             except Exception as exc:  # noqa: BLE001 - retry, named
                 rates = None
-                last_err = f"copy_rates raised: {exc}"
+                last_err = \
+                    f"copy_rates raised: {_safe_text(exc)}"
             if rates is not None and _broker_rows(rates) is None:
                 # 123/True/complex/generator: len() TypeError'd
                 # outside the try; named failure, retried.
@@ -2392,7 +2562,8 @@ class MT5Feed:
             if attempt < retries:
                 time.sleep(min(0.5 * (2 ** (attempt - 1)), 30.0))
         raise MT5Unavailable(
-            f"copy_rates_from_pos({symbol} {tf}) failed: {last_err}")
+            f"copy_rates_from_pos({_safe_text(symbol)} "
+            f"{_safe_text(tf)}) failed: {_safe_text(last_err)}")
 
     def bars(self, tf: str, count: int, *, warn_short: bool = True
              ) -> pd.DataFrame:
@@ -2408,7 +2579,7 @@ class MT5Feed:
         if symbol is None:
             raise MT5Unavailable(
                 "invalid feed symbol "
-                f"{_plain_str(_cfg_attr(self.cfg, 'symbol'))!r}")
+                f"{_safe_repr(_plain_str(_cfg_attr(self.cfg, 'symbol')))}")
         return self.bars_for(
             symbol, tf, count, warn_short=warn_short,
             _feed_symbol_expected=symbol)
@@ -2432,7 +2603,7 @@ class MT5Feed:
         if symbol is None:
             raise MT5Unavailable(
                 "invalid feed symbol "
-                f"{_plain_str(_cfg_attr(self.cfg, 'symbol'))!r}")
+                f"{_safe_repr(_plain_str(_cfg_attr(self.cfg, 'symbol')))}")
         return self.bars_range_for(
             symbol, tf, start, end,
             _feed_symbol_expected=symbol)
@@ -2454,8 +2625,9 @@ class MT5Feed:
         mt5 = self._lib()
         symbol = _plain_str(symbol)
         if not symbol or not symbol.strip() \
-                or any(c.isspace() or ord(c) < 32 for c in symbol):
-            raise MT5Unavailable(f"invalid symbol {symbol!r}")
+                or _junk_symbol_text(symbol):
+            raise MT5Unavailable(
+                f"invalid symbol {_safe_repr(symbol)}")
         start, end = _aware_utc(start), _aware_utc(end)
         if start is None or end is None:
             return pd.DataFrame(
@@ -2475,12 +2647,13 @@ class MT5Feed:
         tf = self._plain_tf(tf)
         period_s = _TF_PERIOD_S.get(tf) if tf else None
         if period_s is None:
-            raise MT5Unavailable(f"invalid timeframe {tf!r}")
+            raise MT5Unavailable(
+                f"invalid timeframe {_safe_repr(tf)}")
         expected = (end - start).total_seconds() / period_s
         if expected > _MAX_RANGE_BARS \
                 or (end - start).days > 50 * 366:
             raise MT5Unavailable(
-                f"copy_rates_range({symbol} {tf}) window too "
+                f"copy_rates_range({_safe_text(symbol)} {_safe_text(tf)}) window too "
                 f"large: ~{expected:.0f} bars > "
                 f"{_MAX_RANGE_BARS} cap — chunk the range")
         offset0 = self._offset_seconds()
@@ -2488,11 +2661,12 @@ class MT5Feed:
             selected = mt5.symbol_select(symbol, True) is True
         except Exception as exc:
             raise MT5Unavailable(
-                f"symbol_select({symbol}) raised: {exc}") from exc
+                f"symbol_select({_safe_text(symbol)}) raised: "
+                    f"{_safe_text(exc)}") from exc
         self._check_bar_identity(_feed_symbol_expected, offset0)
         if not selected:
             raise MT5Unavailable(
-                f"symbol_select({symbol}) failed — the broker does "
+                f"symbol_select({_safe_text(symbol)}) failed — the broker does "
                 f"not carry that symbol")
         try:
             rates = mt5.copy_rates_range(symbol,
@@ -2500,12 +2674,12 @@ class MT5Feed:
                                          start, end)
         except Exception as exc:
             raise MT5Unavailable(
-                f"copy_rates_range({symbol} {tf}) raised: {exc}"
+                f"copy_rates_range({_safe_text(symbol)} {_safe_text(tf)}) raised: {_safe_text(exc)}"
             ) from exc
         self._check_bar_identity(_feed_symbol_expected, offset0)
         if rates is not None and _broker_rows(rates) is None:
             raise MT5Unavailable(
-                f"copy_rates_range({symbol} {tf}) junk return: "
+                f"copy_rates_range({_safe_text(symbol)} {_safe_text(tf)}) junk return: "
                 f"{type(rates).__name__}")
         if rates is None or len(rates) == 0:
             naive_start = start.replace(tzinfo=None)
@@ -2516,12 +2690,12 @@ class MT5Feed:
                                              naive_start, naive_end)
             except Exception as exc:
                 raise MT5Unavailable(
-                    f"copy_rates_range({symbol} {tf}) raised: "
-                    f"{exc}") from exc
+                    f"copy_rates_range({_safe_text(symbol)} {_safe_text(tf)}) raised: "
+                    f"{_safe_text(exc)}") from exc
         self._check_bar_identity(_feed_symbol_expected, offset0)
         if rates is not None and _broker_rows(rates) is None:
             raise MT5Unavailable(
-                f"copy_rates_range({symbol} {tf}) junk return: "
+                f"copy_rates_range({_safe_text(symbol)} {_safe_text(tf)}) junk return: "
                 f"{type(rates).__name__}")
         if rates is None or len(rates) == 0:
             return pd.DataFrame(
@@ -2532,7 +2706,7 @@ class MT5Feed:
             # Over-return cap (feed4a): refuse before building
             # an unbounded frame from a corrupt terminal reply.
             raise MT5Unavailable(
-                f"copy_rates_range({symbol} {tf}) over-return: "
+                f"copy_rates_range({_safe_text(symbol)} {_safe_text(tf)}) over-return: "
                 f"{len(rates)} bars > {_MAX_RANGE_BARS} cap")
         frame = self._frame(rates, expected_symbol=symbol)
         self._check_bar_identity(_feed_symbol_expected, offset0)
@@ -2554,19 +2728,19 @@ class MT5Feed:
             # returns above.  (All-outside-window stays the
             # established empty window below.)
             raise MT5Unavailable(
-                f"copy_rates_range({symbol} {tf}) all rows "
+                f"copy_rates_range({_safe_text(symbol)} {_safe_text(tf)}) all rows "
                 "corrupt")
         frame = frame[(frame.index >= lo) & (frame.index < hi)]
         grid = self._grid_error(tf, frame)
         if grid is not None:
             raise MT5Unavailable(
-                f"copy_rates_range({symbol} {tf}) {grid}")
+                f"copy_rates_range({_safe_text(symbol)} {_safe_text(tf)}) {grid}")
         if len(frame) >= 2 and tf != "MN1":
             _thin = frame.index.to_series().diff() \
                 .dt.total_seconds().dropna()
             if bool((_thin < period_s - 1.0).any()):
                 raise MT5Unavailable(
-                    f"copy_rates_range({symbol} {tf}) sub-{tf} "
+                    f"copy_rates_range({_safe_text(symbol)} {_safe_text(tf)}) sub-{_safe_text(tf)} "
                     "bar spacing (off-grid)")
         if len(frame) >= 3 and tf != "MN1":
             # Wrong-clock range (feed6b audit): H4-spaced bars
@@ -2581,15 +2755,15 @@ class MT5Feed:
                         bool((diffs == diffs.iloc[0]).all())
                         or float(diffs.min()) > period_s)):
                 raise MT5Unavailable(
-                    f"copy_rates_range({symbol} {tf}) spacing "
-                    f"{float(diffs.median()):.0f}s is not {tf} "
+                    f"copy_rates_range({_safe_text(symbol)} {_safe_text(tf)}) spacing "
+                    f"{float(diffs.median()):.0f}s is not {_safe_text(tf)} "
                     f"({period_s:.0f}s) — wrong series")
         if len(frame) > expected + 2:
             # More distinct opens inside the window than the
             # timeframe can hold: wrong-clock bars, not a
             # denser truth (feed4a over-return).
             raise MT5Unavailable(
-                f"copy_rates_range({symbol} {tf}) over-return: "
+                f"copy_rates_range({_safe_text(symbol)} {_safe_text(tf)}) over-return: "
                 f"{len(frame)} bars in a ~{expected:.0f}-bar "
                 "window")
         return frame
@@ -2609,7 +2783,7 @@ class MT5Feed:
         mt5 = self._lib()
         symbol = _plain_str(symbol)
         if not symbol or not symbol.strip() \
-                or any(c.isspace() or ord(c) < 32 for c in symbol):
+                or _junk_symbol_text(symbol):
             raise MT5Unavailable(
                 f"invalid symbol {_safe_repr(symbol)}")
         try:
@@ -2668,8 +2842,8 @@ class MT5Feed:
         if abs(point * (10.0 ** digits) - 1.0) > 1e-6:
             raise MT5Unavailable(
                 f"symbol_info({_safe_text(symbol)}) "
-                f"point/digits mismatch: point={point!r} "
-                f"digits={digits!r}")
+                f"point/digits mismatch: point={_safe_repr(point)} "
+                f"digits={_safe_repr(digits)}")
         return point, digits
 
     def warm_tfs(self) -> tuple[str, ...]:
@@ -2996,7 +3170,7 @@ class MT5Feed:
             key = (_plain_str(tf) or "").strip() \
                 or repr(tf)[:64]
             self._warm_errors[key] = \
-                f"unknown timeframe {tf!r}"[:128]
+                f"unknown timeframe {_safe_repr(tf)}"[:128]
             return empty
         tf = plain_tf
         self._tf_attempted.add(tf)
@@ -3061,12 +3235,12 @@ class MT5Feed:
                         if float(gaps.max()) > max(4 * 86400.0,
                                                    3.0 * period):
                             raise ValueError(
-                                f"warmup merge {tf} hole "
+                                f"warmup merge {_safe_text(tf)} hole "
                                 f"{float(gaps.max()):.0f}s")
                     if now - merged.index[-1].to_pydatetime() \
                             > self._freshness_allowance(tf, now):
                         raise ValueError(
-                            f"warmup merge {tf} stale last bar "
+                            f"warmup merge {_safe_text(tf)} stale last bar "
                             f"{merged.index[-1]}")
                 else:
                     # Empty delta over a window that INCLUDES the
@@ -3078,7 +3252,7 @@ class MT5Feed:
                     if now - cached.index[-1].to_pydatetime() \
                             > self._freshness_allowance(tf, now):
                         raise ValueError(
-                            f"warmup cache {tf} stale: last bar "
+                            f"warmup cache {_safe_text(tf)} stale: last bar "
                             f"{cached.index[-1]} and empty delta")
                     merged = cached
                 merged = merged.tail(want)
@@ -3090,7 +3264,8 @@ class MT5Feed:
                     tf, merged, want, now)
                 if fatal:
                     raise ValueError(
-                        f"warmup cache {tf} refused: {error}")
+                        f"warmup cache {_safe_text(tf)} refused: "
+                                f"{_safe_text(error)}")
                 if error is not None:
                     self._warm_errors[tf] = error
                 else:
@@ -3115,7 +3290,7 @@ class MT5Feed:
             # H1 empty still refuses startup in the runner.
             # A usable cache beats an empty frame.
             fresh_cache = _cache_servable()
-            self._warm_errors[tf] = f"warmup fetch failed: {exc}"
+            self._warm_errors[tf] = f"warmup fetch failed: {_safe_text(exc)}"
             _log.warning(
                 "MT5 warmup %s fetch failed (%s: %s) — %s",
                 tf, type(exc).__name__, exc,
@@ -3235,7 +3410,7 @@ class MT5Feed:
             requested = _tf_tuple(tfs)
             if not requested:
                 self._roster_error = (
-                    f"junk/empty TF roster {tfs!r} — "
+                    f"junk/empty TF roster {_safe_repr(tfs)} — "
                     "no TFs refreshed")
                 _log.warning("MT5 fetch_new_all junk tfs %r — "
                              "no TFs refreshed", tfs)
@@ -3250,7 +3425,7 @@ class MT5Feed:
         for tf in requested:
             self._tf_attempted.add(tf)
             if tf not in _TF_CONSTS:
-                self._tf_errors[tf] = f"unknown timeframe {tf!r}"
+                self._tf_errors[tf] = f"unknown timeframe {_safe_repr(tf)}"
                 self._tf_last_ok.pop(tf, None)
                 out[tf] = empty.copy()
                 continue
@@ -3523,7 +3698,7 @@ class MT5Feed:
             if self._feed_symbol() is None:
                 return {"ok": False,
                         "reason": "invalid feed symbol "
-                                  f"{_plain_str(_cfg_attr(self.cfg, 'symbol'))!r}"}
+                                  f"{_safe_repr(_plain_str(_cfg_attr(self.cfg, 'symbol')))}"}
             # Snapshot before the broker read (feed9a audit):
             # terminal_info() fabricating last-ok/last-bar
             # health during the poll read healthy.
@@ -3550,14 +3725,17 @@ class MT5Feed:
                 return {"ok": False,
                         "reason": "feed state changed during poll"}
             if getattr(self, "_roster_error", None):
-                return {"ok": False, "reason": self._roster_error}
+                return {"ok": False,
+                        "reason": _safe_text(
+                            self._roster_error)}
             for errors in (getattr(self, "_cursor_errors", {}),
                            getattr(self, "_tf_errors", {}),
                            getattr(self, "_warm_errors", {})):
                 if errors:
                     tf0 = min(errors)
                     return {"ok": False,
-                            "reason": f"{tf0} {errors[tf0]}"}
+                            "reason": _safe_text(
+                            f"{tf0} {errors[tf0]}")}
             last_ok = getattr(self, "_tf_last_ok", {})
             if not last_ok:
                 return {"ok": False,
@@ -3567,8 +3745,8 @@ class MT5Feed:
                           and tf not in last_ok)
             if dead:
                 return {"ok": False,
-                        "reason": f"TF refresh never succeeded: "
-                                  f"{', '.join(dead)}"}
+                        "reason": "TF refresh never succeeded: "
+                                  + _safe_text(", ".join(dead))}
             now_mono = time.monotonic()
             now = datetime.now(timezone.utc)
             for tf in sorted(last_ok):
@@ -3578,7 +3756,7 @@ class MT5Feed:
                 if stamp is None or stamp > now_mono + 60.0 \
                         or now_mono - stamp > 7 * 86400.0:
                     return {"ok": False,
-                            "reason": f"{tf} last successful "
+                            "reason": f"{_safe_text(tf)} last successful "
                                       "fetch is stale"}
                 last_bar = getattr(self, "_tf_last_bar", {}) \
                     .get(tf)
@@ -3586,14 +3764,14 @@ class MT5Feed:
                     # Success stamp with no bar evidence is
                     # not health (data5b audit).
                     return {"ok": False,
-                            "reason": f"{tf} no bar evidence"}
+                            "reason": f"{_safe_text(tf)} no bar evidence"}
                 if last_bar is not None:
                     try:
                         bar_dt = pd.Timestamp(last_bar) \
                             .to_pydatetime()
                     except Exception:  # noqa: BLE001
                         return {"ok": False,
-                                "reason": f"{tf} last bar "
+                                "reason": f"{_safe_text(tf)} last bar "
                                           "unreadable"}
                     if bar_dt.tzinfo is None:
                         bar_dt = bar_dt.replace(
@@ -3602,8 +3780,9 @@ class MT5Feed:
                             or now - bar_dt > \
                             self._freshness_allowance(tf, now):
                         return {"ok": False,
-                                "reason": f"{tf} latest bar "
-                                          f"stale: {last_bar}"}
+                                "reason": f"{_safe_text(tf)} latest bar "
+                                          f"stale: "
+                                          f"{_safe_text(last_bar)}"}
             # Reentrant broker callback (feed7a audit):
             # terminal_info() mutating shutdown/errors during
             # the read must not let this poll claim healthy.
@@ -3616,7 +3795,7 @@ class MT5Feed:
                         "reason": "feed state changed during poll"}
             return {"ok": True, "reason": None}
         except Exception as exc:
-            return {"ok": False, "reason": f"MT5 poll failed: {exc}"}
+            return {"ok": False, "reason": f"MT5 poll failed: {_safe_text(exc)}"}
 
     # --------------------------------------------------------------- ticks
     def tick(self) -> dict | None:
@@ -3738,6 +3917,50 @@ class MT5Feed:
                     "MT5 tick time/time_msc diverge: %s vs %s",
                     _safe_repr(raw_time), _safe_repr(_msc))
                 return None
+        # Present-but-junk last/flags (feed10a audit):
+        # ignored beside a served quote — the row is not one
+        # coherent print.  Absent attrs (older fakes)
+        # abstain; last=0 is the honest no-last-print shape.
+        _absent = object()
+        # Volume junk reads absent (0.0) — the pinned feed2
+        # doctrine for a served-but-auxiliary field; the
+        # quote itself is the truth being judged.
+        _vols = {}
+        for _name in ("volume", "volume_real"):
+            _v = _fin(_attr(t, _name, 0))
+            _vols[_name] = _v if _v is not None \
+                and 0 <= _v <= _MAX_VOLUME \
+                and _v % 1 == 0 else 0.0
+        _raw_last = _attr(t, "last", _absent)
+        if _raw_last is not _absent:
+            _last = _fin(_raw_last)
+            _mid = bid + (ask - bid) / 2.0
+            if _last is None or _last < 0 \
+                    or _last > _MAX_PRICE or (
+                        _last > 0 and abs(_last - _mid)
+                        > _MAX_TICK_JUMP_FRACTION * _mid):
+                self._tick_warn(
+                    "invalid",
+                    "MT5 tick divergent last ignored: %s",
+                    _safe_repr(_raw_last))
+                return None
+        _raw_flags = _attr(t, "flags", _absent)
+        if _raw_flags is not _absent:
+            _flags = _exact_int(_raw_flags)
+            if _flags is None or not 0 <= _flags <= 2 ** 31:
+                self._tick_warn(
+                    "invalid",
+                    "MT5 tick corrupt flags ignored: %s",
+                    _safe_repr(_raw_flags))
+                return None
+        # Attribute-property TOCTOU (feed10a audit): a bid/
+        # volume property flipping shutdown/symbol/offset
+        # during its own read served under the flipped
+        # identity — the broker-call flip was closed, the
+        # property read was not.
+        if self._is_dead() or self._feed_symbol() != symbol \
+                or self._offset_seconds() != _offset0:
+            return None
         if (self._offset_source not in ("config", "tick")
                 or not getattr(self, "_offset_proven", False)) \
                 and _cfg_attr(self.cfg, "utc_offset_hours") \
@@ -3812,18 +4035,16 @@ class MT5Feed:
             self._tick_warn("ancient",
                             "MT5 ancient tick ignored: %s", ts)
             return None
+        if self._is_dead() or self._feed_symbol() != symbol:
+            return None
         self._note_tick_mid(bid + (ask - bid) / 2.0,
                             ts.timestamp())
-        def _vol(name):
-            v = _fin(_attr(t, name, 0))
-            return v if v is not None and 0 <= v <= _MAX_VOLUME \
-                and v % 1 == 0 else 0.0
         return {"symbol": symbol,
                 "bid": bid, "ask": ask,
                 "mid": bid + (ask - bid) / 2.0,
                 "spread": ask - bid, "time": ts,
-                "tick_volume": _vol("volume"),
-                "real_volume": _vol("volume_real")}
+                "tick_volume": _vols["volume"],
+                "real_volume": _vols["volume_real"]}
 
     def ticks_range(self, start: datetime, end: datetime) -> pd.DataFrame:
         """Tick history via copy_ticks_range (COPY_TICKS_ALL).
@@ -3839,7 +4060,7 @@ class MT5Feed:
         if symbol is None:
             raise MT5Unavailable(
                 "invalid feed symbol "
-                f"{_plain_str(_cfg_attr(self.cfg, 'symbol'))!r}")
+                f"{_safe_repr(_plain_str(_cfg_attr(self.cfg, 'symbol')))}")
         if self._offset_seconds() is None:
             raise MT5Unavailable(
                 "MT5 UTC offset unreadable — tick stamps unproven")
@@ -3865,7 +4086,7 @@ class MT5Feed:
         copy_all = _attr(mt5, "COPY_TICKS_ALL", 0)
         if _exact_int(copy_all) != 0:
             raise MT5Unavailable(
-                f"COPY_TICKS_ALL junk const: {copy_all!r}")
+                f"COPY_TICKS_ALL junk const: {_safe_repr(copy_all)}")
         _offset0 = self._offset_seconds()
         try:
             ticks = mt5.copy_ticks_range(symbol, start, end, 0)
@@ -3897,10 +4118,11 @@ class MT5Feed:
             df = pd.DataFrame(ticks)
         except Exception as exc:
             raise MT5Unavailable(
-                f"MT5 ticks unreadable: {exc}") from exc
+                f"MT5 ticks unreadable: {_safe_text(exc)}") from exc
         _twin = _column_twin(df, {
             "time", "bid", "ask", "volume", "volume_real",
-            "time_msc", "symbol", "flags", "last"})
+            "time_msc", "symbol", "flags", "last", "spread",
+            "mid"})
         if _twin is not None:
             raise MT5Unavailable(
                 "MT5 ticks respelled/divergent duplicate "
@@ -3910,7 +4132,8 @@ class MT5Feed:
             raise MT5Unavailable(
                 "MT5 ticks missing time/bid/ask columns")
         for col in ("time", "bid", "ask", "volume", "volume_real",
-                    "time_msc"):
+                    "time_msc", "spread", "mid", "last",
+                    "flags"):
             if col in df.columns:
                 df[col] = _numeric_series(df[col])
         now_s = time.time()
@@ -3949,6 +4172,28 @@ class MT5Feed:
                 & (df["time_msc"] % 1 == 0) \
                 & ((df["time_msc"] / 1000.0 - df["time"]).abs()
                    <= 1.0)
+        # Divergent claim columns (feed10a audit): spread=0 /
+        # mid=1 / last=1 beside honest bid/ask warehoused to
+        # exporters as the print's own claims.
+        _mid = df["bid"] + (df["ask"] - df["bid"]) / 2.0
+        if "spread" in df.columns:
+            ok &= df["spread"].notna() & (
+                (df["spread"] - (df["ask"] - df["bid"])).abs()
+                <= 1e-9 + 1e-9 * df["ask"].abs())
+        if "mid" in df.columns:
+            ok &= df["mid"].notna() & (
+                (df["mid"] - _mid).abs()
+                <= 1e-9 + 1e-9 * df["ask"].abs())
+        if "last" in df.columns:
+            ok &= df["last"].notna() & (df["last"] >= 0) \
+                & (df["last"] <= _MAX_PRICE) & (
+                    (df["last"] == 0)
+                    | ((df["last"] - _mid).abs()
+                       <= _MAX_TICK_JUMP_FRACTION * _mid))
+        if "flags" in df.columns:
+            ok &= df["flags"].notna() & (df["flags"] >= 0) \
+                & (df["flags"] <= 2 ** 31) \
+                & (df["flags"] % 1 == 0)
         if "symbol" in df.columns:
             # Foreign rows are absent, never relabeled as
             # this feed's symbol (feed4a audit).  Plain-str
@@ -3960,7 +4205,7 @@ class MT5Feed:
             # terminal answered, and every row was junk.
             raise MT5Unavailable(
                 "copy_ticks_range all rows corrupt/foreign "
-                f"({len(df)} rows, symbol {symbol})")
+                f"({len(df)} rows, symbol {_safe_text(symbol)})")
         df = df[ok].copy()
         df["time"] = pd.to_datetime(df["time"], unit="s", utc=True,
                                     errors="coerce")
@@ -3972,6 +4217,13 @@ class MT5Feed:
         lo = pd.Timestamp(start).tz_convert("UTC")
         hi = pd.Timestamp(end).tz_convert("UTC")
         df = df[(df["time"] >= lo) & (df["time"] < hi)]
+        # Extra columns never warehouse (feed10a audit): a
+        # note column carrying a token rode to exporters.
+        df = df[[c for c in (
+            "time", "bid", "ask", "volume", "volume_real",
+            "time_msc", "symbol", "flags", "last", "spread",
+            "mid") if c in df.columns]].copy()
+        df.attrs = {}
         # Exact re-sends dedupe (feed4a audit); same-second
         # prints that differ in any field are distinct ticks.
         df = df.drop_duplicates(keep="first") \
@@ -4336,6 +4588,12 @@ class MT5Feed:
         if self._is_dead():
             raise MT5Unavailable("MT5 feed shut down")
         mt5 = self._lib()
+        # Proven-identity snapshot BEFORE the broker/property
+        # reads (feed10a audit): a balance property rewriting
+        # cfg login/server to match a switched account made
+        # the post-read cfg check prove itself.
+        _cfg_login0 = _exact_int(_cfg_attr(self.cfg, "login"))
+        _cfg_server0 = _plain_str(_cfg_attr(self.cfg, "server"))
         try:
             info = mt5.account_info()
         except Exception as exc:
@@ -4403,8 +4661,14 @@ class MT5Feed:
         if self._is_dead():
             raise MT5Unavailable(
                 "MT5 feed shut down during account read")
-        _cfg_login = _exact_int(_cfg_attr(self.cfg, "login"))
-        _cfg_server = _plain_str(_cfg_attr(self.cfg, "server"))
+        _cfg_login = _cfg_login0
+        _cfg_server = _cfg_server0
+        if _exact_int(_cfg_attr(self.cfg, "login")) \
+                != _cfg_login0 or _plain_str(
+                    _cfg_attr(self.cfg, "server")) \
+                != _cfg_server0:
+            raise MT5Unavailable(
+                "cfg identity changed during account read")
         _want_login = _cfg_login if _cfg_login is not None \
             and 0 < _cfg_login <= 999_999_999_999 \
             else getattr(self, "_measured_login", None)
@@ -4420,6 +4684,9 @@ class MT5Feed:
                 "account server mismatch: proven server "
                 f"{_safe_repr(_want_server)}, terminal on "
                 f"{_safe_repr(_snap_server)}")
+        # Junk leverage/currency read absent (0/"") — the
+        # pinned feed3 doctrine for auxiliary fields beside
+        # served money.
         leverage = _exact_int(_attr(info, "leverage", 0))
         currency = _attr(info, "currency", "")
         if isinstance(currency, (bytes, bytearray)):
@@ -4428,6 +4695,12 @@ class MT5Feed:
         if not (len(currency) == 3 and currency.isascii()
                 and currency.isalpha()):
             currency = ""
+        if self._is_dead() or _exact_int(
+                _cfg_attr(self.cfg, "login")) != _cfg_login0 \
+                or _plain_str(_cfg_attr(self.cfg, "server")) \
+                != _cfg_server0:
+            raise MT5Unavailable(
+                "feed identity changed during account read")
         return {
             **money,
             "currency": currency,
@@ -4449,8 +4722,7 @@ class MT5Feed:
         if symbol is not None:
             symbol = _plain_str(symbol)
             if not symbol or not symbol.strip() \
-                    or any(c.isspace() or ord(c) < 32
-                           for c in symbol):
+                    or _junk_symbol_text(symbol):
                 raise MT5Unavailable(
                     f"invalid symbol {_safe_repr(symbol)}")
         mt5 = self._lib()
@@ -4473,6 +4745,8 @@ class MT5Feed:
                 f"positions_get junk return: {type(raw).__name__}")
         out = []
         seen_tickets = set()
+        seen_identifiers = set()
+        seen_external = set()
         for p in raw:
             # A corrupt row is loud, never fabricated (junk type
             # read SHORT) and never silently skipped (a skipped
@@ -4523,7 +4797,56 @@ class MT5Feed:
                         f"positions_get corrupt {name} on "
                         f"ticket {ticket}")
                 return v if v > 0 else None
+            # Identity aliases (feed10a audit): a duplicate
+            # identifier/external_id under distinct tickets is
+            # one position counted twice.
+            _absent = object()
+            _raw_ident = _attr(p, "identifier", _absent)
+            if _raw_ident is not _absent:
+                _ident = _exact_int(_raw_ident)
+                if _ident is None or _ident <= 0 \
+                        or _ident in seen_identifiers:
+                    raise MT5Unavailable(
+                        "positions_get corrupt/duplicate "
+                        f"identifier on ticket {ticket}")
+                seen_identifiers.add(_ident)
+            _raw_ext = _attr(p, "external_id", _absent)
+            if _raw_ext is not _absent and _raw_ext != "":
+                _ext = _plain_str(_raw_ext)
+                if not _ext or _ext in seen_external:
+                    raise MT5Unavailable(
+                        "positions_get corrupt/duplicate "
+                        f"external_id on ticket {ticket}")
+                seen_external.add(_ext)
+            # Junk/unbounded magic reads absent (0) — pinned
+            # feed3 doctrine.
             magic = _exact_int(_attr(p, "magic", 0))
+            if magic is None or magic < 0:
+                magic = 0
+            sl_level = _level("sl")
+            tp_level = _level("tp")
+            # Resting-level coherence (feed10a audit): SL/TP
+            # already through price_current would have
+            # triggered — the row is not one live position.
+            _raw_cur = _attr(p, "price_current", _absent)
+            if _raw_cur is not _absent:
+                _cur = _fin(_raw_cur)
+                if _cur is None or not _MIN_PRICE <= _cur \
+                        <= _MAX_PRICE:
+                    raise MT5Unavailable(
+                        "positions_get corrupt price_current "
+                        f"on ticket {ticket}")
+                _long = ptype == 0
+                if (sl_level is not None and (
+                        sl_level >= _cur if _long
+                        else sl_level <= _cur)) or (
+                        tp_level is not None and (
+                            tp_level <= _cur if _long
+                            else tp_level >= _cur)):
+                    raise MT5Unavailable(
+                        "positions_get impossible resting "
+                        f"SL/TP vs price_current on ticket "
+                        f"{ticket}")
             comment = _attr(p, "comment", "")
             if isinstance(comment, (bytes, bytearray)):
                 comment = bytes(comment).decode("utf-8", "replace")
@@ -4558,9 +4881,9 @@ class MT5Feed:
                 "direction": 1 if ptype == 0 else -1,
                 "volume": volume,
                 "entry_price": entry,
-                "sl": _level("sl"),
-                "tp": _level("tp"),
-                "magic": magic if magic is not None else 0,
+                "sl": sl_level,
+                "tp": tp_level,
+                "magic": magic,
                 "comment": comment,
                 "open_time": open_time,
             })
@@ -4613,16 +4936,16 @@ class MT5Feed:
             if _aware is None:
                 raise ValueError("degenerate stamp")
             ts = pd.Timestamp(_aware)
-        except ValueError:
-            raise
-        except Exception as exc:
+        except Exception:  # noqa: BLE001 - named refusal below
+            # Parse errors echo the raw stamp (feed10a audit:
+            # a token riding a junk date leaked verbatim).
             raise ValueError(
                 "closed_bar_close junk tick_time "
-                + _safe_repr(tick_time)) from exc
+                + _safe_repr(tick_time)) from None
         tf = _plain_str(tf)
         if tf is None:
             raise ValueError(
-                f"closed_bar_close unknown TF {tf!r}")
+                f"closed_bar_close unknown TF {_safe_repr(tf)}")
         if tf in ("H4", "D1", "W1", "MN1"):
             from datetime import time as _time_cls
             from zoneinfo import ZoneInfo
@@ -4666,7 +4989,7 @@ class MT5Feed:
                                              tzinfo=ny_tz)
             return pd.Timestamp(close.astimezone(timezone.utc))
         if tf not in TF_MINUTES:
-            raise ValueError(f"closed_bar_close unknown TF {tf!r}")
+            raise ValueError(f"closed_bar_close unknown TF {_safe_repr(tf)}")
         minutes = TF_MINUTES[tf]
         return ts.floor(f"{int(minutes)}min")
 
@@ -4733,7 +5056,22 @@ def _valid_tick(tick, expected_symbol=None) -> bool:
         return False
     if _has("mid") and _get("mid") is not None:
         mid = _fin(_get("mid"))
-        if mid is None or not bid <= mid <= ask:
+        # Midpoint, not merely inside the spread (feed10a
+        # audit): mid=bid claimed zero-friction mid pricing.
+        if mid is None or abs(
+                mid - (bid + (ask - bid) / 2.0)) > max(
+                    1e-9, 1e-9 * ask):
+            return False
+    if _has("last") and _get("last") is not None:
+        last = _fin(_get("last"))
+        mid = bid + (ask - bid) / 2.0
+        if last is None or last < 0 or last > _MAX_PRICE \
+                or (last > 0 and abs(last - mid)
+                    > _MAX_TICK_JUMP_FRACTION * mid):
+            return False
+    if _has("flags") and _get("flags") is not None:
+        flags = _exact_int(_get("flags"))
+        if flags is None or not 0 <= flags <= 2 ** 31:
             return False
     if _has("spread") and _get("spread") is not None:
         spread = _fin(_get("spread"))
@@ -4748,11 +5086,18 @@ def _valid_tick(tick, expected_symbol=None) -> bool:
             if vol is None or not 0 <= vol <= _MAX_VOLUME \
                     or vol % 1 != 0:
                 return False
+    # Alias pairs must agree (feed10a audit): tick_volume=10
+    # beside volume=999 validated both claims at once.
+    for a, b in (("tick_volume", "volume"),
+                 ("real_volume", "volume_real")):
+        if _has(a) and _has(b) and _get(a) is not None \
+                and _get(b) is not None \
+                and _fin(_get(a)) != _fin(_get(b)):
+            return False
     if _has("symbol") and _get("symbol") is not None:
         symbol = _plain_str(_get("symbol"))
         if not symbol or not symbol.strip() \
-                or any(c.isspace() or ord(c) < 32
-                       for c in symbol):
+                or _junk_symbol_text(symbol):
             return False
         if expected_symbol is not None \
                 and symbol != _plain_str(expected_symbol):
@@ -4956,7 +5301,7 @@ class TickPump:
         if max_ticks is not None:
             cap = _exact_int(max_ticks)
             if cap is None:
-                raise ValueError(f"invalid max_ticks {max_ticks!r}")
+                raise ValueError(f"invalid max_ticks {_safe_repr(max_ticks)}")
             max_ticks = max(cap, 0)
         # delivered is PER RUN: a reused pump (restart loop)
         # with a cap used to break instantly on the second run
@@ -5052,10 +5397,12 @@ class TickPump:
             try:
                 result = reconnect()
                 ok, msg = result if isinstance(result, tuple) \
-                    and len(result) == 2 else (False, repr(result))
+                    and len(result) == 2 else \
+                    (False, _safe_repr(result))
                 _log.warning("tick pump reconnect after %.0fs "
                              "silence: ok=%s %s",
-                             now_c - last_new_at, ok, msg)
+                             now_c - last_new_at, ok,
+                             _safe_text(msg))
             except Exception:  # noqa: BLE001 - pump survives
                 _log.warning("tick pump reconnect failed",
                              exc_info=True)

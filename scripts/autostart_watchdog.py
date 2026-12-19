@@ -853,6 +853,12 @@ def _gs_foreign_copy(cmdline: str, repo: Path) -> bool:
     if got is None:
         return False
     script = _norm(got[0])
+    if os.name == "nt" and re.match(r"^/(?![/])", script):
+        # Rooted-slash token is drive-relative on Windows:
+        # which drive's checkout it is cannot be proven from
+        # the cmdline — foreign/unproven, never ours alive
+        # (scripts10c).
+        return True
     if re.match(r"^[a-z]:/", script) or script.startswith("/"):
         own = str(repo / "scripts" / "run_mt5.py")
         if _canon_path(script) == _canon_path(own):
@@ -1039,7 +1045,13 @@ def devon_running(runner=lib.run_ps,
         scan_processes(runner=runner, platform=platform)).alive
 
 
-LOCK_STALE_S = 120.0
+# One honest tick runs two PowerShell scans (verdict +
+# pre-spawn recheck), each allowed lib.PS_TIMEOUT_S, plus
+# journal/spawn: a 120s stale window broke a live tick's
+# lock mid-recheck and a second tick could duplicate-start
+# (scripts10c).  240s still breaks a crashed tick's lock
+# before the next 5-minute repetition tick.
+LOCK_STALE_S = 240.0
 
 
 def _system_canon(name) -> str:
@@ -1542,10 +1554,18 @@ def _spawn_env() -> dict:
                     entry.strip().strip('"'))
                 for piece in expanded.split(sep):
                     piece = piece.strip().strip('"')
-                    if (piece.startswith("/")
-                            and not piece.startswith("//")) \
+                    if any(comp in (".", "..") for comp in
+                           re.split(r"[\\/]+", piece)):
+                        # C:\Windows\..\evil is a disguised
+                        # different directory (scripts10c).
+                        continue
+                    if ((piece.startswith("/")
+                            and not piece.startswith("//")
+                            and os.name != "nt")
                             or re.match(r"^[A-Za-z]:[\\/]",
-                                        piece):
+                                        piece)):
+                        # On Windows /evil is drive-relative:
+                        # the spawn drive decides (scripts10c).
                         kept.append(piece)
             if not kept:
                 continue
@@ -1964,6 +1984,11 @@ def main(argv: list[str] | None = None) -> int:
     tokens = list(sys.argv[1:] if argv is None else argv)
     if any(type(t) is not str for t in tokens):
         ap.error("argv must be plain strings")
+    if len(tokens) > 8 or any(len(t) > 64 for t in tokens):
+        # The task line is exactly --gs/--devon: unbounded
+        # argv was a log/parse sink on a 5-minute tick
+        # (scripts10c; install already caps this way).
+        ap.error("too many arguments")
     if any(t in ("-h", "--help") for t in tokens) \
             and len(tokens) > 1:
         # --help swallows the rest: a tick invoked with

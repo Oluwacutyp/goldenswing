@@ -509,16 +509,38 @@ def _path_junk(text: str) -> bool:
     # junk).  Rejecting the prefix read an owner-set extended
     # Devon dir as junk and fell back to the default path.
     lowered = text.lower()
+    _extended = False
     for prefix in ("\\\\?\\unc\\", "\\\\.\\unc\\",
                    "//?/unc/", "//./unc/"):
         if lowered.startswith(prefix):
             text = "\\\\" + text[len(prefix):]
+            _extended = True
             break
     else:
         for prefix in ("\\\\?\\", "\\\\.\\", "//?/", "//./"):
             if lowered.startswith(prefix):
                 text = text[len(prefix):]
+                _extended = True
                 break
+    if _extended and not (
+            re.match(r"^[A-Za-z]:[\\/]", text)
+            or re.match(r"^(?:\\\\|//)[^\\/]+[\\/][^\\/]+",
+                        text)):
+        # Extended/device prefix with a junk remainder
+        # (\\?\foo\python.exe, \\?\UNC\hostonly): Windows
+        # cannot open it at all — a string-perfect ghost
+        # that read as a clean absolute path (scripts10c).
+        return True
+    if text.startswith(("\\\\", "//")) and not re.match(
+            r"^(?:\\\\|//)[^\\/]+[\\/][^\\/]+", text):
+        return True  # UNC host with no share is not a path
+    if os.name == "nt" and re.match(r"^/(?![/])", text):
+        # Forward-slash root-relative (/repo): rooted on the
+        # current DRIVE on Windows, so the registering
+        # process's drive decides where the task runs — the
+        # slash twin of the refused \repo (scripts10c).
+        # Off Windows /... is genuinely absolute.
+        return True
     if re.search(r"%[A-Za-z_][A-Za-z0-9_]*%"
                  r"|\$\{[^}]+\}|\$[A-Za-z_]", text):
         return True  # unexpanded/chained expansion leftover
@@ -769,7 +791,12 @@ def _system_root() -> str | None:
         text = value.strip().strip('"').rstrip("\\/")
         if re.fullmatch(r"[A-Za-z]:\\[^\\/:*?\"<>|]+"
                         r"(?:\\[^\\/:*?\"<>|]+)*", text) \
-                and not _path_junk(text):
+                and not _path_junk(text) \
+                and not any(comp in (".", "..") for comp in
+                            text.split("\\")):
+            # C:\Windows\..\evil is a disguised different
+            # root: the absolute powershell.exe built from it
+            # is the planted one (scripts10c).
             return text
     return None
 
@@ -954,21 +981,28 @@ def append_regular(path: Path, text: str) -> bool:
 _SECRET_NAME = (
     r"(?:token|secret|password|passwd|pwd|api[_-]?key"
     r"|access[_-]?(?:key|token)|private[_-]?key|credential"
-    r"|auth)")
+    r"|session|cookie|auth)")
+_SECRET_SUFFIX = (
+    r"(?:[_-](?:id|key|token|secret|value|hash|code))*")
 # No \b before the name: GS_MT5_PASSWORD= / GS_TELEGRAM_BOT_
 # TOKEN= carry the secret name after an underscore, where
 # \b never matches, and the value rode into the journal
 # verbatim.  Quoted values redact whole, spaces included.
 _SECRET_PATTERNS = (
+    # Authorization scheme credentials (scripts10c): only
+    # Bearer was covered, so Basic/Digest base64 rode
+    # evidence into the journal verbatim.
     (re.compile(
-        r"(?i)(" + _SECRET_NAME
-        + r"(?:[_-]?(?:key|token|secret|value))?"
-        r"\s*[:=]\s*)([\"'])(.*?)\2"), r"\1\2***\2"),
+        r"(?i)\b(Authorization\s*[:=]\s*"
+        r"(?:Basic|Bearer|Digest)\s+)\S+"), r"\1***"),
+    (re.compile(r"(?i)\b(Basic|Bearer|Digest)\s+\S+"),
+     r"\1 ***"),
     (re.compile(
-        r"(?i)(" + _SECRET_NAME
-        + r"(?:[_-]?(?:key|token|secret|value))?)"
+        r"(?i)(" + _SECRET_NAME + _SECRET_SUFFIX
+        + r"\s*[:=]\s*)([\"'])(.*?)\2"), r"\1\2***\2"),
+    (re.compile(
+        r"(?i)(" + _SECRET_NAME + _SECRET_SUFFIX + r")"
         r"(\s*[:=]\s*|\s+)(\S+)"), r"\1=***"),
-    (re.compile(r"(?i)\bBearer\s+\S+"), "Bearer ***"),
     (re.compile(r"(://[^/\s:@]+):[^/\s@]+@"), r"\1:***@"),
 )
 
@@ -1497,6 +1531,16 @@ def ensure_installed(spec: TaskSpec, journal_dir: Path, *,
     try:
         res = runner(query_ps(spec))
         rc = _result_rc(res)
+        if rc == 0 and _result_text(res, "stderr").strip():
+            # rc0 + shape + stderr is a PARTIAL CIM answer
+            # (scripts10c, the scan twin): conforming text
+            # beside an error is unknown, never present.
+            journal(journal_dir,
+                    f"{spec.name}: query PARTIAL "
+                    f"(stderr: "
+                    f"{_result_text(res, 'stderr').strip()[:300]}"
+                    f") — task state unknown, not registering")
+            return "failed"
         if rc != 0:
             # Query failure is UNKNOWN, not drift: registering
             # blind on a broken CIM/task service fabricates an
@@ -1533,6 +1577,13 @@ def ensure_installed(spec: TaskSpec, journal_dir: Path, *,
             return "failed"
         res = runner(register_ps(spec))
         rc = _result_rc(res)
+        if rc == 0 and _result_text(res, "stderr").strip():
+            journal(journal_dir,
+                    f"{spec.name}: register PARTIAL "
+                    f"(stderr: "
+                    f"{_result_text(res, 'stderr').strip()[:300]}"
+                    f") — not installed on that word")
+            return "failed"
         if rc != 0:
             journal(journal_dir,
                     f"{spec.name}: register FAILED "
@@ -1546,6 +1597,7 @@ def ensure_installed(spec: TaskSpec, journal_dir: Path, *,
         verified = _clean_line(_result_text(verify, "stdout"))
         verify_rc = _result_rc(verify)
         if verify_rc != 0 or len(verified) > 8192 \
+                or _result_text(verify, "stderr").strip() \
                 or _normalize_action_line(verified, spec) != \
                 _normalize_action_line(expected_action_line(spec), spec):
             journal(journal_dir,
