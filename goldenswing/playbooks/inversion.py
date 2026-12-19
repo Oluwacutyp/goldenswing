@@ -85,19 +85,34 @@ from __future__ import annotations
 
 import numpy as np
 
+from ..backtest.harness import Outcome
 from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
-from ..backtest.harness import Outcome
+from ..live.atr import FrameAtr
 from ..v2_confluence.fvg import FVGTracker
 from .base import Candidate, EngineContext, Playbook
-from .common import (FLOOR_MIN_INVALIDATION_ATR, STOP_BUFFER_ATR,
-                     TARGET_R, floor_aware_invalidation,
-                     simulate_exit)
-from ..live.atr import FrameAtr
+from .common import (
+    FLOOR_MIN_INVALIDATION_ATR,
+    STOP_BUFFER_ATR,
+    TARGET_R,
+    floor_aware_invalidation,
+    simulate_exit,
+)
+from .live_band import facts_secret_free
 from .signal_sanity import (
-    append_unique_setup, bar_index, context_of, direction_of,
-    facts_match_signal, fin_pos,
-    geometry_facts_ok, instrument_ok, signal_sane)
+    append_unique_setup,
+    bar_index,
+    context_of,
+    direction_of,
+    facts_keys_ok,
+    facts_match_signal,
+    fin,
+    fin_pos,
+    geometry_facts_ok,
+    instrument_ok,
+    signal_sane,
+    snapshot_signal,
+)
 from .sweep_reversal import strict_band_ok
 
 #: Validated instruments (XAUUSD H1, like the other sleeves).
@@ -131,7 +146,12 @@ def _restored_zone(key, v) -> dict | None:
     inversion bar present iff inverted and after formation.
     Junk restored verbatim bricked live; a key/formed mismatch
     consumed the wrong zone."""
-    if not isinstance(v, dict):
+    if type(v) is not dict or not set(v) <= {
+            "top", "bottom", "direction", "formed_idx", "state",
+            "inversion_idx"} or not facts_keys_ok(
+            v, ("top", "bottom", "direction", "formed_idx",
+                "state", "inversion_idx")) \
+            or not facts_secret_free(v):
         return None
     formed = bar_index(v.get("formed_idx"))
     try:
@@ -145,14 +165,19 @@ def _restored_zone(key, v) -> dict | None:
     top, bottom = fin_pos(v.get("top")), fin_pos(v.get("bottom"))
     state = v.get("state")
     inv = v.get("inversion_idx")
-    if d == 0 or top is None or bottom is None or top <= bottom:
+    if d == 0 or top is None or bottom is None or top <= bottom \
+            or top - bottom < bottom * 1e-6 \
+            or top - bottom > bottom * 0.10:
+        # Epsilon/foreign-width zone (round10): no FVG is a
+        # billionth or a thousand times the price wide.
         return None
     if state == "holding":
         if inv is not None:
             return None
     elif state == "inverted":
         inv = bar_index(inv)
-        if inv is None or inv <= formed:
+        if inv is None or inv <= formed \
+                or inv - formed > ZONE_MAX_AGE:
             return None
     else:
         return None
@@ -282,10 +307,13 @@ class _Engine:
     @classmethod
     def from_dict(cls, state: dict | None) -> "_Engine":
         eng = cls()
-        state = state if isinstance(state, dict) else {}
+        if type(state) is not dict or not facts_keys_ok(
+                state, ("registry", "consumed", "tracker")) \
+                or not facts_secret_free(state):
+            return eng
         raw = state.get("registry", {})
         eng.registry = {}
-        if isinstance(raw, dict):
+        if type(raw) is dict and len(raw) <= 10000:
             for k, v in raw.items():
                 rec = _restored_zone(k, v)
                 if rec is not None:
@@ -293,10 +321,14 @@ class _Engine:
         consumed = state.get("consumed", [])
         eng.consumed = {i for i in map(bar_index, consumed)
                         if i is not None} \
-            if isinstance(consumed, (list, tuple, set)) else set()
+            if type(consumed) in (list, tuple, set) \
+            and len(consumed) <= 100000 else set()
         tracker_state = state.get("tracker")
         if tracker_state is not None:
-            eng._tracker = FVGTracker.from_dict(tracker_state)
+            try:
+                eng._tracker = FVGTracker.from_dict(tracker_state)
+            except Exception:  # noqa: BLE001 - corrupt absent
+                eng._tracker = FVGTracker(max_age_bars=ZONE_MAX_AGE)
         return eng
 
 
@@ -314,12 +346,23 @@ def _to_signal(setup: dict, timestamp) -> GoldenSignal:
 
 
 def _arrays(df):
-    return (
-        df["open"].to_numpy(dtype=float),
-        df["high"].to_numpy(dtype=float),
-        df["low"].to_numpy(dtype=float),
-        df["close"].to_numpy(dtype=float),
-    )
+    # Forged/aliased bars absent (round10): string prices,
+    # impossible bars, respelled twins or a duplicated clock
+    # replaying one bar as new bars never reach the tracker.
+    empty = np.zeros(0)
+    try:
+        import pandas as pd
+
+        from .base import sound_ohlc_frame
+        if not sound_ohlc_frame(df):
+            return empty, empty, empty, empty
+        if isinstance(df.index, pd.DatetimeIndex) and (
+                df.index.has_duplicates or not df.index.is_monotonic_increasing):
+            return empty, empty, empty, empty
+        return tuple(df[k].to_numpy(dtype=float).copy()
+                     for k in ("open", "high", "low", "close"))
+    except Exception:  # noqa: BLE001 - degenerate absent
+        return empty, empty, empty, empty
 
 
 def _htf_bias_series(df, rule: str) -> np.ndarray:
@@ -332,6 +375,26 @@ def _htf_bias_series(df, rule: str) -> np.ndarray:
     is warm read 0 (no bias), never a forced direction.  Pure
     function of closed bars — no repainting.
     """
+    import pandas as pd
+    # Close-series read: exact frame/clock and numeric finite
+    # closes (a respelled twin or string close is absent);
+    # bar-shape soundness is the scan's gate, not bias's.
+    try:
+        cols = list(df.columns)
+        ok = type(df) is pd.DataFrame \
+            and cols.count("close") == 1 \
+            and df["close"].dtype.kind in "fiu" \
+            and bool(np.all(np.isfinite(
+                df["close"].to_numpy(dtype=float))))
+    except Exception:  # noqa: BLE001 - junk frame
+        ok = False
+    if type(rule) is not str or rule not in ("1D", "4h") \
+            or not ok \
+            or not isinstance(df.index, pd.DatetimeIndex) \
+            or df.index.has_duplicates \
+            or not df.index.is_monotonic_increasing \
+            or df.index.hasnans:
+        return np.zeros(0, dtype=int)
     closes = df["close"].resample(rule).last()
     # Calendar gaps (weekends: no H1 bars) resample to NaN HTF closes;
     # a single NaN poisons every 20-bar SMA window it sits in, so the
@@ -356,7 +419,18 @@ def htf_bias_context(df) -> tuple[np.ndarray, np.ndarray]:
     settles a bias lookback for this sleeve, so the conservative
     standard window is used and named as such.
     """
-    return (_htf_bias_series(df, "1D"), _htf_bias_series(df, "4h"))
+    try:
+        d1 = _htf_bias_series(df, "1D")
+        h4 = _htf_bias_series(df, "4h")
+    except Exception:  # noqa: BLE001 - junk frame, no bias
+        return np.zeros(0, dtype=int), np.zeros(0, dtype=int)
+    try:
+        n = len(df)
+    except Exception:  # noqa: BLE001 - junk frame
+        return np.zeros(0, dtype=int), np.zeros(0, dtype=int)
+    if len(d1) != n or len(h4) != n:
+        return np.zeros(0, dtype=int), np.zeros(0, dtype=int)
+    return d1, h4
 
 
 def htf_gate(setup: dict, d1_bias: int, h4_bias: int,
@@ -371,8 +445,12 @@ def htf_gate(setup: dict, d1_bias: int, h4_bias: int,
     """
     # Exact facts only (play9b): bool/text coercion forged a
     # direction and bias agreement; unknown mode fails closed.
-    if type(setup) is not dict or mode not in (
-            "htf", "d1", "fresh", "htf_fresh"):
+    if type(setup) is not dict or type(mode) is not str \
+            or mode not in ("htf", "d1", "fresh", "htf_fresh") \
+            or not facts_keys_ok(
+                setup, ("direction", "zone_formed_idx",
+                        "inversion_idx")) \
+            or not facts_secret_free(setup):
         return False
     d = setup.get("direction")
     _ints = (int, np.int64, np.int32)
@@ -412,6 +490,12 @@ def family_measurement(df, candidates: list) -> dict:
     import numpy as np
 
     _, h, l, c = _arrays(df)
+    if len(c) == 0:
+        return {"trades": 0, "mean_mfe_r": 0.0,
+                "median_mfe_r": 0.0, "mean_mae_r": 0.0,
+                "median_mae_r": 0.0, "target_reach_1r": 0.0,
+                "target_reach_1_5r": 0.0, "mean_hold_bars": 0.0,
+                "median_hold_bars": 0.0}
     mfes: list[float] = []
     maes: list[float] = []
     holds: list[int] = []
@@ -419,9 +503,13 @@ def family_measurement(df, candidates: list) -> dict:
     reach_1_5r = 0
     if type(candidates) not in (list, tuple):
         candidates = []
-    for cand in candidates:
+    seen_ids, seen_keys = set(), set()
+    for cand in candidates[:100000]:
+        if id(cand) in seen_ids:
+            continue  # aliased candidate is one trade
+        seen_ids.add(id(cand))
         s = getattr(cand, "context", None)
-        if type(s) is not dict:
+        if type(s) is not dict or not facts_secret_free(s):
             continue
         entry, stop, d = s.get("entry"), s.get("stop"), \
             s.get("direction")
@@ -433,7 +521,7 @@ def family_measurement(df, candidates: list) -> dict:
             continue
         entry, stop = float(entry), float(stop)
         risk = (entry - stop) * d
-        if risk <= 0:
+        if risk <= 0 or risk > entry * 0.05:
             continue
         t = getattr(cand, "entry_index", None)
         e = getattr(cand, "exit_index", None)
@@ -441,6 +529,10 @@ def family_measurement(df, candidates: list) -> dict:
             continue
         if e <= t or e >= len(c):
             continue
+        key = (t, e, d, entry, stop)
+        if key in seen_keys or not c[t] * 0.5 <= entry <= c[t] * 2.0:
+            continue
+        seen_keys.add(key)
         seg_h = h[t + 1:e + 1]
         seg_l = l[t + 1:e + 1]
         if d == 1:
@@ -542,9 +634,16 @@ class InversionPlaybook(Playbook):
         ok, reason = strict_band_ok(signal, ctx)
         if not ok:
             return False, reason
+        snap = snapshot_signal(signal)
+        if snap is None or snap["kind"] != "inversion" \
+                or fin(snap["score"]) != SLEEVE_BASE_SCORE:
+            return False, "signal is not an inversion setup"
         c = context_of(signal, context)
+        if not facts_secret_free(c):
+            return False, "setup facts carry a secret label"
         need = ("zone_formed_idx", "inversion_idx", "retest_idx",
-                "direction")
+                "direction", "zone_top", "zone_bottom", "entry",
+                "stop", "invalidation", "target", "atr")
         missing = [k for k in need if k not in c]
         if missing:
             return False, f"missing setup facts: {missing}"
@@ -560,11 +659,57 @@ class InversionPlaybook(Playbook):
             return False, "zone < inversion < retest ordering"
         if retest != signal.index:
             return False, "retest bar != signal bar"
-        return geometry_facts_ok(c, signal.direction)
+        ok, reason = geometry_facts_ok(c, signal.direction)
+        if not ok:
+            return ok, reason
+        # Zone facts bound to signal + bars (round10): entry
+        # the near edge, invalidation at/beyond the far edge,
+        # stop beyond it, target 1.5R, ATR the signal's own;
+        # inversion bar closed through, retest touched the
+        # near edge without reclaiming the far.
+        d = signal.direction
+        top, bottom = fin_pos(c["zone_top"]), fin_pos(c["zone_bottom"])
+        entry_f, stop_f = fin_pos(c["entry"]), fin_pos(c["stop"])
+        inv_f, target_f = fin_pos(c["invalidation"]), \
+            fin_pos(c["target"])
+        atr_f = fin_pos(c["atr"])
+        near = bottom if d == -1 else top
+        far = top if d == -1 else bottom
+        if None in (top, bottom, entry_f, stop_f, inv_f,
+                    target_f, atr_f) or top <= bottom \
+                or top - bottom < bottom * 1e-6 \
+                or top - bottom > bottom * 0.10 \
+                or entry_f != near or (inv_f - far) * d > 0 \
+                or (inv_f - stop_f) * d < 0 \
+                or abs(inv_f - fin_pos(snap["invalidation"])) \
+                > inv_f * 1e-9 \
+                or abs(atr_f - fin_pos(snap["atr"])) > atr_f * 1e-9 \
+                or abs((target_f - entry_f) * d
+                       - TARGET_R * (entry_f - stop_f) * d) \
+                > entry_f * 1e-6:
+            return False, "zone facts do not describe this trade"
+        df = getattr(ctx, "df", None)
+        try:
+            cols = list(df.columns)
+            bars = {k: [fin_pos(df[k].iloc[i])
+                        for i in (inversion, retest)]
+                    for k in ("high", "low", "close")}
+        except Exception:  # noqa: BLE001 - unreadable bars
+            return False, "setup bars unreadable"
+        if any(cols.count(k) != 1
+               for k in ("high", "low", "close")) \
+                or any(v is None for vs in bars.values()
+                       for v in vs) \
+                or (bars["close"][0] - near) * d <= 0 \
+                or (bars["close"][1] - far) * d < 0 \
+                or (d == -1 and bars["high"][1] < near) \
+                or (d == 1 and bars["low"][1] > near):
+            return False, "setup bars do not show inversion/retest"
+        return True, ""
 
     # ------------------------------------------------------- live path
     def live_signal(self, states: list, t: int, df=None) -> list:
-        if df is None or t < 0:
+        if df is None or type(t) is not int or t < 0:
             return []
         o, h, l, c = _arrays(df)
         if t >= len(o):

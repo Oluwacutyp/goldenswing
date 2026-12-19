@@ -117,14 +117,20 @@ def checklist_evidence(touch, o, h, l, c, *, timestamp=None,
         return abstain
     o, h, l, c = (a.astype(float) for a in arrays)
     if not all(np.all(np.isfinite(a)) and np.all(a > 0)
-               for a in (o, h, l, c)):
+               for a in (o, h, l, c)) \
+            or not np.all(h >= np.maximum(o, c)) \
+            or not np.all(l <= np.minimum(o, c)):
+        # Inverted/impossible bars mint no conviction (round10).
         return abstain
     d = getattr(touch, "direction", None)
     d = d if type(d) is int and d in (-1, 1) else 0
     ti = getattr(touch, "touch_index", None)
     bi = getattr(touch, "break_index", None)
     tags = getattr(touch, "tags", None)
-    tags = tags if type(tags) in (list, tuple) else []
+    # Exact text tags only: an evil element whose __eq__ answers
+    # every stage name minted sweep+displacement evidence.
+    tags = [t for t in tags if type(t) is str] \
+        if type(tags) in (list, tuple) else []
     qm_level = getattr(touch, "qm_level", None)
     target_r = getattr(touch, "target_r", None)
     ev: dict[str, float] = {}
@@ -133,7 +139,12 @@ def checklist_evidence(touch, o, h, l, c, *, timestamp=None,
             or type(qm_level) not in (int, float) \
             or not np.isfinite(qm_level) or qm_level <= 0 \
             or type(target_r) not in (int, float) \
-            or not np.isfinite(target_r):
+            or not np.isfinite(target_r) \
+            or not 0 <= target_r <= 100.0 \
+            or qm_level > 10 ** 7 \
+            or not 0.5 * c[ti] <= qm_level <= 2.0 * c[ti]:
+        # A foreign-scale QM level beside gold bars is not
+        # this touch's level (round10).
         return abstain
     if "sweep_head" in tags:
         ev["sweep_head"] = WEIGHTS["sweep_head"]

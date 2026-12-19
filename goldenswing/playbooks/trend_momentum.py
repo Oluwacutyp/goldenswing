@@ -150,14 +150,15 @@ class _TrendMomentumBase(Playbook):
         """The formation clock + its frame for the scan
         about to run (the scan's own frame is the trigger
         clock's)."""
-        if tf and str(tf) in _tm.TRIGGER_TF_DOWN:
-            self._formation_tf = str(tf)
+        if type(tf) is str and tf in _tm.TRIGGER_TF_DOWN:
+            self._formation_tf = tf
         self._formation_frame = frame
 
     def set_situation(self, snapshot) -> None:
         """Thread the current MarketSituation snapshot (a
         dict in live/situation.py's schema, or None)."""
-        self._situation = snapshot
+        self._situation = snapshot \
+            if isinstance(snapshot, dict) else None
 
     @property
     def _trigger_tf(self) -> str:

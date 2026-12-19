@@ -126,7 +126,9 @@ def _restored_ob(p) -> dict | None:
     ob_idx = bar_index(p.get("ob_idx"))
     formed = bar_index(p.get("formed_idx"))
     if d == 0 or top is None or bottom is None or top <= bottom \
-            or ob_idx is None or formed is None or ob_idx > formed:
+            or top - bottom > bottom * 0.05 or bottom < 100.0 \
+            or ob_idx is None or formed is None or ob_idx > formed \
+            or formed - ob_idx > OB_LOOKBACK:
         return None
     return {"direction": d, "top": top, "bottom": bottom,
             "ob_idx": ob_idx, "formed_idx": formed}
@@ -222,13 +224,28 @@ class _Engine:
         return {"pending": [dict(p) for p in self.pending]}
 
     @classmethod
-    def from_dict(cls, state: dict | None) -> _Engine:
+    def from_dict(cls, state: dict | None,
+                  processed: int = -1) -> _Engine:
         eng = cls()
         raw = (state or {}).get("pending", []) \
             if isinstance(state, dict) else []
-        eng.pending = [r for r in map(_restored_ob, raw)
-                       if r is not None] \
-            if isinstance(raw, (list, tuple)) else []
+        # Cursor-bound, deduped, capped (round10): future/
+        # ancient/aliased-duplicate pending restored verbatim
+        # and lingered or voted twice.
+        seen, pending = set(), []
+        if isinstance(raw, (list, tuple)):
+            for r in map(_restored_ob, raw[:1000]):
+                if r is None or r["formed_idx"] > processed \
+                        or processed - r["formed_idx"] \
+                        > OB_MAX_AGE:
+                    continue
+                key = (r["direction"], r["top"], r["bottom"],
+                       r["ob_idx"], r["formed_idx"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                pending.append(r)
+        eng.pending = pending
         return eng
 
 
@@ -412,4 +429,5 @@ class OrderBlockPlaybook(Playbook):
         _proc = state.get("processed", -1)
         self._processed = _proc if type(_proc) is int \
             and -1 <= _proc <= 10 ** 7 else -1
-        self._engine = _Engine.from_dict(state.get("engine"))
+        self._engine = _Engine.from_dict(
+            state.get("engine"), self._processed)

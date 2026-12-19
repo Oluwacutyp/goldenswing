@@ -57,26 +57,39 @@ BIAS_TF = {"M5": "M15", "M15": "H1", "H1": "H4", "H4": "D1",
 PATTERN_TFS = ("M5", "M15", "H1", "H4", "D1")
 
 
+_EXACT_NUMBERS = (int, float, np.float16, np.float32, np.float64,
+                  np.int8, np.int16, np.int32, np.int64,
+                  np.uint8, np.uint16, np.uint32, np.uint64)
+_EXACT_INTS = (int, np.int8, np.int16, np.int32, np.int64,
+               np.uint8, np.uint16, np.uint32, np.uint64)
+
+
 def _exact_dir(value) -> int:
-    if isinstance(value, bool) or not isinstance(
-            value, (int, float, np.integer, np.floating)):
+    # Exact ints only (round10): a lying subclass / float 1.0
+    # minted a direction the producer never declared.
+    if type(value) not in _EXACT_INTS:
         return 0
-    return int(value) if value in (1, -1) else 0
+    out = int(value)
+    return out if out in (1, -1) else 0
 
 
 def _finite_pos(value) -> float | None:
-    if isinstance(value, bool) or not isinstance(
-            value, (int, float, np.integer, np.floating)):
+    if type(value) not in _EXACT_NUMBERS:
         return None
-    out = float(value)
-    return out if math.isfinite(out) and out > 0 else None
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out if math.isfinite(out) and 0 < out <= 10 ** 7 \
+        else None
 
 
 def _frame_ok(df, tf: str) -> bool:
     """Sound OHLC + time + median spacing actually ``tf``:
     a D1 frame threaded as the H1 bias frame reads forming
     daily bars as closed (lookahead, play5b audit)."""
-    if tf not in DUR or not sound_ohlc_frame(df) or len(df) < 3 \
+    if type(tf) is not str or tf not in DUR \
+            or not sound_ohlc_frame(df) or len(df) < 3 \
             or "time" not in df:
         return False
     times = pd.DatetimeIndex(pd.to_datetime(df["time"], utc=True)) \
@@ -99,9 +112,14 @@ def bias_series(df, tf, bias_df):
     """direction_series of bias_df asof each df bar close.
     Mislabelled spacing or a stale (dead-feed) bias bar reads
     NaN — no bias vote, never an ancient one."""
-    if tf not in BIAS_TF or not _frame_ok(df, tf) \
+    if type(tf) is not str or tf not in BIAS_TF \
+            or not _frame_ok(df, tf) \
             or not _frame_ok(bias_df, BIAS_TF[tf]):
-        return np.full(len(df) if hasattr(df, "__len__") else 0,
+        try:
+            n = len(df)
+        except Exception:  # noqa: BLE001 - junk frame absent
+            n = 0
+        return np.full(n if type(n) is int and n >= 0 else 0,
                        np.nan)
     values = direction_series(bias_df).astype(float)
     end = (bias_df["time"]
@@ -169,7 +187,8 @@ def pattern_trades_mtf(df, tf, bias_df):
 
     Trades are (bar, dir, stop, tag) on df bars; ``_bias``
     variants are the bias-agreeing subsets (pre-declared)."""
-    if tf not in PATTERN_TFS or not _frame_ok(df, tf) \
+    if type(tf) is not str or tf not in PATTERN_TFS \
+            or not _frame_ok(df, tf) \
             or not _frame_ok(bias_df, BIAS_TF[tf]):
         return {}
     h = df["high"].to_numpy(float); lo = df["low"].to_numpy(float)
@@ -535,7 +554,8 @@ def earner_triggers_mtf(name, tf, df, bias_df):
     target geometry as measured.  Registration is one Playbook
     subclass + registry line per (pattern x TF) shape."""
     from goldenswing.playbooks.owner_method import Trigger
-    variant = EARNERS_MTF.get((name, tf))
+    variant = EARNERS_MTF.get((name, tf)) \
+        if type(name) is str and type(tf) is str else None
     if variant is None:
         return []  # unknown earner vocabulary: named refusal
     if not _frame_ok(df, tf) or not _frame_ok(bias_df,

@@ -24,7 +24,18 @@ import pandas as pd
 from ..backtest.harness import Outcome
 from ..contextmap import HuntingGround
 from ..reader.state import MarketState
-from .signal_sanity import clean_text, facts_keys_ok, normalize_key, stamp_in_frame
+from .signal_sanity import (
+    clean_text,
+    facts_keys_ok,
+    frame_scale_ok,
+    lying_dunders,
+    normalize_key,
+    safe_error_text,
+    secret_fact_key,
+    secret_free_facts,
+    secret_shaped,
+    stamp_in_frame,
+)
 
 #: Exact numeric scalar types a producer may legitimately emit
 #: (plain int/float, or a numpy scalar read off a frame/array).
@@ -263,7 +274,9 @@ def _pin_value(value):
             return _plain_copy(dict(value)
                                if type(value).__name__
                                == "mappingproxy" else value)
-        except Exception:  # noqa: BLE001 - unreadable pins bad
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - unreadable pins bad
             return _PIN_MISSING
     return value
 
@@ -281,7 +294,9 @@ def _pin_equal(current, pinned) -> bool:
             plain = _plain_copy(
                 dict(current) if type(current).__name__
                 == "mappingproxy" else current)
-        except Exception:  # noqa: BLE001
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001
             return False
         return type(plain) is type(pinned) and plain == pinned
     return type(current) is type(pinned) and current == pinned
@@ -293,13 +308,17 @@ def _snapshot_pin(cls) -> dict:
         try:
             attrs[attr] = _pin_value(
                 getattr(cls, attr, _PIN_MISSING))
-        except Exception:  # noqa: BLE001 - unreadable pins bad
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - unreadable pins bad
             attrs[attr] = _PIN_MISSING
     seams = {}
     for seam in _PIN_SEAMS:
         try:
             seams[seam] = getattr(cls, seam, None)
-        except Exception:  # noqa: BLE001
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001
             seams[seam] = None
     for seam, fn in list(cls.__dict__.items()):
         if seam.startswith("set_") and callable(fn):
@@ -343,13 +362,20 @@ def _pin_ok_class(cls) -> bool:
         for seam, pinned in pin["seams"].items():
             if getattr(cls, seam, None) is not pinned:
                 return False
-    except Exception:  # noqa: BLE001 - unreadable identity
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - unreadable identity
         return False
     return True
 
 
 def _identity_ok(pb) -> bool:
     try:
+        if lying_dunders(type(pb)):
+            # A lying __getattribute__ answers the pinned
+            # identity to every check and another playbook
+            # to the scan (round10).
+            return False
         if not _pin_ok_class(type(pb)):
             return False
         # Instance seam shadowing (census9a): consumers call
@@ -386,7 +412,9 @@ def _identity_ok(pb) -> bool:
                                        pinned):
                 return False
         return type(pb.name) is str and bool(pb.name)
-    except Exception:  # noqa: BLE001 - unreadable identity
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - unreadable identity
         return False
 
 
@@ -428,7 +456,9 @@ def _restore_pin_identity(pb) -> None:
                             if type(pinned) in (
                                 dict, list, tuple, set,
                                 frozenset) else pinned)
-            except Exception:  # noqa: BLE001,S110 - best effort
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001,S110 - best effort
                 pass
         own = pin.get("own_seams", frozenset())
         for seam, pinned in pin["seams"].items():
@@ -440,7 +470,9 @@ def _restore_pin_identity(pb) -> None:
                         delattr(cls, seam)
                     elif pinned is not None:
                         setattr(cls, seam, pinned)
-            except Exception:  # noqa: BLE001,S110
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001,S110
                 pass
         for key in list(cls.__dict__):
             if (key in _PIN_SEAMS or key in _PIN_DUNDERS
@@ -448,7 +480,9 @@ def _restore_pin_identity(pb) -> None:
                     and key not in own:
                 try:
                     delattr(cls, key)
-                except Exception:  # noqa: BLE001,S110
+                except (KeyboardInterrupt, GeneratorExit):
+                    raise
+                except BaseException:  # noqa: BLE001,S110
                     pass
         inst = getattr(pb, "__dict__", {})
         for key in list(inst):
@@ -459,8 +493,81 @@ def _restore_pin_identity(pb) -> None:
                     and not _pin_equal(
                         inst[key], pin["attrs"][key])):
                 inst.pop(key, None)
-    except Exception:  # noqa: BLE001,S110 - never crash a seam
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001,S110 - never crash a seam
         pass
+
+#: Constructor config / threaded-frame slots a callback may
+#: never rewrite mid-seam (round10): a scan/check/export body
+#: setting spread=0 or swapping the threaded frames traded
+#: the next scan at fabricated friction on bars nobody
+#: threaded, while identity (name/shape) read clean.  Only
+#: constructors and set_* setters write these legitimately.
+_CONFIG_ATTRS = ("spread", "_m1", "_m5", "_m15", "_h1",
+                 "_h4", "_d1")
+
+
+def _config_snapshot(pb) -> dict:
+    snap = {}
+    inst = getattr(pb, "__dict__", {})
+    for attr in _CONFIG_ATTRS:
+        if attr in inst:
+            snap[attr] = inst[attr]
+    if "_fr" in inst:
+        fr = inst["_fr"]
+        snap["_fr"] = dict(fr) if type(fr) is dict else fr
+    return snap
+
+
+def _config_changed_restore(pb, snap, *,
+                            allow_frames: bool = False) -> bool:
+    """True when a callback rewrote config/frame slots;
+    the snapshot is restored either way it can be."""
+    inst = getattr(pb, "__dict__", {})
+    changed = False
+    for attr, want in snap.items():
+        if allow_frames and attr != "spread":
+            continue
+        if attr == "_fr":
+            current = inst.get("_fr")
+            same = type(current) is dict \
+                and type(want) is dict \
+                and set(current) == set(want) \
+                and all(current[k] is want[k] for k in want)
+            if not same:
+                changed = True
+                try:
+                    inst["_fr"] = dict(want) \
+                        if type(want) is dict else want
+                except (KeyboardInterrupt, GeneratorExit):
+                    raise
+                except BaseException:  # noqa: BLE001,S110
+                    pass
+            continue
+        current = inst.get(attr, _PIN_MISSING)
+        same = current is want or (
+            type(current) is type(want) and current == want)
+        if not same:
+            changed = True
+            try:
+                inst[attr] = want
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001,S110
+                pass
+    if "spread" not in snap and "spread" in inst:
+        changed = True
+        inst.pop("spread", None)
+    if not allow_frames:
+        # A frame slot invented during the seam is the same
+        # rewrite as a swapped one.
+        for attr in (*_CONFIG_ATTRS[1:], "_fr"):
+            if attr not in snap and attr in inst:
+                changed = True
+                inst.pop(attr, None)
+    return changed
+
 
 def _positive_price(value) -> float | None:
     # Absurd-price bound (gold trades in the thousands; the
@@ -757,7 +864,9 @@ class Candidate:
         try:
             self.context = _plain_copy(self.context) \
                 if isinstance(self.context, dict) else {}
-        except Exception:  # noqa: BLE001 - duplicate keys absent
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - duplicate keys absent
             self.context = {}
 
     # Properties are total: a junk outcome reads as absent
@@ -770,7 +879,9 @@ class Candidate:
             idx = _exact_bar_index(getattr(
                 getattr(self.outcome, "signal", None),
                 "index", None))
-        except Exception:  # noqa: BLE001 - junk reads absent
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - junk reads absent
             return -1
         return idx if idx is not None else -1
 
@@ -780,7 +891,9 @@ class Candidate:
             return _exact_direction(
                 getattr(getattr(self.outcome, "signal", None),
                         "direction", None))
-        except Exception:  # noqa: BLE001 - junk reads absent
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - junk reads absent
             return 0
 
     @property
@@ -788,7 +901,9 @@ class Candidate:
         try:
             idx = _exact_bar_index(
                 getattr(self.outcome, "entry_index", None))
-        except Exception:  # noqa: BLE001 - junk reads absent
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - junk reads absent
             return -1
         return idx if idx is not None else -1
 
@@ -797,7 +912,9 @@ class Candidate:
         try:
             idx = _exact_bar_index(
                 getattr(self.outcome, "exit_index", None))
-        except Exception:  # noqa: BLE001 - junk reads absent
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - junk reads absent
             return -1
         return idx if idx is not None else -1
 
@@ -806,7 +923,9 @@ class Candidate:
         try:
             r = _finite_number(
                 getattr(self.outcome, "r_net", None))
-        except Exception:  # noqa: BLE001 - junk reads absent
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - junk reads absent
             return 0.0
         return r if r is not None else 0.0
 
@@ -827,25 +946,74 @@ def _bounded_facts(value, _depth=0, _budget=None) -> bool:
     are a few hundred small values at most."""
     if _budget is None:
         _budget = [2000]
+        if not secret_free_facts(value):
+            return False
     _budget[0] -= 1
     if _budget[0] < 0 or _depth > 12:
         return False
+    if value is None or type(value) in (bool, np.bool_):
+        return True
     if type(value) is str:
-        return len(value) <= 10000
-    if isinstance(value, (bytes, bytearray)):
-        return len(value) <= 10000
-    if isinstance(value, dict):
+        # Journalled verbatim: control/format text injects
+        # fake journal lines, credential text leaks (round10).
+        return len(value) <= 10000 \
+            and not secret_shaped(value) \
+            and all(ord(ch) >= 32 and ord(ch) != 127
+                    for ch in value)
+    if type(value) in _EXACT_NUMBERS:
+        return _finite_number(value) is not None
+    if type(value) in (datetime.datetime, datetime.date,
+                       pd.Timestamp):
+        return True
+    # Plain containers only: a dict/list subclass answers
+    # per read after validation, and a non-plain leaf (lock,
+    # array, custom object) aliases past the emission
+    # snapshot or journals as junk (round10).
+    if type(value) is dict:
         return len(value) <= 512 and all(
             _bounded_facts(k, _depth + 1, _budget)
             and _bounded_facts(v, _depth + 1, _budget)
             for k, v in value.items())
-    if isinstance(value, (list, tuple, set, frozenset)):
+    if type(value) in (list, tuple, set, frozenset):
         return len(value) <= 512 and all(
             _bounded_facts(v, _depth + 1, _budget)
             for v in value)
-    size = getattr(value, "size", None)
-    # A huge array fact is not setup facts.
-    return not (type(size) is int and size > 512)
+    return False
+
+
+def _state_facts_ok(value, _depth=0, _budget=None) -> bool:
+    """Persisted working state a playbook may export/import:
+    plain bounded facts, credential-free (round10).  Unlike
+    candidate facts, +-inf/NaN sentinels are honest state
+    (killzone block high/low) and the node budget fits a
+    long pending/pivot list."""
+    if _budget is None:
+        _budget = [200000]
+        if not secret_free_facts(value):
+            return False
+    _budget[0] -= 1
+    if _budget[0] < 0 or _depth > 16:
+        return False
+    if value is None or type(value) in (bool, np.bool_):
+        return True
+    if type(value) is str:
+        return len(value) <= 10000 \
+            and not secret_shaped(value)
+    if type(value) in _EXACT_NUMBERS:
+        return True
+    if type(value) in (datetime.datetime, datetime.date,
+                       pd.Timestamp):
+        return True
+    if type(value) is dict:
+        return len(value) <= 100000 and all(
+            _state_facts_ok(k, _depth + 1, _budget)
+            and _state_facts_ok(v, _depth + 1, _budget)
+            for k, v in value.items())
+    if type(value) in (list, tuple, set, frozenset):
+        return len(value) <= 100000 and all(
+            _state_facts_ok(v, _depth + 1, _budget)
+            for v in value)
+    return False
 
 
 def _facts_match_signal(facts, snap) -> bool:
@@ -1067,9 +1235,10 @@ def _sound_candidate(cand, playbook_name, n_bars: int) -> bool:
             or cand.playbook != playbook_name:
         return False
     outcome = cand.outcome
-    if outcome is None or _descriptor_backed(
-            outcome, ("signal", "entry_index", "exit_index",
-                      "r_net", "hold_bars", "exit_reason")):
+    if outcome is None or lying_dunders(type(outcome)) \
+            or _descriptor_backed(
+                outcome, ("signal", "entry_index", "exit_index",
+                          "r_net", "hold_bars", "exit_reason")):
         return False
     from .signal_sanity import snapshot_signal
     snap = snapshot_signal(getattr(outcome, "signal", None))
@@ -1139,7 +1308,9 @@ def _filter_emitted(self, out, keep, key, snapshot=None):
     kept, seen, dropped = [], set(), 0
     try:
         items = list(out)
-    except Exception:  # noqa: BLE001 - evil iterator is junk
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - evil iterator is junk
         self.last_error = "dropped emission list (unreadable)"
         return []
     if len(items) > 100000:
@@ -1154,7 +1325,9 @@ def _filter_emitted(self, out, keep, key, snapshot=None):
                 dropped += 1
                 continue
             k = key(item)
-        except Exception:  # noqa: BLE001 - evil attrs are junk
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - evil attrs are junk
             dropped += 1
             continue
         if k in seen:
@@ -1165,11 +1338,24 @@ def _filter_emitted(self, out, keep, key, snapshot=None):
             # than the one keep() approved; the snapshot must
             # pass the same gate under the same key.
             try:
+                original = item
                 item = snapshot(item)
-                if not keep(item) or key(item) != k:
+                # An uncopyable emission rides by reference
+                # (lock-bearing outcome/signal): producer
+                # mutation after emission would rewrite the
+                # approved trade — aliased is dropped, never
+                # kept (round10).
+                aliased = item is original or (
+                    getattr(item, "outcome", None) is not None
+                    and getattr(item, "outcome", None)
+                    is getattr(original, "outcome", None))
+                if aliased or not keep(item) \
+                        or key(item) != k:
                     dropped += 1
                     continue
-            except Exception:  # noqa: BLE001
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001
                 dropped += 1
                 continue
         seen.add(k)
@@ -1210,9 +1396,15 @@ def _wrap_candidates(fn):
                         ctx_obj.start_balance, ctx_obj.states,
                         ctx_obj.trap_features,
                         ctx_obj.forecast_table)
+        config_snap = _config_snapshot(self)
+        states_before = list(ctx_obj.states) \
+            if type(ctx_obj.states) is list else None
         try:
             if type(df_before) is pd.DataFrame:
                 ctx_obj.df = df_before.copy(deep=True)
+            if type(ctx_obj.trap_features) is pd.DataFrame:
+                ctx_obj.trap_features = \
+                    ctx_obj.trap_features.copy(deep=True)
             try:
                 out = fn(self, *args, **kwargs)
             finally:
@@ -1221,13 +1413,27 @@ def _wrap_candidates(fn):
                  ctx_obj.start_balance, ctx_obj.states,
                  ctx_obj.trap_features,
                  ctx_obj.forecast_table) = ctx_snapshot
+                if states_before is not None:
+                    # Appended/replaced states are the body's
+                    # rewrite of every later playbook's chart
+                    # state (round10); contents restore.
+                    ctx_obj.states[:] = states_before
         except (TypeError, ValueError):
             # Caller errors (unknown exit_mode, degenerate
             # cost/reference) raise by contract — swallowing
             # them read as an honest no-signal (battery12).
+            _config_changed_restore(self, config_snap)
             raise
-        except Exception as exc:  # noqa: BLE001 - fail closed
-            self.last_error = f"{type(exc).__name__}: {exc}"
+        except (KeyboardInterrupt, GeneratorExit):
+            _config_changed_restore(self, config_snap)
+            raise
+        except BaseException as exc:  # noqa: BLE001 - fail closed
+            _config_changed_restore(self, config_snap)
+            self.last_error = safe_error_text(exc)
+            return []
+        if _config_changed_restore(self, config_snap):
+            self.last_error = \
+                "playbook config changed in scan"
             return []
         if type(out) is not list:
             # A list subclass can lie per iteration (yield the
@@ -1250,7 +1456,9 @@ def _wrap_candidates(fn):
         ctx = bound.arguments.get("ctx")
         try:
             n_bars = len(ctx.df)
-        except Exception:  # noqa: BLE001 - degenerate frame
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - degenerate frame
             # df=None/junk: the body may still have emitted,
             # but no emission can be checked against a frame
             # that has no length — fail closed, never crash
@@ -1267,12 +1475,35 @@ def _wrap_candidates(fn):
                 if stamp is None:
                     return True
                 return stamp_in_frame(stamp, ctx.df)
-            except Exception:  # noqa: BLE001
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001
                 return False
+
+        try:
+            _closes = ctx.df["close"].to_numpy(dtype=float)
+            _finite = _closes[np.isfinite(_closes)
+                               & (_closes > 0)]
+            scale_median = float(np.median(_finite)) \
+                if len(_finite) else None
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - no scale anchor
+            scale_median = None
+
+        def _scale_ok(cand):
+            # Foreign-scale entry on this chart (round10);
+            # unset entry geometry stays the older contract.
+            entry = _positive_price(getattr(
+                cand.outcome.signal, "entry_ref", None))
+            return entry is None or (
+                scale_median is not None
+                and 0.5 * scale_median <= entry
+                <= 2.0 * scale_median)
         return _filter_emitted(
             self, out,
             lambda c: _sound_candidate(c, self.name, n_bars)
-            and _stamp_ok(c),
+            and _stamp_ok(c) and _scale_ok(c),
             lambda c: (c.signal_index, c.direction,
                        _positive_price(getattr(
                            c.outcome.signal, "entry_ref", None)),
@@ -1317,12 +1548,22 @@ def _wrap_live_signal(fn):
             # shared frame (round8).
             bound.arguments["df"] = df.copy(deep=True)
         name_before = getattr(self, "name", None)
+        config_snap = _config_snapshot(self)
         try:
             out = fn(*bound.args, **bound.kwargs)
         except (TypeError, ValueError):
+            _config_changed_restore(self, config_snap)
             raise
-        except Exception as exc:  # noqa: BLE001 - fail closed
-            self.last_error = f"{type(exc).__name__}: {exc}"
+        except (KeyboardInterrupt, GeneratorExit):
+            _config_changed_restore(self, config_snap)
+            raise
+        except BaseException as exc:  # noqa: BLE001 - fail closed
+            _config_changed_restore(self, config_snap)
+            self.last_error = safe_error_text(exc)
+            return []
+        if _config_changed_restore(self, config_snap):
+            self.last_error = \
+                "playbook config changed in scan"
             return []
         if type(out) is not list:
             self.last_error = "live_signal() returned no plain list"
@@ -1339,22 +1580,38 @@ def _wrap_live_signal(fn):
                 return False
             if df is None:
                 return True
+            entry = _positive_price(
+                getattr(sig, "entry_ref", None))
+            if entry is not None \
+                    and not frame_scale_ok(entry, df):
+                return False
             try:
                 stamp = getattr(sig, "timestamp", None)
                 if stamp is None:
                     return True
                 return stamp_in_frame(stamp, df)
-            except Exception:  # noqa: BLE001
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001
                 return False
         return _filter_emitted(
             self, out,
             _live_ok,
+            # Distinct target/kind is a distinct trade, not
+            # a duplicate vote (round10); exact duplicates
+            # still dedupe to one.
             lambda sig: (_exact_bar_index(sig.index),
                          _exact_direction(sig.direction),
                          _positive_price(
                              getattr(sig, "entry_ref", None)),
                          _positive_price(
-                             getattr(sig, "invalidation", None))),
+                             getattr(sig, "invalidation", None)),
+                         tuple(_positive_price(x) for x in
+                               (getattr(sig, "targets", None)
+                                or ())),
+                         getattr(sig, "kind", None)
+                         if type(getattr(sig, "kind", None))
+                         is str else None),
             snapshot=_safe_deepcopy)
     wrapper._gs_seam_wrapped = _SEAM_WRAPPED
     return wrapper
@@ -1381,18 +1638,29 @@ def _wrap_import_state(fn):
         try:
             state = _plain_copy(state) \
                 if isinstance(state, dict) else {}
-        except Exception:  # noqa: BLE001 - duplicate keys reset
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - duplicate keys reset
             state = {}
+        if not _state_facts_ok(state):
+            # Credential/unbounded/non-plain persisted facts
+            # reset whole, never handed to the body (round10).
+            state = {}
+        config_snap = _config_snapshot(self)
         identity = {}
         class_identity = {}
         for attr in _IDENTITY_ATTRS:
             try:
                 identity[attr] = getattr(self, attr)
-            except Exception:  # noqa: BLE001,S110
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001,S110
                 pass
             try:
                 class_identity[attr] = getattr(type(self), attr)
-            except Exception:  # noqa: BLE001,S110
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001,S110
                 pass
         class_seams = {}
         own_seams = set()
@@ -1401,7 +1669,9 @@ def _wrap_import_state(fn):
                 class_seams[seam] = getattr(type(self), seam)
                 if seam in type(self).__dict__:
                     own_seams.add(seam)
-            except Exception:  # noqa: BLE001,S110
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001,S110
                 pass
         instance_seams = {
             seam: self.__dict__[seam] for seam in _SEAM_ATTRS
@@ -1411,26 +1681,34 @@ def _wrap_import_state(fn):
         try:
             hunting_contents = (set(hunting.excluded),
                                 dict(hunting.bonuses))
-        except Exception:  # noqa: BLE001
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001
             hunting_contents = None
         try:
             fn(self, state)
-        except Exception as exc:  # noqa: BLE001 - corrupt state
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException as exc:  # noqa: BLE001 - corrupt state
             # A corrupt persisted state resets the machine; it
             # never bricks warm-resume startup (play3 lane).
             self.last_error = (
-                f"import_state reset: {type(exc).__name__}: {exc}")
+                "import_state reset: " + safe_error_text(exc))
             try:
                 fn(self, {})
-            except Exception as reset_exc:  # noqa: BLE001
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException as reset_exc:  # noqa: BLE001
                 self.last_error += (
-                    f"; reset also failed: "
-                    f"{type(reset_exc).__name__}: {reset_exc}")
+                    "; reset also failed: "
+                    + safe_error_text(reset_exc))
         for attr, value in identity.items():
             try:
                 if getattr(self, attr, None) is not value:
                     setattr(self, attr, value)
-            except Exception:  # noqa: BLE001,S110
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001,S110
                 pass
         # Restamping the CLASS renames every other instance
         # too; in-place hunting mutation rewrites the shared
@@ -1439,13 +1717,17 @@ def _wrap_import_state(fn):
             try:
                 if getattr(type(self), attr, None) is not value:
                     setattr(type(self), attr, value)
-            except Exception:  # noqa: BLE001,S110
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001,S110
                 pass
         if hunting is not None and hunting_contents is not None:
             try:
                 hunting.excluded = set(hunting_contents[0])
                 hunting.bonuses = dict(hunting_contents[1])
-            except Exception:  # noqa: BLE001,S110
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001,S110
                 pass
         # Seams are identity too: a forged state restamping
         # type(self).candidates (or shadowing self.live_signal)
@@ -1458,7 +1740,9 @@ def _wrap_import_state(fn):
                         setattr(type(self), seam, value)
                     elif seam in type(self).__dict__:
                         delattr(type(self), seam)
-            except Exception:  # noqa: BLE001,S110
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001,S110
                 pass
         for seam in _SEAM_ATTRS:
             try:
@@ -1468,13 +1752,16 @@ def _wrap_import_state(fn):
                         self.__dict__[seam] = instance_seams[seam]
                 elif seam in self.__dict__:
                     del self.__dict__[seam]
-            except Exception:  # noqa: BLE001,S110
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001,S110
                 pass
         # Measured identity (target_r/shape/...) is not in
         # _IDENTITY_ATTRS: a state callback restamping it
         # persisted past warm resume (census9a).
         if not _identity_ok(self):
             _restore_pin_identity(self)
+        _config_changed_restore(self, config_snap)
         processed = getattr(self, "_processed", -1)
         if type(processed) not in _EXACT_INTS \
                 or not -1 <= int(processed) <= 10 ** 6:
@@ -1540,7 +1827,8 @@ def _wrap_frame_setter(fn):
             if type(value) in (list, tuple):
                 return [clean(v) for v in value]
             if isinstance(value, str):
-                return str.__str__(value)
+                plain = str.__str__(value)
+                return None if secret_shaped(plain) else plain
             if value is None or type(value) in _EXACT_NUMBERS \
                     or type(value) is bool:
                 return value
@@ -1548,13 +1836,27 @@ def _wrap_frame_setter(fn):
         try:
             args = tuple(clean(a) for a in args)
             kwargs = {k: clean(v) for k, v in kwargs.items()}
-        except Exception as exc:  # noqa: BLE001 - evil container
-            self.last_error = f"{type(exc).__name__}: {exc}"
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException as exc:  # noqa: BLE001 - evil container
+            self.last_error = safe_error_text(exc)
             return None
+        config_snap = _config_snapshot(self)
         try:
             out = fn(self, *args, **kwargs)
-        except Exception as exc:  # noqa: BLE001 - fail closed
-            self.last_error = f"{type(exc).__name__}: {exc}"
+        except (KeyboardInterrupt, GeneratorExit):
+            _config_changed_restore(
+                self, config_snap, allow_frames=True)
+            raise
+        except BaseException as exc:  # noqa: BLE001 - fail closed
+            _config_changed_restore(
+                self, config_snap, allow_frames=True)
+            self.last_error = safe_error_text(exc)
+            return None
+        if _config_changed_restore(
+                self, config_snap, allow_frames=True):
+            self.last_error = \
+                "playbook config changed in setter"
             return None
         if not _identity_ok(self):
             _restore_pin_identity(self)
@@ -1574,10 +1876,146 @@ def _wrap_check(fn):
     def wrapper(self, *args, **kwargs):
         if not _identity_ok(self):
             return False, "playbook identity shadowed"
+        config_snap = _config_snapshot(self)
+        # A check body mutating the signal/context/candidate
+        # it was asked to verify approves facts it rewrote
+        # itself (round10): snapshot, compare, restore.
+        from .signal_sanity import snapshot_signal
+        restorations = []
+
+        def watch_signal(signal):
+            snap = snapshot_signal(signal)
+            if snap is None:
+                return
+
+            def restore():
+                if snapshot_signal(signal) == snap:
+                    return False
+                for attr, want in snap.items():
+                    try:
+                        setattr(signal, attr, want)
+                    except (KeyboardInterrupt, GeneratorExit):
+                        raise
+                    except BaseException:  # noqa: BLE001,S110
+                        pass
+                return True
+            restorations.append(restore)
+
+        def watch_dict(mapping):
+            try:
+                plain = _plain_copy(mapping)
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001
+                return
+
+            def restore():
+                try:
+                    if _plain_copy(mapping) == plain:
+                        return False
+                    mapping.clear()
+                    mapping.update(plain)
+                except (KeyboardInterrupt, GeneratorExit):
+                    raise
+                except BaseException:  # noqa: BLE001
+                    return True
+                return True
+            restorations.append(restore)
+
+        def watch(value):
+            if type(value) is Candidate:
+                fields = (value.playbook, value.base_score,
+                          value.thesis)
+                outcome = value.outcome
+                outcome_fields = tuple(
+                    getattr(outcome, attr, None)
+                    for attr in ("entry_index", "exit_index",
+                                 "r_net", "hold_bars",
+                                 "exit_reason"))
+                watch_signal(getattr(outcome, "signal", None))
+                if isinstance(value.context, dict):
+                    watch_dict(value.context)
+
+                def restore_cand():
+                    changed = (value.playbook, value.base_score,
+                               value.thesis) != fields or tuple(
+                        getattr(outcome, attr, None)
+                        for attr in ("entry_index", "exit_index",
+                                     "r_net", "hold_bars",
+                                     "exit_reason")) \
+                        != outcome_fields
+                    if changed:
+                        (value.playbook, value.base_score,
+                         value.thesis) = fields
+                        for attr, want in zip(
+                                ("entry_index", "exit_index",
+                                 "r_net", "hold_bars",
+                                 "exit_reason"),
+                                outcome_fields):
+                            try:
+                                setattr(outcome, attr, want)
+                            except (KeyboardInterrupt,
+                                    GeneratorExit):
+                                raise
+                            except BaseException:  # noqa: BLE001,S110
+                                pass
+                    return changed
+                restorations.append(restore_cand)
+            elif isinstance(value, EngineContext):
+                fields = (value.df, value.instrument,
+                          value.years, value.start_balance,
+                          value.states, value.trap_features,
+                          value.forecast_table)
+                states = list(value.states) \
+                    if type(value.states) is list else None
+
+                def restore_ctx():
+                    changed = value.df is not fields[0] \
+                        or value.instrument != fields[1] \
+                        or value.years != fields[2] \
+                        or value.start_balance != fields[3] \
+                        or value.states is not fields[4] \
+                        or value.trap_features is not fields[5] \
+                        or value.forecast_table is not fields[6] \
+                        or (states is not None
+                            and value.states != states)
+                    if changed:
+                        (value.df, value.instrument,
+                         value.years, value.start_balance,
+                         value.states, value.trap_features,
+                         value.forecast_table) = fields
+                        if states is not None:
+                            value.states[:] = states
+                    return changed
+                restorations.append(restore_ctx)
+            elif isinstance(value, dict):
+                watch_dict(value)
+            elif value is not None and hasattr(
+                    value, "direction") and hasattr(
+                    value, "entry_ref"):
+                watch_signal(value)
+
+        for value in (*args, *kwargs.values()):
+            watch(value)
+
+        def mutated():
+            changed = _config_changed_restore(
+                self, config_snap)
+            for restore in restorations:
+                changed = restore() or changed
+            return changed
+
         try:
             out = fn(self, *args, **kwargs)
-        except Exception as exc:  # noqa: BLE001 - fail closed
-            return False, f"context check error: {exc}"
+        except (KeyboardInterrupt, GeneratorExit):
+            mutated()
+            raise
+        except BaseException as exc:  # noqa: BLE001 - fail closed
+            mutated()
+            return False, ("context check error: "
+                           + safe_error_text(exc))
+        if mutated():
+            return False, "context check mutated its facts"
         if not _identity_ok(self):
             _restore_pin_identity(self)
             return False, "playbook identity changed in check"
@@ -1602,16 +2040,33 @@ def _wrap_export_state(fn):
         if not _identity_ok(self):
             self.last_error = "playbook identity shadowed"
             return {}
+        config_snap = _config_snapshot(self)
         try:
             out = fn(self)
+            if _config_changed_restore(self, config_snap):
+                self.last_error = \
+                    "playbook config changed in export_state"
+                return {}
             if not _identity_ok(self):
                 _restore_pin_identity(self)
                 self.last_error = \
                     "playbook identity changed in export_state"
                 return {}
-            return _plain_copy(out) if isinstance(out, dict) else {}
-        except Exception as exc:  # noqa: BLE001 - fail closed
-            self.last_error = f"{type(exc).__name__}: {exc}"
+            plain = _plain_copy(out) \
+                if isinstance(out, dict) else {}
+            if not _state_facts_ok(plain):
+                # Credential/unbounded/non-plain state is
+                # never persisted (round10).
+                self.last_error = \
+                    "export_state returned unpersistable facts"
+                return {}
+            return plain
+        except (KeyboardInterrupt, GeneratorExit):
+            _config_changed_restore(self, config_snap)
+            raise
+        except BaseException as exc:  # noqa: BLE001 - fail closed
+            _config_changed_restore(self, config_snap)
+            self.last_error = safe_error_text(exc)
             return {}
     wrapper._gs_seam_wrapped = _SEAM_WRAPPED
     return wrapper
@@ -1747,20 +2202,28 @@ class Playbook(abc.ABC):
         The live loop calls :meth:`check_live_signal` directly, which
         shares the same gates without needing a pre-simulated outcome.
         """
-        if not _identity_ok(self) \
-                or not isinstance(candidate, Candidate) \
-                or type(candidate.playbook) is not str \
-                or type(self.name) is not str \
-                or candidate.playbook != self.name \
-                or candidate.outcome is None \
-                or _exact_direction(getattr(
-                    getattr(candidate.outcome, "signal", None),
-                    "direction", None)) == 0:
+        try:
+            if not _identity_ok(self) \
+                    or type(candidate) is not Candidate \
+                    or type(candidate.playbook) is not str \
+                    or type(self.name) is not str \
+                    or candidate.playbook != self.name \
+                    or candidate.outcome is None \
+                    or lying_dunders(type(candidate.outcome)) \
+                    or _exact_direction(getattr(
+                        getattr(candidate.outcome, "signal",
+                                None),
+                        "direction", None)) == 0:
+                return False, "candidate is not this playbook's own"
+            if not isinstance(ctx, EngineContext):
+                return False, "no engine context"
+            return self.check_live_signal(
+                candidate.outcome.signal, ctx,
+                candidate.context)
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - evil candidate
             return False, "candidate is not this playbook's own"
-        if not isinstance(ctx, EngineContext):
-            return False, "no engine context"
-        return self.check_live_signal(candidate.outcome.signal, ctx,
-                                      candidate.context)
 
     def check_live_signal(self, signal, ctx: EngineContext,
                           context: dict | None = None) -> tuple[bool, str]:
@@ -1873,16 +2336,26 @@ class Playbook(abc.ABC):
                 direction=0, score=0.0,
                 reason="pattern_absent: no trigger direction",
                 trigger_context=trigger_ctx)
+        config_snap = _config_snapshot(self)
         try:
             found = self._tactical_pattern(
                 bars, direction, copy.deepcopy(trigger_ctx))
-        except Exception as exc:  # noqa: BLE001 - never breaks trigger
+        except (KeyboardInterrupt, GeneratorExit):
+            _config_changed_restore(self, config_snap)
+            raise
+        except BaseException as exc:  # noqa: BLE001 - never breaks trigger
+            _config_changed_restore(self, config_snap)
             return PlaybookVerdict(
                 playbook=name, status="invalid",
                 direction=direction, score=0.0,
-                reason="invalid: tactical pattern error: " + "".join(
-                    ch if 32 <= ord(ch) != 127 else " "
-                    for ch in f"{type(exc).__name__}: {exc}")[:400],
+                reason="invalid: tactical pattern error: "
+                + safe_error_text(exc),
+                trigger_context=trigger_ctx)
+        if _config_changed_restore(self, config_snap):
+            return PlaybookVerdict(
+                playbook=name, status="invalid",
+                direction=direction, score=0.0,
+                reason="invalid: config changed in evaluation",
                 trigger_context=trigger_ctx)
         if getattr(self, "name", None) != name \
                 or not _identity_ok(self):
@@ -1914,7 +2387,9 @@ class Playbook(abc.ABC):
             else:
                 try:
                     found = _plain_copy(found)
-                except Exception:  # noqa: BLE001
+                except (KeyboardInterrupt, GeneratorExit):
+                    raise
+                except BaseException:  # noqa: BLE001
                     found = None
         if not isinstance(found, dict):
             return PlaybookVerdict(
@@ -2044,7 +2519,9 @@ def _safe_deepcopy(value):
     killing the trigger evaluation for every playbook."""
     try:
         return copy.deepcopy(value)
-    except Exception:  # noqa: BLE001 - uncopyable, keep reference
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - uncopyable, keep reference
         if isinstance(value, dict):
             return {k: _safe_deepcopy(v) for k, v in value.items()}
         if isinstance(value, (list, tuple)):
@@ -2080,15 +2557,30 @@ def _bounded_plain(value, _budget=None, _depth=0):
     if value is None or type(value) is bool:
         return True, value
     if isinstance(value, datetime.datetime):
+        # Exact stamp or Timestamp only, rebuilt plain: a
+        # datetime subclass answers comparisons per read.
+        if type(value) not in (datetime.datetime,
+                               pd.Timestamp):
+            return False, None
         try:
             if type(value.year) is not int:  # NaT year is NaN
                 return False, None
-        except Exception:  # noqa: BLE001 - evil stamp absent
+            plain_stamp = datetime.datetime(
+                value.year, value.month, value.day,
+                value.hour, value.minute, value.second,
+                value.microsecond, tzinfo=value.tzinfo,
+                fold=value.fold)
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - evil stamp absent
             return False, None
-        return True, value
+        return True, plain_stamp
     if isinstance(value, str):
         plain = str.__str__(value)
-        return (len(plain) <= 1000), plain
+        return (len(plain) <= 1000
+                and not secret_shaped(plain)
+                and all(ord(ch) >= 32 and ord(ch) != 127
+                        for ch in plain)), plain
     if isinstance(value, bool):
         return True, bool(value)
     if isinstance(value, int):
@@ -2105,7 +2597,8 @@ def _bounded_plain(value, _budget=None, _depth=0):
             return False, None
         out = {}
         for k, v in value.items():
-            if type(k) is not str or not clean_text(k):
+            if type(k) is not str or not clean_text(k) \
+                    or secret_fact_key(k):
                 return False, None
             ok, plain_v = _bounded_plain(
                 v, _budget, _depth + 1)
@@ -2157,7 +2650,8 @@ def _copy_bars(bars):
                 return _BARS_UNREADABLE
             out, seen = {}, set()
             for k, v in bars.items():
-                if type(k) is not str or not clean_text(k):
+                if type(k) is not str or not clean_text(k) \
+                    or secret_fact_key(k):
                     return _BARS_UNREADABLE
                 norm = normalize_key(k)
                 if norm in seen:
@@ -2178,7 +2672,9 @@ def _copy_bars(bars):
                 else tuple(items)
         ok, plain = _bounded_plain(bars)
         return plain if ok else _BARS_UNREADABLE
-    except Exception:  # noqa: BLE001 - evil bars absent
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - evil bars absent
         return _BARS_UNREADABLE
 
 
@@ -2267,7 +2763,8 @@ def _sanitize_trigger_facts(out: dict) -> dict:
     for key, value in out.items():
         if key in _TRIGGER_KNOWN_KEYS or len(clean) >= 64:
             continue
-        if type(key) is not str or not clean_text(key):
+        if type(key) is not str or not clean_text(key) \
+                or secret_fact_key(key):
             continue
         ok, plain = _bounded_plain(value)
         if ok:
@@ -2292,7 +2789,9 @@ def snapshot_trigger_context(ctx) -> dict:
         raw = {}
         try:
             items = list(ctx.items())
-        except Exception:  # noqa: BLE001 - evil dict absent
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - evil dict absent
             return {"direction": 0}
         if len(items) > 256:
             return {"direction": 0}
@@ -2325,7 +2824,9 @@ def snapshot_trigger_context(ctx) -> dict:
         for key in _TRIGGER_KNOWN_KEYS:
             try:
                 value = getattr(ctx, key)
-            except Exception:  # noqa: BLE001,S112 - absent
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001,S112 - absent
                 continue
             if key in ("zone", "entry", "stop", "target",
                        "invalidation", "direction",
@@ -2483,7 +2984,9 @@ def evaluate_all_playbooks(playbooks, bars, ctx) -> list[PlaybookVerdict]:
                 # A roster past any registry census is a
                 # junk/DoS roster: nobody votes (round9).
                 return []
-    except Exception:  # noqa: BLE001 - evil roster iterates nobody
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - evil roster iterates nobody
         return []
     trigger_direction = _exact_direction(
         snapshot_trigger_context(ctx).get("direction"))
@@ -2496,7 +2999,9 @@ def evaluate_all_playbooks(playbooks, bars, ctx) -> list[PlaybookVerdict]:
         # double-counts its vote in every ranking sum.
         try:
             name = getattr(pb, "name", None)
-        except Exception:  # noqa: BLE001 - evil name absent
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - evil name absent
             name = None
         # A junk-text name is no identity: it is journalled
         # verbatim downstream (round9).
@@ -2519,7 +3024,9 @@ def evaluate_all_playbooks(playbooks, bars, ctx) -> list[PlaybookVerdict]:
         else:
             try:
                 evaluable = callable(getattr(pb, "evaluate", None))
-            except Exception:  # noqa: BLE001 - evil attr absent
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001 - evil attr absent
                 evaluable = False
             norm_name = "" if evaluable else normalize_key(
                 attribution)
@@ -2536,12 +3043,15 @@ def evaluate_all_playbooks(playbooks, bars, ctx) -> list[PlaybookVerdict]:
                 reason="invalid: playbook has no exact name",
                 trigger_context=snapshot_trigger_context(ctx)))
             continue
+        config_snap = _config_snapshot(pb)
         try:
             # Each playbook gets its OWN snapshot: mutating
             # the shared ctx flipped the next playbook's
             # trigger direction (census7a).
             verdict = pb.evaluate(
                 bars, snapshot_trigger_context(ctx))
+            if _config_changed_restore(pb, config_snap):
+                raise ValueError("config changed in evaluation")
             if getattr(pb, "name", None) != name or (
                     isinstance(pb, Playbook)
                     and not _identity_ok(pb)):
@@ -2583,17 +3093,22 @@ def evaluate_all_playbooks(playbooks, bars, ctx) -> list[PlaybookVerdict]:
                         ("location", _bounded_plain(
                             verdict.location)[1])):
                     object.__setattr__(snap, field_name, plain)
-            except Exception:  # noqa: BLE001
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001
                 raise ValueError(
                     "verdict facts unreadable") from None
             verdicts.append(snap)
-        except Exception as exc:  # noqa: BLE001 - one bad playbook
+        except (KeyboardInterrupt, GeneratorExit):
+            _config_changed_restore(pb, config_snap)
+            raise
+        except BaseException as exc:  # noqa: BLE001 - one bad playbook
+            _config_changed_restore(pb, config_snap)
             # The reason is journalled verbatim: an exception
             # string carrying newlines/control chars injects
-            # fake journal lines (round8).
-            detail = "".join(
-                ch if 32 <= ord(ch) != 127 else " "
-                for ch in f"{type(exc).__name__}: {exc}")[:400]
+            # fake journal lines (round8); credential-shaped
+            # messages redact whole (round10).
+            detail = safe_error_text(exc)
             verdicts.append(PlaybookVerdict(
                 playbook=attribution,
                 status="invalid", direction=_exact_direction(

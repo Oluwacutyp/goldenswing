@@ -107,7 +107,7 @@ class _VolExpansionBase(Playbook):
         the frame handed to live_signal is this TF's."""
         # Only the family's formation clocks: a junk clock
         # would silently re-label the scan's geometry.
-        if isinstance(tf, str) and tf in _vol.FORMATION_TFS:
+        if type(tf) is str and tf in _vol.FORMATION_TFS:
             self._tf = tf
 
     def set_situation(self, snapshot) -> None:

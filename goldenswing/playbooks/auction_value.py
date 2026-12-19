@@ -71,7 +71,15 @@ from ..live.shared_mechanisms import (
     declare_ladder,
 )
 from .base import Candidate, EngineContext, Playbook
-from .signal_sanity import signal_sane
+from .live_band import facts_secret_free, secret_text
+from .signal_sanity import (
+    context_of,
+    fin,
+    fin_pos,
+    instrument_ok,
+    signal_sane,
+    snapshot_signal,
+)
 from .sweep_reversal import strict_band_ok
 
 FAMILY = "auction_value"
@@ -98,28 +106,65 @@ EXPECTED_HOLD_BARS = 16
 LVN_FAST_EXPIRY_BARS = 8
 
 
+_EXACT_NUMBERS = (int, float, np.float16, np.float32, np.float64,
+                  np.int8, np.int16, np.int32, np.int64,
+                  np.uint8, np.uint16, np.uint32, np.uint64)
+
+
 def _fin(v) -> float | None:
-    """Finite float or None — corrupt geometry is absent,
-    never a level."""
-    if isinstance(v, bool):
+    """Exact finite float or None — string/bool/subclass
+    geometry is absent, never coerced into a level
+    (round10)."""
+    if type(v) not in _EXACT_NUMBERS:
         return None
-    try:
-        v = float(v)
-    except (TypeError, ValueError):
-        return None
+    v = float(v)
     return v if math.isfinite(v) else None
+
+
+def _clean_id(v):
+    if type(v) is not str or not 1 <= len(v) <= 128 \
+            or secret_text(v) or any(
+                ch.isspace() for ch in v):
+        return None
+    return v
+
+
+def _zone_near(entry, direction, zones):
+    entry_f = _fin(entry)
+    if entry_f is None or entry_f <= 0 or type(direction) \
+            not in (int, np.int64, np.int32) \
+            or int(direction) not in (1, -1) \
+            or type(zones) not in (list, tuple) \
+            or len(zones) > 1000:
+        return None
+    direction = int(direction)
+    best = None
+    for z in zones:
+        if type(z) is not dict:
+            continue
+        bottom, top = _fin(z.get("bottom")), _fin(z.get("top"))
+        near = bottom if direction > 0 else top
+        far = top if direction > 0 else bottom
+        if near is None or near <= 0 or (
+                far is not None and (
+                    far <= 0 or (far - near) * direction < 0
+                    or abs(far - near) > near)):
+            continue
+        if (near - entry_f) * direction <= 0 \
+                or abs(near - entry_f) > entry_f * 0.05:
+            continue
+        if best is None or (near - best) * direction < 0:
+            best = near
+    return best
 
 
 def _bar_ok(o, h, l, c) -> bool:
     # _fin per value, inlined (perf4): identical verdicts
     # — bool/non-numeric/non-finite/non-positive absent.
-    if isinstance(o, bool) or isinstance(h, bool) \
-            or isinstance(l, bool) or isinstance(c, bool):
+    vals = [_fin(o), _fin(h), _fin(l), _fin(c)]
+    if any(v is None for v in vals):
         return False
-    try:
-        o, h, l, c = float(o), float(h), float(l), float(c)
-    except (TypeError, ValueError):
-        return False
+    o, h, l, c = vals
     return (math.isfinite(o) and math.isfinite(h)
             and math.isfinite(l) and math.isfinite(c)
             and o > 0 and h > 0 and l > 0 and c > 0
@@ -130,14 +175,16 @@ def _trigger_arrays(df):
     """(open, high, low, close) float arrays or None when
     the trigger frame cannot carry a read (missing /
     duplicated / non-numeric columns)."""
-    if not isinstance(df, pd.DataFrame) or not {
-            "open", "high", "low", "close"}.issubset(df.columns) \
-            or df.columns.duplicated().any():
-        return None
     try:
-        return tuple(df[k].to_numpy(dtype=float)
+        from .base import sound_ohlc_frame
+        if not sound_ohlc_frame(df) or (
+                isinstance(df.index, pd.DatetimeIndex) and (
+                    df.index.has_duplicates
+                    or not df.index.is_monotonic_increasing)):
+            return None
+        return tuple(df[k].to_numpy(dtype=float).copy()
                      for k in ("open", "high", "low", "close"))
-    except (TypeError, ValueError):
+    except Exception:  # noqa: BLE001 - degenerate absent
         return None
 
 
@@ -153,13 +200,24 @@ def _value_block(state: dict | None) -> dict | None:
     and arm records: levels, day, migration — and the
     volume basis, named on every record (tick volume,
     never dressed as traded volume)."""
-    if not state or state.get("status") != "ok":
+    if type(state) is not dict or state.get("status") != "ok" \
+            or not facts_secret_free(state):
         return None
-    return {"poc": state["poc"], "vah": state["vah"],
-            "val": state["val"],
-            "day_key": state.get("day_key"),
-            "bars": state.get("bars"),
-            "volume_basis": state.get("volume_basis"),
+    poc, vah, val = (_fin(state.get("poc")), _fin(state.get("vah")),
+                     _fin(state.get("val")))
+    bars = state.get("bars")
+    if None in (poc, vah, val) or min(poc, vah, val) <= 0 \
+            or not val <= poc <= vah \
+            or vah - val > val \
+            or _clean_id(state.get("day_key")) is None \
+            or type(bars) is not int or not 0 <= bars <= 100000 \
+            or state.get("volume_basis") != "tick_volume" \
+            or not (state.get("migration") is None
+                    or type(state.get("migration")) in (str, dict)):
+        return None
+    return {"poc": poc, "vah": vah, "val": val,
+            "day_key": state.get("day_key"), "bars": bars,
+            "volume_basis": "tick_volume",
             "migration": state.get("migration")}
 
 
@@ -189,8 +247,58 @@ class _AuctionValueBase(Playbook):
         # tradable shape (exact direction/bar, invalidation on
         # the loss side, targets ahead) — a scanner regression
         # minting wrong-side geometry dies here, not at the desk.
+        ok, reason = instrument_ok(
+            ctx, ("XAUUSD", "GC=F"), "XAUUSD")
+        if not ok:
+            return False, reason
         ok, reason = signal_sane(signal, ctx)
-        return strict_band_ok(signal, ctx) if ok else (ok, reason)
+        if not ok:
+            return ok, reason
+        ok, reason = strict_band_ok(signal, ctx)
+        if not ok:
+            return ok, reason
+        # Fact gate (round10): this family's own kind/score
+        # and the value facts it claims, at the entry scale.
+        snap = snapshot_signal(signal)
+        hypothesis = {
+            "auction_value_acceptance": "value_acceptance",
+            "auction_value_rejection":
+                "value_rejection_rotation",
+            "auction_lvn_traversal": "lvn_traversal",
+        }.get(self.name)
+        if snap is None or snap["kind"] != self.name \
+                or fin(snap["score"]) is None \
+                or not 62.0 <= fin(snap["score"]) <= 68.0:
+            return False, "signal is not this auction setup"
+        c = context_of(signal, context)
+        entry = fin_pos(snap["entry_ref"])
+        value = c.get("value") if type(c) is dict else None
+        probe = c.get("probe") if type(c) is dict else None
+        if not facts_secret_free(c) \
+                or c.get("family") != FAMILY \
+                or c.get("hypothesis") != hypothesis \
+                or c.get("formation_tf") != FORMATION_TF \
+                or c.get("trigger_tf") != TRIGGER_TF \
+                or c.get("entry_tf") != TRIGGER_TF \
+                or c.get("expected_hold_bars") != EXPECTED_HOLD_BARS \
+                or c.get("volume_basis") != "tick_volume" \
+                or not (c.get("situation_id") is None
+                        or _clean_id(c.get("situation_id"))) \
+                or type(value) is not dict or type(probe) is not dict:
+            return False, "missing auction setup facts"
+        block = _value_block({**value, "status": "ok"})
+        extreme = _fin(probe.get("extreme_price"))
+        terms = c.get("invalidation_terms")
+        if block is None or entry is None \
+                or not entry * 0.5 <= block["poc"] <= entry * 2.0 \
+                or extreme is None \
+                or not entry * 0.5 <= extreme <= entry * 2.0 \
+                or type(terms) not in (list, tuple) \
+                or len(terms) > 32 or any(
+                    type(t) is not str or secret_text(t)
+                    for t in terms):
+            return False, "auction facts foreign/incoherent"
+        return True, ""
 
     def __init__(self) -> None:
         self._processed = -1  # last TRIGGER bar scanned
@@ -213,9 +321,13 @@ class _AuctionValueBase(Playbook):
         """The formation clock + its frame for the scan
         about to run (the scan's own frame is the trigger
         clock's)."""
-        if tf and str(tf) in _av.TRIGGER_TF_DOWN:
-            self._formation_tf = str(tf)
-        self._formation_frame = frame
+        if type(tf) is str and tf in _av.TRIGGER_TF_DOWN:
+            self._formation_tf = tf
+            self._formation_frame = frame
+        else:
+            # Respelled clock (round10): frame absent, never
+            # silently read on the default clock.
+            self._formation_frame = None
         # A new formation frame invalidates the cached trend
         # momentum read (it is a read ON that frame).
         self._trend_prep = None
@@ -223,7 +335,8 @@ class _AuctionValueBase(Playbook):
     def set_situation(self, snapshot) -> None:
         """Thread the current MarketSituation snapshot (a
         dict in live/situation.py's schema, or None)."""
-        self._situation = snapshot
+        self._situation = snapshot if type(snapshot) is dict \
+            else None
 
     @property
     def _trigger_tf(self) -> str:
@@ -272,11 +385,12 @@ class _AuctionValueBase(Playbook):
         re-entry anchor — the zone this family offers,
         stamped explicitly so the S1 shared anchor resolves
         it (precedence 1) and the shared hold can judge it."""
-        if not isinstance(state, dict) \
+        if type(state) is not dict \
                 or state.get("status") != "ok":
             return None
         top, bottom = _fin(state.get("vah")), _fin(state.get("val"))
-        if top is None or bottom is None or top < bottom:
+        if top is None or bottom is None or bottom <= 0 \
+                or top < bottom or top - bottom > bottom:
             return None
         return {"top": top,
                 "bottom": bottom,
@@ -287,8 +401,8 @@ class _AuctionValueBase(Playbook):
 
     def _situation_id(self):
         snap = self._situation
-        if isinstance(snap, dict):
-            return snap.get("situation_id")
+        if type(snap) is dict:
+            return _clean_id(snap.get("situation_id"))
         return None
 
     def _next_zone(self, entry: float, direction: int):
@@ -299,31 +413,16 @@ class _AuctionValueBase(Playbook):
         beyond (the caller falls back to the measured
         projection and says so)."""
         snap = self._situation
-        if not isinstance(snap, dict) \
-                or direction not in (1, -1) \
-                or isinstance(direction, bool) \
-                or _fin(entry) is None:
+        if type(snap) is not dict:
             return None
         location = snap.get("location")
-        if not isinstance(location, dict):
+        if type(location) is not dict:
             return None
         zones = location.get(
-            "zones_above" if direction > 0 else "zones_below")
-        if not isinstance(zones, (list, tuple)):
-            return None
-        best = None
-        for z in zones:
-            if not isinstance(z, dict):
-                continue
-            near = _fin(z.get("bottom") if direction > 0
-                        else z.get("top"))
-            if near is None:
-                continue
-            if (near - entry) * direction <= 0:
-                continue
-            if best is None or (near - best) * direction < 0:
-                best = near
-        return best
+            "zones_above" if direction == 1 else "zones_below") \
+            if type(direction) in (int, np.int64, np.int32) \
+            and int(direction) in (1, -1) else None
+        return _zone_near(entry, direction, zones)
 
     # -- arming (the runner's detection journal) --------------
 
@@ -467,8 +566,9 @@ class _AuctionValueBase(Playbook):
         if not isinstance(df, pd.DataFrame) or len(df) < 30 \
                 or self._formation_frame is None:
             return []
-        mode = exit_mode or self.default_exit_mode
-        if mode not in ("control", "ladder"):
+        mode = self.default_exit_mode if exit_mode is None \
+            else exit_mode
+        if type(mode) is not str or mode not in ("control", "ladder"):
             raise ValueError(
                 f"unknown exit_mode {mode!r} (want 'control' "
                 "or 'ladder')")
@@ -548,7 +648,8 @@ class _AuctionValueBase(Playbook):
                 "outside_closes": seq["outside_closes"]},
             "invalidation_terms": list(terms),
         }
-        ctx.update(extra)
+        if type(extra) is dict and facts_secret_free(extra):
+            ctx.update(extra)
         return ctx
 
     def _signal(self, *, index, timestamp, direction, score,
@@ -556,15 +657,44 @@ class _AuctionValueBase(Playbook):
                 targets, atr, context) -> GoldenSignal | None:
         # A corrupt geometry never becomes a signal:
         # direction exactly +-1, every level finite.
-        if direction not in (1, -1) \
-                or isinstance(direction, bool):
+        import copy as _copy
+        import datetime as _dt
+        if type(direction) not in (int, np.int64, np.int32) \
+                or int(direction) not in (1, -1) \
+                or type(index) is not int or index < 0 \
+                or not isinstance(timestamp, (_dt.datetime,
+                                              pd.Timestamp)) \
+                or type(factors) not in (list, tuple) \
+                or len(factors) > 32 or any(
+                    type(f) is not str or secret_text(f)
+                    for f in factors) \
+                or type(entry_zone) not in (list, tuple) \
+                or len(entry_zone) != 2 \
+                or type(targets) not in (list, tuple) \
+                or not 1 <= len(targets) <= 32 \
+                or type(context) is not dict \
+                or not facts_secret_free(context):
             return None
+        direction = int(direction)
         levels = [_fin(entry_ref), _fin(invalidation),
                   _fin(atr), _fin(score),
                   _fin(entry_zone[0]), _fin(entry_zone[1])]
         targets = [_fin(t) for t in targets]
         if any(v is None for v in levels) or not targets \
                 or any(t is None for t in targets):
+            return None
+        entry_f, inv_f, atr_f, score_f = levels[:4]
+        zlo, zhi = levels[4], levels[5]
+        risk = (entry_f - inv_f) * direction
+        if min(entry_f, inv_f, atr_f) <= 0 \
+                or not 62.0 <= score_f <= 68.0 \
+                or atr_f > entry_f * 0.05 \
+                or not entry_f * 1e-5 <= risk <= entry_f * 0.05 \
+                or not zlo <= entry_f <= zhi \
+                or zhi - zlo > entry_f \
+                or any(t <= 0 or (t - entry_f) * direction <= 0
+                       or abs(t - entry_f) > entry_f
+                       for t in targets):
             return None
         # Targets ride nearest-first, strictly ordered — the
         # universal signal contract (Setup, declare_ladder and
@@ -588,7 +718,7 @@ class _AuctionValueBase(Playbook):
             invalidation=float(invalidation),
             targets=[float(t) for t in targets],
             atr=float(atr))
-        sig.live_context = dict(context)
+        sig.live_context = _copy.deepcopy(context)
         return sig
 
 

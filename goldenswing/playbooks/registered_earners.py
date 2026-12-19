@@ -86,7 +86,15 @@ from .market_maker import build_context, gen_pools, gen_triggers
 from .owner_method import Trigger, simulate
 from .owner_shape import SLEEVE_BASE_SCORE, floor_legs
 from .sequence_composition import conviction_sequence_triggers, mm2_triggers
-from .signal_sanity import clean_text, facts_keys_ok, snapshot_signal
+from .signal_sanity import (
+    clean_text,
+    facts_keys_ok,
+    frame_scale_ok,
+    safe_echo,
+    safe_error_text,
+    secret_free_facts,
+    snapshot_signal,
+)
 from .strategy_breadth import chart_pattern_trades, ichimoku_trades, structure_states
 from .sweep_reclaim import detect as sweep_detect
 from .sweep_reclaim import simulate as sweep_simulate
@@ -169,6 +177,8 @@ def _setup_facts(context, signal, name):
         signal, "live_context", None)
     if not isinstance(c, dict) or type(name) is not str:
         return None, "setup facts absent or unreadable"
+    if not secret_free_facts(c):
+        return None, "setup facts carry a credential"
     # Plain facts: a dict/str subclass lies per read (kind
     # __eq__/__ne__ answering for this earner), and caller
     # mutation after the gate must not rewrite the setup.
@@ -180,7 +190,9 @@ def _setup_facts(context, signal, name):
         return None, "setup facts carry respelled keys"
     try:
         c = _plain_copy(c)
-    except Exception:  # noqa: BLE001 - duplicate keys refuse
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - duplicate keys refuse
         return None, "setup facts unreadable"
     need = ("entry", "stop", "target", "direction", name)
     missing = [k for k in need if k not in c]
@@ -189,7 +201,7 @@ def _setup_facts(context, signal, name):
     d = _exact_direction(c["direction"])
     if d == 0:
         return None, (f"direction must be +/-1, "
-                      f"got {c['direction']!r}")
+                      f"got {safe_echo(c['direction'])}")
     prices = [_finite_number(c[k])
               for k in ("entry", "stop", "target")]
     if any(v is None or v <= 0 or v > 10 ** 7 for v in prices):
@@ -225,7 +237,7 @@ def _setup_facts(context, signal, name):
             return None, "signal direction disagrees with setup"
         sig_kind = snap.get("kind")
         if type(sig_kind) is not str or sig_kind != name:
-            return None, f"signal kind {sig_kind!r} != {name!r}"
+            return None, f"signal kind {safe_echo(sig_kind)} != {safe_echo(name)}"
         for attr, want in (("entry_ref", prices[0]),
                            ("invalidation", prices[1])):
             got = _finite_number(snap.get(attr))
@@ -340,7 +352,9 @@ def _roster_cache_key(outer_cls, roster_cls, ctx, threaded):
             parts.append((tf, fk))
         return (outer_cls, roster_cls, df_key, tuple(parts),
                 instrument, float(years), float(balance))
-    except Exception:  # noqa: BLE001 - unhashable: fresh
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - unhashable: fresh
         return None
 
 
@@ -356,13 +370,17 @@ def _roster_inner_cached(key, build):
         _ROSTER_CACHE[key] = _ROSTER_CACHE.pop(key)
         try:
             return copy.deepcopy(hit)
-        except Exception:  # noqa: BLE001 - store unreadable
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - store unreadable
             _ROSTER_CACHE.pop(key, None)
     inner = build()
     if type(inner) is list:
         try:
             stored = copy.deepcopy(inner)
-        except Exception:  # noqa: BLE001 - uncopyable: fresh
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - uncopyable: fresh
             return inner
         while len(_ROSTER_CACHE) >= _ROSTER_CACHE_MAX:
             _ROSTER_CACHE.pop(next(iter(_ROSTER_CACHE)))
@@ -412,18 +430,35 @@ class _EarnerBase(Playbook):
         if not _pin_ok_class(type(self)):
             return False
         spread = getattr(self, "spread", None)
+        if type(spread) not in _EXACT_NUMBERS:
+            return False
+        try:
+            spread_f = float(spread)
+        except (OverflowError, ValueError):
+            return False
+        # Measured vocabulary dress (round10): a junk/huge
+        # target_r or timeout subclass crashed the scan or
+        # minted a different exit shape under the name.
+        target_r = _finite_number(
+            getattr(self, "target_r", None))
+        timeout = getattr(self, "timeout", None)
         return type(getattr(self, "name", None)) is str \
             and bool(self.name) \
-            and type(spread) in _EXACT_NUMBERS \
-            and math.isfinite(float(spread)) \
-            and 0 <= float(spread) <= 100
+            and math.isfinite(spread_f) \
+            and 0 <= spread_f <= 100 \
+            and target_r is not None \
+            and 0 < target_r <= 100 \
+            and type(timeout) is int \
+            and 1 <= timeout <= 100000
 
     @property
     def frames_threaded(self) -> bool:
         try:
             return all(f is not None and len(f) for f in
                        (self._m5, self._h1, self._h4))
-        except Exception:  # noqa: BLE001 - forged frame absent
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - forged frame absent
             return False
 
     # -- subclass hook: (frame, offset, [(Trigger, evidence), ...])
@@ -437,7 +472,9 @@ class _EarnerBase(Playbook):
         try:
             ext, internal, align = structure_states(
                 m15, self._m5, self._h1, self._h4)
-        except Exception:  # noqa: BLE001 - junk frame absent, never crash
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - junk frame absent, never crash
             return None
         return ext, internal, align
 
@@ -451,7 +488,7 @@ class _EarnerBase(Playbook):
             # only the later gate refused (round9).
             self.last_error = (
                 "validated instrument is gold, got "
-                f"{getattr(ctx, 'instrument', None)!r}")
+                f"{safe_echo(getattr(ctx, 'instrument', None))}")
             return []
         frame = _norm(ctx.df)
         if frame is None or len(frame) < 320:
@@ -465,10 +502,12 @@ class _EarnerBase(Playbook):
             scan = scan.reset_index(drop=True)
         try:
             pairs = self._triggers(scan)
-        except Exception as exc:  # noqa: BLE001 - journaled via last_error
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException as exc:  # noqa: BLE001 - journaled via last_error
             # Never silent: a swallowed defect reads as a dead
             # earner live (liveaudit 2026-12-12). Runner journals.
-            self.last_error = f"{type(exc).__name__}: {exc}"
+            self.last_error = safe_error_text(exc)
             return []
         # Every threaded frame present, and the scan frame,
         # must be its labelled TF (checked after trigger
@@ -503,9 +542,12 @@ class _EarnerBase(Playbook):
                   if self._scan_tf == "M15" else None)
         out: list[Candidate] = []
         active_until = -1
-        if type(pairs) not in (list, tuple):
+        if type(pairs) not in (list, tuple) \
+                or len(pairs) > 100000:
             self.last_error = "trigger producer returned no list"
             return []
+        scan_median = float(np.median(
+            frame["close"].to_numpy(float)))
         clean = []
         for pair in pairs:
             if type(pair) not in (list, tuple) or len(pair) != 2:
@@ -524,7 +566,12 @@ class _EarnerBase(Playbook):
                     or (prices[2] - prices[0]) * d \
                     <= prices[0] * 1e-9 \
                     or (prices[2] - prices[0]) * d > prices[0] \
-                    or not isinstance(evidence, dict):
+                    or not 0.5 * scan_median <= prices[0] \
+                    <= 2.0 * scan_median \
+                    or not isinstance(evidence, dict) \
+                    or not secret_free_facts(evidence):
+                # Foreign-scale / credential-bearing trigger
+                # facts mint nothing (round10).
                 continue
             # Plain facts only downstream: the raw trigger's
             # lying float/str fields never reach the candidate.
@@ -537,7 +584,9 @@ class _EarnerBase(Playbook):
                                   getattr(trig, "kind", "")),
                               _plain_copy(
                                   getattr(trig, "zone", None))))
-            except Exception:  # noqa: BLE001,S112
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001,S112
                 continue
         seen_trig = set()
         for idx, d, prices, evidence, kind, zone in sorted(
@@ -650,7 +699,7 @@ class _EarnerBase(Playbook):
         if not _gold_ctx_ok(ctx):
             return False, (
                 "validated universe is gold, got "
-                f"{getattr(ctx, 'instrument', None)!r}")
+                f"{safe_echo(getattr(ctx, 'instrument', None))}")
         facts, err = _setup_facts(context, signal, self.name)
         if facts is None:
             return False, err
@@ -658,6 +707,11 @@ class _EarnerBase(Playbook):
         risk = (entry - stop) * d
         if risk <= 0:
             return False, f"stop on the wrong side (risk {risk:.4f})"
+        ctx_df = getattr(ctx, "df", None) \
+            if ctx is not None else None
+        if signal is not None and ctx_df is not None \
+                and not frame_scale_ok(entry, ctx_df):
+            return False, "entry off the chart scale"
         target_r = _finite_number(self.target_r)
         if target_r is None or target_r <= 0:
             return False, "declared target_r unreadable"
@@ -715,8 +769,8 @@ class _ConvictionSeqBase(_EarnerBase):
 
     def _check_evidence(self, ev, d):
         if ev.get("trigger") != self.trigger_kind:
-            return False, (f"trigger {ev.get('trigger')!r} != "
-                           f"{self.trigger_kind!r}")
+            return False, (f"trigger {safe_echo(ev.get('trigger'))} != "
+                           f"{safe_echo(self.trigger_kind)}")
         conv = _finite_number(ev.get("conviction"))
         if conv is None or conv < 3.0:
             return False, (f"conviction {conv} below advance "
@@ -765,30 +819,10 @@ class MMDisplacementPlaybook(_EarnerBase):
         "nothing — never guessed.")
 
     def _identity_ok(self) -> bool:
-        # Instance-shadowed identity executes a different
-        # measured shape under a registered (killable) name
-        # the census never counted (census7a; hierarchy
-        # earners already refuse this).
-        for attr in ("name", "target_r", "timeout", "_scan_tf",
-                     "measured", "trigger_kind", "variant",
-                     "earner_key", "kind", "short_only",
-                     "min_score", "roster_name", "_bias_attr"):
-            if attr in self.__dict__:
-                mine = self.__dict__[attr]
-                theirs = getattr(type(self), attr, None)
-                if type(mine) is not type(theirs) \
-                        or mine != theirs:
-                    return False
-        # Class-level mutation after creation is the same
-        # different measured shape (census8a).
-        if not _pin_ok_class(type(self)):
-            return False
-        spread = getattr(self, "spread", None)
-        return type(getattr(self, "name", None)) is str \
-            and bool(self.name) \
-            and type(spread) in _EXACT_NUMBERS \
-            and math.isfinite(float(spread)) \
-            and 0 <= float(spread) <= 100
+        # Same measured-identity gate as _EarnerBase; the
+        # duplicated copy missed vocabulary/spread-overflow
+        # hardening (round10).
+        return super()._identity_ok()
 
     @property
     def frames_threaded(self) -> bool:
@@ -938,7 +972,7 @@ class SweepReclaimAPlaybook(_EarnerBase):
 
     def _check_evidence(self, ev, d):
         if ev.get("grade") != "A+":
-            return False, (f"grade {ev.get('grade')!r} != A+ — "
+            return False, (f"grade {safe_echo(ev.get('grade'))} != A+ — "
                            f"strict A+-only is the measured shape")
         return True, ""
 
@@ -957,8 +991,8 @@ class _ChartPatternBase(_EarnerBase):
 
     def _check_evidence(self, ev, d):
         if ev.get("variant") != self.variant:
-            return False, (f"variant {ev.get('variant')!r} != "
-                           f"{self.variant!r} — the measured shape")
+            return False, (f"variant {safe_echo(ev.get('variant'))} != "
+                           f"{safe_echo(self.variant)} — the measured shape")
         if self.short_only and d != -1:
             return False, (f"{self.name} is short-only by "
                            f"construction; upside mirror measured "
@@ -1027,30 +1061,10 @@ class _MtfPatternBase(_EarnerBase):
         {"M5": "_m15", "M15": "_h1", "H1": "_h4", "H4": "_d1"})
 
     def _identity_ok(self) -> bool:
-        # Instance-shadowed identity executes a different
-        # measured shape under a registered (killable) name
-        # the census never counted (census7a; hierarchy
-        # earners already refuse this).
-        for attr in ("name", "target_r", "timeout", "_scan_tf",
-                     "measured", "trigger_kind", "variant",
-                     "earner_key", "kind", "short_only",
-                     "min_score", "roster_name", "_bias_attr"):
-            if attr in self.__dict__:
-                mine = self.__dict__[attr]
-                theirs = getattr(type(self), attr, None)
-                if type(mine) is not type(theirs) \
-                        or mine != theirs:
-                    return False
-        # Class-level mutation after creation is the same
-        # different measured shape (census8a).
-        if not _pin_ok_class(type(self)):
-            return False
-        spread = getattr(self, "spread", None)
-        return type(getattr(self, "name", None)) is str \
-            and bool(self.name) \
-            and type(spread) in _EXACT_NUMBERS \
-            and math.isfinite(float(spread)) \
-            and 0 <= float(spread) <= 100
+        # Same measured-identity gate as _EarnerBase; the
+        # duplicated copy missed vocabulary/spread-overflow
+        # hardening (round10).
+        return super()._identity_ok()
 
     @property
     def frames_threaded(self) -> bool:
@@ -1065,11 +1079,11 @@ class _MtfPatternBase(_EarnerBase):
 
     def _check_evidence(self, ev, d):
         if ev.get("variant") != self.variant:
-            return False, (f"variant {ev.get('variant')!r} != "
-                           f"{self.variant!r} — the measured shape")
+            return False, (f"variant {safe_echo(ev.get('variant'))} != "
+                           f"{safe_echo(self.variant)} — the measured shape")
         if ev.get("tf") != self._scan_tf:
-            return False, (f"tf {ev.get('tf')!r} != "
-                           f"{self._scan_tf!r} — pattern x TF shape")
+            return False, (f"tf {safe_echo(ev.get('tf'))} != "
+                           f"{safe_echo(self._scan_tf)} — pattern x TF shape")
         if self.short_only and d != -1:
             return False, (f"{self.name} is short-only by "
                            f"construction; upside mirror measured "
@@ -1260,9 +1274,11 @@ class _ObMidpointBase(_EarnerBase):
                 res = simulate_setup(
                     frame, setup, entry_mode="midpoint",
                     target_mode="liquidity_max")
-            except Exception as exc:  # noqa: BLE001 - one junk
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException as exc:  # noqa: BLE001 - one junk
                 # setup never kills the earner's other candidates
-                self.last_error = f"{type(exc).__name__}: {exc}"
+                self.last_error = safe_error_text(exc)
                 continue
             if res and _finite_number(res.get("r")) is not None \
                     and abs(float(res["r"])) <= 1e6 \
@@ -1290,6 +1306,11 @@ class _ObMidpointBase(_EarnerBase):
         risk = (entry - stop) * d
         if risk <= 0:
             return False, f"stop on the wrong side (risk {risk:.4f})"
+        ctx_df = getattr(ctx, "df", None) \
+            if ctx is not None else None
+        if signal is not None and ctx_df is not None \
+                and not frame_scale_ok(entry, ctx_df):
+            return False, "entry off the chart scale"
         if (target - entry) * d < 2.0 * risk - 1e-6 * risk:
             return False, (
                 f"target distance {(target - entry) * d:.4f} below "
@@ -1298,7 +1319,7 @@ class _ObMidpointBase(_EarnerBase):
 
     def _check_evidence(self, ev, d):
         if ev.get("trigger") != f"{self.kind}_midpoint":
-            return False, (f"trigger {ev.get('trigger')!r} != "
+            return False, (f"trigger {safe_echo(ev.get('trigger'))} != "
                            f"{self.kind}_midpoint")
         score = _finite_number(ev.get("score"))
         if score is None or score < self.min_score:
@@ -1435,7 +1456,7 @@ class _RosterHierBase(_EarnerBase):
         if ctx is None or not _gold_ctx_ok(ctx):
             self.last_error = (
                 "validated instrument is gold, got "
-                f"{getattr(ctx, 'instrument', None)!r}")
+                f"{safe_echo(getattr(ctx, 'instrument', None))}")
             return []
         frame = _norm(ctx.df)
         if frame is None or len(frame) < 40:
@@ -1456,8 +1477,10 @@ class _RosterHierBase(_EarnerBase):
                 return pb.candidates(ctx)
 
             inner = _roster_inner_cached(key, _build_inner)
-        except Exception as exc:  # noqa: BLE001 - journaled via last_error
-            self.last_error = f"{type(exc).__name__}: {exc}"
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException as exc:  # noqa: BLE001 - journaled via last_error
+            self.last_error = safe_error_text(exc)
             return []
         times = _times(frame)
         out: list[Candidate] = []
@@ -1538,7 +1561,9 @@ class _RosterHierBase(_EarnerBase):
             try:
                 context = _plain_copy(cand.context) \
                     if isinstance(cand.context, dict) else {}
-            except Exception:  # noqa: BLE001,S112
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001,S112
                 continue
             context.update({
                 "entry": entry, "stop": stop,

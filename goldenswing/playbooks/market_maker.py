@@ -93,7 +93,6 @@ from goldenswing.playbooks.owner_method import (
     simulate,
     swings,
 )
-from goldenswing.playbooks.signal_sanity import clean_text
 
 DUR = {"M5": 5, "M15": 15, "H1": 60, "H4": 240, "D1": 1440}
 
@@ -139,9 +138,22 @@ def _timed_frame(df) -> bool:
             or any(cols.count(c) != 1 for c in
                    ("open", "high", "low", "close")):
         return False
+    from .signal_sanity import normalize_key
+    if any(normalize_key(c) in ("open", "high", "low", "close",
+                                 "time", "volume") and c not in (
+            "open", "high", "low", "close", "time", "volume")
+            for c in cols):
+        return False  # respelled twin column
     dtype = df["time"].dtype
-    return isinstance(dtype, pd.DatetimeTZDtype) or (
-        isinstance(dtype, np.dtype) and dtype.kind == "M")
+    if not (isinstance(dtype, pd.DatetimeTZDtype) or (
+            isinstance(dtype, np.dtype) and dtype.kind == "M")):
+        return False
+    # One clock, strictly increasing (round10): duplicated /
+    # unsorted timestamps replay bars as new evidence.
+    times = df["time"]
+    return bool(len(times) == 0 or (
+        not times.isna().any() and not times.duplicated().any()
+        and times.is_monotonic_increasing))
 
 
 def _empty_context() -> Context:
@@ -165,7 +177,9 @@ def _snapshot_pools(pools, n: int):
         level = _finite_pos(getattr(pl, "level", None))
         avail = getattr(pl, "avail", None)
         kind = getattr(pl, "kind", "")
-        if side == 0 or level is None \
+        if kind not in ("equal", "swing", "pdh", "pdl", "asia",
+                        "london", "ny") or side == 0 \
+                or level is None \
                 or type(avail) not in _EXACT_INTS \
                 or not 0 <= int(avail) < n:
             continue
@@ -175,7 +189,7 @@ def _snapshot_pools(pools, n: int):
         seen.add(key)
         out.append(Pool(level=level, side=side,
                         avail=int(avail),
-                        kind=kind if clean_text(kind) else ""))
+                        kind=kind))
     return out
 
 
@@ -203,7 +217,12 @@ def asof_series(htf: pd.DataFrame, values: np.ndarray, tf: str,
                         and times.dtype.kind == "M")):
         return np.zeros(0, dtype=float)
     try:
-        values = np.asarray(values, dtype=float)
+        raw = np.asarray(values)
+        if raw.dtype == bool or not (
+                np.issubdtype(raw.dtype, np.integer)
+                or np.issubdtype(raw.dtype, np.floating)):
+            return np.full(len(times), np.nan)
+        values = raw.astype(float)
     except (TypeError, ValueError):
         return np.full(len(times), np.nan)
     if values.shape != (len(htf),):
@@ -226,7 +245,34 @@ class Context:
     dealing_mid: np.ndarray = None
     bias_htf: np.ndarray = None  # H4+H1 align (amendment)
 
+    def _arrays_ok(self) -> bool:
+        # Forged context arrays (round10): float bias, string
+        # keylevels and bool BOS buckets are not evidence.
+        try:
+            for arr in (self.bias, self.bias_htf):
+                a = np.asarray(arr)
+                if a.ndim != 1 or a.dtype == bool or not \
+                        np.issubdtype(a.dtype, np.integer) \
+                        or not set(np.unique(a).tolist()) \
+                        <= {-1, 0, 1}:
+                    return False
+            key = np.asarray(self.keylevel)
+            if key.ndim != 1 or key.dtype != bool:
+                return False
+            if type(self.bos_by_bar) is not dict:
+                return False
+            for k, bucket in self.bos_by_bar.items():
+                if type(k) not in _EXACT_INTS or type(bucket) \
+                        not in (list, tuple) or any(
+                            _exact_dir(bd) == 0 for bd in bucket):
+                    return False
+        except Exception:  # noqa: BLE001 - junk ctx absent
+            return False
+        return True
+
     def struct_ok(self, i: int, d: int) -> bool:
+        if not self._arrays_ok():
+            return False
         if type(i) not in _EXACT_INTS or _exact_dir(d) == 0 \
                 or type(self.bos_by_bar) is not dict:
             return False
@@ -241,7 +287,8 @@ class Context:
         return last == d
 
     def ok_seq(self, df, i: int, d: int) -> bool:
-        if type(i) not in _EXACT_INTS or _exact_dir(d) == 0:
+        if not self._arrays_ok() or type(i) not in _EXACT_INTS \
+                or _exact_dir(d) == 0:
             return False
         i, d = int(i), _exact_dir(d)
         try:
@@ -262,7 +309,8 @@ class Context:
         return conf and self.struct_ok(i, d)
 
     def ok(self, df, i: int, d: int) -> bool:
-        if type(i) not in _EXACT_INTS or _exact_dir(d) == 0:
+        if not self._arrays_ok() or type(i) not in _EXACT_INTS \
+                or _exact_dir(d) == 0:
             return False
         i, d = int(i), _exact_dir(d)
         try:
@@ -279,6 +327,16 @@ class Context:
 def build_context(m15, m5, h1, h4) -> Context:
     if not all(_timed_frame(f) for f in (m15, m5, h1, h4)):
         return _empty_context()
+    try:
+        med = [float(np.nanmedian(
+            f["close"].to_numpy(dtype=float)))
+            for f in (m15, m5, h1, h4)]
+    except Exception:  # noqa: BLE001 - unreadable scale
+        return _empty_context()
+    if not all(math.isfinite(m) and m > 0 for m in med) \
+            or any(not med[0] * 0.5 <= m <= med[0] * 2.0
+                   for m in med[1:]):
+        return _empty_context()  # foreign-scale timeframe
     d15 = direction_series(m15)
     d1 = asof_series(h1, direction_series(h1).astype(float), "H1",
                      m15["time"])
@@ -583,7 +641,14 @@ def run_cell(m15, triggers, spread=0.24):
         entry = _finite_pos(getattr(raw, "entry", None))
         stop = _finite_pos(getattr(raw, "stop", None))
         target = _finite_pos(getattr(raw, "target", None))
-        if not clean_text(kind) or d == 0 or entry is None \
+        if kind not in (
+                "ob_retest", "reaction", "cisd", "two_touch",
+                "breaker", "break_retest", "mm_full",
+                "mm_no_bias", "mm_no_premium_discount",
+                "mm_no_inducement", "mm_no_displacement",
+                "mm_no_retest", "mm_no_confirm_struct",
+                "mm_fixed_target", "mm_any_swing_pool") \
+                or d == 0 or entry is None \
                 or stop is None or target is None \
                 or type(index) not in _EXACT_INTS \
                 or not 0 <= int(index) < len(closes) \
@@ -666,7 +731,12 @@ def gen_pools(m15, d1, any_swing=False) -> list[Pool]:
                 if abs(pa - pb) <= 0.08 * atr[ib]:
                     pools.append(Pool((pa + pb) / 2, ka, ib + 2,
                                       "equal"))
-    # prior-day H/L
+    # prior-day H/L (only at this instrument's scale)
+    med15 = float(np.median(c)) if len(c) else 0.0
+    med_d1 = float(np.median(
+        d1["close"].to_numpy(float))) if len(d1) else 0.0
+    if not (med15 > 0 and med15 * 0.5 <= med_d1 <= med15 * 2.0):
+        d1 = d1.iloc[0:0]
     day_end = (d1["time"] + pd.Timedelta(days=1)).to_numpy()
     q = times.to_numpy()
     for n in range(len(d1)):
@@ -712,7 +782,13 @@ def mm_triggers(m15, ctx: Context, pools: list[Pool],
             or np.isinf(mid_arr).any() \
             or type(bos) is not dict:
         return []
+    if not isinstance(ctx, Context) or not ctx._arrays_ok():
+        return []
     pools = _snapshot_pools(pools, len(m15))
+    med = float(np.median(m15["close"].to_numpy(float))) \
+        if len(m15) else 0.0
+    pools = [p for p in pools
+             if med > 0 and med * 0.5 <= p.level <= med * 2.0]
     h = m15["high"].to_numpy(float); lo = m15["low"].to_numpy(float)
     c = m15["close"].to_numpy(float); o = m15["open"].to_numpy(float)
     atr = atr_series(h, lo, c)

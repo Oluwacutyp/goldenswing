@@ -113,9 +113,11 @@ from .common import (FLOOR_MIN_INVALIDATION_ATR, MAX_HOLD_BARS,
                      STOP_BUFFER_ATR, TARGET_R, confirmed_swings,
                      SPREAD, floor_aware_invalidation, simulate_exit)
 from ..live.atr import FrameAtr
+from .live_band import facts_secret_free
 from .signal_sanity import (
-    bar_index, context_of, facts_match_signal, fin_pos, geometry_facts_ok,
-    instrument_ok, signal_sane)
+    bar_index, context_of, facts_keys_ok, facts_match_signal, fin,
+    fin_pos, geometry_facts_ok, instrument_ok, signal_sane,
+    snapshot_signal)
 from .sweep_reversal import strict_band_ok
 
 import math
@@ -123,27 +125,45 @@ import math
 import pandas as _pd
 
 
+_EXACT_NUMBERS = (int, float, np.float16, np.float32, np.float64,
+                  np.int8, np.int16, np.int32, np.int64,
+                  np.uint8, np.uint16, np.uint32, np.uint64)
+_EXACT_INTS = (int, np.int8, np.int16, np.int32, np.int64,
+               np.uint8, np.uint16, np.uint32, np.uint64)
+
+
 def _fin(x) -> float | None:
-    """Finite float; bool/string are not numbers (geo4 strict)."""
-    if isinstance(x, (bool, np.bool_, str, bytes)) \
-            or not isinstance(x, (int, float, np.integer, np.floating)):
+    """Finite float; bool/string/subclass are not numbers.
+
+    A float subclass overriding __float__/__eq__ answers
+    differently per read (round10 callback mutation): only
+    exact producer scalar types are numbers here."""
+    if type(x) not in _EXACT_NUMBERS:
         return None
     v = float(x)
     return v if math.isfinite(v) else None
 
 
 def _dir_exact(d) -> bool:
-    return isinstance(d, (int, np.integer)) \
-        and not isinstance(d, (bool, np.bool_)) and int(d) in (1, -1)
+    return type(d) in _EXACT_INTS and int(d) in (1, -1)
 
 
-def _bar_sound(o, h, l, c, t) -> bool:
-    try:
-        vals = [float(o[t]), float(h[t]), float(l[t]), float(c[t])]
-    except (TypeError, ValueError, IndexError, OverflowError):
+def _bar_sound(o, h, l, c, t, slack_frac: float = 0.0) -> bool:
+    if type(t) not in _EXACT_INTS or int(t) < 0:
         return False
-    return all(math.isfinite(v) and v > 0 for v in vals) \
-        and vals[1] >= vals[2]
+    try:
+        vals = [_fin(o[t]), _fin(h[t]), _fin(l[t]), _fin(c[t])]
+    except (TypeError, ValueError, IndexError, OverflowError,
+            KeyError):
+        return False
+    if any(v is None or v <= 0 or v > 1e7 for v in vals):
+        return False
+    # A possible bar: open/close inside [low, high] (round10:
+    # an impossible close outside the range minted a setup
+    # from a bar that never traded there).
+    slack = vals[3] * slack_frac
+    return vals[2] - slack <= min(vals[0], vals[3]) \
+        and max(vals[0], vals[3]) <= vals[1] + slack
 
 
 def _clock_ok(df) -> bool:
@@ -227,15 +247,28 @@ def structural_levels_ahead(high, low, entry: float, direction: int,
     entry (opposing pools / resistance); shorts read swing lows
     below it.  Pure function of closed bars — no repainting.
     """
-    if direction not in (1, -1) or _fin(entry) is None:
+    entry_f = _fin(entry)
+    if not _dir_exact(direction) or entry_f is None \
+            or entry_f <= 0 or type(up_to) not in _EXACT_INTS \
+            or type(lookback) not in _EXACT_INTS \
+            or not 1 <= int(lookback) <= 100000:
         return []
-    highs, lows = confirmed_swings(high, low, up_to, n=3,
-                                   lookback=lookback)
-    if direction == 1:
-        return sorted(p for (_i, p) in highs
-                      if _fin(p) is not None and p > entry)
-    return sorted((p for (_i, p) in lows
-                   if _fin(p) is not None and p < entry), reverse=True)
+    try:
+        highs, lows = confirmed_swings(
+            high, low, int(up_to), n=3, lookback=int(lookback))
+    except Exception:  # noqa: BLE001 - forged arrays absent
+        return []
+    # Levels on this instrument's scale only, deduped: a
+    # foreign-scale swing (silver level on a gold entry) is
+    # not an opposing pool, and a duplicated level is one.
+    raw = highs if direction == 1 else lows
+    levels = sorted({
+        _fin(p) for (_i, p) in raw
+        if _fin(p) is not None
+        and entry_f * 0.5 <= _fin(p) <= entry_f * 2.0
+        and (_fin(p) - entry_f) * direction > 0},
+        reverse=direction < 0)
+    return levels
 
 
 def declare_nina_ladder(*, entry: float, stop: float, direction: int,
@@ -254,15 +287,31 @@ def declare_nina_ladder(*, entry: float, stop: float, direction: int,
     NOT a Paul/Nina number — no record settles one
     (``shared_mechanisms.R_FLOOR_NOTE``).
     """
-    if not _dir_exact(direction) or _fin(entry) is None \
-            or _fin(stop) is None or entry <= 0 or stop <= 0:
+    entry_f, stop_f = _fin(entry), _fin(stop)
+    if not _dir_exact(direction) or entry_f is None \
+            or stop_f is None or entry_f <= 0 or stop_f <= 0:
         return LadderDeclaration(None, None, None, [])
+    entry, stop = entry_f, stop_f
     risk = (entry - stop) * direction
-    if risk <= 0:
+    if risk <= entry * 1e-9 or risk > entry * 0.05:
         return LadderDeclaration(None, None, None, [])
-    structural = [lv for lv in (levels_ahead or [])
-                  if _fin(lv) is not None
-                  and (lv - entry) * direction >= R_FLOOR * risk]
+    if type(levels_ahead) not in (list, tuple) \
+            or len(levels_ahead) > 1000:
+        # A generator/evil roster is consumed once and can
+        # mutate between reads; levels are plain data.
+        return LadderDeclaration(None, None, None, [])
+    structural = []
+    for lv in levels_ahead:
+        value = _fin(lv)
+        if value is None or value > entry * 2.0 \
+                or value < entry * 0.5:
+            # One forged/foreign level poisons the declaration:
+            # silently skipping it re-plans the ladder around
+            # a level nobody measured (round10).
+            return LadderDeclaration(None, None, None, [])
+        if (value - entry) * direction >= R_FLOOR * risk \
+                and value not in structural:
+            structural.append(value)
     if structural:
         lad = declare_ladder(entry=entry, stop=stop,
                              direction=direction,
@@ -320,8 +369,12 @@ def simulate_ladder_exit(direction: int, entry: float, stop: float,
             or not isinstance(max_hold, (int, np.integer)) \
             or max_hold < 1 or start_idx < 0:
         return None
+    entry, stop, invalidation = _fin(entry), _fin(stop), \
+        _fin(invalidation)
     risk = (entry - stop) * direction
-    if risk <= max(1e-7, abs(entry) * 1e-10):
+    if risk <= max(1e-7, abs(entry) * 1e-10) \
+            or risk > entry * 0.05 \
+            or (entry - invalidation) * direction <= 0:
         return None
     # Legs strict (geo4): a declared tp1/tp2 leg that is corrupt,
     # duplicated, behind/at entry, or out of order refuses the
@@ -335,11 +388,18 @@ def simulate_ladder_exit(direction: int, entry: float, stop: float,
         else None
     if not isinstance(raw_legs, (list, tuple)):
         return None
+    if len(raw_legs) > 3:
+        return None
     for leg in raw_legs:
-        if not isinstance(leg, dict):
+        if type(leg) is not dict or not facts_keys_ok(
+                leg, ("role", "price", "fraction")) \
+                or not facts_secret_free(leg):
             return None
         role = leg.get("role")
         if role == "runner":
+            if "runner" in seen_roles:
+                return None  # duplicated runner is two exits
+            seen_roles.add("runner")
             continue  # open runner: planning rung, never an exit
         if role not in ("tp1", "tp2") or role in seen_roles:
             return None
@@ -352,8 +412,11 @@ def simulate_ladder_exit(direction: int, entry: float, stop: float,
         legs.append({"role": role, "price": price, "fraction": frac})
     legs.sort(key=lambda leg: (leg["price"] - entry) * direction)
     if not legs or "tp1" not in seen_roles \
-            or [leg["role"] for leg in legs] != sorted(seen_roles) \
-            or sum(leg["fraction"] for leg in legs) > 1.0 + 1e-9:
+            or [leg["role"] for leg in legs] != sorted(
+                r for r in seen_roles if r != "runner") \
+            or sum(leg["fraction"] for leg in legs) > 0.75 + 1e-9 \
+            or any(not entry * 0.5 <= leg["price"] <= entry * 2.0
+                   for leg in legs):
         return None
     if len(legs) == 2 and (legs[1]["price"] - legs[0]["price"]) \
             * direction <= 0:
@@ -365,7 +428,7 @@ def simulate_ladder_exit(direction: int, entry: float, stop: float,
     last_bar = start_idx + max_hold
     cost_r = SPREAD / risk
     for k in range(start_idx + 1, min(last_bar + 1, n)):
-        if not _bar_sound(o, h, l, c, k):
+        if not _bar_sound(o, h, l, c, k, slack_frac=0.05):
             return None  # corrupt bar in the walk: outcome void,
             # never skipped so a later bar can bank through it
         # intrabar stop first (gap fills at open); invalidation
@@ -437,11 +500,22 @@ def absorption_read(o, h, l, c, v, t: int, level: float,
     unavailable = {"volume_ratio": None, "rejection_atr": 0.0,
                    "body_atr": 0.0, "score": None,
                    "read": "unavailable"}
-    if direction not in (1, -1) or isinstance(t, bool) \
-            or not isinstance(t, (int, np.integer)) \
-            or t < 0 or t >= len(c) or not _bar_sound(o, h, l, c, t):
+    try:
+        n_bars = len(c)
+    except Exception:  # noqa: BLE001 - junk arrays absent
         return unavailable
-    a = _fin(atr_value) or 0.0
+    if not _dir_exact(direction) or type(t) not in _EXACT_INTS \
+            or t < 0 or t >= n_bars or not _bar_sound(o, h, l, c, t):
+        return unavailable
+    direction = int(direction)
+    level_f, a = _fin(level), _fin(atr_value)
+    close_f = _fin(c[t])
+    if level_f is None or close_f is None \
+            or not close_f * 0.5 <= level_f <= close_f * 2.0 \
+            or a is None or a <= 0 or a > close_f * 0.05:
+        # A foreign level / forged ATR scale is no absorption
+        # read at this level (round10).
+        return unavailable
     if a > 0:
         if direction == 1:
             rejection = (float(c[t]) - float(l[t])) / a
@@ -485,7 +559,12 @@ def _restored_armed(arm, block_session) -> dict | None:
     minted a far entry outside the zone), indices exact and
     ordered, pullback on the loss side of the edge, session the
     live block session.  Extra keys are stripped."""
-    if not isinstance(arm, dict):
+    if type(arm) is not dict or not set(arm) <= {
+            "session", "pre_low", "pre_high", "armed_idx",
+            "breakout", "pullback"} or not facts_keys_ok(
+            arm, ("session", "pre_low", "pre_high", "armed_idx",
+                  "breakout", "pullback")) \
+            or not facts_secret_free(arm):
         return None
     if arm.get("session") not in OPEN_SESSIONS \
             or arm.get("session") != block_session:
@@ -494,10 +573,10 @@ def _restored_armed(arm, block_session) -> dict | None:
     armed_idx = arm.get("armed_idx")
     if pre_high is None or pre_low is None \
             or not pre_high - pre_low > pre_high * 1e-9 \
+            or pre_high - pre_low > pre_high * 0.10 \
             or not pre_low > 0 \
-            or isinstance(armed_idx, bool) \
-            or not isinstance(armed_idx, (int, np.integer)) \
-            or armed_idx < 0:
+            or type(armed_idx) not in _EXACT_INTS \
+            or not 0 <= int(armed_idx) <= 10 ** 6:
         return None
     out = {"session": arm["session"], "pre_low": pre_low,
            "pre_high": pre_high, "armed_idx": int(armed_idx),
@@ -505,14 +584,14 @@ def _restored_armed(arm, block_session) -> dict | None:
     br = arm.get("breakout")
     if br is None:
         return out if arm.get("pullback") is None else None
-    if not isinstance(br, dict):
+    if type(br) is not dict or not set(br) <= {
+            "direction", "edge", "idx"} or not facts_keys_ok(
+            br, ("direction", "edge", "idx")):
         return None
     d, edge, idx = br.get("direction"), _fin(br.get("edge")), br.get("idx")
-    if isinstance(d, bool) or not isinstance(d, (int, np.integer)) \
-            or int(d) not in (1, -1) or edge is None \
-            or isinstance(idx, bool) \
-            or not isinstance(idx, (int, np.integer)) \
-            or idx < armed_idx:
+    if not _dir_exact(d) or edge is None \
+            or type(idx) not in _EXACT_INTS \
+            or not armed_idx <= int(idx) <= armed_idx + 1000:
         return None
     d = int(d)
     if edge != (pre_high if d == 1 else pre_low):
@@ -520,7 +599,8 @@ def _restored_armed(arm, block_session) -> dict | None:
     pb = arm.get("pullback")
     if pb is not None:
         pb = _fin(pb)
-        if pb is None or pb <= 0 or (edge - pb) * d < 0:
+        if pb is None or pb <= 0 or (edge - pb) * d < 0 \
+                or abs(edge - pb) > edge * 0.10:
             return None
     out["breakout"] = {"direction": d, "edge": edge, "idx": int(idx)}
     out["pullback"] = pb
@@ -719,13 +799,17 @@ class _Engine:
     @classmethod
     def from_dict(cls, state: dict | None) -> "_Engine":
         eng = cls()
-        if not isinstance(state, dict):
+        if type(state) is not dict or not facts_keys_ok(
+                state, ("block_session", "block_high", "block_low",
+                        "armed", "last_epoch")) \
+                or not facts_secret_free(state):
             return eng
         sess = state.get("block_session")
         eng.block_session = sess if sess in (
             "asia", "london", "overlap", "newyork", "off") else None
         bh, bl = _fin(state.get("block_high")), _fin(state.get("block_low"))
-        if bh is not None and bl is not None and bh > bl > 0:
+        if bh is not None and bl is not None and bh > bl > 0 \
+                and bh - bl <= bh * 0.10:
             eng.block_high, eng.block_low = bh, bl
         elif bh is not None and bl is None and bh > 0:
             eng.block_high = bh
@@ -761,12 +845,19 @@ def _to_signal(setup: dict, timestamp, exit_mode: str = "control"
 
 
 def _arrays(df):
+    # A forged frame (string prices, impossible bars, respelled
+    # twin columns) is absent, never coerced into bars
+    # (round10).  The composed seams already sanitise; this
+    # keeps the module's own scan honest standalone.
     try:
+        from .base import sound_ohlc_frame
+        if not sound_ohlc_frame(df):
+            raise ValueError("unsound frame")
         cols = [df[k].to_numpy(dtype=float)
                 for k in ("open", "high", "low", "close")]
         if len({len(a) for a in cols}) != 1:
             raise ValueError("ragged frame")
-        return tuple(cols)
+        return tuple(a.copy() for a in cols)
     except Exception:  # noqa: BLE001 — degenerate frame is absent
         empty = np.zeros(0)
         return empty, empty, empty, empty
@@ -823,8 +914,8 @@ class KillzoneOpenPlaybook(Playbook):
         tests/test_gs_roster_killzone_judas.py compares the arms on
         the same window and the default follows its rule.  The entry
         set is identical in both arms — only the exit differs."""
-        mode = exit_mode or DEFAULT_EXIT_MODE
-        if mode not in ("control", "ladder"):
+        mode = DEFAULT_EXIT_MODE if exit_mode is None else exit_mode
+        if type(mode) is not str or mode not in ("control", "ladder"):
             raise ValueError(
                 f"killzone_open: exit_mode must be 'control' or "
                 f"'ladder', got {mode!r}")
@@ -904,9 +995,16 @@ class KillzoneOpenPlaybook(Playbook):
         ok, reason = signal_sane(signal, ctx)
         if not ok:
             return False, reason
+        snap = snapshot_signal(signal)
+        if snap is None or snap["kind"] != "killzone_open" \
+                or fin(snap["score"]) != SLEEVE_BASE_SCORE:
+            return False, "signal is not a killzone_open setup"
         c = context_of(signal, context)
+        if not facts_secret_free(c):
+            return False, "setup facts carry a secret label"
         need = ("session", "breakout_idx", "retest_idx", "direction",
-                "pre_low", "pre_high")
+                "pre_low", "pre_high", "entry", "stop",
+                "invalidation", "target", "atr")
         missing = [k for k in need if k not in c]
         if missing:
             return False, f"missing setup facts: {missing}"
@@ -921,7 +1019,8 @@ class KillzoneOpenPlaybook(Playbook):
         retest = bar_index(c["retest_idx"])
         pre_low, pre_high = fin_pos(c["pre_low"]), fin_pos(c["pre_high"])
         if None in (breakout, retest, pre_low, pre_high) \
-                or not pre_high > pre_low:
+                or not pre_high > pre_low \
+                or pre_high - pre_low > pre_high * 0.10:
             return False, "degenerate setup facts"
         if retest <= breakout:
             return False, "retest must come strictly after breakout"
@@ -965,7 +1064,44 @@ class KillzoneOpenPlaybook(Playbook):
         ok, reason = strict_band_ok(signal, ctx)
         if not ok:
             return False, reason
-        return geometry_facts_ok(c, signal.direction)
+        ok, reason = geometry_facts_ok(c, signal.direction)
+        if not ok:
+            return False, reason
+        entry_f = fin_pos(c["entry"])
+        stop_f = fin_pos(c["stop"])
+        inv_f = fin_pos(c["invalidation"])
+        target_f = fin_pos(c["target"])
+        atr_f = fin_pos(c["atr"])
+        if None in (entry_f, stop_f, inv_f, target_f, atr_f) \
+                or abs(inv_f - fin_pos(snap["invalidation"])) \
+                > inv_f * 1e-9 \
+                or abs(atr_f - fin_pos(snap["atr"])) > atr_f * 1e-9 \
+                or (inv_f - stop_f) * d < 0 \
+                or abs((target_f - entry_f) * d
+                       - TARGET_R * (entry_f - stop_f) * d) \
+                > entry_f * 1e-6:
+            return False, "setup facts do not describe this trade"
+        df = getattr(ctx, "df", None)
+        try:
+            cols = list(df.columns)
+            bars = {k: [fin_pos(df[k].iloc[i])
+                        for i in (breakout, retest)]
+                    for k in ("high", "low", "close")}
+            sessions = [session_of(df.index[i])[0]
+                        for i in (breakout, retest)]
+        except Exception:  # noqa: BLE001 - unreadable bars
+            return False, "setup bars unreadable"
+        if any(cols.count(k) != 1
+               for k in ("high", "low", "close")) \
+                or any(v is None for vs in bars.values()
+                       for v in vs) \
+                or sessions != [c["session"], c["session"]] \
+                or (bars["close"][0] - edge) * d <= 0 \
+                or (bars["close"][1] - edge) * d < 0 \
+                or (d == 1 and bars["low"][1] > edge) \
+                or (d == -1 and bars["high"][1] < edge):
+            return False, "setup bars do not show breakout/retest"
+        return True, ""
 
     # ------------------------------------------------------- live path
     def live_signal(self, states: list, t: int, df=None) -> list:

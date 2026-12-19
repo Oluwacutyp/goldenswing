@@ -58,6 +58,7 @@ _EXACT_NUMBERS = (int, float, np.float16, np.float32,
 
 def _setup_ok(end, d, stop, price) -> bool:
     if type(end) is not pd.Timestamp or pd.isna(end) \
+            or end.tzinfo is None \
             or type(d) not in _EXACT_NUMBERS \
             or float(d) not in (1.0, -1.0):
         return False
@@ -69,8 +70,12 @@ def _setup_ok(end, d, stop, price) -> bool:
                 or not 0 < float(v) <= 10 ** 7:
             return False
         vals.append(float(v))
-    return bool(vals[0] and (vals[1] - vals[0]) * d
-                > vals[1] * 1e-9)
+    # Gold-scale, bounded stop distance (round10): a
+    # foreign-scale price or a stop at 1.0 under a 4000
+    # entry fabricated the setup geometry.
+    return bool(vals[0] and vals[1] >= 100.0
+                and (vals[1] - vals[0]) * d > vals[1] * 1e-9
+                and abs(vals[1] - vals[0]) <= vals[1] * 0.2)
 
 
 def rbs_setups(m15):

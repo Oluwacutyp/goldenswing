@@ -21,9 +21,13 @@ from __future__ import annotations
 
 import copy
 import datetime
+import html
 import math
+import re
 import unicodedata
 from fractions import Fraction
+from types import SimpleNamespace
+from urllib.parse import unquote
 
 import numpy as np
 
@@ -52,33 +56,64 @@ _CONFUSABLES = {
 }
 
 
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a",
+                       "5": "s", "7": "t", "@": "a", "$": "s"})
+
+
+def _decoded_text(plain: str) -> str:
+    """Percent/entity/escape-decoded text (bounded rounds):
+    "directi%6fn", "directi&#111;n" and r"directi\\u006fn"
+    are "direction" wearing an encoding (round10)."""
+    text = plain
+    for _ in range(4):
+        nxt = unquote(html.unescape(text))
+        nxt = re.sub(r"\\u([0-9a-fA-F]{4})",
+                     lambda m: chr(int(m.group(1), 16)), nxt)
+        nxt = re.sub(r"\\x([0-9a-fA-F]{2})",
+                     lambda m: chr(int(m.group(1), 16)), nxt)
+        if nxt == text:
+            break
+        text = nxt
+    return text
+
+
 def normalize_key(key) -> str | None:
     """The identity a fact key claims, respellings folded:
-    NFKC, casefold, surrounding whitespace and zero-width /
-    homoglyph characters removed.  None for non-text keys."""
+    encoded (percent/entity/escape/bytes), NFKC, casefold,
+    homoglyph, leet and separator respellings are ONE
+    identity.  None for non-text keys."""
+    if isinstance(key, (bytes, bytearray)):
+        try:
+            key = bytes(key).decode("utf-8", "strict")
+        except (UnicodeDecodeError, ValueError):
+            return None
     if not isinstance(key, str):
         return None
-    # perf18: exact ASCII keys — NFKC/NFKD, the confusable
-    # map (all non-ASCII keys) and Mn/Cf stripping are
-    # identity on ASCII, and casefold == lower there.
-    # facts_keys_ok runs this per candidate per scan.
     plain = str.__str__(key)
-    if plain.isascii():
-        return plain.lower().strip()
+    if plain.isascii() and not any(
+            ch in plain for ch in "%&\\="):
+        # perf18 fast path, leet/separator fold included.
+        return "".join(
+            ch for ch in plain.lower().translate(_LEET)
+            if ch.isalnum())
+    text = _decoded_text(plain)
     # Casefold FIRST: the confusable map is lowercase, so a
     # capital Cyrillic/Greek homoglyph ("directi\u041en")
     # casefolded after mapping stayed Cyrillic and slipped
     # past as a second, ignored direction fact (round8).
     # Combining marks and format chars (soft hyphen) are
     # respelling too, never a distinct fact identity.
-    text = unicodedata.normalize(
-        "NFKC", str.__str__(key)).casefold()
+    text = unicodedata.normalize("NFKC", text).casefold()
     text = "".join(_CONFUSABLES.get(ch, ch) for ch in text)
     text = unicodedata.normalize("NFKD", text)
     text = "".join(ch for ch in text
                    if unicodedata.category(ch)
-                   not in ("Mn", "Cf"))
-    return text.strip()
+                   not in ("Mn", "Cf", "Cc", "Cs"))
+    # Separators and leet are respelling, not identity:
+    # "direc_tion" / "directi0n" beside "direction" is a
+    # second, contradictory fact (round10).
+    text = text.translate(_LEET)
+    return "".join(ch for ch in text if ch.isalnum())
 
 
 def facts_keys_ok(context: dict, known) -> bool:
@@ -88,21 +123,132 @@ def facts_keys_ok(context: dict, known) -> bool:
     contradictory fact the exact readers would ignore."""
     try:
         keys = list(context.keys())
-    except Exception:  # noqa: BLE001 - evil dict unreadable
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - evil dict unreadable
         return False
     known = set(known)
+    known_norm = {normalize_key(k) for k in known}
     seen = set()
     for key in keys:
         norm = normalize_key(key)
         if norm is None:
             continue
-        if norm in known and key not in known:
+        if norm in known_norm and key not in known:
             return False
-        if norm in known:
+        if norm in known_norm:
             if norm in seen:
                 return False
             seen.add(norm)
     return True
+
+
+#: Credential-shaped text must never ride a thesis/kind/
+#: reason/context fact into the journal, or leak back out
+#: through last_error and gate reasons (round10).  Detection
+#: folds encodings/respellings first: "t%6fken=" and the
+#: fullwidth spelling are the same credential key.
+_SECRET_KEYS = frozenset({
+    "token", "accesstoken", "authtoken", "refreshtoken",
+    "apikey", "secret", "clientsecret", "password",
+    "passwd", "pwd", "credential", "credentials",
+    "privatekey", "accesskey", "sessionid", "cookie",
+    "authorization", "bearer",
+})
+_SECRET_RE = re.compile(
+    r"(?<![a-z0-9])(?:token|api[_-]?key|secret|password|"
+    r"passwd|pwd|auth|credential|private[_-]?key|"
+    r"access[_-]?key)"
+    r"\s*(?:[:=;|>]|\s+(?:is|was)\s+)\s*"
+    r"(?:bearer\s+|basic\s+)?[^\s\"',}]{4,}"
+    r"|(?<![a-z0-9])bearer\s+[a-z0-9._~+/=-]{4,}"
+    r"|-----begin [a-z ]*private key-----"
+    r"|\bgh[pousr]_[a-z0-9]{20,}\b"
+    r"|\bgithub_pat_[a-z0-9_]{20,}\b"
+    r"|\bsk-(?:ant-|proj-)?[a-z0-9_-]{20,}\b"
+    r"|\b(?:ak|as)ia[0-9a-z]{16}\b"
+    r"|\beyj[a-z0-9_-]{8,}\.[a-z0-9_-]{4,}\.[a-z0-9_-]{4,}\b"
+    r"|\b\d{6,}:[a-z0-9_-]{30,}\b"
+    r"|\bxox[baprs]-[a-z0-9-]{10,}\b"
+    r"|\baiza[a-z0-9_-]{35}\b"
+    r"|\b(?:hf|npm)_[a-z0-9]{20,}\b"
+    r"|\bpypi-[a-z0-9_-]{16,}\b")
+
+
+def _folded_for_secret(text: str) -> str:
+    if text.isascii() and not any(
+            ch in text for ch in "%&\\"):
+        return text.casefold().translate(_LEET)
+    folded = unicodedata.normalize(
+        "NFKC", _decoded_text(text)).casefold()
+    return folded.translate(_LEET)
+
+
+def secret_shaped(value) -> bool:
+    """True when text carries a credential-shaped value."""
+    if type(value) is not str:
+        return False
+    return bool(_SECRET_RE.search(_folded_for_secret(value)))
+
+
+def secret_fact_key(key) -> bool:
+    return normalize_key(key) in _SECRET_KEYS
+
+
+def secret_free_facts(value, _depth=0, _budget=None) -> bool:
+    """No credential key/value anywhere in a fact payload."""
+    if _budget is None:
+        _budget = [2000]
+    _budget[0] -= 1
+    if _budget[0] < 0 or _depth > 12:
+        return False
+    if type(value) is str:
+        return not secret_shaped(value)
+    if isinstance(value, dict):
+        try:
+            items = list(value.items())
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - evil facts
+            return False
+        return all(
+            not secret_fact_key(k)
+            and secret_free_facts(k, _depth + 1, _budget)
+            and secret_free_facts(v, _depth + 1, _budget)
+            for k, v in items)
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return all(secret_free_facts(v, _depth + 1, _budget)
+                   for v in value)
+    return True
+
+
+def safe_echo(value) -> str:
+    """A bounded, journal-safe echo of a claimed identity:
+    honest short labels verbatim, anything else (secret,
+    control text, unbounded) named unreadable, never leaked."""
+    if type(value) is str and len(value) <= 32 \
+            and clean_text(value):
+        return repr(value)
+    return "'<unreadable>'"
+
+
+def safe_error_text(exc) -> str:
+    """Exception evidence for last_error/reasons: type name
+    plus a single-line bounded message, credential-shaped
+    messages redacted whole (round10)."""
+    name = type(exc).__name__
+    try:
+        message = str(exc)
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - hostile __str__
+        return f"{name}: <unreadable>"
+    if secret_shaped(message):
+        return f"{name}: [redacted]"
+    message = "".join(
+        ch if 32 <= ord(ch) != 127 else " "
+        for ch in message)[:400]
+    return f"{name}: {message}" if message else name
 
 
 def clean_text(value, *, limit: int = 128) -> bool:
@@ -111,6 +257,7 @@ def clean_text(value, *, limit: int = 128) -> bool:
     fake journal lines, whitespace-only is no identity)."""
     return type(value) is str and bool(value.strip()) \
         and value == value.strip() and len(value) <= limit \
+        and not secret_shaped(value) \
         and all(unicodedata.category(ch) not in
                 ("Cc", "Cf", "Zl", "Zp") for ch in value)
 
@@ -164,7 +311,9 @@ def _plain_copy(value, _seen=frozenset()):
         raise ValueError("iterator fact is not plain data")
     try:
         return copy.deepcopy(value)
-    except Exception:  # noqa: BLE001 - uncopyable rides by ref
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - uncopyable rides by ref
         return value
 
 
@@ -223,20 +372,82 @@ def context_of(signal, context) -> dict:
             return _plain_copy(live)
         return _plain_copy(context) \
             if isinstance(context, dict) else {}
-    except Exception:  # noqa: BLE001 - unreadable facts absent
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - unreadable facts absent
         return {}
 
 
 def instrument_ok(ctx, instruments, label: str) -> tuple[bool, str]:
-    instrument = getattr(ctx, "instrument", None)
+    try:
+        instrument = getattr(ctx, "instrument", None)
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - evil ctx absent
+        instrument = None
     if not clean_text(instrument) \
             or type(instruments) not in (tuple, list, set,
                                          frozenset) \
             or instrument not in [x for x in instruments
                                   if type(x) is str]:
         return False, (f"validated universe is {label}, "
-                       f"got {instrument!r}")
+                       f"got {safe_echo(instrument)}")
     return True, ""
+
+
+def frame_scale_ok(entry, df) -> bool:
+    """Entry on the chart's own price scale (round10): a
+    foreign-scale entry (1.08) stapled to a 3700 gold chart
+    is coherent geometry for a different instrument.  The
+    band is generous — half to twice the frame's median
+    close — so resting limits and gaps stay honest; only a
+    different scale refuses.  No readable close column is
+    no scale anchor: refuse."""
+    price = fin_pos(entry)
+    if price is None or df is None:
+        return False
+    try:
+        closes = df["close"].to_numpy(dtype=float)
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - unreadable chart
+        return False
+    try:
+        finite = closes[np.isfinite(closes) & (closes > 0)]
+        if not len(finite):
+            return False
+        median = float(np.median(finite))
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001
+        return False
+    return math.isfinite(median) and median > 0 \
+        and 0.5 * median <= price <= 2.0 * median
+
+
+#: Dunders that answer per read / per copy after any finite
+#: validation pass.  Plain-field producers (dataclasses,
+#: SimpleNamespace) never define them in Python.
+_LYING_DUNDERS = ("__getattr__", "__deepcopy__", "__copy__",
+                  "__getstate__", "__setstate__")
+
+
+def lying_dunders(cls) -> bool:
+    """True when a class rewires attribute reads or copying
+    (round10): a counter-flipping __getattribute__ passes a
+    double-read snapshot, then answers the opposite trade
+    downstream; a lying __deepcopy__ mints a different
+    signal than the gate approved."""
+    for klass in cls.__mro__:
+        if klass in (object, SimpleNamespace):
+            continue
+        if "__getattribute__" in klass.__dict__ \
+                or "__reduce__" in klass.__dict__ \
+                or "__reduce_ex__" in klass.__dict__:
+            return True
+        if any(d in klass.__dict__ for d in _LYING_DUNDERS):
+            return True
+    return False
 
 
 #: Signal attrs the gates read.  Read TWICE and compared: a
@@ -269,7 +480,9 @@ def _same_value(a, b) -> bool:
             _same_value(x, y) for x, y in zip(a, b))
     try:
         return bool(a == b)
-    except Exception:  # noqa: BLE001 - lying eq is not same
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - lying eq is not same
         return False
 
 
@@ -279,6 +492,8 @@ def snapshot_signal(signal) -> dict | None:
     property) or an attr read raises."""
     if signal is None or isinstance(
             signal, (str, bytes, dict, list, tuple)):
+        return None
+    if lying_dunders(type(signal)):
         return None
     # A gate attr backed by a data descriptor (property) can
     # answer differently on every read AFTER any finite
@@ -305,7 +520,9 @@ def snapshot_signal(signal) -> dict | None:
             if isinstance(first, (list, tuple)):
                 first = list(first)
             snap[attr] = first
-    except Exception:  # noqa: BLE001 - unreadable signal absent
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - unreadable signal absent
         return None
     return snap
 
@@ -326,13 +543,17 @@ def plain_stamp(value):
                 value.hour, value.minute, value.second,
                 value.microsecond, tzinfo=value.tzinfo,
                 fold=value.fold)
-        except Exception:  # noqa: BLE001 - junk stamp absent
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - junk stamp absent
             return None
     if isinstance(value, datetime.date):
         try:
             return datetime.date(value.year, value.month,
                                  value.day)
-        except Exception:  # noqa: BLE001
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001
             return None
     return None
 
@@ -354,7 +575,9 @@ def stamp_in_frame(stamp, df) -> bool:
     try:
         index = df.index
         first, last = plain_stamp(index[0]), plain_stamp(index[-1])
-    except Exception:  # noqa: BLE001
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001
         return False
     if first is None or last is None:
         return False
@@ -369,7 +592,9 @@ def stamp_in_frame(stamp, df) -> bool:
             stamp, first, last = (_naive(stamp), _naive(first),
                                   _naive(last))
         return first <= stamp <= last
-    except Exception:  # noqa: BLE001
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001
         return False
 
 
@@ -400,7 +625,9 @@ def signal_sane(signal, ctx=None) -> tuple[bool, str]:
     if df is not None:
         try:
             n = len(df)
-        except Exception:  # noqa: BLE001 - unreadable frame
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - unreadable frame
             return False, "context frame unreadable"
         # An empty frame bounds every index out: ``if n and``
         # admitted a future bar against no chart at all.
@@ -413,7 +640,9 @@ def signal_sane(signal, ctx=None) -> tuple[bool, str]:
             # lookahead signal wearing this bar's geometry.
             try:
                 bar_stamp = df.index[index]
-            except Exception:  # noqa: BLE001
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001
                 bar_stamp = None
             if bar_stamp is not None and (
                     plain_stamp(stamp) is None
@@ -473,6 +702,68 @@ def signal_sane(signal, ctx=None) -> tuple[bool, str]:
         # it is meaningless.  0 stays readable (unmeasured is
         # the owner band's refusal, not sanity's).
         return False, "signal ATR unmeasured"
+    if df is not None and not frame_scale_ok(entry, df):
+        # Foreign-scale entry on this chart (round10).
+        return False, "signal entry off the chart scale"
+    # The rest of the surface downstream reads (round10):
+    # emission validated zone/factors/sweep/live facts, the
+    # live gate did not — junk stapled there verified clean.
+    zone = snap.get("entry_zone")
+    zone_unset = zone is None or (
+        type(zone) in (list, tuple) and len(zone) == 2
+        and all(type(z) in _EXACT_NUMBERS and fin(z) == 0.0
+                for z in zone))
+    if not zone_unset:
+        if type(zone) not in (list, tuple) or len(zone) != 2:
+            return False, "signal entry zone degenerate"
+        zlo, zhi = fin_pos(zone[0]), fin_pos(zone[1])
+        if zlo is None or zhi is None or zlo > zhi \
+                or zhi - zlo > entry:
+            return False, "signal entry zone degenerate"
+    factors = snap.get("factors")
+    if factors is not None and (
+            type(factors) not in (list, tuple)
+            or len(factors) > 32
+            or not all(clean_text(f) for f in factors)):
+        return False, "signal factors degenerate"
+    sweep = snap.get("sweep_index")
+    if sweep is not None:
+        sweep_i = bar_index(sweep)
+        if sweep_i is None or sweep_i > index:
+            return False, "signal sweep bar degenerate"
+    live = snap.get("live_context")
+    if live is not None:
+        if not isinstance(live, dict) \
+                or not secret_free_facts(live) \
+                or not facts_keys_ok(
+                    live, ("direction", "entry", "stop",
+                           "invalidation", "target",
+                           "targets")):
+            return False, "signal live facts degenerate"
+        try:
+            live = _plain_copy(live)
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001
+            return False, "signal live facts degenerate"
+        if "direction" in live and direction_of(
+                live.get("direction")) != d:
+            return False, "signal live facts direction mismatch"
+        for key, want in (("entry", entry),
+                          ("invalidation", invalidation)):
+            if key in live:
+                got = fin_pos(live.get(key))
+                if got is None or abs(got - want) > \
+                        1e-6 * max(1.0, abs(want)):
+                    return False, \
+                        "signal live facts geometry mismatch"
+        if "target" in live and targets:
+            got = fin_pos(live.get("target"))
+            want = fin_pos(targets[0])
+            if got is None or want is None or abs(got - want) \
+                    > 1e-6 * max(1.0, abs(want)):
+                return False, \
+                    "signal live facts geometry mismatch"
     return True, ""
 
 
@@ -484,11 +775,15 @@ def facts_match_signal(signal, context: dict,
     if not isinstance(context, dict) \
             or type(direction_key) is not str:
         return False, "setup facts unreadable"
+    if not secret_free_facts(context):
+        return False, "setup facts carry a credential"
     if not facts_keys_ok(context, (direction_key,)):
         return False, "setup facts carry a respelled direction"
     try:
         context = _plain_copy(context)
-    except Exception:  # noqa: BLE001 - duplicate keys refuse
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - duplicate keys refuse
         return False, "setup facts unreadable"
     if direction_key in context:
         d = direction_of(context.get(direction_key))
@@ -506,13 +801,17 @@ def geometry_facts_ok(context: dict, direction: int
     clean its indices look."""
     if not isinstance(context, dict):
         return False, "setup facts unreadable"
+    if not secret_free_facts(context):
+        return False, "setup facts carry a credential"
     if not facts_keys_ok(
             context, ("entry", "stop", "invalidation",
-                      "target")):
+                      "target", "targets", "direction")):
         return False, "setup facts carry respelled geometry"
     try:
         context = _plain_copy(context)
-    except Exception:  # noqa: BLE001 - duplicate keys refuse
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - duplicate keys refuse
         return False, "setup facts unreadable"
     d = direction_of(direction)
     if d == 0:
@@ -523,7 +822,8 @@ def geometry_facts_ok(context: dict, direction: int
         return False, "entry fact degenerate"
     if entry is None and any(
             key in context
-            for key in ("stop", "invalidation", "target")):
+            for key in ("stop", "invalidation", "target",
+                        "targets")):
         # A stop/target with no entry fact has no verifiable
         # side: wrong-side geometry verified clean (round8).
         return False, "geometry facts carry no entry"
@@ -546,6 +846,22 @@ def geometry_facts_ok(context: dict, direction: int
                 or (value - entry) * d <= entry * 1e-9
                 or (value - entry) * d > entry):
             return False, "target not ahead of entry"
+    if "targets" in context:
+        # The plural ladder is geometry too (round10): a
+        # wrong-side rung verified clean beside a sound
+        # singular target.
+        raw = context.get("targets")
+        if type(raw) not in (list, tuple) or len(raw) > 32:
+            return False, "targets fact degenerate"
+        prev = entry
+        for rung in raw:
+            value = fin_pos(rung)
+            if value is None or prev is None \
+                    or not math.isfinite((value - prev) * d) \
+                    or (value - prev) * d <= entry * 1e-9 \
+                    or (value - entry) * d > entry:
+                return False, "target not ahead of entry"
+            prev = value
     return True, ""
 
 
@@ -558,11 +874,17 @@ def append_unique_setup(out: list, setup: dict) -> bool:
     stacks duplicate live signals.  First record wins."""
     if type(out) is not list or not isinstance(setup, dict):
         return False
-    if not facts_keys_ok(setup, ("direction", "entry")):
+    if not secret_free_facts(setup):
+        return False
+    if not facts_keys_ok(
+            setup, ("direction", "entry", "stop",
+                    "invalidation", "target", "targets")):
         return False
     try:
         setup = _plain_copy(setup)
-    except Exception:  # noqa: BLE001 - duplicate keys refuse
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - duplicate keys refuse
         return False
     key = (direction_of(setup.get("direction")),
            fin_pos(setup.get("entry")))
@@ -575,7 +897,9 @@ def append_unique_setup(out: list, setup: dict) -> bool:
             existing_key = (
                 direction_of(existing.get("direction")),
                 fin_pos(existing.get("entry")))
-        except Exception:  # noqa: BLE001 - evil record refuses
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - evil record refuses
             return False
         if existing_key == key:
             return False

@@ -90,42 +90,58 @@ RANGE_TRAIL_DIST_R = 1.0
 _INF = float("inf")
 
 
+#: Exact scalar types (round10): Decimal/lying-subclass dress
+#: fabricated prices through float() coercion.
+_EXACT_NUMBERS = (int, float, np.float16, np.float32, np.float64,
+                  np.int8, np.int16, np.int32, np.int64,
+                  np.uint8, np.uint16, np.uint32, np.uint64)
+_EXACT_INTS = (int, np.int8, np.int16, np.int32, np.int64,
+               np.uint8, np.uint16, np.uint32, np.uint64)
+
+
 def _fin_pos(value) -> float | None:
     # Bool/np.bool_/string is not a price or an ATR.
-    if isinstance(value, (bool, np.bool_, str, bytes, bytearray)):
+    if type(value) not in _EXACT_NUMBERS:
         return None
     try:
         out = float(value)
     except (TypeError, ValueError, OverflowError):
         return None
-    return out if math.isfinite(out) and out > 0 else None
+    return out if math.isfinite(out) and 0 < out <= 10 ** 7 \
+        else None
 
 
 def _fin_nonneg(value) -> float | None:
-    if isinstance(value, (bool, np.bool_, str, bytes, bytearray)):
+    if type(value) not in _EXACT_NUMBERS:
         return None
     try:
         out = float(value)
     except (TypeError, ValueError, OverflowError):
         return None
-    return out if math.isfinite(out) and out >= 0 else None
+    return out if math.isfinite(out) and 0 <= out <= 10 ** 7 \
+        else None
 
 
 def _direction(value) -> int | None:
-    if isinstance(value, (bool, np.bool_)) \
-            or not isinstance(value, (int, np.integer)) \
-            or int(value) not in (1, -1):
+    if type(value) not in _EXACT_INTS:
         return None
-    return int(value)
+    out = int(value)
+    return out if out in (1, -1) else None
 
 
 def _range_sound(rd) -> bool:
-    return rd is not None \
-        and _fin_pos(getattr(rd, "high", None)) is not None \
-        and _fin_pos(getattr(rd, "low", None)) is not None \
-        and _fin_pos(getattr(rd, "mid", None)) is not None \
-        and _fin_pos(getattr(rd, "atr", None)) is not None \
-        and rd.high > rd.low and rd.low <= rd.mid <= rd.high
+    # One snapshot read (round10): re-reading rd.high/low/mid
+    # after validation let a flipping property validate one
+    # range and trade another.
+    if rd is None:
+        return False
+    high = _fin_pos(getattr(rd, "high", None))
+    low = _fin_pos(getattr(rd, "low", None))
+    mid = _fin_pos(getattr(rd, "mid", None))
+    atr = _fin_pos(getattr(rd, "atr", None))
+    return None not in (high, low, mid, atr) \
+        and high > low and low <= mid <= high \
+        and high - low <= low * 0.5 and atr <= low * 0.05
 
 
 def _arrays(df):

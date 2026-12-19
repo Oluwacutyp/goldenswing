@@ -27,9 +27,6 @@ relabeled.  The reading informs the owner; it does not gate the
 """
 from __future__ import annotations
 
-from decimal import Decimal
-from fractions import Fraction
-
 import numpy as np
 
 #: Exact scalar types.  A subclass overriding __eq__/__float__/
@@ -68,28 +65,52 @@ MIN_TRADES = 30
 
 
 def _float_array(values):
-    # A list/tuple of float subclasses: np.asarray calls the
-    # lying __float__ (EvilFloat(1.0) -> 9999.0) and the array
-    # reads as fabricated prices (round7).  Exact scalars only.
-    if type(values) in (list, tuple) and any(
-            type(v) not in _EXACT_NUMBERS for v in values):
-        return None
     """A real numeric 1-D price array, else None.  String /
     bool / object / complex arrays never parse into prices:
-    ``np.asarray(["100"], dtype=float)`` fabricates a bar."""
+    ``np.asarray(["100"], dtype=float)`` fabricates a bar.
+    Exact containers only (round10): a list/ndarray subclass
+    answers __iter__/__array__ per read, and a generator is
+    exhausted by its first reader."""
+    if type(values) in (list, tuple):
+        # A list/tuple of float subclasses: np.asarray calls
+        # the lying __float__ (EvilFloat(1.0) -> 9999.0) and
+        # the array reads as fabricated prices (round7).
+        if any(type(v) not in _EXACT_NUMBERS for v in values):
+            return None
+    elif type(values) is np.ndarray or (
+            type(values).__name__ == "Series"
+            and type(values).__module__.startswith("pandas")):
+        pass
+    else:
+        return None
     if isinstance(values, np.ma.MaskedArray):
         # asarray strips the mask: masked-out corrupt bars read
         # as their underlying values, minting fills.
         return None
     try:
         arr = np.asarray(values)
-    except (TypeError, ValueError, OverflowError):
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - evil array absent
         return None
-    if isinstance(arr, np.ma.MaskedArray):
+    if type(arr) is not np.ndarray \
+            or isinstance(arr, np.ma.MaskedArray):
         return None
     if arr.dtype.kind not in "fiu" or arr.ndim != 1:
         return None
     return arr.astype(float)
+
+
+def _scale_ok(entry, closes) -> bool:
+    """Entry on the bars' own price scale (round10): a
+    foreign-scale entry walked over gold bars books R no
+    trade produced.  Half-to-twice the median close."""
+    finite = closes[np.isfinite(closes) & (closes > 0)]
+    if not len(finite):
+        return False
+    median = float(np.median(finite))
+    return bool(np.isfinite(median) and median > 0
+                and 0.5 * median <= entry <= 2.0 * median)
 
 
 def atr(high, low, close, i: int, n: int = ATR_N) -> float:
@@ -98,10 +119,22 @@ def atr(high, low, close, i: int, n: int = ATR_N) -> float:
     Canonical: ``goldenswing.live.atr.atr_at``.  Convenience only —
     O(i) per call; the engines hold a :class:`FrameAtr` instead.
     """
-    if type(i) not in _EXACT_INTS or type(n) not in _EXACT_INTS:
+    if type(i) not in _EXACT_INTS or type(n) not in _EXACT_INTS \
+            or not 1 <= int(n) <= 10000 or int(i) < 0:
+        return 0.0
+    h, low_a, c = (_float_array(high), _float_array(low),
+                   _float_array(close))
+    if h is None or low_a is None or c is None \
+            or not (len(h) == len(low_a) == len(c)):
         return 0.0
     from ..live.atr import atr_at as _atr_canonical
-    return _atr_canonical(high, low, close, int(i), int(n))
+    try:
+        out = float(_atr_canonical(h, low_a, c, int(i), int(n)))
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - corrupt bars absent
+        return 0.0
+    return out if np.isfinite(out) and out >= 0 else 0.0
 
 
 def avg_body(close, open_, i: int, n: int = 20) -> float:
@@ -171,6 +204,7 @@ def simulate_exit(direction: int, entry: float, stop: float,
     if None in (entry, stop, invalidation, target, spread):
         return None
     if min(entry, stop, invalidation, target) <= 0 \
+            or max(entry, stop, invalidation, target) > 10 ** 7 \
             or spread < 0 or spread > 100 \
             or (target - entry) * direction <= entry * 1e-9 \
             or (target - entry) * direction > entry \
@@ -183,13 +217,15 @@ def simulate_exit(direction: int, entry: float, stop: float,
     start_f, hold_f = _plain_num(start_idx), _plain_num(max_hold)
     if start_f is None or hold_f is None \
             or int(start_f) != start_f or int(hold_f) != hold_f \
-            or start_f < 0 or hold_f <= 0:
+            or start_f < 0 or start_f > 10 ** 7 \
+            or hold_f <= 0 or hold_f > 10 ** 6:
         return None
     start_idx, max_hold = int(start_f), int(hold_f)
     o, h, l, c = (_float_array(o), _float_array(h),
                   _float_array(l), _float_array(c))
     if any(a is None for a in (o, h, l, c)) \
-            or not (len(o) == len(h) == len(l) == len(c)):
+            or not (len(o) == len(h) == len(l) == len(c)) \
+            or not _scale_ok(entry, c):
         return None
     risk = (entry - stop) * direction
     if not np.isfinite(risk) or risk <= entry * 1e-9 \
@@ -249,16 +285,15 @@ def summarize(r_multiples: list[float]) -> dict:
     PF is infinite only for a wins-only book; an empty or
     all-breakeven book reads PF 0.0 (no gross win measured).
     """
-    if r_multiples is None or isinstance(
-            r_multiples, (str, bytes, dict, set, frozenset)):
+    if type(r_multiples) not in (list, tuple, np.ndarray) \
+            or len(r_multiples) > 1_000_000:
         # A set's iteration order is arbitrary: max drawdown
         # over a set is a fabricated equity curve (round8).
+        # A list subclass / generator answers per read or is
+        # exhausted by its first reader (round10).
         rs: list[float] = []
     else:
-        try:
-            items = list(r_multiples)
-        except Exception:  # noqa: BLE001 - evil iterator absent
-            items = []
+        items = list(r_multiples)
         # |R| beyond 1e6 is corrupt, not a trade: two such
         # values overflow total/PF to inf/nan readings.  Check
         # the PLAIN value: a lying float's __abs__ hid 1e308.
@@ -385,7 +420,9 @@ def promotion_verdict(summary: dict) -> tuple[bool, str]:
     """
     if not isinstance(summary, dict):
         return False, "no readable summary"
-    from .signal_sanity import facts_keys_ok
+    from .signal_sanity import facts_keys_ok, secret_free_facts
+    if not secret_free_facts(summary):
+        return False, "summary carries a credential"
     if not facts_keys_ok(
             summary, ("trades", "total_r", "pf", "wins",
                       "losses", "win_rate", "avg_r")):
@@ -398,7 +435,9 @@ def promotion_verdict(summary: dict) -> tuple[bool, str]:
                 return False, "summary carries duplicate facts"
             plain[plain_k] = v
         summary = plain
-    except Exception:  # noqa: BLE001 - evil dict unreadable
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - evil dict unreadable
         return False, "no readable summary"
     trades = summary.get("trades")
     total_r = summary.get("total_r")
@@ -502,15 +541,12 @@ def floor_aware_invalidation(high, low, entry: float,
     real levels; it never invents a price at the floor.
     """
     def _price(v):
-        if type(v) not in _EXACT_NUMBERS \
-                and type(v) not in (Decimal, Fraction):
-            return None
-        try:
-            out_v = float(v)
-        except (OverflowError, ValueError):
-            # Fraction(10**400) crashed the repair path.
-            return None
-        return out_v if np.isfinite(out_v) and out_v > 0 else None
+        # Exact numbers only (round10): Decimal/Fraction
+        # dress is refused everywhere else in the emission
+        # path; a repair level is not a second dialect.
+        out_v = _plain_num(v)
+        return out_v if out_v is not None \
+            and 0 < out_v <= 10 ** 7 else None
 
     entry_f = _price(entry)
     atr_f = _price(atr)
@@ -524,6 +560,11 @@ def floor_aware_invalidation(high, low, entry: float,
         return None
     entry, atr, direction = entry_f, atr_f, d
     entry_bar = int(bar_f)
+    h_arr, l_arr = _float_array(high), _float_array(low)
+    if h_arr is None or l_arr is None \
+            or len(h_arr) != len(l_arr) \
+            or not _scale_ok(entry, (h_arr + l_arr) / 2.0):
+        return None
     highs, lows = confirmed_swings(high, low, entry_bar - 3)
     if direction > 0:
         pool = [p for _i, p in lows if p < entry]

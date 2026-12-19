@@ -142,7 +142,7 @@ def load(tf: str, root="~/workspace/gs-mt5-export-20261211"):
             or type(root) is not str or not root \
             or any(ord(ch) < 32 for ch in root) \
             or ".." in root.replace("\\", "/").split("/"):
-        raise ValueError(f"unknown timeframe {tf!r}")
+        raise ValueError("unknown timeframe or root")
     import os
     p = os.path.expanduser(f"{root}/mt5-{tf}-20251201-20261211.csv")
     df = pd.read_csv(p, parse_dates=["time"])

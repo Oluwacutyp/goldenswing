@@ -34,10 +34,11 @@ from ..backtest.validation import COMBO_A
 from ..contextmap import HuntingGround
 from ..golden.detector import DetectorConfig, GoldenSwingDetector
 from .base import Candidate, EngineContext, Playbook
-from .live_band import live_band_ok
+from .live_band import facts_secret_free, kind_ok, live_band_ok
 from .signal_sanity import (
     bar_index,
     direction_of,
+    fin,
     fin_pos,
     instrument_ok,
     signal_sane,
@@ -82,15 +83,17 @@ def strict_band_ok(signal, ctx, *, entry_near_bar: bool = True
     # live_band_ok snapshotted it, so an atr getter answering
     # 3000 for the band reads and 5.0 for the strict read
     # verified an entry 30 honest ATR from the signal bar.
+    if type(entry_near_bar) is not bool:
+        # Boundary dressing (round10): a falsy string/0/None
+        # skipped the entry-vs-bar scale check entirely.
+        return False, "entry-near-bar flag degenerate"
     snap = snapshot_signal(signal)
     if snap is None:
         return False, "signal answers differently per read"
     ok, reason = live_band_ok(SimpleNamespace(**snap), ctx)
     if not ok:
         return ok, reason
-    kind = snap["kind"]
-    if type(kind) is not str or not kind.strip() \
-            or kind != kind.strip():
+    if not kind_ok(snap["kind"]):
         return False, "signal kind unreadable"
     # A missing timestamp stays readable: some producers
     # (fvg_midline candidates) legitimately carry None and
@@ -117,17 +120,20 @@ def strict_band_ok(signal, ctx, *, entry_near_bar: bool = True
                 < entry * MIN_GEOMETRY_FRAC:
             return False, "epsilon first target"
     if entry_near_bar:
+        import pandas as _pd
         df = getattr(ctx, "df", None)
         index = bar_index(snap["index"])
-        if df is not None and index is not None \
-                and index < len(df):
-            try:
-                close = fin_pos(df["close"].iloc[index])
-            except Exception:  # noqa: BLE001 - unreadable bar
-                close = None
-            if close is not None and abs(entry - close) \
-                    > close * MAX_SCALE_FRAC:
-                return False, "signal entry far from signal bar"
+        if type(df) is not _pd.DataFrame or index is None \
+                or index >= len(df) \
+                or list(df.columns).count("close") != 1:
+            return False, "signal bar frame absent"
+        try:
+            close = fin_pos(df["close"].iloc[index])
+        except Exception:  # noqa: BLE001 - unreadable bar
+            close = None
+        if close is None or abs(entry - close) \
+                > close * MAX_SCALE_FRAC:
+            return False, "signal entry far from signal bar"
     return True, ""
 
 
@@ -181,11 +187,70 @@ class SweepReversalPlaybook(Playbook):
         if not ok:
             return False, reason
         ok, reason = signal_sane(signal, ctx)
-        return strict_band_ok(signal, ctx) if ok else (ok, reason)
+        if not ok:
+            return ok, reason
+        ok, reason = strict_band_ok(signal, ctx)
+        if not ok:
+            return ok, reason
+        # The anchor's own vocabulary (round10): the detector
+        # emits sweep_reversal/continuation/sr_flip at or above
+        # its 35 emit floor, a sweep_reversal naming its sweep
+        # bar inside the 8-bar confirmation window and the
+        # other kinds naming none.  Another sleeve's kind, a
+        # sub-floor score or a stapled/stale sweep bar is a
+        # different setup wearing the anchor's gate.
+        snap = snapshot_signal(signal)
+        # "sweep" is the legacy generic stamp older journals
+        # carry for this anchor (play8c contract); every other
+        # sleeve's kind is refused.
+        if snap is None or snap["kind"] not in (
+                "sweep_reversal", "continuation", "sr_flip",
+                "sweep"):
+            return False, "signal kind is not the anchor's"
+        score = fin(snap["score"])
+        if score is None or score < 35.0:
+            return False, "signal score below detector emit floor"
+        sweep = snap["sweep_index"]
+        index = bar_index(snap["index"])
+        if snap["kind"] == "sweep_reversal":
+            if bar_index(sweep) is None or index is None \
+                    or not 0 <= index - bar_index(sweep) <= 8:
+                return False, "sweep bar outside confirmation window"
+        elif sweep is not None:
+            return False, "non-sweep kind carries a sweep bar"
+        if context is not None and not facts_secret_free(context):
+            return False, "setup facts carry a secret label"
+        return True, ""
 
     def candidates(self, ctx: EngineContext) -> list[Candidate]:
         out: list[Candidate] = []
+        seen = set()
         for sig in self.detector.scan(ctx.states):
+            # One trade per bar/direction/entry: a duplicated
+            # state (aliased bar replayed) is one setup, and a
+            # signal naming a bar/entry the chart does not
+            # carry is absent, never simulated (round10).
+            snap = snapshot_signal(sig)
+            if snap is None or snap["kind"] not in (
+                    "sweep_reversal", "continuation", "sr_flip") \
+                    or bar_index(snap["index"]) is None \
+                    or bar_index(snap["index"]) >= len(ctx.df) \
+                    or fin(snap["score"]) is None \
+                    or fin(snap["score"]) < 35.0:
+                continue
+            key = (snap["index"], snap["direction"],
+                   fin_pos(snap["entry_ref"]))
+            if key in seen or key[2] is None:
+                continue
+            seen.add(key)
+            try:
+                close = fin_pos(
+                    ctx.df["close"].iloc[snap["index"]])
+            except Exception:  # noqa: BLE001 - unreadable bar
+                close = None
+            if close is None or abs(key[2] - close) \
+                    > close * MAX_SCALE_FRAC:
+                continue
             # Nina ladder, opted in: the detector, score 60 and hunting
             # ground are untouched — only the exit shape changes, and
             # the floor can refuse a signal whose fill collapses R.
@@ -211,7 +276,14 @@ class SweepReversalPlaybook(Playbook):
         the playbook's exit policy (the Nina ladder — see the module
         docstring; the executor-side wiring of ``ExitConfig`` is a
         coordinator follow-up, the batch path already runs it)."""
-        if t < 0 or t >= len(states):
+        if type(t) is not int or type(states) not in (list, tuple) \
+                or t < 0 or t >= len(states):
             return []
         sig = self.detector.evaluate(states[t])
-        return [sig] if sig is not None else []
+        if sig is None:
+            return []
+        snap = snapshot_signal(sig)
+        if snap is None or snap["index"] != t or snap["kind"] not in (
+                "sweep_reversal", "continuation", "sr_flip"):
+            return []
+        return [sig]

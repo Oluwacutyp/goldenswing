@@ -96,8 +96,11 @@ def _restored_trap(p) -> dict | None:
     deadline = bar_index(p.get("deadline"))
     if d == 0 or level is None or extreme is None \
             or (level - extreme) * d <= 0 \
+            or abs(level - extreme) > level * 0.05 or level < 100.0 \
             or swing is None or brk is None or deadline is None \
-            or not swing <= brk <= deadline:
+            or not swing <= brk <= deadline \
+            or deadline - brk > RECLAIM_BARS \
+            or brk - swing > LEVEL_MAX_AGE:
         return None
     return {"direction": d, "level": level, "extreme": extreme,
             "swing_idx": swing, "break_idx": brk,
@@ -197,16 +200,27 @@ class _Engine:
                 "consumed": sorted(self.consumed)}
 
     @classmethod
-    def from_dict(cls, state: dict | None) -> "_Engine":
+    def from_dict(cls, state: dict | None,
+                  processed: int = -1) -> "_Engine":
         eng = cls()
         state = state if isinstance(state, dict) else {}
         raw = state.get("pending", [])
-        eng.pending = [r for r in map(_restored_trap, raw)
-                       if r is not None] \
-            if isinstance(raw, (list, tuple)) else []
+        seen, pending = set(), []
+        if isinstance(raw, (list, tuple)):
+            for r in map(_restored_trap, raw[:1000]):
+                if r is None or r["break_idx"] > processed \
+                        or r["deadline"] < processed:
+                    continue
+                key = tuple(sorted(r.items()))
+                if key in seen:
+                    continue
+                seen.add(key)
+                pending.append(r)
+        eng.pending = pending
         consumed = state.get("consumed", [])
-        eng.consumed = {i for i in map(bar_index, consumed)
-                        if i is not None} \
+        eng.consumed = {i for i in map(
+            bar_index, list(consumed)[:100000])
+            if i is not None and i <= processed} \
             if isinstance(consumed, (list, tuple, set)) else set()
         return eng
 
@@ -352,4 +366,5 @@ class RetracementTrapPlaybook(Playbook):
         _proc = state.get("processed", -1)
         self._processed = _proc if type(_proc) is int \
             and -1 <= _proc <= 10 ** 7 else -1
-        self._engine = _Engine.from_dict(state.get("engine"))
+        self._engine = _Engine.from_dict(
+            state.get("engine"), self._processed)

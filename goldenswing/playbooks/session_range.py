@@ -100,7 +100,15 @@ from ..live.shared_mechanisms import (
 )
 from ..reader.session_timeframes import session_of
 from .base import Candidate, EngineContext, Playbook
-from .signal_sanity import signal_sane
+from .live_band import facts_secret_free, secret_text
+from .signal_sanity import (
+    context_of,
+    fin,
+    fin_pos,
+    instrument_ok,
+    signal_sane,
+    snapshot_signal,
+)
 from .sweep_reversal import strict_band_ok
 
 FAMILY = "session_range"
@@ -135,20 +143,63 @@ def _ts(frame, k):
         return None
 
 
-def _range_block(ib: dict | None) -> dict | None:
-    if not ib:
+_EXACT_NUMBERS = (int, float)
+_OPENING_TYPES = ("open_drive", "open_test_drive",
+                  "open_rejection_reverse", "open_auction",
+                  "unknown")
+
+
+def _fin(v):
+    if type(v) not in _EXACT_NUMBERS:
         return None
-    return {"high": ib["high"], "low": ib["low"],
-            "width": ib["width"], "mid": ib["mid"],
-            "bar_ts": ib["ts"]}
+    v = float(v)
+    return v if math.isfinite(v) else None
+
+
+def _clean_id(v):
+    if type(v) is not str or not 1 <= len(v) <= 128 \
+            or secret_text(v) or any(ch.isspace() for ch in v):
+        return None
+    return v
+
+
+def _band(high, low, width, mid):
+    high, low, width, mid = (_fin(high), _fin(low), _fin(width),
+                             _fin(mid))
+    if None in (high, low, width, mid) or low <= 0 \
+            or high < low or high - low > low \
+            or abs(width - (high - low)) > max(1e-9, low * 1e-9) \
+            or abs(mid - (high + low) / 2) > max(1e-9, low * 1e-9):
+        return None
+    return high, low, width, mid
+
+
+def _range_block(ib: dict | None) -> dict | None:
+    if type(ib) is not dict or not facts_secret_free(ib):
+        return None
+    band = _band(ib.get("high"), ib.get("low"), ib.get("width"),
+                 ib.get("mid"))
+    ts = ib.get("ts", ib.get("bar_ts"))
+    if band is None or type(ts) is not str or not ts \
+            or len(ts) > 64 or secret_text(ts):
+        return None
+    high, low, width, mid = band
+    return {"high": high, "low": low, "width": width,
+            "mid": mid, "bar_ts": ts}
 
 
 def _asia_block(asia: dict | None) -> dict | None:
-    if not asia:
+    if type(asia) is not dict or not facts_secret_free(asia):
         return None
-    return {"high": asia["high"], "low": asia["low"],
-            "mid": asia["mid"], "width": asia["width"],
-            "bars": asia["bars"]}
+    band = _band(asia.get("high"), asia.get("low"),
+                 asia.get("width"), asia.get("mid"))
+    bars = asia.get("bars")
+    if band is None or type(bars) is not int \
+            or not 0 <= bars <= 100000:
+        return None
+    high, low, width, mid = band
+    return {"high": high, "low": low, "mid": mid,
+            "width": width, "bars": bars}
 
 
 class _SessionRangeBase(Playbook):
@@ -182,8 +233,63 @@ class _SessionRangeBase(Playbook):
         # tradable shape (exact direction/bar, invalidation on
         # the loss side, targets ahead) — a scanner regression
         # minting wrong-side geometry dies here, not at the desk.
+        ok, reason = instrument_ok(
+            ctx, ("XAUUSD", "GC=F"), "XAUUSD")
+        if not ok:
+            return False, reason
         ok, reason = signal_sane(signal, ctx)
-        return strict_band_ok(signal, ctx) if ok else (ok, reason)
+        if not ok:
+            return ok, reason
+        ok, reason = strict_band_ok(signal, ctx)
+        if not ok:
+            return ok, reason
+        snap = snapshot_signal(signal)
+        hypothesis = {
+            "session_opening_breakout": "opening_range_breakout",
+            "session_opening_failure": "opening_range_failure",
+            "session_drive_reversal": "opening_drive_reversal",
+            "session_asia_sweep": "asia_range_play",
+        }.get(self.name)
+        if snap is None or snap["kind"] != self.name \
+                or fin(snap["score"]) is None \
+                or not 62.0 <= fin(snap["score"]) <= 68.0:
+            return False, "signal is not this session setup"
+        c = context_of(signal, context)
+        entry = fin_pos(snap["entry_ref"])
+        day = c.get("day") if type(c) is dict else None
+        if not facts_secret_free(c) \
+                or c.get("family") != FAMILY \
+                or c.get("hypothesis") != hypothesis \
+                or c.get("formation_tf") != FORMATION_TF \
+                or c.get("trigger_tf") != TRIGGER_TF \
+                or c.get("entry_tf") != TRIGGER_TF \
+                or not (c.get("situation_id") is None
+                        or _clean_id(c.get("situation_id"))) \
+                or not (c.get("opening_type") is None
+                        or c.get("opening_type")
+                        in _OPENING_TYPES) \
+                or type(day) is not dict:
+            return False, "missing session setup facts"
+        rng = day.get("range")
+        asia = day.get("asia")
+        blocks = []
+        if rng is not None:
+            blocks.append(_range_block(
+                {**rng, "ts": rng.get("bar_ts")}
+                if type(rng) is dict else rng))
+        if asia is not None:
+            blocks.append(_asia_block(asia))
+        terms = c.get("invalidation_terms")
+        if entry is None or not blocks \
+                or any(b is None for b in blocks) \
+                or any(not entry * 0.5 <= b["mid"] <= entry * 2.0
+                       for b in blocks) \
+                or type(terms) not in (list, tuple) \
+                or len(terms) > 32 or any(
+                    type(t) is not str or secret_text(t)
+                    for t in terms):
+            return False, "session facts foreign/incoherent"
+        return True, ""
 
     def __init__(self) -> None:
         self._processed = -1  # last TRIGGER bar scanned
@@ -202,29 +308,32 @@ class _SessionRangeBase(Playbook):
         """The formation clock + its frame for the scan
         about to run (the scan's own frame is the
         trigger clock's)."""
-        if tf and str(tf) == FORMATION_TF:
-            self._formation_tf = str(tf)
-        self._formation_frame = frame
+        if type(tf) is str and tf == FORMATION_TF:
+            self._formation_tf = tf
+            self._formation_frame = frame
+        else:
+            self._formation_frame = None  # respelled clock
 
     def set_formation_tf(self, tf) -> None:
         """The scan's own clock.  For this family the
         scan runs on the TRIGGER clock, so this names
         the instance's trigger (M15)."""
-        if tf == TRIGGER_TF:
-            self._trigger_tf = str(tf)
+        self._trigger_tf = tf if type(tf) is str \
+            and tf == TRIGGER_TF else ""
 
     def set_situation(self, snapshot) -> None:
         """Thread the current MarketSituation snapshot
         (a dict in live/situation.py's schema, or
         None)."""
-        self._situation = snapshot
+        self._situation = snapshot if type(snapshot) is dict \
+            else None
 
     # -- situation reads ---------------------------------------
 
     def _situation_id(self):
         snap = self._situation
-        if isinstance(snap, dict):
-            return snap.get("situation_id")
+        if type(snap) is dict:
+            return _clean_id(snap.get("situation_id"))
         return None
 
     def _opening_type(self):
@@ -234,11 +343,13 @@ class _SessionRangeBase(Playbook):
         checkpoints): recorded evidence on the family's
         signals, never re-derived and never a gate."""
         snap = self._situation
-        if not isinstance(snap, dict):
+        if type(snap) is not dict:
             return None
         regime = snap.get("regime")
-        day = regime.get("day") if isinstance(regime, dict) else None
-        return day.get("opening_type") if isinstance(day, dict) else None
+        day = regime.get("day") if type(regime) is dict else None
+        value = day.get("opening_type") \
+            if type(day) is dict else None
+        return value if value in _OPENING_TYPES else None
 
     def _zone_beyond(self, entry: float,
                      direction: int) -> float | None:
@@ -248,35 +359,39 @@ class _SessionRangeBase(Playbook):
         snapshot's location block.  None when no
         snapshot / no such zone: absent stays absent,
         the measured projection stands alone."""
-        if direction not in (1, -1) or not math.isfinite(entry):
+        entry_f = _fin(entry)
+        if entry_f is None or entry_f <= 0 \
+                or type(direction) is not int \
+                or direction not in (1, -1):
             return None
         snap = self._situation
-        if not isinstance(snap, dict):
+        if type(snap) is not dict:
             return None
         location = snap.get("location")
-        if not isinstance(location, dict):
+        if type(location) is not dict:
             return None
         zones = location.get(
-            "zones_above" if direction > 0
-            else "zones_below")
-        if not isinstance(zones, (list, tuple)):
+            "zones_above" if direction > 0 else "zones_below")
+        if type(zones) not in (list, tuple) or len(zones) > 1000:
             return None
-        best: float | None = None
+        best = None
         for z in zones:
-            if not isinstance(z, dict):
+            if type(z) is not dict:
                 continue
-            level = z.get("bottom" if direction > 0
-                          else "top")
-            try:
-                level = float(level)
-            except (TypeError, ValueError, OverflowError):
+            bottom, top = _fin(z.get("bottom")), _fin(z.get("top"))
+            near = bottom if direction > 0 else top
+            far = top if direction > 0 else bottom
+            if near is None or near <= 0 or (
+                    far is not None and (
+                        far <= 0
+                        or (far - near) * direction < 0
+                        or abs(far - near) > near)):
                 continue
-            if not math.isfinite(level) or level <= 0:
+            if (near - entry_f) * direction <= 0 \
+                    or abs(near - entry_f) > entry_f * 0.05:
                 continue
-            if (level - entry) * direction <= 0:
-                continue
-            if best is None or (level - best) * direction < 0:
-                best = level
+            if best is None or (near - best) * direction < 0:
+                best = near
         return best
 
     # -- the cutoff (the family's declared time rule) --------
@@ -501,15 +616,16 @@ class _SessionRangeBase(Playbook):
         entry set is identical in both arms — only the exit
         differs (the ladder may refuse sub-floor setups and
         drop unresolved ones; it never invents a trade)."""
-        mode = exit_mode or self.default_exit_mode
-        if mode not in ("control", "ladder"):
+        mode = self.default_exit_mode if exit_mode is None \
+            else exit_mode
+        if type(mode) is not str or mode not in ("control", "ladder"):
             raise ValueError(
                 f"{self.name}: exit_mode must be 'control' or "
                 f"'ladder', got {mode!r}")
         if cost is not None and (isinstance(cost, bool)
                                  or not isinstance(cost, (int, float))
                                  or not math.isfinite(float(cost))
-                                 or float(cost) < 0):
+                                 or not 0 <= float(cost) <= 100.0):
             raise ValueError(
                 f"{self.name}: cost must be finite and >= 0, "
                 f"got {cost!r}")
@@ -618,7 +734,8 @@ class _SessionRangeBase(Playbook):
                 "prior_value": day.get("prior_value")},
             "invalidation_terms": list(terms),
         }
-        ctx.update(extra)
+        if type(extra) is dict and facts_secret_free(extra):
+            ctx.update(extra)
         # Slice S6: the S1 wiring rides the signal — the
         # R-floor assessment on the entry reference, the
         # declared TP ladder (TP1/TP2 at the playbook's own
@@ -649,13 +766,47 @@ class _SessionRangeBase(Playbook):
 
     def _signal(self, *, index, timestamp, direction, score,
                 factors, entry_ref, entry_zone, invalidation,
-                targets, atr, context) -> GoldenSignal:
-        if direction not in (1, -1) or not all(
-                math.isfinite(float(x)) and float(x) > 0 for x in
+                targets, atr, context) -> GoldenSignal | None:
+        import copy as _copy
+        import datetime as _dt
+        if type(direction) is not int or direction not in (1, -1) \
+                or type(index) is not int or index < 0 \
+                or not isinstance(timestamp, _dt.datetime) \
+                or type(factors) not in (list, tuple) \
+                or len(factors) > 32 or any(
+                    type(f) is not str or secret_text(f)
+                    for f in factors) \
+                or type(entry_zone) not in (list, tuple) \
+                or len(entry_zone) != 2 \
+                or type(targets) not in (list, tuple) \
+                or not 1 <= len(targets) <= 32 \
+                or type(context) is not dict \
+                or not facts_secret_free(context):
+            return None
+        vals = [_fin(x) for x in
                 (entry_ref, entry_zone[0], entry_zone[1],
-                 invalidation, atr, *targets)) \
-                or not math.isfinite(float(score)):
-            raise ValueError("degenerate session signal geometry")
+                 invalidation, atr, score, *targets)]
+        if any(v is None for v in vals):
+            return None
+        entry_f, zlo, zhi, inv_f, atr_f, score_f = vals[:6]
+        target_vals = vals[6:]
+        risk = (entry_f - inv_f) * direction
+        if min(entry_f, inv_f, atr_f) <= 0 \
+                or not 62.0 <= score_f <= 68.0 \
+                or atr_f > entry_f * 0.05 \
+                or not entry_f * 1e-5 <= risk <= entry_f * 0.05 \
+                or not zlo <= entry_f <= zhi \
+                or zhi - zlo > entry_f \
+                or any(t <= 0
+                       or (t - entry_f) * direction <= 0
+                       or abs(t - entry_f) > entry_f
+                       for t in target_vals):
+            return None
+        entry_ref, invalidation, atr, score = (
+            entry_f, inv_f, atr_f, score_f)
+        entry_zone = (zlo, zhi)
+        targets = sorted(set(target_vals),
+                         key=lambda t: (t - entry_f) * direction)
         sig = GoldenSignal(
             index=index, timestamp=timestamp,
             direction=direction, score=float(score),
@@ -666,7 +817,7 @@ class _SessionRangeBase(Playbook):
             invalidation=float(invalidation),
             targets=[float(t) for t in targets],
             atr=float(atr))
-        sig.live_context = dict(context)
+        sig.live_context = _copy.deepcopy(context)
         return sig
 
     def _first_trigger_after(self, df, formation_bar: int) -> int:

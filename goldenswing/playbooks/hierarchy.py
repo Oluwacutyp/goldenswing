@@ -89,7 +89,14 @@ from .market_maker import gen_triggers
 from .owner_method import Trigger, bos_events, bos_events_levels, simulate, swings
 from .owner_shape import SLEEVE_BASE_SCORE, OwnerShapePlaybook, floor_legs
 from .qm_m5 import QMM5Playbook
-from .signal_sanity import clean_text, facts_keys_ok
+from .signal_sanity import (
+    clean_text,
+    facts_keys_ok,
+    frame_scale_ok,
+    safe_echo,
+    safe_error_text,
+    secret_free_facts,
+)
 from .strategy_breadth import ichimoku_trades
 from .sweep_reversal import SweepReversalPlaybook
 
@@ -121,7 +128,9 @@ def heikin_ashi(df):
             for col in ("open", "high", "low", "close")):
         try:
             n = len(df)
-        except Exception:  # noqa: BLE001 - junk frame absent
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - junk frame absent
             n = 0
         if type(n) is not int or not 0 <= n <= 10_000_000:
             n = 0
@@ -154,15 +163,17 @@ def _exact_dir(value) -> int:
 
 
 def _finite_pos(value) -> float | None:
-    if type(value) is float:
-        return value if math.isfinite(value) and value > 0 \
-            else None
-    if type(value) is int:
-        return float(value) if value > 0 else None
+    # Price/R scale cap + overflow refusal (round10): a
+    # huge exact int crashed float() out of the setup loop,
+    # and 1e308 geometry overflowed every ratio downstream.
     if type(value) not in _EXACT_NUMBERS:
         return None
-    out = float(value)
-    return out if math.isfinite(out) and out > 0 else None
+    try:
+        out = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return out if math.isfinite(out) \
+        and 0 < out <= 10 ** 7 else None
 
 
 def _norm(df):
@@ -297,7 +308,9 @@ class _F:
                                  == np.iinfo(np.int64).min).any():
                     self.end_ns = asi8 + TF_MIN[tf] * 60_000_000_000
                     self.end_aware = True
-        except Exception:  # noqa: BLE001 - object clock stays
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - object clock stays
             self.end_ns = None
             self.end_aware = None
         # Copies, never views: the prep is cached and shared
@@ -465,7 +478,9 @@ def _end_eq(tf, times, end):
             return bool(np.array_equal(
                 pd.DatetimeIndex(end).asi8, want))
         return None
-    except Exception:  # noqa: BLE001 - original path decides
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - original path decides
         return None
 
 
@@ -539,21 +554,27 @@ def _sound_setups(rows):
     out, seen = [], set()
     try:
         iterator = iter(rows)
-    except Exception:  # noqa: BLE001 - junk collector absent
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - junk collector absent
         return []
     for _ in range(100_000):
         try:
             row = next(iterator)
         except StopIteration:
             break
-        except Exception:  # noqa: BLE001 - evil iterator absent
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - evil iterator absent
             break
         try:
             _t, d, stop, price = row[0], _exact_dir(row[1]), \
                 _finite_pos(row[2]), _finite_pos(row[3])
             target = _finite_pos(row[4]) if len(row) > 4 else None
             has_target = len(row) > 4
-        except Exception:  # noqa: BLE001,S112
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001,S112
             continue
         if type(_t) is not pd.Timestamp or pd.isna(_t):
             continue
@@ -782,7 +803,9 @@ def sweep_reversal_setups(h1: _F):
             continue
         try:
             ok, _ = pb.check_context(cand, ctx)
-        except Exception:  # noqa: BLE001
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001
             ok = False
         entry = sig.entry_ref or (
             sum(sig.entry_zone) / 2 if sig.entry_zone else 0)
@@ -1283,7 +1306,9 @@ def _end_content_key(end):
                         pd.DatetimeIndex(end).asi8.tobytes(),
                         digest_size=16).hexdigest())
         return None
-    except Exception:  # noqa: BLE001 - unhashable: no cache
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - unhashable: no cache
         return None
 
 
@@ -1330,7 +1355,9 @@ def _registry_cache_key(pb, fr):
         return (base_cls, pb.base_tf, pb.base_route,
                 float(spread), float(threshold),
                 tuple(parts), c_key, end_key)
-    except Exception:  # noqa: BLE001 - unhashable: fresh
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - unhashable: fresh
         return None
 
 
@@ -1481,7 +1508,9 @@ class _HierarchyBase(Playbook):
             if self.base_route == "h1_roster":
                 try:
                     ok, _ = pb.check_context(cand, ctx)
-                except Exception:  # noqa: BLE001
+                except (KeyboardInterrupt, GeneratorExit):
+                    raise
+                except BaseException:  # noqa: BLE001
                     ok = False
                 if not ok:
                     continue
@@ -1606,9 +1635,14 @@ class _HierarchyBase(Playbook):
             if type(getattr(self, attr, "")) is not str:
                 return False
         spread = getattr(self, "spread", None)
-        if type(spread) not in _EXACT_NUMBERS \
-                or not math.isfinite(float(spread)) \
-                or not 0 <= float(spread) <= 100:
+        if type(spread) not in _EXACT_NUMBERS:
+            return False
+        try:
+            spread_f = float(spread)
+        except (OverflowError, ValueError):
+            return False
+        if not math.isfinite(spread_f) \
+                or not 0 <= spread_f <= 100:
             return False
         tail = self._scan_tail
         return bool(type(tail) in (dict, MappingProxyType)
@@ -1655,7 +1689,7 @@ class _HierarchyBase(Playbook):
             # hierarchy minted gold candidates on EURUSD.
             self.last_error = (
                 "validated instrument is gold, got "
-                f"{instrument!r}")
+                f"{safe_echo(instrument)}")
             return []
         scan_tf = "M1" if self.trigger_kind == "m1_bos_close" \
             else "M5"
@@ -1972,8 +2006,10 @@ class _HierarchyBase(Playbook):
 
         try:
             raw_setups = self._setups(fr)
-        except Exception as exc:  # noqa: BLE001 — fail closed
-            self.last_error = f"{type(exc).__name__}: {exc}"
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException as exc:  # noqa: BLE001 — fail closed
+            self.last_error = safe_error_text(exc)
             return []
         # Every threaded frame must actually be its labelled
         # TF (checked after setup collection so a collector
@@ -2016,6 +2052,7 @@ class _HierarchyBase(Playbook):
         scan_end = fr[scan_tf].end[-1]
         scan_tz = pd.Timestamp(scan_end).tzinfo
         scan_aware = scan_tz is not None
+        scan_median = float(np.median(fr[scan_tf].c))
         for setup in raw_setups or []:
             try:
                 t, d_raw, stop_raw = setup[0], setup[1], setup[2]
@@ -2051,7 +2088,13 @@ class _HierarchyBase(Playbook):
                     or (price_v is not None
                         and (price_v - stop) * d <= 0) \
                     or (price_v is not None and tgt_v is not None
-                        and (tgt_v - price_v) * d <= 0):
+                        and (tgt_v - price_v) * d <= 0) \
+                    or not 0.5 * scan_median <= stop \
+                    <= 2.0 * scan_median \
+                    or (price_v is not None and not
+                        0.5 * scan_median <= price_v
+                        <= 2.0 * scan_median):
+                # Foreign-scale setup on this chart (round10).
                 continue  # junk/future/dead setup mints nothing
             key = (t.value, d, stop,
                    None if tgt is None else float(tgt))
@@ -2084,7 +2127,9 @@ class _HierarchyBase(Playbook):
                     and not self._bias_ok(fr, fr["M5"].end[i], d):
                 continue  # bias read at entry, not only setup
             if i <= active_until or i >= len(scandf) \
-                    or _finite_pos(entry) is None:
+                    or _finite_pos(entry) is None \
+                    or not 0.5 * scan_median <= entry \
+                    <= 2.0 * scan_median:
                 continue
             risk = (entry - stop) * d
             if not math.isfinite(risk) \
@@ -2206,8 +2251,10 @@ class _HierarchyBase(Playbook):
                 or instrument not in ("XAUUSD", "GC=F")):
             return False, (
                 f"validated universe is gold, "
-                f"got {instrument!r}")
+                f"got {safe_echo(instrument)}")
         c = context or getattr(signal, "live_context", None) or {}
+        if isinstance(c, dict) and not secret_free_facts(c):
+            return False, "setup facts carry a credential"
         if not isinstance(c, dict) \
                 or type(self.name) is not str \
                 or not facts_keys_ok(
@@ -2216,7 +2263,9 @@ class _HierarchyBase(Playbook):
             return False, "setup facts are not a mapping"
         try:
             c = _plain_copy(c)
-        except Exception:  # noqa: BLE001
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001
             return False, "setup facts unreadable"
         need = ("entry", "stop", "target", "direction", self.name)
         missing = [k for k in need if k not in c]
@@ -2235,7 +2284,8 @@ class _HierarchyBase(Playbook):
             if type(ev.get(key)) is not str \
                     or ev.get(key) != want:
                 return False, (
-                    f"evidence {key} {ev.get(key)!r} != {want!r}")
+                    f"evidence {key} {safe_echo(ev.get(key))} "
+                    f"!= {safe_echo(want)}")
         d = _exact_dir(c["direction"])
         if d == 0:
             return False, "direction must be exactly +/-1"
@@ -2247,6 +2297,11 @@ class _HierarchyBase(Playbook):
         risk = (entry - stop) * d
         if risk <= 0:
             return False, f"stop on the wrong side (risk {risk:.4f})"
+        ctx_df = getattr(ctx, "df", None) \
+            if ctx is not None else None
+        if signal is not None and ctx_df is not None \
+                and not frame_scale_ok(entry, ctx_df):
+            return False, "entry off the chart scale"
         # The context dict cannot vouch for a different
         # signal: stored facts must match the claimed one.
         if signal is not None and (

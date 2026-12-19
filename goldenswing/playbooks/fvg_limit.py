@@ -113,29 +113,45 @@ SLEEVE_BASE_SCORE = 60.0
 LADDER_ADOPTED = False
 
 
+_EXACT_NUMBERS = (int, float, np.float16, np.float32, np.float64,
+                  np.int8, np.int16, np.int32, np.int64,
+                  np.uint8, np.uint16, np.uint32, np.uint64)
+_EXACT_INTS = (int, np.int8, np.int16, np.int32, np.int64,
+               np.uint8, np.uint16, np.uint32, np.uint64)
+
+
 def _strict_price(x) -> float | None:
-    """Finite positive price; bool/string/NaN/inf are not prices."""
-    if isinstance(x, (bool, np.bool_, str, bytes)) \
-            or not isinstance(x, (int, float, np.integer, np.floating)):
+    """Finite positive price; bool/string/NaN/inf are not prices.
+    Exact scalars only (round10): a lying float subclass
+    fabricated the level its stored value denied."""
+    if type(x) not in _EXACT_NUMBERS:
         return None
-    v = float(x)
-    return v if math.isfinite(v) and v > 0 else None
+    try:
+        v = float(x)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return v if math.isfinite(v) and 0 < v <= 10 ** 7 else None
 
 
 def _strict_nonneg(x) -> float | None:
-    if isinstance(x, (bool, np.bool_, str, bytes)) \
-            or not isinstance(x, (int, float, np.integer, np.floating)):
+    if type(x) not in _EXACT_NUMBERS:
         return None
-    v = float(x)
-    return v if math.isfinite(v) and v >= 0 else None
+    try:
+        v = float(x)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return v if math.isfinite(v) and 0 <= v <= 10 ** 7 else None
 
 
 def _bar_sound(o, h, l, c, k: int) -> bool:
     """Geometrically possible bar; a corrupt bar in the walk
     voids the outcome (unknown is not a fill, not a hold)."""
     try:
-        vals = [float(o[k]), float(h[k]), float(l[k]), float(c[k])]
+        vals = [_strict_price(o[k]), _strict_price(h[k]),
+                _strict_price(l[k]), _strict_price(c[k])]
     except (TypeError, ValueError, IndexError, OverflowError):
+        return False
+    if None in vals:
         return False
     oo, hh, ll, cc = vals
     return all(math.isfinite(v) and v > 0 for v in vals) \
@@ -321,8 +337,8 @@ def declare_floor_ladder(*, entry: float, stop: float, direction: int,
     entry_v, stop_v = _strict_price(entry), _strict_price(stop)
     spread_v = _strict_nonneg(spread)
     if entry_v is None or stop_v is None or spread_v is None \
-            or isinstance(direction, (bool, np.bool_)) \
-            or not isinstance(direction, (int, np.integer)) \
+            or spread_v > entry_v * 0.01 \
+            or type(direction) not in _EXACT_INTS \
             or int(direction) not in (1, -1):
         return empty
     d = int(direction)

@@ -36,11 +36,18 @@ from goldenswing.playbooks.owner_method import SPREAD_GOLD, Trigger
 STRUCT_LOOKBACK = 200
 
 
+_EXACT_NUMBERS = (int, float, np.float16, np.float32, np.float64,
+                  np.int8, np.int16, np.int32, np.int64,
+                  np.uint8, np.uint16, np.uint32, np.uint64)
+_EXACT_INTS = (int, np.int8, np.int16, np.int32, np.int64,
+               np.uint8, np.uint16, np.uint32, np.uint64)
+
+
 def _exact_dir(value) -> int:
-    if isinstance(value, (bool, np.bool_)) or not isinstance(
-            value, (int, np.integer)):
+    if type(value) not in _EXACT_INTS:
         return 0
-    return int(value) if int(value) in (1, -1) else 0
+    out = int(value)
+    return out if out in (1, -1) else 0
 
 
 def impulse_leg(t: Trigger) -> float:
@@ -70,6 +77,7 @@ def extension_target(t: Trigger, ratio: float) -> float:
     ratio_v = _strict(ratio)
     leg = impulse_leg(t)
     if d == 0 or target is None or ratio_v is None \
+            or not 1.0 < ratio_v <= 3.0 \
             or not math.isfinite(leg):
         return float("nan")
     out = target + d * (ratio_v - 1.0) * leg
@@ -85,16 +93,18 @@ def structural_target(t: Trigger, swing_list: list) -> float | None:
             idx_t, (bool, np.bool_)) or not isinstance(
             idx_t, (int, np.integer)):
         return None
+    if type(swing_list) not in (list, tuple):
+        return None
     best = None
-    for row in swing_list or []:
+    for row in swing_list[:100000]:
         try:
             idx, price, kind = row
         except (TypeError, ValueError):
             continue
         price = _strict(price)
-        if isinstance(idx, (bool, np.bool_)) or not isinstance(
-                idx, (int, np.integer)) or price is None \
-                or price <= 0 or _exact_dir(kind) != d:
+        if type(idx) not in _EXACT_INTS or int(idx) < 0 \
+                or price is None or price <= 0 \
+                or _exact_dir(kind) != d:
             continue
         if idx < int(idx_t) - STRUCT_LOOKBACK \
                 or idx + 2 > int(idx_t):
@@ -108,11 +118,15 @@ def structural_target(t: Trigger, swing_list: list) -> float | None:
 
 
 def _strict(x) -> float | None:
-    if isinstance(x, (bool, np.bool_, str, bytes)) \
-            or not isinstance(x, (int, float, np.integer, np.floating)):
+    # Exact scalars only (round10): a lying float subclass
+    # fabricated the bar/price its stored value denied.
+    if type(x) not in _EXACT_NUMBERS:
         return None
-    v = float(x)
-    return v if math.isfinite(v) else None
+    try:
+        v = float(x)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return v if math.isfinite(v) and abs(v) <= 10 ** 7 else None
 
 
 def simulate_ladder(high, low, close, t: Trigger, t2: float,
@@ -139,17 +153,14 @@ def simulate_ladder(high, low, close, t: Trigger, t2: float,
     t2_v = _strict(t2)
     spread_v = _strict(spread)
     idx = getattr(t, "index", None)
-    if isinstance(d, (bool, np.bool_)) \
-            or not isinstance(d, (int, np.integer)) \
+    if type(d) not in _EXACT_INTS \
             or int(d) not in (1, -1) \
             or entry is None or stop is None or target is None \
             or t2_v is None or spread_v is None or spread_v < 0 \
             or min(entry, stop, target, t2_v) <= 0 \
-            or isinstance(idx, (bool, np.bool_)) \
-            or not isinstance(idx, (int, np.integer)) or int(idx) < 0 \
-            or isinstance(timeout, (bool, np.bool_)) \
-            or not isinstance(timeout, (int, np.integer)) \
-            or int(timeout) < 1:
+            or type(idx) not in _EXACT_INTS or int(idx) < 0 \
+            or type(timeout) not in _EXACT_INTS \
+            or not 1 <= int(timeout) <= 100000:
         return None
     d, idx, timeout = int(d), int(idx), int(timeout)
     risk = (entry - stop) * d
@@ -227,18 +238,30 @@ def excursions(high, low, t: Trigger, exit_idx: int) -> tuple[float, float]:
     entry, stop = _strict(getattr(t, "entry", None)), \
         _strict(getattr(t, "stop", None))
     idx = getattr(t, "index", None)
-    if d == 0 or entry is None or stop is None or isinstance(
-            idx, (bool, np.bool_)) or not isinstance(
-            idx, (int, np.integer)) or isinstance(
-            exit_idx, (bool, np.bool_)) or not isinstance(
-            exit_idx, (int, np.integer)) \
-            or not 0 <= int(idx) < int(exit_idx) < len(high) \
-            or len(high) != len(low):
+    # Total + sound (round10): junk arrays raised, string bars
+    # coerced, and a wrong-side stop booked excursions for a
+    # trade that never existed.
+    try:
+        h_arr, l_arr = np.asarray(high), np.asarray(low)
+    except (TypeError, ValueError):
+        return 0.0, 0.0
+    if d == 0 or entry is None or stop is None \
+            or entry <= 0 or stop <= 0 \
+            or (entry - stop) * d <= max(1e-7, entry * 1e-10) \
+            or type(idx) not in _EXACT_INTS \
+            or type(exit_idx) not in _EXACT_INTS \
+            or h_arr.dtype.kind not in "fiu" \
+            or l_arr.dtype.kind not in "fiu" \
+            or h_arr.ndim != 1 or l_arr.ndim != 1 \
+            or len(h_arr) != len(l_arr) \
+            or not 0 <= int(idx) < int(exit_idx) < len(h_arr):
         return 0.0, 0.0
     risk = abs(entry - stop)
-    seg_h = np.asarray(high, dtype=float)[int(idx) + 1:int(exit_idx) + 1]
-    seg_l = np.asarray(low, dtype=float)[int(idx) + 1:int(exit_idx) + 1]
-    if not (np.isfinite(seg_h).all() and np.isfinite(seg_l).all()):
+    seg_h = h_arr.astype(float)[int(idx) + 1:int(exit_idx) + 1]
+    seg_l = l_arr.astype(float)[int(idx) + 1:int(exit_idx) + 1]
+    if not (np.isfinite(seg_h).all() and np.isfinite(seg_l).all()
+            and (seg_h > 0).all() and (seg_l > 0).all()
+            and (seg_h >= seg_l).all()):
         return 0.0, 0.0
     if len(seg_h) == 0 or risk <= 0:
         return 0.0, 0.0
@@ -255,11 +278,31 @@ def variant_stats(rows: list[dict]) -> dict:
     """rows: dicts with r, tgt_r, mae_r, mfe_r, session, in entry
     order.  H1/H2 = first/second half by count (original lane's
     definition)."""
-    rows = [x for x in (rows or []) if isinstance(x, dict)
-            and all(_strict(x.get(k)) is not None
-                    for k in ("r", "tgt_r", "mae_r", "mfe_r"))
-            and isinstance(x.get("session"), str)
-            and isinstance(x.get("why"), str)]
+    # Aliased duplicate rows are one trade replayed, not n
+    # independent trades; absurd R / negative excursions /
+    # newline-secret why text are corrupt rows, absent whole
+    # (round10).
+    clean, seen_ids = [], set()
+    if type(rows) in (list, tuple):
+        for x in rows[:100000]:
+            if id(x) in seen_ids or type(x) is not dict:
+                continue
+            seen_ids.add(id(x))
+            vals = {k: _strict(x.get(k))
+                    for k in ("r", "tgt_r", "mae_r", "mfe_r")}
+            why = x.get("why")
+            if None in vals.values() \
+                    or abs(vals["r"]) > 1000.0 \
+                    or not 0 <= vals["tgt_r"] <= 1000.0 \
+                    or not 0 <= vals["mae_r"] <= 1000.0 \
+                    or not 0 <= vals["mfe_r"] <= 1000.0 \
+                    or type(x.get("session")) is not str \
+                    or type(why) is not str or not why \
+                    or len(why) > 64 \
+                    or any(ord(ch) < 32 for ch in why):
+                continue
+            clean.append({**x, **vals})
+    rows = clean
     if not rows:
         return {"n": 0}
     r = np.array([x["r"] for x in rows], dtype=float)

@@ -90,10 +90,12 @@ from ..v2_confluence.fvg import FVGTracker
 from .base import Candidate, EngineContext, Playbook
 from .common import (STOP_BUFFER_ATR, TARGET_R, simulate_exit)
 from ..live.atr import FrameAtr
+from .live_band import facts_secret_free
 from .signal_sanity import (
     append_unique_setup, bar_index, context_of, direction_of,
-    facts_match_signal, fin_pos, geometry_facts_ok, instrument_ok,
-    signal_sane)
+    facts_keys_ok, facts_match_signal, fin, fin_pos,
+    geometry_facts_ok, instrument_ok, signal_sane,
+    snapshot_signal)
 from .sweep_reversal import strict_band_ok
 
 #: Validated instruments (XAUUSD H1, like the other sleeves).
@@ -156,7 +158,9 @@ def asia_pool_context(df) -> tuple[list, list]:
     try:
         from .base import sound_ohlc_frame
         if not sound_ohlc_frame(df) \
-                or not isinstance(df.index, pd.DatetimeIndex):
+                or not isinstance(df.index, pd.DatetimeIndex) \
+                or df.index.has_duplicates \
+                or not df.index.is_monotonic_increasing:
             return [None] * (len(df) if hasattr(df, "__len__") else 0), \
                 [None] * (len(df) if hasattr(df, "__len__") else 0)
     except Exception:  # noqa: BLE001 - corrupt is absent
@@ -254,8 +258,11 @@ def level_gate(setup: dict, asia_high, asia_low,
     """
     # Exact facts only (play9b): text/bool coercion and an
     # infinite ATR made every band "at the level".
-    if type(setup) is not dict or mode not in (
-            "session", "htf", "either"):
+    if type(setup) is not dict or type(mode) is not str \
+            or mode not in ("session", "htf", "either") \
+            or not facts_keys_ok(
+                setup, ("fvg_top", "fvg_bottom", "confirm_idx")) \
+            or not facts_secret_free(setup):
         return False
     top, bottom = setup.get("fvg_top"), setup.get("fvg_bottom")
     confirm = setup.get("confirm_idx")
@@ -266,7 +273,9 @@ def level_gate(setup: dict, asia_high, asia_low,
             or not np.isfinite([top, bottom, atr]).all():
         return False
     top, bottom, a = float(top), float(bottom), float(atr)
-    if a <= 0 or a > 1e6 or not 0 < bottom <= top:
+    if a <= 0 or a > bottom * 0.05 or not 0 < bottom <= top \
+            or top - bottom < bottom * 1e-6 \
+            or top - bottom > bottom * 0.10:
         return False
     tol = LEVEL_TOL_ATR * a
 
@@ -276,7 +285,8 @@ def level_gate(setup: dict, asia_high, asia_low,
                     or not np.isfinite(level) or level <= 0:
                 continue
             lv = float(level)
-            if _band_distance(bottom, top, lv) <= tol:
+            if bottom * 0.5 <= lv <= top * 2.0 \
+                    and _band_distance(bottom, top, lv) <= tol:
                 return True
         return False
 
@@ -295,7 +305,8 @@ def level_gate(setup: dict, asia_high, asia_low,
                 continue
             if confirm - avail > HTF_ZONE_FRESH_BARS:
                 continue
-            if _band_distance(bottom, top, float(price)) <= tol:
+            if bottom * 0.5 <= float(price) <= top * 2.0 \
+                    and _band_distance(bottom, top, float(price)) <= tol:
                 return True
         return False
 
@@ -345,8 +356,11 @@ class SweepRecord:
         # verbatim: exact direction/indices, finite positive
         # prices, armed geometry on the trade's sides (the
         # judas_swing record rule — turtle had no validation).
-        if not isinstance(d, dict):
-            raise TypeError("sweep record is not a dict")
+        if type(d) is not dict or not set(d) <= set(
+                cls.__dataclass_fields__) or not facts_keys_ok(
+                d, tuple(cls.__dataclass_fields__)) \
+                or not facts_secret_free(d):
+            raise TypeError("sweep record is not plain facts")
         rec = cls(**{k: v for k, v in d.items()
                      if k in cls.__dataclass_fields__})
         if direction_of(rec.direction) == 0 \
@@ -395,6 +409,24 @@ class SweepRecord:
                                        else rec.sweep_high) \
                 or rec.expiry_bar < rec.sweep_idx:
             raise ValueError("sweep record geometry degenerate")
+        if rec.sweep_high - rec.sweep_low > rec.sweep_high * 0.10 \
+                or not rec.sweep_low * 0.9 <= rec.sweep_level \
+                <= rec.sweep_high * 1.1:
+            raise ValueError("sweep record foreign scale")
+        frozen = (rec.fvg_top, rec.fvg_bottom, rec.fvg_formed_idx,
+                  rec.entry, rec.stop, rec.invalidation,
+                  rec.target, rec.atr)
+        if rec.phase == "swept":
+            if rec.trigger_idx is not None \
+                    or rec.confirm_idx is not None \
+                    or any(v is not None for v in frozen) \
+                    or rec.expiry_bar != rec.sweep_idx + TRIGGER_BARS:
+                raise ValueError("swept record phase dressing")
+        elif rec.phase == "triggered" and (
+                rec.confirm_idx is not None
+                or any(v is not None for v in frozen)
+                or rec.expiry_bar != rec.sweep_idx + CONFIRM_BARS):
+            raise ValueError("triggered record phase dressing")
         if rec.phase in ("triggered", "armed") \
                 and rec.trigger_idx is None:
             raise ValueError("triggered record without trigger bar")
@@ -408,18 +440,26 @@ class SweepRecord:
             if not rec.sweep_idx < rec.trigger_idx < rec.confirm_idx \
                     or not rec.sweep_idx < rec.fvg_formed_idx \
                     <= rec.confirm_idx \
-                    or rec.fvg_top < rec.fvg_bottom \
-                    or (rec.entry - rec.stop) * d <= 0 \
-                    or (rec.entry - rec.invalidation) * d <= 0 \
-                    or (rec.target - rec.entry) * d <= 0 \
-                    or not rec.confirm_idx <= rec.expiry_bar \
-                    <= rec.confirm_idx + ARMED_BARS \
+                    or rec.fvg_top <= rec.fvg_bottom \
+                    or rec.fvg_top - rec.fvg_bottom \
+                    < rec.fvg_bottom * 1e-6 \
+                    or rec.fvg_top - rec.fvg_bottom \
+                    > rec.fvg_bottom * 0.10 \
+                    or rec.entry != (rec.fvg_bottom if d == -1
+                                     else rec.fvg_top) \
+                    or rec.invalidation != (rec.fvg_top if d == -1
+                                            else rec.fvg_bottom) \
+                    or (rec.invalidation - rec.stop) * d < 0 \
+                    or abs((rec.stop - rec.sweep_extreme) * -d
+                           - STOP_BUFFER_ATR * rec.atr) \
+                    > rec.entry * 1e-6 \
+                    or abs((rec.target - rec.entry) * d
+                           - TARGET_R * (rec.entry - rec.stop) * d) \
+                    > rec.entry * 1e-6 \
+                    or rec.expiry_bar != rec.confirm_idx + ARMED_BARS \
                     or rec.atr > rec.entry * 0.05 \
                     or (rec.entry - rec.stop) * d \
-                    > rec.entry * 0.05 \
-                    or not rec.fvg_bottom - rec.entry * 0.05 \
-                    <= rec.entry \
-                    <= rec.fvg_top + rec.entry * 0.05:
+                    > rec.entry * 0.05:
                 raise ValueError("armed record geometry degenerate")
         return rec
 
@@ -582,12 +622,16 @@ class _Engine:
     @classmethod
     def from_dict(cls, state: dict | None) -> "_Engine":
         eng = cls()
-        if not isinstance(state, dict):
+        if type(state) is not dict or not facts_keys_ok(
+                state, ("pending", "tracker")) \
+                or not facts_secret_free(state):
             return eng
         pending = state.get("pending")
-        if isinstance(pending, dict):
+        if type(pending) is dict and len(pending) <= 10000:
             for k, v in pending.items():
                 try:
+                    if type(k) is not str or str(int(k)) != k:
+                        continue
                     key = int(k)
                     rec = SweepRecord.from_dict(v)
                 except (TypeError, ValueError, OverflowError):
@@ -621,12 +665,18 @@ def _to_signal(setup: dict, timestamp) -> GoldenSignal:
 
 
 def _arrays(df):
-    return (
-        df["open"].to_numpy(dtype=float),
-        df["high"].to_numpy(dtype=float),
-        df["low"].to_numpy(dtype=float),
-        df["close"].to_numpy(dtype=float),
-    )
+    empty = np.zeros(0)
+    try:
+        from .base import sound_ohlc_frame
+        if not sound_ohlc_frame(df) or (
+                isinstance(df.index, pd.DatetimeIndex) and (
+                    df.index.has_duplicates
+                    or not df.index.is_monotonic_increasing)):
+            return empty, empty, empty, empty
+        return tuple(df[k].to_numpy(dtype=float).copy()
+                     for k in ("open", "high", "low", "close"))
+    except Exception:  # noqa: BLE001 - degenerate absent
+        return empty, empty, empty, empty
 
 
 class TurtleSoupPlaybook(Playbook):
@@ -706,10 +756,17 @@ class TurtleSoupPlaybook(Playbook):
         ok, reason = strict_band_ok(signal, ctx)
         if not ok:
             return False, reason
+        snap = snapshot_signal(signal)
+        if snap is None or snap["kind"] != "turtle_soup" \
+                or fin(snap["score"]) != SLEEVE_BASE_SCORE:
+            return False, "signal is not a turtle_soup setup"
         c = context_of(signal, context)
+        if not facts_secret_free(c):
+            return False, "setup facts carry a secret label"
         need = ("sweep_idx", "trigger_idx", "confirm_idx", "retest_idx",
                 "direction", "fvg_formed_idx", "entry", "stop",
-                "invalidation")
+                "invalidation", "fvg_top", "fvg_bottom",
+                "sweep_level", "sweep_extreme", "target", "atr")
         missing = [k for k in need if k not in c]
         if missing:
             return False, f"missing setup facts: {missing}"
@@ -735,11 +792,64 @@ class TurtleSoupPlaybook(Playbook):
             return False, "FVG must form after the sweep, by confirmation"
         if idx["retest_idx"] != signal.index:
             return False, "retest bar != signal bar"
-        return geometry_facts_ok(c, signal.direction)
+        ok, reason = geometry_facts_ok(c, signal.direction)
+        if not ok:
+            return ok, reason
+        d = signal.direction
+        top, bottom = fin_pos(c["fvg_top"]), fin_pos(c["fvg_bottom"])
+        entry_f, stop_f = fin_pos(c["entry"]), fin_pos(c["stop"])
+        inv_f, target_f = fin_pos(c["invalidation"]), \
+            fin_pos(c["target"])
+        atr_f = fin_pos(c["atr"])
+        level_f = fin_pos(c["sweep_level"])
+        extreme_f = fin_pos(c["sweep_extreme"])
+        near = bottom if d == -1 else top
+        far = top if d == -1 else bottom
+        if None in (top, bottom, entry_f, stop_f, inv_f,
+                    target_f, atr_f, level_f, extreme_f) \
+                or top <= bottom \
+                or top - bottom < bottom * 1e-6 \
+                or top - bottom > bottom * 0.10 \
+                or entry_f != near or inv_f != far \
+                or (level_f - extreme_f) * d <= 0 \
+                or (inv_f - stop_f) * d < 0 \
+                or abs(inv_f - fin_pos(snap["invalidation"])) \
+                > inv_f * 1e-9 \
+                or abs(atr_f - fin_pos(snap["atr"])) > atr_f * 1e-9 \
+                or abs((target_f - entry_f) * d
+                       - TARGET_R * (entry_f - stop_f) * d) \
+                > entry_f * 1e-6:
+            return False, "FVG facts do not describe this trade"
+        df = getattr(ctx, "df", None)
+        order = [idx["sweep_idx"], idx["trigger_idx"],
+                 idx["confirm_idx"], idx["retest_idx"]]
+        try:
+            cols = list(df.columns)
+            bars = {k: [fin_pos(df[k].iloc[i]) for i in order]
+                    for k in ("high", "low", "close")}
+        except Exception:  # noqa: BLE001 - unreadable bars
+            return False, "setup bars unreadable"
+        if any(cols.count(k) != 1
+               for k in ("high", "low", "close")) \
+                or any(v is None for vs in bars.values()
+                       for v in vs):
+            return False, "setup bars unreadable"
+        sweep_ext = bars["high"][0] if d == -1 else bars["low"][0]
+        opp = bars["low"][0] if d == -1 else bars["high"][0]
+        confirm_hit = bars["low"][2] < opp if d == -1 \
+            else bars["high"][2] > opp
+        touch = bars["low"][3] <= top and bars["high"][3] >= bottom
+        if sweep_ext != extreme_f \
+                or (bars["close"][0] - level_f) * d <= 0 \
+                or (bars["close"][1] - bars["close"][0]) * d <= 0 \
+                or not confirm_hit or not touch \
+                or (bars["close"][3] - near) * d < 0:
+            return False, "setup bars do not show the turtle chain"
+        return True, ""
 
     # ------------------------------------------------------- live path
     def live_signal(self, states: list, t: int, df=None) -> list:
-        if df is None or t < 0:
+        if df is None or type(t) is not int or t < 0:
             return []
         o, h, l, c = _arrays(df)
         if t >= len(o):

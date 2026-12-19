@@ -708,7 +708,7 @@ class LevelsH4SupBuyPlaybook(Playbook):
         raw = state.get("signalled", [])
         self._signalled = set()
         if isinstance(raw, (list, tuple)):
-            for entry in raw:
+            for entry in raw[:100000]:
                 if isinstance(entry, (list, tuple)) \
                         and len(entry) == 2:
                     price = fin_pos(entry[0])
@@ -731,10 +731,19 @@ class LevelsH4SupBuyPlaybook(Playbook):
         # qm_prev is the LAST scanned bar's touches: a future
         # or ancient restored touch confirming the next hold
         # is forged state (play7b).
-        self._qm_prev = [r for r in map(_touch_from_dict, raw)
-                         if r is not None
-                         and r.touch_index == self._processed] \
-            if isinstance(raw, (list, tuple)) else []
+        prev, seen_prev = [], set()
+        if isinstance(raw, (list, tuple)):
+            for r in map(_touch_from_dict, raw[:1000]):
+                if r is None \
+                        or r.touch_index != self._processed:
+                    continue
+                key = (r.direction, r.touch_index, r.qm_level,
+                       r.head, r.neckline, r.break_index)
+                if key in seen_prev:
+                    continue
+                seen_prev.add(key)
+                prev.append(r)
+        self._qm_prev = prev
 
 
 def _touch_dict(t: _Touch) -> dict:
@@ -768,11 +777,28 @@ def _touch_from_dict(d: dict) -> _Touch | None:
     price = {k: fin_pos(d.get(k)) for k in
              ("qm_level", "head", "neckline", "atr",
               "stop_buffer_atr", "min_target_r")}
-    tags = d.get("tags") or []
+    tags = d.get("tags")
+    if tags is None:
+        tags = []
+    # Bounded exact tags + geometry (round10): secret/newline
+    # tags journalled verbatim, atr/head/neckline at foreign
+    # scale fabricated the confirming touch.
     if direction == 0 or None in idx.values() \
             or None in price.values() \
-            or not isinstance(tags, (list, tuple)) \
-            or not all(isinstance(t, str) for t in tags) \
+            or type(tags) not in (list, tuple) or len(tags) > 16 \
+            or not all(type(t) is str and t and len(t) <= 64
+                       and all(ord(ch) >= 32 for ch in t)
+                       for t in tags) \
+            or len(set(tags)) != len(tags) \
+            or price["qm_level"] < 100.0 \
+            or price["atr"] > price["qm_level"] * 0.05 \
+            or abs(price["qm_level"] - price["head"]) \
+            > price["qm_level"] * 0.2 \
+            or abs(price["neckline"] - price["qm_level"]) \
+            > price["qm_level"] * 0.2 \
+            or idx["max_hold_bars"] > 1000 \
+            or price["stop_buffer_atr"] > 2.0 \
+            or price["min_target_r"] > 100.0 \
             or not idx["p0_index"] < idx["p1_index"] \
             < idx["p2_index"] \
             or idx["p2_index"] + 3 > idx["break_index"] \

@@ -78,7 +78,31 @@ def _frame_ok(df) -> bool:
     # detect() dead on DatetimeIndex runner frames.
     try:
         from .base import sound_ohlc_frame
-        return bool(sound_ohlc_frame(df))
+        if not sound_ohlc_frame(df):
+            return False
+        # Respelled twin columns / duplicated clock (round10):
+        # one bar replayed under one timestamp is not a new
+        # reclaim bar, and a "Close" twin is a second price.
+        from .signal_sanity import normalize_key
+        seen = set()
+        for col in df.columns:
+            norm = normalize_key(col)
+            if norm in ("open", "high", "low", "close", "time",
+                        "volume"):
+                if norm in seen or col != norm:
+                    return False
+                seen.add(norm)
+        if isinstance(df.index, pd.DatetimeIndex) and (
+                df.index.has_duplicates or df.index.hasnans
+                or not df.index.is_monotonic_increasing):
+            return False
+        if "time" in df.columns:
+            times = pd.to_datetime(df["time"], utc=True,
+                                   errors="raise")
+            if times.isna().any() or times.duplicated().any() \
+                    or not times.is_monotonic_increasing:
+                return False
+        return True
     except Exception:  # noqa: BLE001 - corrupt is absent
         return False
 
@@ -106,11 +130,18 @@ def detect(m15: pd.DataFrame, h1: pd.DataFrame | None = None, *,
         return []
     _nums = [_exact_num(v) for v in
              (depth_min, depth_max, stop_atr, target_r, min_score)]
-    if None in _nums or not 0 <= depth_min <= depth_max <= 100.0 \
-            or not 0 < stop_atr <= 100.0 \
-            or not 0 < target_r <= 100.0 \
+    if None in _nums or not 0 <= depth_min <= depth_max <= 10.0 \
+            or not 0 < stop_atr <= 10.0 \
+            or not 0 < target_r <= 10.0 \
             or not 0 <= min_score <= 100.0:
         return []
+    if h1 is not None and len(h1) and len(m15):
+        # Foreign-scale bias frame (round10): an H1 series at
+        # silver scale cannot bias a gold reclaim.
+        med15 = float(np.median(m15["close"].to_numpy(float)))
+        med1 = float(np.median(h1["close"].to_numpy(float)))
+        if not (med15 > 0 and med15 * 0.5 <= med1 <= med15 * 2.0):
+            return []
     o = m15["open"].to_numpy(float)
     h = m15["high"].to_numpy(float)
     lo = m15["low"].to_numpy(float)
@@ -258,6 +289,37 @@ def simulate(m15: pd.DataFrame, sig: ReclaimSignal, *,
     if None in _px or min(_px) <= 0 \
             or (sig.stop - sig.entry) * sig.direction >= 0 \
             or (sig.target - sig.entry) * sig.direction <= 0:
+        return 0.0
+    # Signal coherence (round10): entry is the reclaim bar's
+    # close, level/extreme on the swept side at this scale,
+    # score/grade/components the producer's own arithmetic,
+    # risk/target inside the measured shape.  A forged signal
+    # books no R.
+    entry, stop, target, level, extreme = _px
+    d = sig.direction
+    close_i = float(m15["close"].iloc[sig.index])
+    score = _exact_num(sig.score)
+    caps = {"depth": 15.0, "reclaim_close": 20.0, "wick": 15.0,
+            "freshness": 10.0, "relvol": 10.0,
+            "displacement": 15.0, "condition": 10.0,
+            "cleanliness": 5.0}
+    comp = sig.components
+    if abs(entry - close_i) > entry * 1e-6 \
+            or not entry * 0.5 <= level <= entry * 2.0 \
+            or not entry * 0.5 <= extreme <= entry * 2.0 \
+            or (level - entry) * d >= 0 \
+            or (extreme - level) * d > 0 \
+            or abs(entry - stop) > entry * 0.05 \
+            or abs(target - entry) > 10.0 * abs(entry - stop) \
+            or score is None or not 0.0 <= score <= 100.0 \
+            or type(sig.grade) is not str \
+            or sig.grade != _grade(score) \
+            or type(comp) is not dict or set(comp) != set(caps) \
+            or any(_exact_num(comp[k]) is None
+                   or not 0.0 <= _exact_num(comp[k]) <= caps[k]
+                   for k in caps) \
+            or abs(sum(_exact_num(comp[k]) for k in caps)
+                   - score) > 1e-6:
         return 0.0
     h = m15["high"].to_numpy(float)
     lo = m15["low"].to_numpy(float)

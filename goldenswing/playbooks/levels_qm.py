@@ -168,7 +168,16 @@ class H4LevelContext:
 
     @property
     def at_level(self) -> bool:
-        return self.level_dist_atr <= LEVEL_TOL_ATR
+        # Forged context facts read as not-at-level (round10):
+        # a negative distance/ATR minted the level gate.
+        dist, atr = self.level_dist_atr, self.atr_h4
+        price, bar = self.level_price, self.level_bar
+        return type(dist) in (int, float) \
+            and type(atr) in (int, float) \
+            and type(price) in (int, float) \
+            and type(bar) is int and bar >= 0 \
+            and price >= 100.0 and atr > 0 \
+            and 0.0 <= dist <= LEVEL_TOL_ATR
 
 
 def h4_swing_lows(h4_df) -> list[tuple[int, float]]:

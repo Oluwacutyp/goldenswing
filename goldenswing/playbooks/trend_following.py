@@ -69,11 +69,22 @@ def ema(x: np.ndarray, n: int) -> np.ndarray:
     """EMA over sound values only: a corrupt (non-finite) input
     is absent — it neither seeds nor poisons the recursion for
     every later bar.  Clean input is byte-identical."""
-    x = np.asarray(x, dtype=float)
+    # Exact numeric series + length (round10): string bars
+    # coerced, a lying int subclass seeded the recursion.
+    try:
+        x = np.asarray(x)
+    except (TypeError, ValueError):
+        return np.full(0, np.nan)
+    if x.dtype.kind not in "fiu" or x.ndim != 1:
+        return np.full(len(x) if x.ndim >= 1 else 0, np.nan)
+    x = x.astype(float)
     out = np.full(len(x), np.nan)
-    if isinstance(n, bool) or not isinstance(n, (int, np.integer)) \
-            or n < 1:
+    if type(n) not in (int, np.int8, np.int16, np.int32,
+                       np.int64, np.uint8, np.uint16,
+                       np.uint32, np.uint64) \
+            or not 1 <= int(n) <= 100000:
         return out
+    n = int(n)
     k = 2.0 / (n + 1)
     seed: list[float] = []
     v = None
@@ -144,7 +155,8 @@ def _asof(htf: pd.DataFrame, values: np.ndarray, tf: str,
         out = np.zeros(len(entry))
     except Exception:  # noqa: BLE001 — degenerate input is absent, never a crash
         return np.zeros(0)
-    if tf not in DUR or entry_tf not in DUR:
+    if type(tf) is not str or type(entry_tf) is not str \
+            or tf not in DUR or entry_tf not in DUR:
         return out
     try:
         values = np.asarray(values, dtype=float)
@@ -179,12 +191,24 @@ class TrendContext:
     """Trend evidence per entry bar + entry-TF organs."""
 
     def __init__(self, frames: dict, entry_tf: str):
-        self.tf = entry_tf
-        if not isinstance(frames, dict):
+        # Exact clock vocabulary (round10): an unhashable or
+        # evil-str entry_tf raised / aliased another clock.
+        self.tf = entry_tf if type(entry_tf) is str \
+            and entry_tf in HORIZON else "M15"
+        if type(frames) is not dict:
             frames = {}
-        self.df = frames.get(entry_tf)
+        self.df = frames.get(self.tf) \
+            if type(entry_tf) is str and entry_tf in HORIZON \
+            else None
+        entry_tf = self.tf
         df = self.df
         try:
+            if type(df) is not pd.DataFrame or any(
+                    list(df.columns).count(k) != 1
+                    or not pd.api.types.is_numeric_dtype(df[k].dtype)
+                    or pd.api.types.is_bool_dtype(df[k].dtype)
+                    for k in ("high", "low", "close", "open")):
+                raise ValueError("degenerate frame")
             cols = [df[k].to_numpy(float).copy()
                     for k in ("high", "low", "close", "open")]
             if len({len(a) for a in cols}) != 1:
@@ -539,7 +563,8 @@ def earner_triggers(frames: dict, entry_tf: str, method: str,
     """Registration-ready triggers for one measured shape.
     Unknown method/gate vocabulary is absent, never a KeyError
     (round6; the chart-pattern MTF sibling already refuses so)."""
-    if method not in METHODS or gate not in GATES:
+    if type(method) is not str or type(gate) is not str \
+            or method not in METHODS or gate not in GATES:
         return []
     return trend_trades(frames, entry_tf, gate).get(method, [])
 

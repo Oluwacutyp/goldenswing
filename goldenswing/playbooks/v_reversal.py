@@ -91,7 +91,9 @@ def _restored_spike(p) -> dict | None:
     expiry = bar_index(p.get("expiry"))
     if d == 0 or extreme is None or mid is None \
             or (mid - extreme) * d <= 0 \
-            or spike is None or expiry is None or expiry < spike:
+            or abs(mid - extreme) > mid * 0.05 or mid < 100.0 \
+            or spike is None or expiry is None or expiry < spike \
+            or expiry - spike > RECLAIM_BARS:
         return None
     return {"direction": d, "spike_idx": spike,
             "extreme": extreme, "mid": mid, "expiry": expiry}
@@ -171,13 +173,24 @@ class _Engine:
         return {"pending": [dict(p) for p in self.pending]}
 
     @classmethod
-    def from_dict(cls, state: dict | None) -> "_Engine":
+    def from_dict(cls, state: dict | None,
+                  processed: int = -1) -> "_Engine":
         eng = cls()
         raw = state.get("pending", []) \
             if isinstance(state, dict) else []
-        eng.pending = [r for r in map(_restored_spike, raw)
-                       if r is not None] \
-            if isinstance(raw, (list, tuple)) else []
+        # One pending per direction, freshest wins (the
+        # engine's own invariant); cursor-bound + capped.
+        by_dir: dict[int, dict] = {}
+        if isinstance(raw, (list, tuple)):
+            for r in map(_restored_spike, raw[:1000]):
+                if r is None or r["spike_idx"] > processed \
+                        or r["expiry"] < processed:
+                    continue
+                cur = by_dir.get(r["direction"])
+                if cur is None \
+                        or r["spike_idx"] > cur["spike_idx"]:
+                    by_dir[r["direction"]] = r
+        eng.pending = list(by_dir.values())
         return eng
 
 
@@ -319,4 +332,5 @@ class VReversalPlaybook(Playbook):
         _proc = state.get("processed", -1)
         self._processed = _proc if type(_proc) is int \
             and -1 <= _proc <= 10 ** 7 else -1
-        self._engine = _Engine.from_dict(state.get("engine"))
+        self._engine = _Engine.from_dict(
+            state.get("engine"), self._processed)

@@ -160,6 +160,15 @@ def _setup_ok(setup, n_bars: int) -> dict | None:
 
 
 def load(tf: str, root="~/workspace/gs-mt5-export-20261211"):
+    # Validated timeframe/root (round10): an unvalidated tf
+    # traversed out of the export root and read arbitrary
+    # CSV-shaped files; the refusal names no forged value.
+    if type(tf) is not str or tf not in (
+            "M5", "M15", "H1", "H4", "D1") \
+            or type(root) is not str or not root \
+            or any(ord(ch) < 32 for ch in root) \
+            or ".." in root.replace("\\", "/").split("/"):
+        raise ValueError("unknown timeframe or root")
     import os
     p = os.path.expanduser(f"{root}/mt5-{tf}-20251201-20261211.csv")
     return pd.read_csv(p, parse_dates=["time"])

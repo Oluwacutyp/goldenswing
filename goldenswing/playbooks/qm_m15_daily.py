@@ -54,7 +54,10 @@ def d1_bias_from_frame(d1_df) -> int:
     days -> -1 (shorts only); anything else (flat, too few bars,
     no data) -> 0 (no trade).  Pure: no I/O, no state.
     """
-    if d1_df is None or len(d1_df) < D1_EMA_LEN + D1_BIAS_DAYS + 1:
+    try:
+        if d1_df is None or len(d1_df) < D1_EMA_LEN + D1_BIAS_DAYS + 1:
+            return 0
+    except Exception:  # noqa: BLE001 - junk frame is no bias
         return 0
     try:
         # Wrong-TF frame in the D1 slot is not a daily bias
@@ -90,8 +93,14 @@ def d1_bias_from_frame(d1_df) -> int:
         return 0
     if len(closes) < D1_EMA_LEN + D1_BIAS_DAYS + 1:
         return 0
-    if not np.all(np.isfinite(closes[-D1_EMA_LEN:])):
-        return 0  # corrupt recent closes: no bias, never guessed
+    if not np.all(np.isfinite(closes)) \
+            or not np.all(closes > 0):
+        return 0  # corrupt closes: no bias, never guessed
+    # Gold-scale closes only (round10): an EURUSD-scale or
+    # negative D1 frame rising is not a gold daily bias.
+    if not 100.0 <= float(np.median(closes[-D1_EMA_LEN:])) \
+            <= 10 ** 6:
+        return 0
     ema = _ema(closes, D1_EMA_LEN)
     # Last 3 COMPLETED days: the final bar may still be forming,
     # so the slope is read over the 3 bars before it.
@@ -163,27 +172,34 @@ class QMM15DailyPlaybook(QMM15Playbook):
             and bias in (-1, 0, 1) else 0
 
     def candidates(self, ctx):
-        if type(self.d1_bias) is not int \
-                or self.d1_bias not in (-1, 1):
+        # Snapshot once (round10): a direction property callback
+        # rewriting d1_bias mid-filter flipped the gate for the
+        # next candidate.
+        bias = self.d1_bias
+        if type(bias) is not int or bias not in (-1, 1):
             # No daily bias, no trade: the bias is definitional.
             # (Without it this would be plain QM M15, which is its
             # own playbook.)
             return []
         out = super().candidates(ctx)
-        # Candidate.direction is the signal direction (+1 long,
-        # -1 short) — keep only the direction the daily bias allows.
-        return [c for c in out
-                if type(c.direction) is int
-                and c.direction == self.d1_bias]
+        kept = []
+        for c in out:
+            direction = c.direction
+            if type(direction) is int and direction == bias:
+                kept.append(c)
+        return kept
 
     def live_signal(self, states: list, t: int, df=None) -> list:
         # The bias filter is definitional on EVERY path: the
         # inherited streaming machine emitted unfiltered QM
         # under the daily name (battery45 — revived by the
         # identity fix, so it must arrive filtered).
-        if type(self.d1_bias) is not int \
-                or self.d1_bias not in (-1, 1):
+        bias = self.d1_bias
+        if type(bias) is not int or bias not in (-1, 1):
             return []
-        return [s for s in super().live_signal(states, t, df=df)
-                if type(s.direction) is int
-                and s.direction == self.d1_bias]
+        kept = []
+        for sig in super().live_signal(states, t, df=df):
+            direction = sig.direction
+            if type(direction) is int and direction == bias:
+                kept.append(sig)
+        return kept

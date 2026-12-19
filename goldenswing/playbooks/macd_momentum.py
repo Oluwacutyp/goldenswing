@@ -196,36 +196,37 @@ class MacdParams:
         a NaN target never a free gate, the string "false"
         never an enabled trigger.  Valid params are untouched."""
         d = _PARAM_DEFAULTS
-        def _int(name, lo=1):
+        def _int(name, lo=1, hi=10000):
             v = getattr(self, name)
-            if isinstance(v, bool) or not isinstance(v, int) \
-                    or v < lo:
+            if type(v) is not int or not lo <= v <= hi:
                 object.__setattr__(self, name, d[name])
-        def _float(name, lo=None):
+        def _float(name, lo=None, hi=1e6):
             v = getattr(self, name)
-            if isinstance(v, bool) \
-                    or not isinstance(v, (int, float)) \
+            if type(v) not in (int, float) \
                     or not math.isfinite(float(v)) \
-                    or (lo is not None and float(v) < lo):
+                    or (lo is not None and float(v) < lo) \
+                    or float(v) > hi:
                 object.__setattr__(self, name, d[name])
             else:
                 object.__setattr__(self, name, float(v))
         def _bool(name):
+            # Exact switch only (round10): respelled/encoded
+            # text (" yes ") and evil-str lies are not a
+            # declared enable.
             v = getattr(self, name)
-            if isinstance(v, bool):
+            if type(v) is bool:
                 return
-            if isinstance(v, str) and v.strip().lower() in (
-                    "true", "1", "yes", "on"):
-                object.__setattr__(self, name, True)
-            elif isinstance(v, str) and v.strip().lower() in (
-                    "false", "0", "no", "off", ""):
-                object.__setattr__(self, name, False)
-            elif v in (0, 1):
+            if type(v) is int and v in (0, 1):
                 object.__setattr__(self, name, bool(v))
+            elif type(v) is str and v in ("true", "false"):
+                # Canonical config text only; respelled forms
+                # (" yes ", "TRUE") fall back to the default.
+                object.__setattr__(self, name, v == "true")
             else:
                 object.__setattr__(self, name, d[name])
         def _choice(name, allowed):
-            if getattr(self, name) not in allowed:
+            v = getattr(self, name)
+            if type(v) is not str or v not in allowed:
                 object.__setattr__(self, name, d[name])
         for name in ("fast_length", "slow_length",
                      "signal_length", "confirmation_window",
@@ -253,6 +254,11 @@ class MacdParams:
                      "xau_pip_size", "min_abs_strength"):
             _float(name, lo=0.0)
         _float("trend_buffer_atr", lo=0.0)
+        for name in ("min_body_ratio", "min_close_location",
+                     "body_score_target", "close_score_target",
+                     "efficiency_target", "volatility_target"):
+            _float(name, lo=0.0, hi=1.0)
+        _float("xau_pip_size", lo=1e-6, hi=1.0)
         for name in ("require_trend_slope", "enable_reversal",
                      "enable_continuation",
                      "enable_zero_reclaim", "enable_expansion",
@@ -276,17 +282,19 @@ class MacdParams:
         _choice("zero_line_filter", ("Trend Direction", "Off"))
         for name in ("atr_tp_r", "fixed_tp_pips"):
             v = getattr(self, name)
-            ok = isinstance(v, (tuple, list)) and len(v) == 3 \
-                and all(not isinstance(x, bool)
-                        and isinstance(x, (int, float))
+            ok = type(v) in (tuple, list) and len(v) == 3 \
+                and all(type(x) in (int, float)
                         and math.isfinite(float(x))
-                        and float(x) > 0 for x in v)
+                        and 0 < float(x) <= 1e6 for x in v) \
+                and float(v[0]) < float(v[1]) < float(v[2])
             if not ok:
                 object.__setattr__(self, name, d[name])
             else:
                 object.__setattr__(
                     self, name, tuple(float(x) for x in v)
-                    if name == "atr_tp_r" else tuple(v))
+                    if name == "atr_tp_r"
+                    else tuple(int(x) if float(x).is_integer()
+                               else float(x) for x in v))
 
 
 _PARAM_DEFAULTS = {
@@ -445,12 +453,16 @@ def _target_score(value: np.ndarray, target: float,
         / max(target, 1e-7)) * points
 
 
+def _exact_score(score) -> float | None:
+    if type(score) not in (int, float) \
+            or not math.isfinite(float(score)):
+        return None
+    return float(score)
+
+
 def grade_of(score: float) -> str:
-    try:
-        score = float(score)
-    except (TypeError, ValueError):
-        return "C"
-    if not math.isfinite(score):
+    score = _exact_score(score)
+    if score is None:
         return "C"
     if score >= 85.0:
         return "A+"
@@ -462,11 +474,8 @@ def grade_of(score: float) -> str:
 
 
 def regime_state_of(score: float) -> str:
-    try:
-        score = float(score)
-    except (TypeError, ValueError):
-        return "CHOP"
-    if not math.isfinite(score):
+    score = _exact_score(score)
+    if score is None:
         return "CHOP"
     if score >= 65.0:
         return "TRENDING"
@@ -482,10 +491,23 @@ def regime_state_of(score: float) -> str:
 def compute_indicators(o: np.ndarray, h: np.ndarray, l: np.ndarray,
                        c: np.ndarray, p: MacdParams,
                        times_s: np.ndarray | None = None) -> dict:
-    o, h, l, c = [np.asarray(a, dtype=float).copy()
-                  for a in (o, h, l, c)]
-    n = min(len(o), len(h), len(l), len(c))
-    o, h, l, c = o[:n], h[:n], l[:n], c[:n]
+    # Exact numeric arrays of equal length (round10): string
+    # bars coerced into prices and mismatched arrays silently
+    # truncated to a fabricated prefix.  Junk reads as an
+    # empty frame (every series NaN/absent downstream).
+    try:
+        raw = [np.asarray(a) for a in (o, h, l, c)]
+    except (TypeError, ValueError):
+        raw = []
+    if len(raw) != 4 or any(
+            a.dtype.kind not in "fiu" or a.ndim != 1
+            for a in raw) or len({len(a) for a in raw}) != 1:
+        n_hint = max((len(a) for a in raw if a.ndim >= 1),
+                     default=0)
+        o = h = l = c = np.full(n_hint, np.nan)
+    else:
+        o, h, l, c = [a.astype(float).copy() for a in raw]
+    n = len(o)
     if n:
         # Corrupt bar = absent (all-NaN): it fabricates no
         # candle/impulse score and poisons no recursion.
@@ -776,10 +798,23 @@ def run_machine(o: np.ndarray, h: np.ndarray, l: np.ndarray,
     Returns trades (closed), the still-open trade if any, every
     fired signal, and the end-of-frame dashboard state.
     """
-    o, h, l, c = [np.asarray(a, dtype=float).copy()
-                  for a in (o, h, l, c)]
-    n = min(len(o), len(h), len(l), len(c))
-    o, h, l, c = o[:n], h[:n], l[:n], c[:n]
+    # Exact numeric arrays of equal length (round10): string
+    # bars coerced into prices and mismatched arrays silently
+    # truncated to a fabricated prefix.  Junk reads as an
+    # empty frame (every series NaN/absent downstream).
+    try:
+        raw = [np.asarray(a) for a in (o, h, l, c)]
+    except (TypeError, ValueError):
+        raw = []
+    if len(raw) != 4 or any(
+            a.dtype.kind not in "fiu" or a.ndim != 1
+            for a in raw) or len({len(a) for a in raw}) != 1:
+        n_hint = max((len(a) for a in raw if a.ndim >= 1),
+                     default=0)
+        o = h = l = c = np.full(n_hint, np.nan)
+    else:
+        o, h, l, c = [a.astype(float).copy() for a in raw]
+    n = len(o)
     if n:
         sound = (np.isfinite(o) & np.isfinite(h)
                  & np.isfinite(l) & np.isfinite(c)
@@ -1094,26 +1129,45 @@ def run_machine(o: np.ndarray, h: np.ndarray, l: np.ndarray,
 
 def dashboard_line(dashboard: dict) -> str:
     """One plain-words line for the status hub."""
-    if not isinstance(dashboard, dict):
+    # Producer vocabulary only (round10): forged dashboard
+    # fields were echoed unbounded into the status hub
+    # (newline/secret injection), and a lying bias/score
+    # coerced into a direction/grade.
+    if type(dashboard) is not dict:
         dashboard = {}
+
+    def _word(key, allowed, default):
+        v = dashboard.get(key, default)
+        return v if type(v) is str and v in allowed else default
+
     bias = dashboard.get("bias", 0)
     bias_word = {1: "long (H1+M15 above EMA200)",
                  -1: "short (H1+M15 below EMA200)",
-                 0: "no direction (H1/M15 disagree)"}.get(
-                     bias if bias in (1, -1, 0) else 0)
-    try:
-        score = float(dashboard.get("regime_score", 0))
-    except (TypeError, ValueError):
-        score = 0.0
-    if not math.isfinite(score):
-        score = 0.0
-    return (f"MACD engine: momentum "
-            f"{dashboard.get('momentum', 'NEUTRAL')}, "
-            f"regime {dashboard.get('regime', 'OFF')} "
-            f"({score:.0f}), "
-            f"bias {bias_word}, "
-            f"trade {dashboard.get('trade', 'WAITING')}, "
-            f"last {dashboard.get('last', 'NONE')}")
+                 0: "no direction (H1/M15 disagree)"}[
+                     bias if type(bias) is int
+                     and bias in (1, -1, 0) else 0]
+    score = _exact_score(dashboard.get("regime_score", 0))
+    score = score if score is not None \
+        and 0.0 <= score <= 100.0 else 0.0
+    momentum = _word("momentum",
+                     ("STRONG LONG", "LONG", "STRONG SHORT",
+                      "SHORT", "NEUTRAL"), "NEUTRAL")
+    regime = _word("regime",
+                   ("OFF", "TRENDING", "DEVELOPING", "CHOP"),
+                   "OFF")
+    trade = _word("trade",
+                  ("WAITING", "LONG \u2022 ACTIVE",
+                   "SHORT \u2022 ACTIVE",
+                   "LONG \u2022 TP1 REACHED",
+                   "SHORT \u2022 TP1 REACHED",
+                   "LONG \u2022 TP2 REACHED",
+                   "SHORT \u2022 TP2 REACHED"), "WAITING")
+    last = _word("last",
+                 ("NONE", "TP3", "CLOSED_TP2", "CLOSED_TP1",
+                  "SL"), "NONE")
+    return (f"MACD engine: momentum {momentum}, "
+            f"regime {regime} ({score:.0f}), "
+            f"bias {bias_word}, trade {trade}, last {last}")
 
 
 # ----------------------------------------------------------------------

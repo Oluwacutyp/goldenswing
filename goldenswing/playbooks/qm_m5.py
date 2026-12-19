@@ -178,6 +178,69 @@ class QMParams:
     kind: str = "qm_m5"
     name: str = "qm_m5"
 
+    def __post_init__(self):
+        # Degenerate params fall back to the M5 defaults
+        # (round10): a forged swing/score/kind row traded
+        # another shape under this playbook's name.  The
+        # identity gate then refuses a kind/name that is not
+        # the playbook's own.
+        import math as _math
+        defaults = {"swing_n": SWING_N, "atr_n": ATR_N,
+                    "min_leg_atr": MIN_LEG_ATR,
+                    "min_fail_atr": MIN_FAIL_ATR,
+                    "stop_buffer_atr": STOP_BUFFER_ATR,
+                    "min_target_r": MIN_TARGET_R,
+                    "max_pattern_bars": MAX_PATTERN_BARS,
+                    "max_retrace_bars": MAX_RETRACE_BARS,
+                    "max_hold_bars": MAX_HOLD_BARS,
+                    "clock_expiry": False,
+                    "displacement_body_atr":
+                        DISPLACEMENT_BODY_ATR,
+                    "min_stop_atr": MIN_STOP_ATR,
+                    "max_stop_atr": MAX_STOP_ATR,
+                    "base_score": SLEEVE_BASE_SCORE,
+                    "kind": "qm_m5", "name": "qm_m5"}
+        for field_name, lo, hi in (
+                ("swing_n", 1, 20), ("atr_n", 1, 200),
+                ("max_pattern_bars", 1, 100000),
+                ("max_retrace_bars", 1, 100000),
+                ("max_hold_bars", 1, 100000)):
+            v = getattr(self, field_name)
+            if type(v) is not int or not lo <= v <= hi:
+                object.__setattr__(self, field_name,
+                                   defaults[field_name])
+        for field_name, lo, hi in (
+                ("min_leg_atr", 0.0, 100.0),
+                ("min_fail_atr", 0.0, 100.0),
+                ("stop_buffer_atr", 0.0, 10.0),
+                ("min_target_r", 0.01, 100.0),
+                ("displacement_body_atr", 0.0, 100.0),
+                ("min_stop_atr", 0.0, 100.0),
+                ("max_stop_atr", 0.01, 1000.0),
+                ("base_score", 0.0, 100.0)):
+            v = getattr(self, field_name)
+            if type(v) not in (int, float) \
+                    or not _math.isfinite(float(v)) \
+                    or not lo <= float(v) <= hi:
+                object.__setattr__(self, field_name,
+                                   defaults[field_name])
+            else:
+                object.__setattr__(self, field_name, float(v))
+        if self.min_stop_atr > self.max_stop_atr:
+            object.__setattr__(self, "min_stop_atr",
+                               defaults["min_stop_atr"])
+            object.__setattr__(self, "max_stop_atr",
+                               defaults["max_stop_atr"])
+        if type(self.clock_expiry) is not bool:
+            object.__setattr__(self, "clock_expiry", False)
+        for field_name in ("kind", "name"):
+            v = getattr(self, field_name)
+            if type(v) is not str or not v or len(v) > 64 \
+                    or any(ord(ch) < 32 for ch in v) \
+                    or v != v.strip():
+                object.__setattr__(self, field_name,
+                                   defaults[field_name])
+
 
 #: The M5 parameter row (the values above, as one frozen object).
 M5_PARAMS = QMParams()

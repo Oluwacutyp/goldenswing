@@ -129,6 +129,8 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
+
 from ..backtest.harness import ExitConfig, simulate_signal_v2
 from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
@@ -198,19 +200,56 @@ def _ts(frame, k):
         return None
 
 
+#: Exact scalar types (round10): a lying int/float subclass,
+#: Decimal/text/bytes dress or bool fabricated direction 2 and
+#: prices nobody measured through float()/isinstance coercion.
+_EXACT_NUMBERS = (int, float, np.float16, np.float32, np.float64,
+                  np.int8, np.int16, np.int32, np.int64,
+                  np.uint8, np.uint16, np.uint32, np.uint64)
+_EXACT_INTS = (int, np.int8, np.int16, np.int32, np.int64,
+               np.uint8, np.uint16, np.uint32, np.uint64)
+
+
 def _exact_dir(value) -> int | None:
     """Exactly +/-1 (bool / float / string refused)."""
-    if isinstance(value, bool) or not isinstance(value, int):
+    if type(value) not in _EXACT_INTS:
         return None
-    return value if value in (1, -1) else None
+    out = int(value)
+    return out if out in (1, -1) else None
 
 
 def _fin_pos(value) -> float | None:
+    if type(value) not in _EXACT_NUMBERS:
+        return None
     try:
         out = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return out if math.isfinite(out) and out > 0 else None
+    return out if math.isfinite(out) and 0 < out <= 10 ** 7 \
+        else None
+
+
+def _migration_ok(migration) -> bool:
+    """Developing-value migration: None, or the producer's exact
+    delta/word dict — never an echoed text blob (round10)."""
+    if migration is None:
+        return True
+    if type(migration) is not dict or set(migration) != {
+            "poc", "vah", "val",
+            "poc_delta", "vah_delta", "val_delta"}:
+        return False
+    for key in ("poc", "vah", "val"):
+        word = migration[key]
+        if word is not None and not (
+                type(word) is str
+                and word in ("rising", "falling", "steady")):
+            return False
+        delta = migration[f"{key}_delta"]
+        if type(delta) not in _EXACT_NUMBERS \
+                or not math.isfinite(float(delta)) \
+                or abs(float(delta)) > 10 ** 6:
+            return False
+    return True
 
 
 def _value_block(state: dict | None) -> dict | None:
@@ -218,20 +257,37 @@ def _value_block(state: dict | None) -> dict | None:
     and arm records: levels, day, migration — and the
     volume basis, named on every record (tick volume,
     never dressed as traded volume)."""
-    if not isinstance(state, dict) \
-            or state.get("status") != "ok":
+    if type(state) is not dict or state.get("status") != "ok" \
+            or type(state.get("status")) is not str:
         return None
     poc = _fin_pos(state.get("poc"))
     vah = _fin_pos(state.get("vah"))
     val = _fin_pos(state.get("val"))
+    # A value area wider than the price itself (val=1 beside
+    # poc=4000) is foreign-scale geometry, and the descriptive
+    # facts are journalled verbatim: exact bounded text / counts
+    # only, never a secret/newline echo (round10).
+    day_key = state.get("day_key")
+    bars = state.get("bars")
+    basis = state.get("volume_basis")
+    migration = state.get("migration")
     if poc is None or vah is None or val is None \
-            or vah < val or not val <= poc <= vah:
+            or vah < val or not val <= poc <= vah \
+            or vah - val > poc * 0.2 \
+            or type(day_key) is not str or not day_key \
+            or len(day_key) > 32 \
+            or any(ord(ch) < 32 for ch in day_key) \
+            or type(bars) not in _EXACT_INTS \
+            or not 0 <= int(bars) <= 100000 \
+            or basis not in ("tick", "tick_volume", "volume") \
+            or type(basis) is not str \
+            or not _migration_ok(migration):
         return None
     return {"poc": poc, "vah": vah, "val": val,
-            "day_key": state.get("day_key"),
-            "bars": state.get("bars"),
-            "volume_basis": state.get("volume_basis"),
-            "migration": state.get("migration")}
+            "day_key": day_key,
+            "bars": int(bars),
+            "volume_basis": basis,
+            "migration": migration}
 
 
 class _MeanReversionBase(Playbook):
@@ -278,8 +334,8 @@ class _MeanReversionBase(Playbook):
         """The formation clock + its frame for the scan
         about to run (the scan's own frame is the trigger
         clock's)."""
-        if tf and str(tf) == FORMATION_TF:
-            self._formation_tf = str(tf)
+        if type(tf) is str and tf == FORMATION_TF:
+            self._formation_tf = tf
         self._formation_frame = frame
 
     def set_htf_frame(self, frame, tf="H4") -> None:
@@ -289,8 +345,8 @@ class _MeanReversionBase(Playbook):
         it directly.  The read prefers the situation
         snapshot's H4 state when threaded; the frame is the
         fallback that makes the read measurable without one."""
-        if tf:
-            self._htf_tf = str(tf)
+        if type(tf) is str and tf in ("H1", "H4", "D1"):
+            self._htf_tf = tf
         self._htf_frame = frame
 
     def set_formation_tf(self, tf) -> None:
@@ -298,13 +354,14 @@ class _MeanReversionBase(Playbook):
         scan runs on the TRIGGER clock, so this names
         the instance's trigger (M15 / M5) — and with it
         the instance's horizon."""
-        if tf in TRIGGER_TFS:
-            self._trigger_tf = str(tf)
+        if type(tf) is str and tf in TRIGGER_TFS:
+            self._trigger_tf = tf
 
     def set_situation(self, snapshot) -> None:
         """Thread the current MarketSituation snapshot (a
         dict in live/situation.py's schema, or None)."""
-        self._situation = snapshot
+        self._situation = snapshot \
+            if isinstance(snapshot, dict) else None
 
     @property
     def _horizon(self) -> str:

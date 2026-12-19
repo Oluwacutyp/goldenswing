@@ -120,16 +120,20 @@ from .killzone_open import (
     simulate_ladder_exit,
     structural_levels_ahead,
 )
+from .live_band import facts_secret_free
 from .signal_sanity import (
     append_unique_setup,
     bar_index,
     context_of,
     direction_of,
+    facts_keys_ok,
     facts_match_signal,
+    fin,
     fin_pos,
     geometry_facts_ok,
     instrument_ok,
     signal_sane,
+    snapshot_signal,
 )
 from .sweep_reversal import strict_band_ok
 
@@ -189,8 +193,11 @@ class SweepRecord:
 
     @classmethod
     def from_dict(cls, d: dict) -> "SweepRecord":
-        if not isinstance(d, dict):
-            raise TypeError("sweep record is not a dict")
+        if type(d) is not dict or not set(d) <= set(
+                cls.__dataclass_fields__) or not facts_keys_ok(
+                d, tuple(cls.__dataclass_fields__)) \
+                or not facts_secret_free(d):
+            raise TypeError("sweep record is not plain facts")
         rec = cls(**{k: v for k, v in d.items()
                      if k in cls.__dataclass_fields__})
         if direction_of(rec.direction) == 0 \
@@ -233,6 +240,27 @@ class SweepRecord:
                                        else rec.sweep_high) \
                 or rec.expiry_bar < rec.sweep_idx:
             raise ValueError("sweep record geometry degenerate")
+        if rec.sweep_high - rec.sweep_low > rec.sweep_high * 0.10 \
+                or not rec.sweep_low * 0.9 <= rec.sweep_level \
+                <= rec.sweep_high * 1.1:
+            raise ValueError("sweep record foreign scale")
+        # Phase dressing (round10): a swept record carrying
+        # frozen entry levels, or a triggered record carrying
+        # confirmation levels, trades geometry its phase never
+        # froze.  Expiry is the phase's own exact deadline.
+        frozen = (rec.entry, rec.stop, rec.invalidation,
+                  rec.target, rec.atr)
+        if rec.phase == "swept":
+            if rec.trigger_idx is not None \
+                    or rec.confirm_idx is not None \
+                    or any(v is not None for v in frozen) \
+                    or rec.expiry_bar != rec.sweep_idx + TRIGGER_BARS:
+                raise ValueError("swept record phase dressing")
+        elif rec.phase == "triggered" and (
+                rec.confirm_idx is not None
+                or any(v is not None for v in frozen)
+                or rec.expiry_bar != rec.sweep_idx + CONFIRM_BARS):
+            raise ValueError("triggered record phase dressing")
         if rec.phase in ("triggered", "armed") \
                 and rec.trigger_idx is None:
             raise ValueError("triggered record without trigger bar")
@@ -248,8 +276,13 @@ class SweepRecord:
                     or (rec.entry - rec.invalidation) * d <= 0 \
                     or (rec.target - rec.entry) * d <= 0 \
                     or (rec.entry - rec.sweep_extreme) * d <= 0 \
-                    or not rec.confirm_idx <= rec.expiry_bar \
-                    <= rec.confirm_idx + ARMED_BARS \
+                    or rec.expiry_bar != rec.confirm_idx + ARMED_BARS \
+                    or rec.invalidation != rec.sweep_extreme \
+                    or abs((rec.stop - rec.sweep_extreme) * -d
+                           - 0.25 * rec.atr) > rec.entry * 1e-6 \
+                    or abs((rec.target - rec.entry) * d
+                           - TARGET_R * (rec.entry - rec.stop) * d) \
+                    > rec.entry * 1e-6 \
                     or rec.atr > rec.entry * 0.05 \
                     or (rec.entry - rec.stop) * d \
                     > rec.entry * 0.05:
@@ -469,12 +502,18 @@ class _Engine:
     @classmethod
     def from_dict(cls, state: dict | None) -> "_Engine":
         eng = cls()
-        if not isinstance(state, dict):
+        if type(state) is not dict or not facts_keys_ok(
+                state, ("pending", "asia_high", "asia_low",
+                        "asia_session", "frozen_asia",
+                        "last_epoch")) \
+                or not facts_secret_free(state):
             return eng
         pending = state.get("pending")
         if isinstance(pending, dict):
             for k, v in pending.items():
                 try:
+                    if type(k) is not str or str(int(k)) != k:
+                        continue  # respelled duplicate key
                     key = int(k)
                     rec = SweepRecord.from_dict(v)
                 except (TypeError, ValueError, OverflowError):
@@ -496,10 +535,11 @@ class _Engine:
         eng.asia_session = sess if sess in (
             "asia", "london", "overlap", "newyork", "off") else None
         frozen = state.get("frozen_asia")
-        if isinstance(frozen, (list, tuple)) and len(frozen) == 2:
+        if type(frozen) in (list, tuple) and len(frozen) == 2:
             fh, fl = _fin(frozen[0]), _fin(frozen[1])
             eng.frozen_asia = (fh, fl) if fh is not None \
-                and fl is not None and fh > fl > 0 else None
+                and fl is not None and fh > fl > 0 \
+                and fh - fl <= fh * 0.10 else None
         return eng
 
 
@@ -544,11 +584,14 @@ def _to_signal(setup: dict, timestamp, exit_mode: str = "control"
 
 def _arrays(df):
     try:
+        from .base import sound_ohlc_frame
+        if not sound_ohlc_frame(df):
+            raise ValueError("unsound frame")
         cols = [df[k].to_numpy(dtype=float)
                 for k in ("open", "high", "low", "close")]
         if len({len(a) for a in cols}) != 1:
             raise ValueError("ragged frame")
-        return tuple(cols)
+        return tuple(a.copy() for a in cols)
     except Exception:  # noqa: BLE001 — degenerate frame is absent
         empty = np.zeros(0)
         return empty, empty, empty, empty
@@ -605,8 +648,8 @@ class JudasSwingPlaybook(Playbook):
         the same window and the default follows its rule.  The entry
         chain (sweep -> trigger -> displacement -> holding retest)
         is identical in both arms — only the exit differs."""
-        mode = exit_mode or DEFAULT_EXIT_MODE
-        if mode not in ("control", "ladder"):
+        mode = DEFAULT_EXIT_MODE if exit_mode is None else exit_mode
+        if type(mode) is not str or mode not in ("control", "ladder"):
             raise ValueError(
                 f"judas_swing: exit_mode must be 'control' or "
                 f"'ladder', got {mode!r}")
@@ -685,10 +728,17 @@ class JudasSwingPlaybook(Playbook):
         ok, reason = strict_band_ok(signal, ctx)
         if not ok:
             return False, reason
+        snap = snapshot_signal(signal)
+        if snap is None or snap["kind"] != "judas_swing" \
+                or fin(snap["score"]) != SLEEVE_BASE_SCORE:
+            return False, "signal is not a judas_swing setup"
         c = context_of(signal, context)
+        if not facts_secret_free(c):
+            return False, "setup facts carry a secret label"
         need = ("sweep_idx", "trigger_idx", "confirm_idx", "retest_idx",
                 "direction", "sweep_session", "sweep_level",
-                "sweep_extreme", "entry", "stop", "invalidation")
+                "sweep_extreme", "entry", "stop", "invalidation",
+                "target", "atr")
         missing = [k for k in need if k not in c]
         if missing:
             return False, f"missing setup facts: {missing}"
@@ -725,7 +775,56 @@ class JudasSwingPlaybook(Playbook):
         if (fin_pos(c["entry"]) - fin_pos(c["sweep_extreme"])) \
                 * signal.direction <= 0:
             return False, "sweep extreme on the wrong side"
-        return geometry_facts_ok(c, signal.direction)
+        ok, reason = geometry_facts_ok(c, signal.direction)
+        if not ok:
+            return ok, reason
+        # Facts bound to signal + bars (round10): invalidation
+        # is the sweep extreme, stop beyond it, target the
+        # frozen 1.5R, ATR the signal's own; the named bars
+        # show sweep/trigger/confirm/holding-retest.
+        d = signal.direction
+        entry_f, stop_f = fin_pos(c["entry"]), fin_pos(c["stop"])
+        inv_f, target_f = fin_pos(c["invalidation"]), \
+            fin_pos(c["target"])
+        atr_f = fin_pos(c["atr"])
+        extreme_f = fin_pos(c["sweep_extreme"])
+        if None in (entry_f, stop_f, inv_f, target_f, atr_f,
+                    extreme_f) \
+                or inv_f != extreme_f \
+                or (inv_f - stop_f) * d < 0 \
+                or abs(atr_f - fin_pos(snap["atr"])) > atr_f * 1e-9 \
+                or abs((target_f - entry_f) * d
+                       - TARGET_R * (entry_f - stop_f) * d) \
+                > entry_f * 1e-6:
+            return False, "setup facts do not describe this trade"
+        df = getattr(ctx, "df", None)
+        order = [idx["sweep_idx"], idx["trigger_idx"],
+                 idx["confirm_idx"], idx["retest_idx"]]
+        try:
+            cols = list(df.columns)
+            bars = {k: [fin_pos(df[k].iloc[i]) for i in order]
+                    for k in ("high", "low", "close")}
+        except Exception:  # noqa: BLE001 - unreadable bars
+            return False, "setup bars unreadable"
+        if any(cols.count(k) != 1
+               for k in ("high", "low", "close")) \
+                or any(v is None for vs in bars.values()
+                       for v in vs):
+            return False, "setup bars unreadable"
+        sweep_bar_extreme = bars["high"][0] if d == -1 \
+            else bars["low"][0]
+        opp = bars["low"][0] if d == -1 else bars["high"][0]
+        confirm_hit = bars["low"][2] < opp if d == -1 \
+            else bars["high"][2] > opp
+        retest_touch = bars["high"][3] >= entry_f if d == -1 \
+            else bars["low"][3] <= entry_f
+        if sweep_bar_extreme != extreme_f \
+                or (bars["close"][0] - entry_f) * d <= 0 \
+                or (bars["close"][1] - bars["close"][0]) * d <= 0 \
+                or not confirm_hit or not retest_touch \
+                or (bars["close"][3] - entry_f) * d < 0:
+            return False, "setup bars do not show the judas chain"
+        return True, ""
 
     # ------------------------------------------------------- live path
     def live_signal(self, states: list, t: int, df=None) -> list:
