@@ -46,7 +46,9 @@ for _stream in (_sys.stdout, _sys.stderr):
         _stream.reconfigure(encoding="utf-8", errors="replace")
 
 import argparse
+import base64
 import contextlib
+import html
 import json
 import math
 import os
@@ -141,6 +143,19 @@ def _env_lookup(snapshot: dict, name: str):
     conflicting case variants are ambiguous, never a pick."""
     values = [v for k, v in snapshot.items()
               if type(k) is str and k.upper() == name]
+    if name.startswith(("GS_", "MT5_")):
+        # Encoded/respelled twin (config9c): conflict
+        # evidence only; alone it grants nothing.
+        stem = _env_stem(name)
+        twins = [v for k, v in snapshot.items()
+                 if type(k) is str and len(k) <= 160
+                 and k.upper() != name
+                 and stem in _decoded_stems(k)
+                 and not (type(v) is str and not v.strip())]
+        if twins and (not values or any(
+                type(v) is not str or v != values[0]
+                for v in twins)):
+            return None, True
     if not values:
         return None, False
     if any(v != values[0] for v in values[1:]):
@@ -234,6 +249,7 @@ def _engine_code_version() -> str:
         root = Path(__file__).resolve().parent.parent
         res = subprocess.run(["git", "rev-parse", "--short", "HEAD"],
                              cwd=root, capture_output=True, text=True,
+                             env=_sanitize_spawn_env(None),
                              encoding="utf-8", errors="replace",
                              timeout=5, check=False)
         if res.returncode == 0 and res.stdout.strip():
@@ -265,6 +281,111 @@ def _dotenv_canonical(text: str) -> str:
     return unicodedata.normalize("NFKC", text).translate(
         _DOTENV_INVISIBLE).translate(
             _DOTENV_CONFUSABLES).strip().upper()
+
+
+_LEET = str.maketrans({"0": "o", "1": "l", "3": "e",
+                       "4": "a", "5": "s", "7": "t",
+                       "@": "a", "$": "s"})
+_ROT13 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM")
+
+
+def _env_stem(text) -> str:
+    """Alphanumeric stem, confusable/leet/fullwidth folded
+    (mirror of autostart_lib._fold_stem; this module stays
+    standalone)."""
+    if type(text) is not str:
+        return ""
+    folded = unicodedata.normalize("NFKD", text)
+    folded = folded.translate(
+        str.maketrans({"\u0430": "a", "\u0435": "e",
+                       "\u043e": "o", "\u0440": "p",
+                       "\u0441": "c", "\u0445": "x",
+                       "\u0443": "y", "\u0456": "i",
+                       "\u0458": "j", "\u04bb": "h",
+                       "\u03b1": "a", "\u03bf": "o",
+                       "\u03c1": "p", "\u03b5": "e",
+                       "\u0455": "s"})).translate(_LEET)
+    folded = "".join(
+        ch for ch in folded
+        if unicodedata.category(ch) not in ("Cf", "Mn"))
+    return re.sub(r"[^a-z0-9]+", "", folded.casefold())
+
+
+def _decoded_texts(text) -> set:
+    """Bounded decodings (config9c, mirror of
+    autostart_lib._decoded_texts): percent/entity/unicode-
+    escape/base64/hex/rot13/reversed dress of an authority
+    name is conflict/strip evidence only, never a grant."""
+    if type(text) is not str or not text or len(text) > 256:
+        return set()
+    seen = {text}
+    frontier = [text]
+    for _depth in range(3):
+        nxt = []
+        for cur in frontier:
+            cands = [cur.translate(_ROT13), cur[::-1],
+                     # Leet dress: 1 reads as i or l
+                     # (ALL0W_L1VE vs a11ow-1ive).
+                     cur.translate(str.maketrans(
+                         {"1": "i", "0": "o", "3": "e",
+                          "4": "a", "7": "t", "@": "a",
+                          "$": "s"})),
+                     cur.translate(str.maketrans(
+                         {"1": "l", "0": "o", "3": "e",
+                          "4": "a", "7": "t", "@": "a",
+                          "$": "s"}))]
+            if "%" in cur:
+                cands.append(re.sub(
+                    r"%([0-9A-Fa-f]{2})",
+                    lambda m: chr(int(m.group(1), 16)), cur))
+            if "&" in cur:
+                cands.append(html.unescape(cur))
+            if "\\" in cur:
+                cands.append(re.sub(
+                    r"\\u([0-9A-Fa-f]{4})|\\x([0-9A-Fa-f]{2})",
+                    lambda m: chr(int(m.group(1) or m.group(2),
+                                      16)), cur))
+            core = cur.strip("-_\"' ").split("=", 1)[0]
+            for _b64 in {cur.strip("-_\"' "), core}:
+                if len(_b64) >= 4 and re.fullmatch(
+                        r"[A-Za-z0-9+/=_-]+", _b64):
+                    try:
+                        dec = base64.b64decode(
+                            _b64.translate(
+                                str.maketrans("-_", "+/"))
+                            + "=" * (-len(_b64) % 4),
+                            validate=False).decode("ascii")
+                        if dec.isprintable():
+                            cands.append(dec)
+                    except Exception:  # noqa: BLE001
+                        dec = ''
+            if len(core) >= 4 and len(core) % 2 == 0 \
+                    and re.fullmatch(r"[0-9A-Fa-f]+", core):
+                try:
+                    dec = bytes.fromhex(core).decode("ascii")
+                    if dec.isprintable():
+                        cands.append(dec)
+                except Exception:  # noqa: BLE001 - not hex
+                    dec = ''
+            for cand in cands:
+                if cand and len(cand) <= 256 \
+                        and cand not in seen:
+                    seen.add(cand)
+                    nxt.append(cand)
+            if len(seen) > 96:
+                return seen
+        frontier = nxt
+        if not frontier:
+            break
+    return seen
+
+
+def _decoded_stems(text) -> set:
+    return {stem for stem in
+            (_env_stem(t) for t in _decoded_texts(text))
+            if stem}
 
 
 #: .env keys whose conflicting duplicates must never last-win
@@ -301,8 +422,6 @@ def _load_dotenv() -> int:
     else from the file is trusted.  Returns the number loaded.
     """
     env_path = _dotenv_path()
-    if not os.path.lexists(env_path):
-        return 0
     loaded_keys: set[str] = set()
     _authority_seen: dict[str, str] = {}
     # Explicit env as stored at entry (config7b): a case-variant
@@ -318,6 +437,9 @@ def _load_dotenv() -> int:
     _say_state = [0, 0]  # printed, suppressed
 
     def _say(msg: str) -> None:
+        # Truncate (config9c): a huge respelled key printed
+        # a ~500KB single diagnostic line.
+        msg = msg[:300]
         if _say_state[0] < 20:
             print(msg, flush=True)
             _say_state[0] += 1
@@ -346,10 +468,64 @@ def _load_dotenv() -> int:
     # respelled enable grants nothing — blocking is the only
     # direction this map is ever used in.
     _preset_canon: dict[str, list] = {}
+    _preset_unreadable = False
+    _authority_names = tuple(_DOTENV_AUTHORITY_SAFEST) + (
+        "GS_RISK_PCT", "GS_MT5_DETACHED",
+        "GS_MT5_SUPERVISOR_PID")
+    _authority_stems = {_env_stem(n): n
+                        for n in _authority_names}
+    _preset_rows = []
     for _pk, _pv in _preset.items():
         if type(_pk) is str:
+            _stems = _decoded_stems(_pk)
+            _preset_rows.append((_pk, _pv, _stems))
             _preset_canon.setdefault(
                 _dotenv_canonical(_pk), []).append(_pv)
+            # Encoded preset dress (config9c) blocks loosening
+            # exactly like a respelled preset.
+            for _stem in _stems:
+                _name = _authority_stems.get(_stem)
+                if _name and _dotenv_canonical(_pk) != _name:
+                    _preset_canon.setdefault(
+                        _name, []).append(_pv)
+        elif isinstance(_pk, (str, bytes)):
+            # Lying str-subclass preset key (config9c): the
+            # preset is unreadable, authority loosening from
+            # .env is blocked below.
+            _preset_unreadable = True
+    # Preset conflict poison (config9c): a loose exact
+    # boolean-authority preset beside a safest countermand
+    # in any dress (case variant, encoded key/value) never
+    # stays armed — countermanded live must not spawn, with
+    # or without a .env file.
+    _poisoned_preset: set[str] = set()
+    for _key, _safest in _DOTENV_AUTHORITY_SAFEST.items():
+        if _safest not in ("0", "1"):
+            continue
+        _loose = _counter = False
+        for _pk, _pv, _stems in _preset_rows:
+            if type(_pv) is not str:
+                continue
+            if _pk.upper() != _key and _env_stem(_key) \
+                    not in _stems:
+                continue
+            _vals = {t.strip() for t in _decoded_texts(_pv)}
+            if _safest in _vals:
+                _counter = True
+            elif _pk.upper() == _key and _pv.strip():
+                _loose = True
+        if _loose and _counter:
+            _say(f"MT5 startup: env {_key} has a conflicting "
+                 f"countermand — safest value {_safest!r} "
+                 "stands")
+            os.environ[_key] = _safest
+            _poisoned_preset.add(_key)
+    if not os.path.lexists(env_path):
+        if _say_state[1]:
+            print(f"MT5 startup: {_say_state[1]} further .env "
+                  "diagnostic(s) suppressed (degenerate .env)",
+                  flush=True)
+        return 0
     # Capped regular-file read: a .env swapped for a FIFO after
     # the is_file check blocked startup in read_bytes forever.
     # A symlink to a regular file loads (config5a: the capped
@@ -426,7 +602,15 @@ def _load_dotenv() -> int:
             # Fullwidth ＝ / respelled separator on a GS line:
             # silently dropping it hid a mis-typed key.
             canon = _dotenv_canonical(line)
-            if re.match(r"(?:GS|MT5)_[A-Z0-9_]+=", canon):
+            _enc = [_authority_stems[st] for st in
+                    _decoded_stems(line) & set(_authority_stems)]
+            if _enc:
+                _say(f"MT5 startup: .env {_enc[0]} has an "
+                     "encoded/respelled duplicate — line "
+                     "skipped")
+                _poison(_enc[0],
+                        "has an encoded duplicate")
+            elif re.match(r"(?:GS|MT5)_[A-Z0-9_]+=", canon):
                 _say("MT5 startup: .env line for "
                       f"{canon.split('=', 1)[0]} has a "
                       "respelled separator — line skipped")
@@ -446,13 +630,48 @@ def _load_dotenv() -> int:
         # silently loaded nothing on the Linux read side).
         if not re.fullmatch(r"(?i)(?:GS|MT5)_[A-Z0-9_]+", key):
             canon = _dotenv_canonical(key)
-            if re.fullmatch(r"(?:GS|MT5)_[A-Z0-9_]+", canon):
+            _enc = [_authority_stems[st] for st in
+                    _decoded_stems(key) & set(_authority_stems)]
+            if _enc:
+                # Encoded countermand (config9c): percent/
+                # entity/base64/hex/rot13/reversed dress of
+                # an authority key is conflict evidence.
+                _say(f"MT5 startup: .env {_enc[0]} has an "
+                     "encoded/respelled duplicate — line "
+                     "skipped")
+                _poison(_enc[0], "has an encoded duplicate")
+            elif re.fullmatch(r"(?:GS|MT5)_[A-Z0-9_]+", canon):
                 _say(f"MT5 startup: .env key {canon} is "
                       "respelled (homoglyph/fullwidth/"
                       "zero-width) — line skipped")
                 _poison(canon, "has a respelled duplicate")
             continue
         key = key.upper()
+        if key not in _authority_names:
+            _enc = [_authority_stems[st] for st in
+                    _decoded_stems(key)
+                    & set(_authority_stems)]
+            if _enc:
+                # Valid-shape leet/separator dress
+                # (GS_MT5_ALL0W_L1VE) loaded as a junk key
+                # while the exact authority stayed armed.
+                _say(f"MT5 startup: .env {_enc[0]} has an "
+                     "encoded/respelled duplicate — line "
+                     "skipped")
+                _poison(_enc[0], "has an encoded duplicate")
+                continue
+        if key not in loaded_keys and len(loaded_keys) >= 512:
+            # Bulk .env (config9c): 20,000 distinct keys
+            # flooded the environ (and every child spawn).
+            _say("MT5 startup: .env bulk cap (512 vars) — "
+                 "remaining lines skipped, authority safest")
+            for _lk in list(loaded_keys):
+                _ls = _DOTENV_AUTHORITY_SAFEST.get(_lk)
+                if _ls is not None:
+                    os.environ[_lk] = _ls
+                    _authority_seen[_lk] = _ls
+                    _loaded_values[_lk] = _ls
+            break
         if key in ("GS_MT5_DETACHED", "GS_MT5_SUPERVISOR_PID"):
             # Internal fate keys, set by the supervisor spawn
             # itself: a .env copy would suppress --detach or
@@ -484,11 +703,43 @@ def _load_dotenv() -> int:
         # this load already set may be overwritten by a later
         # duplicate line (last wins, the usual dotenv rule).
         _preset_val, _preset_amb = _env_lookup(_preset, key)
+        _peek = val.strip().split(" #", 1)[0].strip(
+            "\"'").strip()
+        _bool_safest = _DOTENV_AUTHORITY_SAFEST.get(key)
+        if _bool_safest not in ("0", "1"):
+            _bool_safest = None
+        if key not in loaded_keys and _bool_safest \
+                and _peek == _bool_safest and (
+                    _preset_amb or (
+                        type(_preset_val) is str
+                        and _preset_val.strip()
+                        and _preset_val.strip() != _bool_safest)):
+            # .env safest countermand beats a loose exact
+            # preset (config9c): explicit env wins for
+            # config, never for arming live against a
+            # stated countermand.
+            _say(f"MT5 startup: .env {key} countermands "
+                 f"the explicit env — safest value "
+                 f"{_bool_safest!r} stands")
+            os.environ[key] = _bool_safest
+            _authority_seen[key] = _bool_safest
+            _loaded_values[key] = _bool_safest
+            loaded_keys.add(key)
+            continue
+        if key in _poisoned_preset:
+            continue
+        if key not in loaded_keys and _preset_unreadable \
+                and key in _DOTENV_AUTHORITY_SAFEST \
+                and _peek != _DOTENV_AUTHORITY_SAFEST[key]:
+            _say(f"MT5 startup: .env {key} blocked by an "
+                 "unreadable explicit env var — line skipped")
+            continue
         if key not in loaded_keys and (_preset_amb or (
                 type(_preset_val) is str
                 and _preset_val.strip())):
             continue
-        if key not in loaded_keys and any(
+        if key not in loaded_keys and _peek != _bool_safest \
+                and any(
                 type(v) is not str or v.strip()
                 for v in _preset_canon.get(key, [])):
             # Only a respelled preset reaches here (exact/case
@@ -627,9 +878,9 @@ def _load_dotenv() -> int:
                     and _prev.strip() != val.strip():
                 # Secret values never ride the diagnostic
                 # (config8c: credential keys joined this map).
-                _shown = ("(values redacted)" if key.endswith(
-                    ("PASSWORD", "TOKEN", "SECRET"))
-                    else f"({_prev!r} then {val.strip()!r})")
+                # All authority values redacted (config9c:
+                # login/chat/owner/server identifiers leaked).
+                _shown = "(values redacted)"
                 _say(f"MT5 startup: .env {key} has conflicting "
                       f"duplicate values {_shown} — safest "
                       f"value {_safest!r} stands")
@@ -886,7 +1137,25 @@ _CODE_INJECTION_ENV = frozenset({
     # the real ScheduledTasks/CimCmdlets cmdlet in any
     # PowerShell the child spawns.
     "PSMODULEPATH", "PSEXECUTIONPOLICYPREFERENCE",
+    # config9c expansion: git config/dir/ssh injection,
+    # shell startup files, OpenSSL config, classpath and
+    # loader debug/fallback vars rode into children.
+    "LD_DEBUG", "DYLD_FALLBACK_LIBRARY_PATH",
+    "DYLD_FALLBACK_FRAMEWORK_PATH", "NODE_PATH", "RUBYLIB",
+    "PERL5LIB", "PERLLIB", "CLASSPATH", "JDK_JAVA_OPTIONS",
+    "BASH_ENV", "ENV", "ZDOTDIR", "SHELLOPTS", "BASHOPTS",
+    "OPENSSL_CONF", "OPENSSL_ENGINES", "PATHEXT", "COMSPEC",
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_SSH",
+    "GIT_SSH_COMMAND", "GIT_ASKPASS", "GIT_PAGER",
+    "GIT_EXTERNAL_DIFF", "GIT_HOOKS_PATH",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_TRACE",
+    "LUA_PATH", "LUA_CPATH", "TCLLIBPATH",
 })
+_CODE_INJECTION_STEMS = frozenset(
+    _env_stem(n) for n in _CODE_INJECTION_ENV)
 
 
 def _sanitize_spawn_env(env) -> dict:
@@ -898,14 +1167,35 @@ def _sanitize_spawn_env(env) -> dict:
     Windows environ would otherwise resolve the pair itself.
     Agreeing duplicates keep the canonical spelling."""
     rows = _stored_env() if env is None else _stored_env(env)
+    # Encoded countermand conflicts (config9c): a stem whose
+    # encoded/respelled twin contradicts the exact row drops
+    # both sides.
+    _by_stem: dict[str, set] = {}
+    for _k, _v in rows.items():
+        if type(_k) is str and type(_v) is str \
+                and len(_k) <= 160:
+            for _st in _decoded_stems(_k):
+                _by_stem.setdefault(_st, set()).add(_v)
+    _conflicts = {st for st, vs in _by_stem.items()
+                  if len(vs) > 1}
+    # Internal fate keys: the spawner's exact marker wins
+    # over a conflicting session variant (modes9a).
+    _conflicts -= {_env_stem("GS_MT5_SUPERVISOR_PID"),
+                   _env_stem("GS_MT5_DETACHED")}
     groups: dict[str, list] = {}
     for key, val in rows.items():
         if type(key) is not str or type(val) is not str \
                 or not key or "=" in key or "\x00" in key \
-                or "\x00" in val:
+                or "\x00" in val or len(val) > 32767:
             continue
         canon = _dotenv_canonical(key)
-        if canon in _CODE_INJECTION_ENV:
+        _stems = _decoded_stems(key)
+        if canon in _CODE_INJECTION_ENV \
+                or _stems & _CODE_INJECTION_STEMS \
+                or any(st.startswith(("python", "gitconfig"))
+                       for st in _stems) \
+                or canon.startswith(("LD_", "DYLD_")) \
+                or _env_stem(key) in _conflicts:
             continue
         # Respelled GS_/MT5_ keys join the group for CONFLICT
         # detection (modes9a): dropping a respelled
@@ -978,6 +1268,21 @@ def _sanitize_spawn_env(env) -> dict:
                 continue
             val = sep.join(kept)
         clean[key] = val
+    if len(clean) > 1024:
+        # Bulk environ (config9c): owner config + system
+        # rows survive, the flood does not ride.
+        _keep = {k: v for k, v in clean.items()
+                 if k.upper().startswith(("GS_", "MT5_"))
+                 or k.upper() in (
+                     "PATH", "SYSTEMROOT", "WINDIR", "HOME",
+                     "USERPROFILE", "TEMP", "TMP", "APPDATA",
+                     "LOCALAPPDATA", "PROGRAMFILES",
+                     "PROGRAMFILES(X86)", "PROGRAMDATA")}
+        for _k, _v in clean.items():
+            if len(_keep) >= 1024:
+                break
+            _keep.setdefault(_k, _v)
+        clean = _keep
     clean["PYTHONUTF8"] = "1"
     clean["PYTHONIOENCODING"] = "utf-8:replace"
     return clean

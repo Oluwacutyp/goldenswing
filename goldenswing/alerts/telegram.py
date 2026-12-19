@@ -277,6 +277,27 @@ def _redact_forms(exact_token: str):
     blobs.extend(_shift_text(exact_token, shift)
                  for shift in range(1, 26))
     blobs.append(exact_token.translate(_ATBASH))
+    # config9b: _contains_secret knew b32/b85/entity/reversed/
+    # fullwidth/rot13 for non-owner content, but _redact (the
+    # error-detail/journal path) leaked them verbatim.
+    for _blob in (base64.b32encode(_raw),
+                  base64.b85encode(_raw),
+                  base64.a85encode(_raw)):
+        _text = _blob.decode("ascii")
+        blobs.append(_text)
+        blobs.append(_text.rstrip("="))
+        blobs.append(_text.lower())
+        blobs.append(_text.lower().rstrip("="))
+    blobs.append("".join(f"&#{ord(ch)};" for ch in exact_token))
+    blobs.append("".join(
+        f"&#x{ord(ch):x};" for ch in exact_token))
+    blobs.append(exact_token[::-1])
+    blobs.append(exact_token.translate(str.maketrans(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+        "NOPQRSTUVWXYZABCDEFGHIJKLMnopqrstuvwxyzabcdefghijklm")))
+    blobs.append("".join(
+        chr(ord(ch) + 0xFEE0) if 33 <= ord(ch) <= 126 else ch
+        for ch in exact_token))
     return pattern, pct, tuple(blobs)
 
 
@@ -1770,7 +1791,8 @@ class TelegramSender:
         # completes at the recipient.  Bounded tail/head.
         self._recent_non_owner: list = []
         self._recent_lock = threading.Lock()
-        self.outbox_dir = outbox.resolve_outbox(outbox_dir)
+        # config9b: same snapshot as token/chat/extras.
+        self.outbox_dir = outbox.resolve_outbox(outbox_dir, _env)
         self._session = session        # injectable for tests
         # Strict numerics: bool/str/list are junk config, not a
         # timeout the caller chose ("5" once parsed, True was a

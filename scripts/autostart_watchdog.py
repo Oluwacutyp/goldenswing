@@ -41,8 +41,8 @@ import contextlib as _contextlib
 import os as _os
 import sys as _sys
 
-_os.environ.setdefault("PYTHONUTF8", "1")
-_os.environ.setdefault("PYTHONIOENCODING", "utf-8:replace")
+_os.environ["PYTHONUTF8"] = "1"  # force: preset 0 re-arms cp1252 crash (config9c)
+_os.environ["PYTHONIOENCODING"] = "utf-8:replace"
 for _stream in (_sys.stdout, _sys.stderr):
     with _contextlib.suppress(Exception):
         _stream.reconfigure(encoding="utf-8", errors="replace")
@@ -393,15 +393,30 @@ def _argv_arms_live(argv) -> bool:
     claim live authority; --no-allow-live never does)."""
     for a in argv:
         if type(a) is not str:
-            continue
+            # A str-subclass token's stored value is what the
+            # child argparse reads (config9c): judge it by
+            # its bytes, never skip it.
+            if isinstance(a, str):
+                try:
+                    a = str.encode(a).decode(
+                        "utf-8", "surrogatepass")
+                except Exception:  # noqa: BLE001
+                    return True
+            else:
+                continue
         token = a.strip().strip("\"'")
-        stem_all = lib._fold_stem(token)
-        if "allowlive" in stem_all \
-                and "noallowlive" not in stem_all:
-            flag_like = token.startswith("-") or "=" in token \
-                or stem_all == "allowlive"
-            if flag_like:
-                return True
+        # Encoded dress (config9c): --%61llow-live, entity,
+        # rot13, reversed and base64 tokens arm by decoding.
+        stems = lib._decoded_stems(token) | {
+            lib._fold_stem(token)}
+        for stem_all in stems:
+            if "allowlive" in stem_all \
+                    and "noallowlive" not in stem_all:
+                flag_like = token.startswith("-") \
+                    or "=" in token \
+                    or stem_all == "allowlive"
+                if flag_like:
+                    return True
         if token.startswith("-"):
             stem = lib._fold_stem(token.split("=", 1)[0])
             if len(stem) >= 5 and stem.startswith("allow") \
@@ -1462,22 +1477,28 @@ def _spawn_env() -> dict:
     one var are ambiguous — neither side is picked."""
     rows = lib._stored_env() or {}
     strip_stems = {lib._fold_stem(k) for k in _SPAWN_STRIP_ENV}
+    conflicts = lib._decoded_conflict_stems(rows)
     groups: dict[str, list] = {}
     for key, val in rows.items():
         if type(key) is not str or type(val) is not str \
                 or not key or "=" in key or "\x00" in key \
-                or "\x00" in val:
+                or "\x00" in val or len(val) > 32767:
             continue
         canon = _arg_norm(key).strip()
         stem = lib._fold_stem(key)
-        # Separator/leet respellings (modes9b: GS-MT5-ALLOW-LIVE,
-        # PYTH0NPATH, PYTHON_PATH, LD-PRELOAD) folded to the
-        # same stem as the stripped name and rode in before.
+        # Separator/leet respellings (modes9b) and encoded
+        # dress (config9c: %47%53_MT5_ALLOW_LIVE countermand
+        # beside the exact =1, GIT_CONFIG_*/BASH_ENV/
+        # OPENSSL_CONF code vars) never ride; an encoded
+        # countermand drops the exact row it contradicts.
         if stem in strip_stems or stem.startswith("python") \
                 or stem in ("pathext", "comspec", "psmodulepath",
                             "psexecutionpolicypreference") \
                 or re.match(r"(?:ld|dyld)[^a-z0-9]", canon) \
-                or canon in _SPAWN_STRIP_ENV:
+                or canon in _SPAWN_STRIP_ENV \
+                or lib._is_code_env_key(key) \
+                or lib._decoded_stems(key) & strip_stems \
+                or stem in conflicts:
             continue
         if stem.startswith(("gs", "mt5")):
             # Exact snake-case owner config rides (the child
@@ -1530,6 +1551,21 @@ def _spawn_env() -> dict:
                 continue
             val = sep.join(kept)
         env[key] = val
+    if len(env) > 1024:
+        # Bulk environ (config9c): keep owner config + the
+        # system rows a child needs, drop the flood.
+        keep = {k: v for k, v in env.items()
+                if k.upper().startswith(("GS_", "MT5_"))
+                or k.upper() in (
+                    "PATH", "SYSTEMROOT", "WINDIR", "HOME",
+                    "USERPROFILE", "TEMP", "TMP", "APPDATA",
+                    "LOCALAPPDATA", "PROGRAMFILES",
+                    "PROGRAMFILES(X86)", "PROGRAMDATA")}
+        for k, v in env.items():
+            if len(keep) >= 1024:
+                break
+            keep.setdefault(k, v)
+        env = keep
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8:replace"
     return env
@@ -1660,6 +1696,17 @@ def check_and_start(name: str, alive, argv: list[str],
         # Snapshot at entry: argv mutated by the liveness
         # callable / another thread must not flip what spawns.
         argv = list(argv)
+        if any(type(a) is not str for a in argv):
+            # Str-subclass/junk argv elements (config9c):
+            # unreadable argv never spawns.
+            if type(journal_dir) is str and journal_dir.strip():
+                journal_dir = Path(journal_dir)
+            if type(journal_dir) in (Path, PosixPath,
+                                     WindowsPath):
+                lib.journal(journal_dir,
+                            f"{name}: spawn argv unreadable "
+                            "— not starting")
+            return "unknown"
     if type(evidence) is not str:
         try:
             evidence = str(evidence)

@@ -36,8 +36,8 @@ import contextlib as _contextlib
 import os as _os
 import sys as _sys
 
-_os.environ.setdefault("PYTHONUTF8", "1")
-_os.environ.setdefault("PYTHONIOENCODING", "utf-8:replace")
+_os.environ["PYTHONUTF8"] = "1"  # force: preset 0 re-arms cp1252 crash (config9c)
+_os.environ["PYTHONIOENCODING"] = "utf-8:replace"
 for _stream in (_sys.stdout, _sys.stderr):
     with _contextlib.suppress(Exception):
         _stream.reconfigure(encoding="utf-8", errors="replace")

@@ -41,13 +41,15 @@ import contextlib as _contextlib
 import os as _os
 import sys as _sys
 
-_os.environ.setdefault("PYTHONUTF8", "1")
-_os.environ.setdefault("PYTHONIOENCODING", "utf-8:replace")
+_os.environ["PYTHONUTF8"] = "1"  # force: preset 0 re-arms cp1252 crash (config9c)
+_os.environ["PYTHONIOENCODING"] = "utf-8:replace"
 for _stream in (_sys.stdout, _sys.stderr):
     with _contextlib.suppress(Exception):
         _stream.reconfigure(encoding="utf-8", errors="replace")
 
+import base64
 import getpass
+import html
 import os
 import re
 import subprocess
@@ -108,6 +110,148 @@ def _fold_stem(text) -> str:
     return re.sub(r"[^a-z0-9]+", "", folded.casefold())
 
 
+_ROT13 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM")
+
+
+def _decoded_texts(text) -> set:
+    """Bounded decodings of an env name/token (config9c):
+    percent/entity/unicode-escape/base64/hex/rot13/reversed
+    dress of an authority or code-injection name was inert
+    to every guard while the exact name it countermanded
+    stayed armed.  Decoded forms are only ever conflict /
+    strip evidence — a decoding never grants authority."""
+    if type(text) is not str or not text or len(text) > 256:
+        return set()
+    seen = {text}
+    frontier = [text]
+    for _depth in range(3):
+        nxt = []
+        for cur in frontier:
+            cands = [cur.translate(_ROT13), cur[::-1],
+                     # Leet dress: 1 reads as i or l
+                     # (ALL0W_L1VE vs a11ow-1ive).
+                     cur.translate(str.maketrans(
+                         {"1": "i", "0": "o", "3": "e",
+                          "4": "a", "7": "t", "@": "a",
+                          "$": "s"})),
+                     cur.translate(str.maketrans(
+                         {"1": "l", "0": "o", "3": "e",
+                          "4": "a", "7": "t", "@": "a",
+                          "$": "s"}))]
+            if "%" in cur:
+                cands.append(re.sub(
+                    r"%([0-9A-Fa-f]{2})",
+                    lambda m: chr(int(m.group(1), 16)), cur))
+            if "&" in cur:
+                cands.append(html.unescape(cur))
+            if "\\" in cur:
+                cands.append(re.sub(
+                    r"\\u([0-9A-Fa-f]{4})|\\x([0-9A-Fa-f]{2})",
+                    lambda m: chr(int(m.group(1) or m.group(2),
+                                      16)), cur))
+            core = cur.strip("-_\"' ").split("=", 1)[0]
+            # Whole-token base64 first (MA== is "0": splitting
+            # on "=" destroyed the padding), then the
+            # assignment-key core.
+            for _b64 in {cur.strip("-_\"' "), core}:
+                if len(_b64) >= 4 and re.fullmatch(
+                        r"[A-Za-z0-9+/=_-]+", _b64):
+                    try:
+                        dec = base64.b64decode(
+                            _b64.translate(
+                                str.maketrans("-_", "+/"))
+                            + "=" * (-len(_b64) % 4),
+                            validate=False).decode("ascii")
+                        if dec.isprintable():
+                            cands.append(dec)
+                    except Exception:  # noqa: BLE001
+                        dec = ''
+            if len(core) >= 4 and len(core) % 2 == 0 \
+                    and re.fullmatch(r"[0-9A-Fa-f]+", core):
+                try:
+                    dec = bytes.fromhex(core).decode("ascii")
+                    if dec.isprintable():
+                        cands.append(dec)
+                except Exception:  # noqa: BLE001 - not hex
+                    dec = ''
+            for cand in cands:
+                if cand and len(cand) <= 256 \
+                        and cand not in seen:
+                    seen.add(cand)
+                    nxt.append(cand)
+            if len(seen) > 96:
+                return seen
+        frontier = nxt
+        if not frontier:
+            break
+    return seen
+
+
+def _decoded_stems(text) -> set:
+    return {stem for stem in
+            (_fold_stem(t) for t in _decoded_texts(text))
+            if stem}
+
+
+#: Code-injection / redirect env names (config9c expansion:
+#: GIT_CONFIG_* fsmonitor, BASH_ENV, OPENSSL_CONF, ... rode
+#: into spawn/PowerShell children beside the old list).
+_CODE_ENV_NAMES = (
+    "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP",
+    "PYTHONEXECUTABLE", "PYTHONBREAKPOINT", "PYTHONINSPECT",
+    "PYTHONUSERBASE", "__PYVENV_LAUNCHER__", "PYTHONSAFEPATH",
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "LD_DEBUG",
+    "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH", "DYLD_FALLBACK_LIBRARY_PATH",
+    "DYLD_FALLBACK_FRAMEWORK_PATH",
+    "NODE_OPTIONS", "NODE_PATH", "RUBYOPT", "RUBYLIB",
+    "PERL5OPT", "PERL5LIB", "PERLLIB", "CLASSPATH",
+    "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS",
+    "BASH_ENV", "ENV", "ZDOTDIR", "SHELLOPTS", "BASHOPTS",
+    "OPENSSL_CONF", "OPENSSL_ENGINES", "PSMODULEPATH",
+    "PSEXECUTIONPOLICYPREFERENCE", "PATHEXT", "COMSPEC",
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS", "GIT_PAGER",
+    "GIT_EXTERNAL_DIFF", "GIT_HOOKS_PATH", "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_TRACE",
+    "LUA_PATH", "LUA_CPATH", "TCLLIBPATH",
+)
+_CODE_ENV_STEMS = frozenset(
+    _fold_stem(n) for n in _CODE_ENV_NAMES)
+_AUTHORITY_ENV_STEMS = frozenset(_fold_stem(n) for n in (
+    "GS_MT5_ALLOW_LIVE", "GS_AUTO_EXECUTE",
+    "GS_MT5_DETACHED", "GS_MT5_SUPERVISOR_PID",
+    "GS_AUTOSTART_SELF_INSTALL"))
+
+
+def _is_code_env_key(key) -> bool:
+    """Code-injection var in any dress (exact/leet/encoded)."""
+    if type(key) is not str:
+        return False
+    canon = _norm_env_key(key) or ""
+    if canon.startswith(("ld_", "dyld_")):
+        return True
+    stems = _decoded_stems(key)
+    return bool(stems & _CODE_ENV_STEMS) or any(
+        s.startswith(("python", "gitconfig")) for s in stems)
+
+
+def _decoded_conflict_stems(rows: dict) -> set:
+    """Stems where a respelled/encoded twin contradicts the
+    exact row's value: neither side is picked (config9c)."""
+    by_stem: dict[str, set] = {}
+    for key, val in rows.items():
+        if type(key) is not str or type(val) is not str \
+                or len(key) > 160:
+            continue
+        for stem in _decoded_stems(key):
+            by_stem.setdefault(stem, set()).add(val)
+    return {s for s, vals in by_stem.items() if len(vals) > 1}
+
+
 _ENVIRON_TYPE = type(os.environ)
 
 
@@ -154,6 +298,20 @@ def _env_lookup(snapshot, name: str):
         return None, True
     values = [v for k, v in snapshot.items()
               if _norm_env_key(k) == name.casefold()]
+    if name.upper().startswith(("GS_", "MT5_")):
+        # Encoded/respelled twin (config9c): conflict
+        # evidence only — alone it grants nothing, beside a
+        # differing exact value the lookup is ambiguous.
+        stem = _fold_stem(name)
+        twins = [v for k, v in snapshot.items()
+                 if type(k) is str and len(k) <= 160
+                 and _norm_env_key(k) != name.casefold()
+                 and stem in _decoded_stems(k)
+                 and not (type(v) is str and not v.strip())]
+        if twins and (not values or any(
+                type(v) is not str or v != values[0]
+                for v in twins)):
+            return None, True
     if not values:
         return None, False
     if any(type(v) is not str for v in values):
@@ -637,14 +795,21 @@ def _ps_env() -> dict:
     autoload in place of the real cmdlet.  Conflicting
     case-variant duplicates drop rather than pick."""
     rows = _stored_env() or {}
+    conflicts = _decoded_conflict_stems(rows)
     groups: dict[str, list] = {}
     for key, val in rows.items():
         if type(key) is not str or type(val) is not str \
                 or not key or "=" in key or "\x00" in key \
-                or "\x00" in val:
+                or "\x00" in val or len(val) > 32767:
             continue
-        if _fold_stem(key) in ("psmodulepath",
-                               "psexecutionpolicypreference"):
+        # Authority + code-injection vars in any dress never
+        # ride into the PowerShell child (config9c: only
+        # PSModulePath was stripped; PYTHONPATH/GIT_CONFIG_*/
+        # GS_MT5_ALLOW_LIVE rode verbatim), and an encoded
+        # countermand drops the exact row it contradicts.
+        if _is_code_env_key(key) or _decoded_stems(key) \
+                & _AUTHORITY_ENV_STEMS \
+                or _fold_stem(key) in conflicts:
             continue
         groups.setdefault(key.casefold(), []).append((key, val))
     env = {}
@@ -1487,8 +1652,10 @@ def opted_out(env: dict | None = None) -> bool:
                 values.append(env.get(key, ""))
             except Exception:  # noqa: BLE001 - fail closed
                 return True
-        elif _fold_stem(key_text) == "gsautostartselfinstall":
-            # Leet/separator/homoglyph respelling (modes9b):
+        elif "gsautostartselfinstall" in _decoded_stems(
+                key_text):
+            # Leet/separator/homoglyph/encoded respelling
+            # (modes9b, config9c):
             # it can only STOP, never enable — a respelled
             # opt-in beside no exact key is unreadable, and a
             # respelled stop wins over an exact opt-in.

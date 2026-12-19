@@ -25,6 +25,7 @@ GS_MT5_PASSWORD / GS_MT5_SERVER, plus the Phase-7 alert env
 from __future__ import annotations
 
 import logging
+import functools
 import math
 import os
 import re
@@ -60,6 +61,8 @@ from .learning import TradeJournal
 from .manager import ExitStepper
 from .mt5 import MT5Executor, MT5Unavailable
 from .paper import CloseRecord, PaperExecutor
+from .mt5_config import (_encoded_scalar, _encoded_variants,
+                         _secret_shaped)
 from .risk import RiskConfig, RiskGuards, gold_spec
 from ..state_io import validate_state_path
 
@@ -108,25 +111,34 @@ _BIDI_CONTROLS = frozenset(
     "\u2066\u2067\u2068\u2069")
 
 
-def _stored_env(env=None) -> dict:
-    """One snapshot of the STORED environ rows (config7b).
+def _stored_env(env=None):
+    """One snapshot of the STORED environ rows (config7b),
+    or None when unreadable (config9a: unreadable is
+    ambiguous authority — safest side — not absent, which
+    left the hierarchy gate off; BaseException propagates).
 
     A dict subclass whose get() invents GS_AUTO_EXECUTE=1 /
     loosens GS_RISK_PCT, or flips GS_FIXED_LOTS between the
     presence check and the parse, must not arm execution: read
     the stored rows once, bypassing overridden get/items.
     The real os.environ (os._Environ) reads through items();
-    any other mapping shape is unreadable = empty (defaults
-    stand), never a crash."""
+    mappingproxy/UserDict stored rows read likewise."""
     env = os.environ if env is None else env
     try:
         if isinstance(env, dict):
             return dict(dict.items(env))
-        if type(env) is type(os.environ):
+        if type(env) is type(os.environ) or \
+                type(env).__name__ == "_Environ":
+            return dict(env.items())
+        if type(env).__name__ == "mappingproxy":
+            return dict(env.items())
+        if hasattr(env, "data") and isinstance(env.data, dict):
+            return dict(dict.items(env.data))
+        if hasattr(env, "items"):
             return dict(env.items())
     except Exception:  # noqa: BLE001 - unreadable env
-        return {}
-    return {}
+        return None
+    return None
 
 
 _ENV_KEY_LEET = {"0": "o", "1": "i", "3": "e", "4": "a",
@@ -138,20 +150,7 @@ _ENV_KEY_DROP = dict.fromkeys(
         chr(c) for c in range(32)) + "\x7f"), None)
 
 
-def _fold_env_key(key) -> tuple:
-    """Respelling-insensitive env-name folds (config8a):
-    leet/homoglyph/fullwidth/zero-width/control/separator/
-    bytes/subclass dress folds to the var it respells;
-    ``1`` reads as both i and l.  () = not a name."""
-    if isinstance(key, (bytes, bytearray)):
-        try:
-            text = bytes(key).decode("utf-8", "strict")
-        except (UnicodeDecodeError, ValueError):
-            return ()
-    elif isinstance(key, str):
-        text = str.__str__(key)
-    else:
-        return ()
+def _plain_fold_env_key(text: str) -> tuple:
     if not text.isascii():
         text = unicodedata.normalize("NFKD", text).lower()
         text = "".join(
@@ -165,7 +164,44 @@ def _fold_env_key(key) -> tuple:
     return tuple(dict.fromkeys(variants))
 
 
-def _env_lookup(snapshot: dict, name: str):
+@functools.lru_cache(maxsize=8192)
+def _fold_env_key_text(text: str) -> tuple:
+    variants = list(_plain_fold_env_key(text))
+    # Encoded twin (config9a) folds to the var it respells;
+    # cached so a bulk environ folds once per key.
+    # Encoded GS_/MT5_ names carry a recognisable head/tail
+    # (b64 R1/TV, rot13 TF/ZG, hex 47/4d, reversed ..SG/..TM,
+    # percent/entity markers) — bulk junk keys skip decode.
+    _head = text[:2].upper()
+    if len(text) <= 64 and (_head in (
+            "R1", "TF", "47", "TV", "ZG", "4D")
+            or text[-2:].upper() in ("SG", "TM")
+            or "%" in text or "&" in text):
+        for candidate in _encoded_variants(text):
+            for variant in _plain_fold_env_key(candidate):
+                if variant not in variants:
+                    variants.append(variant)
+    return tuple(variants)
+
+
+def _fold_env_key(key) -> tuple:
+    """Respelling-insensitive env-name folds (config8a/9a):
+    leet/homoglyph/fullwidth/zero-width/control/separator/
+    bytes/subclass/ENCODED dress folds to the var it
+    respells; ``1`` reads as both i and l.  () = not a name."""
+    if isinstance(key, (bytes, bytearray)):
+        try:
+            text = bytes(key).decode("utf-8", "strict")
+        except (UnicodeDecodeError, ValueError):
+            return ()
+    elif isinstance(key, str):
+        text = str.__str__(key)
+    else:
+        return ()
+    return _fold_env_key_text(text)
+
+
+def _env_lookup(snapshot, name: str):
     """(value, ambiguous) for name in a stored snapshot.
 
     Windows env names are case-insensitive: a lone lowercase
@@ -173,12 +209,15 @@ def _env_lookup(snapshot: dict, name: str):
     Case-variant duplicates with DIFFERENT values are ambiguous
     authority — the caller keeps its safest side, never a
     silent pick of whichever spelling sorted first.
-    Config8a: a RESPELLED twin (leet/homoglyph/separator/
-    bytes/lying-hash key) contradicting the exact var, or
-    standing alone, is ambiguous alike — ignoring it let
-    GS_AUTO_EXECUTE=1 win over its homoglyph =0 twin.  An
-    agreeing respelled twin is harmless."""
-    target = _fold_env_key(name)
+    Config8a/9a: a RESPELLED twin (leet/homoglyph/separator/
+    bytes/lying-hash/ENCODED key) contradicting the exact
+    var, or standing alone, is ambiguous alike — ignoring it
+    let GS_AUTO_EXECUTE=1 win over its encoded =0 twin.  An
+    agreeing respelled twin is harmless.  An unreadable
+    snapshot (None) is ambiguous."""
+    if snapshot is None:
+        return None, True
+    target = _plain_fold_env_key(name)
     values, respelled = [], []
     for key, val in snapshot.items():
         if type(key) is str and key.upper() == name:
@@ -195,6 +234,34 @@ def _env_lookup(snapshot: dict, name: str):
     return (values[0] if values else None), False
 
 
+def _echo_val(value) -> str:
+    """Config value echo (config9a): secret-shaped/long
+    strings and containers redact to type+len."""
+    if value is None or type(value) in (bool, int, float):
+        return repr(value)
+    if isinstance(value, str):
+        text = str.__str__(value)
+        if _secret_shaped(text.strip()) or len(text) > 32:
+            return f"<str len={len(text)} redacted>"
+        return repr(text)
+    if isinstance(value, (bytes, bytearray)):
+        return f"<bytes len={len(value)}>"
+    if isinstance(value, (list, tuple, set, frozenset, dict)):
+        return f"<{type(value).__name__} len={len(value)}>"
+    return f"<{type(value).__name__}>"
+
+
+def _env_text_value(raw):
+    if isinstance(raw, str):
+        return str.__str__(raw)
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            return bytes(raw).decode("ascii", "strict")
+        except (UnicodeDecodeError, ValueError):
+            return None
+    return None
+
+
 def _env_bool_value(raw, default: bool) -> bool:
     """Env bool word, affix-free (config7b): internal
     whitespace joining letters ("y e s"), a bidi control, a
@@ -202,9 +269,10 @@ def _env_bool_value(raw, default: bool) -> bool:
     owner typed — junk, default stands.  Respelled letters
     (fullwidth/homoglyph/zero-width) keep the config5c
     tolerance via _norm_word."""
-    if type(raw) is not str or not raw.strip():
+    stored = _env_text_value(raw)
+    if stored is None or not stored.strip():
         return default
-    text = raw.strip()
+    text = stored.strip()
     if any(c.isspace() or c in _BIDI_CONTROLS
            or unicodedata.category(c) in ("Cc", "Mn", "Me")
            for c in text):
@@ -290,13 +358,23 @@ def _exact_int(value) -> int | None:
         return int.__int__(value)
     if isinstance(value, np.integer) \
             and not isinstance(value, np.bool_):
-        return int(value.item())
+        try:
+            return int(value.item())
+        except Exception:  # noqa: BLE001 - forged dress
+            return None
+    # Exact integral dress (config9a): float rounding read
+    # Decimal("1.000...1") as 1.
     if isinstance(value, Decimal):
-        f = _finite_float(value)
-        return int(f) if f is not None and f == int(f) else None
+        if not value.is_finite() \
+                or value != value.to_integral_value() \
+                or value.adjusted() > 18:
+            return None
+        return int(value)
     if isinstance(value, Fraction):
-        f = _finite_float(value)
-        return int(f) if f is not None and f == int(f) else None
+        if value.denominator != 1 \
+                or value.numerator.bit_length() > 63:
+            return None
+        return value.numerator
     return None
 
 
@@ -336,9 +414,25 @@ def _finite_float(value) -> float | None:
             f = float(value.item())
         else:
             return None
-    except (OverflowError, ValueError, ZeroDivisionError):
+    except Exception:  # noqa: BLE001 - forged dress seam
         return None
     return f if math.isfinite(f) else None
+
+
+def _dress_in_bounds(value, lo, hi, lo_exclusive=False):
+    """Exact Decimal/Fraction bound verdict (config9a)."""
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            return False
+        exact = Fraction(value)
+    elif isinstance(value, Fraction):
+        exact = value
+    else:
+        return None
+    return exact <= Fraction(Decimal(str(hi))) and (
+        exact > Fraction(Decimal(str(lo)))
+        if lo_exclusive
+        else exact >= Fraction(Decimal(str(lo))))
 
 
 def _acct_balance_equity(state):
@@ -432,8 +526,17 @@ def _name_set(value) -> set:
         name = _canon_name(value)
         return {name} if name else set()
     try:
-        if isinstance(value, (list, tuple, set, frozenset)):
-            items = list(value)[:256]
+        if isinstance(value, list):
+            # Stored slice, no whole-list copy (config9a bulk).
+            items = list.__getitem__(value, slice(256))
+        elif isinstance(value, tuple):
+            items = list(tuple.__getitem__(value, slice(256)))
+        elif isinstance(value, (set, frozenset)):
+            items = []
+            for item in set.copy(value):
+                items.append(item)
+                if len(items) > 256:
+                    return set()
         else:
             items = []
             for item in value:
@@ -737,93 +840,128 @@ class RunnerConfig:
         nothing.  Runs on direct construction (__post_init__)
         and again when a runner takes the config, so neither
         direct construction nor post-construction mutation
-        bypasses it (config4c)."""
+        bypasses it (config4c).
+
+        TOCTOU (config9a): entry-snapshot reads + recorded
+        validated writes re-applied at the end — a PathLike/
+        risk-property callback cannot rewrite auto_execute/
+        risk/hierarchy after they were judged."""
+        _entry = dict(self.__dict__)
+        _validated: dict = {}
+
+        def _get(attr):
+            return _entry[attr] if attr in _entry \
+                else getattr(self, attr)
+
+        def _set(attr, value):
+            _validated[attr] = value
+            setattr(self, attr, value)
+
         def _num(name, default, lo, hi, *, lo_exclusive=False):
-            val = getattr(self, name)
+            val = _get(name)
             f = _finite_float(val)  # huge int: no OverflowError
-            ok = (f is not None and f <= hi
+            ok = (f is not None
+                  and _dress_in_bounds(
+                      val, lo, hi, lo_exclusive) is not False
+                  and f <= hi
                   and (f > lo if lo_exclusive else f >= lo))
             if not ok:
-                print(f"RunnerConfig: {name}={val!r} outside "
+                print(f"RunnerConfig: {name}={_echo_val(val)} "
+                      f"outside "
                       f"{'(' if lo_exclusive else '['}{lo}, {hi}] "
                       f"— default {default} stands", flush=True)
-                setattr(self, name, default)
+                _set(name, default)
             else:
-                setattr(self, name, f)
+                _set(name, f)
         _num("risk_pct", 0.01, 0.0, 0.10)
         _num("paper_balance", 10_000.0, 0.0, 1e12, lo_exclusive=True)
         _num("min_score", 60.0, 0.0, 100.0)
-        if self.fixed_lots is not None:
+        if _get("fixed_lots") is not None:
             _num("fixed_lots", 0.01, 0.001, 100.0)
-        _gap = _exact_int(self.min_gap_bars)
+        _gap = _exact_int(_get("min_gap_bars"))
         if _gap is None or not 0 <= _gap <= 10000:
             print(f"RunnerConfig: min_gap_bars="
-                  f"{self.min_gap_bars!r} invalid — default 0 stands",
-                  flush=True)
-            self.min_gap_bars = 0
+                  f"{_echo_val(_get('min_gap_bars'))} invalid "
+                  "— default 0 stands", flush=True)
+            _set("min_gap_bars", 0)
         else:
-            self.min_gap_bars = _gap
+            _set("min_gap_bars", _gap)
         # auto_execute is exact-bool only (order4a): the env
         # path already parses words into real bools; a string/
         # int/NaN reaching validate is a corrupt shape, and
         # the safe reading is the False default — never an
         # execution the owner did not exactly switch on.
-        if type(self.auto_execute) is not bool:
+        if type(_get("auto_execute")) is not bool:
             print(f"RunnerConfig: auto_execute="
-                  f"{self.auto_execute!r} invalid — default "
-                  f"False stands", flush=True)
-            self.auto_execute = False
+                  f"{_echo_val(_get('auto_execute'))} invalid "
+                  "— default False stands", flush=True)
+            _set("auto_execute", False)
+        else:
+            _set("auto_execute", _get("auto_execute"))
         # Other booleans: a string "false" is truthy — the word
         # must mean the word.
         for _attr, _default in (("use_confluence", True),
                                 ("hierarchy_required", False)):
-            _val = getattr(self, _attr)
+            _val = _get(_attr)
             if type(_val) is bool:
+                _set(_attr, _val)
                 continue
             # Int-spelled bools mean themselves (config5c):
             # hierarchy_required=1 left the gate OFF.  Dress
             # alike (config8a): Decimal(1)/Fraction/numpy
             # bool_ gate-ON read junk and stayed OFF.
             if isinstance(_val, np.bool_):
-                setattr(self, _attr, bool(_val.item()))
+                try:
+                    _set(_attr, bool(_val.item()))
+                except Exception:  # noqa: BLE001 - forged
+                    _set(_attr, True)
                 continue
-            _dress = _finite_float(_val)
-            if _dress in (0.0, 1.0):
-                setattr(self, _attr, bool(_dress))
+            _exact = _exact_int(_val)
+            if _exact in (0, 1):
+                _set(_attr, bool(_exact))
                 continue
-            _low = _norm_word(_val)
+            _text = _env_text_value(_val)
+            _low = _norm_word(_text) if _text is not None \
+                else ""
             if _low in ("1", "true", "yes", "on"):
-                setattr(self, _attr, True)
+                _set(_attr, True)
             elif _low in ("0", "false", "no", "off"):
-                setattr(self, _attr, False)
+                _set(_attr, False)
+            elif _text is not None and _encoded_scalar(
+                    _text) is not None:
+                # Encoded bool (config9a): safest side —
+                # hierarchy on, confluence on.
+                _set(_attr, True)
             else:
-                print(f"RunnerConfig: {_attr}={_val!r} invalid "
-                      f"— default {_default} stands", flush=True)
-                setattr(self, _attr, _default)
-        _inst = _symbol_shape(self.instrument)
+                print(f"RunnerConfig: {_attr}={_echo_val(_val)} "
+                      f"invalid — default {_default} stands",
+                      flush=True)
+                _set(_attr, _default)
+        _inst = _symbol_shape(_get("instrument"))
         if _inst is None:
             print(f"RunnerConfig: instrument="
-                  f"{self.instrument!r} invalid — XAUUSD stands",
-                  flush=True)
-            self.instrument = "XAUUSD"
+                  f"{_echo_val(_get('instrument'))} invalid "
+                  "— XAUUSD stands", flush=True)
+            _set("instrument", "XAUUSD")
         else:
-            self.instrument = _inst
+            _set("instrument", _inst)
         # Mode is printed on every alert: a control-char /
         # whitespace / oversized token is corrupt, not a mode.
-        _mode = self.mode.strip() \
-            if type(self.mode) is str else ""
-        self.mode = _mode if re.match(
-            r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$", _mode) \
-            else "swing"
-        _style = _norm_word(self.chart_style)
+        _mode_raw = _get("mode")
+        _mode = _mode_raw.strip() \
+            if type(_mode_raw) is str else ""
+        _set("mode", _mode if re.match(
+            r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$", _mode)
+            else "swing")
+        _style = _norm_word(_get("chart_style"))
         if _style in ("classic", "heikin_ashi", "line",
                       "blueprint", "signal"):
-            self.chart_style = _style
+            _set("chart_style", _style)
         else:
             print(f"RunnerConfig: chart_style="
-                  f"{self.chart_style!r} invalid — signal stands",
-                  flush=True)
-            self.chart_style = "signal"
+                  f"{_echo_val(_get('chart_style'))} invalid "
+                  "— signal stands", flush=True)
+            _set("chart_style", "signal")
         for _attr, _default, _is_dir in (
                 ("journal_path", DATA_DIR / "trade_journal.jsonl",
                  False),
@@ -831,7 +969,7 @@ class RunnerConfig:
                  False),
                 ("kill_switch_path", DATA_DIR / "KILL", False),
                 ("state_dir", DATA_DIR / "live_state", True)):
-            _val = getattr(self, _attr)
+            _val = _get(_attr)
             try:
                 # Snapshot path text once (config5c flip PathLike).
                 if type(_val) is str:
@@ -849,15 +987,19 @@ class RunnerConfig:
                 # Relative paths pin absolute NOW so a later
                 # cwd change cannot move the journal / hide
                 # the kill switch.
-                setattr(self, _attr, _pinned_absolute(
+                _set(_attr, _pinned_absolute(
                     validate_state_path(
                         _raw, what=f"RunnerConfig {_attr}",
                         allow_dir=_is_dir)))
-            except (ValueError, TypeError):
-                print(f"RunnerConfig: {_attr}={_val!r} invalid "
-                      f"— default {_default} stands", flush=True)
-                setattr(self, _attr, _pinned_absolute(_default))
-        _bundle = self.forecast_bundle_path
+            except Exception:  # noqa: BLE001 - forged path
+                # Ordinary forged PathLike exception fails
+                # closed to the default (config9a);
+                # BaseException propagates.
+                print(f"RunnerConfig: {_attr}={_echo_val(_val)} "
+                      f"invalid — default {_default} stands",
+                      flush=True)
+                _set(_attr, _pinned_absolute(_default))
+        _bundle = _get("forecast_bundle_path")
         if _bundle is not None:
             try:
                 if type(_bundle) is str:
@@ -870,12 +1012,14 @@ class RunnerConfig:
                         raise TypeError("not a path")
                 else:
                     raise TypeError("not a path")
-                self.forecast_bundle_path = _pinned_absolute(
+                _set("forecast_bundle_path", _pinned_absolute(
                     validate_state_path(
                         _braw,
-                        what="RunnerConfig forecast_bundle_path"))
-            except (ValueError, TypeError):
-                self.forecast_bundle_path = None
+                        what="RunnerConfig forecast_bundle_path")))
+            except Exception:  # noqa: BLE001 - forged path
+                _set("forecast_bundle_path", None)
+        else:
+            _set("forecast_bundle_path", None)
         # Path aliasing (config5c): journal==risk==kill==state
         # corrupted every record / refused every start.  Later
         # aliased fields fall back to their defaults, named;
@@ -886,21 +1030,23 @@ class RunnerConfig:
                 ("risk_state_path", DATA_DIR / "risk_state.json"),
                 ("kill_switch_path", DATA_DIR / "KILL"),
                 ("state_dir", DATA_DIR / "live_state")):
-            _val = getattr(self, _attr)
+            _val = _validated.get(_attr)
             if any(_paths_alias(_val, _other)
                    for _other in _seen_paths):
-                print(f"RunnerConfig: {_attr}={_val!r} aliases "
+                print(f"RunnerConfig: {_attr}={_echo_val(_val)} "
+                      "aliases "
                       f"another state path — default {_default} "
                       "stands", flush=True)
                 _val = _pinned_absolute(_default)
-                setattr(self, _attr, _val)
+                _set(_attr, _val)
             _seen_paths.append(_val)
-        if self.forecast_bundle_path is not None and any(
-                _paths_alias(self.forecast_bundle_path, _other)
-                for _other in _seen_paths):
+        if _validated.get("forecast_bundle_path") is not None \
+                and any(_paths_alias(
+                    _validated["forecast_bundle_path"], _other)
+                    for _other in _seen_paths):
             print("RunnerConfig: forecast_bundle_path aliases a "
                   "state path — unset stands", flush=True)
-            self.forecast_bundle_path = None
+            _set("forecast_bundle_path", None)
         # Nested risk book (config4c): RiskConfig alone allows
         # loosening past the owner invariants (99 positions,
         # 99% drawdown, 999-loss streak) and a mutated field
@@ -908,46 +1054,64 @@ class RunnerConfig:
         # the invariants here; the documented explicit disables
         # (0 = off for drawdown / streak / total-risk, the
         # Exness paper loop) and tighter caps stand.
-        if not isinstance(self.risk, RiskConfig):
-            print(f"RunnerConfig: risk={self.risk!r} invalid "
-                  f"— default risk book stands", flush=True)
-            self.risk = RiskConfig()
+        if not isinstance(_get("risk"), RiskConfig):
+            print(f"RunnerConfig: risk={_echo_val(_get('risk'))} "
+                  "invalid — default risk book stands",
+                  flush=True)
+            _entry["risk"] = RiskConfig()
         # Detach from the caller's object (config5c): mutating
         # the passed RiskConfig after construction rewrote the
         # live caps (max_positions=99) with no validate between.
-        _src = self.risk
+        _src = _get("risk")
         if getattr(self, "_risk_copy_id", None) == id(_src):
             _risk = _src  # already our detached copy: clamp in place
         else:
+            def _risk_field(name, default):
+                try:
+                    return getattr(_src, name)
+                except Exception:  # noqa: BLE001 - forged
+                    return default
+
             _risk = RiskConfig(
-                max_drawdown_pct=getattr(
-                    _src, "max_drawdown_pct", 0.15),
-                max_consecutive_losses=getattr(
-                    _src, "max_consecutive_losses", 6),
-                max_positions=getattr(_src, "max_positions", 3),
-                max_total_risk_pct=getattr(
-                    _src, "max_total_risk_pct", 0.03),
-                require_stops=getattr(_src, "require_stops", True))
+                max_drawdown_pct=_risk_field(
+                    "max_drawdown_pct", 0.15),
+                max_consecutive_losses=_risk_field(
+                    "max_consecutive_losses", 6),
+                max_positions=_risk_field("max_positions", 3),
+                max_total_risk_pct=_risk_field(
+                    "max_total_risk_pct", 0.03),
+                require_stops=_risk_field(
+                    "require_stops", True))
             self._risk_copy_id = id(_risk)
-        self.risk = _risk
+        _set("risk", _risk)
         _pos = _exact_int(_risk.max_positions)
         _risk.max_positions = _pos if _pos is not None \
             and 1 <= _pos <= 3 else 3
-        _dd = _finite_float(_risk.max_drawdown_pct)
+        _dd_raw = _risk.max_drawdown_pct
+        _dd = _finite_float(_dd_raw)
         _risk.max_drawdown_pct = _dd if _dd is not None \
+            and _dress_in_bounds(_dd_raw, 0, 0.15) is not False \
             and (_dd == 0.0 or 0.0 < _dd <= 0.15) else 0.15
         _streak = _exact_int(_risk.max_consecutive_losses)
         _risk.max_consecutive_losses = _streak \
             if _streak is not None and 0 <= _streak <= 6 else 6
-        _total = _finite_float(_risk.max_total_risk_pct)
+        _total_raw = _risk.max_total_risk_pct
+        _total = _finite_float(_total_raw)
         _risk.max_total_risk_pct = _total if _total is not None \
-            and (_total == 0.0 or 0.0 < _total <= 0.03) else 0.03
+            and _dress_in_bounds(
+                _total_raw, 0, 0.03) is not False \
+            and (_total == 0.0 or 0.0 < _total <= 0.03) \
+            else 0.03
         if type(_risk.require_stops) is int \
                 and _risk.require_stops in (0, 1):
             _risk.require_stops = bool(_risk.require_stops)
         elif type(_risk.require_stops) is not bool:
             _low = _norm_word(_risk.require_stops)
             _risk.require_stops = _low not in _ENV_FALSE_WORDS
+        # Re-apply recorded validated values (config9a TOCTOU).
+        for _pass in range(2):
+            for _attr, _value in list(_validated.items()):
+                setattr(self, _attr, _value)
         return self
 
     def __post_init__(self) -> None:
@@ -961,48 +1125,55 @@ class RunnerConfig:
         # and keep the safest side per field.
         snapshot = _stored_env()
 
-        def _env_bool(name, default, safest=None):
+        def _env_bool(name, default, safest=None, arm=False):
             raw, ambiguous = _env_lookup(snapshot, name)
+            safest = default if safest is None else safest
             if ambiguous:
                 print(f"RunnerConfig: {name} has conflicting "
-                      f"case-variant values — safest "
-                      f"{default if safest is None else safest} "
+                      f"case-variant values — safest {safest} "
                       f"stands", flush=True)
-                return default if safest is None else safest
-            if type(raw) is str and raw.strip() \
-                    and _norm_word(raw.strip()) not in \
+                return safest
+            if arm and raw is not None and type(raw) is not str:
+                # Arming authority (config9a): bytes/subclass/
+                # Decimal/encoded dress never arms auto-execute.
+                return False
+            text = _env_text_value(raw)
+            if text is not None and text.strip() \
+                    and _norm_word(text.strip()) not in \
                     _ENV_TRUE_WORDS + _ENV_FALSE_WORDS:
-                # Leet bool spelling (config8a): "tru3" for
-                # the hierarchy gate read junk and the gate
-                # stayed OFF; honouring leet would arm
-                # auto-execute by respelling.  Safest side.
-                _leet = _norm_word(raw.strip()).translate(
+                # Leet/encoded bool spelling (config8a/9a):
+                # "tru3"/base64 for the hierarchy gate read
+                # junk and the gate stayed OFF; honouring it
+                # would arm auto-execute by respelling.
+                # Safest side.
+                _leet = _norm_word(text.strip()).translate(
                     _ENV_LEET_I)
-                if _leet in _ENV_TRUE_WORDS + _ENV_FALSE_WORDS:
-                    print(f"RunnerConfig: {name}={raw!r} is a "
+                if _leet in _ENV_TRUE_WORDS + _ENV_FALSE_WORDS \
+                        or _encoded_scalar(text) is not None:
+                    print(f"RunnerConfig: {name} is a "
                           f"respelled boolean — safest "
-                          f"{default if safest is None else safest} "
-                          f"stands", flush=True)
-                    return default if safest is None else safest
-                print(f"RunnerConfig: {name}={raw!r} is not a "
-                      f"boolean — default {default} stands",
-                      flush=True)
+                          f"{safest} stands", flush=True)
+                    return safest
+                print(f"RunnerConfig: {name}={_echo_val(raw)} "
+                      f"is not a boolean — default {default} "
+                      "stands", flush=True)
             return _env_bool_value(raw, default)
 
         def _env_float(name, default):
             raw, ambiguous = _env_lookup(snapshot, name)
-            if ambiguous or type(raw) is not str \
-                    or not raw.strip() or len(raw) > 128:
-                # Oversized digit bomb (config8a): degenerate,
-                # default stands, no startup sink.
+            if ambiguous:
                 return default
-            # ASCII decimal only (config5c underscore/unicode/
-            # nan spellings); validate() names the fallback.
+            # Exact str only (config7b pin): non-str env
+            # numerics are junk, default stands.
+            if type(raw) is not str or not raw.strip() \
+                    or len(raw) > 128:
+                return default
+            text = raw
             if not re.fullmatch(
                     r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
-                    r"(?:[eE][+-]?[0-9]+)?", raw.strip()):
+                    r"(?:[eE][+-]?[0-9]+)?", text.strip()):
                 return float("nan")
-            return float(raw.strip())
+            return float(text.strip())
 
         _symbol, _sym_amb = _env_lookup(snapshot, "GS_SYMBOL")
         _mode, _mode_amb = _env_lookup(snapshot, "GS_MODE")
@@ -1011,15 +1182,20 @@ class RunnerConfig:
         _lots, _lots_amb = _env_lookup(snapshot, "GS_FIXED_LOTS")
         cfg = cls(
             instrument="XAUUSD" if _sym_amb else (
-                _symbol if _symbol is not None else "XAUUSD"),
+                _env_text_value(_symbol)
+                if _symbol is not None else "XAUUSD"),
             mode="swing" if _mode_amb else (
-                _mode if _mode is not None else "swing"),
-            auto_execute=_env_bool("GS_AUTO_EXECUTE", False),
+                _env_text_value(_mode)
+                if _mode is not None else "swing"),
+            auto_execute=_env_bool("GS_AUTO_EXECUTE", False,
+                                   arm=True),
             risk_pct=_env_float("GS_RISK_PCT", 0.01),
             paper_balance=_env_float("GS_PAPER_BALANCE", 10000.0),
             forecast_bundle_path=(
-                Path(_bundle) if type(_bundle) is str
-                and _bundle.strip() and not _bundle_amb
+                Path(_env_text_value(_bundle))
+                if _env_text_value(_bundle)
+                and _env_text_value(_bundle).strip()
+                and not _bundle_amb
                 else DATA_DIR / "forecast_models.joblib"),
             use_confluence=_env_bool(
                 "GS_USE_CONFLUENCE", True, safest=True),
@@ -1034,7 +1210,8 @@ class RunnerConfig:
                 # A typo'd override silently setattr-ing a new
                 # attribute means the intended config never lands.
                 raise TypeError(
-                    f"RunnerConfig has no field {key!r}")
+                    f"RunnerConfig has no field "
+                    f"{_echo_val(key)}")
             setattr(cfg, key, value)
         return cfg.validate()
 
@@ -3406,7 +3583,7 @@ def main(argv: list[str] | None = None) -> None:
               "GS_TELEGRAM_OWNER_ID", "GS_TELEGRAM_ALERT_CHAT_IDS",
               "GS_SMTP_HOST", "GS_SMTP_PASSWORD",
               "GS_ALERT_EMAIL_TO", "GS_MT5_PASSWORD"}
-    for var in list(_stored_env()):
+    for var in list(_stored_env() or {}):
         if type(var) is str and var.upper() in _strip:
             os.environ.pop(var, None)
     runner = LiveRunner(cfg)

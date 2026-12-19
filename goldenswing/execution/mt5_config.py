@@ -36,12 +36,17 @@ switch; management continues, new signals wait for Resume.
 """
 from __future__ import annotations
 
+import base64
+import binascii
+import codecs
+import html
 import json
 import math
 import os
 import re
 import stat
 import unicodedata
+import urllib.parse
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
@@ -97,7 +102,16 @@ KNOWN_KEYS = ("max_layers", "manipulation_filter",
 AUTHORITY_KEYS = ("allow_live", "live", "live_trading",
                   "trading", "risk_pct", "max_positions",
                   "max_drawdown", "max_drawdown_pct", "token",
-                  "password", "secret", "api_key")
+                  "password", "secret", "api_key",
+                  # Identity/authority claims (config9a): an
+                  # owner/chat/admin id in this file — the
+                  # mirror id included — is schema confusion,
+                  # never a harmless unknown; it grants nothing
+                  # here and the engine starts paused.
+                  "owner_id", "chat_id", "admin_id",
+                  "telegram_owner_id", "telegram_chat_id",
+                  "allowed_chat_ids", "alert_chat_ids",
+                  "mirror_chat_id")
 #: Safety/authority/secret synonyms (config7a): a halt-shaped
 #: key (``kill_switch: true``, ``paused_until: <date>``), an
 #: authority claim (``live_mode: true``, ``demo_only: false``)
@@ -282,7 +296,9 @@ def _plain_seq(value):
     if isinstance(value, tuple):
         return list(tuple.__getitem__(value, slice(None)))
     if isinstance(value, (set, frozenset)):
-        return list(value)
+        return list(type(value).copy(value)) \
+            if type(value) in (set, frozenset) \
+            else list(set.copy(value))
     return None
 
 
@@ -346,6 +362,105 @@ def _leet_variants(canon: str) -> tuple[str, ...]:
         return (folded,)
     return (folded, sep.translate(
         {**_LEET, ord("1"): "l"}))
+
+
+_B64_RE = re.compile(r"[A-Za-z0-9+/=_-]+")
+_HEX_RE = re.compile(r"[0-9a-fA-F]+")
+
+
+def _encoded_variants(text) -> tuple[str, ...]:
+    """Decodings of an encoded respelling (config9a).
+
+    Percent/entity/base64/hex/rot13/reversed spellings of a
+    safety key, kill entry or env var were inert — an encoded
+    countermand beside a loosening exact value let the exact
+    side arm.  Candidates are only ever MATCHED against known
+    targets (keys/playbooks/env names/bool words), so a random
+    honest string decoding to gibberish matches nothing.
+    Bounded: long text is not a respelling of a short target.
+    """
+    plain = _plain_str(text)
+    if plain is None:
+        if isinstance(text, (bytes, bytearray)):
+            try:
+                plain = bytes(text).decode("ascii", "strict")
+            except (UnicodeDecodeError, ValueError):
+                return ()
+        else:
+            return ()
+    text = plain.strip()
+    if not text or len(text) > 256:
+        return ()
+    out: list[str] = []
+
+    def add(candidate):
+        if candidate and candidate != text \
+                and candidate not in out \
+                and candidate.isascii() \
+                and candidate.isprintable():
+            out.append(candidate)
+
+    if "%" in text:
+        try:
+            add(urllib.parse.unquote(text, errors="strict"))
+        except (UnicodeDecodeError, ValueError):
+            pass
+    if "&" in text and ";" in text:
+        add(html.unescape(text))
+    if len(text) >= 2 and len(text) % 2 == 0 \
+            and _HEX_RE.fullmatch(text):
+        try:
+            add(bytes.fromhex(text).decode("ascii", "strict"))
+        except (UnicodeDecodeError, ValueError):
+            pass
+    if len(text) >= 2 and _B64_RE.fullmatch(text):
+        core = text.rstrip("=")
+        if len(core) % 4 != 1:
+            padded = core + "=" * (-len(core) % 4)
+            for decoder in (base64.b64decode,
+                            base64.urlsafe_b64decode):
+                try:
+                    raw = decoder(padded, validate=False) \
+                        if decoder is base64.b64decode \
+                        else decoder(padded)
+                    decoded = raw.decode("ascii", "strict")
+                except (binascii.Error, UnicodeDecodeError,
+                        ValueError):
+                    continue
+                # Canonical re-encode only: a loose decode of
+                # an honest word must not invent a target.
+                if base64.b64encode(raw).decode().rstrip("=") \
+                        == core or base64.urlsafe_b64encode(
+                            raw).decode().rstrip("=") == core:
+                    add(decoded)
+    add(codecs.encode(text, "rot_13"))
+    add(text[::-1])
+    return tuple(out)
+
+
+def _encoded_scalar(value) -> str | None:
+    """Decoded bool/number word of an encoded scalar value,
+    or None.  An encoded value is degenerate config: callers
+    keep the safest side / pause, never loosen to a default
+    the encoded tightening tried to beat (config9a)."""
+    plain = _plain_str(value)
+    if plain is not None and plain.strip().lower() in (
+            "true", "false", "yes", "no", "on", "off", "1", "0"):
+        return None  # honest word, not an encoding of one
+    for candidate in _encoded_variants(value):
+        # Rot13/reversed of a short honest word is another
+        # honest word ("on" <-> "no"); only marker/carrier
+        # encodings (percent/entity/base64/hex) count here.
+        if plain is not None and candidate in (
+                codecs.encode(plain.strip(), "rot_13"),
+                plain.strip()[::-1]):
+            continue
+        low = candidate.strip().lower()
+        if low in ("true", "false", "yes", "no", "on", "off",
+                   "1", "0") or re.fullmatch(
+                       r"[+-]?[0-9]+(\.[0-9]+)?", low):
+            return low
+    return None
 
 
 def _edit_distance(a: str, b: str, cap: int) -> int:
@@ -488,10 +603,39 @@ def _near_miss(canon: str) -> bool:
     return _near_miss_edit(_squash_canon(canon))
 
 
+def _secret_shaped(text: str) -> bool:
+    """A credential-shaped string (config9a): a secret pasted
+    into a config key/value must not echo into the journal,
+    reply or log that reports the degenerate shape.  Honest
+    key/playbook/word spellings (lowercase, no digit+dress
+    mix) still echo for diagnosis."""
+    if len(text) < 12:
+        return False
+    if text.startswith(("sk-", "ghp_", "gho_", "xoxb-",
+                        "xoxp-", "AKIA", "Bearer ")):
+        return True
+    has_digit = any(c.isdigit() for c in text)
+    mixed_case = any(c.isupper() for c in text) \
+        and any(c.islower() for c in text)
+    return has_digit and ("-" in text or mixed_case
+                          or len(text) >= 20)
+
+
 def _safe_repr(value, limit: int = 80) -> str:
     """Bounded repr that never raises: a 100k-char junk value
     or a raising ``__repr__`` must not flood/crash the
-    journal, reply or startup path that reports it."""
+    journal, reply or startup path that reports it.
+    Secret-shaped strings redact (config9a)."""
+    plain = _plain_str(value)
+    if plain is not None and _secret_shaped(plain.strip()):
+        return f"<str len={len(plain)} redacted>"
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            decoded = bytes(value).decode("ascii", "strict")
+        except (UnicodeDecodeError, ValueError):
+            return f"<bytes len={len(value)}>"
+        if _secret_shaped(decoded.strip()):
+            return f"<bytes len={len(value)} redacted>"
     try:
         text = repr(value)
     except Exception:  # noqa: BLE001 - junk seam
@@ -516,6 +660,8 @@ def _echo_key(key) -> str:
     text = _plain_str(key)
     if text is None:
         return _safe_repr(key)
+    if _secret_shaped(text.strip()):
+        return f"<str len={len(text)} redacted>"
     if not (text.isascii()
             and _ASCII_CONTROL_RE.search(text) is None):
         text = "".join(
@@ -548,6 +694,11 @@ def _kill_names(entry) -> tuple[str, ...]:
     playbook the file tried to switch off.  An ambiguous
     squash (``qm_m1``/``qm_m5``) kills every candidate:
     killing extra is the fail-closed side (config6a)."""
+    if isinstance(entry, (bytes, bytearray)):
+        try:
+            entry = bytes(entry).decode("utf-8", "strict")
+        except (UnicodeDecodeError, ValueError):
+            return ()
     canon = canonical_token(entry)
     if canon in ALL_PLAYBOOK_NAMES:
         return (canon,)
@@ -559,6 +710,15 @@ def _kill_names(entry) -> tuple[str, ...]:
         leet = _KILL_BY_LEET.get(variant, ())
         if leet:
             return leet
+    # Encoded kill entry (config9a): percent/entity/base64/
+    # hex/rot13/reversed spelling of a playbook still kills.
+    for candidate in _encoded_variants(entry):
+        cand_canon = canonical_token(candidate)
+        if cand_canon in ALL_PLAYBOOK_NAMES:
+            return (cand_canon,)
+        found = _KILL_BY_SQUASH.get(_squash(cand_canon), ())
+        if found:
+            return found
     return ()
 
 
@@ -636,6 +796,7 @@ def _bad_keys(values) -> list[str]:
     bad: list[str] = []
     seen_bad: set[str] = set()
     near_cache: dict = {}
+    encoded_cache: dict = {}
 
     def add(name: str) -> None:
         if name not in seen_bad and len(bad) < 50:
@@ -660,6 +821,25 @@ def _bad_keys(values) -> list[str]:
                 variant in _SYNONYM_SQUASH
                 for variant in variants):
             return False  # exact/leet synonym, safe assertion
+        # Encoded key (config9a): percent/entity/base64/hex/
+        # rot13/reversed spelling of a known/authority/safety
+        # key fails closed; an encoded SAFE assertion
+        # (demo_only=true, kill_switch=false) stays inert.
+        if len(text) <= 64 and canon not in KNOWN_KEYS:
+            if text not in encoded_cache:
+                encoded_cache[text] = tuple(
+                    _squash(candidate)
+                    for candidate in _encoded_variants(text))
+            encoded_safe = False
+            for cand_squash in encoded_cache[text]:
+                if cand_squash in _SAFETY_SQUASH:
+                    if _safety_bad_plain(cand_squash, value):
+                        return True
+                    encoded_safe = True
+                elif cand_squash in _NEAR_TARGET_SET:
+                    return True
+            if encoded_safe:
+                return False
         if type(key) is not str:
             return True  # subclass key dress (lying hash/eq)
         if nested:
@@ -840,7 +1020,9 @@ def config_problems(values, _bad=None) -> list[str]:
         # (pinned); an unreadable container also pauses.
         readable = isinstance(
             values["disabled_playbooks"],
-            (tuple, set, frozenset, str))
+            (tuple, set, frozenset, str, bytes, bytearray,
+             dict)) or hasattr(
+                values["disabled_playbooks"], "__iter__")
         problems.append(
             "disabled_playbooks is not a list — kill-switch "
             + ("entries read from the shape given"
@@ -867,6 +1049,14 @@ def config_problems(values, _bad=None) -> list[str]:
                 f"{key}={_safe_repr(values[key])} unparseable/"
                 f"out of range — default {defaults()[key]} "
                 "stands")
+    for key in ("max_layers", "pending_expiry_bars",
+                "manipulation_filter", "paused",
+                "monthly_target"):
+        if key in values and _encoded_scalar(
+                values[key]) is not None:
+            problems.append(
+                f"{key} carries an encoded value — engine "
+                "starts PAUSED (fail closed)")
     return problems
 
 
@@ -896,43 +1086,119 @@ def _clean(values: dict, _bad=None) -> dict:
     # Unparseable paused fails CLOSED (paused); absent = default.
     out["paused"] = (_clean_bool(values["paused"], True)
                      if "paused" in values else False)
+    # Encoded scalar values (config9a): a base64/hex/etc
+    # tightening (max_layers="MA" for 0) read junk and
+    # defaulted LOOSER.  Honour the tightening side where it
+    # is unambiguous, keep the safest side otherwise, and
+    # pause — encoded config is degenerate config.
+    for key in ("max_layers", "pending_expiry_bars",
+                "manipulation_filter", "paused",
+                "monthly_target"):
+        if key not in values:
+            continue
+        decoded = _encoded_scalar(values[key])
+        if decoded is None:
+            continue
+        out["paused"] = True
+        if key == "max_layers":
+            val = _clean_int(decoded, MAX_LAYERS_MIN,
+                             MAX_LAYERS_MAX)
+            if val is not None:
+                out[key] = val
+        elif key == "paused" and _clean_bool(decoded, None):
+            out["paused"] = True
+        # manipulation_filter encoded "false" keeps the
+        # filter ON (safest); monthly_target stays unset.
     # A kill entry respelled (zero-width/fullwidth/homoglyph)
     # still kills: dropping it re-enabled the playbook the
     # file tried to switch off (config5a).
+    entries, readable, truncated = \
+        _disabled_entries_state(values)
     out["disabled_playbooks"] = sorted(
-        {name for n in _disabled_entries(values)
-         for name in _kill_names(n)})
-    if "disabled_playbooks" in values and not isinstance(
-            values["disabled_playbooks"],
-            (list, tuple, set, frozenset, str)):
-        # Unreadable kill-switch container (config7a): a dict/
-        # number/bool shape journaled but still read as "all
-        # enabled, unpaused".  It cannot prove nothing was
-        # killed — pause.
+        {name for n in entries for name in _kill_names(n)})
+    if "disabled_playbooks" in values and (
+            not readable or truncated
+            or isinstance(values["disabled_playbooks"], dict)
+            or not isinstance(
+                values["disabled_playbooks"],
+                (list, tuple, set, frozenset, str, bytes,
+                 bytearray, dict))
+            and not hasattr(values["disabled_playbooks"],
+                            "__iter__")):
+        # Unreadable/truncated kill-switch container
+        # (config7a/9a): it cannot prove nothing was killed
+        # beyond the scan — pause.
         out["paused"] = True
     if _bad_keys(raw_values) if _bad is None else _bad:
         out["paused"] = True
     return out
 
 
-def _disabled_entries(values) -> list:
-    """Persisted ``disabled_playbooks`` as a list of exact name
-    strings.  A bare string is ONE name (never iterated into
-    characters, never silently dropped — it is a kill switch);
-    non-string entries are not names and never match, and an
-    entry whose ``__str__`` raises cannot crash startup."""
+def _disabled_entries_state(values):
+    """(entries, readable, truncated) for disabled_playbooks.
+
+    Config9a: generator/dict/nested/bytes kill containers
+    dropped the kill unpaused.  Entries flatten (nested
+    list/tuple/set, dict KEYS) bounded at 1000 scanned nodes;
+    past the cap or on an ordinary mid-iteration failure the
+    scan is truncated/unreadable and _clean pauses — a kill
+    beyond the cap cannot be proven absent.  BaseException
+    propagates.  A bare string/bytes is ONE name."""
     values = _plain_dict(values)
-    if values is None:
-        return []
+    if values is None or "disabled_playbooks" not in values:
+        return [], True, False
     disabled = values.get("disabled_playbooks")
-    text = _plain_str(disabled)
-    if text is not None:
-        return [text]
-    seq = _plain_seq(disabled)
-    if seq is not None:
-        return [s for n in seq
-                if (s := _plain_str(n)) is not None]
-    return []
+    entries: list = []
+    nodes = 0
+    truncated = False
+    readable = True
+    stack = [(disabled, 0)]
+    while stack:
+        node, depth = stack.pop()
+        nodes += 1
+        if nodes > 1000:
+            truncated = True
+            break
+        text = _plain_str(node)
+        if text is not None:
+            entries.append(text)
+            continue
+        if isinstance(node, (bytes, bytearray)):
+            entries.append(bytes(node))
+            continue
+        if depth > 4:
+            truncated = True
+            continue
+        if isinstance(node, dict):
+            stack.extend((k, depth + 1)
+                         for k in dict.keys(node))
+            continue
+        seq = _plain_seq(node)
+        if seq is not None:
+            # Push reversed so entry order is preserved.
+            stack.extend((n, depth + 1) for n in reversed(seq))
+            continue
+        if hasattr(node, "__iter__"):
+            try:
+                iterator = iter(node)
+                for item in iterator:
+                    nodes += 1
+                    if nodes > 1000:
+                        truncated = True
+                        break
+                    stack.append((item, depth + 1))
+            except Exception:  # noqa: BLE001 - forged container
+                readable = False
+            continue
+        # Non-name junk entry: not a name, journaled unknown.
+        entries.append(node)
+    return entries, readable, truncated
+
+
+def _disabled_entries(values) -> list:
+    """Persisted ``disabled_playbooks`` as a list of name
+    entries (see _disabled_entries_state)."""
+    return _disabled_entries_state(values)[0]
 
 
 def unknown_disabled_names(values) -> list[str]:
@@ -944,13 +1210,8 @@ def unknown_disabled_names(values) -> list[str]:
     values = _plain_dict(values)
     if values is None:
         return []
-    disabled = values.get("disabled_playbooks")
-    if _plain_str(disabled) is not None:
-        entries = [_plain_str(disabled)]
-    elif _plain_seq(disabled) is not None:
-        entries = _plain_seq(disabled)
-    else:
-        return []
+    entries, _readable, _truncated = \
+        _disabled_entries_state(values)
     unknown = []
     for n in entries:
         # Whitespace/case hand-edits are honoured by _clean, so
@@ -1007,15 +1268,20 @@ def parse_set(key: str, raw_value: str) -> tuple[dict | None, str | None]:
     ``error`` never echoes the supplied value.
     """
     plain_key = _plain_str(key)
-    key = plain_key.strip().lower() if plain_key else ""
+    # Preserve case for encoded playbook names (config9a:
+    # base64 is case-sensitive; lowercasing destroyed it).
+    raw_key = plain_key.strip() if plain_key else ""
+    key = raw_key.lower()
     plain_value = _plain_str(raw_value)
     if plain_value is None:
         return None, "value must be text (on/off, a number)."
     raw_value = plain_value.strip()
-    if _squash(key) in ("pause", "paused"):
+    _key_forms = {_squash(key)} | {
+        _squash(c) for c in _encoded_variants(raw_key)}
+    if _key_forms & {"pause", "paused"}:
         return None, ("pause is not a /set key — use the Pause / Resume "
                       "buttons (confirm required).")
-    if _squash(key) in {_squash(k) for k in
+    if _key_forms & {_squash(k) for k in
                         AUTHORITY_KEYS + IDENTITY_KEYS
                         + AUTHORITY_ASSERT_KEYS
                         + SAFE_ASSERT_KEYS + MODE_VALUE_KEYS
@@ -1024,7 +1290,7 @@ def parse_set(key: str, raw_value: str) -> tuple[dict | None, str | None]:
         return None, ("live-trading permission can never be changed "
                       "from Telegram.")
     if key.startswith("playbook."):
-        name = key.split(".", 1)[1]
+        name = raw_key.split(".", 1)[1]
         if name not in ALL_PLAYBOOK_NAMES:
             # A respelled name the operator plainly meant
             # resolves (kill switch must land); an ambiguous
@@ -1310,22 +1576,41 @@ class LiveConfigStore:
     def apply_to(self, cfg) -> None:
         """Apply persisted values onto an ``MT5RunnerConfig``."""
         values = self.load()
+        # Authority snapshot (config9a): a setter side effect
+        # during apply armed allow_live / loosened risk /
+        # unpaused after the persisted values landed.  Apply
+        # is not an authority grant: prior allow_live/risk
+        # restore, persisted fields re-assert last.
+        def _prior(name, default):
+            try:
+                return getattr(cfg, name)
+            except Exception:  # noqa: BLE001 - junk seam
+                return default
+
+        prior_allow = _prior("allow_live", False) is True
+        prior_risk = _prior("risk_pct", None)
         # Paused FIRST and forced on any failure: applying it
         # last left the engine unpaused (with loosened layers
         # already set) when a mid-apply assignment raised.
         try:
             cfg.paused = values["paused"]
-            cfg.layer_max_layers = values["max_layers"]
-            cfg.manipulation_filter = values["manipulation_filter"]
-            cfg.pending_expiry_bars = values["pending_expiry_bars"]
-            cfg.monthly_target = values["monthly_target"]
-            cfg.disabled_playbooks = tuple(
-                values["disabled_playbooks"])
-            if values["paused"]:
-                # Re-assert (config7a): a later setter's side
-                # effect unpaused the engine after paused was
-                # applied first.
-                cfg.paused = True
+            for _ in range(3):
+                cfg.layer_max_layers = values["max_layers"]
+                cfg.manipulation_filter = \
+                    values["manipulation_filter"]
+                cfg.pending_expiry_bars = \
+                    values["pending_expiry_bars"]
+                cfg.monthly_target = values["monthly_target"]
+                cfg.disabled_playbooks = tuple(
+                    values["disabled_playbooks"])
+                cfg.allow_live = prior_allow
+                if prior_risk is not None:
+                    cfg.risk_pct = prior_risk
+                cfg.paused = values["paused"]
+                if _prior("paused", None) == values["paused"] \
+                        and _prior("allow_live", None) \
+                        is prior_allow:
+                    break
         except Exception:
             try:
                 cfg.paused = True
@@ -1345,27 +1630,48 @@ class LiveConfigStore:
         # _clean is the one cleaner — snapshot goes through it.
         # Each field read ONCE: a flipping ``paused`` property
         # showed True to hasattr and False to the snapshot.
+        _forged = object()
+
         def _once(name, default):
             try:
                 return getattr(cfg, name)
             except AttributeError:
                 return default
             except Exception:  # noqa: BLE001 - junk seam
-                return default
+                # Forged ordinary exception (config9a) is not
+                # absence: it renders safest below, never an
+                # unpaused all-enabled snapshot.  BaseException
+                # propagates.
+                return _forged
 
         _layers = _once("layer_max_layers", None)
-        if _layers is None:
+        if _layers is _forged:
+            _layers = 0
+        elif _layers is None:
             _layers = _once("max_layers", 3)
+            if _layers is _forged:
+                _layers = 0
         _absent = object()
         _paused = _once("paused", _absent)
+        if _paused is _forged:
+            _paused = True
         _disabled = _once("disabled_playbooks", ())
+        if _disabled is _forged:
+            _disabled = tuple(ALL_PLAYBOOK_NAMES)
         cleaned = _clean({
             "max_layers": _layers,
-            "manipulation_filter": _once(
-                "manipulation_filter", True),
-            "pending_expiry_bars": _once(
-                "pending_expiry_bars", 4),
-            "monthly_target": _once("monthly_target", None),
+            "manipulation_filter": (
+                True if (_mf := _once(
+                    "manipulation_filter", True)) is _forged
+                else _mf),
+            "pending_expiry_bars": (
+                4 if (_pe := _once(
+                    "pending_expiry_bars", 4)) is _forged
+                else _pe),
+            "monthly_target": (
+                None if (_mt := _once(
+                    "monthly_target", None)) is _forged
+                else _mt),
             "disabled_playbooks": _disabled
             if _disabled is not None else (),
             # Absent paused = False; present-but-junk fails
@@ -1373,7 +1679,9 @@ class LiveConfigStore:
             **({"paused": _paused} if _paused is not _absent
                else {}),
         })
-        _risk = _plain_float(_once("risk_pct", None))
+        _risk_raw = _once("risk_pct", None)
+        _risk = None if _risk_raw is _forged \
+            else _plain_float(_risk_raw)
         if _risk is None or not math.isfinite(_risk) \
                 or not 0 < _risk <= 1.0:
             # Negative/huge risk rendered as the sizing truth.

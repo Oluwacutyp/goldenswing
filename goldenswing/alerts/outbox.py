@@ -80,7 +80,11 @@ def _stored_env() -> dict | None:
     truth; the get() seam is never invoked.  The real
     os.environ reads through items(); any other mapping shape
     is unreadable (None — callers fail closed, which is not
-    the same as an honestly absent var), never a crash."""
+    the same as an honestly absent var), never a crash.
+    config9b: a forged BaseException from an evil key's
+    ``__hash__`` during the copy (KeyboardInterrupt/SystemExit
+    dressed as a dying collaborator) is unreadable too — it
+    crashed construction and the poll loop with it."""
     env = os.environ
     try:
         if isinstance(env, dict):
@@ -90,7 +94,7 @@ def _stored_env() -> dict | None:
         if type(env) is _ENVIRON_TYPE:
             rows = dict(env.items())
             return rows if len(rows) <= _MAX_ENV_ROWS else None
-    except Exception:  # noqa: BLE001 — unreadable env
+    except BaseException:  # noqa: BLE001 — unreadable env
         return None
     return None
 
@@ -117,16 +121,39 @@ def _env_authority(name: str, snapshot=_SNAPSHOT_UNSET):
     duplicates with DIFFERENT values are ambiguous authority —
     the caller fails closed, never a silent pick of the
     exact-case side.  Keys must be exact ASCII str: a
-    homoglyph / zero-width / padded key names nobody, and a
-    dotless-ı key whose upper() folds to the var name is a
-    respelling, not the var."""
+    homoglyph / zero-width / padded / encoded (percent,
+    entity, base64, hex, rot13, reversed, leet) key names
+    nobody, and a dotless-ı key whose upper() folds to the
+    var name is a respelling, not the var.  config9b: a
+    TYPE-DRESSED twin whose stored text IS the var name — a
+    str-subclass key with eq lying False so both rows
+    coexist, or a bytes key — is a second, contradictory
+    read of the same var: ambiguous, fail closed, never
+    silently ignored beside the exact row (and a lone
+    dressed token is configured-but-invalid, not absent)."""
     rows = _stored_env() if snapshot is _SNAPSHOT_UNSET \
         else snapshot
     if rows is None:
         return None, True, False   # unreadable: fail closed
-    values = [val for key, val in rows.items()
-              if type(key) is str and len(key) == len(name)
-              and key.isascii() and key.upper() == name]
+    values = []
+    dressed = False
+    for key, val in rows.items():
+        if type(key) is str:
+            if len(key) == len(name) and key.isascii() \
+                    and key.upper() == name:
+                values.append(val)
+        elif isinstance(key, str):
+            stored = exact_str(key)
+            if stored is not None and len(stored) == len(name) \
+                    and stored.isascii() \
+                    and stored.upper() == name:
+                dressed = True
+        elif type(key) is bytes and len(key) == len(name) \
+                and key.isascii() \
+                and key.upper() == name.encode("ascii"):
+            dressed = True
+    if dressed:
+        return None, True, True
     if not values:
         return None, False, False
     if any(not _same_env_value(values[0], v) for v in values[1:]):
@@ -140,10 +167,16 @@ def _usable_path(value) -> Path | None:
     # join elsewhere is not a path this writer can confine.
     # config8b: control/bidi/format chars name a ghost
     # directory (``/tmp/<RLO>evil``) — refused, not created.
+    # config9b: a huge path is junk config, never scanned or
+    # created whole (real outbox paths are far under 4k).
     if type(value) in (Path, PosixPath, WindowsPath):
         text = str(value)
+        if len(text) > 4096:
+            return None
     else:
         text = exact_str(value)
+        if text is not None and len(text) > 4096:
+            return None
         if text is not None:
             text = text.strip()
     if text and text.strip() and not any(
@@ -154,16 +187,22 @@ def _usable_path(value) -> Path | None:
     return None
 
 
-def resolve_outbox(explicit: str | Path | None = None) -> Path:
+def resolve_outbox(explicit: str | Path | None = None,
+                   _snapshot=_SNAPSHOT_UNSET) -> Path:
     """Explicit path, else ``GS_ALERT_OUTBOX``, else the default.
     Junk (non-path types, blank, NUL) falls back down the chain —
     a blank env var is not a path either (``Path("   ")`` once wrote
     alerts into a directory literally named spaces).  Ambiguous
-    case-variant duplicates fail closed to the default."""
+    case-variant duplicates fail closed to the default.
+    config9b: senders pass their construction snapshot so one
+    construction reads the environ once — a flip between the
+    authority read and this read paired one snapshot's
+    token/chat with another's outbox."""
     usable = _usable_path(explicit)
     if usable is not None:
         return usable
-    value, ambiguous, _present = _env_authority("GS_ALERT_OUTBOX")
+    value, ambiguous, _present = _env_authority(
+        "GS_ALERT_OUTBOX", _snapshot)
     usable = None if ambiguous else _usable_path(value)
     return usable if usable is not None else DEFAULT_OUTBOX
 

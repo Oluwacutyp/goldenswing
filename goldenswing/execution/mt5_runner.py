@@ -56,6 +56,8 @@ on peers.
 from __future__ import annotations
 
 import bisect
+import contextvars
+import functools
 import hashlib
 import json
 import os
@@ -278,7 +280,9 @@ from .mt5_commands import (mt5_back_keyboard, mt5_confirm_keyboard,
                            mt5_control_keyboard, mt5_nav_keyboard,
                            mt5_router, parse_mt5_callback)
 from .mt5_config import (ALL_PLAYBOOK_NAMES, LiveConfigStore,
-                         _kill_names, canonical_token,
+                         _encoded_scalar, _encoded_variants,
+                         _kill_names, _secret_shaped,
+                         canonical_token,
                          dropped_monthly_target,
                          unknown_disabled_names)
 from .playbook_registry import (FLOOR_AUTHORITY as _FLOOR_AUTHORITY,
@@ -703,10 +707,11 @@ def _layer_num(value) -> float | None:
             out = float(value.item())
         else:
             return None
-    except (OverflowError, ValueError, TypeError,
-            ZeroDivisionError):
-        # Unreadable layer number reads absent; strict layer
-        # checks refuse named on None, never size on junk.
+    except Exception:  # noqa: BLE001 - forged dress seam
+        # Unreadable layer number reads absent (config9a: a
+        # fake-numpy item() raising RuntimeError crashed
+        # validate); strict layer checks refuse named on
+        # None, never size on junk.  BaseException propagates.
         return None
     return out if math.isfinite(out) else None
 
@@ -720,11 +725,52 @@ def _config_int_dress(value) -> int | None:
     non-finite/astronomic stays junk (None)."""
     if type(value).__module__ == "numpy" \
             and type(value).__name__ == "bool_":
-        return int(value.item())
+        try:
+            return int(value.item())
+        except Exception:  # noqa: BLE001 - forged dress seam
+            return None
+    # Exact integral dress (config9a): judging Decimal/
+    # Fraction through float rounded 3.000...1 to 3 and
+    # 0.999... to 1 — boundary dress armed/loosened.
+    if isinstance(value, Decimal):
+        if not value.is_finite() \
+                or value != value.to_integral_value() \
+                or value.adjusted() > 18:
+            return None
+        return int(value)
+    if isinstance(value, Fraction):
+        if value.denominator != 1 \
+                or value.numerator.bit_length() > 63:
+            return None
+        return value.numerator
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        plain = int.__int__(value)
+        return plain if abs(plain) < 2 ** 63 else None
     f = _layer_num(value)
     if f is None or not f.is_integer() or abs(f) >= 2 ** 63:
         return None
     return int(f)
+
+
+def _dress_in_bounds(value, lo, hi, lo_exclusive=False):
+    """Exact Decimal/Fraction bound verdict (config9a), or
+    None for non-dress values.  Float conversion rounded a
+    just-past-cap Decimal back to the cap."""
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            return False
+        exact = Fraction(value)
+    elif isinstance(value, Fraction):
+        exact = value
+    else:
+        return None
+    lo_exact = Fraction(Decimal(str(lo)))
+    hi_exact = Fraction(Decimal(str(hi)))
+    return exact <= hi_exact and (
+        exact > lo_exact if lo_exclusive
+        else exact >= lo_exact)
 
 
 def _exact_direction(value) -> int | None:
@@ -1368,23 +1414,7 @@ _ENV_KEY_CONFUSABLES = {
     "\u0561": "a", "\u0565": "e", "\u0585": "o"}
 
 
-def _fold_env_key(key) -> tuple:
-    """Respelling-insensitive env-name folds (config8a):
-    leet (GS_R1SK_PCT), homoglyph, fullwidth, zero-width/
-    control/NUL, separator (GS-RISK-PCT) and bytes/subclass
-    dress all fold to the var they respell.  ``1`` reads as
-    both i and l, so two variants.  () = not a name."""
-    if isinstance(key, (bytes, bytearray)):
-        try:
-            text = bytes(key).decode("utf-8", "strict")
-        except (UnicodeDecodeError, ValueError):
-            # Undecodable bytes key: not a name — it can
-            # neither grant nor respell-match authority.
-            return ()
-    elif isinstance(key, str):
-        text = str.__str__(key)
-    else:
-        return ()
+def _plain_fold_env_key(text: str) -> tuple:
     if not text.isascii():
         text = unicodedata.normalize("NFKD", text).lower()
         text = "".join(
@@ -1398,8 +1428,89 @@ def _fold_env_key(key) -> tuple:
     return tuple(dict.fromkeys(variants))
 
 
+@functools.lru_cache(maxsize=8192)
+def _fold_env_key_text(text: str) -> tuple:
+    variants = list(_plain_fold_env_key(text))
+    # Encoded twin (config9a): base64/hex/rot13/reversed/
+    # percent/entity spelling of a var folds to that var, so
+    # a contradicting encoded countermand is ambiguous
+    # authority instead of inert beside the loosening exact
+    # value.  Cached: bulk environ keys fold once.
+    # Encoded GS_/MT5_ names carry a recognisable head/tail
+    # (b64 R1/TV, rot13 TF/ZG, hex 47/4d, reversed ..SG/..TM,
+    # percent/entity markers) — bulk junk keys skip decode.
+    _head = text[:2].upper()
+    if len(text) <= 64 and (_head in (
+            "R1", "TF", "47", "TV", "ZG", "4D")
+            or text[-2:].upper() in ("SG", "TM")
+            or "%" in text or "&" in text):
+        for candidate in _encoded_variants(text):
+            for variant in _plain_fold_env_key(candidate):
+                if variant not in variants:
+                    variants.append(variant)
+    return tuple(variants)
+
+
+def _fold_env_key(key) -> tuple:
+    """Respelling-insensitive env-name folds (config8a/9a):
+    leet (GS_R1SK_PCT), homoglyph, fullwidth, zero-width/
+    control/NUL, separator (GS-RISK-PCT), bytes/subclass and
+    ENCODED (base64/hex/rot13/reversed/percent/entity) dress
+    all fold to the var they respell.  ``1`` reads as both i
+    and l, so two variants.  () = not a name."""
+    if isinstance(key, (bytes, bytearray)):
+        try:
+            text = bytes(key).decode("utf-8", "strict")
+        except (UnicodeDecodeError, ValueError):
+            return ()
+    elif isinstance(key, str):
+        text = str.__str__(key)
+    else:
+        return ()
+    return _fold_env_key_text(text)
+
+
 _ENV_LEET_TABLE_I = str.maketrans(_ENV_KEY_LEET)
 _ENV_LEET_TABLE_L = str.maketrans({**_ENV_KEY_LEET, "1": "l"})
+
+#: One environ snapshot per from_env (config9a): every var
+#: read judged the SAME stored rows — a flipping/mutating
+#: environ between per-var reads composed a config no single
+#: environ ever held, and rescanning/folding 20k keys per var
+#: was an 8s startup sink.
+_ENV_SNAPSHOT_CTX: contextvars.ContextVar = \
+    contextvars.ContextVar("gs_env_snapshot", default=None)
+
+
+def _build_env_index():
+    """(exact, folded, unreadable) index of stored environ
+    rows.  exact: upper-name -> [values]; folded: fold ->
+    [(key, value)].  Ordinary items() failure is unreadable
+    (ambiguous safest); BaseException propagates."""
+    env = os.environ
+    if isinstance(env, dict):
+        items = list(dict.items(env))
+    elif type(env) is type(os.environ) or \
+            type(env).__name__ == "_Environ" \
+            or hasattr(env, "items"):
+        try:
+            items = list(env.items())
+        except Exception:  # noqa: BLE001 - unreadable env
+            return {}, {}, True
+    else:
+        return {}, {}, True
+    exact: dict = {}
+    folded: dict = {}
+    for key, val in items:
+        plain_val = str.__str__(val) \
+            if isinstance(val, str) else val
+        if type(key) is str:
+            exact.setdefault(key.upper(), []).append(
+                (plain_val, type(val) is str))
+        for variant in _fold_env_key(key):
+            folded.setdefault(variant, []).append(
+                (key, plain_val))
+    return exact, folded, False
 
 
 def _env_state(name: str):
@@ -1408,38 +1519,33 @@ def _env_state(name: str):
     Config6b: a lying environ get() inventing
     GS_MT5_ALLOW_LIVE=1 armed live authority.  Modes8a:
     conflicting case-variant duplicates are ambiguous.
-    Config8a: a RESPELLED twin (leet/homoglyph/separator/
-    bytes/lying-hash key) contradicting the exact var — or
-    standing alone — is ambiguous authority too: ignoring it
-    let the loosening exact value win (allow_live=1 beside
-    its homoglyph =0 armed live), and a respelled
-    GS_HOT_SCALP_LIVE=0 alone kept the sleeve live.  An
-    agreeing respelled twin beside the exact var is
-    harmless.  Ambiguous reads absent, so the caller's
+    Config8a/9a: a RESPELLED twin (leet/homoglyph/separator/
+    bytes/lying-hash/ENCODED key) contradicting the exact
+    var — or standing alone — is ambiguous authority too:
+    ignoring it let the loosening exact value win
+    (allow_live=1 beside its encoded =0 armed live), and a
+    respelled GS_HOT_SCALP_LIVE=0 alone kept the sleeve
+    live.  An agreeing respelled twin beside the exact var
+    is harmless.  Ambiguous reads absent, so the caller's
     safest default stands; sleeve/autostart callers use the
     flag to force their safest side."""
-    env = os.environ
-    if isinstance(env, dict):
-        items = list(dict.items(env))
-    elif type(env) is type(os.environ) or \
-            type(env).__name__ == "_Environ":
-        try:
-            items = list(env.items())
-        except Exception:  # noqa: BLE001 - unreadable env
-            return None, True
-    else:
+    index = _ENV_SNAPSHOT_CTX.get()
+    if index is None:
+        index = _build_env_index()
+    exact, folded, unreadable = index
+    if unreadable:
         return None, True
-    target = _fold_env_key(name)
-    values, respelled = [], []
-    for key, val in items:
-        plain_val = str.__str__(val) \
-            if isinstance(val, str) else val
-        if type(key) is str and key.upper() == name:
-            values.append(plain_val)
-        elif target and any(
-                variant in target
-                for variant in _fold_env_key(key)):
-            respelled.append(plain_val)
+    values = [v for v, _exact in exact.get(name, [])]
+    respelled = []
+    seen_ids = set()
+    for variant in _plain_fold_env_key(name):
+        for key, val in folded.get(variant, ()):
+            if type(key) is str and key.upper() == name:
+                continue
+            if id(key) in seen_ids and val in respelled:
+                continue
+            seen_ids.add(id(key))
+            respelled.append(val)
     if values and any(v != values[0] for v in values[1:]):
         return None, True
     if respelled and (not values or any(
@@ -1450,6 +1556,24 @@ def _env_state(name: str):
 
 def _env_raw(name: str):
     return _env_state(name)[0]
+
+
+def _env_exact_one(name: str) -> bool:
+    """Exact str "1" authority value (config9a): bytes,
+    str-subclass, encoded and mirror dress never arm."""
+    value, ambiguous = _env_state(name)
+    if ambiguous or value != "1":
+        return False
+    index = _ENV_SNAPSHOT_CTX.get()
+    if index is None:
+        index = _build_env_index()
+    exact, _folded, unreadable = index
+    if unreadable:
+        return False
+    entries = exact.get(name, [])
+    return bool(entries) and all(
+        is_exact_str and val == "1"
+        for val, is_exact_str in entries)
 
 
 def _autostart_opted_out() -> bool:
@@ -1491,17 +1615,63 @@ def _preflight_config_snapshot(cfg) -> dict:
     }
 
 
+def _echo_val(value) -> str:
+    """Config value echo for logs/errors (config9a): numbers
+    and short plain words echo for diagnosis; secret-shaped
+    or long strings, bytes and containers redact to type+len
+    — a credential pasted into the wrong var must not ride
+    the warning that reports it."""
+    if value is None or type(value) is bool:
+        return repr(value)
+    if type(value) in (int, float):
+        return repr(value)
+    if isinstance(value, str):
+        text = str.__str__(value)
+        if _secret_shaped(text.strip()) or len(text) > 32:
+            return f"<str len={len(text)} redacted>"
+        return repr(text)
+    if isinstance(value, (bytes, bytearray)):
+        return f"<bytes len={len(value)}>"
+    if isinstance(value, (list, tuple, set, frozenset, dict)):
+        return f"<{type(value).__name__} len={len(value)}>"
+    return f"<{type(value).__name__}>"
+
+
+def _env_text_value(raw):
+    """Stored env text in honest dress: str subclass stored
+    text, bytes/bytearray ASCII decode; else None."""
+    if isinstance(raw, str):
+        return str.__str__(raw)
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            return bytes(raw).decode("ascii", "strict")
+        except (UnicodeDecodeError, ValueError):
+            return None
+    return None
+
+
 def _env_bool(name: str, default: bool) -> bool:
     raw = _env_raw(name)
-    if not isinstance(raw, str) or not raw.strip():
+    dress = _config_int_dress(raw)
+    if dress in (0, 1) and not isinstance(raw, str):
+        return bool(dress)
+    text = _env_text_value(raw)
+    if text is None or not text.strip():
         return default
-    low = _norm_env_word(raw)
+    low = _norm_env_word(text)
     if low in _ENV_TRUE:
         return True
     if low in _ENV_FALSE:
         return False
-    _log.warning("%s=%r is not a boolean — default %s stands",
-                 name, raw, default)
+    if _encoded_scalar(text) is not None:
+        # Encoded bool (config9a): safest default stands —
+        # an encoded "false" never disarms a gate, an
+        # encoded "true" never arms a sleeve.
+        _log.warning("%s carries an encoded boolean — "
+                     "default %s stands", name, default)
+        return default
+    _log.warning("%s=%s is not a boolean — default %s stands",
+                 name, _echo_val(raw), default)
     return default
 
 
@@ -1513,53 +1683,77 @@ _ENV_INT_RE = re.compile(r"-?(0|[0-9]+)")
 def _env_float(name: str, default: float, lo: float, hi: float,
                *, lo_exclusive: bool = False) -> float:
     raw = _env_raw(name)
-    if not isinstance(raw, str) or not raw.strip():
+    if isinstance(raw, (Decimal, Fraction)) or (
+            type(raw).__module__ == "numpy"):
+        dress = _layer_num(raw)
+        if dress is not None and _dress_in_bounds(
+                raw, lo, hi, lo_exclusive) is not False \
+                and dress <= hi and (
+                    dress > lo if lo_exclusive
+                    else dress >= lo):
+            return dress
+        _log.warning("%s=%s outside [%s, %s] — default %s "
+                     "stands", name, _echo_val(raw), lo, hi,
+                     default)
         return default
-    # Oversized digit/exponent bomb (config8a): a 100k-digit
-    # spelling is degenerate config, not a number — default
-    # stands named, no startup sink.
-    if len(raw) > 128:
+    text = _env_text_value(raw)
+    if text is None or not text.strip():
+        return default
+    if len(text) > 128:
         _log.warning("%s oversized (%d chars) — default %s "
-                     "stands", name, len(raw), default)
+                     "stands", name, len(text), default)
         return default
     # ASCII decimal only (config5a+5c): float() also accepts
     # fullwidth digits (GS_RISK_PCT=<fullwidth 0.10> loosened
     # to the cap), underscores (0.0_2) and nan/inf words.
-    if not _ENV_FLOAT_RE.fullmatch(raw.strip()):
-        _log.warning("%s=%r is not an ASCII decimal — default "
-                     "%s stands", name, raw, default)
+    if not _ENV_FLOAT_RE.fullmatch(text.strip()):
+        _log.warning("%s=%s is not an ASCII decimal — default "
+                     "%s stands", name, _echo_val(raw), default)
         return default
-    val = float(raw.strip())
+    val = float(text.strip())
     ok = math.isfinite(val) and val <= hi and (
         val > lo if lo_exclusive else val >= lo)
     if not ok:
-        _log.warning("%s=%r outside [%s, %s] — default %s stands",
-                     name, raw, lo, hi, default)
+        _log.warning("%s=%s outside [%s, %s] — default %s "
+                     "stands", name, _echo_val(raw), lo, hi,
+                     default)
         return default
     return val
 
 
 def _env_int(name: str, default: int, lo: int, hi: int) -> int:
     raw = _env_raw(name)
-    if not isinstance(raw, str) or not raw.strip():
+    if not isinstance(raw, str):
+        dress = _config_int_dress(raw)
+        if dress is not None and lo <= dress <= hi:
+            return dress
+        if dress is not None or isinstance(
+                raw, (Decimal, Fraction)):
+            _log.warning("%s=%s outside [%s, %s] — default %s "
+                         "stands", name, _echo_val(raw), lo,
+                         hi, default)
+            return default
+    text = _env_text_value(raw)
+    if text is None or not text.strip():
         return default
     # ASCII digits only: int() accepts fullwidth digits,
     # "1_5" and "+15" spellings no operator typed (config5a;
     # config5c's ASCII rule, without its +spelling allowance).
-    text = raw.strip()
-    val = int(text, 10) if len(raw) <= 128 \
-        and _ENV_INT_RE.fullmatch(text) \
-        and len(text.lstrip("-")) <= 18 else None
+    stripped = text.strip()
+    val = int(stripped, 10) if len(text) <= 128 \
+        and _ENV_INT_RE.fullmatch(stripped) \
+        and len(stripped.lstrip("-")) <= 18 else None
     if val is None or not lo <= val <= hi:
-        _log.warning("%s=%r outside [%s, %s] — default %s stands",
-                     name, raw, lo, hi, default)
+        _log.warning("%s=%s outside [%s, %s] — default %s "
+                     "stands", name, _echo_val(raw), lo, hi,
+                     default)
         return default
     return val
 
 
 def _env_str(name: str, default: str) -> str:
-    raw = _env_raw(name)
-    raw = raw.strip() if isinstance(raw, str) else ""
+    raw = _env_text_value(_env_raw(name))
+    raw = raw.strip() if raw is not None else ""
     return raw or default
 
 
@@ -1572,6 +1766,10 @@ def _valid_ladder_split(split) -> bool:
     elif isinstance(split, tuple):
         split = tuple.__getitem__(split, slice(None))
     else:
+        return False
+    if not 1 <= len(split) <= 10:
+        # Length cap BEFORE converting rungs (config9a: a
+        # bulk split paid a full conversion sweep first).
         return False
     try:
         # `split` is already the stored snapshot (config5a
@@ -1590,16 +1788,14 @@ def _valid_ladder_split(split) -> bool:
         return False
     # Length cap (config4c): ladder_rungs caps at 10, so a
     # 50-rung split is corrupt config, not a ladder.
-    return (1 <= len(vals) <= 10
-            and all(math.isfinite(v) and v > 0 for v in vals)
+    return (all(math.isfinite(v) and v > 0 for v in vals)
             and sum(vals) <= 1.0 + 1e-9)
 
 
 def _ladder_split_from_env() -> tuple:
-    raw = _env_raw("GS_LADDER_SPLIT") or ""
-    if not isinstance(raw, str) or not raw.strip() \
-            or len(raw) > 1024:
-        if isinstance(raw, str) and len(raw) > 1024:
+    raw = _env_text_value(_env_raw("GS_LADDER_SPLIT")) or ""
+    if not raw.strip() or len(raw) > 1024:
+        if len(raw) > 1024:
             _log.warning("GS_LADDER_SPLIT oversized (%d chars) "
                          "— default (0.5, 0.3, 0.2) stands",
                          len(raw))
@@ -1612,8 +1808,8 @@ def _ladder_split_from_env() -> tuple:
     else:
         split = ()
     if not _valid_ladder_split(split):
-        _log.warning("GS_LADDER_SPLIT=%r invalid — default "
-                     "(0.5, 0.3, 0.2) stands", raw)
+        _log.warning("GS_LADDER_SPLIT=%s invalid — default "
+                     "(0.5, 0.3, 0.2) stands", _echo_val(raw))
         return (0.5, 0.3, 0.2)
     return split
 
@@ -1644,12 +1840,36 @@ def _strict_env_json_object(raw, allowed_keys):
     parsed = json.loads(raw, object_pairs_hook=_pairs,
                         parse_constant=_constant)
     if duplicates:
-        raise ValueError(f"duplicate key(s) {duplicates}")
+        raise ValueError(
+            "duplicate key(s) "
+            + ", ".join(_echo_val(k) for k in duplicates[:5]))
     if not isinstance(parsed, dict) or not parsed:
         raise TypeError("not a non-empty JSON object")
-    for key in parsed:
-        if key not in allowed_keys:
-            raise ValueError(f"unknown/respelled key {key!r}")
+    encoded = {}
+    for key in list(parsed):
+        if key in allowed_keys:
+            continue
+        # Encoded map key (config9a): an encoded tightening
+        # entry (london=0) refused the whole map to defaults
+        # and loosened.  Merge safest (min) with any exact
+        # entry; unknown keys still refuse whole.
+        match = next((c for c in _encoded_variants(key)
+                      if c in allowed_keys), None)
+        if match is None:
+            raise ValueError(
+                f"unknown/respelled key {_echo_val(key)}")
+        value = parsed.pop(key)
+        if match in encoded:
+            value = min(encoded[match], value) \
+                if type(value) in (int, float) and type(
+                    encoded[match]) in (int, float) else value
+        encoded[match] = value
+    for key, value in encoded.items():
+        if key in parsed and type(value) in (int, float) \
+                and type(parsed[key]) in (int, float):
+            parsed[key] = min(parsed[key], value)
+        elif key not in parsed:
+            parsed[key] = value
     return parsed
 
 
@@ -1658,8 +1878,8 @@ def _session_multipliers_from_env() -> dict:
     JSON, a non-object, or ANY degenerate value (NaN/inf/negative/
     huge/bool — json.loads accepts bare NaN/Infinity) fails
     closed to the defaults (never a half-applied map)."""
-    raw = _env_raw("GS_SESSION_MULTIPLIERS") or ""
-    if not isinstance(raw, str) or not raw.strip():
+    raw = _env_text_value(_env_raw("GS_SESSION_MULTIPLIERS")) or ""
+    if not raw.strip():
         return dict(DEFAULT_SESSION_MULTIPLIERS)
     try:
         parsed = _strict_env_json_object(
@@ -1669,13 +1889,16 @@ def _session_multipliers_from_env() -> dict:
         for key, value in parsed.items():
             name = str(key).strip()
             if not name or name in seen:
-                raise ValueError(f"duplicate/blank key {key!r}")
+                raise ValueError(
+                    f"duplicate/blank key {_echo_val(key)}")
             seen.add(name)
             if type(value) not in (int, float):
-                raise TypeError(f"{key}={value!r} not a number")
+                raise TypeError(
+                    f"{key}={_echo_val(value)} not a number")
             val = float(value)
             if not math.isfinite(val) or not 0.0 <= val <= 3.0:
-                raise ValueError(f"{key}={value!r} outside [0, 3]")
+                raise ValueError(
+                    f"{key}={_echo_val(value)} outside [0, 3]")
             out[name] = val
         return out
     except (ValueError, TypeError, OverflowError) as exc:
@@ -1691,8 +1914,8 @@ def _time_exit_bars_from_env() -> dict | None:
     or a non-object fails closed to the engine-derived default map
     (DEFAULT_TIME_EXIT_BARS).  A valid env JSON replaces the whole
     map."""
-    raw = _env_raw("GS_TIME_EXIT_BARS") or ""
-    if not isinstance(raw, str) or not raw.strip():
+    raw = _env_text_value(_env_raw("GS_TIME_EXIT_BARS")) or ""
+    if not raw.strip():
         return dict(DEFAULT_TIME_EXIT_BARS)
     try:
         parsed = _strict_env_json_object(
@@ -1701,11 +1924,13 @@ def _time_exit_bars_from_env() -> dict | None:
         for key, value in parsed.items():
             name = str(key).strip()
             if not name or name in out:
-                raise ValueError(f"duplicate/blank key {key!r}")
+                raise ValueError(
+                    f"duplicate/blank key {_echo_val(key)}")
             if type(value) is not int \
                     or not 1 <= value <= 10000:
                 raise ValueError(
-                    f"{key}={value!r} not a whole bar count in "
+                    f"{key}={_echo_val(value)} not a whole "
+                    "bar count in "
                     "[1, 10000]")
             out[name] = value
         return out
@@ -2432,6 +2657,16 @@ class MT5RunnerConfig:
 
     @classmethod
     def from_env(cls, **overrides) -> "MT5RunnerConfig":
+        # One environ snapshot for every read incl. the
+        # __post_init__ sleeve switches (config9a TOCTOU/bulk).
+        token = _ENV_SNAPSHOT_CTX.set(_build_env_index())
+        try:
+            return cls._from_env_snapshot(**overrides)
+        finally:
+            _ENV_SNAPSHOT_CTX.reset(token)
+
+    @classmethod
+    def _from_env_snapshot(cls, **overrides) -> MT5RunnerConfig:
         # Config lane: every value goes through the fail-closed
         # env parsers above — a typo falls back to the default
         # with a log line, never a startup crash, never a wider
@@ -2446,7 +2681,9 @@ class MT5RunnerConfig:
             # (modes8a: no strip — " 1"/NBSP-affixed spellings
             # armed live; the .env loader already strips its
             # values before they reach the environ).
-            allow_live=_env_raw("GS_MT5_ALLOW_LIVE") == "1",
+            # Exact str "1" only (config9a: bytes/subclass/
+            # encoded/mirror dress never arms).
+            allow_live=_env_exact_one("GS_MT5_ALLOW_LIVE"),
             poll_commands=_env_bool("GS_MT5_POLL_COMMANDS", True),
             terminal_host=_env_str("GS_TERMINAL_HOST", "127.0.0.1"),
             terminal_port=_env_int("GS_TERMINAL_PORT", 8899, 1, 65535),
@@ -2508,7 +2745,8 @@ class MT5RunnerConfig:
                 # attribute means the intended config never lands
                 # (RunnerConfig shape).
                 raise TypeError(
-                    f"MT5RunnerConfig has no field {key!r}")
+                    f"MT5RunnerConfig has no field "
+                    f"{_echo_val(key)}")
             setattr(cfg, key, value)
         cfg.validate()
         return cfg
@@ -2518,25 +2756,62 @@ class MT5RunnerConfig:
         construction and post-construction assignment (CLI
         --risk-pct, overrides) get the same floors as env.
         Degenerate values fall back to the field default with a
-        log line; allow_live is literal-True only."""
+        log line; allow_live is literal-True only.
+
+        TOCTOU (config9a): fields are read from an entry
+        snapshot and every validated write is recorded and
+        re-applied at the end — a PathLike/setter callback
+        mutating authority fields mid-validate (allow_live
+        armed, pause lifted, risk loosened) cannot rewrite
+        the config validation already judged."""
+        _entry = {}
+        for _k, _val in dict(self.__dict__).items():
+            if isinstance(_val, dict):
+                _val = dict(dict.items(_val))
+            elif isinstance(_val, list):
+                _val = list.copy(_val)
+            elif isinstance(_val, (set, frozenset)):
+                _val = set.copy(_val)
+            _entry[_k] = _val
+        _validated: dict = {}
+
+        def _get(attr):
+            return _entry[attr] if attr in _entry \
+                else getattr(self, attr)
+
+        def _set(attr, value):
+            _validated[attr] = dict(value) \
+                if isinstance(value, dict) else value
+            setattr(self, attr, value)
+
         def _num(attr, default, lo, hi, *, lo_exclusive=False):
-            val = getattr(self, attr)
+            val = _get(attr)
             # Stored-value dress (config8a): Decimal/Fraction/
             # subclass risk read junk and defaulted LOOSER
             # (Decimal(0.001) -> 0.02).  _layer_num reads the
             # stored number, never a lying __float__.
             f = _layer_num(val)
-            ok = (f is not None and f <= hi
+            exact = _dress_in_bounds(val, lo, hi, lo_exclusive)
+            ok = (f is not None and exact is not False
+                  and f <= hi
                   and (f > lo if lo_exclusive else f >= lo))
             if not ok:
-                _log.warning("config %s=%r invalid — default %s "
-                             "stands", attr, val, default)
-                setattr(self, attr, default)
+                if _encoded_scalar(val) is not None:
+                    _log.warning(
+                        "config %s carries an encoded value — "
+                        "default %s stands, engine PAUSED",
+                        attr, default)
+                    _set("paused", True)
+                else:
+                    _log.warning(
+                        "config %s=%s invalid — default %s "
+                        "stands", attr, _echo_val(val), default)
+                _set(attr, default)
             else:
-                setattr(self, attr, f)
+                _set(attr, f)
 
         def _int(attr, default, lo, hi):
-            val = getattr(self, attr)
+            val = _get(attr)
             # Stored-value dress (config8a, superseding the
             # config5a exact-int rule): a lying int subclass
             # is judged by its STORED int (99 still defaults,
@@ -2548,21 +2823,30 @@ class MT5RunnerConfig:
             if ok:
                 val = dress
             if not ok:
-                _log.warning("config %s=%r invalid — default %s "
-                             "stands", attr, val, default)
-                setattr(self, attr, default)
+                if _encoded_scalar(val) is not None:
+                    _log.warning(
+                        "config %s carries an encoded value — "
+                        "default %s stands, engine PAUSED",
+                        attr, default)
+                    _set("paused", True)
+                else:
+                    _log.warning(
+                        "config %s=%s invalid — default %s "
+                        "stands", attr, _echo_val(val), default)
+                _set(attr, default)
             else:
-                setattr(self, attr, val)
+                _set(attr, val)
 
-        def _bool(attr, default):
+        def _bool(attr, default, safest=None):
             # A string "false" is truthy in Python: direct
             # construction / CLI assignment with a word must
             # mean the word, never its truthiness (ladder_enabled
             # ="false" used to turn the ladder ON).  Real bools
             # pass; true/false words parse; anything else is
             # the field default, named.
-            val = getattr(self, attr)
+            val = _get(attr)
             if type(val) is bool:
+                _set(attr, val)
                 return
             # Int-spelled bools mean themselves (config5c):
             # paused=1 / startup_gate_enabled=0 used to read as
@@ -2574,62 +2858,106 @@ class MT5RunnerConfig:
             # lying strip/lower.
             dress = _config_int_dress(val)
             if dress in (0, 1):
-                setattr(self, attr, bool(dress))
+                _set(attr, bool(dress))
                 return
-            if isinstance(val, str):
-                low = _norm_env_word(val)
+            text = _env_text_value(val)
+            if text is not None:
+                low = _norm_env_word(text)
                 if low in _ENV_TRUE:
-                    setattr(self, attr, True)
+                    _set(attr, True)
                     return
                 if low in _ENV_FALSE:
-                    setattr(self, attr, False)
+                    _set(attr, False)
                     return
-            _log.warning("config %s=%r invalid — default %s "
-                         "stands", attr, val, default)
-            setattr(self, attr, default)
+                if _encoded_scalar(text) is not None:
+                    # Encoded bool (config9a): safest side —
+                    # paused True, ladder False, gates on.
+                    _set(attr, default if safest is None
+                         else safest)
+                    return
+            _log.warning("config %s=%s invalid — default %s "
+                         "stands", attr, _echo_val(val), default)
+            _set(attr, default)
 
         def _names(attr):
-            # A bare string is ONE name, never a substring
-            # container ("qm_m5" in "qm_m5" worked by accident;
-            # "qm" in it would too).  Junk entries drop.
-            val = getattr(self, attr)
+            # A bare string/bytes is ONE name.  Generator/
+            # dict/nested/bytes containers (config9a) dropped
+            # a kill unpaused; entries flatten bounded, a
+            # truncated/dying scan pauses.  Respelled/encoded
+            # names canonicalize via _kill_names; for the
+            # execute roster only an unambiguous resolve may
+            # widen it, and encoded names never widen it.
+            val = _get(attr)
             if val is None:
                 return None
-            if isinstance(val, str):
-                text = str.__str__(val)
-                val = (text,) if text.strip() else ()
-            # Stored entries only; a dict/generator/lying
-            # list must not invent names (config5a).  A
-            # respelled playbook name (zero-width/fullwidth/
-            # homoglyph) canonicalizes to the real name so a
-            # kill/scalp entry still binds.
-            if isinstance(val, list):
-                items = list.copy(val)
-            elif isinstance(val, tuple):
-                items = list(tuple.__getitem__(val, slice(None)))
-            elif isinstance(val, frozenset):
-                items = list(frozenset.copy(val))
-            elif isinstance(val, set):
-                items = list(set.copy(val))
-            else:
-                _log.warning("config %s=%r invalid — empty "
-                             "stands", attr, val)
-                return ()
+            items: list = []
+            truncated = False
+            stack = [(val, 0)]
+            nodes = 0
+            while stack:
+                node, depth = stack.pop()
+                nodes += 1
+                if nodes > 1000:
+                    truncated = True
+                    break
+                if isinstance(node, str):
+                    text = str.__str__(node)
+                    if text.strip():
+                        items.append(text)
+                    continue
+                if isinstance(node, (bytes, bytearray)):
+                    items.append(bytes(node))
+                    continue
+                if depth > 4:
+                    truncated = True
+                    continue
+                if isinstance(node, dict):
+                    stack.extend(
+                        (k, depth + 1)
+                        for k in dict.keys(node))
+                    continue
+                if isinstance(node, list):
+                    seq = list.copy(node)
+                elif isinstance(node, tuple):
+                    seq = list(tuple.__getitem__(
+                        node, slice(None)))
+                elif isinstance(node, (set, frozenset)):
+                    seq = list(set.copy(node))
+                elif hasattr(node, "__iter__"):
+                    seq = []
+                    try:
+                        for item in node:
+                            seq.append(item)
+                            if len(seq) > 1000:
+                                truncated = True
+                                break
+                    except Exception:  # noqa: BLE001
+                        truncated = True
+                else:
+                    _log.warning(
+                        "config %s=%s invalid — empty stands",
+                        attr, _echo_val(val))
+                    if attr == "disabled_playbooks":
+                        _set("paused", True)
+                    return ()
+                stack.extend(
+                    (n, depth + 1) for n in reversed(seq))
             names = []
             for n in items:
-                if not isinstance(n, str) or len(n) > 128:
+                if isinstance(n, (bytes, bytearray)):
+                    try:
+                        text = bytes(n).decode(
+                            "utf-8", "strict").strip()
+                    except (UnicodeDecodeError, ValueError):
+                        continue
+                elif isinstance(n, str):
+                    if len(n) > 128:
+                        continue
+                    text = str.__str__(n).strip()
+                else:
                     continue
-                text = str.__str__(n).strip()
                 if not text:
                     continue
-                # Respelled real name canonicalizes so the
-                # kill/scalp entry still binds (config5a:
-                # zero-width/fullwidth/homoglyph; config8a:
-                # leet/separator via _kill_names, ambiguous
-                # squash kills/caps every candidate — for the
-                # execute roster only an unambiguous resolve
-                # may widen it); anything else must match
-                # playbook-name shape or drop (config5c).
                 canon = canonical_token(text)
                 if canon in ALL_PLAYBOOK_NAMES:
                     names.append(canon)
@@ -2637,16 +2965,29 @@ class MT5RunnerConfig:
                 resolved = _kill_names(text)
                 if resolved and (attr != "execute_playbooks"
                                  or len(resolved) == 1):
+                    if attr == "execute_playbooks" and \
+                            _encoded_variants(text) and any(
+                                canonical_token(c) in
+                                ALL_PLAYBOOK_NAMES
+                                for c in _encoded_variants(text)):
+                        continue  # encoded never widens roster
                     names.extend(resolved)
                 elif re.fullmatch(r"[a-z][a-z0-9_]{0,63}", text):
                     names.append(text)
-            return tuple(dict.fromkeys(names))
+            result = tuple(dict.fromkeys(names))
+            if truncated or len(result) > 512:
+                _log.warning(
+                    "config %s bulk/truncated — engine PAUSED",
+                    attr)
+                _set("paused", True)
+                result = result[:512]
+            return result
 
         def _path(attr, default, *, allow_dir=False):
-            val = getattr(self, attr)
+            val = _get(attr)
             if val is None:
                 if default is not None:
-                    setattr(self, attr, _pinned_absolute(default))
+                    _set(attr, _pinned_absolute(default))
                 return
             # Snapshot the path text ONCE (config5c): a flip
             # PathLike showed the journal to validation and a
@@ -2659,7 +3000,10 @@ class MT5RunnerConfig:
                     val, (bytes, bytearray)):
                 try:
                     _fspath = os.fspath(val)
-                except (TypeError, ValueError):
+                except Exception:  # noqa: BLE001 - forged path
+                    # Ordinary forged exception fails closed
+                    # to the default path (config9a);
+                    # BaseException propagates.
                     _fspath = None
                 _raw = _fspath if type(_fspath) is str else None
             if _raw is not None and _raw.strip():
@@ -2678,7 +3022,7 @@ class MT5RunnerConfig:
                 # cannot move the journal / hide the kill
                 # switch.
                 try:
-                    setattr(self, attr, _pinned_absolute(
+                    _set(attr, _pinned_absolute(
                         validate_state_path(
                             _raw, what=f"config {attr}",
                             allow_dir=allow_dir)))
@@ -2686,29 +3030,30 @@ class MT5RunnerConfig:
                     if default is not None:
                         raise
                     _log.warning(
-                        "config %s=%r invalid — unset stands",
-                        attr, val)
-                    setattr(self, attr, None)
+                        "config %s=%s invalid — unset stands",
+                        attr, _echo_val(val))
+                    _set(attr, None)
                 return
-            _log.warning("config %s=%r invalid — default %s "
-                         "stands", attr, val, default)
-            setattr(self, attr, _pinned_absolute(default)
+            _log.warning("config %s=%s invalid — default %s "
+                         "stands", attr, _echo_val(val), default)
+            _set(attr, _pinned_absolute(default)
                     if default is not None else None)
 
-        self.allow_live = self.allow_live is True
+        _set("allow_live", _get("allow_live") is True)
         # Symbol: a broker token (config4c) — slash/colon/
         # control/oversized junk fetches nothing or a
         # different instrument while reading configured.
-        _sym = _symbol_shape(self.symbol)
+        _sym = _symbol_shape(_get("symbol"))
         if _sym is None:
-            if self.symbol != "XAUUSD":
-                _log.warning("config symbol=%r invalid — "
-                             "XAUUSD stands", self.symbol)
-            self.symbol = "XAUUSD"
+            if _get("symbol") != "XAUUSD":
+                _log.warning("config symbol=%s invalid — "
+                             "XAUUSD stands",
+                             _echo_val(_get("symbol")))
+            _set("symbol", "XAUUSD")
         else:
-            self.symbol = _sym
-        self.dxy_symbol = _symbol_shape(self.dxy_symbol) \
-            or "DXYm"
+            _set("symbol", _sym)
+        _set("dxy_symbol",
+             _symbol_shape(_get("dxy_symbol")) or "DXYm")
         for _attr in (
                 "resting_limit_enabled", "use_deterministic_engine",
                 "funnel_enabled", "situation_enabled",
@@ -2730,7 +3075,7 @@ class MT5RunnerConfig:
                 "h1_trigger_handoff_enabled", "dxy_enabled",
                 "score_decay_enabled"):
             _bool(_attr, True)
-        _bool("paused", False)
+        _bool("paused", False, safest=True)
         _bool("ladder_enabled", False)
         _num("risk_pct", 0.02, 0.0, 0.10)
         _num("min_score", 60.0, 0.0, 100.0)  # scores are 0-100; 999 admitted nothing silently (config5c)
@@ -2781,15 +3126,15 @@ class MT5RunnerConfig:
             # a homoglyph or lying str subclass ("evil" ==
             # everything, config5a) is NOT the word and the
             # safe default stands, named.
-            val = getattr(self, attr)
+            val = _get(attr)
             norm = _norm_env_word(val) if type(val) is str else ""
             if norm in allowed:
-                setattr(self, attr, norm)
+                _set(attr, norm)
             else:
                 if type(val) is not str or val != default:
-                    _log.warning("config %s=%r invalid — %s stands",
-                                 attr, val, default)
-                setattr(self, attr, default)
+                    _log.warning("config %s=%s invalid — %s stands",
+                                 attr, _echo_val(val), default)
+                _set(attr, default)
         _enum("friday_close_action", ("hold", "close"), "hold")
         _enum("breakeven_mode", ("earned", "touch"), "earned")
         _enum("news_preprint_action", ("be", "trim", "be_trim"), "be")
@@ -2805,43 +3150,46 @@ class MT5RunnerConfig:
         for _attr, _known in (
                 ("sizing_mode", ("risk", "legacy")),
                 ("judgment_mode", ("active", "shadow"))):
-            _val = getattr(self, _attr)
+            _val = _entry.get(_attr)
             if type(_val) is str and _norm_env_word(_val) in _known:
-                setattr(self, _attr, _norm_env_word(_val))
+                _set(_attr, _norm_env_word(_val))
             elif type(_val) is not str:
-                setattr(self, _attr, f"<{type(_val).__name__}>")
+                _set(_attr, f"<{type(_val).__name__}>")
         # judgment_route_modes is inert, but never aliased/junk:
         # a plain detached copy or None (config5c).  Stored
         # items only (config5a dict.items unbound — a lying/
         # flip items() never runs); strip-duplicates unset.
-        _rm = self.judgment_route_modes
+        _rm = _get("judgment_route_modes")
         if _rm is not None:
             try:
                 _items = list(dict.items(_rm)) \
                     if isinstance(_rm, dict) else None
             except Exception:  # noqa: BLE001 - unreadable map
                 _items = None
-            if _items is None or any(
+            if _items is None or len(_items) > 256 or any(
                     type(k) is not str or type(v) is not str
                     or not k.strip() or len(k) > 128
                     or len(v) > 128 for k, v in _items) or len(
                     {k.strip() for k, _v in _items}) != len(_items):
-                _log.warning("config judgment_route_modes=%r "
-                             "invalid — unset stands", _rm)
-                self.judgment_route_modes = None
+                _log.warning("config judgment_route_modes=%s "
+                             "invalid — unset stands", _echo_val(_rm))
+                _set("judgment_route_modes", None)
             else:
-                self.judgment_route_modes = {
-                    k.strip(): v.strip() for k, v in _items}
+                _set("judgment_route_modes",
+                     {k.strip(): v.strip()
+                      for k, v in _items})
         # Terminal host is a bind address (config4c):
         # whitespace/control/oversized junk is corrupt config
         # that would crash or mis-bind the terminal server.
-        _host = self.terminal_host.strip() \
-            if type(self.terminal_host) is str else ""
-        self.terminal_host = _host if re.match(
+        _host_raw = _get("terminal_host")
+        _host = _host_raw.strip() \
+            if type(_host_raw) is str else ""
+        _set("terminal_host", _host if re.match(
             r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,252}$", _host) \
-            and ".." not in _host else "127.0.0.1"
-        _token = self.dashboard_token.strip() \
-            if type(self.dashboard_token) is str else ""
+            and ".." not in _host else "127.0.0.1")
+        _token_raw = _get("dashboard_token")
+        _token = _token_raw.strip() \
+            if type(_token_raw) is str else ""
         # A token with whitespace/control/oversize is corrupt
         # config (header injection shape), never a credential
         # (config5c); exact str only (config5a lying subclass).
@@ -2850,15 +3198,20 @@ class MT5RunnerConfig:
             _log.warning("config dashboard_token invalid shape "
                          "— unset stands")
             _token = ""
-        self.dashboard_token = _token
-        if self.monthly_target is not None:
-            _mt = _layer_num(self.monthly_target)  # config8a dress
-            if _mt is None or not 0 < _mt <= 1e12:
-                _log.warning("config monthly_target=%r invalid "
-                             "— unset stands", self.monthly_target)
-                self.monthly_target = None
+        _set("dashboard_token", _token)
+        _monthly = _get("monthly_target")
+        if _monthly is not None:
+            _mt = _layer_num(_monthly)  # config8a dress
+            if _mt is None or not 0 < _mt <= 1e12 or \
+                    _dress_in_bounds(_monthly, 0, 1e12,
+                                     True) is False:
+                _log.warning("config monthly_target=%s invalid "
+                             "— unset stands", _echo_val(_monthly))
+                _set("monthly_target", None)
             else:
-                self.monthly_target = _mt
+                _set("monthly_target", _mt)
+        else:
+            _set("monthly_target", None)
         # Direct-construction maps get the env maps' floors:
         # a NaN session multiplier sized NaN, a negative
         # time-exit timed out on the first close.
@@ -2869,13 +3222,31 @@ class MT5RunnerConfig:
         # (config5a: respelled/unknown keys refuse the whole
         # map); empty map refuses (config4c KeyError shape).
         def _snapshot_map(value):
-            if not isinstance(value, dict):
-                return None
+            # Dict stored rows, mappingproxy/UserDict data, or
+            # a bounded pairs iterable (config9a); bulk maps
+            # cap at 256 entries, ordinary failure unreadable,
+            # BaseException propagates.
             try:
-                return list(dict.items(value))
+                if isinstance(value, dict):
+                    items = list(dict.items(value))
+                elif type(value).__name__ == "mappingproxy":
+                    items = list(value.items())
+                elif hasattr(value, "data") and isinstance(
+                        value.data, dict):
+                    items = list(dict.items(value.data))
+                elif hasattr(value, "__iter__") and not \
+                        isinstance(value, (str, bytes)):
+                    items = []
+                    for pair in value:
+                        items.append(tuple(pair))
+                        if len(items) > 256:
+                            return None
+                else:
+                    return None
             except Exception:  # noqa: BLE001 - unreadable map
                 return None
-        _sm_items = _snapshot_map(self.session_multipliers)
+            return items if len(items) <= 256 else None
+        _sm_items = _snapshot_map(_get("session_multipliers"))
         _sm_clean = {}
         _sm_ok = bool(_sm_items)
         if _sm_ok:
@@ -2889,15 +3260,15 @@ class MT5RunnerConfig:
                     break
                 _sm_clean[_k] = _f
         if not _sm_ok:
-            _log.warning("config session_multipliers=%r "
+            _log.warning("config session_multipliers=%s "
                          "invalid — defaults stand",
-                         self.session_multipliers)
-            self.session_multipliers = dict(
-                DEFAULT_SESSION_MULTIPLIERS)
+                         _echo_val(_get("session_multipliers")))
+            _set("session_multipliers",
+                 dict(DEFAULT_SESSION_MULTIPLIERS))
         else:
-            self.session_multipliers = {
-                **DEFAULT_SESSION_MULTIPLIERS, **_sm_clean}
-        if self.time_exit_bars is not None:
+            _set("session_multipliers",
+                 {**DEFAULT_SESSION_MULTIPLIERS, **_sm_clean})
+        if _get("time_exit_bars") is not None:
             # Structure-label shape, exact plain ints, and a
             # detached COPY (config5a+5c): the validated map
             # used to alias the caller's dict, so post-
@@ -2907,7 +3278,7 @@ class MT5RunnerConfig:
             # ("RANGE", "range"+ZW, padded) fails the shape
             # and refuses the whole map (config5a).  The env
             # JSON map stays known-keys-only, above.
-            _te_items = _snapshot_map(self.time_exit_bars)
+            _te_items = _snapshot_map(_get("time_exit_bars"))
             _te_clean = {}
             _te_ok = bool(_te_items)
             if _te_ok:
@@ -2922,15 +3293,17 @@ class MT5RunnerConfig:
                         break
                     _te_clean[_k] = _dress
             if not _te_ok:
-                _log.warning("config time_exit_bars=%r invalid — "
-                             "defaults stand", self.time_exit_bars)
-                self.time_exit_bars = dict(DEFAULT_TIME_EXIT_BARS)
+                _log.warning("config time_exit_bars=%s invalid — "
+                             "defaults stand",
+                             _echo_val(_get("time_exit_bars")))
+                _set("time_exit_bars",
+                     dict(DEFAULT_TIME_EXIT_BARS))
             else:
-                self.time_exit_bars = _te_clean
-        self.scalp_playbooks = _names("scalp_playbooks") or ()
-        self.disabled_playbooks = \
-            _names("disabled_playbooks") or ()
-        self.execute_playbooks = _names("execute_playbooks")
+                _set("time_exit_bars", _te_clean)
+        _set("scalp_playbooks", _names("scalp_playbooks") or ())
+        _set("disabled_playbooks",
+             _names("disabled_playbooks") or ())
+        _set("execute_playbooks", _names("execute_playbooks"))
         _path("journal_path", DATA_DIR / "mt5_journal.jsonl")
         _path("risk_state_path", DATA_DIR / "mt5_risk_state.json")
         _path("kill_switch_path", DATA_DIR / "mt5_KILL")
@@ -2938,83 +3311,116 @@ class MT5RunnerConfig:
         _path("deterministic_dir", None, allow_dir=True)
         _path("charts_dir", None, allow_dir=True)
         _path("hot_scalp_db_path", None)
-        if self.terminal_path is not None:
+        _terminal_path = _get("terminal_path")
+        if _terminal_path is not None:
             # Reserved/ADS/control exe path (config4c):
             # "CON.exe" pins initialize() to a device name.
             # Optional: unset stands, never a startup crash.
-            if type(self.terminal_path) is not str \
-                    or not self.terminal_path.strip():
-                self.terminal_path = None
+            if type(_terminal_path) is not str \
+                    or not _terminal_path.strip():
+                _set("terminal_path", None)
             else:
                 try:
                     validate_state_path(
-                        str.__str__(self.terminal_path).strip(),
+                        str.__str__(_terminal_path).strip(),
                         what="config terminal_path")
-                    self.terminal_path = str.__str__(
-                        self.terminal_path).strip()
+                    _set("terminal_path",
+                         str.__str__(_terminal_path).strip())
                 except ValueError:
                     _log.warning(
-                        "config terminal_path=%r invalid — "
-                        "unset stands", self.terminal_path)
-                    self.terminal_path = None
-        split = self.ladder_split
-        # Snapshot once, validate the snapshot, store the
-        # snapshot (config5c flip-iterable).
-        try:
-            _split_items = list(split) \
-                if not isinstance(split, (str, bytes)) else None
-        except TypeError:
-            _split_items = None
+                        "config terminal_path=%s invalid — "
+                        "unset stands", _echo_val(_terminal_path))
+                    _set("terminal_path", None)
+        split = _get("ladder_split")
+        # Snapshot once, bounded (config9a: an endless/dying
+        # generator hung/crashed validate), validate the
+        # snapshot, store the snapshot.
+        _split_items = None
+        _split_died = False
+        if isinstance(split, list):
+            _split_items = list.copy(split)[:11]
+            if len(split) > 10:
+                _split_items = _split_items + [0]
+        elif isinstance(split, tuple):
+            _split_items = list(tuple.__getitem__(
+                split, slice(None)))[:11]
+        elif hasattr(split, "__iter__") and not isinstance(
+                split, (str, bytes, dict)):
+            _split_items = []
+            try:
+                for _item in split:
+                    _split_items.append(_item)
+                    if len(_split_items) > 10:
+                        break
+            except Exception:  # noqa: BLE001 - dying split
+                _split_died = True
+                _split_items = None
         if _split_items is None \
                 or not _valid_ladder_split(_split_items):
-            _log.warning("config ladder_split=%r invalid — "
-                         "default (0.5, 0.3, 0.2) stands", split)
-            self.ladder_split = (0.5, 0.3, 0.2)
+            _log.warning("config ladder_split=%s invalid — "
+                         "default (0.5, 0.3, 0.2) stands",
+                         _echo_val(split))
+            if _split_died:
+                _set("paused", True)
+            _set("ladder_split", (0.5, 0.3, 0.2))
         else:
-            self.ladder_split = tuple(
-                _layer_num(x) for x in _split_items)
-        if self.score_decay_floor is not None:
+            _set("ladder_split", tuple(
+                _layer_num(x) for x in _split_items))
+        if _get("score_decay_floor") is not None:
             _num("score_decay_floor", 60.0, 0.0, 100.0)
         # Core-path aliasing refuses named (config5c), optional
         # paths aliasing a core/other optional path unset.
-        _core = [("journal_path", self.journal_path),
-                 ("risk_state_path", self.risk_state_path),
-                 ("kill_switch_path", self.kill_switch_path)]
+        _core = [("journal_path", _validated["journal_path"]),
+                 ("risk_state_path",
+                  _validated["risk_state_path"]),
+                 ("kill_switch_path",
+                  _validated["kill_switch_path"])]
         for _i in range(len(_core)):
             for _j in range(_i + 1, len(_core)):
                 if _paths_alias(_core[_i][1], _core[_j][1]):
                     raise ValueError(
                         f"config {_core[_i][0]} and {_core[_j][0]} "
-                        f"alias the same file ({_core[_i][1]}) — "
+                        "alias the same file — "
                         "refusing to start with aliased state")
         _seen_optional = list(_core)
         for _attr in ("judgment_thesis_state_path",
                       "deterministic_dir", "charts_dir",
                       "hot_scalp_db_path"):
-            _val = getattr(self, _attr)
+            _val = _validated.get(_attr)
             if _val is None:
                 continue
             if any(_paths_alias(_val, _other)
                    for _name, _other in _seen_optional):
-                _log.warning("config %s=%r aliases another state "
-                             "path — unset stands", _attr, _val)
-                setattr(self, _attr, None)
+                _log.warning("config %s=%s aliases another state "
+                             "path — unset stands", _attr,
+                             _echo_val(_val))
+                _set(_attr, None)
             else:
                 _seen_optional.append((_attr, _val))
-        if self.terminal_path is not None and any(
-                _paths_alias(self.terminal_path, _other)
+        if _validated.get("terminal_path") is not None and any(
+                _paths_alias(_validated["terminal_path"], _other)
                 for _name, _other in _core):
-            _log.warning("config terminal_path=%r aliases a "
+            _log.warning("config terminal_path=%s aliases a "
                          "state path — unset stands",
-                         self.terminal_path)
-            self.terminal_path = None
-        if self.hot_scalp_db_path is None:
+                         _echo_val(_validated["terminal_path"]))
+            _set("terminal_path", None)
+        if _validated.get("hot_scalp_db_path") is None:
             # Re-derive beside the (validated) journal on
             # every validate, not only __post_init__: a
             # mutated junk path falls back here instead of
             # leaving the sleeve storeless (config4c).
-            self.hot_scalp_db_path = \
-                self.journal_path.parent / "hot_scalp_setups.db"
+            _set("hot_scalp_db_path",
+                 _validated["journal_path"].parent
+                 / "hot_scalp_setups.db")
+        # Re-apply recorded validated values (config9a
+        # TOCTOU): any callback mutation during the passes
+        # above is overwritten; two passes so a setter side
+        # effect in the first cannot survive the second.
+        for _pass in range(2):
+            for _attr, _value in list(_validated.items()):
+                setattr(self, _attr,
+                        dict(_value)
+                        if isinstance(_value, dict) else _value)
 
     def __post_init__(self) -> None:
         self.validate()
@@ -3044,10 +3450,20 @@ class MT5RunnerConfig:
             # dataclasses.replace explicitly turned off, on
             # every construction — env-on never overrides an
             # explicit off, env-off/junk always wins.
-            if isinstance(raw, str) and raw.strip():
+            _raw_text = _env_text_value(raw)
+            _dress = _config_int_dress(raw)
+            if _dress in (0, 1) and not isinstance(raw, str):
                 setattr(self, attr,
                         getattr(self, attr) is True
-                        and _norm_env_word(raw) in _ENV_TRUE)
+                        and _dress == 1)
+            elif _raw_text is not None and _raw_text.strip():
+                # Bytes word honoured as disable/enable-keep;
+                # encoded word is not a true word, so it
+                # disables (config9a safest).
+                setattr(self, attr,
+                        getattr(self, attr) is True
+                        and _norm_env_word(_raw_text)
+                        in _ENV_TRUE)
         if self.hot_scalp_db_path is None:
             self.hot_scalp_db_path = self.journal_path.parent / "hot_scalp_setups.db"
 

@@ -65,7 +65,7 @@ def _valid_host(value) -> str | None:
     # Stored host wins (tg6a): a str subclass whose strip/split
     # claim smtp.example.com over a stored attacker host.
     value = exact_str(value)
-    if value is None:
+    if value is None or len(value) > 1024:
         return None
     host = value.strip()
     if not host or len(host) > 253:
@@ -120,7 +120,7 @@ def _valid_address(value) -> str | None:
     once fanned the alert to every address in the string, and
     angle-bracket/display forms are header shapes, not config."""
     value = exact_str(value)
-    if value is None:
+    if value is None or len(value) > 1024:
         return None
     addr = value.strip()
     if not addr or len(addr) > 254 or addr.count("@") != 1:
@@ -152,9 +152,13 @@ def _valid_user(value) -> str | None:
     if addr is not None:
         return addr
     text = exact_str(value)
-    if text is None:
+    # config9b: a huge user was accepted config and rode the
+    # From header / login / AUTH-blob redaction whole.
+    if text is None or len(text) > 1024:
         return None
     text = text.strip()
+    if len(text) > 254:
+        return None
     return text if _BARE_USER_RE.match(text) else None
 
 
@@ -163,8 +167,8 @@ def _clean_password(value) -> str | None:
     # config8b: a huge or bidi/format-carrying password is
     # junk config, not a credential — it rode the login whole
     # and made every redaction scan carry it.
-    if not password or not password.strip() \
-            or len(password) > 1024 or any(
+    if not password or len(password) > 1024 \
+            or not password.strip() or any(
                 unicodedata.category(c) in ("Cc", "Cf")
                 for c in password):
         return None
@@ -204,12 +208,58 @@ def _redact_password(text: str, password: str) -> str:
         encoded = blob.decode("ascii")
         variants.add(encoded)
         variants.add(encoded.rstrip("="))
+        variants.add(encoded.lower())
+        variants.add(encoded.lower().rstrip("="))
+        variants.add(encoded[::-1])
+    if len(password) <= 256:
+        # config9b: double-encoded / escaped / shifted / split
+        # respellings leaked past the single-layer list —
+        # b64-of-b64, hex-of-b64, b64-of-hex, UTF-16 hex,
+        # \u/\x escapes, Caesar, Atbash, rot13-reversed,
+        # hex-spaced/coloned, decimal list, quoted-printable
+        # and canonical leet are the password to any reader.
+        _b64 = base64.b64encode(raw)
+        variants.update({
+            base64.b64encode(_b64).decode("ascii"),
+            _b64.hex(), _b64.hex().upper(),
+            base64.b64encode(
+                raw.hex().encode("ascii")).decode("ascii"),
+            password.encode("utf-16-le").hex(),
+            password.encode("utf-16-be").hex(),
+            "".join(f"\\u{ord(c):04x}" for c in password),
+            "".join(f"\\u{ord(c):04X}" for c in password),
+            "".join(f"\\x{ord(c):02x}" for c in password),
+            "".join(f"\\x{ord(c):02X}" for c in password),
+            password.translate(_ROT13)[::-1],
+            password.translate(str.maketrans(
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                "abcdefghijklmnopqrstuvwxyz",
+                "ZYXWVUTSRQPONMLKJIHGFEDCBA"
+                "zyxwvutsrqponmlkjihgfedcba")),
+            " ".join(f"{b:02x}" for b in raw),
+            ":".join(f"{b:02X}" for b in raw),
+            ",".join(str(ord(c)) for c in password),
+            "".join(c if c.isalnum() else f"={ord(c):02X}"
+                    for c in password),
+            password.translate(str.maketrans(
+                "aAeEiIoOsStT", "443311005577")),
+        })
+        for shift in range(1, 26):
+            variants.add("".join(
+                chr((ord(c) - 97 + shift) % 26 + 97)
+                if "a" <= c <= "z" else
+                chr((ord(c) - 65 + shift) % 26 + 65)
+                if "A" <= c <= "Z" else c
+                for c in password))
     out = text
     for variant in variants:
         if len(variant) >= 4:
             out = out.replace(variant, "<redacted>")
     if 4 <= len(password) <= 256:
-        sep = r"[\s.\-_/\\|·•]{0,3}"
+        # Split respellings: punctuation/space threading and
+        # HTML tags/comments threaded through the password
+        # render away for a reader (config9b).
+        sep = r"(?:[\s.\-_/\\|·•]{0,3}|<[^>]{0,64}>){0,2}"
         out = re.sub(sep.join(re.escape(c) for c in password),
                      "<redacted>", out)
     return out
@@ -243,10 +293,13 @@ class EmailSender:
         # the stored password riding along; ambiguous
         # case-variant duplicates fail closed per var.
         _env = outbox._stored_env()
+        _ambiguous_env = []
 
         def _from_env(name):
-            value, ambiguous, _present = outbox._env_authority(
+            value, ambiguous, present = outbox._env_authority(
                 name, _env)
+            if ambiguous and present:
+                _ambiguous_env.append(name)
             return None if ambiguous else value
 
         self.host = _valid_host(
@@ -260,6 +313,8 @@ class EmailSender:
         # reads "+465", "4_65" and Arabic-Indic digits, so a
         # junk spelling silently chose the implicit-SSL port.
         _port_text = exact_str(_raw_port)
+        if _port_text is not None and len(_port_text) > 64:
+            _port_text = ""      # huge junk, never scanned whole
         if _port_text is not None:
             _port = int(_port_text.strip(), 10) \
                 if re.fullmatch(r"[0-9]{1,5}",
@@ -279,7 +334,22 @@ class EmailSender:
         self.recipient = _valid_address(
             recipient if recipient is not None
             else _from_env("GS_ALERT_EMAIL_TO"))
-        self.outbox_dir = outbox.resolve_outbox(outbox_dir)
+        if _ambiguous_env:
+            # config9b: ambiguous twins for port/user/password
+            # silently downgraded a LIVE sender (587 instead
+            # of 465 implicit SSL, or no login at all) — any
+            # env-sourced ambiguous authority var fails the
+            # whole sender closed to outbox.  An explicit
+            # param overrides its own var's twin (env unread
+            # for it); unreadable env (present=False) keeps
+            # the explicit-config path it always had.
+            self.host = None
+            self.recipient = None
+            self.user = None
+            self.password = None
+            self.port = 587
+        # config9b: same snapshot as host/recipient/creds.
+        self.outbox_dir = outbox.resolve_outbox(outbox_dir, _env)
         _timeout = finite_number(timeout)
         self.timeout = _timeout if _timeout is not None \
             and 0 < _timeout <= 600 else 30.0
@@ -322,7 +392,10 @@ class EmailSender:
         # here let a mid-send flip redact the wrong secret
         # and leak the real one in the exception detail.
         text = exact_str(text) or ""
-        out = text[:4000]
+        # Redact a window wider than the output cap: a
+        # password straddling the cap boundary once leaked
+        # its first half (config9b split-secret shape).
+        out = text[:16000]
         password = exact_str(_password) \
             if _password is not None else \
             exact_str(_safe(self, "password"))
