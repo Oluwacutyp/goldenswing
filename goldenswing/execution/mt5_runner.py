@@ -929,7 +929,11 @@ def _respelled_stop_attr(obj, canonical, *, stop_value):
     if type(stored) is not dict:
         return False
     target = _fold_field_name(canonical)
-    for key, value in list(dict.items(stored))[:512]:
+    # Risk10b: every stored row — a twin buried past row
+    # 512 evaded; a flood is unreadable stop state.
+    if len(stored) > 10000:
+        return True
+    for key, value in list(dict.items(stored)):
         if key == canonical or type(key) is not str:
             continue
         if _fold_field_name(key) == target \
@@ -1354,7 +1358,10 @@ def _kill_switch_at_dispatch(path) -> bool:
     follows links and read a dangling KILL as absent), plus a
     respelled sibling in the same directory ("ki11", "K1LL",
     "KILL ", "kill.txt") — the owner's stop in costume is
-    still the owner's stop.  Bounded directory scan."""
+    still the owner's stop.  Risk10b: multi-dot/hidden dress
+    ("KILL.txt.bak", ".KILL") and plain "KILL" beside a
+    configured "mt5_KILL" evaded the last-dot stem read.
+    Bounded directory scan."""
     if path is None:
         return False
     if _kill_switch_present(path):
@@ -1362,11 +1369,13 @@ def _kill_switch_at_dispatch(path) -> bool:
     try:
         p = Path(path)
         parent = p.parent
-        stem = p.name.rsplit(".", 1)[0] \
-            if "." in p.name else p.name
+        stem = p.name.lstrip(".").split(".", 1)[0]
         target = _fold_field_name(stem)
         if not target or not parent.is_dir():
             return False
+        targets = {target}
+        if _fold_field_name("kill") in target:
+            targets.add(_fold_field_name("kill"))
         scanned = 0
         for entry in os.scandir(parent):
             scanned += 1
@@ -1375,9 +1384,8 @@ def _kill_switch_at_dispatch(path) -> bool:
             name = entry.name
             if name == p.name:
                 continue
-            entry_stem = name.rsplit(".", 1)[0] \
-                if "." in name else name
-            if _fold_field_name(entry_stem.strip()) == target:
+            entry_stem = name.lstrip(".").split(".", 1)[0]
+            if _fold_field_name(entry_stem.strip()) in targets:
                 return True
     except Exception:  # noqa: BLE001 - unreadable = present
         return True
@@ -30745,11 +30753,11 @@ class MT5Runner:
             # unanswerable solvency question is a solvency
             # refusal, never a pass).
             self._record_blocked(
-                f"risk_guard: check failed, no symbol spec ({exc})",
+                f"risk_guard: check failed, no symbol spec ({_safe_exc(exc)})",
                 _pb_name(pb))
             self.journal.log_note(
                 f"mt5: order refused {_pb_name(pb)}: risk guard check "
-                f"failed, no symbol spec ({exc})")
+                f"failed, no symbol spec ({_safe_exc(exc)})")
             return False
         # Size6c: float() on the raw account/lots parsed strings
         # ("1000000" equity sized a million-dollar book), True
@@ -30788,10 +30796,10 @@ class MT5Runner:
                 or not isinstance(is_layer, bool):
             self._record_blocked(
                 f"risk_guard: unreadable lots/account read (lots "
-                f"{lots!r}, balance "
-                f"{_stored_get(acct, 'balance') if isinstance(acct, dict) else acct!r}, "
+                f"{type(lots).__name__}, balance "
+                f"{type(_stored_get(acct, 'balance')).__name__ if isinstance(acct, dict) else type(acct).__name__}, "
                 f"equity "
-                f"{_stored_get(acct, 'equity') if isinstance(acct, dict) else None!r}) "
+                f"{type(_stored_get(acct, 'equity')).__name__ if isinstance(acct, dict) else 'NoneType'}) "
                 "— no order", _pb_name(pb))
             self.journal.log_note(
                 f"mt5: order refused {_pb_name(pb)}: risk guard — "
@@ -30832,11 +30840,11 @@ class MT5Runner:
             # answer = refusal named, never a crash, never a pass
             # (risk6b: a raising guards object crashed dispatch).
             self._record_blocked(
-                f"risk_guard: check failed ({exc}) — no order",
+                f"risk_guard: check failed ({_safe_exc(exc)}) — no order",
                 _pb_name(pb))
             self.journal.log_note(
                 f"mt5: order refused {_pb_name(pb)}: risk guard check "
-                f"failed ({exc}) — no order")
+                f"failed ({_safe_exc(exc)}) — no order")
             return False
         # Size7c TOCTOU: the snapshot mutated while the guard
         # judged it (equity collapsed inside check_new_trade) —
@@ -30944,9 +30952,9 @@ class MT5Runner:
                 # solvency budget on a fabricated book.
                 return False, (
                     "account snapshot unreadable (balance "
-                    f"{_stored_get(acct, 'balance') if isinstance(acct, dict) else acct!r}, "
+                    f"{type(_stored_get(acct, 'balance')).__name__ if isinstance(acct, dict) else type(acct).__name__}, "
                     "equity "
-                    f"{_stored_get(acct, 'equity') if isinstance(acct, dict) else None!r}) "
+                    f"{type(_stored_get(acct, 'equity')).__name__ if isinstance(acct, dict) else 'NoneType'}) "
                     "— fail closed, no order")
             new_risk = _eq \
                 * self._dynamic_risk_fraction()[0] * band
@@ -31853,7 +31861,8 @@ class MT5Runner:
                             "trade_mode", "login", "connected",
                             "balance", "equity", "currency",
                             "server", "free_margin",
-                            "margin_free", "margin")):
+                            "margin_free", "margin",
+                            "trade_allowed", "trade_expert")):
                         _demo_unknown = True
                         _money_unknown.append(
                             "respelled account field")
@@ -31895,6 +31904,18 @@ class MT5Runner:
                 if _connected is not _absent \
                         and _connected is not True:
                     _demo_unknown = True
+                # Risk10b: trade_allowed/trade_expert=False
+                # (investor login / expert disabled) placed
+                # at this boundary; None is the documented
+                # not-reported shape, anything else present
+                # must be exactly True.
+                for _flag in ("trade_allowed", "trade_expert"):
+                    _flag_value = _get(_flag)
+                    if _flag_value is not _absent \
+                            and _flag_value is not None \
+                            and _flag_value is not True:
+                        _demo_unknown = True
+                        _money_unknown.append(_flag)
                 _currency = _get("currency")
                 if _currency is not _absent:
                     _cur = str.__str__(_currency) \
@@ -31940,8 +31961,6 @@ class MT5Runner:
                     if _bal is None or not 0.0 <= _bal <= 1e12:
                         _money_unknown.append("balance")
                         _bal = None
-                if _eq is not None:
-                    _money_pairs.append((_eq, _bal))
                 # Risk9b: free-margin/margin money was never
                 # read at send — free above equity, negative
                 # free, junk free and margin+free != equity
@@ -31987,6 +32006,14 @@ class MT5Runner:
                             > _tol:
                         _money_unknown.append(
                             "margin/free/equity incoherent")
+                # Risk10b: free/margin ride the money pair —
+                # feed free=10000 beside executor free=0
+                # (each coherent alone) placed on the
+                # generous read.
+                if _eq is not None or _free is not None \
+                        or _margin is not None:
+                    _money_pairs.append(
+                        (_eq, _bal, _free, _margin))
 
             # Exec8c: a present-but-non-callable account_state,
             # and NO account read at all, both placed on stale
@@ -32036,7 +32063,7 @@ class MT5Runner:
             _all_pairs = _seen_money + _money_pairs
             for _i in range(len(_all_pairs)):
                 for _j in range(_i + 1, len(_all_pairs)):
-                    for _idx in (0, 1):
+                    for _idx in (0, 1, 2, 3):
                         _a = _all_pairs[_i][_idx]
                         _b = _all_pairs[_j][_idx]
                         if _a is None or _b is None:
@@ -32048,7 +32075,8 @@ class MT5Runner:
                                 message="account money "
                                         "disagreement at "
                                         "broker send: equity/"
-                                        "balance reads differ "
+                                        "balance/free-margin "
+                                        "reads differ "
                                         "beyond tick noise — "
                                         "stale or foreign "
                                         "account read, refused",
@@ -32080,7 +32108,9 @@ class MT5Runner:
                     reason_code="path.account_state")
             _guards = getattr(self, "guards", None)
             _worst_eq = None
-            if _money_pairs:
+            _eq_pairs = [p for p in _money_pairs
+                         if p[0] is not None]
+            if _eq_pairs:
                 # Risk8b: fresh equity judged HERE, not only
                 # the latched flag — an equity collapse
                 # through 15% DD after validation that nobody
@@ -32093,8 +32123,10 @@ class MT5Runner:
                 # entries; genuine recovery clears through the
                 # tick/check note_equity, then this gate
                 # places).
-                _worst_eq, _worst_bal = min(
-                    _money_pairs, key=lambda p: p[0])
+                _worst_pair = min(
+                    _eq_pairs, key=lambda p: p[0])
+                _worst_eq, _worst_bal = (
+                    _worst_pair[0], _worst_pair[1])
                 _note_fn = getattr(_guards, "note_equity",
                                    None)
                 try:
@@ -32159,12 +32191,100 @@ class MT5Runner:
                             f"kill_switch={_kill_txt}{_nums} — "
                             "not proven unhalted, refused",
                     reason_code="path.halt")
+            # Risk10b margin at send: coherent money alone
+            # placed with free margin below this order's
+            # requirement (free=0 included) — the upstream
+            # _check_margin read is stale by send time and
+            # ladder rungs never run it.  Worst free read
+            # must cover the broker-computed requirement
+            # (+buffer); an unreadable requirement refuses
+            # when free money was reported.  No
+            # order_margin on the feed is the legacy seam:
+            # free must still be positive past the
+            # leverage floor.
+            _free_reads = [p[2] for p in _money_pairs
+                           if p[2] is not None]
+            if _free_reads:
+                _worst_free = min(_free_reads)
+                _vol = _layer_num(
+                    getattr(request, "volume", None))
+                _price = _layer_num(
+                    getattr(request, "order_price", None)) \
+                    or _layer_num(
+                        getattr(request, "entry_ref", None))
+                _dir = _strict_direction(
+                    getattr(request, "direction", None))
+                _margin_fn = getattr(
+                    _feed, "order_margin", None) \
+                    if _feed is not None else None
+                _required = None
+                if _vol is None or not 0.001 <= _vol <= 100.0 \
+                        or _price is None \
+                        or not 1e-4 <= _price <= 1e7 \
+                        or _dir is None:
+                    return OrderResult(
+                        False,
+                        message="margin re-check at broker "
+                                "send: order volume/price/"
+                                "direction unreadable — "
+                                "refused",
+                        reason_code="path.margin")
+                if _margin_fn is not None:
+                    if not callable(_margin_fn):
+                        return OrderResult(
+                            False,
+                            message="margin re-check at "
+                                    "broker send: "
+                                    "order_margin unreadable "
+                                    "— refused",
+                            reason_code="path.margin")
+                    try:
+                        _required = _finite_float(
+                            _margin_fn(volume=_vol,
+                                       price=_price,
+                                       direction=_dir))
+                    except Exception as exc:  # noqa: BLE001
+                        return OrderResult(
+                            False,
+                            message="margin re-check at "
+                                    "broker send raised "
+                                    f"{_safe_exc(exc)} — "
+                                    "refused",
+                            reason_code="path.margin")
+                    if _required is None or _required <= 0 \
+                            or _required < _vol * _price \
+                            * 1e-4:
+                        return OrderResult(
+                            False,
+                            message="margin re-check at "
+                                    "broker send: terminal "
+                                    "could not compute "
+                                    "margin — refused",
+                            reason_code="path.margin")
+                    _buffer = _layer_num(getattr(
+                        self.cfg, "margin_buffer_pct", None))
+                    _buffer = _buffer if _buffer is not None \
+                        and 0.0 <= _buffer <= 100.0 else 5.0
+                    _required *= 1.0 + _buffer / 100.0
+                else:
+                    _required = _vol * _price * 1e-4
+                if _worst_free < _required:
+                    return OrderResult(
+                        False,
+                        message="margin re-check at broker "
+                                f"send: required "
+                                f"{_required:.2f} > free "
+                                f"margin {_worst_free:.2f} "
+                                "— refused",
+                        reason_code="path.margin")
             # A partially-constructed runner with no book at
             # all (legacy seam fixtures) has no slots to count;
             # the live runner always builds tick_manager before
-            # any order path can run.
-            if is_layer is not True and hasattr(
-                    self, "tick_manager"):
+            # any order path can run.  Risk10b: a layer
+            # exemption needs a tracked parent held — an
+            # orphan layer flag at a manual-filled cap
+            # exempted a fourth base exposure.
+            if hasattr(self, "tick_manager"):
                 try:
                     _slots = self._open_slot_count()
                     _cap = self._max_positions()
@@ -32241,13 +32361,55 @@ class MT5Runner:
                             len(_union) - _free_layer)
                     except Exception:  # noqa: BLE001 — full
                         _slots = 999
-                if type(_slots) is not int or _slots >= _cap:
+                _held_parent = False
+                try:
+                    _held_tickets = \
+                        self.tick_manager.tickets()
+                    _held_parent = type(_held_tickets) in (
+                        list, tuple, set, frozenset) \
+                        and len(_held_tickets) > 0 \
+                        and all(type(t) is int
+                                for t in _held_tickets)
+                except Exception:  # noqa: BLE001 — no parent
+                    _held_parent = False
+                if type(_slots) is not int or (
+                        _slots >= _cap and not (
+                            is_layer is True
+                            and _held_parent)):
                     return OrderResult(
                         False,
                         message="max_positions re-check at "
                                 f"broker send: {_slots} slots "
                                 f"used of {_cap} — refused",
                         reason_code="path.max_positions")
+            # Risk10b end-of-pass stop re-judge: every leg
+            # above is a callback (account/book/margin
+            # reads) — a pause/kill/halt landing during
+            # them rode this single pass (the filling-retry
+            # halt_check has no second pass).  Cheap stops
+            # re-read immediately before the send verdict.
+            try:
+                _end_halted = getattr(_guards, "halted", None)
+            except Exception:  # noqa: BLE001 — unknown
+                _end_halted = None
+            if getattr(self.cfg, "paused", None) is not False \
+                    or getattr(self, "_regime_pause", None) \
+                    is not None \
+                    or _respelled_stop_attr(
+                        self.cfg, "paused",
+                        stop_value=lambda v: v is not False) \
+                    or _respelled_stop_attr(
+                        _guards, "halted",
+                        stop_value=lambda v: v is not False) \
+                    or _end_halted is not False \
+                    or any(_kill_switch_at_dispatch(_kp)
+                           for _kp in _kill_paths):
+                return OrderResult(
+                    False,
+                    message="owner stop / risk halt landed "
+                            "during the send-gate reads — "
+                            "refused",
+                    reason_code="path.halt")
             return None
 
         with _runner_lock(self, "_mutation_lock"):

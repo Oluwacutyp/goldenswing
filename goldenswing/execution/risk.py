@@ -83,6 +83,18 @@ def _path_lock(path: Path) -> threading.RLock:
         return _PATH_LOCKS.setdefault(key, threading.RLock())
 
 
+def _concrete_path(v) -> bool:
+    """A plain pathlib path, never a lying subclass (risk10a):
+    a Path subclass mutated onto kill_switch_path claimed a
+    nonexistent file through __fspath__ beside a real switch,
+    and one mutated onto state_path claimed another file
+    than the per-file lock owns.  Concrete Posix/WindowsPath
+    only; str must be exact str for the same reason."""
+    cls = type(v)
+    return cls.__module__ == "pathlib" and cls.__name__ in (
+        "PosixPath", "WindowsPath", "Path")
+
+
 def _locked(fn):
     """Serialise one RiskGuards method on the instance RLock
     plus the shared per-file RLock, reloading externally
@@ -99,8 +111,14 @@ def _locked(fn):
     def wrapper(self, *args, **kwargs):
         with self._lock, self._path_lock:
             depth = getattr(self._local, "op_depth", 0)
+            # Snapshotted methods reload AFTER their cfg/clock
+            # callbacks run (risk10a): reloading here first let
+            # a sanitized()/today_fn callback rewrite the state
+            # file with a latched halt that the stale instance
+            # then allowed past and overwrote on save.
             if depth == 0 and not getattr(
                     self._local, "callback_depth", 0) \
+                    and not getattr(fn, "_risk_snapshotted", False) \
                     and getattr(self, "_state", None) is not None:
                 self._reload_external()
             self._local.op_depth = depth + 1
@@ -152,10 +170,17 @@ def _snapshotted(fn):
         # drawdown halt and re-anchored at depressed equity.
         self._active_day = self._today_raw()
         try:
+            # Adopt any state the snapshot callbacks rewrote
+            # externally before judging (risk10a, see _locked).
+            # The snapshot day governs the reload's roll, and
+            # no callback runs inside this reload's load.
+            if getattr(self, "_state", None) is not None:
+                self._reload_external()
             return fn(self, *args, **kwargs)
         finally:
             self._active_cfg = None
             self._active_day = None
+    wrapper._risk_snapshotted = True
     return wrapper
 
 
@@ -224,6 +249,44 @@ def _numpy_item(v):
     return item if type(item) in (bool, int, float) else None
 
 
+_DRESSED_NUM_RE = re.compile(
+    r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+
+
+def _dressed_decimal(v) -> Decimal | None:
+    """Exact-dress number as Decimal, or None (risk10a):
+    Decimal / Fraction / numpy / bounded numeric str/bytes.
+    A string-dressed tighter limit ("0.01") governed at the
+    looser calibrated default, and a Decimal/string loss
+    never counted toward the streak — dress is honoured
+    only in the fail-closed direction by every caller.
+    Subclasses refuse: type must be exact, so no lying
+    __str__/__float__ is ever dispatched."""
+    if type(v) is Decimal:
+        return v if v.is_finite() else None
+    if type(v) is Fraction:
+        with localcontext() as ctx:
+            ctx.prec = 50
+            return Decimal(v.numerator) / Decimal(v.denominator)
+    if type(v) in (str, bytes):
+        if len(v) > 32:
+            return None
+        try:
+            text = v.decode("ascii") if type(v) is bytes else v
+        except UnicodeDecodeError:
+            return None
+        if not _DRESSED_NUM_RE.fullmatch(text.strip()):
+            return None
+        try:
+            out = Decimal(text.strip())
+        except Exception:  # noqa: BLE001 - unreadable dress
+            return None
+        return out if out.is_finite() else None
+    item = _numpy_item(v)
+    plain = _plain_num(item) if item is not None else None
+    return Decimal(str(plain)) if plain is not None else None
+
+
 def _config_num(v, default: float) -> float | None:
     """Config number, exact dress honoured only tighter
     (risk8a): Decimal / Fraction / numpy config silently
@@ -239,23 +302,14 @@ def _config_num(v, default: float) -> float | None:
     plain = _plain_num(v)
     if plain is not None:
         return plain
-    out = None
-    if type(v) is Decimal:
-        if v.is_finite():
-            try:
-                out = float(v)
-            except OverflowError:
-                out = None
-    elif type(v) is Fraction:
-        try:
-            out = float(v)
-        except OverflowError:
-            out = None
-    else:
-        item = _numpy_item(v)
-        out = _plain_num(item) if item is not None else None
-    if out is None or not math.isfinite(out) \
-            or not 0 < out <= default:
+    dressed = _dressed_decimal(v)
+    if dressed is None:
+        return None
+    try:
+        out = float(dressed)
+    except OverflowError:
+        return None
+    if not math.isfinite(out) or not 0 < out <= default:
         return None
     return out
 
@@ -269,28 +323,29 @@ def _config_count(v, default: int):
     count = _count_value(v)
     if count is not None:
         return count
-    out = None
-    if type(v) is Decimal:
-        if v.is_finite() and v == v.to_integral_value() \
-                and 0 < v <= default:
-            out = int(v)
-    elif type(v) is Fraction:
-        if v.denominator == 1 and 0 < v.numerator <= default:
-            out = v.numerator
-    else:
-        item = _numpy_item(v)
-        out = _count_value(item) if item is not None else None
-    if out is None or not 0 < out <= default:
+    dressed = _dressed_decimal(v)
+    if dressed is None or dressed != dressed.to_integral_value() \
+            or not 0 < dressed <= default:
         return None
-    return out
+    return int(dressed)
 
 
 def _config_bool(v):
     if isinstance(v, bool):
         return int.__int__(v) != 0
+    if type(v) in (str, bytes) and len(v) <= 16:
+        try:
+            text = (v.decode("ascii") if type(v) is bytes
+                    else v).strip().lower()
+        except UnicodeDecodeError:
+            return None
+        # Dressed False binds the fail-closed default True.
+        return True if text in ("true", "yes", "on", "1") else None
     item = _numpy_item(v)
-    # Dressed False binds the fail-closed default True.
-    return True if item is True else None
+    if item is True:
+        return True
+    dressed = _dressed_decimal(v)
+    return True if dressed == 1 else None
 
 
 def _dd_decimal(start: float, current: float) -> Decimal:
@@ -336,13 +391,38 @@ def _multiple_reached(value: float, base: float,
 
 
 _SECRET_PATTERNS = (
+    # Authorization scheme + credential (risk10a): the old
+    # key pattern redacted only "Basic", leaving the secret.
     (re.compile(
-        r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|"
-        r"authorization|client[_-]?secret|password|passwd|"
-        r"private[_-]?key|secret|token)\b(\s*[:=]\s*)\S+"),
+        r"(?i)\b(authorization\s*[:=]\s*)"
+        r"(?:basic|bearer|digest|token)\s+\S+"),
+     r"\1<redacted>"),
+    # URL userinfo (risk10a): scheme://user:secret@host.
+    (re.compile(r"\b([A-Za-z][A-Za-z0-9+.-]*://)"
+                r"[^/@\s:]+(?::[^/@\s]*)?@"),
+     r"\1<redacted>@"),
+    # Compound / quoted secret keys (risk10a): the old \b..\b
+    # shape missed "api_key_value=", "my_api_key=",
+    # '"api_key": "..."', "refresh_token=", "session_id=",
+    # cookie headers and "password is ..." entirely.  The
+    # key may carry any prefix and a _/-suffix or digit
+    # suffix; a quoted value redacts whole, spaces included.
+    (re.compile(
+        r"(?i)([A-Za-z0-9_-]*?(?:api[_-]?key|access[_-]?token|"
+        r"auth[_-]?token|authorization|client[_-]?secret|"
+        r"private[_-]?key|password|passwd|credentials?|secret|"
+        r"token|session|cookie)"
+        r"(?:[_-][A-Za-z0-9_-]*|\d+|s)?"
+        r"|auth(?:[_-][A-Za-z0-9_-]*)?)"
+        r"[\"']?(\s*[:=]\s*|\s+is\s+)"
+        r"(?:[\"'][^\"']*[\"']|\S+)"),
      r"\1\2<redacted>"),
-    (re.compile(r"(?i)\bbearer\s+\S+"), "bearer <redacted>"),
-    (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"), "<redacted>"),
+    (re.compile(r"(?i)\bbearer(?:\s+|\s*[:=]\s*)\S+"),
+     "bearer <redacted>"),
+    (re.compile(r"\b(?:sk-|glpat-|xai-)[A-Za-z0-9_-]{8,}"),
+     "<redacted>"),
+    (re.compile(r"\b(?:hf_|npm_|pypi-)[A-Za-z0-9_-]{8,}"),
+     "<redacted>"),
     (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{8,}"),
      "<redacted>"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{8,}"), "<redacted>"),
@@ -369,6 +449,12 @@ def _clean_display(text, cap: int = 2000) -> str:
     (the internal reasons) passes through unchanged."""
     if not isinstance(text, str):
         return ""
+    # Bounded scan (risk10a): a forged 10MB spec name /
+    # exception / halt reason was cleaned whole to render a
+    # capped prefix.  The scan bound is a multiple of the
+    # cap; a secret straddling it still matches key=partial
+    # and redacts, and nothing past the cap renders anyway.
+    text = text[:max(4096, cap * 4)]
     out = "".join(
         c for c in text
         if unicodedata.category(c) not in ("Cc", "Cf", "Cs"))
@@ -427,22 +513,43 @@ def _norm_vocab(v) -> str:
     return "".join(c for c in out if c.isalnum())
 
 
-def _key_norm_variants(key: str) -> set:
-    """Every vocabulary norm an encoded key could be hiding
-    (risk9a): percent-encoding, HTML entities, literal
-    \\uXXXX / \\xXX escapes, rot13, reversal, base64 and hex
-    — "%68alted", "&#104;alted", "unyg rq", "aGFsdGVk" and
-    "detlah" all loaded as unknown extra keys and opened.
-    Only ever intersected with the critical-key norm set,
-    so a decode that lands on a critical name can only
-    fail closed; bounded rounds, bounded input."""
-    variants = {_norm_vocab(key)}
+_ROT13 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM")
+_DECODED_KEY_RE = re.compile(r"[A-Za-z0-9 _.\-/%#&;\\]+")
+
+
+def _decoded_key_text(raw: bytes):
+    """Decoded bytes as a readable key text, or None: an
+    encoded critical key decodes to an identifier shape;
+    gibberish decodes of ordinary keys never match."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if text and any(c.isalpha() for c in text) \
+            and _DECODED_KEY_RE.fullmatch(text):
+        return text
+    return None
+
+
+def _key_text_variants(key: str) -> set:
+    """Every text an encoded key could be hiding (risk9a,
+    recursive risk10a): percent-encoding, HTML entities,
+    literal \\uXXXX / \\xXX escapes, rot13, reversal,
+    base64 and hex — composed, so base64-of-base64,
+    reversed base64/hex and reversed rot13 decode too, and
+    over-padded / unpadded base64 reads.  Only ever matched
+    against the critical-key vocabulary, so a decode that
+    lands on a critical name can only fail closed; bounded
+    depth, bounded texts, bounded input."""
     if len(key) > 256:
-        return variants
-    layers = [key]
+        return {key}
+    seen = {key}
+    frontier = [key]
     for _ in range(3):
-        decoded = []
-        for text in layers:
+        nxt = []
+        for text in frontier:
             step = re.sub(
                 r"%([0-9a-fA-F]{2})",
                 lambda m: chr(int(m.group(1), 16)), text)
@@ -453,34 +560,127 @@ def _key_norm_variants(key: str) -> set:
             step = re.sub(
                 r"\\x([0-9a-fA-F]{2})",
                 lambda m: chr(int(m.group(1), 16)), step)
-            decoded.append(step)
-        if decoded == layers:
+            candidates = [step, text.translate(_ROT13),
+                          text[::-1]]
+            compact = "".join(text.split()).replace(".", "")
+            if len(compact) >= 6 and len(compact) % 2 == 0 \
+                    and all(c in "0123456789abcdefABCDEF"
+                            for c in compact):
+                try:
+                    decoded = _decoded_key_text(
+                        bytes.fromhex(compact))
+                except ValueError:
+                    decoded = None
+                if decoded:
+                    candidates.append(decoded)
+            stripped = compact.rstrip("=")
+            if len(stripped) >= 4 and len(stripped) % 4 != 1 \
+                    and all(c.isalnum() or c in "+/_-"
+                            for c in stripped):
+                padded = stripped + "=" * (-len(stripped) % 4)
+                try:
+                    decoded = _decoded_key_text(
+                        base64.urlsafe_b64decode(padded))
+                except ValueError:
+                    decoded = None
+                if decoded:
+                    candidates.append(decoded)
+            for cand in candidates:
+                if cand not in seen and len(cand) <= 256:
+                    seen.add(cand)
+                    nxt.append(cand)
+            if len(seen) > 48:
+                return seen
+        if not nxt:
             break
-        layers = decoded
-        variants.update(_norm_vocab(t) for t in layers)
-    rot13 = key.translate(str.maketrans(
-        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
-        "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM"))
-    variants.add(_norm_vocab(rot13))
-    variants.add(_norm_vocab(key[::-1]))
-    compact = "".join(key.split())
-    if len(compact) >= 6 and len(compact) % 2 == 0 and all(
-            c in "0123456789abcdefABCDEF" for c in compact):
-        try:
-            variants.add(_norm_vocab(
-                bytes.fromhex(compact).decode("utf-8")))
-        except (ValueError, UnicodeDecodeError):
-            pass
-    if len(compact) >= 8 and len(compact) % 4 == 0 and all(
-            c.isalnum() or c in "+/=_-" for c in compact):
-        try:
-            padded = compact.rstrip("=")
-            padded += "=" * (-len(padded) % 4)
-            variants.add(_norm_vocab(base64.urlsafe_b64decode(
-                padded).decode("utf-8")))
-        except (ValueError, UnicodeDecodeError):
-            pass
-    return variants
+        frontier = nxt
+    return seen
+
+
+def _key_norm_variants(key: str) -> set:
+    return {_norm_vocab(t) for t in _key_text_variants(key)}
+
+
+def _key_tokens(text: str) -> set:
+    """Normalized word tokens of a key (risk10a): camelCase
+    and separators split, each token respelling-folded —
+    "tradingDay" -> {trading, day}, "today" -> {today}."""
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text)
+    return {_norm_vocab(tok) for tok in
+            re.split(r"[^A-Za-z0-9]+", spaced) if tok}
+
+
+def _key_matches_critical(key, critical_norms) -> bool:
+    """A key naming a critical field in any dress (risk10a):
+    exact respelling/encoding (risk6a/9a), compound
+    ("is_halted", "halted_flag", "consecutive_losses_count"
+    contain the critical norm), or a short critical token
+    inside a compound ("trading_day", "current_week" —
+    token equality, so "today"/"weekly"/"holiday" stay
+    honest).  Only ever fails closed."""
+    if not isinstance(key, str):
+        return False
+    long_norms = [n for n in critical_norms if len(n) >= 6]
+    for text in _key_text_variants(key):
+        norm = _norm_vocab(text)
+        if norm in critical_norms:
+            return True
+        if any(n in norm for n in long_norms):
+            return True
+        if _key_tokens(text) & {"day", "week"}:
+            return True
+    return False
+
+
+# Halt synonyms / mode contradictions (risk10a): a state file
+# claiming "kill_switch": true or "demo": false beside
+# halted=false is a contradiction about whether trading may
+# proceed — unknown halt/mode status fails closed.  An
+# explicit off/on honest value loads open.
+# Norms are respelling-folded (l -> i and friends), so the
+# vocabulary itself is folded the same way.
+_HALT_SYNONYM_NORMS = frozenset(_norm_vocab(s) for s in (
+    "killswitch", "paused", "stopped", "blocked", "frozen",
+    "disabled", "latched", "lossstreak", "halt"))
+_LIVE_MODE_NORMS = frozenset(_norm_vocab(s) for s in (
+    "live", "livetrading", "realmoney", "realtrading"))
+_DEMO_MODE_NORMS = frozenset(_norm_vocab(s) for s in (
+    "demo", "paper", "demoonly", "papertrading", "demomode"))
+
+
+def _value_claims_on(v):
+    """True/False for an on/off claim, None unreadable."""
+    if isinstance(v, bool):
+        return v
+    plain = _plain_num(v)
+    if plain is not None:
+        return plain != 0
+    if isinstance(v, str):
+        norm = _norm_vocab(v)
+        if norm in {_norm_vocab(w) for w in (
+                "true", "yes", "on", "active", "halted", "1")}:
+            return True
+        if norm in {_norm_vocab(w) for w in (
+                "false", "no", "off", "0", "")}:
+            return False
+    return None
+
+
+def _key_contradiction(key, value) -> bool:
+    """Synonym/mode key contradicting an open demo guard."""
+    if not isinstance(key, str):
+        return False
+    norms = _key_norm_variants(key)
+    claims = _value_claims_on(value)
+    for norm in norms:
+        if any(s in norm for s in _HALT_SYNONYM_NORMS
+               if len(s) >= 6) or norm == _norm_vocab("halt"):
+            return claims is not False
+        if norm in _LIVE_MODE_NORMS:
+            return claims is not False
+        if norm in _DEMO_MODE_NORMS:
+            return claims is not True
+    return False
 
 
 # ------------------------------------------------------------ symbol spec
@@ -747,7 +947,7 @@ def _stored_fields(obj) -> dict:
         # defaults, never a scan.
         return {}
     return {k: v for k, v in dict.items(stored)
-            if type(k) is str}
+            if type(k) is str and len(k) <= 128}
 
 
 @dataclass
@@ -806,15 +1006,71 @@ class RiskConfig:
         # Stored fields only (risk6a): a subclass property
         # claiming max_drawdown_pct=0.99 / max_positions=100
         # while storing nothing governed at the claimed values.
-        stored = _stored_fields(self)
-        return RiskConfig(
-            max_drawdown_pct=stored.get("max_drawdown_pct", 0.15),
-            max_consecutive_losses=stored.get(
-                "max_consecutive_losses", 6),
-            max_positions=stored.get("max_positions", 3),
-            max_total_risk_pct=stored.get(
-                "max_total_risk_pct", 0.03),
-            require_stops=stored.get("require_stops", True))
+        return _config_from_stored(_stored_fields(self))
+
+
+_CONFIG_FIELDS = (
+    ("max_drawdown_pct", 0.15, "num",
+     ({"max", "drawdown", "pct"}, {"drawdown"})),
+    ("max_consecutive_losses", 6, "count",
+     ({"max", "consecutive", "losses"},
+      {"consecutive", "losses"}, {"streak"})),
+    ("max_positions", 3, "count",
+     ({"max", "positions"}, {"positions"})),
+    ("max_total_risk_pct", 0.03, "num",
+     ({"max", "total", "risk", "pct"}, {"total", "risk"})),
+    ("require_stops", True, "bool",
+     ({"require", "stops"}, {"stops", "required"})),
+)
+
+
+def _config_from_stored(stored: dict) -> RiskConfig:
+    """Sanitized config from stored fields (risk10a).
+
+    Exact fields keep their documented semantics.  A
+    respelled/compound stored key ("MAX_DRAWDOWN_PCT",
+    "max_positions_count", "positions_max") was ignored
+    entirely — a tighter limit the operator set governed
+    at the looser calibrated default.  Respelled dress is
+    honoured only tighter than the governing value, the
+    same rule as Decimal/string dress; looser respellings
+    never weaken the guard."""
+    cfg = RiskConfig(
+        max_drawdown_pct=stored.get("max_drawdown_pct", 0.15),
+        max_consecutive_losses=stored.get(
+            "max_consecutive_losses", 6),
+        max_positions=stored.get("max_positions", 3),
+        max_total_risk_pct=stored.get(
+            "max_total_risk_pct", 0.03),
+        require_stops=stored.get("require_stops", True))
+    exact = {name for name, *_ in _CONFIG_FIELDS}
+    for key, value in stored.items():
+        if key in exact:
+            continue
+        norms = _key_norm_variants(key)
+        tokens = set()
+        for text in _key_text_variants(key):
+            tokens |= _key_tokens(text)
+        for name, default, kind, aliases in _CONFIG_FIELDS:
+            field_norm = _norm_vocab(name)
+            alias_sets = [{_norm_vocab(t) for t in alias}
+                          for alias in aliases]
+            if not (any(field_norm in n for n in norms)
+                    or any(alias <= tokens
+                           for alias in alias_sets)):
+                continue
+            current = getattr(cfg, name)
+            if kind == "num":
+                parsed = _config_num(value, default)
+                if parsed is not None and 0 < parsed < current:
+                    setattr(cfg, name, parsed)
+            elif kind == "count":
+                parsed = _config_count(value, default)
+                if parsed is not None and 0 < parsed < current:
+                    setattr(cfg, name, parsed)
+            elif _config_bool(value) is True:
+                cfg.require_stops = True
+    return cfg
 
 
 @dataclass
@@ -893,6 +1149,12 @@ class RiskGuards:
                 self.state_path = self.state_path.resolve()
         except Exception:  # noqa: BLE001, S110 - load fails closed
             pass
+        # The canonical state path this instance owns
+        # (risk10a): a state_path mutated after construction
+        # (lying Path subclass claiming another file, or a
+        # plain different path the per-file lock does not
+        # own) fails closed instead of stranding the latch.
+        self._state_path_key = str(self.state_path)
         # `is not None`, never truthiness: a config whose
         # __bool__ raises crashed construction (size4a).
         # Same dress on the other seams (risk8a): a falsey
@@ -964,6 +1226,11 @@ class RiskGuards:
         finally:
             self._local.callback_depth = depth
 
+    def _state_path_trusted(self) -> bool:
+        return _concrete_path(self.state_path) \
+            and str(self.state_path) == getattr(
+                self, "_state_path_key", None)
+
     def _file_fingerprint(self):
         """(dev, inode, mtime_ns, ctime_ns, size, nlink) of
         the state file, or None: stat-cheap change detection
@@ -974,6 +1241,8 @@ class RiskGuards:
         rewrite with the mtime restored, or a hardlink alias
         created beside the file, moved neither inode, mtime
         nor size and hid a latch from the stale instance."""
+        if not self._state_path_trusted():
+            return None
         try:
             info = self.state_path.stat()
         except Exception:  # noqa: BLE001 - absent/unreadable
@@ -990,6 +1259,8 @@ class RiskGuards:
         alias, stranding the other name on stale state that
         allows new risk — so aliasing latches fail-closed
         (sticky) until a human reset breaks it knowingly."""
+        if not self._state_path_trusted():
+            return True
         try:
             if self.state_path.is_symlink():
                 return True
@@ -1007,6 +1278,13 @@ class RiskGuards:
         latch, and the save path re-persists it.  While our
         own persistence is broken the unpersisted in-memory
         latch wins over any file."""
+        if self._state is not None \
+                and not self._state_path_trusted():
+            self._latch(
+                [("risk state path mutated after construction "
+                  "— latch ownership unknown, fail closed")],
+                ["state_corrupt"])
+            return
         if self._state is not None and self._alias_detected():
             if not self._alias_corrupt:
                 self._alias_corrupt = True
@@ -1038,10 +1316,24 @@ class RiskGuards:
         # Adopted external state was not saved by us
         # (perf19c): the next save always writes.
         self._last_saved_serialized = None
-        self._state = self._load()
-        self._roll_periods()
-        self._void_legacy_halt()
-        self._fingerprint = self._file_fingerprint()
+        # Pin one day for the load (risk10a): _load's fresh
+        # state called today_fn mid-load, and a clock callback
+        # rewriting the file there poisoned the fingerprint —
+        # state read pre-rewrite, fingerprint post-rewrite,
+        # every later check stale-open.  The clock callback
+        # now runs BEFORE the read, so its rewrite is the
+        # state adopted; inside the load no callback runs.
+        pinned = self._active_day is None
+        if pinned:
+            self._active_day = self._today_raw()
+        try:
+            self._state = self._load()
+            self._roll_periods()
+            self._void_legacy_halt()
+            self._fingerprint = self._file_fingerprint()
+        finally:
+            if pinned:
+                self._active_day = None
 
     def _today(self) -> date:
         if self._active_day is not None:
@@ -1159,15 +1451,7 @@ class RiskGuards:
         # only (risk6a), then re-validated by construction.
         if not isinstance(cfg, RiskConfig):
             return RiskConfig()
-        stored = _stored_fields(cfg)
-        return RiskConfig(
-            max_drawdown_pct=stored.get("max_drawdown_pct", 0.15),
-            max_consecutive_losses=stored.get(
-                "max_consecutive_losses", 6),
-            max_positions=stored.get("max_positions", 3),
-            max_total_risk_pct=stored.get(
-                "max_total_risk_pct", 0.03),
-            require_stops=stored.get("require_stops", True))
+        return _config_from_stored(_stored_fields(cfg))
 
     def _cfg(self) -> RiskConfig:
         if self._active_cfg is not None:
@@ -1310,16 +1594,51 @@ class RiskGuards:
             "last_equity", "halt_cleared_note",
             "anchor_corrected_note")
         _critical_norm = {_norm_vocab(k) for k in _critical_keys}
-        critical: list[str] = [
-            # Name the field, never echo the forged key: a
-            # secret-shaped key rode into halt_reason/load_error.
-            "respelled_critical_key" for k in raw
-            if k not in _critical_keys
-            and _key_norm_variants(k) & _critical_norm]
+        critical: list[str] = []
         if len(raw) > 64 or any(len(k) > 128 for k in raw):
             # Bulk keys taxed the respelling scan and every
-            # render (risk9a: 20k junk keys loaded open).
+            # render (risk9a: 20k junk keys loaded open;
+            # risk10a: the scan ran per key BEFORE the bulk
+            # verdict — 20k variant scans, ~2s at load).
+            # Bulk is already corrupt: skip every key scan.
             critical.append("bulk_state_keys")
+        else:
+            # Name the field, never echo the forged key: a
+            # secret-shaped key rode into halt_reason/load_error.
+            # Compound/encoded/nested/synonym shapes (risk10a):
+            # "is_halted", double-base64, {"risk": {"halted":
+            # true}}, "kill_switch": true and "demo": false
+            # beside halted=false all loaded fresh-open.
+            nodes = [0]
+
+            def _scan_extra(key, value, depth):
+                if _key_matches_critical(key, _critical_norm):
+                    critical.append("respelled_critical_key")
+                elif _key_contradiction(key, value):
+                    critical.append("contradiction_key")
+                if depth >= 3:
+                    return
+                if isinstance(value, dict):
+                    for sub_k, sub_v in value.items():
+                        nodes[0] += 1
+                        if nodes[0] > 256:
+                            critical.append("bulk_nested_state")
+                            return
+                        _scan_extra(sub_k, sub_v, depth + 1)
+                elif isinstance(value, list):
+                    for item in value:
+                        nodes[0] += 1
+                        if nodes[0] > 256:
+                            critical.append("bulk_nested_state")
+                            return
+                        if isinstance(item, str):
+                            _scan_extra(item, True, depth + 1)
+                        elif isinstance(item, (dict, list)):
+                            _scan_extra("", item, depth + 1)
+
+            for k, v in raw.items():
+                if k not in _critical_keys:
+                    _scan_extra(k, v, 0)
         # A near-empty object is unknown halt/streak/anchor,
         # not a fresh day (risk9a: "{}" and '{"halted": false}'
         # loaded fresh-open — a torn/partial write shape).
@@ -1580,6 +1899,15 @@ class RiskGuards:
         on a skip, so check_new_trade verdicts are unchanged.
         Nothing new exists to persist, so durability and the
         file bytes are identical."""
+        if not self._state_path_trusted():
+            # Never save through a mutated/lying state path
+            # (risk10a): the claimed file is not the file this
+            # instance's lock and fingerprint own.
+            self._save_failures += 1
+            self.save_error = (
+                "risk state path mutated after construction; "
+                "save refused, fail closed")
+            return False
         if self._alias_corrupt:
             # Never break an alias by saving through it
             # (risk9a): the other name would strand on stale
@@ -1785,7 +2113,10 @@ class RiskGuards:
         path = self.kill_switch_path
         if path is None:
             return False
-        if isinstance(path, (str, Path)):
+        # Exact str / concrete pathlib only (risk10a): a
+        # lying Path/str subclass __fspath__ claimed a
+        # nonexistent file beside a real switch.
+        if type(path) is str or _concrete_path(path):
             try:
                 # Presence, not followed existence (risk9a):
                 # a broken-symlink or symlink-loop kill switch
@@ -2452,6 +2783,17 @@ class RiskGuards:
         put, but the same unknown leg is never counted twice."""
         self.note_balance(balance)
         st = self._state
+        # Dressed loss (risk10a): Decimal/Fraction/string P&L
+        # booked UNKNOWN and never counted toward the streak
+        # — six dressed losses never latched, and a later
+        # plain win reset the streak they should have ended.
+        # Dress is honoured only fail-closed: a dressed loss
+        # counts, a dressed win never resets (below).
+        dressed = _dressed_decimal(pnl_money) \
+            if pnl_money is not None \
+            and not _finite_num(pnl_money) else None
+        dressed_loss = dressed is not None \
+            and dressed <= Decimal("-0.000001")
         if pnl_money is not None and not _finite_num(pnl_money):
             # NaN/Inf P&L booked as-is poisoned day/week realized
             # forever and wrote non-strict-JSON state; bool True
@@ -2482,7 +2824,8 @@ class RiskGuards:
             and not (anchor is not None and anchor > 0
                      and _over_multiple(
                          plain_balance, anchor, 20)))
-        if pnl_money is not None and pnl_money <= -1e-6:
+        if dressed_loss or (pnl_money is not None
+                            and pnl_money <= -1e-6):
             st["consecutive_losses"] += 1
         elif pnl_money is not None and pnl_money >= 1e-6 \
                 and balance_trusted:

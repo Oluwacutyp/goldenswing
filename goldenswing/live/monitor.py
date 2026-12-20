@@ -37,8 +37,8 @@ from ..state_io import (atomic_write_json, loads_state_json,
                         read_state_text)
 from .preflight import (
     _canon,
+    _clean_text,
     _contradiction_fields,
-    _redact,
     _respelled_keys,
 )
 
@@ -188,6 +188,23 @@ class LiveStats:
             # compared False into NOMINAL (risk6c).
             raise ValueError("trade R is corrupt")
         r_multiple = float(r_multiple)
+        # Pre-validate the record before mutating any
+        # counter (risk10c: junk r_theoretical raised after
+        # trades/wins already moved — a half-recorded trade
+        # the monitor then judged on).
+        _exec_cost = None
+        if record is not None:
+            if not isinstance(record, dict):
+                raise ValueError("trade record is not a mapping")
+            record = dict.copy(record)
+            if record.get("fill_seqs") and record.get(
+                    "exit_provenance", "observed") == "observed":
+                r_theo = record.get("r_theoretical")
+                if r_theo is not None:
+                    if _finite(r_theo) is None:
+                        raise ValueError(
+                            "r_theoretical is corrupt")
+                    _exec_cost = float(r_theo) - r_multiple
         self.trades += 1
         self.total_r += r_multiple
         if r_multiple > 0:
@@ -203,17 +220,18 @@ class LiveStats:
             if len(self.recent_records) > 200:
                 self.recent_records.pop(0)
             for k in record:
-                if k not in ("seq", "ts_closed", "ts", "v", "type", "_note"):
-                    self.field_counts[k] = self.field_counts.get(k, 0) + 1
+                if type(k) is str and k not in (
+                        "seq", "ts_closed", "ts", "v", "type",
+                        "_note"):
+                    self.field_counts[k] = \
+                        self.field_counts.get(k, 0) + 1
             # Execution cost: only when the trade carries fill provenance
             # AND was closed under observation. Legacy v1 (fill_seqs == [])
             # and broker-reconciled closes are excluded — unknown cost,
             # not zero cost.
-            if record.get("fill_seqs") and record.get("exit_provenance", "observed") == "observed":
-                r_theo = record.get("r_theoretical")
-                if r_theo is not None:
-                    self.total_execution_cost_r += r_theo - r_multiple
-                    self.trades_with_exec_data += 1
+            if _exec_cost is not None:
+                self.total_execution_cost_r += _exec_cost
+                self.trades_with_exec_data += 1
 
     @property
     def avg_execution_cost_r(self) -> float | None:
@@ -342,13 +360,29 @@ class LiveStats:
         Example (once v2 adds confluence_score):
             live.segmented_win_rate("confluence_score", lambda s: s >= 3)
         """
-        matching = [r for r in self.recent_records
-                    if field in r and (predicate is None or predicate(r[field]))]
+        # Stored members win over a lying list subclass;
+        # encoded/junk R is not a win and never crashes the
+        # segment (risk10c: r_multiple="-2" raised TypeError
+        # out of the monitor check).
+        records = (list.__getitem__(self.recent_records,
+                                     slice(None))
+                   if isinstance(self.recent_records, list)
+                   else [])
+        matching = []
+        for r in records:
+            if not isinstance(r, dict):
+                continue
+            plain = dict.copy(r)
+            if field in plain and (
+                    predicate is None
+                    or predicate(plain[field])):
+                matching.append(plain)
         n = len(matching)
         if n == 0:
-            return MetricResult(None, 0, len(self.recent_records), min_n)
-        wins = sum(1 for r in matching if r.get("r_multiple", 0) > 0)
-        return MetricResult(wins / n, n, len(self.recent_records), min_n)
+            return MetricResult(None, 0, len(records), min_n)
+        wins = sum(1 for r in matching
+                   if (_finite(r.get("r_multiple")) or 0) > 0)
+        return MetricResult(wins / n, n, len(records), min_n)
 
 
 # ---------------------------------------------------------------------------
@@ -457,6 +491,46 @@ def _snapshot_usable(snap: dict, journal_len: int) -> bool:
     if _finite(snap.get("total_execution_cost_r", 0.0)) is None \
             or _exact_int(snap.get(
                 "trades_with_exec_data", 0)) is None:
+        return False
+    # Exact shape + arithmetic coherence (risk10c): a
+    # snapshot carrying halted=True, negative gross wins,
+    # total_r != gross_win+gross_loss, or recent_rs that
+    # contradict wins/total was usable — forged counters
+    # projected straight into a NOMINAL check, hiding the
+    # journal losses behind the snapshot seq.
+    if set(snap) - {"schema_v", "journal_seq", "trades",
+                    "wins", "total_r", "gross_win_r",
+                    "gross_loss_r", "recent_rs",
+                    "recent_records", "field_counts",
+                    "total_execution_cost_r",
+                    "trades_with_exec_data"}:
+        return False
+    gross_win = _finite(snap.get("gross_win_r"))
+    gross_loss = _finite(snap.get("gross_loss_r"))
+    total_r = _finite(snap.get("total_r"))
+    if gross_win < 0 or gross_loss > 0 or abs(
+            total_r - (gross_win + gross_loss)) > 0.011:
+        return False
+    if (wins == trades and trades > 0 and total_r <= 0) or \
+            (wins == 0 and trades > 0 and total_r > 0):
+        return False
+    if len(recent) > min(60, trades):
+        return False
+    if trades <= 60 and len(recent) != trades:
+        return False
+    if trades <= 60 and recent and (
+            sum(1 for r in recent if r > 0) != wins or abs(
+                sum(recent) - total_r) > 0.011):
+        return False
+    records = snap.get("recent_records", [])
+    if len(records) > 200 or any(
+            type(r) is not dict for r in records):
+        return False
+    counts = snap.get("field_counts", {})
+    if any(type(k) is not str or _exact_int(v) is None
+           or v < 0 for k, v in counts.items()):
+        return False
+    if snap.get("trades_with_exec_data", 0) > trades:
         return False
     return 0 < sseq <= journal_len
 
@@ -742,6 +816,19 @@ def _snapshot_segment_checks(segment_checks):
     return out
 
 
+def _metric_text(value: float, other: float) -> str:
+    """Metric display that never rounds across the other
+    side (risk10c: live 0.3996 printed "0.400" beside
+    baseline 0.400 — worse dressed as equal)."""
+    for places in (3, 4, 5, 6):
+        text = f"{value:.{places}f}"
+        parsed = float(text)
+        if (value < other) == (parsed < other) and \
+                (value > other) == (parsed > other):
+            return text
+    return f"{value:.6f}"
+
+
 class DivergenceMonitor:
     """Compares live paper stats against backtest baselines."""
 
@@ -1001,8 +1088,23 @@ class DivergenceMonitor:
         The Check carries the MetricResult status so the slow layer can
         grant THIN watch-only escalation rights (never DEGRADED/HALT).
         """
+        # Junk segment evidence is refused loud, never a
+        # NaN-baseline check that grades NOMINAL and never
+        # a TypeError out of the monitor (risk10c).
+        if type(getattr(result, "n", None)) is not int or \
+                type(getattr(result, "total", None)) is not int \
+                or type(getattr(result, "min_n", None)) is not int \
+                or result.n < 0 or result.total < result.n \
+                or result.min_n < 1 or type(name) is not str \
+                or not name.strip():
+            raise ValueError("segment result corrupt")
         if result.status in ("INSUFFICIENT", "N/A"):
             return None
+        if _finite(result.value, 1.0) is None or not \
+                0.0 <= result.value <= 1.0 or \
+                _finite(baseline, 1.0) is None or not \
+                0.0 <= baseline <= 1.0:
+            raise ValueError("segment value/baseline corrupt")
         lo95, hi95 = wilson_interval(
             round(result.value * result.n), result.n, 1.96)
         lo99, hi99 = wilson_interval(
@@ -1063,6 +1165,7 @@ class DivergenceMonitor:
                         or type(d.get("checks")) is not list:
                     raise ValueError("history line corrupt")
                 eligible = []
+                _seen_metrics = set()
                 for c in d["checks"]:
                     if type(c) is not dict or _respelled_keys(
                             c, ("live", "baseline", "low_95",
@@ -1075,6 +1178,15 @@ class DivergenceMonitor:
                             or c.get("escalation_eligible", True) \
                             not in (True, False):
                         raise ValueError("history check corrupt")
+                    _metric = c.get("metric")
+                    if type(_metric) is not str or \
+                            _metric in _seen_metrics:
+                        # One metric duplicated in a window
+                        # is one divergence, never two
+                        # (risk10c).
+                        raise ValueError(
+                            "history check corrupt")
+                    _seen_metrics.add(_metric)
                     if c.get("escalation_eligible", True):
                         eligible.append(c)
             except ValueError:
@@ -1084,7 +1196,17 @@ class DivergenceMonitor:
                           if c["live"] < c["baseline"]
                           and (c["baseline"] < c["low_95"]
                                or c["baseline"] > c["high_95"]))
-            if n_bad95 >= 2:
+            # A single bad-99 window is DEGRADED-or-worse
+            # too (risk10c: three such windows never
+            # sustained to HALT — only 2x bad-95 counted).
+            n_bad99 = sum(
+                1 for c in eligible
+                if _finite(c.get("low_99")) is not None
+                and _finite(c.get("high_99")) is not None
+                and c["live"] < c["baseline"]
+                and (c["baseline"] < c["low_99"]
+                     or c["baseline"] > c["high_99"]))
+            if n_bad95 >= 2 or n_bad99 >= 1:
                 bad_windows += 1
         return bad_windows >= 3
 
@@ -1092,7 +1214,11 @@ class DivergenceMonitor:
         status, checks = self.check(live)
         snap = _snapshot_live(live)
         base = _snapshot_baseline(self.baseline)
-        name = _redact(base.name) \
+        # One line, redacted (risk10c: a baseline name with
+        # a newline forged a second "Monitor: NOMINAL"
+        # line and carried a space-form token verbatim).
+        name = _clean_text(base.name, 80).replace(
+            "[", "(").replace("]", ")") \
             if base is not None and type(base.name) is str \
             else "unknown"
         trades = snap.trades if snap is not None else "?"
@@ -1108,8 +1234,11 @@ class DivergenceMonitor:
             elif c.segment_status == "OK" and not c.escalation_eligible:
                 seg = " [graduating: watch-only]"
             lines.append(
-                f"  {_redact(c.metric):<13} live={c.live:.3f} baseline={c.baseline:.3f} "
-                f"95%=[{c.low_95:.3f},{c.high_95:.3f}] n={c.n}{flag}{seg}")
+                f"  {_clean_text(c.metric, 40):<13} "
+                f"live={_metric_text(c.live, c.baseline)} "
+                f"baseline={_metric_text(c.baseline, c.live)} "
+                f"95%=[{c.low_95:.3f},{c.high_95:.3f}] "
+                f"n={c.n}{flag}{seg}")
         lines.append("  !! = outside 99% (worse) | ! = outside 95% (worse) | * = outside band (better)")
         return "\n".join(lines)
 
@@ -1235,6 +1364,14 @@ class RecoveryState:
                 or ("total_r" in snapshot
                     and _finite(snapshot.get("total_r"))
                     is None):
+            raise ValueError("probation_snapshot corrupt")
+        _snap_total = _finite(snapshot.get("total_r"))
+        if _snap_total is not None and _snap_trades > 0 and (
+                (_snap_wins == _snap_trades
+                 and _snap_total <= 0)
+                or (_snap_wins == 0 and _snap_total > 0)):
+            # All-wins beside a negative total (risk10c) is
+            # fabricated probation evidence.
             raise ValueError("probation_snapshot corrupt")
         return cls(
             status=status,
@@ -1412,7 +1549,8 @@ class RecoveryController:
         elif signal == Status.WATCH:
             st.status = Status.WATCH
             reason = "watch: " + ", ".join(
-                c.metric for c in checks if c.outside_95 and c.worse) or "streak"
+                _clean_text(c.metric, 40) for c in checks
+                if c.outside_95 and c.worse) or "streak"
         elif signal == Status.DEGRADED:
             st.status = Status.DEGRADED
             st.consecutive_clean = 0
@@ -1639,7 +1777,15 @@ class RecoveryController:
         self._save()
         # One line, markup-neutral: the note is data, never
         # a forged verdict line in the reply.
-        clean = " ".join(str(note).split())[:200].replace(
+        # Redacted one line (risk10c: "token X" rode the
+        # clearance reply verbatim; an evil note __str__
+        # raising SystemExit crashed the clear).
+        try:
+            raw = str.__str__(note) if isinstance(note, str) \
+                else str(note)
+        except (Exception, SystemExit):  # noqa: BLE001
+            raw = "?"
+        clean = _clean_text(raw, 200).replace(
             "[", "(").replace("]", ")").replace(
             "<", "‹").replace(">", "›").replace("`", "'")
         return Status.NOMINAL, f"manual clearance: {clean}"

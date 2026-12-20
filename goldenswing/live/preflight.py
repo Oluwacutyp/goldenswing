@@ -143,36 +143,94 @@ _INVISIBLE = re.compile(
 
 
 _UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+_HEX_ESCAPE_RE = re.compile(r"\\x([0-9a-fA-F]{2})")
+_LONG_ESCAPE_RE = re.compile(r"\\U([0-9a-fA-F]{8})")
+_OCTAL_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
 
 
 def _decode_text(text: str) -> str:
-    """Percent/entity/unicode-escape dress decoded (risk9c):
-    "h%61lted", "&#104;alted" and double-encoded "%2568alted"
-    are the halt word wearing an encoding, never a new field.
-    Bounded rounds; a bare "%" in "14.96%" is untouched."""
+    """Percent/entity/escape dress decoded (risk9c+10c):
+    "h%61lted", "&#104;alted", double-encoded "%2568alted"
+    and backslash escapes ("\\x68alted", "\\U00000068alted",
+    "\\150alted") are the halt word wearing an encoding,
+    never a new field.  Bounded rounds; a bare "%" in
+    "14.96%" is untouched."""
     from urllib.parse import unquote
     out = text
     for _ in range(3):
         decoded = html.unescape(unquote(out))
+        decoded = _LONG_ESCAPE_RE.sub(
+            lambda m: chr(int(m.group(1), 16))
+            if int(m.group(1), 16) <= 0x10FFFF else m.group(0),
+            decoded)
         decoded = _UNICODE_ESCAPE_RE.sub(
             lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = _HEX_ESCAPE_RE.sub(
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = _OCTAL_ESCAPE_RE.sub(
+            lambda m: chr(int(m.group(1), 8)), decoded)
         if decoded == out:
             break
         out = decoded
     return out
 
 
+def _encoded_variants(text: str) -> list:
+    """Base64/hex/rot13 readings of one token (risk10c):
+    "aGFsdGVk" / "68616c746564" / "unyg rq" are "halted"
+    wearing an encoding.  Only readings that decode to
+    plain letters/spaces count — a random identifier that
+    happens to be base64-shaped decodes to junk bytes and
+    is ignored, never a false halt."""
+    import base64
+    import binascii
+    import codecs
+    out = []
+    token = text.strip()
+    squashed = re.sub(r"[^A-Za-z0-9+/=]", "", token)
+    if len(squashed) >= 4 and squashed == token.replace(
+            " ", "") and re.fullmatch(
+            r"[A-Za-z0-9+/]+={0,2}", squashed):
+        try:
+            raw = base64.b64decode(
+                squashed + "=" * (-len(squashed) % 4),
+                validate=False)
+            decoded = raw.decode("ascii")
+            if len(decoded) >= 3 and re.fullmatch(
+                    r"[A-Za-z0-9][A-Za-z0-9 _-]*", decoded):
+                out.append(decoded)
+        except (ValueError, UnicodeDecodeError,
+                binascii.Error):
+            pass
+    if len(token) >= 6 and len(token) % 2 == 0 \
+            and re.fullmatch(r"[0-9a-fA-F]+", token):
+        try:
+            decoded = bytes.fromhex(token).decode("ascii")
+            if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _-]*", decoded):
+                out.append(decoded)
+        except (ValueError, UnicodeDecodeError):
+            pass
+    if re.search(r"[A-Za-z]", token):
+        out.append(codecs.decode(token, "rot_13"))
+    return out
+
+
 _LEET = str.maketrans({"4": "a", "3": "e", "5": "s", "7": "t",
-                       "@": "a", "$": "s", "0": "o"})
+                       "@": "a", "$": "s", "0": "o", "+": "t"})
 
 
 def _leet_variants(text: str) -> list:
-    """Leet-folded variants (risk9c): "h41t"/"5topped" are
-    halt/stopped; digit 1 is l or i ("d1sabled"), so both
-    readings are checked, never guessed."""
+    """Leet-folded variants (risk9c+10c): "h41t"/"5topped"
+    are halt/stopped; digit 1, pipe and bang are l or i
+    ("d1sabled", "ha|ted", "ha!ted"), so both readings are
+    checked, never guessed."""
     base = text.translate(_LEET)
-    return list(dict.fromkeys(
-        (base.replace("1", "l"), base.replace("1", "i"))))
+    variants = []
+    for reading in ("l", "i"):
+        variants.append(base.replace("1", reading)
+                        .replace("|", reading)
+                        .replace("!", reading))
+    return list(dict.fromkeys(variants))
 
 
 def _canon(text: str) -> str:
@@ -196,18 +254,25 @@ def _key_canon(text: str) -> str:
     for l ("haIted", "ha1ted") and a str-subclass key carrying
     the respelling.  Squash to alphanumerics after folding."""
     folded = _decode_text(text).replace("I", "l") \
-        .replace("1", "l").replace("0", "o").translate(_LEET)
+        .replace("1", "l").replace("|", "l").replace("!", "l") \
+        .replace("0", "o").translate(_LEET)
     return re.sub(r"[^a-z0-9]", "", _canon(folded))
 
 
 def _key_canons(text: str) -> set:
     """Field-name identity under leet ambiguity (risk9c):
     "d1sabled" is disabled with 1=i, "ha1ted" is halted with
-    1=l — both readings, so neither respelling slips past."""
+    1=l — both readings, so neither respelling slips past.
+    Encoded readings join too (risk10c: base64/hex/rot13
+    "halted" is the halted field, not a new one)."""
     decoded = _decode_text(text)
-    return {_key_canon(decoded),
-            _key_canon(decoded.replace("1", "i")
-                       .replace("I", "i"))}
+    out = {_key_canon(decoded),
+           _key_canon(decoded.replace("1", "i")
+                      .replace("I", "i")
+                      .replace("|", "i").replace("!", "i"))}
+    for variant in _encoded_variants(decoded):
+        out.add(_key_canon(variant))
+    return out
 
 
 #: Memoised known-field canon sets, keyed by the exact known
@@ -302,87 +367,233 @@ def _truthy_evidence(value) -> bool:
     # KeyboardInterrupt propagates.
 
 
+_CONTRA_FLAG_TOKENS = frozenset({
+    "halt", "halted", "paused", "blocked", "stopped",
+    "disabled", "frozen", "locked", "suspended", "tripped",
+    "breached", "killswitch", "needsreview", "manualreview"})
+_CONTRA_FLAG_SUBSTRINGS = (
+    "halt", "paused", "blocked", "killswitch", "needsreview",
+    "manualreview", "emergencystop", "circuitbreaker",
+    "nonewtrades", "entriesstopped", "tradingstopped")
+_CONTRA_TEXT_KEYS = frozenset({
+    "reason", "note", "message", "comment", "detail",
+    "description", "explanation"})
+_HALT_TEXT_RE = re.compile(
+    r"\b(halt\w*|paused|blocked|kill switch|needs review|"
+    r"manual review|no new trades|entries stopped|"
+    r"drawdown breach\w*|circuit breaker)\b")
+
+
+def _key_tokens(text: str) -> list:
+    """Field-name words (risk10c): "trading_halted" /
+    "haltLatchActive" are compound halt claims — the exact
+    squashed-name sets never saw them beside halted=False."""
+    decoded = _decode_text(text)
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", decoded)
+    return [_key_canon(tok) for tok in
+            re.split(r"[^A-Za-z0-9]+", spaced) if tok]
+
+
 def _contradiction_fields(section, _depth: int = 0) -> list:
     """Halt evidence under non-halted names in one section.
 
     Nested sections/lists are judged too (risk9c:
     {"detail": {"halted": True}} beside halted=False read
-    PASS — the latch was one level down, not absent)."""
-    if type(section) is not dict or _depth > 3:
+    PASS — the latch was one level down, not absent), at
+    any practical depth and through list-in-list, tuple,
+    set and generator containers (risk10c: depth-4 and
+    [[{...}]] nesting, and a SystemExit-raising generator,
+    all read PASS).  Compound names and halt text under
+    reason/note keys are the same claim in longer dress."""
+    if not isinstance(section, dict):
         return []
     out = []
-    for k, v in section.items():
-        if type(v) is dict:
-            out.extend(f"{k}.{sub}" for sub in
-                       _contradiction_fields(v, _depth + 1))
-        elif type(v) in (list, tuple):
-            for item in v[:100]:
-                if type(item) is dict:
-                    out.extend(
-                        f"{k}.{sub}" for sub in
-                        _contradiction_fields(item, _depth + 1))
-        if not isinstance(k, str):
-            continue
-        names = _key_canons(str.__str__(k))
-        name = _key_canon(str.__str__(k))
-        if _depth == 0 and str.__str__(k) == "halted":
-            continue  # the exact field; its own seam judges it
-        # A recorded halt reason/cause or a read error
-        # beside a nominal claim is the contradiction
-        # itself (risk8c: recovery.json nominal +
-        # halt_reason loaded at full risk).
-        if names & _CONTRA_FLAG_KEYS and _truthy_evidence(v) or names & _CONTRA_STATE_KEYS and isinstance(v, str) \
-                and _key_canons(str.__str__(v)) \
-                & _CONTRA_STATE_VALUES or names & _CONTRA_STAMP_KEYS and _truthy_evidence(v) or names & _CONTRA_ENABLE_KEYS and v is not True or names & {"haltreason", "haltcauses", "error"} \
-                and _truthy_evidence(v):
-            out.append(str.__str__(k))
-        elif name == "riskmultiplier" and v is not None:
-            mult = _finite(v)
-            if mult is None or mult != 1.0:
-                out.append(str.__str__(k))
-        elif names & {"drawdownpct", "currentdrawdownpct",
-                      "dailydrawdownpct", "drawdown"} \
-                and v is not None:
-            # At/over the 15% sole halt, in fraction dress
-            # (0.20) or percent dress (20); the ambiguous
-            # band between is unreadable, never healthy.
-            dd = _finite(v)
-            if dd is None or 0.15 <= dd <= 1.0 or dd > 1.0:
-                out.append(str.__str__(k))
+    stack = [(section, _depth, "")]
+    nodes = 0
+    while stack:
+        current, depth, prefix = stack.pop()
+        if isinstance(current, dict):
+            try:
+                items = list(dict.items(current))
+            except (Exception, SystemExit):  # noqa: BLE001
+                out.append(prefix or "?")
+                continue
+        else:
+            items = [(None, current)]
+        for k, v in items:
+            nodes += 1
+            if nodes > 10000:
+                out.append(prefix or "?")
+                return out
+            label = f"{prefix}{k}" if k is not None else prefix
+            # Nested containers: judged, never skipped for
+            # being the wrong container shape.
+            if isinstance(v, dict):
+                if depth > 12:
+                    out.append(label or "?")
+                else:
+                    stack.append((v, depth + 1,
+                                  f"{label}." if label else ""))
+            elif type(v) in (list, tuple, set, frozenset) or \
+                    isinstance(v, types.GeneratorType) or \
+                    type(v) in _BUILTIN_ITERS:
+                try:
+                    seq = (list.__getitem__(v, slice(None))
+                           if isinstance(v, list) else
+                           list(tuple.__getitem__(v, slice(None)))
+                           if isinstance(v, tuple) else list(v))
+                except (Exception, SystemExit):  # noqa: BLE001
+                    out.append(label or "?")
+                    seq = []
+                if len(seq) > 1000:
+                    out.append(label or "?")
+                    seq = seq[:1000]
+                for item in seq:
+                    if isinstance(item, (dict, list, tuple,
+                                         set, frozenset,
+                                         types.GeneratorType)):
+                        if depth > 12:
+                            out.append(label or "?")
+                        else:
+                            stack.append(
+                                (item, depth + 1,
+                                 f"{label}." if label else ""))
+            if not isinstance(k, str):
+                continue
+            key = str.__str__(k)
+            if depth == 0 and key == "halted":
+                continue  # exact field; its own seam judges it
+            names = _key_canons(key)
+            tokens = set(_key_tokens(key))
+            squashed = _key_canon(key)
+            # Halt history stamps are records, not a live
+            # latch (recovery legitimately carries old
+            # halt_timestamps beside nominal; recency is
+            # judged by its own seam).
+            if tokens and tokens <= {"halt", "halted", "since",
+                                     "at", "timestamp",
+                                     "timestamps", "stamp",
+                                     "history", "log"} and tokens & {
+                    "since", "at", "timestamp", "timestamps",
+                    "stamp", "history", "log"}:
+                if names & _CONTRA_STAMP_KEYS and \
+                        _truthy_evidence(v):
+                    out.append(label)
+                continue
+            flag = bool(names & _CONTRA_FLAG_KEYS) or bool(
+                tokens & _CONTRA_FLAG_TOKENS) or any(
+                sub in squashed
+                for sub in _CONTRA_FLAG_SUBSTRINGS)
+            state = bool(names & _CONTRA_STATE_KEYS) or bool(
+                tokens & {"status", "state", "mode",
+                          "settlement"})
+            state_bad = False
+            if state and isinstance(v, str):
+                value = str.__str__(v)
+                vtokens = set(_key_tokens(value))
+                vsquash = _key_canon(value)
+                state_bad = bool(
+                    _key_canons(value) & _CONTRA_STATE_VALUES
+                    or vtokens & {
+                        "halt", "halted", "paused", "stopped",
+                        "degraded", "blocked", "tripped",
+                        "frozen", "locked", "suspended",
+                        "disabled", "unknown", "pending",
+                        "unbooked", "void", "cancelled",
+                        "canceled"}
+                    or any(sub in vsquash for sub in
+                           _CONTRA_FLAG_SUBSTRINGS))
+            enable = bool(names & _CONTRA_ENABLE_KEYS) or (
+                bool(tokens & {"enabled", "allowed"})
+                and bool(tokens & {"entries", "trading",
+                                   "risk", "new", "entry"}))
+            text_bad = False
+            if tokens & _CONTRA_TEXT_KEYS and \
+                    isinstance(v, str):
+                canon = _canon(str.__str__(v))
+                canon = re.sub(
+                    r"\b(?:not|no|never)\s+(?:halted|halt|"
+                    r"blocked|paused)\b|\bhalt cleared\b|"
+                    r"\bno halt\b", " ", canon)
+                variants = _leet_variants(canon) + [
+                    _canon(x) for x in
+                    _encoded_variants(str.__str__(v))]
+                text_bad = any(_HALT_TEXT_RE.search(
+                    re.sub(r"[^a-z0-9]+", " ", var))
+                    for var in variants)
+            # A recorded halt reason/cause or a read error
+            # beside a nominal claim is the contradiction
+            # itself (risk8c: recovery.json nominal +
+            # halt_reason loaded at full risk).
+            if flag and _truthy_evidence(v) or state_bad \
+                    or names & _CONTRA_STAMP_KEYS \
+                    and _truthy_evidence(v) \
+                    or enable and v is not True \
+                    or names & {"haltreason", "haltcauses",
+                                "error"} \
+                    and _truthy_evidence(v) or text_bad:
+                out.append(label)
+            elif tokens & {"multiplier", "mult"} \
+                    and v is not None:
+                mult = _finite(v)
+                if mult is None or mult != 1.0:
+                    out.append(label)
+            elif (bool(tokens & {"drawdown", "dd"})
+                  and not tokens & {"peak", "max", "limit",
+                                    "clear", "distance"}
+                  and v is not None):
+                # At/over the 15% sole halt, in fraction
+                # dress (0.20) or percent dress (20); the
+                # ambiguous band between is unreadable,
+                # never healthy.  Peak/limit/distance are
+                # their own seams, never this one.
+                dd = _finite(v)
+                if dd is None or dd >= 0.15:
+                    out.append(label)
     return out
 
 
+def _secret_keyword(word: str) -> str:
+    """One secret keyword in any dress (risk10c): every
+    letter may wear leet ("t0k3n", "s3cr3t", "p455w0rd")
+    and letters may be dotted/spaced ("t.o.k.e.n")."""
+    leet = {"a": "[a4@]", "e": "[e3]", "i": "[i1!|]",
+            "l": "[l1!|]", "o": "[o0]", "s": "[s5$]",
+            "t": "[t7+]"}
+    return r"[._\- ]?".join(
+        leet.get(ch, ch) for ch in word)
+
+
+_SECRET_KEYWORDS = (
+    "accesstoken", "authtoken", "bottoken", "apikey",
+    "privatekey", "authorization", "credentials",
+    "credential", "password", "passwd", "token", "secret",
+    "bearer", "cookie", "sessionid", "chatid", "ownerid",
+    "mirrorid", "accountid", "session", "auth")
 _SECRET_VALUE_RE = re.compile(
-    r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|"
-    r"bot[_-]?token|token|password|passwd|secret|authorization|"
-    r"private[_-]?key|credential\w*)\b[\"']?\s*"
-    r"(?:[:=]|%3d|&#61;|&#x3d;)\s*[\"']?\S+")
-# Leet keyword dress (risk9c: "t0ken=X", "p@ssw0rd: X" rode
-# the halt line verbatim past the plain keyword scan).
-_SECRET_LEET_RE = re.compile(
-    r"(?i)\b(t[0o]ken|passw[0o]rd|p@ssw[0o]rd|s[3e]cret|"
-    r"auth[0o]rization|b[3e]arer|cred[3e]ntial\w*|"
-    r"pr[1i]vate[_-]?key|api[_-]?k[3e]y)\b[\"']?\s*"
-    r"(?:[:=]|%3d|&#61;|&#x3d;)\s*[\"']?\S+")
-# Spaced-letter keyword (risk9c: "t o k e n X").
-_SECRET_SPACED_RE = re.compile(
-    r"(?i)\b(?:t\s+o\s+k\s+e\s+n|s\s+e\s+c\s+r\s+e\s+t|"
-    r"p\s+a\s+s\s+s\s+w\s+o\s+r\s+d)\s+\S+")
+    r"(?i)\b(" + "|".join(
+        _secret_keyword(w) for w in _SECRET_KEYWORDS)
+    + r")[\"']?\s*"
+    r"(?:(?:[:=]|%3d|&#61;|&#x3d;|-|_)\s*|\s+(?:is\s+)?)"
+    r"[\"']?\S+")
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+\S+")
-_BOT_TOKEN_RE = re.compile(r"\b[0-9]{8,12}:[A-Za-z0-9_-]{30,}\b")
+_BOT_TOKEN_RE = re.compile(
+    r"\b[0-9]{8,12}\s*:\s*[A-Za-z0-9_-]{30,}\b")
 
 
 def _redact(text: str) -> str:
     """Secrets never ride a rendered verdict (modes7c): a
     token in an autostart line / halt reason / code version
-    rendered verbatim to Telegram.  Homoglyph/fullwidth key
-    respellings fold before the scan."""
-    folded = unicodedata.normalize("NFKC", text).translate(
-        _HOMOGLYPHS)
+    rendered verbatim to Telegram.  Encoded, homoglyph,
+    fullwidth, leet, dotted and space/is-separated keyword
+    dress all fold before the scan (risk10c: "token X",
+    "t0k3n=X", "%74oken=X", "t.o.k.e.n=X" and a spaced
+    bot token all rode verbatim)."""
+    folded = unicodedata.normalize(
+        "NFKC", _decode_text(text)).translate(_HOMOGLYPHS)
+    folded = _INVISIBLE.sub("", folded)
     folded = _BOT_TOKEN_RE.sub("<redacted>", folded)
     folded = _SECRET_VALUE_RE.sub(r"\1=<redacted>", folded)
-    folded = _SECRET_LEET_RE.sub(r"\1=<redacted>", folded)
-    folded = _SECRET_SPACED_RE.sub("<redacted>", folded)
     return _BEARER_RE.sub("Bearer <redacted>", folded)
 
 
@@ -400,6 +611,16 @@ def _pct_text(value: float, thresholds=(0.10, 0.15)) -> str:
                for t in thresholds):
             return text
     return f"{value:.6%}"
+
+
+def _limit_text(value: float) -> str:
+    """A limit/clear line printed at its true precision
+    (risk10c: a 14.999% limit rendered "15%" — the sole
+    halt itself — beside a WARN).  Round limits stay
+    round ("15%"); non-round limits grow precision."""
+    if abs(value * 100 - round(value * 100)) < 1e-9:
+        return f"{value:.0%}"
+    return _pct_text(value)
 
 
 def _section(snap: dict, key: str) -> dict | None:
@@ -749,11 +970,21 @@ def _risk_checks(snap: dict) -> list[Check]:
             if causes is not None and "drawdown" in causes and limit:
                 detail += (f"; clears automatically when "
                            f"drawdown recovers below "
-                           f"{max(0.0, limit - 0.05):.0%} "
-                           f"(limit {limit:.0%}) or at the "
+                           f"{_limit_text(max(0.0, limit - 0.05))} "
+                           f"(limit {_limit_text(limit)}) or at the "
                            f"trading-day roll")
         return [Check("risk halt", FAIL, detail)]
-    _contra = _contradiction_fields(risk)
+    # Halt evidence beside the risk section — in the
+    # account read or an unknown top-level section — is
+    # the same latch one room over (risk10c).
+    _side = {k: v for k, v in snap.items()
+             if k not in ("risk", "config", "warm_report",
+                          "autostart", "export_fx", "registry",
+                          "frame_bars", "expected_tfs",
+                          "alert_recipients", "sender_modes",
+                          "owner_gate_set", "now_iso")}
+    _contra = _contradiction_fields(risk) \
+        + _contradiction_fields(_side)
     if _contra:
         # Halt evidence under another name beside halted=False
         # (status="halt", needs_review, halt_since, paused —
@@ -860,12 +1091,15 @@ def _risk_checks(snap: dict) -> list[Check]:
                       "halt proximity unproven")]
     if _start and _start > 0 and _current is not None \
             and _current > 0 and max(_start, _current) \
-            / min(_start, _current) > 20.0:
+            / min(_start, _current) > 5.0:
         # Denormal/bogus anchor or inflated recovery read:
-        # the drawdown arithmetic is fiction (risk8c).
+        # the drawdown arithmetic is fiction (risk8c; 10c:
+        # a 10x-low anchor wore drawdown -900% beside PASS
+        # — no intraday book grows 5x its day-start anchor
+        # without a deposit the anchor never saw).
         return [Check("risk halt", WARN,
                       f"day start {_start:.2f} vs {_leg} "
-                      f"{_current:.2f} differ by over 20x — "
+                      f"{_current:.2f} differ by over 5x — "
                       "anchor/read corrupt, halt proximity "
                       "unproven")]
     if _start and _start > 0 and _current is not None and _limit:
@@ -875,7 +1109,7 @@ def _risk_checks(snap: dict) -> list[Check]:
                 "risk halt", FAIL,
                 f"drawdown {_pct_text(_dd)} ({_leg} "
                 f"{_current:.2f} vs day start {_start:.2f}) "
-                f"at/over the {_limit:.0%} limit but no halt "
+                f"at/over the {_limit_text(_limit)} limit but no halt "
                 "latched — guard state inconsistent")]
         if _peak is not None and _peak < _dd - 1e-9:
             # Peak is the day's maximum drawdown; below the
@@ -894,7 +1128,7 @@ def _risk_checks(snap: dict) -> list[Check]:
             return [Check(
                 "risk halt", FAIL,
                 f"peak drawdown {_pct_text(_peak)} past the "
-                f"{_limit:.0%} limit, current "
+                f"{_limit_text(_limit)} limit, current "
                 f"{_pct_text(_dd)} still "
                 "above the clear line, but no halt latched — "
                 "guard state inconsistent")]
@@ -906,7 +1140,7 @@ def _risk_checks(snap: dict) -> list[Check]:
                 "risk halt", WARN,
                 f"drawdown {_pct_text(_dd, (0.10, _limit))} "
                 "within 1 point of the "
-                f"{_limit:.0%} limit ({_leg} "
+                f"{_limit_text(_limit)} limit ({_leg} "
                 f"{_current:.2f} vs day start {_start:.2f}) "
                 "— one adverse move latches the halt")]
     if _peak is not None and _peak > 1.0:
@@ -1011,7 +1245,7 @@ def _risk_checks(snap: dict) -> list[Check]:
                       f"consecutive losses {streak}/{cap} — one more "
                       "loss latches the halt")]
     _dd_txt = (f", drawdown {_pct_text(_dd)} of the "
-               f"{_limit:.0%} limit"
+               f"{_limit_text(_limit)} limit"
                if _dd is not None and _limit else "")
     return [Check("risk halt", PASS,
                   f"not halted, loss streak {streak}{_dd_txt}")]
@@ -1045,10 +1279,11 @@ def _mirror_checks(snap: dict) -> list[Check]:
     _owner_ids = set()
 
     def _owner_values(value, depth=0):
-        """Owner identity in any dress (risk9c): leet O for
-        0, scientific/hex/percent/entity digits, or nested
-        in a dict/list — the mirror id is the mirror id."""
-        if depth > 3:
+        """Owner identity in any dress (risk9c+10c): leet O
+        for 0, scientific/hex/percent/entity/base64 digits,
+        bytes, a generator, or nested in a dict/list — the
+        mirror id is the mirror id."""
+        if depth > 8:
             return
         if type(value) is int:
             _owner_ids.add(str(value))
@@ -1059,9 +1294,19 @@ def _mirror_checks(snap: dict) -> list[Check]:
             _digits = re.sub(r"\D", "", str(value))
             if _digits:
                 _owner_ids.add(str(int(_digits)))
+        elif type(value) is bytes:
+            try:
+                _owner_values(value.decode("utf-8"), depth + 1)
+            except (UnicodeDecodeError, ValueError):
+                pass
         elif type(value) is str:
             text = unicodedata.normalize(
                 "NFKC", _decode_text(value)).strip()
+            # Base64/hex-encoded digits (risk10c).
+            for variant in _encoded_variants(text):
+                if variant.strip().lstrip("+-").isdigit():
+                    _owner_ids.add(
+                        str(int(variant.strip())))
             if re.fullmatch(r"[+-]?0[xX][0-9a-fA-F]+", text):
                 _owner_ids.add(str(int(text, 16)))
             elif re.fullmatch(
@@ -1081,28 +1326,59 @@ def _mirror_checks(snap: dict) -> list[Check]:
                 digits = re.sub(r"\D", "", text)
                 if digits:
                     _owner_ids.add(str(int(digits)))
-        elif type(value) is dict:
-            for sub in value.values():
+        elif isinstance(value, dict):
+            for sub in dict.values(value):
                 _owner_values(sub, depth + 1)
-        elif type(value) in (list, tuple, set, frozenset):
-            for sub in value:
+        elif type(value) in (list, tuple, set, frozenset) or \
+                isinstance(value, types.GeneratorType) or \
+                type(value) in _BUILTIN_ITERS:
+            try:
+                seq = list(value)[:1000]
+            except (Exception, SystemExit):  # noqa: BLE001
+                return
+            for sub in seq:
                 _owner_values(sub, depth + 1)
 
+    def _is_owner_key(key: str) -> bool:
+        """Owner-identity field in any dress (risk10c):
+        the env name, admin/operator/plain-owner and
+        telegram chat-id spellings are the owner slot —
+        the real snapshot carries none of them, so any
+        one naming the mirror is conflation."""
+        tokens = set(_key_tokens(key))
+        squashed = _key_canon(key)
+        if squashed in {"owner", "admin", "operator",
+                        "ownerid", "ownerchatid",
+                        "ownertelegramid", "telegramownerid",
+                        "chatid", "telegramchatid",
+                        "gstelegramchatid",
+                        "gstelegramownerid"}:
+            return True
+        return bool(tokens & {"owner", "admin", "operator"}
+                    and tokens & {"id", "chat", "telegram",
+                                  "account", "user"})
+
     def _walk_sections(section, depth=0):
-        if type(section) is not dict or depth > 3:
+        if depth > 8:
             return
-        for _k, _v in section.items():
-            if isinstance(_k, str) and _key_canons(
-                    str.__str__(_k)) & {
-                    "ownerchatid", "ownerid",
-                    "ownertelegramid", "telegramownerid"}:
-                _owner_values(_v)
-            if type(_v) is dict:
+        if isinstance(section, dict):
+            for _k, _v in dict.items(section):
+                if isinstance(_k, str) and _is_owner_key(
+                        str.__str__(_k)):
+                    _owner_values(_v)
+                _walk_sections(_v, depth + 1)
+        elif type(section) in (list, tuple, set, frozenset):
+            for _v in list(section)[:1000]:
                 _walk_sections(_v, depth + 1)
 
     _walk_sections(snap)
     recipients = _str_list(snap.get("alert_recipients"))
-    _recip_ids = {r.strip() for r in recipients or []}
+    _recip_ids = set()
+    for _r in recipients or []:
+        _digits = re.sub(r"\D", "", unicodedata.normalize(
+            "NFKC", _decode_text(_r)))
+        if _digits:
+            _recip_ids.add(str(int(_digits)))
     if "8858363750" in _owner_ids or _owner_ids & _recip_ids:
         return [Check("mirror scoping", FAIL,
                       "owner authority conflated with mirror "
@@ -1244,7 +1520,9 @@ def _autostart_checks(snap: dict) -> list[Check]:
     # Leet dress too (risk9c: "watchdog d34d" read PASS);
     # the death scan runs on every leet reading of the line.
     canon = _leet_variants(_canon(last))[0]
-    _canon_variants = _leet_variants(_canon(last))
+    _canon_variants = _leet_variants(_canon(last)) + [
+        _canon(x) for tok in last.split()
+        for x in _encoded_variants(tok)]
     body = canon.split(" ", 1)[1] if " " in canon else canon
     if body.startswith("devon:") or canon.startswith("devon:"):
         return [Check("autostart", FAIL,
@@ -1882,9 +2160,22 @@ def render_preflight(checks, *, code_version: str = "") -> str:
                 # Separator/spaced spellings are the same claim
                 # (risk7c: "halt_active", "H A L T latched",
                 # "needs_review: t1" rendered green).
+                # Encoded readings join the scan (risk10c:
+                # base64/hex/rot13 "halted" rendered green).
+                _encoded = []
+                if type(detail) is str:
+                    for _tok in re.split(
+                            r"\s+", str.__str__(detail)):
+                        _encoded.extend(
+                            _canon(x) for x in
+                            _encoded_variants(_tok))
+                    _encoded.extend(
+                        _canon(x) for x in _encoded_variants(
+                            str.__str__(detail)))
                 _spaced_variants = [
                     re.sub(r"[^a-z0-9]+", " ", v)
-                    for v in _leet_variants(_detail_canon)]
+                    for v in _leet_variants(_detail_canon)
+                    + _encoded]
                 _spaced = _spaced_variants[0]
                 _squashed_variants = [
                     v.replace(" ", "")
@@ -1901,6 +2192,8 @@ def render_preflight(checks, *, code_version: str = "") -> str:
                     r"\bneeds review\b|"
                     r"\bmanual (?:review|clearance)\b|"
                     r"\brisk denied\b|\bentries stopped\b|"
+                    r"\bentries paused\b|\bno new trades\b|"
+                    r"\bdrawdown breach\w*\b|"
                     r"\btakes nothing\b|"
                     r"\bguard state inconsistent\b|"
                     r"\bpreflight failed\b|"
@@ -1924,7 +2217,8 @@ def render_preflight(checks, *, code_version: str = "") -> str:
                         "notready", "unknown", "unproven",
                         "corrupt", "disconnected",
                         "clearancerequired",
-                        "reviewrequired")) or (
+                        "reviewrequired", "entriespaused",
+                        "nonewtrades", "drawdownbreach")) or (
                     type(detail) is str and any(
                         mark in detail for mark in
                         ("⛔", "⚠", "🔴", "🟡")))

@@ -23,10 +23,13 @@ for every alert it sends.
 from __future__ import annotations
 
 import math
+import os
 import re
 import threading
+import unicodedata
 from decimal import Decimal
 from fractions import Fraction
+from pathlib import Path
 from types import SimpleNamespace
 
 from ..alerts.callbacks import (AlertAction, _exact_action,
@@ -162,6 +165,210 @@ def _sizing_result_ok(lots, risk_money, spec,
     return not (budget is not None
                 and risk_money > budget + 1e-9
                 and lots_d != d(str(vol_min)))
+
+
+_ACCT_FIELDS = ("balance", "equity", "free_margin",
+                "margin_free", "margin", "currency",
+                "trade_mode", "connected", "login",
+                "trade_allowed", "trade_expert")
+_LEET = {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+         "7": "t", "8": "b", "@": "a", "$": "s", "!": "i",
+         "|": "i", "l": "i"}
+_CONFUSE = {"\u0430": "a", "\u0435": "e", "\u043e": "o",
+            "\u0440": "p", "\u0441": "c", "\u0445": "x",
+            "\u0443": "y", "\u0456": "i", "\u03bf": "o",
+            "\u03b1": "a", "\u03b5": "e", "\u03b9": "i",
+            "\u03ba": "k", "\u03c4": "t", "\u03c5": "u"}
+
+
+def _fold_name(value) -> str:
+    """Field/file name folded for respelling detection
+    (risk10b): percent/unicode escapes decoded bounded,
+    NFKC + homoglyph + leet + separator folding — a
+    ``trade_m0de`` twin or ``ki11`` file is the same fact
+    in costume, never a second harmless spelling."""
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            value = bytes(value).decode("utf-8", "strict")
+        except (UnicodeDecodeError, ValueError):
+            return ""
+    if not isinstance(value, str):
+        return ""
+    text = str.__str__(value)
+    for _ in range(3):
+        decoded = re.sub(
+            r"%([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), text)
+        decoded = re.sub(
+            r"\\u([0-9a-fA-F]{4})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = re.sub(
+            r"\\x([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        if decoded == text:
+            break
+        text = decoded
+    text = unicodedata.normalize("NFKC", text)
+    text = "".join(
+        _CONFUSE.get(c, c) for c in text
+        if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
+    folded = "".join(c for c in text.strip().lower()
+                     if c.isalnum() or c in "@$!|")
+    return "".join(_LEET.get(c, c) for c in folded)
+
+
+def _kill_sibling_present(path) -> bool:
+    """Owner stop on disk beside the guards' kill switch
+    (risk10b): the exact file (dangling symlink included)
+    plus a respelled sibling (``ki11``, ``KILL.txt.bak``,
+    ``.KILL``, plain ``KILL`` beside ``mt5_KILL``) — the
+    callback path judged only the exact path inside
+    check_new_trade, so a costumed stop placed."""
+    if path is None:
+        return False
+    try:
+        p = Path(path)
+        if p.exists() or p.is_symlink():
+            return True
+        stem = p.name.lstrip(".").split(".", 1)[0]
+        target = _fold_name(stem)
+        if not target or not p.parent.is_dir():
+            return False
+        targets = {target}
+        if _fold_name("kill") in target:
+            targets.add(_fold_name("kill"))
+        for entry in os.scandir(p.parent):
+            if entry.name == p.name:
+                continue
+            entry_stem = entry.name.lstrip(".").split(
+                ".", 1)[0]
+            if _fold_name(entry_stem.strip()) in targets:
+                return True
+    except Exception:  # noqa: BLE001 — unreadable = present
+        return True
+    return False
+
+
+def _mode_proven_demo(mode) -> bool:
+    """trade_mode proven demo in honest dress (risk10b,
+    mirroring the runner gate): exact/stored int 0,
+    Decimal/Fraction integral 0.  Bool/float/str/junk
+    never prove demo."""
+    if isinstance(mode, bool):
+        return False
+    if isinstance(mode, int):
+        return int.__int__(mode) == 0
+    if type(mode) in (Decimal, Fraction):
+        num = _exact_float(mode)
+        return num == 0.0
+    return False
+
+
+def _read_account(acct):
+    """(values, error): one stored account snapshot.
+
+    Absent fields stay absent (legacy stub seam); present
+    fields bind.  A respelled twin field beside the exact
+    one makes the snapshot ambiguous — refused, never
+    judged on the exact row alone (risk10b)."""
+    absent = object()
+    values = {}
+    if isinstance(acct, dict):
+        stored = dict(dict.items(acct))
+        keys = list(dict.keys(stored))
+        get = lambda k: dict.get(stored, k, absent)
+    elif acct is not None:
+        try:
+            attrs = object.__getattribute__(acct, "__dict__")
+        except Exception:  # noqa: BLE001 — no stored attrs
+            attrs = {}
+        keys = list(dict.keys(attrs)) \
+            if type(attrs) is dict else []
+        get = lambda k: getattr(acct, k, absent)
+    else:
+        return {}, "account state unreadable"
+    if len(keys) > 10000:
+        return {}, "account row flood — state unproven"
+    canon = {_fold_name(f) for f in _ACCT_FIELDS}
+    for key in keys:
+        if isinstance(key, str) and key not in _ACCT_FIELDS \
+                and _fold_name(key) in canon:
+            return {}, ("respelled account field twin — "
+                        "account state ambiguous")
+    for field in _ACCT_FIELDS:
+        try:
+            values[field] = get(field)
+        except Exception:  # noqa: BLE001 — junk property
+            values[field] = absent
+            values[field + "_junk"] = True
+    values["_absent"] = absent
+    return values, None
+
+
+def _execute_account_proof(values):
+    """Demo + money coherence for a live EXECUTE (risk10b).
+
+    Present fields bind: trade_mode must prove demo,
+    connected/trade_allowed/trade_expert must not deny,
+    free/margin money must cohere with equity and leave
+    free margin for the order.  Absent fields are the
+    legacy seam (the executor's own gate owns them)."""
+    absent = values["_absent"]
+
+    def present(field):
+        return values.get(field, absent) is not absent \
+            and values.get(field) is not None
+
+    if present("trade_mode") and not _mode_proven_demo(
+            values["trade_mode"]):
+        return ("account not proven demo (trade_mode) — "
+                "demo-only, order refused")
+    for field in ("connected", "trade_allowed",
+                  "trade_expert"):
+        if present(field) and values[field] is not True:
+            return (f"account {field} not proven allowed "
+                    "— order refused")
+    if present("login"):
+        login = values["login"]
+        if type(login) is not int \
+                or not 0 < login < 2 ** 63:
+            return "account login unproven — order refused"
+    equity = _sizing_float(values.get("equity")) \
+        if present("equity") else None
+    free = _sizing_float(values.get("free_margin")) \
+        if present("free_margin") else None
+    alt_free = _sizing_float(values.get("margin_free")) \
+        if present("margin_free") else None
+    margin = _sizing_float(values.get("margin")) \
+        if present("margin") else None
+    if present("margin_free") and alt_free is None:
+        return "account margin_free unreadable — refused"
+    if present("margin") and margin is None:
+        return "account margin unreadable — refused"
+    if free is not None and alt_free is not None \
+            and free != alt_free:
+        return ("account free-margin twins disagree — "
+                "money unproven, refused")
+    if free is None:
+        free = alt_free
+    if margin is not None and margin < 0:
+        return "account margin negative — refused"
+    if equity is not None:
+        tol = max(0.02, equity * 1e-9)
+        if free is not None and free > equity + tol:
+            return ("account free margin above equity — "
+                    "incoherent money, refused")
+        if margin is not None and margin > equity + tol:
+            return ("account margin above equity — "
+                    "incoherent money, refused")
+        if free is not None and margin is not None \
+                and abs(equity - free - margin) > tol:
+            return ("account margin/free/equity incoherent "
+                    "— refused")
+    if free is not None and free <= 0:
+        return ("account free margin is zero — no margin "
+                "for a new order, refused")
+    return None
 
 
 #: Unforgeable snapshot marker (win7b): the old ``True`` marker
@@ -651,14 +858,20 @@ class ExecutionCallbackHandler:
             clean_targets.append(ft)
         risk_distance = abs(entry - stop)
         acct = executor.account_state()
-        try:
-            balance = _sizing_float(getattr(acct, "balance", None))
-            currency = _label(getattr(acct, "currency", None), 16)
-            equity_raw = getattr(acct, "equity", None)
-            free_raw = getattr(acct, "free_margin", None)
-        except Exception:  # noqa: BLE001 — junk account shape
-            balance, currency = None, ""
-            equity_raw = free_raw = None
+        acct_values, acct_error = _read_account(acct)
+        if acct_error is not None:
+            return self._refuse(alert, label, acct_error,
+                                journal=journal)
+        _absent = acct_values["_absent"]
+
+        def _raw(field):
+            value = acct_values.get(field, _absent)
+            return None if value is _absent else value
+
+        balance = _sizing_float(_raw("balance"))
+        currency = _label(_raw("currency"), 16)
+        equity_raw = _raw("equity")
+        free_raw = _raw("free_margin")
         if balance is None or balance <= 0:
             return self._refuse(alert, label,
                                 "account balance not finite positive", journal=journal)
@@ -667,6 +880,7 @@ class ExecutionCallbackHandler:
         # equity; junk equity or negative free margin beside a
         # phantom balance refuses.  Absent fields (legacy stub
         # shape) keep the balance base; present fields bind.
+        equity = None
         if equity_raw is not None:
             equity = _sizing_float(equity_raw)
             if equity is None or equity <= 0:
@@ -682,6 +896,15 @@ class ExecutionCallbackHandler:
                     alert, label,
                     "account free margin unreadable/negative",
                     journal=journal)
+        if check_guards:
+            # Risk10b: a live EXECUTE proves demo + coherent
+            # margin money at this boundary too — a real
+            # account, trade_allowed=False, free above
+            # equity or free=0 placed on the sizing read.
+            proof_error = _execute_account_proof(acct_values)
+            if proof_error is not None:
+                return self._refuse(alert, label, proof_error,
+                                    journal=journal)
         ctx = self._context_for(alert)
         # Config re-validated at use (size5a): risk_pct/fixed_lots
         # mutated after construction (5, "0.01", True, 10**400)
@@ -838,32 +1061,194 @@ class ExecutionCallbackHandler:
                     alert, label, "open-risk read unreadable", journal=journal)
             open_risk = _exact_float(raw_risk[0])
             unstopped = _exact_int(raw_risk[1])
-            raw_positions = executor.positions()
-            # Stored items, never a claimed __len__ (tg6b).
-            if isinstance(raw_positions, list):
-                open_count = len(list.__getitem__(
-                    raw_positions, slice(None)))
-            elif isinstance(raw_positions, tuple):
-                open_count = len(tuple.__getitem__(
-                    raw_positions, slice(None)))
-            else:
-                open_count = None
+
+            def _book_state():
+                """(slots, pending_risk, pending_unstopped)
+                or None when the book is unreadable.
+
+                Risk10b: resting pendings are committed
+                slots with committed risk — positions-only
+                counting placed a fourth exposure over
+                max_positions and hid pending risk from
+                the exposure cap.  One ticket, one slot
+                (fill transition); junk rows count in
+                full; an unstopped/wrong-side/foreign
+                pending is unknowable exposure."""
+                raw_positions = executor.positions()
+                if isinstance(raw_positions, list):
+                    pos_rows = list.__getitem__(
+                        raw_positions, slice(None))
+                elif isinstance(raw_positions, tuple):
+                    pos_rows = tuple.__getitem__(
+                        raw_positions, slice(None))
+                else:
+                    return None
+                tickets = set()
+                slots = 0
+                for row in pos_rows:
+                    ticket = getattr(row, "ticket", None)
+                    if type(ticket) is int and ticket > 0:
+                        if ticket in tickets:
+                            continue
+                        tickets.add(ticket)
+                    slots += 1
+                pend_fn = getattr(
+                    executor, "pending_orders", None)
+                if pend_fn is None:
+                    return slots, 0.0, 0
+                if not callable(pend_fn):
+                    return None
+                raw_pendings = pend_fn()
+                if isinstance(raw_pendings, list):
+                    pend_rows = list.__getitem__(
+                        raw_pendings, slice(None))
+                elif isinstance(raw_pendings, tuple):
+                    pend_rows = tuple.__getitem__(
+                        raw_pendings, slice(None))
+                else:
+                    return None
+                pend_risk = 0.0
+                pend_unstopped = 0
+                for row in pend_rows:
+                    ticket = getattr(row, "ticket", None)
+                    if type(ticket) is int and ticket > 0:
+                        if ticket in tickets:
+                            continue
+                        tickets.add(ticket)
+                    slots += 1
+                    symbol = getattr(row, "symbol", None)
+                    symbol = str.__str__(symbol) \
+                        if isinstance(symbol, str) else None
+                    row_spec = spec
+                    if symbol != alert.instrument:
+                        spec_fn = getattr(
+                            executor, "symbol_spec", None)
+                        try:
+                            row_spec = spec_fn(symbol) \
+                                if callable(spec_fn) \
+                                and symbol else None
+                        except Exception:  # noqa: BLE001
+                            row_spec = None
+                    p_dir = _exact_int(
+                        getattr(row, "direction", None))
+                    price = _sizing_float(
+                        getattr(row, "price", None))
+                    volume = _sizing_float(
+                        getattr(row, "volume", None))
+                    sl = _sizing_float(
+                        getattr(row, "sl", None))
+                    if row_spec is None or p_dir not in (1, -1) \
+                            or price is None or price <= 0 \
+                            or volume is None or volume <= 0 \
+                            or sl is None or sl <= 0 \
+                            or p_dir * (price - sl) <= 0:
+                        pend_unstopped += 1
+                        continue
+                    dist = abs(price - sl)
+                    tick_size = _sizing_float(getattr(
+                        row_spec, "tick_size", None))
+                    tick_value = _sizing_float(getattr(
+                        row_spec, "tick_value", None))
+                    if tick_size and tick_value \
+                            and tick_size > 0 \
+                            and tick_value > 0:
+                        money = dist / tick_size \
+                            * tick_value * volume
+                    else:
+                        try:
+                            money = _sizing_float(
+                                row_spec.money_for_move(
+                                    dist, volume))
+                        except Exception:  # noqa: BLE001
+                            money = None
+                    if money is None or money <= 0:
+                        pend_unstopped += 1
+                    else:
+                        pend_risk += money
+                return slots, pend_risk, pend_unstopped
+
+            book = _book_state()
             if open_risk is None or open_risk < 0 \
                     or unstopped is None or unstopped < 0 \
-                    or open_count is None:
+                    or book is None:
                 return self._refuse(
                     alert, label,
                     "open book read unreadable — guard refused", journal=journal)
+            open_count, pend_risk, pend_unstopped = book
             decision = guards.check_new_trade(
-                balance=balance, open_risk_money=open_risk,
+                balance=balance,
+                open_risk_money=open_risk + pend_risk,
                 new_risk_money=sizing.risk_money,
                 open_count=open_count,
-                unstopped_positions=unstopped)
+                unstopped_positions=unstopped + pend_unstopped,
+                equity=equity)
             if getattr(decision, "allowed", None) is not True:
                 return self._refuse(
                     alert, label,
                     _label(getattr(decision, "reason", None), 256)
                     or "guard refused", journal=journal)
+            # Risk10b send re-judge: the book/account reads
+            # above are callbacks — a flip during them
+            # (account to real, equity/free collapse, kill
+            # sibling landing, pendings filling the cap,
+            # halt latching) placed on the stale snapshot
+            # the guard judged.  Re-prove every leg
+            # immediately before the send.
+            if _kill_sibling_present(getattr(
+                    guards, "kill_switch_path", None)):
+                return self._refuse(
+                    alert, label,
+                    "kill switch present at broker send — "
+                    "owner stop on disk, refused",
+                    journal=journal)
+            if getattr(guards, "halted", False) is not False:
+                return self._refuse(
+                    alert, label,
+                    "risk halt latched at broker send — "
+                    "refused", journal=journal)
+            fresh_values, fresh_error = _read_account(
+                executor.account_state())
+            if fresh_error is not None:
+                return self._refuse(alert, label, fresh_error,
+                                    journal=journal)
+            proof_error = _execute_account_proof(fresh_values)
+            if proof_error is not None:
+                return self._refuse(alert, label, proof_error,
+                                    journal=journal)
+            fresh_absent = fresh_values["_absent"]
+            for field in ("balance", "equity", "free_margin"):
+                before = _sizing_float(_raw(field))
+                after_raw = fresh_values.get(
+                    field, fresh_absent)
+                after = None if after_raw is fresh_absent \
+                    else _sizing_float(after_raw)
+                if before is not None and after is not None \
+                        and abs(before - after) > max(
+                            10.0, 0.01 * max(before, after)):
+                    return self._refuse(
+                        alert, label,
+                        "account money changed during the "
+                        "guard check — stale snapshot, "
+                        "refused", journal=journal)
+            fresh_book = _book_state()
+            if fresh_book is None \
+                    or fresh_book[0] > open_count \
+                    or fresh_book[1] > pend_risk + 1e-9 \
+                    or fresh_book[2] > pend_unstopped:
+                return self._refuse(
+                    alert, label,
+                    "open book changed during the guard "
+                    "check — stale snapshot, refused",
+                    journal=journal)
+            if _kill_sibling_present(getattr(
+                    guards, "kill_switch_path", None)) \
+                    or getattr(guards, "halted", False) \
+                    is not False:
+                return self._refuse(
+                    alert, label,
+                    "owner stop / risk halt landed during "
+                    "the send re-check — refused",
+                    journal=journal)
         request = OrderRequest(
             symbol=alert.instrument, direction=direction,
             volume=sizing.lots, stop_loss=stop,

@@ -16,7 +16,14 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from ..live.preflight import _canon, _contradiction_fields, _redact, _respelled_keys
+from ..live.preflight import (
+    _canon,
+    _contradiction_fields,
+    _encoded_variants,
+    _key_tokens,
+    _redact,
+    _respelled_keys,
+)
 from .learning import TradeBookFold, TradeJournal, _join_open_close, known_pnl
 
 #: Where /report writes its document (overwritten each run).
@@ -98,6 +105,11 @@ def _redact_secrets(text: str) -> str:
                   flags=re.IGNORECASE)
     text = re.sub(r"%(?:3d|3a)", "=", text, flags=re.IGNORECASE)
     text = _SECRET_SHAPE_RE.sub("<redacted>", text)
+    # Plain owner/mirror/admin identity (risk10c: "owner X"
+    # rode the recap verbatim; owner_id was already caught).
+    text = re.sub(
+        r"(?i)\b(owner|mirror|admin)(\s+(?:is\s+)?|\s*[:=]\s*)"
+        r"\S+", r"\1=<redacted>", text)
     text = _SECRET_SPACE_RE.sub(
         r"\1=<redacted>", _redact(
             _SECRET_TEXT_RE.sub(r"\1=<redacted>", text)))
@@ -142,8 +154,11 @@ def _canon_label(value) -> str:
     # Homoglyph respellings fold too (jrnl8b: a homoglyph
     # alert/playbook was a second identity/sample; tg9c:
     # lowercase Cyrillic lookalikes the shared map omits).
-    raw = str.__str__(value) \
-        if isinstance(value, str) else str(value)
+    try:
+        raw = str.__str__(value) \
+            if isinstance(value, str) else str(value)
+    except (Exception, SystemExit):  # noqa: BLE001
+        raw = "?"  # evil __str__ (risk10c); KI propagates
     text = _canon(raw.translate(_EXTRA_HOMOGLYPHS))
     return " ".join(text.split())
 
@@ -186,8 +201,11 @@ def _one_line(value, cap=200) -> str:
     """Plain-text single line: control / line-separator chars
     become spaces, length capped — a label never injects a
     forged report line or floods the message."""
-    raw = str.__str__(value) if isinstance(value, str) \
-        else str(value)
+    try:
+        raw = str.__str__(value) if isinstance(value, str) \
+            else str(value)
+    except (Exception, SystemExit):  # noqa: BLE001
+        raw = "?"  # evil __str__ (risk10c); KI propagates
     raw = _redact_secrets(raw)
     text = "".join(
         ch if ch.isprintable() and ch not in "\u2028\u2029"
@@ -242,6 +260,72 @@ def _unbooked_row(row: dict) -> bool:
                 _r_main is not None
                 and abs(_twin_r - _r_main) > 0.011):
             return True
+    # Compound dress (risk10c): is_booked=False,
+    # settlement_status="unknown", outcome="unknown_outcome",
+    # r_net_total=-5 beside r_net=+2 and a halted /
+    # needs_review_flag compound all graded clean — the
+    # exact-name reads never saw the second claim.
+    for _k, _v in row.items():
+        if not isinstance(_k, str):
+            continue
+        _tokens = set(_key_tokens(str.__str__(_k)))
+        _squash = re.sub(r"[^a-z0-9]", "",
+                         _canon(str.__str__(_k)))
+        if _tokens & {"booked", "settled", "confirmed"} \
+                and "unbooked" not in _tokens \
+                and _v is not True and _v is not None:
+            return True
+        if any(w in _squash for w in (
+                "needsreview", "halted", "killswitch",
+                "manualreview")) and _flagged_value(_v):
+            return True
+        if _tokens >= {"r", "net"} and _k != "r_net" \
+                and _v is not None:
+            _twin = _finite(_v)
+            if _twin is None or (_r_main is not None
+                                 and abs(_twin - _r_main)
+                                 > 0.011):
+                return True
+        if _tokens >= {"pnl", "money"} \
+                and _k != "pnl_money" and _v is not None:
+            _twin = _finite(_v)
+            if _twin is None or (
+                    _pnl_main is not None
+                    and abs(_twin) >= 0.005
+                    and abs(_pnl_main) >= 0.005
+                    and (_twin > 0) != (_pnl_main > 0)):
+                return True
+        if _tokens & {"outcome", "settlement", "status",
+                      "state"} and isinstance(_v, str):
+            _vtokens = set(_key_tokens(str.__str__(_v)))
+            if _vtokens & {"unknown", "unbooked", "void",
+                           "cancelled", "canceled",
+                           "pending"}:
+                return True
+    # Nested economics/halt evidence (risk10c):
+    # {"detail": {"r_net": -5, "halted": True}} beside a
+    # clean top row is a second read of the trade.
+    for _k, _v in row.items():
+        if isinstance(_v, (dict, list, tuple)):
+            if _contradiction_fields({_k: _v}):
+                return True
+            _stack = [_v]
+            while _stack:
+                _cur = _stack.pop()
+                if isinstance(_cur, dict):
+                    for _nk, _nv in dict.items(_cur):
+                        if _nk == "r_net" and _nv is not None:
+                            _twin = _finite(_nv)
+                            if _twin is None or (
+                                    _r_main is not None
+                                    and abs(_twin - _r_main)
+                                    > 0.011):
+                                return True
+                        if isinstance(_nv, (dict, list,
+                                            tuple)):
+                            _stack.append(_nv)
+                elif isinstance(_cur, (list, tuple)):
+                    _stack.extend(_cur)
     outcome = row.get("outcome")
     if isinstance(outcome, str):
         canon = _leet_canon(outcome)
@@ -249,8 +333,18 @@ def _unbooked_row(row: dict) -> bool:
                 "unknown", "open", "pending", "unbooked",
                 "void", "cancelled", "canceled")}:
             return True
+        _otokens = set(_key_tokens(str.__str__(outcome)))
+        if _otokens & {"unknown", "open", "pending",
+                       "unbooked", "void", "cancelled",
+                       "canceled"}:
+            return True
         r_value = _finite(row.get("r_net"))
         if r_value is not None and (
+                _otokens & {"win", "won", "profit"}
+                and r_value <= 0
+                or _otokens & {"loss", "lost", "lose"}
+                and r_value >= 0
+                or 
                 canon in {_leet_canon(v) for v in
                           ("win", "won", "profit")}
                 and r_value <= 0
@@ -789,9 +883,16 @@ def _open_state_row(row: dict) -> bool:
     a +2R win in the recap)."""
     for key in ("status", "state", "kind", "type"):
         value = row.get(key)
-        if isinstance(value, str) and _leet_canon(value) \
-                in {_leet_canon(v)
-                    for v in _OPEN_STATE_VALUES}:
+        if isinstance(value, str) and (
+                _leet_canon(value) in {
+                    _leet_canon(v)
+                    for v in _OPEN_STATE_VALUES}
+                # Compound dress (risk10c): "still_open" /
+                # "open_position" / "pending_close" wore a
+                # closed win in the recap.
+                or set(_key_tokens(str.__str__(value))) & {
+                    "open", "opened", "pending", "unclosed",
+                    "working"}):
             return True
     return False
 
@@ -803,10 +904,20 @@ def _is_history_row(row: dict) -> bool:
         return False
     for key in ("symbol", "instrument"):
         sym = row.get(key)
-        if sym is not None and (
-                not isinstance(sym, str)
-                or _canon_label(sym).upper().replace(" ", "")
-                not in _GOLD_SYMBOLS):
+        if sym is None:
+            continue
+        if not isinstance(sym, str):
+            return False
+        # Separator/base64 dress is the same gold symbol
+        # (risk10c: "XAU-USD" / base64 XAUUSD losses were
+        # dropped as foreign, hiding them from totals).
+        _syms = {_canon_label(sym).upper().replace(" ", "")}
+        _syms.add(re.sub(r"[^A-Z0-9=]", "",
+                         _canon_label(sym).upper()))
+        for _var in _encoded_variants(str.__str__(sym)):
+            _syms.add(_canon_label(_var).upper()
+                      .replace(" ", ""))
+        if not _syms & _GOLD_SYMBOLS:
             return False
     # Temporal impossibility (jrnl9b): opened after closed,
     # or a negative hold, is not a closed trade's history.
