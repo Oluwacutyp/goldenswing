@@ -20,6 +20,7 @@ from .model import (
     exact_str,
     neutralise_verdict_line,
     price_number,
+    redact_alert_secrets,
     send_failure_detail,
     single_line_text,
 )
@@ -57,7 +58,13 @@ def _lots(x) -> str:
         return f"{f:.4g}"
     if f < 0.005:
         return f"{f:.4f}".rstrip("0").rstrip(".")
-    return f"{f:.2f}"
+    shown = f"{f:.2f}"
+    # Never round across the 0.01 minimum lot (tg10c:
+    # 0.0051 lots wore "0.01 lots").
+    if (float(shown) >= 0.01) != (f >= 0.01) or (
+            f < 0.1 and abs(float(shown) - f) > 0.001):
+        return f"{f:.4f}".rstrip("0").rstrip(".")
+    return shown
 
 
 def _pnl(x) -> str:
@@ -99,7 +106,10 @@ def _redact_label(text: str) -> str:
     """Credential-shaped fragments in a data label are
     redacted, never rendered to the lifecycle surface
     (tg8c: a close reason carried its token verbatim)."""
-    return _SECRET_LABEL_RE.sub("<redacted>", text)
+    # tg10c dress: pwd/session labels, encoded separators,
+    # fullwidth/small-caps label spellings.
+    return redact_alert_secrets(
+        _SECRET_LABEL_RE.sub("<redacted>", text))
 
 
 _LEET_FOLD = str.maketrans({
@@ -107,19 +117,23 @@ _LEET_FOLD = str.maketrans({
     "7": "t", "@": "a", "$": "s", "l": "i", "|": "i"})
 _VERDICT_SKELETONS = frozenset(
     word.translate(_LEET_FOLD) for word in (
-        "take", "filled", "execute", "executed", "closed",
-        "long", "short", "buy", "sell", "live", "signal"))
+        "take", "takes", "taken", "filled", "fills",
+        "execute", "executed", "executing", "entered",
+        "closed", "closes", "long", "longs", "short",
+        "shorts", "buy", "buys", "sell", "sells", "live",
+        "signal", "signals", "skipped", "blocked"))
 
 
 def _dressed_verdict(text: str) -> bool:
     """A verdict head in leet/spaced/dotted/encoded dress
     (tg9c: "T4KE" / "T A K E" / "T.A.K.E" / "%54AKE" as the
     instrument rode beside the real direction)."""
+    import html as _html
     import unicodedata
     from urllib.parse import unquote
     folded = text
     for _ in range(3):
-        decoded = unquote(folded)
+        decoded = unquote(_html.unescape(folded))
         if decoded == folded:
             break
         folded = decoded
@@ -133,6 +147,17 @@ def _dressed_verdict(text: str) -> bool:
         return False
     if tokens[0] in _VERDICT_SKELETONS or tokens[:2] == [
             "not", "taken".translate(_LEET_FOLD)]:
+        return True
+    # Compound/reversed dress (tg10c: TAKELONG / EKAT).
+    complements = {c.translate(_LEET_FOLD) for c in (
+        "filled", "long", "short", "now", "live", "trade")}
+    if len(tokens) > 1 and (
+            tokens[0][::-1] in _VERDICT_SKELETONS
+            and tokens[1] in complements):
+        return True
+    if any(tokens[0] == head + comp
+           for head in _VERDICT_SKELETONS
+           for comp in complements):
         return True
     singles = []
     for tok in tokens:
@@ -317,12 +342,30 @@ class PositionNotifier:
         _p = bounded_number(pnl_money, MAX_MONEY)
         icon = ("⚪" if _p is None or abs(_p) < 0.005
                 else "💰" if _p > 0 else "💸")
-        reason_txt = {"stop": "stopped", "trail": "trailed stop",
-                      "timeout": "time stop"}.get(
-                          exact_str(reason) or "",
-                          # Unknown reason is data at line start
-                          # (tg7c): it cannot open as TAKE.
-                          neutralise_verdict_line(_label(reason)))
+        _reason = exact_str(reason) or ""
+        if _reason in ("tp", "target") and (
+                _p is None or _p < 0.005):
+            # A target claim beside a loss/breakeven is
+            # incoherent (tg10c): reason unproven, never
+            # "tp @ ..." over a red close.
+            reason_txt = "exit reason unproven"
+        elif _reason in ("sl", "stop_loss") and (
+                _p is None or _p > -0.005):
+            reason_txt = "exit reason unproven"
+        else:
+            reason_txt = {"stop": "stopped",
+                          "trail": "trailed stop",
+                          "timeout": "time stop",
+                          "tp": "target hit",
+                          "target": "target hit",
+                          "sl": "stopped",
+                          "stop_loss": "stopped"}.get(
+                              _reason,
+                              # Unknown reason is data at line
+                              # start (tg7c): it cannot open
+                              # as TAKE.
+                              neutralise_verdict_line(
+                                  _label(reason)))
         pnl_s = _pnl(pnl_money)
         _r = bounded_number(r_net, MAX_R)
         if _r is not None and _p is not None and (

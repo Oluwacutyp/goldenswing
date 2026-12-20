@@ -96,6 +96,14 @@ _BOT_TOKEN_RE = re.compile(r"(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,}")
 # (token%3D.., token&#61;..).  The key must be followed by a
 # separator, so tokenizer=/secretary=/author: survive.
 _SEP = r"(?:[_\-.]|%5f|%2d|%2e)?"
+# Round10 vocabulary (tg10a): synonym keys (passphrase/passcode/
+# seed_phrase/mnemonic/otp), compound keys with any prefix
+# (session_key/signing_key/app_password), suffix compounds
+# (token_value/password_hash/tokenValue), glued prefixes
+# (mytoken/topsecret) and reversed keys (nekot/drowssap) all
+# rode out unredacted.  A separator is still required after the
+# key, so tokenizer=/secretary=/monkey=/token_count= survive;
+# the compound prefix needs its own separator, so hotkey= does.
 _SECRET_KV_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])"
     r"((?:b[0o]t" + _SEP + r")?t[0o]k[3e]n"
@@ -105,15 +113,77 @@ _SECRET_KV_RE = re.compile(
     r"|(?:[a@]cc[3e]ss|pr[1i]v[a@]t[3e]|s[3e]cr[3e]t|cl[1i][3e]nt)"
     + _SEP + r"(?:k[3e]y|s[3e]cr[3e]t)"
     r"|p[a@][s5][s5]w[0o]rd|p[a@][s5][s5]wd|pwd"
+    r"|p[a@][s5][s5]phr[a@][s5][3e]|p[a@][s5][s5]c[0o]d[3e]"
+    r"|s[3e][3e]d" + _SEP + r"phr[a@][s5][3e]|mn[3e]m[0o]n[1i]c"
+    r"|t?[0o]tp"
+    r"|[a-z][a-z0-9]{0,20}[_\-.]"
+    r"(?:k[3e]y|s[3e]cr[3e]t|t[0o]k[3e]n|p[a@][s5][s5]w[0o]rd"
+    r"|p[a@][s5][s5]phr[a@][s5][3e])"
+    r"|(?:t[0o]k[3e]n|s[3e]cr[3e]t|p[a@][s5][s5]w[0o]rd)" + _SEP
+    + r"(?:v[a@]lu[3e]|h[a@][s5]h)"
+    r"|[a-z]{1,16}(?:t[0o]k[3e]n|s[3e]cr[3e]t"
+    r"|p[a@][s5][s5]w[0o]rd|p[a@][s5][s5]phr[a@][s5][3e])"
+    r"|n[3e]k[0o]t|dr[0o]w[s5][s5][a@]p|t[3e]rc[3e][s5]"
     r"|s[3e]cr[3e]t|cr[3e]d[3e]nt[1i][a@]ls?"
     r"|[a@]uth[0o]r[1i]z[a@]t[1i][0o]n|[a@]uth)"
-    r"([\"']?\s*(?:[:=]|%3[da]|&#(?:61|58|x3d|x3a);)\s*[\"']?)"
+    r"([\"']?\s*(?::=|=>|->|[:=]|\||%3[da]"
+    r"|&#(?:61|58|x3d|x3a);)\s*[\"']?)"
+    r"[^\s\"',}]+")
+#: Plural secret keys redact only on an assignment separator
+#: (tg10a): "tokens=<secret>" is a leak, "tokens: 5 counted"
+#: is a count and survives.
+_SECRET_PLURAL_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])"
+    r"((?:[a-z][a-z0-9]{0,20}[_\-.])?"
+    r"(?:t[0o]k[3e]ns|s[3e]cr[3e]ts|p[a@][s5][s5]w[0o]rds"
+    r"|p[a@][s5][s5]phr[a@][s5][3e]s|k[3e]ys))"
+    r"([\"']?\s*(?::=|=>|=|%3d|&#(?:61|x3d);)\s*[\"']?)"
+    r"[^\s\"',}]+")
+#: CamelCase compounds (tg10a): privateKey=/sessionToken= — the
+#: capital boundary is the separator, so monkey=/turkey= survive.
+_SECRET_CAMEL_RE = re.compile(
+    r"(?<![A-Za-z0-9])"
+    r"([a-z][a-zA-Z0-9]{0,30}?"
+    r"(?:Key|Token|Secret|Password|Passphrase))"
+    r"([\"']?\s*(?::=|=>|->|[:=]|\|)\s*[\"']?)"
     r"[^\s\"',}]+")
 _BEARER_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])(bearer\s+)[^\s\"',}]+")
 #: Literal \uXXXX escapes in rendered text ("\\u0074oken=")
 #: decode for the detection pass (tg9a).
 _U_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+#: Small-caps letters (tg10a): "ᴛᴏᴋᴇɴ=" is "token=" wearing a
+#: font NFKD does not fold.
+_SMALLCAPS = str.maketrans({
+    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
+    "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
+    "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
+    "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+    "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z",
+})
+_PCT_RE = re.compile(r"%([0-9a-fA-F]{2})")
+_ENTITY_RE = re.compile(r"&#(?:x([0-9a-fA-F]+)|(\d+));")
+
+
+def _decode_dress(text: str) -> str:
+    """Percent/entity dress decoded, repeatedly (tg10a):
+    double-encoded "token%253D.." / "%2574oken=" / "token&#37;3D.."
+    is still a token assignment.  Bounded rounds, ASCII only —
+    a dress byte outside ASCII names no secret key."""
+    for _round in range(3):
+        decoded = _PCT_RE.sub(
+            lambda m: chr(int(m.group(1), 16))
+            if int(m.group(1), 16) < 128 else m.group(0), text)
+        decoded = _ENTITY_RE.sub(
+            lambda m: chr(int(m.group(1) or m.group(2),
+                              16 if m.group(1) else 10))
+            if int(m.group(1) or m.group(2),
+                   16 if m.group(1) else 10) < 128
+            else m.group(0), decoded)
+        if decoded == text:
+            break
+        text = decoded
+    return text
 
 
 def _clean_reply_text(text, limit: int) -> str:
@@ -137,7 +207,9 @@ def _redact_raw(text: str) -> str:
     text = _BOT_URL_RE.sub("/bot<redacted>/", text)
     text = _BOT_TOKEN_RE.sub("<redacted>", text)
     text = _BEARER_RE.sub(r"\1<redacted>", text)
-    return _SECRET_KV_RE.sub(r"\1\2<redacted>", text)
+    text = _SECRET_KV_RE.sub(r"\1\2<redacted>", text)
+    text = _SECRET_PLURAL_RE.sub(r"\1\2<redacted>", text)
+    return _SECRET_CAMEL_RE.sub(r"\1\2<redacted>", text)
 
 
 def _redact_text(text: str) -> str:
@@ -155,6 +227,9 @@ def _redact_text(text: str) -> str:
     folded = _U_ESCAPE_RE.sub(
         lambda m: chr(int(m.group(1), 16)), text[:65536]) \
         if len(text) <= 65536 else text
+    if len(folded) <= 65536:
+        # Double-encoded dress + small-caps keys (tg10a).
+        folded = _decode_dress(folded).translate(_SMALLCAPS)
     folded = unicodedata.normalize("NFKD", folded)
     folded = "".join(
         ch for ch in folded
@@ -420,15 +495,19 @@ class CallbackRegistry:
                 return None
             return claims, lock
 
-    def _claim(self, action: AlertAction, alert_id: str) -> str | None:
-        """Claim (alert, action) or return a duplicate refusal."""
+    def _claim(self, action: AlertAction, alert_id: str):
+        """(refusal, snapshot): claim (alert, action) or refuse.
+
+        The snapshot is the claim store as claimed (tg10a): a
+        handler that clears/swaps/pops the store mid-tap must
+        not erase done claims — _finish_claim restores them."""
         try:
-            store = self._claim_store()
+            store = CallbackRegistry._claim_store(self)
         except BaseException:  # noqa: BLE001 — claim seam total
             store = None
         if store is None:
             return (f"⛔ {action.value} refused — duplicate-tap "
-                    "claim unavailable; nothing acted.")
+                    "claim unavailable; nothing acted."), None
         claims, lock = store
         key = (alert_id, action.value)
         with lock:
@@ -437,7 +516,7 @@ class CallbackRegistry:
                 # scan a degenerate store on every tap.
                 return (f"⛔ {action.value} refused — "
                         "duplicate-tap claim unreadable; "
-                        "nothing acted.")
+                        "nothing acted."), None
             for old_key, state in list(claims.items()):
                 if type(old_key) is not tuple or len(old_key) != 2 \
                         or type(old_key[0]) is not str \
@@ -450,7 +529,7 @@ class CallbackRegistry:
                     # reset/overwrite a claim we cannot read.
                     return (f"⛔ {action.value} refused — "
                             "duplicate-tap claim unreadable; "
-                            "nothing acted.")
+                            "nothing acted."), None
                 old_id, old_action = old_key
                 if old_id != alert_id:
                     continue
@@ -458,12 +537,12 @@ class CallbackRegistry:
                     return (f"⏭ {action.value} already "
                             f"{'in progress' if state == 'inflight' else 'done'} "
                             "for this alert — duplicate tap "
-                            "ignored, nothing acted twice.")
+                            "ignored, nothing acted twice."), None
                 if state == "inflight":
                     return (f"⏭ {action.value} already in progress "
                             f"for this alert ({old_action} is "
                             "acting) — duplicate tap ignored, "
-                            "nothing acted twice.")
+                            "nothing acted twice."), None
             if len(claims) >= _MAX_CLAIMS:
                 for old_key, state in list(claims.items()):
                     if state == "done":
@@ -471,12 +550,13 @@ class CallbackRegistry:
                         break
                 else:
                     return (f"⛔ {action.value} refused — too many "
-                            "actions in flight; nothing acted.")
+                            "actions in flight; nothing acted."), None
+            snapshot = dict(claims)
             claims[key] = "inflight"
-            return None
+            return None, snapshot
 
     def _finish_claim(self, action: AlertAction, alert_id: str,
-                      *, keep: bool = True) -> None:
+                      *, keep: bool = True, snapshot=None) -> None:
         # Kept done on acted/ambiguous outcomes (tg7a): a
         # handler that raised or returned junk may have placed
         # the order before failing — at-most-once, never invite
@@ -484,11 +564,20 @@ class CallbackRegistry:
         # handler's explicit pre-send refusal reply (below),
         # matching its own claim rollback.
         try:
-            store = self._claim_store()
+            store = CallbackRegistry._claim_store(self)
             if store is None:
                 return
             claims, lock = store
             with lock:
+                # Restore done claims a mid-tap store mutation
+                # erased (tg10a): clearing/swapping/popping the
+                # store during the handler re-armed this tap and
+                # every earlier done Execute.
+                if type(snapshot) is dict:
+                    for old_key, state in snapshot.items():
+                        if state == "done" \
+                                and old_key not in claims:
+                            claims[old_key] = "done"
                 if keep:
                     claims[(alert_id, action.value)] = "done"
                 elif claims.get((alert_id, action.value)) \
@@ -558,7 +647,11 @@ class CallbackRegistry:
                 False, action, alert_id,
                 "no callback handler registered — the execution phase "
                 "is not wired yet; nothing was executed")
-        refusal = self._claim(action, alert_id)
+        # Unbound internal calls (tg10a): a lying subclass
+        # overriding _claim/_finish_claim to no-ops bypassed the
+        # duplicate-tap claim entirely and Execute replayed.
+        refusal, snapshot = CallbackRegistry._claim(
+            self, action, alert_id)
         if refusal is not None:
             return CallbackResult(False, action, alert_id, refusal)
         try:
@@ -567,7 +660,8 @@ class CallbackRegistry:
             # breaks the poll loop (SystemExit included, tg7a —
             # commands dispatch already caught BaseException);
             # the failure is the reply, named, redacted, bounded.
-            self._finish_claim(action, alert_id)
+            CallbackRegistry._finish_claim(
+                self, action, alert_id, snapshot=snapshot)
             return CallbackResult(
                 False, action, alert_id,
                 f"{action.value} failed: {_safe_exc(exc)}")
@@ -586,19 +680,40 @@ class CallbackRegistry:
         if exact_reply is not None:
             # Homoglyph/leet respellings fold too (tg9a):
             # "оutcome"/"0utcome"/"unkn0wn" re-armed Execute.
+            # Synonym/fullwidth/small-caps/encoded ambiguity
+            # folds too (tg10a), over the whole bounded reply —
+            # "may have filled", "unknown outcome", a fullwidth
+            # OUTCOME UNKNOWN, or the phrase past char 512 all
+            # released the claim and Execute replayed.
+            folded = _decode_dress(
+                exact_reply[:4096]).translate(_SMALLCAPS)
+            folded = unicodedata.normalize("NFKD", folded)
+            folded = "".join(
+                ch for ch in folded
+                if not unicodedata.category(ch).startswith("M"))
             folded = _INVISIBLE_RE.sub(
-                "", exact_reply[:512]).translate(
-                    _HOMOGLYPHS).lower()
+                "", folded).translate(_HOMOGLYPHS).lower()
             folded = folded.translate(str.maketrans(
                 {"0": "o", "1": "i", "3": "e", "4": "a",
                  "5": "s", "@": "a"}))
             folded = re.sub(r"[^a-z]+", "", folded)
+        ambiguous = any(phrase in folded for phrase in (
+            "outcomeunknown", "unknownoutcome", "outcomeunclear",
+            "unclearoutcome", "outcomesunknown",
+            "mayhavefilled", "mighthavefilled",
+            "couldhavefilled", "possiblyfilled",
+            "mayhaveexecuted", "possiblyexecuted",
+            "fillunknown", "unknownfill", "indeterminate",
+            "stateunknown", "statusunknown", "ambiguousfill",
+            "fillambiguous"))
         refused = exact_reply is not None \
             and exact_reply.startswith(
                 f"⛔ {action.value.upper()} ") \
             and " refused" in exact_reply[:96] \
-            and "outcomeunknown" not in folded
-        self._finish_claim(action, alert_id, keep=not refused)
+            and not ambiguous
+        CallbackRegistry._finish_claim(
+            self, action, alert_id, keep=not refused,
+            snapshot=snapshot)
         if exact_reply is None or not _clean_reply_text(
                 _redact_text(exact_reply[:4096]), 1000).strip():
             # Junk/empty reply (tg7a): the handler WAS invoked

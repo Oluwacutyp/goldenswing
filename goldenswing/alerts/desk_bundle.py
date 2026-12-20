@@ -41,6 +41,7 @@ from .model import (
     exact_dict,
     exact_str,
     neutralise_verdict_line,
+    redact_alert_secrets,
     single_line_text,
     snapshot_bytes,
 )
@@ -437,7 +438,8 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
     # The caption crosses to a public draft queue: a filesystem
     # path or credential-shaped fragment in it is disclosure,
     # never desk copy (web5b).
-    if re.search(r"(?:^|\s)(?:/home/|/Users/|/root/|/tmp/|"
+    if redact_alert_secrets(caption) != caption or re.search(
+            r"(?:^|\s)(?:/home/|/Users/|/root/|/tmp/|"
                  r"[A-Za-z]:[\\/]|~/|\\\\[^\\\s]+\\)",
                  caption) or re.search(
             r"(?i)\b(?:access[\s_-]?token|api[\s_-]?key|"
@@ -542,7 +544,7 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
             lo = 100.0 * (wins or 0) / trades
             hi = 100.0 * (trades - (losses or 0)) / trades
             if (wins is not None or losses is not None) and \
-                    not lo - 1.0 <= win_rate <= hi + 1.0:
+                    not lo - 0.51 <= win_rate <= hi + 0.51:
                 win_rate = None
         if wins is not None and wins == trades and \
                 pnl is not None and pnl < 0:
@@ -555,7 +557,7 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
             pnl = win_rate = None
         elif wins and not losses and (
                 (pnl is not None and pnl < 0)
-                or (win_rate is not None and win_rate < 99.0)):
+                or (win_rate is not None and win_rate < 99.49)):
             # All wins cannot average negative / sub-100% when
             # every close is decided; partially decided books
             # keep the reachable-range check below.
@@ -563,15 +565,18 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
                 pnl = win_rate = None
         elif losses and not wins and wins + losses == trades and (
                 (pnl is not None and pnl > 0)
-                or (win_rate is not None and win_rate > 1.0)):
+                or (win_rate is not None and win_rate > 0.51)):
             pnl = win_rate = None
         if win_rate is not None and trades:
             # Wins+losses known: the remainder are
             # breakevens, so the win rate is wins/trades
             # exactly (tg8c: 1W/0L/1BE wore win_rate=100).
             exact_rate = 100.0 * wins / trades
-            if not exact_rate - 1.0 <= win_rate \
-                    <= exact_rate + 1.0:
+            # Integer-percent rounding is the only dress
+            # (tg10c: 51% over a true 50%, 99.2% over a
+            # true 100%, rode the family manifest).
+            if not exact_rate - 0.51 <= win_rate \
+                    <= exact_rate + 0.51:
                 win_rate = None
         if pnl is not None and trades and (
                 (wins == trades and pnl < 0.005)

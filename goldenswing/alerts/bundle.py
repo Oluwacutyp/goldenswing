@@ -33,6 +33,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import time
 import unicodedata
@@ -44,6 +45,7 @@ from .model import (
     exact_sequence,
     exact_str,
     finite_number,
+    redact_alert_secrets,
     snapshot_bytes,
 )
 
@@ -102,6 +104,14 @@ def _validate_member_name(name, is_dir: bool = False) -> str:
     if unicodedata.normalize("NFC", name) != name:
         raise ValueError(
             f"bundle member name {name!r} is not NFC-normalised")
+    # A secret-shaped member name is disclosure in every
+    # listing (tg10c: "token-<secret>.txt" rode the
+    # manifest): label+value dress across -/_ separators.
+    _spaced = name.replace("-", " ").replace("_", " ")
+    if redact_alert_secrets(_spaced) != _spaced or \
+            redact_alert_secrets(name) != name:
+        raise ValueError(
+            f"bundle member name {name!r} carries a credential")
     body = name.removesuffix("/")
     # Reserved under every respelling (tg7c): case/NFKC/dir
     # forms of the contract manifest collide with it on
@@ -171,7 +181,11 @@ def _validate_text(value, field: str) -> str:
     # Manifest metadata crosses hosts (tg8c): a credential
     # or filesystem path in created_by/kind is disclosure
     # packed into every bundle, never a family label.
-    if _SECRET_TEXT_RE.search(value):
+    if _SECRET_TEXT_RE.search(value) or \
+            redact_alert_secrets(value) != value:
+        # tg10c dress: provider prefixes, encoded/space
+        # separators, session/chat/cookie/authorization and
+        # small-caps labels all rode created_by verbatim.
         raise ValueError(
             f"bundle {field} carries a path/credential")
     return value
@@ -250,9 +264,17 @@ def file_member(name: str, path: str | Path) -> dict:
         raise ValueError(f"file_member path {p} is not a regular file")
     # Size and hash from ONE read: stat-then-hash recorded a size
     # the hashed bytes never had when the file changed between.
+    # O_NOFOLLOW pins the checked file (tg10c TOCTOU: a
+    # symlink swapped in after the check hashed its target).
     digest = hashlib.sha256()
     size = 0
-    with open(p, "rb") as fh:
+    _flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        _fd = os.open(p, _flags)
+    except OSError as exc:
+        raise ValueError(
+            f"file_member path {p} is not a regular file") from exc
+    with os.fdopen(_fd, "rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             digest.update(chunk)
             size += len(chunk)
@@ -272,7 +294,8 @@ def bundle_manifest(members, *, created_by: str, kind: str = "",
     kind = exact_str(kind)
     if kind is None or len(kind) > _MAX_TEXT_LEN or any(
             not ch.isprintable() for ch in kind) \
-            or _SECRET_TEXT_RE.search(kind):
+            or _SECRET_TEXT_RE.search(kind) \
+            or redact_alert_secrets(kind) != kind:
         raise TypeError("bundle kind is not clean text")
     if created_at is None:
         created = time.time()

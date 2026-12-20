@@ -547,7 +547,13 @@ def _write_alert_locked(out, safe_id, safe_channel, payloads):
                     "a hardlink; refusing to guess")
         except OSError:
             pass
-        _suffix = other.suffix.lower()
+        # tg10b: trailing dot/space and NTFS stream
+        # suffixes are the same claim file on Windows
+        # (``a1.email.txt.`` / ``a1.email.txt:evil`` hid a
+        # conflicting claim from the suffix check).
+        _claim_name = other.name.split(":", 1)[0].rstrip(" .")
+        _suffix = ("." + _claim_name.rsplit(".", 1)[-1].lower()
+                   if "." in _claim_name else "")
         if _suffix == ".json":
             # A case-respelled meta beside the real one is a
             # second, contradictory claim.

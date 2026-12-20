@@ -258,10 +258,14 @@ def _fmt_px(x: float) -> str:
 
 
 def _fmt_mult(x: float) -> str:
-    """An ATR multiple, never a fabricated 0.0x (tg8c)."""
+    """An ATR multiple, never a fabricated 0.0x (tg8c) and
+    never rounded across 1.0x (tg10c: 0.96x wore "1.0x")."""
     if abs(x) < 0.05:
         return f"{x:.4g}"
-    return f"{x:.1f}"
+    shown = f"{x:.1f}"
+    if (float(shown) >= 1.0) != (x >= 1.0):
+        return f"{x:.2f}"
+    return shown
 
 
 class _Facts:
@@ -371,6 +375,14 @@ def _parse(factors) -> _Facts:
         for _pattern, _attr in _OPPOSABLE:
             if _negated(_pattern, s):
                 negated.add(_attr)
+        # Explicit negation of a non-opposable fact is
+        # dissent too (tg10c: "no liquidity sweep..." beside
+        # a trend claim narrated clean, dissent hidden).
+        if any(_negated(_p, s) for _p in (
+                _SWEEP, _FRESH, _DISP, _LEVEL, _ROOM,
+                _PENALTY, _ZONE, _CLOUD_ABOVE, _CLOUD_BELOW,
+                _CLOUD_IN, _FIB, _FIB_CAP, _MOM)):
+            f.conflict = True
         m = _search(_SWEEP, s)
         if m:
             level = _token_num(m.group(2))
@@ -430,13 +442,22 @@ def _parse(factors) -> _Facts:
             continue
         m = _search(_COMPRESSED, s)
         if m:
-            if _token_percentile(m.group(1)) is not None:
+            _pct = _token_percentile(m.group(1))
+            if _pct is not None and _pct < 90:
                 f.compressed = True
+            elif _pct is not None:
+                # Percentile contradicts the regime claim
+                # (tg10c: compressed at ATR p99 narrated
+                # coiled): dropped and flagged.
+                f.conflict = True
             continue
         m = _search(_EXPANDED, s)
         if m:
-            if _token_percentile(m.group(1)) is not None:
+            _pct = _token_percentile(m.group(1))
+            if _pct is not None and _pct > 10:
                 f.expanded = True
+            elif _pct is not None:
+                f.conflict = True
             continue
         if _search(_EXTENDED, s):
             f.extended = True
@@ -461,8 +482,11 @@ def _parse(factors) -> _Facts:
             continue
         m = _search(_SQUEEZE, s)
         if m:
-            if _token_percentile(m.group(1)) is not None:
+            _pct = _token_percentile(m.group(1))
+            if _pct is not None and _pct < 90:
                 f.squeezed = True
+            elif _pct is not None:
+                f.conflict = True
             continue
         if _search(_WALK_OPP, s):
             f.walk_opp = True
@@ -514,10 +538,13 @@ def _parse(factors) -> _Facts:
     # narrated the cross as fact): the fact drops and the
     # contradiction is flagged, in either order.
     for attr in negated:
+        # Dissent flags even when the fact was never claimed
+        # (tg10c: sweep + "no fresh TK cross" narrated with
+        # no weak spot).
+        f.conflict = True
         if getattr(f, attr, None):
             setattr(f, attr, False if isinstance(
                 getattr(f, attr), bool) else None)
-            f.conflict = True
     return f
 
 
@@ -555,9 +582,14 @@ def narrate(signal_ctx) -> str:
     score = None
     has_evidence = False
     try:
-        factors = _get(signal_ctx, "factors", default=[])
+        # Snapshot each sequence AS READ (tg10c callback
+        # TOCTOU: a score getter mutating the factors list
+        # after it was read rewrote the narration).
+        factors = _exact_sequence(
+            _get(signal_ctx, "factors", default=[])) or []
         direction = _get(signal_ctx, "direction", default=None)
-        targets = _get(signal_ctx, "targets", default=[])
+        targets = _exact_sequence(
+            _get(signal_ctx, "targets", default=[])) or []
         score = _get(signal_ctx, "score", default=None)
         # A dict's keys or a string's characters are not
         # factors; anything but a list/tuple narrates nothing.
@@ -656,9 +688,8 @@ def narrate(signal_ctx) -> str:
             adj = "Strong displacement" if f.disp_strong else "Displacement"
             s2.append(f"{adj.lower()} ran {_fmt_mult(f.disp)}x ATR")
         if f.momentum is not None:
-            _mom = f"{f.momentum:+.4g}" \
-                if abs(f.momentum) < 0.05 \
-                else f"{f.momentum:+.1f}"
+            _mom = ("+" if f.momentum > 0 else "-") \
+                + _fmt_mult(abs(f.momentum))
             s2.append(f"momentum aligned ({_mom} ATR)")
         if f.level:
             s2.append(f"reacting at an {f.level}")

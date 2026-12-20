@@ -268,7 +268,12 @@ def _redact_password(text: str, password: str) -> str:
 _SECRET_SHAPE_RE = re.compile(
     r"(?i)\b(?:access[\s_-]?token|api[\s_-]?key|"
     r"secret[\s_-]?key|private[\s_-]?key|token|secret|"
-    r"password|passwd|auth|credential)"
+    # tg10b: credential synonyms tg8c did not name rode
+    # the email body verbatim (seedphrase/authcode/...).
+    r"seed[\s_-]?phrase|recovery[\s_-]?phrase|"
+    r"auth[\s_-]?code|passkey|session[\s_-]?id|"
+    r"mnemonic|passphrase|passcode|cookie|otp|totp|"
+    r"iban|cvv|password|passwd|auth|credential)"
     r"\s*(?:[:=]|\bis\b|\s)\s*\S+"
     r"|\bBearer\s+\S+"
     r"|\b\d{5,}:[A-Za-z0-9_-]{20,}\b"
@@ -595,6 +600,12 @@ class EmailSender:
                 if user and password:
                     smtp.login(user, password)
                 refused = smtp.send_message(msg)
+            # tg10b: stored refusals decide — a dict
+            # subclass whose __bool__ claims empty over a
+            # stored refusal booked a refused recipient
+            # as delivered.
+            refused = exact_dict(refused) \
+                if isinstance(refused, dict) else refused
             if refused:
                 # send_message returns per-recipient refusals
                 # instead of raising when some are refused —

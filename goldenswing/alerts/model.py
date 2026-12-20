@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 import hashlib
+import html as _html
 import itertools
 import math
 import numbers
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 from types import SimpleNamespace
+from urllib.parse import unquote as _unquote
 
 from .narrator import format_score, narrate
 
@@ -230,8 +232,24 @@ def single_line_text(value, default: str = "",
 
 
 _VERDICT_HEADS = frozenset({
-    "take", "filled", "execute", "closed", "long", "short",
-    "buy", "sell"})
+    "take", "takes", "taken", "filled", "fills", "execute",
+    "executed", "executing", "execution", "entered",
+    "entering", "closed", "closes", "closing", "long",
+    "longs", "short", "shorts", "buy", "buys", "sell",
+    "sells", "live", "signal", "signals", "skipped",
+    "blocked", "refused", "rejected", "verdict"})
+_VERDICT_PAIRS = frozenset({
+    ("not", "taken"), ("no", "trade"), ("order", "filled"),
+    ("order", "executed"), ("position", "open"),
+    ("position", "opened"), ("entry", "refused"),
+    ("entry", "taken"), ("entry", "filled"),
+    ("now", "long"), ("now", "short"), ("went", "long"),
+    ("went", "short"), ("trade", "refused"),
+    ("trade", "skipped"), ("trade", "blocked")})
+_VERDICT_COMPLEMENTS = frozenset({
+    "filled", "taken", "long", "short", "buy", "sell",
+    "now", "live", "signal", "trade", "position", "order",
+    "open", "opened", "executed", "closed"})
 _VERDICT_CONFUSABLES = str.maketrans({
     "\u0442": "t", "\u0430": "a", "\u043a": "k",
     "\u0435": "e", "\u043e": "o", "\u0441": "c",
@@ -251,6 +269,99 @@ _VERDICT_LEET = str.maketrans({
     "7": "t", "8": "b"})
 
 
+_SECRET_LABELS = frozenset({
+    "token", "accesstoken", "bottoken", "authtoken",
+    "apikey", "secretkey", "privatekey", "sshkey", "secret",
+    "password", "passwd", "pwd", "auth", "authorization",
+    "credential", "credentials", "cookie", "session",
+    "sessionid", "chatid", "ownerid", "mirrorid",
+    "accountid"})
+_SECRET_PROVIDER_RE = re.compile(
+    r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b"
+    r"|\b(?:sk_live_|sk_test_|rk_live_|rk_test_|whsec_|"
+    r"sk-proj-|sk-|gh[pousr]_|github_pat_|glpat-|xai-|hf_|"
+    r"npm_|pypi-|dop_v1_|xox[baprs]-)[A-Za-z0-9_-]{8,}\b"
+    r"|\bSG\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+    r"|\bAIza[A-Za-z0-9_-]{20,}\b"
+    r"|\bya29\.[A-Za-z0-9_-]{8,}\b"
+    r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
+    r"[A-Za-z0-9_-]{4,}\b"
+    r"|://[^\s/@:]+:[^\s/@]+@"
+    r"|-{2,}BEGIN [A-Z ]*PRIVATE KEY-{2,}(?:\s+\S+)?")
+
+
+def _skeleton_word(word: str) -> str:
+    """One word past fullwidth/small-caps/homoglyph/leet
+    dress, alphanumerics only (tg10c secret/claim labels)."""
+    folded = unicodedata.normalize("NFKD", word).casefold()
+    folded = "".join(
+        ch for ch in folded
+        if not unicodedata.category(ch).startswith("M"))
+    folded = folded.translate(_VERDICT_CONFUSABLES)
+    folded = folded.translate(_VERDICT_LEET)
+    return re.sub(r"[^a-z0-9]", "", folded)
+
+
+def redact_alert_secrets(text: str) -> str:
+    """Credential-shaped fragments redacted in every dress
+    (tg10c): space/encoded separators, leet/fullwidth/
+    small-caps labels, auth/pwd/session/credential labels,
+    provider prefixes and private-key headers.  A label
+    followed by an ordinary short word ("token budget") is
+    prose and rides; an explicit separator or a secret-
+    shaped value redacts."""
+    text = exact_str(text)
+    if text is None:
+        return ""
+    text = _SECRET_PROVIDER_RE.sub("<redacted>", text)
+    words = list(re.finditer(r"\S+", text))
+    if not words:
+        return text
+    redact: set[int] = set()
+    for i, match in enumerate(words):
+        word = match.group(0)
+        encoded = re.split(r"%(?:3d|3a|20|09)", word,
+                           flags=re.IGNORECASE)
+        if len(encoded) > 1 and encoded[1] and \
+                _skeleton_word(encoded[0]) in _SECRET_LABELS:
+            redact.add(i)
+            continue
+        labelled = re.split(r"[:=]", word, maxsplit=1)
+        if len(labelled) > 1 and labelled[1] and \
+                _skeleton_word(labelled[0]) in _SECRET_LABELS:
+            redact.add(i)
+            continue
+        if _skeleton_word(word) not in _SECRET_LABELS:
+            continue
+        explicit = word.rstrip().endswith((":", "="))
+        j = i + 1
+        if j < len(words) and _skeleton_word(
+                words[j].group(0)) in ("basic", "bearer",
+                                       "digest", "is"):
+            if j + 1 < len(words):
+                redact.update((j, j + 1))
+            continue
+        if j >= len(words):
+            continue
+        value = words[j].group(0).strip(".,;)\"'")
+        secretish = len(value) >= 12 or (
+            len(value) >= 8 and any(
+                ch.isdigit() for ch in value))
+        if explicit or secretish:
+            redact.add(j)
+    if not redact:
+        return text
+    out, pos = [], 0
+    for i, match in enumerate(words):
+        out.append(text[pos:match.start()])
+        out.append("<redacted>" if i in redact
+                   else match.group(0))
+        pos = match.end()
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def neutralise_verdict_line(text: str) -> str:
     """Dynamic text that would OPEN a line as a trade verdict
     (TAKE / NOT TAKEN / FILLED / LONG ..., fullwidth and
@@ -259,7 +370,15 @@ def neutralise_verdict_line(text: str) -> str:
     "✅ TAKE — LONG filled" line inside the alert, mirroring
     as a fill that never happened).  TAKE is only ever the
     outcome card's word, never a data field's."""
-    folded = unicodedata.normalize("NFKD", text).casefold()
+    # Encoded dress decodes for detection (tg10c:
+    # "%54%41%4b%45" / "&#84;AKE" opened a verdict line).
+    decoded = text
+    for _ in range(3):
+        nxt = _unquote(_html.unescape(decoded))
+        if nxt == decoded:
+            break
+        decoded = nxt
+    folded = unicodedata.normalize("NFKD", decoded).casefold()
     folded = "".join(
         ch for ch in folded
         if not unicodedata.category(ch).startswith("M"))
@@ -292,7 +411,17 @@ def neutralise_verdict_line(text: str) -> str:
     # tg8b: an MT5 lifecycle headline is a verdict too — a
     # factor reading ``MT5 FILL forged ticket 9`` rendered as
     # its own bullet line inside a genuine alert.
-    if tokens and (fragment_verdict
+    # Synonym/plural/compound/reversed dress (tg10c:
+    # TAKES / ENTERED / ORDER FILLED / TAKELONG / EKAT
+    # beside a complement all open as a verdict).
+    pair_verdict = len(tokens) > 1 and (
+        tuple(tokens[:2]) in _VERDICT_PAIRS
+        or (tokens[0][::-1] in _VERDICT_HEADS
+            and tokens[1] in _VERDICT_COMPLEMENTS)
+        or any(tokens[0] == head + comp
+               for head in _VERDICT_HEADS
+               for comp in _VERDICT_COMPLEMENTS))
+    if tokens and (fragment_verdict or pair_verdict
                    or _variants(tokens[0]) & _VERDICT_HEADS
                    or tokens[:2] == ["not", "taken"] or
                    (tokens[0] == "mt5" and len(tokens) > 1 and
@@ -484,6 +613,17 @@ def _timestamp_text(ts) -> str:
     exact = exact_datetime(ts)
     if exact is None:
         return "unknown time"
+    # A future-dated signal bar is flagged, never dressed
+    # as a live stamp (tg10c; clock skew is minutes).
+    try:
+        aware = exact if exact.tzinfo is not None else \
+            exact.replace(tzinfo=timezone.utc)
+        if aware > datetime.now(timezone.utc) + timedelta(
+                minutes=5):
+            return (exact.strftime("%Y-%m-%d %H:%M")
+                    + " FUTURE-DATED")
+    except Exception:  # noqa: BLE001 — junk stamp is unknown
+        return "unknown time"
     try:
         if exact.tzinfo is not None:
             offset = exact.utcoffset()
@@ -503,9 +643,24 @@ def _clean_factors(factors) -> list[str]:
         return []
     out = []
     for factor in factors[:MAX_FACTORS]:
-        cleaned = single_line_text(factor, "", 500)
+        cleaned = redact_alert_secrets(
+            single_line_text(factor, "", 500))
         if cleaned:
             out.append(cleaned)
+    if len(factors) > MAX_FACTORS:
+        # Truncation never hides dissent (tg10c: the 51st
+        # factor's NOT TAKEN vanished behind 50 ok factors):
+        # the overflow is named and a verdict-shaped dropped
+        # factor rides as a demoted note.
+        dropped = factors[MAX_FACTORS:]
+        for factor in dropped:
+            cleaned = redact_alert_secrets(
+                single_line_text(factor, "", 500))
+            if cleaned and neutralise_verdict_line(
+                    cleaned).startswith("note:"):
+                out.append(cleaned)
+                break
+        out.append(f"… (+{len(dropped)} more factors)")
     return out
 
 
@@ -518,16 +673,20 @@ def build_alert_text(a: Alert) -> str:
     unknown, T3 is never renumbered into it), a single zone bound
     leaves the other unknown, and GOLDEN derives from the score
     threshold, not a flag that can contradict it."""
-    label = a.direction_label
+    # Label derives from the one direction snapshot (tg10c:
+    # a duck alert's direction_label claimed LONG over short
+    # geometry validation).
     side = direction_value(getattr(a, "direction", None))
+    label = {1: "LONG", -1: "SHORT"}.get(side, "UNKNOWN")
     icon = {"LONG": "🟢", "SHORT": "🔴"}.get(label, "⚪")
     arrow = {"LONG": "▲", "SHORT": "▼"}.get(label, "•")
-    instrument = single_line_text(
-        getattr(a, "instrument", None), "unknown", 64) or "unknown"
-    mode = single_line_text(getattr(a, "mode", None), "unknown", 32) \
+    instrument = redact_alert_secrets(single_line_text(
+        getattr(a, "instrument", None), "unknown", 64)) \
         or "unknown"
-    kind = single_line_text(getattr(a, "kind", None), "unknown", 64) \
-        or "unknown"
+    mode = redact_alert_secrets(single_line_text(
+        getattr(a, "mode", None), "unknown", 32)) or "unknown"
+    kind = redact_alert_secrets(single_line_text(
+        getattr(a, "kind", None), "unknown", 64)) or "unknown"
     score = score_number(getattr(a, "score", None))
     star = " ★ GOLDEN SWING" if score is not None \
         and score >= GOLDEN_SCORE else ""
@@ -610,9 +769,14 @@ def build_alert_text(a: Alert) -> str:
     if atr is not None and atr > 0 and risk is not None and risk > 0:
         ratio = bounded_number(risk / atr, MAX_R)
         if ratio is not None:
+            # Never round across 1.00x (tg10c: 0.996x wore
+            # "1.00x ATR"): precision grows at the boundary.
+            ratio_txt = f"{ratio:.2f}"
+            if (float(ratio_txt) >= 1.0) != (ratio >= 1.0):
+                ratio_txt = f"{ratio:.3f}"
             lines.append(
                 f"Risk distance: {_fmt(risk)} "
-                f"({ratio:.2f}x ATR)")
+                f"({ratio_txt}x ATR)")
     lines.append("")
     factors = _clean_factors(getattr(a, "factors", None))
     # Narrate from a sanitized shim: junk factors/score/targets can
@@ -639,7 +803,8 @@ def build_alert_text(a: Alert) -> str:
             lines.append(f"• {neutralise_verdict_line(factor)}")
     else:
         lines.append("Backing: none recorded")
-    note = single_line_text(getattr(a, "forecast_note", None), "", 1000)
+    note = redact_alert_secrets(single_line_text(
+        getattr(a, "forecast_note", None), "", 1000))
     if note:
         lines.append("")
         lines.append(neutralise_verdict_line(note))
@@ -678,16 +843,19 @@ def build_alert(signal, *, instrument: str = "XAUUSD", mode: str = "swing",
     are refused cleanly — never char-shredded into a plausible-
     looking alert.  An out-of-scale score reads unknown and is
     never golden; GOLDEN derives from the 60 threshold alone."""
-    instrument = single_line_text(instrument, "", 64)
+    instrument = redact_alert_secrets(
+        single_line_text(instrument, "", 64))
     if not instrument:
         raise ValueError("alert instrument is not a non-empty string")
-    mode = single_line_text(mode, "", 32)
+    mode = redact_alert_secrets(
+        single_line_text(mode, "", 32))
     if not mode:
         raise ValueError("alert mode is not a non-empty string")
     index = exact_int(_require(signal, "index"))
     if index is None:
         raise TypeError("signal index is not an exact integer")
-    kind = single_line_text(_require(signal, "kind"), "", 64)
+    kind = redact_alert_secrets(single_line_text(
+        _require(signal, "kind"), "", 64))
     if not kind:
         raise TypeError("signal kind is not a non-empty string")
     zone_raw = exact_sequence(_require(signal, "entry_zone"))
@@ -758,7 +926,8 @@ def build_alert(signal, *, instrument: str = "XAUUSD", mode: str = "swing",
         timestamp=_require(signal, "timestamp"),
         bar_index=index,
         atr=atr if atr is not None and atr > 0 else float("nan"),
-        forecast_note=single_line_text(forecast_note, "", 1000) or None,
+        forecast_note=redact_alert_secrets(single_line_text(
+            forecast_note, "", 1000)) or None,
         chart_png=chart_bytes,
     )
     a.text = build_alert_text(a)

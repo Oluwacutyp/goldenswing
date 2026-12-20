@@ -30,6 +30,7 @@ from .model import (
     exact_int,
     exact_sequence,
     exact_str,
+    redact_alert_secrets,
     single_line_text,
 )
 
@@ -580,7 +581,7 @@ def build_daily_summary(*, day: str | None = None,
     wins = [v for v in known if v >= 0.005]
     losses = [v for v in known if v <= -0.005]
     breakevens = [v for v in known if abs(v) < 0.005]
-    pnl = sum(known)
+    pnl = math.fsum(known)  # exact arithmetic (tg10c)
     if not math.isfinite(pnl) or abs(pnl) > MAX_MONEY or not known:
         pnl = None          # overflow / all unknown / empty day
     # R: any close missing R makes the R total unknown — a partial
@@ -606,7 +607,8 @@ def build_daily_summary(*, day: str | None = None,
         r_txt = (f"R unknown ({r_unknown}/{len(closes)} closes "
                  "missing R)")
     else:
-        r_net = sum(v for v in r_values if v is not None)
+        r_net = math.fsum(
+            v for v in r_values if v is not None)
         # Sub-cent R carries no sign (tg8c: "+0.00R").
         r_txt = ("0.00R" if abs(r_net) < 0.005
                  else f"{r_net:+.2f}R") \
@@ -693,9 +695,16 @@ def build_daily_summary(*, day: str | None = None,
         # the line entirely — unknown, never absent.  Near
         # the 15% limit the display is precise (risk8c:
         # 14.96% rendered "15.0%" beside green).
-        if drawdown is not None and 0.14 <= drawdown < 0.155:
+        if drawdown is not None and (
+                0.14 <= drawdown < 0.155
+                # Never round across the 14% warning line
+                # (tg10c: 13.996% wore "14.0%" beside green
+                # with no warning).
+                or (0.135 <= drawdown < 0.14
+                    and f"{drawdown:.1%}" >= "14.0%")):
             lines.append(
-                f"Drawdown today: {_pct_text(drawdown)}")
+                f"Drawdown today: "
+                f"{_pct_text(drawdown, thresholds=(0.10, 0.14, 0.15))}")
         else:
             lines.append(f"Drawdown today: {drawdown:.1%}"
                          if drawdown is not None
@@ -703,9 +712,13 @@ def build_daily_summary(*, day: str | None = None,
                          else "Drawdown today: unknown")
     halt_unknown = halted is not True and halted is not False
     if halted is True:
+        # Stored text redacted in every dress (tg10c: a
+        # str-subclass halt reason bypassed redaction and
+        # rode verbatim through single_line_text).
+        _halt_text = exact_str(halt_reason)
         reason = single_line_text(
-            _redact_secrets(halt_reason)
-            if type(halt_reason) is str else halt_reason,
+            redact_alert_secrets(_redact_secrets(_halt_text))
+            if _halt_text is not None else halt_reason,
             "", 200) or "no reason given"
         # Markup is data, never a forged link/verdict.
         reason = (reason.replace("[", "(").replace("]", ")")

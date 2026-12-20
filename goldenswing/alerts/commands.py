@@ -116,7 +116,49 @@ _INDIRECT_AUTHORSHIP = (
     "forward_from", "forward_from_chat", "forward_sender_name",
     "forward_origin", "forward_date", "forward_signature",
     "sender_business_bot", "business_connection_id",
-    "guest_bot_caller_user", "guest_bot_caller_chat")
+    "guest_bot_caller_user", "guest_bot_caller_chat",
+    # Legacy Bot API forward fields (tg10a): pre-forward_origin
+    # spellings are still indirect authorship, not a typed order.
+    "forwarded_from", "forwarded_from_chat",
+    "forward_from_message_id")
+
+#: Forged authority vocabulary (tg10a): synonym/compound/plural/
+#: reversed second-authorship fields Telegram never sends —
+#: "sender"/"author"/"user_id"/"chat_id"/"is_owner" naming the
+#: mirror (or the owner, beside a mirror sender) beside the exact
+#: from/chat fields dispatched as if the second read did not
+#: exist.  Presence is junk, exactly like a respelled twin; they
+#: are also shape-known, so respellings of them refuse too.
+#: Genuine Bot API fields (sender_boost_count, reply_to_message,
+#: external_reply, message_thread_id, username, title) are NOT
+#: here — an owner-typed command carrying them still dispatches.
+_FORGED_AUTHORITY = (
+    "sender", "author", "user", "from_user", "sender_id",
+    "user_id", "chat_id", "owner_id", "owner", "is_owner",
+    "admin", "is_admin", "froms", "chats", "sender_chats",
+    "users", "authors", "morf", "tahc", "resu",
+    "forwarded", "is_forwarded", "via", "bot", "tapper",
+    "clicker", "inline_message_ids", "messages",
+    "callback_queries")
+
+#: Forged fields inside a from/chat subdict (tg10a): a User/Chat
+#: carries id/is_bot/type plus profile fields, never a second
+#: id/role read ("user_id" naming the mirror inside the owner's
+#: from, "types" naming a supergroup inside his chat).
+_FORGED_SUB = (
+    "user_id", "sender_id", "chat_id", "owner_id", "is_bots",
+    "bots", "bot", "is_admin", "admin", "is_owner", "owner",
+    "types", "is_private", "private", "is_group", "morf",
+    "tahc", "ids", "from", "chat", "sender", "author", "user")
+
+#: Forged update-payload vocabulary (tg10a): plural/reversed
+#: payload twins beside the real payload are a second read of
+#: the update Telegram never sends.
+_FORGED_PAYLOADS = (
+    "messages", "edited_messages", "callback_queries",
+    "channel_posts", "egassem", "yreuq_kcabllac",
+    "message_update", "callback", "callbacks", "update",
+    "updates")
 
 _log = logging.getLogger(__name__)
 
@@ -1002,7 +1044,10 @@ def _msg_and_edited(update) -> tuple[dict, bool]:
     message AND edited_message present re-executed a write
     command as a fresh one; respelled duplicate keys are a
     second read of the update.  All refused as no message."""
-    if not _shape_ok(update, _UPDATE_PAYLOADS + ("update_id",)):
+    if not _shape_ok(update, _UPDATE_PAYLOADS + ("update_id",)
+                     + _FORGED_PAYLOADS):
+        return {}, False
+    if any(k in update for k in _FORGED_PAYLOADS):
         return {}, False
     present = [k for k in _UPDATE_PAYLOADS if k in update]
     if len(present) != 1 \
@@ -1012,7 +1057,13 @@ def _msg_and_edited(update) -> tuple[dict, bool]:
     msg = update.get(key)
     if not _shape_ok(msg, ("text", "caption", "from", "chat",
                            "sender_chat")
-                     + _INDIRECT_AUTHORSHIP):
+                     + _INDIRECT_AUTHORSHIP + _FORGED_AUTHORITY):
+        return {}, False
+    if any(k in msg for k in ("message", "callback_query",
+                              "data", "inline_message_id",
+                              "chat_instance", "game_short_name")):
+        # A nested payload/callback shape inside a message
+        # (tg10a) is a second read Telegram never sends.
         return {}, False
     if "text" in msg and "caption" in msg:
         # Two command texts in one message (tg6b): Telegram
@@ -1080,7 +1131,7 @@ def _authority_snapshot(container):
                                  "chat", "sender_chat", "message",
                                  "data", "id", "inline_message_id",
                                  "chat_instance", "game_short_name")
-                     + _INDIRECT_AUTHORSHIP):
+                     + _INDIRECT_AUTHORSHIP + _FORGED_AUTHORITY):
         return True, None, None, None
     sender = container.get("from")
     chat = container.get("chat")
@@ -1093,9 +1144,20 @@ def _authority_snapshot(container):
     # sender in this chat — a forwarded /pause is not an order.
     if any(key in container for key in _INDIRECT_AUTHORSHIP):
         junk = True
-    if sender is not None and not _shape_ok(
-            sender, ("id", "is_bot", "type")):
+    # Forged synonym/plural/reversed authority fields (tg10a):
+    # a second authorship read beside the exact from/chat.
+    if any(key in container for key in _FORGED_AUTHORITY):
         junk = True
+    if sender is not None and not _shape_ok(
+            sender, ("id", "is_bot", "type") + _FORGED_SUB):
+        junk = True
+    if chat is not None and not _shape_ok(
+            chat, ("id", "is_bot", "type") + _FORGED_SUB):
+        junk = True
+    for sub in (sender, chat):
+        if type(sub) is dict and any(
+                key in sub for key in _FORGED_SUB):
+            junk = True
     if type(sender) is dict and "is_bot" in sender \
             and sender.get("is_bot") is not False:
         junk = True
@@ -1179,7 +1241,10 @@ def is_owner_callback(update: dict, owner_chat_id: str | int | None,
     does the old shape apply: the tapper must be the chat id (a DM)
     and the message must sit in the owner chat.
     """
-    if not _shape_ok(update, _UPDATE_PAYLOADS + ("update_id",)):
+    if not _shape_ok(update, _UPDATE_PAYLOADS + ("update_id",)
+                     + _FORGED_PAYLOADS):
+        return False
+    if any(k in update for k in _FORGED_PAYLOADS):
         return False
     if [k for k in _UPDATE_PAYLOADS if k in update] \
             != ["callback_query"]:
@@ -1191,7 +1256,9 @@ def is_owner_callback(update: dict, owner_chat_id: str | int | None,
                              "text", "caption", "chat", "data",
                              "id", "inline_message_id",
                              "chat_instance", "game_short_name")
-                     + _INDIRECT_AUTHORSHIP):
+                     + _INDIRECT_AUTHORSHIP + _FORGED_AUTHORITY):
+        return False
+    if any(k in query for k in _FORGED_AUTHORITY):
         return False
     # One snapshot of tapper + button-message scalars (tg7a):
     # the message reference is taken before any verdict read,
@@ -1208,7 +1275,8 @@ def is_owner_callback(update: dict, owner_chat_id: str | int | None,
     if junk:
         return False
     if type(msg) is dict and any(
-            key in msg for key in _INDIRECT_AUTHORSHIP):
+            key in msg for key in _INDIRECT_AUTHORSHIP
+            + _FORGED_AUTHORITY):
         # The button message itself is forwarded/business/guest
         # authored (tg9a) — not a button this bot sent.  (Its
         # from.is_bot is the bot, as on every real tap, and is
@@ -1216,7 +1284,7 @@ def is_owner_callback(update: dict, owner_chat_id: str | int | None,
         return False
     msg_ok = _shape_ok(msg, ("text", "caption", "from", "chat",
                              "sender_chat")
-                       + _INDIRECT_AUTHORSHIP)
+                       + _INDIRECT_AUTHORSHIP + _FORGED_AUTHORITY)
     msg_sender_chat = msg.get("sender_chat") if msg_ok else None
     _mjunk, _msender, msg_chat_id, msg_ctype = \
         _authority_snapshot(msg) if msg_ok else (True, None, None, None)
@@ -1542,7 +1610,9 @@ class CommandRouter:
         # keeps the asking chat — there is nowhere safer known.
         reply_chat = reply_chat_for_command(
             name, chat_id, owner_chat_id, owner_user_id)
-        entry = self._registry_entry(name, registry)
+        # Unbound (tg10a): a lying router subclass overriding
+        # _registry_entry swapped the handler the owner addressed.
+        entry = CommandRouter._registry_entry(self, name, registry)
         if entry is None:
             # Echo bounded + sendable + redacted: a 5k-char /
             # surrogate / token-shaped command name must not ride

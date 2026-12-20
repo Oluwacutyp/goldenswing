@@ -965,7 +965,25 @@ _MIRROR_BLOCKED_WORDS = frozenset({
     "withdrawal", "withdrawals", "cash", "login",
     "passphrase", "passcode", "mnemonic", "cookie",
     "cookies", "bearer", "totp", "leverage",
-    "authentication"})
+    "authentication",
+    # tg10b: synonyms / irregular plurals / glued compounds
+    # tg9b did not name — ``equities`` is not a substring
+    # match on ``equity``, ``seedphrase``/``apikey``/
+    # ``authcode`` carry no blocked token, ``withdraw`` is
+    # not ``withdrawal``; owner-only headline synonyms
+    # (digest/heartbeat/uptime/telemetry/incident...) and
+    # account/identity vocabulary (holdings/phone/email)
+    # mirrored as neutral captions the same way.
+    "equities", "holdings", "savings", "liabilities",
+    "payout", "payouts", "withdraw", "withdrawn",
+    "networth", "seedphrase", "recoveryphrase", "apikey",
+    "authcode", "passkey", "passkeys", "sessionid", "iban",
+    "cvv", "acct", "creditcard", "keystore", "vault",
+    "phone", "email",
+    "heartbeat", "uptime", "telemetry", "traceback",
+    "crash", "incident", "maintenance", "caution",
+    "critical", "scorecard", "leaderboard", "outage",
+    "latency", "roundup", "briefing"})
 #: Strong sensitive classes (tg9b): account-state and
 #: credential words block ANYWHERE in mirrored content, not
 #: only headline-shaped — a bare ``balance 5000`` appended
@@ -983,13 +1001,24 @@ _STRONG_SENSITIVE = frozenset({
     "credential", "credentials", "secret", "token",
     "account", "positions", "journal", "private",
     "config", "settings", "diagnostic", "diagnostics",
-    "preflight", "export", "backup", "authentication"})
+    "preflight", "export", "backup", "authentication",
+    # tg10b strong tier: account-state / credential /
+    # identity words block anywhere, like balance/wallet.
+    "equities", "holdings", "savings", "liabilities",
+    "payout", "payouts", "withdraw", "withdrawn",
+    "networth", "seedphrase", "recoveryphrase", "apikey",
+    "authcode", "passkey", "passkeys", "sessionid", "iban",
+    "cvv", "acct", "creditcard", "keystore", "vault",
+    "phone", "email"})
 #: Exact-token strong words whose substring would eat honest
 #: lifecycle vocabulary (``banked`` lots on MT5 PARTIAL,
 #: ``footprint`` carrying ``otp``).
 _STRONG_EXACT = frozenset({
     "bank", "banks", "banking", "otp", "seed", "auth",
-    "owner", "2fa"})
+    "owner", "2fa",
+    # tg10b exact-only: ``roi``/``maxdd`` are account
+    # performance, but their substrings eat honest words.
+    "roi", "maxdd"})
 #: Benign derivatives that merely contain a strong word.
 _STRONG_BENIGN = frozenset({
     "balanced", "balancing", "marginal", "accounted",
@@ -1012,7 +1041,24 @@ _MIRROR_BLOCKED_PHRASES = frozenset({
     ("floating", "profit"), ("floating", "loss"),
     ("net", "worth"), ("status", "report"),
     ("bank", "details"), ("auth", "code"),
-    ("seed", "words")})
+    ("seed", "words"),
+    # tg10b: recap/warning/UNKNOWN synonyms whose words
+    # alone stay descriptive (``neutral funding`` and a
+    # ``neutral.pdf`` document still mirror; a neutral
+    # DIRECTION is UNKNOWN and never does).
+    ("daily", "digest"), ("weekly", "digest"),
+    ("monthly", "digest"), ("performance", "report"),
+    ("results", "report"), ("direction", "neutral"),
+    ("gold", "neutral"), ("no", "direction"),
+    ("kill", "switch"), ("emergency", "stop"),
+    ("pin", "code"), ("log", "file"),
+    ("home", "address"),
+    # Market-ambiguous words are phrase-tier only:
+    # ``risk assets bid, earnings season`` mid-thesis is
+    # market commentary and still mirrors.
+    ("assets", "overview"), ("assets", "report"),
+    ("income", "report"), ("earnings", "report"),
+    ("address", "details")})
 #: Qualifier words that stack in front of an owner-only
 #: headline (``Engine status``, ``Daily account overview``):
 #: the blocked word behind one still announces the headline.
@@ -1042,6 +1088,14 @@ _CONFUSABLES = str.maketrans({
     # tg8b: stroked/dotless Latin lookalikes.
     "ı": "i", "ł": "l", "ø": "o", "đ": "d", "ħ": "h", "ŧ": "t",
     "ƒ": "f", "ƨ": "s", "ɑ": "a"})
+# tg10b: squared / negative-squared enclosed capitals
+# (🅱🅰🅻🅰🅽🅲🅴) have no NFKD fold and mirrored as a
+# neutral caption; circled/parenthesised forms fold via
+# NFKD, these need the explicit map.
+_CONFUSABLES.update({
+    0x1F130 + i: chr(ord("a") + i) for i in range(26)})
+_CONFUSABLES.update({
+    0x1F170 + i: chr(ord("a") + i) for i in range(26)})
 #: Symbol-leet (tg8b): ``st@tus`` / ``$tatu$`` read as status
 #: to the recipient while tokenising into harmless fragments.
 _SYMBOL_LEET = str.maketrans({
@@ -1122,7 +1176,10 @@ def _blocked_token(token: str) -> bool:
     the verdict is pure."""
     if token in _STRONG_BENIGN:
         return False
+    # tg10b: reversed vocabulary (``ecnalab``/``sutats``)
+    # is the sensitive word to any reader who flips it.
     return any(_BLOCKED_RE.search(variant)
+               or _BLOCKED_RE.search(variant[::-1])
                for variant in _leet_variants(token)
                if variant not in _STRONG_BENIGN)
 
@@ -1154,6 +1211,7 @@ def _joined_blocked(tokens, start: int = 0) -> bool:
         pattern = _JOINED_RES.get(len(joined))
         if pattern is not None and any(
                 pattern.search(variant)
+                or pattern.search(variant[::-1])
                 for variant in _leet_variants(joined)):
             return True
     return False
@@ -1210,6 +1268,12 @@ def _strong_token(token: str) -> bool:
             return True
         if _STRONG_RE.search(variant):
             return True
+        # tg10b: reversed strong vocabulary, exact or
+        # compound (``ecnalab`` / ``esarhpdees``).
+        flipped = variant[::-1]
+        if flipped in _STRONG_EXACT \
+                or _STRONG_RE.search(flipped):
+            return True
     return False
 
 
@@ -1232,7 +1296,9 @@ def _strong_blocked_tokens(tokens) -> bool:
             # joined merely contains ``balance``.
             core = joined.rstrip("0123456789")
             if core in _STRONG_SENSITIVE \
-                    or core in _STRONG_EXACT:
+                    or core in _STRONG_EXACT \
+                    or core[::-1] in _STRONG_SENSITIVE \
+                    or core[::-1] in _STRONG_EXACT:
                 return True
             for variant in _leet_variants(joined):
                 if variant.rstrip("0123456789") \
@@ -1262,6 +1328,12 @@ def _signal_line_blocked(head: str) -> bool:
         return True
     if _phrase_blocked(tokens):
         return True
+    # tg10b: a reversed descriptive headline word
+    # (``sutats report``) appended bare is never honest
+    # descriptive text, unlike ``status filled``.
+    if any(token[::-1] in _MIRROR_BLOCKED_WORDS
+           for token in tokens):
+        return True
     for match in matches:
         if _blocked_token(match.group()) and head[
                 match.end():match.end() + 2].strip()[:1] == ":":
@@ -1288,6 +1360,67 @@ def _signal_line_blocked(head: str) -> bool:
                 and sep.strip() not in (";", "|", "•"):
             continue    # descriptive, not an appended headline
         return True
+    return False
+
+
+_ROT13_SENSITIVE = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+    "NOPQRSTUVWXYZABCDEFGHIJKLMnopqrstuvwxyzabcdefghijklm")
+
+
+def _decoded_sensitive_tokens(text: str) -> bool:
+    tokens = re.findall(r"[a-z0-9]+", _fold_headline(text))
+    return bool(tokens) and (
+        _strong_blocked_tokens(tokens)
+        or _phrase_blocked(tokens)
+        or any(token in _MIRROR_BLOCKED_WORDS
+               for token in tokens))
+
+
+def _encoded_sensitive_blocked(text: str, _depth: int = 0) -> bool:
+    """Sensitive vocabulary in an encoded respelling (tg10b).
+
+    ``YmFsYW5jZSA1MDAw`` (base64 ``balance 5000``), its
+    double-encoded / hex / base32 forms, percent- and
+    entity-threaded spellings and rot13 (``onynapr``) all
+    mirrored on a signal line: the encoded-SECRET gate
+    knew these layers, the sensitive-VOCABULARY gate did
+    not.  A decoded layer counts only when it reads as
+    printable words carrying a strong/blocked token — a
+    benign blob or a digest hash decodes to junk and
+    still mirrors."""
+    if _depth > 2 or not text:
+        return False
+    # rot13 is a token-level respelling, no blob needed.
+    tokens = re.findall(r"[a-z0-9]+", _fold_headline(text))
+    if tokens and _decoded_sensitive_tokens(
+            " ".join(token.translate(_ROT13_SENSITIVE)
+                     for token in tokens)):
+        return True
+    if "%" in text or "&#" in text:
+        for decoded in (urllib.parse.unquote(text),
+                        _html.unescape(text)):
+            if decoded != text and (
+                    _decoded_sensitive_tokens(decoded)
+                    or _encoded_sensitive_blocked(
+                        decoded, _depth + 1)):
+                return True
+    if not _BLOB_RE.search(text):
+        return False
+    seen = set()
+    for decoded in _decoded_blob_texts(text):
+        if decoded in seen:
+            continue
+        seen.add(decoded)
+        if not decoded or any(
+                not (ch in "\t\n\r" or " " <= ch <= "~")
+                for ch in decoded):
+            continue    # junk decode, not words
+        if _decoded_sensitive_tokens(decoded):
+            return True
+        if _depth < 2 and _BLOB_RE.search(decoded) and \
+                _encoded_sensitive_blocked(decoded, _depth + 1):
+            return True
     return False
 
 
@@ -1328,6 +1461,10 @@ def _mirror_blocked_caption(caption) -> bool:
             r"[a-z0-9]+",
             unicodedata.normalize("NFKD", exact)
             .casefold().translate(_CONFUSABLES))):
+        return True
+    # tg10b: encoded sensitive vocabulary anywhere in the
+    # caption/signal text blocks like the plain word.
+    if _encoded_sensitive_blocked(exact):
         return True
     signal_headline = bool(lines) and mirror_worthy(lines[0][1])
     for index, (head, first_line) in enumerate(lines):
@@ -1389,7 +1526,8 @@ def _mirror_blocked_filename(name) -> bool:
     tokens = re.findall(r"[a-z0-9]+", _fold_headline(base))
     return _tokens_blocked_whole(tokens) \
         or _phrase_blocked(tokens) \
-        or _strong_blocked_tokens(tokens)
+        or _strong_blocked_tokens(tokens) \
+        or _encoded_sensitive_blocked(base)
 
 
 def _markup_json(reply_markup) -> str | None:
@@ -1578,10 +1716,15 @@ _AMBIGUOUS_EXC = frozenset({
     # tg9b: server/socket timeout names under other
     # transports retried into a duplicate the same way.
     "ServerTimeoutError", "SocketTimeoutError",
-    "ConnectionTimeoutError", "NetworkTimeoutError"})
+    "ConnectionTimeoutError", "NetworkTimeoutError",
+    # tg10b: response-phase / reset / TLS names under
+    # other transports retried into a duplicate.
+    "ResponseNotReady", "BadStatusLine", "ConnectionReset",
+    "BrokenPipe", "SSLError", "DeadlineExceeded"})
 #: Errnos that mean the request may have landed (reset/abort/
 #: broken pipe/timed out mid-flight), whatever the class name.
-_AMBIGUOUS_ERRNOS = frozenset({32, 103, 104, 110})
+_AMBIGUOUS_ERRNOS = frozenset({
+    32, 54, 103, 104, 110, 10053, 10054, 10060})
 
 
 def _snapshot_value(value, depth: int, budget: list):
@@ -2137,6 +2280,12 @@ class TelegramSender:
                     continue
                 seen.add(id(current))
                 if any(cls.__name__ in _AMBIGUOUS_EXC
+                       # tg10b: any *Timeout/*TimedOut name
+                       # is delivered-unconfirmed, whatever
+                       # transport coined it.
+                       or cls.__name__.endswith(
+                           ("Timeout", "TimeoutError",
+                            "TimedOut"))
                        for cls in type(current).__mro__) \
                         or _exact_int(_safe_attr(
                             current, "errno")) \
@@ -2561,8 +2710,24 @@ class TelegramSender:
         joined = "\n".join(parts)
         if len(joined) > 262_144:
             joined = joined[:131_072] + joined[-131_072:]
-        return re.sub(
+        skeleton = re.sub(
             r"[^a-z0-9]", "", _fold_secret_text(joined))
+        # tg10b: encoded fragments are fragments too — a
+        # base64 half in one send and the plain/base64
+        # other half in the next completed the token at
+        # the recipient while each skeleton scanned clean.
+        if _BLOB_RE.search(joined):
+            decoded = []
+            for text in _decoded_blob_texts(joined):
+                if text and all(
+                        ch in "\t\n\r" or " " <= ch <= "~"
+                        for ch in text):
+                    decoded.append(text)
+            if decoded:
+                skeleton += re.sub(
+                    r"[^a-z0-9]", "",
+                    _fold_secret_text(" ".join(decoded)))
+        return skeleton
 
     def _split_secret_risk(self, texts, blobs) -> bool:
         """This content completes a bearer token split across
@@ -2599,7 +2764,46 @@ class TelegramSender:
                 if (head in entry and tail in skeleton) or (
                         head in skeleton and tail in entry):
                     return True
-        return False
+        # tg10b: THREE-or-more-way splits, and reversed
+        # fragments, completed the token the same way —
+        # no single cut has a whole head or tail in one
+        # send.  Fragment cover: the secret skeleton
+        # partitions into fragments (>=6 chars, final
+        # >=4) each present in a recent non-owner send or
+        # this content (either orientation), with this
+        # content contributing at least one fragment.
+        sources = [(entry, False) for entry in entries]
+        sources.append((skeleton, True))
+        variants = []
+        for source, is_current in sources:
+            variants.append((source, is_current))
+            variants.append((source[::-1], is_current))
+        pos = 0
+        fragments = 0
+        used_current = False
+        while pos < len(secret_skeleton):
+            remaining = len(secret_skeleton) - pos
+            best = 0
+            best_current = False
+            for source, is_current in variants:
+                for length in range(
+                        min(remaining, 64), 3, -1):
+                    if length < 6 and length != remaining:
+                        continue
+                    if secret_skeleton[pos:pos + length] \
+                            in source:
+                        if length > best:
+                            best = length
+                            best_current = is_current
+                        break
+            if not best:
+                return False
+            fragments += 1
+            used_current = used_current or best_current
+            pos += best
+            if fragments > 16:
+                return False
+        return fragments >= 2 and used_current
 
     def _record_non_owner(self, target, texts, blobs) -> None:
         if target is None or target == self._owner_chat():

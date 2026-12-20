@@ -43,6 +43,9 @@ import numbers
 import re
 import unicodedata
 from typing import NamedTuple
+from urllib.parse import unquote as _unquote
+
+from .model import redact_alert_secrets
 
 MESSAGE_LIMIT = 4096           # Telegram text-message hard limit
 _CAPTION_LIMIT = 1024          # Telegram photo/document caption limit
@@ -142,17 +145,31 @@ _SECRET_BOUNDARY_RE = re.compile(
     r"|://[^\s/@:]+:[^\s/@]+@")
 
 _CLAIM_HEADS = frozenset({
-    "take", "filled", "execute", "executed", "closed",
-    "long", "short", "buy", "sell", "live", "signal",
-    "verdict", "rejected", "refused"})
+    "take", "takes", "taken", "filled", "fills", "execute",
+    "executed", "executing", "entered", "closed", "closes",
+    "long", "longs", "short", "shorts", "buy", "buys",
+    "sell", "sells", "live", "signal", "signals",
+    "verdict", "rejected", "refused", "skipped", "blocked"})
 _LEET_FOLD = str.maketrans({
     "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
     "7": "t", "@": "a", "$": "s", "l": "i", "|": "i"})
+_SMALLCAPS_FOLD = str.maketrans(dict(zip(
+    "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘʀꜱᴛᴜᴠᴡʏᴢ",
+    "abcdefghijklmnoprstuvwyz")))
 
 
 def _claim_tokens(text: str) -> list[str]:
     """Skeleton tokens past fullwidth/homoglyph/leet dress."""
-    folded = unicodedata.normalize("NFKD", text).casefold()
+    # Encoded/small-caps dress decodes for detection
+    # (tg10c: "%54%41%4b%45" / "ᴛᴀᴋᴇ" wore header bold).
+    decoded = text
+    for _ in range(3):
+        nxt = _unquote(html.unescape(decoded))
+        if nxt == decoded:
+            break
+        decoded = nxt
+    folded = unicodedata.normalize(
+        "NFKD", decoded).casefold().translate(_SMALLCAPS_FOLD)
     folded = "".join(
         ch for ch in folded
         if not unicodedata.category(ch).startswith("M"))
@@ -161,11 +178,21 @@ def _claim_tokens(text: str) -> list[str]:
 
 
 _STRONG_CLAIM_HEADS = frozenset({
-    "take", "filled", "execute", "executed", "closed",
-    "verdict", "rejected", "refused"})
+    "take", "takes", "taken", "filled", "fills", "execute",
+    "executed", "executing", "entered", "closed", "closes",
+    "verdict", "rejected", "refused", "skipped", "blocked"})
 _CLAIM_COMPLEMENTS = frozenset({
     "filled", "taken", "long", "short", "buy", "sell",
-    "now", "live", "signal", "executed", "closed"})
+    "now", "live", "signal", "executed", "closed",
+    "trade", "position", "order", "open", "opened"})
+_CLAIM_PAIRS = frozenset({
+    ("not", "taken"), ("no", "trade"), ("order", "filled"),
+    ("order", "executed"), ("position", "open"),
+    ("position", "opened"), ("entry", "refused"),
+    ("entry", "taken"), ("entry", "filled"),
+    ("now", "long"), ("now", "short"), ("went", "long"),
+    ("went", "short"), ("trade", "refused"),
+    ("trade", "skipped"), ("trade", "blocked")})
 
 
 def _is_claim_line(text: str) -> bool:
@@ -183,6 +210,20 @@ def _is_claim_line(text: str) -> bool:
     if not tokens:
         return False
     heads = {head.translate(_LEET_FOLD) for head in _CLAIM_HEADS}
+    complements = {c.translate(_LEET_FOLD)
+                   for c in _CLAIM_COMPLEMENTS}
+    # Synonym pairs / compound / reversed dress (tg10c:
+    # ORDER FILLED, POSITION OPEN, TAKELONG, EKAT beside a
+    # complement).
+    pairs = {(a.translate(_LEET_FOLD), b.translate(_LEET_FOLD))
+             for a, b in _CLAIM_PAIRS}
+    if len(tokens) > 1 and (
+            tuple(tokens[:2]) in pairs
+            or (tokens[0][::-1] in heads
+                and tokens[1] in complements)
+            or any(tokens[0] == head + comp
+                   for head in heads for comp in complements)):
+        return True
     if tokens[:2] == ["not", "taken".translate(_LEET_FOLD)]:
         return True
     if tokens[0] not in heads:
@@ -191,8 +232,6 @@ def _is_claim_line(text: str) -> bool:
               for h in _STRONG_CLAIM_HEADS}
     if tokens[0] in strong or len(tokens) == 1:
         return True
-    complements = {c.translate(_LEET_FOLD)
-                   for c in _CLAIM_COMPLEMENTS}
     if tokens[1] in complements:
         return True
     return any(sep in text for sep in ("—", "–", ":", " - "))
@@ -253,6 +292,11 @@ def _clean_text(text) -> str:
         text = _UNCLEAN_RE.sub("", text)
     if _SECRET_BOUNDARY_RE.search(text) is not None:
         text = _SECRET_BOUNDARY_RE.sub("<redacted>", text)
+    # tg10c dress the boundary regex cannot spell: space /
+    # encoded separators, leet/fullwidth/small-caps labels,
+    # auth/pwd/session/credential, rk_live_/whsec_/private
+    # key headers.
+    text = redact_alert_secrets(text)
     return text
 
 
@@ -384,7 +428,7 @@ def _detail_child_flags(lines: list[str]) -> list[bool]:
             # tg9c: the same line with no marker emoji, a
             # warning emoji, or leet/fullwidth dress hid too).
             if lines[j].strip().startswith(
-                    ("⛔", "✅", "❌")) \
+                    ("⛔", "✅", "❌", "⚠", "🚫")) \
                     or _is_claim_line(lines[j]):
                 j += 1
                 continue

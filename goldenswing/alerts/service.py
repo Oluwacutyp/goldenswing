@@ -99,12 +99,28 @@ def _clean_detail(detail) -> str:
                 except ValueError:
                     decoded = None
             if decoded is None:
-                try:
-                    decoded = _b64.b64decode(
-                        layer + "=" * (-len(layer) % 4),
-                        validate=False).decode(
-                            "utf-8", "replace")
-                except Exception:  # noqa: BLE001 — junk blob
+                # tg10b: base32/base85/ascii85 blobs decode
+                # to the token the same way base64 does.
+                for _decoder in (
+                        lambda v: _b64.b64decode(
+                            v + "=" * (-len(v) % 4),
+                            validate=False),
+                        lambda v: _b64.b32decode(
+                            v.upper()
+                            + "=" * (-len(v) % 8)),
+                        _b64.b85decode, _b64.a85decode):
+                    try:
+                        _raw = _decoder(layer)
+                    except Exception:  # noqa: BLE001,S112 — junk blob
+                        continue
+                    _text = _raw.decode("utf-8", "replace")
+                    if re.search(
+                            r"\d{5,}:[A-Za-z0-9_\-]{8,}",
+                            _text):
+                        return "<redacted>"
+                    if decoded is None:
+                        decoded = _text
+                if decoded is None:
                     return blob
             if re.search(r"\d{5,}:[A-Za-z0-9_\-]{8,}", decoded):
                 return "<redacted>"
@@ -114,7 +130,37 @@ def _clean_detail(detail) -> str:
             layer = decoded.strip()
         return blob
 
-    out = re.sub(r"[A-Za-z0-9+/=_-]{20,}", _blob_redact, out)
+    out = re.sub(r"\S{20,}", _blob_redact, out)
+    # tg10b: reversed / rot13 / percent / entity /
+    # separator-threaded token shapes are the token to a
+    # journal reader; redact the chunk carrying one (and
+    # a run of single-char chunks spelling one spaced).
+    import html as _html
+    import urllib.parse as _urlparse
+    _rot13 = str.maketrans(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        "abcdefghijklmnopqrstuvwxyz",
+        "NOPQRSTUVWXYZABCDEFGHIJKLM"
+        "nopqrstuvwxyzabcdefghijklm")
+    _shape = re.compile(r"\d{5,}:[A-Za-z0-9_\-]{8,}")
+
+    def _chunk_is_token(chunk):
+        forms = (
+            chunk, chunk[::-1], chunk.translate(_rot13),
+            _urlparse.unquote(chunk), _html.unescape(chunk),
+            re.sub(r"[^A-Za-z0-9:_\-]", "", chunk))
+        return any(_shape.search(form) for form in forms)
+
+    _chunks = out.split(" ")
+    _spaced = "".join(
+        chunk for chunk in _chunks if len(chunk) == 1)
+    if _shape.search(_spaced):
+        _chunks = [
+            "<redacted>" if len(chunk) == 1 else chunk
+            for chunk in _chunks]
+    out = " ".join(
+        "<redacted>" if _chunk_is_token(chunk) else chunk
+        for chunk in _chunks)
     out = "".join(ch if ch.isprintable() or ch in "\n\t" else " "
                   for ch in out)
     return out[:_DETAIL_CAP]
