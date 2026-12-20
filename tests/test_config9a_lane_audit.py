@@ -38,6 +38,7 @@ from fractions import Fraction
 import pytest
 
 from goldenswing.execution import mt5_config as mc
+from goldenswing.execution import runner as runner_mod
 from goldenswing.execution.mt5_runner import MT5RunnerConfig
 from goldenswing.execution.runner import RunnerConfig
 
@@ -419,6 +420,22 @@ def test_bulk_config_bounded(tmp_path, monkeypatch):
     start = time.monotonic()
     assert _runner_env(tmp_path).risk_pct == 0.001
     assert time.monotonic() - start < 3.0
+    # Battery61: the runner rescanned/refolded all 20k keys
+    # per var (9 lookups, fold cache thrashing at 8192) —
+    # ~1.4s standalone, over budget under parallel load.
+    # Deterministic pin: one index build folds each stored
+    # key once, however many vars from_env reads.
+    folds = []
+    real_fold = runner_mod._fold_env_key
+
+    def counting_fold(key):
+        folds.append(key)
+        return real_fold(key)
+
+    monkeypatch.setattr(runner_mod, "_fold_env_key",
+                        counting_fold)
+    assert _runner_env(tmp_path).risk_pct == 0.001
+    assert len(folds) <= len(env)
 
 
 # ------------------------------------------- exception shapes

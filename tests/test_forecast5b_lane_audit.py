@@ -165,9 +165,19 @@ def test_huge_magnitudes_never_mint_inf_metrics():
 
 
 def test_validate_materializes_records_and_honest_counts():
-    result = V.validate(iter(_pair(0)), journal_records=0)
+    # Round10 superseded materialization: only a stored
+    # list/tuple scores — a generator/set that truncates or
+    # reorders hid the failing records behind the scored
+    # prefix (pinned in forecast10c), so an iterator now
+    # scores nothing instead of being consumed.  The honest
+    # count half stands: a caller underclaiming the journal
+    # size cannot shrink it below the records handed over.
+    result = V.validate(_pair(0), journal_records=0)
     assert result["coverage"]["scored_rows"] == 1
     assert result["journal_records"] >= 2
+    streamed = V.validate(iter(_pair(0)), journal_records=0)
+    assert streamed["coverage"]["scored_rows"] == 0
+    assert streamed["overall"] == "insufficient_data"
 
 
 # ── calibration resolution chronology / aliasing ────────────

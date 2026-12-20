@@ -311,15 +311,22 @@ def test_place_flipping_result_facts_book_first_read():
 
     class FlipRes:
         def __getattr__(self, name):
-            counts[name] = counts.get(name, 0) + 1
             first = {"retcode": 10009, "order": 7001,
                      "deal": 7001, "price": 2000.3,
-                     "volume": 0.01, "comment": "done"}[name]
+                     "volume": 0.01, "comment": "done"}
+            if name not in first:
+                # Order10 twin contract: an honest wrapper
+                # raises AttributeError for names it does
+                # not carry (a KeyError here read as an
+                # unreadable respelled twin and poisoned
+                # the retcode); only canonical facts flip.
+                raise AttributeError(name)
+            counts[name] = counts.get(name, 0) + 1
             if counts[name] > 1:
                 return {"retcode": 10006, "order": 9999,
                         "deal": 9999, "price": 1500.0,
                         "volume": 5.0, "comment": "evil"}[name]
-            return first
+            return first[name]
 
     fake.order_send = lambda r: FlipRes()
     res = MT5Executor(fake).place_order(req())

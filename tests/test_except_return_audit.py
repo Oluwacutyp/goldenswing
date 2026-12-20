@@ -411,7 +411,23 @@ def test_except_return_census():
     # never adopted as a named failure — the new bare
     # raises).  Each gained its reason comment this lane;
     # reason/surface assertions below verify every handler.
-    assert len(ending) == 257
+    # 261 on 8cec032 (battery61, census red on pristine):
+    # +4 net ending handlers since 02b0589, handler-by-
+    # handler diff (+5/-1 gross; the -1/+1 pair is the
+    # _check_margin multi reworded — exception type only,
+    # secret text no longer journaled — surfacing as
+    # before).  Net by class: single 113 -> 116
+    # (_pool_leg_is_base unreadable leg geometry -> False,
+    # identity guard beside it decides; _adopt_text
+    # undecodable bytes -> None, absent identity; _num
+    # unparseable constraint -> None, unreadable never
+    # (0, 0) — the last two gained reason comments this
+    # lane), multi 119 -> 120 (_heal_pool tracked-risk
+    # pricing failure -> _swallow_note + heal refused,
+    # layer gated); raise-ending (24), bare-raise (10)
+    # and break (1) unchanged; 116 + 120 + 24 + 1 = 261.
+    # Reason/surface assertions below verify every handler.
+    assert len(ending) == 261
     breaks = [n for n in ending
               if isinstance(n.body[-1], ast.Break)]
     assert len(breaks) == 1
@@ -491,7 +507,10 @@ def test_except_return_census():
     # 113 on 02b0589 (battery60): +1 _adopt_rows
     # StopIteration stream-exhaustion single enumerated
     # in the census note above, reasoned in place.
-    assert len(single) == 113
+    # 116 on 8cec032 (battery61): +3 singles enumerated
+    # in the census note above, each fail-closed/absent
+    # and reasoned in place (asserted below).
+    assert len(single) == 116
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (
@@ -536,7 +555,10 @@ def test_except_return_census():
     # 119 on a4667d4 (battery50): +7 net surfacing multis
     # enumerated in the census note above, token-asserted
     # below.
-    assert len(multi) == 119
+    # 120 on 8cec032 (battery61): +1 net surfacing multi
+    # (_heal_pool pricing failure, enumerated above),
+    # token-asserted below.
+    assert len(multi) == 120
     # Every multi-statement handler surfaces somehow: journal/log/
     # swallow-note, an UNKNOWN/error/veto value, or an emit/record.
     # "unstopped" (battery8): unreadable foreign exposure books

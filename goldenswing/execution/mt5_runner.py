@@ -36037,6 +36037,8 @@ class MT5Runner:
             try:
                 return bytes(value).decode("utf-8", "strict")
             except (UnicodeDecodeError, ValueError):
+                # Undecodable bytes are not an identity:
+                # absent, never a guessed symbol/kind.
                 return None
         return None
 
@@ -36552,6 +36554,8 @@ class MT5Runner:
                 try:
                     f = float(text.strip())
                 except ValueError:
+                    # Unparseable constraint number is
+                    # unreadable, never a (0, 0) default.
                     return None
                 return f if math.isfinite(f) else None
             return None

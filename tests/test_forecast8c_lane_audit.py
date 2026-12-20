@@ -487,8 +487,13 @@ def test_mt5_decide_mutating_ranks_cannot_flip_direction():
 
     text, _note = MT5Forecaster(bundle_path="x")._decide(
         MutatingRanks())
-    assert text is None or "95 DN" not in text
-    assert text is not None and "95 UP" in text
+    # Round10 prints ranks truncated to one decimal (79.6
+    # must not dress as the 80 threshold), so the headline
+    # reads "95.0 UP" — the old "95 DN" spelling would be
+    # vacuously absent even on a flipped alert.
+    assert text is None or "95.0 DN" not in text
+    assert text is not None and "95.0 UP" in text
+    assert "1d up 95.0 / dn 10.0" in text
 
 
 def test_mt5_ambiguous_rank_claims_state_nothing():

@@ -242,8 +242,30 @@ def _fold_env_key(key) -> tuple:
     return _fold_env_key_text(text)
 
 
-def _env_lookup(snapshot, name: str):
-    """(value, ambiguous) for name in a stored snapshot.
+def _build_env_index(snapshot):
+    """(exact, folded) index of a stored snapshot, built once.
+
+    Battery61: RunnerConfig.from_env rescanned and refolded
+    every environ key per var (9 lookups); with 20k junk keys
+    the 8192-entry fold cache thrashed and each lookup
+    refolded all 20k — ~1.4s standalone, over the 3s bulk
+    budget under parallel load.  mt5_runner already indexes
+    once per from_env; the runner now does the same.  exact:
+    upper-name -> [values]; folded: fold variant ->
+    [(position, key, value)], position preserving snapshot
+    order for the ambiguity verdicts below."""
+    exact, folded = {}, {}
+    for pos, (key, val) in enumerate(snapshot.items()):
+        if type(key) is str:
+            exact.setdefault(key.upper(), []).append(val)
+        for variant in _fold_env_key(key):
+            folded.setdefault(variant, []).append(
+                (pos, key, val))
+    return exact, folded
+
+
+def _env_lookup_index(index, name: str):
+    """(value, ambiguous) for name in a built env index.
 
     Windows env names are case-insensitive: a lone lowercase
     gs_hierarchy_required is the same var, not an absent gate.
@@ -255,17 +277,24 @@ def _env_lookup(snapshot, name: str):
     var, or standing alone, is ambiguous alike — ignoring it
     let GS_AUTO_EXECUTE=1 win over its encoded =0 twin.  An
     agreeing respelled twin is harmless.  An unreadable
-    snapshot (None) is ambiguous."""
-    if snapshot is None:
+    snapshot (None index) is ambiguous."""
+    if index is None:
         return None, True
+    exact, folded = index
+    values = list(exact.get(name, []))
     target = _plain_fold_env_key(name)
-    values, respelled = [], []
-    for key, val in snapshot.items():
-        if type(key) is str and key.upper() == name:
-            values.append(val)
-        elif target and any(
-                variant in target
-                for variant in _fold_env_key(key)):
+    respelled, seen = [], set()
+    if target:
+        hits = []
+        for variant in target:
+            hits.extend(folded.get(variant, []))
+        for pos, key, val in sorted(
+                hits, key=lambda hit: hit[0]):
+            if pos in seen:
+                continue
+            seen.add(pos)
+            if type(key) is str and key.upper() == name:
+                continue  # exact row, counted in values
             respelled.append(val)
     if values and any(v != values[0] for v in values[1:]):
         return None, True
@@ -273,6 +302,14 @@ def _env_lookup(snapshot, name: str):
             v != values[0] for v in respelled)):
         return None, True
     return (values[0] if values else None), False
+
+
+def _env_lookup(snapshot, name: str):
+    """One-off _env_lookup_index over a fresh index; callers
+    reading several vars build the index once (from_env)."""
+    if snapshot is None:
+        return None, True
+    return _env_lookup_index(_build_env_index(snapshot), name)
 
 
 def _echo_val(value) -> str:
@@ -1215,9 +1252,13 @@ class RunnerConfig:
         # loosened risk; case-variant duplicates are ambiguous
         # and keep the safest side per field.
         snapshot = _stored_env()
+        # Index once (battery61): per-var rescans refolded a
+        # bulk environ for every lookup; None stays ambiguous.
+        index = _build_env_index(snapshot) \
+            if snapshot is not None else None
 
         def _env_bool(name, default, safest=None, arm=False):
-            raw, ambiguous = _env_lookup(snapshot, name)
+            raw, ambiguous = _env_lookup_index(index, name)
             safest = default if safest is None else safest
             if ambiguous:
                 print(f"RunnerConfig: {name} has conflicting "
@@ -1251,7 +1292,7 @@ class RunnerConfig:
             return _env_bool_value(raw, default)
 
         def _env_float(name, default):
-            raw, ambiguous = _env_lookup(snapshot, name)
+            raw, ambiguous = _env_lookup_index(index, name)
             if ambiguous:
                 return default
             # Exact str only (config7b pin): non-str env
@@ -1266,11 +1307,11 @@ class RunnerConfig:
                 return float("nan")
             return float(text.strip())
 
-        _symbol, _sym_amb = _env_lookup(snapshot, "GS_SYMBOL")
-        _mode, _mode_amb = _env_lookup(snapshot, "GS_MODE")
-        _bundle, _bundle_amb = _env_lookup(
-            snapshot, "GS_FORECAST_BUNDLE")
-        _lots, _lots_amb = _env_lookup(snapshot, "GS_FIXED_LOTS")
+        _symbol, _sym_amb = _env_lookup_index(index, "GS_SYMBOL")
+        _mode, _mode_amb = _env_lookup_index(index, "GS_MODE")
+        _bundle, _bundle_amb = _env_lookup_index(
+            index, "GS_FORECAST_BUNDLE")
+        _lots, _lots_amb = _env_lookup_index(index, "GS_FIXED_LOTS")
         cfg = cls(
             instrument="XAUUSD" if _sym_amb else (
                 _env_text_value(_symbol)
