@@ -47,6 +47,16 @@ _HOMOGLYPHS = str.maketrans({
     "у": "y", "і": "i", "ј": "j", "ѕ": "s", "һ": "h",
     "А": "A", "В": "B", "Е": "E", "К": "K", "М": "M", "Н": "H",
     "О": "O", "Р": "P", "С": "C", "Т": "T", "Х": "X",
+    # Small-caps / IPA homoglyphs (journal10c).
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+    "\u1d05": "d", "\u1d07": "e", "\ua730": "f",
+    "\u0262": "g", "\u029c": "h", "\u026a": "i",
+    "\u1d0a": "j", "\u1d0b": "k", "\ua731": "s",
+    "\u029f": "l", "\u1d0d": "m", "\u0274": "n",
+    "\u1d0f": "o", "\u1d18": "p", "\u0280": "r",
+    "\u1d1b": "t", "\u1d1c": "u", "\u1d20": "v",
+    "\u1d21": "w", "\u028f": "y", "\u1d22": "z",
+    "\u017f": "s", "\u0131": "i", "\u0251": "a",
 })
 _SECRET_TEXT_RE = re.compile(
     r"(?i)([\"']?(?:api[._\- ]?key|private[._\- ]?key|"
@@ -56,12 +66,13 @@ _SECRET_TEXT_RE = re.compile(
     r"recovery[._\- ]?phrase|access[._\- ]?code|"
     r"backup[._\- ]?code|verification[._\- ]?code|"
     r"token|secret|password|passwd|pwd|otp|jwt|mnemonic|"
-    r"hmac|passcode|private|signature|pin|"
+    r"hmac|passcode|private|signature|pin|session(?:[_\- ]?id)?|"
+    r"set[_\- ]?cookie|cookie|auth|"
     r"authorization|bearer|credential)[\"']?"
     r"(?:\s*[:=]\s*|\s+is\s+)|\bbearer\s+)\S+")
 _SECRET_SPACE_RE = re.compile(
     r"(?i)\b(token|secret|password|passwd|passphrase|pwd|otp|"
-    r"hmac|passcode|private|signature)"
+    r"hmac|passcode|private|signature|session|cookie|auth)"
     r"\s+(\S+)")
 _TF_MINUTES = {"M1": 1, "M2": 2, "M3": 3, "M4": 4, "M5": 5,
                "M6": 6, "M10": 10, "M12": 12, "M15": 15,
@@ -90,6 +101,7 @@ _SECRET_SHAPE_RE = re.compile(
     r"|AKIA[0-9A-Z]{12,}"
     r"|xox[baprs]-[A-Za-z0-9-]{8,}"
     r"|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+    r"|(?i:\bbasic\s+[A-Za-z0-9+/]{8,}={0,2})"
     r"|\b[0-9]{6,}:[A-Za-z0-9_-]{25,}\b")
 
 
@@ -246,6 +258,18 @@ def _canon_label(value: str) -> str:
         _fold_leet_tokens(
             text.translate(_HOMOGLYPHS)).split()).casefold()
     compact = re.sub(r"[^a-z0-9]", "", text)
+    # Plural/reversed/compound twins (journal10c): "times"
+    # beside "time" and "usd_spread" beside "spread_usd"
+    # are the same column, never an unrelated extra.
+    _twins = {"times": "time", "emit": "time",
+              "opens": "open", "highs": "high",
+              "lows": "low", "closes": "close",
+              "volumes": "volume", "spreads": "spread",
+              "spreadusds": "spread_usd",
+              "usdspread": "spread_usd",
+              "tickvolumes": "tick_volume"}
+    if compact in _twins:
+        return _twins[compact]
     leet_compact = re.sub(
         r"[^a-z0-9]", "", text.translate(_LEET))
     for known in _REQUIRED + ("spread_usd", "tick_volume"):
@@ -611,6 +635,19 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
         not isinstance(_sym, str)
         or _canon_label(_sym).upper().replace(" ", "")
         not in _GOLD_TOKENS)
+    # Foreign-scale price columns (journal10c): EURUSD-scale
+    # closes under a gold attrs symbol are not gold bars,
+    # however gold-scale the candidate's entry claims to be.
+    for _col in bars.columns:
+        if not isinstance(_col, str) or _canon_label(_col) \
+                not in ("open", "high", "low", "close"):
+            continue
+        for _v in bars[_col].to_numpy(dtype=object, copy=True):
+            _num = _plain_number(_v)
+            if _num is None or not _GOLD_PRICE_MIN <= _num \
+                    <= _GOLD_PRICE_MAX:
+                foreign = True
+                break
     samples: list[TradeSample] = []
     skipped = 0
     seen_ids: set[str] = set()
@@ -700,7 +737,11 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
                 spread = _plain_number(spread_values[entry_i])
                 # Zero measured spread is unrecorded friction
                 # (data10c), never a zero-cost sample.
-                if spread is None or not 0 < spread <= 1e7:
+                # Points-scale spread (240) relabelled USD
+                # is foreign-scale friction (journal10c);
+                # gold spread is cents-to-dollars, never
+                # hundreds of dollars an ounce.
+                if spread is None or not 0 < spread <= 50.0:
                     skipped += 1
                     continue
             # Read once: a flipping property must not validate

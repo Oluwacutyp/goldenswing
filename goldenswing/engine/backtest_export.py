@@ -47,6 +47,17 @@ _HOMOGLYPHS = str.maketrans({
     "О": "O", "Р": "P", "С": "C", "Т": "T", "Х": "X",
     "α": "a", "ε": "e", "ι": "i", "κ": "k", "ν": "v", "ο": "o",
     "ρ": "p", "τ": "t", "χ": "x",
+    # Small-caps / IPA homoglyphs (journal10c): a small-caps
+    # symbol/r_net key is that field wearing a disguise.
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+    "\u1d05": "d", "\u1d07": "e", "\ua730": "f",
+    "\u0262": "g", "\u029c": "h", "\u026a": "i",
+    "\u1d0a": "j", "\u1d0b": "k", "\ua731": "s",
+    "\u029f": "l", "\u1d0d": "m", "\u0274": "n",
+    "\u1d0f": "o", "\u1d18": "p", "\u0280": "r",
+    "\u1d1b": "t", "\u1d1c": "u", "\u1d20": "v",
+    "\u1d21": "w", "\u028f": "y", "\u1d22": "z",
+    "\u017f": "s", "\u0131": "i", "\u0251": "a",
 })
 _SECRET_COMPACT_RE = re.compile(
     r"token|secret|password|passwd|passphrase|apikey|privatekey|"
@@ -63,7 +74,8 @@ _SECRET_TEXT_RE = re.compile(
     r"recovery[._\- ]?phrase|access[._\- ]?code|"
     r"backup[._\- ]?code|verification[._\- ]?code|"
     r"token|secret|password|passwd|pwd|otp|jwt|mnemonic|"
-    r"hmac|passcode|private|signature|pin|"
+    r"hmac|passcode|private|signature|pin|session(?:[_\- ]?id)?|"
+    r"set[_\- ]?cookie|cookie|auth|"
     r"authorization|bearer|credential)[\"']?"
     r"(?:\s*[:=]\s*|\s+is\s+)|\bbearer\s+)"
     r"\S+")
@@ -84,6 +96,7 @@ _SECRET_SHAPE_RE = re.compile(
     r"|AKIA[0-9A-Z]{12,}"
     r"|xox[baprs]-[A-Za-z0-9-]{8,}"
     r"|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+    r"|(?i:\bbasic\s+[A-Za-z0-9+/]{8,}={0,2})"
     r"|\b[0-9]{6,}:[A-Za-z0-9_-]{25,}\b")
 
 
@@ -130,7 +143,7 @@ def _fold_secret_text(text: str) -> str:
 
 _SECRET_SPACE_RE = re.compile(
     r"(?i)\b(token|secret|password|passwd|passphrase|pwd|otp|"
-    r"hmac|passcode|private|signature)"
+    r"hmac|passcode|private|signature|session|cookie|auth)"
     r"\s+(\S+)")
 
 
@@ -250,6 +263,29 @@ _GOLD_SYMBOLS = {"XAUUSD", "XAUUSDM", "GOLD", "GC=F", "XAU"}
 _EPSILON = 1e-12
 
 
+# Compound/synonym/plural/reversed twins (journal10c):
+# r_nets/net_r, pnl_usd/profit, symbols/lobmys, timestamps,
+# directions and record_type are second voices of the
+# load-bearing fields beside their exact spellings.
+_TWIN_CANON = {
+    "rnets": "r_net", "netr": "r_net", "netrs": "r_net",
+    "pnlusd": "pnl_money", "usdpnl": "pnl_money",
+    "profit": "pnl_money", "profits": "pnl_money",
+    "realizedpnl": "pnl_money", "netpnl": "pnl_money",
+    "pnlnet": "pnl_money", "moneypnl": "pnl_money",
+    "symbols": "symbol", "instruments": "instrument",
+    "tickers": "ticker", "pairs": "pair", "lobmys": "symbol",
+    "timestamps": "timestamp", "datetimes": "datetime",
+    "directions": "direction", "noitcerid": "direction",
+    "recordtype": "type", "eventtype": "type",
+    "types": "type", "kinds": "kind",
+    "totalrs": "total_r", "winrate": "win_rate_pct",
+    "winratepct": "win_rate_pct", "tradescount": "trades",
+    "totalpnls": "total_pnl", "maxdd": "max_drawdown_r",
+    "alertids": "alert_id", "tradeids": "trade_id",
+}
+
+
 def _canon_key(key: str) -> str:
     """Canonical key identity (journal9c): encoded/combining/
     separator/leet respellings of a load-bearing field
@@ -262,6 +298,8 @@ def _canon_key(key: str) -> str:
     text = " ".join(
         _fold_secret_text(str.__str__(key)).split()).casefold()
     compact = re.sub(r"[^a-z0-9]", "", text)
+    if compact in _TWIN_CANON:
+        return _TWIN_CANON[compact]
     leet_compact = re.sub(
         r"[^a-z0-9]", "", text.translate(_LEET))
     for known in _KNOWN_KEYS:
@@ -417,7 +455,8 @@ _SYMBOL_KEYS = {"symbol", "instrument", "ticker", "pair",
 #: BTC 65000) under any *_price key is not gold history
 #: (data10c).  Bare entry/exit stay ambiguous (indices).
 _PRICE_KEYS = {"price", "entry_ref", "invalidation",
-               "fill_price", "avg_price", "mark_price"}
+               "fill_price", "avg_price", "mark_price",
+               "entry", "exit", "fill", "stop", "px", "spot"}
 _GOLD_PRICE_MIN, _GOLD_PRICE_MAX = 10.0, 20000.0
 _DATE_KEYS = {"closed_ts", "opened_ts", "ts", "exit_ts",
               "close_time", "exit_time", "entry_time",
@@ -460,6 +499,16 @@ def _check_row_truth(row: dict) -> None:
             # Generalised claim shapes (data10c): pair_name /
             # *_symbol, closed_on / *_at / *_date / *_time,
             # and *_price are the same claims respelled.
+            if canon in ("currency", "currencies") \
+                    and raw is not None and (
+                        not isinstance(raw, str)
+                        or _canon_key(raw).upper() != "USD"):
+                # PnL is dollars; a foreign-currency row
+                # exported into the USD total is foreign
+                # history relabelled (journal10c).
+                raise ValueError(
+                    f"trade row {key} is not USD; refusing "
+                    "to export it as gold history")
             is_symbol = canon in _SYMBOL_KEYS or canon.endswith(
                 ("_symbol", "_pair")) or canon.startswith(
                 ("symbol_", "pair_", "instrument_", "ticker_",
@@ -472,6 +521,13 @@ def _check_row_truth(row: dict) -> None:
                     f"trade row {key} "
                     f"{_redact_secrets(str(raw))!r} is not gold; "
                     "refusing to export it as gold history")
+            if canon == "type" and raw is not None and (
+                    not isinstance(raw, str)
+                    or _canon_key(raw) not in (
+                        "close", "trade", "backtest", "result")):
+                raise ValueError(
+                    f"trade row {key} is not a trade record; "
+                    "refusing to export it as one")
             if (canon in _PRICE_KEYS
                     or canon.endswith("_price")) \
                     and raw is not None:
@@ -484,6 +540,9 @@ def _check_row_truth(row: dict) -> None:
                         price = float(raw.strip())
                     except ValueError:
                         price = None
+                if price is not None and price == 0.0 and canon \
+                        in ("entry", "exit", "stop", "fill"):
+                    price = _GOLD_PRICE_MIN  # absent, not foreign
                 if price is None or not math.isfinite(price) \
                         or not _GOLD_PRICE_MIN <= price \
                         <= _GOLD_PRICE_MAX:
@@ -694,8 +753,17 @@ def summarize(trades: list[dict], *, period: str = "",
         # loss as PnL-unknown beside a winning R.
         pnl = None if t.get("pnl") is None \
             else _finite(t["pnl"], "pnl")
-        alias = None if t.get("pnl_money") is None \
-            else _finite(t["pnl_money"], "pnl_money")
+        # Every pnl_money-canon voice (pnl_usd/profit twins,
+        # journal10c) must agree with pnl and each other.
+        alias = None
+        for _k, _v in t.items():
+            if _canon_key(_k) != "pnl_money" or _v is None:
+                continue
+            _voice = _finite(_v, "pnl_money")
+            if alias is not None and _voice != alias:
+                raise ValueError(
+                    "trade pnl voices contradict")
+            alias = _voice
         if pnl is not None and alias is not None \
                 and pnl != alias:
             raise ValueError(
@@ -774,6 +842,15 @@ def format_summary(summary: dict) -> str:
     if len(_canon) != len(set(_canon)):
         raise ValueError("summary carries a respelled duplicate "
                          "key")
+    _known_summary = {
+        "trades", "win_rate_pct", "total_r", "avg_r",
+        "profit_factor", "max_drawdown_r", "total_pnl",
+        "pnl_unknown", "period", "d1_bars", "d1_stale",
+        "d1_coverage_ok"}
+    if set(_canon) - _known_summary:
+        # Restore shape (journal10c): summarize() cannot
+        # produce extra voices beside the rendered numbers.
+        raise ValueError("summary carries unknown keys")
     values = {k: _finite(summary.get(k), k) for k in
               ("win_rate_pct", "total_r", "avg_r",
                "max_drawdown_r", "total_pnl")}
@@ -944,7 +1021,8 @@ def write_report(trades: list[dict], path: str | Path, *,
                 _is_secret_key(_component) and (
                 "=" in _component or ":" in _component
                 or re.search(
-                    r"(?i)(token|secret|password|api[._-]?key|"
+                    r"(?i)(token|secret|password|session|"
+                    r"cookie|auth|api[._-]?key|"
                     r"hmac|passcode|private|signature)"
                     r"[-_.][A-Za-z0-9]{8,}",
                     _fold_secret_text(_component)))):
@@ -965,7 +1043,9 @@ def write_report(trades: list[dict], path: str | Path, *,
     for i, trade in enumerate(rows, 1):
         pnl = trade.get("pnl")
         if pnl is None:
-            pnl = trade.get("pnl_money")
+            pnl = next(
+                (v for k, v in trade.items()
+                 if _canon_key(k) == "pnl_money"), None)
         pnl_text = ("unknown" if pnl is None
                     else f"{_finite(pnl, 'pnl'):+.2f}")
         lines.append(

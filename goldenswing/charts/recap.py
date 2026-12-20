@@ -51,6 +51,42 @@ _RECAP_KEYS = (
     "balance_unknown", "drawdown_unknown", "equity_unknown")
 
 
+_SMALL_CAPS = str.maketrans({
+    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
+    "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
+    "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
+    "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+    "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
+
+
+def _vocab(value) -> set:
+    """Vocabulary identity (jrnl10b): compound / synonym /
+    plural / reversed / small-caps dress — "detlah",
+    "losses_count", "review_needed" beside honest fields
+    are the halt/loss claim they name."""
+    from ..live.preflight import _canon
+    if not isinstance(value, str):
+        return set()
+    _leet = str.maketrans({"0": "o", "1": "l", "3": "e",
+                           "4": "a", "5": "s", "7": "t",
+                           "@": "a", "$": "s"})
+    text = _canon(str.__str__(value).translate(
+        _SMALL_CAPS)).translate(_leet)
+    out = set()
+    for variant in (text, text.replace("l", "i"),
+                    text.replace("i", "l")):
+        out |= {t for t in re.split(r"[^a-z0-9]+", variant)
+                if t}
+        squash = re.sub(r"[^a-z0-9]", "", variant)
+        out |= {squash, squash[::-1]}
+    for token in list(out):
+        if token.endswith("es") and len(token) > 3:
+            out.add(token[:-2])
+        if token.endswith("s") and len(token) > 2:
+            out.add(token[:-1])
+    return out
+
+
 def _sanitize_recap_stats(stats):
     """(clean stats, bento model) with halt truth enforced
     (risk7c): stored items win over a lying dict, respelled/
@@ -109,6 +145,46 @@ def _sanitize_recap_stats(stats):
         if _contradiction_fields({_k: _v}):
             contra.append(_k)
             break
+    # Non-dict stats (jrnl10b): a generator/list/set carrying
+    # halt evidence rendered a healthy empty card.
+    if not isinstance(stats, dict):
+        contra.append("non-dict-stats")
+    # Synonym count/halt keys (jrnl10b): losses_count=5 /
+    # closed_trades=9 / detlah=True beside honest fields
+    # wore green; agreeing counts are the same fact.
+    _count_synonyms = (
+        ({"loss", "losses"}, "losses"),
+        ({"win", "wins"}, "wins"),
+        ({"closed", "trade", "trades"}, "trades"),
+        ({"open", "position", "positions"},
+         "open_positions"))
+    for _k, _v in [*plain.items(), *_overflow_evidence]:
+        if not isinstance(_k, str) \
+                or str.__str__(_k) in _RECAP_KEYS \
+                or str.__str__(_k).startswith("month_") \
+                or _v is None:
+            continue
+        _voc = _vocab(_k)
+        _flagged = _v is not False and not (
+            type(_v) in (int, float) and _v == 0) and not (
+            isinstance(_v, str)
+            and not str.__str__(_v).strip())
+        if _flagged and (_voc & {"halt", "halted",
+                                 "stopped", "paused"}
+                         or {"review", "needed"} <= _voc):
+            contra.append(_k)
+            continue
+        for _words, _field in _count_synonyms:
+            if _voc & _words and _voc & {
+                    "count", "total", "closed", "open",
+                    "position", "positions", "trade",
+                    "trades"}:
+                _honest = plain.get(_field)
+                if not (type(_v) in (int, float)
+                        and type(_honest) in (int, float)
+                        and _v == _honest):
+                    contra.append(_k)
+                break
     # Unknown keys never ride clean stats (chart8b): an
     # owner/mirror/token key attached by a stats bug is
     # disclosure retained whole, not a recap fact.
@@ -210,6 +286,13 @@ def _sanitize_recap_stats(stats):
             isinstance(_currency_raw, str)
             and re.fullmatch(r"[A-Za-z]{3}",
                              str.__str__(_currency_raw).strip()))
+    # Foreign-scale money (jrnl10b): JPY equity/PnL beside a
+    # USD journal graded at face value.
+    if isinstance(_currency_raw, str) \
+            and str.__str__(_currency_raw).strip() \
+            and str.__str__(_currency_raw).strip().upper() \
+            != "USD":
+        _currency_bad = True
     _extra_bad = bool(
         (_exact(_equity) and _exact(_balance)
          and _exact(_open_pos) and _open_pos == 0
@@ -247,6 +330,10 @@ def _sanitize_recap_stats(stats):
             and abs(_month_pct
                     - 100.0 * _month_pnl / _month_target)
             > 0.51)
+        # Sub-cent PnL beside a real R (jrnl10b): scale/sign
+        # split dressed as a 100% win at 0.00.
+        or (_exact(_pnl) and _exact(_rnet)
+            and (abs(_pnl) < 0.005) != (abs(_rnet) < 0.005))
         or _day_bad or _currency_bad)
     if plain.get("halted") is not True and (
             dup or respelled or contra or junk_halt
@@ -269,9 +356,32 @@ def _sanitize_recap_stats(stats):
             _sq = _squash(_words[_i].rstrip(":="))
             _pair = _sq + _squash(_words[_i + 1]) \
                 if _i + 1 < len(_words) else ""
-            if _sq in _secret or _pair in _secret:
-                _step = 2 if _pair in _secret \
-                    and _sq not in _secret else 1
+            _parts = re.split(r"[—–/|]+", _words[_i])
+            if len(_parts) > 1 and _parts[0] and _parts[1] \
+                    and _vocab(_parts[0].rstrip(":=_")) & {
+                        "token", "secret", "password",
+                        "passwd", "apikey", "auth",
+                        "bearer", "cookie", "session",
+                        "credential", "privatekey"}:
+                _out.append(_parts[0] + "=<redacted>")
+                _i += 1
+                continue
+            _voc_hit = bool(_vocab(
+                _words[_i].rstrip(":=_")) & {
+                    "token", "secret", "password", "passwd",
+                    "apikey", "authorization", "bearer",
+                    "cookie", "session", "auth",
+                    "credential", "privatekey"})
+            if _sq in _secret or _pair in _secret \
+                    or _voc_hit \
+                    or _pair.rstrip("s") in {
+                        "apikey", "authtoken",
+                        "accesstoken", "bottoken"}:
+                _step = 2 if (_pair in _secret or _pair.rstrip(
+                    "s") in {"apikey", "authtoken",
+                             "accesstoken", "bottoken"}) \
+                    and _sq not in _secret \
+                    and not _voc_hit else 1
                 _out.extend(_words[_i:_i + _step])
                 _j = _i + _step
                 if _sq == _squash("authorization") \
@@ -309,6 +419,16 @@ def _sanitize_recap_stats(stats):
         if clean["month_label"] and not _sm_safe(
                 clean["month_label"], 64):
             clean["month_label"] = ""
+        # Plural/reversed/small-caps secret dress (jrnl10b):
+        # a month label is a month name, never a credential.
+        if any(_vocab(_w) & {
+                "token", "secret", "password", "passwd",
+                "apikey", "auth", "bearer", "cookie",
+                "session", "credential", "privatekey"}
+               for _w in re.sub(
+                   r"[—–/|]+", " ",
+                   clean["month_label"]).split()):
+            clean["month_label"] = ""
     if isinstance(clean.get("halt_reason"), str) \
             and clean["halt_reason"]:
         from .signal_model import _safe_text as _sm_safe
@@ -323,6 +443,21 @@ def _sanitize_recap_stats(stats):
         if _field in clean and clean[_field] is not None \
                 and not _exact(clean[_field]):
             clean[_field] = None
+    # Hair-forged derived fields (jrnl10b): clean win_rate /
+    # month_pct within tolerance of true still rode clean
+    # verbatim — recompute from the honest counts.
+    if _exact(clean.get("trades")) \
+            and _exact(clean.get("wins")) \
+            and clean["trades"] > 0 \
+            and clean.get("win_rate") is not None:
+        clean["win_rate"] = 100.0 * clean["wins"] \
+            / clean["trades"]
+    if _exact(clean.get("monthly_target")) \
+            and clean["monthly_target"] > 0 \
+            and _exact(clean.get("month_pnl")) \
+            and clean.get("month_pct") is not None:
+        clean["month_pct"] = 100.0 * clean["month_pnl"] \
+            / clean["monthly_target"]
     model = build_bento_model(clean, kind="recap")
     # Boundary dressing (jrnl8b): sub-cent PnL is 0.00 with
     # no sign; win rate never rounds across 0/100.

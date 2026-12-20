@@ -80,6 +80,66 @@ def _leet_respelled(row: dict, known) -> bool:
                for k in row)
 
 
+_SMALL_CAPS = str.maketrans({
+    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
+    "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
+    "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
+    "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+    "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
+
+
+def _vocab(value) -> set:
+    """Vocabulary identity (jrnl10b): compound / synonym /
+    plural / reversed / small-caps dress — "loser",
+    "still_open", "nepo", "ᴏᴘᴇɴ" are the claim they name,
+    never a new field beside the honest economics."""
+    if not isinstance(value, str):
+        return set()
+    text = _canon(str.__str__(value).translate(
+        _SMALL_CAPS)).translate(_LEET)
+    out = set()
+    for variant in (text, text.replace("l", "i"),
+                    text.replace("i", "l")):
+        out |= {t for t in re.split(r"[^a-z0-9]+", variant)
+                if t}
+        squash = re.sub(r"[^a-z0-9]", "", variant)
+        out |= {squash, squash[::-1]}
+    for token in list(out):
+        if token.endswith("es") and len(token) > 3:
+            out.add(token[:-2])
+        if token.endswith("s") and len(token) > 2:
+            out.add(token[:-1])
+    return out
+
+
+_WIN_VOCAB = {"win", "won", "winner", "profit", "profitable",
+              "gain", "green"}
+_LOSS_VOCAB = {"loss", "lost", "lose", "loser", "losing",
+               "red"}
+
+
+def _foreign_money(row: dict) -> bool:
+    """Foreign-scale money (jrnl10b): JPY/cents economics
+    beside a USD gold journal graded as dollars."""
+    currency = row.get("currency")
+    if currency is not None and currency != "" and not (
+            isinstance(currency, str)
+            and str.__str__(currency).strip().upper() == "USD"):
+        return True
+    for key in ("pnl_unit", "money_unit", "unit", "scale",
+                "money_scale", "pnl_scale"):
+        value = row.get(key)
+        if value is not None and value != "" \
+                and _vocab(value) & {
+                    "cent", "cents", "jpy", "eur", "gbp",
+                    "ngn", "micro", "mini"}:
+            return True
+        if key.endswith("scale") and value is not None \
+                and value not in (1, 1.0):
+            return True
+    return False
+
+
 _SECRET_SHAPE_RE = re.compile(
     r"(?i)\b(?:authorization|cookie|session[\s_-]?id|"
     r"chat[\s_-]?id|owner[\s_-]?id|mirror[\s_-]?id|"
@@ -113,15 +173,37 @@ def _redact_secrets(text: str) -> str:
     text = _SECRET_SPACE_RE.sub(
         r"\1=<redacted>", _redact(
             _SECRET_TEXT_RE.sub(r"\1=<redacted>", text)))
+    # Plural/reversed/em-dash dress (jrnl10b): "tokens X" /
+    # "nekot X" / "token—X" / "api keys X" rode verbatim.
     words = text.split(" ")
+    _secret_vocab = {
+        "token", "secret", "password", "passwd", "apikey",
+        "accesstoken", "bottoken", "authtoken", "auth",
+        "bearer", "cookie", "session", "sessionid", "chatid",
+        "accountid", "ownerid", "mirrorid", "credential",
+        "privatekey", "authorization"}
     out, i = [], 0
     while i < len(words):
         squash = _leet_squash(words[i].rstrip(":="))
-        pair = squash + _leet_squash(words[i + 1]) \
-            if i + 1 < len(words) else ""
-        if squash in _SECRET_WORDS or pair in _SECRET_WORDS:
-            step = 2 if pair in _SECRET_WORDS \
-                and squash not in _SECRET_WORDS else 1
+        pair = re.sub(r"[^a-z0-9]", "", _canon(
+            words[i]).translate(_LEET)) + (
+            re.sub(r"[^a-z0-9]", "", _canon(
+                words[i + 1]).translate(_LEET))
+            if i + 1 < len(words) else "")
+        _parts = re.split(r"[—–/|]+", words[i])
+        if len(_parts) > 1 and _parts[0] and _parts[1] \
+                and _vocab(_parts[0].rstrip(":=_")) & \
+                _secret_vocab:
+            out.append(_parts[0] + "=<redacted>")
+            i += 1
+            continue
+        _hit = squash in _SECRET_WORDS \
+            or bool(_vocab(words[i].rstrip(":=_"))
+                    & _secret_vocab)
+        _pair_hit = pair in _SECRET_WORDS \
+            or pair.rstrip("s") in _secret_vocab
+        if _hit or _pair_hit:
+            step = 2 if _pair_hit and not _hit else 1
             out.extend(words[i:i + step])
             j = i + step
             if squash == "author1zat1on" and j < len(words) \
@@ -259,6 +341,47 @@ def _unbooked_row(row: dict) -> bool:
         if _twin_r is None or (
                 _r_main is not None
                 and abs(_twin_r - _r_main) > 0.011):
+            return True
+    # Synonym twins (jrnl10b): net_pnl/total_r beside the
+    # honest fields, halt/stopped flags, foreign-scale
+    # money, and a declared loser beside a graded win are
+    # second reads — unproven, never green.
+    if _foreign_money(row):
+        return True
+    for _k, _v in row.items():
+        if not isinstance(_k, str) or _v is None:
+            continue
+        _voc = _vocab(_k)
+        if _voc & {"halt", "halted", "stopped", "paused"} \
+                and not (isinstance(_v, str)
+                         and not str.__str__(_v).strip()) \
+                and _flagged_value(_v):
+            return True
+        if _k not in ("r_net", "r_multiple") \
+                and "r" in _voc and _voc & {
+                    "net", "total", "multiple", "realized",
+                    "closed", "final", "return"}:
+            _twin = _finite(_v)
+            if _twin is None or (_r_main is not None
+                                 and abs(_twin - _r_main)
+                                 > 0.011):
+                return True
+        if _k not in ("pnl_money", "pnl", "profit",
+                      "realized_pnl") \
+                and _voc & {"pnl", "profit"}:
+            _twin = _finite(_v)
+            if _twin is None or (
+                    _pnl_main is not None
+                    and abs(_twin) >= 0.005
+                    and abs(_pnl_main) >= 0.005
+                    and (_twin > 0) != (_pnl_main > 0)):
+                return True
+    for _key in ("outcome", "result", "status", "state"):
+        _declared = _vocab(row.get(_key))
+        if _r_main is not None and abs(_r_main) >= 0.005 \
+                and (_declared & _WIN_VOCAB and _r_main < 0
+                     or _declared & _LOSS_VOCAB
+                     and _r_main > 0):
             return True
     # Compound dress (risk10c): is_booked=False,
     # settlement_status="unknown", outcome="unknown_outcome",
@@ -432,8 +555,13 @@ def _dict_rows(rows) -> list[dict]:
         rows = list.__getitem__(rows, slice(None))
     elif isinstance(rows, tuple):
         rows = list(tuple.__getitem__(rows, slice(None)))
-    elif isinstance(rows, (str, bytes, dict)) or rows is None:
+    elif rows is None:
         return []
+    elif isinstance(rows, (str, bytes, dict, set, frozenset)):
+        # A single trade dict / unordered set is not an
+        # empty book (jrnl10b): named needs-review, never
+        # "no closed trades" over a hidden loss.
+        return [{"needs_review": True}]
     else:
         # Snapshot AS YIELDED (jrnl9b TOCTOU): materialising
         # the generator first let a later yield mutate an
@@ -669,10 +797,23 @@ def _trade_key(t: dict):
         return None
     ticket = t.get("ticket")
     if isinstance(ticket, str) and ticket.strip():
-        try:    # ticket 1 respelled "1"/"%31" is one ticket
-            ticket = float(_canon_label(ticket))
-        except ValueError:
-            pass
+        # Scientific/hex dress (jrnl10b): "9e0"/"0x9" is
+        # ticket 9, never a second sample.
+        _ttext = unicodedata.normalize(
+            "NFKC", str.__str__(ticket)).strip()
+        _sci = re.fullmatch(
+            r"([0-9]{1,19})(?:\.0*)?[eE]\+?0+", _ttext)
+        _hex = re.fullmatch(r"0[xX]([0-9a-fA-F]{1,16})",
+                            _ttext)
+        if _sci:
+            ticket = int(_sci.group(1))
+        elif _hex:
+            ticket = int(_hex.group(1), 16)
+        else:
+            try:  # ticket 1 respelled "1"/"%31" is one ticket
+                ticket = float(_canon_label(ticket))
+            except ValueError:
+                pass
     ticket_key = _canon_num(ticket) \
         if isinstance(ticket, (int, float)) \
         and not isinstance(ticket, bool) else (
@@ -692,7 +833,13 @@ def _trade_key(t: dict):
             unicodedata.normalize(
                 "NFKC", str.__str__(aid)).strip()).group(1)))
     else:
-        aid_key = "".join(_canon_label(aid).split())
+        # Separator dress (jrnl10b): "a-1"/"a_1" is alert
+        # a1 respelled, never a minted second sample.
+        aid_key = re.sub(
+            r"[-_./\\]+", "",
+            "".join(_canon_label(aid).split()))
+        aid_key = re.sub(r"([a-z])0+([0-9])", r"\1\2",
+                         aid_key)
     return (
         aid_key, ticket_key,
         _canon_ts(t.get("closed_ts")),
@@ -802,6 +949,17 @@ def trade_book_scan(journal: TradeJournal, today: str
     if _use_index(journal):
         ok_c, closed_rows = _index_call(
             journal, "index_closed_trades")
+        # Snapshot today's rows BEFORE the next index call
+        # (jrnl10b callback TOCTOU): index_open_positions
+        # mutating the already-returned closed rows rewrote
+        # a -2R loss into a +2R win before the snapshot.
+        _today_snapshot = None
+        if ok_c and isinstance(closed_rows, (list, tuple)):
+            _today_snapshot = _dict_rows([
+                r for r in closed_rows
+                if isinstance(r, dict) and today
+                and _trading_day_of_ts(
+                    dict.get(r, "closed_ts")) == today])
         ok_o, open_rows = _index_call(
             journal, "index_open_positions")
         ok_b, bad_raw = _index_call(journal, "index_bad_lines")
@@ -819,11 +977,8 @@ def trade_book_scan(journal: TradeJournal, today: str
             # closed_ts), exactly as it dropped before.  The
             # stored closed_ts is read via dict.get so a dict
             # subclass's lying get cannot move a row's day.
-            todays = [t for t in _dedupe_trades(_dict_rows([
-                r for r in closed_rows
-                if isinstance(r, dict) and today
-                and _trading_day_of_ts(
-                    dict.get(r, "closed_ts")) == today]))
+            todays = [t for t in _dedupe_trades(
+                _today_snapshot or [])
                 if today and _trading_day_of_ts(
                     t.get("closed_ts")) == today]
             todays.sort(key=_ts_key)
@@ -889,10 +1044,17 @@ def _open_state_row(row: dict) -> bool:
                     for v in _OPEN_STATE_VALUES}
                 # Compound dress (risk10c): "still_open" /
                 # "open_position" / "pending_close" wore a
-                # closed win in the recap.
+                # closed win in the recap.  Synonym/plural/
+                # reversed dress too (jrnl10b):
+                # "active_position"/"in-progress"/"opens"/
+                # "nepo" are the open claim.
                 or set(_key_tokens(str.__str__(value))) & {
                     "open", "opened", "pending", "unclosed",
-                    "working"}):
+                    "working"}
+                or _vocab(value) & {
+                    "open", "opened", "pending", "unclosed",
+                    "active", "live", "working"}
+                or {"in", "progress"} <= _vocab(value)):
             return True
     return False
 
@@ -2069,6 +2231,20 @@ def daily_recap_image_stats(journal: TradeJournal, day, *,
                    # contradiction.
                    and not (k == "error"
                             and plain.get("ok") is not True)]
+        # Synonym halt keys (jrnl10b): "detlah"/"review_
+        # needed"/"stopped" beside ok=True wore healthy.
+        _syn_halt = any(
+            isinstance(_k, str) and _v is not None
+            and not (isinstance(_v, str)
+                     and not str.__str__(_v).strip())
+            and _flagged_value(_v)
+            and (_vocab(_k) & {"halt", "halted", "stopped",
+                               "paused"}
+                 or {"review", "needed"} <= _vocab(_k))
+            for _k, _v in plain.items()
+            if _k not in ("halted", "halt_reason"))
+        if _syn_halt:
+            _contra = [*_contra, "synonym-halt"]
         _halt_evidence = plain.get("halted") is True \
             or bool(_contra)
         if plain.get("ok") is True:
@@ -2182,6 +2358,12 @@ def daily_recap_image_stats(journal: TradeJournal, day, *,
                                  _currency.strip())):
                 _corrupt = True
                 out["currency"] = ""
+            elif isinstance(_currency, str) \
+                    and _currency.strip() \
+                    and _currency.strip().upper() != "USD":
+                # Foreign-scale equity beside USD journal
+                # PnL (jrnl10b): halt state unproven.
+                _corrupt = True
             for _stamp_key in ("as_of", "ts", "updated_at",
                                "timestamp"):
                 if plain.get(_stamp_key) is None:

@@ -77,6 +77,24 @@ _CONFUSABLES = {
 _LEET = {"0": "o", "1": "l", "3": "e", "4": "a", "5": "s",
          "7": "t", "8": "b", "@": "a", "$": "s"}
 
+# Small-caps letters (journal10a): NFKC does not fold them, so
+# a small-caps key/leader displays as the Latin identity it is
+# not and minted a twin beside the honest field.
+_SMALL_CAPS = {
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c", "\u1d05": "d",
+    "\u1d07": "e", "\ua730": "f", "\u0262": "g", "\u029c": "h",
+    "\u026a": "i", "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+    "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o", "\u1d18": "p",
+    "\u01eb": "q", "\u0280": "r", "\ua731": "s", "\u1d1b": "t",
+    "\u1d1c": "u", "\u1d20": "v", "\u1d21": "w", "\u028f": "y",
+    "\u1d22": "z",
+}
+
+
+def _has_small_caps(text) -> bool:
+    return any(c in _SMALL_CAPS for c in text)
+
+
 
 def _has_confusable(text) -> bool:
     return any(c in _CONFUSABLES for c in text)
@@ -103,7 +121,9 @@ def _decode_encoded(text: str) -> str:
 
 def _skeleton(text: str) -> str:
     folded = unicodedata.normalize("NFKC", _decode_encoded(text))
-    folded = "".join(_CONFUSABLES.get(c, c) for c in folded)
+    folded = "".join(
+        _CONFUSABLES.get(c, _SMALL_CAPS.get(c, c))
+        for c in folded)
     folded = "".join(_LEET.get(c, c) for c in folded.casefold())
     return "".join(c for c in folded if c.isalnum())
 
@@ -123,10 +143,28 @@ _SECRET_KEY_MARKERS = (
     "password", "passwd", "apikey", "privatekey", "accesstoken",
     "refreshtoken", "fencingtoken", "bearertoken", "sessiontoken",
     "authtoken", "authorization", "credential", "secret",
-    "tokenvalue", "cookie", "jwt")
+    "tokenvalue", "cookie", "jwt",
+    # Synonym/compound vocabulary (journal10a): passphrase and
+    # seed-phrase shapes, key compounds the exact set only
+    # matched whole ("signing_key_value", "session_keys"), and
+    # recovery/auth code compounds carried plain values.
+    "passphrase", "passcode", "seedphrase", "mnemonic",
+    "signingkey", "encryptionkey", "sessionkey", "secretkey",
+    "masterkey", "accesskey", "sharedkey", "hmackey",
+    "recoverycode", "backupcode", "authcode",
+    "verificationcode", "logincode")
 _SECRET_KEY_ALLOW = {
     "tokenversion", "tokencount", "tokentype", "tokenid",
-    "tokenname", "secretnote", "passwordhint"}
+    "tokenname", "secretnote", "passwordhint",
+    "tokenbudget", "tokenlimit", "tokenusage", "tokenrate",
+    "tokentotal", "tokenused", "tokenremaining",
+    "tokenblocked"}
+# Token metadata compounds stay honest beside the generic
+# token segment rule below (journal10a).
+_TOKEN_META = (
+    "version", "count", "type", "id", "name", "budget",
+    "limit", "usage", "rate", "total", "used", "remaining",
+    "blocked", "per")
 _SECRET_VALUE_RE = re.compile(
     r"(?:Bearer|Basic)\s+\S+|sk[-_][A-Za-z0-9_-]{8,}"
     r"|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}"
@@ -136,16 +174,82 @@ _SECRET_VALUE_RE = re.compile(
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
 
 
+def _key_segments(key: str) -> list:
+    """Vocabulary segments of a key: decoded, homoglyph /
+    small-caps / leet folded, camel and separator split, so
+    "api_token", "apiToken" and "api-token" share segments
+    while "authority" and "tokenizer" stay whole words."""
+    folded = unicodedata.normalize("NFKC", _decode_encoded(key))
+    folded = "".join(
+        _CONFUSABLES.get(c, _SMALL_CAPS.get(c, c)) for c in folded)
+    folded = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", folded)
+    folded = "".join(_LEET.get(c, c) for c in folded.casefold())
+    return re.findall(r"[a-z0-9]+", folded)
+
+
 def _is_secret_key(key: str) -> bool:
     squashed = _skeleton(key)
     if squashed in _SECRET_KEY_ALLOW:
         return False
     if squashed.startswith("secretary"):
         return False
-    return squashed in _SECRET_KEY_EXACT or any(
-        marker in squashed for marker in _SECRET_KEY_MARKERS)
+    if squashed in _SECRET_KEY_EXACT or any(
+            marker in squashed for marker in _SECRET_KEY_MARKERS):
+        return True
+    # Reversed vocabulary (journal10a): "nekot" / "terces" /
+    # "drowssap" beside the honest field are the same word.
+    reversed_key = squashed[::-1]
+    if reversed_key in _SECRET_KEY_EXACT or any(
+            marker in reversed_key
+            for marker in _SECRET_KEY_MARKERS):
+        return True
+    # Generic compound/plural vocabulary: a token/auth/bearer
+    # segment anywhere ("api_token", "tokens", "auth_value")
+    # is the secret, token metadata compounds excepted.
+    segments = _key_segments(key)
+    for idx, segment in enumerate(segments):
+        if segment in ("token", "tokens"):
+            nxt = segments[idx + 1] \
+                if idx + 1 < len(segments) else None
+            if nxt not in _TOKEN_META:
+                return True
+        elif segment in ("auth", "auths", "bearer", "bearers",
+                         "otp", "totp"):
+            return True
+        elif segment == "pin":
+            # pin_bar is an honest pattern fact; only the
+            # credential compound is the secret.
+            nxt = segments[idx + 1] \
+                if idx + 1 < len(segments) else None
+            if nxt in ("code", "number", "value"):
+                return True
+    # Separator-free compounds ("mytoken", "mybearer") end in
+    # the vocabulary word; tokenizer shapes stay honest.
+    if squashed.endswith(("token", "tokens", "bearer",
+                          "bearers")):
+        return True
+    if squashed.endswith("auth") and squashed != "oauth":
+        return True
+    return squashed.startswith("token") and not squashed.startswith(
+        ("tokenizer", "tokenized", "tokenize")
+        + tuple("token" + meta for meta in _TOKEN_META))
 
 
+
+
+# Seq synonym/plural/reversed vocabulary (journal10a): the
+# stamped seq is the record's only sequence voice; "sequence",
+# "seq_no", "seqs" or reversed "qes" beside it is a second
+# voice a downstream reader collapses onto the counter.
+_SEQ_TWINS = {
+    "seq", "seqs", "sequence", "sequences", "seqno", "seqnum",
+    "seqid", "sequenceno", "sequencenumber", "sequenceid",
+    "recordseq", "journalseq", "entryseq", "qes", "ecneuqes",
+}
+
+
+def _is_seq_twin(key: str) -> bool:
+    return _skeleton(key) in _SEQ_TWINS
 
 
 def _lock_exclusive(f, blocking: bool, _msvcrt=None) -> bool:
@@ -753,12 +857,18 @@ def _dress_int(value):
     if isinstance(value, int):
         return int.__int__(value)
     if isinstance(value, decimal.Decimal):
+        # Exact, not float (journal10a): Decimal a hair past
+        # an integer collapsed onto it through float and
+        # passed count caps it truly exceeds.
         try:
-            stored = float(decimal.Decimal.__str__(value))
-        except (ValueError, OverflowError):
+            stored = decimal.Decimal(
+                decimal.Decimal.__str__(value))
+        except (ValueError, OverflowError,
+                decimal.InvalidOperation):
             return None
-        if math.isfinite(stored) and stored == int(stored) \
-                and abs(stored) < 10 ** 15:
+        if not stored.is_finite() or abs(stored) >= 10 ** 15:
+            return None
+        if stored == stored.to_integral_value():
             return int(stored)
         return None
     if type(value) is fractions.Fraction:
@@ -921,6 +1031,12 @@ def _count_and_check_seq(f) -> int:
         if not raw.strip():
             return
         count += 1
+        if raw.startswith(b"\xef\xbb\xbf") or b"\t" in raw:
+            # BOM / raw-tab spellings the keeper never writes
+            # (journal10a): json.loads blessed the BOM line's
+            # seq voice as if the keeper stamped it.
+            raise OSError(
+                "journal record carries foreign spelling")
         if any(byte < 0x20 and byte != 0x09 for byte in raw):
             raise OSError(
                 "journal record carries raw control separator")
@@ -961,8 +1077,16 @@ def _count_and_check_seq(f) -> int:
             return  # damaged line: counted, preserved
         if not isinstance(rec, dict):
             return
+        seen_skeletons = set()
         for key in rec:
-            if key != "seq" and _skeleton(key) == "seq":
+            skeleton = _skeleton(key)
+            if skeleton in seen_skeletons:
+                # Folded twins ("x" beside "x-") are a shape
+                # the writer refuses to produce (journal10a).
+                raise OSError(
+                    "journal duplicate folded key forged")
+            seen_skeletons.add(skeleton)
+            if key != "seq" and _is_seq_twin(key):
                 raise OSError(
                     "journal respelled seq key forged")
         if "seq" not in rec:
@@ -1080,7 +1204,8 @@ def append_journal_record(journal_path: str, record: dict) -> int:
                         or 0xD800 <= ord(c) <= 0xDFFF
                         or unicodedata.category(c)
                         in ("Cf", "Zl", "Zp") for c in key) \
-                        or _has_confusable(key):
+                        or _has_confusable(key) \
+                        or _has_small_caps(key):
                     raise TypeError(
                         "journal record keys must be exact "
                         "plain str")
@@ -1092,10 +1217,13 @@ def append_journal_record(journal_path: str, record: dict) -> int:
                     raise TypeError(
                         "duplicate record key after folding")
                 folded.add(fold)
-                if depth == 0 and key != "seq" and fold == "seq":
-                    # Respelled seq (journal7a/8a): fullwidth,
-                    # separators, case, homoglyph, leet and
-                    # encoded forms all fold to the stamped key.
+                if depth == 0 and key != "seq" \
+                        and _is_seq_twin(key):
+                    # Respelled/synonym seq (journal7a/8a/10a):
+                    # fullwidth, separators, case, homoglyph,
+                    # leet, encoded, small-caps, synonym,
+                    # plural and reversed forms all name the
+                    # stamped key's voice.
                     raise TypeError("respelled seq key refused")
                 if _is_secret_key(key):
                     # Secrets never reach the journal file (8a);
@@ -1151,6 +1279,15 @@ def append_journal_record(journal_path: str, record: dict) -> int:
                 or type(value) is fractions.Fraction \
                 or type(value).__module__ == "numpy":
             return _Leaf(value)
+        if isinstance(value, (bytes, bytearray, memoryview)) \
+                or (hasattr(value, "__next__")
+                    and hasattr(value, "__iter__")):
+            # One-shot / binary dissent (journal10a): a
+            # generator or bytes value journaled as null hid
+            # the facts the caller believed were recorded.
+            raise TypeError(
+                "journal record value has no exact JSON form: "
+                f"{type(value).__name__}")
         return None
 
     def thaw(node):
@@ -1167,11 +1304,21 @@ def append_journal_record(journal_path: str, record: dict) -> int:
         value = node.value
         if isinstance(value, decimal.Decimal):
             try:
-                exact = float(decimal.Decimal.__str__(value))
-            except (ValueError, OverflowError):
+                stored = decimal.Decimal(
+                    decimal.Decimal.__str__(value))
+                exact = float(stored)
+            except (ValueError, OverflowError,
+                    decimal.InvalidOperation):
                 return None
             if not math.isfinite(exact):
                 return None
+            # Hair boundary (journal10a): dress a hair past a
+            # float collapsed onto its neighbour / zero and
+            # journaled a different number than supplied.
+            if decimal.Decimal(repr(exact)) != stored:
+                raise TypeError(
+                    "journal record Decimal has no exact "
+                    "float form")
             return exact + 0.0 if exact == 0 else exact
         if type(value) is fractions.Fraction:
             try:
@@ -1180,6 +1327,10 @@ def append_journal_record(journal_path: str, record: dict) -> int:
                 return None
             if not math.isfinite(exact):
                 return None
+            if fractions.Fraction(repr(exact)) != value:
+                raise TypeError(
+                    "journal record Fraction has no exact "
+                    "float form")
             return exact + 0.0 if exact == 0 else exact
         if isinstance(value, (datetime.datetime, datetime.date,
                               datetime.time)):
@@ -1197,11 +1348,57 @@ def append_journal_record(journal_path: str, record: dict) -> int:
             return None
         if type(item) in (int, float, str, bool) or item is None:
             return thaw(plain(item, 0, frozenset()))
-        return None
+        # longdouble / datetime64 dress (journal10a) journaled
+        # as null hid the supplied value; refuse typed.
+        raise TypeError(
+            "journal record scalar has no exact JSON form: "
+            f"{type(value).__name__}")
 
-    snapshot = thaw(plain(record, 0, frozenset()))
     from goldenswing.finite import sanitize_finite
     from goldenswing.state_io import validate_state_path
+    # Pins snapshotted before callbacks run (journal10a): a
+    # tzinfo/numpy callback flipping the record cap, the
+    # secret checker or the hold registry mid-snapshot wrote
+    # oversized / leaked records and broke re-entrancy.
+    pins_before = (
+        _MAX_RECORD_CHARS, _is_secret_key, _skeleton,
+        _SECRET_VALUE_RE, _is_seq_twin, journal_transaction,
+        _find_hold, _sibling_path, _count_and_check_seq,
+        _open_nofollow, id(_holds), id(_state_lock),
+        id(_skip_state_lock), json, hashlib)
+    _saved_holds = (_holds, _state_lock, _skip_state_lock)
+
+    def _restore_pins() -> None:
+        # Refusing alone left the flipped cap/checker live
+        # for the next append (journal10a).
+        global _MAX_RECORD_CHARS, _is_secret_key, _skeleton
+        global _SECRET_VALUE_RE, _is_seq_twin
+        global journal_transaction, _find_hold, _sibling_path
+        global _count_and_check_seq, _open_nofollow
+        global _holds, _state_lock, _skip_state_lock
+        global json, hashlib
+        (_MAX_RECORD_CHARS, _is_secret_key, _skeleton,
+         _SECRET_VALUE_RE, _is_seq_twin, journal_transaction,
+         _find_hold, _sibling_path, _count_and_check_seq,
+         _open_nofollow, _holds_id, _state_id, _skip_id,
+         json, hashlib) = pins_before
+        _holds, _state_lock, _skip_state_lock = _saved_holds
+
+    try:
+        snapshot = thaw(plain(record, 0, frozenset()))
+    except BaseException:
+        _restore_pins()
+        raise
+    pins_now = (
+        _MAX_RECORD_CHARS, _is_secret_key, _skeleton,
+        _SECRET_VALUE_RE, _is_seq_twin, journal_transaction,
+        _find_hold, _sibling_path, _count_and_check_seq,
+        _open_nofollow, id(_holds), id(_state_lock),
+        id(_skip_state_lock), json, hashlib)
+    if pins_now != pins_before:
+        _restore_pins()
+        raise TypeError(
+            "journal pins changed during record snapshot")
     journal_path = os.path.realpath(str(validate_state_path(
         journal_path, what="journal path")))
 

@@ -111,7 +111,10 @@ class _OnceAction(argparse.Action):
 _SECRET_LABEL = re.compile(
     r"(?i)\b(?:sk|pk)-[A-Za-z0-9_-]{6,}"
     r"|\b(?:token|secret|password|passwd|pwd|api[_-]?key|"
-    r"authorization|bearer)\s*[:=]"
+    r"authorization|bearer|session(?:[_-]?id)?|set[_-]?cookie|"
+    r"cookie|auth|client[_-]?secret|refresh[_-]?token|"
+    r"access[_-]?token)\s*(?:[:=]|\s+is\s+)"
+    r"|\bbasic\s+[A-Za-z0-9+/]{8,}={0,2}"
     r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
     r"[A-Za-z0-9_-]{4,}")
 
@@ -153,12 +156,23 @@ def _encoded_secret(text: str) -> bool:
 
 
 def _secret_shaped_path(path: Path) -> bool:
-    for part in (path.name,):
-        if _SECRET_LABEL.search(part) or _encoded_secret(part) \
-                or re.search(
-                    r"(?i)(?:token|secret|password|api[_-]?key)"
-                    r"[-_.][A-Za-z0-9]{6,}", part):
+    # Every component (journal10c): a secret parent directory
+    # is echoed by every report line naming the path.
+    for part in path.parts:
+        if _SECRET_LABEL.search(part) or _encoded_secret(part):
             return True
+        for m in re.finditer(
+                r"(?i)(?:token|secret|password|session|"
+                r"cookie|auth|api[_-]?key)"
+                r"[-_.]([A-Za-z0-9]{6,})", part):
+            tail = m.group(1)
+            # A credential tail carries digits or mixed
+            # case; an honest "secret_shapes" directory
+            # name is a word, not a secret (journal10c).
+            if any(c.isdigit() for c in tail) or (
+                    any(c.islower() for c in tail)
+                    and any(c.isupper() for c in tail)):
+                return True
     return False
 
 
@@ -190,6 +204,24 @@ _CONFUSABLES = str.maketrans({
     "\u0421": "c", "\u0422": "t", "\u0425": "x",
     "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03b5": "e"})
 _LOAD_BEARING = {"seq", "type", "ts"}
+# Compound/synonym/plural/reversed twins (journal10c):
+# "types"/"kind"/"record_type"/"epyt" beside "type",
+# "timestamp"/"created_at" beside "ts" and "seqs"/
+# "sequence"/"qes" beside "seq" are second voices of the
+# load-bearing fields, never unrelated extra keys.
+_TWIN_CANON = {
+    "types": "type", "kind": "type", "kinds": "type",
+    "recordtype": "type", "eventtype": "type",
+    "recordkind": "type", "eventkind": "type",
+    "epyt": "type", "dnik": "type",
+    "timestamps": "ts", "timestamp": "ts",
+    "createdat": "ts", "closedat": "ts", "openedat": "ts",
+    "datetime": "ts", "datetimes": "ts", "tss": "ts",
+    "st": "ts",
+    "seqs": "seq", "sequence": "seq", "sequencenumber": "seq",
+    "seqno": "seq", "seqnum": "seq", "recordseq": "seq",
+    "chainseq": "seq", "qes": "seq",
+}
 # Small-caps / IPA / long-s homoglyphs (journal8c): a respelling
 # in these letters is the same word wearing a disguise.
 _CONFUSABLES.update(str.maketrans({
@@ -249,6 +281,9 @@ def _canon_key(key) -> str:
     if not isinstance(key, str):
         return ""
     text = _fold_word(str.__str__(key))
+    compact = re.sub(r"[^a-z0-9]", "", text)
+    if compact in _TWIN_CANON:
+        return _TWIN_CANON[compact]
     if text not in _LOAD_BEARING:
         # Leet is vocabulary-only (journal8c): "typ3"/"s3q"/
         # "t5" name load-bearing fields; an unknown key keeps
@@ -280,6 +315,12 @@ def _respelled_load_bearing(rec: dict) -> bool:
                 return True
             seen[canon] = key
     typ = rec.get("type")
+    if typ == "compaction_pad" and rec.get(
+            "dropped_type") not in DROP_TYPE_STRS:
+        # Restore shape (journal10c): the writer only pads a
+        # dropped bulky type; a pad claiming anything else
+        # is forged history, damaged — never clean.
+        return True
     if isinstance(typ, str) and typ not in DROP_TYPE_STRS:
         # A leet/encoded/separator respelling of a bulky type
         # ("b00k_judgment") is not a type downstream
@@ -288,9 +329,27 @@ def _respelled_load_bearing(rec: dict) -> bool:
         folded = _fold_word(typ).replace("-", "_").replace(
             " ", "_").replace(".", "_").replace(
             "/", "_").replace("\\", "_").translate(_LEET)
-        if folded in DROP_TYPE_STRS:
+        if folded in DROP_TYPE_STRS \
+                or folded.rstrip("s") in DROP_TYPE_STRS \
+                or folded[::-1] in DROP_TYPE_STRS:
             return True
     return False
+
+
+def _damaged_seq_voices(line: bytes):
+    """Every seq-claim voice in a damaged line (journal10c):
+    exact, escaped ("\\u0073eq"), plural, synonym and
+    reversed keys are chain evidence, not only the first
+    literal "seq" token."""
+    for m in re.finditer(
+            rb'"((?:[^"\\]|\\.){1,40})"\s*:\s*(-?[0-9]{1,18})',
+            line):
+        try:
+            key = json.loads(b'"' + m.group(1) + b'"')
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if _canon_key(key) == "seq":
+            yield int(m.group(2))
 
 
 def _keep_days_arg(value: str) -> int:
@@ -448,7 +507,8 @@ def _dst_name_refusal(dst: Path) -> str | None:
 def _open_source(src: Path) -> int:
     # O_NONBLOCK + fstat: a source swapped for a FIFO between
     # the is_file check and the open must refuse, never hang.
-    fd = os.open(src, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    fd = os.open(src, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+                 | getattr(os, "O_NOFOLLOW", 0))
     if not stat.S_ISREG(os.fstat(fd).st_mode):
         os.close(fd)
         raise _Refuse(f"source is not a regular file: {src}")
@@ -610,12 +670,9 @@ def _scan(src: Path, cutoff: str, total: int) -> dict:
                         # Every seq voice in the damaged
                         # oversized line is chain evidence
                         # (journal9c), not only the first.
-                        for _m in re.finditer(
-                                rb'"seq"\s*:\s*(-?[0-9]{1,18})',
+                        for _voice in _damaged_seq_voices(
                                 bytes(buf)):
-                            note_seq(
-                                {"seq": int(_m.group(1))},
-                                lineno)
+                            note_seq({"seq": _voice}, lineno)
                         decisions.append(_DAMAGED)
                         damaged_n += 1
                         m = TYPE_RE.search(bytes(buf[:160]))
@@ -641,11 +698,8 @@ def _scan(src: Path, cutoff: str, total: int) -> dict:
                     # the chain clean (scripts9c).  The seq
                     # token is read bounded, never echoed
                     # beyond its number.
-                    for _m in re.finditer(
-                            rb'"seq"\s*:\s*(-?[0-9]{1,18})',
-                            line):
-                        note_seq(
-                            {"seq": int(_m.group(1))}, lineno)
+                    for _voice in _damaged_seq_voices(line):
+                        note_seq({"seq": _voice}, lineno)
                     decisions.append(_DAMAGED)
                     damaged_n += 1
                     kept_n += 1
@@ -831,6 +885,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="keep bulky types newer than this many days (default 3)")
     ap.add_argument("--cutoff", action=_OnceAction, default=None,
                     help="YYYY-MM-DD: bulky types strictly older than this are dropped")
+    if argv is not None and type(argv) not in (list, tuple):
+        # A set/generator argv has no operator order
+        # (journal10c): SRC/DST must never swap by hash.
+        ap.error("arguments must be a list of exact strings")
     if argv is not None and any(type(a) is not str for a in argv):
         ap.error("arguments must be exact strings")
     args = ap.parse_args(argv)

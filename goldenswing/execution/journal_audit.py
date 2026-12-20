@@ -104,6 +104,24 @@ _ENCODED_RE = re.compile(
 _LEET = {"0": "o", "1": "l", "3": "e", "4": "a", "5": "s",
          "7": "t", "8": "b", "@": "a", "$": "s"}
 
+# Small-caps letters (journal10a): NFKC does not fold them, so
+# a small-caps key/leader displays as the Latin identity it is
+# not and minted a twin beside the honest field.
+_SMALL_CAPS = {
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c", "\u1d05": "d",
+    "\u1d07": "e", "\ua730": "f", "\u0262": "g", "\u029c": "h",
+    "\u026a": "i", "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+    "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o", "\u1d18": "p",
+    "\u01eb": "q", "\u0280": "r", "\ua731": "s", "\u1d1b": "t",
+    "\u1d1c": "u", "\u1d20": "v", "\u1d21": "w", "\u028f": "y",
+    "\u1d22": "z",
+}
+
+
+def _has_small_caps(text) -> bool:
+    return any(c in _SMALL_CAPS for c in text)
+
+
 
 def _has_confusable(text) -> bool:
     return any(c in _CONFUSABLES for c in text)
@@ -130,7 +148,9 @@ def _decode_encoded(text: str) -> str:
 
 def _skeleton(text: str) -> str:
     folded = unicodedata.normalize("NFKC", _decode_encoded(text))
-    folded = "".join(_CONFUSABLES.get(c, c) for c in folded)
+    folded = "".join(
+        _CONFUSABLES.get(c, _SMALL_CAPS.get(c, c))
+        for c in folded)
     folded = "".join(_LEET.get(c, c) for c in folded.casefold())
     return "".join(c for c in folded if c not in "._- ")
 
@@ -150,10 +170,28 @@ _SECRET_KEY_MARKERS = (
     "password", "passwd", "apikey", "privatekey", "accesstoken",
     "refreshtoken", "fencingtoken", "bearertoken", "sessiontoken",
     "authtoken", "authorization", "credential", "secret",
-    "tokenvalue", "cookie", "jwt")
+    "tokenvalue", "cookie", "jwt",
+    # Synonym/compound vocabulary (journal10a): passphrase and
+    # seed-phrase shapes, key compounds the exact set only
+    # matched whole ("signing_key_value", "session_keys"), and
+    # recovery/auth code compounds carried plain values.
+    "passphrase", "passcode", "seedphrase", "mnemonic",
+    "signingkey", "encryptionkey", "sessionkey", "secretkey",
+    "masterkey", "accesskey", "sharedkey", "hmackey",
+    "recoverycode", "backupcode", "authcode",
+    "verificationcode", "logincode")
 _SECRET_KEY_ALLOW = {
     "tokenversion", "tokencount", "tokentype", "tokenid",
-    "tokenname", "secretnote", "passwordhint"}
+    "tokenname", "secretnote", "passwordhint",
+    "tokenbudget", "tokenlimit", "tokenusage", "tokenrate",
+    "tokentotal", "tokenused", "tokenremaining",
+    "tokenblocked"}
+# Token metadata compounds stay honest beside the generic
+# token segment rule below (journal10a).
+_TOKEN_META = (
+    "version", "count", "type", "id", "name", "budget",
+    "limit", "usage", "rate", "total", "used", "remaining",
+    "blocked", "per")
 _SECRET_VALUE_RE = re.compile(
     r"(?:Bearer|Basic)\s+\S+|sk[-_][A-Za-z0-9_-]{8,}"
     r"|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}"
@@ -163,14 +201,65 @@ _SECRET_VALUE_RE = re.compile(
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
 
 
+def _key_segments(key: str) -> list:
+    """Vocabulary segments of a key: decoded, homoglyph /
+    small-caps / leet folded, camel and separator split, so
+    "api_token", "apiToken" and "api-token" share segments
+    while "authority" and "tokenizer" stay whole words."""
+    folded = unicodedata.normalize("NFKC", _decode_encoded(key))
+    folded = "".join(
+        _CONFUSABLES.get(c, _SMALL_CAPS.get(c, c)) for c in folded)
+    folded = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", folded)
+    folded = "".join(_LEET.get(c, c) for c in folded.casefold())
+    return re.findall(r"[a-z0-9]+", folded)
+
+
 def _is_secret_key(key: str) -> bool:
     squashed = "".join(c for c in _skeleton(key) if c.isalnum())
     if squashed in _SECRET_KEY_ALLOW:
         return False
     if squashed.startswith("secretary"):
         return False
-    return squashed in _SECRET_KEY_EXACT or any(
-        marker in squashed for marker in _SECRET_KEY_MARKERS)
+    if squashed in _SECRET_KEY_EXACT or any(
+            marker in squashed for marker in _SECRET_KEY_MARKERS):
+        return True
+    # Reversed vocabulary (journal10a): "nekot" / "terces" /
+    # "drowssap" beside the honest field are the same word.
+    reversed_key = squashed[::-1]
+    if reversed_key in _SECRET_KEY_EXACT or any(
+            marker in reversed_key
+            for marker in _SECRET_KEY_MARKERS):
+        return True
+    # Generic compound/plural vocabulary: a token/auth/bearer
+    # segment anywhere ("api_token", "tokens", "auth_value")
+    # is the secret, token metadata compounds excepted.
+    segments = _key_segments(key)
+    for idx, segment in enumerate(segments):
+        if segment in ("token", "tokens"):
+            nxt = segments[idx + 1] \
+                if idx + 1 < len(segments) else None
+            if nxt not in _TOKEN_META:
+                return True
+        elif segment in ("auth", "auths", "bearer", "bearers",
+                         "otp", "totp"):
+            return True
+        elif segment == "pin":
+            # pin_bar is an honest pattern fact; only the
+            # credential compound is the secret.
+            nxt = segments[idx + 1] \
+                if idx + 1 < len(segments) else None
+            if nxt in ("code", "number", "value"):
+                return True
+    # Separator-free compounds ("mytoken", "mybearer") end in
+    # the vocabulary word; tokenizer shapes stay honest.
+    if squashed.endswith(("token", "tokens", "bearer",
+                          "bearers")):
+        return True
+    if squashed.endswith("auth") and squashed != "oauth":
+        return True
+    return squashed.startswith("token") and not squashed.startswith(
+        ("tokenizer", "tokenized", "tokenize")
+        + tuple("token" + meta for meta in _TOKEN_META))
 
 def _clean_text(value, cap: int) -> str:
     """Plain text snapshot: no subclass lie, no lone surrogate,
@@ -193,6 +282,7 @@ def _fact_key_ok(key) -> bool:
     # a supplied twin overwrote the frame-mapped timestamp.
     return (type(key) is str and len(key) <= 128
             and not _has_confusable(key)
+            and not _has_small_caps(key)
             and not _ENCODED_RE.search(key)
             and not _skeleton(key).endswith("idxts")
             and not key.endswith("_idx_ts")
@@ -228,13 +318,26 @@ def _measurable_ts(value) -> bool:
         has_time = re.search(
             r"\d{1,2}:\d{2}|T\d{2}(?::|Z|[+-]|$)",
             text) is not None
+        # A tz abbreviation (journal10a) pandas drops as
+        # unrecognized, silently measuring EST as UTC; only
+        # Z / UTC / GMT / numeric offsets measure an offset.
+        abbrev = re.search(r"(?:^|\s)([A-Za-z]{2,5})$", text)
+        if abbrev and abbrev.group(1) not in ("UTC", "GMT"):
+            return False
         return has_date and has_time
     if isinstance(value, datetime.datetime):
         return True
     # numpy datetime64 bars are a real caller shape; every other
     # object (Decimal epoch, printable evil) is unmeasurable.
-    return type(value).__module__ == "numpy" \
-        and type(value).__name__ == "datetime64"
+    # Unit scale matters (journal10a): datetime64[D]/[Y] is a
+    # date, not a time of day, and rendered 0.0s fresh.
+    if type(value).__module__ == "numpy" \
+            and type(value).__name__ == "datetime64":
+        unit = re.search(
+            r"\[([A-Za-z]+)\]", str(getattr(value, "dtype", "")))
+        return unit is not None and unit.group(1) in (
+            "h", "m", "s", "ms", "us", "ns")
+    return False
 
 
 def freshness_seconds(now, last_bar_ts, timeframe) -> float | None:
@@ -248,6 +351,7 @@ def freshness_seconds(now, last_bar_ts, timeframe) -> float | None:
     """
     if type(timeframe) is not str:
         return None
+    math_pin = math
     period = TF_PERIOD_SECONDS.get(timeframe.upper())
     if period is None or now is None or last_bar_ts is None \
             or not _measurable_ts(now) \
@@ -271,7 +375,8 @@ def freshness_seconds(now, last_bar_ts, timeframe) -> float | None:
                     datetime.datetime.hour.__get__(value),
                     datetime.datetime.minute.__get__(value),
                     datetime.datetime.second.__get__(value),
-                    datetime.datetime.microsecond.__get__(value))
+                    datetime.datetime.microsecond.__get__(value),
+                    fold=datetime.datetime.fold.__get__(value))
                 if tz is None:
                     return pd.Timestamp(plain)
                 offset = tz.utcoffset(plain)
@@ -295,6 +400,10 @@ def freshness_seconds(now, last_bar_ts, timeframe) -> float | None:
 
         now_ts = _stamp(now)
         bar_ts = _stamp(last_bar_ts)
+        if math is not math_pin:
+            # A tzinfo callback flipped the module constant
+            # the finite check below reads (journal10a).
+            return None
         if now_ts is None or bar_ts is None:
             return None
         # NaT arithmetic yields NaN and max(0.0, nan) read as
@@ -332,10 +441,25 @@ def source_note(source) -> str | None:
             if type(source) is str else None)
 
 
+def _fact_pins():
+    return (_SECRET_VALUE_RE, _is_secret_key, _skeleton,
+            _clean_text, _fact_key_ok)
+
+
+def _restore_fact_pins(pins) -> None:
+    # Failing closed alone left the flipped checker live
+    # for the next record (journal10a).
+    global _SECRET_VALUE_RE, _is_secret_key, _skeleton
+    global _clean_text, _fact_key_ok
+    (_SECRET_VALUE_RE, _is_secret_key, _skeleton,
+     _clean_text, _fact_key_ok) = pins
+
+
 def _clean_facts(ctx, frame=None) -> dict:
     """Scalar journal facts from a mapping, injection-safe."""
     if not isinstance(ctx, dict):
         return {}
+    pins_before = _fact_pins()
     # dict.items reads real storage: a lying subclass __iter__ /
     # __getitem__ / items() fabricated facts (journal6b).
     # Non-scalar values are filtered BEFORE the cap: 64 nested
@@ -355,19 +479,26 @@ def _clean_facts(ctx, frame=None) -> dict:
             candidates[key] = value
     facts: dict = {}
     seen_skeletons: set = set()
+    real_facts = 0
+    redacted_facts = 0
     # Sorted walk, not nsmallest(64) (journal9a): 64 skeleton
     # twins alphabetically first hid every real fact behind
-    # the cap; twins now consume no fact slot.
+    # the cap; twins now consume no fact slot.  Redacted
+    # secret keys get their own budget (journal10a): 32 of
+    # them alphabetically first hid the dissent fact behind
+    # the cap exactly as twins once did.
     for key in sorted(candidates):
+        if real_facts >= 32:
+            break
         skeleton = _skeleton(key)
         if skeleton in seen_skeletons:
             continue  # leet/respelled twin of an earlier fact
         seen_skeletons.add(skeleton)
         value = candidates[key]
         if _is_secret_key(key):
-            facts[key] = "[redacted]"
-            if len(facts) >= 32:
-                break
+            if redacted_facts < 32:
+                facts[key] = "[redacted]"
+                redacted_facts += 1
             continue
         if isinstance(value, bool):
             facts[key] = value
@@ -378,8 +509,12 @@ def _clean_facts(ctx, frame=None) -> dict:
             facts[key] = plain if abs(plain) <= 10 ** 15 else None
         elif isinstance(value, float):
             plain = float.__float__(value)
+            # Foreign scale (journal10a): the int cap rendered
+            # 10**16 as None while 1e308 floated through as a
+            # fact; both scales cap the same.
             facts[key] = (plain + 0.0 if plain == 0 else plain) \
-                if math.isfinite(plain) else None
+                if math.isfinite(plain) \
+                and abs(plain) <= 10 ** 15 else None
         elif isinstance(value, str):
             cleaned = _clean_text(value, 512)
             facts[key] = ("[redacted]"
@@ -387,19 +522,33 @@ def _clean_facts(ctx, frame=None) -> dict:
                           else cleaned)
         elif value is None:
             facts[key] = None
+        real_facts += 1
         if isinstance(value, int) and not isinstance(value, bool) \
-                and key.endswith("_idx") and frame is not None \
-                and len(facts) < 32:
+                and key.endswith("_idx") and frame is not None:
+            # The generated twin is annotation, not a fact
+            # slot (journal10a): the 32nd real fact lost its
+            # timestamp to the cap it had just filled.
             try:
                 if 0 <= int.__int__(value) < len(frame):
                     # Index labels are data too: a forged frame
-                    # label carried newlines/huge text raw.
-                    facts[key + "_ts"] = _clean_text(
-                        str(frame.index[int.__int__(value)]), 512)
+                    # label carried newlines/huge text and
+                    # secret dress raw.  A str subclass label
+                    # reads at its stored value, never __str__.
+                    label = frame.index[int.__int__(value)]
+                    cleaned = _clean_text(
+                        label if isinstance(label, str)
+                        else str(label), 512)
+                    facts[key + "_ts"] = (
+                        "[redacted]"
+                        if _SECRET_VALUE_RE.search(cleaned)
+                        else cleaned)
             except Exception:
                 pass
-        if len(facts) >= 32:
-            break
+            if _fact_pins() != pins_before:
+                # A frame callback flipped the secret checker
+                # mid-clean (journal10a); facts fail closed.
+                _restore_fact_pins(pins_before)
+                return {}
     return facts
 
 
@@ -413,11 +562,15 @@ def detector_facts(signal, frame=None) -> dict:
     journal fact must be readable, not a dump.  Returns {} when
     the signal carries no live_context.
     """
+    pins_before = _fact_pins()
     try:
         # No `or {}`: a lying __bool__ hid real facts, and a
         # raising property crashed the scan (journal6b).
         ctx = getattr(signal, "live_context", None)
     except Exception:  # noqa: BLE001 — degenerate property
+        return {}
+    if _fact_pins() != pins_before:
+        _restore_fact_pins(pins_before)
         return {}
     if not isinstance(ctx, dict):
         return {}
@@ -449,11 +602,16 @@ def trigger_decision_block(*, route: str, source: str,
         # text is refused, never truncated into another.
         plain = str.__str__(value)
         if len(plain) > 256 or _has_confusable(plain) \
+                or _has_small_caps(plain) \
                 or _ENCODED_RE.search(plain):
             # A homoglyph route/source displays as the live
             # identity it is not (journal8a).
             return None
-        return _clean_text(plain, 256)
+        cleaned = _clean_text(plain, 256)
+        # Secret dress in rendered identity text (journal10a)
+        # rode the block raw while fact strings redacted.
+        return ("[redacted]"
+                if _SECRET_VALUE_RE.search(cleaned) else cleaned)
 
     authority = ("none — scheduled scan: the scan observes, "
                  "journals and registers the candidate as a live "

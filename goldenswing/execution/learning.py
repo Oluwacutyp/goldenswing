@@ -27,6 +27,7 @@ import functools
 import hashlib
 import json
 import math
+import os
 import re
 import threading
 import time
@@ -37,7 +38,6 @@ from pathlib import Path
 from ..finite import sanitize_finite
 from ..state_io import (
     append_jsonl,
-    atomic_write_text,
     loads_state_json,
     validate_state_path,
 )
@@ -1753,13 +1753,16 @@ class PerformanceBook:
 _SECRET_WORDS = (
     "token", "secret", "password", "passwd", "pwd", "apikey",
     "privatekey", "credential", "authorization", "bearer",
-    "sessionkey", "accesskey", "authkey", "cookie")
+    "sessionkey", "session", "accesskey", "authkey", "cookie")
 _SECRET_TEXT_RE = re.compile(
     r"(?i)\b(?:t[0o]ken|s3cret|p[a4]ssw[o0]rd|passwd|pwd|"
     r"api[_\- ]?k3y|api[_\- ]?key|authorization|bearer|"
-    r"credential)\s*(?:[:=]|%3d)\s*\S+"
+    r"session(?:[_\- ]?id)?|set[_\- ]?cookie|cookie|auth|"
+    r"credential)\s*(?:[:=]|%3d|\s+is\s+)\s*\S+"
     r"|\b(?:t[0o]ken|s3cret|p[a4]ssw[o0]rd|passwd|pwd|"
-    r"api[_\- ]?key|authorization|bearer)\s+\S+"
+    r"api[_\- ]?key|authorization|bearer|session|cookie|"
+    r"auth)\s+\S+"
+    r"|\bbasic\s+[A-Za-z0-9+/]{8,}={0,2}"
     r"|\b(?:sk|pk)-[A-Za-z0-9_-]{6,}"
     r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
     r"|\bxox[baprs]-[A-Za-z0-9-]{10,}"
@@ -1779,6 +1782,10 @@ def _secret_key_name(key) -> bool:
         ch for ch in _canonical_text(key).casefold()
         .translate(_LEET) if ch.isalnum())
     if compact in ("auth", "session", "private", "cookie"):
+        return True
+    if "auth" in compact and not compact.startswith("author"):
+        # basic_auth / auth_value (journal10c); "author"
+        # is a byline, not a credential.
         return True
     if _SECRET_TEXT_RE.search(key):
         return True
@@ -1833,6 +1840,133 @@ def _formula_safe(text: str) -> str:
         else text
 
 
+def _export_claim(key) -> str | None:
+    """Claim category of a compound/synonym/plural/reversed
+    twin key (journal10c), for the training export only:
+    symbols/timestamp/r_nets/profit/types/entry beside the
+    exact fields are second voices, never unrelated extras.
+    The journal fold's own key canon is untouched."""
+    if type(key) is not str:
+        return None
+    compact = re.sub(
+        r"[^a-z0-9]", "",
+        _canonical_text(key).casefold().translate(_LEET))
+    if "symbol" in compact or "instrument" in compact \
+            or "ticker" in compact or compact in (
+                "pair", "pairs", "currencypair", "lobmys",
+                "underlying", "contract", "asset", "assets"):
+        return "symbol"
+    if compact in ("currency", "currencies"):
+        return "currency"
+    if compact in (
+            "tss", "timestamp", "timestamps", "datetime",
+            "datetimes", "createdat", "closedat", "openedat",
+            "exitts", "entryts", "closets", "opents", "date",
+            "time", "epoch", "unixtime", "st"):
+        return "ts"
+    if compact in ("rnets", "netr", "netrs"):
+        return "r"
+    if compact in ("profit", "profits", "pnlusd", "usdpnl",
+                   "realizedpnl", "netpnl", "pnlnet",
+                   "moneypnl"):
+        return "pnl"
+    if compact in ("types", "kind", "kinds", "recordtype",
+                   "eventtype", "recordkind", "eventkind",
+                   "epyt", "dnik"):
+        return "type"
+    if compact in ("directions", "noitcerid", "side",
+                   "sides"):
+        return "direction"
+    if compact in ("entry", "exit", "stop", "fill", "px",
+                   "spot") or compact.endswith("price"):
+        return "price"
+    return None
+
+
+def _write_export_file(out_path: Path, text: str) -> None:
+    """Atomic training-export write pinned by dir fd
+    (journal10c): a records generator that swaps an
+    ancestor for a symlink mid-fold cannot redirect the
+    write into the link target — ancestors are walked
+    O_NOFOLLOW at write time, missing parents created by
+    dir fd only, temp + replace inside the pinned dir."""
+    if os.name != "posix" or not hasattr(os, "O_NOFOLLOW"):
+        absolute = out_path if out_path.is_absolute() \
+            else Path.cwd() / out_path
+        if any(p.is_symlink() for p in absolute.parents) \
+                or out_path.is_symlink():
+            raise ValueError(
+                "training export path is under a symlink")
+        from ..state_io import atomic_write_text
+        atomic_write_text(out_path, text)
+        return
+    absolute = out_path if out_path.is_absolute() \
+        else Path.cwd() / out_path
+    dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in absolute.parent.parts[1:]:
+            try:
+                next_fd = os.open(
+                    part, os.O_RDONLY | os.O_DIRECTORY
+                    | os.O_NOFOLLOW, dir_fd=dir_fd)
+            except FileNotFoundError:
+                os.mkdir(part, 0o700, dir_fd=dir_fd)
+                next_fd = os.open(
+                    part, os.O_RDONLY | os.O_DIRECTORY
+                    | os.O_NOFOLLOW, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+    except OSError as exc:
+        os.close(dir_fd)
+        raise ValueError(
+            "training export path ancestor unusable/"
+            "symlinked; refusing to write through it") from exc
+    tmp = None
+    try:
+        for _attempt in range(100):
+            tmp = (f".{out_path.name}."
+                   f"{os.urandom(8).hex()}.tmp")
+            try:
+                fd = os.open(
+                    tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                    | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise ValueError(
+                "cannot create training export temp file")
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(text.encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            st = os.stat(out_path.name, dir_fd=dir_fd,
+                         follow_symlinks=False)
+        except FileNotFoundError:
+            st = None
+        import stat as _stat
+        if st is not None and (
+                not _stat.S_ISREG(st.st_mode)
+                or st.st_nlink > 1):
+            raise ValueError(
+                "training export path is a symlink/hardlink")
+        os.replace(tmp, out_path.name, src_dir_fd=dir_fd,
+                   dst_dir_fd=dir_fd)
+        tmp = None
+        try:
+            os.fsync(dir_fd)
+        except OSError:
+            pass
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp, dir_fd=dir_fd)
+            except OSError:
+                pass
+        os.close(dir_fd)
+
+
 # -------------------------------------------------------- retraining data
 def export_training_data(records: list[dict], path: str | Path) -> int:
     """Write (features -> outcome) rows for closed trades: the data a
@@ -1846,17 +1980,29 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
     # open the FUTURE open's features — lookahead samples a
     # retrain then learned from.  A close with no joined open
     # has no features and exports no sample.
-    if isinstance(records, (str, bytes, dict)) or records is None:
+    if isinstance(records, (str, bytes, dict, set, frozenset)) \
+            or records is None:
         raise ValueError("records must be an iterable of journal "
                          "records")
     if type(path) not in (str, Path, type(Path())) \
             or (type(path) is str and not path.strip()):
         raise ValueError("training export path must be a path")
     out_path = Path(path)
-    if any(_redact_secret_text(part) != part or re.search(
-            r"(?i)(?:token|secret|password|api[_-]?key)"
-            r"[-_.][A-Za-z0-9]{6,}", part)
-            for part in (out_path.name,)):
+    def _secret_part(part):
+        if _redact_secret_text(part) != part:
+            return True
+        for m in re.finditer(
+                r"(?i)(?:token|secret|password|session|"
+                r"cookie|auth|api[_-]?key)"
+                r"[-_.]([A-Za-z0-9]{6,})", part):
+            tail = m.group(1)
+            if any(c.isdigit() for c in tail) or (
+                    any(c.islower() for c in tail)
+                    and any(c.isupper() for c in tail)):
+                return True
+        return False
+
+    if any(_secret_part(part) for part in out_path.parts):
         # Never echo the name (journal9c).
         raise ValueError(
             "training export filename carries a secret")
@@ -1908,38 +2054,103 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
         # claim (journal9c): {"Symbol":"EURUSD"}, a nested
         # meta.symbol, or an ambiguous {"ts":now,"TS":2099}
         # pair must not train as gold history.
-        _stack = [r, o]
+        _stack = [(r, False, True), (o, False, True)]
         _seen_nodes: set = set()
         while _stack and not _bad_row:
-            _node = _stack.pop()
+            _node, _in_feat, _is_top = _stack.pop()
             if id(_node) in _seen_nodes:
                 continue
             _seen_nodes.add(id(_node))
             if isinstance(_node, list):
-                _stack.extend(_node)
+                _stack.extend(
+                    (v, _in_feat, False) for v in _node)
                 continue
             if not isinstance(_node, dict):
                 continue
             _counts: dict = {}
             for _k, _v in dict.items(_node):
                 _canon = _canon_key(_k)
+                _claim = _export_claim(_k)
                 if _canon in ("instrument", "symbol", "ts"):
                     _counts[_canon] = _counts.get(_canon, 0) + 1
                     if _counts[_canon] > 1:
                         _bad_row = True
                 if isinstance(_v, (dict, list)):
-                    _stack.append(_v)
-                if _canon in ("instrument", "symbol") \
+                    _stack.append((
+                        _v, _in_feat or _canon == "features",
+                        False))
+                if (_canon in ("instrument", "symbol")
+                        or _claim == "symbol") \
                         and _v is not None and (
                             type(_v) is not str
                             or _canonical_text(_v).upper()
                             .replace(" ", "") not in _gold):
                     _bad_row = True
-                if _canon == "ts" and _v is not None:
-                    _ts = _parse_ts(_v)
-                    if _ts is None or (
-                            (_ts - _now).total_seconds() > 86400
-                            or _ts.year < 2000):
+                if _claim == "currency" and not _in_feat \
+                        and _v is not None and (
+                            type(_v) is not str
+                            or _canonical_text(_v).upper()
+                            != "USD"):
+                    _bad_row = True
+                if (_canon == "ts" or _claim == "ts") \
+                        and _v is not None and not (
+                            _in_feat and _canon not in (
+                                "ts",) and _claim == "ts"
+                            and re.sub(
+                                r"[^a-z0-9]", "",
+                                _canonical_text(_k).casefold())
+                            in ("date", "time", "epoch")):
+                    if type(_v) is str:
+                        _ts = _parse_ts(_v)
+                        if _ts is None or (
+                                (_ts - _now).total_seconds()
+                                > 86400 or _ts.year < 2000):
+                            _bad_row = True
+                    elif type(_v) in (int, float):
+                        # Epoch claim: validate the instant,
+                        # never ignore the numeric voice.
+                        if not 946684800 <= _v <= (
+                                _now.timestamp() + 86400):
+                            _bad_row = True
+                    else:
+                        # Decimal/Fraction/container stamp:
+                        # a shape the writer cannot produce.
+                        _bad_row = True
+                if _claim in ("r", "pnl") and not _in_feat:
+                    # Outcome twin beside r_net/pnl_money:
+                    # ambiguous label evidence (journal10c).
+                    _bad_row = True
+                if _claim == "type" and _is_top \
+                        and _v is not None:
+                    _exact = _node.get("type")
+                    if type(_v) is not str or (
+                            _canonical_text(_v).casefold()
+                            != _canonical_text(
+                                _exact).casefold()
+                            if type(_exact) is str else True):
+                        _bad_row = True
+                if _claim == "direction" and _is_top \
+                        and _v is not None:
+                    _exact_dir = _node.get("direction")
+                    _words = {1: ("long", "buy"),
+                              -1: ("short", "sell")}
+                    if _v != _exact_dir and not (
+                            type(_v) is str
+                            and _canonical_text(_v).casefold()
+                            in _words.get(_exact_dir, ())):
+                        _bad_row = True
+                if _claim == "price" and _v is not None and (
+                        _is_top or re.sub(
+                            r"[^a-z0-9]", "",
+                            _canonical_text(_k).casefold())
+                        .endswith("price")):
+                    _price = _exact_float(_v)
+                    if _price is None or (
+                            _price != 0.0 and not (
+                                10.0 <= _price <= 20000.0)):
+                        # Foreign-scale (EURUSD/BTC) or
+                        # Decimal/Fraction price: not gold
+                        # training history (journal10c).
                         _bad_row = True
         if _bad_row:
             continue
@@ -1984,9 +2195,27 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
                 _ident = re.sub(
                     r"[^a-z0-9]", "", key.casefold())
                 _entries.append((_ident, key, v))
+            if any(type(_v).__module__ in (
+                    "decimal", "fractions")
+                    for _i, _k2, _v in _entries):
+                # Decimal/Fraction feature (journal10c): a
+                # shape JSON cannot carry; exporting it as
+                # null fabricated the feature vector.
+                continue
             _ident_keys: dict = {}
             for _ident, key, _v in _entries:
                 _ident_keys.setdefault(_ident, set()).add(key)
+            _idents = set(_ident_keys)
+            for _ident in list(_idents):
+                # Plural/reversed twin (journal10c):
+                # score/scores, vol/lov are one feature
+                # with two voices — export neither.
+                if _ident + "s" in _idents:
+                    _ident_keys[_ident].add(_ident + "s")
+                    _ident_keys[_ident + "s"].add(_ident)
+                if _ident[::-1] in _idents \
+                        and _ident[::-1] != _ident:
+                    _ident_keys[_ident].add(_ident[::-1])
             _seen_idents: set = set()
             for _ident, key, v in _entries:
                 if len(_ident_keys[_ident]) > 1:
@@ -2014,6 +2243,15 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
                     k: v for k, v in features.items()
                     if type(v) is not str}
         if not features:
+            if o.get("score") is not None and type(
+                    o.get("score")) not in (int, float):
+                # Decimal/Fraction/str score is no feature
+                # (journal10c); a huge int still sanitizes
+                # to absent, as before.
+                continue
+            if o.get("direction") is not None and type(
+                    o.get("direction")) is not int:
+                continue
             features = {
                 "score": _to_float(o.get("score")),
                 "direction": _direction_or_zero(o.get("direction")),
@@ -2055,6 +2293,6 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
             "export refused")
     # Atomic: a crash mid-export never leaves a torn file
     # where the previous complete export stood.
-    atomic_write_text(out_path,
-                      "".join(line + "\n" for line in lines))
+    _write_export_file(
+        out_path, "".join(line + "\n" for line in lines))
     return len(lines)

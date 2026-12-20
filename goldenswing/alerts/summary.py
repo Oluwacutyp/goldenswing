@@ -53,6 +53,37 @@ def _leet_canon(text: str) -> str:
         .replace("l", "1").replace("i", "1")
 
 
+_SMALL_CAPS = str.maketrans({
+    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
+    "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
+    "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
+    "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+    "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
+
+
+def _vocab(value) -> set:
+    """Vocabulary identity (jrnl10b): compound / synonym /
+    plural / reversed / small-caps dress — "closed",
+    "still_open", "loser", "esolc" are the claim they name."""
+    if not isinstance(value, str):
+        return set()
+    text = _canon(str.__str__(value).translate(
+        _SMALL_CAPS)).translate(_LEET)
+    out = set()
+    for variant in (text, text.replace("l", "i"),
+                    text.replace("i", "l")):
+        out |= {t for t in re.split(r"[^a-z0-9]+", variant)
+                if t}
+        squash = re.sub(r"[^a-z0-9]", "", variant)
+        out |= {squash, squash[::-1]}
+    for token in list(out):
+        if token.endswith("es") and len(token) > 3:
+            out.add(token[:-2])
+        if token.endswith("s") and len(token) > 2:
+            out.add(token[:-1])
+    return out
+
+
 def _redact_secrets(text: str) -> str:
     """Space/leet/homoglyph secret spellings (jrnl8b: halt
     reason "token X" rode the summary verbatim)."""
@@ -63,17 +94,37 @@ def _redact_secrets(text: str) -> str:
                   flags=re.IGNORECASE)
     text = re.sub(r"%(?:3d|3a)", "=", text, flags=re.IGNORECASE)
     text = _redact(text)
+    # Plural/reversed/em-dash dress (jrnl10b).
     words = text.split()
+    _secret_vocab = {
+        "token", "secret", "password", "passwd", "apikey",
+        "accesstoken", "bottoken", "authtoken", "auth",
+        "bearer", "cookie", "session", "sessionid", "chatid",
+        "accountid", "ownerid", "mirrorid", "credential",
+        "privatekey", "authorization"}
     out, i = [], 0
     while i < len(words):
         squash = re.sub(r"[^a-z0-9]", "",
                         _leet_canon(words[i].rstrip(":=")))
-        pair = squash + re.sub(
-            r"[^a-z0-9]", "", _leet_canon(words[i + 1])) \
-            if i + 1 < len(words) else ""
-        if squash in _SECRET_WORDS or pair in _SECRET_WORDS:
-            step = 2 if pair in _SECRET_WORDS \
-                and squash not in _SECRET_WORDS else 1
+        pair = re.sub(r"[^a-z0-9]", "", _canon(
+            words[i]).translate(_LEET)) + (
+            re.sub(r"[^a-z0-9]", "", _canon(
+                words[i + 1]).translate(_LEET))
+            if i + 1 < len(words) else "")
+        _parts = re.split(r"[—–/|]+", words[i])
+        if len(_parts) > 1 and _parts[0] and _parts[1] \
+                and _vocab(_parts[0].rstrip(":=_")) & \
+                _secret_vocab:
+            out.append(_parts[0] + "=<redacted>")
+            i += 1
+            continue
+        _hit = squash in _SECRET_WORDS \
+            or bool(_vocab(words[i].rstrip(":=_"))
+                    & _secret_vocab)
+        _pair_hit = pair in _SECRET_WORDS \
+            or pair.rstrip("s") in _secret_vocab
+        if _hit or _pair_hit:
+            step = 2 if _pair_hit and not _hit else 1
             out.extend(words[i:i + step])
             j = i + step
             if squash == "author1zat1on" and j < len(words) \
@@ -176,6 +227,9 @@ def _canon_id(aid: str) -> str:
     # Percent/entity dress too (risk9c: "%35"/"&#53;" beside
     # "5" counted one close three times into the net).
     folded = _canon(aid).translate(_ID_CONFUSABLES)
+    # Separator dress (jrnl10b): "a-1"/"a_1" is alert a1.
+    folded = re.sub(r"[-_./\\]+", "", folded)
+    folded = re.sub(r"([a-z])0+([0-9])", r"\1\2", folded)
     return "".join(
         ch for ch in folded
         if not ch.isspace()
@@ -256,8 +310,64 @@ def _unbooked_close(rec: dict) -> bool:
                 _r_main is not None
                 and abs(_twin_r - _r_main) > 0.011):
             return True
+    # Compound/synonym dress (jrnl10b): status="still_open",
+    # outcome="unknown_outcome"/"loser", is_booked=False,
+    # net_pnl twin, JPY money all wore a green net.
+    for key in ("status", "state", "outcome", "result"):
+        if _vocab(rec.get(key)) & {
+                "open", "opened", "pending", "unknown",
+                "unbooked", "void", "cancelled", "canceled",
+                "active", "live", "unclosed"}:
+            return True
+    for _k, _v in rec.items():
+        if not isinstance(_k, str) or _v is None:
+            continue
+        _voc = _vocab(_k)
+        if _voc & {"booked", "settled", "confirmed"} \
+                and "unbooked" not in _voc \
+                and _v is not True:
+            return True
+        if _k not in ("pnl_money", "pnl", "profit",
+                      "realized_pnl") \
+                and _voc & {"pnl", "profit"}:
+            _twin = _fin(_v)
+            if _twin is None or (
+                    _pnl_main is not None
+                    and abs(_twin) >= 0.005
+                    and abs(_pnl_main) >= 0.005
+                    and (_twin > 0) != (_pnl_main > 0)):
+                return True
+        if _k not in ("r_net", "r_multiple") \
+                and "r" in _voc and _voc & {
+                    "net", "total", "multiple", "realized",
+                    "closed", "final", "return"}:
+            _twin = _fin(_v, MAX_R)
+            if _twin is None or (
+                    _r_main is not None
+                    and abs(_twin - _r_main) > 0.011):
+                return True
+    _currency = rec.get("currency")
+    if _currency is not None and _currency != "" and not (
+            isinstance(_currency, str)
+            and str.__str__(_currency).strip().upper()
+            == "USD"):
+        return True
+    for _key in ("pnl_unit", "money_unit", "unit"):
+        if _vocab(rec.get(_key)) & {
+                "cent", "cents", "jpy", "eur", "gbp", "ngn"}:
+            return True
     outcome = exact_str(rec.get("outcome"))
     pnl = _fin(rec.get("pnl_money"))
+    if pnl is not None and abs(pnl) >= 0.005:
+        for _key in ("outcome", "result", "status", "state"):
+            _declared = _vocab(rec.get(_key))
+            if _declared & {"win", "won", "winner",
+                            "profit", "gain", "green"} \
+                    and pnl < 0 \
+                    or _declared & {"loss", "lost", "lose",
+                                    "loser", "losing",
+                                    "red"} and pnl > 0:
+                return True
     if outcome is not None and pnl is not None:
         canon = _leet_canon(outcome.strip())
         if canon in {_leet_canon(v) for v in
@@ -463,6 +573,18 @@ def build_daily_summary(*, day: str | None = None,
                     _ticket_text)
                 if _ticket_match:
                     ticket = int(_ticket_match.group(1))
+                else:
+                    # Scientific/hex dress (jrnl10b).
+                    _sci = re.fullmatch(
+                        r"([0-9]{1,19})(?:\.0*)?[eE]\+?0+",
+                        _ticket_text)
+                    _hex = re.fullmatch(
+                        r"0[xX]([0-9a-fA-F]{1,16})",
+                        _ticket_text)
+                    if _sci:
+                        ticket = int(_sci.group(1))
+                    elif _hex:
+                        ticket = int(_hex.group(1), 16)
             elif type(ticket) is float \
                     and math.isfinite(ticket) \
                     and ticket.is_integer() \
@@ -532,12 +654,25 @@ def build_daily_summary(*, day: str | None = None,
         if rtype is None:
             continue
         canon = _leet_canon(rtype)
-        if canon in {_leet_canon(v) for v in
-                     ("open", "close", "skip")} and (
+        # Synonym/plural/reversed type (jrnl10b):
+        # "closed"/"closes"/"esolc" hid its loss behind
+        # today's green net.
+        if (canon in {_leet_canon(v) for v in
+                      ("open", "close", "skip")} and (
                 (rtype not in ("open", "close", "skip")
                  and _day_of(r) in (day, None))
                 or (rtype in ("open", "close", "skip")
-                    and _day_of(r) is None)):
+                    and _day_of(r) is None))) or (
+                rtype not in ("open", "close", "skip")
+                and _day_of(r) in (day, None) and (
+                    _vocab(rtype) & {
+                        "close", "closed", "closure",
+                        "closing", "settled", "exit",
+                        "exited", "open", "opened",
+                        "opening", "skip", "skipped"}
+                    or any(r.get(_k) is not None
+                           for _k in ("r_net",
+                                      "pnl_money")))):
             unresolved += 1
         # Future-dated close dressed as today's booked
         # result (risk8c): a close stamped hours ahead wore

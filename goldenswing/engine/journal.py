@@ -211,6 +211,24 @@ _ENCODED_RE = re.compile(
 _LEET = {"0": "o", "1": "l", "3": "e", "4": "a", "5": "s",
          "7": "t", "8": "b", "@": "a", "$": "s"}
 
+# Small-caps letters (journal10a): NFKC does not fold them, so
+# a small-caps key/leader displays as the Latin identity it is
+# not and minted a twin beside the honest field.
+_SMALL_CAPS = {
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c", "\u1d05": "d",
+    "\u1d07": "e", "\ua730": "f", "\u0262": "g", "\u029c": "h",
+    "\u026a": "i", "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+    "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o", "\u1d18": "p",
+    "\u01eb": "q", "\u0280": "r", "\ua731": "s", "\u1d1b": "t",
+    "\u1d1c": "u", "\u1d20": "v", "\u1d21": "w", "\u028f": "y",
+    "\u1d22": "z",
+}
+
+
+def _has_small_caps(text) -> bool:
+    return any(c in _SMALL_CAPS for c in text)
+
+
 
 def _has_confusable(text: str) -> bool:
     return any(c in _CONFUSABLES for c in text)
@@ -243,7 +261,9 @@ def _skeleton(text: str) -> str:
     casefolded, separators dropped.  Two identities sharing a
     skeleton are one identity respelled (journal8a)."""
     folded = unicodedata.normalize("NFKC", _decode_encoded(text))
-    folded = "".join(_CONFUSABLES.get(c, c) for c in folded)
+    folded = "".join(
+        _CONFUSABLES.get(c, _SMALL_CAPS.get(c, c))
+        for c in folded)
     folded = folded.casefold()
     folded = "".join(_LEET.get(c, c) for c in folded)
     return "".join(c for c in folded if c not in "._- ")
@@ -264,10 +284,28 @@ _SECRET_KEY_MARKERS = (
     "password", "passwd", "apikey", "privatekey", "accesstoken",
     "refreshtoken", "fencingtoken", "bearertoken", "sessiontoken",
     "authtoken", "authorization", "credential", "secret",
-    "tokenvalue", "cookie", "jwt")
+    "tokenvalue", "cookie", "jwt",
+    # Synonym/compound vocabulary (journal10a): passphrase and
+    # seed-phrase shapes, key compounds the exact set only
+    # matched whole ("signing_key_value", "session_keys"), and
+    # recovery/auth code compounds carried plain values.
+    "passphrase", "passcode", "seedphrase", "mnemonic",
+    "signingkey", "encryptionkey", "sessionkey", "secretkey",
+    "masterkey", "accesskey", "sharedkey", "hmackey",
+    "recoverycode", "backupcode", "authcode",
+    "verificationcode", "logincode")
 _SECRET_KEY_ALLOW = {
     "tokenversion", "tokencount", "tokentype", "tokenid",
-    "tokenname", "secretnote", "passwordhint"}
+    "tokenname", "secretnote", "passwordhint",
+    "tokenbudget", "tokenlimit", "tokenusage", "tokenrate",
+    "tokentotal", "tokenused", "tokenremaining",
+    "tokenblocked"}
+# Token metadata compounds stay honest beside the generic
+# token segment rule below (journal10a).
+_TOKEN_META = (
+    "version", "count", "type", "id", "name", "budget",
+    "limit", "usage", "rate", "total", "used", "remaining",
+    "blocked", "per")
 _SECRET_VALUE_RE = re.compile(
     r"(?:Bearer|Basic)\s+\S+|sk[-_][A-Za-z0-9_-]{8,}"
     r"|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}"
@@ -277,6 +315,19 @@ _SECRET_VALUE_RE = re.compile(
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
 
 
+def _key_segments(key: str) -> list:
+    """Vocabulary segments of a key: decoded, homoglyph /
+    small-caps / leet folded, camel and separator split, so
+    "api_token", "apiToken" and "api-token" share segments
+    while "authority" and "tokenizer" stay whole words."""
+    folded = unicodedata.normalize("NFKC", _decode_encoded(key))
+    folded = "".join(
+        _CONFUSABLES.get(c, _SMALL_CAPS.get(c, c)) for c in folded)
+    folded = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", folded)
+    folded = "".join(_LEET.get(c, c) for c in folded.casefold())
+    return re.findall(r"[a-z0-9]+", folded)
+
+
 def _is_secret_key(key: str) -> bool:
     squashed = "".join(
         c for c in _skeleton(key) if c.isalnum())
@@ -284,8 +335,46 @@ def _is_secret_key(key: str) -> bool:
         return False
     if squashed.startswith("secretary"):
         return False
-    return squashed in _SECRET_KEY_EXACT or any(
-        marker in squashed for marker in _SECRET_KEY_MARKERS)
+    if squashed in _SECRET_KEY_EXACT or any(
+            marker in squashed for marker in _SECRET_KEY_MARKERS):
+        return True
+    # Reversed vocabulary (journal10a): "nekot" / "terces" /
+    # "drowssap" beside the honest field are the same word.
+    reversed_key = squashed[::-1]
+    if reversed_key in _SECRET_KEY_EXACT or any(
+            marker in reversed_key
+            for marker in _SECRET_KEY_MARKERS):
+        return True
+    # Generic compound/plural vocabulary: a token/auth/bearer
+    # segment anywhere ("api_token", "tokens", "auth_value")
+    # is the secret, token metadata compounds excepted.
+    segments = _key_segments(key)
+    for idx, segment in enumerate(segments):
+        if segment in ("token", "tokens"):
+            nxt = segments[idx + 1] \
+                if idx + 1 < len(segments) else None
+            if nxt not in _TOKEN_META:
+                return True
+        elif segment in ("auth", "auths", "bearer", "bearers",
+                         "otp", "totp"):
+            return True
+        elif segment == "pin":
+            # pin_bar is an honest pattern fact; only the
+            # credential compound is the secret.
+            nxt = segments[idx + 1] \
+                if idx + 1 < len(segments) else None
+            if nxt in ("code", "number", "value"):
+                return True
+    # Separator-free compounds ("mytoken", "mybearer") end in
+    # the vocabulary word; tokenizer shapes stay honest.
+    if squashed.endswith(("token", "tokens", "bearer",
+                          "bearers")):
+        return True
+    if squashed.endswith("auth") and squashed != "oauth":
+        return True
+    return squashed.startswith("token") and not squashed.startswith(
+        ("tokenizer", "tokenized", "tokenize")
+        + tuple("token" + meta for meta in _TOKEN_META))
 
 
 def _redact_secret_value(text: str) -> str:
@@ -301,6 +390,7 @@ def _check_leader_id(leader_id) -> str:
             or leader_id.strip() != leader_id \
             or _has_format_char(leader_id) \
             or _has_confusable(leader_id) \
+            or _has_small_caps(leader_id) \
             or _ENCODED_RE.search(leader_id):
         raise TypeError(
             "leader_id must be a non-empty plain str")
@@ -315,7 +405,8 @@ def _canonical_key(key) -> str:
     indexed raw, duplicating after reload (journal6a)."""
     if type(key) is not str or not key or len(key) > 512 \
             or key.strip() != key or _has_format_char(key) \
-            or _has_confusable(key) or _ENCODED_RE.search(key):
+            or _has_confusable(key) or _has_small_caps(key) \
+            or _ENCODED_RE.search(key):
         raise TypeError(
             "idempotency_key must be a non-empty plain str")
     # NFKC, not NFC (journal7a): a fullwidth respelling folded
@@ -440,7 +531,8 @@ def _freeze_data(value, _depth: int = 0,
                 raise TypeError(
                     "payload keys must be exact str, got "
                     f"{type(key).__name__}")
-            if _has_format_char(key) or _has_confusable(key):
+            if _has_format_char(key) or _has_confusable(key) \
+                    or _has_small_caps(key):
                 raise TypeError(
                     "payload keys must not carry format/control "
                     "or homoglyph characters")
@@ -493,11 +585,23 @@ def _thaw_data(node, _budget):
     value = node.value
     if isinstance(value, decimal.Decimal):
         try:
-            exact = float(decimal.Decimal.__str__(value))
-        except (ValueError, OverflowError) as exc:
+            stored = decimal.Decimal(
+                decimal.Decimal.__str__(value))
+            exact = float(stored)
+        except (ValueError, OverflowError,
+                decimal.InvalidOperation) as exc:
             raise TypeError("payload numbers must be finite") from exc
         if not math.isfinite(exact):
             raise TypeError("payload numbers must be finite")
+        # Hair boundary (journal10a): a Decimal a hair past a
+        # float (1.0000000000000001, 2**53+1, 1e-400) collapsed
+        # onto its neighbour / zero, so distinct payloads
+        # hashed as one and replayed instead of conflicting.
+        # Only dress that round-trips through float repr is
+        # stored exactly; the rest refuses typed.
+        if decimal.Decimal(repr(exact)) != stored:
+            raise TypeError(
+                "payload Decimal has no exact float form")
         return exact + 0.0 if exact == 0 else exact
     if type(value) is fractions.Fraction:
         try:
@@ -507,6 +611,9 @@ def _thaw_data(node, _budget):
             raise TypeError("payload numbers must be finite") from exc
         if not math.isfinite(exact):
             raise TypeError("payload numbers must be finite")
+        if fractions.Fraction(repr(exact)) != value:
+            raise TypeError(
+                "payload Fraction has no exact float form")
         return exact + 0.0 if exact == 0 else exact
     if isinstance(value, (datetime.datetime, datetime.date,
                           datetime.time)):
@@ -629,6 +736,17 @@ def _parse_payload(raw: bytes) -> dict:
     if payload.get("payload_hash") != actual_hash:
         raise CorruptionError(
             "frame payload_hash does not match its data")
+    # Writer byte shape (journal10a): spaced / reordered /
+    # 1e0-spelled / escape-respelled payloads verified clean
+    # although this journal only ever writes the compact
+    # sort_keys form.  A restore shape the writer cannot
+    # produce is corruption, not a spelling variant.
+    canonical = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"),
+        allow_nan=False).encode("utf-8")
+    if canonical != raw:
+        raise CorruptionError(
+            "frame payload is not stored canonical")
     if "idempotency_key" in payload:
         key = payload["idempotency_key"]
         try:
@@ -776,6 +894,7 @@ class FencedAuthority:
                 or cur_leader.strip() != cur_leader \
                 or _has_format_char(cur_leader) \
                 or _has_confusable(cur_leader) \
+                or _has_small_caps(cur_leader) \
                 or _ENCODED_RE.search(cur_leader) \
                 or type(raw_secret) not in (bytes, bytearray) \
                 or not raw_secret:
@@ -786,6 +905,7 @@ class FencedAuthority:
                 or leader_id.strip() != leader_id \
                 or _has_format_char(leader_id) \
                 or _has_confusable(leader_id) \
+                or _has_small_caps(leader_id) \
                 or _ENCODED_RE.search(leader_id):
             # A str subclass with lying __eq__ read as the
             # leader while naming someone else (journal5a);
@@ -1149,18 +1269,131 @@ class DeterministicJournal:
                 bytes(secret) if type(secret) in
                 (bytes, bytearray) else None)
 
+    def _pin_state(self):
+        """Module constants + journal pins, snapshotted before
+        payload callbacks run (journal10a): a tzinfo/numpy
+        callback flipping MAGIC, the secret checker or the
+        payload cap, or clearing idempotency / frames
+        mid-append, minted corrupt frames and duplicate keys
+        the authority snapshot alone never saw."""
+        return (
+            MAGIC, _HEADER, _MAX_PAYLOAD, _ZERO_CHAIN,
+            _CRC_LEN, _CHAIN_LEN, _is_secret_key, _skeleton,
+            _canonical_key, _snapshot_data, payload_hash,
+            encode_frame, fsync_dir, validate_state_path,
+            json, hashlib, hmac,
+            id(self._frames),
+            tuple((f["seq"], f["chain"], f["epoch"], f["term"],
+                   f["token_version"]) for f in self._frames),
+            id(self._idempotency),
+            tuple(sorted(
+                (k, v["seq"], v["payload_hash"])
+                for k, v in self._idempotency.items())),
+            self._file_size, self._fingerprint,
+            self._tail_bytes, self._content_hasher.digest(),
+            self._dir_identity, self._pinned_path,
+            id(self._lock))
+
+    def _check_pins(self, pins_before) -> None:
+        try:
+            current = self._pin_state()
+        except Exception as exc:
+            raise FencingError(
+                "journal pins changed during append") from exc
+        if current != pins_before:
+            raise FencingError(
+                "journal pins changed during append")
+
+    def _restore_state(self, pins_before, saved) -> None:
+        """Undo a callback's pin/state flips (journal10a):
+        refusing the append alone left idempotency cleared
+        and MAGIC flipped for the NEXT append to mint on."""
+        global MAGIC, _HEADER, _MAX_PAYLOAD, _ZERO_CHAIN
+        global _CRC_LEN, _CHAIN_LEN, _is_secret_key, _skeleton
+        global _canonical_key, _snapshot_data, payload_hash
+        global encode_frame, fsync_dir, validate_state_path
+        global json, hashlib, hmac
+        (MAGIC, _HEADER, _MAX_PAYLOAD, _ZERO_CHAIN, _CRC_LEN,
+         _CHAIN_LEN, _is_secret_key, _skeleton, _canonical_key,
+         _snapshot_data, payload_hash, encode_frame, fsync_dir,
+         validate_state_path, json, hashlib,
+         hmac) = pins_before[:17]
+        (frames_obj, frames_copy, idem_obj, idem_copy,
+         head_chain, file_size, fingerprint, tail_bytes,
+         hasher, poisoned, dir_identity, pinned_path, path,
+         lock, authority, auth_fields) = saved
+        frames_obj[:] = frames_copy
+        self._frames = frames_obj
+        idem_obj.clear()
+        idem_obj.update(idem_copy)
+        self._idempotency = idem_obj
+        self._head_chain = head_chain
+        self._file_size = file_size
+        self._fingerprint = fingerprint
+        self._tail_bytes = tail_bytes
+        self._content_hasher = hasher
+        self._poisoned = poisoned
+        self._dir_identity = dir_identity
+        self._pinned_path = pinned_path
+        self.path = path
+        self._lock = lock
+        self.authority = authority
+        if auth_fields is not None:
+            (authority.epoch, authority.term,
+             authority.leader_id, authority.token_version,
+             authority.secret) = auth_fields
+
     def append_batch(self, items: list[dict]) -> list[dict]:
         """Append a batch with ONE fsync (group commit)."""
-        if isinstance(items, (str, bytes, dict)) or not hasattr(
-                items, "__iter__"):
-            raise TypeError("items must be a list of dicts")
-        bounded = []
-        for _item in items:
-            bounded.append(_item)
-            if len(bounded) > 10_000:
-                raise ValueError("batch too large")
-        items = bounded
+        # Pins before consuming a generator batch: its
+        # callbacks run during iteration, before any item
+        # snapshot (journal10a).
         state_before = self._authority_state()
+        pins_before = self._pin_state()
+        _auth = self.authority
+        _saved = (
+            self._frames, [dict(f) for f in self._frames],
+            self._idempotency, copy.deepcopy(self._idempotency),
+            self._head_chain, self._file_size,
+            self._fingerprint, self._tail_bytes,
+            self._content_hasher.copy(), self._poisoned,
+            self._dir_identity, self._pinned_path, self.path,
+            self._lock, _auth,
+            (_auth.epoch, _auth.term, _auth.leader_id,
+             _auth.token_version,
+             bytearray(_auth.secret)
+             if type(_auth.secret) is bytearray
+             else _auth.secret)
+            if type(_auth) is FencedAuthority else None)
+        if isinstance(items, (str, bytes, dict, set,
+                              frozenset)) or not hasattr(
+                items, "__iter__"):
+            # A set batch has no order to assign seqs in.
+            raise TypeError("items must be a list of dicts")
+        try:
+            if isinstance(items, (list, tuple)):
+                # Stored items (journal10a): a list subclass
+                # with lying __iter__ hid the second item.
+                bounded = (list.__getitem__(items, slice(None))
+                           if isinstance(items, list)
+                           else list(tuple.__getitem__(
+                               items, slice(None))))
+                if len(bounded) > 10_000:
+                    raise ValueError("batch too large")
+            else:
+                bounded = []
+                for _item in items:
+                    bounded.append(_item)
+                    if len(bounded) > 10_000:
+                        raise ValueError("batch too large")
+            self._check_pins(pins_before)
+            if self._authority_state() != state_before:
+                raise FencingError(
+                    "authority changed during append")
+        except BaseException:
+            self._restore_state(pins_before, _saved)
+            raise
+        items = bounded
         if self._poisoned is not None:
             raise CorruptionError(self._poisoned)
         if not items:
@@ -1177,44 +1410,55 @@ class DeterministicJournal:
                     if fd is not None:
                         os.close(fd)
             return []
-        for _idx, item in enumerate(items):
-            if not isinstance(item, dict):
-                raise TypeError("batch items must be dicts")
-            # Stored items, not claimed: a dict subclass's
-            # __contains__/keys lies must not shape the batch.
-            item = dict(dict.items(item))
-            missing = [f for f in ("epoch", "term", "leader_id",
-                                   "token_version", "token",
-                                   "data") if f not in item]
-            if missing:
-                raise TypeError(
-                    f"batch item missing fields: {missing}")
-            if not isinstance(item.get("data"), dict):
-                raise TypeError("batch item data must be a dict")
-            # Snapshot ONCE, exactly (win5b/journal6a): hash,
-            # payload and meta all read this plain snapshot, at
-            # stored values, or the frame's payload_hash lies
-            # about its data.
-            item["data"] = _snapshot_data(item["data"])
-            key = item.get("idempotency_key")
-            if key is not None:
-                item["idempotency_key"] = _canonical_key(key)
-            # Exact payload bytes now: an oversize payload
-            # refuses before any file is created (journal7a).
-            payload_obj = {
-                "data": item["data"],
-                "payload_hash": payload_hash(item["data"]),
-            }
-            if item.get("idempotency_key"):
-                payload_obj["idempotency_key"] = \
-                    item["idempotency_key"]
-            item["_payload"] = json.dumps(
-                payload_obj, sort_keys=True,
-                separators=(",", ":"),
-                allow_nan=False).encode("utf-8")
-            if len(item["_payload"]) > _MAX_PAYLOAD:
-                raise ValueError("payload too large")
-            items[_idx] = item
+        try:
+            for _idx, item in enumerate(items):
+                if not isinstance(item, dict):
+                    raise TypeError("batch items must be dicts")
+                # Stored items, not claimed: a dict subclass's
+                # __contains__/keys lies must not shape the batch.
+                item = dict(dict.items(item))
+                missing = [f for f in ("epoch", "term", "leader_id",
+                                       "token_version", "token",
+                                       "data") if f not in item]
+                if missing:
+                    raise TypeError(
+                        f"batch item missing fields: {missing}")
+                if not isinstance(item.get("data"), dict):
+                    raise TypeError("batch item data must be a dict")
+                # Snapshot ONCE, exactly (win5b/journal6a): hash,
+                # payload and meta all read this plain snapshot, at
+                # stored values, or the frame's payload_hash lies
+                # about its data.
+                item["data"] = _snapshot_data(item["data"])
+                key = item.get("idempotency_key")
+                if key is not None:
+                    item["idempotency_key"] = _canonical_key(key)
+                # Exact payload bytes now: an oversize payload
+                # refuses before any file is created (journal7a).
+                payload_obj = {
+                    "data": item["data"],
+                    "payload_hash": payload_hash(item["data"]),
+                }
+                if item.get("idempotency_key"):
+                    payload_obj["idempotency_key"] = \
+                        item["idempotency_key"]
+                item["_payload"] = json.dumps(
+                    payload_obj, sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False).encode("utf-8")
+                if len(item["_payload"]) > _MAX_PAYLOAD:
+                    raise ValueError("payload too large")
+                items[_idx] = item
+                # Per item, not only after the loop: a callback in
+                # item 1 flipping the secret checker leaked item 2
+                # before an after-loop check could see it.
+                self._check_pins(pins_before)
+                if self._authority_state() != state_before:
+                    raise FencingError(
+                        "authority changed during append")
+        except BaseException:
+            self._restore_state(pins_before, _saved)
+            raise
         if self._authority_state() != state_before:
             raise FencingError(
                 "authority changed during append")

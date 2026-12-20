@@ -119,6 +119,86 @@ def _leet_respelled_keys(rec: dict, known) -> bool:
                for k in rec)
 
 
+_SMALL_CAPS = str.maketrans({
+    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
+    "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
+    "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
+    "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+    "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
+
+
+def _vocab(value) -> set:
+    """Vocabulary identity (jrnl10b): compound / synonym /
+    plural / reversed / small-caps dress of one word —
+    "closed", "trade_close", "esolc", "ᴄʟᴏꜱᴇ" are the
+    close claim, never a new record kind that hides a loss
+    beside the honest fields."""
+    if not isinstance(value, str):
+        return set()
+    text = _canon(str.__str__(value).translate(
+        _SMALL_CAPS)).translate(_LEET)
+    out = set()
+    for variant in (text, text.replace("l", "i"),
+                    text.replace("i", "l")):
+        out |= {t for t in re.split(r"[^a-z0-9]+", variant)
+                if t}
+        squash = re.sub(r"[^a-z0-9]", "", variant)
+        out |= {squash, squash[::-1]}
+    for token in list(out):
+        if token.endswith("es") and len(token) > 3:
+            out.add(token[:-2])
+        if token.endswith("s") and len(token) > 2:
+            out.add(token[:-1])
+    return out
+
+
+_TYPE_FAMILIES = (
+    {"close", "closed", "closure", "closing", "settled",
+     "settlement", "exit", "exited", "exiting"},
+    {"open", "opened", "opening", "fill", "filled"},
+    {"evaluation", "evaluated", "eval"},
+    {"trade"}, {"management", "managed", "verdict"})
+_ANALYTICAL_VOCAB = {
+    "warmup", "replay", "backfill", "backtest", "historical",
+    "history", "offline", "simulation", "simulated", "paper",
+    "analytical", "nonlive", "notlive", "shadow"}
+_WIN_VOCAB = {"win", "won", "winner", "profit", "profitable",
+              "gain", "green"}
+_LOSS_VOCAB = {"loss", "lost", "lose", "loser", "losing",
+               "red"}
+
+
+def _foreign_money(rec: dict) -> bool:
+    """Foreign-scale money beside a USD gold journal
+    (jrnl10b): JPY/cents/EURUSD economics graded as dollars
+    minted the total; the scale claim is named corrupt."""
+    currency = rec.get("currency")
+    if currency is not None and currency != "" and not (
+            isinstance(currency, str)
+            and str.__str__(currency).strip().upper() == "USD"):
+        return True
+    for key in ("pnl_unit", "money_unit", "unit", "scale",
+                "money_scale", "pnl_scale"):
+        value = rec.get(key)
+        if value is not None and value != "" \
+                and _vocab(value) & {
+                    "cent", "cents", "jpy", "eur", "gbp",
+                    "ngn", "micro", "mini"}:
+            return True
+        if key.endswith("scale") and value is not None \
+                and value not in (1, 1.0):
+            return True
+    symbol = rec.get("symbol") or rec.get("instrument")
+    if symbol is not None and symbol != "":
+        squash = re.sub(r"[^A-Z0-9=]", "",
+                        _canon(str(symbol)).upper()) \
+            if isinstance(symbol, str) else ""
+        if squash not in {"XAUUSD", "XAUUSDM", "GOLD",
+                          "GC=F", "XAU"}:
+            return True
+    return False
+
+
 def source_class(record: dict) -> str:
     """``live`` / ``analytical`` / ``unknown`` for one
     evaluation record.  Missing source is "unknown" — never
@@ -142,6 +222,12 @@ def source_class(record: dict) -> str:
     canon = _leet_canon(src).strip().replace("-", "_") \
         .replace(" ", "_")
     if canon in {_leet_canon(s) for s in ANALYTICAL_SOURCES}:
+        return "analytical"
+    # Analytical synonyms (jrnl10b): "backtest"/"historical"/
+    # "warmups" ordered beside the broker hid the isolation
+    # breach behind "unknown".  Live synonyms still never
+    # mint live.
+    if _vocab(src) & _ANALYTICAL_VOCAB:
         return "analytical"
     return "unknown"
 
@@ -229,7 +315,13 @@ def _identity(value):
             text.strip())
         if match:
             return str(int(match.group(1)))
-        text = "".join(_canon(text).split())
+        # Separator dress (jrnl10b): "a-1"/"a_1"/"a.1" is
+        # alert a1 respelled — it orphaned the close and
+        # minted a second sample.  Trailing-zero dress
+        # ("a01") is the same identity too.
+        text = re.sub(r"[-_./\\]+", "",
+                      "".join(_canon(text).split()))
+        text = re.sub(r"([a-z])0+([0-9])", r"\1\2", text)
         return text or None
     if isinstance(value, int) and not isinstance(value, bool):
         return str(int.__int__(value))
@@ -268,6 +360,17 @@ def _ticket(value):
         if match:
             number = int(match.group(1))
             return number if number > 0 else None
+        # Scientific/hex dress (jrnl10b): "9e0"/"0x9" is
+        # ticket 9 respelled, never a second identity.
+        sci = re.fullmatch(
+            r"([0-9]{1,19})(?:\.0*)?[eE]\+?0+", text)
+        if sci:
+            number = int(sci.group(1))
+            return number if number > 0 else None
+        hexed = re.fullmatch(r"0[xX]([0-9a-fA-F]{1,16})", text)
+        if hexed:
+            number = int(hexed.group(1), 16)
+            return number if 0 < number <= 10 ** 18 else None
     dress = _integral_dress(value)
     return dress if dress is not None and dress > 0 else None
 
@@ -297,13 +400,55 @@ _SECRET_SPACE_RE = re.compile(
     r"cGFzc3dvcmQ=)\s+\S+")
 
 
+_SECRET_VOCAB = {
+    "token", "secret", "password", "passwd", "apikey",
+    "accesstoken", "bottoken", "authtoken", "auth", "bearer",
+    "cookie", "session", "sessionid", "chatid", "accountid",
+    "ownerid", "mirrorid", "credential", "privatekey",
+    "authorization"}
+
+
 def _redact_label(text: str) -> str:
     # Percent-encoded separator dress ("token%20X", jrnl9b)
     # is a space to every downstream decoder; scan it as one.
     text = re.sub(r"%(?:20|09|0a|0d)", " ", text,
                   flags=re.IGNORECASE)
     text = re.sub(r"%(?:3d|3a)", "=", text, flags=re.IGNORECASE)
-    return _SECRET_SPACE_RE.sub(r"\1=<redacted>", _redact(text))
+    text = _SECRET_SPACE_RE.sub(r"\1=<redacted>", _redact(text))
+    # Plural/reversed/compound/em-dash dress (jrnl10b):
+    # "tokens X" / "nekot X" / "token—X" / "api keys X"
+    # rode labels verbatim.
+    words = text.split(" ")
+    out, i = [], 0
+    while i < len(words):
+        _parts = re.split(r"[—–/|]+", words[i])
+        if len(_parts) > 1 and _parts[0] and _parts[1] \
+                and _vocab(_parts[0].rstrip(":=_")) & \
+                _SECRET_VOCAB:
+            out.append(_parts[0] + "=<redacted>")
+            i += 1
+            continue
+        vocab = _vocab(words[i].rstrip(":=_"))
+        pair = ""
+        if i + 1 < len(words):
+            pair = re.sub(r"[^a-z0-9]", "", _canon(
+                words[i]).translate(_LEET)) + re.sub(
+                r"[^a-z0-9]", "", _canon(
+                    words[i + 1]).translate(_LEET))
+            pair = pair.rstrip("s")
+        hit = bool(vocab & _SECRET_VOCAB)
+        if hit or pair in _SECRET_VOCAB:
+            step = 2 if pair in _SECRET_VOCAB and not hit else 1
+            out.extend(words[i:i + step])
+            j = i + step
+            if j < len(words) and words[j]:
+                out.append("<redacted>")
+                j += 1
+            i = j
+        else:
+            out.append(words[i])
+            i += 1
+    return " ".join(out)
 
 
 def _plain_snapshot(value, depth=0):
@@ -317,8 +462,16 @@ def _plain_snapshot(value, depth=0):
                 _plain_snapshot(v, depth + 1)
                 for k, v in dict.items(value)}
     if isinstance(value, (list, tuple)):
+        if depth > 4:
+            return []
+        # Stored members win (jrnl10b): a lying list subclass
+        # whose __iter__ hid stored reconciliation gaps wore
+        # reconciles=yes in render.
+        stored = list.__getitem__(value, slice(None)) \
+            if isinstance(value, list) else list(
+                tuple.__getitem__(value, slice(None)))
         return [_plain_snapshot(v, depth + 1)
-                for v in list(value)[:1000]] if depth <= 4 else []
+                for v in stored[:1000]]
     if isinstance(value, str):
         return str.__str__(value)
     if isinstance(value, bool):
@@ -441,6 +594,16 @@ class LedgerFold:
             # behind reconciles=yes (jrnl7b).
             self._corrupt_records += 1
             return
+        if rtype not in _KNOWN_TYPES and (
+                _vocab(rtype) & set().union(*_TYPE_FAMILIES)
+                # Economics under an unknown/absent type is a
+                # close claim in other dress, never a note
+                # that hides its loss (jrnl10b).  Honest
+                # non-lifecycle notes carry no economics.
+                or any(rec.get(k) is not None for k in (
+                    "r_net", "r_multiple", "pnl_money"))):
+            self._corrupt_records += 1
+            return
         if rtype == "evaluation":
             self._add_evaluation(rec)
         elif rtype == "open":
@@ -488,11 +651,43 @@ class LedgerFold:
         row[f"evaluated_{cls}"] += 1
         if rec.get("outcome") != "candidate_emitted":
             outcome = rec.get("outcome")
-            if isinstance(outcome, str) \
-                    and _leet_canon(outcome).strip() \
-                    .replace("-", "_").replace(" ", "_") \
-                    == _leet_canon("candidate_emitted"):
+            if isinstance(outcome, str) and (
+                    _leet_canon(outcome).strip()
+                    .replace("-", "_").replace(" ", "_")
+                    == _leet_canon("candidate_emitted")
+                    # Plural/reversed compound (jrnl10b):
+                    # "candidates_emitted" hid the candidate
+                    # and its isolation breach.
+                    or {"candidate", "emitted"}
+                    <= _vocab(outcome)):
                 self._corrupt_records += 1
+            return
+        # Decision synonyms (jrnl10b): order_result=
+        # "executed" beside an analytical source hid the
+        # isolation breach — submitted counts exact results
+        # only, so a synonym execution claim is corrupt.
+        _dec = rec.get("decision")
+        if isinstance(_dec, dict):
+            for _field in ("result", "order_result"):
+                _value = _dec.get(_field)
+                if isinstance(_value, str) and _value not in (
+                        "accepted", "ordered", "layered",
+                        "refused", "ineligible", "no_order",
+                        "unresolved", "shelf",
+                        *_funnel.ORDERED_RESULTS) \
+                        and _vocab(_value) & {
+                            "executed", "submitted", "filled",
+                            "placed", "accepted", "ordered"}:
+                    self._corrupt_records += 1
+                    return
+        if rec.get("evaluation_source") is not None \
+                and rec.get("source") is not None \
+                and source_class(
+                    {"evaluation_source":
+                     rec.get("evaluation_source")}) \
+                != source_class(
+                    {"evaluation_source": rec.get("source")}):
+            self._corrupt_records += 1
             return
         row[f"candidates_{cls}"] += 1
         dec = _funnel.terminal_decision(rec.get("decision")) or {}
@@ -552,6 +747,20 @@ class LedgerFold:
             self._seen_close_keys.discard(("ticket", ticket))
 
     def _add_management(self, rec: dict) -> None:
+        # Verdict synonyms (jrnl10b): verdict="stall" /
+        # stall_flag=True beside the exact flags is a second
+        # management claim the exact read never counted.
+        _flags = {"stall", "validity_expired",
+                  "structure_break", "preserve"}
+        if any(isinstance(k, str) and k not in _flags
+               and v is not None and (
+                   _vocab(k) & {"stall", "stalled", "verdict",
+                                "preserved"}
+                   or {"structure", "break"} <= _vocab(k)
+                   or {"validity", "expired"} <= _vocab(k))
+               for k, v in rec.items()):
+            self._corrupt_records += 1
+            return
         # Re-emit identity is the verdict's known fields: a
         # junk note respelling is not a second verdict.
         fp = _fingerprint({
@@ -606,8 +815,28 @@ class LedgerFold:
                  if k != primary and rec.get(k) is not None]
         pnl_keys = [k for k in ("pnl_money", "pnl", "profit")
                     if rec.get(k) is not None]
+        # Synonym economics twins (jrnl10b): net_r/total_r/
+        # net_pnl beside r_net=+2 is a second read of the
+        # close; foreign-scale money is ungraded; a declared
+        # loss beside a graded win contradicts itself.
+        _syn_r, _syn_pnl = [], []
+        for _key, _value in rec.items():
+            if not isinstance(_key, str) or _value is None \
+                    or _key in ("r_net", "r_multiple",
+                                "pnl_money", "pnl", "profit"):
+                continue
+            _voc = _vocab(_key)
+            if "r" in _voc and _voc & {
+                    "net", "total", "multiple", "realized",
+                    "closed", "final", "return"}:
+                _syn_r.append(_key)
+            elif _voc & {"pnl", "profit"}:
+                _syn_pnl.append(_key)
+        if _foreign_money(rec):
+            self._corrupt_records += 1
+            return None
         if r_value is None:
-            if twins or pnl_keys:
+            if twins or pnl_keys or _syn_r or _syn_pnl:
                 self._corrupt_records += 1
             return None
         r_float = _exact(r_value)
@@ -634,6 +863,26 @@ class LedgerFold:
         if len(pnl_signs) > 1:
             self._corrupt_records += 1
             return None
+        for key in _syn_r:
+            twin = _exact(rec.get(key))
+            if twin is None or abs(twin - r_float) > 0.011:
+                self._corrupt_records += 1
+                return None
+        for key in _syn_pnl:
+            pnl = _exact(rec.get(key))
+            if pnl is None or (
+                    abs(pnl) >= 0.005 and abs(r_float) >= 0.005
+                    and (pnl > 0) != (r_float > 0)):
+                self._corrupt_records += 1
+                return None
+        for key in ("outcome", "result", "status", "state"):
+            declared = _vocab(rec.get(key))
+            if abs(r_float) >= 0.005 and (
+                    declared & _WIN_VOCAB and r_float < 0
+                    or declared & _LOSS_VOCAB
+                    and r_float > 0):
+                self._corrupt_records += 1
+                return None
         return r_float
 
     def _close_one(self, *, name, reason, r_value,
@@ -875,10 +1124,14 @@ def build_ledger(records: list[dict],
     disagree.
     """
     fold = LedgerFold(registered_names=registered_names)
-    if isinstance(records, (str, bytes, dict)) \
+    if isinstance(records, (str, bytes, dict, set, frozenset)) \
             or records is None \
             or not hasattr(records, "__iter__"):
-        records = []
+        # A single record / unordered set is not an empty
+        # journal (jrnl10b): corrupt named, totals partial —
+        # set order would orphan closes from their opens.
+        fold._corrupt_records += 1
+        return fold.result()
     if isinstance(records, list):
         # Stored members win (jrnl9b): a list subclass whose
         # __iter__ claims a +2R win over a stored -2R loss
@@ -904,7 +1157,13 @@ def build_ledger(records: list[dict],
             fold.add_record(rec)
         return fold.result()
     try:
-        for rec in records:
+        for _seen, rec in enumerate(records, 1):
+            if _seen > 1_000_000:
+                # Cap names its cut (jrnl10b): a late loss
+                # past the cap is named truncation, never a
+                # clean fold over the first million.
+                fold._corrupt_records += 1
+                break
             fold.add_record(rec)
     except (Exception, SystemExit):  # noqa: BLE001
         # Torn/forged stream (jrnl9b): corrupt named, totals
@@ -941,9 +1200,25 @@ def render_lines(ledger: dict) -> list[str]:
     """
     if not isinstance(ledger, dict):
         ledger = {}
+    # Dissent in set/generator dress (jrnl10b): gaps carried
+    # as a set or generator snapshot to nothing and wore
+    # reconciles=yes — shape itself is named dissent.
+    _shape_dissent = any(
+        dict.get(ledger, _k) is not None
+        and not isinstance(dict.get(ledger, _k),
+                           (list, tuple))
+        for _k in ("reconciliation_gaps",
+                   "isolation_violations", "not_called"))
     # Stored items win: an evil ledger whose get claims
     # reconciles=True over stored gaps wore the green verdict.
     ledger = _plain_snapshot(ledger)
+    if _shape_dissent:
+        ledger["reconciliation_gaps"] = [
+            *(ledger.get("reconciliation_gaps")
+              if isinstance(ledger.get("reconciliation_gaps"),
+                            list) else []),
+            ("dissent carried in a non-list container — "
+             "withheld, never reconciled")]
     totals_in = ledger.get("totals")
     totals_in = totals_in if isinstance(totals_in, dict) else {}
     totals = {k: _count(totals_in.get(k)) for k in
