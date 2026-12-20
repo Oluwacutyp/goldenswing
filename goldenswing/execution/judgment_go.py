@@ -24,6 +24,8 @@ never hand-edited, never committed as a blob.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import html
 import json
 import math
@@ -129,6 +131,37 @@ def go_available() -> bool:
     return _GO_AVAILABLE
 
 
+def _plain_snapshot(value, _depth=0, _budget=None):
+    """Deep copy of plain containers BEFORE any callback
+    (isoformat/item/to_dict) can run (judge10b: a forged
+    isoformat mutated a nested sibling dict that the
+    top-level snapshot still referenced).  Non-container
+    objects ride as-is; cycles/depth/budget -> None."""
+    if _budget is None:
+        _budget = [100000]
+    _budget[0] -= 1
+    if _budget[0] < 0 or _depth > 64:
+        return None
+    if isinstance(value, dict):
+        if dict.__len__(value) > 10000:
+            return None
+        return {k: _plain_snapshot(v, _depth + 1, _budget)
+                for k, v in dict.items(value)}
+    if isinstance(value, (list, tuple)):
+        rows = _seq(value, 10000)
+        if rows is None:
+            return None
+        return [_plain_snapshot(v, _depth + 1, _budget)
+                for v in rows]
+    if isinstance(value, (set, frozenset)):
+        if len(value) > 10000:
+            return None
+        return [_plain_snapshot(v, _depth + 1, _budget)
+                for v in sorted(value, key=lambda v: (
+                    str(type(v)), repr(v)))]
+    return value
+
+
 def _jsonable(value, _seen=None, _depth=0):
     """The request as plain JSON data: numpy scalars -> Python
     scalars, pandas Timestamps -> ISO strings, NaN/Inf/huge
@@ -136,6 +169,8 @@ def _jsonable(value, _seen=None, _depth=0):
     circular refs -> None (never RecursionError into the
     fallback), dict keys stringified with FIRST voice winning
     on collision (1/'1'/True must not silently overwrite)."""
+    if _depth == 0 and _seen is None:
+        value = _plain_snapshot(value)
     if value is None or type(value) is bool:
         return value
     if isinstance(value, str):
@@ -170,6 +205,39 @@ def _jsonable(value, _seen=None, _depth=0):
             text = re.sub(
                 r"%([0-9A-Fa-f]{2})",
                 lambda m: chr(int(m.group(1), 16)), text)
+            text = re.sub(
+                r"\\U([0-9A-Fa-f]{8})",
+                lambda m: chr(int(m.group(1), 16))
+                if int(m.group(1), 16) <= 0x10FFFF else " ",
+                text)
+            text = re.sub(
+                r"\\u([0-9A-Fa-f]{4})",
+                lambda m: chr(int(m.group(1), 16)), text)
+            text = re.sub(
+                r"=([0-9A-Fa-f]{2})",
+                lambda m: chr(int(m.group(1), 16)), text)
+            # A whole encoded key is the key it encodes
+            # (judge10b).
+            _stripped = text.strip()
+            if len(_stripped) >= 2 and re.fullmatch(
+                    r"[A-Za-z0-9+/_-]+={0,2}", _stripped) \
+                    and len(_stripped.rstrip("=")) % 4 != 1:
+                _pad = "=" * (-len(_stripped.rstrip("=")) % 4)
+                try:
+                    _raw = base64.b64decode(
+                        _stripped.rstrip("=") + _pad,
+                        altchars=b"-_")
+                    _word = _raw.decode("ascii")
+                except (binascii.Error, ValueError,
+                        UnicodeDecodeError):
+                    _word = ""
+                if _word and re.fullmatch(
+                        r"[A-Za-z0-9_.-]+", _word) \
+                        and base64.b64encode(_raw).decode(
+                        ).rstrip("=") == _stripped.rstrip(
+                            "=").replace("-", "+").replace(
+                            "_", "/"):
+                    text = _word
             text = unicodedata.normalize("NFKD", text)
             text = "".join(
                 ch for ch in text
@@ -329,7 +397,7 @@ def _reader_plain(reader):
     measurement applies); the aggregates ride as-is."""
     if not isinstance(reader, dict) or not dict.__len__(reader):
         return {}
-    reader = _dict(reader)
+    reader = _dict(_plain_snapshot(reader))
     chart_reads = _dict(reader.get("chart_reads"))
     plain_reads = {}
     for raw_tf, read in chart_reads.items():
@@ -492,26 +560,42 @@ def _validate_go_verdict(verdict, candidate_direction=None) -> None:
     # instructing against its own decision, is a forged
     # verdict, never evidence.
     _secret = re.compile(
-        r"(?i)\b(token|secret|password|passwd|pwd|"
+        r"(?i)\b(token|secret|password|passwd|pwd|credential|"
         r"api[_\- ]?key|authorization|bearer)\s*"
         r"(?:[:=]|\bis\b)?\s*\S+"
-        r"|\b(?:sk|pk)-[A-Za-z0-9_-]{6,}"
+        r"|\b(?:sk|pk)[-_][A-Za-z0-9_-]{6,}"
         r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
-        r"|\bAKIA[0-9A-Z]{12,}"
+        r"|\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{12,}"
         r"|\bxox[baprs]-[A-Za-z0-9-]{6,}"
         r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
-        r"[A-Za-z0-9_-]{4,}")
+        r"[A-Za-z0-9_-]{4,}"
+        r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
+
+    def _secret_hit(text):
+        decoded = html.unescape(text)
+        decoded = re.sub(
+            r"%([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = re.sub(
+            r"\\U([0-9A-Fa-f]{8})",
+            lambda m: chr(int(m.group(1), 16))
+            if int(m.group(1), 16) <= 0x10FFFF else " ",
+            decoded)
+        decoded = re.sub(
+            r"\\u([0-9A-Fa-f]{4})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        return bool(_secret.search(decoded))
 
     def _scan_secret(value, _depth=0):
         if _depth > 32:
             bad("verdict depth")
         if isinstance(value, str):
-            if _secret.search(str.__str__(value)):
+            if _secret_hit(str.__str__(value)):
                 bad("verdict secret-shaped text")
         elif isinstance(value, dict):
             for _k, _v in dict.items(value):
                 # Keys journal too (judge9b).
-                if isinstance(_k, str) and _secret.search(
+                if isinstance(_k, str) and _secret_hit(
                         str.__str__(_k)):
                     bad("verdict secret-shaped text")
                 _scan_secret(_v, _depth + 1)

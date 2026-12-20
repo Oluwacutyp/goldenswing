@@ -184,7 +184,18 @@ def _decode_encoded(text: str) -> str:
             r"%([0-9A-Fa-f]{2})",
             lambda m: chr(int(m.group(1), 16)), decoded)
         decoded = re.sub(
+            r"\\U([0-9A-Fa-f]{8})",
+            lambda m: chr(int(m.group(1), 16))
+            if int(m.group(1), 16) <= 0x10FFFF else " ",
+            decoded)
+        decoded = re.sub(
             r"\\u([0-9A-Fa-f]{4})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = re.sub(
+            r"\\x([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = re.sub(
+            r"=([0-9A-Fa-f]{2})",
             lambda m: chr(int(m.group(1), 16)), decoded)
         if decoded == text:
             break
@@ -193,16 +204,44 @@ def _decode_encoded(text: str) -> str:
 
 
 def _b64_word(text: str) -> str:
-    """A canonical base64 token decoding to a plain word
-    is that word ("OA==" is category 8, judge9b)."""
-    if len(text) < 4 or len(text) % 4 \
-            or not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", text):
+    """A canonical base64/base32 token decoding to a plain
+    word is that word ("OA==" is category 8, judge9b;
+    unpadded "OA" / base32 spellings are the same token,
+    judge10b)."""
+    if len(text) < 2:
         return ""
-    try:
-        raw = base64.b64decode(text, validate=True)
-    except (binascii.Error, ValueError):
-        return ""
-    if base64.b64encode(raw).decode() != text:
+    raw = None
+    if re.fullmatch(r"[A-Za-z0-9+/_-]+={0,2}", text) \
+            and len(text.rstrip("=")) % 4 != 1:
+        _pad = "=" * (-len(text.rstrip("=")) % 4)
+        try:
+            raw = base64.b64decode(
+                text.rstrip("=") + _pad, altchars=b"-_")
+        except (binascii.Error, ValueError):
+            raw = None
+        if raw is not None and base64.b64encode(
+                raw).decode().rstrip("=") \
+                != text.rstrip("=").replace("-", "+") \
+                .replace("_", "/"):
+            raw = None
+        if raw is not None:
+            try:
+                _w = raw.decode("ascii")
+            except UnicodeDecodeError:
+                _w = ""
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+", _w):
+                raw = None  # maybe base32 dress instead
+    if raw is None and re.fullmatch(r"[A-Z2-7]+={0,6}", text) \
+            and len(text.rstrip("=")) % 8 not in (1, 3, 6):
+        _pad = "=" * (-len(text.rstrip("=")) % 8)
+        try:
+            raw = base64.b32decode(text.rstrip("=") + _pad)
+        except (binascii.Error, ValueError):
+            raw = None
+        if raw is not None and base64.b32encode(
+                raw).decode().rstrip("=") != text.rstrip("="):
+            raw = None
+    if raw is None:
         return ""
     try:
         word = raw.decode("ascii")
@@ -228,6 +267,12 @@ def _canon_label(v) -> str:
     v = _exact_str(v)
     if v is None or len(v) > 100000:
         return ""
+    # A whole encoded token is the label it encodes
+    # (judge10b: a base64 gate_reason_code key / judgment
+    # type was a second, invisible identity).
+    _decoded_word = _b64_word(v.strip())
+    if _decoded_word and _decoded_word != v.strip():
+        v = _decoded_word
     text = unicodedata.normalize(
         "NFKD", _decode_encoded(
             v.replace("\x00", ""))).translate(_CONFUSABLES)
@@ -242,6 +287,34 @@ def _canon_label(v) -> str:
     return text[:512 - 17] + "~" + digest[:16]
 
 
+_SECRET_TEXT = re.compile(
+    r"(?i)\b(token|secret|password|passwd|pwd|credential|"
+    r"api[_\- ]?key|authorization|bearer)\s*"
+    r"(?:[:=]|\bis\b)?\s*\S+"
+    r"|\b(?:sk|pk)[-_][A-Za-z0-9_-]{6,}"
+    r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
+    r"|\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{12,}"
+    r"|\bxox[baprs]-[A-Za-z0-9-]{6,}"
+    r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
+    r"[A-Za-z0-9_-]{4,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
+
+
+def _secret_shaped(text) -> bool:
+    text = _exact_str(text)
+    return text is not None and bool(
+        _SECRET_TEXT.search(_decode_encoded(text)))
+
+
+def _display_word(v, limit=64):
+    """A journaled label field: secret shapes redact whole
+    (judge10b: intended_tf / gate_reason_code carried a
+    bearer token into the pair record verbatim)."""
+    text = _word(v, limit)
+    return "<redacted>" if text and _secret_shaped(
+        _exact_str(v) or text) else text
+
+
 def _display_name(v) -> str:
     """A playbook name for the pair record: exact when short,
     hash-suffixed when truncation would collide (judge5c)."""
@@ -250,11 +323,7 @@ def _display_name(v) -> str:
         return ""
     text = _decode_encoded(v).translate(
         _CONFUSABLES).replace("\x00", "").strip()
-    if re.search(
-            r"(?i)\b(token|secret|password|passwd|pwd|"
-            r"api[_\- ]?key|authorization|bearer)\s*"
-            r"(?:[:=]|\bis\b)?\s*\S+"
-            r"|\b(?:sk|pk)-[A-Za-z0-9_-]{6,}", text):
+    if _secret_shaped(text):
         return "<redacted>"
     if len(text) <= 256:
         return text
@@ -530,7 +599,7 @@ def build_pairs(records: list[dict],
     outcome_idx: dict[tuple[str, str], int] = {}
     for idx, row in enumerate(records):
         row = _dict(row)
-        if _exact_str(row.get("type")) \
+        if _canon_label(row.get("type")) \
                 != "judgment_reconciliation":
             continue
         # Exact horizon: a lying float whose __eq__ claims
@@ -567,12 +636,14 @@ def build_pairs(records: list[dict],
     duplicate_idx: set = set()
     for idx, row in enumerate(records):
         row = _dict(row)
-        if _exact_str(row.get("type")) not in (
+        if _canon_label(row.get("type")) not in (
                 "judgment", "judgment_shadow"):
             continue
         key = _identity(row.get("ts"), row.get("playbook"))
         j = _dict(row.get("judgment"))
-        sig = (_exact_str(j.get("decision")),
+        sig = ("".join(
+                   ch for ch in _canon_label(
+                       j.get("decision")) if ch.isalnum()),
                _fin(j.get("expected_r")),
                _fin(j.get("confidence")),
                _canon_label(row.get("gate_result")),
@@ -599,7 +670,7 @@ def build_pairs(records: list[dict],
     pairs: list[dict] = []
     for idx, row in enumerate(records):
         row = _dict(row)
-        if _exact_str(row.get("type")) not in (
+        if _canon_label(row.get("type")) not in (
                 "judgment", "judgment_shadow"):
             continue
         if idx in duplicate_idx:
@@ -662,14 +733,17 @@ def build_pairs(records: list[dict],
         _rc = judgment.get("reason_category")
         _grc = row.get("gate_reason_code")
         pairs.append({
-            "ts": _word(row.get("ts"), 64),
+            "ts": _display_word(row.get("ts"), 64),
             "playbook": _display_name(row.get("playbook")),
-            "intended_tf": (_word(row.get("intended_tf"), 16)
-                            or None),
+            "intended_tf": (
+                _display_word(row.get("intended_tf"), 16)
+                or None),
             "judgment_decision": (
-                _exact_str(judgment.get("decision"))
-                if _exact_str(judgment.get("decision"))
-                in ("take", "abstain") else None),
+                _dec if (_dec := "".join(
+                    ch for ch in _canon_label(
+                        judgment.get("decision"))
+                    if ch.isalnum())) in ("take", "abstain")
+                else None),
             # Geometric expected R is non-negative; a
             # negative stated expected is forged/absent.
             "expected_r": (
@@ -681,13 +755,13 @@ def build_pairs(records: list[dict],
                 _rc if isinstance(_rc, int)
                 and not isinstance(_rc, bool)
                 and 0 <= _rc <= 100
-                else _word(_rc, 64) or None),
+                else _display_word(_rc, 64) or None),
             "gate": gate_class(row),
             "gate_reason_code": (
                 _grc if isinstance(_grc, int)
                 and not isinstance(_grc, bool)
                 and 0 <= _grc <= 100
-                else _word(_grc, 64) or None),
+                else _display_word(_grc, 64) or None),
             "realized_r": realized_r,
             "hit": ((realized_r > 0) if realized_r is not None
                     else None),
@@ -752,7 +826,9 @@ def _segment_stats(pairs: list[dict]) -> dict[str, Any]:
     # nowhere (judge8b: "TAKE"/"EXECUTED" fed calibration
     # but no take/executed cell).
     def _decision(p):
-        return _canon_label(p.get("judgment_decision"))
+        return "".join(
+            ch for ch in _canon_label(
+                p.get("judgment_decision")) if ch.isalnum())
 
     def _gate(p):
         return _canon_label(p.get("gate"))

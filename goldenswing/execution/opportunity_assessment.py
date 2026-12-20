@@ -79,6 +79,15 @@ def deduplicate_evidence(pieces: list[str]) -> list[EvidenceGroup]:
     # bounded names counts.
     if not isinstance(pieces, (list, tuple)):
         return []
+    _stored_pieces = (
+        list.__getitem__(pieces, slice(257))
+        if isinstance(pieces, list)
+        else list(tuple.__getitem__(pieces, slice(257))))
+    if len(_stored_pieces) > 256:
+        # Truncation hid the measured piece past the slice
+        # and flooded the book with invented groups
+        # (judge10c): oversized evidence is no evidence.
+        return []
     # One identity per piece (judge6c, deepened judge7c):
     # respellings ("Trendline", zero-width, "fib-flip",
     # "trend_line", soft-hyphen, fullwidth, "fibflip",
@@ -112,7 +121,8 @@ def deduplicate_evidence(pieces: list[str]) -> list[EvidenceGroup]:
             "\u03c5": "u", "\u03b7": "n"}
         text = "".join(
             _confusable.get(c, c) for c in text
-            if unicodedata.category(c) not in ("Cf", "Mn"))
+            if unicodedata.category(c)
+            not in ("Cf", "Mn", "Me"))
         display = "_".join(
             "".join(c if c.isalnum() else " " for c in text)
             .split())
@@ -129,9 +139,7 @@ def deduplicate_evidence(pieces: list[str]) -> list[EvidenceGroup]:
                 return _known[leet]
         return display
 
-    _raw = (list.__getitem__(pieces, slice(256))
-            if isinstance(pieces, list)
-            else tuple.__getitem__(pieces, slice(256)))
+    _raw = _stored_pieces
     _seen: dict[str, str] = {}
     for p in _raw:
         if isinstance(p, str) and 0 < len(p) <= 128:
@@ -145,10 +153,20 @@ def deduplicate_evidence(pieces: list[str]) -> list[EvidenceGroup]:
                          "structure", "other", "evidence"):
                 continue
             # Secret-shaped pieces are not evidence and must
-            # not render as a group name (judge9c).
+            # not render as a group name (judge9c, deepened
+            # judge10c: bare JWT / cloud-key shapes).
             if any(word in canon for word in (
                     "token", "secret", "password", "apikey",
                     "credential", "bearer")):
+                continue
+            import re as _re
+            if _re.search(
+                    r"eyJ[A-Za-z0-9_-]{8,}\."
+                    r"[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"
+                    r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"
+                    r"|\b(?:sk|pk)[-_][A-Za-z0-9_-]{6,}"
+                    r"|\bxox[baprs]-[A-Za-z0-9-]{6,}",
+                    p):
                 continue
             if canon:
                 _seen.setdefault(canon.replace("_", ""), canon)
@@ -270,8 +288,13 @@ def assess_opportunity(*, playbook: str, direction: int,
         return _re.sub(
             r"(?i)\b(?:token|secret|password|passwd|pwd|"
             r"api[_\- ]?key|authorization|bearer|credential)"
-            r"\s*(?:[:=])\s*\S+"
-            r"|\b(?:sk|pk)-[A-Za-z0-9_-]{6,}",
+            r"\s*(?:[:=]|\s)\s*\S+"
+            r"|\b(?:sk|pk)[-_][A-Za-z0-9_-]{6,}"
+            r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
+            r"|\bxox[baprs]-[A-Za-z0-9-]{6,}"
+            r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"
+            r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
+            r"[A-Za-z0-9_-]{4,}",
             "<redacted>", v[:cap])
 
     def _stored(value, cap):
@@ -283,6 +306,8 @@ def assess_opportunity(*, playbook: str, direction: int,
 
     problems: list[str] = []
     pb = _name(playbook)
+    if pb is not None:
+        pb = _redact(pb, 512)
     if pb is None:
         problems.append("playbook is not a bounded name")
         pb = "invalid"
@@ -360,6 +385,15 @@ def assess_opportunity(*, playbook: str, direction: int,
             abs(t - entry_f) / abs(entry_f - stop_f)
             for t in targets_f) > 1000.0:
         problems.append("target R is foreign-scale")
+    if entry_f and (
+            (stop_f and abs(entry_f - stop_f) > entry_f * 0.5)
+            or (inv_f and abs(entry_f - inv_f) > entry_f * 0.5)
+            or any(not 0.1 <= t / entry_f <= 10.0
+                   for t in targets_f)):
+        # A stop half the price away assessed "ready" at
+        # HIGH risk (judge10c): foreign-scale geometry is
+        # invalidated, never ready.
+        problems.append("geometry is foreign-scale")
     for flag_name, flag in (
             ("first_touch_declared", first_touch_declared),
             ("lower_tf_confirmed", lower_tf_confirmed),
@@ -377,17 +411,57 @@ def assess_opportunity(*, playbook: str, direction: int,
         conv = None
     if not isinstance(conv, dict):
         conv = None
+    elif len(list(dict.items(conv))) > 64:
+        # Truncation could hide the dissenting cell facts
+        # past the slice (judge10c).
+        conv = None
     else:
-        # Stored entries, secret keys dropped (judge9c).
-        conv = {
-            k: (_redact(v) if type(v) is str else v)
-            for k, v in list(dict.items(conv))[:64]
-            if type(k) is str and not any(
-                word in k.lower().replace("_", "")
-                for word in ("token", "secret", "password",
-                             "apikey", "credential"))}
+        # Stored entries, secret keys dropped at EVERY depth
+        # (judge9c top level; judge10c nested detail/list
+        # values rode through verbatim and aliased).
+        def _clean_conv(value, depth=0):
+            if depth > 4:
+                return None
+            if type(value) is str:
+                return _redact(value)
+            if isinstance(value, dict):
+                items = list(dict.items(value))
+                if len(items) > 64:
+                    return None
+                return {
+                    k: _clean_conv(v, depth + 1)
+                    for k, v in items
+                    if type(k) is str and not any(
+                        word in k.lower().replace("_", "")
+                        .replace("-", "").replace(" ", "")
+                        for word in (
+                            "token", "secret", "password",
+                            "apikey", "credential",
+                            "authorization", "bearer"))}
+            if isinstance(value, (list, tuple)):
+                stored = (
+                    list.__getitem__(value, slice(65))
+                    if isinstance(value, list)
+                    else list(tuple.__getitem__(
+                        value, slice(65))))
+                if len(stored) > 64:
+                    return None
+                return [_clean_conv(v, depth + 1)
+                        for v in stored]
+            if type(value) in (int, float, bool) \
+                    or value is None:
+                if type(value) is float and not \
+                        math.isfinite(value):
+                    return None
+                return value
+            return None
+
+        conv = _clean_conv(conv)
     evidence = deduplicate_evidence(confluence_pieces)
-    _stored_factors = _stored(v2_factors, 256) or []
+    _stored_factors = _stored(v2_factors, 257) or []
+    if len(_stored_factors) > 256:
+        problems.append("v2 factors oversized")
+        _stored_factors = []
     factors = [f for f in _stored_factors
                if isinstance(f, Factor)]
     try:
@@ -402,9 +476,13 @@ def assess_opportunity(*, playbook: str, direction: int,
         survivors = list(tuple.__getitem__(survivors, slice(256)))
     else:
         survivors = []
-    _stored_merged = _stored(merged, 64) or []
-    merged = [_redact(m) for m in _stored_merged
+    _stored_merged = _stored(merged, 65) or []
+    merged = [_redact(m) for m in _stored_merged[:64]
               if type(m) is str]
+    if len(_stored_merged) > 64:
+        # Truncation must say so, never silently hide the
+        # dissenting merge notes (judge10c).
+        merged = merged[:63] + ["merged notes truncated"]
 
     # Risk: the desk's classifier, from the grounded factors —
     # never from the conviction score.  A caller-supplied

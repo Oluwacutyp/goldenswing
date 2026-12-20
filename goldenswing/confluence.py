@@ -100,11 +100,46 @@ def _clean_text(value, cap=256) -> str:
         _SECRET_TEXT = _re.compile(
             r"(?i)\b(?:token|secret|password|passwd|pwd|"
             r"api[_\- ]?key|authorization|bearer|credential)"
-            r"\s*(?:[:=])\s*\S+"
-            r"|\b(?:sk|pk)-[A-Za-z0-9_-]{6,}"
-            r"|\bgh[pousr]_[A-Za-z0-9]{10,}")
+            r"\s*(?:[:=]|\s)\s*\S+"
+            r"|\b(?:sk|pk)[-_][A-Za-z0-9_-]{6,}"
+            r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
+            r"|\bxox[baprs]-[A-Za-z0-9-]{6,}"
+            r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"
+            r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
+            r"[A-Za-z0-9_-]{4,}")
     text = _SECRET_TEXT.sub("<redacted>", value[:cap])
     return " ".join(text.split())[:cap]
+
+
+_CONFUSABLES = {
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0455": "s", "\u0456": "i",
+    "\u0458": "j", "\u04bb": "h",
+    "\u03b1": "a", "\u03b5": "e", "\u03bf": "o",
+    "\u03c1": "p", "\u03c4": "t", "\u03bd": "v",
+    "\u03ba": "k", "\u03b9": "i", "\u03c7": "x",
+    "\u03c5": "u", "\u03b7": "n"}
+
+
+def _canon_word(value) -> str:
+    """One identity per word: case / padding / separators /
+    invisible / homoglyph / leet respellings are the same
+    dim, level, tag or playbook (judge10c)."""
+    if type(value) is not str:
+        return ""
+    import unicodedata
+    text = unicodedata.normalize(
+        "NFKD", str.__str__(value)).casefold()
+    text = "".join(
+        _CONFUSABLES.get(c, c) for c in text
+        if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
+    compact = "".join(c for c in text if c.isalnum())
+    # "1" spells both i and l ("a1pha" = "alpha"): fold
+    # i/l together so either spelling is one identity.
+    return compact.translate(str.maketrans(
+        {"0": "o", "1": "i", "3": "e", "4": "a",
+         "5": "s", "7": "t", "l": "i"}))
 
 
 def _index_ok(index, length) -> bool:
@@ -389,20 +424,33 @@ def _map_bonus_total(pb, ctx, signal_index, direction):
     # Stored entries, one bonus per dimension: respelled /
     # lying-str duplicate dims each re-added their bonus
     # (judge7c).
+    canon_levels = {}
+    for _dim, _level in list(dict.items(levels)):
+        if type(_dim) is str and type(_level) is str:
+            canon_levels.setdefault(
+                _canon_word(_dim), _canon_word(_level))
     for key, bonus in list(dict.items(bonuses)):
         if not (isinstance(key, tuple) and len(key) == 2):
             continue
         dim, level = key
-        if type(dim) is not str or type(level) is not str \
-                or dim in seen_dims:
+        if type(dim) is not str or type(level) is not str:
+            continue
+        canon_dim, canon_level = _canon_word(dim), \
+            _canon_word(level)
+        if not canon_dim or canon_dim in seen_dims:
+            continue
+        # An unknown / no-bias level is ABSENCE of context,
+        # never a proven cell (judge10c: missing data minted
+        # +100 per unknown dimension).
+        if canon_level in ("", "unknown", "nobias", "none"):
             continue
         bonus = _finite(bonus)
         # A negative "bonus" is contradictory map data: it
         # dragged score as "+-100 proven" (judge9c).
         if bonus is None or not 0.0 <= bonus <= 100.0:
             continue
-        if dict.get(levels, dim) == level:
-            seen_dims.add(dim)
+        if canon_levels.get(canon_dim) == canon_level:
+            seen_dims.add(canon_dim)
             total += bonus
             notes.append(f"+{bonus:g} proven {dim}={level} (context map)")
     return (total if math.isfinite(total) else 0.0), notes
@@ -535,12 +583,6 @@ def forecast_agreement(signal_index: int, direction: int, table,
     # Snapshot every horizon's identity BEFORE any rank()
     # callback runs: the 1d rank() relabelled the 3d table's
     # tag mid-scan and one forecaster voted twice (judge9c).
-    import unicodedata
-    _confusable = {
-        "\u0430": "a", "\u0435": "e", "\u043e": "o",
-        "\u0440": "p", "\u0441": "c", "\u0445": "x",
-        "\u0443": "y", "\u0455": "s", "\u0456": "i",
-        "\u0458": "j", "\u04bb": "h"}
     snapshot = []
     for h in _FORECAST_HORIZONS:
         hs = stored.get(h)
@@ -548,14 +590,9 @@ def forecast_agreement(signal_index: int, direction: int, table,
             continue
         declared = _get(hs, "horizon")
         tag = _get(hs, "tag")
-        tag_key = None
-        if type(tag) is str and tag.strip():
-            tag_text = unicodedata.normalize(
-                "NFKC", tag).casefold()
-            tag_key = "".join(
-                _confusable.get(c, c) for c in tag_text
-                if c.isalnum()
-                and unicodedata.category(c) not in ("Cf", "Mn"))
+        # Greek / leet respellings are one forecaster
+        # (judge10c: Cyrillic-only folding let it vote twice).
+        tag_key = _canon_word(tag) or None
         snapshot.append((h, hs, declared, tag, tag_key))
     for h, hs, declared, tag, tag_key in snapshot:
         if id(hs) in seen_horizons:
@@ -585,7 +622,7 @@ def forecast_agreement(signal_index: int, direction: int, table,
             else:
                 shown = h
             notes.append(f"forecaster {shown} rank top "
-                         f"{max(1.0, 100.0 - rank):.0f}%")
+                         f"{100.0 - rank:.4f}%")
     return n, notes
 
 
@@ -601,15 +638,19 @@ def forecast_bonuses(signal_index: int, direction: int, table,
     """
     if table is None:
         return 0.0, []
+    # Bonus sizes snapshotted BEFORE rank() callbacks: a
+    # rank() rewriting cfg minted its own bonus (judge10c).
+    agree = _cfg(cfg, "bonus_forecast_agree")
+    single = _cfg(cfg, "bonus_forecast_single")
     n, notes = forecast_agreement(signal_index, direction, table,
                                   _cfg(cfg, "forecast_top_pct"))
     if n >= 2:
-        bonus = _cfg(cfg, "bonus_forecast_agree")
+        bonus = agree
         return bonus, \
             [f"+{bonus:g} forecaster 1d+3d agreement: "
              + ", ".join(notes)]
     if n == 1:
-        bonus = _cfg(cfg, "bonus_forecast_single")
+        bonus = single
         return bonus, \
             [f"+{bonus:g} forecaster single horizon: "
              + ", ".join(notes)]
@@ -657,7 +698,7 @@ def cost_gate_ok(signal, entry_price: float, cfg: ConfluenceConfig,
     a named reason.
     """
     entry = _finite(entry_price)
-    if entry is None or entry <= 0:
+    if entry is None or not 1e-4 <= entry <= 1e7:
         return False, "no-entry-price: entry price not a positive number"
 
     inv = _finite(_get(signal, "invalidation"))
@@ -677,7 +718,8 @@ def cost_gate_ok(signal, entry_price: float, cfg: ConfluenceConfig,
     cost_src = f"cost_bps={cost_bps:g}"
     if spread_px is not None:
         spread = _finite(spread_px)
-        if spread is None or spread <= entry * 1e-5:
+        if spread is None or spread <= entry * 1e-5 \
+                or spread > entry * 0.1:
             # An epsilon spread is a foreign-unit quote
             # (points read as price), not a live spread
             # (judge9c).
@@ -689,6 +731,11 @@ def cost_gate_ok(signal, entry_price: float, cfg: ConfluenceConfig,
     if not math.isfinite(cost_px):
         return False, "corrupt-cost: cost term is not finite"
     risk = abs(entry - inv)
+    if risk > entry * 0.5:
+        # A stop half the price away is foreign-scale
+        # geometry, not a stop (judge10c).
+        return False, ("risk-foreign-scale: stop distance "
+                       "exceeds half the entry price")
     if risk <= entry * 1e-5:
         # Epsilon risk passed with an epsilon spread: a
         # stop inside quote noise is no stop (judge6c).
@@ -702,8 +749,8 @@ def cost_gate_ok(signal, entry_price: float, cfg: ConfluenceConfig,
     # not dominate the trade (pine: p_risk >= 2 * cost_px).
     if risk < 2.0 * cost_px:
         return False, (
-            f"risk-too-small: risk {risk:.4f} < 2×cost "
-            f"{2.0 * cost_px:.4f} ({cost_src})")
+            f"risk-too-small: risk {risk:.6f} < 2×cost "
+            f"{2.0 * cost_px:.6f} ({cost_src})")
 
     # Planned TP1 in R, from the signal's own liquidity pools ahead.
     targets = _get(signal, "targets")
@@ -765,16 +812,19 @@ def cost_gate_ok(signal, entry_price: float, cfg: ConfluenceConfig,
 
     # Leg 2 — TP1 net of the cost term must clear the floor (pine:
     # tp1RR - cost_px / risk >= minNetRR).
+    if tp1_r > 1000.0:
+        return False, ("corrupt-geometry: TP1 R is "
+                       "foreign-scale")
     cost_r = cost_px / risk
     net_tp1_r = tp1_r - cost_r
     if not (math.isfinite(tp1_r) and math.isfinite(net_tp1_r)):
         return False, "corrupt-geometry: TP1 R is not finite"
     if net_tp1_r < min_net:
-        # Boundary dressing (judge9c): 0.5952 rendered
-        # "0.60 < 0.6" — four decimals never round over.
+        # Boundary dressing (judge9c, deepened judge10c):
+        # 0.59996 rendered "0.6000 < 0.6" at four decimals.
         return False, (
-            f"net-tp1-r-too-low: tp1_r {tp1_r:.4f} ({tp1_src}) - "
-            f"cost/risk {cost_r:.4f} = {net_tp1_r:.4f} < "
+            f"net-tp1-r-too-low: tp1_r {tp1_r:.6f} ({tp1_src}) - "
+            f"cost/risk {cost_r:.6f} = {net_tp1_r:.6f} < "
             f"{min_net:g}")
     return True, ""
 
@@ -904,6 +954,26 @@ class ConfluenceEngine:
         self.risk_mode = risk_mode
 
     # ------------------------------------------------------------ scoring
+    def _cfg_snapshot(self):
+        """A private cfg copy for one scoring pass, plus a
+        restore for the live cfg: bonus callbacks (forecast
+        rank, trap frame) rewriting cfg must not mint the
+        bonus they are being judged for (judge10c)."""
+        values = {name: _get(self.cfg, name)
+                  for name in _CFG_RANGES}
+        sanitized = {name: _cfg(self.cfg, name)
+                     for name in _CFG_RANGES}
+        return ConfluenceConfig(**sanitized), values
+
+    def _cfg_restore(self, values) -> None:
+        for name, value in values.items():
+            try:
+                current = _get(self.cfg, name)
+                if current is not value and current != value:
+                    setattr(self.cfg, name, value)
+            except BaseException:  # noqa: BLE001,S110
+                pass
+
     def score(self, cand: Candidate, ctx: EngineContext,
               pb: Playbook) -> ScoredCandidate:
         # Snapshot before any bonus callback: a forecast
@@ -914,13 +984,17 @@ class ConfluenceEngine:
         base = _finite(_get(cand, "base_score"))
         base = base if base is not None \
             and abs(base) <= 1000.0 else 0.0
-        bonus, notes = context_bonuses(cand, ctx, self.cfg)
-        mb, mnotes = map_bonuses(cand, pb, ctx)
-        tb, tnotes = trap_bonuses(
-            sig_index, sig_dir, _get(pb, "name"), ctx, self.cfg)
-        fb, fnotes = forecast_bonuses(
-            sig_index, sig_dir,
-            _get(ctx, "forecast_table"), self.cfg)
+        cfg, cfg_values = self._cfg_snapshot()
+        try:
+            bonus, notes = context_bonuses(cand, ctx, cfg)
+            mb, mnotes = map_bonuses(cand, pb, ctx)
+            tb, tnotes = trap_bonuses(
+                sig_index, sig_dir, _get(pb, "name"), ctx, cfg)
+            fb, fnotes = forecast_bonuses(
+                sig_index, sig_dir,
+                _get(ctx, "forecast_table"), cfg)
+        finally:
+            self._cfg_restore(cfg_values)
         total = base + bonus + mb + tb + fb
         return ScoredCandidate(
             candidate=cand,
@@ -1037,24 +1111,27 @@ class ConfluenceEngine:
                     f"regime: {_clean_text(_get(pb, 'name'), 64)} is "
                     f"{scope}-scoped, verdict is {regime} regime "
                     "— no mixing")
+            def _edges(raw):
+                # Oversized edge lists are unreadable, never
+                # truncated: 64 junk edges hid the cooling
+                # edge past the slice (judge10c).
+                if isinstance(raw, list):
+                    stored = list.__getitem__(raw, slice(65))
+                elif isinstance(raw, tuple):
+                    stored = list(tuple.__getitem__(
+                        raw, slice(65)))
+                elif isinstance(raw, (set, frozenset)):
+                    stored = list(raw)
+                else:
+                    return None
+                if len(stored) > 64:
+                    return None
+                return [e for e in stored if type(e) is str]
+
             if _get(pb, "requires_sweep_confirmation") is True:
                 side = "high" if sig_dir < 0 else "low"
-                confirmed = hierarchy_verdict.get(
-                    "sweep_confirmed_edges")
-                # Exact stored strings: a lying str borrowed
-                # the "low" edge by hash/eq (judge9c).
-                if isinstance(confirmed, list):
-                    confirmed = list.__getitem__(
-                        confirmed, slice(64))
-                elif isinstance(confirmed, tuple):
-                    confirmed = list(tuple.__getitem__(
-                        confirmed, slice(64)))
-                elif isinstance(confirmed, (set, frozenset)):
-                    confirmed = list(confirmed)[:64]
-                else:
-                    confirmed = []
-                confirmed = [e for e in confirmed
-                             if type(e) is str]
+                confirmed = _edges(hierarchy_verdict.get(
+                    "sweep_confirmed_edges")) or []
                 if side not in confirmed:
                     return False, (
                         "sweep_unconfirmed: wick alone — awaiting "
@@ -1062,18 +1139,14 @@ class ConfluenceEngine:
                         f"{side} edge")
             if scope == "range":
                 side = "high" if sig_dir < 0 else "low"
-                cooling = hierarchy_verdict.get("cooldown_edges")
-                if isinstance(cooling, list):
-                    cooling = list.__getitem__(cooling, slice(64))
-                elif isinstance(cooling, tuple):
-                    cooling = list(tuple.__getitem__(
-                        cooling, slice(64)))
-                elif isinstance(cooling, (set, frozenset)):
-                    cooling = list(cooling)[:64]
-                else:
-                    cooling = []
-                cooling = [e for e in cooling if type(e) is str]
-                if side in cooling:
+                # An absent field is a legacy verdict with
+                # no cooling edges; a present-but-unreadable
+                # one blocks (judge10c truncation).
+                cooling = _edges(hierarchy_verdict.get(
+                    "cooldown_edges")) \
+                    if "cooldown_edges" in hierarchy_verdict \
+                    else []
+                if cooling is None or side in cooling:
                     return False, (
                         f"cooldown: {side} edge cooling after false "
                         f"breakout / invalidation — no range trade")
@@ -1130,6 +1203,71 @@ class ConfluenceEngine:
 
         snapshot = _snap()
         entry_ref, pb_name = snapshot[2], _get(pb, "name")
+        # Playbook/cfg facts snapshotted too (judge10c): a
+        # tripwire clearing its own hunting-ground exclusion
+        # and zeroing the cost gate judged a trade under
+        # rules it rewrote mid-scan.
+        _hg = _get(pb, "hunting_ground")
+        _excluded = _get(_hg, "excluded")
+        _excluded_copy = (
+            list(_excluded)
+            if isinstance(_excluded, (list, tuple, set,
+                                      frozenset))
+            else _excluded)
+        _states = _get(ctx, "states")
+        _state_obj = (
+            _states[int(idx)]
+            if isinstance(_states, (list, tuple))
+            and _index_ok(idx, len(_states)) else None)
+        _pb_facts = (pb_name, _get(pb, "session_scope"),
+                     _get(pb, "check_live_signal"), _hg,
+                     _get(_state_obj, "session"))
+        _cfg_values = {name: _get(self.cfg, name)
+                       for name in _CFG_RANGES}
+
+        def _facts_mutated():
+            excluded_now = _get(_hg, "excluded")
+            excluded_now = (
+                list(excluded_now)
+                if isinstance(excluded_now,
+                              (list, tuple, set, frozenset))
+                else excluded_now)
+            return (
+                (_get(pb, "name"), _get(pb, "session_scope"),
+                 _get(pb, "check_live_signal"),
+                 _get(pb, "hunting_ground"),
+                 _get(_state_obj, "session")) != _pb_facts
+                or excluded_now != _excluded_copy
+                or any(_get(self.cfg, name) is not value
+                       and _get(self.cfg, name) != value
+                       for name, value in _cfg_values.items()))
+
+        def _facts_restore():
+            for attr, value in (
+                    ("name", _pb_facts[0]),
+                    ("session_scope", _pb_facts[1]),
+                    ("check_live_signal", _pb_facts[2]),
+                    ("hunting_ground", _pb_facts[3])):
+                try:
+                    setattr(pb, attr, value)
+                except BaseException:  # noqa: BLE001,S110
+                    pass
+            try:
+                if _hg is not None:
+                    _hg.excluded = (
+                        type(_excluded)(_excluded_copy)
+                        if isinstance(_excluded,
+                                      (list, tuple, set,
+                                       frozenset))
+                        else _excluded)
+            except BaseException:  # noqa: BLE001,S110
+                pass
+            try:
+                if _state_obj is not None:
+                    _state_obj.session = _pb_facts[4]
+            except BaseException:  # noqa: BLE001,S110
+                pass
+            self._cfg_restore(_cfg_values)
         checks = [
             ("session_scope",
              lambda: self._session_allowed(pb, idx, ctx)),
@@ -1155,6 +1293,12 @@ class ConfluenceEngine:
             except BaseException as exc:  # noqa: BLE001
                 ok, reason = False, \
                     f"{name} raised {type(exc).__name__}"
+            if _facts_mutated():
+                ok = False
+                reason = (f"{name} mutated the playbook/cfg "
+                          "during the check — facts restored, "
+                          "gate closed")
+                _facts_restore()
             if _snap() != snapshot:
                 ok = False
                 reason = (f"{name} mutated the signal during "
@@ -1218,15 +1362,19 @@ class ConfluenceEngine:
         # Base snapshot BEFORE bonus callbacks (judge9c: a
         # forecast rank() rewriting signal.score minted it).
         base = _finite(_get(signal, "score"))
-        bonus, notes = _signal_bonuses(idx, direction, signal,
-                                       ctx, self.cfg)
-        mb, mnotes = self._map_bonuses_signal(pb, signal, ctx)
-        tb, tnotes = trap_bonuses(idx, direction,
-                                  _get(pb, "name"),
-                                  ctx, self.cfg)
-        fb, fnotes = forecast_bonuses(
-            idx, direction, _get(ctx, "forecast_table"),
-            self.cfg)
+        cfg, cfg_values = self._cfg_snapshot()
+        try:
+            bonus, notes = _signal_bonuses(
+                idx, direction, signal, ctx, cfg)
+            mb, mnotes = self._map_bonuses_signal(pb, signal, ctx)
+            tb, tnotes = trap_bonuses(idx, direction,
+                                      _get(pb, "name"),
+                                      ctx, cfg)
+            fb, fnotes = forecast_bonuses(
+                idx, direction, _get(ctx, "forecast_table"),
+                cfg)
+        finally:
+            self._cfg_restore(cfg_values)
         if isinstance(hierarchy_verdict, dict):
             hierarchy_verdict = dict(
                 dict.items(hierarchy_verdict))
@@ -1317,13 +1465,22 @@ class ConfluenceEngine:
             return False, "hunting-ground levels unreadable"
         if not isinstance(levels, dict):
             return False, "hunting-ground levels unreadable"
+        canon_levels = {
+            _canon_word(_d): _canon_word(_l)
+            for _d, _l in list(dict.items(levels))
+            if type(_d) is str and type(_l) is str}
         for cell in excluded:
             if not (isinstance(cell, tuple) and len(cell) == 2
                     and type(cell[0]) is str
                     and type(cell[1]) is str):
                 return False, "hunting-ground exclusion cell corrupt"
             dim, level = cell
-            if dict.get(levels, dim) == level:
+            # Respelled exclusion ("Session"/"London") is
+            # the same excluded cell (judge10c: exact match
+            # let it fire inside its excluded ground).
+            if canon_levels.get(_canon_word(dim)) \
+                    == _canon_word(level) \
+                    and _canon_word(level):
                 return False, (
                     f"outside hunting ground: {dim}={level} "
                     "is excluded for "
@@ -1390,9 +1547,12 @@ class ConfluenceEngine:
         seen_names = set()
         for pb in list(self.playbooks):
             name = _get(pb, "name")
+            # Respelled twin playbooks ("pb"/"PB "/"pb\u200b")
+            # are one identity (judge10c).
             if type(name) is str and name \
-                    and name not in seen_names:
-                seen_names.add(name)
+                    and _canon_word(name) \
+                    and _canon_word(name) not in seen_names:
+                seen_names.add(_canon_word(name))
                 playbooks.append((name, pb, _get(pb, "live"),
                                   _finite(_get(
                                       pb, "live_threshold"))))
@@ -1420,7 +1580,10 @@ class ConfluenceEngine:
                 probe = ScoredCandidate(
                     candidate=c,
                     confluence=snap["base"] if snap else 0.0)
-                if snap is None:
+                if snap is None or snap["playbook"] != name:
+                    # A candidate claiming another playbook's
+                    # identity funds under that playbook's
+                    # threshold (judge10c).
                     self._context_skip(
                         rep, ctx, pb, probe,
                         "corrupt candidate (index/direction/score/R "
@@ -1717,9 +1880,9 @@ class ConfluenceEngine:
             # Boundary dressing (judge9c): 59.96 rendered
             # "confluence 60.0" beside a 60 threshold.
             factors=[_clean_text(_get(cand, "thesis")),
-                     f"base {base:.2f}" if base is not None
+                     f"base {base:.6f}" if base is not None
                      else "base absent",
-                     f"confluence {conf:.2f}"
+                     f"confluence {conf:.6f}"
                      if conf is not None
                      else "confluence absent"]
             + [_clean_text(b) for b in bonuses

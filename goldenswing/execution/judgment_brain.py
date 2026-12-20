@@ -117,11 +117,21 @@ def _decode_encoded(text: str) -> str:
         decoded = re.sub(
             r"%([0-9A-Fa-f]{2})",
             lambda m: chr(int(m.group(1), 16)), decoded)
+        # Long unicode / hex / quoted-printable escapes are
+        # the character they encode (judge10b).
+        decoded = re.sub(
+            r"\\U([0-9A-Fa-f]{8})",
+            lambda m: chr(int(m.group(1), 16))
+            if int(m.group(1), 16) <= 0x10FFFF else " ",
+            decoded)
         decoded = re.sub(
             r"\\u([0-9A-Fa-f]{4})",
             lambda m: chr(int(m.group(1), 16)), decoded)
         decoded = re.sub(
             r"\\x([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = re.sub(
+            r"=([0-9A-Fa-f]{2})",
             lambda m: chr(int(m.group(1), 16)), decoded)
         if decoded == text:
             break
@@ -135,14 +145,34 @@ def _decode_encoded(text: str) -> str:
                 raw = bytes.fromhex(token)
             except ValueError:
                 raw = None
-        elif len(token) % 4 == 0 and re.fullmatch(
-                r"[A-Za-z0-9+/]+={0,2}", token):
+        elif re.fullmatch(r"[A-Za-z0-9+/_-]+={0,2}", token) \
+                and len(token.rstrip("=")) % 4 != 1:
+            # Unpadded / urlsafe base64 is the same token
+            # (judge10b: "QnV5Lg" instructed past the list).
+            _pad = "=" * (-len(token.rstrip("=")) % 4)
             try:
-                raw = base64.b64decode(token, validate=True)
+                raw = base64.b64decode(
+                    token.rstrip("=") + _pad,
+                    altchars=b"-_", validate=False)
             except (binascii.Error, ValueError):
                 raw = None
             if raw is not None and base64.b64encode(
-                    raw).decode() != token:
+                    raw).decode().rstrip("=") \
+                    != token.rstrip("=").replace("-", "+") \
+                    .replace("_", "/"):
+                raw = None
+        if raw is None and re.fullmatch(
+                r"[A-Z2-7]+={0,6}", token) \
+                and len(token.rstrip("=")) % 8 not in (1, 3, 6):
+            _pad = "=" * (-len(token.rstrip("=")) % 8)
+            try:
+                raw = base64.b32decode(
+                    token.rstrip("=") + _pad)
+            except (binascii.Error, ValueError):
+                raw = None
+            if raw is not None and base64.b32encode(
+                    raw).decode().rstrip("=") \
+                    != token.rstrip("="):
                 raw = None
         if raw is None:
             continue
@@ -150,7 +180,8 @@ def _decode_encoded(text: str) -> str:
             word = raw.decode("ascii")
         except UnicodeDecodeError:
             continue
-        if re.fullmatch(r"[A-Za-z][A-Za-z .'-]*", word):
+        if re.fullmatch(
+                r"[A-Za-z][A-Za-z0-9 .'_:=/-]*", word):
             extras.append(word)
     if extras:
         text = text + ". " + ". ".join(extras) + "."
@@ -161,10 +192,12 @@ _SECRET_TEXT = re.compile(
     r"(?i)\b(token|secret|password|passwd|pwd|credential|"
     r"api[_\- ]?key|authorization|bearer)\s*"
     r"(?:[:=]|\bis\b)?\s*\S+"
-    r"|\b(?:sk|pk)-[A-Za-z0-9_-]{6,}"
+    r"|\b(?:sk|pk)[-_][A-Za-z0-9_-]{6,}"
     r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
-    r"|\bAKIA[0-9A-Z]{12,}"
+    r"|\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{12,}"
     r"|\bxox[baprs]-[A-Za-z0-9-]{6,}"
+    r"|\b(?:glpat-|hf_|npm_|pypi-|shpat_|xapp-)"
+    r"[A-Za-z0-9_-]{8,}"
     r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
     r"[A-Za-z0-9_-]{4,}"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
@@ -188,7 +221,17 @@ _CONFUSABLES = str.maketrans({
     "\u03b7": "n", "\u03b9": "i", "\u03bb": "l", "\u03c8": "y",
     "\u03b6": "z", "\u03be": "x", "\u03b8": "o", "\u03c0": "n",
     "\u03c3": "o", "\u03c2": "s", "\u03b3": "y", "\u03b4": "d",
-    "\u1d05": "d", "0": "o", "1": "l", "3": "e", "4": "a",
+    "\u1d05": "d",
+    # Small-cap letters are the letters they render as
+    # (judge10b).
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+    "\ua730": "f", "\u0262": "g", "\u029c": "h",
+    "\u026a": "i", "\u1d0a": "j", "\u1d0b": "k",
+    "\u029f": "l", "\u1d0d": "m", "\u0274": "n",
+    "\u1d0f": "o", "\u1d18": "p", "\ua731": "s",
+    "\u1d1b": "t", "\u1d1c": "u", "\u1d20": "v",
+    "\u1d21": "w", "\u028f": "y", "\u1d22": "z",
+    "0": "o", "1": "l", "3": "e", "4": "a",
     "5": "s", "7": "t", "8": "b", "2": "z",
 })
 
@@ -603,10 +646,12 @@ def _contradicts(text: str, verdict: dict) -> bool:
     folded = unicodedata.normalize(
         "NFKD", _decode_encoded(text)).translate(
         _CONFUSABLES)
+    # Invisible format chars JOIN a word (judge10b:
+    # "b\u200buy" split into "b uy" and instructed).
     folded = "".join(
-        " " if unicodedata.category(ch) == "Cf" else ch
-        for ch in folded
-        if unicodedata.category(ch) not in ("Mn", "Me"))
+        ch for ch in folded
+        if unicodedata.category(ch)
+        not in ("Cf", "Mn", "Me"))
     folded = unicodedata.normalize("NFKC", folded)
     # Sentence/clause boundaries survive as a marker token
     # (judge7b): "evidence was mixed. Buy." is an imperative
@@ -621,12 +666,34 @@ def _contradicts(text: str, verdict: dict) -> bool:
         if isinstance(verdict, dict) else {}
     decision = _exact_str(verdict.get("decision"))
     if decision is not None:
+        _token = decision.strip()
+        if re.fullmatch(r"[A-Za-z0-9+/_-]+={0,2}", _token) \
+                and len(_token.rstrip("=")) % 4 != 1:
+            _pad = "=" * (-len(_token.rstrip("=")) % 4)
+            try:
+                _plain = base64.b64decode(
+                    _token.rstrip("=") + _pad,
+                    altchars=b"-_").decode("ascii")
+            except (binascii.Error, ValueError,
+                    UnicodeDecodeError):
+                _plain = ""
+            if _plain.lower() in ("take", "abstain"):
+                decision = _plain
         decision = unicodedata.normalize(
-            "NFKD", decision).translate(_CONFUSABLES)
+            "NFKD", _decode_encoded(decision)).translate(
+            _CONFUSABLES)
         decision = "".join(
             ch for ch in decision
             if unicodedata.category(ch)
             not in ("Cf", "Mn", "Me")).strip().lower()
+        decision = "".join(
+            ch for ch in decision if ch.isalnum())
+    if decision not in ("take", "abstain"):
+        # An unreadable/unknown verdict decision is no
+        # licence to instruct either way (judge10b:
+        # "abstain." / encoded / unknown decisions let a
+        # bare imperative explanation through).
+        return True
     direction = verdict.get("direction")
     # Decimal dress (judge8b): an exact Decimal +/-1 is the
     # direction it states; rejecting it dropped the

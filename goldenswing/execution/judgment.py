@@ -382,18 +382,130 @@ def _exact_str(value):
 
 #: Secret-shaped text never journals (judge9a): a read note /
 #: session / journaled block carrying "api_key=..." rode the
-#: verdict record verbatim.
+# ------------------------------------------------- encoded identities
+#: Percent / HTML-entity / unicode-escape spellings are the
+#: word a reader decodes (judge10a): "%64own" bypassed thesis
+#: invalidation, "tf%5fagreement" dissent dropped out of the
+#: vote, "%6fb" counted as a second confluence piece, and an
+#: encoded secret key journaled verbatim.  Decode (bounded,
+#: repeated for double encoding) before identity/redaction.
+_PERCENT_RE = re.compile(r"%([0-9a-fA-F]{2})")
+_HTML_NUM_RE = re.compile(r"&#(x[0-9a-fA-F]+|\d+);")
+_HTML_NAMED_RE = re.compile(
+    r"&(lowbar|equals|colon|sol|hyphen|period|commat|num|"
+    r"percnt|amp|quot|apos|lpar|rpar);")
+_HTML_NAMED = {"lowbar": "_", "equals": "=", "colon": ":",
+               "sol": "/", "hyphen": "-", "period": ".",
+               "commat": "@", "num": "#", "percnt": "%",
+               "amp": "&", "quot": '"', "apos": "'",
+               "lpar": "(", "rpar": ")"}
+_ESCAPE_RE = re.compile(
+    r"\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
+
+
+def _decoded_char(code: int, raw: str) -> str:
+    if 32 <= code < 127:
+        ch = chr(code)
+        if ch.isalnum() or ch in " _-=:./%#@":
+            return ch
+    return raw
+
+
+def _decode_encoded(text: str) -> str:
+    for _ in range(3):
+        prev = text
+        text = _PERCENT_RE.sub(
+            lambda m: _decoded_char(
+                int(m.group(1), 16), m.group(0)), text)
+        text = _HTML_NUM_RE.sub(
+            lambda m: _decoded_char(
+                int(m.group(1)[1:], 16)
+                if m.group(1).startswith("x")
+                else int(m.group(1)), m.group(0)), text)
+        text = _HTML_NAMED_RE.sub(
+            lambda m: _HTML_NAMED[m.group(1)], text)
+        text = _ESCAPE_RE.sub(
+            lambda m: _decoded_char(
+                int(m.group(1) or m.group(2), 16),
+                m.group(0)), text)
+        if text == prev:
+            break
+    return text
+
+
+#: Secret-shaped text never journals (judge9a/10a): compound,
+#: camel, leet, homoglyph and encoded keys, quoted / "is"
+#: values, bearer/basic, known token formats, and base64/hex
+#: blobs decoding to a secret all rode the record verbatim.
+_SECRET_KEY = (
+    r"(?:[a4]p[i1][_\-\s.+]*k[e3]y"
+    r"|[a4]cc[e3][s5][s5][_\-\s.+]*t[o0]k[e3]n"
+    r"|r[e3]fr[e3][s5]h[_\-\s.+]*t[o0]k[e3]n"
+    r"|[a4]uth(?:[_\-\s.+]*t[o0]k[e3]n)?"
+    r"|p[a4][s5][s5](?:w[o0]rd|wd|phr[a4][s5][e3])?"
+    r"|[s5][e3]cr[e3]t(?:[_\-\s.+]*k[e3]y)?"
+    r"|pr[i1]v[a4]t[e3][_\-\s.+]*k[e3]y"
+    r"|cl[i1][e3]nt[_\-\s.+]*[s5][e3]cr[e3]t"
+    r"|t[o0]k[e3]n"
+    r"|[a4]uth[o0]r[i1]z[a4]t[i1][o0]n"
+    r"|cr[e3]d[e3]nt[i1][a4]l[s5]?)")
+_SECRET_VALUE = r"""(?:"[^"]*"|'[^']*'|[^\s"',;]+)"""
 _SECRET_RE = re.compile(
-    r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|"
-    r"password|passwd|secret|token|authorization)\b"
-    r"\s*[:=]\s*\S+|\bbearer\s+\S+"
-    r"|\b(?:sk|ghp|gho|xox[baprs])-[A-Za-z0-9_-]{8,}")
+    r"(?i)(?<![A-Za-z0-9])(" + _SECRET_KEY + r")(?![A-Za-z0-9])"
+    r"(?:\s*[\"']?\s*(?:[:=]|\bis\b)\s*"
+    r"(?:(?:bearer|basic)\s+)?|\s+)"
+    + _SECRET_VALUE
+    + r"|(?<![A-Za-z0-9])(bearer|basic)"
+    r"(?:\s*[:=]\s*|\s+)" + _SECRET_VALUE
+    + r"|\b(?:sk|ghp|gho|ghu|ghs|ghr|github_pat|xox[baprs])"
+    r"[-_][A-Za-z0-9_-]{8,}"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{12,}\b"
+    r"|\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"
+    r"\.[A-Za-z0-9_-]{4,}")
+_PEM_RE = re.compile(
+    r"-----BEGIN[^-]*PRIVATE KEY-----.*", re.DOTALL)
+_BLOB_RE = re.compile(r"[A-Za-z0-9+/=_-]{16,}")
+
+
+def _blob_is_secret(token: str) -> bool:
+    import base64 as _b64
+    raws = []
+    if len(token) % 2 == 0 and all(
+            c in "0123456789abcdefABCDEF" for c in token):
+        try:
+            raws.append(bytes.fromhex(token))
+        except ValueError:
+            pass
+    padded = token + "=" * (-len(token) % 4)
+    try:
+        raws.append(_b64.b64decode(
+            padded, altchars=b"-_", validate=False))
+    except Exception:  # noqa: BLE001 - not a blob
+        raws.append(b"")
+    for raw in raws:
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if text and all(32 <= ord(c) < 127 for c in text) \
+                and _SECRET_RE.search(
+                    _decode_encoded(text)):
+            return True
+    return False
 
 
 def _redact_secrets(text: str) -> str:
-    return _SECRET_RE.sub(
-        lambda m: f"{m.group(1)}=[redacted]"
-        if m.group(1) else "[redacted]", text)
+    text = _decode_encoded(text).translate(_CONFUSABLES)
+    text = "".join(
+        ch for ch in text
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
+    text = _PEM_RE.sub("[redacted]", text)
+    text = _SECRET_RE.sub(
+        lambda m: f"{m.group(1) or m.group(2)}=[redacted]"
+        if m.group(1) or m.group(2) else "[redacted]", text)
+    return _BLOB_RE.sub(
+        lambda m: "[redacted]" if _blob_is_secret(m.group(0))
+        else m.group(0), text)
 
 
 def _seq_items(value, cap):
@@ -421,6 +533,8 @@ def _canon_label(value) -> str:
     value = _exact_str(value)
     if value is None:
         return ""
+    if len(value) <= 16384:
+        value = _decode_encoded(value)
     if len(value) > 4096:
         # Padding is not identity: a dissent name padded
         # past the cap dropped out of the vote while the
@@ -557,7 +671,8 @@ def _deep(value, _depth=0, _seen=None):
             # Sanitised-key collision ("a\\x00b" vs "ab", or a
             # 256-char truncation twin): first voice wins,
             # never a silent overwrite (intel5c).
-            key = str.__str__(k).replace("\x00", "")[:256]
+            key = _redact_secrets(
+                str.__str__(k).replace("\x00", ""))[:256]
             if key not in out:
                 out[key] = _deep(v, _depth + 1, _seen)
         return out
@@ -608,9 +723,25 @@ def _clean_chart_reads(chart_reads) -> dict:
             # wins, never a silent overwrite (judge5a).
             canon = _canon_label(tf).upper()
             key = canon if canon in _ALL_TFS \
-                else tf.strip()[:16]
+                else _redact_secrets(tf.strip())[:16]
             if key not in out:
                 out[key] = _deep(plain)
+            elif canon in _ALL_TFS:
+                # A duplicate TF contradicting itself is
+                # dissent, not first-voice-wins (judge10a:
+                # D1 bias +1 beside encoded D1 bias -1 took
+                # on the aggregate the dissent denied).
+                _old = out[key] if isinstance(
+                    out[key], dict) else {}
+                _new = _deep(plain)
+                _old_bias = _old.get("bias")
+                _new_bias = _new.get("bias") \
+                    if isinstance(_new, dict) else None
+                if _old_bias is None and _new_bias is not None:
+                    out[key] = _new
+                elif _new_bias is not None \
+                        and _new_bias != _old_bias:
+                    out[key] = {"bias": None}
     return out
 
 
@@ -622,8 +753,14 @@ _FT = ("absent", "held", "failed", "returned")
 
 
 def _enum(value, allowed, default):
-    value = _exact_str(value)
-    return value if value in allowed else default
+    # Encoded/respelled enum is the state a reader sees
+    # (judge10a): "%73trong" displacement read as absent
+    # while its read voted.
+    canon = _canon_label(value)
+    for state in allowed:
+        if _canon_label(state) == canon:
+            return state
+    return default
 
 
 def _word_or_none(value):
@@ -705,7 +842,8 @@ def _parse_regime_label(label) -> dict:
     # sees ("down.trend..." bypassed the direction read,
     # judge8a); underscores stay (clean_trend is one word).
     parts = [p for p in re.split(
-        r"[/|.\s]+", label[:256].strip()) if p]
+        r"[/|.\s]+",
+        _decode_encoded(label[:256]).strip()) if p]
     for key, part in zip(out, parts):
         out[key] = part[:64] or None
     return out
@@ -1112,6 +1250,11 @@ class DecisionStructure:
             # property crashed / rewrote the record.
             return DecisionStructure.to_dict(
                 _snapshot_structure(self))
+        # Scalar fields snapshot before chart callbacks:
+        # a to_dict mutating bias/displacement/session on
+        # the original journaled the mutation beside reads
+        # materialised before it (judge10a TOCTOU).
+        self = _snapshot_structure(self)  # noqa: PLW0642
         _closes = _exact_f(self.acceptance_closes)
         # Every plain field is materialised BEFORE the
         # chart-read to_dict callbacks run: a forged chart
@@ -2136,7 +2279,11 @@ def verdict_from_structure(structure: DecisionStructure,
             expected_r_basis += (
                 f"; capped at {EXPECTED_R_CAP:.0f}R")
         else:
-            expected_r = round(_raw_r, 4)
+            # Truncate toward zero (judge10a): rounding
+            # dressed 19.99996R as the 20R cap and
+            # 1.99996R as 2R in the journal.
+            expected_r = math.floor(
+                _raw_r * 10000 + 1e-9) / 10000
 
     reaction_for = [r for r in counted_reads
                     if r[0] in ("displacement", "acceptance",
@@ -2284,6 +2431,11 @@ def evaluate_judgment(*, candidate: dict, decision: dict | None,
     # mutating the caller's decision dict rewrote the
     # journaled floor after measurement (judge9a TOCTOU).
     decision = _snapshot_plain(decision)
+    # Candidate snapshot before any foreign callback
+    # (judge10a): a chart/frame callback flipping the
+    # caller's candidate direction/geometry mid-measure
+    # had the verdict judge a trade never presented.
+    candidate = _snapshot_plain(candidate)
     structure = measure_decision_structure(
         candidate=candidate, evidence=evidence,
         context=context, frames=frames, entry_tf=entry_tf,

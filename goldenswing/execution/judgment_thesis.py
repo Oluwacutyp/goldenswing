@@ -402,18 +402,130 @@ _CONFUSABLES = str.maketrans({
 
 #: Secret-shaped text never journals (judge9a): SMT/posture
 #: text, playbook names and error messages carried
-#: "api_key=..." verbatim into the record.
+# ------------------------------------------------- encoded identities
+#: Percent / HTML-entity / unicode-escape spellings are the
+#: word a reader decodes (judge10a): "%64own" bypassed thesis
+#: invalidation, "tf%5fagreement" dissent dropped out of the
+#: vote, "%6fb" counted as a second confluence piece, and an
+#: encoded secret key journaled verbatim.  Decode (bounded,
+#: repeated for double encoding) before identity/redaction.
+_PERCENT_RE = re.compile(r"%([0-9a-fA-F]{2})")
+_HTML_NUM_RE = re.compile(r"&#(x[0-9a-fA-F]+|\d+);")
+_HTML_NAMED_RE = re.compile(
+    r"&(lowbar|equals|colon|sol|hyphen|period|commat|num|"
+    r"percnt|amp|quot|apos|lpar|rpar);")
+_HTML_NAMED = {"lowbar": "_", "equals": "=", "colon": ":",
+               "sol": "/", "hyphen": "-", "period": ".",
+               "commat": "@", "num": "#", "percnt": "%",
+               "amp": "&", "quot": '"', "apos": "'",
+               "lpar": "(", "rpar": ")"}
+_ESCAPE_RE = re.compile(
+    r"\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
+
+
+def _decoded_char(code: int, raw: str) -> str:
+    if 32 <= code < 127:
+        ch = chr(code)
+        if ch.isalnum() or ch in " _-=:./%#@":
+            return ch
+    return raw
+
+
+def _decode_encoded(text: str) -> str:
+    for _ in range(3):
+        prev = text
+        text = _PERCENT_RE.sub(
+            lambda m: _decoded_char(
+                int(m.group(1), 16), m.group(0)), text)
+        text = _HTML_NUM_RE.sub(
+            lambda m: _decoded_char(
+                int(m.group(1)[1:], 16)
+                if m.group(1).startswith("x")
+                else int(m.group(1)), m.group(0)), text)
+        text = _HTML_NAMED_RE.sub(
+            lambda m: _HTML_NAMED[m.group(1)], text)
+        text = _ESCAPE_RE.sub(
+            lambda m: _decoded_char(
+                int(m.group(1) or m.group(2), 16),
+                m.group(0)), text)
+        if text == prev:
+            break
+    return text
+
+
+#: Secret-shaped text never journals (judge9a/10a): compound,
+#: camel, leet, homoglyph and encoded keys, quoted / "is"
+#: values, bearer/basic, known token formats, and base64/hex
+#: blobs decoding to a secret all rode the record verbatim.
+_SECRET_KEY = (
+    r"(?:[a4]p[i1][_\-\s.+]*k[e3]y"
+    r"|[a4]cc[e3][s5][s5][_\-\s.+]*t[o0]k[e3]n"
+    r"|r[e3]fr[e3][s5]h[_\-\s.+]*t[o0]k[e3]n"
+    r"|[a4]uth(?:[_\-\s.+]*t[o0]k[e3]n)?"
+    r"|p[a4][s5][s5](?:w[o0]rd|wd|phr[a4][s5][e3])?"
+    r"|[s5][e3]cr[e3]t(?:[_\-\s.+]*k[e3]y)?"
+    r"|pr[i1]v[a4]t[e3][_\-\s.+]*k[e3]y"
+    r"|cl[i1][e3]nt[_\-\s.+]*[s5][e3]cr[e3]t"
+    r"|t[o0]k[e3]n"
+    r"|[a4]uth[o0]r[i1]z[a4]t[i1][o0]n"
+    r"|cr[e3]d[e3]nt[i1][a4]l[s5]?)")
+_SECRET_VALUE = r"""(?:"[^"]*"|'[^']*'|[^\s"',;]+)"""
 _SECRET_RE = re.compile(
-    r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|"
-    r"password|passwd|secret|token|authorization)\b"
-    r"\s*[:=]\s*\S+|\bbearer\s+\S+"
-    r"|\b(?:sk|ghp|gho|xox[baprs])-[A-Za-z0-9_-]{8,}")
+    r"(?i)(?<![A-Za-z0-9])(" + _SECRET_KEY + r")(?![A-Za-z0-9])"
+    r"(?:\s*[\"']?\s*(?:[:=]|\bis\b)\s*"
+    r"(?:(?:bearer|basic)\s+)?|\s+)"
+    + _SECRET_VALUE
+    + r"|(?<![A-Za-z0-9])(bearer|basic)"
+    r"(?:\s*[:=]\s*|\s+)" + _SECRET_VALUE
+    + r"|\b(?:sk|ghp|gho|ghu|ghs|ghr|github_pat|xox[baprs])"
+    r"[-_][A-Za-z0-9_-]{8,}"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{12,}\b"
+    r"|\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"
+    r"\.[A-Za-z0-9_-]{4,}")
+_PEM_RE = re.compile(
+    r"-----BEGIN[^-]*PRIVATE KEY-----.*", re.DOTALL)
+_BLOB_RE = re.compile(r"[A-Za-z0-9+/=_-]{16,}")
+
+
+def _blob_is_secret(token: str) -> bool:
+    import base64 as _b64
+    raws = []
+    if len(token) % 2 == 0 and all(
+            c in "0123456789abcdefABCDEF" for c in token):
+        try:
+            raws.append(bytes.fromhex(token))
+        except ValueError:
+            pass
+    padded = token + "=" * (-len(token) % 4)
+    try:
+        raws.append(_b64.b64decode(
+            padded, altchars=b"-_", validate=False))
+    except Exception:  # noqa: BLE001 - not a blob
+        raws.append(b"")
+    for raw in raws:
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if text and all(32 <= ord(c) < 127 for c in text) \
+                and _SECRET_RE.search(
+                    _decode_encoded(text)):
+            return True
+    return False
 
 
 def _redact_secrets(text: str) -> str:
-    return _SECRET_RE.sub(
-        lambda m: f"{m.group(1)}=[redacted]"
-        if m.group(1) else "[redacted]", text)
+    text = _decode_encoded(text).translate(_CONFUSABLES)
+    text = "".join(
+        ch for ch in text
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
+    text = _PEM_RE.sub("[redacted]", text)
+    text = _SECRET_RE.sub(
+        lambda m: f"{m.group(1) or m.group(2)}=[redacted]"
+        if m.group(1) or m.group(2) else "[redacted]", text)
+    return _BLOB_RE.sub(
+        lambda m: "[redacted]" if _blob_is_secret(m.group(0))
+        else m.group(0), text)
 
 
 def _word(v, limit: int = 128) -> str | None:
@@ -613,7 +725,9 @@ def _parse_regime_label(label) -> dict:
     # thesis's own invalidation.  Underscores stay
     # (clean_trend is one word).
     parts = [p for p in re.split(
-        r"[/|.\s]+", str.__str__(label)[:256].strip()) if p]
+        r"[/|.\s]+",
+        _decode_encoded(str.__str__(label)[:256]).strip())
+        if p]
     for key, part in zip(out, parts):
         out[key] = _vocab(part) or None
     out["direction"] = {
@@ -1673,11 +1787,16 @@ class ThesisKeeper:
                     or _count(t.get("version")) is None \
                     or t["version"] < 1:
                 gap(f"{where} version is unreadable")
-            for key in ("winner_p", "peak_p", "standing_p",
-                        "conviction"):
-                if t.get(key) is not None \
-                        and _prob(t.get(key)) is None:
+            for key in ("winner_p", "peak_p", "standing_p"):
+                # The keeper always writes these (judge10a):
+                # a None winner_p restored and read as 0.0
+                # at the switch boundary, a partial thesis
+                # no cycle wrote.
+                if _prob(t.get(key)) is None:
                     gap(f"{where} {key} is not a probability")
+            if t.get("conviction") is not None \
+                    and _prob(t.get("conviction")) is None:
+                gap(f"{where} conviction is not a probability")
             # Scenario probabilities assess_market can
             # actually reach (priors + funding caps in this
             # module) top out near 0.77: a restored 0.99
@@ -1825,18 +1944,63 @@ class ThesisKeeper:
                     gap(f"{where} revision version unreadable")
                 if r["kind"] == "weakened":
                     _ev = r.get("evidence")
+                    # Exact evidence shape (judge10a): junk
+                    # values under allowed keys (winner a
+                    # secret string, p_before 99, inputs a
+                    # secret record) restored and journaled.
                     if set(r) != {"version", "ts", "kind",
                                   "evidence"} \
                             or not isinstance(_ev, dict) \
-                            or set(_ev) - {
+                            or set(_ev) != {
                                 "p_before", "p_after", "peak_p",
                                 "scenarios_before",
                                 "scenarios_after", "winner",
                                 "winner_p", "margin", "inputs",
                                 "facts",
                                 "analytical_confidence",
-                                "evidence_quality"}:
+                                "evidence_quality"} \
+                            or any(_prob(_ev.get(k)) is None
+                                   for k in (
+                                       "p_before", "p_after",
+                                       "peak_p", "winner_p",
+                                       "margin",
+                                       "analytical_confidence",
+                                       "evidence_quality")) \
+                            or _ev.get("winner") not in SCENARIOS \
+                            or any(
+                                not isinstance(_ev.get(k), dict)
+                                or set(_ev.get(k)) != set(SCENARIOS)
+                                or any(_prob(v) is None
+                                       for v in
+                                       _ev[k].values())
+                                for k in ("scenarios_before",
+                                          "scenarios_after")):
                         gap(f"{where} revision evidence "
+                            "unreadable")
+                    _inputs = _ev.get("inputs")
+                    if not isinstance(_inputs, dict) \
+                            or set(_inputs) != {
+                                "regime", "posture", "day_type",
+                                "adr_pct", "adr_state", "smt",
+                                "flow"} \
+                            or any(
+                                _inputs.get(k) is not None
+                                and _word(_inputs.get(k), 256)
+                                != _inputs.get(k)
+                                for k in ("regime", "posture",
+                                          "day_type",
+                                          "adr_state", "smt")) \
+                            or not isinstance(
+                                _inputs.get("flow"), dict) \
+                            or set(_inputs["flow"]) != {
+                                "evaluated_long",
+                                "evaluated_short",
+                                "qualified_long",
+                                "qualified_short"} \
+                            or any(_count(v) is None
+                                   for v in
+                                   _inputs["flow"].values()):
+                        gap(f"{where} revision inputs "
                             "unreadable")
                     _facts = _ev.get("facts")
                     if _facts is not None and (
@@ -1848,7 +2012,9 @@ class ThesisKeeper:
                                 for f in _facts)):
                         gap(f"{where} revision facts unreadable")
                 elif set(r) != {"version", "ts", "kind",
-                                "p_after", "peak_p"}:
+                                "p_after", "peak_p"} \
+                        or _prob(r.get("p_after")) is None \
+                        or _prob(r.get("peak_p")) is None:
                     gap(f"{where} revision carries keys the "
                         "keeper never writes")
             _rev_keys = [(r["version"], float(r["ts"]), r["kind"])
@@ -1884,9 +2050,13 @@ class ThesisKeeper:
                 gap(f"{where} standing carries keys the "
                     "keeper never writes")
             scen = standing.get("scenarios")
-            if scen is not None and (not isinstance(scen, dict)
-                    or any(k not in SCENARIOS or _prob(v) is None
-                           for k, v in scen.items())):
+            # Standing is always the full snapshot the
+            # keeper wrote (judge10a): None scenarios /
+            # winner / margin restored a before-picture no
+            # cycle recorded.
+            if not isinstance(scen, dict) or any(
+                    k not in SCENARIOS or _prob(v) is None
+                    for k, v in scen.items()):
                 gap(f"{where} standing scenarios are unreadable")
             if isinstance(scen, dict) and scen \
                     and len(scen) != len(SCENARIOS):
@@ -1901,14 +2071,16 @@ class ThesisKeeper:
                     _prob(v) is not None and _prob(v) > 0.80
                     for v in scen.values()):
                 gap(f"{where} standing scenario unreachable")
-            if standing.get("winner") is not None and \
-                    standing.get("winner") not in SCENARIOS:
+            if standing.get("winner") not in SCENARIOS:
                 gap(f"{where} standing winner is unreadable")
-            if standing.get("margin") is not None and \
-                    _prob(standing.get("margin")) is None:
+            if _prob(standing.get("margin")) is None:
                 gap(f"{where} standing margin is unreadable")
             if standing.get("regime") is not None and \
-                    not _word(standing.get("regime"), 256):
+                    _word(standing.get("regime"), 256) \
+                    != standing.get("regime"):
+                # Canonical or forged (judge10a): a
+                # secret-shaped standing regime restored
+                # and journaled verbatim on every event.
                 gap(f"{where} standing regime is unreadable")
             if isinstance(scen, dict) \
                     and len(scen) == len(SCENARIOS):
@@ -1960,9 +2132,8 @@ class ThesisKeeper:
             _against = t.get("against_direction")
             _exp_against = -direction if scenario == "reversal" \
                 else 0
-            if _against is not None and (
-                    isinstance(_against, bool)
-                    or _against != _exp_against):
+            if isinstance(_against, bool) \
+                    or _against != _exp_against:
                 gap(f"{where} against_direction disagrees")
             # Conviction state in the shape the keeper
             # writes it (judge8a): prior inside the validity
@@ -2022,21 +2193,22 @@ class ThesisKeeper:
             if _cw is not None:
                 _weights = _cw.get("weights") \
                     if isinstance(_cw, dict) else None
-                if set(_cw) - {"weights", "outcomes"} \
+                if not isinstance(_cw, dict) \
+                        or set(_cw) != {"weights", "outcomes"} \
                         or not isinstance(_weights, dict) \
+                        or set(_weights) != {
+                            "scenario_probability",
+                            "winner_agreement",
+                            "range_challenges", "age"} \
                         or any(
-                        k not in ("scenario_probability",
-                                  "winner_agreement",
-                                  "range_challenges", "age")
-                        or _fin(v) is None
+                        _fin(v) is None
                         or not 0.0 <= _fin(v) <= 4.0
                         or (k == "age" and _fin(v) != 0.0)
                         for k, v in _weights.items()):
                     # Age weight is 0.0, never a clock expiry
                     # in weight dress (owner 2026-12-12).
                     gap(f"{where} conviction_weights unreadable")
-                if isinstance(_cw, dict) and _cw.get(
-                        "outcomes") is not None and _count(
+                if isinstance(_cw, dict) and _count(
                         _cw.get("outcomes")) is None:
                     gap(f"{where} conviction outcomes unreadable")
             return tid
@@ -2143,6 +2315,14 @@ class ThesisKeeper:
         if type(state.get("range_challenges")) is not int \
                 or _count(state.get("range_challenges")) is None:
             gap("'range_challenges' is not a count")
+        if active is not None and state["range_challenges"] > (
+                active.get("range_challenges") or 0):
+            # Range reads increment keeper and thesis
+            # together; a winner cycle resets only the
+            # keeper (judge10a).  Keeper count above the
+            # thesis's own is a count no cycle wrote, and
+            # it erodes conviction on restore.
+            gap("'range_challenges' contradicts active thesis")
         orphans = state.get("last_orphans")
         if not isinstance(orphans, list) or len(orphans) > 10000:
             gap("'last_orphans' is not a bounded list")
@@ -2276,7 +2456,20 @@ class ThesisKeeper:
         the mutation in flight, and the journal holds that
         mutation's events regardless."""
         if self.store is not None:
-            self.store.save(self.snapshot())
+            # The store is write-only (judge10a): a save
+            # callback mutating the keeper rewrote the
+            # live thesis (id/scenario/direction) after
+            # its creation event journaled.  Restore the
+            # exact pre-save fields whatever it did.
+            _saved = {
+                name: copy.deepcopy(vars(self).get(name))
+                for name in self._KEEPER_FIELDS
+                if name != "store"}
+            try:
+                self.store.save(self.snapshot())
+            finally:
+                for _name, _value in _saved.items():
+                    vars(self)[_name] = _value
 
     def _new_thesis(self, assessment: dict, ts: float,
                     candidate: dict | None,

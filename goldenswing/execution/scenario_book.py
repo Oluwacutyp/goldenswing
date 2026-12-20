@@ -413,6 +413,12 @@ def scenario_geometry_reason(*, entry, stop, targets,
     if prices and abs(prices[-1] - entry_f) \
             / abs(entry_f - stop_f) > 1000.0:
         return "target R is foreign-scale"
+    if abs(entry_f - stop_f) > entry_f * 0.5 or any(
+            not 0.1 <= price / entry_f <= 10.0
+            for price in prices):
+        # A stop half the price away / a 10x target is
+        # another instrument's geometry (judge10c).
+        return "geometry is foreign-scale"
     return None
 
 
@@ -430,16 +436,27 @@ def _span(scenario: dict) -> tuple[float, float] | None:
     points = [dict.get(geo, "entry"), dict.get(geo, "stop")]
     targets = dict.get(geo, "targets")
     if isinstance(targets, list):
-        points += list.__getitem__(targets, slice(64))
+        # No 64-target truncation: the far rung past the
+        # slice hid the competing region (judge10c).
+        points += list.__getitem__(targets, slice(1000000))
     elif isinstance(targets, tuple):
-        points += list(tuple.__getitem__(targets, slice(64)))
+        points += list(tuple.__getitem__(
+            targets, slice(1000000)))
+    elif targets is not None:
+        return None
     vals = []
     for raw in points:
-        if type(raw) not in (int, float):
+        if raw is None:
             continue
+        if type(raw) not in (int, float):
+            # A corrupt point is incomplete geometry, never
+            # a partial span that marks pairs independent
+            # (judge10c).
+            return None
         value = float(raw)
-        if math.isfinite(value) and 0 < value <= 1e7:
-            vals.append(value)
+        if not (math.isfinite(value) and 0 < value <= 1e7):
+            return None
+        vals.append(value)
     if len(vals) < 2:
         return None
     return (min(vals), max(vals))
@@ -487,8 +504,12 @@ def pair_relationship(a: dict, b: dict) -> tuple[str, dict]:
     dir_a, dir_b = _dir(a), _dir(b)
     horizon_a = dict.get(a, "horizon")
     horizon_b = dict.get(b, "horizon")
-    horizon_a = _canon_word(horizon_a)[:64] or None
-    horizon_b = _canon_word(horizon_b)[:64] or None
+    horizon_a = _canon_word(horizon_a)
+    horizon_b = _canon_word(horizon_b)
+    # Truncating at 64 merged distinct horizons into a
+    # competing pair (judge10c).
+    horizon_a = horizon_a if 0 < len(horizon_a) <= 64 else None
+    horizon_b = horizon_b if 0 < len(horizon_b) <= 64 else None
     evidence = {
         "span_a": list(span_a) if span_a else None,
         "span_b": list(span_b) if span_b else None,
@@ -699,8 +720,10 @@ _SECRET_TEXT = re.compile(
     r"\s*(?:[:=]|%3d)\s*\S+"
     r"|\b(?:t[0o]ken|s3cret|password|passwd|pwd|"
     r"api[_\- ]?key|authorization|bearer)\s+\S+"
-    r"|\b(?:sk|pk)-[A-Za-z0-9_-]{6,}"
+    r"|\b(?:sk|pk)[-_][A-Za-z0-9_-]{6,}"
     r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
+    r"|\bxox[baprs]-[A-Za-z0-9-]{6,}"
+    r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"
     r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
     r"[A-Za-z0-9_-]{4,}")
 
@@ -747,14 +770,22 @@ def _clean_deep(value, depth=0):
     if type(value) is str:
         return _redact_text(value)
     if isinstance(value, dict):
+        items = list(dict.items(value))
+        if len(items) > 64:
+            # Truncation hid dissent/secret keys past the
+            # slice (judge10c).
+            return None
         return {
             k: _clean_deep(v, depth + 1)
-            for k, v in list(dict.items(value))[:64]
+            for k, v in items
             if type(k) is str and not _secret_key_name(k)}
     if isinstance(value, (list, tuple)):
-        stored = (list.__getitem__(value, slice(64))
+        stored = (list.__getitem__(value, slice(65))
                   if isinstance(value, list)
-                  else tuple.__getitem__(value, slice(64)))
+                  else list(tuple.__getitem__(
+                      value, slice(65))))
+        if len(stored) > 64:
+            return None
         return [_clean_deep(item, depth + 1)
                 for item in stored]
     if type(value) in (int, float, bool) or value is None:
@@ -865,6 +896,15 @@ class ScenarioBook:
         if not isinstance(state, dict):
             gap("state is not a mapping")
         state = dict(dict.items(state))
+        # The envelope snapshot() always writes (judge10c:
+        # restore() accepted a kindless / wrong-version
+        # state load() would refuse).
+        if state.get("kind") != STATE_KIND \
+                or type(state.get("kind")) is not str:
+            gap("state kind is not the book envelope")
+        if type(state.get("version")) is not int \
+                or state.get("version") != STATE_VERSION:
+            gap("state version is not the book envelope")
         # Shapes the book never writes (judge9c): extra
         # top-level keys / a secret saved_ts restored and
         # re-journaled.
@@ -876,7 +916,7 @@ class ScenarioBook:
         if saved_ts is not None and (
                 type(saved_ts) not in (int, float)
                 or not math.isfinite(float(saved_ts))
-                or abs(float(saved_ts)) > 10 ** 15):
+                or not 0 <= float(saved_ts) <= 4102444800):
             gap("'saved_ts' is corrupt")
         seq = state.get("seq")
         if type(seq) is not int or seq < 0:
@@ -1015,6 +1055,58 @@ class ScenarioBook:
                         != THESIS_FAMILY):
                 gap(f"scenario {sid!r} version/history "
                     "is impossible")
+            if version > 1 and sc.get("family") \
+                    != THESIS_FAMILY and set(_hist_versions) \
+                    != set(range(1, version + 1)):
+                # Bumps advance by one and append: version
+                # 999 over a [999] / [1, 999] history is a
+                # chain the book never wrote (judge10c).
+                # Thesis mirrors jump with keeper revisions.
+                gap(f"scenario {sid!r} version/history "
+                    "is impossible")
+            # Close / position-only facts on a live scenario
+            # are shapes the book never writes (judge10c).
+            if sc.get("close_reason") is not None \
+                    or sc.get("closed_ts") is not None:
+                gap(f"scenario {sid!r} is live with close facts")
+            if sc.get("state") not in POSITION_STATES and (
+                    sc.get("management_context") is not None
+                    or sc.get("thesis_invalidated")
+                    is not None):
+                gap(f"scenario {sid!r} carries position-only "
+                    "facts before entry")
+            _geo_keys = set(sc.get("geometry") or {})
+            if _geo_keys - {"entry", "stop", "targets",
+                            "zone_id"}:
+                gap(f"scenario {sid!r} geometry carries "
+                    "fields the book never writes")
+            _zone = (sc.get("geometry") or {}).get("zone_id")
+            if _zone is not None and (
+                    type(_zone) is not str or len(_zone) > 256):
+                gap(f"scenario {sid!r} zone_id is corrupt")
+            for _label in ("route", "authority",
+                           "setup_stage", "thesis_id",
+                           "alert_id"):
+                _value = sc.get(_label)
+                if _value is not None and (
+                        type(_value) is not str
+                        or len(_value) > 512):
+                    gap(f"scenario {sid!r} {_label} is corrupt")
+            if sc.get("management") is not None and not \
+                    isinstance(sc.get("management"), dict):
+                gap(f"scenario {sid!r} management is corrupt")
+            if sc.get("validity") is not None and not \
+                    isinstance(sc.get("validity"), dict):
+                gap(f"scenario {sid!r} validity is corrupt")
+            _inv = sc.get("invalidation")
+            if isinstance(_inv, dict) \
+                    and _inv.get("price") is not None \
+                    and (sc.get("geometry") or {}).get(
+                        "stop") is not None \
+                    and _inv.get("price") != (
+                        sc.get("geometry") or {}).get("stop"):
+                gap(f"scenario {sid!r} invalidation price "
+                    "disagrees with its stop")
             def _stamp_ok(value):
                 if value is None:
                     return True
@@ -1164,14 +1256,68 @@ class ScenarioBook:
             if sc.get("ticket") is not None}
         _closed_tickets = []
         for record in closed:
-            state_word = _canon_word(record.get("state"))
-            if state_word and state_word != "closed":
+            # Exact state/reason words: respelled "Closed"
+            # is a shape the book never writes (judge10c).
+            if record.get("state") is not None \
+                    and record.get("state") != "closed":
                 gap("a closed scenario is not in closed state")
-            reason = _canon_word(record.get("close_reason"))
-            if reason and reason not in (
+            reason = record.get("close_reason")
+            if reason is not None and reason not in (
                     "invalidated", "expired", "filled",
                     "superseded", "rejected", "merged"):
                 gap("a closed scenario close_reason is corrupt")
+            # Fields a closed record carries must be the
+            # book's own shapes (judge10c: a closed record
+            # claiming an S1 take at 999R / insane geometry
+            # restored as history).
+            if record.get("direction") is not None and (
+                    type(record.get("direction")) is not int
+                    or record.get("direction")
+                    not in (1, -1, 0)):
+                gap("a closed scenario direction is corrupt")
+            if record.get("direction") in (1, -1) \
+                    and isinstance(record.get("geometry"),
+                                   dict):
+                _geo = record["geometry"]
+                _reason = scenario_geometry_reason(
+                    entry=_geo.get("entry"),
+                    stop=_geo.get("stop"),
+                    targets=_geo.get("targets"),
+                    direction=record["direction"])
+                if _reason is not None \
+                        and _reason != "no target":
+                    gap("a closed scenario geometry is insane")
+            if record.get("s1") is not None:
+                _cleaned_s1 = _clean_s1(record["s1"])
+                _raw_s1 = dict(dict.items(record["s1"])) \
+                    if isinstance(record["s1"], dict) else {}
+                if _cleaned_s1 is None or (
+                        _raw_s1.get("expected_r") is not None
+                        and _cleaned_s1["expected_r"] is None):
+                    gap("a closed scenario s1 is corrupt")
+            _closed_score = record.get("score")
+            if _closed_score is not None and (
+                    isinstance(_closed_score, bool)
+                    or not isinstance(_closed_score,
+                                      (int, float))
+                    or not math.isfinite(float(_closed_score))
+                    or abs(float(_closed_score)) > 1000.0):
+                gap("a closed scenario score is corrupt")
+            _closed_version = record.get("version")
+            if _closed_version is not None:
+                _cv = _exact_int(_closed_version)
+                _chist = record.get("history")
+                _chist_versions = [
+                    _exact_int(dict.get(h, "version"))
+                    for h in _chist] if isinstance(
+                        _chist, list) else []
+                if _cv is None or _cv < 1 or (
+                        _cv > 1 and record.get("family")
+                        != THESIS_FAMILY and _chist_versions
+                        and set(_chist_versions)
+                        != set(range(1, _cv + 1))):
+                    gap("a closed scenario version/history "
+                        "is impossible")
             # Closed records re-journal on summary/save: a
             # secret-bearing / ticket-aliasing closed record
             # is forged state (judge9c).
@@ -1554,7 +1700,15 @@ class ScenarioBook:
             if type(setup.thesis_id) is str else None,
             "thesis_version": _exact_int(setup.thesis_version),
             "evidence_groups": (
-                list({ _identity_key(g): _redact_text(
+                [] if isinstance(evidence_groups,
+                                 (list, tuple))
+                and len(list(
+                    list.__getitem__(
+                        evidence_groups, slice(65))
+                    if isinstance(evidence_groups, list)
+                    else list(tuple.__getitem__(
+                        evidence_groups, slice(65))))) > 64
+                else list({ _identity_key(g): _redact_text(
                            g.strip(), 256)
                        for g in (
                            list.__getitem__(
@@ -1568,7 +1722,8 @@ class ScenarioBook:
                 if isinstance(evidence_groups, (list, tuple))
                 else []),
             "counter_evidence_groups": [],
-            "management": _clean_deep(setup.management or {}),
+            "management": _clean_deep(setup.management or {})
+            or {},
             "management_context": None,
             "thesis_invalidated": None,
             "ticket": _clean_ticket(setup.ticket),
@@ -1912,19 +2067,31 @@ class ScenarioBook:
             if type(v) is str:
                 return _redact_text(v)
             if isinstance(v, dict):
+                items = list(dict.items(v))
+                if len(items) > 64:
+                    return None
                 return {
                     kk: _clean_extra_value(vv, depth + 1)
-                    for kk, vv in list(dict.items(v))[:64]
+                    for kk, vv in items
                     if _extra_key(kk) and not _secret_key(kk)}
             if isinstance(v, (list, tuple)):
+                stored = (
+                    list.__getitem__(v, slice(65))
+                    if isinstance(v, list)
+                    else list(tuple.__getitem__(v, slice(65))))
+                if len(stored) > 64:
+                    return None
                 return [_clean_extra_value(item, depth + 1)
-                        for item in list(v)[:64]]
+                        for item in stored]
             if type(v) in (int, float, bool) or v is None:
                 return v
             return None
 
         clean_extras = {}
-        for k, v in list(dict.items(extras or {})):
+        _extras_items = list(dict.items(extras or {}))
+        if len(_extras_items) > 64:
+            _extras_items = []
+        for k, v in _extras_items:
             if not _extra_key(k) or _secret_key(k):
                 continue
             # Secret-named extras and secret-bearing strings
@@ -1990,8 +2157,10 @@ class ScenarioBook:
                 "price": dict.get(geometry, "stop"),
                 "terms": [_redact_text(term)
                           for term in _stored_terms]},
-            "validity": _clean_deep(validity) if isinstance(
-                validity, dict) else {
+            "validity": (_clean_deep(validity) or {
+                "formed_bar_ts": None, "touch_ts": None,
+                "expires_ts": None, "validity_bars": None})
+            if isinstance(validity, dict) else {
                 "formed_bar_ts": None, "touch_ts": None,
                 "expires_ts": None, "validity_bars": None},
             "formed_situation_id": _redact_text(
@@ -2004,7 +2173,7 @@ class ScenarioBook:
             "thesis_version": None,
             "evidence_groups": [],
             "counter_evidence_groups": [],
-            "management": _clean_deep(management or {}),
+            "management": _clean_deep(management or {}) or {},
             "management_context": None,
             "thesis_invalidated": None,
             "ticket": None,
@@ -2149,6 +2318,12 @@ class ScenarioBook:
                     and (not isinstance(patch["zone_id"], str)
                          or len(patch["zone_id"]) > 256):
                 patch = {}  # junk patch refused; close still lands
+            elif isinstance(patch.get("zone_id"), str):
+                # Zone identity is a label, secret shapes
+                # redacted like at proposal (judge10c: the
+                # patch stored it verbatim).
+                patch["zone_id"] = _redact_text(
+                    patch["zone_id"], 256)
             if scenario["state"] in POSITION_STATES:
                 current = scenario.get("geometry") or {}
                 if any(k in patch and patch[k] != current.get(k)
@@ -2549,19 +2724,35 @@ class ScenarioBook:
                         "touch_ts": None,
                         "expires_ts": None,
                         "validity_bars": None},
-                    "formed_situation_id": situation_id,
+                    "formed_situation_id": _redact_text(
+                        situation_id, 128)
+                    if type(situation_id) is str
+                    else situation_id
+                    if type(situation_id) in (int, float)
+                    and not isinstance(situation_id, bool)
+                    else None,
+                    # A superseded thesis the book does not
+                    # hold is not a parent: writing it made
+                    # the book's own snapshot unrestorable
+                    # (judge10c).
                     "parent_scenario_id": (
                         active.get("supersedes")
                         if type(active.get("supersedes")) is str
                         and active.get("supersedes") != tid
+                        and (active.get("supersedes")
+                             in self.scenarios
+                             or any(
+                                 c.get("scenario_id")
+                                 == active.get("supersedes")
+                                 for c in self.closed))
                         else None),
                     "thesis_id": tid,
                     "thesis_scenario": _clean_label_text(
                         active.get("scenario"), 64)
                     if type(active.get("scenario")) is str
                     else None,
-                    "thesis_version":
-                        active.get("version"),
+                    "thesis_version": _exact_int(
+                        active.get("version")),
                     "evidence_groups": [],
                     "counter_evidence_groups": [],
                     "management": {},
@@ -2816,11 +3007,15 @@ class ScenarioBook:
         raw_scenarios = assessment.get("scenarios")
         if isinstance(raw_scenarios, list):
             raw_scenarios = list.__getitem__(
-                raw_scenarios, slice(64))
+                raw_scenarios, slice(65))
         elif isinstance(raw_scenarios, tuple):
             raw_scenarios = list(tuple.__getitem__(
-                raw_scenarios, slice(64)))
+                raw_scenarios, slice(65)))
         else:
+            raw_scenarios = []
+        if len(raw_scenarios) > 64:
+            # Truncation hid the dissenting sides past the
+            # slice and evaded the sum check (judge10c).
             raw_scenarios = []
         for entry in raw_scenarios:
             if not isinstance(entry, dict):
@@ -2893,8 +3088,8 @@ class ScenarioBook:
                     standing["p"] = p
                     facts = [
                         f"assessed standing eroded: peak "
-                        f"{peak:.4f} -> {p:.4f} (drop "
-                        f"{peak - p:.4f} >= weaken drop "
+                        f"{peak:.6f} -> {p:.6f} (drop "
+                        f"{peak - p:.6f} >= weaken drop "
                         f"{self.config.weaken_drop})"]
                     self._bump(
                         scenario, ts, "weakened",
@@ -2938,19 +3133,43 @@ class ScenarioBook:
             "ts": ts,
             "situation_id": situation_id,
             "assessment": {
+                # Winner facts must agree with the scored
+                # probabilities (judge10c: winner_p dressed
+                # against its own probs).
                 "winner": _clean_label_text(
                     assessment.get("winner"), 64)
                 if type(assessment.get("winner")) is str
                 and _canon_word(assessment.get("winner"))
-                in probs else None,
+                in probs
+                and _prob_or_none(assessment.get("winner_p"))
+                is not None
+                and abs(_prob_or_none(
+                    assessment.get("winner_p"))
+                    - probs[_canon_word(
+                        assessment.get("winner"))]) <= 1e-6
+                else None,
                 "winner_p": _prob_or_none(
                     assessment.get("winner_p"))
                 if _canon_word(assessment.get("winner"))
-                in probs else None,
+                in probs
+                and _prob_or_none(assessment.get("winner_p"))
+                is not None
+                and abs(_prob_or_none(
+                    assessment.get("winner_p"))
+                    - probs[_canon_word(
+                        assessment.get("winner"))]) <= 1e-6
+                else None,
                 "margin": _prob_or_none(
                     assessment.get("margin"))
                 if _canon_word(assessment.get("winner"))
-                in probs else None,
+                in probs
+                and _prob_or_none(assessment.get("winner_p"))
+                is not None
+                and abs(_prob_or_none(
+                    assessment.get("winner_p"))
+                    - probs[_canon_word(
+                        assessment.get("winner"))]) <= 1e-6
+                else None,
                 "direction": assessment.get("direction")
                 if type(assessment.get("direction")) is int
                 and assessment.get("direction") in (1, -1, 0)
@@ -2972,12 +3191,16 @@ class ScenarioBook:
         for scenario in self.live():
             by_state[scenario["state"]] = \
                 by_state.get(scenario["state"], 0) + 1
-            horizon_key = _canon_word(
-                scenario.get("horizon"))[:64] or "unknown"
+            _horizon_word = _canon_word(
+                scenario.get("horizon"))
+            horizon_key = _horizon_word \
+                if 0 < len(_horizon_word) <= 64 else "unknown"
             by_horizon[horizon_key] = \
                 by_horizon.get(horizon_key, 0) + 1
-            authority_key = _canon_word(
-                scenario.get("authority"))[:64] or "unknown"
+            _authority_word = _canon_word(
+                scenario.get("authority"))
+            authority_key = _authority_word \
+                if 0 < len(_authority_word) <= 64 else "unknown"
             by_authority[authority_key] = \
                 by_authority.get(authority_key, 0) + 1
             if scenario["state"] in POSITION_STATES:
@@ -3101,13 +3324,19 @@ class ScenarioBook:
                         raw_g.get("label"), 256)
                     if type(raw_g.get("label")) is str
                     else None,
-                    "first_seen_ts": raw_g.get("first_seen_ts")
+                    "first_seen_ts": _redact_text(
+                        raw_g.get("first_seen_ts"), 128)
+                    if type(raw_g.get("first_seen_ts")) is str
+                    else raw_g.get("first_seen_ts")
                     if type(raw_g.get("first_seen_ts"))
-                    in (str, int, float) else None,
-                    "first_situation_id": raw_g.get(
-                        "first_situation_id")
+                    in (int, float) else None,
+                    "first_situation_id": _redact_text(
+                        raw_g.get("first_situation_id"), 128)
+                    if type(raw_g.get(
+                        "first_situation_id")) is str
+                    else raw_g.get("first_situation_id")
                     if type(raw_g.get("first_situation_id"))
-                    in (str, int, float) else None,
+                    in (int, float) else None,
                     "cycles": min(max(
                         _exact_int(raw_g.get("cycles")) or 0,
                         0), 10000)}

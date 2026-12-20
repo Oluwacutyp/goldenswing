@@ -17,7 +17,11 @@ measures the judgment core, it never steers it.
 """
 from __future__ import annotations
 
+import base64
+import binascii
+import html
 import math
+import re
 import unicodedata
 
 #: Forward horizons (hours) at which a shadow judgment is reconciled.
@@ -86,9 +90,12 @@ _PRICE_MAX = 1e12
 
 
 def _exact_count(value):
-    if isinstance(value, bool) or not isinstance(value, int):
+    # A Decimal/float integral count is the count it
+    # states (judge10b type dress).
+    f = _exact_f(value)
+    if f is None or f != int(f):
         return None
-    value = int.__int__(value)
+    value = int(f)
     return value if 0 <= value <= 10_000_000 else None
 
 
@@ -118,8 +125,47 @@ def _canon_key(value) -> str:
     second count beside the real one)."""
     if not isinstance(value, str):
         return ""
+    text = str.__str__(value).strip()
+    # Encoded spellings are the key they encode (judge10b:
+    # "%6e" carried a second count beside "n", an encoded
+    # band split the bucket).
+    for _ in range(3):
+        decoded = html.unescape(text)
+        decoded = re.sub(
+            r"%([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = re.sub(
+            r"\\U([0-9A-Fa-f]{8})",
+            lambda m: chr(int(m.group(1), 16))
+            if int(m.group(1), 16) <= 0x10FFFF else " ",
+            decoded)
+        decoded = re.sub(
+            r"\\u([0-9A-Fa-f]{4})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = re.sub(
+            r"=([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        if decoded == text:
+            break
+        text = decoded
+    if len(text) >= 2 and re.fullmatch(
+            r"[A-Za-z0-9+/_-]+={0,2}", text) \
+            and len(text.rstrip("=")) % 4 != 1:
+        _pad = "=" * (-len(text.rstrip("=")) % 4)
+        try:
+            _raw = base64.b64decode(
+                text.rstrip("=") + _pad, altchars=b"-_")
+            _word = _raw.decode("ascii")
+        except (binascii.Error, ValueError,
+                UnicodeDecodeError):
+            _word = ""
+        if _word and re.fullmatch(r"[A-Za-z0-9_.-]+", _word) \
+                and base64.b64encode(_raw).decode(
+                ).rstrip("=") == text.rstrip("=").replace(
+                    "-", "+").replace("_", "/"):
+            text = _word
     text = unicodedata.normalize(
-        "NFKD", str.__str__(value)).translate(_CONFUSABLES)
+        "NFKD", text).translate(_CONFUSABLES)
     text = "".join(
         ch for ch in text
         if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))

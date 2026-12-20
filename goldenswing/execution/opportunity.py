@@ -149,9 +149,13 @@ def _redact(value, cap=500) -> str:
         _SECRET_TEXT = _re.compile(
             r"(?i)\b(?:token|secret|password|passwd|pwd|"
             r"api[_\- ]?key|authorization|bearer|credential)"
-            r"\s*(?:[:=])\s*\S+"
-            r"|\b(?:sk|pk)-[A-Za-z0-9_-]{6,}"
-            r"|\bgh[pousr]_[A-Za-z0-9]{10,}")
+            r"\s*(?:[:=]|\s)\s*\S+"
+            r"|\b(?:sk|pk)[-_][A-Za-z0-9_-]{6,}"
+            r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
+            r"|\bxox[baprs]-[A-Za-z0-9-]{6,}"
+            r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"
+            r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
+            r"[A-Za-z0-9_-]{4,}")
     return _SECRET_TEXT.sub("<redacted>", value[:cap])
 
 
@@ -190,12 +194,40 @@ def _key(value) -> str | None:
     # zero-width and fullwidth respellings (judge8c) were two
     # live opportunities for one setup.  Case and separators
     # are the instance key's own facts and stay.
+    import re as _re
     import unicodedata
-    text = unicodedata.normalize(
-        "NFKC", str.__str__(name)).strip()
+    text = str.__str__(name)
+    # Encoded spellings are the key they encode (judge10c:
+    # "%6b1" / "&#107;1" were twin opportunities beside "k1").
+    for _ in range(3):
+        decoded = _re.sub(
+            r"%([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), text)
+        decoded = _re.sub(
+            r"&#x([0-9A-Fa-f]{1,6});",
+            lambda m: chr(int(m.group(1), 16))
+            if int(m.group(1), 16) <= 0x10FFFF else " ",
+            decoded)
+        decoded = _re.sub(
+            r"&#([0-9]{1,7});",
+            lambda m: chr(int(m.group(1)))
+            if int(m.group(1)) <= 0x10FFFF else " ", decoded)
+        if decoded == text:
+            break
+        text = decoded
+    text = unicodedata.normalize("NFKD", text).strip()
+    _confusable = {
+        "\u0430": "a", "\u0435": "e", "\u043e": "o",
+        "\u0440": "p", "\u0441": "c", "\u0445": "x",
+        "\u0443": "y", "\u0455": "s", "\u0456": "i",
+        "\u0458": "j", "\u04bb": "h",
+        "\u03b1": "a", "\u03b5": "e", "\u03bf": "o",
+        "\u03c1": "p", "\u03c4": "t", "\u03bd": "v",
+        "\u03ba": "k", "\u03b9": "i", "\u03c7": "x",
+        "\u03c5": "u", "\u03b7": "n"}
     text = "".join(
-        c for c in text
-        if unicodedata.category(c) not in ("Cf", "Mn"))
+        _confusable.get(c, c) for c in text
+        if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
     return text or None
 
 
@@ -252,6 +284,17 @@ def classify(*, direction: int, invalidation: float,
     bid = _price(live_bid) if live_bid is not None else None
     ask = _price(live_ask) if live_ask is not None else None
     live = bid if d > 0 else ask
+    if live is not None and (
+            not 0.1 <= live / inv <= 10.0
+            or (bid is not None and ask is not None
+                and ask - bid > live * 0.1)):
+        # A foreign-scale quote (another instrument's price,
+        # a points-as-price read, a crossed-wide book) cannot
+        # prove this setup valid (judge10c).
+        return (OPP_AWAITING_CONFIRMATION, False,
+                ("live quote is foreign-scale against the "
+                 "invalidation — validity unproven, awaiting "
+                 "a measurable quote"))
     if live is None or (bid is not None and ask is not None
                         and bid > ask):
         return (OPP_AWAITING_CONFIRMATION, False,
@@ -261,7 +304,7 @@ def classify(*, direction: int, invalidation: float,
     if breached:
         return (OPP_EXPIRED, False,
                 ("invalidation breached at execution: live price "
-                 f"through {inv:.4f} — "
+                 f"through {inv:.6f} — "
                  "overwhelming evidence, conviction collapsed"))
     if conv is not None and conv < 0.35:
         age = _finite(age_s)
@@ -270,12 +313,31 @@ def classify(*, direction: int, invalidation: float,
             re_evaluations, bool) and re_evaluations >= 0 else 0
         return (OPP_EXPIRED, True,
                 (f"validity conviction collapsed to "
-                 f"{conv:.4f} under re-judgment "
+                 f"{conv:.6f} under re-judgment "
                  f"(age {age}s, {re_evals} "
                  "re-evaluations — evidence, not the reason)"))
     return (OPP_AWAITING_CONFIRMATION, True,
             ("setup still valid; awaits the strategy's own next "
              "evaluation on its own trigger clock"))
+
+
+def _foreign_geometry(entry_f, inv_f, targets_f, d) -> bool:
+    """Stop/target geometry at a foreign scale: a stop half
+    the price away, a target 10x the entry, or a target R
+    past 1000 is another instrument's geometry (judge10c)."""
+    if entry_f is None or not d:
+        return False
+    if inv_f is not None and abs(entry_f - inv_f) \
+            > entry_f * 0.5:
+        return True
+    for target in targets_f:
+        if not 0.1 <= target / entry_f <= 10.0:
+            return True
+        if inv_f is not None and abs(entry_f - inv_f) > 0 \
+                and abs(target - entry_f) \
+                / abs(entry_f - inv_f) > 1000.0:
+            return True
+    return False
 
 
 class OpportunityTracker:
@@ -323,10 +385,15 @@ class OpportunityTracker:
         mutates a live opportunity recorded under the key.
         A re-refusal whose geometry does not match the live
         record under its key is likewise not merged."""
-        now_ok = isinstance(now, datetime)
+        now_ok = isinstance(now, datetime) \
+            and 2000 <= now.year <= 2100
         now_f = now if now_ok else datetime.now(timezone.utc)
         k = _key(key)
+        if k is not None and _redact(k, 512) != k:
+            k = None  # a secret-shaped key never stores
         pb = _name(playbook)
+        if pb is not None:
+            pb = _redact(pb, 512)
         d = direction if isinstance(direction, int) \
             and not isinstance(direction, bool) \
             and direction in (1, -1) else 0
@@ -348,7 +415,11 @@ class OpportunityTracker:
                     break
                 targets_f.append(tf)
         alert_s = _name(alert_id, allow_empty=True)
+        if alert_s is not None:
+            alert_s = _redact(alert_s, 512)
         setup_s = _name(setup_key) if setup_key is not None else None
+        if setup_s is not None:
+            setup_s = _redact(setup_s, 512)
         trigger_s = _name(trigger_tf) \
             if trigger_tf is not None else None
         if trigger_s is not None and trigger_s not in (
@@ -358,6 +429,8 @@ class OpportunityTracker:
             # a timeframe nothing dispatches on (judge7c).
             trigger_s = None
         order_s = _name(order_type, allow_empty=True)
+        if order_s is not None:
+            order_s = _redact(order_s, 512)
         age_f = _finite(age_s) if age_s is not None else None
         if age_s is not None and (age_f is None or age_f < 0):
             age_f = None
@@ -380,6 +453,10 @@ class OpportunityTracker:
             # awaiting+valid (judge7c).
             problems.append("invalidation wrong side of / "
                             "epsilon-close to entry")
+        if _foreign_geometry(entry_f, inv_f, targets_f, d):
+            problems.append("geometry is foreign-scale")
+        if atr_ok and entry_f is not None and atr_f > entry_f:
+            atr_ok = False
         if not atr_ok:
             problems.append("atr is not a finite non-negative number")
         if not targets_ok:
@@ -524,58 +601,152 @@ class OpportunityTracker:
         expired: list[Opportunity] = []
         if rejudge is None or not isinstance(now, datetime):
             return expired
-        # Snapshot every awaiting identity/geometry BEFORE
-        # any callback: a rejudge rewriting its own (or the
-        # next) opportunity's entry/direction/state applied
-        # its verdict to a trade nobody refused (judge9c).
-        fields = ("key", "playbook", "direction", "entry_ref",
-                  "invalidation", "targets", "trigger_tf",
-                  "state")
-        snapshot = {}
-        for opp in list(self._live.values()):
-            if type(opp.state) is str \
-                    and opp.state == OPP_AWAITING_CONFIRMATION:
-                snapshot[id(opp)] = (
-                    opp, tuple(
-                        list(opp.targets)
-                        if attr == "targets"
-                        and isinstance(opp.targets, (list, tuple))
-                        else getattr(opp, attr, None)
-                        for attr in fields))
+        # Snapshot the WHOLE book before any callback
+        # (judge9c identity/geometry, deepened judge10c): a
+        # rejudge rewriting history, deleting its record and
+        # planting a twin, or editing the next opportunity
+        # applied its verdict to a book nobody recorded.
+        # The one honest mutation is the judged record's own
+        # validity state advancing under re-judgment (the
+        # runner's validity.rejudge), plus setting it when
+        # absent.
+        import copy as _copy
 
-        def _restore(opp, snap):
-            for attr, value in zip(fields, snap):
+        def _snap_opp(opp):
+            fields = {}
+            for attr in (
+                    "key", "playbook", "direction", "entry_ref",
+                    "invalidation", "trigger_tf", "alert_id",
+                    "setup_key", "state", "refused_at",
+                    "expires_at", "age_s", "valid_at_execution",
+                    "validity_reason", "bid", "ask",
+                    "order_type", "reason_code", "message",
+                    "re_evaluations"):
+                fields[attr] = getattr(opp, attr, None)
+            fields["targets"] = (
+                list(opp.targets)
+                if isinstance(getattr(opp, "targets", None),
+                              (list, tuple)) else None)
+            fields["history"] = _copy.deepcopy(
+                opp.history) if isinstance(
+                    getattr(opp, "history", None), list) else None
+            fields["last_verdict"] = _copy.deepcopy(
+                getattr(opp, "last_verdict", None))
+            fields["validity"] = getattr(opp, "validity", None)
+            validity = fields["validity"]
+            fields["validity_fields"] = (
+                {a: _copy.deepcopy(getattr(validity, a, None))
+                 for a in ("prior", "log_odds", "bars_judged",
+                           "last_evidence", "last_movers",
+                           "history")}
+                if validity is not None else None)
+            return fields
+
+        def _restore_opp(opp, fields, *, own=False):
+            for attr, value in fields.items():
+                if attr in ("validity", "validity_fields"):
+                    continue
                 try:
-                    setattr(opp, attr,
-                            list(value) if attr == "targets"
-                            and isinstance(value, list)
-                            else value)
+                    setattr(opp, attr, _copy.deepcopy(value))
+                except BaseException:  # noqa: BLE001,S110
+                    pass
+            if own:
+                # Own validity may advance; a replacement is
+                # only the honest set-when-absent.
+                if fields["validity"] is not None:
+                    try:
+                        opp.validity = fields["validity"]
+                    except BaseException:  # noqa: BLE001,S110
+                        pass
+            else:
+                try:
+                    opp.validity = fields["validity"]
+                    validity = fields["validity"]
+                    if validity is not None and \
+                            fields["validity_fields"]:
+                        for attr, value in \
+                                fields["validity_fields"].items():
+                            setattr(validity, attr,
+                                    _copy.deepcopy(value))
                 except BaseException:  # noqa: BLE001,S110
                     pass
 
-        def _mutated(opp, snap):
-            current = tuple(
-                list(opp.targets)
-                if attr == "targets"
-                and isinstance(opp.targets, (list, tuple))
-                else getattr(opp, attr, None)
-                for attr in fields)
-            return current != snap
+        def _mutated(opp, fields, *, own=False):
+            current = _snap_opp(opp)
+            # A callback recording its own terminal
+            # transition (census4c pin: history prefix
+            # preserved, state expired) is honoured, never
+            # overwritten by the verdict.
+            terminal = own and fields["state"] == \
+                OPP_AWAITING_CONFIRMATION and current["state"] \
+                == OPP_EXPIRED and isinstance(
+                    current["history"], list) and isinstance(
+                    fields["history"], list) and current[
+                    "history"][:len(fields["history"])] == \
+                fields["history"] and len(
+                    current["history"]) > len(fields["history"])
+            for attr, value in fields.items():
+                if terminal and attr in ("state", "history"):
+                    continue
+                if attr == "validity_fields":
+                    if own:
+                        continue
+                    if current[attr] != value:
+                        return True
+                elif attr == "validity":
+                    if own:
+                        if value is not None \
+                                and current[attr] is not value:
+                            return True
+                    elif current[attr] is not value:
+                        return True
+                elif current[attr] != value:
+                    return True
+            return False
 
-        for opp, snap in snapshot.values():
-            if _mutated(opp, snap):
-                _restore(opp, snap)
+        book_snapshot = {k: opp for k, opp in
+                         list(self._live.items())}
+        snapshots = {id(opp): _snap_opp(opp)
+                     for opp in book_snapshot.values()}
+        awaiting = [opp for opp in book_snapshot.values()
+                    if type(opp.state) is str
+                    and opp.state == OPP_AWAITING_CONFIRMATION]
+
+        def _book_mutated(own):
+            if {k: id(v) for k, v in self._live.items()} != \
+                    {k: id(v) for k, v in
+                     book_snapshot.items()}:
+                return True
+            return any(
+                _mutated(opp, snapshots[id(opp)],
+                         own=opp is own)
+                for opp in book_snapshot.values())
+
+        def _book_restore(own):
+            self._live = dict(book_snapshot)
+            for opp in book_snapshot.values():
+                _restore_opp(opp, snapshots[id(opp)],
+                             own=opp is own)
+
+        for opp in awaiting:
+            if _book_mutated(opp):
+                _book_restore(opp)
                 continue
             try:
                 verdict = rejudge(opp)
             except (KeyboardInterrupt, GeneratorExit):
                 raise
             except BaseException:  # noqa: BLE001 - abstains
-                if _mutated(opp, snap):
-                    _restore(opp, snap)
+                if _book_mutated(opp):
+                    _book_restore(opp)
                 continue
-            if _mutated(opp, snap):
-                _restore(opp, snap)
+            if _book_mutated(opp):
+                _book_restore(opp)
+                continue
+            if opp.state == OPP_EXPIRED:
+                # Callback's own terminal record stands;
+                # the verdict does not overwrite it.
+                snapshots[id(opp)] = _snap_opp(opp)
                 continue
             if verdict is None:
                 continue
@@ -597,9 +768,13 @@ class OpportunityTracker:
             opp.last_verdict = {
                 "conviction": round(conv, 4),
                 "detail": detail}
+            # The verdict's own writes become the new
+            # baseline for the next record's scan.
+            snapshots[id(opp)] = _snap_opp(opp)
             if conv < 0.35:
                 opp._record(OPP_EXPIRED, now, detail)
                 opp.validity_reason = detail
+                snapshots[id(opp)] = _snap_opp(opp)
                 expired.append(opp)
         return expired
 
@@ -804,7 +979,8 @@ def evaluate_counterfactual(*, direction: int, entry: float,
         _ladder.append(_tgt)
     tgts = _ladder
     _spread = _finite(spread_points)
-    if _spread is None or not 0 <= _spread <= 1000.0:
+    if _spread is None or not 0 <= _spread <= 1000.0 \
+            or _spread > entry_f * 0.01:
         return Counterfactual(outcome=CF_UNRESOLVED,
                               note="spread not measurable")
     spread_points = _spread
@@ -874,12 +1050,32 @@ def evaluate_counterfactual(*, direction: int, entry: float,
     # bars before past ones and let a respelled duplicate
     # rewrite the fill bar.
     usable.sort(key=lambda b: b["ts"])
-    deduped, seen_ts = [], set()
+    # Conflicting bars at one instant are dissent, never
+    # first-wins (judge10c: a narrow first bar hid a
+    # same-instant bar covering stop and target).
+    deduped, by_ts = [], {}
     for bar in usable:
-        if bar["ts"] in seen_ts:
-            continue
-        seen_ts.add(bar["ts"])
-        deduped.append(bar)
+        prior = by_ts.get(bar["ts"])
+        if prior is None:
+            by_ts[bar["ts"]] = bar
+            deduped.append(bar)
+        elif (prior["high"], prior["low"], prior["close"]) \
+                != (bar["high"], bar["low"], bar["close"]):
+            # First bar wins for a respelled duplicate
+            # (judge6c pin) — unless the duplicate covers
+            # BOTH stop and TP1, where first-wins would
+            # bank a win the same instant contradicts
+            # (judge10c dissent).
+            def _covers(b):
+                hit_stop = stop_f is not None and (
+                    b["low"] <= stop_f if d > 0
+                    else b["high"] >= stop_f)
+                hit_tp = tp1 is not None and (
+                    b["high"] >= tp1 if d > 0
+                    else b["low"] <= tp1)
+                return hit_stop and hit_tp
+            if _covers(bar) and not _covers(prior):
+                prior["conflict"] = True
     usable = deduped
     if type(horizon_bars) is not int \
             or not 0 < horizon_bars <= 100000:
@@ -889,6 +1085,20 @@ def evaluate_counterfactual(*, direction: int, entry: float,
                               note="horizon is not a bar count")
     _hor = horizon_bars
     usable = usable[:_hor]
+    if any(bar.get("conflict") for bar in usable):
+        return Counterfactual(
+            outcome=CF_AMBIGUOUS,
+            note=("conflicting bars at one instant — "
+                  "intra-bar order unknown"))
+    if any(bar["high"] - bar["low"] > entry_f
+           or not 0.1 <= bar["high"] / entry_f <= 10.0
+           or not 0.1 <= bar["low"] / entry_f <= 10.0
+           for bar in usable):
+        # A foreign-scale bar minted a 99800R excursion
+        # (judge10c).
+        return Counterfactual(
+            outcome=CF_UNRESOLVED,
+            note="a bar is foreign-scale against the entry")
     if not usable:
         return Counterfactual(
             outcome=CF_UNRESOLVED,
@@ -1240,8 +1450,35 @@ def classify_avoidability(*, reason_code: str,
             "risk_friction": "risk_friction",
             "cost_gate": "cost_gate",
         }
+        # Prefix / compact / leet dressings of a known code
+        # are that code (judge10c: "path.risk.geometry",
+        # "riskgeometry", "m4rket_closed" evaded their
+        # verdict into avoidable).
+        _compact = _canon.replace("_", "").translate(
+            str.maketrans({"0": "o", "1": "i", "3": "e",
+                           "4": "a", "5": "s", "7": "t"}))
+        _compact_known = {
+            "marketclosed": "market_closed",
+            "pathmarketclosed": "market_closed",
+            "riskgeometry": "risk.geometry",
+            "orderwrongsidedprice":
+                "order.wrong_sided_price",
+            "routenoSignal".lower(): "route.no_signal",
+            "riskfriction": "risk_friction",
+            "costgate": "cost_gate",
+        }
         if _canon in _known:
             reason_code = _known[_canon]
+        elif _compact in _compact_known:
+            reason_code = _compact_known[_compact]
+        elif any(_canon == known or _canon.endswith(
+                "_" + known) or _canon.startswith(known + "_")
+                for known in _known):
+            reason_code = _known[next(
+                known for known in _known
+                if _canon == known
+                or _canon.endswith("_" + known)
+                or _canon.startswith(known + "_"))]
         elif _canon.startswith("desk_") or _canon == "desk":
             reason_code = "desk." + _canon[5:]
         elif _canon.startswith("feed_") or _canon == "feed":
@@ -1272,8 +1509,8 @@ def classify_avoidability(*, reason_code: str,
         if inv_x is not None and tgt_x is not None:
             # Boundary dressing (judge9c): 0.4999x rendered
             # "0.50x" beside the floor it failed.
-            leg = (f" (invalidation {inv_x:.4f}x, target "
-                   f"{tgt_x:.4f}x ATR)")
+            leg = (f" (invalidation {inv_x:.6g}x, target "
+                   f"{tgt_x:.6g}x ATR)")
         return (MISS_CORRECT_REFUSAL,
                 "the geometry floor refused a noise-sized "
                 "setup and the gate did its job — one winning "
@@ -1351,7 +1588,9 @@ class MissedOpportunity:
             "atr": _num(self.atr),
             "trigger_tf": self.trigger_tf
             if type(self.trigger_tf) is str
-            and len(self.trigger_tf) <= 16 else None,
+            and self.trigger_tf in (
+                "M1", "M3", "M5", "M15", "M30", "H1", "H2",
+                "H4", "D1", "W1", "MN1") else None,
             "score": _num(self.score, 1000.0),
             "desk_decision": _redact(self.desk_decision)
             if type(self.desk_decision) is str else None,
@@ -1433,7 +1672,36 @@ class MissedTracker:
         (the first refusal is the fact); a resolved miss is
         never overwritten."""
         k = _key(key)
+        if k is not None and _redact(k, 512) != k:
+            k = None
         existing = self._missed.get(k) if k is not None else None
+        if existing is not None and (
+                existing.playbook != _redact(
+                    _name(playbook) or "", 512)
+                or existing.direction != direction
+                or _price(entry_ref) is None
+                or abs(existing.entry_ref - _price(entry_ref))
+                > max(1e-9, _price(entry_ref) * 1e-9)):
+            # Same key, different trade: not the first fact
+            # re-recorded (judge10c, mirroring record_refusal).
+            detached = MissedOpportunity(
+                key=k, playbook=_redact(
+                    _name(playbook) or "invalid", 512),
+                direction=direction if isinstance(
+                    direction, int) and not isinstance(
+                    direction, bool)
+                and direction in (1, -1) else 0,
+                entry_ref=_price(entry_ref) or 0.0,
+                invalidation=None, targets=[], atr=0.0,
+                trigger_tf=None, score=None,
+                desk_decision=None, desk_risk_class=None,
+                reason_code="invalid", reason_detail="",
+                missed_at=None, state="resolved",
+                avoidability=MISS_UNAVOIDABLE,
+                avoidability_reason=(
+                    "geometry does not match the miss "
+                    "under this key — not stored"))
+            return detached
         if existing is not None:
             return existing
         # Junk never raises / never stores (order4a): an
@@ -1471,8 +1739,11 @@ class MissedTracker:
             and (invalidation is None or inv_f is not None) \
             and atr_f is not None and 0.0 <= atr_f <= 1e7 \
             and targets_ok and _name(reason_code) is not None \
+            and not _foreign_geometry(
+                entry_f, inv_f, targets_f, d) \
             and (missed_at is None
-                 or isinstance(missed_at, datetime))
+                 or (isinstance(missed_at, datetime)
+                     and 2000 <= missed_at.year <= 2100))
         # Exec5: wrong-side invalidation/targets stored open
         # (record_refusal already refused these shapes).
         # A single wrong-side leg is the recorded fact of a
@@ -1497,7 +1768,8 @@ class MissedTracker:
         _tgt_x = _finite(tgt_x) if tgt_x is not None else None
         miss = MissedOpportunity(
             key=k or "invalid",
-            playbook=_name(playbook) or "invalid", direction=d,
+            playbook=_redact(_name(playbook) or "invalid",
+                             512), direction=d,
             entry_ref=entry_f or 0.0, invalidation=inv_f,
             targets=targets_f,
             atr=atr_f if atr_f is not None and atr_f >= 0 else 0.0,
@@ -1511,7 +1783,8 @@ class MissedTracker:
             desk_risk_class=_redact(
                 _name(desk_risk_class, allow_empty=True) or "")
             if desk_risk_class is not None else None,
-            reason_code=_name(reason_code) or "invalid",
+            reason_code=_redact(
+                _name(reason_code) or "invalid", 512),
             reason_detail=_redact(reason_detail),
             missed_at=missed_at
             if isinstance(missed_at, datetime) else None,
@@ -1569,7 +1842,7 @@ class MissedTracker:
                 "state": "resolved",
                 "ts": None,
                 "detail": (f"counterfactual {cf.outcome}"
-                           + (f" {cf.realized_r:+.2f}R net"
+                           + (f" {cf.realized_r:+.6f}R net"
                               if cf.realized_r is not None
                               else "")
                            + f" — {verdict}: {reason}")})
@@ -1597,7 +1870,11 @@ class MissedTracker:
             if (type(m.avoidability) is str
                     and m.avoidability == MISS_AVOIDABLE
                     and realized is not None
-                    and abs(realized) <= 1e4):
+                    and 0.0 < realized <= 1000.0
+                    and getattr(m.counterfactual, "tp1_hit",
+                                None) is True
+                    and getattr(m.counterfactual,
+                                "entry_filled", None) is True):
                 # A forged 1e308 R minted the avoidable
                 # cost; _finite was read 3x, so a lying
                 # __float__ passed the bound then added

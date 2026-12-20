@@ -147,6 +147,13 @@ def _seq(value, cap):
             return None
         return [tuple.__getitem__(value, i)
                 for i in range(tuple.__len__(value))]
+    if isinstance(value, (set, frozenset)):
+        if len(value) > cap:
+            return None
+        # A set of endpoints/groups is the same collection
+        # (judge10b); sorted for determinism.
+        return sorted(value, key=lambda v: (
+            str(type(v)), repr(v)))
     return None
 
 
@@ -190,7 +197,18 @@ def _decode_encoded(text: str) -> str:
             lambda m: chr(int(m.group(1)))
             if int(m.group(1)) <= 0x10FFFF else " ", decoded)
         decoded = re.sub(
+            r"\\U([0-9A-Fa-f]{8})",
+            lambda m: chr(int(m.group(1), 16))
+            if int(m.group(1), 16) <= 0x10FFFF else " ",
+            decoded)
+        decoded = re.sub(
             r"\\u([0-9A-Fa-f]{4})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = re.sub(
+            r"\\x([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = re.sub(
+            r"=([0-9A-Fa-f]{2})",
             lambda m: chr(int(m.group(1), 16)), decoded)
         if decoded == text:
             break
@@ -198,11 +216,59 @@ def _decode_encoded(text: str) -> str:
     return text
 
 
+def _encoded_word(text):
+    """A whole base64/base32 token decoding to a plain
+    word is that word (judge10b)."""
+    if not isinstance(text, str) or len(text) < 2:
+        return ""
+    raw = None
+    if re.fullmatch(r"[A-Za-z0-9+/_-]+={0,2}", text) \
+            and len(text.rstrip("=")) % 4 != 1:
+        _pad = "=" * (-len(text.rstrip("=")) % 4)
+        try:
+            raw = base64.b64decode(
+                text.rstrip("=") + _pad, altchars=b"-_")
+        except (binascii.Error, ValueError):
+            raw = None
+        if raw is not None and base64.b64encode(
+                raw).decode().rstrip("=") \
+                != text.rstrip("=").replace("-", "+") \
+                .replace("_", "/"):
+            raw = None
+        if raw is not None:
+            try:
+                _w = raw.decode("ascii")
+            except UnicodeDecodeError:
+                _w = ""
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+", _w):
+                raw = None  # maybe base32 dress instead
+    if raw is None and re.fullmatch(r"[A-Z2-7]+={0,6}", text) \
+            and len(text.rstrip("=")) % 8 not in (1, 3, 6):
+        _pad = "=" * (-len(text.rstrip("=")) % 8)
+        try:
+            raw = base64.b32decode(text.rstrip("=") + _pad)
+        except (binascii.Error, ValueError):
+            raw = None
+        if raw is not None and base64.b32encode(
+                raw).decode().rstrip("=") != text.rstrip("="):
+            raw = None
+    if raw is None:
+        return ""
+    try:
+        word = raw.decode("ascii")
+    except UnicodeDecodeError:
+        return ""
+    return word if re.fullmatch(r"[A-Za-z0-9_.-]+", word) else ""
+
+
 def _identity_key(value):
     """Canonical identity for a scenario/group/config name."""
     value = _exact_str(value)
     if value is None or len(value) > 4096:
         return None
+    _decoded_word = _encoded_word(value.strip())
+    if _decoded_word and _decoded_word != value.strip():
+        value = _decoded_word
     text = unicodedata.normalize(
         "NFKD", _decode_encoded(value)).translate(
         _CONFUSABLES)
@@ -243,26 +309,13 @@ def _vocab_word(value, known) -> str:
         leet = word.translate(_LEET)
         if leet in known:
             return leet
-        # A canonical base64 spelling of a known word is
-        # that word (judge9b: "Y29tcGV0aW5n" is competing).
+        # A canonical encoded spelling of a known word is
+        # that word (judge9b/10b: unpadded/base32 too).
         raw = _exact_str(value)
         if raw is not None:
-            token = raw.strip()
-            if len(token) >= 4 and len(token) % 4 == 0 \
-                    and re.fullmatch(
-                        r"[A-Za-z0-9+/]+={0,2}", token):
-                try:
-                    decoded = base64.b64decode(
-                        token, validate=True)
-                except (binascii.Error, ValueError):
-                    decoded = b""
-                if base64.b64encode(decoded).decode() == token:
-                    try:
-                        plain = decoded.decode("ascii")
-                    except UnicodeDecodeError:
-                        plain = ""
-                    if _canon_word(plain) in known:
-                        return _canon_word(plain)
+            plain = _encoded_word(raw.strip())
+            if plain and _canon_word(plain) in known:
+                return _canon_word(plain)
     return word
 
 
@@ -381,9 +434,9 @@ _SECRET_TEXT = re.compile(
     r"(?i)\b(?:t[0o]ken|s3cret|p[a4]ssw[o0]rd|passwd|pwd|"
     r"api[_\- ]?key|authorization|bearer|credential)"
     r"\s*(?:[:=]|%3d|\bis\b)?\s*\S+"
-    r"|\b(?:sk|pk)-[A-Za-z0-9_-]{6,}"
+    r"|\b(?:sk|pk)[-_][A-Za-z0-9_-]{6,}"
     r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
-    r"|\bAKIA[0-9A-Z]{12,}"
+    r"|\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{12,}"
     r"|\bxox[baprs]-[A-Za-z0-9-]{6,}"
     r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
     r"[A-Za-z0-9_-]{4,}"
@@ -393,6 +446,11 @@ _SECRET_TEXT = re.compile(
 def _redact(text):
     if text is None:
         return None
+    if _SECRET_TEXT.search(_decode_encoded(text)):
+        # Encoded secret keyword (judge10b): redact whole,
+        # the token beside it is the secret.
+        return _SECRET_TEXT.sub(
+            "<redacted>", _decode_encoded(text))
     return _SECRET_TEXT.sub("<redacted>", text)
 
 
@@ -972,7 +1030,8 @@ def configurations_of(situation: dict) -> list[dict]:
                 or len(phase) > 64:
             continue
         phase = "_".join(
-            _redact(_visible(phase)).lower().split())
+            _redact(_visible(
+                _decode_encoded(phase))).lower().split())
         if not phase or len(phase) > 64:
             continue
         out.append({
@@ -982,7 +1041,21 @@ def configurations_of(situation: dict) -> list[dict]:
             "label": f"{tf} measured state: bias "
                      f"{bias:+d}, structure phase {phase}"})
     seen_pairs = set()
-    rels = _seq(situation.get("relationships"), 10000) or []
+    _raw_rels = situation.get("relationships")
+    rels = _seq(_raw_rels, 10000)
+    if rels is None and _raw_rels is not None \
+            and not isinstance(_raw_rels, (str, bytes, dict)) \
+            and hasattr(_raw_rels, "__iter__"):
+        rels = []
+        try:
+            for _row in _raw_rels:
+                rels.append(_row)
+                if len(rels) > 10000:
+                    rels = []
+                    break
+        except Exception:  # noqa: BLE001
+            rels = []
+    rels = rels or []
     for raw_rel in rels:
         if isinstance(raw_rel, dict) and _canon_dup(
                 raw_rel, {"kind", "htf", "ltf", "source"}):
@@ -1110,6 +1183,9 @@ def _cycle_identity(value):
     if text is None or not text.strip() or len(text) > 128:
         return None
     text = _visible(_decode_encoded(text)).strip()
+    _decoded_word = _encoded_word(text)
+    if _decoded_word:
+        text = _decoded_word
     # ISO instant respellings.
     stamp = text[:-1] + "+00:00" if text.endswith(
         ("Z", "z")) else text
@@ -1440,6 +1516,77 @@ def _clean_gap_record(raw):
 
 
 # ------------------------------------------------------------ the cycle
+def _relationship_rows(book):
+    """Relationship rows as plain dicts, whatever container
+    dress they arrive in (judge10b): a generator/set of
+    rows, tuple rows, and an inverted {(a, b): kind}
+    mapping are the same pairings -- each fell through to
+    two lone takes.  Deep-copied at capture so a live
+    generator mutating the book mid-yield cannot erase a
+    pair already captured."""
+    try:
+        rels = getattr(book, "relationships", None)
+    except Exception:  # noqa: BLE001 - lying book
+        return []
+    raw_rows = []
+    if isinstance(rels, dict):
+        for key, value in list(dict.items(rels))[:10000]:
+            key_seq = _seq(key, 10) if isinstance(
+                key, (list, tuple, set, frozenset)) else None
+            if key_seq is not None and len(key_seq) == 2 \
+                    and isinstance(value, str):
+                raw_rows.append({
+                    "kind": value, "a": key_seq[0],
+                    "b": key_seq[1]})
+            else:
+                raw_rows.append(value)
+    elif isinstance(rels, (list, tuple, set, frozenset)):
+        raw_rows = _seq(rels, 10000) or []
+    elif rels is not None and not isinstance(
+            rels, (str, bytes)) and hasattr(rels, "__iter__"):
+        try:
+            for row in rels:
+                raw_rows.append(row)
+                if len(raw_rows) > 10000:
+                    return []
+        except Exception:  # noqa: BLE001 - junk iterable
+            return []
+    rows = []
+    for raw_rel in raw_rows:
+        expanded = _seq(raw_rel, 10000) if isinstance(
+            raw_rel, (list, tuple, set, frozenset)) else None
+        # A tuple row (kind, a, b) / (a, b) is one pairing,
+        # not a list of relationships.
+        if expanded is not None and len(expanded) in (2, 3) \
+                and all(isinstance(x, (str, dict))
+                        for x in expanded):
+            expanded = [expanded]
+        for one in (expanded if expanded is not None
+                    else [raw_rel]):
+            if isinstance(one, (list, tuple, set, frozenset)):
+                seq = _seq(one, 10) or []
+                if len(seq) == 3:
+                    one = {"kind": seq[0], "a": seq[1],
+                           "b": seq[2]}
+                elif len(seq) == 2:
+                    one = {"kind": "competing", "a": seq[0],
+                           "b": seq[1]}
+                else:
+                    continue
+            one = _dict(one)
+            for wrap in ("relationship", "pairing"):
+                nested = _dict(one.get(wrap))
+                if nested:
+                    one = {**nested, **{
+                        k: v for k, v in one.items()
+                        if _canon_word(k) != wrap}}
+            try:
+                one = copy.deepcopy(one)
+            except Exception:  # noqa: BLE001, S110
+                pass  # uncopyable row rides as its plain copy
+            rows.append(one)
+    return rows
+
 
 def evaluate_book(book, *, ts, situation_id=None,
                   situation=None, tracker=None,
@@ -1457,7 +1604,19 @@ def evaluate_book(book, *, ts, situation_id=None,
         live_raw = book.live()
     except Exception:  # noqa: BLE001 - unreadable book
         live_raw = []
-    if isinstance(live_raw, (list, tuple)):
+    # A live generator can mutate book.relationships
+    # between yields and erase a competing pair before it
+    # is read (judge10b): capture the pairings first when
+    # live is a stream; a list live snapshots first so a
+    # relationships property cannot rewrite its scenarios
+    # (judge8b).
+    _rel_rows = None
+    if not isinstance(live_raw, (list, tuple, set, frozenset)) \
+            and live_raw is not None \
+            and not isinstance(live_raw, (str, bytes, dict)) \
+            and hasattr(live_raw, "__iter__"):
+        _rel_rows = _relationship_rows(book)
+    if isinstance(live_raw, (list, tuple, set, frozenset)):
         live_rows = _seq(live_raw, 100000)
         if live_rows is None:
             live_rows = []
@@ -1513,34 +1672,8 @@ def evaluate_book(book, *, ts, situation_id=None,
               "lone_abstained": 0}
     paired_ids: set[str] = set()
     seen_pairs: set = set()
-    try:
-        rels = getattr(book, "relationships", None)
-    except Exception:  # noqa: BLE001 - lying book
-        rels = None
-    # Relationships as a bare list are the same pairings
-    # (judge9b: a list fell through to two lone takes).
-    if isinstance(rels, (list, tuple)):
-        rels = {str(i): rel for i, rel in enumerate(
-            _seq(rels, 10000) or [])}
-    rels = _dict(rels)
-    _rel_rows = []
-    for key in sorted(rels, key=lambda k: _exact_str(k) or ""):
-        raw_rel = dict.get(rels, key)
-        # A list of relationships, or one nested under a
-        # "relationship" wrapper, is the same pairing
-        # (judge8b): it must never fall through to lone takes.
-        _expanded = _seq(raw_rel, 10000) \
-            if isinstance(raw_rel, (list, tuple)) else None
-        for _one in (_expanded if _expanded is not None
-                     else [raw_rel]):
-            _one = _dict(_one)
-            for _wrap in ("relationship", "pairing"):
-                _nested = _dict(_one.get(_wrap))
-                if _nested:
-                    _one = {**_nested, **{
-                        k: v for k, v in _one.items()
-                        if _canon_word(k) != _wrap}}
-            _rel_rows.append(_one)
+    if _rel_rows is None:
+        _rel_rows = _relationship_rows(book)
     for rel in _rel_rows:
         # Respelled kinds and endpoint keys are the same
         # pairing (judge7b): "competing_pair" / "conflicting"
@@ -1553,8 +1686,12 @@ def evaluate_book(book, *, ts, situation_id=None,
                 "opposing", "opposed", "contesting",
                 "conflict", "versus", "vs", "against",
                 "rival", "rivalry", "head_to_head", "opposite",
-                "faceoff", "counter", "mirror", "inverse",
-                "antagonistic", "competing_scenarios",
+                "faceoff", "face_off", "counter", "mirror",
+                "inverse", "antagonistic", "antagonist",
+                "duel", "opposition", "contradictory",
+                "mutually_exclusive", "either_or", "zero_sum",
+                "counterparty", "headtohead",
+                "competing_scenarios",
                 "independent", "aligned", "nested",
                 "parent_child"})
             for k, v in rel.items()
@@ -1564,9 +1701,12 @@ def evaluate_book(book, *, ts, situation_id=None,
                  "opposing", "opposed", "contesting",
                  "conflict", "versus", "vs", "against",
                  "rival", "rivalry", "head_to_head",
-                 "opposite", "faceoff", "counter", "mirror",
-                 "inverse", "antagonistic",
-                 "competing_scenarios"}):
+                 "opposite", "faceoff", "face_off", "counter",
+                 "mirror", "inverse", "antagonistic",
+                 "antagonist", "duel", "opposition",
+                 "contradictory", "mutually_exclusive",
+                 "either_or", "zero_sum", "counterparty",
+                 "headtohead", "competing_scenarios"}):
             continue
         sides = []
         ambiguous = []
@@ -1578,8 +1718,19 @@ def evaluate_book(book, *, ts, situation_id=None,
                        "right", "side_b", "scenario_2",
                        "second_scenario", "scenariob", "id_b",
                        "right_id", "two", "to", "second_id"}):
-            values = [v for k, v in rel.items()
-                      if _canon_word(k) in names]
+            values = []
+            for k, v in rel.items():
+                if _canon_word(k) not in names:
+                    continue
+                if isinstance(v, dict):
+                    # Endpoint object names its scenario
+                    # (judge10b).
+                    v = next(
+                        (x for kk, x in _dict(v).items()
+                         if _canon_word(kk) in (
+                             "scenario_id", "id", "name",
+                             "sid")), None)
+                values.append(v)
             identities = {_identity_key(v) for v in values}
             identities.discard(None)
             ambiguous.extend(identities)
@@ -1602,6 +1753,19 @@ def evaluate_book(book, *, ts, situation_id=None,
                                         _identity_key(sides[1]))
                             if x is not None)
                     break
+        # Endpoint objects name their scenario (judge10b:
+        # {"a": {"scenario_id": "A"}} fell through to lone).
+        _unwrapped = []
+        for _side in sides:
+            if isinstance(_side, dict):
+                _side_dict = _dict(_side)
+                _side = next(
+                    (v for k, v in _side_dict.items()
+                     if _canon_word(k) in (
+                         "scenario_id", "id", "name", "sid")),
+                    None)
+            _unwrapped.append(_side)
+        sides = _unwrapped
         a = by_id.get(_identity_key(sides[0]))
         b = by_id.get(_identity_key(sides[1]))
         if a is None or b is None:

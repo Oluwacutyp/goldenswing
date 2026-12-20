@@ -101,6 +101,8 @@ same numbers out.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import copy
 import hashlib
 import html
@@ -219,6 +221,119 @@ def _seq(v, cap):
     return None
 
 
+def _decode_encoded(text: str) -> str:
+    """Percent/entity/escape/quoted-printable spellings
+    are the word they encode (judge10b)."""
+    for _ in range(3):
+        decoded = html.unescape(text)
+        decoded = re.sub(
+            r"%([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = re.sub(
+            r"\\U([0-9A-Fa-f]{8})",
+            lambda m: chr(int(m.group(1), 16))
+            if int(m.group(1), 16) <= 0x10FFFF else " ",
+            decoded)
+        decoded = re.sub(
+            r"\\u([0-9A-Fa-f]{4})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = re.sub(
+            r"\\x([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = re.sub(
+            r"=([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        if decoded == text:
+            break
+        text = decoded
+    return text
+
+
+def _encoded_word(text: str) -> str:
+    """A whole base64/base32 token decoding to a plain
+    word/number is that word (judge10b)."""
+    if len(text) < 2:
+        return ""
+    raw = None
+    if re.fullmatch(r"[A-Za-z0-9+/_-]+={0,2}", text) \
+            and len(text.rstrip("=")) % 4 != 1:
+        _pad = "=" * (-len(text.rstrip("=")) % 4)
+        try:
+            raw = base64.b64decode(
+                text.rstrip("=") + _pad, altchars=b"-_")
+        except (binascii.Error, ValueError):
+            raw = None
+        if raw is not None and base64.b64encode(
+                raw).decode().rstrip("=") \
+                != text.rstrip("=").replace("-", "+") \
+                .replace("_", "/"):
+            raw = None
+        if raw is not None:
+            try:
+                _w = raw.decode("ascii")
+            except UnicodeDecodeError:
+                _w = ""
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+", _w):
+                raw = None  # maybe base32 dress instead
+    if raw is None and re.fullmatch(r"[A-Z2-7]+={0,6}", text) \
+            and len(text.rstrip("=")) % 8 not in (1, 3, 6):
+        _pad = "=" * (-len(text.rstrip("=")) % 8)
+        try:
+            raw = base64.b32decode(text.rstrip("=") + _pad)
+        except (binascii.Error, ValueError):
+            raw = None
+        if raw is not None and base64.b32encode(
+                raw).decode().rstrip("=") != text.rstrip("="):
+            raw = None
+    if raw is None:
+        return ""
+    try:
+        word = raw.decode("ascii")
+    except UnicodeDecodeError:
+        return ""
+    return word if re.fullmatch(r"[A-Za-z0-9_.-]+", word) else ""
+
+
+_SECRET_TEXT = re.compile(
+    r"(?i)\b(token|secret|password|passwd|pwd|credential|"
+    r"api[_\- ]?key|authorization|bearer)\s*"
+    r"(?:[:=]|\bis\b)?\s*\S+"
+    r"|\b(?:sk|pk)[-_][A-Za-z0-9_-]{6,}"
+    r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
+    r"|\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{12,}"
+    r"|\bxox[baprs]-[A-Za-z0-9-]{6,}"
+    r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
+    r"[A-Za-z0-9_-]{4,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
+
+
+def _secret_shaped(value) -> bool:
+    text = _exact_str(value)
+    if text is None:
+        return False
+    decoded = _decode_encoded(text)
+    if _SECRET_TEXT.search(decoded):
+        return True
+    # A whole encoded secret clause is secret-shaped.
+    for token in re.findall(r"[A-Za-z0-9+/=_-]{8,}", decoded):
+        word = _encoded_word(token)
+        if word and _SECRET_TEXT.search(word):
+            return True
+        # _encoded_word rejects spaces; try a raw decode
+        # for a "Bearer <token>" clause.
+        _pad = "=" * (-len(token.rstrip("=")) % 4)
+        try:
+            raw = base64.b64decode(
+                token.rstrip("=") + _pad, altchars=b"-_")
+            plain = raw.decode("ascii")
+        except (binascii.Error, ValueError,
+                UnicodeDecodeError):
+            continue
+        if _SECRET_TEXT.search(plain):
+            return True
+    return False
+
+
 def _plain(v, _depth=0):
     """Plain underlying copy of JSON-shaped bodies, bounded."""
     if _depth > 32:
@@ -298,8 +413,8 @@ def _word(v, limit: int = 256) -> str:
         return ""
     # NFKC + invisible-format strip: label variants are
     # one label, never a second cell/episode (intel5c).
-    text = unicodedata.normalize("NFKC", v).translate(
-        _CONFUSABLES)
+    text = unicodedata.normalize(
+        "NFKC", _decode_encoded(v)).translate(_CONFUSABLES)
     text = "".join(ch for ch in text
                    if unicodedata.category(ch) != "Cf")
     return text.replace("\x00", "").strip()[:limit]
@@ -314,8 +429,12 @@ def _canon_label(v) -> str:
     v = _exact_str(v)
     if v is None or len(v) > 100000:
         return ""
+    _decoded_word = _encoded_word(v.strip())
+    if _decoded_word and _decoded_word != v.strip():
+        v = _decoded_word
     text = unicodedata.normalize(
-        "NFKD", v.replace("\x00", "")).translate(_CONFUSABLES)
+        "NFKD", _decode_encoded(
+            v.replace("\x00", ""))).translate(_CONFUSABLES)
     text = "".join(
         ch for ch in text
         if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
@@ -373,11 +492,10 @@ def classify_outcome(realized_r) -> str | None:
     """The forward outcome's scenario class, or None when the
     pair carries no classable R (pending / direction-only /
     degenerate-excluded)."""
-    # Exact numerics only: a string is not an R a journal ever
-    # wrote, and coercing it fabricates a classable outcome.
-    if isinstance(realized_r, bool) or not isinstance(
-            realized_r, (int, float)):
-        return None
+    # Exact numerics only: a string is not an R a journal
+    # ever wrote, and coercing it fabricates a classable
+    # outcome.  A Decimal is the number it states
+    # (judge10b: Decimal R classified nothing).
     r = _fin(realized_r)
     if r is None or abs(r) > _R_MAX:
         return None
@@ -418,18 +536,10 @@ def episode_key(pair: dict) -> str:
         # Encoded spellings are the id they encode
         # (judge9b: "%31%36" / "&#49;6" minted a second
         # episode beside situation 16).
-        _decoded = sit
-        for _ in range(3):
-            _next = html.unescape(_decoded)
-            _next = re.sub(
-                r"%([0-9A-Fa-f]{2})",
-                lambda m: chr(int(m.group(1), 16)), _next)
-            _next = re.sub(
-                r"\\u([0-9A-Fa-f]{4})",
-                lambda m: chr(int(m.group(1), 16)), _next)
-            if _next == _decoded:
-                break
-            _decoded = _next
+        _decoded = _decode_encoded(sit)
+        _word_decoded = _encoded_word(_decoded.strip())
+        if _word_decoded:
+            _decoded = _word_decoded
         raw = _word(_decoded, 128).strip()
         sign = "-" if raw.startswith("-") else ""
         canon = _canon_label(raw.lstrip("-+"))
@@ -519,6 +629,19 @@ def _scenarios_of(judgment: dict) -> dict:
     return out
 
 
+def _sit_id(value):
+    """A situation id in journalable dress: an integral
+    float/Decimal is the id it states (judge10b: 16.0 /
+    Decimal(16) dropped to the hour fallback, splitting
+    one episode)."""
+    if isinstance(value, str):
+        return str.__str__(value)[:128]
+    f = _fin(value)
+    if f is not None and f == int(f) and abs(f) <= 10 ** 18:
+        return int(f)
+    return None
+
+
 # ------------------------------------------------------------ pairs
 def build_calibration_pairs(records: list[dict],
                             horizon_h: int = HORIZON_H
@@ -554,13 +677,13 @@ def build_calibration_pairs(records: list[dict],
         # for long playbooks; register that spelling too.
         alias = _identity(stamp,
                           _display_name(row.get("playbook")))
-        if _exact_str(row.get("type")) in (
+        if _canon_label(row.get("type")) in (
                 "judgment", "judgment_shadow"):
             shadows.setdefault(key, row)
             if alias is not None:
                 shadows.setdefault(alias, row)
             seen_shadow.add(key)
-        elif _exact_str(row.get("type")) \
+        elif _canon_label(row.get("type")) \
                 == "judgment_reconciliation" \
                 and key in seen_shadow \
                 and _fin(row.get("horizon_h")) == _fin(horizon_h) \
@@ -604,12 +727,8 @@ def build_calibration_pairs(records: list[dict],
                 _exact_str(judgment.get("mode")) == "shadow"
                 or _exact_str(judgment.get("authority"))
                 == "shadow_declared"),
-            "situation_id": (shadow.get("situation_id")
-                             if isinstance(shadow.get("situation_id"),
-                                           (str, int))
-                             and not isinstance(
-                                 shadow.get("situation_id"), bool)
-                             else None),
+            "situation_id": _sit_id(shadow.get(
+                "situation_id")),
             "scenarios": scenarios,
         })
     return out
@@ -629,11 +748,20 @@ def _dedupe_pairs(pairs: list[dict]) -> list[dict]:
         # two.  The old string key did the reverse both ways.
         ident = _identity(pair.get("ts"), pair.get("playbook"))
         if ident is not None:
+            _scen = _dict(pair.get("scenarios"))
             sig = (_exact_str(pair.get("outcome")),
                    _fin(pair.get("realized_r")),
                    _canon_label(pair.get("structure")),
                    _canon_label(pair.get("rel_dir")),
-                   _exact_str(pair.get("judgment_decision")))
+                   _canon_label(pair.get("judgment_decision")),
+                   _canon_label(pair.get("gate")),
+                   _fin(pair.get("confidence")),
+                   _fin(pair.get("expected_r")),
+                   _canon_label(pair.get("intended_tf")),
+                   _canon_label(pair.get("volatility")),
+                   tuple(sorted(
+                       (_canon_label(k), _fin(v))
+                       for k, v in _scen.items())))
             if ident in seen:
                 if seen[ident] != sig:
                     # Contradictory copies void the
@@ -707,6 +835,10 @@ def calibrate(pairs: list[dict]) -> dict[str, Any]:
     for dim, field in dims.items():
         groups: dict[str, list[dict]] = {}
         for pair in classed:
+            if _secret_shaped(pair.get(field)):
+                # A secret-shaped dimension value never
+                # journals in a sub-cell key (judge10b).
+                continue
             value = _canon_label(pair.get(field))
             if dim == "tf":
                 value = value.upper()
@@ -1248,6 +1380,7 @@ def new_state() -> dict:
         "last_verdict": None,
         "last_journaled_verdict": None,
         "last_cycle_bar": None,
+        "poisoned_keys": [],
     }
 
 
@@ -1294,9 +1427,15 @@ def _compact_pair(shadow: dict, recon: dict) -> dict | None:
     structure = _word(market.get("structure"), 128) or "unknown"
     rel = rel_direction(market.get("regime_direction"), direction)
     scenarios = _scenarios_of(judgment)
+    _playbook = _word(shadow.get("playbook"))
+    if _secret_shaped(shadow.get("playbook")):
+        _digest = hashlib.sha256(
+            _playbook.encode("utf-8", "replace")
+        ).hexdigest()[:8]
+        _playbook = f"redacted-{_digest}"
     return {
         "ts": _word(shadow.get("ts"), 64),
-        "playbook": _word(shadow.get("playbook")),
+        "playbook": _playbook,
         "intended_tf": (_word(shadow.get("intended_tf"), 16)
                         or None),
         "direction": direction,
@@ -1326,12 +1465,7 @@ def _compact_pair(shadow: dict, recon: dict) -> dict | None:
             _exact_str(judgment.get("mode")) == "shadow"
             or _exact_str(judgment.get("authority"))
             == "shadow_declared"),
-        "situation_id": (shadow.get("situation_id")
-                         if isinstance(shadow.get("situation_id"),
-                                       (str, int))
-                         and not isinstance(
-                             shadow.get("situation_id"), bool)
-                         else None),
+        "situation_id": _sit_id(shadow.get("situation_id")),
         "scenarios": scenarios,
     }
 
@@ -1503,6 +1637,16 @@ def _fold(state: dict, records: list[dict]) -> None:
             continue
         _pair_sigs[_k] = _sig
         _deduped_pairs.append(_p)
+    # Contradictions poison the candidate across cycles
+    # (judge10b): a later-cycle contradictory recon/shadow
+    # voided nothing, and replaying the original after a
+    # void resurrected the pair.
+    _raw_poisoned = dict.get(state, "poisoned_keys")
+    _poisoned_keys = {
+        str.__str__(k) for k in (
+            _seq(_raw_poisoned, 100000) or [])
+        if isinstance(k, str) and len(str.__str__(k)) <= 1024}
+    _pair_ambiguous |= _poisoned_keys
     state["pairs"] = [
         _p for _p in _deduped_pairs
         if _fold_key(_p.get("ts"), _p.get("playbook"))
@@ -1515,8 +1659,9 @@ def _fold(state: dict, records: list[dict]) -> None:
     state["shadows"] = shadows = {
         key: row for key, row in shadows.items()
         if isinstance(row, dict)
-        and _exact_str(_dict(row).get("type")) in (
+        and _canon_label(_dict(row).get("type")) in (
             "judgment", "judgment_shadow")
+        and key not in _pair_ambiguous
         and key in (
             _fold_key(row.get("ts"), row.get("playbook")),
             # Legacy raw-spelling key from a pre-judge5c
@@ -1539,21 +1684,54 @@ def _fold(state: dict, records: list[dict]) -> None:
     _shadow_sigs: dict = {}
     _recon_sigs: dict = {}
     _poisoned: set = set(_pair_ambiguous)
+    _known_pairs = {
+        _fold_key(p.get("ts"), p.get("playbook")): p
+        for p in state["pairs"]}
+
+    def _poison(key):
+        _poisoned.add(key)
+        known.discard(key)
+        _known_pairs.pop(key, None)
+        shadows.pop(key, None)
+        state["pairs"] = [
+            _p for _p in state["pairs"]
+            if _fold_key(_p.get("ts"),
+                         _p.get("playbook")) != key]
     for row in records:
-        if _exact_str(row.get("type")) in (
+        if _canon_label(row.get("type")) in (
                 "judgment", "judgment_shadow"):
             if not _word(row.get("ts"), 64) \
                     or not _word(row.get("playbook")):
                 continue  # empty identity joins nothing
             key = _fold_key(row.get("ts"), row.get("playbook"))
             _judgment = _dict(row.get("judgment"))
-            _sig = (_exact_str(_judgment.get("decision")),
+            _sig = ("".join(
+                        ch for ch in _canon_label(
+                            _judgment.get("decision"))
+                        if ch.isalnum()),
                     _fin(_judgment.get("expected_r")),
                     _fin(_judgment.get("confidence")))
             if key in _shadow_sigs \
                     and _shadow_sigs[key] != _sig:
-                _poisoned.add(key)
-                shadows.pop(key, None)
+                _poison(key)
+                continue
+            _stored = _known_pairs.get(key)
+            if _stored is not None and (
+                    (_sig[0] and _stored.get(
+                        "judgment_decision") is not None
+                     and _sig[0] != _stored.get(
+                         "judgment_decision"))
+                    or (_sig[1] is not None
+                        and _fin(_stored.get("expected_r"))
+                        is not None
+                        and _sig[1] != _fin(
+                            _stored.get("expected_r")))
+                    or (_sig[2] is not None
+                        and _fin(_stored.get("confidence"))
+                        is not None
+                        and _sig[2] != _fin(
+                            _stored.get("confidence")))):
+                _poison(key)
                 continue
             _shadow_sigs.setdefault(key, _sig)
             if key in _poisoned:
@@ -1564,7 +1742,7 @@ def _fold(state: dict, records: list[dict]) -> None:
                 except Exception:  # noqa: BLE001, S112
                     continue
             continue
-        if _exact_str(row.get("type")) \
+        if _canon_label(row.get("type")) \
                 != "judgment_reconciliation":
             continue
         if _fin(row.get("horizon_h")) != float(HORIZON_H):
@@ -1579,15 +1757,20 @@ def _fold(state: dict, records: list[dict]) -> None:
                  _fin(row.get("entry")),
                  _fin(row.get("direction")))
         if key in _recon_sigs and _recon_sigs[key] != _rsig:
-            _poisoned.add(key)
-            state["pairs"] = [
-                _p for _p in state["pairs"]
-                if _fold_key(_p.get("ts"),
-                             _p.get("playbook")) != key]
-            known.discard(key)
-            shadows.pop(key, None)
+            _poison(key)
             continue
         _recon_sigs.setdefault(key, _rsig)
+        _stored = _known_pairs.get(key)
+        if _stored is not None and (
+                (_fin(_stored.get("realized_r")) is not None
+                 and _rsig[0] != _fin(
+                     _stored.get("realized_r")))
+                or (_stored.get("direction") is not None
+                    and _rsig[3] is not None
+                    and _rsig[3] != _fin(
+                        _stored.get("direction")))):
+            _poison(key)
+            continue
         if key in _poisoned or key in known:
             continue
         shadow = shadows.get(key)
@@ -1597,9 +1780,13 @@ def _fold(state: dict, records: list[dict]) -> None:
         if pair is not None:
             state["pairs"].append(pair)
             known.add(key)
+            _known_pairs[key] = pair
             done_keys.append(key)
     for key in done_keys:
         shadows.pop(key, None)
+    dict.__setitem__(
+        state, "poisoned_keys",
+        sorted(_poisoned)[-10000:])
     overflow = len(state["pairs"]) - _PAIRS_CAP
     if overflow > 0:
         del state["pairs"][:overflow]
@@ -1684,25 +1871,17 @@ def cycle(state: dict, records: list[dict], *, now=None,
         window = None
     # Journaled stamps/meta are not a secret channel
     # (judge9b): secret-shaped text redacts whole.
-    _secret_re = re.compile(
-        r"(?i)\b(token|secret|password|passwd|pwd|"
-        r"api[_\- ]?key|authorization|bearer)\s*"
-        r"(?:[:=]|\bis\b)?\s*\S+"
-        r"|\b(?:sk|pk)-[A-Za-z0-9_-]{6,}"
-        r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
-        r"|\bAKIA[0-9A-Z]{12,}"
-        r"|\bxox[baprs]-[A-Za-z0-9-]{6,}")
-
     def _redact_deep(value, _depth=0):
         if _depth > 16:
             return None
         if isinstance(value, str):
-            return _secret_re.sub(
-                "<redacted>", str.__str__(value)[:4096])
+            text = str.__str__(value)[:4096]
+            return "<redacted>" if _secret_shaped(text) \
+                else text
         if isinstance(value, dict):
             return {
-                _secret_re.sub("<redacted>", str.__str__(k))
-                if isinstance(k, str) else k:
+                "<redacted>" if isinstance(k, str)
+                and _secret_shaped(k) else k:
                 _redact_deep(v, _depth + 1)
                 for k, v in dict.items(value)}
         if isinstance(value, (list, tuple)):
