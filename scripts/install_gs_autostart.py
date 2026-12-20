@@ -58,25 +58,43 @@ def _argv_guard(parser, argv):
     if len(tokens) > 8:
         parser.error("too many arguments")
     seen = set()
-    for tok in tokens:
+    for idx, tok in enumerate(tokens):
         if tok == "--":
+            if idx + 1 < len(tokens):
+                parser.error(
+                    "unrecognized arguments (value redacted)")
             break
         if type(tok) is not str or len(tok) > 64:
             parser.error("argv must be plain short strings")
         if tok.startswith("--") and len(tok) > 2:
             name = tok[2:].split("=", 1)[0]
             if name not in ("status", "uninstall", "help"):
-                parser.error(f"unknown flag --{name[:40]}")
+                parser.error(
+                    "unrecognized arguments: "
+                    f"--{name[:40]} (value redacted)")
+            if "=" in tok:
+                # Boolean=value: argparse echoed the value
+                # (config10c secret dress).
+                parser.error(
+                    f"argument --{name}: ignored explicit "
+                    "argument (value redacted)")
             if name in seen:
                 parser.error(f"duplicate flag --{name}")
             seen.add(name)
         elif tok.startswith("-") and tok != "-" \
                 and not tok[1].isdigit():
             if tok != "-h":
-                parser.error(f"unknown flag {tok[:40]}")
+                parser.error(
+                    "unrecognized arguments: "
+                    f"{tok.split('=', 1)[0][:40]} "
+                    "(value redacted)")
             if "h" in seen:
                 parser.error("duplicate flag -h")
             seen.add("h")
+        else:
+            # Positional: argparse echoed it verbatim.
+            parser.error(
+                "unrecognized arguments (value redacted)")
     if ("help" in seen or "h" in seen) and len(tokens) > 1:
         parser.error("--help takes no other arguments")
     return tokens

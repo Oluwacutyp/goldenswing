@@ -67,6 +67,10 @@ from .mt5_config import (_encoded_scalar, _encoded_variants,
 from .risk import RiskConfig, RiskGuards, gold_spec
 from ..state_io import validate_state_path
 
+#: Real environ type captured at import (config10a): a
+#: hostile environ double assigned to os.environ must not
+#: pass the type(os.environ) identity check by being it.
+_ENVIRON_TYPE = type(os.environ)
 _ENV_TRUE_WORDS = ("1", "true", "yes", "on")
 _ENV_FALSE_WORDS = ("0", "false", "no", "off")
 
@@ -81,14 +85,25 @@ _CONFUSABLES = {
 }
 
 
+_SMALL_CAPS = str.maketrans({
+    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
+    "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
+    "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
+    "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+    "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
+
+
 def _canon_word(raw) -> str:
     """One canonical word spelling (exec7c): NFKD, format/
     combining chars stripped, homoglyphs folded, casefold.
     "tru\\u0435" / "true\\u2060" read as junk and a gate
-    that defaulted off stayed off."""
+    that defaulted off stayed off.  Small-caps dress folds
+    too (config10a: a ꞯꜱ_ᴀᴜᴛᴏ_ᴇxᴇᴄᴜᴛᴇ twin countermand
+    read as an unrelated var and the exact side armed)."""
     if not isinstance(raw, str):
         return ""
-    decomposed = unicodedata.normalize("NFKD", str.__str__(raw))
+    decomposed = unicodedata.normalize(
+        "NFKD", str.__str__(raw).translate(_SMALL_CAPS))
     kept = []
     for c in decomposed:
         if unicodedata.category(c) in ("Cf", "Mn", "Me"):
@@ -168,18 +183,51 @@ def _stored_env(env=None):
     try:
         if isinstance(env, dict):
             return dict(dict.items(env))
-        if type(env) is type(os.environ) or \
-                type(env).__name__ == "_Environ":
+        if type(env) is _ENVIRON_TYPE:
             return dict(env.items())
         if type(env).__name__ == "mappingproxy":
             return dict(env.items())
         if hasattr(env, "data") and isinstance(env.data, dict):
             return dict(dict.items(env.data))
         if hasattr(env, "items"):
-            return dict(env.items())
+            # Bounded, duplicate-aware (config10a): an
+            # endless items() generator was consumed until
+            # OOM, and duplicate rows collapsed last-wins —
+            # a =0 countermand row vanished under a =1 row.
+            # Past the cap or on conflicting duplicates the
+            # snapshot is unreadable: ambiguous, safest.
+            snapshot: dict = {}
+            for row in env.items():
+                key, val = row
+                if len(snapshot) >= 100_000 \
+                        and key not in snapshot:
+                    return None
+                if key in snapshot \
+                        and not _env_values_agree(
+                            snapshot[key], val):
+                    return None
+                snapshot[key] = val
+            return snapshot
     except Exception:  # noqa: BLE001 - unreadable env
         return None
     return None
+
+
+def _env_values_agree(a, b) -> bool:
+    """Stored-value agreement (config10a): a lying-__eq__
+    twin value agreed with the exact var and a raising
+    __eq__ crashed from_env.  Only same-type plain stored
+    text/bytes/numbers can agree; anything else is a
+    conflicting countermand, never a match."""
+    if type(a) is not type(b):
+        return False
+    if type(a) is str:
+        return str.__str__(a) == str.__str__(b)
+    if type(a) in (bytes, bytearray):
+        return bytes(a) == bytes(b)
+    if type(a) in (bool, int, float):
+        return a == b
+    return a is b
 
 
 _ENV_KEY_LEET = {"0": "o", "1": "i", "3": "e", "4": "a",
@@ -193,7 +241,8 @@ _ENV_KEY_DROP = dict.fromkeys(
 
 def _plain_fold_env_key(text: str) -> tuple:
     if not text.isascii():
-        text = unicodedata.normalize("NFKD", text).lower()
+        text = unicodedata.normalize(
+            "NFKD", text.translate(_SMALL_CAPS)).lower()
         text = "".join(
             _CONFUSABLES.get(c, c) for c in text
             if unicodedata.category(c)
@@ -214,9 +263,12 @@ def _fold_env_key_text(text: str) -> tuple:
     # (b64 R1/TV, rot13 TF/ZG, hex 47/4d, reversed ..SG/..TM,
     # percent/entity markers) — bulk junk keys skip decode.
     _head = text[:2].upper()
+    # Double-encoded heads (config10a): b64-of-b64 GS_/MT5_
+    # starts Uj/VF; a padded b64 tail is encoded dress too.
     if len(text) <= 64 and (_head in (
-            "R1", "TF", "47", "TV", "ZG", "4D")
+            "R1", "TF", "47", "TV", "ZG", "4D", "UJ", "VF")
             or text[-2:].upper() in ("SG", "TM")
+            or text.endswith("=")
             or "%" in text or "&" in text):
         for candidate in _encoded_variants(text):
             for variant in _plain_fold_env_key(candidate):
@@ -239,6 +291,11 @@ def _fold_env_key(key) -> tuple:
         text = str.__str__(key)
     else:
         return ()
+    if len(text) > 512:
+        # Bulk (config10a): huge keys skip the fold cache
+        # (it stored them whole); separator padding still
+        # folds to the var it respells.
+        return _plain_fold_env_key(text)
     return _fold_env_key_text(text)
 
 
@@ -296,10 +353,12 @@ def _env_lookup_index(index, name: str):
             if type(key) is str and key.upper() == name:
                 continue  # exact row, counted in values
             respelled.append(val)
-    if values and any(v != values[0] for v in values[1:]):
+    if values and any(not _env_values_agree(v, values[0])
+                      for v in values[1:]):
         return None, True
     if respelled and (not values or any(
-            v != values[0] for v in respelled)):
+            not _env_values_agree(v, values[0])
+            for v in respelled)):
         return None, True
     return (values[0] if values else None), False
 
@@ -453,6 +512,19 @@ def _exact_int(value) -> int | None:
                 or value.numerator.bit_length() > 63:
             return None
         return value.numerator
+    # Longdouble dress (config10a): an exact integral
+    # longdouble is the int it spells; a hair off integral
+    # is junk, never float64-rounded into one.
+    if isinstance(value, np.floating) \
+            and not isinstance(value, np.bool_):
+        try:
+            exact = Fraction(*value.as_integer_ratio())
+        except (ValueError, OverflowError):
+            return None
+        if exact.denominator != 1 \
+                or exact.numerator.bit_length() > 63:
+            return None
+        return exact.numerator
     return None
 
 
@@ -498,13 +570,21 @@ def _finite_float(value) -> float | None:
 
 
 def _dress_in_bounds(value, lo, hi, lo_exclusive=False):
-    """Exact Decimal/Fraction bound verdict (config9a)."""
+    """Exact Decimal/Fraction/longdouble bound verdict
+    (config9a/10a): a longdouble hair past a cap rounded
+    through float64 and passed as the cap itself."""
     if isinstance(value, Decimal):
         if not value.is_finite():
             return False
         exact = Fraction(value)
     elif isinstance(value, Fraction):
         exact = value
+    elif isinstance(value, np.floating) \
+            and not isinstance(value, np.bool_):
+        try:
+            exact = Fraction(*value.as_integer_ratio())
+        except (ValueError, OverflowError):
+            return False
     else:
         return None
     return exact <= Fraction(Decimal(str(hi))) and (
@@ -592,7 +672,7 @@ def _name_set(value) -> set:
     instead of dropping silently; a container raising
     mid-iteration is an empty set, never a crash."""
     def _canon_name(raw) -> str | None:
-        if not isinstance(raw, str):
+        if not isinstance(raw, str) or len(raw) > 128:
             return None
         name = _canon_word(raw).replace("-", "_")
         return name if re.fullmatch(
@@ -975,6 +1055,21 @@ class RunnerConfig:
         risk-property callback cannot rewrite auto_execute/
         risk/hierarchy after they were judged."""
         _entry = dict(self.__dict__)
+        # Twin authority attrs (config10a): autoexecute /
+        # allow_live / risk_percent riding in __dict__ beside
+        # the exact fields are ambiguous authority — strip
+        # them so no later getattr fallback can read a grant
+        # validate never judged.
+        _twin_folds = {_fold_field(name) for name in (
+            "autoexecute", "auto_execute_enabled",
+            "autotrade", "allow_live", "live_trading",
+            "risk_percent", "max_risk_pct", "paused",
+            "kill_switch", "hierarchy_gate")}
+        for _key in list(self.__dict__):
+            if _key not in self.__dataclass_fields__ \
+                    and _fold_field(_key) in _twin_folds:
+                del self.__dict__[_key]
+                _entry.pop(_key, None)
         _validated: dict = {}
 
         def _get(attr):
@@ -1182,7 +1277,7 @@ class RunnerConfig:
         # the invariants here; the documented explicit disables
         # (0 = off for drawdown / streak / total-risk, the
         # Exness paper loop) and tighter caps stand.
-        if not isinstance(_get("risk"), RiskConfig):
+        if not isinstance(_get("risk"), (RiskConfig, dict)):
             print(f"RunnerConfig: risk={_echo_val(_get('risk'))} "
                   "invalid — default risk book stands",
                   flush=True)
@@ -1195,6 +1290,11 @@ class RunnerConfig:
             _risk = _src  # already our detached copy: clamp in place
         else:
             def _risk_field(name, default):
+                # Nested dict book (config10a): a dict-shaped
+                # risk cap read junk and default-loosened a
+                # tighter cap; stored rows read plain.
+                if isinstance(_src, dict):
+                    return dict.get(_src, name, default)
                 try:
                     return getattr(_src, name)
                 except Exception:  # noqa: BLE001 - forged
@@ -1211,6 +1311,46 @@ class RunnerConfig:
                 require_stops=_risk_field(
                     "require_stops", True))
             self._risk_copy_id = id(_risk)
+        # Synonym caps (config10a): position_limit /
+        # drawdown_limit beside the exact field tightened
+        # nothing — the exact looser cap stood.  A synonym
+        # cap only ever tightens the copied book.
+        _src_rows = {}
+        if isinstance(_src, dict):
+            _src_rows = {k: v for k, v in dict.items(_src)
+                         if type(k) is str}
+        elif isinstance(getattr(_src, "__dict__", None), dict):
+            _src_rows = {k: v for k, v in
+                         dict.items(_src.__dict__)
+                         if type(k) is str}
+        for _field, _synonyms in (
+                ("max_positions",
+                 ("position_limit", "max_position",
+                  "max_open_positions",
+                  "open_position_limit", "positions_max")),
+                ("max_consecutive_losses",
+                 ("max_losses", "consecutive_losses",
+                  "loss_streak_limit", "max_loss_streak"))):
+            for _syn in _synonyms:
+                _cand = _exact_int(_src_rows.get(_syn))
+                _cur = _exact_int(getattr(_risk, _field))
+                if _cand is not None and _cand >= 0 \
+                        and (_cur is None or _cand < _cur):
+                    setattr(_risk, _field, _cand)
+        for _field, _synonyms in (
+                ("max_drawdown_pct",
+                 ("drawdown_limit", "max_drawdown",
+                  "drawdown_pct", "max_loss_pct")),
+                ("max_total_risk_pct",
+                 ("total_risk_limit", "max_total_risk",
+                  "exposure_limit"))):
+            for _syn in _synonyms:
+                _cand = _finite_float(_src_rows.get(_syn))
+                _cur = _finite_float(getattr(_risk, _field))
+                if _cand is not None and _cand > 0 \
+                        and (_cur is None or _cur == 0.0
+                             or _cand < _cur):
+                    setattr(_risk, _field, _cand)
         _set("risk", _risk)
         _pos = _exact_int(_risk.max_positions)
         _risk.max_positions = _pos if _pos is not None \
@@ -1236,10 +1376,46 @@ class RunnerConfig:
         elif type(_risk.require_stops) is not bool:
             _low = _norm_word(_risk.require_stops)
             _risk.require_stops = _low not in _ENV_FALSE_WORDS
-        # Re-apply recorded validated values (config9a TOCTOU).
-        for _pass in range(2):
+        # Re-apply recorded validated values (config9a TOCTOU)
+        # and verify EVERY field (config10a): a setter on the
+        # last re-applied field (risk) armed auto_execute /
+        # loosened risk after its own re-assertion had passed.
+        def _field_matches(_attr, _value) -> bool:
+            try:
+                _got = getattr(self, _attr)
+            except Exception:  # noqa: BLE001 - junk seam
+                return False
+            if _got is _value:
+                return True
+            try:
+                return type(_got) is type(_value) \
+                    and _got == _value
+            except Exception:  # noqa: BLE001 - junk seam
+                return False
+
+        def _matches() -> bool:
+            return all(_field_matches(_attr, _value)
+                       for _attr, _value
+                       in _validated.items())
+
+        for _pass in range(5):
+            # Re-assert only mismatched fields: resetting a
+            # landed field re-fires its setter side effect.
             for _attr, _value in list(_validated.items()):
-                setattr(self, _attr, _value)
+                if not _field_matches(_attr, _value):
+                    setattr(self, _attr, _value)
+            if _matches():
+                return self
+        # Setter keeps rewriting authority: stored-dict write
+        # bypasses setters; a lying getter that still reads
+        # back wrong refuses named (fail closed).
+        for _attr, _value in _validated.items():
+            self.__dict__[_attr] = _value
+        if not _matches():
+            raise ValueError(
+                "RunnerConfig validate could not land "
+                "fail-closed (setter rewrites authority "
+                "fields)")
         return self
 
     def __post_init__(self) -> None:
@@ -1307,6 +1483,141 @@ class RunnerConfig:
                 return float("nan")
             return float(text.strip())
 
+        # Synonym countermands (config10a): GS_AUTOTRADE=0 /
+        # GS_PAUSED=1 / GS_MAX_RISK_PCT tighter /
+        # GS_REQUIRE_HIERARCHY=1 beside a loosening exact var
+        # read inert — the exact side armed/loosened/ungated.
+        # A synonym never arms or loosens on its own; a
+        # tightening or unreadable synonym beside the exact
+        # var keeps the safest side, loudly.
+        def _syn_raw(name):
+            """(value, ambiguous, present) for a synonym var:
+            a respelled-alone synonym (GS_AUTOTRADE for
+            GS_AUTO_TRADE) is present with its value, not
+            ambiguous-absent; disagreeing rows are ambiguous."""
+            if index is None:
+                return None, True, True
+            _exact, _folded = index
+            _values = list(_exact.get(name, []))
+            _seen = set()
+            for _variant in _plain_fold_env_key(name):
+                for _pos, _key, _val in _folded.get(
+                        _variant, []):
+                    if _pos in _seen:
+                        continue
+                    _seen.add(_pos)
+                    if type(_key) is str \
+                            and _key.upper() == name:
+                        continue
+                    _values.append(_val)
+            if not _values:
+                return None, False, False
+            if any(not _env_values_agree(v, _values[0])
+                   for v in _values[1:]):
+                return None, True, True
+            return _values[0], False, True
+
+        def _syn_bools(names):
+            found = []
+            for _name in names:
+                _raw, _amb, _present = _syn_raw(_name)
+                if not _present:
+                    continue
+                if _amb:
+                    found.append(None)
+                    continue
+                _text = _env_text_value(_raw)
+                if _text is None or not _text.strip():
+                    found.append(None)
+                    continue
+                _low = _norm_word(_text.strip())
+                if _low in _ENV_TRUE_WORDS:
+                    found.append(True)
+                elif _low in _ENV_FALSE_WORDS:
+                    found.append(False)
+                else:
+                    _decoded = _encoded_scalar(_text)
+                    if _decoded in ("1", "true", "yes", "on"):
+                        found.append(True)
+                    elif _decoded in ("0", "false", "no",
+                                      "off"):
+                        found.append(False)
+                    else:
+                        found.append(None)
+            return found
+
+        _auto = _env_bool("GS_AUTO_EXECUTE", False, arm=True)
+        if _auto:
+            _blocked = (
+                any(v is not True for v in _syn_bools((
+                    "GS_AUTOTRADE", "GS_AUTO_TRADING",
+                    "GS_AUTO_TRADE", "GS_AUTO_EXECUTION",
+                    "GS_EXECUTE_AUTO",
+                    "GS_AUTO_EXECUTE_ENABLED",
+                    "GS_AUTOPILOT", "GS_LIVE_TRADING",
+                    "GS_TRADING_ENABLED", "GS_ALLOW_LIVE",
+                    "GS_GO_LIVE", "GS_ENABLE_LIVE",
+                    "GS_LIVE")))
+                or any(v is not False for v in _syn_bools((
+                    "GS_PAUSED", "GS_PAUSE",
+                    "GS_PAUSE_TRADING", "GS_HALT",
+                    "GS_HALT_TRADING", "GS_FREEZE_TRADING",
+                    "GS_NO_TRADING", "GS_TRADING_DISABLED",
+                    "GS_EMERGENCY_STOP", "GS_KILL",
+                    "GS_LOCKDOWN")))
+                # GS_KILL_SWITCH is a documented PATH var:
+                # only an exact bool-true reading halts.
+                or any(v is True for v in _syn_bools(
+                    ("GS_KILL_SWITCH",)))
+                or any(v is not True for v in _syn_bools((
+                    "GS_DEMO_ONLY", "GS_PAPER_ONLY"))))
+            if _blocked:
+                print("RunnerConfig: synonym env countermand "
+                      "beside GS_AUTO_EXECUTE — safest False "
+                      "stands", flush=True)
+                _auto = False
+        _risk = _env_float("GS_RISK_PCT", 0.01)
+        for _syn_name, _divisor in (
+                ("GS_MAX_RISK_PCT", 1.0),
+                ("GS_RISK_CAP_PCT", 1.0),
+                ("GS_MAX_RISK_PERCENT", 100.0),
+                ("GS_RISK_PERCENT", 100.0),
+                ("GS_RISK_PERCENTAGE", 100.0)):
+            _raw, _amb, _present = _syn_raw(_syn_name)
+            if not _present:
+                continue
+            _cap = None
+            if not _amb and type(_raw) is str \
+                    and re.fullmatch(
+                        r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|"
+                        r"\.[0-9]+)(?:[eE][+-]?[0-9]+)?",
+                        _raw.strip()):
+                _cap = float(_raw.strip()) / _divisor
+            if _cap is not None and 0.0 < _cap <= 0.10:
+                if _cap < _risk:
+                    print(f"RunnerConfig: {_syn_name} cap "
+                          f"{_cap} tightens risk_pct",
+                          flush=True)
+                    _risk = _cap
+            elif _risk > 0.01:
+                print(f"RunnerConfig: {_syn_name} unreadable "
+                      "beside loosened GS_RISK_PCT — safest "
+                      "0.01 stands", flush=True)
+                _risk = 0.01
+        _hierarchy = _env_bool(
+            "GS_HIERARCHY_REQUIRED", False, safest=True)
+        if any(v is not False for v in _syn_bools((
+                "GS_REQUIRE_HIERARCHY", "GS_HIERARCHY_GATE",
+                "GS_REQUIRE_HIERARCHY_GATE",
+                "GS_HIERARCHY_GATE_REQUIRED"))):
+            _hierarchy = True
+        _confluence = _env_bool(
+            "GS_USE_CONFLUENCE", True, safest=True)
+        if any(v is not False for v in _syn_bools((
+                "GS_CONFLUENCE_REQUIRED",
+                "GS_REQUIRE_CONFLUENCE",
+                "GS_CONFLUENCE_GATE"))):
+            _confluence = True
         _symbol, _sym_amb = _env_lookup_index(index, "GS_SYMBOL")
         _mode, _mode_amb = _env_lookup_index(index, "GS_MODE")
         _bundle, _bundle_amb = _env_lookup_index(
@@ -1319,9 +1630,8 @@ class RunnerConfig:
             mode="swing" if _mode_amb else (
                 _env_text_value(_mode)
                 if _mode is not None else "swing"),
-            auto_execute=_env_bool("GS_AUTO_EXECUTE", False,
-                                   arm=True),
-            risk_pct=_env_float("GS_RISK_PCT", 0.01),
+            auto_execute=_auto,
+            risk_pct=_risk,
             paper_balance=_env_float("GS_PAPER_BALANCE", 10000.0),
             forecast_bundle_path=(
                 Path(_env_text_value(_bundle))
@@ -1329,13 +1639,11 @@ class RunnerConfig:
                 and _env_text_value(_bundle).strip()
                 and not _bundle_amb
                 else DATA_DIR / "forecast_models.joblib"),
-            use_confluence=_env_bool(
-                "GS_USE_CONFLUENCE", True, safest=True),
+            use_confluence=_confluence,
             fixed_lots=(_env_float("GS_FIXED_LOTS", float("nan"))
                         if type(_lots) is str and _lots.strip()
                         and not _lots_amb else None),
-            hierarchy_required=_env_bool(
-                "GS_HIERARCHY_REQUIRED", False, safest=True),
+            hierarchy_required=_hierarchy,
         )
         for key, value in overrides.items():
             if type(key) is not str or key not in cls.__dataclass_fields__:

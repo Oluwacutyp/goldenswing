@@ -20,6 +20,7 @@ import itertools
 import json
 import numbers
 import os
+import re
 import threading
 import unicodedata
 from pathlib import Path, PosixPath, WindowsPath
@@ -112,6 +113,163 @@ def _same_env_value(a, b) -> bool:
 
 _SNAPSHOT_UNSET = object()
 
+#: config10b: synonym / compound / plural spellings a human
+#: operator or another loader reads as the SAME authority
+#: var.  A non-blank synonym countermanding the canonical
+#: value (or standing alone) is ambiguous authority — the
+#: caller fails closed, exactly like a case-variant twin —
+#: never a silent pick of the canonical side while another
+#: read of the env arms a different token/chat/host.  An
+#: agreeing or blank synonym is honest duplicate config.
+#: Owner-id and mirror-id spellings are NOT here: they name
+#: related-but-distinct slots (group chat + owner user is
+#: honest) and are judged semantically below.
+_ENV_SYNONYMS = {
+    "GS_TELEGRAM_BOT_TOKEN": (
+        "GS_TELEGRAM_TOKEN", "GS_BOT_TOKEN",
+        "GS_TELEGRAM_BOT_TOKENS", "GS_TELEGRAM_TOKENS",
+        "GS_TELEGRAM_API_TOKEN", "GS_TELEGRAM_ACCESS_TOKEN",
+        "GS_TELEGRAM_AUTH_TOKEN", "GS_TELEGRAM_BOT_API_TOKEN",
+        "GS_TELEGRAM_BOT_SECRET"),
+    "GS_TELEGRAM_CHAT_ID": (
+        "GS_TELEGRAM_CHAT_IDS", "GS_TELEGRAM_OWNER_CHAT_ID",
+        "GS_OWNER_CHAT_ID", "GS_TELEGRAM_CHAT",
+        "GS_TELEGRAM_OWNER_CHAT"),
+    "GS_TELEGRAM_ALERT_CHAT_IDS": (
+        "GS_TELEGRAM_ALERT_CHAT_ID",
+        "GS_TELEGRAM_ALERT_RECIPIENTS",
+        "GS_TELEGRAM_RECIPIENT_IDS",
+        "GS_TELEGRAM_EXTRA_CHAT_IDS", "GS_ALERT_CHAT_IDS",
+        "GS_TELEGRAM_MIRROR_IDS"),
+    "GS_TELEGRAM_BOT_USERNAME": (
+        "GS_BOT_USERNAME", "GS_TELEGRAM_USERNAME",
+        "GS_TELEGRAM_BOT_USERNAMES", "GS_TELEGRAM_BOT_NAME"),
+    "GS_SMTP_HOST": (
+        "GS_SMTP_SERVER", "GS_SMTP_HOSTS", "GS_SMTP_HOSTNAME",
+        "GS_MAIL_HOST", "GS_MAIL_SERVER", "GS_EMAIL_HOST"),
+    "GS_SMTP_PORT": (
+        "GS_SMTP_PORTS", "GS_MAIL_PORT", "GS_EMAIL_PORT"),
+    "GS_SMTP_USER": (
+        "GS_SMTP_USERNAME", "GS_SMTP_LOGIN", "GS_SMTP_USERS",
+        "GS_MAIL_USER", "GS_MAIL_USERNAME", "GS_EMAIL_USER"),
+    "GS_SMTP_PASSWORD": (
+        "GS_SMTP_PASSWD", "GS_SMTP_PASS", "GS_SMTP_PWD",
+        "GS_SMTP_PASSWORDS", "GS_SMTP_SECRET",
+        "GS_MAIL_PASSWORD", "GS_EMAIL_PASSWORD"),
+    "GS_ALERT_EMAIL_TO": (
+        "GS_ALERT_EMAIL_RECIPIENT", "GS_EMAIL_TO",
+        "GS_ALERT_EMAIL_TOS", "GS_SMTP_RECIPIENT",
+        "GS_MAIL_TO", "GS_ALERT_RECIPIENT_EMAIL"),
+    "GS_ALERT_OUTBOX": (
+        "GS_ALERT_OUTBOX_DIR", "GS_ALERT_OUTBOX_PATH",
+        "GS_OUTBOX", "GS_OUTBOX_DIR", "GS_TELEGRAM_OUTBOX"),
+}
+
+#: Owner-user spellings (config10b): judged against the
+#: sender chat semantically — the mirror named here, or a
+#: second positive owner beside a DM chat, countermands.
+_OWNER_SYNONYMS = (
+    "GS_TELEGRAM_OWNER_ID", "GS_OWNER_ID",
+    "GS_TELEGRAM_OWNER_USER_ID", "GS_OWNER_USER_ID",
+    "GS_TELEGRAM_USER_ID")
+
+#: Mirror-recipient spellings (config10b): judged against
+#: the effective extra recipients semantically.
+_MIRROR_SYNONYMS = (
+    "GS_TELEGRAM_MIRROR_ID", "GS_MIRROR_ID",
+    "GS_TELEGRAM_MIRROR_CHAT_ID", "GS_MIRROR_CHAT_ID",
+    "GS_TELEGRAM_MIRROR_RECIPIENT_ID")
+
+_MIRROR_ID = "8858363750"
+
+
+def _key_kind(key, name: str):
+    """``"exact"`` / ``"dressed"`` / None for an environ key
+    naming ``name``.  Length is judged on the stored value
+    before any copy (config10b: a huge dressed key was
+    copied whole per authority read)."""
+    if type(key) is str:
+        if len(key) == len(name) and key.isascii() \
+                and key.upper() == name:
+            return "exact"
+    elif isinstance(key, str):
+        if str.__len__(key) == len(name):
+            stored = exact_str(key)
+            if stored is not None and stored.isascii() \
+                    and stored.upper() == name:
+                return "dressed"
+    elif type(key) is bytes and len(key) == len(name) \
+            and key.isascii() \
+            and key.upper() == name.encode("ascii"):
+        return "dressed"
+    return None
+
+
+def _blank_env_value(value) -> bool:
+    text = exact_str(value) if isinstance(value, str) else None
+    return text is not None and not text.strip()
+
+
+def _canon_id_text(value):
+    """Canonical telegram-id text for synonym agreement, or
+    None: respellings (``+0885...``) name the same id."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        if int.bit_length(value) > 64:
+            return None
+        exact = int.__int__(value)
+        return str(exact) if exact else None
+    text = exact_str(value) if isinstance(value, str) else None
+    if text is None or len(text) > 64:
+        return None
+    text = text.strip()
+    sign = ""
+    if text[:1] in ("+", "-"):
+        sign, text = text[0], text[1:]
+    if not text or not all("0" <= c <= "9" for c in text):
+        return None
+    digits = text.lstrip("0")
+    if not digits or len(digits) > 19:
+        return None
+    return ("-" if sign == "-" else "") + digits
+
+
+def _synonym_agrees(name: str, canonical, synonym) -> bool:
+    if _same_env_value(canonical, synonym):
+        return True
+    if name in ("GS_TELEGRAM_CHAT_ID",
+                "GS_TELEGRAM_ALERT_CHAT_IDS"):
+        # Id spellings / list separators are not a second
+        # authority when they name the same recipients.
+        def _ids(value):
+            text = exact_str(value) \
+                if isinstance(value, str) else None
+            if text is None or len(text) > 65536:
+                single = _canon_id_text(value)
+                return {single} if single else None
+            out = set()
+            for chunk in re.split(r"[,;\s]+", text.strip()):
+                if chunk:
+                    canon = _canon_id_text(chunk)
+                    if canon is None:
+                        return None
+                    out.add(canon)
+            return out
+        left, right = _ids(canonical), _ids(synonym)
+        return left is not None and left == right
+    if name in ("GS_TELEGRAM_BOT_USERNAME", "GS_SMTP_HOST",
+                "GS_SMTP_USER", "GS_ALERT_EMAIL_TO"):
+        # Case is spelling, not authority, for these slots.
+        left = exact_str(canonical) \
+            if isinstance(canonical, str) else None
+        right = exact_str(synonym) \
+            if isinstance(synonym, str) else None
+        return left is not None and right is not None \
+            and left.strip().casefold() \
+            == right.strip().casefold()
+    return False
+
 
 def _env_authority(name: str, snapshot=_SNAPSHOT_UNSET):
     """``(value, ambiguous, present)`` for an authority var.
@@ -122,43 +280,168 @@ def _env_authority(name: str, snapshot=_SNAPSHOT_UNSET):
     the caller fails closed, never a silent pick of the
     exact-case side.  Keys must be exact ASCII str: a
     homoglyph / zero-width / padded / encoded (percent,
-    entity, base64, hex, rot13, reversed, leet) key names
-    nobody, and a dotless-ı key whose upper() folds to the
-    var name is a respelling, not the var.  config9b: a
-    TYPE-DRESSED twin whose stored text IS the var name — a
-    str-subclass key with eq lying False so both rows
-    coexist, or a bytes key — is a second, contradictory
-    read of the same var: ambiguous, fail closed, never
-    silently ignored beside the exact row (and a lone
-    dressed token is configured-but-invalid, not absent)."""
+    entity, base64, hex, rot13, reversed, leet, small-caps,
+    double-encoded) key names nobody, and a dotless-ı key
+    whose upper() folds to the var name is a respelling, not
+    the var.  config9b: a TYPE-DRESSED twin whose stored
+    text IS the var name — a str-subclass key with eq lying
+    False so both rows coexist, or a bytes key — is a second,
+    contradictory read of the same var: ambiguous, fail
+    closed, never silently ignored beside the exact row (and
+    a lone dressed token is configured-but-invalid, not
+    absent).  config10b: a synonym/compound/plural key
+    (``_ENV_SYNONYMS``) with a non-blank value countermanding
+    the canonical var — or standing alone — is the same
+    ambiguity in readable English; agreeing/blank synonyms
+    stay live."""
     rows = _stored_env() if snapshot is _SNAPSHOT_UNSET \
         else snapshot
     if rows is None:
         return None, True, False   # unreadable: fail closed
+    synonyms = _ENV_SYNONYMS.get(name, ())
     values = []
+    synonym_values = []
     dressed = False
     for key, val in rows.items():
-        if type(key) is str:
-            if len(key) == len(name) and key.isascii() \
-                    and key.upper() == name:
-                values.append(val)
-        elif isinstance(key, str):
-            stored = exact_str(key)
-            if stored is not None and len(stored) == len(name) \
-                    and stored.isascii() \
-                    and stored.upper() == name:
-                dressed = True
-        elif type(key) is bytes and len(key) == len(name) \
-                and key.isascii() \
-                and key.upper() == name.encode("ascii"):
+        kind = _key_kind(key, name)
+        if kind == "exact":
+            values.append(val)
+            continue
+        if kind == "dressed":
             dressed = True
+            continue
+        for synonym in synonyms:
+            kind = _key_kind(key, synonym)
+            if kind == "exact":
+                if not _blank_env_value(val):
+                    synonym_values.append(val)
+                break
+            if kind == "dressed":
+                dressed = True
+                break
     if dressed:
+        return None, True, True
+    if synonym_values and (not values or any(
+            not _synonym_agrees(name, values[0], synonym)
+            for synonym in synonym_values)):
         return None, True, True
     if not values:
         return None, False, False
     if any(not _same_env_value(values[0], v) for v in values[1:]):
         return None, True, True
     return values[0], False, True
+
+
+def _env_named_values(snapshot, names):
+    """``(non-blank values, dressed)`` for exact environ keys
+    naming any of ``names`` in a construction snapshot.
+    Unreadable snapshot names nobody (explicit config keeps
+    the path it always had)."""
+    if snapshot is None:
+        return [], False
+    values = []
+    dressed = False
+    for key, val in snapshot.items():
+        for name in names:
+            kind = _key_kind(key, name)
+            if kind == "exact":
+                if not _blank_env_value(val):
+                    values.append(val)
+                break
+            if kind == "dressed":
+                dressed = True
+                break
+    return values, dressed
+
+
+def _owner_synonym_countermand(snapshot, chat_id) -> bool:
+    """config10b: the env as a whole must not claim the
+    mirror (or a second positive owner beside a DM chat) as
+    command authority while the sender treats it as
+    receive-only.  Group chat + one distinct positive owner
+    user is honest; junk owner spellings name nobody (the
+    runner gate already reads them unset)."""
+    values, dressed = _env_named_values(
+        snapshot, _OWNER_SYNONYMS)
+    if dressed:
+        return True
+    owners = set()
+    for value in values:
+        canon = _canon_id_text(value)
+        if canon is None or canon.startswith("-"):
+            continue
+        if canon == _MIRROR_ID:
+            return True
+        owners.add(canon)
+    if len(owners) > 1:
+        return True
+    chat = _canon_id_text(chat_id)
+    return bool(owners and chat is not None
+                and not chat.startswith("-")
+                and owners != {chat})
+
+
+def _mirror_synonym_countermand(snapshot, recipients) -> bool:
+    """config10b: a mirror-id spelling naming somebody
+    outside the effective extra recipients (or junk) was
+    ignored while signals mirrored to the default — the
+    mirror leg fails closed instead."""
+    values, dressed = _env_named_values(
+        snapshot, _MIRROR_SYNONYMS)
+    if dressed:
+        return True
+    for value in values:
+        canon = _canon_id_text(value)
+        if canon is None or canon not in recipients:
+            return True
+    return False
+
+
+#: Secret dress (config10b): compound labels
+#: (``smtp_password=``, ``refresh_token=``,
+#: ``client_secret=`` — no word boundary inside a compound
+#: name), bare ``session=``/``sid=``/``pwd=``/``pass=``,
+#: leet labels (``p@ssw0rd=``, ``s3cret=``, ``t0ken=``),
+#: Basic/Digest auth blobs and cookie headers rode error
+#: detail / mail body verbatim.  Strong labels keep the
+#: historical space/``is`` separator (``password is X``);
+#: weak labels (pass/session/auth/...) require ``:``/``=``
+#: so honest prose ("session open") is not redacted whole.
+_STRONG_LABEL = (
+    r"(?:access[\s_-]?token|api[\s_-]?(?:key|token|secret)"
+    r"|secret[\s_-]?key|private[\s_-]?(?:key|token)"
+    r"|seed[\s_-]?phrase|recovery[\s_-]?phrase"
+    r"|auth[\s_-]?code|passkey|mnemonic|passphrase"
+    r"|passcode|password|passwd|credentials?|cookie"
+    r"|token|secret|otp|totp|iban|cvv"
+    r"|p[@a4]ssw[o0]rd|p[@a4]sswd|s[e3]cr[e3]t"
+    r"|t[o0]k[e3]n|c[o0]{2}kie)")
+_WEAK_LABEL = (
+    r"(?:session[\s_-]?(?:id|token|key)|session|sid|jwt"
+    r"|authorization|auth|pwd|pass"
+    r"|s[e3]ss[i1][o0]n|[@a]uth)")
+_SECRET_SHAPE_RE = re.compile(
+    r"(?:[A-Za-z0-9]+[._-])*" + _STRONG_LABEL
+    + r"s?(?:[._-][A-Za-z0-9]+)*"
+    r"\s*(?:[:=]|=>|->|\bis\b|\s)\s*"
+    r"(?:(?:Bearer|Basic|Digest)\s+)?"
+    r"(?:\"[^\"]*\"|'[^']*'|\S+)"
+    r"|(?:[A-Za-z0-9]+[._-])*" + _WEAK_LABEL
+    + r"s?(?:[._-][A-Za-z0-9]+)*"
+    r"\s*(?:[:=]|=>|->)\s*"
+    r"(?:(?:Bearer|Basic|Digest)\s+)?"
+    r"(?:\"[^\"]*\"|'[^']*'|\S+)"
+    r"|\b(?:Bearer|Basic|Digest)\s+[A-Za-z0-9._~+/=-]{4,}"
+    r"|\b\d{5,}:[A-Za-z0-9_-]{20,}\b"
+    r"|\b(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)"
+    r"[A-Za-z0-9_-]{8,}\b"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+    r"|(?:[A-Za-z0-9]+[._-])+key"
+    r"\s*(?:[:=]|\bis\b)\s*\S+", re.IGNORECASE)
+
+
+def _redact_secret_shapes(text: str) -> str:
+    return _SECRET_SHAPE_RE.sub("<redacted>", text)
 
 
 def _usable_path(value) -> Path | None:

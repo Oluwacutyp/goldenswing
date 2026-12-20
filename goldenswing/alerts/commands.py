@@ -1020,14 +1020,20 @@ def _alert_recipient_ids() -> set[str]:
     lying environ get() forged recipients and a raising one
     crashed the /start branch (tg7a); ambiguous case-variant
     duplicates / unreadable environ welcome nobody."""
-    from .outbox import _env_authority
+    from .outbox import _env_authority, _mirror_synonym_countermand, _stored_env
+    _env = _stored_env()
     raw, ambiguous, present = _env_authority(
-        "GS_TELEGRAM_ALERT_CHAT_IDS")
+        "GS_TELEGRAM_ALERT_CHAT_IDS", _env)
     if ambiguous:
         return set()
     if not present:
         raw = "8858363750"
-    return set(_parse_recipient_ids(raw))
+    recipients = set(_parse_recipient_ids(raw))
+    # config10b: a mirror-id spelling naming an outsider
+    # countermands the recipient set — welcome nobody.
+    if _mirror_synonym_countermand(_env, recipients):
+        return set()
+    return recipients
 
 
 def _msg_of(update) -> dict:

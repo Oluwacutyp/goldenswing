@@ -265,25 +265,14 @@ def _redact_password(text: str, password: str) -> str:
     return out
 
 
-_SECRET_SHAPE_RE = re.compile(
-    r"(?i)\b(?:access[\s_-]?token|api[\s_-]?key|"
-    r"secret[\s_-]?key|private[\s_-]?key|token|secret|"
-    # tg10b: credential synonyms tg8c did not name rode
-    # the email body verbatim (seedphrase/authcode/...).
-    r"seed[\s_-]?phrase|recovery[\s_-]?phrase|"
-    r"auth[\s_-]?code|passkey|session[\s_-]?id|"
-    r"mnemonic|passphrase|passcode|cookie|otp|totp|"
-    r"iban|cvv|password|passwd|auth|credential)"
-    r"\s*(?:[:=]|\bis\b|\s)\s*\S+"
-    r"|\bBearer\s+\S+"
-    r"|\b\d{5,}:[A-Za-z0-9_-]{20,}\b"
-    r"|\b(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)"
-    r"[A-Za-z0-9_-]{8,}\b"
-    r"|\bAKIA[0-9A-Z]{16}\b")
+# config10b: one shared secret-shape redactor (outbox) —
+# compound/leet/session/Basic/cookie dress leaked past the
+# email-only copy, and Telegram detail knew none of it.
+_SECRET_SHAPE_RE = outbox._SECRET_SHAPE_RE
 
 
 def _redact_secret_shapes(text: str) -> str:
-    return _SECRET_SHAPE_RE.sub("<redacted>", text)
+    return outbox._redact_secret_shapes(text)
 
 
 class EmailSender:
@@ -451,6 +440,9 @@ class EmailSender:
                     "<redacted>")
         out = re.sub(r"/bot[^/\s\"']+", "/bot<redacted>", out)
         out = re.sub(r"\bbot\d+:[A-Za-z0-9_\-]+", "bot<redacted>", out)
+        # config10b: generic secret dress (compound labels,
+        # session/cookie/Basic blobs) never rides detail.
+        out = _redact_secret_shapes(out)
         return out[:_DETAIL_CAP]
 
     def _config(self):

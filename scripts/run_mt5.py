@@ -150,7 +150,9 @@ def _env_lookup(snapshot: dict, name: str):
         twins = [v for k, v in snapshot.items()
                  if type(k) is str and len(k) <= 160
                  and k.upper() != name
-                 and stem in _decoded_stems(k)
+                 and (stem in _decoded_stems(k)
+                      or stem in
+                      _decoded_authority_stems(k))
                  and not (type(v) is str and not v.strip())]
         if twins and (not values or any(
                 type(v) is not str or v != values[0]
@@ -289,13 +291,22 @@ _DOTENV_CONFUSABLES = str.maketrans({
     "\u0455": "s", "\u04bb": "h", "\u03bf": "o"})
 _DOTENV_INVISIBLE = dict.fromkeys(
     map(ord, "\u200b\u200c\u200d\ufeff\u00ad\u2060"), None)
+# Small-caps letters (config10c, mirror of autostart_lib):
+# NFKD does not fold them; a small-caps countermand key
+# stemmed to junk beside the exact grant.
+_SMALLCAPS = str.maketrans({
+    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
+    "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
+    "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
+    "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+    "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
 
 
 def _dotenv_canonical(text: str) -> str:
     """Respelling-insensitive form (fullwidth folds, invisible
     chars dropped, homoglyphs folded) for near-miss naming."""
     return unicodedata.normalize("NFKC", text).translate(
-        _DOTENV_INVISIBLE).translate(
+        _SMALLCAPS).translate(_DOTENV_INVISIBLE).translate(
             _DOTENV_CONFUSABLES).strip().upper()
 
 
@@ -314,6 +325,7 @@ def _env_stem(text) -> str:
     if type(text) is not str:
         return ""
     folded = unicodedata.normalize("NFKD", text)
+    folded = folded.translate(_SMALLCAPS)
     folded = folded.translate(
         str.maketrans({"\u0430": "a", "\u0435": "e",
                        "\u043e": "o", "\u0440": "p",
@@ -338,7 +350,7 @@ def _decoded_texts(text) -> set:
         return set()
     seen = {text}
     frontier = [text]
-    for _depth in range(3):
+    for _depth in range(4):
         nxt = []
         for cur in frontier:
             cands = [cur.translate(_ROT13), cur[::-1],
@@ -390,7 +402,7 @@ def _decoded_texts(text) -> set:
                         and cand not in seen:
                     seen.add(cand)
                     nxt.append(cand)
-            if len(seen) > 96:
+            if len(seen) > 192:
                 return seen
         frontier = nxt
         if not frontier:
@@ -398,10 +410,22 @@ def _decoded_texts(text) -> set:
     return seen
 
 
+_DECODED_STEMS_CACHE: dict = {}
+
+
 def _decoded_stems(text) -> set:
-    return {stem for stem in
-            (_env_stem(t) for t in _decoded_texts(text))
-            if stem}
+    # Bounded memo (config10c): depth-4 decoding per preset
+    # row per authority key made startup quadratic.
+    if type(text) is str and text in _DECODED_STEMS_CACHE:
+        return set(_DECODED_STEMS_CACHE[text])
+    stems = {stem for stem in
+             (_env_stem(t) for t in _decoded_texts(text))
+             if stem}
+    if type(text) is str and len(text) <= 256:
+        if len(_DECODED_STEMS_CACHE) >= 4096:
+            _DECODED_STEMS_CACHE.clear()
+        _DECODED_STEMS_CACHE[text] = frozenset(stems)
+    return stems
 
 
 #: .env keys whose conflicting duplicates must never last-win
@@ -425,6 +449,147 @@ _DOTENV_AUTHORITY_SAFEST = {
     "GS_TELEGRAM_BOT_USERNAME": "",
     "GS_TERMINAL_HOST": "127.0.0.1",
 }
+
+#: Every authority name, exact stems, and synonym spellings
+#: (config10c): a countermand under a synonym/plural/compound
+#: name (GS_MT5_LIVE_ALLOWED, GS_MT5_ALLOW_LIVES,
+#: GS_MT5_ALLOW_LIVE_EXTRA, XGS_MT5_ALLOW_LIVE) is still that
+#: countermand — alone it grants nothing, beside a differing
+#: exact row it is conflict evidence, in .env, presets and
+#: spawn env alike (mirror of autostart_lib, wider map).
+_AUTHORITY_NAMES_ALL = tuple(_DOTENV_AUTHORITY_SAFEST) + (
+    "GS_RISK_PCT", "GS_MT5_DETACHED", "GS_MT5_SUPERVISOR_PID")
+_AUTHORITY_STEM_TO_NAME = {
+    _env_stem(n): n for n in _AUTHORITY_NAMES_ALL}
+_AUTHORITY_SYNONYMS = {
+    _env_stem(alias): canon for alias, canon in (
+        ("GS_ALLOW_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_LIVE_ALLOWED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_ENABLE_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_ALLOW_REAL", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_REAL_MONEY", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_LIVE_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_GO_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("ALLOW_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_AUTOTRADE", "GS_AUTO_EXECUTE"),
+        ("GS_AUTOSTART_INSTALL", "GS_AUTOSTART_SELF_INSTALL"),
+        ("GS_SELF_INSTALL_AUTOSTART",
+         "GS_AUTOSTART_SELF_INSTALL"),
+    )}
+
+
+def _authority_name_for_stem(stem: str):
+    """Canonical authority name for an exact/synonym/plural/
+    compound stem, else None."""
+    if stem in _AUTHORITY_STEM_TO_NAME:
+        return _AUTHORITY_STEM_TO_NAME[stem]
+    if stem in _AUTHORITY_SYNONYMS:
+        return _AUTHORITY_SYNONYMS[stem]
+    for auth_stem, name in _AUTHORITY_STEM_TO_NAME.items():
+        if len(stem) > len(auth_stem) and (
+                stem.startswith(auth_stem)
+                or stem.endswith(auth_stem)):
+            return name
+    return None
+
+
+def _decoded_authority_names(text) -> set:
+    return {name for name in (
+        _authority_name_for_stem(stem)
+        for stem in _decoded_stems(text)) if name}
+
+
+def _decoded_authority_stems(text) -> set:
+    return {_env_stem(n)
+            for n in _decoded_authority_names(text)}
+
+
+def _is_authority_alias_key(key) -> bool:
+    if type(key) is not str:
+        return False
+    name = _authority_name_for_stem(_env_stem(key))
+    return name is not None and key.upper() != name
+
+
+#: Boolean safest/loose value synonyms (config10c): a .env
+#: countermand spelled false/demo/%30/MA== beats a loose
+#: preset exactly like the exact "0" does.
+_SAFEST_VALUE_SYNONYMS = {
+    "0": frozenset({"0", "false", "no", "off", "disabled",
+                    "disable", "demo", "never", "stop",
+                    "none"}),
+    "1": frozenset({"1", "true", "yes", "on", "enabled",
+                    "enable"}),
+}
+
+
+def _value_tokens(val) -> set:
+    tokens = set()
+    if type(val) is not str:
+        return tokens
+    for text in _decoded_texts(val.strip().strip("\"'")):
+        tokens.add(text.strip().strip("\"'").casefold())
+        tokens.update(
+            t.casefold() for t in re.split(
+                r"[^A-Za-z0-9]+", text) if t)
+    return tokens
+
+
+def _value_is_safest(val, safest) -> bool:
+    return bool(_value_tokens(val)
+                & _SAFEST_VALUE_SYNONYMS.get(safest, frozenset()))
+
+
+def _value_is_loose(val, safest) -> bool:
+    opposite = "1" if safest == "0" else "0"
+    return bool(_value_tokens(val)
+                & _SAFEST_VALUE_SYNONYMS.get(opposite,
+                                             frozenset()))
+
+
+_PROFILE_ROOT_KEYS = frozenset({
+    "SYSTEMROOT", "WINDIR", "APPDATA", "LOCALAPPDATA",
+    "USERPROFILE", "HOME", "TEMP", "TMP", "PROGRAMFILES",
+    "PROGRAMFILES(X86)", "PROGRAMDATA"})
+
+
+def _profile_root_ok(key, val) -> bool:
+    """Profile/system roots ride a spawn only as absolute
+    local paths (config10c): relative/UNC APPDATA/SYSTEMROOT/
+    TEMP redirects the child's user-site/profile/temp."""
+    if type(key) is not str or type(val) is not str:
+        return False
+    if _dotenv_canonical(key) not in _PROFILE_ROOT_KEYS:
+        return True
+    text = val.strip().strip('"').strip()
+    if not text or text.startswith(("\\\\", "//")):
+        return False
+    return bool(re.match(r"^[A-Za-z]:[\\/]", text)
+                or (text.startswith("/") and os.name != "nt"))
+
+
+def _bulk_prefilter(rows: dict) -> dict:
+    """Bound decode work on a bulk environ (config10c):
+    thousands of rows each ran the decoding lattice before
+    the bulk cap — a spawn/startup hang."""
+    if len(rows) <= 1024:
+        return rows
+    priority, rest = {}, {}
+    for key, val in rows.items():
+        canon = _dotenv_canonical(key) \
+            if type(key) is str else ""
+        if canon in _PROFILE_ROOT_KEYS or canon == "PATH" \
+                or canon.startswith(("GS_", "MT5_")):
+            priority[key] = val
+        elif len(rest) < 256:
+            rest[key] = val
+    merged = dict(list(priority.items())[:2048])
+    for key, val in rest.items():
+        if len(merged) >= 2048:
+            break
+        merged.setdefault(key, val)
+    return merged
 
 
 def _load_dotenv() -> int:
@@ -457,25 +622,58 @@ def _load_dotenv() -> int:
         # a ~500KB single diagnostic line.
         msg = msg[:300]
         if _say_state[0] < 20:
-            print(msg, flush=True)
+            # A closed/forged stdout must not crash startup
+            # out of a diagnostic (config10c).
+            with contextlib.suppress(Exception):
+                print(msg, flush=True)
             _say_state[0] += 1
         else:
             _say_state[1] += 1
 
-    def _poison(key: str, why: str) -> None:
+    # Countermands seen before any grant (config10c): order
+    # must not decide authority — an encoded/alias/malformed
+    # countermand FIRST then the exact grant armed live,
+    # while the same lines reversed poisoned to safest.
+    _countermanded: set[str] = set()
+
+    def _poison(key: str, why: str, twin_value=None) -> None:
         # A malformed/respelled duplicate line (config8c) is
         # conflict evidence against the value an earlier line
         # loaded: skipping it left GS_MT5_ALLOW_LIVE=1 armed
         # under a countermand the owner typo'd.  Safest stands.
         safest = _DOTENV_AUTHORITY_SAFEST.get(key)
-        if safest is None or key not in loaded_keys \
-                or _loaded_values.get(key) == safest:
+        if safest is None:
             return
-        _say(f"MT5 startup: .env {key} {why} after a set "
-             f"value — safest value {safest!r} stands")
-        os.environ[key] = safest
-        _authority_seen[key] = safest
-        _loaded_values[key] = safest
+        # A loose twin is a grant in dress, not a countermand:
+        # it never blocks a later agreeing exact grant.
+        if safest in ("0", "1") and not (
+                type(twin_value) is str
+                and _value_is_loose(twin_value, safest)
+                and not _value_is_safest(twin_value, safest)):
+            _countermanded.add(key)
+        if key in loaded_keys:
+            if _loaded_values.get(key) == safest:
+                return
+            _say(f"MT5 startup: .env {key} {why} after a set "
+                 f"value — safest value {safest!r} stands")
+            os.environ[key] = safest
+            _authority_seen[key] = safest
+            _loaded_values[key] = safest
+            return
+        # Countermand in .env vs a loose exact preset
+        # (config10c): safest beats the preset even when no
+        # exact .env line ever loads.
+        if safest in ("0", "1") and key in _countermanded:
+            _pv, _pamb = _env_lookup(_preset, key)
+            if _pamb or (type(_pv) is str and _pv.strip()
+                         and not _value_is_safest(_pv, safest)):
+                _say(f"MT5 startup: .env {key} {why} "
+                     f"countermands the explicit env — "
+                     f"safest value {safest!r} stands")
+                os.environ[key] = safest
+                _authority_seen[key] = safest
+                _loaded_values[key] = safest
+                loaded_keys.add(key)
 
     # Respelled presets (config8c): a fullwidth/padded/zero-
     # width/homoglyph key carrying the owner's explicit safe
@@ -490,18 +688,22 @@ def _load_dotenv() -> int:
         "GS_MT5_SUPERVISOR_PID")
     _authority_stems = {_env_stem(n): n
                         for n in _authority_names}
+    if len(_preset) > 1024:
+        # Bulk preset (config10c): decoding every row hung
+        # startup; authority loosening fails closed and only
+        # owner/system-shaped rows are examined.
+        _preset_unreadable = True
     _preset_rows = []
-    for _pk, _pv in _preset.items():
+    for _pk, _pv in _bulk_prefilter(_preset).items():
         if type(_pk) is str:
             _stems = _decoded_stems(_pk)
             _preset_rows.append((_pk, _pv, _stems))
             _preset_canon.setdefault(
                 _dotenv_canonical(_pk), []).append(_pv)
-            # Encoded preset dress (config9c) blocks loosening
-            # exactly like a respelled preset.
-            for _stem in _stems:
-                _name = _authority_stems.get(_stem)
-                if _name and _dotenv_canonical(_pk) != _name:
+            # Encoded/alias preset dress (config9c/10c) blocks
+            # loosening exactly like a respelled preset.
+            for _name in _decoded_authority_names(_pk):
+                if _dotenv_canonical(_pk) != _name:
                     _preset_canon.setdefault(
                         _name, []).append(_pv)
         elif isinstance(_pk, (str, bytes)):
@@ -522,11 +724,10 @@ def _load_dotenv() -> int:
         for _pk, _pv, _stems in _preset_rows:
             if type(_pv) is not str:
                 continue
-            if _pk.upper() != _key and _env_stem(_key) \
-                    not in _stems:
+            if _pk.upper() != _key and _key not in \
+                    _decoded_authority_names(_pk):
                 continue
-            _vals = {t.strip() for t in _decoded_texts(_pv)}
-            if _safest in _vals:
+            if _value_is_safest(_pv, _safest):
                 _counter = True
             elif _pk.upper() == _key and _pv.strip():
                 _loose = True
@@ -547,6 +748,23 @@ def _load_dotenv() -> int:
     # A symlink to a regular file loads (config5a: the capped
     # helper's lstat silently refused it); a dangling symlink/
     # FIFO/dir is named loudly, never "not found".
+    def _identity():
+        rows = []
+        for _p in (env_path, env_path.parent):
+            try:
+                _st = os.lstat(_p)
+                rows.append((_st.st_dev, _st.st_ino,
+                             _st.st_mode))
+            except OSError:
+                rows.append(None)
+        try:
+            _st = os.stat(env_path)
+            rows.append((_st.st_dev, _st.st_ino, _st.st_mode))
+        except OSError:
+            rows.append(None)
+        return tuple(rows)
+
+    _identity_before = _identity()
     raw_bytes = _read_capped_regular_file(env_path, cap=1_000_000)
     if raw_bytes is None and env_path.is_symlink():
         try:
@@ -573,6 +791,12 @@ def _load_dotenv() -> int:
                   "regular file — skipped (not loaded)")
             return 0
         raw_bytes = b"x" * (1_000_001)  # oversized: named below
+    if _identity() != _identity_before:
+        # .env or its ancestor swapped mid-read (config10c):
+        # the bytes are not the file that was checked.
+        _say(f"MT5 startup: .env at {env_path} was swapped "
+             "during read — not loaded")
+        return 0
     if len(raw_bytes) > 1_000_000:
         # A real .env is a handful of lines; a megabyte-plus
         # file is corrupt and parsing it is a startup sink.
@@ -610,22 +834,91 @@ def _load_dotenv() -> int:
     # smuggling GS_TELEGRAM_CHAT_ID).  CRLF still works via the
     # \r strip; a bare \r inside a line is a control char and
     # the line is skipped below.
-    for raw in text.split("\n"):
+    _swallow_until = None  # multiline value/comment closer
+    _lines = text.split("\n")
+    for _line_idx, raw in enumerate(_lines):
         line = raw.strip().lstrip("\ufeff").strip()
+        if _swallow_until is not None:
+            # Inside a multiline quoted/backtick/triple-quoted/
+            # command-substitution/block-comment value
+            # (config10c): inner lines are value text, never
+            # assignments — a smuggled GS_MT5_ALLOW_LIVE=1 on
+            # the inner line loaded as a real grant.
+            if _swallow_until in line:
+                _swallow_until = None
+            continue
         if not line or line.startswith("#"):
             continue
+        if line.startswith("/*") and "*/" not in line[2:]:
+            _swallow_until = "*/"
+            continue
+        _eq_val = line.partition("=")[2].strip() \
+            if "=" in line else ""
+        _opener = None
+        for _delim in (chr(34)*3, chr(39)*3, chr(34), chr(39), chr(96)):
+            if _eq_val.startswith(_delim) and _delim not in \
+                    _eq_val[len(_delim):]:
+                _opener = _delim
+                break
+        if _opener is None and "$(" in _eq_val \
+                and ")" not in _eq_val.split("$(", 1)[1]:
+            _opener = ")"
+        if _opener is not None and not any(
+                _opener in later
+                for later in _lines[_line_idx + 1:]):
+            # No closer anywhere: an unterminated quote on
+            # one line, not a multiline value — the normal
+            # malformed-line path skips it and honest lines
+            # after it still load.
+            _opener = None
+        if _opener is not None:
+            _swallow_until = _opener
+            _k0 = line.partition("=")[0].strip().upper()
+            _names = _decoded_authority_names(_k0)
+            for _name in _names:
+                _poison(_name, "has a multiline duplicate",
+                        twin_value=_eq_val)
+            _say("MT5 startup: .env multiline value — "
+                 "block skipped, inner lines never load")
+            continue
+        # Dressed countermand lines (config10c): PowerShell
+        # $env:/[Environment]::, YAML key: value, declare/set/
+        # setx dress in a .env was inert beside the grant.
+        _dressed = bool(re.match(
+            r"(?i)(\$env:|\[Environment\]::|declare\s|"
+            r"setx?\s|[A-Za-z0-9_]+\s*:(?!=)|"
+            r"[A-Za-z0-9_]+\s*:=)", line))
+        if _dressed:
+            _hit = False
+            for _tok in re.findall(
+                    r"[A-Za-z0-9_.\-]{4,}", line):
+                for _name in _decoded_authority_names(_tok):
+                    _sf = _DOTENV_AUTHORITY_SAFEST.get(_name)
+                    if _sf in ("0", "1") and \
+                            _value_is_safest(line, _sf):
+                        _say(f"MT5 startup: .env {_name} has "
+                             "a dressed countermand — line "
+                             "skipped")
+                        _poison(_name,
+                                "has a dressed countermand",
+                                twin_value=line)
+                        _hit = True
+            if _hit:
+                continue
         if "=" not in line:
             # Fullwidth ＝ / respelled separator on a GS line:
             # silently dropping it hid a mis-typed key.
             canon = _dotenv_canonical(line)
-            _enc = [_authority_stems[st] for st in
-                    _decoded_stems(line) & set(_authority_stems)]
+            _enc = sorted(_decoded_authority_names(
+                line.split("=", 1)[0].split()[0]
+                if line.split() else line))
             if _enc:
                 _say(f"MT5 startup: .env {_enc[0]} has an "
                      "encoded/respelled duplicate — line "
                      "skipped")
                 _poison(_enc[0],
-                        "has an encoded duplicate")
+                        "has an encoded duplicate",
+                        twin_value=line)
             elif re.match(r"(?:GS|MT5)_[A-Z0-9_]+=", canon):
                 _say("MT5 startup: .env line for "
                       f"{canon.split('=', 1)[0]} has a "
@@ -646,35 +939,37 @@ def _load_dotenv() -> int:
         # silently loaded nothing on the Linux read side).
         if not re.fullmatch(r"(?i)(?:GS|MT5)_[A-Z0-9_]+", key):
             canon = _dotenv_canonical(key)
-            _enc = [_authority_stems[st] for st in
-                    _decoded_stems(key) & set(_authority_stems)]
+            _enc = sorted(_decoded_authority_names(key))
             if _enc:
-                # Encoded countermand (config9c): percent/
-                # entity/base64/hex/rot13/reversed dress of
+                # Encoded/alias countermand (config9c/10c):
+                # percent/entity/base64/hex/rot13/reversed/
+                # synonym/plural/compound/small-caps dress of
                 # an authority key is conflict evidence.
                 _say(f"MT5 startup: .env {_enc[0]} has an "
                      "encoded/respelled duplicate — line "
                      "skipped")
-                _poison(_enc[0], "has an encoded duplicate")
+                _poison(_enc[0], "has an encoded duplicate",
+                        twin_value=val)
             elif re.fullmatch(r"(?:GS|MT5)_[A-Z0-9_]+", canon):
                 _say(f"MT5 startup: .env key {canon} is "
                       "respelled (homoglyph/fullwidth/"
                       "zero-width) — line skipped")
-                _poison(canon, "has a respelled duplicate")
+                _poison(canon, "has a respelled duplicate",
+                        twin_value=val)
             continue
         key = key.upper()
         if key not in _authority_names:
-            _enc = [_authority_stems[st] for st in
-                    _decoded_stems(key)
-                    & set(_authority_stems)]
+            _enc = sorted(_decoded_authority_names(key))
             if _enc:
-                # Valid-shape leet/separator dress
-                # (GS_MT5_ALL0W_L1VE) loaded as a junk key
-                # while the exact authority stayed armed.
+                # Valid-shape leet/alias dress
+                # (GS_MT5_ALL0W_L1VE, GS_MT5_LIVE_ALLOWED)
+                # loaded as a junk key while the exact
+                # authority stayed armed (config9c/10c).
                 _say(f"MT5 startup: .env {_enc[0]} has an "
                      "encoded/respelled duplicate — line "
                      "skipped")
-                _poison(_enc[0], "has an encoded duplicate")
+                _poison(_enc[0], "has an encoded duplicate",
+                        twin_value=val)
                 continue
         if key not in loaded_keys and len(loaded_keys) >= 512:
             # Bulk .env (config9c): 20,000 distinct keys
@@ -698,7 +993,7 @@ def _load_dotenv() -> int:
         if "\x00" in val:
             _say(f"MT5 startup: .env {key} contains a NUL "
                   "byte — line skipped")
-            _poison(key, "has a NUL duplicate")
+            _poison(key, "has a NUL duplicate", twin_value=val)
             continue
         if any(c in val for c in "\x0b\x0c\r\x85\u2028\u2029"):
             # A line-separator/control char inside the value:
@@ -707,7 +1002,7 @@ def _load_dotenv() -> int:
             # rather than load a mangled secret.
             _say(f"MT5 startup: .env {key} contains a line-"
                   "separator/control character — line skipped")
-            _poison(key, "has a control-char duplicate")
+            _poison(key, "has a control-char duplicate", twin_value=val)
             continue
         if lossy and "\ufffd" in val:
             _say(f"MT5 startup: .env {key} did not decode "
@@ -724,12 +1019,25 @@ def _load_dotenv() -> int:
         _bool_safest = _DOTENV_AUTHORITY_SAFEST.get(key)
         if _bool_safest not in ("0", "1"):
             _bool_safest = None
+        if _bool_safest and key in _countermanded \
+                and not _value_is_safest(_peek, _bool_safest):
+            # Countermand seen earlier in the file (any
+            # dress) blocks this grant (config10c).
+            _say(f"MT5 startup: .env {key} grant after a "
+                 f"countermand — safest value "
+                 f"{_bool_safest!r} stands")
+            os.environ[key] = _bool_safest
+            _authority_seen[key] = _bool_safest
+            _loaded_values[key] = _bool_safest
+            loaded_keys.add(key)
+            continue
         if key not in loaded_keys and _bool_safest \
-                and _peek == _bool_safest and (
+                and _value_is_safest(_peek, _bool_safest) and (
                     _preset_amb or (
                         type(_preset_val) is str
                         and _preset_val.strip()
-                        and _preset_val.strip() != _bool_safest)):
+                        and not _value_is_safest(
+                            _preset_val, _bool_safest))):
             # .env safest countermand beats a loose exact
             # preset (config9c): explicit env wins for
             # config, never for arming live against a
@@ -746,7 +1054,8 @@ def _load_dotenv() -> int:
             continue
         if key not in loaded_keys and _preset_unreadable \
                 and key in _DOTENV_AUTHORITY_SAFEST \
-                and _peek != _DOTENV_AUTHORITY_SAFEST[key]:
+                and not _value_is_safest(
+                    _peek, _DOTENV_AUTHORITY_SAFEST[key]):
             _say(f"MT5 startup: .env {key} blocked by an "
                  "unreadable explicit env var — line skipped")
             continue
@@ -754,7 +1063,9 @@ def _load_dotenv() -> int:
                 type(_preset_val) is str
                 and _preset_val.strip())):
             continue
-        if key not in loaded_keys and _peek != _bool_safest \
+        if key not in loaded_keys and not (
+                _bool_safest
+                and _value_is_safest(_peek, _bool_safest)) \
                 and any(
                 type(v) is not str or v.strip()
                 for v in _preset_canon.get(key, [])):
@@ -778,7 +1089,7 @@ def _load_dotenv() -> int:
                           "after the closing quote — line "
                           "skipped")
                     _poison(key, "has a junk-after-quote "
-                            "duplicate")
+                            "duplicate", twin_value=val)
                     continue
                 val = val[1:end]
             else:
@@ -807,7 +1118,7 @@ def _load_dotenv() -> int:
                         and c != "\t" for c in val):
             _say(f"MT5 startup: .env {key} contains a "
                   "bidi/control character — line skipped")
-            _poison(key, "has a bidi/control duplicate")
+            _poison(key, "has a bidi/control duplicate", twin_value=val)
             continue
         if not val.strip() and key in loaded_keys \
                 and _loaded_values.get(key, "").strip():
@@ -890,7 +1201,12 @@ def _load_dotenv() -> int:
         _safest = _DOTENV_AUTHORITY_SAFEST.get(key)
         if _safest is not None:
             _prev = _authority_seen.get(key)
-            if _prev is not None and _prev.strip() \
+            # Blank-first is a countermand only for boolean
+            # authority (config10c); a blank credential/chat
+            # line before the real value is no conflict.
+            if _prev is not None and (
+                    _prev.strip()
+                    or (_safest in ("0", "1") and val.strip())) \
                     and _prev.strip() != val.strip():
                 # Secret values never ride the diagnostic
                 # (config8c: credential keys joined this map).
@@ -1212,6 +1528,24 @@ _CODE_INJECTION_ENV = frozenset({
     "GIT_CEILING_DIRECTORIES",
     "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_TRACE",
     "LUA_PATH", "LUA_CPATH", "TCLLIBPATH",
+    # Synonym code/redirect vars (config10c, mirror of
+    # autostart_lib): .NET hooks, Go/gem/maven opts, git
+    # exec/template, askpass/pager/editor, glibc/OpenSSL
+    # modules, CA-bundle MITM, package-index, XDG redirect.
+    "DOTNET_STARTUP_HOOKS", "DOTNET_ROOT", "CORECLR_PROFILER",
+    "GOFLAGS", "GEM_HOME", "GEM_PATH", "MAVEN_OPTS",
+    "GRADLE_OPTS", "ANT_OPTS", "SBT_OPTS", "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR", "SSH_ASKPASS", "SUDO_ASKPASS",
+    "LESSOPEN", "LESSCLOSE", "EDITOR", "VISUAL", "PAGER",
+    "GCONV_PATH", "GLIBC_TUNABLES", "OPENSSL_MODULES",
+    "SSLKEYLOGFILE", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "AWS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS", "GIT_SSL_CAINFO", "PIP_INDEX_URL",
+    "PIP_CONFIG_FILE", "PIP_TRUSTED_HOST", "UV_INDEX_URL",
+    "UV_CONFIG_FILE", "CARGO_HOME", "RUSTUP_HOME",
+    "JAVA_HOME", "PERL5DB", "FPATH", "MODULEPATH", "IFS",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "CURL_HOME",
+    "GNUPGHOME", "WGETRC", "TZDIR",
 })
 _CODE_INJECTION_STEMS = frozenset(
     _env_stem(n) for n in _CODE_INJECTION_ENV)
@@ -1225,7 +1559,8 @@ def _sanitize_spawn_env(env) -> dict:
     ambiguous — neither side is picked for the child, whose
     Windows environ would otherwise resolve the pair itself.
     Agreeing duplicates keep the canonical spelling."""
-    rows = _stored_env() if env is None else _stored_env(env)
+    rows = _bulk_prefilter(
+        _stored_env() if env is None else _stored_env(env))
     # Encoded countermand conflicts (config9c): a stem whose
     # encoded/respelled twin contradicts the exact row drops
     # both sides.
@@ -1235,6 +1570,10 @@ def _sanitize_spawn_env(env) -> dict:
                 and len(_k) <= 160:
             for _st in _decoded_stems(_k):
                 _by_stem.setdefault(_st, set()).add(_v)
+                _alias = _authority_name_for_stem(_st)
+                if _alias:
+                    _by_stem.setdefault(
+                        _env_stem(_alias), set()).add(_v)
     _conflicts = {st for st, vs in _by_stem.items()
                   if len(vs) > 1}
     # Internal fate keys: the spawner's exact marker wins
@@ -1251,10 +1590,16 @@ def _sanitize_spawn_env(env) -> dict:
         _stems = _decoded_stems(key)
         if canon in _CODE_INJECTION_ENV \
                 or _stems & _CODE_INJECTION_STEMS \
-                or any(st.startswith(("python", "gitconfig"))
-                       for st in _stems) \
-                or canon.startswith(("LD_", "DYLD_")) \
-                or _env_stem(key) in _conflicts:
+                or any(st.startswith(
+                    ("python", "gitconfig", "dotnet",
+                     "coreclr", "complus", "npmconfig",
+                     "bashfunc")) for st in _stems) \
+                or canon.startswith(
+                    ("LD_", "DYLD_", "PIP_", "UV_")) \
+                or _is_authority_alias_key(key) \
+                or not _profile_root_ok(key, val) \
+                or _env_stem(key) in _conflicts \
+                or _decoded_authority_stems(key) & _conflicts:
             continue
         # Respelled GS_/MT5_ keys join the group for CONFLICT
         # detection (modes9a): dropping a respelled
@@ -2718,6 +3063,7 @@ def _identity_stem(text) -> str:
     if type(text) is not str:
         return ""
     folded = unicodedata.normalize("NFKD", text)
+    folded = folded.translate(_SMALLCAPS)
     folded = folded.translate(_IDENTITY_CONFUSABLES) \
         .translate(_IDENTITY_LEET)
     folded = "".join(
@@ -3534,9 +3880,24 @@ def _cmdline_tokens(cmdline) -> list[str]:
 
 
 _SECRET_NAME_RE = re.compile(
-    r"(?i)password|passwd|pwd|token|secret|api[-_]?key"
-    r"|credential|private[-_]?key|access[-_]?(?:key|token)"
+    r"(?i)password|passphrase|passkey|passwd|pwd|token"
+    r"|secret|api[-_]?key|otp|mnemonic|credential"
+    r"|private[-_]?key|access[-_]?(?:key|token)"
     r"|session|cookie|auth")
+_SECRET_STEMS = frozenset({
+    "password", "passphrase", "passkey", "passwd", "pwd",
+    "token", "secret", "apikey", "otp", "mnemonic",
+    "credential", "privatekey", "session", "cookie",
+    "auth", "authorization"})
+
+
+def _is_secret_name(name: str) -> bool:
+    if _SECRET_NAME_RE.search(name.translate(_SMALLCAPS)):
+        return True
+    return any(secret in stem
+               for stem in _decoded_stems(
+                   name.strip("-\"\'"))
+               for secret in _SECRET_STEMS)
 
 
 def _redact_cmdline(cmdline) -> str:
@@ -3549,37 +3910,47 @@ def _redact_cmdline(cmdline) -> str:
     --supervisor-token --allow-live still shows live armed."""
     tokens = _cmdline_tokens(cmdline)
     out: list[str] = []
-    redact_next = False
+    redact_next = 0
     for tok in tokens:
         if redact_next:
-            redact_next = False
+            redact_next -= 1
             if _supervisor_token_consumes(tok):
                 out.append("<redacted>")
                 continue
         if tok.startswith("-") and len(tok) > 1:
             name, eq, _val = tok.lstrip("-").partition("=")
-            if _SECRET_NAME_RE.search(name):
+            if _is_secret_name(name):
                 if eq:
                     out.append(f"{tok.split('=', 1)[0]}="
                                "<redacted>")
                 else:
                     out.append(tok)
-                    redact_next = True
+                    redact_next = 1
                 continue
-        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$",
+        m = re.match(r"^([^=\s]{1,80})=(.*)$",
                      tok, flags=re.DOTALL)
-        if m and _SECRET_NAME_RE.search(m.group(1)):
+        if m and _is_secret_name(m.group(1)):
             out.append(f"{m.group(1)}=<redacted>")
             continue
-        if tok.casefold() in ("bearer", "basic", "digest") \
-                or re.fullmatch(
-                    r"(?i)authorization[:=]"
-                    r"(?:bearer|basic|digest)", tok):
-            # Authorization: Basic/Bearer/Digest <credential>
-            # — the credential is the NEXT argv item, not a
-            # flag value (scripts10c: only Bearer was covered).
+        if re.fullmatch(r"(?i)\"?[A-Za-z0-9_.-]*"
+                        r"(?:password|passphrase|token|secret)"
+                        r"[A-Za-z0-9_.-]*\"?\s*:", tok):
+            # JSON-quoted secret name: value is next token.
             out.append(tok)
-            redact_next = True
+            redact_next = 1
+            continue
+        if re.fullmatch(r"(?i)authorization[:=]?", tok):
+            # Authorization: <scheme> <credential> — both
+            # next argv items, any scheme (config10c).
+            out.append(tok)
+            redact_next = 2
+            continue
+        if tok.casefold() in ("bearer", "basic", "digest",
+                              "token", "negotiate") \
+                or re.fullmatch(
+                    r"(?i)authorization[:=]\S+", tok):
+            out.append(tok)
+            redact_next = 1
             continue
         # URL userinfo (https://user:pass@host) is a
         # credential riding an ordinary argument.
@@ -5318,47 +5689,75 @@ _FLAG_DESTS = {
 def _argv_guard(parser, argv) -> None:
     """Duplicate/contradictory start flags refuse at the
     console (modes8c): argparse last-wins silently re-moded
-    the start (--journal A --journal B journaled to B,
-    --poll-commands --no-poll-commands flipped the getUpdates
-    owner, --allow-live --no-allow-live read as whichever came
-    last).  --help with other arguments likewise refuses: a
-    scheduler line carrying it recorded a successful start
-    that started nothing.  Unknown flags stay argparse's."""
+    the start.  --help with other arguments likewise refuses.
+    config10c: unknown/positional/boolean=value shapes refuse
+    HERE with the value redacted — argparse echoed
+    --allow-live=<secret> and bare secret positionals into
+    stderr verbatim."""
     tokens = list(argv)
     if len(tokens) > 64 or any(
             type(t) is str and len(t) > 8192 for t in tokens):
-        # Unbounded argv was a parse/log sink at the console
-        # (scripts10c); every honest start flag/value fits.
         parser.error("too many/oversized arguments")
+    _value_flags = {"symbol", "terminal-path", "max-ticks",
+                    "risk-pct", "tick-interval", "journal"}
+    _bool_flags = {"allow-live", "no-allow-live",
+                   "poll-commands", "no-poll-commands",
+                   "no-tick-log", "detach", "help",
+                   "engine-child", "mt5-supervisor"}
     seen: set[str] = set()
     skip_next = False
     for idx, tok in enumerate(tokens):
         if type(tok) is not str:
             parser.error("argv must be plain strings")
         if skip_next:
-            # Legacy token VALUE is data (modes9a): a --help
-            # there is not a help request, a --detach there
-            # is not a duplicate detach.
             skip_next = False
             continue
         if tok == "--":
+            if idx + 1 < len(tokens):
+                parser.error(
+                    "unrecognized arguments (value redacted)")
             break
         if tok == "--supervisor-token" \
                 and idx + 1 < len(tokens) \
                 and _supervisor_token_consumes(tokens[idx + 1]):
             skip_next = True
             continue
-        name = None
         if tok in ("-h", "--help"):
             name = "help"
         elif tok.startswith("--") and len(tok) > 2:
-            name = _FLAG_DESTS.get(tok[2:].split("=", 1)[0])
-        if name is not None:
-            if name in seen:
+            flag, eq, _val = tok[2:].partition("=")
+            if flag == "supervisor-token":
+                continue
+            if flag not in _FLAG_DESTS \
+                    and flag not in _bool_flags:
                 parser.error(
-                    f"duplicate/contradictory flag for {name} — "
-                    "state the start mode once")
-            seen.add(name)
+                    "unrecognized arguments: "
+                    f"--{flag[:40]} (value redacted)")
+            if eq and flag in _bool_flags:
+                parser.error(
+                    f"argument --{flag}: ignored explicit "
+                    "argument (value redacted)")
+            name = _FLAG_DESTS.get(flag, flag)
+            if flag in _value_flags and not eq \
+                    and idx + 1 < len(tokens):
+                nxt = tokens[idx + 1]
+                if type(nxt) is str and (
+                        not nxt.startswith("-")
+                        or re.fullmatch(r"-\d+|-\d*\.\d+",
+                                        nxt)):
+                    skip_next = True
+        elif tok.startswith("-") and tok != "-":
+            parser.error(
+                "unrecognized arguments: "
+                f"{tok.split('=', 1)[0][:40]} (value redacted)")
+        else:
+            parser.error(
+                "unrecognized arguments (value redacted)")
+        if name in seen:
+            parser.error(
+                f"duplicate/contradictory flag for {name} — "
+                "state the start mode once")
+        seen.add(name)
     if "help" in seen and len(tokens) > 1:
         parser.error("--help takes no other arguments")
 
@@ -5483,7 +5882,9 @@ def _run_engine(argv: list[str]) -> int:
     _login_raw = _env_text("GS_MT5_LOGIN", _env_snapshot) or ""
     login = _parse_mt5_login(_login_raw)
     if _login_raw and login is None:
-        print(f"MT5 startup: GS_MT5_LOGIN={_login_raw!r} is not a "
+        # Login value redacted (config10c): account ids do
+        # not ride startup diagnostics.
+        print("MT5 startup: GS_MT5_LOGIN is not a "
               "valid account login — attaching to the terminal's "
               "logged-in account instead", flush=True)
     # Explicit symbol = passed on the command line OR set via GS_SYMBOL.
@@ -5577,7 +5978,7 @@ def _self_install_autostart(journal_dir: Path) -> None:
               f"{results}", flush=True)
     except Exception as exc:  # noqa: BLE001 - never block start
         print(f"MT5 supervisor: autostart self-install "
-              f"skipped ({exc!r})", flush=True)
+              f"skipped ({type(exc).__name__})", flush=True)
 
 def _strip_detach(argv):
     """Drop --detach only BEFORE a -- separator: after -- it is

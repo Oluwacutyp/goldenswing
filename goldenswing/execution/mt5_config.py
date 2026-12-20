@@ -42,6 +42,7 @@ import codecs
 import html
 import json
 import math
+import numbers
 import os
 import re
 import stat
@@ -112,7 +113,22 @@ AUTHORITY_KEYS = ("allow_live", "live", "live_trading",
                   "owner_id", "chat_id", "admin_id",
                   "telegram_owner_id", "telegram_chat_id",
                   "allowed_chat_ids", "alert_chat_ids",
-                  "mirror_chat_id")
+                  "mirror_chat_id",
+                  # Risk-cap synonyms (config10a): a cap claim
+                  # under a synonym name (max_risk_pct,
+                  # position_limit, drawdown_limit, leverage)
+                  # read inert while the loosest defaults
+                  # stood.  Any presence is schema confusion,
+                  # like risk_pct itself.
+                  "max_risk_pct", "max_risk_percent",
+                  "risk_percent", "risk_percentage",
+                  "position_limit", "max_open_positions",
+                  "open_position_limit", "drawdown_limit",
+                  "max_loss_pct", "daily_loss_limit",
+                  "loss_limit", "leverage", "max_leverage",
+                  "lot_size", "max_lots", "max_volume",
+                  "volume_limit", "exposure_limit",
+                  "max_exposure", "margin_limit")
 #: Safety/authority/secret synonyms (config7a): a halt-shaped
 #: key (``kill_switch: true``, ``paused_until: <date>``), an
 #: authority claim (``live_mode: true``, ``demo_only: false``)
@@ -125,7 +141,17 @@ HALT_KEYS = ("halt_trading", "stop_trading", "emergency_stop",
              "kill_switch", "flatten_all", "close_all_positions",
              "pause_trading", "trading_paused", "paused_until",
              "pause_until", "disable_trading", "trading_disabled",
-             "no_new_trades", "block_trading")
+             "no_new_trades", "block_trading",
+             # Halt synonyms (config10a): freeze/suspend/
+             # panic/lockdown spellings read inert unpaused.
+             "freeze_trading", "suspend_trading",
+             "trading_suspended", "trading_freeze", "halt_all",
+             "stop_all", "emergency_halt", "panic",
+             "panic_stop", "circuit_breaker", "lockdown",
+             "locked", "frozen", "suspended", "no_trading",
+             "trading_off", "cease_trading", "disable_all",
+             "pause_all", "kill_all", "shut_down_trading",
+             "off_switch", "trading_halted")
 AUTHORITY_ASSERT_KEYS = ("live_mode", "real_money",
                          "allow_real_money", "enable_live",
                          "live_enabled", "is_live", "allow_trading",
@@ -136,7 +162,21 @@ AUTHORITY_ASSERT_KEYS = ("live_mode", "real_money",
                          "live_orders", "allow_real_trading",
                          "trade_real_money",
                          "live_trading_enabled",
-                         "enable_real_trading", "real_money_mode")
+                         "enable_real_trading", "real_money_mode",
+                         # Auto-execute family + compound live
+                         # claims (config10a) read inert.
+                         "auto_execute", "auto_trading",
+                         "autotrade", "auto_trade",
+                         "automatic_execution", "autopilot",
+                         "hands_free_trading",
+                         "enable_live_trading",
+                         "allow_live_trading", "permit_live",
+                         "authorize_live", "live_permission",
+                         "live_trade", "live_fire", "armed",
+                         "arm_trading", "production_trading",
+                         "mainnet", "real_money_trading",
+                         "trade_on_live", "live_execution",
+                         "execute_live", "go_live_trading")
 #: Mode-value keys (modes8a): ``mode: live`` / ``trading_mode:
 #: real`` / ``environment: production`` in this file read inert
 #: and unpaused — the file claimed a live mode the engine never
@@ -146,7 +186,8 @@ AUTHORITY_ASSERT_KEYS = ("live_mode", "real_money",
 #: spellings and unreadable values fail closed.
 MODE_VALUE_KEYS = ("mode", "trading_mode", "account_mode",
                    "account_type", "environment", "env",
-                   "trading_environment")
+                   "trading_environment", "production_mode",
+                   "account_environment")
 _SAFE_MODE_VALUES = frozenset({
     "demo", "paper", "sandbox", "test", "testing",
     "swing", "scalp", "fastscalp", "simulation",
@@ -157,10 +198,14 @@ _SAFE_MODE_VALUES = frozenset({
 #: unpaused.  Schema confusion fails closed like authority.
 IDENTITY_KEYS = ("symbol", "symbols", "login", "server",
                  "terminal_path", "magic", "deviation",
-                 "account", "broker")
+                 "account", "broker", "account_id", "user_id",
+                 "mt5_login", "broker_account",
+                 "account_number", "terminal_id", "client_id")
 SAFE_ASSERT_KEYS = ("demo_only", "demo_mode", "paper_mode",
                     "paper_trading", "is_demo", "demo_account",
-                    "is_paper", "paper_only")
+                    "is_paper", "paper_only", "simulation_only",
+                    "sandbox_only", "test_only", "not_live",
+                    "live_disabled", "demo_locked")
 #: Mode/state-file confusion (modes8c): foreign state keys
 #: (paper ``tracked``/``next_ticket``, risk ``halted``) in this
 #: file were silently inert.  Value-aware: safe assertion
@@ -179,7 +224,16 @@ FOREIGN_STATE_KEYS = ("balance", "tracked", "next_ticket",
 SECRET_KEYS = ("access_token", "refresh_token", "auth_token",
                "session_token", "bearer_token", "private_key",
                "api_secret", "credentials", "credential",
-               "mt5_password", "investor_password")
+               "mt5_password", "investor_password",
+               # Secret synonyms (config10a): session/cookie/
+               # authorization dress read inert unpaused.
+               "session_id", "cookie", "cookies",
+               "authorization", "auth_header", "bearer",
+               "basic_auth", "client_secret", "bot_token",
+               "telegram_token", "signing_key",
+               "webhook_secret", "passphrase", "passwd",
+               "pwd", "secret_key", "access_key",
+               "session_cookie", "csrf_token", "id_token")
 _CONFUSABLES = str.maketrans({
     "\u0430": "a", "\u0435": "e", "\u043e": "o",
     "\u0440": "p", "\u0441": "c", "\u0445": "x",
@@ -206,6 +260,15 @@ _LEET = str.maketrans({"0": "o", "1": "i", "3": "e",
                        "8": "b"})
 _INVISIBLE = dict.fromkeys(
     map(ord, "\u200b\u200c\u200d\ufeff\u00ad\u2060"), None)
+#: Small-caps fold (config10a): ᴋɪʟʟ_sᴡɪᴛᴄʜ / ᴀᴜᴛᴏ_ᴇxᴇᴄᴜᴛᴇ
+#: respelled a safety key past canonical_token (the kill
+#: switch's vocabulary fold already knew these letters).
+_SMALL_CAPS = str.maketrans({
+    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
+    "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
+    "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
+    "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+    "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
 # perf17c: ASCII control chars are the only Mn/Me/Cf/Cc/Cs
 # members in ASCII text; one C regex replaces the per-char
 # category scan in canonical_token/_echo_key/_safe_repr.
@@ -241,6 +304,51 @@ def _plain_int(value):
                 or value.adjusted() > 18:
             return None
         return int(value)
+    # Numpy dress (config10a): np.int64(1) / longdouble(0)
+    # tightening read junk and loosened to the default.
+    # numbers ABCs cover numpy scalars without importing
+    # numpy here; exactness via Fraction, never float64.
+    if isinstance(value, numbers.Integral):
+        plain = int(value)
+        return plain if plain.bit_length() <= 64 else None
+    if isinstance(value, numbers.Real) \
+            and not isinstance(value, float):
+        # Plain float dress stays junk (paused=0.0 pin);
+        # numpy floating dress is the exact spelling.
+        exact = _exact_fraction(value)
+        if exact is None or exact.denominator != 1:
+            return None
+        return exact.numerator
+    return None
+
+
+def _exact_fraction(value):
+    """Exact rational of numeric dress, or None: Decimal/
+    Fraction/float/numpy-longdouble read at the value they
+    spell, bounded so an astronomic exponent is junk, not
+    a memory sink (config10a)."""
+    if isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, Decimal):
+            if not value.is_finite() \
+                    or value.adjusted() > 18:
+                return None
+            return Fraction(value)
+        if isinstance(value, Fraction):
+            if value.numerator.bit_length() > 128 \
+                    or value.denominator.bit_length() > 128:
+                return None
+            return value
+        if isinstance(value, numbers.Real):
+            exact = Fraction(*value.as_integer_ratio()) \
+                if hasattr(value, "as_integer_ratio") \
+                else Fraction(value)
+            if exact.numerator.bit_length() > 128:
+                return None
+            return exact
+    except (ValueError, OverflowError, ZeroDivisionError):
+        return None
     return None
 
 
@@ -257,6 +365,14 @@ def _plain_float(value):
         try:
             return float(value)
         except OverflowError:
+            return None
+    if isinstance(value, numbers.Real):
+        # Numpy floating dress (config10a): longdouble(5)
+        # monthly target read unset; a hair past a cap is
+        # judged exact by callers via _exact_fraction.
+        try:
+            return float(value)
+        except (OverflowError, ValueError):
             return None
     plain = _plain_int(value)
     if plain is None:
@@ -325,6 +441,7 @@ def canonical_token(value) -> str:
     # NFKD, not NFKC: composition fused ``l`` + combining
     # acute into a single letter (ĺ) no mark-drop could undo.
     text = unicodedata.normalize("NFKD", text).lower()
+    text = text.translate(_SMALL_CAPS)
     text = text.translate(_INVISIBLE).translate(_CONFUSABLES)
     # All format/control/surrogate chars drop (config7a):
     # bidi overrides, LRM/RLM, Arabic letter mark, tag chars
@@ -367,31 +484,16 @@ def _leet_variants(canon: str) -> tuple[str, ...]:
 
 _B64_RE = re.compile(r"[A-Za-z0-9+/=_-]+")
 _HEX_RE = re.compile(r"[0-9a-fA-F]+")
+_SECRET_KEYWORD_RE = re.compile(
+    r"(?i:password|passwd|passphrase|secret|token|"
+    r"session|cookie|authorization|api[_-]?key|"
+    r"private[_-]?key|credential|bearer|basic)"
+    r"\s*[:=]\s*\S{4,}|"
+    r"(?i:password|passwd|passphrase|secret|token|"
+    r"authorization|bearer|basic)\s+\S{4,}")
 
 
-def _encoded_variants(text) -> tuple[str, ...]:
-    """Decodings of an encoded respelling (config9a).
-
-    Percent/entity/base64/hex/rot13/reversed spellings of a
-    safety key, kill entry or env var were inert — an encoded
-    countermand beside a loosening exact value let the exact
-    side arm.  Candidates are only ever MATCHED against known
-    targets (keys/playbooks/env names/bool words), so a random
-    honest string decoding to gibberish matches nothing.
-    Bounded: long text is not a respelling of a short target.
-    """
-    plain = _plain_str(text)
-    if plain is None:
-        if isinstance(text, (bytes, bytearray)):
-            try:
-                plain = bytes(text).decode("ascii", "strict")
-            except (UnicodeDecodeError, ValueError):
-                return ()
-        else:
-            return ()
-    text = plain.strip()
-    if not text or len(text) > 256:
-        return ()
+def _decode_once(text: str) -> list[str]:
     out: list[str] = []
 
     def add(candidate):
@@ -436,6 +538,46 @@ def _encoded_variants(text) -> tuple[str, ...]:
                     add(decoded)
     add(codecs.encode(text, "rot_13"))
     add(text[::-1])
+    return out
+
+
+def _encoded_variants(text) -> tuple[str, ...]:
+    """Decodings of an encoded respelling (config9a).
+
+    Percent/entity/base64/hex/rot13/reversed spellings of a
+    safety key, kill entry or env var were inert — an encoded
+    countermand beside a loosening exact value let the exact
+    side arm.  Candidates are only ever MATCHED against known
+    targets (keys/playbooks/env names/bool words), so a random
+    honest string decoding to gibberish matches nothing.
+    Bounded: long text is not a respelling of a short target.
+    Double-encoded dress (config10a: base64-of-base64,
+    percent-of-percent, hex-of-base64) decodes two rounds;
+    rot13/reversed twice is the original and drops out.
+    """
+    plain = _plain_str(text)
+    if plain is None:
+        if isinstance(text, (bytes, bytearray)):
+            try:
+                plain = bytes(text).decode("ascii", "strict")
+            except (UnicodeDecodeError, ValueError):
+                return ()
+        else:
+            return ()
+    text = plain.strip()
+    if not text or len(text) > 256:
+        return ()
+    out: list[str] = []
+    for candidate in _decode_once(text):
+        if candidate not in out:
+            out.append(candidate)
+    for candidate in list(out):
+        if len(candidate) > 256:
+            continue
+        for second in _decode_once(candidate):
+            if second != text and second not in out \
+                    and len(out) < 32:
+                out.append(second)
     return tuple(out)
 
 
@@ -532,6 +674,50 @@ _SAFETY_SQUASH = frozenset(
     | _MODE_LIVE_SQUASH | _FOREIGN_STATE_SQUASH
     | {_TRADE_MODE_SQUASH, _HALTED_SQUASH,
        _CONSEC_LOSSES_SQUASH})
+
+#: Vocabulary identity (config10a): reversed-token
+#: (``switch_kill``, ``trading_live``, ``positions_max``,
+#: ``layers_max``), plural (``kill_switches``) and synonym-
+#: token (``execute_auto``) spellings of a safety/known key
+#: read inert — the token SET is the key it respells.
+_TOKEN_SYNONYMS = {
+    "execution": "execute", "executing": "execute",
+    "paus": "pause", "freez": "freeze",
+    "tradings": "trading", "orders": "order"}
+
+
+def _stem_token(token: str) -> str:
+    if len(token) > 4 and token.endswith("ies"):
+        token = token[:-3] + "y"
+    elif token.endswith(("sses", "xes", "zes", "ches",
+                         "shes")):
+        token = token[:-2]
+    elif len(token) > 3 and token.endswith("s") \
+            and not token.endswith("ss"):
+        token = token[:-1]
+    return _TOKEN_SYNONYMS.get(token, token)
+
+
+def _vocab_key(canon: str) -> str:
+    tokens = [_stem_token(t)
+              for t in _SEP_RE.split(canon) if t]
+    return "_".join(sorted(tokens))
+
+
+_VOCAB_SAFETY: dict[str, str] = {}
+for _key in (HALT_KEYS + AUTHORITY_ASSERT_KEYS
+             + SAFE_ASSERT_KEYS + MODE_VALUE_KEYS
+             + MODE_BOOL_KEYS + MODE_LIVE_KEYS + SECRET_KEYS
+             + IDENTITY_KEYS + FOREIGN_STATE_KEYS
+             + ("trade_mode", "halted",
+                "consecutive_losses")):
+    _VOCAB_SAFETY.setdefault(
+        _vocab_key(canonical_token(_key)), _squash(_key))
+_VOCAB_BAD = frozenset(
+    _vocab_key(canonical_token(k))
+    for k in KNOWN_KEYS + AUTHORITY_KEYS)
+
+
 def _char_counts(text: str) -> dict:
     counts: dict = {}
     for ch in text:
@@ -613,13 +799,28 @@ def _secret_shaped(text: str) -> bool:
     if len(text) < 12:
         return False
     if text.startswith(("sk-", "ghp_", "gho_", "xoxb-",
-                        "xoxp-", "AKIA", "Bearer ")):
+                        "xoxp-", "AKIA", "Bearer ",
+                        "Basic ")):
+        return True
+    # Keyword dress (config10a): password=… / session=… /
+    # cookie: sessionid=… / token … echoed whole — the
+    # keyword plus a value is a credential whatever the
+    # value's alphabet.  A bare keyword name (session_id,
+    # unknown_session) carries no value and still echoes.
+    if _SECRET_KEYWORD_RE.search(text):
         return True
     has_digit = any(c.isdigit() for c in text)
     mixed_case = any(c.isupper() for c in text) \
         and any(c.islower() for c in text)
-    return has_digit and ("-" in text or mixed_case
-                          or len(text) >= 20)
+    if has_digit and ("-" in text or mixed_case
+                      or len(text) >= 20):
+        return True
+    # Long single-token dress (config10a): a 24+ char
+    # base64/alpha token with no word separators is a
+    # credential shape, digit or not.
+    return len(text) >= 24 and " " not in text \
+        and "_" not in text and _B64_RE.fullmatch(text) \
+        is not None
 
 
 def _safe_repr(value, limit: int = 80) -> str:
@@ -708,10 +909,16 @@ def _kill_names(entry) -> tuple[str, ...]:
     squash (``qm_m1``/``qm_m5``) kills every candidate:
     killing extra is the fail-closed side (config6a)."""
     if isinstance(entry, (bytes, bytearray)):
+        if len(entry) > 256:
+            return ()
         try:
             entry = bytes(entry).decode("utf-8", "strict")
         except (UnicodeDecodeError, ValueError):
             return ()
+    if isinstance(entry, str) and len(entry) > 256:
+        # Bulk (config10a): a huge entry is not a playbook
+        # respelling; canonicalising it was a startup sink.
+        return ()
     canon = canonical_token(entry)
     if canon in ALL_PLAYBOOK_NAMES:
         return (canon,)
@@ -832,6 +1039,10 @@ def _bad_keys(values) -> list[str]:
         text = _plain_str(key)
         if text is None:
             return True
+        if len(text) > 256:
+            # Bulk (config10a): a huge key is degenerate
+            # config, judged bad without canonicalising it.
+            return True
         canon = canonical_token(text)
         # _squash(text) is _squash_canon(canonical_token(text))
         # by definition — reuse the canon just computed.
@@ -846,6 +1057,16 @@ def _bad_keys(values) -> list[str]:
                 variant in _SYNONYM_SQUASH
                 for variant in variants):
             return False  # exact/leet synonym, safe assertion
+        # Vocabulary identity (config10a): reversed-token /
+        # plural / synonym-token spelling of a known/
+        # authority key is that key; of a safety key it is
+        # judged by value, safe assertion inert.
+        vocab = _vocab_key(canon)
+        if vocab in _VOCAB_BAD and canon not in KNOWN_KEYS:
+            return True
+        if vocab in _VOCAB_SAFETY:
+            return _safety_bad_plain(
+                _VOCAB_SAFETY[vocab], value)
         # Encoded key (config9a): percent/entity/base64/hex/
         # rot13/reversed spelling of a known/authority/safety
         # key fails closed; an encoded SAFE assertion
@@ -853,12 +1074,20 @@ def _bad_keys(values) -> list[str]:
         if len(text) <= 64 and canon not in KNOWN_KEYS:
             if text not in encoded_cache:
                 encoded_cache[text] = tuple(
-                    _squash(candidate)
+                    (_squash(candidate),
+                     _vocab_key(canonical_token(candidate)))
                     for candidate in _encoded_variants(text))
             encoded_safe = False
-            for cand_squash in encoded_cache[text]:
+            for cand_squash, cand_vocab in encoded_cache[text]:
+                if cand_vocab in _VOCAB_BAD:
+                    return True
                 if cand_squash in _SAFETY_SQUASH:
                     if _safety_bad_plain(cand_squash, value):
+                        return True
+                    encoded_safe = True
+                elif cand_vocab in _VOCAB_SAFETY:
+                    if _safety_bad_plain(
+                            _VOCAB_SAFETY[cand_vocab], value):
                         return True
                     encoded_safe = True
                 elif cand_squash in _NEAR_TARGET_SET:
@@ -1104,13 +1333,39 @@ def _clean(values: dict, _bad=None) -> dict:
         val = _clean_int(values.get(key), lo, hi)
         if val is not None:
             out[key] = val
+    # Tightening dress (config10a): a non-integral numeric
+    # (Decimal/Fraction/longdouble hair, 2.9) or compound
+    # ([0], {"value": 0}) max_layers read junk and loosened
+    # to the loosest cap unpaused.  The default stands,
+    # journaled, and the engine pauses — degenerate config
+    # that spells a tighter cap never loosens silently.
+    _tightening_pause = False
+    if "max_layers" in values and _clean_int(
+            values["max_layers"],
+            MAX_LAYERS_MIN, MAX_LAYERS_MAX) is None:
+        _raw_layers = values["max_layers"]
+        _candidates = [_raw_layers]
+        if isinstance(_raw_layers, dict):
+            _candidates.extend(
+                list(dict.values(_raw_layers))[:16])
+        elif isinstance(_raw_layers, (list, tuple, set,
+                                      frozenset)):
+            _candidates.extend(
+                _plain_seq(_raw_layers)[:16])
+        for _candidate in _candidates:
+            _exact = _exact_fraction(_candidate)
+            if _exact is not None \
+                    and _exact < MAX_LAYERS_MAX:
+                _tightening_pause = True
+                break
     out["manipulation_filter"] = _clean_bool(
         values.get("manipulation_filter"), True)
     out["monthly_target"] = _clean_monthly_target(
         values.get("monthly_target"))
     # Unparseable paused fails CLOSED (paused); absent = default.
     out["paused"] = (_clean_bool(values["paused"], True)
-                     if "paused" in values else False)
+                     if "paused" in values else False) \
+        or _tightening_pause
     # Encoded scalar values (config9a): a base64/hex/etc
     # tightening (max_layers="MA" for 0) read junk and
     # defaulted LOOSER.  Honour the tightening side where it
@@ -1311,7 +1566,11 @@ def parse_set(key: str, raw_value: str) -> tuple[dict | None, str | None]:
                         + AUTHORITY_ASSERT_KEYS
                         + SAFE_ASSERT_KEYS + MODE_VALUE_KEYS
                         + MODE_BOOL_KEYS + MODE_LIVE_KEYS
-                        + ("trade_mode", "halted")}:
+                        + HALT_KEYS + SECRET_KEYS
+                        + ("trade_mode", "halted")} \
+            or (key not in SAFE_SCALAR_KEYS
+                and _vocab_key(canonical_token(key))
+                in _VOCAB_BAD | set(_VOCAB_SAFETY)):
         return None, ("live-trading permission can never be changed "
                       "from Telegram.")
     if key.startswith("playbook."):
@@ -1617,25 +1876,61 @@ class LiveConfigStore:
         # Paused FIRST and forced on any failure: applying it
         # last left the engine unpaused (with loosened layers
         # already set) when a mid-apply assignment raised.
+        # Verify ALL applied fields (config10a): a setter on
+        # paused itself loosened risk/layers/kill after the
+        # old paused/allow-only check had passed.
+        desired = {
+            "paused": values["paused"],
+            "layer_max_layers": values["max_layers"],
+            "manipulation_filter":
+                values["manipulation_filter"],
+            "pending_expiry_bars":
+                values["pending_expiry_bars"],
+            "monthly_target": values["monthly_target"],
+            "disabled_playbooks": tuple(
+                values["disabled_playbooks"]),
+            "allow_live": prior_allow,
+        }
+        if prior_risk is not None:
+            desired["risk_pct"] = prior_risk
+        _missing = object()
+
+        def _field_matches(name, want) -> bool:
+            got = _prior(name, _missing)
+            if got is want:
+                return True
+            try:
+                return type(got) is type(want) and got == want
+            except Exception:  # noqa: BLE001 - junk seam
+                return False
+
+        def _matches() -> bool:
+            return all(_field_matches(name, want)
+                       for name, want in desired.items())
+
         try:
-            cfg.paused = values["paused"]
-            for _ in range(3):
-                cfg.layer_max_layers = values["max_layers"]
-                cfg.manipulation_filter = \
-                    values["manipulation_filter"]
-                cfg.pending_expiry_bars = \
-                    values["pending_expiry_bars"]
-                cfg.monthly_target = values["monthly_target"]
-                cfg.disabled_playbooks = tuple(
-                    values["disabled_playbooks"])
-                cfg.allow_live = prior_allow
-                if prior_risk is not None:
-                    cfg.risk_pct = prior_risk
-                cfg.paused = values["paused"]
-                if _prior("paused", None) == values["paused"] \
-                        and _prior("allow_live", None) \
-                        is prior_allow:
+            for _ in range(5):
+                # Re-assert only mismatched fields: resetting
+                # a landed field re-fires its setter side
+                # effect and the apply never converges.
+                for name, want in desired.items():
+                    if not _field_matches(name, want):
+                        setattr(cfg, name, want)
+                if _matches():
                     break
+            else:
+                # Setter keeps rewriting authority: write the
+                # stored dict directly, bypassing setters,
+                # then verify the readback one last time.
+                stored = getattr(cfg, "__dict__", None)
+                if isinstance(stored, dict):
+                    for name, want in desired.items():
+                        stored[name] = want
+                if not _matches():
+                    raise ValueError(
+                        "config apply could not land "
+                        "fail-closed (setter rewrites "
+                        "authority fields)")
         except Exception:
             try:
                 cfg.paused = True

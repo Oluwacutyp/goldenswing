@@ -211,7 +211,11 @@ def _redact(text, token=None) -> str:
         out = re.sub(pct, "<redacted>", out)
         for _text in blobs:
             out = out.replace(_text, "<redacted>")
-    return out
+    # config10b: generic secret dress (smtp_password=,
+    # refresh_token=, session=/cookie/Basic blobs, leet
+    # labels) rode error detail verbatim — this redactor
+    # knew only its own bot token.
+    return outbox._redact_secret_shapes(out)
 
 
 def _shift_text(text: str, shift: int) -> str:
@@ -1981,6 +1985,20 @@ class TelegramSender:
         self.extra_chat_ids = [
             v for v in _parse_recipient_ids(_extra)
             if v != _owner0][:_MAX_RECIPIENTS]
+        # config10b: owner/mirror synonym countermands.  An
+        # env claiming the mirror (or a second positive
+        # owner beside a DM chat) as command authority, or
+        # naming a different mirror recipient, is ambiguous
+        # authority: owner countermand fails the whole
+        # sender safe to outbox, mirror countermand
+        # suppresses the mirror leg.  Same snapshot.
+        if outbox._mirror_synonym_countermand(
+                _env, set(self.extra_chat_ids)):
+            self.extra_chat_ids = []
+        if outbox._owner_synonym_countermand(
+                _env, self.chat_id):
+            self.chat_id = None
+            self.extra_chat_ids = []
         # Recursion guard is THREAD-local (races lane): sends run
         # on the engine, poller and command-worker threads; a
         # shared bool made a concurrent mirrored send read the
@@ -2832,6 +2850,17 @@ class TelegramSender:
         if target is None or target == self._owner_chat():
             return None
         token = self._token()
+        # config10b: generic secret dress addressed to a
+        # non-owner chat is secret content too, not only
+        # this sender's own bearer token.
+        if any((exact := _exact_text(text)) is not None
+               and outbox._redact_secret_shapes(
+                   exact[:65536]) != exact[:65536]
+               for text in texts):
+            return SendResult(
+                "telegram", False, self.mode,
+                "secret-shaped content addressed to a "
+                "non-owner chat — refused, nothing sent")
         if any(_contains_secret(text, token) for text in texts) \
                 or any(_bytes_contain_secret(blob, token)
                        for blob in blobs) \

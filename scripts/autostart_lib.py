@@ -94,6 +94,15 @@ _CONFUSABLE_CHARS = frozenset(
 _LEET = str.maketrans({"0": "o", "1": "l", "3": "e",
                        "4": "a", "5": "s", "7": "t",
                        "@": "a", "$": "s"})
+# Small-caps letters (config10c): NFKD does not fold them, so
+# a small-caps authority/code key stemmed to junk and its
+# countermand was inert beside the exact grant.
+_SMALLCAPS = str.maketrans({
+    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
+    "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
+    "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
+    "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+    "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
 
 
 def _fold_stem(text) -> str:
@@ -103,7 +112,8 @@ def _fold_stem(text) -> str:
     if type(text) is not str:
         return ""
     folded = unicodedata.normalize("NFKD", text)
-    folded = folded.translate(_CONFUSABLES).translate(_LEET)
+    folded = folded.translate(_SMALLCAPS).translate(
+        _CONFUSABLES).translate(_LEET)
     folded = "".join(
         ch for ch in folded
         if unicodedata.category(ch) not in ("Cf", "Mn"))
@@ -126,7 +136,7 @@ def _decoded_texts(text) -> set:
         return set()
     seen = {text}
     frontier = [text]
-    for _depth in range(3):
+    for _depth in range(4):
         nxt = []
         for cur in frontier:
             cands = [cur.translate(_ROT13), cur[::-1],
@@ -181,7 +191,7 @@ def _decoded_texts(text) -> set:
                         and cand not in seen:
                     seen.add(cand)
                     nxt.append(cand)
-            if len(seen) > 96:
+            if len(seen) > 192:
                 return seen
         frontier = nxt
         if not frontier:
@@ -189,10 +199,22 @@ def _decoded_texts(text) -> set:
     return seen
 
 
+_DECODED_STEMS_CACHE: dict = {}
+
+
 def _decoded_stems(text) -> set:
-    return {stem for stem in
-            (_fold_stem(t) for t in _decoded_texts(text))
-            if stem}
+    # Bounded memo (config10c): depth-4 decoding per preset
+    # row per authority key made startup quadratic.
+    if type(text) is str and text in _DECODED_STEMS_CACHE:
+        return set(_DECODED_STEMS_CACHE[text])
+    stems = {stem for stem in
+             (_fold_stem(t) for t in _decoded_texts(text))
+             if stem}
+    if type(text) is str and len(text) <= 256:
+        if len(_DECODED_STEMS_CACHE) >= 4096:
+            _DECODED_STEMS_CACHE.clear()
+        _DECODED_STEMS_CACHE[text] = frozenset(stems)
+    return stems
 
 
 #: Code-injection / redirect env names (config9c expansion:
@@ -218,6 +240,25 @@ _CODE_ENV_NAMES = (
     "GIT_EXTERNAL_DIFF", "GIT_HOOKS_PATH", "GIT_CEILING_DIRECTORIES",
     "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_TRACE",
     "LUA_PATH", "LUA_CPATH", "TCLLIBPATH",
+    # Synonym code/redirect vars (config10c): .NET startup
+    # hooks, Go tool flags, gem/maven/gradle/ant opts, git
+    # exec/template dirs, askpass/pager/editor exec, glibc
+    # iconv/tunables, OpenSSL modules, CA-bundle MITM dress,
+    # package-index redirect, XDG/profile config redirect.
+    "DOTNET_STARTUP_HOOKS", "DOTNET_ROOT", "CORECLR_PROFILER",
+    "GOFLAGS", "GEM_HOME", "GEM_PATH", "MAVEN_OPTS",
+    "GRADLE_OPTS", "ANT_OPTS", "SBT_OPTS", "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR", "SSH_ASKPASS", "SUDO_ASKPASS",
+    "LESSOPEN", "LESSCLOSE", "EDITOR", "VISUAL", "PAGER",
+    "GCONV_PATH", "GLIBC_TUNABLES", "OPENSSL_MODULES",
+    "SSLKEYLOGFILE", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "AWS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS", "GIT_SSL_CAINFO", "PIP_INDEX_URL",
+    "PIP_CONFIG_FILE", "PIP_TRUSTED_HOST", "UV_INDEX_URL",
+    "UV_CONFIG_FILE", "CARGO_HOME", "RUSTUP_HOME",
+    "JAVA_HOME", "PERL5DB", "FPATH", "MODULEPATH", "IFS",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "CURL_HOME",
+    "GNUPGHOME", "WGETRC", "TZDIR",
 )
 _CODE_ENV_STEMS = frozenset(
     _fold_stem(n) for n in _CODE_ENV_NAMES)
@@ -225,6 +266,109 @@ _AUTHORITY_ENV_STEMS = frozenset(_fold_stem(n) for n in (
     "GS_MT5_ALLOW_LIVE", "GS_AUTO_EXECUTE",
     "GS_MT5_DETACHED", "GS_MT5_SUPERVISOR_PID",
     "GS_AUTOSTART_SELF_INSTALL"))
+# Synonym authority names (config10c): a countermand under a
+# synonym/plural/compound spelling is still that countermand;
+# alone it grants nothing, beside a differing exact row it is
+# conflict evidence.  Compound dress (authority stem with a
+# prefix/suffix: GS_MT5_ALLOW_LIVES, XGS_MT5_ALLOW_LIVE) is
+# resolved in _authority_alias_stem.
+_AUTHORITY_SYNONYMS = {
+    _fold_stem(alias): _fold_stem(canon) for alias, canon in (
+        ("GS_ALLOW_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_LIVE_ALLOWED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_ENABLE_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_ALLOW_REAL", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_REAL_MONEY", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_LIVE_TRADING", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_GO_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("ALLOW_LIVE", "GS_MT5_ALLOW_LIVE"),
+        ("GS_AUTOTRADE", "GS_AUTO_EXECUTE"),
+        ("GS_AUTOSTART_INSTALL", "GS_AUTOSTART_SELF_INSTALL"),
+        ("GS_SELF_INSTALL_AUTOSTART",
+         "GS_AUTOSTART_SELF_INSTALL"),
+    )}
+
+
+def _authority_alias_stem(stem: str):
+    """Canonical authority stem for a synonym/plural/compound
+    stem, the stem itself when exact, else None."""
+    if stem in _AUTHORITY_ENV_STEMS:
+        return stem
+    if stem in _AUTHORITY_SYNONYMS:
+        return _AUTHORITY_SYNONYMS[stem]
+    for auth in _AUTHORITY_ENV_STEMS:
+        if len(stem) > len(auth) and (
+                stem.startswith(auth) or stem.endswith(auth)):
+            return auth
+    return None
+
+
+def _decoded_authority_stems(text) -> set:
+    """Canonical authority stems a key names in any dress."""
+    out = set()
+    for stem in _decoded_stems(text):
+        canon = _authority_alias_stem(stem)
+        if canon:
+            out.add(canon)
+    return out
+
+
+def _is_authority_alias_key(key) -> bool:
+    """True for a synonym/plural/compound authority key (never
+    authority itself, never rides a spawn)."""
+    if type(key) is not str:
+        return False
+    stem = _fold_stem(key)
+    canon = _authority_alias_stem(stem)
+    return canon is not None and stem != canon
+
+
+#: Profile/system roots a spawn may carry only as an absolute
+#: local path: a relative/UNC APPDATA/SYSTEMROOT/TEMP redirect
+#: moves the child's user-site/profile/temp onto attacker
+#: ground (config10c).
+_PROFILE_ROOT_KEYS = frozenset({
+    "systemroot", "windir", "appdata", "localappdata",
+    "userprofile", "home", "temp", "tmp", "programfiles",
+    "programfiles(x86)", "programdata"})
+
+
+def _profile_root_ok(key, val) -> bool:
+    if type(key) is not str or type(val) is not str:
+        return False
+    if (_norm_env_key(key) or "") not in _PROFILE_ROOT_KEYS:
+        return True
+    text = val.strip().strip('"').strip()
+    if not text or text.startswith(("\\\\", "//")):
+        return False
+    return bool(re.match(r"^[A-Za-z]:[\\/]", text)
+                or (text.startswith("/") and os.name != "nt"))
+
+
+def _bulk_prefilter(rows: dict) -> dict:
+    """Bound decode work on a bulk environ (config10c):
+    thousands of rows each ran the full decoding lattice
+    before the bulk cap applied — a spawn hang.  Beyond the
+    cap only owner/system-shaped rows are even examined."""
+    if len(rows) <= 1024:
+        return rows
+    keep_names = _PROFILE_ROOT_KEYS | {
+        "path", "username", "computername"}
+    priority, rest = {}, {}
+    for key, val in rows.items():
+        canon = _norm_env_key(key) or ""
+        if canon in keep_names or canon.startswith(
+                ("gs_", "mt5_")):
+            priority[key] = val
+        elif len(rest) < 256:
+            rest[key] = val
+    merged = dict(list(priority.items())[:2048])
+    for key, val in rest.items():
+        if len(merged) >= 2048:
+            break
+        merged.setdefault(key, val)
+    return merged
 
 
 def _is_code_env_key(key) -> bool:
@@ -236,19 +380,27 @@ def _is_code_env_key(key) -> bool:
         return True
     stems = _decoded_stems(key)
     return bool(stems & _CODE_ENV_STEMS) or any(
-        s.startswith(("python", "gitconfig")) for s in stems)
+        s.startswith(("python", "gitconfig", "dotnet",
+                      "coreclr", "complus", "npmconfig",
+                      "bashfunc")) for s in stems) \
+        or canon.startswith(("pip_", "uv_"))
 
 
 def _decoded_conflict_stems(rows: dict) -> set:
     """Stems where a respelled/encoded twin contradicts the
     exact row's value: neither side is picked (config9c)."""
     by_stem: dict[str, set] = {}
-    for key, val in rows.items():
+    for key, val in _bulk_prefilter(rows).items():
         if type(key) is not str or type(val) is not str \
                 or len(key) > 160:
             continue
         for stem in _decoded_stems(key):
             by_stem.setdefault(stem, set()).add(val)
+            # Alias countermand (config10c) conflicts with the
+            # exact authority row it names.
+            canon = _authority_alias_stem(stem)
+            if canon:
+                by_stem.setdefault(canon, set()).add(val)
     return {s for s, vals in by_stem.items() if len(vals) > 1}
 
 
@@ -285,7 +437,7 @@ def _norm_env_key(key) -> str | None:
         return None
     return "".join(
         ch for ch in unicodedata.normalize(
-            "NFKC", key).strip().casefold()
+            "NFKC", key).translate(_SMALLCAPS).strip().casefold()
         if unicodedata.category(ch) != "Cf")
 
 
@@ -306,7 +458,9 @@ def _env_lookup(snapshot, name: str):
         twins = [v for k, v in snapshot.items()
                  if type(k) is str and len(k) <= 160
                  and _norm_env_key(k) != name.casefold()
-                 and stem in _decoded_stems(k)
+                 and (stem in _decoded_stems(k)
+                      or stem in
+                      _decoded_authority_stems(k))
                  and not (type(v) is str and not v.strip())]
         if twins and (not values or any(
                 type(v) is not str or v != values[0]
@@ -821,7 +975,7 @@ def _ps_env() -> dict:
     ScheduledTasks/CimCmdlets module on PSModulePath would
     autoload in place of the real cmdlet.  Conflicting
     case-variant duplicates drop rather than pick."""
-    rows = _stored_env() or {}
+    rows = _bulk_prefilter(_stored_env() or {})
     conflicts = _decoded_conflict_stems(rows)
     groups: dict[str, list] = {}
     for key, val in rows.items():
@@ -834,9 +988,12 @@ def _ps_env() -> dict:
         # PSModulePath was stripped; PYTHONPATH/GIT_CONFIG_*/
         # GS_MT5_ALLOW_LIVE rode verbatim), and an encoded
         # countermand drops the exact row it contradicts.
-        if _is_code_env_key(key) or _decoded_stems(key) \
-                & _AUTHORITY_ENV_STEMS \
-                or _fold_stem(key) in conflicts:
+        if _is_code_env_key(key) or _decoded_authority_stems(
+                key) & _AUTHORITY_ENV_STEMS \
+                or _is_authority_alias_key(key) \
+                or not _profile_root_ok(key, val) \
+                or _fold_stem(key) in conflicts \
+                or _decoded_authority_stems(key) & conflicts:
             continue
         groups.setdefault(key.casefold(), []).append((key, val))
     env = {}
@@ -909,7 +1066,8 @@ def run_ps(script: str) -> subprocess.CompletedProcess:
         # supervisor start or the install/status surface.
         return subprocess.CompletedProcess(
             ["powershell"], 127, stdout="",
-            stderr=f"powershell unavailable: {exc}")
+            stderr="powershell unavailable: "
+                f"{type(exc).__name__}")
 
 
 def append_regular(path: Path, text: str) -> bool:
@@ -979,7 +1137,8 @@ def append_regular(path: Path, text: str) -> bool:
 
 
 _SECRET_NAME = (
-    r"(?:token|secret|password|passwd|pwd|api[_-]?key"
+    r"(?:token|secret|password|passphrase|passkey|passwd|pwd"
+    r"|api[_-]?key|otp|mnemonic|seed[_-]?phrase"
     r"|access[_-]?(?:key|token)|private[_-]?key|credential"
     r"|session|cookie|auth)")
 _SECRET_SUFFIX = (
@@ -994,9 +1153,22 @@ _SECRET_PATTERNS = (
     # evidence into the journal verbatim.
     (re.compile(
         r"(?i)\b(Authorization\s*[:=]\s*"
-        r"(?:Basic|Bearer|Digest)\s+)\S+"), r"\1***"),
+        r"(?:Basic|Bearer|Digest|Token|Negotiate)\s+)\S+"),
+     r"\1***"),
+    # Unknown Authorization scheme / bare credential
+    # (config10c): redact the next one-two tokens; a known
+    # scheme above stays visible as mode evidence.
+    (re.compile(
+        r"(?i)\b(Authorization\s*[:=]\s*)"
+        r"(?!(?:Basic|Bearer|Digest|Token|Negotiate)\b)"
+        r"\S+(?:\s+\S+)?"),
+     r"\1***"),
     (re.compile(r"(?i)\b(Basic|Bearer|Digest)\s+\S+"),
      r"\1 ***"),
+    # JSON-quoted secret name (config10c).
+    (re.compile(
+        r'(?i)("[^"]*(?:' + _SECRET_NAME + r')[^"]*"'
+        r'\s*:\s*")[^"]*(")'), r"\1***\2"),
     (re.compile(
         r"(?i)(" + _SECRET_NAME + _SECRET_SUFFIX
         + r"\s*[:=]\s*)([\"'])(.*?)\2"), r"\1\2***\2"),
@@ -1007,15 +1179,38 @@ _SECRET_PATTERNS = (
 )
 
 
+_SECRET_STEMS = frozenset({
+    "password", "passphrase", "passkey", "passwd", "pwd",
+    "token", "secret", "apikey", "otp", "mnemonic",
+    "credential", "privatekey", "session", "cookie",
+    "auth", "authorization"})
+
+
 def _redact_secrets(text: str) -> str:
     """Mask credential values in evidence before it is
     journaled (modes9b): argv/cmdline evidence carried
-    --token/--api-key values verbatim into autostart.log."""
+    --token/--api-key values verbatim into autostart.log.
+    config10c: synonym/JSON/encoded/small-caps secret names
+    and any Authorization scheme redact too."""
     if type(text) is not str:
         return ""
+    text = text.translate(_SMALLCAPS)
     for pattern, repl in _SECRET_PATTERNS:
         text = pattern.sub(repl, text)
-    return text
+
+    def _token_sub(m):
+        token = m.group(0)
+        for sep in ("=", ":"):
+            name, found, _val = token.partition(sep)
+            if not found or not _val:
+                continue
+            stems = _decoded_stems(name.strip("-\"\'"))
+            if any(secret in stem for stem in stems
+                   for secret in _SECRET_STEMS):
+                return name + sep + "***"
+        return token
+
+    return re.sub(r"[^\s,;]+", _token_sub, text)
 
 
 def journal(journal_dir: Path, text: str) -> None:
@@ -1704,8 +1899,8 @@ def opted_out(env: dict | None = None) -> bool:
                 values.append(env.get(key, ""))
             except Exception:  # noqa: BLE001 - fail closed
                 return True
-        elif "gsautostartselfinstall" in _decoded_stems(
-                key_text):
+        elif _fold_stem("GS_AUTOSTART_SELF_INSTALL") in \
+                _decoded_authority_stems(key_text):
             # Leet/separator/homoglyph/encoded respelling
             # (modes9b, config9c):
             # it can only STOP, never enable — a respelled

@@ -379,6 +379,7 @@ def _arg_norm(arg) -> str:
     # NFKD + drop combining marks: "Golden\u0301Swing" and
     # "--h\u00e9lp" respell past a composed-form match.
     text = unicodedata.normalize("NFKD", str(arg))
+    text = text.translate(lib._SMALLCAPS)
     text = text.translate(_HOMOGLYPHS)
     text = "".join(ch for ch in text
                    if unicodedata.category(ch)
@@ -390,7 +391,16 @@ def _argv_arms_live(argv) -> bool:
     leet --a11ow-1ive, argparse abbreviations --allow/--allow-liv,
     separator --allow.live, and env-assignment tokens
     GS_MT5_ALLOW_LIVE=1 / --env=GS_MT5_ALLOW_LIVE=1 all arm or
-    claim live authority; --no-allow-live never does)."""
+    claim live authority; --no-allow-live never does).
+    config10c: synonym live flags (--enable-live, --go-live,
+    --live-trading, --allow-real, --real-money, --live),
+    alias env assignments, small-caps and quadruple-encoded
+    dress arm too; bulk argv refuses instead of decoding
+    unbounded tokens."""
+    if type(argv) in (list, tuple) and len(argv) > 256:
+        return True
+    _synonyms = ("enablelive", "golive", "livetrading",
+                 "allowreal", "realmoney", "liveallowed")
     for a in argv:
         if type(a) is not str:
             # A str-subclass token's stored value is what the
@@ -410,12 +420,38 @@ def _argv_arms_live(argv) -> bool:
         stems = lib._decoded_stems(token) | {
             lib._fold_stem(token)}
         for stem_all in stems:
+            negated = any(
+                stem_all.startswith(prefix)
+                and ("allowlive" in stem_all[len(prefix):]
+                     or any(syn in stem_all[len(prefix):]
+                            for syn in _synonyms))
+                for prefix in ("no", "dis", "disable", "not"))
+            if negated:
+                continue
             if "allowlive" in stem_all \
                     and "noallowlive" not in stem_all:
                 flag_like = token.startswith("-") \
                     or "=" in token \
                     or stem_all == "allowlive"
                 if flag_like:
+                    return True
+            if token.startswith("-") and (
+                    stem_all in _synonyms
+                    or stem_all == "live"
+                    or any(syn in stem_all
+                           for syn in _synonyms)):
+                return True
+        # Alias env assignment (config10c):
+        # GS_MT5_LIVE_ALLOWED=1 / --env=GS_MT5_ENABLE_LIVE=1.
+        if "=" in token:
+            parts = token.split("=")
+            for part in parts[:-1]:
+                if lib._fold_stem("GS_MT5_ALLOW_LIVE") in \
+                        lib._decoded_authority_stems(part) \
+                        and parts[-1].strip().strip(
+                            "\"'").casefold() in (
+                            "1", "true", "yes", "on",
+                            "enabled"):
                     return True
         if token.startswith("-"):
             stem = lib._fold_stem(token.split("=", 1)[0])
@@ -1487,7 +1523,7 @@ def _spawn_env() -> dict:
     the spawned supervisor; a lying environ mapping invented
     rows through dict(os.environ).  Conflicting duplicates of
     one var are ambiguous — neither side is picked."""
-    rows = lib._stored_env() or {}
+    rows = lib._bulk_prefilter(lib._stored_env() or {})
     strip_stems = {lib._fold_stem(k) for k in _SPAWN_STRIP_ENV}
     conflicts = lib._decoded_conflict_stems(rows)
     groups: dict[str, list] = {}
@@ -1510,7 +1546,11 @@ def _spawn_env() -> dict:
                 or canon in _SPAWN_STRIP_ENV \
                 or lib._is_code_env_key(key) \
                 or lib._decoded_stems(key) & strip_stems \
-                or stem in conflicts:
+                or lib._is_authority_alias_key(key) \
+                or not lib._profile_root_ok(key, val) \
+                or stem in conflicts \
+                or lib._decoded_authority_stems(key) \
+                & conflicts:
             continue
         if stem.startswith(("gs", "mt5")):
             # Exact snake-case owner config rides (the child
@@ -1989,6 +2029,20 @@ def main(argv: list[str] | None = None) -> int:
         # argv was a log/parse sink on a 5-minute tick
         # (scripts10c; install already caps this way).
         ap.error("too many arguments")
+    for tok in tokens:
+        # Boolean=value / unknown / positional shapes refuse
+        # with the value redacted (config10c): argparse echoed
+        # --gs=<secret> into the tick log.
+        if tok in ("--gs", "--devon", "-h", "--help"):
+            continue
+        flag = tok[2:].split("=", 1)[0] \
+            if tok.startswith("--") else ""
+        if flag in ("gs", "devon", "help"):
+            ap.error(f"argument --{flag}: ignored explicit "
+                     "argument (value redacted)")
+        ap.error("unrecognized arguments: "
+                 f"{tok.split('=', 1)[0][:40]} "
+                 "(value redacted)")
     if any(t in ("-h", "--help") for t in tokens) \
             and len(tokens) > 1:
         # --help swallows the rest: a tick invoked with
