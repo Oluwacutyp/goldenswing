@@ -222,6 +222,19 @@ def layer_identity(value) -> str:
             continue
         if part.isdigit():
             part = part.lstrip("0") or "0"
+            # Order10c: _canon's leet fold needs a word
+            # neighbour, so it stopped at the hyphen — a
+            # consumed "false-1" replayed as "false-l",
+            # "setup-0" as "setup-o", a bar segment "100"
+            # as "loo".  A segment made only of leet digits
+            # folds to its letter spelling here (identity
+            # only; _canon itself keeps numeric flags/digits
+            # for _flag/_pb).  Segments carrying a non-leet
+            # digit stay numeric ("t-2", "t-12" distinct).
+            if all(c in _LEET for c in part):
+                part = "".join(
+                    "l" if _LEET[c] == "i" else _LEET[c]
+                    for c in part)
         parts.append(part)
     return "-".join(parts)
 
@@ -711,6 +724,13 @@ class TickAction:
                                  # "trim" | "panic" | "scalp_cap" |
                                  # "partial_tier_N" | "profit_lock" |
                                  # "chandelier"
+    action_id: int = 0           # issued trim/layer_stop token
+                                 # (order10c): binds the action to
+                                 # the exact layer object it was
+                                 # issued for; copies/rebuilds keep
+                                 # it, so a stale copy can never
+                                 # pop the next identical layer.
+                                 # 0 = legacy/manual action.
 
 
 @dataclass
@@ -2183,19 +2203,59 @@ class TickManager:
         return TickAction(
             "trim", level=lvl, volume=vol, reason="trim",
             alert_id=str.__str__(top.alert_id)
-            if isinstance(top.alert_id, str) else "")
+            if isinstance(top.alert_id, str) else "",
+            action_id=self._issue_layer_action(ticket, top))
+
+    def _issue_layer_action(self, ticket, layer) -> int:
+        """Order10c: mint the token binding an issued
+        trim/layer-stop to the exact layer object.  Object
+        identity alone (order9c) let a copied/rebuilt action
+        pop the next identical layer, and an issued action
+        whose layer left by another path popped an identical
+        replacement.  The registry is capped; a pruned token
+        reads stale (fail-closed, a fresh action reissues)."""
+        seq = getattr(self, "_layer_action_seq", 0)
+        seq = seq + 1 if type(seq) is int and seq >= 0 else 1
+        self._layer_action_seq = seq
+        registry = getattr(self, "_issued_layer_actions", None)
+        if type(registry) is not dict:
+            registry = self._issued_layer_actions = {}
+        dict.__setitem__(registry, seq, (ticket, layer))
+        while dict.__len__(registry) > 512:
+            dict.pop(registry, next(iter(dict.keys(registry))))
+        return seq
+
+    def _layer_action_stale(self, ticket, action, layer) -> bool:
+        """True when an issued action does not name THIS layer
+        object on THIS ticket (copied after consumption, its
+        layer already popped/replaced, or a forged token).
+        Legacy/manual actions (action_id 0) keep the geometry
+        path their callers already validate."""
+        aid = getattr(action, "action_id", 0)
+        if type(aid) is not int or aid == 0:
+            return False
+        registry = getattr(self, "_issued_layer_actions", None)
+        entry = dict.get(registry, aid) \
+            if type(registry) is dict else None
+        return entry is None or entry[0] != ticket \
+            or entry[1] is not layer
 
     def _layer_action_consumed(self, action) -> bool:
-        """Order9c: one issued trim/layer-stop action pops ONE
-        layer.  Identical empty-alert layers share volume,
+        """Order9c/10c: one issued trim/layer-stop action pops
+        ONE layer.  Identical empty-alert layers share volume,
         stop and identity, so geometry matching alone let a
         stale re-apply pop the next layer the broker never
         closed.  Consumed actions are remembered by object
-        identity (a fresh action for the next identical layer
-        is a different object and still applies)."""
+        identity AND issued token (a copy/rebuild of the same
+        action is the same instruction, never a fresh one)."""
         consumed = getattr(self, "_consumed_layer_actions", None)
-        return type(consumed) is list and any(
-            held is action for held in consumed)
+        if type(consumed) is list and any(
+                held is action for held in consumed):
+            return True
+        aid = getattr(action, "action_id", 0)
+        ids = getattr(self, "_consumed_layer_action_ids", None)
+        return type(aid) is int and aid != 0 \
+            and type(ids) is list and aid in ids
 
     def _consume_layer_action(self, action) -> None:
         consumed = getattr(self, "_consumed_layer_actions", None)
@@ -2203,6 +2263,14 @@ class TickManager:
             consumed = self._consumed_layer_actions = []
         consumed.append(action)
         del consumed[:-256]
+        aid = getattr(action, "action_id", 0)
+        if type(aid) is int and aid != 0:
+            ids = getattr(
+                self, "_consumed_layer_action_ids", None)
+            if type(ids) is not list:
+                ids = self._consumed_layer_action_ids = []
+            ids.append(aid)
+            del ids[:-512]
 
     # ------------------------------------------------------------ per tick
     @_locked
@@ -2434,7 +2502,9 @@ class TickManager:
                     alert_id=str.__str__(layer.alert_id)
                     if isinstance(
                         getattr(layer, "alert_id", None), str)
-                    else ""))
+                    else "",
+                    action_id=self._issue_layer_action(
+                        ticket, layer)))
         if actions:
             return actions
 
@@ -3060,6 +3130,11 @@ class TickManager:
                 # at/above the whole position never pops either
                 # (order5c: the base rides).
                 return
+            if self._layer_action_stale(
+                    ticket, action, st.layers[matched_index]):
+                # Order10c: issued for a different (identical)
+                # layer object — copied/stale, never this leg.
+                return
             self._consume_layer_action(action)
             st.layers.pop(matched_index)
             pos.volume = max(0.0, current - matched_vol)
@@ -3098,6 +3173,11 @@ class TickManager:
                 # popped: never pop the next layer instead.
                 # Order5c: a top leg at/above the whole position
                 # never pops — trim cannot close the base.
+                return
+            if self._layer_action_stale(
+                    ticket, action, st.layers[-1]):
+                # Order10c: issued for a popped/replaced top
+                # layer — the identical replacement rides.
                 return
             self._consume_layer_action(action)
             st.layers.pop()

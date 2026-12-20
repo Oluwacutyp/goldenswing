@@ -183,9 +183,13 @@ def _secret_shaped(text: str) -> bool:
     if _redact_message(text) != text:
         return True
     import re
+    # Order10a: login/account/session/cookie joined to a
+    # value by comment separators rode readable too
+    # (GS_login_12345678 in the broker comment).
     return re.search(
         r"(?i)(password|passwd|pwd|token|secret|api[_-]?key|"
-        r"auth|bearer|private[_-]?key)[_=:\-][A-Za-z0-9]{4,}",
+        r"auth|bearer|private[_-]?key|login|account|session|"
+        r"cookie)[_=:\-][A-Za-z0-9]{4,}",
         text) is not None
 
 
@@ -1504,6 +1508,45 @@ class MT5Unavailable(RuntimeError):
     """The MetaTrader5 library or terminal cannot be reached."""
 
 
+# Order10a pin registry: the exec10a pins lived in plain
+# attributes, so a callback mid-dispatch flipped
+# _allow_live_pinned+allow_live (sent on a REAL account),
+# cleared the halt pin between filling retries, swapped
+# _lib_pinned (stranger terminal/account), and cleared
+# _open_depth + swapped _open_lock (recursive duplicates).
+# Pins now live in a weak-key registry no attribute
+# assignment can reach; attributes mirror for readers.
+import threading as _threading
+import weakref as _weakref
+
+_EXECUTOR_PINS: _weakref.WeakKeyDictionary = \
+    _weakref.WeakKeyDictionary()
+_EXECUTOR_PINS_GUARD = _threading.Lock()
+
+
+def _pin_entry(executor, *, create: bool = False):
+    try:
+        with _EXECUTOR_PINS_GUARD:
+            entry = _EXECUTOR_PINS.get(executor)
+            if entry is None and create:
+                entry = {
+                    "allow_live": getattr(
+                        executor, "_allow_live_pinned",
+                        None) is True,
+                    "lib": getattr(
+                        executor, "_lib_pinned", None)
+                    or getattr(executor, "_injected", None)
+                    or getattr(executor, "_mt5", None),
+                    "lock": _threading.Lock(),
+                    "halt_active": False,
+                    "halt_hook": None,
+                }
+                _EXECUTOR_PINS[executor] = entry
+            return entry
+    except Exception:  # noqa: BLE001 - unhashable legacy shape
+        return None
+
+
 class MT5Executor(Executor):
     def __init__(self, mt5_module=None, *, deviation: int = 20,
                  magic: int = 260101, allow_live: bool = False):
@@ -1529,18 +1572,36 @@ class MT5Executor(Executor):
         self._open_lock = None
         self._halt_pinned = None
         self._halt_pin_active = False
+        _entry = _pin_entry(self, create=True)
+        if _entry is not None:
+            _entry["allow_live"] = self.allow_live
+            _entry["lib"] = mt5_module
+            self._open_lock = _entry["lock"]
 
     # ------------------------------------------------------------- library
     def _lib(self):
+        # Registry pin first (order10a): attribute swaps of
+        # _lib_pinned/_mt5/_injected mid-dispatch never switch
+        # the terminal/account.
+        entry = _pin_entry(self, create=True)
+        if entry is not None and entry["lib"] is not None:
+            self._lib_pinned = entry["lib"]
+            return entry["lib"]
         pinned = getattr(self, "_lib_pinned", None)
         if pinned is not None:
+            if entry is not None:
+                entry["lib"] = pinned
             return pinned
         if getattr(self, "_mt5", None) is not None:
             self._lib_pinned = self._mt5
+            if entry is not None:
+                entry["lib"] = self._mt5
             return self._mt5
         if getattr(self, "_injected", None) is not None:
             self._mt5 = self._injected
             self._lib_pinned = self._mt5
+            if entry is not None:
+                entry["lib"] = self._mt5
             return self._mt5
         try:
             import MetaTrader5 as mt5
@@ -1552,6 +1613,8 @@ class MT5Executor(Executor):
                 f"(import error: {_exc_text(exc)})") from exc
         self._mt5 = mt5
         self._lib_pinned = mt5
+        if entry is not None:
+            entry["lib"] = mt5
         return mt5
 
     def _open_dispatch(self, fn, *args, **kwargs):
@@ -1563,17 +1626,17 @@ class MT5Executor(Executor):
         pinned for the dispatch — swapping it mid-flight for
         an always-clear hook never un-halts the send."""
         import threading
-        if getattr(self, "_open_depth", 0):
-            return OrderResult(
-                False,
-                message="open dispatch already in flight — "
-                        "reentrant/concurrent open refused, "
-                        "never a duplicate send",
-                reason_code="order.duplicate_trigger")
-        lock = getattr(self, "_open_lock", None)
+        # Registry lock (order10a): clearing _open_depth and
+        # swapping _open_lock mid-send reentered recursively;
+        # the judged lock is the registry one, attributes
+        # only mirror it.
+        entry = _pin_entry(self, create=True)
+        lock = entry["lock"] if entry is not None else None
         if lock is None:
-            lock = threading.Lock()
-            self._open_lock = lock
+            lock = getattr(self, "_open_lock", None)
+            if lock is None:
+                lock = threading.Lock()
+                self._open_lock = lock
         if not lock.acquire(blocking=False):
             return OrderResult(
                 False,
@@ -1581,15 +1644,22 @@ class MT5Executor(Executor):
                         "reentrant/concurrent open refused, "
                         "never a duplicate send",
                 reason_code="order.duplicate_trigger")
+        self._open_lock = lock
         self._open_depth = 1
         self._halt_pinned = getattr(self, "halt_check", None)
         self._halt_pin_active = True
+        if entry is not None:
+            entry["halt_hook"] = self._halt_pinned
+            entry["halt_active"] = True
         try:
             return fn(*args, **kwargs)
         finally:
             self._open_depth = 0
             self._halt_pin_active = False
             self._halt_pinned = None
+            if entry is not None:
+                entry["halt_active"] = False
+                entry["halt_hook"] = None
             lock.release()
 
     def connect(self, *, path: str | None = None, login: int | None = None,
@@ -2132,8 +2202,14 @@ class MT5Executor(Executor):
         mode = getattr(acct, "trade_mode", None)
         # Construction-pinned allow_live (exec10a): a callback
         # flipping it True mid-dispatch never arms a real
-        # account; flipping it False still disarms.
-        if not (getattr(self, "_allow_live_pinned", None) is True
+        # account; flipping it False still disarms.  The pin
+        # is the registry value (order10a) — flipping the
+        # _allow_live_pinned attribute too never arms.
+        _entry = _pin_entry(self)
+        _pinned_live = _entry["allow_live"] is True \
+            if _entry is not None else \
+            getattr(self, "_allow_live_pinned", None) is True
+        if not (_pinned_live
                 and getattr(self, "allow_live", None) is True) \
                 and not (type(mode) is int and mode == 0):
             return OrderResult(
@@ -2221,9 +2297,15 @@ class MT5Executor(Executor):
         A present hook must answer exactly False — junk,
         truthy or raising is halted/unproven, never a send.
         BaseException propagates (pre-send operator stop)."""
-        hook = getattr(self, "_halt_pinned", None) \
-            if getattr(self, "_halt_pin_active", False) \
-            else getattr(self, "halt_check", None)
+        # Registry halt pin (order10a): clearing the pin
+        # attributes between filling retries never un-halts.
+        _entry = _pin_entry(self)
+        if _entry is not None and _entry["halt_active"]:
+            hook = _entry["halt_hook"]
+        else:
+            hook = getattr(self, "_halt_pinned", None) \
+                if getattr(self, "_halt_pin_active", False) \
+                else getattr(self, "halt_check", None)
         if hook is None:
             return None
         if not callable(hook):
@@ -4181,6 +4263,21 @@ class MT5Executor(Executor):
                         f"against positions{suffix}",
                 retcode=retcode,
                 reason_code="order.unknown_broker")
+        # Refusal carrying a deal (order10a, the pending twin
+        # of exec10a's market leg): execution evidence
+        # contradicting the retcode — unknown, never a clean
+        # refusal a caller re-arms beside a possible fill.
+        if _deal_claim(res):
+            return OrderResult(
+                False,
+                ticket=_ticket_of(getattr(res, "order", None)),
+                price=price,
+                message=f"retcode {retcode} carrying deal "
+                        f"{_safe_repr(getattr(res, 'deal', None))} "
+                        f"— outcome unknown, reconcile "
+                        f"against positions/orders{suffix}",
+                retcode=retcode,
+                reason_code="order.unknown_broker")
         return OrderResult(
             False, price=price,
             message=f"retcode {retcode}: {_res_comment(res)}"
@@ -4394,6 +4491,18 @@ class MT5Executor(Executor):
                         f"orders_get",
                 retcode=retcode,
                 reason_code="order.unknown_broker")
+        if _deal_claim(res):
+            # Order10a: a remove refusal carrying a deal is
+            # execution evidence — unknown, never clean.
+            return OrderResult(
+                False, ticket=ticket_i,
+                message=f"remove retcode {retcode} carrying "
+                        f"deal "
+                        f"{_safe_repr(getattr(res, 'deal', None))} "
+                        f"— outcome unknown, reconcile "
+                        f"against orders_get",
+                retcode=retcode,
+                reason_code="order.unknown_broker")
         return OrderResult(
             False, ticket=ticket_i,
             message=f"remove failed: retcode {retcode}: "
@@ -4600,6 +4709,16 @@ class MT5Executor(Executor):
             return self._no_retcode_result(mt5, res, suffix,
                                            request=request,
                                            ticket=ticket_i)
+        if _deal_claim(res):
+            return OrderResult(
+                False, ticket=ticket_i,
+                message=f"modify retcode {retcode} carrying "
+                        f"deal "
+                        f"{_safe_repr(getattr(res, 'deal', None))} "
+                        f"— outcome unknown, reconcile "
+                        f"against positions{suffix}",
+                retcode=retcode,
+                reason_code="order.unknown_broker")
         return OrderResult(
             False, ticket=ticket_i,
             message=f"modify failed: {_res_comment(res)}{suffix}",

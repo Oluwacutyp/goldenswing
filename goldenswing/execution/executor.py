@@ -140,7 +140,19 @@ _CONFUSE = {
     "\u043a": "k", "\u043c": "m", "\u0442": "t",
     "\u0432": "b", "\u0454": "e", "\u0455": "s",
     "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
-    "7": "t", "@": "a", "$": "s"}
+    "7": "t", "@": "a", "$": "s",
+    # Order10a: small-caps / dotless-i / long-s respellings
+    # NFKC does not fold — a small-caps twin beside the
+    # canonical field booked clean.
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+    "\u1d05": "d", "\u1d07": "e", "\ua730": "f",
+    "\u0262": "g", "\u029c": "h", "\u026a": "i",
+    "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+    "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o",
+    "\u1d18": "p", "\ua7af": "q", "\u0280": "r",
+    "\ua731": "s", "\u1d1b": "t", "\u1d1c": "u",
+    "\u1d20": "v", "\u1d21": "w", "\u028f": "y",
+    "\u1d22": "z", "\u0131": "i", "\u017f": "s"}
 
 
 def _fold_field_name(text) -> str:
@@ -157,8 +169,18 @@ def _fold_field_name(text) -> str:
     if not isinstance(text, str):
         return ""
     text = str.__str__(text)
+    # Order10a: HTML-entity (tick&#101;t) and literal escape
+    # (tick\u0065t / tick\x65t) respellings fold too.
+    import html as _html
+    import re as _re
     for _ in range(3):
-        decoded = _unquote(text)
+        decoded = _unquote(_html.unescape(text))
+        decoded = _re.sub(
+            r"\\u([0-9a-fA-F]{4})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = _re.sub(
+            r"\\x([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
         if decoded == text:
             break
         text = decoded
@@ -211,11 +233,45 @@ def _twin_field(obj, canonical) -> str | None:
             continue
         if _fold_field_name(text) in folded:
             return text[:64]
+    # Dynamic twin provider (order10a): a __getattr__ /
+    # __getattribute__ answering a respelled name (Ticket /
+    # retc0de = the reject) left no dict/class key to scan —
+    # the canonical DONE claim booked clean.  Only objects
+    # defining such a hook are probed, with a bounded set of
+    # respellings per canonical field; an honest delegating
+    # wrapper raises AttributeError for names it does not
+    # carry, a twin answer (or an unreadable raise) is
+    # ambiguous evidence.  BaseException propagates.
+    if any("__getattr__" in vars(klass)
+           or "__getattribute__" in vars(klass)
+           for klass in type(obj).__mro__
+           if klass is not object):
+        _leet = {"a": "4", "e": "3", "i": "1", "o": "0",
+                 "s": "5", "t": "7", "l": "1", "b": "8"}
+        _known = {k for k in keys if type(k) is str}
+        for name in canonical:
+            variants = {name.capitalize(), name.upper(),
+                        name.swapcase()}
+            for i, ch in enumerate(name):
+                if ch in _leet:
+                    variants.add(
+                        name[:i] + _leet[ch] + name[i + 1:])
+            for variant in variants:
+                if variant in exact or variant in _known:
+                    continue
+                try:
+                    getattr(obj, variant)
+                except AttributeError:
+                    continue
+                except Exception:  # noqa: BLE001 - unreadable
+                    return variant[:64]
+                return variant[:64]
     return None
 
 
 _SECRET_RE = None
 _SECRET_RE2 = None
+_SECRET_RE3 = None
 
 
 def _redact_message(text: str) -> str:
@@ -243,7 +299,7 @@ def _redact_message(text: str) -> str:
     and ``Authorization: Bearer ...`` — all rode verbatim.
     Respelled keys redact only beside an assignment separator
     (never the bare-space leg), so ordinary wording stands."""
-    global _SECRET_RE, _SECRET_RE2
+    global _SECRET_RE, _SECRET_RE2, _SECRET_RE3
     if _SECRET_RE is None:
         import re as _re
         _SECRET_RE = _re.compile(
@@ -292,15 +348,37 @@ def _redact_message(text: str) -> str:
         _keys = "|".join(_key(word) for word in (
             "password", "passwd", "pwd", "token", "secret",
             "apikey", "auth", "login", "account",
-            "authorization", "bearer", "privatekey"))
+            "authorization", "bearer", "privatekey",
+            "session", "cookie"))
         _sep = (r"\s*(?:[:=＝：]|%25(?:3[dD]|3[aA])"
-                r"|%3[dD]|%3[aA])\s*")
+                r"|%3[dD]|%3[aA]"
+                r"|&#(?:61|58|x3[dDaA]);|&equals;|&colon;)\s*")
         _value = r"(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
         _SECRET_RE2 = _re.compile(
             r"(?P<prefix>[\"']?(?:"
             + _keys
             + r")[\"']?" + _sep + r")(?P<value>" + _value + r")"
             r"|(?P<bearer>\b[Bb]earer\s+)(?P<bvalue>[^\s,;]+)")
+        # Order10a phrase shapes the key legs ate wrongly:
+        # a filler word ("password is X" ate "is", X stood),
+        # an account-number phrase ("account number 12345678"
+        # stood whole), Basic auth (ate "Basic", credential
+        # stood), session/cookie assignments, and a
+        # separator-joined login/account number
+        # ("login_12345678" — no word boundary before "_").
+        # Filler/Basic values redact only when secret-shaped
+        # (digit-bearing or long), ordinary wording stands.
+        _SECRET_RE3 = _re.compile(
+            r"(?i)(?P<prefix>"
+            r"\b(?:password|passwd|pwd|token|secret|auth|"
+            r"api[_ -]?key)\s+is\s+"
+            r"|\b(?:login|account)\s+(?:number|no\.?|id)"
+            r"\s*[:#]?\s*"
+            r"|\b(?:login|account)[_-]"
+            r"|\bauthorization\s*[:=]\s*basic\s+"
+            r"|\bbasic\s+(?=[^\s,;]{8,})"
+            r"|\b(?:session|cookie|sessionid)\s*[:=]\s*)"
+            r"(?P<value>[^\s,;]*\d[^\s,;]*|[A-Za-z]{8,})")
 
     def _sub(m):
         for key, sep in ((1, 2), (4, 5), (7, 8)):
@@ -317,6 +395,8 @@ def _redact_message(text: str) -> str:
     # otherwise redact the word Bearer as the authorization
     # value and leave the secret standing.
     import re as _re
+    text = _SECRET_RE3.sub(
+        lambda m: m.group("prefix") + "<redacted>", text)
     text = _re.sub(r"(?i)(\bbearer\s+)[^\s,;]+",
                    r"\1<redacted>", text)
     return _SECRET_RE2.sub(_sub2, _SECRET_RE.sub(_sub, text))
@@ -775,6 +855,20 @@ class OrderResult:
                 f"contradictory result: ok with retcode "
                 f"{_safe_repr(_raw_retcode)} / reason "
                 f"{_safe_repr(_raw_reason)} "
+                f"— outcome unknown, reconcile "
+                f"({self.message})")[:10_000]
+            self.reason_code = "order.unknown_broker"
+        # Inversion (order10a): a refusal riding a DONE
+        # retcode with fill facts (ticket/price/volume) kept
+        # its clean refusal code — a consumer re-armed a
+        # duplicate beside a possible fill.  Taken-unknown,
+        # ticket kept for reconcile, never a clean refusal.
+        if not self.ok and self.retcode in (10008, 10009, 10010) \
+                and (self.ticket is not None or self.price > 0
+                     or self.volume > 0):
+            self.message = (
+                f"contradictory result: refusal with DONE "
+                f"retcode {self.retcode} and fill facts "
                 f"— outcome unknown, reconcile "
                 f"({self.message})")[:10_000]
             self.reason_code = "order.unknown_broker"

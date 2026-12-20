@@ -25520,6 +25520,56 @@ class MT5Runner:
         dict.__setitem__(pools, tkt, pool)
         return pool
 
+    def _layer_lock(self, name: str):
+        """The named layer-mutation lock, minted once
+        (order10c): reentrancy was flag-only on trim/record,
+        so a callback clearing the flag nested a trim inside
+        a trim and closed leg after leg.  Locks, not flags
+        alone — a callback cannot release a held lock."""
+        lock = getattr(self, name, None)
+        if type(lock) is not type(threading.Lock()):
+            lock = threading.Lock()
+            setattr(self, name, lock)
+        return lock
+
+    def _layer_lock_held(self, name: str) -> bool:
+        """True when the named lock is held (same-thread
+        reentrancy probe, order10c): the runner mutation
+        RLock already serialises other threads, so a held
+        lock here is a callback nesting inside the holder."""
+        lock = self._layer_lock(name)
+        if lock.acquire(blocking=False):
+            lock.release()
+            return False
+        return True
+
+    @staticmethod
+    def _pool_leg_is_base(pool, key, base_layer) -> bool:
+        """First-booked pool leg geometry is the base leg's
+        (order10c): same entry, lots at or above the tracked
+        base volume (a partially banked base sits below its
+        pool lots).  Unreadable geometry is not proof either
+        way — the identity guard beside this decides."""
+        try:
+            _sane = getattr(pool, "_sane_layers", None)
+            _layers = _sane() if callable(_sane) else None
+            _leg = dict.get(_layers, key) \
+                if type(_layers) is dict else None
+            if _leg is None:
+                return False
+            _entry = _layer_num(getattr(_leg, "entry", None))
+            _lots = _layer_num(getattr(_leg, "lots", None))
+            _base_entry = _layer_num(
+                getattr(base_layer, "entry", None))
+            _base_vol = _layer_num(
+                getattr(base_layer, "volume", None))
+        except Exception:  # noqa: BLE001 - unreadable leg
+            return False
+        return None not in (_entry, _lots, _base_entry,
+                            _base_vol) \
+            and abs(_entry - _base_entry) <= 1e-6 \
+            and _lots >= _base_vol - 1e-6
+
     def _pool_book_layer(self, ticket: int, *, lots: float,
                          entry: float, stop: float, direction: int,
                          alert_id: str) -> bool:
@@ -25575,10 +25625,15 @@ class MT5Runner:
         if lots_v is None or entry_v is None or stop_v is None \
                 or direction_v is None \
                 or not isinstance(alert_id, str):
+            # Order10c: degenerate values are untrusted text —
+            # a secret-shaped lots string rode the journal
+            # verbatim.  Types only, never reprs.
             return _drain(
-                f"degenerate geometry lots={lots!r} "
-                f"entry={entry!r} stop={stop!r} "
-                f"direction={direction!r}")
+                "degenerate geometry "
+                f"lots={type(lots).__name__} "
+                f"entry={type(entry).__name__} "
+                f"stop={type(stop).__name__} "
+                f"direction={type(direction).__name__}")
         adverse = direction_v * (entry_v - stop_v)
         if adverse <= entry_v * 1e-5 \
                 or adverse > entry_v * 0.5:
@@ -25827,6 +25882,66 @@ class MT5Runner:
                             _pos_alert
                             if isinstance(_pos_alert, str)
                             else ""))
+                # Order10c: identity matching alone returned a
+                # pool whose leg was booked at a near-entry
+                # stop — the tracked leg's real risk stayed
+                # spendable as headroom.  Price the tracked
+                # book (base at the EFFECTIVE stop, so a
+                # breakeven roll's legit refund stands; added
+                # legs at their own stops) and refuse the
+                # heal when the ledger consumes less than the
+                # book risks, or cannot be priced at all.
+                try:
+                    _spec = self.executor.symbol_spec(
+                        self.cfg.symbol)
+                except Exception as exc:  # noqa: BLE001
+                    self._swallow_note(
+                        "heal_pool",
+                        f"tracked-risk pricing for ticket "
+                        f"{tkt} (heal refused, layer gated)",
+                        exc)
+                    return None
+
+                def _tick_pair():
+                    return (_layer_num(getattr(
+                                _spec, "tick_size", None)),
+                            _layer_num(getattr(
+                                _spec, "tick_value", None)))
+
+                _tick_before = _tick_pair()
+                _eff = _strict_price(
+                    self.tick_manager.effective_stop(tkt))
+                _base_stop = _eff if _eff is not None \
+                    else legs[0][2]
+                _tracked_risk = _spec_money(
+                    _spec,
+                    max(0.0, direction_v
+                        * (legs[0][1] - _base_stop)),
+                    legs[0][0])
+                if _tracked_risk is not None:
+                    for _vol, _ent, _stp, _al in legs[1:]:
+                        _leg_risk = _spec_money(
+                            _spec, abs(_ent - _stp), _vol)
+                        if _leg_risk is None:
+                            _tracked_risk = None
+                            break
+                        _tracked_risk += _leg_risk
+                try:
+                    _consumption = _layer_num(
+                        existing.consumption())
+                except Exception:  # noqa: BLE001 - ledger
+                    _consumption = None
+                if _tracked_risk is None \
+                        or _consumption is None \
+                        or _tick_pair() != _tick_before \
+                        or _tracked_risk > _consumption + 1e-6:
+                    self.journal.log_note(
+                        f"mt5 pool: heal refused for ticket "
+                        f"{tkt} — stored pool consumption "
+                        f"{_consumption} under tracked book "
+                        f"risk {_tracked_risk} (geometry "
+                        "drift); layer gated until reconcile")
+                    return None
                 return existing
             # Empty/corrupt, or a stale ledger whose legs are
             # disjoint from the tracked position (ticket reuse:
@@ -26044,10 +26159,22 @@ class MT5Runner:
             # added layers and never sit first in a sound
             # ledger; a first-position dup is divergence and
             # overstates fail-closed.
-            if _idx == 0 and base_layer is not None \
-                    and _layer_identity(
-                        getattr(base_layer, "alert_id", None)) \
-                    == top_id:
+            if _idx == 0 and (
+                    base_layer is None
+                    or _layer_identity(
+                        getattr(base_layer, "alert_id", None))
+                    == top_id
+                    or self._pool_leg_is_base(
+                        pool, key, base_layer)):
+                # Order10c: the pool base key can come from
+                # pos.alert_id while layers[0].alert_id
+                # diverged — identity comparison against the
+                # base layer alone then released the base leg
+                # under an unbooked dup.  A first-booked leg
+                # whose entry/lots are the base's IS the base,
+                # whatever either identity spells; with no
+                # base layer to prove otherwise it overstates
+                # fail-closed.
                 self.journal.log_note(
                     f"mt5 pool: ticket {ticket} pool leg "
                     f"{key!r} is the first-booked base leg, "
@@ -28196,6 +28323,11 @@ class MT5Runner:
             else "playbook"
 
         def _refuse(code: str, reason: str) -> bool:
+            # Order10c: refusal reasons embed untrusted
+            # reprs (mode/budget/geometry) — sanitized stored
+            # text only in journal and card reason.
+            reason = _safe_refusal_text(reason, 500) \
+                or "layer refused (reason unreadable)"
             self.journal.log_note(
                 f"mt5: layer refused {pb_name} ({code}): {reason}")
             self._last_layer_refusal = {"code": code,
@@ -28621,6 +28753,33 @@ class MT5Runner:
                 f"mt5: dispatch refused {pb_name}: stats "
                 "container unreadable — no order placed")
             return "refused"
+        if getattr(self, "_layer_mutation_active", False) \
+                is not False \
+                or getattr(self, "_layer_dispatch_active",
+                           False) is not False \
+                or getattr(self, "_order_dispatch_active",
+                           False) is not False \
+                or self._layer_lock_held(
+                    "_layer_mutation_lock") \
+                or self._layer_lock_held(
+                    "_layer_dispatch_lock") \
+                or self._layer_lock_held(
+                    "_order_dispatch_lock"):
+            # Order10c: a dispatch nested inside a trim close
+            # / fill booking / another dispatch (callback
+            # clearing the flags first) placed a base order
+            # on the pre-mutation book.  One dispatch at a
+            # time, locks not flags alone.
+            self._last_layer_refusal = {
+                "code": "layer.duplicate_inflight",
+                "reason": "duplicate/reentrant dispatch "
+                          "nested inside a layer "
+                          "mutation/dispatch — refused"}
+            self.journal.log_note(
+                f"mt5: dispatch refused {pb_name}: "
+                "duplicate/reentrant dispatch nested inside "
+                "a layer mutation/dispatch — no order placed")
+            return "refused"
         if not self._order_room():
             # At cap with ZERO tracked positions (pendings /
             # foreign fill the slots) is still at cap: the old
@@ -28680,6 +28839,8 @@ class MT5Runner:
                                False) is not False \
                     or getattr(self, "_order_dispatch_active",
                                False) is not False \
+                    or self._layer_lock_held(
+                        "_layer_mutation_lock") \
                     or not _layer_lock.acquire(blocking=False):
                 self._layer_skip(
                     "layer.duplicate_inflight",
@@ -29237,7 +29398,15 @@ class MT5Runner:
             # no legitimate path nests trim/record inside
             # either (fill booking runs under _try_layer /
             # place-order, never under trim).
-            if getattr(self, "_layer_mutation_active", False):
+            # Order10c: locks, not the flag alone — a trim
+            # close callback clearing the flag booked a fill
+            # inside the trim, on the pre-trim book.
+            _mutation_lock = self._layer_lock(
+                "_layer_mutation_lock")
+            if getattr(self, "_layer_mutation_active", False) \
+                    is not False \
+                    or not _mutation_lock.acquire(
+                        blocking=False):
                 self.journal.log_note(
                     f"mt5 layer: fill booking for {pb_name!r} "
                     "refused — a layer mutation is already in "
@@ -29258,6 +29427,7 @@ class MT5Runner:
                     funding_events=funding_events)
             finally:
                 self._layer_mutation_active = False
+                _mutation_lock.release()
 
     def _record_layer_fill_locked(
             self, pb_name: str, sig, *, fill: float,
@@ -29599,11 +29769,37 @@ class MT5Runner:
             # Order9c: cross-flag reentrancy (see _try_layer)
             # — a callback trimming inside a layer dispatch
             # closed a leg under the dispatch's snapshot.
+            # Order10c: locks, not flags alone, and the base
+            # order dispatch counts too — a close callback
+            # clearing the flag nested trims inside a trim
+            # (leg after leg), and trim ran inside a base
+            # dispatch.  Trim holds BOTH the mutation and
+            # layer-dispatch locks, so dispatch/record/trim
+            # callbacks inside it refuse on the held lock.
+            _mutation_lock = self._layer_lock(
+                "_layer_mutation_lock")
+            _dispatch_lock = self._layer_lock(
+                "_layer_dispatch_lock")
             if getattr(self, "_layer_mutation_active", False) \
+                    is not False \
                     or getattr(self, "_layer_dispatch_active",
-                               False):
+                               False) is not False \
+                    or getattr(self, "_order_dispatch_active",
+                               False) is not False \
+                    or self._layer_lock_held(
+                        "_order_dispatch_lock") \
+                    or not _mutation_lock.acquire(
+                        blocking=False):
                 self.journal.log_note(
                     "mt5 trim: refused — a layer mutation is "
+                    "already in progress (reentrant callback); "
+                    "nothing closed")
+                return ("trim refused: layer mutation already "
+                        "in progress — nothing closed")
+            if not _dispatch_lock.acquire(blocking=False):
+                _mutation_lock.release()
+                self.journal.log_note(
+                    "mt5 trim: refused — a layer dispatch is "
                     "already in progress (reentrant callback); "
                     "nothing closed")
                 return ("trim refused: layer mutation already "
@@ -29613,6 +29809,8 @@ class MT5Runner:
                 return self._trim_top_layer_locked()
             finally:
                 self._layer_mutation_active = False
+                _dispatch_lock.release()
+                _mutation_lock.release()
 
     def _trim_top_layer_locked(self) -> str:
         """Manual trim (/trim): close the top (most recent) added
@@ -29744,8 +29942,19 @@ class MT5Runner:
         if _res_ok is not True \
                 or _reject_retcode(res) \
                 or self._result_ticket_mismatch(res, ticket):
-            self._journal_close_failure(ticket, "trim", res)
-            return f"trim FAILED: {_res_message} — retry /trim"
+            # Order10c: broker reply text is untrusted — a
+            # secret-shaped message rode the journal (via the
+            # shared close-failure helper) and the reply
+            # verbatim, and redaction shapes miss a bare
+            # token.  Retcode only, never the message.
+            _safe_retcode = _res_retcode \
+                if type(_res_retcode) is int else "unreadable"
+            self.journal.log_note(
+                f"mt5 trim: close FAILED for ticket {ticket} "
+                f"(retcode {_safe_retcode}) — position stays "
+                "open/tracked, retry next pass")
+            return (f"trim FAILED: broker close refused "
+                    f"(retcode {_safe_retcode}) — retry /trim")
         # Order7c dress + contradiction: Decimal/Fraction
         # reply volume read unreadable after the close landed
         # (retry closed into the base); a DONE_PARTIAL reply
@@ -29824,7 +30033,13 @@ class MT5Runner:
         last = self._last_tick \
             if type(getattr(self, "_last_tick", None)) is dict \
             else {}
-        mid = _strict_price(dict.get(last, "mid"))
+        # Order10c: the broker reply's honest fill price
+        # governs when present (the DONE_PARTIAL shape above);
+        # banking at a stale last-tick mid fabricated the
+        # leg's P&L into the drawdown latch.  Mid is only
+        # the no-fill-price fallback.
+        mid = _strict_price(getattr(res, "price", None)) \
+            or _strict_price(dict.get(last, "mid"))
         top_entry = _strict_price(getattr(top, "entry", None))
         top_sl = _strict_price(getattr(top, "sl", None))
         if mid is not None and top_entry is not None \
@@ -30801,13 +31016,22 @@ class MT5Runner:
             return v if v is not None and 0.0 <= v <= 100.0 else default
         buffer_pct = _pct("margin_buffer_pct", 5.0)
         shield_pct = _pct("margin_shield_pct", 40.0)
+        # Order10c: playbook identity and shield applicability
+        # snapshot BEFORE the margin callback — a name
+        # property flipping/raising mid-check, or the
+        # golden_swing flag flipped inside order_margin,
+        # skipped the shield / crashed the refusal.
+        pb_name = _pb_name(pb)
+        _gs_snapshot = getattr(
+            getattr(self, "_alignment", None),
+            "golden_swing", None)
         # Size7c: a junk layer flag (0/"false"/None) skipped
         # the margin shield for a layer; only a real bool
         # names the order shape.
         if not isinstance(is_layer, bool):
             self._record_blocked(
                 f"margin: unreadable layer flag {is_layer!r} "
-                "— no order", pb.name)
+                "— no order", pb_name)
             return False
         _lots_n = _layer_num(lots)
         lots_f = _lots_n if _lots_n is not None and \
@@ -30824,7 +31048,7 @@ class MT5Runner:
                 or free > equity + 0.01:
             self._record_blocked(
                 f"margin: unreadable account/lots read (free {free}, "
-                f"equity {equity}, lots {lots!r}) — no order", pb.name)
+                f"equity {equity}, lots {lots!r}) — no order", pb_name)
             return False
         lots = lots_f
         entry = _layer_num(getattr(sig, "entry_ref", None))
@@ -30837,7 +31061,7 @@ class MT5Runner:
             self._record_blocked(
                 f"margin: unreadable entry/direction (entry {entry}, "
                 f"direction {direction!r}, lots {lots:.2f}) — "
-                "no order", pb.name)
+                "no order", pb_name)
             return False
         try:
             margin_req = self.feed.order_margin(
@@ -30847,13 +31071,18 @@ class MT5Runner:
             # question the terminal cannot answer refuses with
             # no counter.  The margin leg carries it now
             # (gate.solvency via _order_outcome).
+            # Order10c: exception text is untrusted — a
+            # secret in the connection-layer message rode
+            # the journal verbatim.  Type only.
             self._record_blocked(
-                f"margin: check failed ({exc}) [free {free:.2f}, "
+                f"margin: check failed "
+                f"({type(exc).__name__}) [free {free:.2f}, "
                 f"equity {equity:.2f}, lots {lots:.2f}] — "
-                "no order without a margin number", pb.name)
+                "no order without a margin number", pb_name)
             self.journal.log_note(
-                f"mt5: order refused {pb.name}: margin check failed "
-                f"({exc}) — no order without a margin number")
+                f"mt5: order refused {pb_name}: margin check "
+                f"failed ({type(exc).__name__}) — no order "
+                "without a margin number")
             return False
         # Size7c TOCTOU: free margin/equity mutated inside
         # order_margin — the buffered requirement was compared
@@ -30869,6 +31098,9 @@ class MT5Runner:
                 or _pct("margin_shield_pct", 40.0) != shield_pct \
                 or _layer_num(getattr(sig, "entry_ref", None)) \
                 != entry \
+                or getattr(getattr(self, "_alignment", None),
+                           "golden_swing", None) \
+                is not _gs_snapshot \
                 or _strict_direction(
                     getattr(sig, "direction", None)) != direction:
             # Order9c: the callback also mutated the shield
@@ -30877,7 +31109,7 @@ class MT5Runner:
             self._record_blocked(
                 "margin: account snapshot changed during the "
                 "margin check — no order on a stale book",
-                pb.name)
+                pb_name)
             return False
         margin_req = _finite_float(margin_req)
         # Size7c: a denormal/epsilon margin requirement is a
@@ -30893,9 +31125,9 @@ class MT5Runner:
                 f"margin: terminal could not compute margin "
                 f"[free {free:.2f}, equity {equity:.2f}, lots "
                 f"{lots:.2f}] — no order without a margin "
-                "number", pb.name)
+                "number", pb_name)
             self.journal.log_note(
-                f"mt5: order refused {pb.name}: terminal could not "
+                f"mt5: order refused {pb_name}: terminal could not "
                 "compute margin — no order without a margin number")
             return False
         buffered = margin_req * (1.0 + buffer_pct / 100.0)
@@ -30904,20 +31136,19 @@ class MT5Runner:
                 f"margin: required {buffered:.2f} (buffered, raw "
                 f"{margin_req:.2f}) > free {free:.2f} "
                 f"[equity {equity:.2f}, lots {lots:.2f}]",
-                pb.name)
+                pb_name)
             self.journal.log_note(
-                f"mt5: order refused {pb.name}: margin — required "
+                f"mt5: order refused {pb_name}: margin — required "
                 f"{buffered:.2f} (buffered) > free margin {free:.2f}")
             return False
-        _gs = getattr(getattr(self, "_alignment", None),
-                      "golden_swing", None)
+        _gs = _gs_snapshot
         if not isinstance(_gs, bool):
             # Size7c: junk swing flag — shield applicability
             # unreadable fails closed, never skipped.
             self._record_blocked(
                 f"margin_shield: unreadable golden_swing flag "
                 f"{_gs!r} [free {free:.2f}, equity "
-                f"{equity:.2f}, lots {lots:.2f}]", pb.name)
+                f"{equity:.2f}, lots {lots:.2f}]", pb_name)
             return False
         if is_layer or _gs:
             post_free = free - margin_req
@@ -30928,9 +31159,9 @@ class MT5Runner:
                     f"/ equity {equity:.2f} < "
                     f"{shield_pct:g}% [free "
                     f"{free:.2f}, margin required {margin_req:.2f}, "
-                    f"lots {lots:.2f}]", pb.name)
+                    f"lots {lots:.2f}]", pb_name)
                 self.journal.log_note(
-                    f"mt5: order refused {pb.name}: margin shield — "
+                    f"mt5: order refused {pb_name}: margin shield — "
                     f"post-order free {post_free:.2f} / equity "
                     f"{equity:.2f} < {shield_pct:g}%")
                 return False
@@ -35630,13 +35861,106 @@ class MT5Runner:
 
     # -- order6b adoption helpers --------------------------------
     @staticmethod
+    def _adopt_text(value) -> str | None:
+        """Exact stored text, bytes dress included (order10b:
+        a b"XAUUSD" symbol / b"limit" kind / bytes alert_id
+        read as no identity — the owner position was
+        protect-only and protection itself refused the row,
+        the pending was orphaned).  Exact bytes/bytearray
+        decode strict UTF-8 once; subclasses/junk stay None."""
+        text = _stored_str(value)
+        if text is not None:
+            return text
+        if type(value) in (bytes, bytearray):
+            try:
+                return bytes(value).decode("utf-8", "strict")
+            except (UnicodeDecodeError, ValueError):
+                return None
+        return None
+
+    @staticmethod
+    def _adopt_flag(value) -> bool:
+        """Unreadable-leg flag in honest dress (order10b: a
+        respelled sl_unreadable="true"/1 was ignored and the
+        owner's unreadable stop was replaced wider).  Only an
+        explicit false dress proves the leg readable-missing;
+        any other claim fails closed as unreadable."""
+        if value is True:
+            return True
+        if value is False or value is None:
+            return False
+        if type(value) is int:
+            return value != 0
+        text = MT5Runner._adopt_text(value)
+        if text is not None:
+            canon = unicodedata.normalize("NFKD", text)
+            canon = "".join(
+                c for c in canon
+                if unicodedata.category(c)
+                not in ("Cf", "Mn", "Me"))
+            canon = "".join(
+                _KEY_CONFUSABLES.get(c, c)
+                for c in canon.strip().lower())
+            return canon not in ("false", "no", "n", "f", "0", "")
+        return True
+
+    @staticmethod
+    def _adopt_twin_fields(obj) -> tuple:
+        """Respelled/alias twin identity fields on a position
+        row (order10b: s1=99 beside sl=None — or stop_loss=
+        beside it — read as a naked row and computed geometry
+        widened the owner's leg; exec10b guarded pendings
+        only).  Carried snapshot twins stand."""
+        carried = getattr(obj, "twin_fields", None)
+        if type(carried) is tuple and carried:
+            return carried
+        twins = _respelled_twin_fields(obj, (
+            "ticket", "symbol", "direction", "volume",
+            "entry_price", "sl", "tp", "magic", "alert_id"))
+        stored = None
+        try:
+            stored = object.__getattribute__(obj, "__dict__")
+        except Exception:  # noqa: BLE001 — no stored attrs
+            stored = None
+        if type(stored) is dict:
+            _known_fold = {
+                _fold_field_name(k) for k in (
+                    "ticket", "symbol", "direction", "volume",
+                    "entry_price", "sl", "tp", "magic",
+                    "alert_id")}
+            for key in dict.keys(stored):
+                if type(key) is not str or key in (
+                        "ticket", "symbol", "direction",
+                        "volume", "entry_price", "sl", "tp",
+                        "magic", "alert_id"):
+                    continue
+                canon = unicodedata.normalize(
+                    "NFKD", str.__str__(key))
+                canon = "".join(
+                    c for c in canon
+                    if unicodedata.category(c)
+                    not in ("Cf", "Mn", "Me"))
+                canon = "".join(
+                    {"\u0131": "i", "9": "p"}.get(
+                        c, _KEY_CONFUSABLES.get(c, c))
+                    for c in canon)
+                if _fold_field_name(canon) in _known_fold \
+                        and key not in twins:
+                    twins = [*twins, key]
+            for alias in ("stop_loss", "take_profit"):
+                if dict.__contains__(stored, alias) \
+                        and alias not in twins:
+                    twins = [*twins, alias]
+        return tuple(twins)
+
+    @staticmethod
     def _norm_symbol(value) -> str | None:
         """Symbol identity ignoring case/whitespace respelling
         (order6b: 'xauusd' / ' XAUUSD ' read as a foreign symbol
         and the owner's position was protect-only, never managed;
         a respelled pending was refused outright).  Suffix
         variants stay foreign — never guessed."""
-        text = _stored_str(value)
+        text = MT5Runner._adopt_text(value)
         if text is None:
             return None
         # Exec7b: homoglyph / fullwidth / zero-width / combining
@@ -35660,7 +35984,13 @@ class MT5Runner:
                 "\u0423": "Y", "\u0406": "I", "\u0408": "J",
                 "\u039f": "O", "\u0391": "A", "\u041d": "H",
                 "\u041a": "K", "\u041c": "M", "\u0422": "T",
-                "\u0412": "B"}
+                "\u0412": "B",
+                # Order10b: Greek Chi/Upsilon, Cyrillic Dze
+                # and Eth capitals read foreign, protect-only.
+                "\u03a7": "X", "\u03a5": "U", "\u0405": "S",
+                "\u00d0": "D", "\u0110": "D", "\u03c7": "x",
+                "\u03c5": "u", "\u0455": "s", "\u00f0": "d",
+                "\u0111": "d", "\u0131": "i", "\u0251": "a"}
         text = "".join(_cap.get(c, _KEY_CONFUSABLES.get(c, c))
                        for c in text)
         # Order9b: leet in word position ("X4UUSD" / "XAUU5D")
@@ -35685,21 +36015,24 @@ class MT5Runner:
         return norm or None
 
     @staticmethod
-    def _adopt_kind(value) -> str | None:
-        """Pending kind identity (order9b): a homoglyph /
-        fullwidth / zero-width / leet respelling of limit/stop
-        ("lіmit", "ｌｉｍｉｔ", "1imit", "st0p") was refused as a
-        degenerate row — the resting order was never adopted
-        and its fill arrived unmanaged.  Fold like symbol
-        identity; anything else stays junk, named."""
-        text = _stored_str(value)
+    def _adopt_kind_parts(value):
+        """(kind, side) pending identity (order10b): compound
+        broker spellings "buy limit" / "sell_stop" / "buylimit"
+        and bytes/dotless-i dress were refused as degenerate —
+        the resting order orphaned.  A side word that
+        contradicts the row direction is ambiguous (caller
+        refuses); "stop limit" is a distinct order type, never
+        folded to either kind."""
+        text = MT5Runner._adopt_text(value)
         if text is None:
-            return None
+            return None, None
         text = unicodedata.normalize("NFKD", text)
         text = "".join(
             c for c in text
             if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
-        text = "".join(_KEY_CONFUSABLES.get(c, c) for c in text)
+        text = "".join(
+            {"\u0131": "i", "\u017f": "s"}.get(
+                c, _KEY_CONFUSABLES.get(c, c)) for c in text)
         _leet = {"0": "o", "1": "i", "3": "e", "4": "a",
                  "5": "s", "7": "t", "8": "b"}
         folded = []
@@ -35717,9 +36050,26 @@ class MT5Runner:
         # i/l are one letter in identity space: leet "1imit"
         # folds to "iimit", the same kind as "limit".
         canon = kind.replace("i", "l")
+        side = None
+        for word, sign in (("buy", 1), ("long", 1),
+                           ("sell", -1), ("short", -1)):
+            wcanon = word.replace("i", "l")
+            if canon.startswith(wcanon) and len(canon) > len(wcanon):
+                side, canon = sign, canon[len(wcanon):]
+                break
+            if canon.endswith(wcanon) and len(canon) > len(wcanon):
+                side, canon = sign, canon[:-len(wcanon)]
+                break
         if canon == "llmlt":
-            return "limit"
-        return "stop" if canon == "stop" else None
+            return "limit", side
+        return ("stop", side) if canon == "stop" else (None, side)
+
+    @staticmethod
+    def _adopt_kind(value) -> str | None:
+        """Pending kind identity (order9b homoglyph/fullwidth/
+        zero-width/leet respellings; order10b compound/bytes
+        dress via _adopt_kind_parts)."""
+        return MT5Runner._adopt_kind_parts(value)[0]
 
     @staticmethod
     def _adopt_safe_text(msg, cap: int) -> str:
@@ -35727,9 +36077,14 @@ class MT5Runner:
         redacted and length bounded (order9b: a broker row's
         symbol / alert_id / modify-rejection message carried
         verbatim into the journal and the owner alert — the
-        mirror chat receives alerts too — and a multi-KB
-        symbol made the UNPROTECTED alert undeliverable).
-        Identity facts stay; credential-shaped text does not."""
+        mirror chat receives alerts too.  Order10b: shapes
+        the first redactor missed leaked the same way —
+        "Authorization: Basic <b64>" (only the scheme word
+        redacted), pwd=, "api key is ...", URL credentials,
+        dotted JWTs, cookie/session/private-key values, a
+        zero-width-split secret run, and a homoglyph/zero-
+        width TAKE forgery riding the mirror).  Identity
+        facts stay; credential-shaped text does not."""
         # Exec10b: exact stored text only — an object whose
         # __str__ rendered a secret rode the alert verbatim;
         # short secret-shaped runs redact too.
@@ -35741,19 +36096,55 @@ class MT5Runner:
             text = type(msg).__name__
         text = "".join(
             c if c >= " " or c == "\n" else " " for c in text)
+        # Format chars split secret runs / TAKE past every
+        # pattern below; they carry no identity fact here.
+        text = "".join(
+            c for c in text
+            if unicodedata.category(c) not in ("Cf", "Me"))
+        # Own patterns first: _redact_text alone redacts only
+        # the scheme word of "Authorization: Basic <b64>".
+        text = re.sub(
+            r"(?i)\b(authorization|proxy-authorization)\b"
+            r"\s*[:=]?\s*(?:basic|bearer|digest|token)?"
+            r"\s*[:=]?\s*\S+",
+            r"\1=<redacted>", text)
+        text = re.sub(
+            r"(?i)\b(authorization|proxy-authorization)\b"
+            r"\s*[:=]\s*<redacted>\s+\S+",
+            r"\1=<redacted>", text)
+        text = re.sub(
+            r"\b(?:sk|pk|rk|ghp|gho|xox[baprs])[-_]"
+            r"[A-Za-z0-9_-]+(?:\s+[A-Za-z0-9_-]{4,})?",
+            "<redacted>", text)
+        text = re.sub(
+            r"(?i)([a-z][a-z0-9+.-]*://[^\s/:@]+):[^\s/@]+@",
+            r"\1:<redacted>@", text)
+        text = re.sub(
+            r"(?i)\b(api[\s_-]?key|access[\s_-]?key|"
+            r"private[\s_-]?key|secret[\s_-]?key|"
+            r"session(?:[_-]?id)?|cookie|pwd|passwd|password|"
+            r"token|secret|auth)\b\s*(?:is\s+|[:=]\s*|\s+)"
+            r"['\"]?\S+",
+            r"\1=<redacted>", text)
+        text = re.sub(
+            r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{2,}"
+            r"\.[A-Za-z0-9_-]{2,}\b",
+            "<redacted>", text)
         text = _SECRET_RUN_RE.sub(
             lambda m: "<redacted>" if len(m.group(0)) >= 12
             else m.group(0), text)
-        text = re.sub(r"[✅⛔]\s*(?:NOT\s+)?TAKE\b",
-                      "outcome", text, flags=re.IGNORECASE)
+        text = _redact_text(text)
+        # Forged outcome: emoji / homoglyph / bare TAKE never
+        # rides an adoption note or the mirror alert.
         text = re.sub(
-            r"(?i)\b(token|secret|password|passwd|api[_-]?key|"
-            r"authorization|bearer)\b\s*[:=]?\s*\S+",
-            r"\1=<redacted>", text)
+            r"(?i)[\u2705\u26d4]?\s*(?:NOT\s+)?"
+            r"T[A\u0410\u0391]K[E\u0415\u0395]\b",
+            "outcome", text)
+        text = text.replace("\u2705", "").replace("\u26d4", "")
         text = re.sub(r"[A-Za-z0-9][A-Za-z0-9_\-]{23,}",
                       "<redacted>", text)
         if len(text) > cap:
-            text = text[:cap - 1].rstrip() + "…"
+            text = text[:cap - 1].rstrip() + "\u2026"
         return text
 
     def _adopt_playbook_of(self, alert_id) -> str:
@@ -35763,13 +36154,15 @@ class MT5Runner:
         The stored alert_id itself is never rewritten —
         identity matching stays exact; only the playbook
         recovery reads the canonical spelling."""
+        text0 = self._adopt_text(alert_id)
         try:
-            playbook = self._registered_playbook_of(alert_id)
+            playbook = self._registered_playbook_of(
+                text0 if text0 is not None else alert_id)
         except Exception:  # noqa: BLE001 — identity unknown
             playbook = ""
         if playbook:
             return playbook
-        text = _stored_str(alert_id)
+        text = text0
         if not text:
             return ""
         canon = unicodedata.normalize("NFKD", text)
@@ -35923,23 +36316,42 @@ class MT5Runner:
         # (max attempts / latest next_ts / alerted if any says
         # so); corrupt values still read absent (order6b).
         attempts, next_ts, alerted = 0, 0.0, False
+        corrupt = False
         for key, val in _stored_items(raw):
             field = _norm_acct_key(key)
             if field == "attempts":
                 v = MT5Runner._adopt_int(val)
-                if v is not None and v > attempts:
+                if v is None:
+                    corrupt = True
+                elif v > attempts:
                     attempts = v
             elif field == "next_ts":
                 v = MT5Runner._adopt_number(val)
-                if v is not None and v > next_ts:
+                if v is None:
+                    corrupt = True
+                elif v > next_ts:
                     next_ts = v
-            elif field == "alerted" and val is True:
-                alerted = True
+            elif field == "alerted":
+                if val is True:
+                    alerted = True
+                elif val is not False:
+                    corrupt = True
         attempts = min(max(attempts, 0), 10 ** 6)
         # Order9b: alerted with zero attempts is forged/stale
         # state — no episode ever alerted, yet it silenced the
         # first UNPROTECTED alert.  Legit episodes record the
         # attempt that alerted (attempts >= 1).
+        # Order10b: a present-but-corrupt field (next_ts="soon"
+        # / NaN, alerted="true" beside a future next_ts) is
+        # forged state too — it silenced the alert or blocked
+        # protection behind backoff nobody earned.  So is
+        # attempts>1 with next_ts=0: every legit writer pairs
+        # a multi-attempt episode with a future retry time
+        # (only the no-price first alert writes attempts=1,
+        # next_ts=0).  Distrust fails toward retry + alert.
+        if corrupt or (attempts > 1 and next_ts == 0.0):
+            return {"attempts": attempts, "next_ts": 0.0,
+                    "alerted": False}
         return {"attempts": attempts, "next_ts": next_ts,
                 "alerted": alerted and attempts > 0}
 
@@ -35951,57 +36363,88 @@ class MT5Runner:
     def _protect_constraints(self, symbol):
         """(stops margin, price grid) for protective geometry
         (order8b: computed SL/TP ignored the broker stops level
-        and price grid — a small-ATR stop inside the stops
-        level, or an off-grid level, was rejected 10016 every
-        retry forever, position naked behind backoff).  Dressed
-        values canonicalise; junk/absent reads (0, 0) named by
-        the caller's geometry envelope, never fabricated."""
+        and price grid — rejected 10016 every retry forever).
+        Dressed values canonicalise; absent reads (0, 0).
+        Order10b: string-dressed numbers ("100" / "0.01") read
+        as no stops level the same way, and present-but-junk
+        constraints (point=True / -0.01 / 2.0, stops="junk")
+        silently read (0, 0) — geometry sent inside the real
+        stops level / off the real grid, hammered.  Present
+        junk returns (None, grid): unreadable, caller abstains
+        named.  Only genuinely absent fields read (0, 0)."""
         try:
             cons = self.executor.sl_constraints(symbol)
         except Exception:  # noqa: BLE001 — no constraints read
             return 0.0, 0.0
         if not isinstance(cons, dict):
             return 0.0, 0.0
-        # Order9b: respelled constraint keys ("Stops_Level_
-        # Points" / "POINT") and float-dressed integral points
-        # read as no stops level — computed legs landed inside
-        # it and were rejected every retry.  Stored rows are
-        # judged by canonical field name; duplicates resolve
-        # conservatively (largest margin/grid wins, so legs
-        # only ever sit farther from price / on a coarser grid).
+
+        def _num(raw):
+            v = self._adopt_number(raw)
+            if v is not None:
+                return v
+            text = self._adopt_text(raw)
+            if text is not None and re.fullmatch(
+                    r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)"
+                    r"(?:[eE][+-]?\d+)?", text.strip()):
+                try:
+                    f = float(text.strip())
+                except ValueError:
+                    return None
+                return f if math.isfinite(f) else None
+            return None
+
         def _field(raw):
             v = self._adopt_int(raw)
             if v is not None:
                 return v
-            f = self._adopt_number(raw)
+            f = _num(raw)
             if f is not None and f == int(f) \
                     and abs(f) < 2 ** 63:
                 return int(f)
             return None
 
         point = stops = freeze = None
+        junk = False
         for key, val in _stored_items(cons):
             field = "".join(
                 c for c in _norm_acct_key(key)
                 if c not in "_-. \t")
             if field == "point":
-                v = self._adopt_number(val)
-                if v is not None and (point is None or v > point):
+                v = _num(val)
+                if v is None:
+                    junk = True
+                elif point is None or v > point:
                     point = v
             elif field == "stopslevelpoints":
                 v = _field(val)
-                if v is not None and (stops is None or v > stops):
+                if v is None:
+                    junk = True
+                elif stops is None or v > stops:
                     stops = v
             elif field == "freezelevelpoints":
                 v = _field(val)
-                if v is not None and (freeze is None
-                                      or v > freeze):
+                if v is None:
+                    junk = True
+                elif freeze is None or v > freeze:
                     freeze = v
-        if point is None or point <= 0 or point > 1.0:
+        grid = point if point is not None and 0 < point <= 1.0 \
+            else 0.0
+        if junk:
+            return None, grid
+        if point is None:
+            # No grid stated: stops points without a point are
+            # unreadable geometry, not no-margin.
+            if stops or freeze:
+                return None, 0.0
             return 0.0, 0.0
+        if point == 0:
+            return (None, 0.0) if stops or freeze else (0.0, 0.0)
+        if point < 0 or point > 1.0:
+            return None, 0.0
         pts = max(stops or 0, freeze or 0)
         if pts < 0 or pts > 10 ** 7:
-            return 0.0, point
+            return None, grid
         return pts * point, point
 
     def _adopt_rows(self, live, label):
@@ -36148,8 +36591,14 @@ class MT5Runner:
             return raw is None or self._adopt_number(raw) == 0.0
         sl = None if _absent_leg(sl_raw) else self._valid_level(sl_raw)
         tp = None if _absent_leg(tp_raw) else self._valid_level(tp_raw)
-        kind = self._adopt_kind(kind_raw)
+        kind, kind_side = self._adopt_kind_parts(kind_raw)
         direction = self._adopt_direction(direction)
+        # Order10b: a compound kind whose side contradicts the
+        # row direction ("sell limit" dir +1) is ambiguous
+        # identity — never tracked on a guessed side.
+        if kind_side is not None and direction is not None \
+                and kind_side != direction:
+            kind = None
         legs_ok = price is not None and direction is not None
         if legs_ok and not _absent_leg(sl_raw):
             legs_ok = sl is not None and price * 1e-5 \
@@ -36172,7 +36621,7 @@ class MT5Runner:
                 f"volume={volume_raw!r} sl={sl_raw!r} tp={tp_raw!r})")
             return
         signature = (kind, direction, price, volume, sl, tp,
-                     _stored_str(alert_raw) or "")
+                     self._adopt_text(alert_raw) or "")
         if seen is not None and isinstance(seen, dict):
             prior = _stored_get(seen, ticket)
             if prior is not None:
@@ -36216,6 +36665,26 @@ class MT5Runner:
         state = _stored_get(
             getattr(self, "_pending_orders", None), ticket)
         if state is not None:
+            _broker_alert = self._adopt_text(alert_raw) or ""
+            _tracked_alert = self._adopt_text(
+                getattr(state, "alert_id", None)) or ""
+            if _broker_alert and _tracked_alert \
+                    and _broker_alert != _tracked_alert:
+                # Order10b ticket reuse: same ticket/kind/
+                # direction carrying a NEW alert identity
+                # silently inherited the tracked playbook and
+                # validity clock.  Tracked identity kept,
+                # conflict alerted, row not booked.
+                self._adopt_note(
+                    f"mt5: adopted pending ticket {ticket} "
+                    "alert identity conflict vs tracked pending "
+                    "— tracked state kept, broker row not booked")
+                self._adopt_alert(
+                    "⚠️ MT5 adoption conflict pending "
+                    f"ticket {ticket} — alert identity differs "
+                    "from tracked pending; tracked state kept, "
+                    "conflict row not tracked")
+                return
             if state.direction != direction or state.kind != kind:
                 self._adopt_note(
                     f"mt5: adopted pending ticket {ticket} "
@@ -36244,7 +36713,7 @@ class MT5Runner:
                         f"tracked state ({type(exc).__name__}: "
                         f"{exc}) — tracked state may be stale")
             return
-        alert_id = _stored_str(alert_raw) or ""
+        alert_id = self._adopt_text(alert_raw) or ""
         # Recover the playbook from the alert_id (longest
         # registered-name prefix — timestamp idents contain
         # dashes, so rsplit parsing lies): validity must
@@ -36304,6 +36773,10 @@ class MT5Runner:
         Order6b: only a KNOWN manual magic demands a TP — junk
         magic is unknown identity, and a stringified engine magic
         got a TP installed on a no-TP trend position."""
+        if self._adopt_twin_fields(pos):
+            # Order10b: ambiguous twin identity — protection
+            # seam abstains named/alerted, never modifies.
+            return True
         sl = self._valid_level(getattr(pos, "sl", None))
         if sl is None:
             return True
@@ -36524,7 +36997,7 @@ class MT5Runner:
         # volume (0/NaN/bool/1e6 lots) is a corrupt snapshot —
         # never send a modify against its ticket on that read.
         _symbol_raw = getattr(pos, "symbol", None)
-        _symbol_text = _stored_str(_symbol_raw)
+        _symbol_text = self._adopt_text(_symbol_raw)
         _symbol = _symbol_text.strip() if _symbol_text else None
         _volume = self._valid_level(getattr(pos, "volume", None))
         if not _symbol \
@@ -36561,8 +37034,89 @@ class MT5Runner:
         # entry is rounded in the key — a 1e-7 respelling of the
         # same entry minted a fresh episode, bypassing backoff
         # and re-alerting every reconcile.
+        # Order10b: volume joins the identity — a reused
+        # ticket at the same entry/direction with a different
+        # volume inherited the dead position's alerted backoff.
         _pkey = (ticket, self._norm_symbol(_symbol), direction,
-                 round(entry, 6))
+                 round(entry, 6), round(_volume, 6))
+        # Order10b: respelled/dressed slot keys (lowercase
+        # symbol, "7"/7.0 ticket, "100.0" entry, legacy
+        # 4-tuple) bypassed backoff and hammered modifies.
+        # Canonicalise stored keys once per call, merging
+        # duplicates conservatively; a legacy volume-less key
+        # moves onto this identity's exact key.
+        def _canon_num(v):
+            n = self._adopt_number(v)
+            if n is not None:
+                return n
+            t = self._adopt_text(v)
+            if t is not None and re.fullmatch(
+                    r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)", t.strip()):
+                return float(t.strip())
+            return None
+
+        def _canon_key(k):
+            if type(k) is not tuple or len(k) not in (4, 5):
+                return None
+            t = self._adopt_ticket(k[0])
+            if t is None:
+                tn = _canon_num(k[0])
+                t = int(tn) if tn is not None and tn == int(tn) \
+                    and 0 < tn < 2 ** 63 else None
+            sym = self._norm_symbol(k[1])
+            d = self._adopt_direction(k[2])
+            if d is None and k[2] is True:
+                d = 1
+            if d is None:
+                dn = _canon_num(k[2])
+                d = int(dn) if dn in (1.0, -1.0) else None
+            en = _canon_num(k[3])
+            vol = _canon_num(k[4]) if len(k) == 5 else None
+            if t is None or sym is None or d is None \
+                    or en is None or (len(k) == 5 and vol is None):
+                return None
+            return (t, sym, d, round(en, 6),
+                    round(vol, 6) if vol is not None else None)
+
+        _canon_state = {}
+        for _k, _v in _stored_items(state):
+            _ck = _canon_key(_k)
+            _key = _ck if _ck is not None else _k
+            _slot_v = self._protect_slot(_v) \
+                if _ck is not None else _v
+            _prior = _canon_state.get(_key)
+            if _prior is None or _slot_v is None:
+                _canon_state[_key] = \
+                    _slot_v if _prior is None else _prior
+            elif isinstance(_prior, dict) \
+                    and isinstance(_slot_v, dict):
+                _canon_state[_key] = {
+                    "attempts": max(_prior["attempts"],
+                                    _slot_v["attempts"]),
+                    "next_ts": max(_prior["next_ts"],
+                                   _slot_v["next_ts"]),
+                    "alerted": bool(_prior["alerted"]
+                                    or _slot_v["alerted"])}
+        state = self._protect_state = _canon_state
+        _wild = (*_pkey[:4], None)
+        if _wild in state and _wild != _pkey:
+            _wild_slot = self._protect_slot(
+                dict.pop(state, _wild))
+            _exact_slot = self._protect_slot(
+                dict.get(state, _pkey))
+            if _wild_slot is not None:
+                if _exact_slot is None:
+                    state[_pkey] = _wild_slot
+                else:
+                    state[_pkey] = {
+                        "attempts": max(
+                            _exact_slot["attempts"],
+                            _wild_slot["attempts"]),
+                        "next_ts": max(_exact_slot["next_ts"],
+                                       _wild_slot["next_ts"]),
+                        "alerted": bool(
+                            _exact_slot["alerted"]
+                            or _wild_slot["alerted"])}
         slot = self._protect_slot(dict.get(state, _pkey))
         if slot is not None and slot["next_ts"] > now + 900.0:
             # Order8b: a finite-but-absurd next_ts (1e15) passed
@@ -36581,6 +37135,19 @@ class MT5Runner:
                 f"{_symbol} REFUSED: duplicate broker rows "
                 "conflict — no modify on a guessed row, "
                 "position named in the conflict alert")
+            # Order10b: a stale conflict set (never refreshed)
+            # refused protection note-only forever.  Alert
+            # once per identity so the owner hears it here too.
+            _noted = getattr(self, "_dup_conflict_alerted", None)
+            if type(_noted) is not set:
+                _noted = self._dup_conflict_alerted = set()
+            if _pkey not in _noted:
+                _noted.add(_pkey)
+                self._adopt_alert(
+                    f"⚠️ MT5 UNPROTECTED position ticket {ticket} "
+                    f"{_symbol} — duplicate broker rows "
+                    "conflict; no modify sent on a guessed row, "
+                    "check the terminal")
             return False
         sl_have = self._valid_level(sl_raw)
         tp_have = self._valid_level(tp_raw)
@@ -36593,7 +37160,7 @@ class MT5Runner:
         # (broker convention); unreadable legs abstain named
         # below, after backoff, with the UNPROTECTED alert.
         def _unreadable(raw, flag):
-            return flag is True or (
+            return self._adopt_flag(flag) or (
                 raw is not None
                 and self._adopt_number(raw) != 0.0
                 and self._valid_level(raw) is None)
@@ -36682,6 +37249,27 @@ class MT5Runner:
                    "never read as manual"))
             return True
         if slot is not None and now < slot["next_ts"]:
+            return False
+        _twins = self._adopt_twin_fields(pos)
+        if _twins:
+            _attempts = (slot["attempts"] if slot else 0) + 1
+            _alerted = slot["alerted"] if slot else False
+            state[_pkey] = {
+                "attempts": _attempts,
+                "next_ts": now + self._protect_backoff(_attempts),
+                "alerted": True}
+            self._adopt_note(
+                f"mt5 {source}: protect REFUSED ticket {ticket} "
+                f"{_symbol}: ambiguous twin field(s) "
+                f"{', '.join(_twins)} beside the broker row "
+                "identity — owner leg never replaced or widened "
+                "on a guessed reading, retrying with backoff")
+            if not _alerted:
+                self._adopt_alert(
+                    f"⚠️ MT5 UNPROTECTED position ticket {ticket} "
+                    f"{_symbol} — ambiguous twin field in the "
+                    "broker row; engine will not guess or widen "
+                    "the owner leg, check the terminal")
             return False
         if _sl_unreadable or _tp_unreadable:
             _attempts = (slot["attempts"] if slot else 0) + 1
@@ -36812,6 +37400,28 @@ class MT5Runner:
             self._norm_symbol(_symbol) == self._norm_symbol(
                 getattr(self.cfg, "symbol", "")) else _symbol
         _margin, _grid = self._protect_constraints(_cons_symbol)
+        if _margin is None:
+            # Order10b present-but-junk constraints: abstain
+            # named instead of sending geometry inside an
+            # unread stops level / off an unread grid.
+            _attempts = (slot["attempts"] if slot else 0) + 1
+            _alerted = slot["alerted"] if slot else False
+            state[_pkey] = {
+                "attempts": _attempts,
+                "next_ts": now + self._protect_backoff(_attempts),
+                "alerted": True}
+            self._adopt_note(
+                f"mt5 {source}: protect REFUSED ticket {ticket} "
+                f"{_symbol}: broker constraints unreadable — "
+                "no modify sent inside an unread stops level, "
+                "retrying with backoff")
+            if not _alerted:
+                self._adopt_alert(
+                    f"⚠️ MT5 {'UNPROTECTED position' if naked else 'TP pending on position'} "
+                    f"ticket {ticket} {_symbol} — broker "
+                    "constraints unreadable; engine retrying, "
+                    "check the terminal")
+            return False
         _raw_margin = _margin
         # Order9b: an OWNER leg the broker cannot accept —
         # off the price grid, or inside the stops level of
@@ -36830,7 +37440,8 @@ class MT5Runner:
                               "off the broker price grid")
                 break
             if _raw_margin > 0 and not ref_substituted \
-                    and abs(ref - _leg) < _raw_margin - 1e-9:
+                    and abs(ref - _leg) \
+                    < _raw_margin + _grid - 1e-9:
                 _owner_bad = (f"owner {_leg_name} {_leg:.2f} is "
                               "inside the stops level of price "
                               f"{ref:.2f}")
@@ -37122,7 +37733,8 @@ class MT5Runner:
             # tracked stop record (exec7b b4).  Re-snapshotting
             # a clean copy keeps the flag (idempotent).
             if raw is None:
-                return None, prior_unreadable is True
+                return None, MT5Runner._adopt_flag(
+                    prior_unreadable)
             if self._adopt_number(raw) == 0.0:
                 return None, False
             level = self._valid_level(raw)
@@ -37134,7 +37746,7 @@ class MT5Runner:
         _tp, _tp_unreadable = _leg(
             getattr(pos, "tp", None),
             getattr(pos, "tp_unreadable", False))
-        _symbol_text = _stored_str(symbol_raw)
+        _symbol_text = self._adopt_text(symbol_raw)
         return SimpleNamespace(
             ticket=ticket,
             symbol=_symbol_text.strip() if _symbol_text
@@ -37144,7 +37756,8 @@ class MT5Runner:
             sl=_sl, sl_unreadable=_sl_unreadable,
             tp=_tp, tp_unreadable=_tp_unreadable,
             magic=magic,
-            alert_id=_stored_str(
+            twin_fields=self._adopt_twin_fields(pos),
+            alert_id=self._adopt_text(
                 getattr(pos, "alert_id", None)) or "")
 
     def _adopt_broker_position(self, pos, source: str,
@@ -37218,6 +37831,16 @@ class MT5Runner:
             self._adopt_note(
                 f"mt5 {source}: adoption REFUSED ticket "
                 f"{getattr(pos, 'ticket', None)!r} is not a ticket")
+            return False
+        if clean.twin_fields:
+            # Order10b: ambiguous twin identity is never
+            # tracked or modified on a guessed reading;
+            # protection seam abstains named/alerted.
+            self._adopt_note(
+                f"mt5 {source}: adoption REFUSED ticket "
+                f"{ticket}: ambiguous twin field(s) "
+                f"{', '.join(clean.twin_fields)} beside the "
+                "broker row identity — row not tracked")
             return False
         magic = clean.magic
         manual = self._known_manual(magic)

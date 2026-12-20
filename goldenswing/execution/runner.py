@@ -738,6 +738,10 @@ def _dispatch_ok(result) -> bool:
         return False
     if not isinstance(message, str):
         return False
+    # Order10a: a respelled twin beside handled/message is
+    # ambiguous dispatch evidence, never a placed fill.
+    if _twin_fields(result, ("handled", "message")):
+        return False
     text = str.__str__(message)
     # Order9a: a bare icon, or an icon riding a refusal
     # ("✅ NOT TAKEN", "📄 refused"), counted as a paper fill.
@@ -747,10 +751,42 @@ def _dispatch_ok(result) -> bool:
     # "NOT-TAKEN", homoglyph "refusеd" counted as a fill.
     folded = _canon_word(text)
     folded = "".join(c for c in folded if c not in "_-.")
-    return text.startswith(("✅", "📄")) \
-        and "lots@" in folded and "(ticket" in folded \
-        and not any(word in folded for word in (
-            "nottaken", "refused", "unknown", "⛔"))
+    # Order10a: refusal synonyms (rejected / cancelled /
+    # not placed / unfilled / denied) and leet respellings
+    # counted as fills; the journal-failure suffix on an
+    # honestly placed order ("log_open failed — order IS
+    # placed") is not refusal wording and stands.
+    _leet = {"0": "o", "1": "i", "3": "e", "4": "a",
+             "5": "s", "7": "t"}
+    scan = "".join(_leet.get(c, c) for c in folded)
+    if not text.startswith(("✅", "📄")) \
+            or "lots@" not in folded \
+            or "(ticket" not in folded \
+            or any(word in scan for word in (
+                "nottaken", "refused", "unknown", "⛔",
+                "rejected", "cancelled", "canceled",
+                "notplaced", "neverplaced", "unfilled",
+                "notfilled", "nofill", "denied", "aborted")):
+        return False
+    # Order10a: placed facts must be broker-possible — a
+    # ticket "?", ticket 0, 0.00 lots @ 0.0, negative or
+    # astronomical lots/price is taken-unknown dressing,
+    # never a clean executed count.
+    facts = re.search(
+        r"(?<![\d.\-])(\d+(?:\.\d+)?)\s*lots\s*@\s*~?\s*"
+        r"([\d,]+(?:\.\d+)?)", text)
+    ticket = re.search(r"\(ticket\s+(\d+)\)", text)
+    if facts is None or ticket is None:
+        return False
+    try:
+        lots = float(facts.group(1))
+        price = float(facts.group(2).replace(",", ""))
+        ticket_i = int(ticket.group(1))
+    except ValueError:
+        return False
+    return 0.001 <= lots <= 100.0 \
+        and 1e-4 <= price <= 1e7 \
+        and 0 < ticket_i < 2 ** 63
 
 
 _log = logging.getLogger(__name__)
