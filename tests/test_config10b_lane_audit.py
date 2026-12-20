@@ -410,10 +410,22 @@ def test_callback_flip_mid_construction_never_pairs(
             os.environ = flipped  # noqa: B003 — flip seam
             return str.__hash__(self)
 
-    monkeypatch.setattr(os, "environ", {
+    # Building the dict hashes FlipKey, which flips
+    # os.environ BEFORE monkeypatch.setattr can record the
+    # real environ as the value to restore — teardown then
+    # restored the flipped dict (no PATH/HOME) for every
+    # later test in the process (battery66: the code-version
+    # probe read "unknown" three files later).  Capture and
+    # restore the real environ around construction so
+    # monkeypatch records IT; the flip still fires when
+    # construction copies the dict.
+    real_environ = os.environ
+    evil_environ = {
         "GS_TELEGRAM_BOT_TOKEN": TOKEN,
         "GS_TELEGRAM_CHAT_ID": OWNER,
-        FlipKey("JUNK_FLIP"): "x"})
+        FlipKey("JUNK_FLIP"): "x"}
+    os.environ = real_environ  # noqa: B003 — undo build flip
+    monkeypatch.setattr(os, "environ", evil_environ)
     sender = TelegramSender(outbox_dir=tmp_path)
     assert sender.chat_id in (OWNER, None)
     assert sender._owner_chat() != MIRROR

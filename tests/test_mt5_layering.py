@@ -136,6 +136,24 @@ def _base_position(runner, ticket=101):
     return req
 
 
+def _layer_frame():
+    """H1 frame on the layer fixture's own price scale.
+
+    Battery66: these tests borrowed the manipulation fixture
+    (_df(OFF + ASIA), ~100 scale) beside a 2010 layer price.
+    Its POC (~100) is foreign-scale vs the price, which
+    select_order_type rightly reads as corrupt thickness
+    evidence -> thick-level LIMIT whenever session urgency
+    is < 70 (asia/off/weekend); London/NY urgency >= 70
+    masked it, so the layer filled only in those hours.
+    A live H1 frame is the same instrument: POC/nodes here
+    sit ~1985, clear of the 2010 entry by more than the
+    0.25 x ATR at-level tolerance, so the at-level layer
+    markets in every session.
+    """
+    return _df([(1985.0, 1990.0, 1980.0, 1985.0)] * 14)
+
+
 def _layer_sig(**kw):
     d = dict(direction=1, score=80.0, entry_ref=2010.0,
              invalidation=2000.0, targets=[2040.0], atr=10.0, index=100)
@@ -205,7 +223,7 @@ def test_layer_added_only_in_profit_same_direction(tmp_path):
     runner = _runner(tmp_path)
     _base_position(runner)
     runner._last_tick = {"mid": 2010.0, "bid": 2009.8, "ask": 2010.2}  # +0.8R: in profit
-    runner._stack = SimpleNamespace(frames={"H1": _df(OFF + ASIA)})
+    runner._stack = SimpleNamespace(frames={"H1": _layer_frame()})
     stats: dict = {}
     runner._try_layer(SimpleNamespace(name="fvg_midline"),
                       _layer_sig(), stats)
@@ -219,6 +237,26 @@ def test_layer_added_only_in_profit_same_direction(tmp_path):
     assert layers[1].volume == pytest.approx(0.08)
     # Broker SL moved to breakeven (base entry), tightening only.
     assert runner.executor.modifies[-1] == (101, pytest.approx(2000.0))
+
+
+def test_layer_fills_in_off_session_not_thick_downgraded(tmp_path):
+    # Battery66 regression pin: tick pinned to a Sunday
+    # off-session (urgency 50 < 70, the shape that exposed
+    # the foreign-scale fixture) — the at-level layer must
+    # still fill at market, never rest as a thick-level
+    # limit, on any day the battery runs.
+    runner = _runner(tmp_path)
+    _base_position(runner)
+    runner._last_tick = {"time": "2026-12-20T22:00:00+00:00",
+                         "mid": 2010.0, "bid": 2009.8,
+                         "ask": 2010.2}
+    runner._stack = SimpleNamespace(frames={"H1": _layer_frame()})
+    stats: dict = {}
+    runner._try_layer(SimpleNamespace(name="fvg_midline"),
+                      _layer_sig(), stats)
+    assert stats.get("layers") == 1
+    assert stats.get("pending", 0) == 0
+    assert len(runner.tick_manager.layers(101)) == 2
 
 
 def test_layer_skipped_when_flat_or_against(tmp_path):
@@ -251,7 +289,7 @@ def test_layer_risk_cap_blocks(tmp_path):
     runner = _runner(tmp_path, layer_max_total_risk_mult=1.85)
     _base_position(runner)
     runner._last_tick = {"mid": 2010.0, "bid": 2009.8, "ask": 2010.2}
-    runner._stack = SimpleNamespace(frames={"H1": _df(OFF + ASIA)})
+    runner._stack = SimpleNamespace(frames={"H1": _layer_frame()})
     stats: dict = {}
     runner._try_layer(SimpleNamespace(name="fvg_midline"),
                       _layer_sig(), stats)
@@ -267,7 +305,7 @@ def test_layer_max_layers(tmp_path):
     runner = _runner(tmp_path, layer_max_layers=2)
     _base_position(runner)
     runner._last_tick = {"mid": 2010.0, "bid": 2009.8, "ask": 2010.2}
-    runner._stack = SimpleNamespace(frames={"H1": _df(OFF + ASIA)})
+    runner._stack = SimpleNamespace(frames={"H1": _layer_frame()})
     stats: dict = {}
     runner._try_layer(SimpleNamespace(name="fvg_midline"),
                       _layer_sig(), stats)
@@ -281,7 +319,7 @@ def test_layer_stop_via_runner_closes_layer_only(tmp_path):
     runner = _runner(tmp_path)
     _base_position(runner)
     runner._last_tick = {"mid": 2010.0, "bid": 2009.8, "ask": 2010.2}
-    runner._stack = SimpleNamespace(frames={"H1": _df(OFF + ASIA)})
+    runner._stack = SimpleNamespace(frames={"H1": _layer_frame()})
     stats: dict = {}
     # Layer with a TIGHT stop (invalidation 2005 -> stop0 2002.5), above
     # the base breakeven 2000: the layer SL is reachable before the
@@ -305,7 +343,7 @@ def test_trim_top_layer_via_runner(tmp_path):
     runner = _runner(tmp_path)
     _base_position(runner)
     runner._last_tick = {"mid": 2010.0, "bid": 2009.8, "ask": 2010.2}
-    runner._stack = SimpleNamespace(frames={"H1": _df(OFF + ASIA)})
+    runner._stack = SimpleNamespace(frames={"H1": _layer_frame()})
     stats: dict = {}
     runner._try_layer(SimpleNamespace(name="fvg_midline"),
                       _layer_sig(), stats)
@@ -322,7 +360,7 @@ def test_pending_layer_fills_onto_position(tmp_path):
     _base_position(runner)
     # A pending layer: entry behind price (pullback) -> LIMIT.
     runner._last_tick = {"mid": 2015.0, "bid": 2014.8, "ask": 2015.2}
-    runner._stack = SimpleNamespace(frames={"H1": _df(OFF + ASIA)})
+    runner._stack = SimpleNamespace(frames={"H1": _layer_frame()})
     stats: dict = {}
     runner._try_layer(SimpleNamespace(name="fvg_midline"),
                       _layer_sig(entry_ref=2010.0, invalidation=2000.0),

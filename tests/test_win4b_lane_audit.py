@@ -479,12 +479,23 @@ def test_detach_after_separator_not_consumed(tmp_path,
     assert cap == []
 
 
-def test_engine_child_detach_after_separator_preserved(monkeypatch):
+def test_engine_child_detach_after_separator_rejected(
+        monkeypatch):
+    # --detach after -- is positional data, never a fate flag
+    # _strip_detach consumes (the strip-level preservation
+    # below) — and since the config10c argv guard, main()
+    # rejects separator+data at the console in BOTH fates
+    # (mirrors test_detach_after_separator_not_consumed and
+    # the modes9a ghost-row shape), instead of dispatching
+    # it to _run_engine to die there.  The engine never runs.
+    assert rm._strip_detach(["--", "--detach"]) == \
+        ["--", "--detach"]
     cap = []
     monkeypatch.setattr(
         rm, "_run_engine", lambda a: cap.append(list(a)) or 0)
-    assert rm.main(["--engine-child", "--", "--detach"]) == 0
-    assert cap == [["--", "--detach"]]
+    with pytest.raises(SystemExit):
+        rm.main(["--engine-child", "--", "--detach"])
+    assert cap == []
 
 
 def test_detach_mkdirs_journal_dir(tmp_path, monkeypatch):

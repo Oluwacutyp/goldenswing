@@ -407,9 +407,14 @@ def _mirror_synonym_countermand(snapshot, recipients) -> bool:
 #: historical space/``is`` separator (``password is X``);
 #: weak labels (pass/session/auth/...) require ``:``/``=``
 #: so honest prose ("session open") is not redacted whole.
+#: Glued/underscored session compounds (``sessionid X``,
+#: ``session_token X`` — battery66) are strong like every
+#: other credential vocabulary in the tree; the two-word
+#: "session id 1" diagnostic stays weak (``:``/``=`` only).
 _STRONG_LABEL = (
     r"(?:access[\s_-]?token|api[\s_-]?(?:key|token|secret)"
     r"|secret[\s_-]?key|private[\s_-]?(?:key|token)"
+    r"|session[_-]?(?:id|token|key)"
     r"|seed[\s_-]?phrase|recovery[\s_-]?phrase"
     r"|auth[\s_-]?code|passkey|mnemonic|passphrase"
     r"|passcode|password|passwd|credentials?|cookie"

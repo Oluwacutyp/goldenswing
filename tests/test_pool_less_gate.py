@@ -18,8 +18,7 @@ envelope 67500 x 0.01 x 2.0 = $1350, headroom $100, layer
 from types import SimpleNamespace
 
 import pytest
-from test_mt5_layering import _base_position, _layer_sig, _runner
-from test_mt5_manipulation import ASIA, OFF, _df
+from test_mt5_layering import _base_position, _layer_frame, _layer_sig, _runner
 
 from goldenswing.execution.executor import Position
 
@@ -34,7 +33,7 @@ def _ready(runner):
     _base_position(runner)
     runner._last_tick = {"mid": 2010.0, "bid": 2009.8,
                          "ask": 2010.2}  # +0.8R
-    runner._stack = SimpleNamespace(frames={"H1": _df(OFF + ASIA)})
+    runner._stack = SimpleNamespace(frames={"H1": _layer_frame()})
     return runner
 
 
