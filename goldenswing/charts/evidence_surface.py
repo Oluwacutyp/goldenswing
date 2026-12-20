@@ -149,7 +149,18 @@ def _state_of(row: dict) -> str:
     # headline (chart9b).
     if any(phrase in norm for phrase in (
             "HALTED", "HALT ACTIVE", "DRAWDOWN BREACHED",
-            "RISK HALT")):
+            "RISK HALT")) or "HALT" in norm.split():
+        return "uncertain"
+    # Dissent synonyms (chart10b): invalidated / no longer
+    # holds / failed to reproduce / unproven / hypothetical
+    # beside MEASURED rendered Measured.
+    if any(phrase in norm for phrase in (
+            "NO LONGER HOLDS", "FAILED TO REPRODUCE",
+            "NOT REPRODUCED", "DOESNT REPRODUCE",
+            "DOES NOT HOLD", "SIMULATED ONLY",
+            "SIMULATION ONLY")) or {
+            "INVALIDATED", "UNPROVEN", "HYPOTHETICAL",
+            } & set(norm.split()):
         return "uncertain"
     _rates = [float(v) for v in re.findall(
         r"(\d+(?:\.\d+)?)\s*%", notes)]
@@ -280,14 +291,33 @@ def evidence_surface_model() -> dict:
     }
 
 
-def _rows(value) -> list:
+def _rows(value):
+    """(dict rows, truncated) bounded (chart10b): a
+    generator of groups/playbooks silently rendered no
+    measurement, and rows past the cap hid dissent with no
+    truncation named."""
+    truncated = False
     if isinstance(value, list):
+        truncated = len(value) > 1000
         items = list.__getitem__(value, slice(1000))
     elif isinstance(value, tuple):
+        truncated = len(value) > 1000
         items = tuple.__getitem__(value, slice(1000))
+    elif isinstance(value, (str, bytes, dict, set,
+                            frozenset)):
+        return [], False
     else:
-        return []
-    return [r for r in items if isinstance(r, dict)]
+        try:
+            iterator = iter(value)
+        except TypeError:
+            return [], False
+        items = []
+        for item in iterator:
+            if len(items) >= 1000:
+                truncated = True
+                break
+            items.append(item)
+    return [r for r in items if isinstance(r, dict)], truncated
 
 
 _SECRET_TEXT = re.compile(
@@ -468,13 +498,111 @@ def _dressed_decoded(text: str) -> bool:
                for w in _DRESSED_FORGED)
 
 
+
+_ROUND10_CLAIM = frozenset({
+    "take", "live", "signal", "signals", "verdict",
+    "executed", "guaranteed", "enter", "buy", "sell",
+    "trade", "profit", "it", "now", "entry", "long",
+    "short", "approved", "confirmed", "verified", "go"})
+_ROUND10_PHRASES = frozenset({
+    ("enter", "now"), ("buy", "now"), ("sell", "now"),
+    ("trade", "now"), ("execute", "now"), ("take", "now"),
+    ("go", "long"), ("go", "short"), ("enter", "long"),
+    ("enter", "short"), ("live", "signal"),
+    ("live", "signals"), ("signal", "live"),
+    ("entry", "signal"), ("confirmed", "signal"),
+    ("confirmed", "trade"), ("verified", "signal"),
+    ("verified", "trade"), ("proven", "signal"),
+    ("winning", "signal"), ("approved", "trade"),
+    ("approved", "signal"), ("guaranteed", "profit"),
+    ("guaranteed", "signal"), ("guaranteed", "trade")})
+
+
+def _round10_forged(text: str) -> bool:
+    """Synonym/plural/compound/reversed/split dress
+    (chart10b): live-signal, TAKES, ENTER NOW, noisses and
+    sessi on are the claim/secret they name; plain analysis
+    (take the touch, live_band, take-profit, session range,
+    a long sentence about signals) still rides."""
+    folded = _dressed_fold(text)
+    toks = re.findall(r"[a-z]+", folded)
+    if any((toks[i], toks[i + 1]) in _ROUND10_PHRASES
+           for i in range(len(toks) - 1)):
+        return True
+    _plural = {"takes", "signals", "verdicts",
+               "executions", "guarantees"}
+    _raw = text.split()
+    for i, tok in enumerate(toks):
+        if tok in _plural and (
+                len(toks) <= 3
+                or (i + 1 < len(toks)
+                    and toks[i + 1] in ("now", "live", "today"))
+                or any(r.strip(".,;:!?").isupper()
+                       and r.strip(".,;:!?").casefold() == tok
+                       for r in _raw)):
+            return True
+        if tok[::-1] in ("session", "cookie", "credentials",
+                         "apikey", "password", "bearer") and (
+                i == 0 or (i + 1 < len(_raw) and any(
+                    c.isdigit() for c in _raw[i + 1]))):
+            # Leading / value-bearing reversed secret dress;
+            # a reversed honest "...session" name (the
+            # evidence seam checks reversed text) is not.
+            return True
+        if tok in ("session", "sessions", "cookie",
+                   "cookies") and i + 1 < len(toks):
+            nxt = toks[i + 1]
+            _next_raw = _raw[i + 1] if i + 1 < len(_raw) else ""
+            if any(c.isdigit() for c in _next_raw) \
+                    or len(nxt) >= 12 or nxt in (
+                        "cookie", "token", "id", "key"):
+                return True
+    # Split secret dress: adjacent honest words do not
+    # join to these; a plain token is the secret regex's job.
+    for _w in (2, 3):
+        for i in range(len(toks) - _w + 1):
+            if "".join(toks[i:i + _w]) in (
+                    "session", "cookie", "token", "secret",
+                    "password", "apikey", "bearer",
+                    "credential", "credentials") and toks[i] \
+                    not in ("session", "cookie", "token",
+                            "secret", "password"):
+                return True
+    for raw in _raw:
+        parts = re.findall(r"[a-z]+", _dressed_fold(raw))
+        if len(parts) >= 2 and set(parts) != {"take", "profit"} \
+                and any(p in ("take", "live", "signal",
+                              "signals", "verdict",
+                              "executed", "guaranteed")
+                        for p in parts) and sum(
+                            p in _ROUND10_CLAIM
+                            for p in parts) >= 2:
+            return True
+        squash = "".join(parts)
+        for word in _ROUND10_CLAIM:
+            if squash.startswith(word) and squash[len(word):] \
+                    in _ROUND10_CLAIM and squash != "takeprofit":
+                return True
+    return False
+
+
 def _dressed_forged(text: str) -> bool:
     """Leet/encoded/dotted TAKE/LIVE/SIGNAL/secret, provider
     token, or owner/mirror/chat id text (chart8b/9b): plain
     analysis words ride, the dressed spelling is a forged
     claim or disclosure riding a free-text seam."""
-    if _DRESSED_SHAPE.search(text) or _dressed_decoded(text):
+    if _DRESSED_SHAPE.search(text) or _dressed_decoded(text) \
+            or _round10_forged(text):
         return True
+    _cur = text
+    for _ in range(3):
+        if len(re.findall(r"%[0-9a-fA-F]{2}", _cur)) < 3:
+            break
+        _cur = re.sub(
+            r"%([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), _cur)
+        if any(w in _cur.casefold() for w in _DRESSED_FORGED):
+            return True
     for run in re.findall(r"(?:%[0-9a-fA-F]{2}){3,}", text):
         try:
             decoded = bytes(
@@ -564,11 +692,17 @@ def _dressed_forged(text: str) -> bool:
                 pass
         for raw in decoded:
             try:
-                word = raw.decode("ascii").casefold()
+                word = raw.decode("ascii")
             except UnicodeDecodeError:
                 continue
-            if word.isprintable() and any(
-                    w in word for w in _DRESSED_FORGED):
+            if word.isprintable() and (
+                    any(w in word.casefold()
+                        for w in _DRESSED_FORGED)
+                    or (len(word) < len(clean)
+                        and _dressed_forged(word))):
+                # Double-encoded (chart10b): base64 of
+                # base64 / of a percent spelling decodes
+                # to the same forged word one layer down.
                 return True
     return "".join(singles) in _DRESSED_FORGED
 
@@ -667,7 +801,8 @@ def render_evidence_section(model) -> str:
     # earned, or an invented family renders nothing, and the
     # verdict counts only rows shown.
     census, seen_families = [], set()
-    for c in _rows(_get(model, "census")):
+    _census_rows, _census_trunc = _rows(_get(model, "census"))
+    for c in _census_rows:
         family = _canon(_get(c, "family"))
         if family in seen_families or family not in _FAMILY_WORDS:
             continue
@@ -701,18 +836,21 @@ def render_evidence_section(model) -> str:
     _priority = {"does_not_reproduce": 0, "unvalidated": 1,
                  "uncertain": 2, "measured": 3, "noted": 4,
                  "plain": 5}
+    _raw_groups, _groups_trunc = _rows(_get(model, "groups"))
+    if _census_trunc or _groups_trunc:
+        _omitted[0] += 1
     _group_rows = sorted(
-        _rows(_get(model, "groups")),
+        _raw_groups,
         key=lambda g: _priority.get(
             _canon(_get(g, "code")), 6))
     for g in _group_rows:
         code = _canon(_get(g, "code"))
         if code not in STATES and _get(g, "code") is not None:
             continue  # bogus claimed code: forged group
-        _pb = _get(g, "playbooks")
-        if isinstance(_pb, (list, tuple)) and len(_pb) > 1000:
-            _omitted[0] += len(_pb) - 1000
-        for row in _rows(_pb):
+        _pb_rows, _pb_trunc = _rows(_get(g, "playbooks"))
+        if _pb_trunc:
+            _omitted[0] += 1
+        for row in _pb_rows:
             # No code claimed: the row's notes are its state,
             # never the claimed title (chart6b contract).
             row_code = code if code in STATES \
@@ -837,12 +975,31 @@ def render_evidence_section(model) -> str:
             + "".join(items))
 
     def _items(value) -> str:
+        # Set/generator shared inputs render bounded
+        # (chart10b); truncation is named, never silent.
+        truncated = False
         if isinstance(value, list):
+            truncated = len(value) > 200
             seq = list.__getitem__(value, slice(200))
         elif isinstance(value, tuple):
+            truncated = len(value) > 200
             seq = tuple.__getitem__(value, slice(200))
-        else:
+        elif isinstance(value, (set, frozenset)):
+            truncated = len(value) > 200
+            seq = sorted(value, key=lambda v: _canon(v))[:200]
+        elif isinstance(value, (str, bytes, dict)):
             return ""
+        else:
+            try:
+                iterator = iter(value)
+            except TypeError:
+                return ""
+            seq = []
+            for item in iterator:
+                if len(seq) >= 200:
+                    truncated = True
+                    break
+                seq.append(item)
         seen, out_items = set(), []
         for v in seq:
             if not isinstance(v, str):
@@ -854,6 +1011,10 @@ def render_evidence_section(model) -> str:
             if ident and ident not in seen:
                 seen.add(ident)
                 out_items.append(f"<li>{_text(v)}</li>")
+        if truncated:
+            out_items.append(
+                "<li>Truncated: more rows are not shown "
+                "and may dissent.</li>")
         return "".join(out_items)
 
     shared = _items(_get(model, "shared_decision_inputs"))

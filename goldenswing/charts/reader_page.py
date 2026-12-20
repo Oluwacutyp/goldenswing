@@ -36,7 +36,13 @@ import unicodedata
 from pathlib import Path
 
 from ..features.divergence import rsi_wilder
-from .safe_json import clean_bar_dicts, dumps_for_html, exact_number, redact_secret_text
+from .safe_json import (
+    clean_bar_dicts,
+    dumps_for_html,
+    evidence_revoked,
+    exact_number,
+    redact_secret_text,
+)
 from .tv_page import (
     _claim_symbol,
     _redact_compound,
@@ -183,6 +189,35 @@ def _clean_reader(reader, anchor=None):
     reader = {k: _get(reader, k) for k in (
         "available", "verdict_line", "confluence_line",
         "entry_line", "validity_line", "as_of", "rows")}
+    # Evidence withdrawn in words, or dissent hidden past
+    # the row cap / behind duplicate TFs (chart10c): the
+    # agree-only head presented dead or partial evidence as
+    # the whole measurement. Refuse, named.
+    _raw_rows = _get(reader, "rows")
+    _overflow = isinstance(_raw_rows, (list, tuple)) and \
+        len(_raw_rows) > 50
+    _tf_seen, _tf_dup = set(), False
+    if isinstance(_raw_rows, (list, tuple)):
+        for _r in _seq(_raw_rows, 5001):
+            if isinstance(_r, dict):
+                _t = _tf(_get(_r, "tf"))
+                if _t and _t in _tf_seen:
+                    _tf_dup = True
+                _tf_seen.add(_t)
+                if evidence_revoked(_plain(_get(_r, "state"))) \
+                        or evidence_revoked(
+                            _plain(_get(_r, "bias_word"))):
+                    _overflow = True
+    if _overflow or _tf_dup or any(
+            evidence_revoked(_get(reader, k)) for k in (
+                "verdict_line", "confluence_line",
+                "entry_line", "validity_line")):
+        return {
+            "available": False,
+            "verdict_line": "Reader: evidence withdrawn or "
+                            "incomplete — not current.",
+            "confluence_line": "", "entry_line": "",
+            "validity_line": "", "as_of": "", "rows": []}
     rows = []
     for r in _seq(_get(reader, "rows"), 50):
         if not isinstance(r, dict):
@@ -230,9 +265,16 @@ def _clean_reader(reader, anchor=None):
                            and 0 <= int.__int__(bars_count) <= 10 ** 7
                            else 0),
         })
+    _verdict = _text(_get(reader, "verdict_line"), 512)
+    if re.search(r"\ball\b[^.]*\bagree", _verdict.casefold()) \
+            and any(r["state"] in ("conflict", "missing",
+                                   "neutral") for r in rows):
+        # An all-agree verdict beside a fighting row is
+        # incoherent evidence (chart10c).
+        _verdict = "Reader rows disagree — no unanimous read."
     return {
         "available": _get(reader, "available") is True,
-        "verdict_line": _text(_get(reader, "verdict_line"), 512),
+        "verdict_line": _verdict,
         "confluence_line": _text(_get(reader, "confluence_line"), 512),
         "entry_line": _text(_get(reader, "entry_line"), 512),
         "validity_line": _text(_get(reader, "validity_line"), 512),
@@ -526,6 +568,8 @@ def _reader_html(reader) -> str:
     then the per-TF bias table — the chart below is the picture of
     this evidence, not a substitute for naming it.
     """
+    reader = _clean_reader(reader) \
+        if isinstance(reader, dict) else None
     if not isinstance(reader, dict) \
             or _get(reader, "available") is not True:
         line = _text(_get(reader, "verdict_line"), 512) \
@@ -782,8 +826,8 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
                 "bcdca2a528db7c9b386918c99c544bde3eda3f0204"
                 "ec2d23a64411d4cb4686c9") or _hashlib.sha256(
                 _reader_bytes).hexdigest() != (
-                "94015164544d716ed75d817408bc528f081d23f2e7afad4d"
-                "798d4c7a4de84482"):
+                "50e7074c9a8e1e48b7c211f1720edf1b214e684ec44787b8"
+                "6c057bf088d1a318"):
             return None
         lwc_js = _lwc_bytes.decode("utf-8")
         reader_js = _reader_bytes.decode("utf-8")

@@ -26,6 +26,8 @@ import sys
 import time
 import unicodedata
 from datetime import datetime, timezone
+from decimal import Decimal
+from fractions import Fraction
 from itertools import islice
 
 from ..finite import sanitize_finite as sanitize
@@ -61,7 +63,9 @@ _SECRET_WORDS = frozenset({
     "verificationcode", "sessionhash", "passkey",
     "accesscode", "securitycode", "recoverykey", "backupcode",
     "onetimecode", "loginkey", "webhookkey",
-    "connectionstring", "drowssap", "nekot", "terces"})
+    "connectionstring", "drowssap", "nekot", "terces",
+    "authheader", "sessionvalue", "sid", "clientid",
+    "yekipa", "eikooc", "redearb"})
 _SECRET_SUFFIXES = ("token", "secret", "password", "passwd",
                     "apikey", "privatekey", "credential",
                     "passcode", "passphrase", "privkey", "csrf",
@@ -159,7 +163,8 @@ _SECRET_SUBSTR_RE = re.compile(
     "authorization|cookie|bearer|credential|mnemonic|"
     "seedphrase|passcode|passphrase|privkey|jwt|passkey|"
     "accesscode|securitycode|recoverykey|backupcode|"
-    "connectionstring|drowssap|nekot|terces")
+    "connectionstring|drowssap|nekot|terces|authheader|"
+    "sessionvalue|clientid|yekipa|eikooc|redearb")
 _MEASURE_SECRET_RE = re.compile(
     "token|secret|password|credential|apikey")
 # Every _SECRET_VALUE_RE alternative needs one of these
@@ -173,7 +178,9 @@ _REDACT_TRIGGERS = (
     "ghp_", "gho_", "sk-", "xox", "aiza", ":", "csrf", "pwd",
     "verification", "://", "response", "key", "code",
     "passkey", "drowssap", "nekot", "terces", "connection",
-    "t o", "p a s", "s e c", "b e a")
+    "t o", "p a s", "s e c", "b e a", "basic", "header",
+    "sid", "yekipa", "eikooc", "redearb", "client",
+    "to-", "se-", "pass.", "tok.")
 
 
 def is_secret_key(key) -> bool:
@@ -233,14 +240,34 @@ _SECRET_WORD = (
     r"pass[ _.-]*keys?|(?:access|security|backup|"
     r"one[ _.-]*time)[ _.-]*code|(?:recovery|login|"
     r"webhook)[ _.-]*keys?|connection[ _.-]*string|"
-    r"drowssap|nekot|terces|"
+    r"drowssap|nekot|terces|yekipa|eikooc|redearb|"
+    r"to[ _.-]ken|se[ _.-]cret|"
+    r"(?:auth|authorization)[ _.-]*header|"
+    r"session[ _.-]*cookie|client[ _.-]*id|sid|"
     r"token|secret|passwd|credential|privkey|mnemonic|"
     r"cookie|csrf|xsrf|pwd|seed|otp|auth)")
 _SECRET_VALUE_RE = re.compile(
     r"\b(bearer(?:\s*[:=]\s*|\s+|%2o|\+))\S{4,}"
     r"|\b(authorization" + _SEP
     + r"(?:(?:basic|bearer|token)\s+)?)\S+"
-    r"|\b((?:set-)?cookie" + _SEP + r")\S+"
+    r"|\b((?:set-)?cookie" + _SEP
+    + r")(?:\S+(?:\s*;\s*\S+)+|\S+)"
+    # header/cookie named in words, bare Basic credentials,
+    # and the is-form for every secret word (chart10c):
+    # only "password is" was covered, so "api key is <v>",
+    # "auth header <v>" and "Basic <b64>" rode whole.
+    r"|\b((?:(?:auth|authorization)[ _.-]*header|"
+    r"session[ _.-]*cookie|client[ _.-]*id|redearb)"
+    r"\s+)\S{4,}"
+    r"|\b(basic\s+)(?=\S*\d)\S{4,}"
+    r"|\b((?:token|secret|cookie|api[ _.-]*key|"
+    r"private[ _.-]*key|seed[ _.-]*phrase|mnemonic|"
+    r"session[ _.-]*(?:id|cookie)|credential|passphrase|"
+    r"passcode|authorization|sid)\s+(?:is|was)\s+)"
+    r"(?!(?:required|strict|policy|reset|changed|expired|"
+    r"invalid|incorrect|missing|empty|weak|strong)\b)\S{4,}"
+    r"|\b((?:password|passwd|pwd|token|secret)[-_]"
+    r"(?:is|was)[-_: ]*)\S+"
     # spaced-letter respelling (t o k e n = ...): the same
     # assignment to every reader (chart9a)
     r"|\b((?:t\s*o\s*k\s*e\s*n|p\s*a\s*s\s*s\s*w\s*o"
@@ -499,7 +526,22 @@ def _clean_json(obj, depth=0, seen=frozenset(), budget=None):
                     for v in _plain_seq(obj, 1_000_000)]
         except Exception:  # noqa: BLE001 — lying sequence
             return None
-    # Dates, numpy scalars, Decimal: sanitize's leaf handling,
+    # Decimal/Fraction subclasses: sanitize's leaf float()
+    # dispatched to a lying __float__ and embedded 3700 for
+    # a stored 1.08 (chart10c). Stored value or absent.
+    if isinstance(obj, Decimal):
+        try:
+            stored = Decimal(Decimal.as_tuple(obj))
+            v = float(stored)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return v if math.isfinite(v) and abs(v) < 1e15 else None
+    if isinstance(obj, Fraction):
+        v = _finite(obj)
+        return v
+    if isinstance(obj, numbers.Real):
+        return _finite(obj)
+    # Dates, numpy scalars: sanitize's leaf handling,
     # then re-clean its result (a huge-int item() is absent).
     try:
         leaf = sanitize(obj)
@@ -582,11 +624,15 @@ def _finite(value) -> float | None:
             v = float(int.__int__(value))
         elif isinstance(value, float):
             v = float.__float__(value)
-        elif type(value).__module__ == "fractions":
+        elif type(value).__module__ == "fractions" or \
+                isinstance(value, Fraction):
             # Exact rational from its stored parts: a Fraction
             # subclass claiming module "numpy" with a lying
-            # __float__ forged the embedded number (chart6c).
-            v = value.numerator / value.denominator
+            # __float__ forged the embedded number (chart6c);
+            # a lying numerator property is the same forge
+            # (chart10c), so read the stored parts unbound.
+            v = Fraction.numerator.fget(value) / \
+                Fraction.denominator.fget(value)
         elif _is_numpy_scalar(value):
             v = float(value)
         else:
@@ -770,3 +816,30 @@ def clean_bar_rows(rows) -> list:
             continue
         by_time[instant] = clean
     return [by_time[t] for t in sorted(by_time)]
+
+
+#: Evidence withdrawn in words (chart10c): a reader verdict
+#: beside "evidence expired/revoked/void" presented dead
+#: evidence as current. Folded like every other vocabulary
+#: here (small caps, homoglyphs, plurals, split spellings).
+_REVOKED_WORDS = frozenset({
+    "revoked", "revocation", "void", "voided", "expired",
+    "expiry", "withdrawn", "withdrawal", "retracted",
+    "superseded", "cancelled", "canceled", "annulled",
+    "rescinded", "invalidated", "deprecated"})
+
+
+def evidence_revoked(text) -> bool:
+    """True when free text withdraws the evidence it rides
+    beside, in any respelling."""
+    if not isinstance(text, str):
+        return False
+    folded = _fold_for_redact(str.__str__(text)[:4096])[0]
+    words = re.findall(r"[a-z]+", folded)
+    for w in words:
+        core = w[:-1] if w.endswith("s") and len(w) > 4 else w
+        if w in _REVOKED_WORDS or core in _REVOKED_WORDS:
+            return True
+    joined = "".join(words)
+    return any(w in joined for w in _REVOKED_WORDS
+               if len(w) >= 7)

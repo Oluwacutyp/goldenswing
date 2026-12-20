@@ -34,6 +34,7 @@ from fractions import Fraction
 import numpy as np
 import pandas as pd
 
+from ._mpl import scrub_claim_secret_text as _scrub10
 from .safe_json import redact_secret_text
 
 __all__ = [
@@ -124,7 +125,7 @@ def _text(x, cap=64):
         ("Cc", "Cf", "Cs", "Zl", "Zp") and ord(c) != 127 else " "
         for c in clean)
     clean = clean.encode("utf-8", "replace").decode("utf-8")
-    return redact_secret_text(clean[:cap])[:cap]
+    return _scrub10(redact_secret_text(clean[:cap]))[:cap]
 
 
 def _exact_int(x):
@@ -136,7 +137,18 @@ def _exact_int(x):
 
 
 def _seq(x, cap):
-    return list(x[:cap]) if type(x) in (list, tuple) else []
+    if type(x) in (list, tuple):
+        return list(x[:cap])
+    if hasattr(x, "__next__") and hasattr(x, "__iter__"):
+        # a generator of swings dropped whole hid every break
+        # it attested (chart10a): consume bounded
+        out = []
+        for item in x:
+            out.append(item)
+            if len(out) >= cap:
+                break
+        return out
+    return []
 
 
 def _dict(x):

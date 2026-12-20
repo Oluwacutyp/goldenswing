@@ -114,7 +114,13 @@ from pathlib import Path
 import pandas as pd
 
 from ..features.divergence import rsi_wilder
-from .safe_json import clean_bar_dicts, dumps_for_html, is_secret_key
+from .safe_json import (
+    clean_bar_dicts,
+    dumps_for_html,
+    evidence_revoked,
+    exact_number,
+    is_secret_key,
+)
 from .structure import (
     label_swings,
     measure_workspace,
@@ -187,16 +193,11 @@ def _exact(value):
             type(value).__module__ == "numpy"
             and type(value).__name__ == "bool_"):
         return None
-    try:
-        if isinstance(value, int):
-            v = float(int.__int__(value))
-        elif isinstance(value, float):
-            v = float.__float__(value)
-        elif type(value).__module__ in ("numpy", "fractions"):
-            v = float(value)
-        else:
-            return None
-    except (TypeError, ValueError, OverflowError):
+    # The shared stored-value seam (chart10c): a Fraction /
+    # numpy-module spoof with a lying __float__ forged 3700
+    # from a stored 0.01 through the module-name check here.
+    v = exact_number(value)
+    if v is None:
         return None
     if not math.isfinite(v) or abs(v) >= 1e15:
         return None
@@ -272,11 +273,16 @@ def _fmt_r(value: float) -> str:
 def _fmt_pf(value: float) -> str:
     """PF that never dresses 1.4999 as the 1.50 rule line."""
     dec = 2
-    while dec < 8 and round(value, dec) * 2 == int(
+    while dec < 12 and round(value, dec) * 2 == int(
             round(value, dec) * 2) \
             and value != round(value, dec):
         dec += 2
-    return f"{value:.{dec}f}"
+    # Hair under a rule line at any precision (chart10c):
+    # 1.4999999999 printed 1.50000000, the earned line itself.
+    text = f"{value:.{dec}f}"
+    if float(text) != value and float(text) in (1.0, 1.5):
+        text = f"{value:.12f}".rstrip("0")
+    return text
 
 
 def _ticker_decimals(value, thresholds, base=2) -> int:
@@ -306,6 +312,8 @@ def _text(value, cap=128):
 _SECRET_TEXT = re.compile(
     r"(?i)(pass\s*word|passwd|api[ _-]?key|secret|token|bearer|"
     r"credential|cookie|authorization|private[ _-]?key"
+    r"|basic\s+\S*\d|client\s+id|auth\s+header"
+    r"|yekipa|eikooc|redearb|scores?\s*[:=]?\s*\d{3,}"
     r"|\b\w+\s*=\s*\S|://|(?:^|\s)(?:/[\w.-]+){2,}|~/|\.\./"
     r"|[A-Za-z]:\\\\"
     r"|\b[\w.-]+/[\w.-]+/[\w.-]+"
@@ -347,7 +355,8 @@ _SMALL_CAPS = str.maketrans({
     "\u1d21": "w", "\u028f": "y", "\u1d22": "z"})
 _FORGED_WORDS = frozenset({
     "take", "takes", "live", "signal", "signals", "verdict",
-    "verdicts", "executed", "guaranteed", "guarantee", "owner",
+    "verdicts", "executed", "guaranteed", "guarantee",
+    "guarantees", "golden", "goldens", "owner",
     "approved", "authorized", "authorised", "funded",
     "token", "secret", "password", "passwd", "pwd", "bearer",
     "credential", "credentials", "cookie", "authorization",
@@ -583,13 +592,16 @@ def _safe_text(value, cap=512):
                      folded) \
                 or re.search(r"\b(take|takes|live|signal|"
                              r"signals|verdict|verdicts|executed|"
-                             r"guaranteed|guarantee|owner|"
+                             r"guaranteed|guarantee|guarantees|"
+                             r"golden|goldens|owner|"
                              r"approved|authorized|authorised|"
                              r"funded)\b", folded) \
                 or re.search(
                     r"\b(?:buy|sell|enter|exit|long|short)"
                     r"\s+now\b|\bgo\s+(?:long|short)\b"
                     r"|\brisk\s+free\b|\breal\s+money\b"
+                    r"|\bnever\s+loses\b|\bsure\s+thing\b"
+                    r"|\b(?:100|ioo|loo)\s*wins?\b"
                     r"|\b(?:takenow|livefeed|livestream|"
                     r"takeprofit|buynow|sellnow)\b", folded):
             return None
@@ -692,6 +704,8 @@ def _ident(value, cap=32):
     if set(parts) & {"LIVE", "OPEN", "CLOSED", "STALE", "FRESH",
                      "PASSWORD", "TOKEN", "TAKE", "TAKES", "HOLD",
                      "SIGNALS", "VERDICTS", "APPROVED", "FUNDED",
+                     "GOLDEN", "GOLDENS", "GUARANTEE",
+                     "GUARANTEES", "AUTHHEADER",
                      "SECRET", "HOME", "ETC", "ROOT", "OWNER"}:
         return None
     # Leet / split spellings of the same words (web8b):
@@ -2414,6 +2428,8 @@ def _cand_rows(model: dict) -> str:
 def _reader_section(model: dict) -> str:
     """The reader evidence section, or its named absence."""
     reader = _get(model, "reader") if isinstance(model, dict) else None
+    reader = _clean_reader(reader) \
+        if isinstance(reader, dict) else None
     if not isinstance(reader, dict) \
             or _get(reader, "available") is not True:
         line = _safe_text(_get(reader, "verdict_line"), 512) \
@@ -2684,7 +2700,27 @@ def _clean_reader(reader, last_close=None):
     if _get(reader, "available") is not True:
         return {"available": False,
                 "verdict_line": _safe_text(
-                    _get(reader, "verdict_line"), 512)}
+                    _get(reader, "verdict_line"), 512),
+                "rows": [], "as_of": None,
+                "confluence_line": None, "entry_line": None,
+                "validity_line": None}
+    # Withdrawn evidence / dissent past the cap or behind a
+    # duplicate TF (chart10c), as reader_page.
+    _raw = _rows(_get(reader, "rows"))
+    _tfs = [_text(_get(r, "tf"), 16) for r in _raw]
+    if len(_raw) > 20 or len(set(_tfs)) != len(_tfs) or any(
+            evidence_revoked(_get(reader, k)) for k in (
+                "verdict_line", "confluence_line",
+                "entry_line", "validity_line")) or any(
+            evidence_revoked(_text(_get(r, "state"), 32))
+            or evidence_revoked(_text(_get(r, "bias_word"), 32))
+            for r in _raw):
+        return {"available": False,
+                "verdict_line": "Reader: evidence withdrawn "
+                                "or incomplete — not current.",
+                "rows": [], "as_of": None,
+                "confluence_line": None, "entry_line": None,
+                "validity_line": None}
     rows, seen = [], set()
     _tf_counts = {}
     for _r in _rows(_get(reader, "rows"))[:20]:
@@ -2725,8 +2761,14 @@ def _clean_reader(reader, last_close=None):
             else "missing",
             "poc": _poc, "ote_band": ote,
             "reaction": _reaction_text(_get(r, "reaction"))})
+    _verdict = _safe_text(_get(reader, "verdict_line"), 512)
+    if _verdict and re.search(
+            r"\ball\b[^.]*\bagree", _verdict.casefold()) \
+            and any(r["state"] in ("conflict", "missing",
+                                   "neutral") for r in rows):
+        _verdict = "Reader rows disagree — no unanimous read."
     out = {"available": True,
-           "verdict_line": _safe_text(_get(reader, "verdict_line"), 512),
+           "verdict_line": _verdict,
            "rows": rows, "as_of": _stamp(_get(reader, "as_of"))}
     for k in ("confluence_line", "entry_line", "validity_line"):
         out[k] = _safe_text(_get(reader, k), 512)

@@ -73,6 +73,7 @@ from itertools import pairwise
 import numpy as np
 import pandas as pd
 
+from ._mpl import scrub_claim_secret_text as _scrub10
 from .safe_json import is_secret_key, redact_secret_text
 from .screenshot import _complete_png, read_png_text, stamp_png_text
 from .signal_model import (
@@ -135,7 +136,13 @@ def _price(x):
 
 def _direction(x):
     v = _fin(x)
-    return int(v) if v in (1.0, -1.0) else 0
+    if v not in (1.0, -1.0):
+        return 0
+    if type(x) in (Decimal, Fraction) and x not in (1, -1):
+        return 0
+    if type(x).__name__ == "longdouble" and x not in (1, -1):
+        return 0
+    return int(v)
 
 
 # Cyrillic/Greek lookalikes of Latin letters: a respelled label
@@ -154,7 +161,7 @@ _CONFUSABLES = str.maketrans({
     "\u0396": "Z", "\u03bf": "o", "\u03b1": "a",
 })
 
-def _text(x, cap=512):
+def _text(x, cap=512, *, scrub=True):
     """Bounded single-line canonical text: exact str only,
     sliced before cleaning, NFKC-normalized (fullwidth
     respellings are the same label), format/bidi/zero-width
@@ -168,7 +175,11 @@ def _text(x, cap=512):
         ("Cc", "Cf", "Cs", "Zl", "Zp") and ord(c) != 127 else " "
         for c in clean)
     clean = clean.encode("utf-8", "replace").decode("utf-8")
-    return redact_secret_text(clean[:cap])[:cap]
+    clean = redact_secret_text(clean[:cap])
+    # label fields pass scrub=False: a claim label must reach
+    # review and REJECT, not be silently cleaned by the writer
+    # into a PASS over a chart that drew the claim (chart10a)
+    return (_scrub10(clean) if scrub else clean)[:cap]
 
 
 def _exact_int(x):
@@ -412,13 +423,22 @@ class ChartObject:
         # like a collected one: no inf price, no multi-line or
         # unbounded label, no truthy-string edge flag can ride
         # into the record (and its JSON sidecar).
+        _raw_source_kind = self.source_kind
         for name, cap in (("kind", 64), ("role", 64),
                           ("panel", 32), ("tf", 32), ("ts", 64),
                           ("label", 512),
                           ("source_obs_id", 512),
                           ("source_kind", 32)):
-            object.__setattr__(self, name,
-                               _text(getattr(self, name), cap))
+            object.__setattr__(
+                self, name,
+                _text(getattr(self, name), cap,
+                      scrub=name != "label"))
+        # source_kind is an enum, not free text: "signal" is a
+        # collector source, not a claim (chart10a)
+        object.__setattr__(
+            self, "source_kind",
+            _raw_source_kind if _raw_source_kind in (
+                "bar", "signal", "event", "situation") else "")
         object.__setattr__(self, "price", _price(self.price))
         object.__setattr__(self, "edge_label",
                            self.edge_label is True)
@@ -1611,6 +1631,22 @@ def build_artifact_record(*, chart_id: str, instrument: str,
                     "frame_end": _text(o.get("frame_end"), 64)})
         return out
 
+    def _materialize(items, cap):
+        if hasattr(items, "__next__") and hasattr(
+                items, "__iter__"):
+            out = []
+            for item in items:
+                out.append(item)
+                if len(out) > cap:
+                    break
+            return out, False
+        if type(items) in (set, frozenset) and items:
+            return [], True  # unordered: dissent stated below
+        return items, False
+
+    objects, _obj_unordered = _materialize(objects, 2000)
+    refused, _ref_unordered = _materialize(refused, 2000)
+    panels, _pan_unordered = _materialize(panels, 16)
     _objects = _objects(objects)
     _refused_list = _refused(refused)
     # truncation must never hide dissent: refused/objects
@@ -1621,6 +1657,12 @@ def build_artifact_record(*, chart_id: str, instrument: str,
         list, tuple) else 0
     _raw_objects = len(objects) if type(objects) in (
         list, tuple) else 0
+    if _obj_unordered or _ref_unordered or _pan_unordered:
+        _refused_list.append({
+            "kind": "record", "role": "truncation",
+            "price": None,
+            "reason": "record truncation overflow: unordered "
+                      "set input unavailable to the record"})
     if _raw_refused > len(_refused_list) \
             or _raw_objects > len(_objects):
         _refused_list.append({
@@ -1637,7 +1679,8 @@ def build_artifact_record(*, chart_id: str, instrument: str,
             r"[A-Z0-9]{2,15}(?:[._/-][A-Z0-9]{1,10})?",
             _instrument) or any(w in _folded for w in (
                 "TAKE", "LIVE", "PASS", "BUY", "SELL",
-                "SIGNAL")):
+                "SIGNAL", "ENTERNOW", "EXECUTENOW", "EXITNOW",
+                "GOLONG", "GOSHORT", "EKAT", "EVIL", "LANGIS")):
         _instrument = "UNKNOWN"
     _as_of = _text(as_of, 64) \
         if _parse_iso_clock(as_of) is not None else ""
@@ -1919,6 +1962,29 @@ def review_chart(record: dict, *, frames, signal) -> dict:
                 raise ValueError(f"record {_f} is corrupt")
         if _parse_iso_clock(record.get("as_of")) is None:
             raise ValueError("record as_of is not a real clock")
+        # restore shapes the writer cannot produce (chart10a):
+        # a claim instrument/playbook/renderer whose sha was
+        # recomputed is still not the builder's record
+        _inst = record.get("instrument")
+        _folded = "".join(ch for ch in _inst.translate(
+            str.maketrans({"0": "O", "1": "I", "3": "E",
+                           "4": "A", "5": "S", "7": "T"}))
+            if ch.isalnum())
+        if _inst != "UNKNOWN" and (
+                not re.fullmatch(
+                    r"[A-Z0-9]{2,15}(?:[._/-][A-Z0-9]{1,10})?",
+                    _inst)
+                or any(w in _folded for w in (
+                    "TAKE", "LIVE", "PASS", "BUY", "SELL",
+                    "SIGNAL", "ENTERNOW", "EXECUTENOW",
+                    "EXITNOW", "GOLONG", "GOSHORT", "EKAT",
+                    "EVIL", "LANGIS"))):
+            raise ValueError("record instrument is corrupt")
+        if record.get("playbook") != _text(
+                record.get("playbook")) \
+                or record.get("renderer") != _text(
+                    record.get("renderer"), 64):
+            raise ValueError("record playbook/renderer corrupt")
         if type(record.get("provenance")) is not dict:
             raise ValueError("record provenance is corrupt")
         if record["provenance"] != _bounded_json(

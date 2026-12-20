@@ -62,6 +62,7 @@ import pandas as pd
 
 from ._mpl import plt as _mpl
 from ._mpl import rect as _rect
+from ._mpl import scrub_claim_secret_text as _scrub10
 from .safe_json import redact_secret_text
 
 from ..heikin_ashi import heikin_ashi_frame
@@ -122,7 +123,15 @@ def _direction(x):
     """Exactly +/-1, else 0 (FLAT — never a fabricated side).
     A lying ``__eq__``/``__int__`` object is not a direction."""
     v = _fin(x)
-    return int(v) if v in (1.0, -1.0) else 0
+    if v not in (1.0, -1.0):
+        return 0
+    # Decimal/Fraction/longdouble hair past +/-1 floats onto
+    # the boundary: exact value must BE the direction (10a)
+    if type(x) in (Decimal, Fraction) and x not in (1, -1):
+        return 0
+    if type(x).__name__ == "longdouble" and x not in (1, -1):
+        return 0
+    return int(v)
 
 
 # Cyrillic/Greek lookalikes of Latin letters: a respelled label
@@ -162,7 +171,7 @@ def _text(x, cap=256):
     # a credential-shaped label (token=... / Bearer ...) is
     # redacted at the same seam the page JSON uses: drawn
     # chart text is still published text (chart7a)
-    return redact_secret_text(clean[:cap])[:cap]
+    return _scrub10(redact_secret_text(clean[:cap]))[:cap]
 
 
 def _mpl_safe(x, cap=512):
@@ -176,7 +185,13 @@ def _score(x):
     """A detector score is 0-100; anything else is unavailable,
     never a 15-digit fabricated score in the header."""
     v = _fin(x)
-    return v if v is not None and 0.0 <= v <= 100.0 else None
+    if v is None or not 0.0 <= v <= 100.0:
+        return None
+    if type(x) in (Decimal, Fraction) and not 0 <= x <= 100:
+        return None
+    if type(x).__name__ == "longdouble" and not 0 <= x <= 100:
+        return None
+    return v
 
 
 def _exact_int(x):
@@ -262,7 +277,10 @@ def _instrument(x, default="XAUUSD"):
     place (chart8a)."""
     text = _text(x, 32).upper()
     if not text:
-        return default
+        # non-empty input scrubbed to nothing was a claim
+        # wearing a symbol's place, not an absent symbol
+        return "UNKNOWN" if type(x) is str and x.strip() \
+            else default
     # leet/separated respellings are the same claim (T4KEUSD,
     # TA.KE, 5ELL): fold before the vocab check (chart9a)
     folded = "".join(ch for ch in text.translate(str.maketrans(
@@ -270,8 +288,10 @@ def _instrument(x, default="XAUUSD"):
          "7": "T", "@": "A", "$": "S"})) if ch.isalnum())
     return text if re.fullmatch(
         r"[A-Z0-9]{2,15}(?:[._/-][A-Z0-9]{1,10})?", text) \
-        and not any(w in folded for w in (
-            "TAKE", "LIVE", "PASS", "BUY", "SELL", "SIGNAL")) \
+        and not any(w in folded for w in ("TAKE", "LIVE", "PASS", "BUY", "SELL", "SIGNAL",
+            "ENTERNOW", "EXECUTENOW", "EXITNOW", "GOLONG",
+            "GOSHORT", "EKAT", "EVIL", "LANGIS", "TAKENOW",
+            "EXECUTE", "ENTER")) \
         else "UNKNOWN"
 
 
@@ -486,6 +506,12 @@ def _boundary_fmt(v, digits=2):
     an integer boundary the value has not reached, one more
     digit carries the truth (chart9a)."""
     text = f"{v:.{digits}f}"
+    while float(text) != v and float(text) == int(float(text)) \
+            and digits < 6:
+        # 99.9996 at 1dp -> "100.0", at 2dp still "100.00":
+        # keep adding digits until the boundary dressing ends
+        digits += 1
+        text = f"{v:.{digits}f}"
     if float(text) != v and text.endswith("0"):
         # 1.4999 -> "1.50" and 0.9996 -> "1.000" both claim
         # a boundary (the 1.50R floor, full retracement) the
@@ -525,7 +551,18 @@ def _signal_snapshot(signal):
     from types import SimpleNamespace as _NS
 
     def _copy_seq(v):
-        return list(v[:1000]) if type(v) in (list, tuple) else v
+        if type(v) in (list, tuple):
+            return list(v[:1000])
+        if hasattr(v, "__next__") and hasattr(v, "__iter__"):
+            # a generator consumed by the first reader hid its
+            # dissent from every later one (chart10a)
+            out = []
+            for item in v:
+                out.append(item)
+                if len(out) >= 1000:
+                    break
+            return out
+        return v
 
     zone = getattr(signal, "entry_zone", None)
     return _NS(
@@ -554,7 +591,16 @@ def _state_snapshot(state):
     from types import SimpleNamespace as _NS
 
     def _copy_seq(v):
-        return list(v[:2000]) if type(v) in (list, tuple) else v
+        if type(v) in (list, tuple):
+            return list(v[:2000])
+        if hasattr(v, "__next__") and hasattr(v, "__iter__"):
+            out = []
+            for item in v:
+                out.append(item)
+                if len(out) >= 2000:
+                    break
+            return out
+        return v
 
     return _NS(
         index=getattr(state, "index", None),
@@ -610,6 +656,30 @@ def _align_state_ts(state, df, sig_i):
     return state
 
 
+
+def _pin_restore(fn):
+    """Restore theme/constant pins after a render: a caller
+    callback flipping _THEMES mid-render must not poison the
+    next honest chart (chart10a)."""
+    import functools
+
+    @functools.wraps(fn)
+    def _wrapped(*args, **kwargs):
+        themes = {k: dict(v) for k, v in _THEMES.items()}
+        pins = (_ZONE_CAP_FVG, _ZONE_CAP_OB, _FIGSIZE, _DPI,
+                _SIGNAL_FIGSIZE)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _THEMES.clear()
+            _THEMES.update(themes)
+            globals().update({
+                "_ZONE_CAP_FVG": pins[0], "_ZONE_CAP_OB": pins[1],
+                "_FIGSIZE": pins[2], "_DPI": pins[3],
+                "_SIGNAL_FIGSIZE": pins[4]})
+    return _wrapped
+
+@_pin_restore
 @_close_new_figs_on_error
 def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
            window: int = 120, margin: int = 12, features=None,
@@ -627,6 +697,12 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
     if type(style) is not str or style not in STYLES:
         raise ValueError(
             f"unknown style; expected one of {STYLES}")
+    # pins captured BEFORE any caller callback runs: a flipping
+    # property mutated the shared theme mid-snapshot and the
+    # copy below picked up invisible ink (chart10a)
+    theme = dict(_THEMES[style])
+    zone_caps = (_ZONE_CAP_FVG, _ZONE_CAP_OB)
+    figsize, dpi = _FIGSIZE, _DPI
     if signal is not None:
         signal = _signal_snapshot(signal)
     state = _state_snapshot(state)
@@ -637,8 +713,6 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
     # Snapshot the machinery a callback could mutate mid-render
     # (chart8a): theme/caps are copies, the frame is copied
     # below once validated.
-    theme = dict(_THEMES[style])
-    zone_caps = (_ZONE_CAP_FVG, _ZONE_CAP_OB)
     window = _window(window, 120)
     margin = _window(margin, 12, lo=0, hi=100)
     instrument = _instrument(instrument)
@@ -661,7 +735,7 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
         raise ValueError("chart frame has no usable bars")
 
     fig, (ax, axv) = _mpl().subplots(
-        2, 1, figsize=_FIGSIZE, dpi=_DPI, sharex=True,
+        2, 1, figsize=figsize, dpi=dpi, sharex=True,
         gridspec_kw=dict(height_ratios=[4.2, 1.0], hspace=0.04))
     fig.patch.set_facecolor(theme["bg"])
     for a in (ax, axv):
@@ -1040,7 +1114,7 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
         fontsize=11, color=theme["text"], loc="left")
 
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=_DPI, facecolor=theme["bg"],
+    fig.savefig(buf, format="png", dpi=dpi, facecolor=theme["bg"],
                 metadata={"Software": "GoldenSwing charts"})
     _mpl().close(fig)
     return buf.getvalue()
@@ -1054,6 +1128,7 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
 # chart must read at phone width without zooming, so it draws nothing
 # else.  Deterministic like the other styles: fixed size/DPI, no
 # wall-clock text, pinned PNG metadata.
+@_pin_restore
 def _render_signal(df: pd.DataFrame, state, signal=None, *, window: int = 64,
                    margin: int = 12, instrument: str = "XAUUSD",
                    timeframe: str = "H1", mode: str | None = None) -> bytes:
@@ -1321,6 +1396,11 @@ def _annotation_lines(state, signal, forecast, instrument, mode) -> list[str]:
     ]
     shown_t, _total = chart_targets(
         targets_raw, entry=entry_v, direction=d)
+    if entry_v is not None:
+        # a foreign-scale target beside an honest one (1.08 /
+        # 999999 on gold) is fabricated geometry (chart10a)
+        shown_t = [(r, t) for r, t in shown_t
+                   if entry_v / 10 <= t <= entry_v * 10]
     if shown_t:
         lines.append("Targets " + " · ".join(
             f"T{rank} {_fmt(t)}" for rank, t in shown_t))
@@ -1339,6 +1419,21 @@ def _annotation_lines(state, signal, forecast, instrument, mode) -> list[str]:
             lines.append(f"Risk dist {_fmt(risk)}")
     lines.append("Backing:")
     raw_factors = getattr(signal, "factors", None)
+    if hasattr(raw_factors, "__next__"):
+        _gen = []
+        for _item in raw_factors:
+            _gen.append(_item)
+            if len(_gen) >= 100000:
+                break
+        raw_factors = _gen
+    if type(raw_factors) in (set, frozenset) and raw_factors:
+        # unordered dissent stated, never an empty Backing:
+        lines.append(" \u2022 factors unavailable (unordered set)")
+        raw_factors = ()
+    elif raw_factors is not None and type(raw_factors) not in (
+            list, tuple):
+        lines.append(" \u2022 factors unavailable")
+        raw_factors = ()
     factors = raw_factors if type(
         raw_factors) in (list, tuple) else ()
     # the count is the TRUE total: capping the scan at 100
@@ -1731,10 +1826,17 @@ def zones_to_study_dicts(zones, entry: float, signal_zone, cap: int = 8) -> list
             sig_lo, sig_hi = lo_v, hi_v
     out = []
     seen_z = set()
-    for z in _seq(zones, 2000):
+    _zone_items = zones
+    if hasattr(_zone_items, "__next__"):
+        _zone_items = [z for _, z in zip(
+            range(2000), _zone_items)]
+    for z in _seq(_zone_items, 2000):
         lvl = _price(getattr(z, "level", None))
         if lvl is None:
             continue
+        if entry_v is not None and not (
+                entry_v / 10 <= lvl <= entry_v * 10):
+            continue  # foreign scale beside honest (chart10a)
         if sig_lo and sig_hi and sig_lo <= lvl <= sig_hi:
             continue
         _swing_ts = getattr(z, "swing_ts", None)
@@ -2576,7 +2678,7 @@ def _role_scaffold(title: str, header: str):
 def _role_scaffold_sub(title: str, header: str):
     """Scaffold with ONE sub-pane under the price axis (SPEC
     §8.4): used when a declared study lives on the sub pane."""
-    theme = _THEMES["classic"]
+    theme = dict(_THEMES["classic"])  # copy, as _role_scaffold
     fig = _mpl().figure(figsize=_ROLE_FIGSIZE, dpi=_DPI)
     fig.patch.set_facecolor(theme["bg"])
     # Same portrait canvas and compact header as _role_scaffold.

@@ -365,21 +365,40 @@ _HOMOGLYPHS = str.maketrans({
     "\u03bf": "o", "\u03b1": "a", "\u03b5": "e", "\u03b9": "i",
     "\u03ba": "k", "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
     "\u03c7": "x"})
-_CLAIM_WORDS = frozenset(
-    {"take", "live", "executed", "guaranteed", "golden"})
+_SMALLCAPS10 = str.maketrans({
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c", "\u1d05": "d",
+    "\u1d07": "e", "\u0493": "f", "\u0262": "g", "\u029c": "h",
+    "\u026a": "i", "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+    "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o", "\u1d18": "p",
+    "\u01eb": "q", "\u0280": "r", "\ua731": "s", "\u1d1b": "t",
+    "\u1d1c": "u", "\u1d20": "v", "\u1d21": "w", "\u028f": "y",
+    "\u1d22": "z"})
+_CLAIM_WORDS = frozenset({
+    "take", "live", "executed", "guaranteed", "golden",
+    # synonym/plural/compound/reversed dress (chart10a)
+    "signals", "buys", "sells", "takes", "passes", "takenow",
+    "enternow", "executenow", "exitnow", "golong", "goshort",
+    "takeprofit", "livefeed", "ekat", "evil", "langis",
+    "execute", "enter"})
 _SECRET_WORDS = frozenset({
     "token", "password", "passwd", "pwd", "secret", "bearer",
     "apikey", "privatekey", "auth", "credential", "credentials",
-    "cookie", "authorization", "pin", "otp", "totp",
-    "mnemonic", "passphrase", "seedphrase"})
+    "cookie", "cookies", "authorization", "pin", "otp", "totp",
+    "mnemonic", "passphrase", "seedphrase",
+    # compound/session/plural secret dress (chart10a)
+    "tokens", "passwords", "passwordis", "secrets", "apikeys",
+    "sessionid", "jwt", "privatekeys", "refreshtoken",
+    "refreshtokens", "accesstoken", "csrf", "xsrf"})
 _LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
          "@": "a", "$": "s"}
 
 
 def _fold_variants(tok: str) -> set:
     import unicodedata as _ud
-    base = _ud.normalize("NFKC", tok).casefold().translate(
-        _HOMOGLYPHS)
+    base = _ud.normalize("NFKC", tok).translate(
+        _SMALLCAPS10).casefold().translate(_HOMOGLYPHS)
+    base = "".join(c for c in _ud.normalize("NFKD", base)
+                   if not _ud.combining(c))
     compact = re.sub(r"[^a-z0-9@$]", "", base)
     out = set()
     for one in ("i", "l"):
@@ -408,8 +427,14 @@ def _encoded_claim(tok: str) -> bool:
                 validate=False).decode("ascii", "ignore"))
         except Exception:  # noqa: BLE001 — not encoded text
             decoded.append("")
-    return any(d.strip().casefold() in
-               _CLAIM_WORDS | _SECRET_WORDS for d in decoded)
+    for d in decoded:
+        folds = set()
+        for part in re.split(r"[^A-Za-z0-9]+", d):
+            if part:
+                folds |= _fold_variants(part)
+        if folds & (_CLAIM_WORDS | _SECRET_WORDS):
+            return True
+    return False
 
 
 def _scrub_claims(clean: str) -> str:
@@ -440,7 +465,14 @@ def _scrub_claims(clean: str) -> str:
             if "".join(letters) in _CLAIM_WORDS:
                 i = j
                 continue
-        core = _unquote(tok) if "%" in tok else tok
+        core = tok
+        for _ in range(5):  # double-encoded claims (chart10a)
+            if "%" not in core:
+                break
+            _dec = _unquote(core)
+            if _dec == core:
+                break
+            core = _dec
         core = core.strip(",;()[]{}<>\"'")
         folds = _fold_variants(core)
         if folds & _CLAIM_WORDS or _encoded_claim(core):
@@ -470,10 +502,45 @@ def _scrub_claims(clean: str) -> str:
                 out.append(tok.rstrip(":="))
                 i += 2
                 continue
+        # Claim phrases / auth scheme / split api key (10a):
+        # "enter now", "go long", "Basic <credential>",
+        # "api key is <v>" -- honest "basic structure" and
+        # "buying pressure" carry no such value/phrase.
+        if i + 1 < len(toks) and toks[i + 1]:
+            _nf = _fold_variants(toks[i + 1])
+            if (_nf == {"now"} and folds & {
+                    "enter", "execute", "go", "long", "short",
+                    "buying", "selling", "buy", "sell", "take"}) \
+                    or (folds == {"go"}
+                        and _nf & {"long", "short"}) \
+                    or (folds == {"take"} and _nf == {"profit"}) \
+                    or (folds == {"live"} and _nf == {"feed"}):
+                i += 2
+                continue
+            if folds & {"basic", "digest", "negotiate"}:
+                _v = toks[i + 1].strip(",;()[]{}<>\"'")
+                if len(_v) >= 8 and (
+                        any(c.isdigit() for c in _v)
+                        or len(_v) >= 16):
+                    out.append(tok)
+                    out.append("[redacted]")
+                    i += 2
+                    continue
+            if folds == {"api"} and _nf == {"key"}:
+                out.append("[redacted]")
+                i += 2
+                if i < len(toks) and _fold_variants(
+                        toks[i]) & {"is", "was"}:
+                    i += 1
+                if i < len(toks):
+                    i += 1
+                continue
         # Adjacent halves: "ta ke", "pass word" (+ its value).
         if i + 1 < len(toks) and toks[i + 1]:
+            _nkey = re.split(r"[:=]", toks[i + 1],
+                             maxsplit=1)[0]
             pair = {a + b for a in folds
-                    for b in _fold_variants(toks[i + 1])}
+                    for b in _fold_variants(_nkey)}
             if pair & _CLAIM_WORDS:
                 i += 2
                 continue
@@ -704,6 +771,22 @@ class ChartRead:
             # is an honest hand read and stays).
             self.vah = self.val = None
         self.zones = _clean_zones(self.zones)
+        # Foreign scale beside honest (chart10a): a 1.08 swing
+        # beside 2010 gold swings is another instrument's
+        # geometry; anchor on the median claimed price.
+        _prices = sorted(
+            [p for _i, p in self.swings_high + self.swings_low]
+            + [p for p in (self.poc, self.vah, self.val)
+               if p is not None])
+        if len(_prices) >= 2:
+            _anchor = _prices[len(_prices) // 2]
+            _near = lambda p: _anchor / 10 <= p <= _anchor * 10
+            self.swings_high = [
+                x for x in self.swings_high if _near(x[1])]
+            self.swings_low = [
+                x for x in self.swings_low if _near(x[1])]
+            self.zones = [z for z in self.zones
+                          if _near(z["level"])]
         self.displacement = _clean_enum(
             self.displacement, ("absent", "none", "weak", "strong"),
             "absent")

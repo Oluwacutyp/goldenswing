@@ -124,10 +124,15 @@ def _age_words(age) -> str:
         return f"{min(89, round(secs / 60))}m ago"
     hours = secs / 3600
     dec = 1
-    # 35999s is not 10.0h (web10b boundary dressing).
-    while dec < 4 and round(hours, dec) == round(
-            round(hours, dec)) and round(hours, dec) != hours:
-        dec += 1
+    # 35999.9s is not 10.0h (chart10b boundary dressing):
+    # digits show until the shown figure stops claiming an
+    # integer hour the age has not reached.
+    while dec < 6:
+        shown = float(f"{hours:.{dec}f}")
+        if shown == round(hours) and shown != hours:
+            dec += 1
+            continue
+        break
     return f"{hours:.{dec}f}h ago"
 
 
@@ -139,7 +144,11 @@ def _dressed_symbol_part(parts) -> bool:
               "verdict", "verdicts", "token", "secret",
               "password", "passwd", "bearer", "credential",
               "owner", "executed", "guaranteed", "guarantee",
-              "approved", "funded", "takenow", "livefeed"}
+              "approved", "funded", "takenow", "livefeed",
+              "session", "cookie", "basic", "evil",
+              "taketrade", "buynow", "sellnow", "enternow",
+              "golong", "goshort", "livesignal",
+              "signallive"}
     for part in parts:
         low = part.casefold()
         if low.translate(str.maketrans(
@@ -285,7 +294,15 @@ def ticker_line(ticker: dict) -> str:
                         "LIVE", "OPEN", "CLOSED", "STALE",
                         "FRESH", "PASSWORD", "PASSWD", "TOKEN",
                         "SECRET", "BEARER", "CREDENTIAL",
-                        "HOME", "ETC", "ROOT", "OWNER"}) \
+                        "HOME", "ETC", "ROOT", "OWNER",
+                        "SESSION", "COOKIE", "BASIC", "EVIL",
+                        "TAKETRADE", "BUYNOW", "SELLNOW",
+                        "ENTERNOW", "LIVESIGNAL",
+                        "SIGNALLIVE"}) \
+                    and "".join(_parts) not in {
+                        "GOLONG", "GOSHORT", "TAKENOW",
+                        "LIVESIGNAL", "SIGNALLIVE",
+                        "TAKETRADE"} \
                     and not any(
                         p.translate(str.maketrans({
                             "0": "O", "1": "I", "3": "E",

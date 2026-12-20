@@ -80,9 +80,12 @@ def _text(x, cap=256):
         c if unicodedata.category(c) not in
         ("Cc", "Cf", "Cs", "Zl", "Zp") and ord(c) != 127 else " "
         for c in clean)
-    from .tv_page import _redact_compound
-    return redact_secret_text(
-        _redact_compound(clean[:cap]))[:cap].replace(
+    from .tv_page import _redact_compound, _scrub_claims
+    # A tile label is not a verdict channel (chart10c):
+    # "TAKE NOW" / "GOLDEN guaranteed" / "score 9999" drew
+    # on the card whole while every page seam scrubbed them.
+    return redact_secret_text(_scrub_claims(
+        _redact_compound(clean[:cap])))[:cap].replace(
         "$", r"\$")
 
 

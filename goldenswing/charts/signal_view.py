@@ -91,6 +91,7 @@ _SECRET_TEXT = _re.compile(
     r"[ _-]?code|(?:recovery|login|webhook)[ _-]?keys?"
     r"|connection[ _-]?string|drowssap|nekot|terces"
     r"|auth[ _-]?key|session(?:id)?\s*[:=]"
+    r"|\bbasic\s+[A-Za-z0-9+/=]{8,}"
     r"|://|(?:^|\s)(?:/[\w.-]+){2,}|~/|\.\./"
     r"|\b[\w.-]+/[\w.-]+/[\w.-]+)")
 
@@ -142,6 +143,17 @@ def _dressed_fold(text: str) -> str:
     a dressed TAKE reads as the word it dresses."""
     text = text.translate(str.maketrans({
         "\u03f9": "c", "\u03a3": "s"}))
+    # Small-caps dress (chart10b): ᴛᴀᴋᴇ is TAKE.
+    text = text.translate(str.maketrans({
+        "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+        "\u1d05": "d", "\u1d07": "e", "\ua730": "f",
+        "\u0262": "g", "\u029c": "h", "\u026a": "i",
+        "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+        "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o",
+        "\u1d18": "p", "\ua7af": "q", "\u0280": "r",
+        "\ua731": "s", "\u01b1": "s", "\u1d1b": "t",
+        "\u1d1c": "u", "\u1d20": "v", "\u1d21": "w",
+        "\u1d65": "x", "\u028f": "y", "\u1d22": "z"}))
     text = "".join(
         chr(ord("a") + ord(ch) - 0x1F1E6)
         if "\U0001f1e6" <= ch <= "\U0001f1ff" else ch
@@ -205,13 +217,112 @@ def _dressed_decoded(text: str) -> bool:
                for w in _DRESSED_FORGED)
 
 
+
+_ROUND10_CLAIM = frozenset({
+    "take", "live", "signal", "signals", "verdict",
+    "executed", "guaranteed", "enter", "buy", "sell",
+    "trade", "profit", "it", "now", "entry", "long",
+    "short", "approved", "confirmed", "verified", "go"})
+_ROUND10_PHRASES = frozenset({
+    ("enter", "now"), ("buy", "now"), ("sell", "now"),
+    ("trade", "now"), ("execute", "now"), ("take", "now"),
+    ("go", "long"), ("go", "short"), ("enter", "long"),
+    ("enter", "short"), ("live", "signal"),
+    ("live", "signals"), ("signal", "live"),
+    ("entry", "signal"), ("confirmed", "signal"),
+    ("confirmed", "trade"), ("verified", "signal"),
+    ("verified", "trade"), ("proven", "signal"),
+    ("winning", "signal"), ("approved", "trade"),
+    ("approved", "signal"), ("guaranteed", "profit"),
+    ("guaranteed", "signal"), ("guaranteed", "trade")})
+
+
+def _round10_forged(text: str) -> bool:
+    """Synonym/plural/compound/reversed/split dress
+    (chart10b): live-signal, TAKES, ENTER NOW, noisses and
+    sessi on are the claim/secret they name; plain analysis
+    (take the touch, live_band, take-profit, session range,
+    a long sentence about signals) still rides."""
+    folded = _dressed_fold(text)
+    toks = _re.findall(r"[a-z]+", folded)
+    if any((toks[i], toks[i + 1]) in _ROUND10_PHRASES
+           for i in range(len(toks) - 1)):
+        return True
+    _plural = {"takes", "signals", "verdicts",
+               "executions", "guarantees"}
+    _raw = text.split()
+    for i, tok in enumerate(toks):
+        if tok in _plural and (
+                len(toks) <= 3
+                or (i + 1 < len(toks)
+                    and toks[i + 1] in ("now", "live", "today"))
+                or any(r.strip(".,;:!?").isupper()
+                       and r.strip(".,;:!?").casefold() == tok
+                       for r in _raw)):
+            return True
+        if tok[::-1] in ("session", "cookie", "credentials",
+                         "apikey", "password", "bearer") and (
+                i == 0 or (i + 1 < len(_raw) and any(
+                    c.isdigit() for c in _raw[i + 1]))):
+            # Leading / value-bearing reversed secret dress;
+            # a reversed honest "...session" name (the
+            # evidence seam checks reversed text) is not.
+            return True
+        if tok in ("session", "sessions", "cookie",
+                   "cookies") and i + 1 < len(toks):
+            nxt = toks[i + 1]
+            _next_raw = _raw[i + 1] if i + 1 < len(_raw) else ""
+            if any(c.isdigit() for c in _next_raw) \
+                    or len(nxt) >= 12 or nxt in (
+                        "cookie", "token", "id", "key"):
+                return True
+    # Split secret dress: adjacent honest words do not
+    # join to these; a plain token is the secret regex's job.
+    for _w in (2, 3):
+        for i in range(len(toks) - _w + 1):
+            if "".join(toks[i:i + _w]) in (
+                    "session", "cookie", "token", "secret",
+                    "password", "apikey", "bearer",
+                    "credential", "credentials") and toks[i] \
+                    not in ("session", "cookie", "token",
+                            "secret", "password"):
+                return True
+    for raw in _raw:
+        parts = _re.findall(r"[a-z]+", _dressed_fold(raw))
+        if len(parts) >= 2 and set(parts) != {"take", "profit"} \
+                and any(p in ("take", "live", "signal",
+                              "signals", "verdict",
+                              "executed", "guaranteed")
+                        for p in parts) and sum(
+                            p in _ROUND10_CLAIM
+                            for p in parts) >= 2:
+            return True
+        squash = "".join(parts)
+        for word in _ROUND10_CLAIM:
+            if squash.startswith(word) and squash[len(word):] \
+                    in _ROUND10_CLAIM and squash != "takeprofit":
+                return True
+    return False
+
+
 def _dressed_forged(text: str) -> bool:
     """Leet/encoded/dotted TAKE/LIVE/SIGNAL/secret, provider
     token, or owner/mirror/chat id text (chart8b/9b): plain
     analysis words ride, the dressed spelling is a forged
     claim or disclosure riding a free-text seam."""
-    if _DRESSED_SHAPE.search(text) or _dressed_decoded(text):
+    if _DRESSED_SHAPE.search(text) or _dressed_decoded(text) \
+            or _round10_forged(text):
         return True
+    # Double percent-encoding (chart10b): %2554 is %54 is T.
+    _cur = text
+    for _ in range(3):
+        if len(_re.findall(r"%[0-9a-fA-F]{2}", _cur)) < 3:
+            break
+        _cur = _re.sub(
+            r"%([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), _cur)
+        if any(w in _cur.casefold() for w in _DRESSED_FORGED):
+            return True
     for run in _re.findall(r"(?:%[0-9a-fA-F]{2}){3,}", text):
         try:
             decoded = bytes(
@@ -301,11 +412,17 @@ def _dressed_forged(text: str) -> bool:
                 pass
         for raw in decoded:
             try:
-                word = raw.decode("ascii").casefold()
+                word = raw.decode("ascii")
             except UnicodeDecodeError:
                 continue
-            if word.isprintable() and any(
-                    w in word for w in _DRESSED_FORGED):
+            if word.isprintable() and (
+                    any(w in word.casefold()
+                        for w in _DRESSED_FORGED)
+                    or (len(word) < len(clean)
+                        and _dressed_forged(word))):
+                # Double-encoded (chart10b): base64 of
+                # base64 / of a percent spelling decodes
+                # to the same forged word one layer down.
                 return True
     return "".join(singles) in _DRESSED_FORGED
 
@@ -564,7 +681,20 @@ def _sorted_events(lifecycle, name):
             events.append({"ts": ts, "level": level,
                            "reason": _safe_text(
                                getattr(e, "reason", ""), 128)})
-    return sorted(events, key=lambda e: e["ts"])
+    events.sort(key=lambda e: e["ts"])
+    # Contradictory moves at one stamp (chart10b): neither
+    # level is the current stop on either seam.
+    _levels_by_ts = {}
+    for e in events:
+        _levels_by_ts.setdefault(e["ts"], set()).add(e["level"])
+    _seen, _kept = set(), []
+    for e in events:
+        if len(_levels_by_ts[e["ts"]]) > 1 or (
+                e["ts"], e["level"]) in _seen:
+            continue
+        _seen.add((e["ts"], e["level"]))
+        _kept.append(e)
+    return _kept
 
 
 def _snapshot_partials(lifecycle):
@@ -966,6 +1096,7 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
     # ladder is normalized or absent, never drawn as recorded.
     fib_clean = {}
     if isinstance(fib_levels, (list, tuple)):
+        _fib_rows = []
         for item in _plain_seq(fib_levels, 200):
             if not isinstance(item, (list, tuple)):
                 continue
@@ -975,14 +1106,25 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
             a, b = parts
             frac, price = _num(a), _price(b)
             if frac is None or price is None \
-                    or not 0 <= frac <= 2 or frac in fib_clean:
+                    or not 0 <= frac <= 2:
+                continue
+            if entry is not None and not \
+                    entry / 2 <= price <= entry * 2:
+                continue  # far-scale fib is not analysis
+            _fib_rows.append((frac, price))
+        # Same fraction, contradictory price (chart10b):
+        # first wins hid the dissenting twin.
+        _prices_by_frac = {}
+        for _frac, _price_v in _fib_rows:
+            _prices_by_frac.setdefault(_frac, set()).add(
+                _price_v)
+        for frac, price in _fib_rows:
+            if len(_prices_by_frac[frac]) > 1 \
+                    or frac in fib_clean:
                 continue
             if any(abs(frac - kept) <= 0.001
                    for kept in fib_clean):
                 continue  # jittered respelling of one level
-            if entry is not None and not \
-                    entry / 2 <= price <= entry * 2:
-                continue  # far-scale fib is not analysis
             fib_clean[frac] = price
     fib_levels = [[f, fib_clean[f]] for f in sorted(fib_clean)]
     prices = [price for _f, price in fib_levels]
@@ -1007,25 +1149,38 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
             fib_range[0] <= ote_band[0]
             and ote_band[1] <= fib_range[1]):
         ote_band = None  # OTE outside the dealing range is junk
-    nearby_clean = []
-    seen_levels = set()
+    _nearby_rows = []
     for z in _plain_seq(nearby_zones, 200):
         if not isinstance(z, dict):
             continue
         lvl = _price(_get(z, "level"))
-        if lvl is None or lvl in seen_levels:
+        if lvl is None:
+            continue
+        if entry is not None and not \
+                entry / 2 <= lvl <= entry * 2:
+            continue
+        _nearby_rows.append({
+            "level": lvl,
+            "tier": _safe_text(_get(z, "tier"), 32),
+            "side": _text(_get(z, "side"), 32)})
+    # Same level, contradictory tier/side (chart10b).
+    _claims_by_level = {}
+    for _row in _nearby_rows:
+        _claims_by_level.setdefault(
+            _row["level"], set()).add(
+                (_row["tier"], _row["side"]))
+    nearby_clean = []
+    seen_levels = set()
+    for _row in _nearby_rows:
+        lvl = _row["level"]
+        if len(_claims_by_level[lvl]) > 1 \
+                or lvl in seen_levels:
             continue
         if any(abs(lvl - kept) <= 0.05
                for kept in seen_levels):
             continue  # jittered respelling of one level
-        if entry is not None and not \
-                entry / 2 <= lvl <= entry * 2:
-            continue
         seen_levels.add(lvl)
-        nearby_clean.append({
-            "level": lvl,
-            "tier": _safe_text(_get(z, "tier"), 32),
-            "side": _text(_get(z, "side"), 32)})
+        nearby_clean.append(_row)
     nearby_zones = nearby_clean
     if not isinstance(qm_pattern, dict) or \
             _price(_get(qm_pattern, "head")) is None or \

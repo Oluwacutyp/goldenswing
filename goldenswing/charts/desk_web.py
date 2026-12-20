@@ -170,7 +170,8 @@ def _label_uncached(value):
         .translate(_SMALL_CAPS))
     if re.search(r"(?i)(pass\s*word|passwd|secret|token|bearer|"
                  r"api[ _-]?key|credential|cookie|authorization|"
-                 r"private[ _-]?key)", label) \
+                 r"private[ _-]?key|basic\s+\S*\d|client\s+id|"
+                 r"auth\s+header|yekipa|eikooc|redearb)", label) \
             or re.search(r"\b(pass\s*word|passwd|pwd|api\s*key|"
                          r"secret|token|bearer|credential|"
                          r"cookie|authorization|"
@@ -241,7 +242,8 @@ def _label_uncached(value):
         return None
     _vocab = {"take", "takes", "live", "signal", "signals",
               "verdict", "verdicts", "hold", "executed",
-              "guaranteed", "guarantee", "approved",
+              "guaranteed", "guarantee", "guarantees",
+              "golden", "goldens", "approved",
               "authorized", "authorised", "funded",
               "takenow", "livefeed", "livestream",
               "takeprofit", "buynow", "sellnow",
@@ -293,7 +295,9 @@ def _label_uncached(value):
                 "guaranteed"}) or re.search(
             r"\b(?:buy|sell|enter|exit|long|short)\s+now\b"
             r"|\bgo\s+(?:long|short)\b|\brisk\s+free\b"
-            r"|\breal\s+money\b", folded):
+            r"|\breal\s+money\b|\bnever\s+loses\b"
+            r"|\bsure\s+thing\b|\b100\s*wins?\b"
+            r"|\bguarantees\b|\bgoldens\b", folded):
         return None
     return label
 
@@ -332,7 +336,8 @@ _SMALL_CAPS = str.maketrans({
     "\u1d21": "w", "\u028f": "y", "\u1d22": "z"})
 _FORGED_WORDS = frozenset({
     "take", "takes", "live", "signal", "signals", "verdict",
-    "verdicts", "executed", "guaranteed", "guarantee", "owner",
+    "verdicts", "executed", "guaranteed", "guarantee",
+    "guarantees", "golden", "goldens", "owner",
     "approved", "authorized", "authorised", "funded",
     "token", "secret", "password", "passwd", "pwd", "bearer",
     "credential", "credentials", "cookie", "authorization",

@@ -34,6 +34,7 @@ import tempfile
 import zlib
 from pathlib import Path
 
+from ._mpl import scrub_claim_secret_text as _scrub10
 from .safe_json import is_secret_key, redact_secret_text
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -100,7 +101,9 @@ def _payload_has_secret(data: bytes) -> bool:
         text = data[:65536].decode("latin-1", "replace")
     except Exception:  # noqa: BLE001 -- degenerate payload
         return True
-    return redact_secret_text(text) != text
+    spaced = text.replace("\x00", " ")
+    return redact_secret_text(text) != text \
+        or _scrub10(spaced) != spaced
 
 
 def _text_chunk_secret(ctype: bytes, data: bytes) -> bool:
@@ -170,7 +173,7 @@ def stamp_png_text(png: bytes, fields: dict) -> bytes:
             text = repr(value)
         else:
             continue
-        text = redact_secret_text(text)
+        text = _scrub10(redact_secret_text(text))
         text = "".join(ch if 32 <= ord(ch) != 127 else " "
                        for ch in text).strip()
         if not text:

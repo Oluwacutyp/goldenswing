@@ -61,14 +61,15 @@ function _modelText(v, cap) {
   // provider token or TAKE/LIVE/GOLDEN claim in a level
   // label drew on the chart verbatim.
   return v.replace(/[\u0000-\u001f\u007f\u00ad\u200b-\u200f\ufeff]/g, "")
-    .replace(/\b(authorization|set-cookie|cookie)\s*[: ]\s*(?:(?:basic|bearer|digest|negotiate)\s+)?\S+/gi, "$1=[redacted]")
-    .replace(/\b(?:[A-Za-z0-9]+[_-])*(password|passwd|secret|token|api[-_]?key|credentials?|passphrase|mnemonic|totp|otp|pin|bearer|private)(?:[_-][A-Za-z0-9]+)*\s*[:=]\s*\S+/gi, "$1=[redacted]")
-    .replace(/\b(seed\s+phrase|token|secret|password|passwd|pwd|auth|pin)\s+(?:is\s+|was\s+)?\S+/gi, "$1 [redacted]")
+    .replace(/\b(authorization|set-cookie|cookie)\s*[: ]\s*(?:(?:basic|bearer|digest|negotiate)\s+)?(?:\S+(?:\s*;\s*\S+)+|\S+)/gi, "$1=[redacted]")
+    .replace(/\b(?:[A-Za-z0-9]+[_-])*(password|passwd|secret|token|api[-_]?key|credentials?|passphrase|mnemonic|totp|otp|pin|bearer|private|yekipa|eikooc|redearb|to[-_.]ken|se[-_.]cret|auth[-_]?header|session[-_]?cookie|client[-_]?id|sid)(?:[_-][A-Za-z0-9]+)*\s*[:=]\s*\S+/gi, "$1=[redacted]")
+    .replace(/\b((?:auth|authorization)\s+header|session\s+cookie|api\s+key|private\s+key|seed\s+phrase|token|secret|password|passwd|pwd|auth|pin|cookie)\s+(?:is\s+|was\s+)?\S+/gi, "$1 [redacted]")
+    .replace(/\b(basic)\s+(?=\S*\d)\S+/gi, "$1 [redacted]")
     .replace(/\b(?:gh[pousr]_|github_pat_|sk-(?:ant-)?|xox[baprs]-)[A-Za-z0-9_-]{4,}/g, "[redacted]")
     .replace(/\b\d{6,}:[A-Za-z0-9_-]{15,}/g, "[redacted]")
-    .replace(/\bscore\s*[:=]?\s*(\d+(?:\.\d+)?)/gi,
+    .replace(/\bscores?\s*[:=]?\s*(\d+(?:\.\d+)?)/gi,
       (m, n) => (Number(n) >= 0 && Number(n) <= 100 ? m : "score"))
-    .replace(/\b(take|live|golden|executed|guaranteed)\b/gi, "")
+    .replace(/\b(take|takes|live|golden|goldens|executed|guaranteed|guarantee|guarantees)\b/gi, "")
     .replace(/\s+/g, " ").trim().slice(0, cap);
 }
 function _modelScaleOk(symbol, median) {
@@ -103,6 +104,12 @@ function sanitizeReaderModel(model) {
     trendlines: [], levels: [], rsi: [], markers: [],
   };
   if (!model || typeof model !== "object") return empty;
+  // Snapshot once (chart10c): a flipping symbol/tf getter
+  // was checked as gold/H1 and drawn as EURUSD/M1.
+  const _symbol = _modelText(model.symbol, 32);
+  const _tf = _modelText(model.tf, 16);
+  const _title = _modelText(model.title, 200);
+  const _note = _modelText(model.note, 500);
   const barByTime = new Map();
   const poisoned = new Set();
   const rawBars = Array.isArray(model.bars) ? model.bars.slice(-20000) : [];
@@ -140,13 +147,10 @@ function sanitizeReaderModel(model) {
   const anchor = closes.length
     ? closes[Math.floor(closes.length / 2)] : null;
   if (bars.length && anchor !== null &&
-      (!_modelScaleOk(_modelText(model.symbol, 32), anchor) ||
-       !_modelSpacingOk(bars.map((b) => b.time),
-                        _modelText(model.tf, 16)))) {
-    return { ...empty, symbol: _modelText(model.symbol, 32),
-             tf: _modelText(model.tf, 16),
-             title: _modelText(model.title, 200),
-             note: _modelText(model.note, 500) };
+      (!_modelScaleOk(_symbol, anchor) ||
+       !_modelSpacingOk(bars.map((b) => b.time), _tf))) {
+    return { ...empty, symbol: _symbol, tf: _tf,
+             title: _title, note: _note };
   }
   const _inScale = (p) => anchor === null ||
     (p >= anchor / 2 && p <= anchor * 2);
@@ -155,13 +159,14 @@ function sanitizeReaderModel(model) {
   const fibByFrac = new Map();
   const rawFib = Array.isArray(model.fib) ? model.fib.slice(0, 256) : [];
   for (const f of rawFib) {
-    if (!f || typeof f !== "object" || !_finiteNum(f.frac) ||
-        f.frac < 0 || f.frac > 1.2 || !_modelPrice(f.price) ||
-        !_inScale(f.price) ||
-        fibByFrac.has(f.frac)) {
+    if (!f || typeof f !== "object") continue;
+    const _frac = f.frac, _fprice = f.price;
+    if (!_finiteNum(_frac) || _frac < 0 || _frac > 1.2 ||
+        !_modelPrice(_fprice) || !_inScale(_fprice) ||
+        fibByFrac.has(_frac)) {
       continue;
     }
-    fibByFrac.set(f.frac, { frac: f.frac, price: f.price });
+    fibByFrac.set(_frac, { frac: _frac, price: _fprice });
   }
   const fib = [];
   let fibDir = 0;
@@ -181,17 +186,17 @@ function sanitizeReaderModel(model) {
   const rawLevels = Array.isArray(model.levels)
     ? model.levels.slice(0, 256) : [];
   for (const lv of rawLevels) {
-    if (!lv || typeof lv !== "object" || !_modelPrice(lv.price) ||
-        !_inScale(lv.price)) {
-      continue;
-    }
-    const label = _modelText(lv.label, 80);
+    if (!lv || typeof lv !== "object") continue;
+    const _price = lv.price, _label = lv.label,
+      _color = lv.color;
+    if (!_modelPrice(_price) || !_inScale(_price)) continue;
+    const label = _modelText(_label, 80);
     const folded = label.normalize("NFKC").toLowerCase();
     if (folded && seenLabels.has(folded)) continue;
     seenLabels.add(folded);
     levels.push({
-      price: lv.price, label,
-      color: _modelColor(lv.color, "#787b86"),
+      price: _price, label,
+      color: _modelColor(_color, "#787b86"),
     });
     if (levels.length >= MAX_MODEL_LEVELS) break;
   }
@@ -199,16 +204,19 @@ function sanitizeReaderModel(model) {
   const rawTrend = Array.isArray(model.trendlines)
     ? model.trendlines.slice(0, 128) : [];
   for (const tl of rawTrend) {
-    if (!tl || typeof tl !== "object" || !tl.p1 || !tl.p2) continue;
-    if (!_modelTime(tl.p1.time) || !_modelTime(tl.p2.time) ||
-        !_modelPrice(tl.p1.price) || !_modelPrice(tl.p2.price) ||
-        !_inScale(tl.p1.price) || !_inScale(tl.p2.price) ||
-        tl.p2.time <= tl.p1.time) {
+    if (!tl || typeof tl !== "object") continue;
+    const _p1 = tl.p1, _p2 = tl.p2;
+    if (!_p1 || !_p2) continue;
+    const _t1 = _p1.time, _pr1 = _p1.price,
+      _t2 = _p2.time, _pr2 = _p2.price;
+    if (!_modelTime(_t1) || !_modelTime(_t2) ||
+        !_modelPrice(_pr1) || !_modelPrice(_pr2) ||
+        !_inScale(_pr1) || !_inScale(_pr2) || _t2 <= _t1) {
       continue;
     }
     trendlines.push({
-      p1: { time: tl.p1.time, price: tl.p1.price },
-      p2: { time: tl.p2.time, price: tl.p2.price },
+      p1: { time: _t1, price: _pr1 },
+      p2: { time: _t2, price: _pr2 },
       color: _modelColor(tl.color, "#787b86"),
       label: _modelText(tl.label, 80),
     });
@@ -217,19 +225,20 @@ function sanitizeReaderModel(model) {
   const rsiByTime = new Map();
   const rawRsi = Array.isArray(model.rsi) ? model.rsi.slice(-20000) : [];
   for (const p of rawRsi) {
-    if (!p || typeof p !== "object" || !_modelTime(p.time) ||
-        !_inBars(p.time) ||
-        !_finiteNum(p.value) || p.value < 0 || p.value > 100) {
+    if (!p || typeof p !== "object") continue;
+    const _rt = p.time, _rv = p.value;
+    if (!_modelTime(_rt) || !_inBars(_rt) ||
+        !_finiteNum(_rv) || _rv < 0 || _rv > 100) {
       continue;
     }
-    const prevRsi = rsiByTime.get(p.time);
-    if (prevRsi && prevRsi.value !== p.value) {
-      rsiByTime.delete(p.time);
-      poisoned.add(p.time);
+    const prevRsi = rsiByTime.get(_rt);
+    if (prevRsi && prevRsi.value !== _rv) {
+      rsiByTime.delete(_rt);
+      poisoned.add(_rt);
       continue;
     }
-    if (!poisoned.has(p.time)) {
-      rsiByTime.set(p.time, { time: p.time, value: p.value });
+    if (!poisoned.has(_rt)) {
+      rsiByTime.set(_rt, { time: _rt, value: _rv });
     }
   }
   const rsi = Array.from(rsiByTime.values())
@@ -238,25 +247,23 @@ function sanitizeReaderModel(model) {
   const rawMarkers = Array.isArray(model.markers)
     ? model.markers.slice(0, 1024) : [];
   for (const m of rawMarkers) {
-    if (!m || typeof m !== "object" || !_modelTime(m.time) ||
-        !_inBars(m.time)) continue;
-    if (["aboveBar", "belowBar", "inBar"].indexOf(m.position) < 0 ||
-        ["arrowUp", "arrowDown", "circle", "square"].indexOf(m.shape) < 0) {
+    if (!m || typeof m !== "object") continue;
+    const _mt = m.time, _mpos = m.position, _mshape = m.shape;
+    if (!_modelTime(_mt) || !_inBars(_mt)) continue;
+    if (["aboveBar", "belowBar", "inBar"].indexOf(_mpos) < 0 ||
+        ["arrowUp", "arrowDown", "circle", "square"].indexOf(_mshape) < 0) {
       continue;
     }
     markers.push({
-      time: m.time, position: m.position,
-      color: _modelColor(m.color, "#787b86"), shape: m.shape,
+      time: _mt, position: _mpos,
+      color: _modelColor(m.color, "#787b86"), shape: _mshape,
       text: _modelText(m.text, 80),
     });
     if (markers.length >= MAX_MODEL_MARKERS) break;
   }
   markers.sort((a, b) => a.time - b.time);
   return {
-    symbol: _modelText(model.symbol, 32),
-    tf: _modelText(model.tf, 16),
-    title: _modelText(model.title, 200),
-    note: _modelText(model.note, 500),
+    symbol: _symbol, tf: _tf, title: _title, note: _note,
     bars, fib, trendlines, levels, rsi, markers,
   };
 }

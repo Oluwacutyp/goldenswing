@@ -7,12 +7,15 @@ pyplot import, exactly as the old top-level imports did.
 """
 from __future__ import annotations
 
+import base64
 import math
 import re
 import sys
 import threading
+import unicodedata
 from decimal import Decimal
 from fractions import Fraction
+from urllib.parse import unquote
 
 _plt = None
 _patches = None
@@ -36,6 +39,180 @@ def plt():
 
                 _plt, _patches = _pyplot, patches
     return _plt
+
+
+# Round10 claim/secret dress (chart10a): synonym/plural/compound/
+# reversed/small-caps/double-encoded claim vocab and compound/
+# session/cookie/Basic/password-is/base64/split secret dress rode
+# free text past the exact-spelling scrubs.  One token fold judges
+# every spelling; honest identifiers (live_scalp, session=london,
+# basic structure, buying pressure) compact to longer words / lack
+# a credential-shaped value and stay.
+_SMALLCAPS = str.maketrans({
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c", "\u1d05": "d",
+    "\u1d07": "e", "\u0493": "f", "\u0262": "g", "\u029c": "h",
+    "\u026a": "i", "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+    "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o", "\u1d18": "p",
+    "\u01eb": "q", "\u0280": "r", "\ua731": "s", "\u1d1b": "t",
+    "\u1d1c": "u", "\u1d20": "v", "\u1d21": "w", "\u028f": "y",
+    "\u1d22": "z"})
+_CLAIM10 = frozenset({
+    "take", "live", "pass", "buy", "sell", "signal", "signals",
+    "buys", "sells", "takes", "passes", "takenow", "enternow",
+    "executenow", "exitnow", "golong", "goshort", "takeprofit",
+    "livefeed", "ekat", "evil", "langis", "executed",
+    "guaranteed", "execute", "enter"})
+_SECRET10 = frozenset({
+    "token", "tokens", "password", "passwords", "passwordis",
+    "passwd", "pwd", "secret", "secrets", "apikey", "apikeys",
+    "sessionid", "cookie", "cookies", "jwt", "bearer", "auth",
+    "authorization", "privatekey", "privatekeys", "refreshtoken",
+    "refreshtokens", "accesstoken", "accesstokens", "credential",
+    "credentials", "passphrase", "otp", "totp", "mnemonic",
+    "seedphrase", "csrf", "xsrf"})
+_LEET10 = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a",
+                         "5": "s", "7": "t", "@": "a", "$": "s"})
+
+
+def _fold10(tok):
+    base = unicodedata.normalize("NFKC", tok).translate(
+        _SMALLCAPS).casefold()
+    base = "".join(c for c in unicodedata.normalize("NFKD", base)
+                   if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9@$]", "", base).translate(_LEET10)
+
+
+def _decoded10(tok):
+    core = tok.strip(",;()[]{}<>\"'")
+    for _ in range(5):
+        if "%" not in core:
+            break
+        nxt = unquote(core)
+        if nxt == core:
+            break
+        core = nxt
+    return core
+
+
+def _encoded10(tok):
+    core = tok.strip(",;()[]{}<>\"'")
+    decoded = []
+    if len(core) >= 8 and len(core) % 2 == 0 and re.fullmatch(
+            r"[0-9a-fA-F]+", core):
+        try:
+            decoded.append(bytes.fromhex(core).decode(
+                "ascii", "ignore"))
+        except ValueError:
+            decoded.append("")
+    if len(core) >= 8 and re.fullmatch(
+            r"[A-Za-z0-9+/]+={0,2}", core):
+        try:
+            decoded.append(base64.b64decode(
+                core + "=" * (-len(core) % 4)).decode(
+                "ascii", "ignore"))
+        except Exception:  # noqa: BLE001 -- not encoded text
+            decoded.append("")
+    for text in decoded:
+        folds = {_fold10(t) for t in re.split(r"[^A-Za-z0-9]+",
+                                              text) if t}
+        if folds & (_CLAIM10 | _SECRET10):
+            return True
+    return False
+
+
+def _credentialish10(tok):
+    core = tok.strip(",;()[]{}<>\"'")
+    return len(core) >= 8 and (
+        any(c.isdigit() for c in core) or len(core) >= 16
+        or any(c in core for c in "+/=_-"))
+
+
+def scrub_claim_secret_text(text):
+    """Drop claim tokens/phrases, redact secret values (10a)."""
+    if type(text) is not str:
+        return ""
+    toks = text.split(" ")
+    out = []
+    i = 0
+    while i < len(toks):
+        tok = toks[i]
+        if not tok:
+            i += 1
+            continue
+        decoded = _decoded10(tok)
+        fold = _fold10(decoded)
+        nxt = toks[i + 1] if i + 1 < len(toks) else ""
+        nfold = _fold10(_decoded10(nxt)) if nxt else ""
+        # split secret key: "tok en=X" / "pass word X" / "api key is X"
+        if nxt and fold + nfold in _SECRET10 | {"apikey"}:
+            out.append("[redacted]")
+            i += 2
+            if "=" not in nxt and ":" not in nxt:
+                if i < len(toks) and _fold10(toks[i]) in (
+                        "is", "was"):
+                    i += 1
+                if i < len(toks):
+                    i += 1
+            continue
+        if fold == "api" and nfold == "key":
+            out.append("[redacted]")
+            i += 2
+            if i < len(toks) and _fold10(toks[i]) in ("is", "was"):
+                i += 1
+            if i < len(toks):
+                i += 1
+            continue
+        # claim phrases: enter/execute/go/long/short/buying now,
+        # go long/short, take profit, live feed
+        if nxt and ((nfold == "now" and fold in (
+                "enter", "execute", "go", "long", "short",
+                "buying", "selling", "buy", "sell", "take"))
+                or (fold == "go" and nfold in ("long", "short"))
+                or (fold, nfold) in (("take", "profit"),
+                                     ("live", "feed"))):
+            i += 2
+            continue
+        if fold in _CLAIM10 or _encoded10(decoded):
+            i += 1
+            continue
+        # auth scheme with a credential-shaped value: "Basic <v>"
+        # (honest "basic structure" has no such value and stays)
+        if fold in ("basic", "bearer", "digest", "negotiate") \
+                and nxt and _credentialish10(nxt):
+            out.append(tok)
+            out.append("[redacted]")
+            i += 2
+            continue
+        if "=" in decoded or ":" in decoded:
+            key = re.split(r"[:=]", decoded, maxsplit=1)[0]
+            kfold = _fold10(key)
+            parts = {_fold10(part) for part in
+                     re.split(r"[_-]", key)}
+            if kfold in _SECRET10 or parts & _SECRET10:
+                out.append("[redacted]")
+                value = re.split(r"[:=]", decoded, maxsplit=1)[1]
+                i += 1
+                if not value.strip(",;()[]{}<>\"'") \
+                        and i < len(toks):
+                    i += 1  # "password-is: <v>" value is next
+                continue
+        if fold in _SECRET10:
+            out.append(tok)
+            i += 1
+            if i < len(toks) and toks[i]:
+                out.append("[redacted]")
+                if _fold10(toks[i]) in ("is", "was", "basic",
+                                        "bearer", "digest") \
+                        and i + 1 < len(toks):
+                    i += 1
+                i += 1
+            continue
+        out.append(tok)
+        i += 1
+    joined = " ".join(out)
+    # unchanged text keeps its exact spacing: a collector
+    # label " ENTRY 2,010.0 " is canonical with its spaces
+    return joined if joined.split() != text.split() else text
 
 
 def _finite_dim(x) -> float:
@@ -149,9 +326,21 @@ def _check_patch_kwargs(kwargs):
     for key in ("alpha", "linewidth", "zorder", "mutation_scale",
                 "angle", "mutation_aspect"):
         if key in kwargs and kwargs[key] is not None:
-            v = _finite_dim(kwargs[key])
-            if key == "alpha" and not 0.01 <= v <= 1.0:
+            raw = kwargs[key]
+            v = _finite_dim(raw)
+            # Decimal/Fraction/longdouble hair past a bound
+            # (alpha=1+1e-16, linewidth=1e-17) floats onto the
+            # boundary: judge the exact value, not its float
+            # shadow (chart10a)
+            if key == "alpha" and (
+                    not 0.01 <= v <= 1.0
+                    or (type(raw) in (Decimal, Fraction)
+                        and not Decimal("0.01") <= raw <= 1)
+                    or (type(raw).__name__ == "longdouble"
+                        and not 0.01 <= raw <= 1)):
                 raise ValueError("patch alpha outside 0-1")
+            if key == "linewidth" and 0 < v < 0.01:
+                raise ValueError("patch linewidth is invisible")
             if key in ("linewidth", "mutation_scale",
                        "mutation_aspect") and v < 0:
                 raise ValueError(f"patch {key} must be non-negative")

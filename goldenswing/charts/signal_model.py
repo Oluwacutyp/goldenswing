@@ -46,6 +46,7 @@ _SECRET_TEXT = _re.compile(
     r"[ _-]?code|(?:recovery|login|webhook)[ _-]?keys?"
     r"|connection[ _-]?string|drowssap|nekot|terces"
     r"|auth[ _-]?key|session(?:id)?\s*[:=]"
+    r"|\bbasic\s+[A-Za-z0-9+/=]{8,}"
     r"|://|(?:^|\s)(?:/[\w.-]+){2,}|~/|\.\./"
     r"|\b[\w.-]+/[\w.-]+/[\w.-]+)")
 
@@ -119,6 +120,17 @@ def _dressed_fold(text: str) -> str:
     a dressed TAKE reads as the word it dresses."""
     text = text.translate(str.maketrans({
         "\u03f9": "c", "\u03a3": "s"}))
+    # Small-caps dress (chart10b): ᴛᴀᴋᴇ is TAKE.
+    text = text.translate(str.maketrans({
+        "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+        "\u1d05": "d", "\u1d07": "e", "\ua730": "f",
+        "\u0262": "g", "\u029c": "h", "\u026a": "i",
+        "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+        "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o",
+        "\u1d18": "p", "\ua7af": "q", "\u0280": "r",
+        "\ua731": "s", "\u01b1": "s", "\u1d1b": "t",
+        "\u1d1c": "u", "\u1d20": "v", "\u1d21": "w",
+        "\u1d65": "x", "\u028f": "y", "\u1d22": "z"}))
     text = "".join(
         chr(ord("a") + ord(ch) - 0x1F1E6)
         if "\U0001f1e6" <= ch <= "\U0001f1ff" else ch
@@ -182,13 +194,112 @@ def _dressed_decoded(text: str) -> bool:
                for w in _DRESSED_FORGED)
 
 
+
+_ROUND10_CLAIM = frozenset({
+    "take", "live", "signal", "signals", "verdict",
+    "executed", "guaranteed", "enter", "buy", "sell",
+    "trade", "profit", "it", "now", "entry", "long",
+    "short", "approved", "confirmed", "verified", "go"})
+_ROUND10_PHRASES = frozenset({
+    ("enter", "now"), ("buy", "now"), ("sell", "now"),
+    ("trade", "now"), ("execute", "now"), ("take", "now"),
+    ("go", "long"), ("go", "short"), ("enter", "long"),
+    ("enter", "short"), ("live", "signal"),
+    ("live", "signals"), ("signal", "live"),
+    ("entry", "signal"), ("confirmed", "signal"),
+    ("confirmed", "trade"), ("verified", "signal"),
+    ("verified", "trade"), ("proven", "signal"),
+    ("winning", "signal"), ("approved", "trade"),
+    ("approved", "signal"), ("guaranteed", "profit"),
+    ("guaranteed", "signal"), ("guaranteed", "trade")})
+
+
+def _round10_forged(text: str) -> bool:
+    """Synonym/plural/compound/reversed/split dress
+    (chart10b): live-signal, TAKES, ENTER NOW, noisses and
+    sessi on are the claim/secret they name; plain analysis
+    (take the touch, live_band, take-profit, session range,
+    a long sentence about signals) still rides."""
+    folded = _dressed_fold(text)
+    toks = _re.findall(r"[a-z]+", folded)
+    if any((toks[i], toks[i + 1]) in _ROUND10_PHRASES
+           for i in range(len(toks) - 1)):
+        return True
+    _plural = {"takes", "signals", "verdicts",
+               "executions", "guarantees"}
+    _raw = text.split()
+    for i, tok in enumerate(toks):
+        if tok in _plural and (
+                len(toks) <= 3
+                or (i + 1 < len(toks)
+                    and toks[i + 1] in ("now", "live", "today"))
+                or any(r.strip(".,;:!?").isupper()
+                       and r.strip(".,;:!?").casefold() == tok
+                       for r in _raw)):
+            return True
+        if tok[::-1] in ("session", "cookie", "credentials",
+                         "apikey", "password", "bearer") and (
+                i == 0 or (i + 1 < len(_raw) and any(
+                    c.isdigit() for c in _raw[i + 1]))):
+            # Leading / value-bearing reversed secret dress;
+            # a reversed honest "...session" name (the
+            # evidence seam checks reversed text) is not.
+            return True
+        if tok in ("session", "sessions", "cookie",
+                   "cookies") and i + 1 < len(toks):
+            nxt = toks[i + 1]
+            _next_raw = _raw[i + 1] if i + 1 < len(_raw) else ""
+            if any(c.isdigit() for c in _next_raw) \
+                    or len(nxt) >= 12 or nxt in (
+                        "cookie", "token", "id", "key"):
+                return True
+    # Split secret dress: adjacent honest words do not
+    # join to these; a plain token is the secret regex's job.
+    for _w in (2, 3):
+        for i in range(len(toks) - _w + 1):
+            if "".join(toks[i:i + _w]) in (
+                    "session", "cookie", "token", "secret",
+                    "password", "apikey", "bearer",
+                    "credential", "credentials") and toks[i] \
+                    not in ("session", "cookie", "token",
+                            "secret", "password"):
+                return True
+    for raw in _raw:
+        parts = _re.findall(r"[a-z]+", _dressed_fold(raw))
+        if len(parts) >= 2 and set(parts) != {"take", "profit"} \
+                and any(p in ("take", "live", "signal",
+                              "signals", "verdict",
+                              "executed", "guaranteed")
+                        for p in parts) and sum(
+                            p in _ROUND10_CLAIM
+                            for p in parts) >= 2:
+            return True
+        squash = "".join(parts)
+        for word in _ROUND10_CLAIM:
+            if squash.startswith(word) and squash[len(word):] \
+                    in _ROUND10_CLAIM and squash != "takeprofit":
+                return True
+    return False
+
+
 def _dressed_forged(text: str) -> bool:
     """Leet/encoded/dotted TAKE/LIVE/SIGNAL/secret, provider
     token, or owner/mirror/chat id text (chart8b/9b): plain
     analysis words ride, the dressed spelling is a forged
     claim or disclosure riding a free-text seam."""
-    if _DRESSED_SHAPE.search(text) or _dressed_decoded(text):
+    if _DRESSED_SHAPE.search(text) or _dressed_decoded(text) \
+            or _round10_forged(text):
         return True
+    # Double percent-encoding (chart10b): %2554 is %54 is T.
+    _cur = text
+    for _ in range(3):
+        if len(_re.findall(r"%[0-9a-fA-F]{2}", _cur)) < 3:
+            break
+        _cur = _re.sub(
+            r"%([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), _cur)
+        if any(w in _cur.casefold() for w in _DRESSED_FORGED):
+            return True
     for run in _re.findall(r"(?:%[0-9a-fA-F]{2}){3,}", text):
         try:
             decoded = bytes(
@@ -278,11 +389,17 @@ def _dressed_forged(text: str) -> bool:
                 pass
         for raw in decoded:
             try:
-                word = raw.decode("ascii").casefold()
+                word = raw.decode("ascii")
             except UnicodeDecodeError:
                 continue
-            if word.isprintable() and any(
-                    w in word for w in _DRESSED_FORGED):
+            if word.isprintable() and (
+                    any(w in word.casefold()
+                        for w in _DRESSED_FORGED)
+                    or (len(word) < len(clean)
+                        and _dressed_forged(word))):
+                # Double-encoded (chart10b): base64 of
+                # base64 / of a percent spelling decodes
+                # to the same forged word one layer down.
                 return True
     return "".join(singles) in _DRESSED_FORGED
 
@@ -591,16 +708,34 @@ def chart_clocks_for(*, playbook: str = "", route: str = "",
                     and _text(k) not in declared:
                 declared[_text(k)] = _tf(v)
     if available is not None:
-        if isinstance(available, (list, tuple)):
+        if isinstance(available, (set, frozenset)):
+            # Membership, not iteration (chart10b): W1 lost
+            # in a junk-flooded set past an iteration cap
+            # wore a D1 hold the frames never required.
+            _contains = (set.__contains__
+                         if isinstance(available, set)
+                         else frozenset.__contains__)
+            available = {tf for tf in _KNOWN_TFS
+                         if _contains(available, tf)}
+        elif isinstance(available, (list, tuple)):
             available = {_text(v)
-                         for v in _plain_seq(available, 64)}
-        elif isinstance(available, (set, frozenset)):
-            raw = (set.__iter__(available)
-                   if isinstance(available, set)
-                   else frozenset.__iter__(available))
-            available = {_text(v) for v in list(raw)[:64]}
-        else:
+                         for v in _plain_seq(available, 10000)}
+        elif isinstance(available, (str, bytes, dict)):
             available = ()  # junk availability proves nothing
+        else:
+            # A generator of clocks is read bounded, never
+            # silently dropped (chart10b).
+            try:
+                _it = iter(available)
+            except TypeError:
+                available = ()
+            else:
+                _seen = set()
+                for _i, _v in enumerate(_it):
+                    if _i >= 10000:
+                        break
+                    _seen.add(_text(_v))
+                available = _seen
 
     hold = False
     if pb == "hot_scalp" or rt == "hot_scalp":
@@ -826,13 +961,29 @@ MAX_ROLE_OVERLAYS = 4
 # by a renderer.
 
 
+def _is_secret_param_key(key) -> bool:
+    """Compound/plural/session/cookie param names
+    (chart10b): session=/cookie=/auth-token= params rode a
+    frozen spec whole; a study param is geometry, never a
+    credential carrier."""
+    from .safe_json import is_secret_key
+    if is_secret_key(key):
+        return True
+    squash = _re.sub(r"[^a-z0-9]", "", _text(key).casefold())
+    return squash in (
+        "session", "sessions", "cookie", "cookies", "basic",
+        "auth", "tokens", "secrets", "passwords", "apikeys",
+        "credentials") or squash.endswith(
+            ("token", "secret", "password", "cookie",
+             "session", "apikey", "credential"))
+
+
 def _deep_copy(obj, depth=0, budget=None, seen=frozenset()):
     """Bounded deep copy of plain containers (aliasing guard).
 
     Secret-named keys never ride a spec's params, a cycle is
     absent (not expanded to the depth cap), lying containers
     read as their underlying data, and numbers are exact."""
-    from .safe_json import is_secret_key
     if budget is None:
         budget = [10000]
     if depth > 8 or budget[0] <= 0:
@@ -844,7 +995,8 @@ def _deep_copy(obj, depth=0, budget=None, seen=frozenset()):
         seen = seen | {id(obj)}
         out = {}
         for k, v in list(dict.items(obj))[:256]:
-            if isinstance(k, str) and not is_secret_key(k) \
+            if isinstance(k, str) \
+                    and not _is_secret_param_key(k) \
                     and _text(k) not in out:
                 out[_text(k)] = _deep_copy(
                     v, depth + 1, budget, seen)
@@ -885,7 +1037,12 @@ class StudySpec:
     clock_tf: str = ""
 
     def __post_init__(self):
-        object.__setattr__(self, "kind", _text(self.kind)[:64])
+        # Restore shape (chart10b): a claim/secret kind the
+        # writer cannot produce is absent, never riding the
+        # spec; a plain junk kind stays plain junk (the
+        # registry resolver is what refuses it).
+        object.__setattr__(
+            self, "kind", _safe_text(self.kind, 64))
         pane = _text(self.pane)
         object.__setattr__(
             self, "pane", pane if pane in ("price", "sub")
@@ -894,10 +1051,10 @@ class StudySpec:
         # Deep copy: a shallow copy aliased nested levels lists,
         # so a caller mutating its dict after construction
         # rewrote the frozen spec's geometry.
-        from .safe_json import is_secret_key
         clean_params = {}
         for k, v in list(dict.items(params))[:64]:
-            if isinstance(k, str) and not is_secret_key(k) \
+            if isinstance(k, str) \
+                    and not _is_secret_param_key(k) \
                     and _text(k) not in clean_params:
                 clean_params[_text(k)] = _deep_copy(v)
         object.__setattr__(self, "params", clean_params)
@@ -983,6 +1140,41 @@ def study_clock_tf(spec: StudySpec, clocks: ChartClocks) -> str:
     return clocks.entry_tf
 
 
+def _declared_items(declared, cap=64):
+    """Declared items from a list/tuple/set/generator,
+    bounded (chart10b): a generator/set of studies silently
+    resolved to no studies, and a 65th undeclared name past
+    the cap was silently ignored.  Overflow is loud."""
+    if isinstance(declared, (str, bytes, StudySpec)):
+        return [declared]
+    if isinstance(declared, (set, frozenset)):
+        if len(declared) > cap:
+            raise ValueError(
+                "declared studies exceed the bounded cap")
+        return sorted(
+            declared,
+            key=lambda x: _text(getattr(x, "kind", x)))
+    if isinstance(declared, (list, tuple)):
+        if len(declared) > cap:
+            raise ValueError(
+                "declared studies exceed the bounded cap")
+        return _plain_seq(declared, cap)
+    if isinstance(declared, dict):
+        raise TypeError("declared studies are not a mapping")
+    try:
+        iterator = iter(declared)
+    except TypeError:
+        raise TypeError(
+            "declared studies are not iterable") from None
+    items = []
+    for item in iterator:
+        items.append(item)
+        if len(items) > cap:
+            raise ValueError(
+                "declared studies exceed the bounded cap")
+    return items
+
+
 def resolve_study_specs(declared, clocks: ChartClocks) -> tuple:
     """Resolve declared study names/specs against the registry,
     stamping each with the clock it draws on.  Accepts strings
@@ -990,9 +1182,7 @@ def resolve_study_specs(declared, clocks: ChartClocks) -> tuple:
     overrides from recorded evidence).  Undeclared names raise."""
     from dataclasses import replace as _replace
     out = []
-    if isinstance(declared, (str, bytes)):
-        declared = (declared,)
-    for item in _plain_seq(declared, 64):
+    for item in _declared_items(declared, 64):
         spec = item if isinstance(item, StudySpec) \
             else study_spec(item)
         out.append(_replace(
@@ -1006,7 +1196,11 @@ def _clean_studies(values):
     later params mutation rewrite its geometry, and the same
     kind declared 64 times drew 64 overlays."""
     out, seen = [], set()
-    for x in _plain_seq(values, 64):
+    try:
+        _items = _declared_items(values, 64)
+    except (TypeError, ValueError):
+        _items = []
+    for x in _items:
         if not isinstance(x, StudySpec):
             continue
         kind = _text(x.kind)
@@ -1176,7 +1370,22 @@ class LifecycleStudy:
         # current_broker_stop is the LAST event, so an unsorted
         # tuple named a stale stop as current.
         stops.sort(key=lambda e: e.ts)
-        object.__setattr__(self, "stop_events", tuple(stops))
+        # Contradictory moves at one stamp (chart10b):
+        # neither level is the current stop; an identical
+        # duplicate is one fact.
+        _levels_by_ts = {}
+        for e in stops:
+            _levels_by_ts.setdefault(e.ts, set()).add(e.level)
+        _seen_stops = set()
+        _kept_stops = []
+        for e in stops:
+            if len(_levels_by_ts[e.ts]) > 1 \
+                    or (e.ts, e.level) in _seen_stops:
+                continue
+            _seen_stops.add((e.ts, e.level))
+            _kept_stops.append(e)
+        object.__setattr__(
+            self, "stop_events", tuple(_kept_stops))
         legs = []
         for leg in _plain_seq(self.partials, 1000):
             if not isinstance(leg, PartialExit):
@@ -1295,7 +1504,27 @@ class ContextStudy:
             seen_swings.add(bar)
             swings.append((bar, price, lab))
         swings.sort(key=lambda x: x[0])
-        object.__setattr__(self, "swings", tuple(swings[-500:]))
+        # Label coherence (chart10b): an HH below the prior
+        # high / LH above it is a restore shape the writer
+        # cannot produce — absent, never structure.
+        _prev, _coherent = {}, []
+        for _bar, _price_v, _lab in swings:
+            _fam = "H" if _lab in ("H", "HH", "LH", "EH") \
+                else "L"
+            if _fam in _prev:
+                _pp = _prev[_fam]
+                if _lab in ("H", "L") or (
+                        _lab in ("HH", "HL")
+                        and not _price_v > _pp) or (
+                        _lab in ("LH", "LL")
+                        and not _price_v < _pp) or (
+                        _lab in ("EH", "EL")
+                        and _price_v != _pp):
+                    continue
+            _prev[_fam] = _price_v
+            _coherent.append((_bar, _price_v, _lab))
+        object.__setattr__(
+            self, "swings", tuple(_coherent[-500:]))
         ev = self.structure_event
         ev_bar = _exact_int(dict.get(ev, "bar"), 0, 10 ** 9 - 1) \
             if isinstance(ev, dict) else None
@@ -1338,6 +1567,15 @@ class ContextStudy:
                 continue
             seen_zones.add(band)
             zones.append(band)
+        # Same band, opposite directions (chart10b): a
+        # contradictory twin is dissent, not two zones.
+        _dirs_by_band = {}
+        for z in zones:
+            _dirs_by_band.setdefault(
+                (z.kind, z.top, z.bottom), set()).add(
+                    z.direction)
+        zones = [z for z in zones if len(_dirs_by_band[
+            (z.kind, z.top, z.bottom)]) == 1]
         object.__setattr__(self, "zones", tuple(zones[:64]))
         pool_rows = []
         for item in _plain_seq(self.pools, 500):
@@ -1366,7 +1604,7 @@ class ContextStudy:
             seen_pools.add((row[0], row[1]))
             pools.append(row)
         object.__setattr__(self, "pools", tuple(pools[:64]))
-        levels, seen_levels = [], set()
+        _level_rows = []
         for item in _plain_seq(self.htf_levels, 500):
             if not isinstance(item, (list, tuple)):
                 continue
@@ -1376,10 +1614,21 @@ class ContextStudy:
             price, tf = _price(parts[0]), _tf(parts[1])
             if price is None or not tf:
                 continue
-            if (price, tf) in seen_levels:
+            _level_rows.append(
+                (price, tf, _text(parts[2])[:32]))
+        # Same level, contradictory tier (chart10b): first
+        # wins hid the dissenting twin.
+        _tiers_by_level = {}
+        for _price_v, _tf_v, _tier in _level_rows:
+            _tiers_by_level.setdefault(
+                (_price_v, _tf_v), set()).add(_tier)
+        levels, seen_levels = [], set()
+        for _row in _level_rows:
+            if len(_tiers_by_level[(_row[0], _row[1])]) > 1 \
+                    or (_row[0], _row[1]) in seen_levels:
                 continue
-            seen_levels.add((price, tf))
-            levels.append((price, tf, _text(parts[2])[:32]))
+            seen_levels.add((_row[0], _row[1]))
+            levels.append(_row)
         object.__setattr__(self, "htf_levels", tuple(levels[:64]))
         object.__setattr__(self, "trigger",
                            _safe_text(self.trigger, 256))
@@ -1626,17 +1875,21 @@ def context_study_from_state(state, *, entry: float, trigger: str = "",
     event = None
     ev_index = _exact_int(getattr(ev, "index", None),
                           0, 10 ** 9 - 1)
-    if ev is not None and _price(getattr(ev, "level", None)) \
+    # Read once (chart10b): a flipping direction/level
+    # validated one way and stored another.
+    ev_level = _price(getattr(ev, "level", None))
+    ev_direction = _direction(getattr(ev, "direction", None))
+    ev_kind = _text(getattr(ev, "kind", ""))[:64]
+    if ev is not None and ev_level \
             and not (_index_known and ev_index is not None
                      and ev_index > _raw_index) \
-            and _direction(getattr(ev, "direction", None)) \
-            and ev_index is not None:
+            and ev_direction and ev_index is not None:
         age = _exact_int(
             getattr(state, "structure_event_age", 0),
             0, 10 ** 9 - 1)
-        event = {"kind": _text(getattr(ev, "kind", ""))[:64],
-                 "direction": _direction(ev.direction),
-                 "level": _price(ev.level), "bar": ev_index,
+        event = {"kind": ev_kind,
+                 "direction": ev_direction,
+                 "level": ev_level, "bar": ev_index,
                  "age_bars": age if age is not None else 0}
     state_index = _raw_index if _index_known else 0
     zones: list[ZoneBand] = []
@@ -1646,15 +1899,17 @@ def context_study_from_state(state, *, entry: float, trigger: str = "",
                 _price(getattr(g, "bottom", None))
             created = _exact_int(getattr(g, "created_at", None),
                                  0, 10 ** 9 - 1)
+            # Direction read once (chart10b TOCTOU).
+            _zone_dir = _direction(
+                getattr(g, "direction", None))
             if top is None or bottom is None or top <= bottom \
                     or (_index_known and created is not None
                         and created > _raw_index) \
-                    or not _direction(getattr(g, "direction", None)) \
-                    or created is None:
+                    or not _zone_dir or created is None:
                 continue
             zones.append(ZoneBand(
                 kind=kind, top=top, bottom=bottom,
-                direction=_direction(g.direction),
+                direction=_zone_dir,
                 created_bar=created,
                 age_bars=max(0, state_index - created)))
     entry_v = _price(entry)
@@ -1668,20 +1923,24 @@ def context_study_from_state(state, *, entry: float, trigger: str = "",
     pools: list[tuple[float, str, int]] = []
     for side, attr, pick in (("above", "pools_above", min),
                              ("below", "pools_below", max)):
-        clean = [q for q in _plain_seq(
-                getattr(state, attr, []), 2000)
-            if _price(getattr(q, "price", None))
-            and _exact_int(getattr(q, "strength", None),
-                           0, 10 ** 6 - 1) is not None
-            and (_price(entry) is None
-                 or (side == "above"
-                     and _price(q.price) > _price(entry))
-                 or (side == "below"
-                     and _price(q.price) < _price(entry)))]
+        # Price/strength read once (chart10b): a flipping
+        # pool price validated above entry and stored below.
+        clean = []
+        for q in _plain_seq(getattr(state, attr, []), 2000):
+            _q_price = _price(getattr(q, "price", None))
+            _q_strength = _exact_int(
+                getattr(q, "strength", None), 0, 10 ** 6 - 1)
+            if _q_price and _q_strength is not None and (
+                    entry_v is None
+                    or (side == "above"
+                        and _q_price > entry_v)
+                    or (side == "below"
+                        and _q_price < entry_v)):
+                clean.append((_q_price, _q_strength))
         if clean:
-            p = pick(clean, key=lambda q: _price(q.price))
-            pools.append((_price(p.price), side,
-                          _exact_int(p.strength, 0, 10 ** 6 - 1)))
+            _p_price, _p_strength = pick(
+                clean, key=lambda row: row[0])
+            pools.append((_p_price, side, _p_strength))
     levels = []
     for item in _plain_seq(htf_levels, 500):
         if not isinstance(item, (list, tuple)):
@@ -1780,7 +2039,12 @@ def trade_label_specs(lc: LifecycleStudy, *, fmt) -> list[dict]:
             out = _fmt(v)
         except Exception:  # noqa: BLE001 — formatter is a sink
             out = None
-        if isinstance(out, str) and _text(out):
+        if isinstance(out, str) and _re.fullmatch(
+                r"[+-]?[0-9][0-9,]*(?:\.[0-9]+)?",
+                _text(out)):
+            # A formatter is a price format, not a claim
+            # channel (chart10b): "TAKE LIVE" / secret text
+            # from the callback falls back to the number.
             return _text(out)[:64]
         pv = _price(v)
         return f"{pv:,.1f}" if pv is not None else "—"

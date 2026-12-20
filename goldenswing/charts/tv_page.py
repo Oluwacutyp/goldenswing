@@ -123,7 +123,9 @@ _COMPOUND_SECRET_RE = re.compile(
     r"seed[-_]?phrase|credentials?|passphrase|passcode|"
     r"passkeys?|(?:access|security|backup|one[-_]?time)"
     r"[-_]?code|(?:recovery|login|webhook|signing)[-_]?keys?|"
-    r"connection[-_]?string|drowssap|nekot|terces|"
+    r"connection[-_]?string|drowssap|nekot|terces|yekipa|"
+    r"eikooc|redearb|to[-_.]ken|se[-_.]cret|"
+    r"auth[-_]?header|session[-_]?cookie|client[-_]?id|sid|"
     r"mnemonic|totp|otp|privkey|bearer|jwt|private)"
     r"(?:[_-][A-Za-z0-9]+)*\s*(?:[:=]|%3[dDaA]|&equals;|"
     r"&colon;|\\u003[dD]|\\x3[dD])\s*\S+")
@@ -166,7 +168,8 @@ _HOMOGLYPHS = str.maketrans({
 _CLAIM_WORDS = frozenset(
     {"take", "live", "executed", "guaranteed", "golden",
      "confirmed", "verified", "proven", "winner", "ekat",
-     "takes", "riskfree"})
+     "takes", "riskfree", "guarantee", "guarantees",
+     "goldens", "takenow", "winners"})
 _SECRET_WORDS = frozenset({
     "token", "password", "passwd", "pwd", "secret", "bearer",
     "apikey", "privatekey", "auth", "credential", "credentials",
@@ -174,15 +177,26 @@ _SECRET_WORDS = frozenset({
     "mnemonic", "passphrase", "seedphrase", "passkey",
     "passkeys", "accesscode", "securitycode", "recoverykey",
     "backupcode", "connectionstring", "drowssap", "nekot",
-    "terces", "signingkeys", "webhookkey"})
+    "terces", "signingkeys", "webhookkey", "yekipa",
+    "eikooc", "redearb", "authheader", "sessioncookie",
+    "clientid", "sid"})
 _LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
          "@": "a", "$": "s"}
+_SMALL_CAPS = str.maketrans({
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+    "\u1d05": "d", "\u1d07": "e", "\u0493": "f",
+    "\u0262": "g", "\u029c": "h", "\u026a": "i",
+    "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+    "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o",
+    "\u1d18": "p", "\u0280": "r", "\u0455": "s",
+    "\u1d1b": "t", "\u1d1c": "u", "\u1d20": "v",
+    "\u1d21": "w", "\u028f": "y", "\u1d22": "z"})
 
 
 def _fold_variants(tok: str) -> set:
     import unicodedata as _ud
     base = _ud.normalize("NFKC", tok).casefold().translate(
-        _HOMOGLYPHS)
+        _HOMOGLYPHS).translate(_SMALL_CAPS)
     compact = re.sub(r"[^a-z0-9@$]", "", base)
     out = set()
     for one in ("i", "l"):
@@ -263,7 +277,7 @@ def _scrub_claims(clean: str) -> str:
         # Score dressing in free text (chart9c): "Score 9999"
         # printed an unearned score beside the chart; a real
         # score is 0-100 and stays.
-        if folds == {"score"} and i + 1 < len(toks):
+        if folds & {"score", "scores"} and i + 1 < len(toks):
             _nxt = toks[i + 1].strip(",;()[]{}<>\"'")
             try:
                 _sv = float(_nxt)
@@ -279,24 +293,31 @@ def _scrub_claims(clean: str) -> str:
                     for b in _fold_variants(toks[i + 1])}
             if pair & (_CLAIM_WORDS | {"buynow", "sellnow",
                                        "100win", "ioowin",
-                                       "loowin", "riskfree"}):
+                                       "loowin", "riskfree",
+                                       "100wins", "ioowins",
+                                       "loowins"}):
                 i += 2
                 continue
             if pair & _SECRET_WORDS:
                 out.append("[redacted]")
-                i += 3 if i + 2 < len(toks) else 2
+                # "api key is <v>": a filler after the pair
+                # pushes the value one token further (10c).
+                _skip = 3
+                if i + 2 < len(toks) and _fold_variants(
+                        toks[i + 2]) & {"is", "was", ":", "=",
+                                        "-", "header"}:
+                    _skip = 4
+                i += _skip if i + _skip - 1 < len(toks) else 2
                 continue
         if "=" in core or ":" in core:
             key = re.split(r"[:=]", core, maxsplit=1)[0]
             key_folds = _fold_variants(key)
             parts = {p for part in re.split(r"[_-]", key)
                      for p in _fold_variants(part)}
-            if key_folds == {"score"}:
+            if key_folds & {"score", "scores"}:
                 _val = re.split(r"[:=]", core, maxsplit=1)[1]
-                try:
-                    _sv = float(_val.strip(",;()[]{}<>\"'"))
-                except ValueError:
-                    _sv = None
+                _m = re.match(r"\s*(-?\d+(?:\.\d+)?)", _val)
+                _sv = float(_m.group(1)) if _m else None
                 if _sv is not None and not 0 <= _sv <= 100:
                     out.append("score")
                     i += 1
@@ -332,7 +353,8 @@ def _scrub_claims(clean: str) -> str:
                 _nf = _fold_variants(toks[i + 1])
                 _extra = 1 if (_nf & {"basic", "digest",
                                       "negotiate", "is", "was",
-                                      ":", "=", "-"}
+                                      ":", "=", "-", "header",
+                                      "cookie", "value"}
                                or "=" in toks[i + 1]) else 0
                 i += 2 + _extra if i + 2 + _extra <= len(toks) \
                     else 2
@@ -341,6 +363,13 @@ def _scrub_claims(clean: str) -> str:
             continue
         # Glued bearer/secret prefix ("Bearer<value>" after a
         # zero-width joiner is stripped above).
+        if folds & {"basic"} and i + 1 < len(toks) and any(
+                c.isdigit() for c in toks[i + 1]):
+            # Bare Basic credentials (chart10c).
+            out.append(tok)
+            out.append("[redacted]")
+            i += 2
+            continue
         if any(f.startswith("bearer") and len(f) > 6
                for f in folds) or any(
                 f.startswith(("token", "password", "secret"))
@@ -350,7 +379,10 @@ def _scrub_claims(clean: str) -> str:
                 for w in ("token", "password", "secret")
                 if f.startswith(w)):
             out.append("[redacted]")
-            i += 1
+            # "bearer-token <v>": the glued key's value is
+            # the next token, not a label (chart10c).
+            i += 2 if ("-" in tok or "_" in tok) \
+                and i + 1 < len(toks) else 1
             continue
         out.append(tok)
         i += 1
@@ -2199,12 +2231,23 @@ def _clean_cfg(cfg: dict) -> dict:
             _stamp_ts = (_parsed.timestamp()
                          if _parsed is not None else None)
         _now = _time.time()
+        # The drawn bars' own spacing is the clock (chart10c):
+        # an M1 panel whose last bar is 47h old is not
+        # "healthy" because a D1 panel would be, and a stamp
+        # an hour past the last M1 bar names no drawn bar.
+        _times = [b["time"] for b in out["bars"]
+                  if isinstance(b.get("time"), int)]
+        _gaps = sorted(_times[i + 1] - _times[i]
+                       for i in range(len(_times) - 1)
+                       if _times[i + 1] > _times[i])
+        _spacing = _gaps[len(_gaps) // 2] if _gaps else 3600
         if _stamp_ts is None or _stamp_ts > _now + 120 \
                 or _last_ts is None \
-                or abs(_stamp_ts - _last_ts) > 3600:
+                or abs(_stamp_ts - _last_ts) > min(
+                    3600, max(120, _spacing)):
             out["header"]["fresh"] = ""
         elif _quality in ("healthy", "ok") and (
-                _now - _last_ts > 2 * 86400):
+                _now - _last_ts > max(2 * _spacing, 86400)):
             out["header"]["fresh"] = (
                 _fresh.rsplit(" · data ", 1)[0]
                 + " · data stale")
