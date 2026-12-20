@@ -54,6 +54,7 @@ the funnel on and off over the same drive).
 """
 from __future__ import annotations
 
+import base64 as _base64
 import html as _html
 import math
 import re
@@ -115,6 +116,75 @@ def _decode_dress(p):
 _re_escape = re.compile(
     r"\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
 
+#: Small-cap / modifier / IPA lookalikes NFKD leaves alone
+#: (census10b): "ʀᴇꜰᴜꜱᴇᴅ" is the refusal it spells.
+_SMALLCAPS = str.maketrans({
+    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
+    "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
+    "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
+    "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+    "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ꭓ": "x", "ʏ": "y",
+    "ᴢ": "z", "ɑ": "a", "ɡ": "g", "ᵃ": "a", "ᵇ": "b",
+    "ᶜ": "c", "ᵈ": "d", "ᵉ": "e", "ᶠ": "f", "ᵍ": "g",
+    "ʰ": "h", "ⁱ": "i", "ʲ": "j", "ᵏ": "k", "ˡ": "l",
+    "ᵐ": "m", "ⁿ": "n", "ᵒ": "o", "ᵖ": "p", "ʳ": "r",
+    "ˢ": "s", "ᵗ": "t", "ᵘ": "u", "ᵛ": "v", "ʷ": "w",
+    "ˣ": "x", "ʸ": "y", "ᶻ": "z"})
+
+
+def _decode_encoded_word(p):
+    """A whole label in hex/base64 dress is the word it
+    encodes (census10b): "cmVmdXNlZA==" / "72656675736564"
+    name a refusal, "YWxwaGEgc2V0dXA=" an evidence twin.
+    Bounded: the decode must read as plain words, and a
+    plain word is never re-read as its own encoding."""
+    t = p.strip()
+    if len(t) < 8 or len(t) > 512 or " " in t:
+        return p
+    raw = None
+    if len(t) % 2 == 0 and re.fullmatch(r"[0-9a-fA-F]+", t) \
+            and any(ch.isdigit() for ch in t):
+        try:
+            raw = bytes.fromhex(t)
+        except ValueError:
+            raw = None
+    elif re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", t) and (
+            t.endswith("=") or any(
+                ch.isdigit() or ch in "+/" for ch in t)
+            or (len(t) % 4 == 0 and any(
+                    ch.isupper() for ch in t)
+                and any(ch.islower() for ch in t))):
+        try:
+            raw = _base64.b64decode(
+                t + "=" * (-len(t) % 4), validate=True)
+        except Exception:  # noqa: BLE001 — not encoded dress
+            raw = None
+    if raw is None:
+        return p
+    try:
+        word = raw.decode("ascii")
+    except UnicodeDecodeError:
+        return p
+    if re.fullmatch(r"[A-Za-z][A-Za-z ._-]{2,}", word):
+        return word
+    return p
+
+
+def _stem(tok, ies=True):
+    """Plural dress folded (census10b): "setups"/"gates"/
+    "solvencies"/"watches" name the singular they pluralize.
+    Identity/refusal recognition only — both sides of every
+    comparison stem alike, so honest labels still match."""
+    if ies and len(tok) > 4 and tok.endswith("ies"):
+        return tok[:-3] + "y"
+    if len(tok) > 4 and tok.endswith(
+            ("ches", "shes", "sses", "xes", "zes")):
+        return tok[:-2]
+    if len(tok) > 3 and tok.endswith("s") and not tok.endswith(
+            ("ss", "us", "is")):
+        return tok[:-1]
+    return tok
+
 
 def _fold_label(v):
     """A label folded past respelling (census8b/9b): NFKC
@@ -127,16 +197,26 @@ def _fold_label(v):
     p = _plain(v)
     if p is None:
         return None
-    p = _decode_dress(p[:8192])
-    p = unicodedata.normalize("NFKD", p).translate(_HOMOGLYPHS)
+    p = _decode_encoded_word(_decode_dress(p[:8192]))
+    p = unicodedata.normalize("NFKD", p).translate(
+        _HOMOGLYPHS).translate(_SMALLCAPS)
     p = "".join(
         ch for ch in p
         if unicodedata.category(ch) not in ("Cf", "Mn", "Me")
         and ch not in "\u034f\u115f\u1160\uffa0")
-    p = p.strip().casefold().translate(_LEET)
+    p = p.strip().casefold()
     p = re.sub(r"[\s_\-/+]+", ".", p)
-    p = re.sub(r"\.+", ".", p)
-    return p.strip(".!?;:,")
+    p = re.sub(r"\.+", ".", p).strip(".!?;:,")
+    # Stem before leet: "avoidables" -> "avoidable" (leet
+    # first read it "avoidabies" -> "avoidaby"); a second
+    # s-only stem catches leet plurals ("setup5").
+    p = ".".join(_stem(tok) for tok in p.split("."))
+    p = p.translate(_LEET)
+    # Short tokens never s-stem post-leet: "pb15" read
+    # "pbis" -> "pbi" collided with "pb1" on the roster.
+    return ".".join(
+        _stem(tok, ies=False) if len(tok) > 5 else tok
+        for tok in p.split("."))
 
 
 #: A key stored twice with different values (an evil str
@@ -220,9 +300,23 @@ def _clean_text(v, cap=500):
 
 
 _SECRET_RE = re.compile(
-    r"(?i)\b(bot_token|api[-_ ]?key|apikey|password|passwd"
-    r"|secret|token|auth|cookie|credential"
-    r"|private[-_ ]?key)(\s*[:=]\s*)\S+"
+    # Space dress and compound prefixes are the same secret
+    # (census10b): "api key X", "password is X",
+    # "aws_secret_access_key=X", "t0ken=X" and the encoded
+    # separator "token%3DX" leaked verbatim beside a fill.
+    r"(?i)(?<![a-z0-9])(bot[-_ ]?token|api[-_ ]?key|apikey"
+    r"|password|passwd|secret|token|auth|cookie|credential"
+    r"|private[-_ ]?key|client[-_ ]?secret"
+    r"|refresh[-_ ]?token|access[-_ ]?token|bearer"
+    r"|seed[-_ ]?phrase|mnemonic|t0ken|ｔｏｋｅｎ)"
+    # Assigned dress redacts any value; space dress only a
+    # secret-shaped one ("token expired" is prose, not a leak).
+    r"((?:[-_][a-z]+)*\s*(?:[:=]|%3d|&#61;|\\u003d)\s*\S+"
+    r"|\s+(?:is\s+)?[A-Za-z0-9_+/\-]{8,})"
+    r"|\b(?:sk-(?:proj-|live-)?|sk_live_|sk_test_"
+    r"|ghp_|gho_|github_pat_|glpat-|xox[baprs]-)"
+    r"[A-Za-z0-9_-]{8,}"
+    r"|\bAKIA[0-9A-Z]{12,}"
     r"|-{3,}BEGIN [A-Z ]*PRIVATE KEY-{3,}(\s+\S+)?"
     r"|(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,}"
     r"|/bot[^/\s]+/")
@@ -235,7 +329,7 @@ def _redact_secrets(text):
     if not isinstance(text, str):
         return text
     return _SECRET_RE.sub(
-        lambda m: (f"{m.group(1)}{m.group(2)}<redacted>"
+        lambda m: (f"{m.group(1)}=<redacted>"
                    if m.group(1) else "<redacted>"), text)
 
 
@@ -560,6 +654,38 @@ def _norm_label(v):
     return _fold_label(v)
 
 
+#: Refusal vocabulary (census10b): synonyms, compounds and
+#: reversed spellings beside a fill are the refusal they
+#: name — "declined"/"refused_by_gate"/"desufer" beside a
+#: fill minted ordered (or sat unresolved) before.
+_REFUSAL_TOKENS = frozenset(
+    _fold_label(word) for word in (
+        "refused", "refusal", "rejected", "rejection",
+        "declined", "denied", "vetoed", "veto", "blocked"))
+
+
+def _is_refusal_label(v) -> bool:
+    folded = _fold_label(v)
+    if not folded:
+        return False
+    for cand in (folded, folded[::-1]):
+        tokens = cand.split(".")
+        for i, tok in enumerate(tokens):
+            if any(t in ("not", "no", "never", "non")
+                   for t in tokens[:i]):
+                continue
+            if tok in _REFUSAL_TOKENS:
+                return True
+            # Compound dress: "refusedbygate" /
+            # "orderpathrefusal" carry the word whole;
+            # a negated compound ("unblocked") does not.
+            if not tok.startswith(("un", "non", "not")) and any(
+                    word in tok for word in _REFUSAL_TOKENS
+                    if len(word) >= 6):
+                return True
+    return False
+
+
 def terminal_decision(decision: dict | None) -> dict | None:
     """Normalize a decision block to TERMINAL semantics.
 
@@ -605,11 +731,9 @@ def terminal_decision(decision: dict | None) -> dict | None:
         # an order; the bucket is unresolved.
         for key in twins:
             out.pop(key, None)
-        if _norm_label(dec.get("result")) != "refused" \
-                and _norm_label(dec.get("order_result")) \
-                not in _TERMINAL_FOLDS \
-                and _norm_label(dec.get("order_result")) \
-                != "refused":
+        if not _is_refusal_label(dec.get("result")) \
+                and not _is_refusal_label(
+                    dec.get("order_result")):
             out["result"] = None
             out["order_result"] = None
             return out
@@ -622,16 +746,66 @@ def terminal_decision(decision: dict | None) -> dict | None:
         return out
     ores = _norm_label(dec.get("order_result"))
     result = _plain(dec.get("result"))
-    if ores in _TERMINAL_FOLDS or ores == "refused":
+    if ores in _TERMINAL_FOLDS \
+            or _is_refusal_label(dec.get("order_result")):
         out["order_result"] = _TERMINAL_FOLDS.get(
             ores, "refused")
         if result != "refused":
             out["analytical_result"] = result
             out["result"] = "refused"
             out.pop("reason_category", None)
-    elif _norm_label(dec.get("result")) == "refused":
+    elif _is_refusal_label(dec.get("result")):
         out["result"] = "refused"
     return out
+
+
+def _refusal_beside_fill(dec: dict) -> bool:
+    """Refusal vocabulary riding beside an exact fill
+    (census10b): the two-layer verdict blocks and synonym
+    fields saying refused/ineligible while order_result
+    says filled is a contradiction, never an order.  The
+    honest filled shape (qualified / eligible / filled /
+    no code) does not trip it."""
+    execution = _snap(dec.get("execution"))
+    if execution and (
+            execution.get("eligible") is False
+            or _is_refusal_label(execution.get("outcome"))
+            or (execution.get("reason_code") not in (None, "")
+                and _CODE_TO_CATEGORY.get(
+                    _code(execution.get("reason_code")))
+                != CATEGORY_ACCEPTED)):
+        return True
+    analytical = _snap(dec.get("analytical_verdict"))
+    if analytical and (
+            _fold_label(analytical.get("verdict")) in (
+                _fold_label("not_qualified"),
+                _fold_label("notqualified"))
+            or _is_refusal_label(analytical.get("verdict"))
+            or (analytical.get("reason_code") not in (None, "")
+                and _CODE_TO_CATEGORY.get(
+                    _code(analytical.get("reason_code")))
+                != CATEGORY_ACCEPTED)):
+        return True
+    floor = _snap(dec.get("floor_verdict"))
+    if floor and _is_refusal_label(floor.get("verdict")):
+        return True
+    for key in ("veto", "blocked", "refusal", "dissent",
+                "contradictory"):
+        value = dec.get(key)
+        if value is True or _is_refusal_label(value) or (
+                isinstance(value, (list, tuple)) and value) \
+                or (key in ("refusal", "dissent")
+                    and isinstance(value, str) and value):
+            return True
+    if dec.get("eligible") is False:
+        return True
+    for key in ("floor_result", "verdict", "status",
+                "outcome"):
+        value = dec.get(key)
+        if _is_refusal_label(value) or _is_refusal_label(
+                _snap(value).get("verdict")):
+            return True
+    return False
 
 
 def decision_bucket(decision: dict | None) -> str:
@@ -655,21 +829,15 @@ def decision_bucket(decision: dict | None) -> str:
     """
     dec = _snap(decision)
     if _twin_keys(dec):
-        if _norm_label(dec.get("result")) == "refused" \
-                or _norm_label(dec.get("order_result")) \
-                in _TERMINAL_FOLDS \
-                or _norm_label(dec.get("order_result")) \
-                == "refused":
+        if _is_refusal_label(dec.get("result")) \
+                or _is_refusal_label(dec.get("order_result")):
             return "refused"
         return "unresolved"
     if any(dec.get(k) is _AMBIGUOUS for k in (
             "result", "order_result", "reason_code",
             "execution_eligible")):
-        if _norm_label(dec.get("result")) == "refused" \
-                or _norm_label(dec.get("order_result")) \
-                in _TERMINAL_FOLDS \
-                or _norm_label(dec.get("order_result")) \
-                == "refused":
+        if _is_refusal_label(dec.get("result")) \
+                or _is_refusal_label(dec.get("order_result")):
             return "refused"
         return "unresolved"
     result = _plain(dec.get("result"))
@@ -677,11 +845,8 @@ def decision_bucket(decision: dict | None) -> str:
     code = _code(dec.get("reason_code"))
     # Exec5: refused+filled contradictory record bucketed
     # ordered, refusal erased.  Refusal is terminal.
-    if _norm_label(dec.get("result")) == "refused" \
-            or _norm_label(dec.get("order_result")) \
-            in _TERMINAL_FOLDS \
-            or _norm_label(dec.get("order_result")) \
-            == "refused":
+    if _is_refusal_label(dec.get("result")) \
+            or _is_refusal_label(dec.get("order_result")):
         return "refused"
     if ores in ORDERED_RESULTS:
         # A respelled refusal code beside a fill minted
@@ -690,18 +855,23 @@ def decision_bucket(decision: dict | None) -> str:
         # code or junk eligibility dress ("false" is not
         # eligible=False, but it is not eligibility either).
         raw_code = dec.get("reason_code")
+        # Any present code beside a fill contradicts it
+        # (census10b): a synonym/compound/plural/reversed
+        # code ("gates.solvencies", "solvency.gate",
+        # "gate.margin") is unmapped, and unmapped beside
+        # accepted was never acceptance evidence — it
+        # minted ordered.  Refusal vocabulary in the
+        # verdict blocks / synonym fields beside the fill
+        # contradicts it the same way.
         if result not in (None, "accepted", "ordered") \
                 or dec.get("execution_eligible") is False \
                 or (dec.get("execution_eligible") is not None
                     and not isinstance(
                         dec.get("execution_eligible"), bool)) \
-                or _norm_label(raw_code) in _SHELF_FOLDS \
-                or _norm_label(raw_code) in _CODE_FOLDS \
                 or (raw_code not in (None, "")
-                    and code is None) \
-                or (code is not None
                     and _CODE_TO_CATEGORY.get(code)
-                    not in (None, CATEGORY_ACCEPTED)):
+                    != CATEGORY_ACCEPTED) \
+                or _refusal_beside_fill(dec):
             return "unresolved"
         return "ordered"
     if result in ("registered", "watch") \
@@ -1290,24 +1460,51 @@ def assessment_block(*, outcome: str,
     # independent groups, a respelled twin counted twice,
     # and one item in both stances voted both ways —
     # dissent wins and the item counts once.
+    def _ident(text):
+        # Identity variants (census10b): the folded label,
+        # its compound squash ("set-up" == "setup") and its
+        # reversal ("pu tes ahpla") are one evidence item.
+        folded = _fold_label(text) or ""
+        return {folded, folded.replace(".", ""),
+                folded[::-1],
+                folded[::-1].replace(".", "")}
+
     def _texts(value):
         out, seen = [], set()
         for text in _rows(value):
             text = _clean_text(text, 1000)
-            if text is None or _fold_label(text) in seen:
+            if text is None or _ident(text) & seen:
                 continue
-            seen.add(_fold_label(text))
+            seen |= _ident(text)
             out.append(text)
             if len(out) >= 100:
                 break
         return out
 
-    contradictory = _texts(ev.get("contradictory"))
-    contra_folds = {_fold_label(t) for t in contradictory}
+    # Dissent under a synonym key is still dissent
+    # (census10b): "against"/"opposing"/"counter_evidence"
+    # beside supporting hid the contradiction entirely.
+    contra_raw = []
+    for key in ("contradictory", "contradictions",
+                "against", "dissent", "opposing",
+                "opposition", "contra", "refuting",
+                "counter_evidence", "contrary"):
+        contra_raw.extend(_rows(ev.get(key))[:10000])
+    contradictory = _texts(contra_raw)
+    # Truncation never hides dissent (census10b): the
+    # rendered list caps at 100, but the dissent identity
+    # scan reads past the cap — a twin at position 101
+    # still cancels its supporting claim.
+    contra_folds = set()
+    for text in contra_raw:
+        text = _clean_text(text, 1000)
+        if text is not None:
+            contra_folds |= _ident(text)
     supporting = [t for t in _texts(ev.get("supporting"))
-                  if _fold_label(t) not in contra_folds]
-    present = {_fold_label(t)
-               for t in supporting + contradictory}
+                  if not _ident(t) & contra_folds]
+    present = set()
+    for t in supporting + contradictory:
+        present |= _ident(t)
     group_of: dict[str, str] = {}
     for gname, items in _snap(ev.get("evidence_groups")).items():
         if _token(gname) is None:
@@ -1315,8 +1512,9 @@ def assessment_block(*, outcome: str,
         for text in _rows(items):
             text = _clean_text(text, 1000)
             if text is not None \
-                    and _fold_label(text) in present:
-                group_of.setdefault(_fold_label(text), gname)
+                    and _ident(text) & present:
+                for ident in _ident(text):
+                    group_of.setdefault(ident, gname)
     prov = _snap(ev.get("provenance"))
 
     def _ts_text(v):
@@ -1429,7 +1627,9 @@ def assessment_block(*, outcome: str,
     if _plain(fv.get("verdict")) in ("refused", "passed") \
             and _clean_text(fv.get("line"), 500) \
             and not (_plain(fv.get("verdict")) == "refused"
-                     and bucket == "ordered") \
+                     and (bucket == "ordered"
+                          or _plain(dec.get("order_result"))
+                          in ORDERED_RESULTS)) \
             and not (_plain(fv.get("verdict")) == "passed"
                      and _code(fv.get("reason_code"))
                      == "risk.geometry"):
@@ -1535,6 +1735,8 @@ def classify_reason(reason: str) -> str:
     # Folded past respelling (census8b): fullwidth/combining/
     # format-char dress classified as gate.location before.
     low = _fold_label(reason) or ""
+    # Reversed dress (census10b): "noitcirf" is friction.
+    low_rev = low[::-1]
 
     def hit(*phrases):
         for phrase in phrases:
@@ -1556,6 +1758,17 @@ def classify_reason(reason: str) -> str:
                                              "=faise", "=.faise")):
                     continue
                 return True
+            for m in re.finditer(
+                    r"(?<![a-z0-9])" + re.escape(phrase)
+                    + r"(?![a-z0-9])", low_rev):
+                # A negated mention in reversed dress
+                # reads "friction.not" here — still not
+                # friction.
+                if low_rev[m.end():m.end() + 9].startswith(
+                        (".not", ".no", ".never",
+                         ".without")):
+                    continue
+                return True
         return False
 
     if hit("geometry floor", "risk.geometry",
@@ -1564,11 +1777,21 @@ def classify_reason(reason: str) -> str:
         return "risk.geometry"
     if hit("asymmetry_floor", "min_score"):
         return "floor.total"
-    if hit("cost_gate", "friction"):
+    if hit("cost_gate", "friction", "spread_blowout",
+           "cost_blowout", "spread blowout",
+           "cost blowout"):
         return "gate.friction"
     if hit("margin_shield", "margin", "risk_guard",
-           "sizing_decline"):
+           "sizing_decline", "insufficient funds",
+           "insufficient_funds", "no money", "no_money",
+           "insolvency"):
         return "gate.solvency"
+    if hit("kill_switch", "kill switch", "killswitch"):
+        return "path.kill_switch"
+    if hit("below_floor", "below floor", "floor_failure",
+           "floor failure", "score_too_low",
+           "score too low"):
+        return "floor.total"
     if hit("session_scope", "session scope"):
         return "regime.session"
     if hit("tripwire"):
@@ -1581,13 +1804,15 @@ def classify_reason(reason: str) -> str:
         return "regime.scope"
     if hit("flip"):
         return "direction.flip"
-    if hit("bias", "direction"):
+    if hit("bias", "direction", "directional_conflict",
+           "directional conflict"):
         return "direction.bias_conflict"
     if hit("manipulation"):
         return "path.manipulation_blocked"
     if hit("paused"):
         return "path.paused"
-    if hit("market_closed", "market closed"):
+    if hit("market_closed", "market closed",
+           "closed_market", "closed market"):
         return "path.market_closed"
     if hit("feed stale", "feed degraded"):
         return "feed.stale"

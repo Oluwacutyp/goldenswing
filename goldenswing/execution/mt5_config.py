@@ -62,6 +62,7 @@ from ..state_io import atomic_write_json
 #: via /set at all, and _clean dropped their persisted kill
 #: entries without a trace).
 from .playbook_registry import PLAYBOOK_NAMES as _REGISTRY_NAMES
+from .playbook_registry import _vocabulary_keys
 
 #: Playbooks the engine may ORDER from: every registered
 #: playbook.  There is NO shadow tier (owner order 2026-12-10:
@@ -685,6 +686,18 @@ for _name in ALL_PLAYBOOK_NAMES:
         if _name not in _KILL_BY_LEET.get(_variant, ()):
             _KILL_BY_LEET[_variant] = (
                 *_KILL_BY_LEET.get(_variant, ()), _name)
+# Vocabulary kill index (census10a): a plural / compound /
+# reversed-token / synonym / small-caps kill entry
+# (sweep_reversals, reversal_sweep, ꞯᴍ_ᴍ5) kills the
+# playbook it respells — the same canonical identity the
+# registry refuses as a second declaration.  Ambiguous
+# keys kill every candidate, as plain.
+_KILL_BY_VOCAB: dict[str, tuple[str, ...]] = {}
+for _name in ALL_PLAYBOOK_NAMES:
+    for _key in _vocabulary_keys(_name):
+        if _name not in _KILL_BY_VOCAB.get(_key, ()):
+            _KILL_BY_VOCAB[_key] = (
+                *_KILL_BY_VOCAB.get(_key, ()), _name)
 
 
 def _kill_names(entry) -> tuple[str, ...]:
@@ -710,6 +723,14 @@ def _kill_names(entry) -> tuple[str, ...]:
         leet = _KILL_BY_LEET.get(variant, ())
         if leet:
             return leet
+    vocab: tuple[str, ...] = ()
+    for key in _vocabulary_keys(
+            entry if isinstance(entry, str) else canon):
+        for found_name in _KILL_BY_VOCAB.get(key, ()):
+            if found_name not in vocab:
+                vocab = (*vocab, found_name)
+    if vocab:
+        return vocab
     # Encoded kill entry (config9a): percent/entity/base64/
     # hex/rot13/reversed spelling of a playbook still kills.
     for candidate in _encoded_variants(entry):
@@ -719,6 +740,10 @@ def _kill_names(entry) -> tuple[str, ...]:
         found = _KILL_BY_SQUASH.get(_squash(cand_canon), ())
         if found:
             return found
+        for key in _vocabulary_keys(cand_canon):
+            found = _KILL_BY_VOCAB.get(key, ())
+            if found:
+                return found
     return ()
 
 

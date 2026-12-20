@@ -337,9 +337,11 @@ def _fin(x):
         if abs(x) > 10 ** 18:
             return None
         v = float(x)
-    elif (type(x).__module__ == "numpy"
-            and type(x).__name__ in (
-                "float64", "float32", "int64", "int32")):
+    elif type(x) in (np.float64, np.float32,
+                     np.int64, np.int32):
+        # Exact numpy types only: a class NAMED float64 in
+        # a spoofed numpy module carried a lying item()
+        # callback into the check (census10c).
         v = float(x.item())
     else:
         return None
@@ -351,16 +353,14 @@ def _dir_ok(d):
     # passed the old type-name check (scripts7a).
     if type(d) is int:
         return d in (1, -1)
-    return (type(d).__module__ == "numpy"
-            and type(d).__name__ in ("int64", "int32")
+    return (type(d) in (np.int64, np.int32)
             and int(d.item()) in (1, -1))
 
 
 def _idx_ok(i, n):
     if type(i) is int:
         v = i
-    elif (type(i).__module__ == "numpy"
-            and type(i).__name__ in ("int64", "int32")):
+    elif type(i) in (np.int64, np.int32):
         v = int(i.item())
     else:
         return False
@@ -381,11 +381,20 @@ def _declared_shapes():
 
 def _row_time_key(t):
     # The same instant respelled (space/T separator, Z vs
-    # +00:00) is the same setup (census9c).
+    # +00:00, fractional zeros, a shifted UTC offset) is
+    # the same setup (census9c/10c).
     text = str(t).strip().replace(" ", "T", 1)
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
-    return text
+    try:
+        from datetime import datetime, timezone
+
+        stamp = datetime.fromisoformat(text)
+    except ValueError:
+        return text
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return stamp.astimezone(timezone.utc).isoformat()
 
 
 def _row_dir_key(d):
@@ -393,8 +402,12 @@ def _row_dir_key(d):
         return None
     if type(d) is int and d in (1, -1):
         return d
-    if type(d) is str and d.strip() in ("1", "-1", "+1"):
-        return int(d.strip())
+    if type(d) is str and d.strip().casefold() in (
+            "1", "-1", "+1", "long", "short", "buy", "sell"):
+        word = d.strip().casefold()
+        return 1 if word in ("1", "+1", "long", "buy") else -1
+    if type(d) is float and d in (1.0, -1.0):
+        return int(d)
     if _dir_ok(d):
         return int(d.item())
     return None
@@ -420,7 +433,7 @@ def _dedupe_rows(rows):
                 or _fin(price) is None:
             continue
         key = (_row_time_key(t), direction,
-               float(stop), float(price))
+               _fin(stop), _fin(price))
         duplicate = any(
             st == key[0] and sd == key[1]
             and abs(ss - key[2]) <= 0.05
@@ -545,7 +558,10 @@ def _report_errors(out):
                     f"{shape}/{variant}: expectancy/total not "
                     f"finite ({exp!r}/{total!r})")
                 continue
-            if abs(total - exp * n) > 0.01 * n + 0.05:
+            # summ() rounds exp 4dp / total 2dp: honest
+            # slack is 0.00005*n + 0.005, not 0.01*n+0.05
+            # (census10c inflated-total dressing).
+            if abs(total - exp * n) > 0.00005 * n + 0.006:
                 errors.append(
                     f"{shape}/{variant}: total {total!r} != "
                     f"exp*n ({exp!r}*{n})")
@@ -564,6 +580,16 @@ def _report_errors(out):
                 errors.append(
                     f"{shape}/{variant}: pf 0 over a "
                     "non-negative total")
+            elif exp > 0.00005 and pf is not None and pf < 1:
+                # pf<1 is a negative total whatever the
+                # rounded total says (census10c boundary).
+                errors.append(
+                    f"{shape}/{variant}: pf {pf!r} under a "
+                    "positive expectancy")
+            elif exp < -0.00005 and (pf is None or pf > 1):
+                errors.append(
+                    f"{shape}/{variant}: pf {pf!r} over a "
+                    "negative expectancy")
             # Halves must exist and recompose exp (census9c):
             # summ() splits by trade order, h1 empty only at
             # n == 1; forged finite halves (999/999) and
@@ -578,7 +604,10 @@ def _report_errors(out):
             else:
                 recomposed = ((h1 * n1 if n1 else 0)
                               + h2 * (n - n1)) / n
-                if abs(recomposed - exp) > 0.002:
+                # Halves/exp round to 4dp: honest slack
+                # ~0.0001; 0.002 let an earner exp ride
+                # on two negative halves (census10c).
+                if abs(recomposed - exp) > 0.0002:
                     errors.append(
                         f"{shape}/{variant}: halves "
                         f"{h1!r}/{h2!r} do not recompose "
@@ -599,6 +628,33 @@ def _report_errors(out):
                 errors.append(
                     f"{shape}/{variant}: n+nonfinite+censored "
                     f"past setups={setups}")
+        # Funnel/producer counts must feed the rows
+        # (census10c): a funnel below the measured n, or
+        # gated/cands below the setups they produced, is a
+        # forged provenance for the measurement.
+        if type(funnel) is dict:
+            for variant, row in entry.items():
+                if (variant in known_variants
+                        and type(row) is dict
+                        and type(row.get("n")) is int
+                        and type(funnel.get(variant, 0)) is int
+                        and funnel.get(variant, 0) < row["n"]):
+                    errors.append(
+                        f"{shape}/{variant}: funnel "
+                        f"{funnel.get(variant, 0)} below "
+                        f"measured n={row['n']}")
+        if type(producer) is dict:
+            cands, gated = (producer.get("cands"),
+                            producer.get("gated"))
+            if type(gated) is int and gated < setups:
+                errors.append(
+                    f"{shape}: producer gated={gated} below "
+                    f"setups={setups}")
+            if type(cands) is int and type(gated) is int \
+                    and cands < gated:
+                errors.append(
+                    f"{shape}: producer cands={cands} below "
+                    f"gated={gated}")
         if setups and not measured:
             errors.append(
                 f"{shape}: {setups} setups, zero measured "

@@ -191,6 +191,65 @@ def _fold_label(v):
     return _funnel_fold(v)
 
 
+#: Unfinished-work vocabulary (census10b): synonyms,
+#: compounds, plurals, reversed/small-caps/encoded spellings
+#: of "open" counted unfinished work as earnings.
+_OPEN_TOKENS = frozenset(
+    _funnel_fold(word) for word in (
+        "open", "unclosed", "pending", "running", "active",
+        "live", "unfinished", "in_progress"))
+
+
+def _is_open_label(v) -> bool:
+    folded = _fold_label(v)
+    if not folded:
+        return False
+    for cand in (folded, folded[::-1]):
+        tokens = cand.split(".")
+        # Negated finish is unfinished: "not_closed".
+        if any(tok in {_fold_label(w) for w in (
+                "closed", "finished", "complete")}
+               and i > 0 and tokens[i - 1] in (
+                   "not", "no", "never", "un")
+               for i, tok in enumerate(tokens)):
+            return True
+        if any(tok in _OPEN_TOKENS for tok in tokens):
+            # "not_closed" / "still_running" are open;
+            # "not_open" is the denial, not the state.
+            if "open" in tokens or _funnel_fold(
+                    "open") in tokens:
+                i = tokens.index(_funnel_fold("open")) \
+                    if _funnel_fold("open") in tokens else -1
+                if i > 0 and tokens[i - 1] in (
+                        "not", "no", "never"):
+                    continue
+            return True
+        if cand.replace(".", "") in {
+                t.replace(".", "") for t in _OPEN_TOKENS}:
+            return True
+    return False
+
+
+def _is_avoidable_label(v) -> bool:
+    """Avoidable vocabulary (census10b): "preventable",
+    plurals, small-caps, reversed and encoded spellings
+    count; the negated "unavoidable"/"not_avoidable"
+    never does."""
+    folded = _fold_label(v)
+    if not folded:
+        return False
+    targets = {_fold_label("avoidable"),
+               _fold_label("preventable")}
+    for cand in (folded, folded[::-1]):
+        tokens = cand.split(".")
+        for i, tok in enumerate(tokens):
+            if tok in targets and not any(
+                    t in ("not", "no", "never", "non", "un")
+                    for t in tokens[:i]):
+                return True
+    return False
+
+
 def _snap(v) -> dict:
     """Stored items, plain keys; a duplicate stored key with
     a different value is _AMBIGUOUS, never last-wins
@@ -768,10 +827,13 @@ def _diversity(counts: dict) -> dict | None:
     shares = {k: v / total for k, v in merged.items()}
     hhi = sum(s * s for s in shares.values())
     top = max(shares, key=lambda k: shares[k])
+    # Exact, never boundary-dressed (census10b): rounding
+    # hhi/effective_n dressed 99999/1 as hhi 1.0 behaving
+    # like exactly 1.0 equal contributors.
     return {"total": total, "contributors": len(shares),
             "top": top, "top_share": shares[top],
-            "hhi": round(hhi, 4),
-            "effective_n": round(1.0 / hhi, 2) if hhi else None}
+            "hhi": hhi,
+            "effective_n": 1.0 / hhi if hhi else None}
 
 
 # Expectancy axes have canonical vocabularies: a respelled
@@ -918,15 +980,18 @@ def measure(state: dict, *, registered=(), missed=(),
         row["total"] += 1
         cf = _snap(m.get("counterfactual"))
         cf_r = _sound_r(cf.get("realized_r"))
+        # An open counterfactual is unresolved (census10b):
+        # its unrealized R is not resolved earnings/cost.
+        if _is_open_label(cf.get("outcome")):
+            cf_r = None
         if cf_r is not None:
             row["counterfactual_n"] += 1
             row["counterfactual_r"] += cf_r
         oc = _token(cf.get("outcome"), None)
-        if oc:
+        if oc and cf_r is not None:
             row["counterfactual_outcomes"][oc] = \
                 row["counterfactual_outcomes"].get(oc, 0) + 1
-        if _fold_label(m.get("avoidability")) \
-                == _fold_label("avoidable"):
+        if _is_avoidable_label(m.get("avoidability")):
             row["avoidable"] += 1
             if cf_r is not None:
                 row["avoidable_cost_r"] += cf_r
@@ -994,11 +1059,14 @@ def _pct(share) -> str:
     boundary (census9b): 9999/10000 is 99.99%, never 100%;
     1/10000 is 0.01%, never 0%.  Exact 0/1 keep 0%/100%."""
     f = _stored_number(share)
-    if f is None or not math.isfinite(f):
+    if f is None or not math.isfinite(f) \
+            or f < 0.0 or f > 1.0:
+        # An impossible share is unknown, never dressed
+        # as the 0%/100% boundary it overshoots (10b).
         return "?%"
-    if f <= 0.0:
+    if f == 0.0:
         return "0%"
-    if f >= 1.0:
+    if f == 1.0:
         return "100%"
     pct = f * 100.0
     if pct < 0.01:
@@ -1314,6 +1382,7 @@ def render_lines(report: dict) -> list[str]:
             n_struct = len(rows) - len(stat)
             shown = ", ".join(stat[:4])
             if len(stat) > 4:
+                # Truncation disclosed, never silent (10b).
                 shown += f" +{len(stat) - 4} more"
             part = f"{SESSION_PLAIN[session]} — {shown}" \
                 if shown else SESSION_PLAIN[session]
@@ -1365,9 +1434,10 @@ def _reason(row) -> str:
         if p is None:
             continue
         values.append(p)
-    # "still_open" / "open." name an open exit too (census9b):
-    # any separator token spelling open is open.
-    if any("open" in (v or "").split(".") for v in values):
+    # "still_open" / "open." name an open exit too (census9b);
+    # synonym/reversed/encoded open vocabulary too (10b).
+    if any(_is_open_label(row.get(key))
+           for key in ("reason", "exit_reason")):
         return "open"
     return values[0] if values else ""
 

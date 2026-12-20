@@ -31,6 +31,7 @@ every registered playbook is config-manageable.
 from __future__ import annotations
 
 import abc
+import codecs
 import copy
 import re
 import threading
@@ -183,6 +184,7 @@ from ..playbooks import (
     WilliamsHierM1Playbook,
 )
 from ..playbooks.base import _pin_ok_class, _seam_is_wrapped
+from ..playbooks.signal_sanity import secret_shaped
 
 #: Route: evaluated inside the H1-clocked signal path (the roster).
 ROUTE_H1_ROSTER = "h1_roster"
@@ -284,6 +286,16 @@ KNOWN_TFS: tuple[str, ...] = (
 CLOCK_ROLES: tuple[str, ...] = (
     "context_tf", "formation_tf", "refinement_tf", "trigger_tf",
     "entry_tf", "management_tf", "invalidation_tf")
+
+#: Chart studies a spec may declare (census10a): mirrors
+#: ``charts.signal_model.STUDY_KINDS`` (pinned equal by the
+#: census test; importing the charts package here would
+#: cycle).  An unknown / plural / compound study name is a
+#: dead declaration, like a route typo — the chart renders
+#: without the study the census claims it declared.
+CHART_STUDIES: tuple[str, ...] = (
+    "ema_pair", "qm", "bollinger", "volume_profile",
+    "atr_band", "vwap", "trend_geometry", "ao")
 
 #: No double/trailing underscore: a respelled identity
 #: ("qm__m5", "qm_m5_") is a second census entry for one
@@ -397,12 +409,81 @@ _RESERVED_SQUASH: frozenset = frozenset(
     v for n in RESERVED_PLAYBOOK_NAMES
     for v in _leet_variants(n))
 
+#: Vocabulary twins (census10a): compound (``hotscalp`` —
+#: the kill switch's own squash namespace), plural
+#: (``hot_scalps``), reversed-token (``scalp_hot``),
+#: synonym/stem (``hot_scalping``, ``arrival_area``,
+#: ``resting_order``) and encoded (rot13 ``ubg_fpnyc``,
+#: reversed ``placs_toh``) spellings of a reserved /
+#: registered name are one playbook wearing a second census
+#: entry, killable and attributable only under the
+#: respelling.  Canonical keys fold those spellings to one
+#: identity; sharing a key under a different exact name is
+#: a twin, never an additive earner.  An affixed variant
+#: (``qm_m5_hier``) shares no key and stays a variant.
+_SMALL_CAPS = str.maketrans({
+    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
+    "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
+    "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
+    "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+    "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
+_SYNONYM_TOKENS = {
+    "scalping": "scalp", "scalper": "scalp",
+    "area": "zone", "region": "zone",
+    "order": "limit", "orders": "limit"}
+
+
+def _stem_token(token: str) -> str:
+    token = _SYNONYM_TOKENS.get(token, token)
+    if len(token) > 6 and token.endswith("ing"):
+        token = token[:-3]
+    if len(token) > 4 and token.endswith("ies"):
+        token = token[:-3] + "y"
+    elif token.endswith(("sses", "xes", "zes", "ches",
+                         "shes")):
+        token = token[:-2]
+    elif token.endswith("s") and not token.endswith("ss") \
+            and (len(token) > 3
+                 or any(ch.isdigit() for ch in token)):
+        token = token[:-1]
+    return token
+
+
+def _vocabulary_keys(name) -> frozenset:
+    """Canonical identities a name claims, respellings
+    folded (compound / plural / reversed-token / synonym /
+    stem / small-caps / rot13 / reversed-string)."""
+    if type(name) is not str:
+        return frozenset()
+    folded = re.sub(
+        r"[^a-z0-9]+", "_",
+        name.translate(_SMALL_CAPS).lower()).strip("_")
+    if not folded:
+        return frozenset()
+    raw = [t for t in folded.split("_") if t]
+    tokens = [_stem_token(t) for t in raw]
+    return frozenset({
+        folded,
+        "".join(raw),
+        "".join(tokens),
+        "_".join(sorted(raw)),
+        "_".join(sorted(tokens)),
+        codecs.encode(folded, "rot_13"),
+        folded[::-1],
+    })
+
+
+_RESERVED_VOCAB: frozenset = frozenset(
+    key for n in RESERVED_PLAYBOOK_NAMES
+    for key in _vocabulary_keys(n))
+
 #: Squash -> exact declared name, for every spec ever
 #: declared in this process: a second declaration whose
 #: squash collides under a different spelling is a respelled
 #: twin, never an additive earner.  Same exact name (replace,
 #: copy, pickle revival) is the same declaration.
 _DECLARED_SQUASH: dict = {}
+_DECLARED_VOCAB: dict = {}
 _DECLARED_LOCK = threading.Lock()
 
 
@@ -410,9 +491,12 @@ def _clean_text(value, *, limit: int) -> bool:
     """Declared prose: exact text, bounded, no control chars
     (descriptions/premises are journalled and messaged
     verbatim — a newline/control sequence injects fake
-    journal lines)."""
+    journal lines, and a credential wearing synonym /
+    plural / compound / encoded dress leaks whole,
+    census10a)."""
     return type(value) is str and bool(value.strip()) \
         and len(value) <= limit \
+        and not secret_shaped(value) \
         and all(32 <= ord(ch) != 127
                 and unicodedata.category(ch) not in
                 ("Cc", "Cf", "Zl", "Zp") for ch in value)
@@ -530,6 +614,11 @@ _SPEC_FIELDS = frozenset({
 
 #: External spec pins (census9a): id(spec) -> (weakref, pin).
 _SPEC_PINS: dict = {}
+#: Specs inside __post_init__ validation (census10a):
+#: id(spec) -> weakref.  Field reads answer only for a
+#: pinned spec or one being validated; an unpinned object
+#: wearing a forged __dict__ answers nothing.
+_VALIDATING_SPECS: dict = {}
 
 
 def _register_spec_pin(spec) -> None:
@@ -590,12 +679,25 @@ class PlaybookSpec:
             entry = _SPEC_PINS.get(id(self))
             if entry is not None and entry[0]() is self:
                 return entry[1][name]
+            validating = _VALIDATING_SPECS.get(id(self))
+            if validating is None or validating() is not self:
+                # Unpinned forge (census10a): an object
+                # wearing a hand-written __dict__ (route
+                # rerouted, horizon restamped) is not a
+                # declaration and answers no field.
+                raise AttributeError(name)
         return object.__getattribute__(self, name)
 
     def __copy__(self):
         clone = object.__new__(type(self))
         clone.__dict__.update(self.__dict__)
-        _register_spec_pin(clone)
+        entry = _SPEC_PINS.get(id(self))
+        if entry is not None and entry[0]() is self:
+            _register_spec_pin(clone)
+        else:
+            # Copying an unpinned forge revalidates it as a
+            # declaration instead of minting it a pin.
+            clone.__post_init__()
         return clone
 
     def __deepcopy__(self, memo):
@@ -606,7 +708,11 @@ class PlaybookSpec:
                 else copy.deepcopy(v, memo))
             for k, v in self.__dict__.items()
             if k != "_pinned"})
-        _register_spec_pin(clone)
+        entry = _SPEC_PINS.get(id(self))
+        if entry is not None and entry[0]() is self:
+            _register_spec_pin(clone)
+        else:
+            clone.__post_init__()
         return clone
 
     def __getstate__(self):
@@ -740,6 +846,13 @@ class PlaybookSpec:
     clocks: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
+        _VALIDATING_SPECS[id(self)] = weakref.ref(self)
+        try:
+            self._validate_declaration()
+        finally:
+            _VALIDATING_SPECS.pop(id(self), None)
+
+    def _validate_declaration(self) -> None:
         """Refuse a degenerate spec loudly at construction.
 
         The registry is hand-edited per earner; every field here
@@ -767,6 +880,7 @@ class PlaybookSpec:
                 f"playbook name must be bounded snake_case text "
                 f"outside the route namespace: {_junk(self.name)}")
         if self.name in RESERVED_PLAYBOOK_NAMES \
+                or _vocabulary_keys(self.name) & _RESERVED_VOCAB \
                 or any(v in _RESERVED_SQUASH
                        or v.endswith("_native")
                        for v in _leet_variants(self.name)):
@@ -927,6 +1041,7 @@ class PlaybookSpec:
         if type(studies) is not tuple or len(studies) > 64 \
                 or any(type(x) is not str or len(x) > 48
                        or not _NAME_RE.fullmatch(x)
+                       or x not in CHART_STUDIES
                        for x in studies) \
                 or len(set(studies)) != len(studies) \
                 or len({v for x in studies
@@ -1084,10 +1199,26 @@ class PlaybookSpec:
             raise ValueError(
                 f"{self.name}: construction restamped the "
                 f"pinned identity/seams")
-        # Leet-twin declaration (census9a): check-and-record
-        # atomically, so two respelled twins constructed
-        # concurrently cannot both declare.
+        # A registered name redeclared with different facts
+        # (census10a) is the pickle forge through the front
+        # door: constructor / dataclasses.replace rerouting
+        # sweep_reversal to native minted a second, different
+        # declaration of a census playbook.  Identical facts
+        # are the same declaration (copy/replace/revival).
+        registry = globals().get("_BY_NAME")
+        if registry is not None:
+            declared = registry.get(self.name)
+            if declared is not None and any(
+                    getattr(self, f) != getattr(declared, f)
+                    for f in _SPEC_FIELDS):
+                raise ValueError(
+                    f"{self.name}: redeclaration is not the "
+                    f"registry declaration")
+        # Leet/vocabulary-twin declaration (census9a/10a):
+        # check-and-record atomically, so two respelled
+        # twins constructed concurrently cannot both declare.
         variants = _leet_variants(self.name)
+        vocab = _vocabulary_keys(self.name)
         with _DECLARED_LOCK:
             for variant in variants:
                 prior = _DECLARED_SQUASH.get(variant)
@@ -1095,8 +1226,16 @@ class PlaybookSpec:
                     raise ValueError(
                         f"{self.name}: leet respelling of the "
                         f"declared playbook {prior}")
+            for key in vocab:
+                prior = _DECLARED_VOCAB.get(key)
+                if prior is not None and prior != self.name:
+                    raise ValueError(
+                        f"{self.name}: vocabulary respelling "
+                        f"of the declared playbook {prior}")
             for variant in variants:
                 _DECLARED_SQUASH[variant] = self.name
+            for key in vocab:
+                _DECLARED_VOCAB[key] = self.name
         # Pin the validated facts (see __getattribute__).
         _register_spec_pin(self)
 

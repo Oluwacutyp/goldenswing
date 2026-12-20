@@ -158,9 +158,32 @@ def test_spec_refuses_degenerate_declaration(over):
 
 
 def test_spec_normalizes_list_declarations():
-    spec = _spec(chart_studies=["rsi"],
-                 clocks=[("formation_tf", "H1")])
-    assert spec.chart_studies == ("rsi",)
+    # Census10a: a registered name redeclared with
+    # different facts (native route, unknown study) refuses,
+    # so list normalization is proven on a probe declaration
+    # with a known chart study.
+    class _NormalizeProbe(Playbook):
+        name = "normalize_list_pb"
+        live = True
+        description = "d"
+        context_description = "c"
+        regime_scope = "both"
+        session_scope = "any"
+        live_threshold = 0.0
+
+        def candidates(self, ctx):
+            return []
+
+        def check_live_signal(self, signal, ctx,
+                              context=None):
+            return True, ""
+
+    spec = PlaybookSpec(
+        name="normalize_list_pb",
+        playbook_class=_NormalizeProbe, native_tf="H1",
+        route="h1_roster", chart_studies=["atr_band"],
+        clocks=[("formation_tf", "H1")])
+    assert spec.chart_studies == ("atr_band",)
     assert spec.clocks == (("formation_tf", "H1"),)
 
 

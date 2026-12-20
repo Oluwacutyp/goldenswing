@@ -149,8 +149,9 @@ def _state_of(row: dict) -> str:
     # of n reaches, a PF no small book banks.
     _signed_exp = [float(v) for v in re.findall(
         r"(?i)exp\s*([+-]?\d+(?:\.\d+)?)", notes)]
-    _win = [float(v) for v in re.findall(
-        r"(?i)win\s*(\d+(?:\.\d+)?)\s*%", notes)]
+    _win_raw = re.findall(
+        r"(?i)win\s*(\d+(?:\.\d+)?)\s*%", notes)
+    _win = [float(v) for v in _win_raw]
     _ns = [int(v) for v in re.findall(r"(?i)\bn\s*=\s*(\d+)",
                                       notes)]
     _pfs = [float(v) for v in re.findall(
@@ -159,10 +160,18 @@ def _state_of(row: dict) -> str:
             (_win[0] >= 100 and _signed_exp[0] < 0)
             or (_win[0] <= 0 and _signed_exp[0] > 0)):
         return "uncertain"
-    if _win and _ns and _ns[0] > 0 and abs(
-            _win[0] - 100.0 * round(
-                _win[0] * _ns[0] / 100) / _ns[0]) > 0.51:
-        return "uncertain"
+    if _win and _ns and _ns[0] > 0:
+        # Tolerance is the claimed precision (census10b):
+        # "win 99.9% n=10" is unreachable at any integer
+        # count, but a flat 0.51 tolerance dressed it as
+        # measured.  Half a unit of the last decimal is
+        # all the rounding a claim may hide behind.
+        _dec = len(_win_raw[0].split(".")[1]) \
+            if "." in _win_raw[0] else 0
+        if abs(_win[0] - 100.0 * round(
+                _win[0] * _ns[0] / 100) / _ns[0]) \
+                > 0.5 * 10 ** (-_dec) + 1e-9:
+            return "uncertain"
     if _pfs and _pfs[0] > 20:
         return "uncertain"
     if norm.startswith("MEASURED"):
@@ -250,7 +259,7 @@ _SECRET_TEXT = re.compile(
     r"[A-Za-z0-9_-]{4,}"
     r"|[A-Za-z]:\\|\\\\[\w.-]+\\"
     r"|(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,}"
-    r"|\bAKIA[0-9A-Z]{16}\b"
+    r"|AKIA[0-9A-Z]{12,}"
     # Census8c provider-token shapes with no keyword beside
     # them, an email identity, and a UUID: all rendered
     # verbatim in a detector/note field before.
@@ -258,9 +267,11 @@ _SECRET_TEXT = re.compile(
     r"|passphrase|passcode|mnemonic|seed[ _-]?phrase"
     r"|session(?:id)?\s*[:=]|\bpwd\b"
     r"|\b(?:otp|totp)\b|pass[-_./|]word"
-    r"|\b(?:sk-(?:proj-)?|ghp_|gho_|github_pat_|glpat-|npm_"
-    r"|pypi-|hf_|xox[baprs]-)[A-Za-z0-9_-]{8,}"
-    r"|\bAIza[A-Za-z0-9_-]{20,}"
+    # Compound/underscore/dotted dress (census10c).
+    r"|(?:sk[-_.](?:proj[-_.])?|ghp[-_.]|gho[-_.]|"
+    r"github_pat[-_.]|glpat[-_.]|npm[-_.]|pypi[-_.]|hf[-_.]|"
+    r"xox[baprs][-_.])[A-Za-z0-9_-]{8,}"
+    r"|AIza[A-Za-z0-9_-]{20,}"
     r"|\b[\w.+-]+@[\w-]+\.[\w.-]+\b"
     r"|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b)")
@@ -289,10 +300,11 @@ _DRESSED_FORGED = frozenset({
     "apikey", "bearer", "credential", "credentials",
     "privatekey", "auth"})
 _DRESSED_SHAPE = re.compile(
-    r"(?i)(?:\b(?:sk-(?:ant-|proj-|live-)?|ghp_|gho_"
-    r"|github_pat_|glpat-|xox[baprs]-|hf_|npm_|pypi-|xai-)"
+    r"(?i)(?:(?:sk[-_.](?:ant[-_.]|proj[-_.]|live[-_.])?|"
+    r"ghp[-_.]|gho[-_.]|github_pat[-_.]|glpat[-_.]|"
+    r"xox[baprs][-_.]|hf[-_.]|npm[-_.]|pypi[-_.]|xai[-_.])"
     r"[A-Za-z0-9_\-]{3,}"
-    r"|\bAKIA[0-9A-Z]{12,}|\bAIza[A-Za-z0-9_\-]{20,}"
+    r"|AKIA[0-9A-Z]{12,}|AIza[A-Za-z0-9_\-]{20,}"
     r"|\bSG\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"
     r"|\bya29\.[A-Za-z0-9_\-]{10,}"
     r"|1//[A-Za-z0-9_\-]{10,}"
@@ -333,6 +345,16 @@ def _dressed_fold(text: str) -> str:
         chr(ord("a") + ord(ch) - 0x1F1E6)
         if "\U0001f1e6" <= ch <= "\U0001f1ff" else ch
         for ch in text)
+    text = text.translate(str.maketrans({
+        "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+        "\u1d05": "d", "\u1d07": "e", "\ua730": "f",
+        "\u0262": "g", "\u029c": "h", "\u026a": "i",
+        "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+        "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o",
+        "\u1d18": "p", "\u0280": "r", "\ua731": "s",
+        "\u01b1": "s", "\u1d1b": "t", "\u1d1c": "u",
+        "\u1d20": "v", "\u1d21": "w", "\u028f": "y",
+        "\u1d22": "z"}))
     folded = unicodedata.normalize(
         "NFKD", unicodedata.normalize("NFKC", text))
     folded = "".join(
@@ -501,9 +523,11 @@ def _squashed(text: str) -> str:
     # "s k - p r o j - X", "sk%2Dproj%2DX", "AKIA X" and
     # "owner @ example.com" are the same secret with the
     # separators dressed; squashing reads it whole.
+    decoded = html.unescape(text)
     decoded = re.sub(
         r"%([0-9a-fA-F]{2})",
-        lambda m: chr(int(m.group(1), 16)), text)
+        lambda m: chr(int(m.group(1), 16)), decoded)
+    decoded = _dressed_fold(decoded)
     return re.sub(r"\s+", "", decoded)
 
 
@@ -535,8 +559,10 @@ def _text(value) -> str:
                 _squashed(clean).casefold().translate(
                     str.maketrans({"@": "a", "0": "o",
                                    "1": "i", "3": "e"}))) \
-            or re.search(r"AKIA[0-9A-Z]{12,}",
+            or re.search(r"(?i)AKIA[0-9A-Z]{12,}",
                          _squashed(clean)) \
+            or _SECRET_TEXT.search(_squashed(clean)[::-1]) \
+            or _dressed_forged(_squashed(clean)[::-1]) \
             or any(len(tok) >= 32 and (
                        tok.isalnum()
                        or (all(c.isalnum() or c in "_-."
@@ -645,26 +671,11 @@ def render_evidence_section(model) -> str:
             # Leet/encoded dress is the same identity too
             # (census9b): a1pha_pb beside alpha_pb counted
             # two playbooks on the roster.
-            _decoded = name
-            for _ in range(3):
-                _q = html.unescape(_decoded)
-                _q = re.sub(
-                    r"%([0-9a-fA-F]{2})",
-                    lambda m: chr(int(m.group(1), 16)), _q)
-                if _q == _decoded:
-                    break
-                _decoded = _q
-            _nfkd = unicodedata.normalize(
-                "NFKD", _skeleton(unicodedata.normalize(
-                    "NFKC", _decoded)).casefold().translate(
-                    str.maketrans({
-                        "0": "o", "1": "i", "3": "e", "4": "a",
-                        "5": "s", "7": "t", "8": "b", "@": "a",
-                        "$": "s", "l": "i", "|": "i"})))
-            ident = re.sub(
-                r"[^a-z0-9]+", "_", "".join(
-                    c for c in _nfkd
-                    if not unicodedata.combining(c))).strip("_")
+            # One skeleton truth (census10b): plural /
+            # small-caps twins are one roster identity too.
+            from ..execution.funnel import _fold_label
+            ident = (_fold_label(name) or "").replace(
+                ".", "_").strip("_")
             if not name or ident in seen_names:
                 continue
             # The row's own notes contradicting its group is a
@@ -771,19 +782,10 @@ def render_evidence_section(model) -> str:
         for v in seq:
             if not isinstance(v, str):
                 continue
-            # Leet/encoded twin is one shared input (9b).
-            ident = re.sub(
-                r"[^a-z0-9]+", ".",
-                unicodedata.normalize(
-                    "NFKD", _skeleton(html.unescape(
-                        re.sub(r"%([0-9a-fA-F]{2})",
-                               lambda m: chr(
-                                   int(m.group(1), 16)),
-                               _canon(v))))).casefold(
-                    ).translate(str.maketrans({
-                        "0": "o", "1": "i", "3": "e", "4": "a",
-                        "5": "s", "7": "t", "8": "b", "@": "a",
-                        "$": "s", "l": "i", "|": "i"}))).strip(".")
+            # Leet/encoded/plural/small-caps twin is one
+            # shared input (9b/10b, funnel skeleton).
+            from ..execution.funnel import _fold_label
+            ident = _fold_label(_canon(v)) or ""
             if ident and ident not in seen:
                 seen.add(ident)
                 out_items.append(f"<li>{_text(v)}</li>")

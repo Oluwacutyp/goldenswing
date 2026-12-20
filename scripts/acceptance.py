@@ -16,6 +16,7 @@ acceptance_verdict.json).  Exits 0 on PASS, 1 on FAIL.
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import math
 import os
@@ -52,9 +53,12 @@ _SECRET_VALUE_RE = re.compile(
     # Bare provider/JWT/email/long-token shapes carry no
     # key=value spelling at all (census9c) and reached the
     # verdict record verbatim.
-    r"|\b(?:sk-(?:proj-)?|ghp_|gho_|github_pat_|glpat-|npm_"
-    r"|pypi-|hf_|xox[baprs]-)[A-Za-z0-9_-]{8,}"
-    r"|\bAKIA[0-9A-Z]{12,}|\bAIza[A-Za-z0-9_-]{20,}"
+    # Compound/underscore/dotted dress (census10c) carries
+    # no word boundary / hyphen for the old shape to see.
+    r"|(?:sk[-_.](?:proj[-_.])?|ghp[-_.]|gho[-_.]|"
+    r"github_pat[-_.]|glpat[-_.]|npm[-_.]|pypi[-_.]|hf[-_.]|"
+    r"xox[baprs][-_.])[A-Za-z0-9_-]{8,}"
+    r"|AKIA[0-9A-Z]{12,}|AIza[A-Za-z0-9_-]{20,}"
     r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
     r"[A-Za-z0-9_-]{4,}"
     r"|\b[\w.+-]+@[\w-]+\.[\w.-]+\b"
@@ -63,12 +67,44 @@ _SECRET_VALUE_RE = re.compile(
     r"|\b(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{32,}\b")
 
 
+_SMALL_CAPS = str.maketrans({
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+    "\u1d05": "d", "\u1d07": "e", "\ua730": "f",
+    "\u0262": "g", "\u029c": "h", "\u026a": "i",
+    "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+    "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o",
+    "\u1d18": "p", "\u0280": "r", "\ua731": "s",
+    "\u01b1": "s", "\u1d1b": "t", "\u1d1c": "u",
+    "\u1d20": "v", "\u1d21": "w", "\u028f": "y",
+    "\u1d22": "z"})
+
+
+def _dressed_secret(text: str) -> bool:
+    """Spaced/percent/entity/small-caps/reversed secret
+    dress (census10c): the folded, squashed and reversed
+    readings are checked whole, since no span in the
+    original spelling matches the secret shape."""
+    decoded = html.unescape(text)
+    decoded = re.sub(
+        r"%([0-9a-fA-F]{2})",
+        lambda m: chr(int(m.group(1), 16)), decoded)
+    decoded = unicodedata.normalize(
+        "NFKC", decoded).translate(_HOMOGLYPHS).translate(
+        _SMALL_CAPS)
+    squashed = re.sub(r"\s+", "", decoded)
+    return any(_SECRET_VALUE_RE.search(variant)
+               for variant in (decoded, squashed,
+                               squashed[::-1]))
+
+
 def _redact_secret_values(text: str) -> str:
     """A secret in a VALUE leaks exactly like a secret-named
     key — redact both, under respellings too (scripts7a:
     quoted JSON keys, access_token=/api_key= prefixes,
     homoglyph/fullwidth names, Basic auth and bare bot
     tokens all leaked verbatim)."""
+    if _dressed_secret(text):
+        return "[redacted]"
     text = unicodedata.normalize("NFKC", text)
     text = text.translate(_HOMOGLYPHS)
     return _SECRET_VALUE_RE.sub("[redacted]", text)
@@ -221,9 +257,8 @@ def _derive_verdict(verdict) -> tuple[str, dict]:
         return type(v) is str and bool(v.strip()) \
             and not _SECRET_VALUE_RE.search(v)
 
-    # A future-dated as_of is a run that never happened;
-    # unparseable stamps stay the cycle's provenance check
-    # to judge (neighbour pins), future ISO dates fail here.
+    # A future-dated or unparseable as_of is a run that
+    # never happened (census10c).
     def _real_as_of(v):
         if not _named(v):
             return False
@@ -233,7 +268,9 @@ def _derive_verdict(verdict) -> tuple[str, dict]:
                 r"([T ][0-9]{2}:[0-9]{2}(:[0-9]{2})?"
                 r"(\.[0-9]+)?(Z|[+-][0-9]{2}:?[0-9]{2})?)?",
                 text):
-            return True
+            # An unparseable stamp is not provenance
+            # (census10c): "not-a-date" derived PASS.
+            return False
         try:
             from datetime import datetime, timedelta, timezone
             stamp = datetime.fromisoformat(

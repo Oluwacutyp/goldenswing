@@ -55,26 +55,48 @@ _ONES = {"zero": 0, "one": 1, "two": 2, "three": 3, "four": 4,
          "seventeen": 17, "eighteen": 18, "nineteen": 19}
 _TENS = {"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
          "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90}
+# Ordinal dressing (census10c): "thirty-first playbooks" is
+# the same count; a lone ordinal ("first playbooks") is
+# prose, not a claim, and _spelled_value refuses it alone.
+_ORDINALS = {"first": 1, "second": 2, "third": 3,
+             "fourth": 4, "fifth": 5, "sixth": 6,
+             "seventh": 7, "eighth": 8, "ninth": 9}
 _NUM_WORD = "|".join(sorted(
-    list(_ONES) + list(_TENS)
-    + ["hundred", "thousand", "dozen", "and"],
+    list(_ONES) + list(_TENS) + list(_ORDINALS)
+    + ["hundred", "thousand", "dozen", "score", "and"],
     key=len, reverse=True))
 
-# Adjectives a count claim hides behind (census9c): "31 live
-# playbooks" named no noun-adjacent count and walked past.
+# Adjectives a count claim hides behind (census9c/10c):
+# "31 live playbooks" named no noun-adjacent count and
+# walked past; trading/gold/shipped/deployed/operational/
+# currently-live/production-ready are the same hiding place.
 _GAP_ADJ = (
-    "live|registered|total|active|demo|current|distinct|"
-    "separate|named|listed|wired|connected|executable|"
-    "measured|real|individual|different|available|enabled|"
-    "running|production|strategy|pattern|evidence|unit")
+    "live|registered|total|active|demo|current|currently|"
+    "distinct|separate|named|listed|wired|connected|"
+    "executable|measured|real|individual|different|"
+    "available|enabled|running|production|strategy|"
+    "pattern|evidence|unit|trading|gold|xauusd|shipped|"
+    "deployed|operational|ready|working|proven|earned|"
+    "winning|profitable|independent|complete|full|whole|"
+    "entire|known|declared|documented|published")
+# Count/noun separators (census10c): underscore, slash, pipe
+# and en/em dashes glue a claim exactly like a space/hyphen.
+_SEP = r"[\s\-_/|\u2013\u2014]+"
+_GAP = r"(?:(?:" + _GAP_ADJ + r")(?:-[a-z]+)?" + _SEP + r")"
 
 
 def _spelled_value(words: str):
     total = current = 0
     seen = False
-    for w in re.split(r"[\s-]+", words.lower().strip(" -")):
+    parts = [w for w in re.split(
+        r"[\s-]+", words.lower().strip(" -")) if w]
+    if len(parts) == 1 and parts[0] in _ORDINALS:
+        return None
+    for w in parts:
         if w in _ONES:
             current += _ONES[w]
+        elif w in _ORDINALS:
+            current += _ORDINALS[w]
         elif w in _TENS:
             current += _TENS[w]
         elif w == "hundred":
@@ -84,6 +106,9 @@ def _spelled_value(words: str):
             current = 0
         elif w == "dozen":
             current = (current or 1) * 12
+        elif w == "score":
+            # "a score and eleven" is 31 (census10c).
+            current = (current or 1) * 20
         elif w == "and":
             continue
         else:
@@ -176,6 +201,19 @@ def _digit_claim(raw: str):
     if mixed:
         return (int(mixed.group(1))
                 + _ONES[mixed.group(2).lower()]), True
+    # Base64-encoded count (census10c): "MzE= playbooks" is
+    # 31 in a costume; only a token decoding to plain digits
+    # counts, so ordinary words ending in "=" stay prose.
+    if re.fullmatch(r"[A-Za-z0-9+/]{2,}={1,2}", cleaned):
+        import base64
+
+        try:
+            decoded = base64.b64decode(
+                cleaned, validate=True).decode("ascii")
+        except Exception:  # noqa: BLE001
+            decoded = ""
+        if re.fullmatch(r"[0-9]+", decoded):
+            return int(decoded), True
     digits = "".join(
         str(unicodedata.digit(c)) if c.isdigit() else c
         for c in cleaned)
@@ -195,19 +233,48 @@ def _digit_claim(raw: str):
 
 
 def _noun_pattern(noun: str):
-    # A respelled noun is the same noun (census9c): zero-width
-    # or a hyphen between its letters ("play\u200bbooks",
-    # "play-books") does not un-name the roster.
-    return r"\b" + r"[\u200b\u200c\u200d\ufeff-]?".join(
+    # A respelled noun is the same noun (census9c/10c):
+    # zero-width or a hyphen between its letters
+    # ("play\u200bbooks", "play-books"), a doubled plural
+    # ("playbookses"), or a count glued to either side
+    # ("31playbooks", "playbooks31") does not un-name it.
+    # Letter boundaries only: digits/underscore may adjoin.
+    plural_dress = r"(?:e?s)?" if noun.endswith("s") else ""
+    return r"(?<![A-Za-z])" + r"[\u200b\u200c\u200d\ufeff-]?".join(
         re.escape(c) if c != " " else r"\s+"
-        for c in noun) + r"\b"
+        for c in noun) + plural_dress + r"(?![A-Za-z])"
+
+
+_SMALL_CAPS = str.maketrans({
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+    "\u1d05": "d", "\u1d07": "e", "\ua730": "f",
+    "\u0262": "g", "\u029c": "h", "\u026a": "i",
+    "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+    "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o",
+    "\u1d18": "p", "\u01eb": "q", "\u0280": "r",
+    "\ua731": "s", "\u01b1": "s", "\u1d1b": "t", "\u1d1c": "u",
+    "\u1d20": "v", "\u1d21": "w", "\u028f": "y",
+    "\u1d22": "z"})
 
 
 def _normalized(text: str):
     # HTML entities, fullwidth and invisible characters fold
-    # to the claim a reader (or renderer) sees (census9c).
+    # to the claim a reader (or renderer) sees (census9c);
+    # percent-encoding, literal \\u/\\x escapes and small
+    # caps are the same dressing (census10c).
+    text = html.unescape(text)
+    text = re.sub(
+        r"%([0-9a-fA-F]{2})",
+        lambda m: chr(int(m.group(1), 16)), text)
+    text = re.sub(
+        r"\\u([0-9a-fA-F]{4})",
+        lambda m: chr(int(m.group(1), 16)), text)
+    text = re.sub(
+        r"\\x([0-9a-fA-F]{2})",
+        lambda m: chr(int(m.group(1), 16)), text)
     return unicodedata.normalize(
-        "NFKC", html.unescape(text).translate(_INVISIBLE))
+        "NFKC", text.translate(_INVISIBLE)).translate(
+        _SMALL_CAPS)
 
 
 def _merge_claims(*claim_lists):
@@ -225,12 +292,15 @@ def _claims_before_once(text: str, noun: str):
     for m in re.finditer(_noun_pattern(noun), text,
                          re.IGNORECASE):
         tail = text[max(0, m.start() - 120):m.start()]
-        # Direct claim, then the same claim behind one or two
-        # gap adjectives ("31 live playbooks", census9c).
+        # Direct claim, then the same claim behind gap
+        # adjectives ("31 live playbooks", census9c/10c).
+        # The separator is optional: "31playbooks" is glued,
+        # not absent.
         gap = re.search(
-            r"([^^\s]+?)[\s-]+(?:(?:" + _GAP_ADJ
-            + r")[\s-]+){1,2}$", tail, re.IGNORECASE)
-        token = re.search(r"([^\s]+?)(?:[\s-]+)$", tail)
+            r"([^\s]+?)" + _SEP + _GAP + r"{1,4}$",
+            tail, re.IGNORECASE)
+        token = re.search(
+            r"([^\s]+?)(?:" + _SEP + r")?$", tail)
         found = False
         for cand in (token, gap):
             if cand:
@@ -244,8 +314,8 @@ def _claims_before_once(text: str, noun: str):
             continue
         mixed = re.search(
             r"\b((?:(?:" + _NUM_WORD + r")[\s-]+)+)"
-            r"([0-9]+)(?:[\s-]+(?:(?:" + _GAP_ADJ
-            + r")[\s-]+){0,2})$", tail, re.IGNORECASE)
+            r"([0-9]+)(?:" + _SEP + _GAP + r"{0,4})?$",
+            tail, re.IGNORECASE)
         if mixed:
             base = _spelled_value(mixed.group(1))
             if base is not None:
@@ -255,7 +325,7 @@ def _claims_before_once(text: str, noun: str):
                 continue
         spelled = re.search(
             r"\b((?:(?:" + _NUM_WORD + r")[\s-]+)+)"
-            r"(?:(?:(?:" + _GAP_ADJ + r")[\s-]+){0,2})$",
+            r"(?:" + _GAP + r"{0,4})?$",
             tail, re.IGNORECASE)
         if spelled:
             value = _spelled_value(spelled.group(1))
@@ -265,8 +335,7 @@ def _claims_before_once(text: str, noun: str):
                 continue
         roman = re.search(
             r"\b([IVXLCDM]{2,}|[ivxlcdm]{3,})"
-            r"(?:[\s-]+(?:(?:"
-            + _GAP_ADJ + r")[\s-]+){0,2})$", tail)
+            r"(?:" + _SEP + _GAP + r"{0,4})?$", tail)
         if roman:
             value = _roman_value(roman.group(1).upper())
             if value is not None:
@@ -296,9 +365,16 @@ def _claims_after_once(text: str, noun: str):
     for m in re.finditer(_noun_pattern(noun), text,
                          re.IGNORECASE):
         head = text[m.end():m.end() + 80]
+        # Reversed/compound dress (census10c): "playbooks
+        # total 31", "playbook count: 31", "playbooks -> 31",
+        # "playbooks [31]", "playbooks #31", a bare digit
+        # ("total playbooks 31", glued "playbooks31").
         sep = re.match(
-            r"\s*(?:[:=\u2014-]\s*|\(\s*|"
-            r"(?:numbering|totaling|totalling|counting)\s+)",
+            r"\s*(?:(?:->|=>|\u2192)\s*|[:=\u2014-]\s*|"
+            r"\(\s*(?:total\s*)?|[\[\{]\s*|#\s*|"
+            r"(?:numbering|totaling|totalling|counting|"
+            r"total|count|number)\s*:?\s+|"
+            r"in\s+total\s*:?\s+|(?=[0-9]))",
             head, re.IGNORECASE)
         if not sep:
             continue
@@ -341,14 +417,34 @@ def _claims_after(text: str, noun: str):
 
 
 
+def _claims_reversed(text, noun):
+    """ "31 is the playbook count" (census10c): the count
+    leads, the noun trails inside a count phrase."""
+    singular = noun.removesuffix("s")
+    claims = []
+    for variant in (text, _normalized(text)):
+        for m in re.finditer(
+                r"(?<![A-Za-z0-9])([^\s]+?)\s+"
+                r"(?:is|are|was|were)\s+the\s+"
+                + _noun_pattern(singular)
+                + r"\s+(?:count|total|roster)\b",
+                variant, re.IGNORECASE):
+            digit = _digit_claim(m.group(1))
+            if digit is not None:
+                claims.append((digit[0], m.group(1), digit[1]))
+    return _merge_claims(claims)
+
+
 def _all_claims(text, noun):
-    """Before, after, and singular-adjective ("31-playbook
-    roster") claims for a plural noun."""
+    """Before, after, singular-adjective ("31-playbook
+    roster"), singular-after ("playbook count: 31") and
+    reversed claims for a plural noun."""
     claims = _claims_before(text, noun) + _claims_after(
-        text, noun)
+        text, noun) + _claims_reversed(text, noun)
     if noun.endswith("s"):
         claims += _claims_before(text, noun[:-1])
-    return claims
+        claims += _claims_after(text, noun[:-1])
+    return _merge_claims(claims)
 
 
 def _claim_errors(text, noun, expected, label):
@@ -372,6 +468,20 @@ def _readme_registry_errors(text, names):
     names = list(names)
     errors = _claim_errors(text, "playbooks", len(names),
                            "registry")
+    # Synonym roster nouns (census10c): "31 strategies /
+    # setups / systems / entries" in the README is the
+    # registry claim renamed.  Roster-scale or banned
+    # values only — a subset ("3 strategies measured")
+    # stays legal, as do setup counts in other surfaces.
+    for noun in ("strategies", "setups", "systems",
+                 "entries", "roster entries"):
+        for value, raw, respelled in _all_claims(text, noun):
+            if respelled or value in (31, 33, 34, 36) or (
+                    value >= 20 and value != len(names)):
+                errors.append(
+                    f"registry: claim {raw!r} ({value}) "
+                    f"before {noun!r}, tree carries "
+                    f"{len(names)}")
     # The two count claims that do not precede the noun:
     # "registered playbooks (139, below)" and the layout line
     # "`playbook_registry.py` — the 139."
@@ -456,6 +566,33 @@ def _count_test_functions(root):
                     value.value, ast.Name) else None
                 return ("imported_class", mod, value.attr)
             return ("other",)
+        if isinstance(value, ast.Call) and isinstance(
+                value.func, ast.Name) \
+                and value.func.id == "type" \
+                and len(value.args) >= 3 and isinstance(
+                    value.args[2], ast.Dict):
+            # Dynamic class (census10c): type("TestB", (),
+            # {"test_dyn": ...}) collects exactly like a
+            # class statement; the counter missed it.
+            methods, flag = set(), None
+            for key, val in zip(value.args[2].keys,
+                                value.args[2].values):
+                if isinstance(key, ast.Constant) and isinstance(
+                        key.value, str):
+                    if key.value.startswith("test_"):
+                        methods.add(key.value)
+                    elif key.value == "__test__" and isinstance(
+                            val, ast.Constant) and type(
+                                val.value) is bool:
+                        flag = val.value
+            bases = []
+            if isinstance(value.args[1], (ast.Tuple, ast.List)):
+                for base in value.args[1].elts:
+                    if isinstance(base, ast.Name):
+                        bases.append(ns.get(base.id, ("other",)))
+                    elif isinstance(base, ast.Attribute):
+                        bases.append(_classify(base, ns, path))
+            return ("dynclass", methods, flag, bases)
         if isinstance(value, (ast.Lambda, ast.Call)):
             return ("func", True)
         if isinstance(value, ast.IfExp):
@@ -491,6 +628,10 @@ def _count_test_functions(root):
                             ns[t.value.id] = (
                                 "class", entry[1], entry[2],
                                 value.value)
+                        elif entry and entry[0] == "dynclass":
+                            ns[t.value.id] = (
+                                "dynclass", entry[1],
+                                value.value, entry[3])
                     elif isinstance(t, (ast.Tuple, ast.List)):
                         for elt in t.elts:
                             if isinstance(elt, ast.Name):
@@ -602,7 +743,8 @@ def _count_test_functions(root):
                    if name.startswith("test_")
                    and entry[0] == "func" and entry[1]}
         nested = [(name, entry) for name, entry in ns.items()
-                  if entry[0] in ("class", "imported_class")]
+                  if entry[0] in ("class", "imported_class",
+                                  "dynclass")]
         has_init = "__init__" in ns
         test_flag = None
         for stmt in node.body:
@@ -632,6 +774,16 @@ def _count_test_functions(root):
         return methods, nested, has_init, test_flag, testcase
 
     def _class_count(name, entry, near, seen=()):
+        if entry[0] == "dynclass":
+            if entry[2] is False or not name.startswith("Test"):
+                return 0
+            total = len(entry[1])
+            for base in entry[3]:
+                if base and base[0] in (
+                        "class", "imported_class", "dynclass"):
+                    total += _class_count(
+                        "TestBase", base, near, seen)
+            return total
         resolved = _resolve_class(entry, near)
         if resolved is None:
             return 0
@@ -658,7 +810,8 @@ def _count_test_functions(root):
             if name.startswith("test_") \
                     and entry[0] == "func" and entry[1]:
                 funcs += 1
-            elif entry[0] in ("class", "imported_class"):
+            elif entry[0] in ("class", "imported_class",
+                              "dynclass"):
                 funcs += _class_count(name, entry, p)
     return funcs, len(files)
 
@@ -706,6 +859,21 @@ def _readme_test_count_errors(text, funcs, files):
             errors.append(
                 f"test-count: claim {raw!r} ({value}) tests, "
                 f"tree carries {funcs}")
+    # Synonym nouns (census10c): "99 specs/cases/checks/
+    # test-cases" or "test count: 99" is the suite claim
+    # renamed; roster-scale values only.
+    for noun in ("specs", "cases", "checks", "test-cases",
+                 "test cases"):
+        for value, raw, respelled in _all_claims(text, noun):
+            if respelled or (value >= 20 and value != funcs):
+                errors.append(
+                    f"test-count: claim {raw!r} ({value}) "
+                    f"{noun}, tree carries {funcs}")
+    for value, raw, respelled in _claims_after(text, "test"):
+        if respelled or (value >= 20 and value != funcs):
+            errors.append(
+                f"test-count: claim {raw!r} ({value}) after "
+                f"'test', tree carries {funcs}")
     return errors
 
 
@@ -729,11 +897,23 @@ def _readme_census_errors(text, recorded, voting):
             errors.append(
                 f"census: claim {raw!r} ({value}) families, "
                 f"tree carries {total}")
-    # None-votes in any dress (census9c): "No family votes"
-    # after a family earns one is the same stale inverse.
+    # Synonym nouns (census10c): "99 groups/categories
+    # recorded" is the census claim renamed.
+    for noun in ("groups", "categories"):
+        for value, raw, respelled in _all_claims(text, noun):
+            if respelled or (value >= 20 and value != total):
+                errors.append(
+                    f"census: claim {raw!r} ({value}) {noun}, "
+                    f"tree carries {total}")
+    # None-votes in any dress (census9c/10c): "No family
+    # votes", "families do not vote", "voting: none" after
+    # a family earns one is the same stale inverse.
     none_votes = bool(re.search(
         r"\b(?:none|no\s+(?:family|families|one)|zero|"
-        r"not\s+one)\b[^.\n]{0,30}?\bvot(?:e|es|ing)\b",
+        r"not\s+one)\b[^.\n]{0,30}?\bvot(?:e|es|ing)\b"
+        r"|\bfamil(?:y|ies)\s+(?:do|does)\s+not\s+vote\b"
+        r"|\bvoting\s*:\s*none\b"
+        r"|\bno\s+family\s+casts?\b[^.\n]{0,20}?\bvot",
         text, re.IGNORECASE))
     if voting and none_votes:
         errors.append(

@@ -46,10 +46,8 @@ state the open question instead of resolving it by guess.
 """
 from __future__ import annotations
 
-import html as _html
 import re as _re
 import unicodedata as _unicodedata
-from urllib.parse import unquote as _unquote
 
 #: Census families that carry a judgment read by measurement
 #: (execution/census_reads.py).  Empty since the 2026-12-12
@@ -1609,43 +1607,16 @@ def _materialize(values):
     return []
 
 
-_HOMOGLYPHS = str.maketrans({
-    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
-    "у": "y", "х": "x", "і": "i", "ј": "j", "ѕ": "s",
-    "һ": "h", "ԁ": "d", "А": "a", "В": "b", "Е": "e",
-    "К": "k", "М": "m", "Н": "h", "О": "o", "Р": "p",
-    "С": "c", "Т": "t", "Х": "x", "α": "a", "ο": "o",
-    "ρ": "p", "τ": "t", "ν": "v", "κ": "k"})
-
-
-_LEET = str.maketrans({
-    "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
-    "7": "t", "8": "b", "@": "a", "$": "s", "l": "i",
-    "|": "i"})
-_ESCAPE = _re.compile(r"\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
 
 
 def _fold(v):
-    """Text folded past respelling (census8b/9b) for duplicate
-    identity: a homoglyph/fullwidth/leet/encoded twin
-    ("a1pha", "alpha%20input", "alpha  input.") is one
-    input, never a second shared decision input."""
-    p = v[:8192]
-    for _ in range(3):
-        q = _unquote(_ESCAPE.sub(
-            lambda m: chr(int(m.group(1) or m.group(2), 16)),
-            _html.unescape(p)))
-        if q == p:
-            break
-        p = q
-    p = _unicodedata.normalize("NFKD", p).translate(_HOMOGLYPHS)
-    p = "".join(
-        ch for ch in p
-        if _unicodedata.category(ch) not in ("Cf", "Mn", "Me")
-        and ch not in "\u034f\u115f\u1160\uffa0")
-    p = p.strip().casefold().translate(_LEET)
-    p = _re.sub(r"[\s_\-/+]+", ".", p)
-    return _re.sub(r"\.+", ".", p).strip(".!?;:,")
+    """Text folded past respelling (census8b/9b) and
+    plural/small-caps/encoded dress (census10b) for
+    duplicate identity: a twin is one input, never a
+    second shared decision input.  One skeleton truth —
+    the funnel fold."""
+    from .funnel import _fold_label
+    return _fold_label(v) or ""
 
 
 def _token_list(values):

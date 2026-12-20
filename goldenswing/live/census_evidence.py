@@ -37,6 +37,7 @@ reason — never zeros, never invented values.
 """
 from __future__ import annotations
 
+import dataclasses
 import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
@@ -292,7 +293,19 @@ def _section(fn, *args):
         if isinstance(v, (list, tuple)):
             return [_copy(x, depth + 1) for x in _materialize(
                 v, 10000) or []]
-        return v
+        # Plain scalars only (census10b): an aliased custom
+        # object rode the snapshot and a sibling detector
+        # mutated it after recording — recorded evidence
+        # changed after the fact and was not JSON-shaped.
+        if v is None or type(v) is bool:
+            return v
+        if isinstance(v, str):
+            return str.__str__(v)
+        if isinstance(v, int):
+            return int.__int__(v)
+        if isinstance(v, float):
+            return float.__float__(v)
+        return None
 
     return _copy(out)
 
@@ -722,6 +735,17 @@ def census_snapshot(*, frame: pd.DataFrame | None, tf: str,
         un = _unavailable(
             f"detector failed ({_exc_name(exc)})")
         breakers, mitigation = dict(un), dict(un)
+    # Each detector gets its own cfg copy too (census10b):
+    # a callback mutating the shared cfg poisoned the
+    # sibling section and the caller's own config object.
+    # Peer frames are copied even as subclasses — a
+    # subclass peer passed by identity was mutated in
+    # place, rewriting the caller's frame to 2099.
+    def _peer(peer):
+        if isinstance(peer, pd.DataFrame):
+            return pd.DataFrame.copy(peer, deep=True)
+        return peer
+
     return {
         "status": "recorded",
         "frame": tf if type(tf) is str and tf in _KNOWN_TFS
@@ -732,18 +756,16 @@ def census_snapshot(*, frame: pd.DataFrame | None, tf: str,
                  "family carries decision weight "
                  "(execution/census_reads.py, measured)",
         "chart_patterns": _section(
-            chart_patterns_snapshot, frame.copy(), cfg),
+            chart_patterns_snapshot, frame.copy(),
+            dataclasses.replace(cfg)),
         "premium_discount": _section(
             premium_discount_snapshot, frame.copy()),
         "breaker_blocks": breakers,
         "mitigation_blocks": mitigation,
         "relative_strength": _section(
             relative_strength_snapshot,
-            h1_frame.copy()
-            if type(h1_frame) is pd.DataFrame else h1_frame,
-            dxy_frame.copy()
-            if type(dxy_frame) is pd.DataFrame else dxy_frame,
-            cfg),
+            _peer(h1_frame), _peer(dxy_frame),
+            dataclasses.replace(cfg)),
         "candles": _section(candles_snapshot, frame.copy())}
 
 

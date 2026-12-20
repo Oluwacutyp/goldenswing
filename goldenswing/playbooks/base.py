@@ -508,6 +508,65 @@ _CONFIG_ATTRS = ("spread", "_m1", "_m5", "_m15", "_h1",
                  "_h4", "_d1")
 
 
+def _forecast_copy(value):
+    """An unaliased forecast table for a callback body
+    (census10a): a scan/check body rewriting the shared
+    table's scores poisoned every later playbook's
+    confluence read while identity read clean.  The table
+    is a handful of horizon rows; copying its mapping(s)
+    is cheap, unlike the per-bar states list."""
+    if type(value) is dict:
+        return {k: (dict(v) if type(v) is dict else v)
+                for k, v in value.items()}
+    try:
+        clone = copy.copy(value)
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - uncopyable rides
+        return value
+    try:
+        for attr, item in list(vars(clone).items()):
+            if type(item) is dict:
+                setattr(clone, attr, dict(item))
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001,S110 - best effort
+        pass
+    return clone
+
+
+def _forecast_changed_restore(original, snapshot) -> bool:
+    """True when a callback rewrote the forecast table's
+    contents; the snapshot contents are restored in place
+    either way they can be (census10a)."""
+    if original is None or snapshot is None:
+        return original is not snapshot
+    changed = False
+    try:
+        if type(original) is dict and type(snapshot) is dict:
+            if original != snapshot:
+                changed = True
+                original.clear()
+                original.update(snapshot)
+            return changed
+        for attr, want in list(vars(snapshot).items()):
+            if type(want) is not dict:
+                continue
+            current = getattr(original, attr, None)
+            if type(current) is not dict or current != want:
+                changed = True
+                if type(current) is dict:
+                    current.clear()
+                    current.update(want)
+                else:
+                    setattr(original, attr, dict(want))
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - unreadable is changed
+        return True
+    return changed
+
+
 def _config_snapshot(pb) -> dict:
     snap = {}
     inst = getattr(pb, "__dict__", {})
@@ -1409,6 +1468,9 @@ def _wrap_candidates(fn):
             if type(ctx_obj.trap_features) is pd.DataFrame:
                 ctx_obj.trap_features = \
                     ctx_obj.trap_features.copy(deep=True)
+            if ctx_obj.forecast_table is not None:
+                ctx_obj.forecast_table = _forecast_copy(
+                    ctx_obj.forecast_table)
             try:
                 out = fn(self, *args, **kwargs)
             finally:
@@ -1989,6 +2051,8 @@ def _wrap_check(fn):
                           value.forecast_table)
                 states = list(value.states) \
                     if type(value.states) is list else None
+                forecast_snap = _forecast_copy(fields[6]) \
+                    if fields[6] is not None else None
 
                 def restore_ctx():
                     changed = value.df is not fields[0] \
@@ -2000,6 +2064,9 @@ def _wrap_check(fn):
                         or value.forecast_table is not fields[6] \
                         or (states is not None
                             and value.states != states)
+                    if _forecast_changed_restore(
+                            fields[6], forecast_snap):
+                        changed = True
                     if changed:
                         (value.df, value.instrument,
                          value.years, value.start_balance,

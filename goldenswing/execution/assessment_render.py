@@ -128,9 +128,13 @@ def _snapshot(obj, depth=0, budget=None):
                 out[name] = _snapshot(value, depth + 1, budget)
         return out
     if isinstance(obj, (list, tuple)):
-        items = (list.__getitem__(obj, slice(200))
+        # 1000, not 200 (census10b): a dissenting evidence
+        # item past position 200 was truncated out of the
+        # snapshot before the dissent scan ever saw it.
+        # The node budget still bounds total work.
+        items = (list.__getitem__(obj, slice(1000))
                  if isinstance(obj, list)
-                 else tuple.__getitem__(obj, slice(200)))
+                 else tuple.__getitem__(obj, slice(1000)))
         return [_snapshot(v, depth + 1, budget) for v in items]
     return None
 
@@ -141,8 +145,9 @@ def _get(mapping, key):
 
 
 _SECRET_WORDS = ("password", "passwd", "apikey", "secret",
-                 "token", "bearer", "credential", "cookie",
-                 "authorization", "privatekey")
+                 "token", "t0ken", "bearer", "credential",
+                 "cookie", "authorization", "privatekey",
+                 "seedphrase", "mnemonic")
 _SECRET_SHAPE = _re.compile(
     r"(://|(?:^|\s)(?:/[\w.-]+){2,}|~/|\.\./"
     r"|[A-Za-z]:\\\\|\\\\[\w.-]+\\"
@@ -151,13 +156,15 @@ _SECRET_SHAPE = _re.compile(
     r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
     r"[A-Za-z0-9_-]{4,}"
     r"|(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,}"
-    r"|\bAKIA[0-9A-Z]{16}\b"
+    r"|AKIA[0-9A-Z]{12,}"
     # Census8c provider-token shapes, email identity, UUID.
     r"|\bauth\s*[:=]\s*\S+"
     r"|-{3,}BEGIN [A-Z ]*PRIVATE KEY-{3,}"
-    r"|\b(?:sk-(?:proj-)?|ghp_|gho_|github_pat_|glpat-|npm_"
-    r"|pypi-|hf_|xox[baprs]-)[A-Za-z0-9_-]{8,}"
-    r"|\bAIza[A-Za-z0-9_-]{20,}"
+    # Compound/underscore/dotted dress (census10c).
+    r"|(?:sk[-_.](?:proj[-_.])?|ghp[-_.]|gho[-_.]|"
+    r"github_pat[-_.]|glpat[-_.]|npm[-_.]|pypi[-_.]|hf[-_.]|"
+    r"xox[baprs][-_.])[A-Za-z0-9_-]{8,}"
+    r"|AIza[A-Za-z0-9_-]{20,}"
     r"|\b[\w.+-]+@[\w-]+\.[\w.-]+\b"
     r"|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b)")
@@ -170,13 +177,15 @@ _DRESSED_FORGED = frozenset({
     "apikey", "bearer", "credential", "credentials",
     "privatekey", "auth"})
 _DRESSED_SHAPE = _re.compile(
-    r"(?i)(?:\b(?:sk-(?:proj-|live-)?|sk_live_|sk_test_|"
-    r"ghp_|gho_|github_pat_|glpat-|xai-|hf_|npm_|pypi-|"
-    r"dop_v1_|xox[baprs]-)[A-Za-z0-9_-]{3,}"
+    r"(?i)(?:(?:sk[-_.](?:proj[-_.]|live[-_.])?|"
+    r"sk_live[-_.]|sk_test[-_.]|ghp[-_.]|gho[-_.]|"
+    r"github_pat[-_.]|glpat[-_.]|xai[-_.]|hf[-_.]|npm[-_.]|"
+    r"pypi[-_.]|dop_v1[-_.]|xox[baprs][-_.])"
+    r"[A-Za-z0-9_-]{3,}"
     r"|\bSG\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
     r"|\b(?:session|chat|owner|mirror|account)[ _-]?id"
     r"\b[^0-9A-Za-z-]{0,4}\S+"
-    r"|\bAKIA[0-9A-Z]{12,}"
+    r"|AKIA[0-9A-Z]{12,}"
     r"|\b(?:owner|mirror|chat)[ _-]?id\b[^0-9-]{0,4}"
     r"-?\d{5,}|\bmirror\b[^0-9-]{0,4}-?\d{7,})")
 
@@ -204,9 +213,16 @@ def _claim_skeleton(text: str) -> str:
         _HOMOGLYPHS).casefold()
     # Small-cap / superscript lookalikes NFKD leaves alone.
     folded = folded.translate(str.maketrans({
-        "ᴛ": "t", "ᴀ": "a", "ᴋ": "k", "ᴇ": "e", "ʟ": "l",
-        "ɪ": "i", "ᴠ": "v", "ꜱ": "s", "ɢ": "g", "ɴ": "n",
-        "ᵀ": "t", "ᴬ": "a", "ᴷ": "k", "ᴱ": "e"}))
+        "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+        "\u1d05": "d", "\u1d07": "e", "\ua730": "f",
+        "\u0262": "g", "\u029c": "h", "\u026a": "i",
+        "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+        "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o",
+        "\u1d18": "p", "\u0280": "r", "\ua731": "s",
+        "\u01b1": "s", "\u1d1b": "t", "\u1d1c": "u",
+        "\u1d20": "v", "\u1d21": "w", "\u028f": "y",
+        "\u1d22": "z", "ᵀ": "t", "ᴬ": "a", "ᴷ": "k",
+        "ᴱ": "e"}))
     return folded
 
 
@@ -308,10 +324,14 @@ def _is_secret_text(text: str) -> bool:
     compact = _re.sub(r"[^a-z0-9]", "", _fold(text))
     if any(word in compact for word in _SECRET_WORDS):
         return True
+    skeleton = _claim_skeleton(text)
     if _SECRET_SHAPE.search(text) \
             or _SECRET_SHAPE.search(_fold(text)) \
             or _SECRET_SHAPE.search(_squashed(text)) \
-            or _re.search(r"AKIA[0-9A-Z]{12,}",
+            or _SECRET_SHAPE.search(skeleton) \
+            or _SECRET_SHAPE.search(_squashed(skeleton)) \
+            or _SECRET_SHAPE.search(_squashed(skeleton)[::-1]) \
+            or _re.search(r"(?i)AKIA[0-9A-Z]{12,}",
                           _squashed(text)):
         return True
     return any(len(tok) >= 32 and tok.isalnum()
@@ -1027,26 +1047,15 @@ def _coverage_line(markers: dict) -> str:
 
 
 
-_ITEM_LEET = str.maketrans({
-    "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
-    "7": "t", "8": "b", "@": "a", "$": "s", "l": "i",
-    "|": "i"})
 
 
 def _item_skeleton(text: str) -> str:
     """Evidence-item identity past leet/encoded/separator
-    dress (census9b): "a1pha setup" is "alpha setup"."""
-    import html as _html
-    from urllib.parse import unquote as _unquote
-    p = text[:8192]
-    for _ in range(3):
-        q = _unquote(_html.unescape(p))
-        if q == p:
-            break
-        p = q
-    p = _fold(p).translate(_ITEM_LEET)
-    p = _re.sub(r"[\s_\-/+]+", ".", p)
-    return _re.sub(r"\.+", ".", p).strip(".!?;:,").casefold()
+    dress (census9b) and plural/small-caps/compound dress
+    (census10b): "a1pha setups" is "alpha setup".  One
+    skeleton truth — the funnel fold, squashed."""
+    from .funnel import _fold_label
+    return (_fold_label(text) or "").replace(".", "")
 
 
 def _grouped_evidence_section(items: list[dict],
@@ -1058,16 +1067,22 @@ def _grouped_evidence_section(items: list[dict],
     seen = set()
     # Dissent wins (census9b, funnel parity): an item claimed
     # both ways renders once, against — never as breadth.
+    # The scan reads past the display cap (census10b):
+    # truncation at 200/50 hid dissent behind filler, and
+    # a synonym stance ("against") is dissent too.
     dissent = set()
-    for it in list(items)[:200] if isinstance(
-            items, (list, tuple)) else []:
+    rows = list(items)[:10000] if isinstance(
+        items, (list, tuple)) else []
+    for it in rows:
         if isinstance(it, dict) \
-                and _get(it, "stance") == "contradictory":
+                and _get(it, "stance") != "supporting":
             name = _clean_text(_get(it, "item"), "", 256)
             if name:
-                dissent.add(_item_skeleton(name))
-    for it in list(items)[:200] if isinstance(
-            items, (list, tuple)) else []:
+                ident = _item_skeleton(name)
+                dissent.add(ident)
+                dissent.add(ident[::-1])
+    candidates = []
+    for it in rows:
         if not isinstance(it, dict):
             continue
         item = _clean_text(_get(it, "item"), "", 256)
@@ -1086,14 +1101,25 @@ def _grouped_evidence_section(items: list[dict],
         # encoded twin in another group is one fact, and a
         # supporting claim of a dissented item is dropped.
         identity = _item_skeleton(item)
-        if identity in seen or (
+        if identity in seen or identity[::-1] in seen or (
                 stance == "supporting"
-                and identity in dissent):
+                and (identity in dissent
+                     or identity[::-1] in dissent)):
             continue
         seen.add(identity)
-        clean_items.append((group, stance, item, det, ts))
-        if len(clean_items) >= 50:
-            break
+        candidates.append((group, stance, item, det, ts))
+    # Dissent is never the part truncation drops (10b):
+    # contradictory items claim display slots first,
+    # supporting fills the rest, original order restored.
+    if len(candidates) > 50:
+        keep = [i for i, c in enumerate(candidates)
+                if c[1] == "contradictory"][:50]
+        keep += [i for i, c in enumerate(candidates)
+                 if c[1] != "contradictory"
+                 ][:50 - len(keep)]
+        clean_items = [candidates[i] for i in sorted(keep)]
+    else:
+        clean_items = candidates
     if not clean_items:
         return ["Evidence:", "  \u2796 none recorded"]
     by_group: dict = {}

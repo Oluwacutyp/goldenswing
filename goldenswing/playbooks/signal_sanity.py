@@ -19,6 +19,9 @@ floors and validated bands stay with their owners.
 """
 from __future__ import annotations
 
+import base64
+import binascii
+import codecs
 import copy
 import datetime
 import html
@@ -58,6 +61,15 @@ _CONFUSABLES = {
 
 _LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a",
                        "5": "s", "7": "t", "@": "a", "$": "s"})
+
+#: Small-caps letters (census10a): "ᴛᴏᴋᴇɴ" / "ꞯᴍ" are the
+#: word they dress as; NFKC does not fold them.
+_SMALL_CAPS = str.maketrans({
+    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
+    "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
+    "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
+    "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+    "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
 
 
 def _decoded_text(plain: str) -> str:
@@ -104,6 +116,7 @@ def normalize_key(key) -> str | None:
     # Combining marks and format chars (soft hyphen) are
     # respelling too, never a distinct fact identity.
     text = unicodedata.normalize("NFKC", text).casefold()
+    text = text.translate(_SMALL_CAPS)
     text = "".join(_CONFUSABLES.get(ch, ch) for ch in text)
     text = unicodedata.normalize("NFKD", text)
     text = "".join(ch for ch in text
@@ -149,18 +162,33 @@ def facts_keys_ok(context: dict, known) -> bool:
 #: folds encodings/respellings first: "t%6fken=" and the
 #: fullwidth spelling are the same credential key.
 _SECRET_KEYS = frozenset({
-    "token", "accesstoken", "authtoken", "refreshtoken",
-    "apikey", "secret", "clientsecret", "password",
-    "passwd", "pwd", "credential", "credentials",
-    "privatekey", "accesskey", "sessionid", "cookie",
-    "authorization", "bearer",
+    "token", "tokens", "accesstoken", "authtoken",
+    "refreshtoken", "apitoken", "sessiontoken",
+    "bearertoken", "apikey", "secret", "secrets",
+    "secretkey", "clientsecret", "password", "passwords",
+    "passphrase", "passcode", "passwd", "pwd",
+    "credential", "credentials", "privatekey",
+    "accesskey", "authkey", "signingkey", "sessionid",
+    "cookie", "authorization", "bearer", "mnemonic",
+    "seedphrase",
 })
 _SECRET_RE = re.compile(
-    r"(?<![a-z0-9])(?:token|api[_-]?key|secret|password|"
-    r"passwd|pwd|auth|credential|private[_-]?key|"
-    r"access[_-]?key)"
+    r"(?<![a-z0-9])(?:[a-z]+[_-])?(?:tokens?|"
+    r"api[_-]?(?:key|token)|secrets?(?:[_-]?key)?|"
+    r"passwords?|passphrase|passcode|passwd|pwd|"
+    r"auth(?:[_-]?token)?|credentials?|"
+    r"private[_-]?key|access[_-]?(?:key|token)|"
+    r"session[_-]?token|bearer[_-]?token)"
+    r"(?:[_-](?:value|key|token))?"
     r"\s*(?:[:=;|>]|\s+(?:is|was)\s+)\s*"
-    r"(?:bearer\s+|basic\s+)?[^\s\"',}]{4,}"
+    r"(?:bearer\s+|basic\s+)?[^\s\"\',}]{4,}"
+    # Reversed key dress (census10a): nekot=... is token=...
+    r"|(?<![a-z0-9])(?:nekot|drowssap|terces|esaphssap)"
+    r"\s*[:=]\s*[^\s\"\',}]{4,}"
+    # Space-separated value with a digit in it: honest
+    # prose ("token resistance") carries no digit value.
+    r"|(?<![a-z0-9])(?:token|password|secret|passphrase|"
+    r"passcode)\s+(?=[^\s]*\d)[a-z0-9._~+/=-]{8,}"
     r"|(?<![a-z0-9])bearer\s+[a-z0-9._~+/=-]{4,}"
     r"|-----begin [a-z ]*private key-----"
     r"|\bgh[pousr]_[a-z0-9]{20,}\b"
@@ -173,6 +201,7 @@ _SECRET_RE = re.compile(
     r"|\baiza[a-z0-9_-]{35}\b"
     r"|\b(?:hf|npm)_[a-z0-9]{20,}\b"
     r"|\bpypi-[a-z0-9_-]{16,}\b")
+_BLOB_RE = re.compile(r"[A-Za-z0-9+/=_-]{12,}")
 
 
 def _folded_for_secret(text: str) -> str:
@@ -181,18 +210,84 @@ def _folded_for_secret(text: str) -> str:
         return text.casefold().translate(_LEET)
     folded = unicodedata.normalize(
         "NFKC", _decoded_text(text)).casefold()
-    return folded.translate(_LEET)
+    return folded.translate(_SMALL_CAPS).translate(_LEET)
 
 
-def secret_shaped(value) -> bool:
-    """True when text carries a credential-shaped value."""
+def _decoded_blobs(text: str):
+    """Base64/hex blobs in text, decoded (census10a): an
+    encoded ``token=...`` is the credential it encodes.
+    Canonical re-encode only, so an honest long word
+    decoding to gibberish invents nothing."""
+    for blob in _BLOB_RE.findall(text)[:32]:
+        core = blob.rstrip("=")
+        if len(core) % 4 == 1:
+            continue
+        padded = core + "=" * (-len(core) % 4)
+        for decoder, encoder in (
+                (base64.b64decode, base64.b64encode),
+                (base64.urlsafe_b64decode,
+                 base64.urlsafe_b64encode)):
+            try:
+                raw = decoder(padded, validate=False) \
+                    if decoder is base64.b64decode \
+                    else decoder(padded)
+                decoded = raw.decode("ascii", "strict")
+            except (binascii.Error, UnicodeDecodeError,
+                    ValueError):
+                continue
+            if encoder(raw).decode().rstrip("=") == core \
+                    and decoded.isprintable():
+                yield decoded
+                break
+        if len(blob) % 2 == 0 and re.fullmatch(
+                r"[0-9a-fA-F]+", blob):
+            try:
+                decoded = bytes.fromhex(blob).decode(
+                    "ascii", "strict")
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if decoded.isprintable():
+                yield decoded
+
+
+def secret_shaped(value, _depth=0) -> bool:
+    """True when text carries a credential-shaped value,
+    in plain, synonym/plural/compound, small-caps,
+    reversed or encoded dress (census10a)."""
     if type(value) is not str:
         return False
-    return bool(_SECRET_RE.search(_folded_for_secret(value)))
+    if _SECRET_RE.search(_folded_for_secret(value)):
+        return True
+    if _depth >= 2 or len(value) > 10000:
+        return False
+    return any(secret_shaped(decoded, _depth + 1)
+               for decoded in _decoded_blobs(value))
 
 
 def secret_fact_key(key) -> bool:
-    return normalize_key(key) in _SECRET_KEYS
+    norm = normalize_key(key)
+    if norm is None:
+        return False
+    if norm in _SECRET_KEYS:
+        return True
+    # Compound dress: auth_token_value / my_secret /
+    # token_value are the credential key they compound.
+    if norm != "secretary" and (
+            norm.endswith(("token", "tokens", "secret",
+                           "secrets", "password",
+                           "passphrase", "credential",
+                           "credentials"))
+            or norm.startswith(("token", "secret",
+                                "password", "passphrase"))):
+        return True
+    # Reversed / rot13 / encoded key dress.
+    plain = str.__str__(key) if isinstance(key, str) else ""
+    candidates = [plain[::-1],
+                  codecs.encode(plain, "rot_13")
+                  if plain.isascii() else ""]
+    candidates.extend(_decoded_blobs(plain))
+    return any(normalize_key(c) in _SECRET_KEYS
+               for c in candidates if c)
 
 
 def secret_free_facts(value, _depth=0, _budget=None) -> bool:
@@ -528,6 +623,13 @@ def snapshot_signal(signal) -> dict | None:
                 return None
             if isinstance(first, (list, tuple)):
                 first = list(first)
+            elif attr == "live_context" \
+                    and isinstance(first, dict):
+                # Plain unaliased facts (census10a): the
+                # snapshot aliased the dict, so a check body
+                # rewriting live_context in place poisoned
+                # the facts the restore claimed to restore.
+                first = _plain_copy(first)
             snap[attr] = first
     except (KeyboardInterrupt, GeneratorExit):
         raise

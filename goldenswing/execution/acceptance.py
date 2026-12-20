@@ -186,6 +186,49 @@ def run_acceptance(runner, as_of, *, now=None) -> dict:
     duplicate keys fail closed, never forge a PASS."""
     as_of_ts = _to_utc_ts(as_of)
     checks: dict[str, dict] = {}
+    # Callback TOCTOU (census10c): keeper/health/journal/
+    # commit callbacks run between the checks; evidence a
+    # later callback destroys or swaps was checked in a
+    # state that no longer exists at verdict time.  The
+    # identity/state first read is re-verified before any
+    # verdict is derived.
+    _evidence: dict = {"run_id": getattr(runner, "_run_id", None)}
+
+    def _evidence_intact() -> bool:
+        if getattr(runner, "_run_id", None) != _evidence["run_id"]:
+            return False
+        if "tick_count" in _evidence and getattr(
+                runner, "_tick_count", None) != _evidence[
+                    "tick_count"]:
+            return False
+        if "frames" in _evidence:
+            stack_now = getattr(runner, "_stack", None)
+            frames_now = getattr(stack_now, "frames", None)
+            if frames_now is not _evidence["frames"]:
+                return False
+            if type(frames_now) is not dict or any(
+                    tf not in frames_now
+                    or _frame_end(frames_now.get(tf), tf)
+                    != _evidence["frame_ends"].get(tf)
+                    for tf in _evidence["frame_ends"]):
+                return False
+        if "last_processed" in _evidence:
+            lp_now = getattr(runner, "_last_processed", None)
+            if lp_now is not _evidence["last_processed_obj"] \
+                    or lp_now != _evidence["last_processed"]:
+                return False
+        return True
+
+    def _fail_if_mutated() -> None:
+        if not _evidence_intact():
+            detail = ("evidence mutated during acceptance "
+                      "(callback TOCTOU) — checked state no "
+                      "longer exists")
+            checks["feed_connected"] = _check(
+                "feed_connected", False, detail)
+            if "provenance_complete" in checks:
+                checks["provenance_complete"] = _check(
+                    "provenance_complete", False, detail)
 
     stack = getattr(runner, "_stack", None)
     frames = getattr(stack, "frames", None)
@@ -202,6 +245,9 @@ def run_acceptance(runner, as_of, *, now=None) -> dict:
             missing.append(tf)
         else:
             frame_ends[tf] = end
+    if frames_ok:
+        _evidence["frames"] = frames
+        _evidence["frame_ends"] = dict(frame_ends)
     checks["feed_connected"] = _check(
         "feed_connected", frames_ok and not missing,
         ("all seven feed TFs served real OHLC bars"
@@ -218,6 +264,8 @@ def run_acceptance(runner, as_of, *, now=None) -> dict:
     if type(last_processed) is not dict or _dup_keys(last_processed):
         fresh_bad.append("last_processed is not an exact dict")
         last_processed = {}
+    _evidence["last_processed_obj"] = last_processed
+    _evidence["last_processed"] = dict(last_processed)
     if as_of_ts is None:
         fresh_bad.append("as_of unparseable")
     else:
@@ -285,6 +333,7 @@ def run_acceptance(runner, as_of, *, now=None) -> dict:
 
     health = getattr(runner, "_health", None)
     tick_count = getattr(runner, "_tick_count", None)
+    _evidence["tick_count"] = tick_count
     if now is None:
         last_tick = getattr(runner, "_last_tick", None)
         now = (last_tick.get("time")
@@ -325,7 +374,9 @@ def run_acceptance(runner, as_of, *, now=None) -> dict:
                      "lifecycle_ledger_counting",
                      "provenance_complete"):
             checks[name] = _check(name, False, journal_error)
-        return _verdict(runner, checks)
+        _fail_if_mutated()
+        return _verdict(runner, checks,
+                        run_id=_evidence["run_id"])
 
     def _is(rec, type_name, playbook=None):
         return _exact_str(rec.get("type"), (type_name,)) and (
@@ -409,8 +460,11 @@ def run_acceptance(runner, as_of, *, now=None) -> dict:
     mismatched = [r.get("type") for r in this_run
                   if type(r.get("commit")) is not str
                   or r["commit"] != commit]
+    dirty_values = {r.get("dirty_tree") for r in exact_records
+                    if type(r.get("dirty_tree")) is bool}
     ok = (bool(records) and not junk_records and not missing_prov
           and bool(this_run) and not mismatched
+          and len(dirty_values) <= 1
           and _exact_str(commit)
           and commit.strip().casefold() != "unknown")
     detail = (f"{len(records)} records; missing provenance on "
@@ -419,23 +473,39 @@ def run_acceptance(runner, as_of, *, now=None) -> dict:
               f"mis-stamped on {mismatched[:3]}")
     checks["provenance_complete"] = _check(
         "provenance_complete", ok, detail)
-    return _verdict(runner, checks)
+    _fail_if_mutated()
+    # Commit/run_id are the values provenance checked —
+    # never re-read through a callback at verdict time
+    # (census10c commit-swap PASS).
+    return _verdict(
+        runner, checks, commit=commit, run_id=run_id,
+        expected_dirty=(next(iter(dirty_values))
+                        if len(dirty_values) == 1 else None))
 
 
-def _verdict(runner, checks: dict) -> dict:
+_UNSET = object()
+
+
+def _verdict(runner, checks: dict, commit=_UNSET,
+             run_id=_UNSET, expected_dirty=None) -> dict:
     """PASS is derived: exactly the eight required checks, each
     ok exactly True with a named detail, plus real provenance.
-    An empty/truthy check set is a bare PASS — never one."""
-    try:
-        commit = runner._build_commit()
-    except Exception:  # noqa: BLE001 - verdict still reports
-        commit = "unknown"
+    An empty/truthy check set is a bare PASS — never one.
+    Commit/run_id, when the caller already checked them, are
+    used as checked — a second callback read swapped the
+    commit after provenance passed (census10c)."""
+    if commit is _UNSET:
+        try:
+            commit = runner._build_commit()
+        except Exception:  # noqa: BLE001 - verdict reports
+            commit = "unknown"
     try:
         snap = runner._source_snapshot()
     except Exception:  # noqa: BLE001 - verdict still reports
         snap = None
     dirty = snap.get("dirty_tree") if type(snap) is dict else None
-    run_id = getattr(runner, "_run_id", None)
+    if run_id is _UNSET:
+        run_id = getattr(runner, "_run_id", None)
     ok = (type(checks) is dict
           and set(checks) == set(REQUIRED_CHECKS)
           and all(type(c) is dict and c.get("ok") is True
@@ -444,7 +514,9 @@ def _verdict(runner, checks: dict) -> dict:
           and _exact_str(commit)
           and commit.strip().casefold() != "unknown"
           and _exact_str(run_id)
-          and type(dirty) is bool)
+          and type(dirty) is bool
+          and (expected_dirty is None
+               or dirty is expected_dirty))
     return {"verdict": "PASS" if ok else "FAIL", "checks": checks,
             "run_id": run_id if type(run_id) is str else None,
             "commit": commit if type(commit) is str else "unknown",

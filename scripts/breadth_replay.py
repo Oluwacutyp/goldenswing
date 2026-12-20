@@ -3,6 +3,7 @@
 Usage: python scripts/breadth_replay.py [--out PATH]
 """
 import argparse
+import html
 import json
 import math
 import re
@@ -55,6 +56,10 @@ def _json_safe(obj, _seen=None, _depth=0):
         for k, v in obj.items():
             key = k if type(k) is str else (
                 str(k) if type(k) is int else None)
+            if key is not None and _secret_shaped(key):
+                # A secret-shaped KEY leaks exactly like a
+                # value (census10c): row names are JSON keys.
+                key = "[redacted]"
             if key is None or key in out:
                 continue
             out[key] = _json_safe(v, _seen, _depth + 1)
@@ -74,9 +79,13 @@ def _json_safe(obj, _seen=None, _depth=0):
 _SECRET_SHAPE = re.compile(
     r"(?i)(pass\s*word|passwd|api[ _-]?key|secret|token|"
     r"bearer|credential|cookie|authorization"
-    r"|\b(?:sk-(?:proj-)?|ghp_|gho_|github_pat_|glpat-|npm_"
-    r"|pypi-|hf_|xox[baprs]-)[A-Za-z0-9_-]{8,}"
-    r"|\bAKIA[0-9A-Z]{12,}|\bAIza[A-Za-z0-9_-]{20,}"
+    # Compound/underscore/dotted dress (census10c):
+    # "xsk-proj-...", "sk_proj_...", "sk.proj...." carry
+    # no word boundary / hyphen for the old shape to see.
+    r"|(?:sk[-_.](?:proj[-_.])?|ghp[-_.]|gho[-_.]|"
+    r"github_pat[-_.]|glpat[-_.]|npm[-_.]|pypi[-_.]|hf[-_.]|"
+    r"xox[baprs][-_.])[A-Za-z0-9_-]{8,}"
+    r"|AKIA[0-9A-Z]{12,}|AIza[A-Za-z0-9_-]{20,}"
     r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
     r"[A-Za-z0-9_-]{4,}"
     r"|\b[\w.+-]+@[\w-]+\.[\w.-]+\b"
@@ -84,9 +93,38 @@ _SECRET_SHAPE = re.compile(
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
     r"|(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,})")
 
+_SMALL_CAPS = str.maketrans({
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+    "\u1d05": "d", "\u1d07": "e", "\ua730": "f",
+    "\u0262": "g", "\u029c": "h", "\u026a": "i",
+    "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+    "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o",
+    "\u1d18": "p", "\u0280": "r", "\ua731": "s",
+    "\u01b1": "s", "\u1d1b": "t", "\u1d1c": "u",
+    "\u1d20": "v", "\u1d21": "w", "\u028f": "y",
+    "\u1d22": "z"})
+
+
+def _secret_fold(text):
+    """Decoded/squashed readings (census10c): entity,
+    percent, small-caps and spaced dress fold to the
+    secret a reader reconstructs; the reversed reading
+    catches a secret written backwards."""
+    decoded = html.unescape(text)
+    decoded = re.sub(
+        r"%([0-9a-fA-F]{2})",
+        lambda m: chr(int(m.group(1), 16)), decoded)
+    decoded = unicodedata.normalize(
+        "NFKC", decoded).translate(_SMALL_CAPS)
+    squashed = re.sub(r"\s+", "", decoded)
+    return decoded, squashed, squashed[::-1]
+
 
 def _secret_shaped(text):
-    return bool(_SECRET_SHAPE.search(text)) or any(
+    if any(_SECRET_SHAPE.search(variant)
+           for variant in (text,) + _secret_fold(text)):
+        return True
+    return any(
         len(tok) >= 32 and tok.isalnum()
         for tok in text.split())
 
@@ -98,6 +136,11 @@ def _safe_label(value, fallback="row"):
     long-token shapes carry no secret keyword and rendered
     verbatim (truncated at 64 chars, still a leak)."""
     if type(value) is not str:
+        return fallback
+    if _secret_shaped(value):
+        # Check the raw spelling too: cleaning strips
+        # "#"/"=" and un-dresses an entity-encoded secret
+        # past the shape check (census10c).
         return fallback
     clean = " ".join(
         "".join(c if c.isprintable() else " "
@@ -135,7 +178,10 @@ def _row_sound(s):
                    for k in ("exp", "total", "pf", "h1", "h2"))
     if not (fin(exp, 1e6) and fin(total, 1e9)):
         return False
-    if abs(total - exp * n) > 0.01 * n + 0.05:
+    # stats() rounds exp to 3dp and total to 1dp, so the
+    # honest slack is 0.0005*n + 0.05 — the old 0.01*n
+    # waved a 10%-inflated total through (census10c).
+    if abs(total - exp * n) > 0.0005 * n + 0.06:
         return False
     for key, half_n in (("h1", n1), ("h2", n2)):
         v = s.get(key)
@@ -157,11 +203,21 @@ def _row_sound(s):
         return False
     if pf == 0 and total >= -0.05:
         return False
+    # Boundary dressing (census10c): pf<1 is a negative
+    # total and pf>1 a positive one, whatever the rounded
+    # total says; exp (3dp) fixes the sign past its slack.
+    if exp > 0.0005 and pf is not None and pf < 1:
+        return False
+    if exp < -0.0005 and (pf is None or pf > 1):
+        return False
     # Halves recompose exp even when one half is empty — the
     # surviving half IS the expectancy (census8c).
     recomposed = ((s["h1"] * n1 if n1 else 0)
                   + (s["h2"] * n2 if n2 else 0)) / n
-    return abs(recomposed - exp) <= 0.01
+    # Halves/exp round to 3dp: honest recompose slack is
+    # ~0.001.  The old 0.01 let an earner exp ride on two
+    # negative halves (census10c).
+    return abs(recomposed - exp) <= 0.0015
 
 
 _CONFUSABLES = str.maketrans({
@@ -178,22 +234,50 @@ def _label_ident(name, label):
     # "fIag") are the same row, not independent earners.
     raw = name if type(name) is str and label != "row" \
         else label
+    # Encoded/small-caps dress (census10c): "%66lag",
+    # "&#102;lag" and the small-caps spelling are "flag".
+    raw = html.unescape(raw)
+    raw = re.sub(
+        r"%([0-9a-fA-F]{2})",
+        lambda m: chr(int(m.group(1), 16)), raw)
     decomposed = unicodedata.normalize("NFKD", raw)
     stripped = "".join(
         c for c in decomposed
         if unicodedata.category(c) not in ("Mn", "Cf"))
-    return unicodedata.normalize(
+    ident = unicodedata.normalize(
         "NFKC", stripped).casefold().translate(
+        _SMALL_CAPS).translate(
         _CONFUSABLES).translate(str.maketrans({
             "1": "l", "i": "l", "0": "o"}))
+    # Compound/plural dress (census10c): "flag_pattern",
+    # "flag-pattern", "flag pattern" and "flags" are the
+    # same earner row as "flag", not independent earners.
+    ident = re.sub(r"[^a-z0-9]+", "", ident)
+    for suffix in ("pattern", "playbook", "strategy",
+                   "setup"):
+        if ident.endswith(suffix) and len(ident) > len(suffix):
+            ident = ident[:-len(suffix)]
+            break
+    if len(ident) > 3 and ident.endswith("s") \
+            and not ident.endswith("ss"):
+        ident = ident[:-1]
+    return ident
 
 
 def show(title, rows):
     print(f"\n== {_safe_label(title, 'results')}")
     seen = set()
+    seen_labels = set()
     for name, s in rows:
         label = _safe_label(name)
         ident = _label_ident(name, label)
+        # Truncation dress (census10c): two rows whose
+        # 64-char display labels are identical read as one
+        # earner twice, whatever follows the cut.
+        if label != "row" and label in seen_labels:
+            print(f"{label:28s} duplicate — counted once")
+            continue
+        seen_labels.add(label)
         if ident in seen:
             print(f"{label:28s} duplicate — counted once")
             continue
