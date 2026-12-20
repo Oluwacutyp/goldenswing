@@ -295,8 +295,10 @@ def test_webterminal_corrupt_and_order():
     client = Client()
     feed = WebTerminalFeed(client, "XAUUSDm")
     client.cb(SimpleNamespace())  # junk: never raises
-    client.cb(SimpleNamespace(symbol="XAUUSDm", bid=100.,
-                              ask=101., timestamp=TS + 100))
-    client.cb(SimpleNamespace(symbol="XAUUSDm", bid=50.,
-                              ask=51., timestamp=TS))
-    assert feed.tick()["bid"] == 100.0
+    # Gold-scale prints (web10c adapter band 200-30000: a
+    # 100/50 print under XAUUSDm is a foreign series now).
+    client.cb(SimpleNamespace(symbol="XAUUSDm", bid=2600.,
+                              ask=2601., timestamp=TS + 100))
+    client.cb(SimpleNamespace(symbol="XAUUSDm", bid=2500.,
+                              ask=2501., timestamp=TS))
+    assert feed.tick()["bid"] == 2600.0

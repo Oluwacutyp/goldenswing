@@ -212,6 +212,9 @@ def _redact_raw(text: str) -> str:
     return _SECRET_CAMEL_RE.sub(r"\1\2<redacted>", text)
 
 
+_REDACT_CACHE: dict[str, str] = {}
+
+
 def _redact_text(text: str) -> str:
     """Strip bot-token / secret shapes from user-visible text.
 
@@ -220,10 +223,33 @@ def _redact_text(text: str) -> str:
     combining mark — the detection pass folds invisibles, NFKD,
     combining marks and homoglyphs, and only when that pass
     actually redacts something does its (folded) result replace
-    the text, so ordinary replies keep their exact spelling."""
+    the text, so ordinary replies keep their exact spelling.
+
+    Exact fast paths (battery65 — ~753 calls per /status
+    details reply, mostly repeated button strings): short
+    exact strings memoize in a bounded cache; plain ASCII
+    with no dress characters (%, &, \\) folds to itself
+    (NFKD/mark/invisible/homoglyph/small-caps folds are all
+    identity on ASCII), so one raw pass decides."""
     text = _exact_text(text)
     if text is None:
         return ""
+    if len(text) <= 128:
+        hit = _REDACT_CACHE.get(text)
+        if hit is not None:
+            return hit
+        result = _redact_text_uncached(text)
+        if len(_REDACT_CACHE) >= 4096:
+            _REDACT_CACHE.clear()
+        _REDACT_CACHE[text] = result
+        return result
+    return _redact_text_uncached(text)
+
+
+def _redact_text_uncached(text: str) -> str:
+    if text.isascii() and "%" not in text and "&" not in text \
+            and "\\" not in text:
+        return _redact_raw(text)
     folded = _U_ESCAPE_RE.sub(
         lambda m: chr(int(m.group(1), 16)), text[:65536]) \
         if len(text) <= 65536 else text

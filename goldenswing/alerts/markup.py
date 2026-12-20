@@ -252,7 +252,29 @@ def _exact_text(text) -> str | None:
     return None
 
 
+_CLEAN_CACHE: dict[str, str] = {}
+
+
 def _clean_text(text) -> str:
+    """Memoized seam (battery65): button labels/callbacks
+    and status lines repeat across every live page and
+    reply (~977 calls per /status details); short exact
+    strings memoize in a bounded cache, longer text and
+    non-str go straight through.  Pure function — the
+    cached value is the computed value."""
+    if type(text) is str and len(text) <= 256:
+        hit = _CLEAN_CACHE.get(text)
+        if hit is not None:
+            return hit
+        result = _clean_text_uncached(text)
+        if len(_CLEAN_CACHE) >= 8192:
+            _CLEAN_CACHE.clear()
+        _CLEAN_CACHE[text] = result
+        return result
+    return _clean_text_uncached(text)
+
+
+def _clean_text_uncached(text) -> str:
     """Coerce to sendable text: non-str is absent (never a crash
     at the Telegram boundary), and characters Telegram/JSON
     cannot carry (NUL and other C0 controls except tab/newline,
@@ -467,11 +489,16 @@ def _render_line(line: str, *, header: bool) -> str:
     return out
 
 
+_SPACE_SPLIT_RE = re.compile(r"( )")
+
+
 def _escaped_len(text: str) -> int:
     """Rendered length of plain text: escaping expands & < >
     (``&`` -> ``&amp;`` is 5x), so wrapping must measure the
     ESCAPED form — a 4,000-ampersand line once rendered to a
     single 20,000-char part Telegram refuses whole."""
+    if "&" not in text and "<" not in text and ">" not in text:
+        return len(text)
     return len(_escape_cleaned(text))
 
 
@@ -510,7 +537,7 @@ def _chunk_word(word: str, limit: int, marker: str = "") -> list[str]:
 
 
 def _plain_atoms(text: str, atoms: list, limit: int) -> None:
-    for piece in re.split(r"( )", text):
+    for piece in _SPACE_SPLIT_RE.split(text):
         if piece == " ":
             atoms.append((" ", 1, True))
         elif piece:
@@ -542,7 +569,7 @@ def _line_atoms(line: str, limit: int) -> list:
         else:
             content = match.group(1) if marker == "**" \
                 else match.group(2)
-            for piece in re.split(r"( )", content):
+            for piece in _SPACE_SPLIT_RE.split(content):
                 if piece == " ":
                     atoms.append((" ", 1, True))
                 elif piece:

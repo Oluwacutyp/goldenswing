@@ -877,15 +877,21 @@ def mt5_verdict_lines(*, direction, instrument, playbook, shown_score,
                 return 0
             plain = int.__int__(v)
             return plain if -10 <= plain <= 10 else 0
-        def _vocab(v):
+        def _vocab(v, allow=()):
             # AMD/QM/trigger are snake_case identifiers from
             # the hierarchy; free text there ("TAKE NOW",
             # a respelled secret) minted a verdict (chart8c).
+            # The hierarchy's own QM statuses are exact honest
+            # vocab (battery65): "qm_confirmed" carries the
+            # claim component "confirmed" and was scrubbed
+            # whole, so the confirmed leg never printed.
             import re as _re_vocab
             word = _text(v, 64)
             if not _re_vocab.fullmatch(r"[a-z][a-z0-9_]{0,63}",
                                       word):
                 return ""
+            if word in allow:
+                return word
             if set(word.split("_")) & tv_page._CLAIM_WORDS:
                 return ""
             return word
@@ -899,7 +905,10 @@ def mt5_verdict_lines(*, direction, instrument, playbook, shown_score,
         if amd and amd != "?":
             parts.append(f"AMD: {amd}")
         qm = _get(verdict, "qm")
-        qm_status = _vocab(_get(qm, "status")) \
+        qm_status = _vocab(
+            _get(qm, "status"),
+            allow=("qm_absent", "qm_against_bias", "qm_stale",
+                   "qm_confirmed")) \
             if isinstance(qm, dict) else ""
         if qm_status and qm_status != "?":
             parts.append(f"QM: {qm_status}")

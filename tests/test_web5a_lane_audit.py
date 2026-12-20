@@ -257,10 +257,12 @@ def test_bounded_payload_branching_and_huge_key():
     out = _bounded_payload(cyclic)  # bounded work, returns promptly
     assert isinstance(out, dict)
     assert _bounded_payload({10 ** 5000: "x", "ok": 1}) == {"ok": 1}
-    # Truncated-key collision: first wins, never silent overwrite.
+    # Truncated-key collision: web10a poisoned both spellings
+    # (first-wins hid the conflicting second claim); neither
+    # value rides, never a silent overwrite or a kept first.
     out = _bounded_payload({"a" * 100 + "1": "first",
                             "a" * 100 + "2": "second"})
-    assert list(out.values()) == ["first"]
+    assert list(out.values()) == []
 
 
 def test_safe_json_key_collision_first_wins():

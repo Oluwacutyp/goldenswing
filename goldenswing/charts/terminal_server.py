@@ -1945,10 +1945,14 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                                  or 0xD800 <= ord(c) <= 0xDFFF)
                                 and c not in "\n\t")
                                or c in _BIDI_CONTROLS
-                               for c in body["reason"]))
+                               for c in body["reason"])
+                        # Invisible/secret checks stay INSIDE
+                        # the "reason" in body guard (battery65):
+                        # outside it, a canonical body with no
+                        # reason KeyError'd into a 500.
                         or _has_invisible(body["reason"])
                         or _redact_all(body["reason"])
-                        != body["reason"]) \
+                        != body["reason"])) \
                     or ("idempotency_key" in body and (
                         not isinstance(body["idempotency_key"], str)
                         or body["idempotency_key"]

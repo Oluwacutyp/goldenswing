@@ -19,6 +19,7 @@ import html
 import json
 import re
 import time
+from datetime import date, timedelta
 
 from goldenswing.charts import signal_web as sw
 from goldenswing.charts.desk_web import render_desk_web
@@ -339,9 +340,13 @@ def test_epsilon_and_near_perfect_rates_not_dressed():
                                   "win_rate": 199 / 200}}})
     assert "99.5%" in desk
     assert ">100%<" not in desk
+    # Distinct instants (battery65): the old month/day cycle
+    # repeated every 84 rows, and web10b rightly reads a
+    # same-instant same-shape shifted ladder as one setup
+    # respelled — 199 honest trades sit on 199 days.
     rows = [_cand(i, 0.1, "target",
-                  f"2025-{(i % 12) + 1:02d}-{(i % 28) + 1:02d}"
-                  "T10:00:00+00:00", 2600 + i * 3)
+                  (date(2025, 1, 1) + timedelta(days=i)).isoformat()
+                  + "T10:00:00+00:00", 2600 + i * 3)
             for i in range(199)]
     rows.append(_cand(999, -1.0, "stop",
                       "2025-12-20T10:00:00+00:00", 3400.0))

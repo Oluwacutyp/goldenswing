@@ -291,16 +291,55 @@ _SECRET_PROVIDER_RE = re.compile(
     r"|-{2,}BEGIN [A-Z ]*PRIVATE KEY-{2,}(?:\s+\S+)?")
 
 
+#: ASCII subset of the confusable fold merged with leet:
+#: NFKD/casefold/mark-strip are identity-or-lower on ASCII,
+#: so an ASCII word folds in one translate (battery65 —
+#: _clean_text redacts every status line and this ran
+#: ~9.6k times per /status details reply).
+_ASCII_FOLD = {
+    **{k: v for k, v in _VERDICT_CONFUSABLES.items() if k < 128},
+    **_VERDICT_LEET}
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]")
+_SKELETON_CACHE: dict[str, str] = {}
+_ENCODED_SEP_RE = re.compile(r"%(?:3d|3a|20|09)", re.IGNORECASE)
+_LABEL_SEP_RE = re.compile(r"[:=]")
+_LEET_DIGITS = frozenset("0134578")
+
+
 def _skeleton_word(word: str) -> str:
     """One word past fullwidth/small-caps/homoglyph/leet
-    dress, alphanumerics only (tg10c secret/claim labels)."""
+    dress, alphanumerics only (tg10c secret/claim labels).
+
+    Exact-preserving fast paths (battery65): a plain
+    lowercase word is its own skeleton; any ASCII word
+    folds by lower + one translate; short exact words are
+    memoized (status vocabulary repeats across every page)
+    in a bounded cache — a junk flood cannot grow it."""
+    if type(word) is str and len(word) <= 64:
+        hit = _SKELETON_CACHE.get(word)
+        if hit is not None:
+            return hit
+        result = _skeleton_word_uncached(word)
+        if len(_SKELETON_CACHE) >= 4096:
+            _SKELETON_CACHE.clear()
+        _SKELETON_CACHE[word] = result
+        return result
+    return _skeleton_word_uncached(word)
+
+
+def _skeleton_word_uncached(word: str) -> str:
+    if word.isascii():
+        if word.isalpha() and word.islower():
+            return word
+        return _NON_ALNUM_RE.sub(
+            "", word.lower().translate(_ASCII_FOLD))
     folded = unicodedata.normalize("NFKD", word).casefold()
     folded = "".join(
         ch for ch in folded
         if not unicodedata.category(ch).startswith("M"))
     folded = folded.translate(_VERDICT_CONFUSABLES)
     folded = folded.translate(_VERDICT_LEET)
-    return re.sub(r"[^a-z0-9]", "", folded)
+    return _NON_ALNUM_RE.sub("", folded)
 
 
 def redact_alert_secrets(text: str) -> str:
@@ -321,17 +360,21 @@ def redact_alert_secrets(text: str) -> str:
     redact: set[int] = set()
     for i, match in enumerate(words):
         word = match.group(0)
-        encoded = re.split(r"%(?:3d|3a|20|09)", word,
-                           flags=re.IGNORECASE)
-        if len(encoded) > 1 and encoded[1] and \
-                _skeleton_word(encoded[0]) in _SECRET_LABELS:
-            redact.add(i)
-            continue
-        labelled = re.split(r"[:=]", word, maxsplit=1)
-        if len(labelled) > 1 and labelled[1] and \
-                _skeleton_word(labelled[0]) in _SECRET_LABELS:
-            redact.add(i)
-            continue
+        # Separator splits only where a separator can exist
+        # (battery65): two re.split compiles per word were
+        # the other half of the 60k-word sink.
+        if "%" in word:
+            encoded = _ENCODED_SEP_RE.split(word)
+            if len(encoded) > 1 and encoded[1] and \
+                    _skeleton_word(encoded[0]) in _SECRET_LABELS:
+                redact.add(i)
+                continue
+        if ":" in word or "=" in word:
+            labelled = _LABEL_SEP_RE.split(word, maxsplit=1)
+            if len(labelled) > 1 and labelled[1] and \
+                    _skeleton_word(labelled[0]) in _SECRET_LABELS:
+                redact.add(i)
+                continue
         if _skeleton_word(word) not in _SECRET_LABELS:
             continue
         explicit = word.rstrip().endswith((":", "="))

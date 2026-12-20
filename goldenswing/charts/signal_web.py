@@ -3115,18 +3115,27 @@ def build_signal_web_page(model) -> str:
                 verdict_line):
             verdict_line = "No verdict measured on this replay."
     fib, _seen_frac = [], set()
-    _frac_counts: dict = {}
+    # Duplicate frac (web10b dissent, battery65): an identical
+    # repeat is one level deduped; the same frac at two prices
+    # is a contradiction — that frac is absent, never
+    # first-wins hiding the dissenting row (the terminal
+    # surface's web9a rule, same shape).
+    _frac_prices: dict = {}
     for _f in _plain_seq(_get(model, "fib"), len(FIB_FRACS) * 4):
         if isinstance(_f, dict):
             _fr = _exact(_get(_f, "frac"))
-            _frac_counts[_fr] = _frac_counts.get(_fr, 0) + 1
+            _pr = _price(_get(_f, "price"))
+            if _fr is not None and _pr is not None:
+                _frac_prices.setdefault(_fr, set()).add(_pr)
+    _frac_conflict = {fr for fr, prices in _frac_prices.items()
+                      if len(prices) > 1}
     for f in _plain_seq(_get(model, "fib"), len(FIB_FRACS) * 4):
         if not isinstance(f, dict):
             continue
         frac = _exact(_get(f, "frac"))
         if frac is None or frac not in FIB_FRACS \
                 or frac in _seen_frac \
-                or _frac_counts.get(frac, 0) > 1 \
+                or frac in _frac_conflict \
                 or _price(_get(f, "price")) is None:
             continue
         _seen_frac.add(frac)

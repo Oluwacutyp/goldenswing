@@ -8227,6 +8227,20 @@ class MT5Runner:
         (playbook_registry.order_route_for)."""
         counts = getattr(self, "_judgment_record_counts", {})
         mode = self._judgment_mode()
+        # Members inverted in ONE registry pass (battery65):
+        # rescanning all 139 specs per route (~17k pinned
+        # spec reads) ran on every /status details reply.
+        # Member order is unchanged: registry order, then
+        # connected, then desk.
+        members_by_route: dict[str, list[str]] = {}
+        for spec in PLAYBOOK_REGISTRY:
+            members_by_route.setdefault(
+                _order_route_for(spec.name) or spec.name,
+                []).append(spec.name)
+        for pb, rt in _CONNECTED_ORDER_ROUTES.items():
+            members_by_route.setdefault(rt, []).append(pb)
+        for rt in DESK_ORDER_ROUTES:
+            members_by_route.setdefault(rt, []).append(rt)
         table = []
         for route in sorted(LIVE_ORDER_ROUTES):
             row = {
@@ -8241,14 +8255,7 @@ class MT5Runner:
             # first spec understated the route's judged
             # history by every other member.  Connected and
             # desk routes count their own playbook name.
-            members = [spec.name for spec in PLAYBOOK_REGISTRY
-                       if (_order_route_for(spec.name)
-                           or spec.name) == route]
-            members += [pb for pb, rt
-                        in _CONNECTED_ORDER_ROUTES.items()
-                        if rt == route]
-            if route in DESK_ORDER_ROUTES:
-                members.append(route)
+            members = members_by_route.get(route, [])
             if members:
                 row["judgment_records_this_run"] = sum(
                     int(counts.get(pb, 0) or 0)

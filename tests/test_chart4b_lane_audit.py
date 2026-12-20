@@ -351,9 +351,19 @@ def test_web_coverage_missing_sessions_are_blind_not_omitted():
 
 
 def test_web_fib_duplicate_frac_deduped():
+    # Identical repeat dedupes to one level; the same frac at
+    # two prices is dissent, not a first-wins level — that
+    # frac is absent (web10b, superseding this test's original
+    # conflicting-price first-wins expectation, battery65).
+    page = sw.build_signal_web_page({"fib": [
+        {"frac": 0.5, "price": 3700}, {"frac": 0.5, "price": 3700},
+        {"frac": 0.618, "price": 3750}]})
+    m = re.search(r'id="sw-model">(.*?)</script>', page, re.DOTALL)
+    fib = json.loads(m.group(1))["fib"]
+    assert [f["frac"] for f in fib] == [0.5, 0.618]
     page = sw.build_signal_web_page({"fib": [
         {"frac": 0.5, "price": 3700}, {"frac": 0.5, "price": 3800},
         {"frac": 0.618, "price": 3750}]})
     m = re.search(r'id="sw-model">(.*?)</script>', page, re.DOTALL)
     fib = json.loads(m.group(1))["fib"]
-    assert [f["frac"] for f in fib] == [0.5, 0.618]
+    assert [f["frac"] for f in fib] == [0.618]
