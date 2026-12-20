@@ -202,11 +202,14 @@ def test_backoff_never_below_poll_or_denormal():
 
 
 def test_drop_forming_long_closed_bar_not_withheld():
+    # Fresh clock: module NOW can be hours stale by the time a
+    # long battery batch reaches this test (battery64 red).
+    now = pd.Timestamp.now(tz="UTC").floor("h")
     stale = _frame([4000.0] * 5,
-                   start=NOW - pd.Timedelta(hours=10))
+                   start=now - pd.Timedelta(hours=10))
     out = poll.drop_forming_bar(stale)
     assert out.index[-1] == stale.index[-1]  # closed 5h ago
-    just = _frame([4000.0] * 5, start=NOW - pd.Timedelta(hours=5))
+    just = _frame([4000.0] * 5, start=now - pd.Timedelta(hours=5))
     out = poll.drop_forming_bar(just)
     # Just-closed top-of-hour ambiguity still drops the last.
     assert out.index[-1] == just.index[-2]
