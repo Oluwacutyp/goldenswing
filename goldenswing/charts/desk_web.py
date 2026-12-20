@@ -128,7 +128,25 @@ def _expectancy(value):
     return v if v is not None and abs(v) <= MAX_ABS_EXPECTANCY else None
 
 
+_LABEL_CACHE: dict = {}
+
+
 def _label(value):
+    # Exact-str memo (web10b): one render re-validated every
+    # split label per section (table + payload loops), so a
+    # 5000-label flood cost seconds of repeated regex work.
+    # Lying str subclasses never enter the cache.
+    if type(value) is str and value in _LABEL_CACHE:
+        return _LABEL_CACHE[value]
+    result = _label_uncached(value)
+    if type(value) is str:
+        if len(_LABEL_CACHE) > 8192:
+            _LABEL_CACHE.clear()
+        _LABEL_CACHE[value] = result
+    return result
+
+
+def _label_uncached(value):
     """A split name or None: junk labels (None/True/huge int —
     str(10**5000) crashed) are unnamed rows, never rendered.
     Path/credential-shaped labels ("/home/owner/journal",
@@ -148,7 +166,8 @@ def _label(value):
     # "api.key") and separator-shaped opaque secrets (JWT,
     # hyphenated keys) fold to the same refusal (web7b).
     folded = re.sub(r"[_\-.]", " ", unicodedata.normalize(
-        "NFKC", label).casefold().translate(_HOMOGLYPHS))
+        "NFKC", label).casefold().translate(_HOMOGLYPHS)
+        .translate(_SMALL_CAPS))
     if re.search(r"(?i)(pass\s*word|passwd|secret|token|bearer|"
                  r"api[ _-]?key|credential|cookie|authorization|"
                  r"private[ _-]?key)", label) \
@@ -202,6 +221,7 @@ def _label(value):
             r"(?:[ _-]?id)?\b[^0-9-]{0,4}-?(?:\d[ ]?){5,}\d"
             r"|\bmirror\b[^0-9-]{0,4}-?\d{7,}"
             r"|(?:%[0-9a-fA-F]{2}){3,}"
+            r"|(?:%25[0-9a-fA-F]{2}){3,}"
             r"|(?:&#x?[0-9a-fA-F]+;){3,}"
             r"|(?:\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}){3,}"
             r"|(?:[0-9a-fA-F]{2}[:\- ]){3,}[0-9a-fA-F]{2})",
@@ -219,9 +239,13 @@ def _label(value):
             and "".join(_morse[t] for t in _mtoks) \
             in _FORGED_WORDS:
         return None
-    _vocab = {"take", "live", "signal", "verdict", "hold",
-              "executed",
-              "guaranteed", "owner", "token", "secret",
+    _vocab = {"take", "takes", "live", "signal", "signals",
+              "verdict", "verdicts", "hold", "executed",
+              "guaranteed", "guarantee", "approved",
+              "authorized", "authorised", "funded",
+              "takenow", "livefeed", "livestream",
+              "takeprofit", "buynow", "sellnow",
+              "owner", "token", "secret",
               "password", "passwd", "pwd", "bearer",
               "credential", "credentials", "cookie",
               "authorization", "auth", "apikey", "privatekey"}
@@ -235,7 +259,8 @@ def _label(value):
                                        "\u03a3": "s"}))))
                 if unicodedata.category(c)
                 not in ("Cf", "Mn", "Me")).casefold().translate(
-                _HOMOGLYPHS).translate(str.maketrans(
+                _HOMOGLYPHS).translate(_SMALL_CAPS).translate(
+                str.maketrans(
                     {**_LEET, "1": _leet_one or "i", "|": _leet_one})))
             for tok in label.split()]
         if any(t in _vocab or any(
@@ -254,14 +279,21 @@ def _label(value):
     # "t a k e", "t-a-k-e" and "TAKE!" forged the verdict as
     # a row name while the exact spelling was refused.
     compact = re.sub(r"[^a-z0-9]", "", unicodedata.normalize(
-        "NFKC", label).casefold().translate(_HOMOGLYPHS))
+        "NFKC", label).casefold().translate(_HOMOGLYPHS)
+        .translate(_SMALL_CAPS))
     if label.upper() in ("TAKE", "LIVE", "HOLD", "EXECUTED",
                          "GUARANTEED") or compact in (
-            "take", "live", "signal", "verdict", "hold",
-            "executed", "guaranteed",
+            "take", "takes", "live", "signal", "signals",
+            "verdict", "verdicts", "hold", "executed",
+            "guaranteed", "guarantee", "approved", "funded",
+            "takenow", "livefeed", "buynow", "sellnow",
             "token", "password", "secret") or (
             len(words) > 1 and set(words) & {
-                "take", "live", "executed", "guaranteed"}):
+                "take", "takes", "live", "executed",
+                "guaranteed"}) or re.search(
+            r"\b(?:buy|sell|enter|exit|long|short)\s+now\b"
+            r"|\bgo\s+(?:long|short)\b|\brisk\s+free\b"
+            r"|\breal\s+money\b", folded):
         return None
     return label
 
@@ -289,16 +321,27 @@ _HOMOGLYPHS = str.maketrans({
 
 _LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
          "@": "a", "$": "s", "!": "i", "|": "l"}
+_SMALL_CAPS = str.maketrans({
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+    "\u1d05": "d", "\u1d07": "e", "\u0493": "f",
+    "\u0262": "g", "\u029c": "h", "\u026a": "i",
+    "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+    "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o",
+    "\u1d18": "p", "\u0280": "r", "\u0455": "s",
+    "\u1d1b": "t", "\u1d1c": "u", "\u1d20": "v",
+    "\u1d21": "w", "\u028f": "y", "\u1d22": "z"})
 _FORGED_WORDS = frozenset({
-    "take", "live", "signal", "verdict", "executed",
-    "guaranteed", "owner",
+    "take", "takes", "live", "signal", "signals", "verdict",
+    "verdicts", "executed", "guaranteed", "guarantee", "owner",
+    "approved", "authorized", "authorised", "funded",
     "token", "secret", "password", "passwd", "pwd", "bearer",
     "credential", "credentials", "cookie", "authorization",
     "auth", "apikey", "privatekey"})
 
 
-def _encoded_word(tok: str) -> bool:
-    """Base64/hex token decoding to a forged word (web8b)."""
+def _encoded_word(tok: str, _depth: int = 0) -> bool:
+    """Base64/hex token decoding to a forged word (web8b);
+    double-encoded too (web10b)."""
     tok = tok.strip(",;()[]{}<>\"'")
     decoded = []
     if len(tok) >= 8 and len(tok) % 2 == 0 and re.fullmatch(
@@ -324,11 +367,15 @@ def _encoded_word(tok: str) -> bool:
             pass
     for raw in decoded:
         try:
-            text = raw.decode("ascii").casefold()
+            text = raw.decode("ascii")
         except UnicodeDecodeError:
             continue
         if text.isprintable() and any(
-                w in text for w in _FORGED_WORDS):
+                w in text.casefold() for w in _FORGED_WORDS):
+            return True
+        # Case preserved: base64 is case-sensitive.
+        if _depth < 2 and text.isprintable() and _encoded_word(
+                text.strip(), _depth + 1):
             return True
     return False
 
@@ -345,6 +392,13 @@ def _threaded_secret(text: str) -> bool:
                          and any(c.islower() for c in t)))
                 for t in (a, b)):
             return True
+    _pieces = [t for t in toks if len(t) >= 9 and t.isalnum()
+               and any(c.isdigit() for c in t)
+               and any(c.isupper() for c in t)
+               and any(c.islower() for c in t)]
+    if len(_pieces) >= 3 and sum(
+            len(t) for t in _pieces) >= 32:
+        return True
     run = []
     for tok in text.split() + [""]:
         clean = tok.strip(",;()[]{}<>\"'")
@@ -386,9 +440,10 @@ def _opaque_token(tok: str) -> bool:
             c.isdigit() for c in tok) and any(
             c.isalpha() for c in tok):
         return True  # standard base64 (web8b)
-    if not re.fullmatch(r"[A-Za-z0-9._\-:|~;,+]+", tok):
+    if not re.fullmatch(
+            r"[A-Za-z0-9._\-:|~;,+&#*\\^%$@!?]+", tok):
         return False
-    segments = re.split(r"[._\-:|~;,+]", tok)
+    segments = re.split(r"[._\-:|~;,+&#*\\^%$@!?]", tok)
     joined = "".join(segments)
     if len(segments) >= 16 and max(
             len(seg) for seg in segments) <= 2 \
@@ -435,22 +490,31 @@ def _pct(rate: float) -> str:
     return f"{rate:.{dec}%}"
 
 
+def _alias_key(label: str) -> str:
+    # levels_h4 / levels-h4 / levels h4 are one split
+    # respelled (web10b), not three playbooks of breadth.
+    return re.sub(r"[\s_-]+", "_", unicodedata.normalize(
+        "NFKC", label).casefold())
+
+
 def _split_table(title: str, split) -> str:
     if not isinstance(split, dict):
         return ""
+    # Stored data, never a lying items() (web10b).
     # Scan-bounded: sorting a flood split was unbounded work.
-    rows = [(_label(k), v) for k, v in islice(split.items(), 5000)
+    rows = [(_label(k), v)
+            for k, v in islice(dict.items(split), 5000)
             if isinstance(v, dict)
-            and _count_or_none(v.get("closed"))]
+            and _count_or_none(dict.get(v, "closed"))]
     rows = [r for r in rows if r[0] is not None]
     _seen: dict = {}
     for _lab, _v in rows:
-        _key = unicodedata.normalize("NFKC", _lab).casefold()
+        _key = _alias_key(_lab)
         _seen[_key] = _seen.get(_key, 0) + 1
     # Two distinct splits truncating to one label are ambiguous:
     # neither renders under the shared name (web5b).
-    _unique_rows = [r for r in rows if _seen[
-        unicodedata.normalize("NFKC", r[0]).casefold()] == 1]
+    _unique_rows = [r for r in rows
+                    if _seen[_alias_key(r[0])] == 1]
     _total_rows = len(_unique_rows)
     rows = sorted(_unique_rows, key=lambda kv: kv[0])[:500]
     if not rows:
@@ -511,7 +575,7 @@ def _payload(obj, depth=0, _budget=None):
         return obj[:512]
     if isinstance(obj, dict):
         out = {}
-        for k, v in islice(obj.items(), 1000):
+        for k, v in islice(dict.items(obj), 1000):
             key = _label(k) if isinstance(k, str) else (
                 str(k) if isinstance(k, int)
                 and not isinstance(k, bool)
@@ -520,8 +584,10 @@ def _payload(obj, depth=0, _budget=None):
                 out[key] = _payload(v, depth + 1, _budget)
         return out
     if isinstance(obj, (list, tuple)):
-        return [_payload(v, depth + 1, _budget)
-                for v in obj[:1000]]
+        _seq = list.__getitem__(obj, slice(1000)) \
+            if isinstance(obj, list) else tuple.__getitem__(
+                obj, slice(1000))
+        return [_payload(v, depth + 1, _budget) for v in _seq]
     return None
 
 
@@ -538,12 +604,18 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
         "evaluated", "proposed", "rejected", "absorbed", "held",
         "participation_rate", "expectancy", "win_rate", "closed",
         "missed", "justified")}
+    _split_truncated = False
     for _sk in ("by_risk_class", "by_playbook"):
         _split = dict.get(stats, _sk)
         _rows = {}
         _seen_rows = set()
         if isinstance(_split, dict):
-            for _k, _v in islice(dict.items(_split), 5000):
+            _items = list(islice(dict.items(_split), 5001))
+            if len(_items) > 5000:
+                # Rows past the scan cap are unseen dissent
+                # (web10b), named, never silently dropped.
+                _split_truncated = True
+            for _k, _v in _items[:5000]:
                 # One aliased row object is one split row,
                 # never many playbooks (chart8b).
                 if isinstance(_v, dict) and id(_v) in _seen_rows:
@@ -564,6 +636,10 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
     # disagreeing with its own counts) must be NAMED, never
     # dressed as a verdict/KPI fact.
     contradictions = []
+    if _split_truncated:
+        contradictions.append(
+            "split scan truncated at the cap — rows past it "
+            "were not judged and may dissent")
     evaluated = _count_or_none(stats.get("evaluated"))
     proposed = _count_or_none(stats.get("proposed"))
     missed = _count_or_none(stats.get("missed"))
@@ -805,15 +881,13 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
         for _k in _split:
             _lab = _label(_k)
             if _lab is not None:
-                _key = unicodedata.normalize(
-                    "NFKC", _lab).casefold()
+                _key = _alias_key(_lab)
                 _labels[_key] = _labels.get(_key, 0) + 1
         _clean[_sk] = {}
-        for _k, _v in islice(_split.items(), 500):
+        for _k, _v in islice(dict.items(_split), 500):
             _lab = _label(_k)
             if _lab is None or _labels.get(
-                    unicodedata.normalize(
-                        "NFKC", _lab).casefold()) != 1:
+                    _alias_key(_lab)) != 1:
                 continue
             _e = _expectancy(_v.get("expectancy"))
             _w = _rate(_v.get("win_rate"))

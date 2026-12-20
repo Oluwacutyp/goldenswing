@@ -58,14 +58,20 @@ _SECRET_WORDS = frozenset({
     "passcode", "passphrase", "privkey", "private", "csrf",
     "xsrf", "seed", "walletseed", "encryptionkey", "masterkey",
     "sshkey", "deploykey", "licensekey", "activationkey",
-    "verificationcode", "sessionhash"})
+    "verificationcode", "sessionhash", "passkey",
+    "accesscode", "securitycode", "recoverykey", "backupcode",
+    "onetimecode", "loginkey", "webhookkey",
+    "connectionstring", "drowssap", "nekot", "terces"})
 _SECRET_SUFFIXES = ("token", "secret", "password", "passwd",
                     "apikey", "privatekey", "credential",
                     "passcode", "passphrase", "privkey", "csrf",
                     "walletseed", "encryptionkey", "masterkey",
                     "sshkey", "deploykey", "licensekey",
                     "activationkey", "verificationcode",
-                    "sessionhash")
+                    "sessionhash", "passkey", "accesscode",
+                    "securitycode", "recoverykey", "backupcode",
+                    "onetimecode", "loginkey", "webhookkey",
+                    "connectionstring", "signingkey")
 _MEASURE_SUFFIXES = ("count", "total", "usage", "limit",
                      "used", "remaining", "budget")
 _HOMOGLYPHS = str.maketrans({
@@ -151,7 +157,9 @@ _LEGIT_WORDS = frozenset({
 _SECRET_SUBSTR_RE = re.compile(
     "token|secret|password|passwd|apikey|privatekey|"
     "authorization|cookie|bearer|credential|mnemonic|"
-    "seedphrase|passcode|passphrase|privkey|jwt")
+    "seedphrase|passcode|passphrase|privkey|jwt|passkey|"
+    "accesscode|securitycode|recoverykey|backupcode|"
+    "connectionstring|drowssap|nekot|terces")
 _MEASURE_SECRET_RE = re.compile(
     "token|secret|password|credential|apikey")
 # Every _SECRET_VALUE_RE alternative needs one of these
@@ -164,6 +172,7 @@ _REDACT_TRIGGERS = (
     "eyj", "cookie", "otp", "mnemonic", "seed", "akia",
     "ghp_", "gho_", "sk-", "xox", "aiza", ":", "csrf", "pwd",
     "verification", "://", "response", "key", "code",
+    "passkey", "drowssap", "nekot", "terces", "connection",
     "t o", "p a s", "s e c", "b e a")
 
 
@@ -187,6 +196,8 @@ def _is_secret_folded(folded: str) -> bool:
     # Trailing digits are a respelling (token2, bearer2), never
     # a different field.
     core = folded.rstrip("0123456789")
+    if core.endswith("s") and len(core) > 3:
+        core = core[:-1]  # plural respelling (web10c)
     if core in _LEGIT_WORDS:
         return False
     if core in _SECRET_WORDS or core.endswith(_SECRET_SUFFIXES):
@@ -209,8 +220,8 @@ def _is_secret_folded(folded: str) -> bool:
 #: NAME (session=london) are measurements, not secrets.
 # (separators in FOLDED spelling: leet folds 3->e, 0->o,
 # 1->i, 5->s, so %3D arrives as %ed, &#61; as &#6i;)
-_SEP = (r"(?:\s*[:=]\s*|%e[da]|%2se[da]|&#o*6i;|&#o*s8;"
-        r"|&#xo*e[da];|&equals;|&colon;)")
+_SEP = (r"(?:\s*(?::=|=>|[:=])\s*|%e[da]|%2se[da]|&#o*6i;"
+        r"|&#o*s8;|&#xo*e[da];|&equals;|&colon;)")
 _SECRET_WORD = (
     r"(?:api[ _.-]*key|access[ _.-]*token|refresh[ _.-]*token|"
     r"auth[ _.-]*token|session[ _.-]*(?:id|key|token|hash)|"
@@ -219,6 +230,10 @@ _SECRET_WORD = (
     r"(?:encryption|master|ssh|deploy|license|activation|"
     r"signing|client|app|consumer)[ _.-]*key|"
     r"pass[ _.-]*word|pass[ _.-]*code|pass[ _.-]*phrase|"
+    r"pass[ _.-]*keys?|(?:access|security|backup|"
+    r"one[ _.-]*time)[ _.-]*code|(?:recovery|login|"
+    r"webhook)[ _.-]*keys?|connection[ _.-]*string|"
+    r"drowssap|nekot|terces|"
     r"token|secret|passwd|credential|privkey|mnemonic|"
     r"cookie|csrf|xsrf|pwd|seed|otp|auth)")
 _SECRET_VALUE_RE = re.compile(
@@ -288,7 +303,7 @@ _URL_USERINFO_RE = re.compile(
     r"([A-Za-z][A-Za-z0-9+.-]*://[^/\s:@]+:)[^/\s@]+(?=@)")
 
 
-def redact_secret_text(text: str) -> str:
+def _redact_once(text: str) -> str:
     # URL userinfo first, on the ORIGINAL text: the leet fold
     # turns "@" into "a", erasing the userinfo boundary the
     # folded pattern would need (chart9a).
@@ -318,6 +333,35 @@ def redact_secret_text(text: str) -> str:
         return text
     out.append(text[pos:])
     return "".join(out)
+
+
+def redact_secret_text(text: str) -> str:
+    """Redact, including double-encoded keys/separators
+    (web10c: p%2540ssword / api%255Fkey / password&#38;#61;
+    decode to the plain assignment one layer down and rode
+    whole). Only when the plain pass left a decoded secret
+    assignment standing does the decoded spelling replace
+    the text — honest encoded text stays byte-identical."""
+    out = _redact_once(text)
+    if "%25" not in out and "&#38;" not in out \
+            and "&amp;#" not in out:
+        return out
+    import html as _html
+    decoded = out
+    for _ in range(3):
+        nxt = _html.unescape(decoded)
+        nxt = re.sub(
+            r"%([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16))
+            if 32 <= int(m.group(1), 16) < 127 else m.group(0),
+            nxt)
+        if nxt == decoded:
+            break
+        decoded = nxt
+    if decoded == out:
+        return out
+    redacted = _redact_once(decoded)
+    return redacted if redacted != decoded else out
 
 
 def _plain_items(obj, cap):

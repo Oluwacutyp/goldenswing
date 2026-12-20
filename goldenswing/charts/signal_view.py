@@ -86,7 +86,10 @@ _SECRET_TEXT = _re.compile(
     r"(?i)(pass[\s_-]*word|passwd|api[ _-]?key|secret|token|bearer|"
     r"credential|cookie|authorization|private[ _-]?key"
     r"|\bpwd\b|passphrase|mnemonic|seed[ _-]?phrase"
-    r"|\b(?:otp|totp)\b|signing[ _-]?key|access[ _-]?key"
+    r"|\b(?:otp|totp)\b|signing[ _-]?keys?|access[ _-]?key"
+    r"|passkeys?|(?:access|security|backup|one[ _-]?time)"
+    r"[ _-]?code|(?:recovery|login|webhook)[ _-]?keys?"
+    r"|connection[ _-]?string|drowssap|nekot|terces"
     r"|auth[ _-]?key|session(?:id)?\s*[:=]"
     r"|://|(?:^|\s)(?:/[\w.-]+){2,}|~/|\.\./"
     r"|\b[\w.-]+/[\w.-]+/[\w.-]+)")

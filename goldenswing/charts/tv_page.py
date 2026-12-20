@@ -121,6 +121,9 @@ _COMPOUND_SECRET_RE = re.compile(
     r"secret|token|api[-_]?key|private[-_]?key|"
     r"signing[-_]?key|auth[-_]?key|access[-_]?key|"
     r"seed[-_]?phrase|credentials?|passphrase|passcode|"
+    r"passkeys?|(?:access|security|backup|one[-_]?time)"
+    r"[-_]?code|(?:recovery|login|webhook|signing)[-_]?keys?|"
+    r"connection[-_]?string|drowssap|nekot|terces|"
     r"mnemonic|totp|otp|privkey|bearer|jwt|private)"
     r"(?:[_-][A-Za-z0-9]+)*\s*(?:[:=]|%3[dDaA]|&equals;|"
     r"&colon;|\\u003[dD]|\\x3[dD])\s*\S+")
@@ -161,12 +164,17 @@ _HOMOGLYPHS = str.maketrans({
     "\u03ba": "k", "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
     "\u03c7": "x"})
 _CLAIM_WORDS = frozenset(
-    {"take", "live", "executed", "guaranteed", "golden"})
+    {"take", "live", "executed", "guaranteed", "golden",
+     "confirmed", "verified", "proven", "winner", "ekat",
+     "takes", "riskfree"})
 _SECRET_WORDS = frozenset({
     "token", "password", "passwd", "pwd", "secret", "bearer",
     "apikey", "privatekey", "auth", "credential", "credentials",
     "cookie", "authorization", "pin", "otp", "totp",
-    "mnemonic", "passphrase", "seedphrase"})
+    "mnemonic", "passphrase", "seedphrase", "passkey",
+    "passkeys", "accesscode", "securitycode", "recoverykey",
+    "backupcode", "connectionstring", "drowssap", "nekot",
+    "terces", "signingkeys", "webhookkey"})
 _LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
          "@": "a", "$": "s"}
 
@@ -269,7 +277,9 @@ def _scrub_claims(clean: str) -> str:
         if i + 1 < len(toks) and toks[i + 1]:
             pair = {a + b for a in folds
                     for b in _fold_variants(toks[i + 1])}
-            if pair & _CLAIM_WORDS:
+            if pair & (_CLAIM_WORDS | {"buynow", "sellnow",
+                                       "100win", "ioowin",
+                                       "loowin", "riskfree"}):
                 i += 2
                 continue
             if pair & _SECRET_WORDS:
@@ -373,6 +383,8 @@ def _scale_ok(symbol, median) -> bool:
         # BTC-scale (67000) and JPY-scale (155) bars as gold
         # sat inside the old 50-100000 band (chart9c).
         return 200.0 <= median <= 30000.0
+    if up.startswith(("BTC", "XBT")):
+        return 10000.0 <= median <= 500000.0
     if up.startswith(_MAJOR_FX):
         return 0.1 <= median <= 10.0
     if up.startswith("USDJPY"):
@@ -2189,7 +2201,7 @@ def _clean_cfg(cfg: dict) -> dict:
         _now = _time.time()
         if _stamp_ts is None or _stamp_ts > _now + 120 \
                 or _last_ts is None \
-                or abs(_stamp_ts - _last_ts) > 86400:
+                or abs(_stamp_ts - _last_ts) > 3600:
             out["header"]["fresh"] = ""
         elif _quality in ("healthy", "ok") and (
                 _now - _last_ts > 2 * 86400):

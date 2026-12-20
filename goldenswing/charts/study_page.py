@@ -1789,9 +1789,11 @@ def build_bento_model(stats: dict, *, kind: str,
             (_wins0 and not _losses0 and pnl < 0)
             or (_losses0 and not _wins0 and pnl > 0)):
         pnl_known = False
-    if r_net is not None and pnl not in (None, 0.0) \
-            and r_net != 0.0 and (r_net > 0) != (pnl > 0):
-        r_net = None  # R and money cannot disagree in sign
+    if r_net is not None and pnl is not None and (
+            (r_net > 0) != (pnl > 0) or (r_net < 0) != (pnl < 0)):
+        # R and money cannot disagree in sign — including
+        # through zero (web10c: +100 beside +0.00R).
+        r_net = None
     if pnl is None:
         pnl = 0.0
     trades_raw = _trades_raw
@@ -1841,6 +1843,12 @@ def build_bento_model(stats: dict, *, kind: str,
         open_positions = None
     equity = _bento_fin(stats.get("equity"))
     balance = _bento_fin(stats.get("balance"))
+    if open_positions == 0 and equity is not None \
+            and balance is not None and abs(
+                equity - balance) > max(0.01, abs(balance) * 1e-9):
+        # Flat book: equity IS balance (web10c). A doubled
+        # or collapsed equity beside 0 open is forged.
+        equity = None
     _cur = _line(stats.get("currency"), 16)
     # A forged "LIVE +999" currency printed as a hero sub-line.
     currency = _cur.upper() if len(_cur) == 3 \
@@ -2169,6 +2177,12 @@ def build_bento_page(model: dict) -> str:
     else:
         model["pnl_sub"] = "no closed trades — nothing realized"
     _equity = _bento_fin(_get(model, "equity"))
+    _bal0 = _bento_fin(_get(model, "balance"))
+    if _bento_count(_get(model, "open_positions")) == 0 \
+            and _equity is not None and _bal0 is not None \
+            and abs(_equity - _bal0) > max(
+                0.01, abs(_bal0) * 1e-9):
+        _equity = None  # flat book equity is balance (web10c)
     model["equity"] = _equity
     model["equity_text"] = (None if _equity is None
                             else f"{_equity:,.2f}")

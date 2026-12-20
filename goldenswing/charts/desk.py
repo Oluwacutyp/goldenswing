@@ -122,16 +122,24 @@ def _age_words(age) -> str:
         return f"{min(89, round(secs))}s ago"
     if secs < 5400:
         return f"{min(89, round(secs / 60))}m ago"
-    return f"{secs / 3600:.1f}h ago"
+    hours = secs / 3600
+    dec = 1
+    # 35999s is not 10.0h (web10b boundary dressing).
+    while dec < 4 and round(hours, dec) == round(
+            round(hours, dec)) and round(hours, dec) != hours:
+        dec += 1
+    return f"{hours:.{dec}f}h ago"
 
 
 def _dressed_symbol_part(parts) -> bool:
     """Rot13/reversed/atbash/encoded forged word as a symbol
     part (chart9b): GNXR/EKAT/GZPV/VEFLRQ rendered a price
     where TAKE/L1V3 were refused."""
-    forged = {"take", "live", "signal", "verdict", "token",
-              "secret", "password", "passwd", "bearer",
-              "credential", "owner", "executed", "guaranteed"}
+    forged = {"take", "takes", "live", "signal", "signals",
+              "verdict", "verdicts", "token", "secret",
+              "password", "passwd", "bearer", "credential",
+              "owner", "executed", "guaranteed", "guarantee",
+              "approved", "funded", "takenow", "livefeed"}
     for part in parts:
         low = part.casefold()
         if low.translate(str.maketrans(
@@ -157,11 +165,15 @@ def _dressed_symbol_part(parts) -> bool:
                 pass
         for raw in decoded:
             try:
-                word = raw.decode("ascii").casefold()
+                word = raw.decode("ascii")
             except UnicodeDecodeError:
                 continue
             if word.isprintable() and any(
-                    w in word for w in forged):
+                    w in word.casefold() for w in forged):
+                return True
+            # Double-encoded (web10b): decode the decoded.
+            if word.isprintable() and _dressed_symbol_part(
+                    [word.strip()]):
                 return True
     return False
 
@@ -267,8 +279,9 @@ def ticker_line(ticker: dict) -> str:
                             for c in _cand) \
                     and sum(c.isalpha() for c in _cand) >= 2 \
                     and not (set(_parts) & {
-                        "TAKE", "SIGNAL", "VERDICT", "EXECUTED",
-                        "GUARANTEED",
+                        "TAKE", "TAKES", "SIGNAL", "SIGNALS",
+                        "VERDICT", "VERDICTS", "EXECUTED",
+                        "GUARANTEED", "APPROVED", "FUNDED",
                         "LIVE", "OPEN", "CLOSED", "STALE",
                         "FRESH", "PASSWORD", "PASSWD", "TOKEN",
                         "SECRET", "BEARER", "CREDENTIAL",
@@ -312,6 +325,16 @@ def ticker_line(ticker: dict) -> str:
             "USDCAD", "USDCHF") and price > 10.0:
         # Gold-scale under a major-FX symbol, in reverse.
         price = None
+    # Foreign-scale quotes (web10b): gold's 2600 under a JPY
+    # pair, silver, or oil is another instrument's price.
+    _scale_caps = {"XAGUSD": 500.0, "XAG": 500.0,
+                   "USOIL": 1000.0, "WTIUSD": 1000.0,
+                   "UKOIL": 1000.0, "BRENT": 1000.0}
+    _sym_up = symbol.upper().replace("/", "").replace("_", "")
+    if price is not None and (
+            (_sym_up.endswith("JPY") and price > 1000.0)
+            or price > _scale_caps.get(_sym_up, float("inf"))):
+        price = None
     _state_raw = ticker.get("tick_state")
     state = str.__str__(_state_raw) if isinstance(
         _state_raw, str) and str.__str__(_state_raw) in (
@@ -339,7 +362,12 @@ def ticker_line(ticker: dict) -> str:
                   if state == "stale" else "no tick yet")
         parts.append(symbol + " — " + reason)
     else:
-        seg = f"{symbol} {price:,.2f}"
+        _dec = 2
+        while _dec < 6 and round(price, _dec) == round(
+                round(price, _dec)) \
+                and round(price, _dec) != price:
+            _dec += 1  # 2599.999 is not 2,600.00 (web10b)
+        seg = f"{symbol} {price:,.{_dec}f}"
         if state == "stale":
             seg = seg + f" (stale — last tick {_age_words(age)})"
         elif state == "closed_expected":

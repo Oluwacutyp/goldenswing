@@ -91,7 +91,7 @@ from .safe_json import (
     redact_secret_text,
 )
 from .structure import measure_workspace, mtf_state
-from .terminal import build_terminal_page
+from .terminal import build_terminal_page, claim_instrument
 
 TF_INTERVALS = {"M1": 60, "M5": 300, "M15": 900, "M30": 1800,
                 "H1": 3600, "H4": 14400, "D1": 86400}
@@ -155,6 +155,40 @@ def _finite_num(value):
     return exact_number(value)
 
 
+_EXTRA_SECRET_RE = re.compile(
+    r"\b(pass[ _.-]*word|pass[ _.-]*phrase|token|secret|passwd|"
+    r"pwd|jwt|credentials?|api[ _.-]*keys?|"
+    r"session[ _.-]*(?:id|key|token))\s+"
+    r"(?:is|was|were)\s+\S+"
+    r"|\b(jwt|auth)\s*[:=]\s*\S+"
+    r"|\bBasic\s+[A-Za-z0-9+/=_-]{4,}"
+    r"|\bauth\s+\S{8,}", re.IGNORECASE)
+
+
+def _redact_all(text):
+    """safe_json redaction plus dress it misses (web10a):
+    "password was ...", "pass word is ...", bare Basic/auth/jwt
+    values rode _clean_text whole."""
+    return _EXTRA_SECRET_RE.sub(
+        lambda m: (m.group(0).split()[0] + " [redacted]"
+                   if " " in m.group(0)
+                   and "=" not in m.group(0)
+                   and ":" not in m.group(0)
+                   else m.group(0).split("=")[0].split(":")[0]
+                   + "=[redacted]"),
+        redact_secret_text(text))
+
+
+def _has_invisible(text):
+    """Invisible format chars (web10a): ZWSP/BOM/soft-hyphen/
+    word-joiner/tag chars journaled/rendered as a different
+    string than they store — provenance spoofing past bidi."""
+    return any(unicodedata.category(c) in ("Cf", "Zl", "Zp")
+               or 0xFE00 <= ord(c) <= 0xFE0F
+               or 0xE0000 <= ord(c) <= 0xE01EF
+               or ord(c) in (0x00AD, 0x034F) for c in text)
+
+
 def _clean_text(value, cap):
     """Bounded printable text or None (controls/surrogates out).
 
@@ -168,7 +202,7 @@ def _clean_text(value, cap):
     clean = "".join(c if c.isprintable()
                     and not 0xD800 <= ord(c) <= 0xDFFF else " "
                     for c in stored).strip()
-    return redact_secret_text(clean)[:cap].rstrip() or None
+    return _redact_all(clean)[:cap].rstrip() or None
 
 
 def _clean_studies(raw):
@@ -200,7 +234,12 @@ def _clean_studies(raw):
     _nearby_sides = {}
     _nearby_tiers = {}
     _nearby_conflict = set()
-    for z in _seq_snapshot(_dict_get(raw, "nearby"), 50) or []:
+    _nearby_raw = _dict_get(raw, "nearby")
+    # Scan past the render cap (web10a): a conflicting row at
+    # 51 was hidden by truncation and the first claim rendered.
+    _nearby_scan = _seq_snapshot(_nearby_raw, 10000) \
+        if _stored_len(_nearby_raw) <= 10000 else []
+    for z in _nearby_scan or []:
         if not isinstance(z, dict):
             continue
         level = _finite_num(_dict_get(z, "level"))
@@ -234,6 +273,7 @@ def _clean_studies(raw):
     if _nearby_conflict:
         out["nearby"] = [r for r in out["nearby"]
                          if r["level"] not in _nearby_conflict]
+    out["nearby"] = out["nearby"][:50]
     fib = _dict_get(raw, "fib")
     if isinstance(fib, dict):
         def _pair(v):
@@ -252,8 +292,10 @@ def _clean_studies(raw):
         levels = []
         _seen_frac = {}
         _frac_conflict = set()
-        for item in _seq_snapshot(
-                _dict_get(fib, "levels"), 20) or []:
+        _levels_raw = _dict_get(fib, "levels")
+        _levels_scan = _seq_snapshot(_levels_raw, 10000) \
+            if _stored_len(_levels_raw) <= 10000 else []
+        for item in _levels_scan or []:
             pair = _seq_snapshot(item, 2)
             if pair is not None and len(pair) >= 2:
                 frac, price = _finite_num(pair[0]), \
@@ -277,6 +319,7 @@ def _clean_studies(raw):
         if _frac_conflict:
             levels = [lv for lv in levels
                       if lv[0] not in _frac_conflict]
+        levels = levels[:20]
         out["fib"] = {"levels": levels,
                       "range": _range, "ote": _ote}
     return out
@@ -285,7 +328,7 @@ def _clean_studies(raw):
 _SENSITIVE_KEY_PARTS = {
     "token", "path", "secret", "password", "passwd", "credential",
     "credentials", "authorization", "cookie", "apikey", "privatekey",
-    "auth", "bearer", "accesskey", "secretkey", "jwt",
+    "auth", "bearer", "accesskey", "secretkey", "jwt", "pass",
     "authkey", "signingkey", "mnemonic", "seedphrase", "private"}
 
 
@@ -307,7 +350,12 @@ def _sensitive_key(key: str) -> bool:
                    "_", norm)
     parts = [part.rstrip("0123456789") for part in
              re.split(r"[^a-z0-9]+", humps.lower()) if part]
-    parts = [part for part in parts if part]
+    # Plural twins (web10a): "auths"/"passes" rode whole.
+    parts = [part[:-2] if part.endswith("sses") else
+             part[:-1] if part.endswith("s")
+             and not part.endswith("ss")
+             and len(part) > 3 else part
+             for part in parts if part]
     joined = "".join(parts)
     pairs = {parts[i] + parts[i + 1]
              for i in range(len(parts) - 1)}
@@ -349,6 +397,7 @@ def _bounded_payload(value, _depth: int = 0, _budget=None):
         return None
     if isinstance(value, dict):
         out = {}
+        poisoned_keys = set()
         try:
             items = islice(dict.items(value), 64)
             for k, v in items:
@@ -361,8 +410,15 @@ def _bounded_payload(value, _depth: int = 0, _budget=None):
                         or _sensitive_key(stored_key):
                     continue
                 key = _clean_text(stored_key, 64)
-                # First wins on a truncated-key collision.
-                if key is not None and key not in out:
+                # Truncated-key collision (web10a): first-wins
+                # hid the conflicting second claim; drop both.
+                if key is not None and key in poisoned_keys:
+                    continue
+                if key is not None and key in out:
+                    del out[key]
+                    poisoned_keys.add(key)
+                    continue
+                if key is not None:
                     out[key] = _bounded_payload(
                         v, _depth + 1, _budget)
         except Exception:  # noqa: BLE001 — lying mapping
@@ -404,6 +460,26 @@ def filter_structure(structure, overlays) -> dict:
         out[key] = [_bounded_payload(g) for g in group
                     if isinstance(g, dict)] \
             if group is not None and key in wanted else []
+    # Conflicting duplicates (web10a): two swings on one bar /
+    # two session-level claims under one label both rendered;
+    # neither is the measured claim. Exact repeats dedup.
+    for group_key, identity_key in (
+            ("swings", "bar"), ("session_levels", "label")):
+        seen_rows, conflict_ids, kept = {}, set(), []
+        for row in out[group_key]:
+            ident = row.get(identity_key)
+            if ident is None:
+                kept.append(row)
+                continue
+            if ident in seen_rows:
+                if seen_rows[ident] != row:
+                    conflict_ids.add(ident)
+                continue
+            seen_rows[ident] = row
+            kept.append(row)
+        out[group_key] = [r for r in kept
+                          if r.get(identity_key)
+                          not in conflict_ids]
     rng = _dict_get(src, "session_range")
     if "session_range" in wanted and isinstance(rng, dict):
         out["session_range"] = {}
@@ -774,6 +850,15 @@ def _host_allowed(host_header, bound_host: str) -> bool:
 _DIVERGENCE_CAP = 500
 
 
+def _detected_ok(detected) -> bool:
+    # Future/ancient provenance (web10a): a 2099 detected_at
+    # rode the banner as a real detection moment.
+    parsed = _parse_iso(detected)
+    return parsed is not None and parsed.year >= 2000 and (
+        parsed - datetime.now(timezone.utc)
+    ).total_seconds() <= 2 * 86400
+
+
 def _clean_divergences(rows):
     """Provider divergence rows -> the dashboard's exact shape.
 
@@ -825,7 +910,7 @@ def _clean_divergences(rows):
             "note": _clean_text(_dict_get(row, "note"), 512) or "",
             "detected_at": detected
             if detected is not None
-            and _parse_iso(detected) is not None else None}
+            and _detected_ok(detected) else None}
         identity = (trade_id, seq)
         if identity in seen:
             # One divergence, however often the provider repeats
@@ -1143,7 +1228,7 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                         extra=(("WWW-Authenticate", "Bearer"),)
                         if code == 401 else ())
                     return False
-            except Exception:  # noqa: BLE001 — never grant blind
+            except BaseException:  # noqa: BLE001 — never grant blind
                 try:
                     self._send_json(500, {"status": "error",
                                           "error": "internal error"})
@@ -1246,6 +1331,26 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             for name in _SINGLETON_HEADERS:
                 if len(self.headers.get_all(name) or []) > 1:
                     return refuse(400, "duplicate header")
+            # Header twins + proxy authority (web10a):
+            # Content_Length / Sec-Fetch-Modes / Origins are
+            # the singleton to other parsers (CGI underscore
+            # folding, plural respells) and Forwarded /
+            # X-Forwarded-* / X-Original-URL / TE name an
+            # authority/framing this server never agreed to —
+            # all reached the mutation as decoration.
+            _canonical = {n.lower() for n in _SINGLETON_HEADERS}
+            _proxy = {"forwarded", "x-forwarded-host",
+                      "x-forwarded-for", "x-forwarded-proto",
+                      "x-forwarded-port", "x-original-url",
+                      "x-rewrite-url", "x-real-ip", "te"}
+            for name, _value in items:
+                norm = name.lower().replace("_", "-").strip("-")
+                singular = norm.removesuffix("s")
+                if norm in _proxy or singular in _proxy or (
+                        (norm in _canonical
+                         or singular in _canonical)
+                        and name.lower() not in _canonical):
+                    return refuse(400, "bad header")
             # Chunked framing is never decoded here, on any
             # method: a TE body (alone or beside Content-
             # Length, the canonical smuggle) is refused, not
@@ -1267,7 +1372,7 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                     r"0|[1-9][0-9]{0,9}", cl.strip()):
                 return refuse(400, "bad framing")
             for value in self.headers.get_all("Connection") or []:
-                tokens = {t.strip().lower()
+                tokens = {t.strip().lower().replace("_", "-")
                           for t in value.split(",") if t.strip()}
                 if tokens & _HOP_HEADERS:
                     return refuse(400, "bad framing")
@@ -1336,7 +1441,9 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 self._do_get()
             except (BrokenPipeError, ConnectionResetError):
                 pass
-            except Exception:  # noqa: BLE001 — never drop the socket
+            except BaseException:  # noqa: BLE001 — web10a: a
+                # provider BaseException killed the thread with
+                # a traceback and no response at all.
                 # Provider junk used to reset the connection with no
                 # response at all; answer a generic 500 instead and
                 # never leak internals (paths, journal locations).
@@ -1697,7 +1804,7 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 self._do_post()
             except (BrokenPipeError, ConnectionResetError):
                 pass
-            except Exception:  # noqa: BLE001
+            except BaseException:  # noqa: BLE001 — web10a
                 try:
                     self._send_json(500, {"status": "error",
                                           "error": "internal error"})
@@ -1838,7 +1945,10 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                                  or 0xD800 <= ord(c) <= 0xDFFF)
                                 and c not in "\n\t")
                                or c in _BIDI_CONTROLS
-                               for c in body["reason"]))) \
+                               for c in body["reason"]))
+                        or _has_invisible(body["reason"])
+                        or _redact_all(body["reason"])
+                        != body["reason"]) \
                     or ("idempotency_key" in body and (
                         not isinstance(body["idempotency_key"], str)
                         or body["idempotency_key"]
@@ -1960,8 +2070,8 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                     consistent = False
                 if "error" in raw_reply:
                     error = _stored_str(raw_reply["error"])
-                    if not error or redact_secret_text(error) \
-                            != error or any(
+                    if not error or _redact_all(error) != error \
+                            or _has_invisible(error) or any(
                                 ord(c) < 32 or 127 <= ord(c) <= 159
                                 or 0xD800 <= ord(c) <= 0xDFFF
                                 or c in _BIDI_CONTROLS
@@ -2019,7 +2129,8 @@ def _clean_instrument(instrument) -> str:
         if c.isprintable() and not 0xD800 <= ord(c) <= 0xDFFF)
     ).strip()
     return clean if re.fullmatch(
-        r"[A-Za-z0-9][A-Za-z0-9._#+\-]{0,31}", clean) else ''
+        r"[A-Za-z0-9](?:[A-Za-z0-9._#+\-]{0,30}[A-Za-z0-9])?",
+        clean) and not claim_instrument(clean) else ''
 
 
 class _BoundedHTTPServer(ThreadingHTTPServer):

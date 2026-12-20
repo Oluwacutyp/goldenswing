@@ -191,7 +191,7 @@ function cleanBars(rows){const byT=new Map();const poisoned=new Set();
 function ov(id){return document.getElementById(id).checked}
 function esc(x){return String(x==null?'':x).replace(/[&<>"']/g,
   c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
-function sec(x){return String(x==null?'':x).slice(0,500).replace(/\\b(authorization|set-cookie|cookie)\\s*[: ]\\s*(?:(?:basic|bearer|digest|negotiate)\\s+)?\\S+/gi,'$1=[redacted]').replace(/\\b(?:[A-Za-z0-9]+[_-])*(password|passwd|secret|token|api[-_]?key|client_secret|refresh_token|signing[-_]?key|auth[-_]?key|access[-_]?key|seed[-_]?phrase|credentials?|passphrase|passcode|mnemonic|totp|otp|pin|privkey|bearer|jwt|private)(?:[_-][A-Za-z0-9]+)*\\s*[:=]\\s*\\S+/gi,'$1=[redacted]').replace(/\\bpass[-_./|]word\\s*[:=]\\s*\\S+/gi,'password=[redacted]').replace(/\\b(seed\\s+phrase|token|secret|password|passwd|pwd|auth|api[-_]?key|pin)\\s+(?:is\\s+|was\\s+)?\\S+/gi,'$1 [redacted]').replace(/\\b(?:gh[pousr]_|github_pat_|sk-(?:ant-)?|xox[baprs]-)[A-Za-z0-9_-]{4,}/g,'[redacted]').replace(/\\b\\d{6,}:[A-Za-z0-9_-]{15,}/g,'[redacted]');}
+function sec(x){return String(x==null?'':x).slice(0,500).replace(/\\bpass[ _.-]*word\\s+(?:is\\s+|was\\s+)?\\S+/gi,'password [redacted]').replace(/\\bBasic\\s+[A-Za-z0-9+/=_-]{4,}/g,'Basic [redacted]').replace(/\\b(jwt|auth)\\s*[:=]\\s*\\S+/gi,'$1=[redacted]').replace(/\\b(authorization|set-cookie|cookie)\\s*[: ]\\s*(?:(?:basic|bearer|digest|negotiate)\\s+)?\\S+/gi,'$1=[redacted]').replace(/\\b(?:[A-Za-z0-9]+[_-])*(password|passwd|secret|token|api[-_]?key|client_secret|refresh_token|signing[-_]?key|auth[-_]?key|access[-_]?key|seed[-_]?phrase|credentials?|passphrase|passcode|mnemonic|totp|otp|pin|privkey|bearer|jwt|private)(?:[_-][A-Za-z0-9]+)*\\s*[:=]\\s*\\S+/gi,'$1=[redacted]').replace(/\\bpass[-_./|]word\\s*[:=]\\s*\\S+/gi,'password=[redacted]').replace(/\\b(seed\\s+phrase|token|secret|password|passwd|pwd|auth|api[-_]?key|pin)\\s+(?:is\\s+|was\\s+)?\\S+/gi,'$1 [redacted]').replace(/\\b(?:gh[pousr]_|github_pat_|sk-(?:ant-)?|xox[baprs]-)[A-Za-z0-9_-]{4,}/g,'[redacted]').replace(/\\b\\d{6,}:[A-Za-z0-9_-]{15,}/g,'[redacted]');}
 function arr(x,cap){return Array.isArray(x)?x.slice(0,cap||500):[];}
 function fin(x){return typeof x==='number'&&isFinite(x);}
 function nearBars(v){if(!fin(v)||!bars.length)return false;const c=bars[bars.length-1][4];return v>=c/2&&v<=c*2;}
@@ -516,43 +516,40 @@ loadTF('H1',false);poll();setInterval(poll,30000);
 """
 
 
+_CLAIM_WORDS = ("take", "live", "hold", "secret", "token",
+                "password", "executed", "guaranteed")
+
+
+def claim_instrument(clean: str) -> bool:
+    """Claim/secret vocabulary dressed as a symbol (web10a):
+    compound (LIVE-XAUUSD, TAKENOW), plural (TOKENS, HOLDS),
+    reversed (EVIL, dloh) and digit-dressed (live1) respells
+    printed as the instrument, minting the verdict."""
+    base = re.sub(r"[0-9]+$", "", clean)
+    fold = re.sub(r"[^a-z0-9]", "", base.casefold()).translate(
+        str.maketrans({"0": "o", "3": "e", "4": "a", "5": "s",
+                       "7": "t", "1": "i"}))
+    singular = fold.removesuffix("s")
+    parts = [p.removesuffix("s") for p in
+             re.split(r"[^a-z0-9]+", base.casefold()) if p]
+    return any(word in fold or word in singular
+               or word in fold[::-1] or word in parts
+               for word in _CLAIM_WORDS)
+
+
 def build_terminal_page(*, instrument: str = "XAUUSD") -> str:
     """The terminal page with the instrument baked into the title."""
-    # The instrument is config text interpolated into HTML: an
-    # unescaped "</span><script>…" symbol was stored XSS on the
-    # owner's own terminal page. A megabyte symbol bloated the
-    # page and lone surrogates crashed its utf-8 encode into
-    # a 500 — cap and strip controls/surrogates first.
-    # Stored text only: a str subclass claiming a secret on
-    # slice/iteration must not write it into the page.
     raw = str.__getitem__(instrument, slice(None, 64)) \
         if isinstance(instrument, str) else ""
-    # Canonical symbol only (web7c): a secret-shaped config value
-    # printed in the title, and a Cyrillic-homoglyph XAUUSD
-    # dressed a foreign instrument as gold.  Fullwidth respells
-    # canonicalize (NFKC); anything not symbol-shaped is the
-    # default instrument, never the claimed text.
     clean = unicodedata.normalize("NFKC", "".join(
         c for c in raw
         if c.isprintable() and not 0xD800 <= ord(c) <= 0xDFFF)
     ).strip()
-    # Symbol-shaped only (chart7c): "TAKE NOW" / "EUR USD" /
-    # a bare credential word printed in the title as the
-    # instrument. Fullwidth canonicalizes; anything else is
-    # the default, never the claimed text.
-    # A claim/secret word (or leet respelling) is not an
-    # instrument: "TAKE"/"L1VE"/"SECRET" printed as the title
-    # symbol minted the verdict (chart8c).
-    _fold = re.sub(r"[^a-z0-9]", "", clean.casefold()).translate(
-        str.maketrans({"0": "o", "3": "e", "4": "a", "5": "s",
-                       "7": "t", "1": "i"}))
-    _fold_l = _fold.replace("i", "l", 1) if "1" in clean else _fold
     clean = clean.replace("/", "").replace("_", "")
     if not re.fullmatch(
-            r"[A-Za-z0-9][A-Za-z0-9._#+\-]{0,31}", clean) \
-            or _fold in ("take", "live", "hold", "secret",
-                         "token", "password", "executed",
-                         "guaranteed") or _fold_l == "live":
+            r"[A-Za-z0-9](?:[A-Za-z0-9._#+\-]{0,30}"
+            r"[A-Za-z0-9])?", clean) \
+            or claim_instrument(clean):
         clean = "XAUUSD"
     return TERMINAL_PAGE.replace(
         "__INSTRUMENT__", html.escape(clean))

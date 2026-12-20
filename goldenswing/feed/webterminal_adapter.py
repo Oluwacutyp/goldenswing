@@ -212,11 +212,14 @@ _SECRET_KV_RE = re.compile(
     r"apikey|access_token|auth_token|private[-_]?key|"
     r"signing[-_]?key|auth[-_]?key|access[-_]?key|"
     r"seed[-_]?phrase|credentials?|passphrase|passcode|"
+    r"passkeys?|(?:access|security|backup|one[-_]?time)"
+    r"[-_]?code|(?:recovery|login|webhook|signing)[-_]?keys?|"
+    r"connection[-_]?string|drowssap|nekot|terces|"
     r"mnemonic|totp|otp|privkey|bearer|jwt|private|"
     r"password|passwd|pwd|secret|token)"
     r"(?:[_-][A-Za-z0-9]+)*)"
-    r"(\s*(?:[:=]|%3[dDaA]|&#0*61;|&#x0*3[dD];|\bis\b)\s*"
-    r"|\s+)\S+")
+    r"(\s*(?::=|=>|[:=]|%3[dDaA]|&#0*61;|&#x0*3[dD];|"
+    r"\bis\b)\s*|\s+)\S+")
 _BOT_TOKEN_RE = re.compile(r"(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,}")
 # Shapes beyond key=value (web6c): "password hunter2",
 # "passwd=...", "api-key: ...", a Bearer credential, and
@@ -245,16 +248,19 @@ _TOKEN_SHAPE_RE = re.compile(
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
 _SESSION_KV_RE = re.compile(
     r"(?i)\b(session|cookie|sessionid|csrf|xsrf)"
-    r"(\s*(?:[:=]|%3[dD])\s*)\S+")
+    r"(\s*(?::=|=>|[:=]|%3[dD])\s*)\S+")
 _QUOTED_KV_RE = re.compile(
     r"(?i)\b((?:[A-Za-z0-9]+[_-])*(?:bot_token|api[-_]?key|"
     r"apikey|access_token|auth_token|private[-_]?key|"
     r"signing[-_]?key|auth[-_]?key|access[-_]?key|"
     r"seed[-_]?phrase|credentials?|passphrase|passcode|"
+    r"passkeys?|(?:access|security|backup|one[-_]?time)"
+    r"[-_]?code|(?:recovery|login|webhook|signing)[-_]?keys?|"
+    r"connection[-_]?string|drowssap|nekot|terces|"
     r"mnemonic|totp|otp|privkey|bearer|jwt|private|"
     r"password|passwd|pwd|secret|token)"
     r"(?:[_-][A-Za-z0-9]+)*)"
-    r"([\"']?\s*(?:[:=]|%3[dDaA])\s*)"
+    r"([\"']?\s*(?::=|=>|[:=]|%3[dDaA])\s*)"
     r"(\"[^\"]*\"|'[^']*')")
 _COOKIE_RE = re.compile(
     r"(?i)\b(set-cookie|cookie)(\s*[:=]\s*)"
@@ -265,7 +271,7 @@ _LEET_KV_RE = re.compile(
     r"(?i)\b(p[a@4]ssw[o0]rd|p[a@4]sswd|"
     r"[a@4]p[i1][-_]?key|t[o0]k[e3]n|s[e3]cr[e3]t|"
     r"p[a@4]ssw[o0]rd[_-]?hash)"
-    r"(\s*(?:[:=]|%3[dDaA])\s*|\s+)\S+")
+    r"(\s*(?::=|=>|[:=]|%3[dDaA])\s*|\s+)\S+")
 _AUTH_SCHEME_RE = re.compile(
     r"(?i)\bAuthorization\s*[:=]\s*"
     r"(?:Basic|Bearer|Digest|Token|ApiKey)\b.*")
@@ -329,7 +335,7 @@ def _safe_detail(exc) -> str:
     ``password=...`` rode MT5Unavailable into logs/alerts)."""
     try:
         detail = str(exc)
-    except Exception:  # noqa: BLE001 — hostile __str__
+    except BaseException:  # noqa: BLE001 — hostile __str__
         detail = ""
     # Zero-width / percent-encoded key respellings
     # (pass\u200bword, %70assword) fold before redaction.
@@ -379,16 +385,20 @@ def _scale_ok(symbol, price) -> bool:
     a major) are a foreign series, never this symbol's."""
     if not isinstance(symbol, str) or price is None:
         return True
-    up = str.__str__(symbol).upper()
+    up = re.sub(r"[^A-Z0-9]", "", str.__str__(symbol).upper())
     if up.startswith(("XAU", "GOLD", "GC")):
-        return 50.0 <= price <= 100000.0
+        # tv parity (web10c): silver/JPY/BTC prints sat
+        # inside the old 50-100000 adapter band as gold.
+        return 200.0 <= price <= 30000.0
+    if up.startswith(("BTC", "XBT")):
+        return 10000.0 <= price <= 500000.0
     if up.startswith(("EURUSD", "GBPUSD", "AUDUSD", "NZDUSD",
                       "USDCAD", "USDCHF")):
         return 0.1 <= price <= 10.0
     if up.startswith("USDJPY"):
         return 10.0 <= price <= 1000.0
     if up.startswith("XAG"):
-        return 5.0 <= price <= 1000.0
+        return 2.0 <= price <= 500.0
     return True
 
 
@@ -603,7 +613,9 @@ def _candle_list(value) -> list | None:
                 for i in range(tuple.__len__(value))]
     try:
         items = list(islice(iter(value), _MAX_CANDLES + 1))
-    except Exception:  # noqa: BLE001 — broken stream = absent
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException:  # noqa: BLE001 — broken stream absent
         return None
     return items if len(items) <= _MAX_CANDLES else None
 
@@ -698,7 +710,9 @@ def candles_to_frame(candles: Sequence[CandleLike],
                 continue
             real_vol = 0 if raw_real_vol is _MISSING else \
                 _wire_count(raw_real_vol, MAX_VOLUME)
-        except Exception:  # noqa: BLE001,S112 — corrupt record absent
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException:  # noqa: BLE001,S112 — corrupt absent
             continue
         if t is None or not EPOCH_FLOOR <= t < EPOCH_CEILING \
                 or t - offset > now_s + MAX_FUTURE_SKEW_SECONDS \
@@ -859,7 +873,9 @@ def tick_to_dict(tick: TickLike,
                 f"corrupt web-terminal tick: "
                 f"{type(tick).__name__}")
         _mid_raw = getattr(tick, "mid", _MISSING)
-    except Exception as exc:  # raising property = corrupt print
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:  # raising property = corrupt
         raise ValueError(
             f"corrupt web-terminal tick: {type(tick).__name__}"
         ) from exc
@@ -877,7 +893,9 @@ def tick_to_dict(tick: TickLike,
     # never this symbol's quote.
     try:
         symbol_again = getattr(tick, "symbol", _MISSING)
-    except Exception as exc:
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:
         raise ValueError(
             "corrupt web-terminal tick symbol") from exc
     if not isinstance(symbol_again, str) or \
@@ -1006,7 +1024,9 @@ class WebTerminalFeed:
         self._tick_lock = threading.Lock()
         try:
             on_tick(self._on_tick)
-        except Exception as exc:
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as exc:
             raise MT5Unavailable(
                 "web-terminal on_tick raised: "
                 f"{_safe_detail(exc)}") from exc
@@ -1022,7 +1042,9 @@ class WebTerminalFeed:
             parsed = tick_to_dict(
                 tick, self._offset_pin,
                 expected_symbol=self._symbol)
-        except Exception:  # noqa: BLE001 - corrupt print absent
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException:  # noqa: BLE001 - corrupt absent
             return
         with self._tick_lock:
             # Stored-vs-claimed (feed7b audit): a poisoned
@@ -1203,7 +1225,9 @@ class WebTerminalFeed:
                 "calls")
         try:
             reply = self._get_candles(pin, tf, count=count)
-        except Exception as exc:
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as exc:
             raise MT5Unavailable(
                 "web-terminal get_candles raised: "
                 f"{_safe_detail(exc)}") from exc
@@ -1215,6 +1239,16 @@ class WebTerminalFeed:
                 "web-terminal feed identity mutated during "
                 "get_candles")
         candles = _candle_list(reply)
+        if self._symbol != pin or self._offset_pin != offset \
+                or self._get_candles is not self._get_candles_pin:
+            # Generator flipped identity while materializing
+            # (web10c): refuse, and restore the pin so a
+            # foreign tick never caches under the flipped name.
+            self._symbol = pin
+            self._offset_pin = offset
+            raise MT5Unavailable(
+                "web-terminal feed identity mutated during "
+                "get_candles")
         if not candles:
             raise MT5Unavailable(
                 f"web-terminal get_candles({pin} {tf}) "
@@ -1300,7 +1334,9 @@ class WebTerminalFeed:
             reply = self._get_candles(pin, tf,
                                              from_ts=from_ts,
                                              to_ts=to_ts)
-        except Exception as exc:
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as exc:
             raise MT5Unavailable(
                 "web-terminal get_candles raised: "
                 f"{_safe_detail(exc)}") from exc
@@ -1312,6 +1348,13 @@ class WebTerminalFeed:
                 "web-terminal feed identity mutated during "
                 "get_candles")
         candles = _candle_list(reply)
+        if self._symbol != pin or self._offset_pin != offset \
+                or self._get_candles is not self._get_candles_pin:
+            self._symbol = pin
+            self._offset_pin = offset
+            raise MT5Unavailable(
+                "web-terminal feed identity mutated during "
+                "get_candles")
         if candles is None:
             raise MT5Unavailable(
                 f"web-terminal get_candles({pin} {tf}) "

@@ -346,8 +346,9 @@ _SMALL_CAPS = str.maketrans({
     "\u1d1b": "t", "\u1d1c": "u", "\u1d20": "v",
     "\u1d21": "w", "\u028f": "y", "\u1d22": "z"})
 _FORGED_WORDS = frozenset({
-    "take", "live", "signal", "verdict", "executed",
-    "guaranteed", "owner",
+    "take", "takes", "live", "signal", "signals", "verdict",
+    "verdicts", "executed", "guaranteed", "guarantee", "owner",
+    "approved", "authorized", "authorised", "funded",
     "token", "secret", "password", "passwd", "pwd", "bearer",
     "credential", "credentials", "cookie", "authorization",
     "auth", "apikey", "privatekey"})
@@ -381,9 +382,11 @@ def _fold_text(text: str, leet_one: str = "i") -> str:
     return re.sub(r"[_\-.*+]", " ", folded)
 
 
-def _encoded_word(tok: str) -> bool:
+def _encoded_word(tok: str, _depth: int = 0) -> bool:
     """A base64/hex token decoding to a forged word: the
-    encoded spelling rode as opaque gibberish (web8b)."""
+    encoded spelling rode as opaque gibberish (web8b).
+    Double-encoded too (web10b): base64-of-base64 TAKE
+    decoded once to innocent-looking base64."""
     tok = tok.strip(",;()[]{}<>\"'")
     decoded = []
     if len(tok) >= 8 and len(tok) % 2 == 0 and re.fullmatch(
@@ -409,11 +412,15 @@ def _encoded_word(tok: str) -> bool:
             pass
     for raw in decoded:
         try:
-            text = raw.decode("ascii").casefold()
+            text = raw.decode("ascii")
         except UnicodeDecodeError:
             continue
         if text.isprintable() and any(
-                w in text for w in _FORGED_WORDS):
+                w in text.casefold() for w in _FORGED_WORDS):
+            return True
+        # Case preserved: base64 is case-sensitive.
+        if _depth < 2 and text.isprintable() and _encoded_word(
+                text.strip(), _depth + 1):
             return True
     return False
 
@@ -433,6 +440,15 @@ def _threaded_secret(text: str) -> bool:
                          and any(c.islower() for c in t)))
                 for t in (a, b)):
             return True
+    # Three/four-way split (web10b): each piece under the
+    # two-half floor, the run is the whole key.
+    _pieces = [t for t in toks if len(t) >= 9 and t.isalnum()
+               and any(c.isdigit() for c in t)
+               and any(c.isupper() for c in t)
+               and any(c.islower() for c in t)]
+    if len(_pieces) >= 3 and sum(
+            len(t) for t in _pieces) >= 32:
+        return True
     run = []
     for tok in text.split() + [""]:
         clean = tok.strip(",;()[]{}<>\"'")
@@ -479,9 +495,10 @@ def _opaque_token(tok: str) -> bool:
             c.isdigit() for c in tok) and any(
             c.isalpha() for c in tok):
         return True
-    if not re.fullmatch(r"[A-Za-z0-9._\-:|~;,+]+", tok):
+    if not re.fullmatch(
+            r"[A-Za-z0-9._\-:|~;,+&#*\\^%$@!?]+", tok):
         return False
-    segments = re.split(r"[._\-:|~;,+]", tok)
+    segments = re.split(r"[._\-:|~;,+&#*\\^%$@!?]", tok)
     joined = "".join(segments)
     if len(segments) >= 16 and max(
             len(seg) for seg in segments) <= 2 \
@@ -536,7 +553,8 @@ def _safe_text(value, cap=512):
             r"(?:[ _-]?id)?\b[^0-9-]{0,4}-?(?:\d[ ]?){5,}\d"
             r"|\bmirror\b[^0-9-]{0,4}-?\d{7,}"
             r"|\bs[1i]gnal\b|\bv3rd[1i]ct\b"
-            r"|(?:%[0-9a-fA-F]{2}){3,})", text):
+            r"|(?:%[0-9a-fA-F]{2}){3,}"
+            r"|(?:%25[0-9a-fA-F]{2}){3,})", text):
         return None
     for leet_one in ("i", "l", ""):
         folded = _fold_text(text, leet_one)
@@ -563,9 +581,17 @@ def _safe_text(value, cap=512):
                      r"otp|totp|signing\s*key|access\s*key|"
                      r"auth\s*key|session)\b",
                      folded) \
-                or re.search(r"\b(take|live|signal|verdict|"
-                             r"executed|guaranteed|owner)\b",
-                             folded):
+                or re.search(r"\b(take|takes|live|signal|"
+                             r"signals|verdict|verdicts|executed|"
+                             r"guaranteed|guarantee|owner|"
+                             r"approved|authorized|authorised|"
+                             r"funded)\b", folded) \
+                or re.search(
+                    r"\b(?:buy|sell|enter|exit|long|short)"
+                    r"\s+now\b|\bgo\s+(?:long|short)\b"
+                    r"|\brisk\s+free\b|\breal\s+money\b"
+                    r"|\b(?:takenow|livefeed|livestream|"
+                    r"takeprofit|buynow|sellnow)\b", folded):
             return None
         # Split words are the same word (web8b): "TA-KE",
         # "tok-en", "t ake" fold to token pairs whose join
@@ -664,7 +690,8 @@ def _ident(value, cap=32):
     parts = [p for p in text.upper().replace("_", "-").replace(
         ".", "-").replace("/", "-").split("-") if p]
     if set(parts) & {"LIVE", "OPEN", "CLOSED", "STALE", "FRESH",
-                     "PASSWORD", "TOKEN", "TAKE", "HOLD",
+                     "PASSWORD", "TOKEN", "TAKE", "TAKES", "HOLD",
+                     "SIGNALS", "VERDICTS", "APPROVED", "FUNDED",
                      "SECRET", "HOME", "ETC", "ROOT", "OWNER"}:
         return None
     # Leet / split spellings of the same words (web8b):
@@ -737,6 +764,8 @@ def _geometry_ok(c) -> bool:
         return False  # epsilon ATR is forged volatility
     if abs(entry - stop) < atr / 10:
         return False
+    if abs(entry - stop) > 15 * atr:
+        return False  # stop many ATRs away: mismatched scale
     if not entry / 2 <= stop <= entry * 2:
         return False
     target = _get(c, "target")
@@ -823,6 +852,7 @@ class _TradeDedup:
     def __init__(self):
         self._buckets: dict = {}
         self._exact: dict = {}
+        self._by_epoch: dict = {}
         self.last_match = None
         self._comparisons = 0
 
@@ -844,6 +874,43 @@ class _TradeDedup:
             return False
         if self._comparisons > self.MAX_COMPARISONS:
             return True  # flood tail excluded, never judged
+        # Same instant, same shape, entries far apart
+        # (web10b): a shifted/scaled ladder at one stamp is
+        # one setup respelled, however far the rungs sit from
+        # the bucket scan's reach. Distinct shapes at one
+        # stamp are distinct candidates.
+        _shapes = self._by_epoch.get(epoch) or []
+        _risk = abs(entry - row["stop"]) \
+            if row.get("stop") is not None else None
+        _reward = abs(row["target"] - entry) \
+            if row.get("target") is not None else None
+        for _e0, _risk0, _reward0, _row0 in _shapes:
+            if abs(entry - _e0) <= max(
+                    row.get("atr") or 0.0,
+                    max(0.05, 0.001 * entry)):
+                continue  # bucket scan owns the near rungs
+            _tol = max(0.01, 0.0001 * entry)
+            _shifted = _risk is not None and _risk0 is not None \
+                and abs(_risk - _risk0) <= _tol and (
+                    (_reward is None and _reward0 is None)
+                    or (_reward is not None
+                        and _reward0 is not None
+                        and abs(_reward - _reward0) <= _tol))
+            _scaled = _risk is not None and _risk0 is not None \
+                and abs(_risk / entry - _risk0 / _e0) \
+                <= 0.001 * max(_risk / entry, _risk0 / _e0) and (
+                    (_reward is None and _reward0 is None)
+                    or (_reward is not None
+                        and _reward0 is not None
+                        and abs(_reward / entry
+                                - _reward0 / _e0)
+                        <= 0.001 * max(_reward / entry,
+                                      _reward0 / _e0)))
+            if _shifted or _scaled:
+                self.last_match = _row0
+                return True
+        if len(_shapes) >= 32:
+            return True  # same-stamp flood tail, fail closed
         width = max(1.0, entry * 0.002)
         base = int(entry // width)
         # Day-bucketed, fully scanned (chart6b): the last-500
@@ -889,6 +956,13 @@ class _TradeDedup:
         self._buckets.setdefault((base, day), []).append(
             (epoch, entry, row.get("stop"), row.get("target"),
              row, row.get("atr")))
+        self._by_epoch.setdefault(epoch, []).append(
+            (entry,
+             abs(entry - row["stop"])
+             if row.get("stop") is not None else None,
+             abs(row["target"] - entry)
+             if row.get("target") is not None else None,
+             row))
         return False
 
 
@@ -1089,10 +1163,12 @@ def _frame_of(frames, tf):
     if not isinstance(frames, dict):
         return None
     frame = dict.get(frames, tf)
-    if frame is None or not hasattr(frame, "iloc") \
-            or not hasattr(frame, "columns"):
+    if frame is None:
         return None
     try:
+        if not hasattr(frame, "iloc") \
+                or not hasattr(frame, "columns"):
+            return None
         cols = list(frame.columns)
         if not {"open", "high", "low", "close"} <= set(cols):
             return None
@@ -1109,7 +1185,9 @@ def _frame_of(frames, tf):
         frame = frame.sort_index()
         frame = frame[~frame.index.isna()]
         frame = frame[~frame.index.duplicated(keep="last")]
-    except Exception:  # noqa: BLE001
+    except BaseException as exc:  # junk frame degrades
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
         return None
     return frame
 
@@ -1119,20 +1197,33 @@ def _clean_levels(levels) -> list:
     real prices, high above low, plain bounded labels. A junk
     level (negative price, huge label) is dropped, never drawn."""
     out, seen = [], set()
+    _label_counts: dict = {}
+    for lv in _plain_seq(levels, 20):
+        if isinstance(lv, dict):
+            _pair = (_safe_text(_get(lv, "label_high"), 64),
+                     _safe_text(_get(lv, "label_low"), 64))
+            _label_counts[_pair] = _label_counts.get(_pair, 0) + 1
     for lv in _plain_seq(levels, 20):
         if not isinstance(lv, dict):
             continue
         high = _price(_get(lv, "high"))
         low = _price(_get(lv, "low"))
-        if high is None or low is None or high < low:
+        if high is None or low is None or high <= low:
             continue
-        row = {
-            "label_high": _safe_text(_get(lv, "label_high"), 64)
-            or "level",
-            "high": high,
-            "label_low": _safe_text(_get(lv, "label_low"), 64)
-            or "level",
-            "low": low}
+        _lh = _safe_text(_get(lv, "label_high"), 64) or "level"
+        _ll = _safe_text(_get(lv, "label_low"), 64) or "level"
+        # Swapped naming (web10b): a "low" label on the high
+        # leg (or vice versa) is incoherent, never drawn.
+        if re.search(r"\blow\b", _lh.casefold()):
+            _lh = "level"
+        if re.search(r"\bhigh\b", _ll.casefold()):
+            _ll = "level"
+        if _label_counts.get(
+                (_safe_text(_get(lv, "label_high"), 64),
+                 _safe_text(_get(lv, "label_low"), 64)), 0) > 1:
+            continue  # duplicate label pair, dissent hidden
+        row = {"label_high": _lh, "high": high,
+               "label_low": _ll, "low": low}
         key = (row["label_high"], high, row["label_low"], low)
         if key in seen:
             continue
@@ -1559,6 +1650,14 @@ def _clean_expected_path(path):
                if p["ts"] is not None]
     if _epochs != sorted(_epochs):
         return None  # a path out of clock order is fabricated
+    # One instant/bar, one price (web10b): a duplicate stamp
+    # at another price is two paths spliced.
+    if len(set(_epochs)) != len(_epochs):
+        return None
+    _point_bars = [p["bar"] for p in points
+                   if p["bar"] is not None]
+    if len(set(_point_bars)) != len(_point_bars):
+        return None
     # Only the target endpoint is projected (web7b): a
     # projected close/swing is a fabricated bar, and a
     # non-projected target claims it already printed.
@@ -1582,9 +1681,16 @@ def _clean_expected_path(path):
     bars = [pt["bar"] for pt in points if pt["bar"] is not None]
     if bars != sorted(bars):
         return None
+    _label = _safe_text(_get(path, "target_label"), 128) \
+        or "target"
+    # A numeric label naming another price dresses a
+    # destination the path never reaches (web10b).
+    if any(abs(float(m.replace(",", "")) - target)
+           > max(1.0, 0.001 * target)
+           for m in re.findall(r"\d[\d,]*\.?\d*", _label)):
+        _label = "target"
     return {"points": points, "target_price": target,
-            "target_label": _safe_text(
-                _get(path, "target_label"), 128) or "target"}
+            "target_label": _label}
 
 
 def _coverage_matches_book(coverage, rows) -> bool:
@@ -2047,7 +2153,7 @@ def _count(value) -> int:
 
 
 def _rows(value) -> list:
-    return [r for r in _plain_seq(value, 5000)
+    return [r for r in _plain_seq(value, 5001)
             if isinstance(r, dict)]
 
 
@@ -2065,9 +2171,16 @@ def _fmt(x, digits: int = 2) -> str:
     return f"{_num(x):,.{digits}f}"
 
 
-def _fmt_price(value) -> str:
+def _fmt_price(value, dec: int = 2) -> str:
     v = _price(value)
-    return "—" if v is None else f"{v:,.2f}"
+    if v is None:
+        return "—"
+    # Never dress a hair-under price as the round number
+    # above it (web10b): 2599.999 is not 2,600.00.
+    while dec < 6 and round(v, dec) == round(round(v, dec)) \
+            and round(v, dec) != v:
+        dec += 1
+    return f"{v:,.{dec}f}"
 
 
 def _clean_candidate(c, code) -> dict:
@@ -2096,16 +2209,25 @@ def _normalized_groups(model) -> list:
     exact counts, total R recomputed or bounded — a forged
     group/total/count never renders as measured."""
     groups, seen, dedup = [], set(), _TradeDedup()
-    for g in _rows(_get(model, "groups")):
+    _raw_groups = _rows(_get(model, "groups"))
+    _code_counts: dict = {}
+    for _g in _raw_groups:
+        _c = _text(_get(_g, "code"), 32)
+        _code_counts[_c] = _code_counts.get(_c, 0) + 1
+    for g in _raw_groups:
         code = _text(_get(g, "code"), 32)
-        if code not in OUTCOMES or code in seen:
+        # Duplicate outcome group (web10b): first-wins hid
+        # the dissenting second spelling whole.
+        if code not in OUTCOMES or code in seen \
+                or _code_counts.get(code, 0) > 1:
             continue
         seen.add(code)
         # One trade once, across groups too: ten copies of one
         # winner (or the same row in target AND stop) earned
         # TAKE on a forged page model.
         cands, duplicates = [], 0
-        for c in _rows(_get(g, "candidates"))[:MAX_GROUP_ROWS]:
+        _raw_cands = _rows(_get(g, "candidates"))
+        for c in _raw_cands[:MAX_GROUP_ROWS]:
             row = _clean_candidate(c, code)
             # One trade once across groups too, near spellings
             # included (chart5b/web6b).
@@ -2115,6 +2237,11 @@ def _normalized_groups(model) -> list:
                 continue
             cands.append(row)
         count = _count_or_none(_get(g, "count"))
+        if len(_raw_cands) > MAX_GROUP_ROWS:
+            # Rows past the cap are unseen dissent (web10b):
+            # the count names them, so the book is truncated
+            # and cannot earn, however clean the listed rows.
+            count = max(count or 0, len(_raw_cands))
         if count is not None:
             count = max(len(cands), count - duplicates)
             if count > len(cands) \
@@ -2147,12 +2274,22 @@ def _normalized_groups(model) -> list:
 
 def _normalized_hub(model) -> list:
     hub, seen = [], set()
+    _tf_counts: dict = {}
+    for _h in _rows(_get(model, "hub")):
+        _t = _text(_get(_h, "tf"), 16)
+        _tf_counts[_t] = _tf_counts.get(_t, 0) + 1
     for h in _rows(_get(model, "hub")):
         tf = _text(_get(h, "tf"), 16)
         if tf not in ("H1", "M15", "M30", "H4", "D1") \
                 or tf in seen:
             continue
         seen.add(tf)
+        if _tf_counts.get(tf, 0) > 1:
+            # Duplicate TF quote (web10b): neither spelling
+            # is the measured one.
+            hub.append({"tf": tf, "available": False,
+                        "reason": "no bars in this export"})
+            continue
         last = _price(_get(h, "last_close"))
         atr = _price(_get(h, "atr"))
         _last_ts = _stamp(_get(h, "last_ts"))
@@ -2289,19 +2426,24 @@ def _reader_section(model: dict) -> str:
                   "neutral": "no direction", "missing": "no data"}
     rows = []
     seen_tf = set()
+    _tf_counts = {}
+    for _r in _rows(_get(reader, "rows"))[:20]:
+        _t = _text(_get(_r, "tf"), 16)
+        _tf_counts[_t] = _tf_counts.get(_t, 0) + 1
     for r in _rows(_get(reader, "rows"))[:20]:
         tf = _text(_get(r, "tf"), 16)
-        if tf not in _READER_TFS or tf in seen_tf:
+        if tf not in _READER_TFS or tf in seen_tf \
+                or _tf_counts.get(tf, 0) > 1:
             continue
         seen_tf.add(tf)
         poc_v = _price(_get(r, "poc"))
-        poc = f"{poc_v:,.1f}" if poc_v is not None else "—"
+        poc = _fmt_price(poc_v, 1)
         band = _plain_seq(_get(r, "ote_band"), 2)
         ote = "—"
         if len(band) == 2:
             lo, hi = _price(band[0]), _price(band[1])
             if lo is not None and hi is not None and lo <= hi:
-                ote = f"{lo:,.1f}–{hi:,.1f}"
+                ote = f"{_fmt_price(lo, 1)}–{_fmt_price(hi, 1)}"
         bias = _text(_get(r, "bias_word"), 32)
         bias = bias if bias in (
             "long", "short", "flat", "no data") else "no data"
@@ -2361,9 +2503,14 @@ def _coverage_section(model: dict) -> str:
         return ('<p class="reader-verdict">Coverage: no '
                 'measurement on this page.</p>')
     sessions, seen = [], set()
+    _sess_counts: dict = {}
+    for _row in _rows(_get(cov, "sessions")):
+        _c = _text(_get(_row, "session"), 32)
+        _sess_counts[_c] = _sess_counts.get(_c, 0) + 1
     for row in _rows(_get(cov, "sessions")):
         code = _text(_get(row, "session"), 32)
-        if code not in _SESSION_COLORS or code in seen:
+        if code not in _SESSION_COLORS or code in seen \
+                or _sess_counts.get(code, 0) > 1:
             continue
         seen.add(code)
         cand = _count_or_none(_get(row, "candidates"))
@@ -2539,9 +2686,14 @@ def _clean_reader(reader, last_close=None):
                 "verdict_line": _safe_text(
                     _get(reader, "verdict_line"), 512)}
     rows, seen = [], set()
+    _tf_counts = {}
+    for _r in _rows(_get(reader, "rows"))[:20]:
+        _t = _text(_get(_r, "tf"), 16)
+        _tf_counts[_t] = _tf_counts.get(_t, 0) + 1
     for r in _rows(_get(reader, "rows"))[:20]:
         tf = _text(_get(r, "tf"), 16)
-        if tf not in _READER_TFS or tf in seen:
+        if tf not in _READER_TFS or tf in seen \
+                or _tf_counts.get(tf, 0) > 1:
             continue
         seen.add(tf)
         band = _plain_seq(_get(r, "ote_band"), 2)
@@ -2585,9 +2737,14 @@ def _clean_coverage(cov):
     if not isinstance(cov, dict):
         return None
     sessions, seen = [], set()
+    _sess_counts: dict = {}
+    for _row in _rows(_get(cov, "sessions")):
+        _c = _text(_get(_row, "session"), 32)
+        _sess_counts[_c] = _sess_counts.get(_c, 0) + 1
     for row in _rows(_get(cov, "sessions")):
         code = _text(_get(row, "session"), 32)
-        if code not in _SESSION_COLORS or code in seen:
+        if code not in _SESSION_COLORS or code in seen \
+                or _sess_counts.get(code, 0) > 1:
             continue
         seen.add(code)
         cand = _count_or_none(_get(row, "candidates"))
@@ -2905,6 +3062,12 @@ def build_signal_web_page(model) -> str:
     _fully_listed = all(
         g["count"] == len(g["candidates"])
         for g in groups if g["code"] in _FINISHED)
+    if not _fully_listed and wins is not None and n \
+            and wins != n:
+        # A claimed PF over an unlisted remainder is dressing
+        # (web10b): the book's own PF is unmeasured here.
+        summary["profit_factor"] = None
+        pf = None
     earns = bool(summary_ok and _fully_listed and n and n >= 10
                  and derived_exp is not None
                  and derived_exp >= VERDICT_MIN_EXP
@@ -2952,12 +3115,18 @@ def build_signal_web_page(model) -> str:
                 verdict_line):
             verdict_line = "No verdict measured on this replay."
     fib, _seen_frac = [], set()
+    _frac_counts: dict = {}
+    for _f in _plain_seq(_get(model, "fib"), len(FIB_FRACS) * 4):
+        if isinstance(_f, dict):
+            _fr = _exact(_get(_f, "frac"))
+            _frac_counts[_fr] = _frac_counts.get(_fr, 0) + 1
     for f in _plain_seq(_get(model, "fib"), len(FIB_FRACS) * 4):
         if not isinstance(f, dict):
             continue
         frac = _exact(_get(f, "frac"))
         if frac is None or frac not in FIB_FRACS \
                 or frac in _seen_frac \
+                or _frac_counts.get(frac, 0) > 1 \
                 or _price(_get(f, "price")) is None:
             continue
         _seen_frac.add(frac)

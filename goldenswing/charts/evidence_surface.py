@@ -110,8 +110,15 @@ def _state_of(row: dict) -> str:
     # and punctuation respellings ("does-not-reproduce") are
     # the same verdict.
     notes = str.__str__(notes) if isinstance(notes, str) else ""
+    # Small-caps / spaced-letter dissent is the same word
+    # (web10c: MEASURED ᴡɪᴛʜᴅʀᴀᴡɴ rendered Measured).
+    _folded_notes = _dressed_fold(notes)
+    _spaced = re.sub(
+        r"\b(?:[a-z] )+[a-z]\b",
+        lambda m: m.group(0).replace(" ", ""), _folded_notes)
     norm = " ".join(re.sub(
-        r"[^A-Z0-9]+", " ", notes.upper()).split())
+        r"[^A-Z0-9]+", " ",
+        (notes + " " + _spaced).upper()).split())
     if "DOES NOT REPRODUCE" in norm:
         return "does_not_reproduce"
     # A contradicting word anywhere beats a MEASURED lead
@@ -129,7 +136,14 @@ def _state_of(row: dict) -> str:
     if any(phrase in norm for phrase in (
             "NOT MEASURED", "NO MEASUREMENT", "WITHDRAWN",
             "RETRACTED", "DO NOT CITE", "0 TRADES",
-            "N 0", "ZERO TRADES")):
+            "N 0", "ZERO TRADES", "DO NOT USE",
+            "NOT YET MEASURED", "PENDING MEASUREMENT",
+            "AWAITING REPLAY", "AWAITING MEASUREMENT")) or (
+            # Whole words only: INVALIDATION / AVOID are
+            # honest trading vocabulary, not dissent.
+            {"REVOKED", "VOID", "OBSOLETE", "EXPIRED",
+             "DEPRECATED", "CANCELLED", "CANCELED",
+             "INVALID"} & set(norm.split())):
         return "uncertain"
     # A halt beside MEASURED is dissent, not a measurement
     # headline (chart9b).
@@ -173,6 +187,35 @@ def _state_of(row: dict) -> str:
                 > 0.5 * 10 ** (-_dec) + 1e-9:
             return "uncertain"
     if _pfs and _pfs[0] > 20:
+        return "uncertain"
+    # PF and expectancy cannot disagree through 1/0, wins
+    # cannot exceed the book, counts cannot be negative
+    # (web10c: PF 0.5 exp +1.0 / wins=11 n=10 measured).
+    if _pfs and _signed_exp and (
+            (_pfs[0] < 1 and _signed_exp[0] > 0)
+            or (_pfs[0] > 1 and _signed_exp[0] < 0)
+            or (_pfs[0] == 0 and _signed_exp[0] != 0)):
+        return "uncertain"
+    _wins_n = [int(v) for v in re.findall(
+        r"(?i)\bwins?\s*=\s*(-?\d+)", notes)]
+    _loss_n = [int(v) for v in re.findall(
+        r"(?i)\bloss(?:es)?\s*=\s*(-?\d+)", notes)]
+    _trades_n = [int(v) for v in re.findall(
+        r"(?i)\btrades\s*=\s*(-?\d+)", notes)]
+    _book = _ns[0] if _ns else (
+        _trades_n[0] if _trades_n else None)
+    if (_book is not None and _book < 0) or (
+            _wins_n and _wins_n[0] < 0) or (
+            _loss_n and _loss_n[0] < 0) or (
+            _book is not None and _wins_n
+            and _wins_n[0] > _book) or (
+            _book is not None and _wins_n and _loss_n
+            and _wins_n[0] + _loss_n[0] > _book) or (
+            _win and _win[0] >= 100 and _loss_n
+            and _loss_n[0] > 0):
+        return "uncertain"
+    if re.search(r"(?i)\bon\s+-\d+\s+trades\b", notes) \
+            or re.search(r"(?i)\bn\s*=\s*-\d+", notes):
         return "uncertain"
     if norm.startswith("MEASURED"):
         # REGISTERED alone is not a measurement (chart6b).
@@ -263,7 +306,10 @@ _SECRET_TEXT = re.compile(
     # Census8c provider-token shapes with no keyword beside
     # them, an email identity, and a UUID: all rendered
     # verbatim in a detector/note field before.
-    r"|signing[ _-]?key|auth[ _-]?key|access[ _-]?key"
+    r"|signing[ _-]?keys?|auth[ _-]?key|access[ _-]?key"
+    r"|passkeys?|(?:access|security|backup|one[ _-]?time)"
+    r"[ _-]?code|(?:recovery|login|webhook)[ _-]?keys?"
+    r"|connection[ _-]?string|drowssap|nekot|terces"
     r"|passphrase|passcode|mnemonic|seed[ _-]?phrase"
     r"|session(?:id)?\s*[:=]|\bpwd\b"
     r"|\b(?:otp|totp)\b|pass[-_./|]word"
@@ -684,7 +730,15 @@ def render_evidence_section(model) -> str:
             from ..execution.funnel import _fold_label
             ident = (_fold_label(name) or "").replace(
                 ".", "_").strip("_")
-            if not name or ident in seen_names:
+            if not name:
+                continue
+            if ident in seen_names:
+                # A dissenting duplicate is dissent, not a
+                # silent twin (web10c).
+                if _state_of(row) in (
+                        "does_not_reproduce", "unvalidated",
+                        "uncertain"):
+                    _omitted[0] += 1
                 continue
             # The row's own notes contradicting its group is a
             # forged verdict (web7c): "measured" over notes
@@ -700,6 +754,9 @@ def render_evidence_section(model) -> str:
                     and _derived != row_code) or (
                     row_code == "measured" and _notes
                     and _derived != "measured"):
+                # Dissent beside the verdict is named, never
+                # silently dropped (web10c).
+                _omitted[0] += 1
                 continue
             if _total_rows[0] >= 1000:
                 _omitted[0] += 1
@@ -731,8 +788,8 @@ def render_evidence_section(model) -> str:
         verdict = "Evidence map: no measurement on this page."
     if _omitted[0]:
         verdict += (
-            f" Roster truncated: {_omitted[0]} row(s) past "
-            f"the display cap are not shown and may dissent.")
+            f" Roster truncated: {_omitted[0]} row(s) are "
+            f"not shown and may dissent.")
     out = [(f'<p class="reader-verdict">{_text(verdict)}</p>')]
     rows = []
     for words, state, line in census:
