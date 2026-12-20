@@ -32244,6 +32244,9 @@ class MT5Runner:
                                        price=_price,
                                        direction=_dir))
                     except Exception as exc:  # noqa: BLE001
+                        # Margin requirement unproven: refuse
+                        # named (path.margin), never place on
+                        # an unreadable requirement.
                         return OrderResult(
                             False,
                             message="margin re-check at "

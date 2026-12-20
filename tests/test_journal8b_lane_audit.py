@@ -175,6 +175,28 @@ def test_signal_secret_named_keys_and_spellings_redacted():
     assert SECRET not in json.dumps(rec)
 
 
+def test_signal_auth_scheme_value_never_orphaned():
+    # battery62: preflight's generic keyword pattern ate the
+    # SCHEME word as the secret value ("Authorization=
+    # <redacted> SECRET") in every scheme dress; the scheme
+    # pattern must consume scheme + value first, Digest
+    # param list whole.
+    for reason in (
+            f"Authorization Bearer {SECRET}",
+            f"Authorization: Basic {SECRET} gated",
+            (f"Authorization Digest username=admin, "
+             f"response={SECRET}"),
+            f"Authorization Negotiate {SECRET}",
+            f"auth0rization B4sic {SECRET}",
+            f"credentials Basic {SECRET}",
+            f'"Authorization": "Basic {SECRET}"'):
+        rec = S.log_signal(
+            _Journal(), signal_id="s", playbook="pb",
+            direction=1, score=1.0, decision="gated",
+            reason=reason)
+        assert SECRET not in json.dumps(rec), reason
+
+
 def test_signal_provider_secret_and_evil_float():
     class EvilFloat(float):
         def __float__(self):

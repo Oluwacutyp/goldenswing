@@ -427,7 +427,17 @@ def test_except_return_census():
     # layer gated); raise-ending (24), bare-raise (10)
     # and break (1) unchanged; 116 + 120 + 24 + 1 = 261.
     # Reason/surface assertions below verify every handler.
-    assert len(ending) == 261
+    # 262 on 7511cbe (battery62, census red on pristine):
+    # +1 net ending handler since 8cec032 = single
+    # 116 -> 117; multi (120), raise-ending (24),
+    # bare-raise (10) and break (1) unchanged;
+    # 117 + 120 + 24 + 1 = 262.  The new single is the
+    # risk10b margin-at-send guard in _refusal_inner:
+    # order_margin raising -> named path.margin refusal,
+    # never place on an unproven margin requirement; it
+    # gained its reason comment this lane.  Reason/
+    # surface assertions below verify every handler.
+    assert len(ending) == 262
     breaks = [n for n in ending
               if isinstance(n.body[-1], ast.Break)]
     assert len(breaks) == 1
@@ -510,7 +520,11 @@ def test_except_return_census():
     # 116 on 8cec032 (battery61): +3 singles enumerated
     # in the census note above, each fail-closed/absent
     # and reasoned in place (asserted below).
-    assert len(single) == 116
+    # 117 on 7511cbe (battery62): +1 net single, the
+    # risk10b margin-at-send guard enumerated in the
+    # census note above, fail-closed and reasoned in
+    # place (asserted below).
+    assert len(single) == 117
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (

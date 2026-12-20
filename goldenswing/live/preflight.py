@@ -576,6 +576,33 @@ _SECRET_VALUE_RE = re.compile(
     + r")[\"']?\s*"
     r"(?:(?:[:=]|%3d|&#61;|&#x3d;|-|_)\s*|\s+(?:is\s+)?)"
     r"[\"']?\S+")
+# Scheme-carrying header (battery62): "Authorization Basic X"
+# — the generic pattern above eats the SCHEME word as the
+# secret value ("Authorization=<redacted> X") and the real
+# credential rides verbatim; risk10c adding "authorization"
+# to _SECRET_KEYWORDS created that leak in every consumer
+# whose own scheme-aware loop ran after _redact.  The scheme
+# pattern runs FIRST, in the same leet/dotted dress, consumes
+# scheme + value together (preserving the scheme word would
+# let the generic pass re-eat it as the value), and the
+# value eats a Digest-style comma param list whole
+# ("Digest username=a, response=X" — redacting only the
+# first param leaves the response hash standing).
+_AUTH_SCHEMES = (
+    "basic", "bearer", "digest", "negotiate", "ntlm",
+    "token", "apikey", "dpop", "gnap", "hoba", "mutual",
+    "oauth", "privatetoken", "vapid", "signature")
+_AUTH_SCHEME_RE = re.compile(
+    r"(?i)\b("
+    + "|".join(
+        _secret_keyword(w) for w in (
+            "authorization", "credentials", "credential",
+            "auth"))
+    + r")[\"']?\s*"
+    r"(?:(?:[:=]|%3d|&#61;|&#x3d;|-|_)\s*|\s+(?:is\s+)?)"
+    r"[\"']?(?:"
+    + "|".join(_secret_keyword(w) for w in _AUTH_SCHEMES)
+    + r")\s+[\"']?[^\s,]+(?:\s*,\s*[\"']?[^\s,]+)*")
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+\S+")
 _BOT_TOKEN_RE = re.compile(
     r"\b[0-9]{8,12}\s*:\s*[A-Za-z0-9_-]{30,}\b")
@@ -593,6 +620,7 @@ def _redact(text: str) -> str:
         "NFKC", _decode_text(text)).translate(_HOMOGLYPHS)
     folded = _INVISIBLE.sub("", folded)
     folded = _BOT_TOKEN_RE.sub("<redacted>", folded)
+    folded = _AUTH_SCHEME_RE.sub(r"\1=<redacted>", folded)
     folded = _SECRET_VALUE_RE.sub(r"\1=<redacted>", folded)
     return _BEARER_RE.sub("Bearer <redacted>", folded)
 
