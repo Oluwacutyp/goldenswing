@@ -52,6 +52,7 @@ import re
 import unicodedata
 from collections import deque
 from dataclasses import dataclass, field
+from decimal import Decimal, localcontext
 from fractions import Fraction
 
 # Geo8: the constants below are exported for readers, but
@@ -155,18 +156,153 @@ def _stored_str(value) -> str | None:
     return out if type(out) is str else None
 
 
+# Geo10: compound/session/cookie/Basic/password-is/base64
+# dress joins the geo9 shapes.  The compiled pattern rides
+# as a default argument below, captured at definition time:
+# a callback (or a prior flip) rebinding the module global
+# _SECRET_RE must not weaken the scrub that journals.
 _SECRET_RE = re.compile(
-    r"(?i)(?:sk-[A-Za-z0-9_-]{8,}|bearer\s+\S+|"
-    r"(?:api[_-]?key|token|secret|password|passwd)\s*[:=]\s*\S+|"
-    r"\b[A-Fa-f0-9]{32,}\b|\b[A-Za-z0-9_+/=-]{40,}\b)")
+    r"(?i)(?:sk[-_][A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|"
+    r"github_pat_[A-Za-z0-9_]{8,}|AKIA[A-Z0-9]{12,}|"
+    r"authorization\s*[:=]\s*(?:basic|bearer)\s+\S+|"
+    r"bearer\s+\S+|basic\s+[A-Za-z0-9+/=_-]{8,}|"
+    r"(?:api[_-]?key|access[_-]?token|refresh[_-]?token|"
+    r"auth[_-]?token|client[_-]?(?:secret|id)|"
+    r"private[_-]?key|secret[_-]?key|"
+    r"aws[_-]?secret[_-]?access[_-]?key|"
+    r"session(?:[_-]?id)?|set[_-]?cookie|cookie|"
+    r"authorization|auth|password|passwd|secret|token)"
+    r"\s*(?:[:=]\s*\S+|\s+is\s+\S+|\s+(?=\S*\d)\S{6,})|"
+    r"\b[A-Fa-f0-9]{32,}\b|"
+    r"\b(?=[A-Za-z0-9+/]*\d)(?=[A-Za-z0-9+/]*[A-Z])"
+    r"(?=[A-Za-z0-9+/]*[a-z])[A-Za-z0-9+/]{20,}={0,2}(?![A-Za-z0-9+/=])|"
+    r"\b(?=[A-Za-z0-9+/]*\d)[A-Za-z0-9+/]{12,}={1,2}(?![A-Za-z0-9+/=])|"
+    r"\b[A-Za-z0-9_+/=-]{40,}\b)")
 
 
-def _scrub_text(text: str) -> str:
+def _scrub_text(text: str, _re=_SECRET_RE) -> str:
     """Secret-shaped substrings never ride a journaled
-    reason/detail/label (geo9): a forged detail or extension
-    source carrying a credential shape is redacted, the
-    verdict itself unchanged."""
-    return _SECRET_RE.sub("[redacted]", text)
+    reason/detail/label (geo9/10): a forged detail or
+    extension source carrying a credential shape is
+    redacted, the verdict itself unchanged."""
+    return _re.sub("[redacted]", text)
+
+
+def _has_secret(text: str, _re=_SECRET_RE) -> bool:
+    return _re.search(text) is not None
+
+
+_DISSENT_RE = re.compile(
+    r"(?i)(?:\b(?:verdict|decision|outcome|result|status|"
+    r"approval|gate)\b[^.;]{0,24}?\b(?:refus\w*|reject\w*|"
+    r"denied|deny|blocked|failed|no[ _-]?trade|skip\w*|no)\b|"
+    r"\b(?:refused|refuse|rejected|denied|no order|"
+    r"no trade|do not trade)\b)")
+
+
+def _dissent_text(text, _re=_DISSENT_RE) -> bool:
+    """A verdict/decision dissent riding a label/detail
+    (geo10): "verdict: refused" beside a pass, or a
+    "census refuse" extension source, is a second verdict
+    contradicting the first — fail closed."""
+    return isinstance(text, str) \
+        and _re.search(str.__str__(text)) is not None
+
+
+def _exact_typed(value) -> bool:
+    """An exact-typed number whose float64 reading can round
+    across a floor (geo10): Fraction, Decimal, or a numpy
+    longdouble wider than float64."""
+    if isinstance(value, (Fraction, Decimal)):
+        return True
+    return type(value).__module__ == "numpy" \
+        and type(value).__name__ in ("longdouble", "float128")
+
+
+def _exact(value, allow_decimal: bool = False):
+    """The stored value as an exact Fraction, or None.
+
+    Same acceptance as ``_num`` (bool/string/custom Real
+    refused, subclasses judged on stored value), but no
+    float64 rounding: a Fraction/Decimal/longdouble a hair
+    under a floor stays under it.  Decimal only where the
+    caller already accepts it (friction's sizing shape);
+    elsewhere it stays refused, as ``_num`` refuses it."""
+    if type(value) is Decimal:
+        if not allow_decimal or not value.is_finite():
+            return None
+        return Fraction(value)
+    if isinstance(value, bool) \
+            or not isinstance(value, numbers.Real):
+        return None
+    try:
+        if isinstance(value, Fraction):
+            num, den = Fraction.as_integer_ratio(value)
+            return Fraction(num, den)
+        if isinstance(value, float):
+            num, den = float.as_integer_ratio(value)
+            return Fraction(num, den)
+        if isinstance(value, int):
+            return Fraction(int.__int__(value))
+        for base in type(value).__mro__[1:]:
+            if base.__module__ == "numpy" \
+                    and base.__name__ == "generic":
+                raw = base.__dict__["tobytes"](value)
+                if len(raw) > 8:
+                    return _longdouble_exact(raw)
+                if type(value).__name__.startswith(
+                        ("int", "uint")):
+                    return Fraction(
+                        base.__dict__["__int__"](value))
+                out = base.__dict__["__float__"](value)
+                if not math.isfinite(out):
+                    return None
+                num, den = float.as_integer_ratio(out)
+                return Fraction(num, den)
+    except Exception:  # noqa: BLE001 - hostile conversion
+        return None
+    return None
+
+
+def _longdouble_exact(raw: bytes):
+    """Exact Fraction of an x86 80-bit longdouble stored in
+    16 bytes (geo10), or None for inf/NaN/a foreign layout
+    (fail closed — an unparseable wide float never rounds
+    through float64 into a pass)."""
+    if len(raw) != 16:  # padding bytes are garbage
+        return None
+    mantissa = int.from_bytes(raw[:8], "little")
+    sign_exp = int.from_bytes(raw[8:10], "little")
+    exponent = sign_exp & 0x7FFF
+    if exponent == 0x7FFF:
+        return None
+    if exponent == 0:
+        value = Fraction(mantissa, 1 << 63) \
+            * Fraction(2) ** -16382
+    else:
+        if not mantissa >> 63:
+            return None
+        value = Fraction(mantissa, 1 << 63) \
+            * Fraction(2) ** (exponent - 16383)
+    return -value if sign_exp >> 15 else value
+
+
+def _frac_text(value: Fraction, places: int = 2) -> str:
+    """Exact rendering (geo10): a hair-under-floor Fraction
+    must not print as the floor beside the refusal."""
+    out = float(value)
+    if Fraction(out) == value:
+        return _num_text(out, places)
+    with localcontext() as ctx:
+        ctx.prec = 30
+        dec = Decimal(value.numerator) / Decimal(value.denominator)
+    text = format(dec.normalize(), "f")
+    if "." in text:
+        whole, frac = text.split(".")
+        text = whole + "." + frac.ljust(places, "0")
+    else:
+        text = text + "." + "0" * places
+    return text
 
 
 def _num_text(value: float, places: int = 2,
@@ -398,19 +534,28 @@ def _machinery_snapshot():
     closed when it changed under them.  The checker closure
     captures the snapshot and the module dict, so replacing
     this function itself mid-judgment changes nothing."""
+    # Geo10: the adjuncts too — a callback flipping
+    # _SECRET_RE, the _JUNK sentinel, a floor constant or
+    # the twin vocabulary mid-assess fails closed, exactly
+    # like flipping a helper.
     names = (
         "_num", "_stored_str", "_scrub_text", "_num_text",
+        "_has_secret", "_dissent_text", "_exact_typed",
+        "_exact", "_longdouble_exact", "_frac_text",
         "_price", "_direction",
         "_stored_iter", "_bounded_seq", "_bounded_seqs",
         "_prices_from_seq", "_price_list", "_snapshot_value",
         "_run_snapshot_checks", "_snapshot_values",
         "_resolve_roots", "_machinery_snapshot", "_net_r",
-        "_dict_stored", "_dict_get_agrees", "_dict_snapshot",
-        "_dict_snapshots", "_canonical_key",
+        "_net_r_exact", "_dict_stored", "_dict_get_agrees",
+        "_dict_snapshot", "_dict_snapshots", "_canonical_key",
+        "_twin_semantic", "_twin_agrees", "_twins_agree",
         "_prepare_extensions", "_extension_levels",
         "assess_r_floor", "assess_tp1_qualification",
-        "_valid_legs", "LadderDeclaration", "declare_ladder",
+        "_valid_legs", "_valid_legs_exact", "_ladder_ctx",
+        "LadderDeclaration", "declare_ladder",
         "_ladder_legs", "_banked_roles", "ladder_progress",
+        "_JUNK", "_HOMOGLYPHS", "_JOURNAL_KEYS", "_TWIN_KEYS",
     )
     module_globals = globals()
     snapshot = tuple(module_globals.get(name) for name in names)
@@ -435,6 +580,19 @@ def _net_r(*, attainable: float, stop: float, target: float,
     gross = (target - attainable) * direction
     net = (gross - float(spread) / 2.0) / risk
     return net if math.isfinite(net) else 0.0
+
+
+def _net_r_exact(*, attainable: Fraction, stop: Fraction,
+                 target: Fraction, direction: int,
+                 spread: Fraction) -> Fraction:
+    """_net_r in exact arithmetic (geo10): a target a hair
+    under the floor in Fraction/longdouble dress stays
+    under it, however float64 rounds it."""
+    risk = (attainable - stop) * direction
+    if risk <= 0:
+        return Fraction(0)
+    gross = (target - attainable) * direction
+    return (gross - spread / 2) / risk
 
 
 def _dict_stored(mapping, registry=None):
@@ -528,7 +686,10 @@ def _canonical_key(key: str) -> str:
     field canonicalizes to the field itself, so a respelled
     duplicate beside the real field is a forged journal."""
     folded = key
-    for _ in range(3):
+    # Geo10: double/triple-encoded twins (tp%25252531)
+    # decode all the way; small-caps and sub/superscript
+    # digits fold to the plain field too.
+    for _ in range(8):
         decoded = html.unescape(re.sub(
             r"%([0-9A-Fa-f]{2})",
             lambda m: chr(int(m.group(1), 16)), folded))
@@ -547,6 +708,19 @@ def _canonical_key(key: str) -> str:
             "Н": "H", "О": "O", "Р": "P", "С": "C",
             "Т": "T", "Х": "X", "ο": "o", "ρ": "p",
             "τ": "t", "ν": "v", "ι": "i", "κ": "k",
+            "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d",
+            "ᴇ": "e", "ꜰ": "f", "ɢ": "g", "ʜ": "h",
+            "ɪ": "i", "ᴊ": "j", "ᴋ": "k", "ʟ": "l",
+            "ᴍ": "m", "ɴ": "n", "ᴏ": "o", "ᴘ": "p",
+            "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+            "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y",
+            "ᴢ": "z",
+            "₀": "0", "₁": "1", "₂": "2", "₃": "3",
+            "₄": "4", "₅": "5", "₆": "6", "₇": "7",
+            "₈": "8", "₉": "9",
+            "⁰": "0", "¹": "1", "²": "2", "³": "3",
+            "⁴": "4", "⁵": "5", "⁶": "6", "⁷": "7",
+            "⁸": "8", "⁹": "9",
         })).casefold()
     leet = str.maketrans({
         "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
@@ -556,6 +730,181 @@ def _canonical_key(key: str) -> str:
         ch for ch in folded.translate(leet)
         if ch.isalnum()
         and not unicodedata.category(ch).startswith("M"))
+
+
+# Vocabulary twins (geo10): compound / synonym / plural /
+# reversed spellings of the honest journal fields.  A twin
+# beside the honest field that CONTRADICTS it (tp_one /
+# first_target / stop_loss / entry_price naming another
+# geometry, a verdict/decision word dissenting) is a forged
+# record — two readings of one ladder.  An agreeing twin is
+# honest metadata and passes.  Keys canonicalize through
+# _canonical_key, so respelled twins fold too.
+_TWIN_RAW = {
+    "price0": ("tp_one", "first_target", "target1",
+               "target_one", "take_profit_1",
+               "take_profit_one", "profit_target_1",
+               "primary_target", "tp1s", "1_tp", "one_tp",
+               "first_tp", "tp_1st"),
+    "price1": ("tp_two", "second_target", "target2",
+               "target_two", "take_profit_2",
+               "take_profit_two", "profit_target_2",
+               "tp2s", "2_tp", "two_tp", "second_tp"),
+    "price2": ("tp_three", "third_target", "target3",
+               "target_three", "take_profit_3",
+               "take_profit_three", "final_target",
+               "last_target", "runner_price",
+               "runner_target", "runners", "3_tp",
+               "three_tp", "third_tp"),
+    "legs": ("rungs", "target_prices", "ladder_rungs",
+             "ladder_legs", "take_profits", "leg_prices"),
+    "targets": ("targets", "declared_targets"),
+    "fractions": ("weights", "shares", "allocations",
+                  "splits", "percentages", "leg_fractions",
+                  "fraction_weights"),
+    "entry": ("entry_price", "entry_fill", "fill_price",
+              "entry_level", "open_price", "entry_ref",
+              "fill_level"),
+    "stop": ("stop_loss", "stop_price", "stop_level",
+             "invalidation", "invalidation_price",
+             "protective_stop", "sl_price"),
+    "direction": ("direction", "side", "trade_direction",
+                  "bias", "position_side"),
+    "verdict": ("verdict", "decision", "outcome", "result",
+                "status", "approval", "approved",
+                "accepted", "refused", "passed",
+                "qualified", "gate_verdict",
+                "trade_decision", "decision_verdict"),
+    "risk": ("risk_distance", "stop_distance", "risk_price"),
+    "r0": ("tp1_r", "first_r", "reward_risk", "rr",
+           "r_multiple"),
+    "mults": ("r_multiples", "leg_r_multiples"),
+}
+_TWIN_KEYS = {}
+for _semantic, _raws in _TWIN_RAW.items():
+    for _raw in _raws:
+        _TWIN_KEYS.setdefault(_canonical_key(_raw), _semantic)
+        _TWIN_KEYS.setdefault(
+            _canonical_key(_raw[::-1]), _semantic)
+for _honest, _semantic in (("tp1", "price0"), ("tp2", "price1"),
+                           ("runner", "price2"),
+                           ("legs", "legs"),
+                           ("fractions", "fractions")):
+    # Reversed honest fields (1pt / sgel / snoitcarf /
+    # rennur) are twins; the honest spelling itself is not.
+    _TWIN_KEYS.setdefault(
+        _canonical_key(_honest[::-1]), _semantic)
+del _semantic, _raws, _raw, _honest
+
+
+def _twin_semantic(key):
+    if type(key) is not str:
+        return None
+    return _TWIN_KEYS.get(_canonical_key(key))
+
+
+def _close(value, expected) -> bool:
+    out = _num(value)
+    return out is not None and expected is not None \
+        and abs(out - expected) <= 1e-9 * max(1.0, abs(expected))
+
+
+def _twin_agrees(semantic, value, ctx, key=None) -> bool:
+    """One vocabulary twin against the honest geometry in
+    ``ctx`` (prices/fractions/entry/stop/direction/risk/
+    mults, any may be absent).  A twin with no honest
+    counterpart to agree with is ambiguous — disagree."""
+    if semantic == "verdict":
+        # refused=True is dissent, passed=False is dissent:
+        # the key's own polarity reads with the value.
+        negative_key = key is not None and _canonical_key(key) in {
+            _canonical_key(w) for w in (
+                "refused", "rejected", "denied", "blocked")}
+        if value is True:
+            return not negative_key
+        if value is False:
+            return negative_key
+        text = _stored_str(value)
+        if text is None:
+            return _num(value) == 1.0
+        word = _canonical_key(text)
+        assent = {_canonical_key(w) for w in (
+            "trade", "passed", "pass", "approved", "approve",
+            "accepted", "accept", "qualified", "yes", "ok",
+            "allowed", "go", "long", "short")}
+        return word in assent
+    if semantic == "direction":
+        expected = ctx.get("direction")
+        if not expected:
+            return False
+        num = _num(value)
+        if num is not None:
+            return num == expected
+        text = _stored_str(value)
+        if text is None:
+            return False
+        word = _canonical_key(text)
+        long_words = {_canonical_key(w) for w in (
+            "long", "buy", "bullish", "up")}
+        short_words = {_canonical_key(w) for w in (
+            "short", "sell", "bearish", "down")}
+        return (expected == 1 and word in long_words) \
+            or (expected == -1 and word in short_words)
+    if semantic in ("price0", "price1", "price2"):
+        prices = ctx.get("prices") or []
+        idx = int(semantic[-1])
+        if idx < len(prices):
+            return _close(value, prices[idx])
+        targets = ctx.get("targets") or []
+        return idx < len(targets) and _close(value, targets[idx])
+    if semantic in ("legs", "targets"):
+        prices = ctx.get("prices") or ctx.get("targets") or []
+        if not prices or not isinstance(value, (list, tuple)):
+            return False
+        seq = _bounded_seq(value, cap=64)
+        if seq is None:
+            return False
+        vals = [_num(v) for v in seq]
+        if any(v is None for v in vals):
+            return False
+        if semantic == "legs":
+            return len(vals) == len(prices) and all(
+                _close(v, p) for v, p in zip(vals, prices))
+        # Declared targets may carry extra levels around the
+        # ladder; the leg prices must ride in order.
+        it = iter(vals)
+        return all(any(_close(v, p) for v in it)
+                   for p in prices)
+    if semantic == "fractions":
+        expected = ctx.get("fractions") or [0.50, 0.25, 0.25]
+        if not isinstance(value, (list, tuple)):
+            return False
+        seq = _bounded_seq(value, cap=8)
+        return seq is not None and len(seq) == len(expected) \
+            and all(_close(v, e) for v, e in zip(seq, expected))
+    if semantic in ("entry", "stop", "risk", "r0"):
+        return _close(value, ctx.get(semantic))
+    if semantic == "mults":
+        mults = ctx.get("mults") or []
+        if not mults or not isinstance(value, (list, tuple)):
+            return False
+        seq = _bounded_seq(value, cap=8)
+        return seq is not None and len(seq) == len(mults) \
+            and all(_close(v, m) for v, m in zip(seq, mults))
+    return False
+
+
+def _twins_agree(record: dict, ctx, honest=()) -> bool:
+    """Every vocabulary twin in ``record`` agrees with the
+    honest geometry; honest keys themselves are skipped."""
+    for key, value in record.items():
+        if key in honest:
+            continue
+        semantic = _twin_semantic(key)
+        if semantic is not None \
+                and not _twin_agrees(semantic, value, ctx, key):
+            return False
+    return True
 
 
 def _prepare_extensions(values):
@@ -586,8 +935,8 @@ def _prepare_extensions(values):
     return prepared, registry
 
 
-def _extension_levels(values=None, prepared=_JUNK
-                      ) -> list[tuple[float, str]]:
+def _extension_levels(values=None, prepared=_JUNK,
+                      _junk=_JUNK) -> list:
     """Real levels beyond the declared targets, with provenance.
 
     Each entry is ``(price, source)`` or a dict carrying
@@ -597,7 +946,10 @@ def _extension_levels(values=None, prepared=_JUNK
     would trade geometry nobody measured.  A level without a
     named source is dropped too: provenance is the point."""
     unchanged = _machinery_snapshot()
-    if prepared is _JUNK:
+    # Sentinel captured as a default arg (geo10): a
+    # callback rebinding the _JUNK global mid-assess must
+    # not turn "not prepared" into a crash or a forge.
+    if prepared is _junk:
         prepared = _prepare_extensions(values)
     if prepared is None:
         return []
@@ -616,7 +968,7 @@ def _extension_levels(values=None, prepared=_JUNK
                 original, items) else None)
         else:
             snaps.append(None)
-    out: list[tuple[float, str]] = []
+    out: list = []
     for (kind, item, _original), snap in zip(entries, snaps):
         if kind == "dict":
             # Stored items, read once (geo6): a lying dict
@@ -630,7 +982,8 @@ def _extension_levels(values=None, prepared=_JUNK
                           if k in snap]
             if len(price_keys) != 1 or "source" not in snap:
                 continue
-            price = _price(snap[price_keys[0]])
+            raw_price = snap[price_keys[0]]
+            price = _price(raw_price)
             source = _stored_str(snap["source"])
         elif kind == "pair":
             # Stored pair (geo6): a tuple subclass lying via
@@ -639,7 +992,8 @@ def _extension_levels(values=None, prepared=_JUNK
                 _resolve_roots([item])[0], cap=2)
             if pair is None or len(pair) != 2:
                 continue
-            price, source = _price(pair[0]), _stored_str(pair[1])
+            raw_price = pair[0]
+            price, source = _price(raw_price), _stored_str(pair[1])
         else:
             continue
         # Provenance is a named real source family, not any
@@ -652,9 +1006,11 @@ def _extension_levels(values=None, prepared=_JUNK
         # family name, is not the family.
         if source is None or not source.isascii() \
                 or any(ord(ch) < 32 for ch in source) \
-                or _SECRET_RE.search(source):
-            # A credential-shaped provenance label is not a
-            # source family (geo9): dropped, never journaled.
+                or _has_secret(source) \
+                or _dissent_text(source):
+            # A credential-shaped or verdict-dissenting
+            # provenance label is not a source family
+            # (geo9/10): dropped, never journaled.
             continue
         src = source.strip().lower()
         if price is None or len(src) > 128 or not any(
@@ -662,7 +1018,8 @@ def _extension_levels(values=None, prepared=_JUNK
                 for fam in ("census", "structural zone",
                             "opposing structural zone")):
             continue
-        out.append((price, source.strip()))
+        out.append((price, source.strip(),
+                    _exact(raw_price), _exact_typed(raw_price)))
     # Geo8: machinery replaced by a callback during prepare /
     # get-agreement checks judged nothing.
     return out if unchanged() else []
@@ -771,7 +1128,8 @@ def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
     # appending to / mutating it mid-read.
     prepared_ext = _prepare_extensions(extension_levels) \
         if _stored_iter(extension_levels) is not None else _JUNK
-    declared = _price_list(targets)
+    declared_seq = _bounded_seq(targets)
+    declared = _prices_from_seq(declared_seq)
     if not unchanged():
         return {**refuse,
                 "reason": "r_floor: judging machinery replaced "
@@ -786,13 +1144,61 @@ def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
                 "reason": "r_floor: a declared target does not pay "
                           "in the trade direction — corrupt target "
                           "geometry, no trade"}
-    ahead = list(declared)
-    ahead.sort(key=lambda t: (t - attainable) * d)
+    # Exact layer (geo10): any Fraction/longdouble input
+    # is judged exact — hair-under the floor stays under
+    # however float64 rounds it.  All-float inputs keep
+    # the float path byte for byte.
+    exact_mode = any(_exact_typed(v) for v in (
+        entry_fill, stop, spread, floor)) or any(
+        _exact_typed(v) for v in (declared_seq or []))
+    fill_x = _exact(entry_fill)
+    stop_x = _exact(stop)
+    spread_x = Fraction(0) if spread is None else _exact(spread)
+    floor_x = _exact(floor)
+    attainable_x = risk_x = None
+    if exact_mode:
+        declared_x = [_exact(v) for v in declared_seq]
+        if fill_x is None or stop_x is None \
+                or spread_x is None or floor_x is None \
+                or any(v is None for v in declared_x) \
+                or floor_x < Fraction(3, 2) or floor_x > 100 \
+                or spread_x < 0 or spread_x > fill_x:
+            return {**refuse,
+                    "reason": "r_floor: exact entry/stop/spread/"
+                              "floor/target unreadable — "
+                              "cannot measure the floor"}
+        attainable_x = fill_x + d * spread_x / 2
+        risk_x = (attainable_x - stop_x) * d
+        raw_risk_x = (fill_x - stop_x) * d
+        if risk_x <= 0 or risk_x <= fill_x / 100000 \
+                or raw_risk_x > fill_x / 2 \
+                or spread_x > raw_risk_x \
+                or any((t - attainable_x) * d <= 0
+                       for t in declared_x):
+            return {**refuse,
+                    "reason": "r_floor: exact risk/target "
+                              "geometry outside the sane "
+                              "envelope — corrupt geometry, "
+                              "no trade"}
+    else:
+        declared_x = [None] * len(declared)
+    ahead_pairs = sorted(
+        zip(declared, declared_x),
+        key=lambda tx: ((tx[1] - attainable_x) * d
+                        if exact_mode
+                        else (tx[0] - attainable) * d))
+    ahead = [t for t, _ in ahead_pairs]
     if any((t - fill) * d > fill * 0.5
            or _net_r(attainable=attainable, stop=stop_f,
                      target=t, direction=d,
                      spread=spread_f) > 100.0
-           for t in ahead):
+           for t in ahead) or (exact_mode and any(
+               (tx - fill_x) * d > fill_x / 2
+               or _net_r_exact(attainable=attainable_x,
+                               stop=stop_x, target=tx,
+                               direction=d,
+                               spread=spread_x) > 100
+               for _, tx in ahead_pairs)):
         return {**refuse,
                 "reason": "r_floor: a declared target is beyond "
                           "the sane envelope (distance / R) — "
@@ -805,67 +1211,116 @@ def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
                           "the floor cannot be measured (no declared "
                           "target); proceeding on the setup's own "
                           "geometry, journaled"}
-    first = ahead[0]
+    first, first_x = ahead_pairs[0]
     first_r = _net_r(attainable=attainable, stop=stop_f,
                      target=first, direction=d, spread=spread_f)
-    if first_r >= floor_f:
+    first_r_x = _net_r_exact(
+        attainable=attainable_x, stop=stop_x, target=first_x,
+        direction=d, spread=spread_x) if exact_mode else None
+    if exact_mode:
+        first_r = float(first_r_x)
+    first_text = _frac_text(first_x) if exact_mode \
+        else _num_text(first, exact=True)
+    first_r_text = _frac_text(first_r_x) if exact_mode \
+        else _num_text(first_r, boundary=floor_f)
+    floor_text = _frac_text(floor_x) if exact_mode \
+        else _num_text(floor_f)
+    if (first_r_x >= floor_x if exact_mode
+            else first_r >= floor_f):
         return {"decision": "trade", "first_target": first,
                 "first_net_r": first_r, "planned_target": first,
                 "planned_net_r": first_r,
-                "reason": f"r_floor: first target {_num_text(first, exact=True)} pays "
-                          f"{_num_text(first_r, boundary=floor_f)}R net >= {_num_text(floor_f)}R "
+                "reason": f"r_floor: first target {first_text} pays "
+                          f"{first_r_text}R net >= {floor_text}R "
                           f"(1.50R is the conservative fallback (the hot-scalp planner standard, owner order 2026-12-07, ticket 646323819) — NOT Paul's/Nina's number: no record settles one.)"}
-    for t in ahead[1:]:
+    for t, t_x in ahead_pairs[1:]:
         net_r = _net_r(attainable=attainable, stop=stop_f,
                        target=t, direction=d, spread=spread_f)
-        if net_r >= floor_f:
+        net_r_x = _net_r_exact(
+            attainable=attainable_x, stop=stop_x, target=t_x,
+            direction=d, spread=spread_x) if exact_mode else None
+        if exact_mode:
+            net_r = float(net_r_x)
+        if (net_r_x >= floor_x if exact_mode
+                else net_r >= floor_f):
+            t_text = _frac_text(t_x) if exact_mode \
+                else _num_text(t, exact=True)
+            net_text = _frac_text(net_r_x) if exact_mode \
+                else _num_text(net_r, boundary=floor_f)
             return {"decision": "plan_further",
                     "first_target": first, "first_net_r": first_r,
                     "planned_target": t, "planned_net_r": net_r,
-                    "reason": f"r_floor: first target {_num_text(first, exact=True)} "
-                              f"pays {_num_text(first_r, boundary=floor_f)}R net < "
-                              f"{_num_text(floor_f)}R — planning to "
-                              f"the further target {_num_text(t, exact=True)} "
-                              f"({_num_text(net_r, boundary=floor_f)}R net) instead"}
+                    "reason": f"r_floor: first target {first_text} "
+                              f"pays {first_r_text}R net < "
+                              f"{floor_text}R — planning to "
+                              f"the further target {t_text} "
+                              f"({net_text}R net) instead"}
     # No declared target clears: extend to the nearest REAL
     # level beyond the first target that does (owner live
     # 2026-12-14).  The sub-floor first target is dropped as
     # the planned rung exactly as in plan_further above, so
     # ladder spacing is measured from the planned target.
+    marginal = (first_r_x >= floor_x - Fraction(1, 4)
+                if exact_mode else first_r >= floor_f - 0.25)
     extensions = sorted(
-        ((p, s) for p, s in _extension_levels(
-            extension_levels, prepared=prepared_ext)
-         if (p - first) * d > 0),
+        ((p, s, p_x, p_exact)
+         for p, s, p_x, p_exact in _extension_levels(
+             extension_levels, prepared=prepared_ext)
+         if (p - first) * d > 0
+         and (not (exact_mode or p_exact)
+              or p_x is not None
+              and (p_x - (first_x if exact_mode
+                          else _exact(first))) * d > 0)),
         key=lambda ps: (ps[0] - attainable) * d) \
-        if first_r >= floor_f - 0.25 else []
+        if marginal else []
     if not unchanged():
         return {**refuse, "first_target": first,
                 "first_net_r": first_r,
                 "reason": "r_floor: judging machinery replaced "
                           "mid-read — fail closed, no trade"}
-    for price, source in extensions:
+    for price, source, price_x, price_exact in extensions:
         net_r = _net_r(attainable=attainable, stop=stop_f,
                        target=price, direction=d, spread=spread_f)
+        ext_exact = exact_mode or price_exact
+        net_r_x = None
+        if ext_exact:
+            if price_x is None or fill_x is None \
+                    or stop_x is None or spread_x is None \
+                    or floor_x is None:
+                continue
+            attainable_e = fill_x + d * spread_x / 2
+            net_r_x = _net_r_exact(
+                attainable=attainable_e, stop=stop_x,
+                target=price_x, direction=d, spread=spread_x)
+            net_r = float(net_r_x)
+            if (price_x - fill_x) * d > fill_x / 2 \
+                    or net_r_x > 100:
+                continue
         if (price - fill) * d > fill * 0.5 \
                 or net_r > 100.0:
             continue  # absurd level: dropped, never planned to
-        if net_r >= floor_f:
+        if (net_r_x >= floor_x if ext_exact
+                else net_r >= floor_f):
+            price_text = _frac_text(price_x) if ext_exact \
+                else _num_text(price, exact=True)
+            net_text = _frac_text(net_r_x) if ext_exact \
+                else _num_text(net_r, boundary=floor_f)
             return {"decision": "plan_further",
                     "first_target": first, "first_net_r": first_r,
                     "planned_target": price,
                     "planned_net_r": net_r,
                     "extension_source": source,
-                    "reason": f"r_floor: first target {_num_text(first, exact=True)} "
-                              f"pays {_num_text(first_r, boundary=floor_f)}R net < "
-                              f"{_num_text(floor_f)}R — extending to "
-                              f"the real level {_num_text(price, exact=True)} "
-                              f"({source}, {_num_text(net_r, boundary=floor_f)}R net) "
+                    "reason": f"r_floor: first target {first_text} "
+                              f"pays {first_r_text}R net < "
+                              f"{floor_text}R — extending to "
+                              f"the real level {price_text} "
+                              f"({source}, {net_text}R net) "
                               f"instead of refusing"}
     return {"decision": "refuse", "first_target": first,
             "first_net_r": first_r, "planned_target": None,
             "planned_net_r": 0.0,
-            "reason": f"r_floor: first target {_num_text(first, exact=True)} pays "
-                      f"{_num_text(first_r, boundary=floor_f)}R net < {_num_text(floor_f)}R "
+            "reason": f"r_floor: first target {first_text} pays "
+                      f"{first_r_text}R net < {floor_text}R "
                       f"and no further target or real extension "
                       f"level clears the floor — "
                       f"no trade at this target (1.50R is the conservative fallback (the hot-scalp planner standard, owner order 2026-12-07, ticket 646323819) — NOT Paul's/Nina's number: no record settles one.)"}
@@ -924,7 +1379,8 @@ def assess_tp1_qualification(*, entry: float, stop: float,
                 "reason": "tp1_qualification: no measurable "
                           "risk distance inside the sane "
                           "envelope — corrupt geometry"}
-    declared = _price_list(targets)
+    declared_seq = _bounded_seq(targets)
+    declared = _prices_from_seq(declared_seq)
     if not unchanged():
         return {**refuse,
                 "reason": "tp1_qualification: judging machinery "
@@ -938,26 +1394,71 @@ def assess_tp1_qualification(*, entry: float, stop: float,
                 "reason": "tp1_qualification: a declared "
                           "target does not pay in the trade "
                           "direction — corrupt geometry"}
-    ahead = sorted(declared, key=lambda t: (t - fill) * d)
+    # Exact layer (geo10), assess_r_floor shape.
+    exact_mode = any(_exact_typed(v) for v in (
+        entry, stop, floor)) or any(
+        _exact_typed(v) for v in (declared_seq or []))
+    fill_x, stop_x, floor_x = _exact(entry), _exact(stop), \
+        _exact(floor)
+    if exact_mode:
+        declared_x = [_exact(v) for v in declared_seq]
+        if fill_x is None or stop_x is None \
+                or floor_x is None \
+                or any(v is None for v in declared_x) \
+                or floor_x <= 0 or floor_x > Fraction(3, 2) \
+                or (fill_x - stop_x) * d <= 0 \
+                or (fill_x - stop_x) * d <= fill_x / 100000 \
+                or (fill_x - stop_x) * d > fill_x / 2 \
+                or any((t - fill_x) * d <= 0
+                       for t in declared_x):
+            return {**refuse,
+                    "reason": "tp1_qualification: exact "
+                              "geometry unreadable / outside "
+                              "the sane envelope — corrupt "
+                              "geometry"}
+    else:
+        declared_x = [None] * len(declared)
+    ahead_pairs = sorted(
+        zip(declared, declared_x),
+        key=lambda tx: ((tx[1] - fill_x) * d if exact_mode
+                        else (tx[0] - fill) * d))
+    ahead = [t for t, _ in ahead_pairs]
     if any((t - fill) * d > fill * 0.5
            or _net_r(attainable=fill, stop=stop_f, target=t,
                      direction=d, spread=0.0) > 100.0
-           for t in ahead):
+           for t in ahead) or (exact_mode and any(
+               (tx - fill_x) * d > fill_x / 2
+               or _net_r_exact(attainable=fill_x, stop=stop_x,
+                               target=tx, direction=d,
+                               spread=Fraction(0)) > 100
+               for _, tx in ahead_pairs)):
         return {**refuse,
                 "reason": "tp1_qualification: a declared "
                           "target is beyond the sane "
                           "envelope — corrupt geometry"}
-    first = ahead[0]
+    first, first_x = ahead_pairs[0]
     first_r = _net_r(attainable=fill, stop=stop_f,
                      target=first, direction=d, spread=0.0)
-    if first_r >= floor_f:
+    first_r_x = _net_r_exact(
+        attainable=fill_x, stop=stop_x, target=first_x,
+        direction=d, spread=Fraction(0)) if exact_mode else None
+    if exact_mode:
+        first_r = float(first_r_x)
+    first_text = _frac_text(first_x) if exact_mode \
+        else _num_text(first, exact=True)
+    first_r_text = _frac_text(first_r_x) if exact_mode \
+        else _num_text(first_r, boundary=floor_f)
+    floor_text = _frac_text(floor_x) if exact_mode \
+        else _num_text(floor_f)
+    if (first_r_x >= floor_x if exact_mode
+            else first_r >= floor_f):
         return {"decision": "trade", "first_target": first,
                 "first_net_r": first_r,
                 "planned_target": first,
                 "planned_net_r": first_r,
                 "reason": f"tp1_qualification: first target "
-                          f"{_num_text(first, exact=True)} pays {_num_text(first_r, boundary=floor_f)}R "
-                          f">= the family {_num_text(floor_f)}R "
+                          f"{first_text} pays {first_r_text}R "
+                          f">= the family {floor_text}R "
                           f"qualification floor (the 1.50R "
                           f"invariant still governs the "
                           f"ladder and the order path)"}
@@ -965,15 +1466,15 @@ def assess_tp1_qualification(*, entry: float, stop: float,
             "first_net_r": first_r, "planned_target": None,
             "planned_net_r": 0.0,
             "reason": f"tp1_qualification: first target "
-                      f"{_num_text(first, exact=True)} pays {_num_text(first_r, boundary=floor_f)}R < "
-                      f"the family {_num_text(floor_f)}R "
+                      f"{first_text} pays {first_r_text}R < "
+                      f"the family {floor_text}R "
                       f"qualification floor — skipped, "
                       f"not re-targeted"}
 
 
 # ------------------------------------------------- 2. TP ladder
 
-def _valid_legs(raw, direction: int = 0) -> list | None:
+def _valid_legs_exact(raw, direction: int = 0):
     """A complete declared ladder's legs, cleaned — or None.
 
     Geo5: a forged/partial ladder banked real fractions (a
@@ -993,6 +1494,7 @@ def _valid_legs(raw, direction: int = 0) -> list | None:
     if seq is None or len(seq) != 3:
         return None
     legs = []
+    exact_raws = []
     # All legs snapshotted before any get callback fires
     # (geo7): leg 1's callback mutating leg 2 in place must
     # not rewrite the ladder being validated.
@@ -1019,6 +1521,8 @@ def _valid_legs(raw, direction: int = 0) -> list | None:
         legs.append({"role": role, "price": price,
                      "fraction": frac, "r_multiple": mult,
                      "source": source})
+        exact_raws.append((snap["price"], snap["fraction"],
+                           snap["r_multiple"]))
     mults = [leg["r_multiple"] for leg in legs]
     # Tolerance is float-division noise only (geo6): the old
     # 1e-9 window banked a 1.50R-minus-5e-10 TP1.
@@ -1042,7 +1546,69 @@ def _valid_legs(raw, direction: int = 0) -> list | None:
             or risk > entry * 0.5 \
             or mults[2] * risk > entry * 0.5:
         return None
-    return legs if unchanged() else None
+    # Exact layer (geo10): a Fraction/longdouble leg a hair
+    # under the 1.50R floor, a hair under a 1.0R rung gap,
+    # or a hair off the standing fraction stays under/off
+    # however float64 rounds it.  No tolerance in exact
+    # dress — the tolerance above is float noise only.
+    exact_prices = [_exact(r[0]) for r in exact_raws]
+    exact_mults = [_exact(r[2]) for r in exact_raws]
+    if any(_exact_typed(v) for raws in exact_raws for v in raws):
+        exact_fracs = [_exact(r[1]) for r in exact_raws]
+        if any(v is None for v in exact_prices + exact_mults
+               + exact_fracs) \
+                or exact_fracs != [Fraction(1, 2),
+                                   Fraction(1, 4),
+                                   Fraction(1, 4)] \
+                or exact_mults[0] < Fraction(3, 2) \
+                or exact_mults[2] > 100 \
+                or exact_mults[1] - exact_mults[0] < 1 \
+                or exact_mults[2] - exact_mults[1] < 1:
+            return None
+        gaps_x = [exact_prices[1] - exact_prices[0],
+                  exact_prices[2] - exact_prices[1]]
+        if any(gap * d <= 0 for gap in gaps_x):
+            return None
+        risks_x = [abs(gap) / (exact_mults[i + 1]
+                               - exact_mults[i])
+                   for i, gap in enumerate(gaps_x)]
+        if abs(risks_x[0] - risks_x[1]) \
+                > Fraction(1, 1000000) * max(risks_x):
+            return None
+        entry_x = exact_prices[0] \
+            - d * exact_mults[0] * risks_x[0]
+        if entry_x < Fraction(1, 10000) or entry_x > 10**7 \
+                or risks_x[0] <= entry_x / 100000 \
+                or risks_x[0] > entry_x / 2 \
+                or exact_mults[2] * risks_x[0] > entry_x / 2:
+            return None
+    if not unchanged():
+        return None
+    return legs, exact_prices, exact_mults
+
+
+def _valid_legs(raw, direction: int = 0) -> list | None:
+    out = _valid_legs_exact(raw, direction)
+    return out[0] if out is not None else None
+
+
+def _ladder_ctx(legs, direction: int = 0) -> dict:
+    # Honest geometry a vocabulary twin must agree with:
+    # leg prices/mult, implied entry/stop/risk/direction.
+    prices = [leg["price"] for leg in legs]
+    mults = [leg["r_multiple"] for leg in legs]
+    gap = prices[1] - prices[0]
+    d = direction or (1 if gap > 0 else -1 if gap < 0 else 0)
+    risk = abs(gap) / (mults[1] - mults[0]) \
+        if mults[1] != mults[0] else None
+    entry = prices[0] - d * mults[0] * risk \
+        if risk is not None else None
+    return {"prices": prices, "mults": mults,
+            "fractions": [0.50, 0.25, 0.25],
+            "direction": d, "risk": risk, "entry": entry,
+            "stop": entry - d * risk
+            if entry is not None and risk is not None else None,
+            "r0": mults[0]}
 
 
 @dataclass
@@ -1074,8 +1640,15 @@ class LadderDeclaration:
         unchanged = _machinery_snapshot()
         stored = object.__getattribute__(self, "__dict__")
         for name in ("tp1", "tp2", "runner"):
+            raw_tp = dict.get(stored, name)
+            # Exact-typed tp keeps its exact value (geo10):
+            # normalizing a hair-off Fraction to float would
+            # launder it into agreement with its leg.
             dict.__setitem__(
-                stored, name, _num(dict.get(stored, name)))
+                stored, name,
+                raw_tp if _exact_typed(raw_tp)
+                and _exact(raw_tp) is not None
+                else _num(raw_tp))
         raw_legs = dict.get(stored, "legs")
         if isinstance(raw_legs, (list, tuple)):
             seq = _bounded_seq(raw_legs, cap=64) or []
@@ -1123,15 +1696,31 @@ class LadderDeclaration:
         if type(self) is not LadderDeclaration:
             return empty
         stored = object.__getattribute__(self, "__dict__")
-        legs = _valid_legs(dict.get(stored, "legs"))
-        if legs is None:
+        out = _valid_legs_exact(dict.get(stored, "legs"))
+        if out is None:
             return empty
+        legs, exact_prices, _mults = out
         fields = [_price(dict.get(stored, name))
                   for name in ("tp1", "tp2", "runner")]
-        # Exact agreement (geo6): a tp field a hair off its
-        # leg price is not the declared ladder.
+        # Exact agreement (geo6/10): a tp field a hair off
+        # its leg price is not the declared ladder.
         if any(f is None or f != leg["price"]
                for f, leg in zip(fields, legs)):
+            return empty
+        for name, leg, exact_price in zip(
+                ("tp1", "tp2", "runner"), legs, exact_prices):
+            raw_tp = dict.get(stored, name)
+            if (_exact_typed(raw_tp)
+                    or exact_price is not None
+                    and Fraction(leg["price"]) != exact_price)                     and _exact(raw_tp) != exact_price:
+                return empty
+        # Vocabulary twins riding the declaration as extra
+        # attributes (geo10) must agree with the ladder.
+        extra = {k: v for k, v in dict.items(stored)
+                 if type(k) is str}
+        if not _twins_agree(extra, _ladder_ctx(legs),
+                            honest=("tp1", "tp2", "runner",
+                                    "legs")):
             return empty
         if not unchanged():
             return empty
@@ -1188,6 +1777,7 @@ def declare_ladder(*, entry: float, stop: float, direction: int,
             or spread_f > risk:
         return _Decl(None, None, None, [])
     ahead: list[float] = []
+    ahead_raw: list = []
     declared_any = False
     # Stored containers snapshotted before any generator is
     # consumed (geo7): a targets generator must not forge a
@@ -1208,12 +1798,42 @@ def declare_ladder(*, entry: float, stop: float, direction: int,
                for t in prices):
             return _Decl(None, None, None, [])
         ahead.extend(prices)
+        ahead_raw.extend(seq)
     ahead = sorted(set(ahead), key=lambda t: (t - entry_f) * d)
-    step = 1.0 * risk
+    # Exact layer (geo10): Fraction/longdouble levels are
+    # selected exact — a structural TP1 a hair under the
+    # 1.50R floor (or a rung a hair under the 1.0R step)
+    # does not declare however float64 rounds it.
+    exact_mode = any(_exact_typed(v) for v in (
+        entry, stop, spread)) or any(
+        _exact_typed(v) for v in ahead_raw)
+    if exact_mode:
+        entry_v, stop_v, spread_v = _exact(entry), \
+            _exact(stop), _exact(spread)
+        ahead_vals = [_exact(v) for v in ahead_raw]
+        if entry_v is None or stop_v is None \
+                or spread_v is None \
+                or any(v is None for v in ahead_vals):
+            return _Decl(None, None, None, [])
+        risk_v = (entry_v - stop_v) * d
+        if risk_v <= 0 or risk_v <= entry_v / 100000 \
+                or risk_v > entry_v / 2 \
+                or spread_v < 0 or spread_v > risk_v \
+                or any((t - entry_v) * d <= 0
+                       or (t - entry_v) * d > entry_v / 2
+                       for t in ahead_vals):
+            return _Decl(None, None, None, [])
+        ahead_vals = sorted(set(ahead_vals),
+                            key=lambda t: (t - entry_v) * d)
+        floor_gap = Fraction(3, 2) * risk_v + spread_v
+    else:
+        entry_v, risk_v, spread_v = entry_f, risk, spread_f
+        ahead_vals = ahead
+        floor_gap = 1.50 * risk + spread_f
+    step = risk_v
 
-    def _next_beyond(price: float, min_gap: float
-                     ) -> tuple[float | None, str]:
-        for t in ahead:
+    def _next_beyond(price, min_gap):
+        for t in ahead_vals:
             if (t - price) * d >= min_gap:
                 return t, "structural_target"
         return None, ""
@@ -1223,24 +1843,32 @@ def declare_ladder(*, entry: float, stop: float, direction: int,
     # declared targets exist but none clears, no rung is
     # invented.  With no declared target at all the plain
     # R-rung ladder stands, floored at 1.50R.
-    tp1, tp1_src = _next_beyond(
-        entry_f, 1.50 * risk + spread_f)
-    if tp1 is None:
+    tp1_v, tp1_src = _next_beyond(entry_v, floor_gap)
+    if tp1_v is None:
         if declared_any:
             return _Decl(None, None, None, [])
-        tp1 = entry_f + d * (1.50 * risk + spread_f)
+        tp1_v = entry_v + d * floor_gap
         tp1_src = "r_rung"
-    tp1_r = (tp1 - entry_f) * d / risk
-    tp2, tp2_src = _next_beyond(tp1, step)
-    if tp2 is None:
-        tp2 = entry_f + d * (tp1_r + 1.0) * risk
+    tp1_r_v = (tp1_v - entry_v) * d / risk_v
+    tp2_v, tp2_src = _next_beyond(tp1_v, step)
+    if tp2_v is None:
+        tp2_v = entry_v + d * (tp1_r_v + 1) * risk_v
         tp2_src = "r_rung"
-    tp2_r = (tp2 - entry_f) * d / risk
-    runner_p, runner_src = _next_beyond(tp2, step)
-    if runner_p is None:
-        runner_p = entry_f + d * (tp2_r + 1.0) * risk
+    tp2_r_v = (tp2_v - entry_v) * d / risk_v
+    runner_v, runner_src = _next_beyond(tp2_v, step)
+    if runner_v is None:
+        runner_v = entry_v + d * (tp2_r_v + 1) * risk_v
         runner_src = "r_rung"
-    runner_r = (runner_p - entry_f) * d / risk
+    runner_r_v = (runner_v - entry_v) * d / risk_v
+    if exact_mode and ((runner_v - entry_v) * d > entry_v / 2
+                       or not 0 < tp1_r_v <= 100
+                       or not 0 < tp2_r_v <= 100
+                       or not 0 < runner_r_v <= 100):
+        return _Decl(None, None, None, [])
+    tp1, tp2, runner_p = float(tp1_v), float(tp2_v), \
+        float(runner_v)
+    tp1_r, tp2_r, runner_r = float(tp1_r_v), float(tp2_r_v), \
+        float(runner_r_v)
     if (runner_p - entry_f) * d > entry_f * 0.5 \
             or not all(_price(v) is not None
                        for v in (tp1, tp2, runner_p)) \
@@ -1269,13 +1897,29 @@ def _ladder_legs(ladder, direction: int = 0) -> list | None:
     unchanged = _machinery_snapshot()
     if type(ladder) is LadderDeclaration:
         stored = object.__getattribute__(ladder, "__dict__")
-        legs = _valid_legs(dict.get(stored, "legs"), direction)
-        if legs is None:
+        out = _valid_legs_exact(dict.get(stored, "legs"),
+                                direction)
+        if out is None:
             return None
+        legs, exact_prices, _mults = out
         fields = [_price(dict.get(stored, name))
                   for name in ("tp1", "tp2", "runner")]
         if any(f is None or f != leg["price"]
                for f, leg in zip(fields, legs)):
+            return None
+        for name, leg, exact_price in zip(
+                ("tp1", "tp2", "runner"), legs, exact_prices):
+            raw_tp = dict.get(stored, name)
+            if (_exact_typed(raw_tp)
+                    or exact_price is not None
+                    and Fraction(leg["price"]) != exact_price) \
+                    and _exact(raw_tp) != exact_price:
+                return None
+        extra = {k: v for k, v in dict.items(stored)
+                 if type(k) is str}
+        if not _twins_agree(extra, _ladder_ctx(legs, direction),
+                            honest=("tp1", "tp2", "runner",
+                                    "legs")):
             return None
         return legs if unchanged() else None
     if isinstance(ladder, dict):
@@ -1284,8 +1928,25 @@ def _ladder_legs(ladder, direction: int = 0) -> list | None:
         # "TP1", "legs " beside "legs"), or tp/fraction fields
         # disagreeing with the legs is a forged journal — the
         # legs alone never bank against a contradictory record.
+        # Geo10: the restore shape is the writer's shape —
+        # tp1/tp2/runner/legs/fractions all present, legs and
+        # fractions plain lists (a generator/tuple/deque
+        # restore is a shape journal() cannot produce), and
+        # every vocabulary twin / verdict word beside the
+        # honest fields must agree with the ladder.
+        try:
+            raw_items = dict.items(ladder)
+            raw = {k: v for k, v in raw_items
+                   if type(k) is str}
+        except Exception:  # noqa: BLE001 - hostile dict
+            return None
+        if not isinstance(raw.get("legs"), list) \
+                or not isinstance(raw.get("fractions"), list):
+            return None
         snap = _dict_snapshot(ladder)
-        if snap is None or "legs" not in snap:
+        if snap is None or not {
+                "tp1", "tp2", "runner", "legs",
+                "fractions"} <= set(snap):
             return None
         known = {_canonical_key(k) for k in (
             "tp1", "tp2", "runner", "legs", "fractions")}
@@ -1294,17 +1955,32 @@ def _ladder_legs(ladder, direction: int = 0) -> list | None:
                              "legs", "fractions")
                for k in snap):
             return None
-        legs = _valid_legs(snap["legs"], direction)
-        if legs is None:
+        out = _valid_legs_exact(snap["legs"], direction)
+        if out is None:
             return None
-        for name, leg in zip(("tp1", "tp2", "runner"), legs):
-            if name in snap and _price(snap[name]) != leg["price"]:
+        legs, exact_prices, _mults = out
+        for name, leg, exact_price in zip(
+                ("tp1", "tp2", "runner"), legs, exact_prices):
+            if _price(snap[name]) != leg["price"]:
                 return None
-        if "fractions" in snap:
-            fracs = _bounded_seq(snap["fractions"], cap=3)
-            if fracs is None or [_num(f) for f in fracs] \
-                    != [0.50, 0.25, 0.25]:
+            if (_exact_typed(snap[name])
+                    or exact_price is not None
+                    and Fraction(leg["price"]) != exact_price) \
+                    and _exact(snap[name]) != exact_price:
                 return None
+        fracs = _bounded_seq(snap["fractions"], cap=3)
+        if fracs is None or [_num(f) for f in fracs] \
+                != [0.50, 0.25, 0.25] \
+                or any(_exact_typed(f)
+                       and _exact(f) != Fraction(e).limit_denominator(4)
+                       for f, e in zip(fracs,
+                                       (0.50, 0.25, 0.25))):
+            return None
+        if not _twins_agree(
+                snap, _ladder_ctx(legs, direction),
+                honest=("tp1", "tp2", "runner", "legs",
+                        "fractions")):
+            return None
         return legs if unchanged() else None
     return None
 
@@ -1359,6 +2035,15 @@ def ladder_progress(*, ladder, direction: int, price: float,
     legs = _ladder_legs(ladder, d) if d else None
     if not unchanged():
         legs = None
+    if legs is not None and price_f is not None:
+        # Foreign-scale ladder (geo10): legs implied entry
+        # 370 banked both fractions at a 3750 gold price.
+        # A price beyond half the implied entry from that
+        # entry is another instrument's scale, not a gap.
+        implied = _ladder_ctx(legs, d)["entry"]
+        if implied is None or abs(price_f - implied) \
+                > implied * 0.5:
+            legs = None
     if done is None or d == 0 or price_f is None or legs is None:
         return {"bank": [],
                 "banked_roles": sorted(done) if done else [],
@@ -1445,7 +2130,9 @@ def _anchor_from_band(*, top, bottom, tf: str, kind: str):
             or not 0 < len(tf_text) <= 16 \
             or kind_text is None or not kind_text.isascii() \
             or not 0 < len(kind_text) <= 64 \
-            or _SECRET_RE.search(kind_text):
+            or _has_secret(kind_text) \
+            or _has_secret(tf_text) \
+            or _dissent_text(kind_text):
         return None
     return {"top": top_f, "bottom": bottom_f, "tf": tf_text,
             "kind": kind_text}
@@ -1603,8 +2290,53 @@ def _clean_geometry(value, depth=0):
     if depth > 6:
         return None
     if isinstance(value, dict):
-        return {k: _clean_geometry(v, depth + 1)
-                for k, v in _stored_dict(value).items()}
+        node = _stored_dict(value)
+        # Vocabulary twins / verdict dissent inside a
+        # geometry record (geo10): a node whose synonym
+        # fields contradict its honest fields (entry_price
+        # vs entry, first_target vs targets, verdict
+        # refused) is no geometry at all — dropped whole,
+        # never journaled as the decision.  Secret-shaped
+        # keys scrub like secret-shaped values.
+        prices = [_num(node.get(k)) for k in
+                  ("tp1", "tp2", "runner")]
+        prices = [v for v in prices if v is not None]
+        targets = node.get("targets")
+        target_list = []
+        if isinstance(targets, (list, tuple)):
+            seq = _bounded_seq(targets, cap=64)
+            if seq is not None:
+                target_list = [_num(v) for v in seq]
+                target_list = [v for v in target_list
+                               if v is not None]
+        if _num(node.get("target")) is not None:
+            target_list = [_num(node.get("target"))]
+        legs = node.get("legs")
+        if not prices and isinstance(legs, list):
+            for leg in legs[:3]:
+                if isinstance(leg, dict):
+                    price = _num(_stored_dict(leg).get("price"))
+                    if price is not None:
+                        prices.append(price)
+        direction = _direction(node.get("direction")) \
+            if "direction" in node else 0
+        if not direction and len(prices) >= 2:
+            direction = 1 if prices[1] > prices[0] else -1 \
+                if prices[1] < prices[0] else 0
+        ctx = {"prices": prices, "targets": target_list,
+               "entry": _num(node.get("entry")),
+               "stop": _num(node.get("stop")),
+               "direction": direction,
+               "fractions": [0.50, 0.25, 0.25]}
+        if not _twins_agree(
+                node, ctx,
+                honest=("entry", "stop", "target", "targets",
+                        "tp1", "tp2", "runner", "legs",
+                        "fractions", "direction")):
+            return {}
+        return {_scrub_text(k)[:500]:
+                _clean_geometry(v, depth + 1)
+                for k, v in node.items()}
     seq = _stored_iter(value)
     if seq is not None:
         items = list(itertools.islice(seq, 65))

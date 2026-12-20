@@ -33,7 +33,6 @@ M5-only under the same floor, saying so on the plan.
 """
 from __future__ import annotations
 
-import itertools
 import math
 import uuid
 from dataclasses import dataclass
@@ -259,10 +258,28 @@ def _fold_kind(value) -> str:
     for _ in range(3):
         prev = raw
         raw = _url.unquote(_html.unescape(raw))
-        raw = _re.sub(r"\\u([0-9a-fA-F]{4})",
+        raw = _re.sub(r"\\{1,2}u([0-9a-fA-F]{4})",
+                      lambda m: chr(int(m.group(1), 16)), raw)
+        raw = _re.sub(r"\\{1,2}x([0-9a-fA-F]{2})",
                       lambda m: chr(int(m.group(1), 16)), raw)
         if raw == prev:
             break
+    # Base64 dress, up to double-encoded (geo10b).
+    token = raw.strip()
+    for _ in range(3):
+        if len(token) < 4 or len(token) % 4 != 0 or not _re.fullmatch(
+                r"[A-Za-z0-9+/]+={0,2}", token):
+            break
+        import base64 as _b64
+
+        try:
+            decoded = _b64.b64decode(
+                token, validate=True).decode("utf-8")
+        except Exception:  # noqa: BLE001 - not base64
+            break
+        if _fold_kind(decoded) in ("htf_anchor", "htf", "m5"):
+            return _fold_kind(decoded)
+        token = decoded.strip()
     folded = _ud.normalize("NFKC", raw).lower()
     folded = folded.translate(str.maketrans({
         "\u0430": "a", "\u0435": "e", "\u043e": "o",
@@ -270,6 +287,11 @@ def _fold_kind(value) -> str:
         "\u0443": "y", "\u0456": "i", "\u0455": "s",
         "\u043c": "m", "\u043d": "h", "\u0442": "t",
         "\u043a": "k", "\u0433": "r",
+        "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
+        "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
+        "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
+        "ᴘ": "p", "ʀ": "r", "ꜱ": "s", "ᴛ": "t", "ᴜ": "u",
+        "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z",
         "0": "o", "3": "e", "4": "a", "7": "t",
         "@": "a", "$": "s"}))
     folded = _ud.normalize("NFD", folded)
@@ -277,7 +299,30 @@ def _fold_kind(value) -> str:
         ch for ch in folded
         if _ud.category(ch) not in ("Mn", "Me", "Cf"))
     out = "".join(ch if ch.isalnum() else "_" for ch in folded)
-    return "_".join(part for part in out.split("_") if part)
+    folded = "_".join(part for part in out.split("_") if part)
+    # Compound/synonym/plural/reversed kind words (geo10b):
+    # the anchor binds however spelled, so the M5 leg
+    # never selects over it; source provenance likewise.
+    if folded[::-1] in ("htf_anchor", "htf", "m5"):
+        return folded[::-1]
+    tokens = [tok[:-1] if len(tok) > 2
+              and tok.endswith("s")
+              and not tok.endswith("ss") else tok
+              for tok in folded.split("_")]
+    token_set = set(tokens)
+    if token_set in ({"htf", "anchor"}, {"anchor"},
+                     {"htf", "objective"}, {"objective"},
+                     {"higher", "timeframe", "anchor"}):
+        return "htf_anchor"
+    if token_set in ({"m5", "leg"}, {"m5"}):
+        return "m5"
+    if token_set in ({"htf", "leg"}, {"htf"}):
+        return "htf"
+    for _tf in ("m15", "h1"):
+        for _side in ("high", "low"):
+            if token_set == {_tf, "swing", _side}:
+                return f"{_tf}_swing_{_side}"
+    return "_".join(tokens)
 
 
 def _clock_minutes(value):
@@ -304,7 +349,21 @@ def _clock_minutes(value):
         "\u043c": "m", "\u043d": "h", "\u0442": "t",
         "\u0430": "a", "\u0435": "e", "\u043e": "o",
         "\u0440": "p", "\u0441": "c", "\u0445": "x",
-        "\u0443": "y", "\u0456": "i", "\u0455": "s"}))
+        "\u0443": "y", "\u0456": "i", "\u0455": "s",
+        "ᴍ": "m", "ʜ": "h", "ᴅ": "d", "ᴡ": "w",
+        "ɪ": "i", "ɴ": "n", "ᴏ": "o", "ʀ": "r",
+        "ꜱ": "s", "ᴛ": "t", "ᴇ": "e", "ᴀ": "a"}))
+    # Word clocks (geo10b) measure the clock they spell.
+    _word = {
+        "quarter_hour": 15, "quarter-hour": 15,
+        "fifteen_minutes": 15, "fifteen_minute": 15,
+        "five_minutes": 5, "five_minute": 5,
+        "thirty_minutes": 30, "half_hour": 30,
+        "sixty_minutes": 60, "hour": 60, "one_hour": 60,
+        "four_hours": 240, "day": 1440, "daily": 1440,
+    }.get(folded.strip())
+    if _word is not None:
+        return _word
     folded = _ud.normalize("NFD", folded)
     folded = "".join(
         ch for ch in folded
@@ -317,13 +376,17 @@ def _clock_minutes(value):
         tf = match.group(1) + "".join(
             _leet_digit.get(ch, ch) for ch in match.group(2))
     match = _re.fullmatch(
-        r"(?:(MN|M|H|D|W)(\d+)|(\d+)(MN|MIN|M|HR|H|D|W))", tf)
+        r"(?:(MINUTES|MINUTE|MINS|MIN|MN|M|HOURS|HOUR|HR|H|D|W)"
+        r"(\d+)|(\d+)(MINUTES|MINUTE|MINS|MIN|MN|M|HOURS|"
+        r"HOUR|HR|H|D|W))", tf)
     if match is None:
         return None
     unit = match.group(1) or match.group(4)
     count = int(match.group(2) or match.group(3))
-    per = {"M": 1, "MIN": 1, "H": 60, "HR": 60, "D": 1440,
-           "W": 10080, "MN": 43200}[unit]
+    per = {"M": 1, "MIN": 1, "MINS": 1, "MINUTE": 1,
+           "MINUTES": 1, "H": 60, "HR": 60, "HOUR": 60,
+           "HOURS": 60, "D": 1440, "W": 10080,
+           "MN": 43200}[unit]
     return count * per if count > 0 else None
 
 
@@ -335,8 +398,15 @@ def _secret_shaped(text) -> bool:
         r"github_pat_|AKIA[0-9A-Z]{12}|xox[baprs]-|"
         r"AIza[A-Za-z0-9_-]{10}|-----BEGIN|"
         r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b|"
-        r"(password|passwd|token|secret|api[_-]?key)"
-        r"\s*[:=])", text))
+        # Compound/session/cookie/Basic/password-is dress
+        # (geo10b) rode past the geo9 label regex.
+        r"\b(basic|bearer)\s+[A-Za-z0-9+/=_-]{8,}|"
+        r"[\w-]*(password|passwd|pwd|token|secret|"
+        r"api[_-]?key|private[_-]?key|session|cookie|"
+        r"credential|authorization)[\w-]*\s*[:=]|"
+        r"\b(password|passwd|pwd|token|secret|"
+        r"api[_-]?key|private[_-]?key|session|cookie|"
+        r"credential)\s+is\s+\S+)", text))
 
 
 def _snapshot_frame(frame, keep_extra=False):
@@ -1276,7 +1346,11 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
     floor_e = _exact_frac(_floor_raw)
     step_r = _num(_cfg_field(cfg, "min_ladder_step_r", 1.0))
     min_net_rr = _num(_cfg_field(cfg, "min_net_reward_risk", 1.20))
+    # Config restore shapes the writer cannot produce
+    # (geo10b): enabled must be exactly True — "false"/1
+    # restored dress planned as if enabled.
     cfg_ok = isinstance(cfg, HotScalpConfig) \
+        and _cfg_field(cfg, "enabled", True) is True \
         and floor is not None and 0 < floor <= 100 \
         and step_r is not None and 0 < step_r <= 100
     if floor is None or not 0 < floor <= 100:
@@ -1302,37 +1376,56 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
     # Snapshot exact geometry BEFORE the hierarchy container
     # runs (geo9b): a hierarchy generator mutating the shared
     # stop Fraction pair mid-scan repriced risk after the
-    # float validation.
+    # float validation.  Anchor provenance likewise (geo10b):
+    # the generator mutating the anchor-price Fraction to
+    # match the hierarchy forged the provenance check.
     _mid_e0, _stop_e0, _spread_e0 = (_exact_frac(entry_mid),
                                      _exact_frac(stop),
                                      _exact_frac(spread))
-    # Hierarchy: bounded consumption, never an unbounded drain.
-    raw_prices: list = []
+    _anchor_src0 = _stored_dict(htf_objective) or {}
+    _anchor_snap = {
+        "price": _price(_anchor_src0.get("price")),
+        "timeframe": str.__str__(_anchor_src0["timeframe"])
+        if isinstance(_anchor_src0.get("timeframe"), str)
+        else _anchor_src0.get("timeframe"),
+        "source": str.__str__(_anchor_src0["source"])
+        if isinstance(_anchor_src0.get("source"), str)
+        else _anchor_src0.get("source"),
+        "swing_ts": str.__str__(_anchor_src0["swing_ts"])
+        if isinstance(_anchor_src0.get("swing_ts"), str)
+        else _anchor_src0.get("swing_ts"),
+    }
+    # Hierarchy: bounded consumption, each element snapshot
+    # AT YIELD (geo10b) — an element yielded sub-floor then
+    # mutated to a clearing price selected on the claim.
+    _price_snap: list = []
     stored_prices = _stored_items(hierarchy_prices)
     if stored_prices is not None:
-        # Stored items only (geo6b): iteration hooks claiming
-        # a far clearing hierarchy over stored sub-floor
-        # prices never select.
-        raw_prices = stored_prices[:_MAX_HIERARCHY + 1]
-        if len(raw_prices) > _MAX_HIERARCHY:
-            corrupt = True
-            raw_prices = raw_prices[:_MAX_HIERARCHY]
+        for _v in stored_prices:
+            _price_snap.append((_price(_v), _exact_frac(_v)))
+            if len(_price_snap) > _MAX_HIERARCHY:
+                corrupt = True
+                break
+        _price_snap = _price_snap[:_MAX_HIERARCHY]
     elif isinstance(hierarchy_prices, (str, bytes, dict)):
         corrupt = True
     else:
         try:
-            raw_prices = list(itertools.islice(
-                iter(hierarchy_prices), _MAX_HIERARCHY + 1))
-            if len(raw_prices) > _MAX_HIERARCHY:
-                corrupt = True
-                raw_prices = raw_prices[:_MAX_HIERARCHY]
+            for _v in iter(hierarchy_prices):
+                _price_snap.append((_price(_v), _exact_frac(_v)))
+                if len(_price_snap) > _MAX_HIERARCHY:
+                    corrupt = True
+                    break
+            _price_snap = _price_snap[:_MAX_HIERARCHY]
         except TypeError:
-            raw_prices = [hierarchy_prices]
+            _price_snap = [(_price(hierarchy_prices),
+                            _exact_frac(hierarchy_prices))]
             corrupt = True
         except Exception:  # noqa: BLE001 - hostile iterable
             corrupt = True
-            raw_prices = raw_prices or [None]
-    prices = [_price(v) for v in raw_prices]
+            _price_snap = _price_snap or [(None, None)]
+    raw_prices = _price_snap
+    prices = [v for v, _e in _price_snap]
     if any(v is None for v in prices):
         corrupt = True
     if mid is not None and (
@@ -1351,6 +1444,23 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
     # multiple anchors are corrupt, never selectable.
     kinds = ["m5"] * len(raw_prices)
     stored_kinds = _stored_items(leg_kinds)
+    if stored_kinds is None and leg_kinds is not None \
+            and not isinstance(leg_kinds, (str, bytes, dict,
+                                           set, frozenset)):
+        # Kinds generator (geo10b): the anchor dissent inside
+        # it binds — bounded consumption, each kind snapshot
+        # at yield; truncation/dying is corrupt, blocked.
+        try:
+            stored_kinds = []
+            for _k in iter(leg_kinds):
+                stored_kinds.append(
+                    str.__str__(_k) if isinstance(_k, str)
+                    else _k)
+                if len(stored_kinds) > 10000:
+                    stored_kinds = None
+                    break
+        except Exception:  # noqa: BLE001 - dying container
+            stored_kinds = None
     if stored_kinds is not None \
             and len(stored_kinds) == len(raw_prices):
         # Stored kind text only (geo6b): iteration claiming
@@ -1369,7 +1479,9 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
         # evidence is corrupt, never an M5-only licence for
         # the near leg to select over the HTF objective.
         corrupt = True
-    pairs = list(zip(prices, kinds, raw_prices))
+    pairs = [(price, kind, exact)
+             for (price, exact), kind
+             in zip(raw_prices, kinds)]
     mid_e, stop_e, spread_e = _mid_e0, _stop_e0, _spread_e0
     entry_e = (mid_e + d * spread_e / 2
                if mid_e is not None and spread_e is not None
@@ -1388,7 +1500,7 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
                        if k == "htf_anchor"), None)
     anchor = None
     if anchor_idx is not None:
-        src = _stored_dict(htf_objective) or {}
+        src = _anchor_snap
         tf_raw = src.get("timeframe")
         # Respelled clock/provenance binds (geo9b): "Ml5" /
         # "m15_sw1ng_h1gh" spell the M15 anchor they dress.
@@ -1409,8 +1521,8 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
             f"{tf.lower()}_swing_"
             f"{'high' if d > 0 else 'low'}"
             if tf in ("M15", "H1") else None)
-        if _price(src.get("price")) is None \
-                or _price(src.get("price")) != pairs[anchor_idx][0] \
+        if src.get("price") is None \
+                or src.get("price") != pairs[anchor_idx][0] \
                 or expected_source is None \
                 or source != expected_source \
                 or not (swing_ts is None
@@ -1423,7 +1535,7 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
                       "swing_ts": swing_ts}
     legs: list[dict] = []
     planned_rank: int | None = None
-    for rank, (price, kind, raw_price) in enumerate(pairs, start=1):
+    for rank, (price, kind, raw_exact) in enumerate(pairs, start=1):
         if corrupt or price is None:
             gross = net_reward = net_rr = 0.0
             verdict = "rejected"
@@ -1454,14 +1566,14 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
                 reason = ("no net reward remains at the "
                           "attainable entry — the spread eats "
                           "the gross reward")
-            elif (_exact_frac(raw_price) is not None
+            elif (raw_exact is not None
                     and entry_e is not None
                     and spread_e is not None
                     and risk_e is not None and risk_e > 0
                     and floor_e is not None
-                    and (_exact_frac(raw_price) - entry_e) * d
+                    and (raw_exact - entry_e) * d
                     - spread_e / 2 < floor_e * risk_e) or (
-                    _exact_frac(raw_price) is None
+                    raw_exact is None
                     and net_rr < floor):
                 verdict = "rejected"
                 reason = (f"pays net reward {net_rr:.2f}R but "
@@ -1608,6 +1720,7 @@ class HotScalpResearchEngine:
         # never one per tick.  Cleared when the setup terminates
         # or its claim succeeds.
         self._weak_reaction_logged: dict[str, str] = {}
+        self._restore_blocked_noted: set[str] = set()
 
     def _update_live_m1(self, now: pd.Timestamp, mid: float) -> None:
         minute = now.floor("min")
@@ -1623,7 +1736,9 @@ class HotScalpResearchEngine:
     def on_tick(self, *, symbol: str, tick: dict, frames: dict[str, pd.DataFrame],
                 now: Any = None) -> list[dict]:
         """Process one live tick; returns only lifecycle events/candidates."""
-        if not self.cfg.enabled:
+        # Config restore dress (geo10b): enabled must be
+        # exactly True — "false"/1 never runs the sleeve.
+        if _cfg_field(self.cfg, "enabled", True) is not True:
             return []
         events: list[dict] = []
         try:
@@ -1739,6 +1854,46 @@ class HotScalpResearchEngine:
                 setup = row["payload"]
                 sid = row["setup_id"]
                 status = row["status"]
+                # Restore shapes the writer cannot produce
+                # (geo10b): direction True/1.0/"long", unknown
+                # or secret-shaped strategy, inverted zone,
+                # foreign-scale level/stop beside the tick —
+                # never a candidate, named blocked.
+                _dir_raw = setup.get("direction") \
+                    if isinstance(setup, dict) else None
+                _strat_raw = setup.get("strategy") \
+                    if isinstance(setup, dict) else None
+                _lo_v = _price(setup.get("zone_low")) \
+                    if isinstance(setup, dict) else None
+                _hi_v = _price(setup.get("zone_high")) \
+                    if isinstance(setup, dict) else None
+                _level_v = _price(setup.get("level")) \
+                    if isinstance(setup, dict) else None
+                _stop_v = _price(setup.get("stop")) \
+                    if isinstance(setup, dict) else None
+                if type(_dir_raw) is not int \
+                        or _dir_raw not in (1, -1) \
+                        or _strat_raw not in (
+                            "pullback_continuation",
+                            "sweep_reclaim",
+                            "breakout_retest") \
+                        or _lo_v is None or _hi_v is None \
+                        or _lo_v > _hi_v \
+                        or _level_v is None or _stop_v is None \
+                        or not mid * 0.5 <= _level_v <= mid * 2.0 \
+                        or not mid * 0.5 <= _stop_v <= mid * 2.0 \
+                        or _secret_shaped(
+                            str(setup.get("symbol") or "")):
+                    if sid not in self._restore_blocked_noted:
+                        self._restore_blocked_noted.add(sid)
+                        events.append({
+                            "event": "candidate_blocked",
+                            "setup_id": sid,
+                            "reason_code": "setup.restore_shape",
+                            "reason": "restored setup shape the "
+                                      "writer cannot produce — "
+                                      "no candidate"})
+                    continue
                 expires = _utc(setup["expires_at"])
                 if now_ts >= expires and sid not in self._stale_noted:
                     # Staleness, not death (survey finding 1.6): a
@@ -1788,7 +1943,9 @@ class HotScalpResearchEngine:
                            (direction < 0 and prev_mid >= level > mid))
                 if crossed:
                     trigger_mode = "cross_reclaim"
-                elif self.cfg.arrival_trigger_enabled \
+                elif _cfg_field(self.cfg,
+                                "arrival_trigger_enabled",
+                                True) is True \
                         and float(setup["zone_low"]) <= mid \
                         <= float(setup["zone_high"]):
                     # Zone-arrival (Nina shape): price is IN the
@@ -1862,7 +2019,9 @@ class HotScalpResearchEngine:
                 target_plan: dict | None = None
                 legacy_geometry: dict | None = None
                 planned_targets: list[float] = []
-                if self.cfg.multi_target_planning_enabled:
+                if _cfg_field(self.cfg,
+                              "multi_target_planning_enabled",
+                              True) is True:
                     # Continuation-target planning (owner approval
                     # 2026-11-04, workstream 2): price EVERY
                     # objective in the setup's creation hierarchy
@@ -1932,14 +2091,21 @@ class HotScalpResearchEngine:
                             m15=m15,
                             h1=_fresh_h1_frame(frames, now_ts, self.cfg))
                         _h_source = "touch_recomputed"
-                    _prices = [float(o["price"]) for o in _objs]
+                    _prices = [_price(o.get("price"))
+                               if isinstance(o, dict) else None
+                               for o in _objs]
                     # Kinds ride the stored objects; a hierarchy
                     # armed before this lane carries none, and the
                     # planner reads that as M5-only (its fallback).
-                    _kinds = [str(o.get("kind") or "m5") for o in _objs]
+                    # Synonym anchor kinds bind (geo10b).
+                    _kinds = [o.get("kind") or "m5"
+                              if isinstance(o, dict) else "m5"
+                              for o in _objs]
                     _anchor = next(
                         (dict(o) for o in _objs
-                         if o.get("kind") == "htf_anchor"), None)
+                         if isinstance(o, dict)
+                         and _fold_kind(o.get("kind"))
+                         == "htf_anchor"), None)
                     _plan = _plan_targets(
                         hierarchy_prices=_prices, direction=direction,
                         entry_mid=mid, spread=spread, stop=stop,

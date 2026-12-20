@@ -374,6 +374,29 @@ def decide_next_bar(attempt: dict, next_bar: dict, *, edge: float,
     fvg_s = _stored_dict(fvg)
     score = _strict_num(attempt_s.get("score", 55.0)) \
         if attempt_s is not None else None
+    # Protective dissent riding the attempt (geo10b): a
+    # restored attempt already judged missed / mitigated /
+    # stale / invalid / complex / waiting never
+    # institutionalises over its own verdict, however the
+    # verdict is spelled.
+    if attempt_s is not None:
+        for _key in ("decision", "verdict", "status"):
+            _raw = attempt_s.get(_key)
+            if isinstance(_raw, str):
+                _tokens = {t.rstrip("s") for t in
+                           str.__str__(_raw).lower()
+                           .replace("-", "_").split("_") if t}
+                if _tokens & {"missed", "mitigated", "stale",
+                              "invalid", "complex", "wait",
+                              "awaiting", "pending", "expired",
+                              "dead", "cancelled", "canceled",
+                              "filled", "runaway"}:
+                    out.decision, out.reason = \
+                        "invalidate", "attempt_dissent"
+                    out.log = ("attempt already judged "
+                               "protective — invalidate, "
+                               "no chase")
+                    return out
     bar = {}
     if bar_s is not None:
         bar = {k: _price(bar_s.get(k))
@@ -624,6 +647,68 @@ def decide_next_bar(attempt: dict, next_bar: dict, *, edge: float,
     return out
 
 
+_TS_KEYS = ("ts", "time", "timestamp", "bar_time",
+            "open_time", "close_time", "datetime", "date",
+            "ts_ms", "epoch", "bar_ts")
+
+
+def _ts_instant(key, value):
+    """Bar instant as an exact epoch Fraction (geo10b):
+    the same instant in int/float/ISO-offset dress is one
+    bar, however the timestamp key is spelled.  None =
+    unparseable stamp (identity/eq still judged)."""
+    if isinstance(value, str):
+        text = str.__str__(value).strip()
+        try:
+            from datetime import datetime, timezone
+
+            parsed = datetime.fromisoformat(
+                text.replace("Z", "+00:00")
+                if text.endswith("Z") else text)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return Fraction(parsed.timestamp()).limit_denominator(
+                10 ** 6)
+        except Exception:  # noqa: BLE001 - unparseable stamp
+            return None
+    exact = _exact_frac(value)
+    if exact is None:
+        # datetime/Timestamp dress.
+        try:
+            from datetime import datetime, timezone
+
+            if isinstance(value, datetime):
+                parsed = value
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(
+                        tzinfo=timezone.utc)
+                return Fraction(
+                    parsed.timestamp()).limit_denominator(
+                    10 ** 6)
+        except Exception:  # noqa: BLE001 - unparseable stamp
+            return None
+        return None
+    # Millisecond epoch keys measure the same instant.
+    return exact / 1000 if key == "ts_ms" else exact
+
+
+def _snapshot_scalar(value):
+    exact = _exact_frac(value)
+    return exact if exact is not None else _strict_num(value)
+
+
+def _snapshot_bar(bar_s):
+    if bar_s is None:
+        return {}
+    out = {}
+    for key in ("open", "high", "low", "close",
+                "volume_ratio"):
+        if key in bar_s:
+            snap = _snapshot_scalar(bar_s[key])
+            out[key] = snap if snap is not None else bar_s[key]
+    return out
+
+
 def decide_m5_pair(attempt: dict, m5_bar1: dict, m5_bar2: dict,
                    **kwargs) -> NextBarDecision:
     """High-volatility fast path: 2 M5 bars decide (max 10
@@ -641,23 +726,60 @@ def decide_m5_pair(attempt: dict, m5_bar1: dict, m5_bar2: dict,
             log="M5 pair is one aliased bar counted twice, "
                 "no decisive outcome")
     _b1_s, _b2_s = _stored_dict(m5_bar1), _stored_dict(m5_bar2)
-    if _b1_s is not None and _b2_s is not None:
-        for _ts_key in ("ts", "time", "timestamp"):
-            _t1, _t2 = _b1_s.get(_ts_key), _b2_s.get(_ts_key)
-            if _t1 is not None and _t2 is not None and (
-                    _t1 is _t2 or (type(_t1) is type(_t2)
-                                   and _t1 == _t2)):
-                return NextBarDecision(
-                    decision="wait", reason="m5_duplicate_bar",
-                    log="M5 pair bars share one timestamp, "
-                        "no decisive outcome")
-    # Snapshot once (geo6b): a container flipping between the
-    # two bars cannot agree with itself into institutional.
-    attempt = _stored_dict(attempt) or {}
-    m5_bar1 = _stored_dict(m5_bar1) or {}
-    m5_bar2 = _stored_dict(m5_bar2) or {}
+    # Snapshot EVERYTHING judged BEFORE any timestamp
+    # comparison runs (geo10b): a stamp __eq__ callback
+    # mutating the second bar's close / the edge / ATR
+    # Fractions minted agreement on the mutated claim.
+    _attempt_s = _stored_dict(attempt) or {}
+    attempt = dict(_attempt_s)
+    if "score" in attempt:
+        attempt["score"] = _snapshot_scalar(attempt["score"])
+    m5_bar1 = _snapshot_bar(_b1_s)
+    m5_bar2 = _snapshot_bar(_b2_s)
+    kwargs = dict(kwargs)
+    for _key in ("edge", "atr", "zone_low", "zone_high",
+                 "swing_level"):
+        if kwargs.get(_key) is not None:
+            kwargs[_key] = _snapshot_scalar(kwargs[_key])
     if isinstance(kwargs.get("fvg"), dict):
-        kwargs = dict(kwargs, fvg=_stored_dict(kwargs["fvg"]))
+        _fvg_s = _stored_dict(kwargs["fvg"]) or {}
+        kwargs = dict(kwargs, fvg={
+            k: _snapshot_scalar(v) for k, v in _fvg_s.items()})
+    if _b1_s is not None and _b2_s is not None:
+        # Same instant however the key/value is dressed
+        # (geo10b): synonym keys, int-vs-float epoch and
+        # ISO offsets all name one bar.
+        _inst1 = {_ts_instant(k, _b1_s[k]) for k in _TS_KEYS
+                  if _b1_s.get(k) is not None}
+        _inst2 = {_ts_instant(k, _b2_s[k]) for k in _TS_KEYS
+                  if _b2_s.get(k) is not None}
+        _inst1.discard(None)
+        _inst2.discard(None)
+        _duplicate = bool(_inst1 & _inst2)
+        if not _duplicate:
+            for _ts_key in _TS_KEYS:
+                _t1 = _b1_s.get(_ts_key)
+                _t2 = _b2_s.get(_ts_key)
+                if _t1 is None or _t2 is None:
+                    continue
+                if _t1 is _t2:
+                    _duplicate = True
+                    break
+                if type(_t1) is type(_t2):
+                    try:
+                        _eq = _t1 == _t2
+                    except Exception:  # noqa: BLE001 - stamp
+                        _eq = False
+                    if _eq is True or (
+                            isinstance(_eq, np.bool_)
+                            and bool(_eq)):
+                        _duplicate = True
+                        break
+        if _duplicate:
+            return NextBarDecision(
+                decision="wait", reason="m5_duplicate_bar",
+                log="M5 pair bars share one timestamp, "
+                    "no decisive outcome")
     v1 = decide_next_bar(attempt, m5_bar1, **kwargs)
     v2 = decide_next_bar(attempt, m5_bar2, **kwargs)
     if v1.decision == v2.decision and v1.decision in (

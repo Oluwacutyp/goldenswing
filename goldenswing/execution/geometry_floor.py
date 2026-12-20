@@ -78,6 +78,7 @@ import numbers
 import re
 from collections import deque
 from dataclasses import dataclass
+from decimal import Decimal, localcontext
 from fractions import Fraction
 
 # Geo8: constants exported for readers; judgment reads the
@@ -149,6 +150,13 @@ class GeometryAssessment:
         # lying dict subclass installed as __dict__
         # claims a pass its stored content denies.
         stored = object.__getattribute__(self, "__dict__")
+        # Exact pass check BEFORE normalization (geo10):
+        # float-normalizing a Fraction/longdouble hair
+        # would launder it across the floor.
+        if dict.get(stored, "refused") is False and (
+                _dissent_text(dict.get(stored, "detail"))
+                or not _pass_consistent(stored)):
+            dict.__setitem__(stored, "refused", True)
         for name in ("inv_distance", "tgt_distance",
                      "range_distance", "atr", "inv_x", "tgt_x",
                      "range_x"):
@@ -159,6 +167,12 @@ class GeometryAssessment:
             stored, "detail",
             _scrub_text(str.__str__(detail))[:500]
             if isinstance(detail, str) else "")
+        # Verdict dissent in the detail (geo10): a pass
+        # carrying "verdict: refused" is two verdicts —
+        # fail closed.
+        if dict.get(stored, "refused") is False \
+                and _dissent_text(dict.get(stored, "detail")):
+            dict.__setitem__(stored, "refused", True)
         if dict.get(stored, "refused") is not True \
                 and not _pass_consistent(stored):
             dict.__setitem__(stored, "refused", True)
@@ -198,6 +212,49 @@ def _pass_consistent(stored: dict) -> bool:
     the DISTANCES themselves must clear the floors — a true
     invalidation leg below 0.30x ATR with a claimed inv_x
     inside the old 1e-6 window is a refusal."""
+    # Exact layer (geo10): Fraction/longdouble measurements
+    # a hair under a floor stay under it; derived x fields
+    # keep float-noise consistency tolerance only.
+    _names = ("atr", "inv_distance", "inv_x", "tgt_distance",
+              "tgt_x", "range_distance", "range_x")
+    if any(_exact_typed(dict.get(stored, n)) for n in _names):
+        if dict.get(stored, "refused") is not False:
+            return False
+        vals = {n: _exact(dict.get(stored, n)) for n in _names}
+        atr_x, inv_d_x = vals["atr"], vals["inv_distance"]
+        if atr_x is None or inv_d_x is None \
+                or not Fraction(37, 1000) < atr_x <= 10**7 \
+                or inv_d_x < Fraction(3, 10) * atr_x \
+                or not Fraction(37, 1000) < inv_d_x <= 10**7:
+            return False
+        tol = Fraction(1, 10**12)
+        inv_x_x, rng_d_x, rng_x_x = (vals["inv_x"],
+                                     vals["range_distance"],
+                                     vals["range_x"])
+        if inv_x_x is None or inv_x_x > 100 \
+                or abs(inv_x_x - inv_d_x / atr_x) \
+                > tol * max(Fraction(1), inv_x_x):
+            return False
+        tgt_d_x, tgt_x_x = vals["tgt_distance"], vals["tgt_x"]
+        if tgt_d_x is None and tgt_x_x is None:
+            return rng_d_x is not None and rng_x_x is not None \
+                and rng_x_x <= 100 \
+                and abs(rng_d_x - inv_d_x) \
+                <= tol * max(Fraction(1), inv_d_x) \
+                and abs(rng_x_x - inv_x_x) \
+                <= tol * max(Fraction(1), inv_x_x)
+        return tgt_d_x is not None and tgt_x_x is not None \
+            and tgt_d_x >= atr_x \
+            and Fraction(37, 1000) < tgt_d_x <= 10**7 \
+            and tgt_x_x <= 100 \
+            and abs(tgt_x_x - tgt_d_x / atr_x) \
+            <= tol * max(Fraction(1), tgt_x_x) \
+            and rng_d_x is not None and rng_x_x is not None \
+            and rng_x_x <= 200 \
+            and abs(rng_d_x - (inv_d_x + tgt_d_x)) \
+            <= tol * max(Fraction(1), rng_d_x) \
+            and abs(rng_x_x - (inv_x_x + tgt_x_x)) \
+            <= tol * max(Fraction(1), rng_x_x)
     atr = _finite(dict.get(stored, "atr"))
     inv_d = _finite(dict.get(stored, "inv_distance"))
     inv_x = _finite(dict.get(stored, "inv_x"))
@@ -234,18 +291,153 @@ def _pass_consistent(stored: dict) -> bool:
         <= 1e-12 * max(1.0, rng_x)
 
 
+# Geo10: compound/session/cookie/Basic/password-is/base64
+# dress joins the geo9 shapes.  The compiled pattern rides
+# as a default argument below, captured at definition time:
+# a callback (or a prior flip) rebinding the module global
+# _SECRET_RE must not weaken the scrub that journals.
 _SECRET_RE = re.compile(
-    r"(?i)(?:sk-[A-Za-z0-9_-]{8,}|bearer\s+\S+|"
-    r"(?:api[_-]?key|token|secret|password|passwd)\s*[:=]\s*\S+|"
-    r"\b[A-Fa-f0-9]{32,}\b|\b[A-Za-z0-9_+/=-]{40,}\b)")
+    r"(?i)(?:sk[-_][A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|"
+    r"github_pat_[A-Za-z0-9_]{8,}|AKIA[A-Z0-9]{12,}|"
+    r"authorization\s*[:=]\s*(?:basic|bearer)\s+\S+|"
+    r"bearer\s+\S+|basic\s+[A-Za-z0-9+/=_-]{8,}|"
+    r"(?:api[_-]?key|access[_-]?token|refresh[_-]?token|"
+    r"auth[_-]?token|client[_-]?(?:secret|id)|"
+    r"private[_-]?key|secret[_-]?key|"
+    r"aws[_-]?secret[_-]?access[_-]?key|"
+    r"session(?:[_-]?id)?|set[_-]?cookie|cookie|"
+    r"authorization|auth|password|passwd|secret|token)"
+    r"\s*(?:[:=]\s*\S+|\s+is\s+\S+|\s+(?=\S*\d)\S{6,})|"
+    r"\b[A-Fa-f0-9]{32,}\b|"
+    r"\b(?=[A-Za-z0-9+/]*\d)(?=[A-Za-z0-9+/]*[A-Z])"
+    r"(?=[A-Za-z0-9+/]*[a-z])[A-Za-z0-9+/]{20,}={0,2}(?![A-Za-z0-9+/=])|"
+    r"\b(?=[A-Za-z0-9+/]*\d)[A-Za-z0-9+/]{12,}={1,2}(?![A-Za-z0-9+/=])|"
+    r"\b[A-Za-z0-9_+/=-]{40,}\b)")
 
 
-def _scrub_text(text: str) -> str:
+def _scrub_text(text: str, _re=_SECRET_RE) -> str:
     """Secret-shaped substrings never ride a journaled
-    reason/detail/label (geo9): a forged detail or extension
-    source carrying a credential shape is redacted, the
-    verdict itself unchanged."""
-    return _SECRET_RE.sub("[redacted]", text)
+    reason/detail/label (geo9/10): a forged detail or
+    extension source carrying a credential shape is
+    redacted, the verdict itself unchanged."""
+    return _re.sub("[redacted]", text)
+
+
+def _has_secret(text: str, _re=_SECRET_RE) -> bool:
+    return _re.search(text) is not None
+
+
+_DISSENT_RE = re.compile(
+    r"(?i)(?:\b(?:verdict|decision|outcome|result|status|"
+    r"approval|gate)\b[^.;]{0,24}?\b(?:refus\w*|reject\w*|"
+    r"denied|deny|blocked|failed|no[ _-]?trade|skip\w*|no)\b|"
+    r"\b(?:refused|refuse|rejected|denied|no order|"
+    r"no trade|do not trade)\b)")
+
+
+def _dissent_text(text, _re=_DISSENT_RE) -> bool:
+    """A verdict/decision dissent riding a label/detail
+    (geo10): "verdict: refused" beside a pass, or a
+    "census refuse" extension source, is a second verdict
+    contradicting the first — fail closed."""
+    return isinstance(text, str) \
+        and _re.search(str.__str__(text)) is not None
+
+
+def _exact_typed(value) -> bool:
+    """An exact-typed number whose float64 reading can round
+    across a floor (geo10): Fraction, Decimal, or a numpy
+    longdouble wider than float64."""
+    if isinstance(value, (Fraction, Decimal)):
+        return True
+    return type(value).__module__ == "numpy" \
+        and type(value).__name__ in ("longdouble", "float128")
+
+
+def _exact(value, allow_decimal: bool = False):
+    """The stored value as an exact Fraction, or None.
+
+    Same acceptance as ``_num`` (bool/string/custom Real
+    refused, subclasses judged on stored value), but no
+    float64 rounding: a Fraction/Decimal/longdouble a hair
+    under a floor stays under it.  Decimal only where the
+    caller already accepts it (friction's sizing shape);
+    elsewhere it stays refused, as ``_num`` refuses it."""
+    if type(value) is Decimal:
+        if not allow_decimal or not value.is_finite():
+            return None
+        return Fraction(value)
+    if isinstance(value, bool) \
+            or not isinstance(value, numbers.Real):
+        return None
+    try:
+        if isinstance(value, Fraction):
+            num, den = Fraction.as_integer_ratio(value)
+            return Fraction(num, den)
+        if isinstance(value, float):
+            num, den = float.as_integer_ratio(value)
+            return Fraction(num, den)
+        if isinstance(value, int):
+            return Fraction(int.__int__(value))
+        for base in type(value).__mro__[1:]:
+            if base.__module__ == "numpy" \
+                    and base.__name__ == "generic":
+                raw = base.__dict__["tobytes"](value)
+                if len(raw) > 8:
+                    return _longdouble_exact(raw)
+                if type(value).__name__.startswith(
+                        ("int", "uint")):
+                    return Fraction(
+                        base.__dict__["__int__"](value))
+                out = base.__dict__["__float__"](value)
+                if not math.isfinite(out):
+                    return None
+                num, den = float.as_integer_ratio(out)
+                return Fraction(num, den)
+    except Exception:  # noqa: BLE001 - hostile conversion
+        return None
+    return None
+
+
+def _longdouble_exact(raw: bytes):
+    """Exact Fraction of an x86 80-bit longdouble stored in
+    16 bytes (geo10), or None for inf/NaN/a foreign layout
+    (fail closed — an unparseable wide float never rounds
+    through float64 into a pass)."""
+    if len(raw) != 16:  # padding bytes are garbage
+        return None
+    mantissa = int.from_bytes(raw[:8], "little")
+    sign_exp = int.from_bytes(raw[8:10], "little")
+    exponent = sign_exp & 0x7FFF
+    if exponent == 0x7FFF:
+        return None
+    if exponent == 0:
+        value = Fraction(mantissa, 1 << 63) \
+            * Fraction(2) ** -16382
+    else:
+        if not mantissa >> 63:
+            return None
+        value = Fraction(mantissa, 1 << 63) \
+            * Fraction(2) ** (exponent - 16383)
+    return -value if sign_exp >> 15 else value
+
+
+def _frac_text(value: Fraction, places: int = 2) -> str:
+    """Exact rendering (geo10): a hair-under-floor Fraction
+    must not print as the floor beside the refusal."""
+    out = float(value)
+    if Fraction(out) == value:
+        return _num_text(out, places)
+    with localcontext() as ctx:
+        ctx.prec = 30
+        dec = Decimal(value.numerator) / Decimal(value.denominator)
+    text = format(dec.normalize(), "f")
+    if "." in text:
+        whole, frac = text.split(".")
+        text = whole + "." + frac.ljust(places, "0")
+    else:
+        text = text + "." + "0" * places
+    return text
 
 
 def _num_text(value: float, places: int = 2,
@@ -364,12 +556,12 @@ def _nearest_target(targets, entry: float, direction: int):
     positive finite price — NaN/inf/junk must refuse, never
     read as "no target" and skip the check)."""
     if targets is None:
-        return None, "none"
+        return None, "none", []
     # Bytes-like containers iterate byte values, not prices
     # (geo7); a string iterates characters, a dict labels.
     if isinstance(targets, (str, bytes, bytearray, dict,
                                memoryview)):
-        return None, "corrupt"
+        return None, "corrupt", []
     try:
         # Cap consumption: read at most cap+1 — an unbounded
         # iterable must not drain to prove it is over.  A
@@ -383,20 +575,21 @@ def _nearest_target(targets, entry: float, direction: int):
     except TypeError:
         seq = [targets]
     except Exception:  # noqa: BLE001 - hostile iterable
-        return None, "corrupt"
+        return None, "corrupt", []
     if len(seq) > 64:
-        return None, "corrupt"
+        return None, "corrupt", seq
     if not seq:
-        return None, "none"
+        return None, "none", seq
     vals = [_price(t) for t in seq]
     if any(v is None for v in vals):
-        return None, "corrupt"
+        return None, "corrupt", seq
     if any((v - entry) * direction <= 0 for v in vals):
-        return None, "wrong_side"
+        return None, "wrong_side", seq
     if any((v - entry) * direction > entry * 0.5
            for v in vals):
-        return None, "envelope"
-    return min(vals, key=lambda v: (v - entry) * direction), "ok"
+        return None, "envelope", seq
+    return min(vals, key=lambda v: (v - entry) * direction), \
+        "ok", seq
 
 
 def _machinery_snapshot():
@@ -405,8 +598,11 @@ def _machinery_snapshot():
     replacing a helper or the result class mid-judgment
     fails closed.  The checker closure captures the
     snapshot, so replacing this function changes nothing."""
+    # Geo10: adjuncts too (_SECRET_RE / floor constants).
     names = (
         "_finite", "_scrub_text", "_num_text", "_price",
+        "_has_secret", "_dissent_text", "_exact_typed",
+        "_exact", "_longdouble_exact", "_frac_text",
         "_safe_repr", "_direction",
         "_stored_iter", "_nearest_target", "_clean",
         "_x_text", "_revalidated", "_pass_consistent",
@@ -498,7 +694,8 @@ def assess_geometry(*, entry, invalidation, targets=None,
                    f"price {entry_f:.2f} — corrupt geometry, "
                    "no order")
     inv_x = inv_signed / atr_f
-    tgt_f, declared = _nearest_target(targets, entry_f, d)
+    tgt_f, declared, raw_targets = _nearest_target(
+        targets, entry_f, d)
     if not unchanged():
         return _Geo(
             refused=True, atr=atr_f,
@@ -522,6 +719,83 @@ def assess_geometry(*, entry, invalidation, targets=None,
                 "inv_x": inv_x, "tgt_distance": tgt_signed,
                 "tgt_x": tgt_x, "range_distance": range_distance,
                 "range_x": range_x}
+    # Exact layer (geo10): Fraction/longdouble geometry is
+    # judged exact both ways — hair-under the 0.30/1.00
+    # floors refuses however float64 rounds it, and an
+    # exact pass is not refused by float division noise.
+    if any(_exact_typed(v) for v in (entry, invalidation, atr)) \
+            or any(_exact_typed(v) for v in raw_targets):
+        entry_x, inv_x_raw, atr_x = _exact(entry), \
+            _exact(invalidation), _exact(atr)
+        targets_x = [_exact(v) for v in raw_targets]
+        if entry_x is None or inv_x_raw is None \
+                or atr_x is None or atr_x <= 0 \
+                or any(v is None for v in targets_x) \
+                or declared == "corrupt":
+            return _Geo(
+                refused=True, atr=atr_f,
+                detail="geometry floor: exact entry/"
+                       "invalidation/atr/target unreadable "
+                       "— fail closed, no order")
+        inv_d_x = (entry_x - inv_x_raw) * d
+        inv_ratio_x = inv_d_x / atr_x
+        tgt_d_x = min(((t - entry_x) * d for t in targets_x),
+                      default=None)
+        tgt_ratio_x = tgt_d_x / atr_x \
+            if tgt_d_x is not None else None
+        measured_x = {
+            "atr": float(atr_x),
+            "inv_distance": float(inv_d_x),
+            "inv_x": float(inv_ratio_x),
+            "tgt_distance": float(tgt_d_x)
+            if tgt_d_x is not None else None,
+            "tgt_x": float(tgt_ratio_x)
+            if tgt_ratio_x is not None else None,
+            "range_distance": float(inv_d_x + tgt_d_x)
+            if tgt_d_x is not None else float(inv_d_x),
+            "range_x": float(inv_ratio_x + tgt_ratio_x)
+            if tgt_ratio_x is not None else float(inv_ratio_x)}
+        eps_x = Fraction(37, 1000)
+        if atr_x <= eps_x or atr_x > entry_x / 2 \
+                or inv_d_x <= 0 or inv_d_x > entry_x / 2 \
+                or inv_d_x <= eps_x \
+                or inv_ratio_x < Fraction(3, 10) \
+                or inv_ratio_x > 100 \
+                or (tgt_d_x is not None and (
+                    tgt_d_x <= 0 or tgt_d_x > entry_x / 2
+                    or tgt_d_x <= eps_x
+                    or tgt_ratio_x < 1 or tgt_ratio_x > 100)):
+            return _Geo(
+                refused=True, **measured_x,
+                detail="geometry floor: exact invalidation "
+                       f"{_frac_text(inv_d_x)} = "
+                       f"{_frac_text(inv_ratio_x)}x ATR "
+                       f"(floor 0.30x ATR), exact target "
+                       f"{_frac_text(tgt_d_x) if tgt_d_x is not None else 'none'} = "
+                       f"{_frac_text(tgt_ratio_x) if tgt_ratio_x is not None else 'none'}x ATR "
+                       "(floor 1.00x ATR) — exact geometry "
+                       "outside the floors/envelope, no order")
+        if tgt_d_x is None:
+            return _Geo(
+                refused=False, atr=float(atr_x),
+                inv_distance=float(inv_d_x),
+                inv_x=float(inv_ratio_x),
+                range_distance=float(inv_d_x),
+                range_x=float(inv_ratio_x),
+                detail="geometry ok: exact invalidation "
+                       f"{_frac_text(inv_d_x)} = "
+                       f"{_frac_text(inv_ratio_x)}x ATR >= "
+                       "0.30x ATR; no declared target "
+                       "(target check skipped)")
+        return _Geo(
+            refused=False, **measured_x,
+            detail="geometry ok: exact invalidation "
+                   f"{_frac_text(inv_d_x)} = "
+                   f"{_frac_text(inv_ratio_x)}x ATR >= "
+                   "0.30x ATR; exact target "
+                   f"{_frac_text(tgt_d_x)} = "
+                   f"{_frac_text(tgt_ratio_x)}x ATR >= "
+                   "1.00x ATR")
     if declared == "envelope":
         return _Geo(
             refused=True, atr=atr_f, inv_distance=inv_signed,

@@ -92,6 +92,25 @@ _ALIASES = {
     "time_expired": "time_stop",
     "breakeven_hit": "sl_breakeven",
     "be_stop": "sl_breakeven",
+    # Geo10c synonyms split the vocabulary the same way.
+    "time_out": "time_stop",
+    "timed_out": "time_stop",
+    "clock_expired": "time_stop",
+    "horizon_elapsed": "time_stop",
+    "stopped_out": "sl",
+    "stop_out": "sl",
+    "target_reached": "tp3",
+    "profit_taken": "tp3",
+    "owner_closed": "manual",
+    "closed_manually": "manual",
+    "manually_closed": "manual",
+    "panic_exit": "panic",
+    "emergency_close": "panic",
+    "scalp_cap_reached": "scalp_cap",
+    "breakeven_stop_hit": "sl_breakeven",
+    "be_hit": "sl_breakeven",
+    "invalidated": "invalidation",
+    "thesis_dead": "invalidation",
 }
 # Frozen private copies (geo8c: mutating _ALIASES relabelled
 # a stop as a take-profit in the journal).
@@ -107,6 +126,12 @@ _CONFUSABLES = str.maketrans({
     "ρ": "p", "τ": "t", "χ": "x",
     "ʟ": "l", "օ": "o", "ս": "s", "ɑ": "a", "ɪ": "i",
     "ꮪ": "s", "ꮮ": "l",
+    # Small capitals (geo10c: "ꜱʟ" split the vocabulary).
+    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
+    "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ᴊ": "j",
+    "ᴋ": "k", "ᴍ": "m", "ɴ": "n", "ᴏ": "o", "ᴘ": "p",
+    "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t", "ᴜ": "u",
+    "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z",
 })
 
 
@@ -135,6 +160,40 @@ def _canonical_reason(v) -> str:
     # "st0p" / base64 "sl" split the journal vocabulary, and
     # leet journal keys hid wrong-side geometry).
     if name not in _KNOWN_WORDS:
+        # Plural / reversed / permuted compound (geo10c:
+        # "stop_losses", "loss_stop", "hit_stop_loss",
+        # "ʟꜱ" were fresh vocabulary).
+        def _singular(token):
+            if len(token) > 3 and token.endswith("ies"):
+                return token[:-3] + "y"
+            if len(token) > 4 and token.endswith(
+                    ("sses", "xes", "zes", "ches", "shes")):
+                return token[:-2]
+            if len(token) > 2 and token.endswith("s") \
+                    and not token.endswith("ss"):
+                return token[:-1]
+            return token
+
+        singular = "_".join(_singular(t)
+                            for t in name.split("_"))
+        # Honest plural fields are distinct ("targets"
+        # list is not the target price).
+        if singular in _KNOWN_WORDS and name not in (
+                "targets", "prices", "levels", "zones",
+                "entries", "partials"):
+            return singular
+        if name[::-1] in _KNOWN_WORDS:
+            return name[::-1]
+        tokens = name.split("_")
+        if 1 < len(tokens) <= 4:
+            from itertools import permutations
+            for perm in permutations(tokens):
+                joined = "_".join(perm)
+                if joined in _KNOWN_WORDS:
+                    return joined
+        decoded = _decoded_known(v.strip())
+        if decoded is not None:
+            return decoded
         for variant in (name.translate(_LEET),
                         re.sub(r"[^a-z0-9]+", "_",
                                text.translate(_LEET)).strip("_")):
@@ -144,9 +203,6 @@ def _canonical_reason(v) -> str:
                 if "1" in name else variant
             if alt in _KNOWN_WORDS:
                 return alt
-        decoded = _decoded_known(name)
-        if decoded is not None:
-            return decoded
     return name
 
 
@@ -159,7 +215,8 @@ _KNOWN_WORDS = frozenset(_EXIT_REASONS) | frozenset(_ALIASES) \
         "complex_pullback", "narrative", "price",
         "entry_price", "stop_loss", "invalidation",
         "target", "tp", "take_profit", "fraction", "r",
-        "bottom", "top", "low", "high"})
+        "bottom", "top", "low", "high", "side", "long",
+        "short", "partials", "exit_reason", "realized_r"})
 _LEET = str.maketrans({
     "0": "o", "1": "i", "2": "z", "3": "e", "4": "a",
     "5": "s", "6": "g", "7": "t", "8": "b", "9": "g",
@@ -168,38 +225,98 @@ _ROT13 = str.maketrans(
     "abcdefghijklmnopqrstuvwxyz",
     "nopqrstuvwxyzabcdefghijklm")
 _SECRET_RE = re.compile(
-    r"(?i)(api[_-]?key|password|passwd|secret|token\s*=|bearer)"
-    r"|\b(?:sk-|ghp_|github_pat_|AKIA|xox[bap]-)"
+    # Geo10c compound dress (see validity._SECRET_RE).
+    r"(?i:api[\s_-]?key|password|passwd|secret|token|"
+    r"bearer|session(?:id)?|cookie|authorization|"
+    r"client[\s_-]?secret|secret[\s_-]?key|auth[\s_-]?token)"
+    r"(?:\s+is|\s*[:=])?\s*\S+"
+    r"|(?i:\bbasic\s+[A-Za-z0-9+/=]{8,})"
+    r"|\b(?:sk-|ghp_|github_pat_|AKIA|xox[bap]-)[A-Za-z0-9_-]+"
     r"|\b[0-9a-fA-F]{32,}\b"
+    r"|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+    r"|(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{16,}={1,2}"
+    r"(?![A-Za-z0-9+/=])"
+    r"|-{5}BEGIN [A-Z ]*PRIVATE KEY-{5}[^-]*"
     r"|^[A-Za-z0-9-]{40,}$")
 
 
 def _decoded_known(name: str):
-    """Encoded known word or None (geo9c)."""
-    candidates = []
-    if re.fullmatch(r"[0-9a-f]{4,}", name) \
-            and len(name) % 2 == 0:
-        try:
-            candidates.append(
-                bytes.fromhex(name).decode("ascii"))
-        except (ValueError, UnicodeDecodeError):
-            pass
-    # Base64 is case-sensitive: the canonical fold already
-    # lower-cased it, so also try the padded lower form only
-    # when it decodes onto a known word.
-    if re.fullmatch(r"[a-z0-9+/=_-]{3,}", name):
-        try:
-            candidates.append(base64.b64decode(
-                name + "=" * (-len(name) % 4)).decode("ascii"))
-        except Exception:  # noqa: BLE001,S110 — not base64
-            pass
-    candidates.append(name.translate(_ROT13))
-    for cand in candidates:
-        folded = re.sub(
-            r"[^a-z0-9]+", "_", cand.lower()).strip("_")
-        if folded in _KNOWN_WORDS:
-            return folded
+    """Encoded known word or None (geo9c; geo10c layered:
+    double base64/percent argued as fresh vocabulary)."""
+    def _layer(word):
+        out = []
+        if "%" in word:
+            out.append(re.sub(
+                r"%([0-9a-fA-F]{2})",
+                lambda m: chr(int(m.group(1), 16)), word))
+        if re.fullmatch(r"[0-9a-fA-F]{4,}", word) \
+                and len(word) % 2 == 0:
+            try:
+                out.append(
+                    bytes.fromhex(word).decode("ascii"))
+            except (ValueError, UnicodeDecodeError):
+                pass
+        if re.fullmatch(r"[A-Za-z0-9+/=_-]{3,}", word):
+            try:
+                out.append(base64.b64decode(
+                    word + "=" * (-len(word) % 4)
+                ).decode("ascii"))
+            except Exception:  # noqa: BLE001,S110
+                pass
+        if len(word) >= 3:
+            out.append(word.translate(str.maketrans(
+                "abcdefghijklmnopqrstuvwxyz"
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                "nopqrstuvwxyzabcdefghijklm"
+                "NOPQRSTUVWXYZABCDEFGHIJKLM")))
+        return out
+
+    seen = {name}
+    frontier = [name]
+    for _depth in range(3):
+        nxt = []
+        for word in frontier:
+            for cand in _layer(word):
+                if not cand or cand in seen:
+                    continue
+                seen.add(cand)
+                nxt.append(cand)
+                folded = re.sub(
+                    r"[^a-z0-9]+", "_",
+                    cand.lower()).strip("_")
+                if folded in _KNOWN_WORDS:
+                    return folded
+        frontier = nxt
+        if not frontier:
+            break
     return None
+
+
+_FROZEN_GLOBALS = (
+    "EXIT_REASONS", "_EXIT_REASONS", "_ALIASES",
+    "_ALIASES_FROZEN", "_CONFUSABLES", "_KNOWN_WORDS",
+    "_LEET", "_ROT13", "_SECRET_RE")
+
+
+class _FrozenConstants:
+    """Module constants restored after a callback runs
+    (geo10c: payload() flipping _SECRET_RE/_ALIASES_FROZEN
+    journaled a secret and relabelled later exits)."""
+
+    def __enter__(self):
+        g = globals()
+        self._saved = {}
+        for name in _FROZEN_GLOBALS:
+            if name in g:
+                value = g[name]
+                if isinstance(value, dict):
+                    value = dict(value)
+                self._saved[name] = value
+        return self
+
+    def __exit__(self, *exc):
+        globals().update(self._saved)
+        return False
 
 
 def _num(v):
@@ -296,6 +413,30 @@ def normalize_exit_reason(reason: str) -> str:
     if len(parts) > 1 and sum(
             part in known for part in parts) >= 2:
         return "unknown"
+    # Contradicting compound (geo10c:
+    # "stop_loss_take_profit" / "manual_panic" passed
+    # through as fresh vocabulary).
+    families = set()
+    token_set = set(parts)
+    if token_set & {"sl", "stoploss"} \
+            or "stop_loss" in r:
+        families.add("sl")
+    if token_set & {"tp", "tp1", "tp2", "tp3",
+                    "takeprofit"} or "take_profit" in r:
+        families.add("tp")
+    if token_set & {"manual", "owner"}:
+        families.add("manual")
+    if token_set & {"panic", "emergency"}:
+        families.add("panic")
+    if token_set & {"timeout", "expired", "expiry"} \
+            or "time_stop" in r:
+        families.add("time")
+    if token_set & {"invalidation", "invalidated"}:
+        families.add("invalidation")
+    if token_set & {"breakeven"}:
+        families.add("breakeven")
+    if len(families) >= 2:
+        return "unknown"
     return r
 
 
@@ -307,10 +448,24 @@ def partial_r(*, entry_price: float, stop: float, direction: int,
     stop must sit on the LOSS side (a long stop above entry
     is widened/inverted geometry, not risk — abs() graded it
     as risk), and epsilon risk / absurd prices mint no R."""
+    _exact = [Fraction(v) if type(v) is Fraction
+              else Fraction(_num(v)) if _num(v) is not None
+              else None
+              for v in (entry_price, stop, exit_price)]
     entry_price = _num(entry_price)
     stop = _num(stop)
     exit_price = _num(exit_price)
     direction = _direction(direction)
+    # Hair boundary (geo10c): exact Fraction exit a hair
+    # below half the entry rounded onto the ratio floor
+    # and minted -184R.
+    if direction is not None and all(
+            v is not None for v in _exact) and _exact[0] > 0 \
+            and (not Fraction(1, 2)
+                 <= _exact[2] / _exact[0] <= 2
+                 or not Fraction(1, 2)
+                 <= _exact[1] / _exact[0] <= 2):
+        return 0.0
     if entry_price is None or stop is None or exit_price is None \
             or direction is None:
         return 0.0
@@ -358,8 +513,29 @@ def realized_r(partials, final_r: float) -> float:
             raise ValueError("too many partials")
         items = _stored_seq(partials)
         if items is None:
-            raise TypeError(f"partials is not a list: {partials!r}")
+            # Generator/set partials (geo10c): a stream is
+            # a real snapshot shape — refusing it hid the
+            # banking; consume bounded, never truncate.
+            if isinstance(partials, (str, bytes, dict)):
+                raise TypeError(
+                    f"partials is not a list: {partials!r}")
+            items = []
+            try:
+                with _FrozenConstants():
+                    for _item in partials:
+                        items.append(_item)
+                        if len(items) > 10000:
+                            raise ValueError(
+                                "too many partials")
+            except (ValueError, TypeError):
+                raise
+            except Exception as exc:
+                raise TypeError(
+                    f"partials is not a list: {partials!r}"
+                ) from exc
     total_frac = 0.0
+    exact_frac = Fraction(0)
+    exact_claimed = False
     total = 0.0
     for p in items:
         if not isinstance(p, dict):
@@ -379,13 +555,34 @@ def realized_r(partials, final_r: float) -> float:
         r = _num(fields.get("r", 0.0))
         if frac is None or r is None or abs(r) > 1e6:
             raise ValueError(f"partial not finite: {p!r}")
+        # Hair boundaries (geo10c): exact Fraction
+        # fraction/r a hair past the bound rounded onto
+        # it in float and banked.
+        for _raw in (fields.get("fraction"),
+                     fields.get("r")):
+            if type(_raw) is Fraction and (
+                    _raw > 1 or _raw < 0
+                    if _raw is fields.get("fraction")
+                    else abs(_raw) > 10 ** 6):
+                raise ValueError(
+                    f"partial not finite: {p!r}")
         if frac < 0.0 or frac > 1.0:
             raise ValueError(f"partial fraction out of range: {frac}")
+        if type(fields.get("fraction")) is Fraction:
+            exact_claimed = True
+            exact_frac += fields["fraction"]
+        else:
+            exact_frac += Fraction(frac).limit_denominator(
+                10 ** 12)
         total_frac += frac
         total += frac * r
-    if total_frac > 1.0 + 1e-12:
+    if total_frac > 1.0 + 1e-12 or (
+            exact_claimed and exact_frac > 1):
         raise ValueError(
             f"partial fractions sum to {total_frac:.3f} > 1.0")
+    if type(final_r) is Fraction \
+            and abs(final_r) > 10 ** 6:
+        raise ValueError(f"final_r not finite: {final_r!r}")
     final_r = _num(final_r)
     if final_r is None or abs(final_r) > 1e6:
         raise ValueError(f"final_r not finite: {final_r!r}")
@@ -400,11 +597,27 @@ def _clean_narrative(narrative) -> list:
     string and 1e308 journaled verbatim)."""
     from ..finite import _clean_str
     out = []
-    for x in narrative[:200]:
+    stored = _stored_seq(narrative, 200)
+    if stored is None:
+        # Generator/set narrative (geo10c) reads bounded;
+        # secret dress never journals (geo10c).
+        stored = []
+        if narrative is not None and not isinstance(
+                narrative, (str, bytes, dict)):
+            try:
+                with _FrozenConstants():
+                    for _item in narrative:
+                        stored.append(_item)
+                        if len(stored) >= 200:
+                            break
+            except Exception:  # noqa: BLE001,S110
+                pass
+    for x in stored:
         if x is None or type(x) is bool:
             out.append(x)
         elif isinstance(x, str):
-            out.append(_clean_str(str.__str__(x)[:500]))
+            out.append(_clean_str(_SECRET_RE.sub(
+                "[redacted]", str.__str__(x)[:500])))
         elif isinstance(x, (int, float)) \
                 or type(x) is Fraction:
             num = _num(x)
@@ -460,8 +673,22 @@ def build_journal_entry(state_payload: dict, *, reason: str,
             partials_corrupt = True
         stored_parts = _stored_seq(partials)
         if stored_parts is None:
-            partials_corrupt = True
+            # Generator/set partials (geo10c) consume
+            # bounded under frozen constants; overflow or
+            # a broken stream is corrupt, never truncated.
             stored_parts = []
+            if isinstance(partials, (str, bytes, dict)):
+                partials_corrupt = True
+            else:
+                try:
+                    with _FrozenConstants():
+                        for _part in partials:
+                            stored_parts.append(_part)
+                            if len(stored_parts) > 10000:
+                                partials_corrupt = True
+                                break
+                except Exception:  # noqa: BLE001
+                    partials_corrupt = True
         for part in stored_parts:
             if isinstance(part, dict):
                 # Never truncate (geo9c: fraction/r past the
@@ -473,7 +700,8 @@ def build_journal_entry(state_payload: dict, *, reason: str,
             else:
                 partials_corrupt = True
     if hasattr(state_payload, "payload"):
-        raw_payload = state_payload.payload()
+        with _FrozenConstants():
+            raw_payload = state_payload.payload()
     else:
         raw_payload = state_payload
     # Canonical payload keys (geo8c: a respelled "entry" key
@@ -485,7 +713,7 @@ def build_journal_entry(state_payload: dict, *, reason: str,
         "displacement", "confirm", "management", "opposing",
         "entry_tier", "tp_adjustment", "atr_regime",
         "atr_ratio", "late_confirm", "high_vol",
-        "complex_pullback", "narrative"}
+        "complex_pullback", "narrative", "side"}
     payload: dict = {}
     payload_corrupt = False
     if isinstance(raw_payload, dict):
@@ -515,7 +743,9 @@ def build_journal_entry(state_payload: dict, *, reason: str,
             return v
         if isinstance(v, str):
             from ..finite import _clean_str
-            return _clean_str(str.__str__(v)[:500])
+            # Secret dress never journals (geo10c).
+            return _clean_str(_SECRET_RE.sub(
+                "[redacted]", str.__str__(v)[:500]))
         if isinstance(v, (int, float)) or type(v) is Fraction:
             out = _num(v)
             return out if out is not None \
@@ -542,7 +772,8 @@ def build_journal_entry(state_payload: dict, *, reason: str,
         if type(v) is not str:
             return default
         from ..finite import _clean_str
-        return _clean_str(v[:500])
+        return _clean_str(_SECRET_RE.sub(
+            "[redacted]", v[:500]))
 
     def _flag(name):
         return payload.get(name) is True
@@ -572,13 +803,27 @@ def build_journal_entry(state_payload: dict, *, reason: str,
         realized_snap = None
     if payload_corrupt:
         realized_snap = None
-    narrative = _stored_seq(payload.get("narrative")) or []
+    narrative = payload.get("narrative")
     atr_ratio = _num(payload["atr_ratio"]) \
         if "atr_ratio" in payload else 0.0
     if atr_ratio is not None \
             and not 0.0 <= atr_ratio <= 1e6:
         atr_ratio = None
     direction = _direction(payload.get("direction"))
+    # Side synonym contradicting direction (geo10c:
+    # direction=-1 with side="long" journaled a win
+    # against the wrong geometry).
+    _side = payload.get("side")
+    if isinstance(_side, str):
+        _side_dir = {"long": 1, "short": -1}.get(
+            _canonical_reason(_side))
+        if _side_dir is not None:
+            if direction is not None \
+                    and _side_dir != direction:
+                payload_corrupt = True
+                realized_snap = None
+            elif direction is None:
+                direction = _side_dir
     # Incoherent entry geometry never journals a claimed
     # win (geo7c: stop/target on the wrong side of entry
     # with realized +2.5R).
@@ -619,6 +864,26 @@ def build_journal_entry(state_payload: dict, *, reason: str,
             geometry_corrupt = True
         if "direction" in payload and direction is None:
             geometry_corrupt = True
+        # Foreign-scale geometry (geo10c): stop/target/
+        # exit/zone an order of magnitude from entry
+        # journaled claimed R against fiction.
+        if entry_px is not None and entry_px > 0:
+            for _val in (stop_px, target_px, exit_snap):
+                if _val is not None and not (
+                        0.5 <= _val / entry_px <= 2.0):
+                    geometry_corrupt = True
+            _zone = payload.get("zone")
+            if isinstance(_zone, dict):
+                for _zk, _zv in _stored_items(_zone, 10000):
+                    if isinstance(_zk, str) and \
+                            _canonical_reason(_zk) in (
+                                "bottom", "top", "low",
+                                "high"):
+                        _znum = _num(_zv)
+                        if _znum is not None and not (
+                                0.5 <= _znum / entry_px
+                                <= 2.0):
+                            geometry_corrupt = True
         if geometry_corrupt:
             realized_snap = None
         elif direction is not None and entry_px is not None:

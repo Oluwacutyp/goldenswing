@@ -501,6 +501,136 @@ _KNOWN_VOCAB = frozenset({
     "none", "limit", "market",
 })
 
+#: Small-caps dress (geo10b): "ᴍɪꜱꜱᴇᴅ" spells missed —
+#: NFKC leaves the small-caps alphabet untouched, so it
+#: proceeded as an unknown verdict.
+_SMALL_CAPS = str.maketrans({
+    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
+    "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
+    "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
+    "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+    "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z",
+})
+
+#: Protective synonyms (geo10b): compound / synonym words
+#: for the do-not-chase, wait, complex and size-down
+#: verdicts bind as the verdict they name — "missed_entry"
+#: proceeded as unknown text and minted the chase.
+_VOCAB_SYNONYMS = {
+    "left_behind": "missed", "runaway": "missed",
+    "no_chase": "missed", "do_not_chase": "missed",
+    "expired": "stale", "filled": "mitigated",
+    "mitigation": "mitigated", "invalidated": "invalid",
+    "dead": "invalid", "cancelled": "invalid",
+    "canceled": "invalid", "killed": "invalid",
+    "complex_setup": "complex_pullback",
+    "complex_correction": "complex_pullback",
+    "abc_pullback": "complex_pullback",
+    "multi_leg_pullback": "complex_pullback",
+    "small_zone": "minor", "weak_zone": "minor",
+    "high_risk": "red", "danger": "red",
+    "medium_risk": "yellow", "caution": "yellow",
+    "low_risk": "green",
+}
+
+
+def _singular_token(token: str) -> str:
+    if token in _KNOWN_VOCAB or len(token) < 4:
+        return token
+    if token.endswith("ies"):
+        return token[:-3] + "y"
+    if token.endswith("s") and not token.endswith("ss"):
+        return token[:-1]
+    return token
+
+
+def _canon_vocab(folded: str) -> str:
+    """Protective vocabulary canonicalized (geo10b):
+    compound token order, plurals, reversed spelling and
+    synonyms fold to the verdict they name.  Permissive
+    words are never widened — only the protective
+    (dead / wait / complex / size-down) vocabulary binds
+    in dress; genuinely unknown text stays unknown."""
+    if folded in _KNOWN_VOCAB:
+        return folded
+    if folded in _VOCAB_SYNONYMS:
+        return _VOCAB_SYNONYMS[folded]
+    reversed_fold = folded[::-1]
+    if reversed_fold in _KNOWN_VOCAB:
+        return reversed_fold
+    if reversed_fold in _VOCAB_SYNONYMS:
+        return _VOCAB_SYNONYMS[reversed_fold]
+    tokens = [_singular_token(t) for t in folded.split("_")]
+    joined = "_".join(tokens)
+    if joined in _KNOWN_VOCAB:
+        return joined
+    if joined in _VOCAB_SYNONYMS:
+        return _VOCAB_SYNONYMS[joined]
+    token_set = set(tokens)
+    if "missed" in token_set:
+        return "missed"
+    if token_set & {"mitigated", "filled", "mitigation"}:
+        return "mitigated"
+    if token_set & {"stale", "expired"}:
+        return "stale"
+    if token_set & {"invalid", "invalidated", "dead",
+                    "cancelled", "canceled"}:
+        return "invalid"
+    if "complex" in token_set or (
+            "abc" in token_set and "pullback" in token_set):
+        return "complex_pullback"
+    if token_set & {"wait", "await", "awaiting", "pending"}:
+        for obj in ("retracement", "structure", "fvg"):
+            if obj in token_set:
+                return f"wait_{obj}"
+    if "minor" in token_set:
+        return "minor"
+    if "red" in token_set:
+        return "red"
+    if "yellow" in token_set:
+        return "yellow"
+    return joined
+
+
+#: Synonym direction words (geo10b): a verdict spelled
+#: for the short side speaks to the short side only, and
+#: opposite-direction evidence dissents however spelled.
+_DIRECTION_WORDS = {
+    "long": 1, "longs": 1, "buy": 1, "buys": 1,
+    "bullish": 1, "bull": 1, "up": 1, "gnol": 1,
+    "short": -1, "shorts": -1, "sell": -1, "sells": -1,
+    "bearish": -1, "bear": -1, "down": -1, "trohs": -1,
+}
+
+
+def _direction_word(value) -> int | None:
+    """Exact +/-1 or a synonym direction word, else None."""
+    exact = _exact_direction(value)
+    if exact is not None:
+        return exact
+    if isinstance(value, str):
+        raw = str.__str__(value).strip()
+        if raw in ("1", "+1"):
+            return 1
+        if raw == "-1":
+            return -1
+        return _DIRECTION_WORDS.get(_fold_plain(raw))
+    return None
+
+
+def _direction_dissent(value, direction: int) -> bool:
+    """True when carried direction evidence dissents from
+    the trade direction (geo10b): opposite side however
+    spelled, or junk that cannot prove same side.  Absent
+    / zero (the writer's unset default) is no evidence."""
+    if value is None:
+        return False
+    num = _strict_num(value)
+    if num is not None and num == 0.0:
+        return False
+    word = _direction_word(value)
+    return word is None or word != direction
+
 
 def _decode_vocab_text(text: str) -> str:
     """Encoded respellings decoded bounded (geo9b):
@@ -515,10 +645,10 @@ def _decode_vocab_text(text: str) -> str:
         text = _html.unescape(text)
         text = _url.unquote(text)
         text = _re.sub(
-            r"\\u([0-9a-fA-F]{4})",
+            r"\\{1,2}u([0-9a-fA-F]{4})",
             lambda m: chr(int(m.group(1), 16)), text)
         text = _re.sub(
-            r"\\x([0-9a-fA-F]{2})",
+            r"\\{1,2}x([0-9a-fA-F]{2})",
             lambda m: chr(int(m.group(1), 16)), text)
         if text == prev:
             break
@@ -531,6 +661,7 @@ def _fold_plain(text: str) -> str:
     # table and proceeded as an unknown verdict.
     folded = unicodedata.normalize(
         "NFKC", _decode_vocab_text(text)).lower()
+    folded = folded.translate(_SMALL_CAPS)
     folded = folded.translate(_CONFUSABLES)
     folded = unicodedata.normalize("NFD", folded)
     folded = "".join(
@@ -552,24 +683,31 @@ def _fold_vocab(value) -> str:
     if not isinstance(value, str):
         return ""
     raw = str.__str__(value)
-    folded = _fold_plain(raw)
+    folded = _canon_vocab(_fold_plain(raw))
     if folded in _KNOWN_VOCAB:
         return folded
+    # Base64 dress, up to double-encoded (geo10b): a token
+    # decoding to a protective verdict — or to another
+    # token decoding to one — binds as that verdict.
     token = raw.strip()
-    if len(token) >= 4 and len(token) % 4 == 0:
+    for _ in range(3):
+        if len(token) < 4 or len(token) % 4 != 0:
+            break
         import base64 as _b64
         import re as _re
 
-        if _re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", token):
-            try:
-                decoded = _b64.b64decode(
-                    token, validate=True).decode("utf-8")
-            except Exception:  # noqa: BLE001 - not base64
-                decoded = ""
-            decoded_fold = _fold_plain(decoded) if decoded \
-                else ""
-            if decoded_fold in _KNOWN_VOCAB:
-                return decoded_fold
+        if not _re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", token):
+            break
+        try:
+            decoded = _b64.b64decode(
+                token, validate=True).decode("utf-8")
+        except Exception:  # noqa: BLE001 - not base64
+            break
+        decoded_fold = _canon_vocab(_fold_plain(decoded)) \
+            if decoded else ""
+        if decoded_fold in _KNOWN_VOCAB:
+            return decoded_fold
+        token = decoded.strip()
     return folded
 
 
@@ -753,8 +891,15 @@ def _safe_label(value) -> str:
             r"github_pat_|AKIA[0-9A-Z]{12}|xox[baprs]-|"
             r"AIza[A-Za-z0-9_-]{10}|-----BEGIN|"
             r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b|"
-            r"(password|passwd|token|secret|api[_-]?key)"
-            r"\s*[:=])", text):
+            # Compound/session/cookie/Basic/password-is
+            # dress (geo10b) rode past the geo9 regex.
+            r"\b(basic|bearer)\s+[A-Za-z0-9+/=_-]{8,}|"
+            r"[\w-]*(password|passwd|pwd|token|secret|"
+            r"api[_-]?key|private[_-]?key|session|cookie|"
+            r"credential|authorization)[\w-]*\s*[:=]|"
+            r"\b(password|passwd|pwd|token|secret|"
+            r"api[_-]?key|private[_-]?key|session|cookie|"
+            r"credential)\s+is\s+\S+)", text):
         return "<redacted>"
     return text[:64]
 
@@ -830,10 +975,12 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
         flags_raw = conf_s.get("flags")
         bars_since_raw = conf_s.get("bars_since_choch", 0)
         retraced_raw = conf_s.get("retraced", False)
+        conf_dir_raw = conf_s.get("direction")
     elif confirmation is None:
         conf_decision_raw, conf_kind_raw = "wait_structure", "none"
         fvg, choch_extreme, flags_raw = {}, None, None
         bars_since_raw, retraced_raw = 0, False
+        conf_dir_raw = None
     else:
         conf_decision_raw = _stored_attr(
             confirmation, "decision", "wait_structure")
@@ -844,6 +991,7 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
         bars_since_raw = _stored_attr(
             confirmation, "bars_since_choch", 0)
         retraced_raw = _stored_attr(confirmation, "retraced", False)
+        conf_dir_raw = _stored_attr(confirmation, "direction")
     conf_decision = _canonical_decision(conf_decision_raw)
     conf_kind = str.__str__(conf_kind_raw) \
         if isinstance(conf_kind_raw, str) else "none"
@@ -889,10 +1037,90 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
         _disp_snap = (None, None)
     _smt_snap = evaluate_smt(direction, dxy_frame=dxy_frame,
                              silver_frame=silver_frame)
+    # Snapshot EVERYTHING judged before any generator
+    # container runs (geo10b): a flags/opposite generator
+    # mutating the breakout edge, frame bars, risk/equity
+    # Fractions, tier table or direction dissent mid-scan
+    # minted geometry on the mutated claim.
+    _sweep_dir_raw = _sweep_s0.get("direction") if _sweep_s0 \
+        else _stored_attr(sweep, "direction") \
+        if sweep is not None else None
+    _disp_dir_raw = _disp_s0.get("direction") if _disp_s0 \
+        else _stored_attr(displacement, "direction") \
+        if displacement is not None else None
+    _dissent = (
+        _direction_dissent(conf_dir_raw, direction)
+        or _direction_dissent(fvg.get("direction"), direction)
+        or _direction_dissent(_disp_dir_raw, direction)
+        or _direction_dissent(_sweep_dir_raw, direction))
+    _breakout_snap = _snap_scalar(breakout_edge) \
+        if breakout_edge is not None else None
+    _risk_amount_snap = _strict_num(risk_amount)
+    _equity_snap = _strict_num(equity)
+    _free_margin_snap = _strict_num(free_margin)
+    _margin_req_snap = _strict_num(margin_required)
+    _open_trades_snap = _strict_num(open_trades)
+    _mode_snap = str.__str__(mode) if isinstance(mode, str) \
+        else mode
+    _late_snap = _exact_bool(late_confirm)
+    _risk_tier_snap = _fold_vocab(risk_tier).upper() or None
+    _tier_mult_snap = None
+    if _risk_tier_snap in TIER_SPECS:
+        _tier_mult_snap = _strict_num(
+            TIER_SPECS[_risk_tier_snap]["size_mult"])
+    _zone_level_snap = _strict_num(_zone_snap[2])
+    _stored_frame_snap = _stored_frame(frame_m15)
+    if _stored_frame_snap is None:
+        _last_close_snap = None
+    else:
+        _idx0, _arrays0 = _stored_frame_snap
+        _closes0 = _arrays0["close"]
+        _last_close_snap = (
+            _strict_num(float(_closes0[-1]))
+            if len(_closes0) and all(
+                np.all(np.isfinite(a)) and np.all(a > 0)
+                for a in _arrays0.values())
+            and np.all(_arrays0["high"] >= np.maximum(
+                _arrays0["open"], _arrays0["close"]))
+            and np.all(_arrays0["low"] <= np.minimum(
+                _arrays0["open"], _arrays0["close"]))
+            else None)
+
+    def _plain_frame(frame):
+        if frame is None:
+            return None
+        stored = _stored_frame(frame)
+        if stored is None:
+            return frame
+        idx, arrays = stored
+        return pd.DataFrame(arrays, index=idx)
+
+    _m5_snap = _plain_frame(m5_frame)
+    _m1_snap = _plain_frame(m1_frame)
     _opp_snap = None
+    _opp_corrupt = False
     _opp_items0 = _stored_items(opposite_levels)
-    if _opp_items0 is not None and len(_opp_items0) <= 10000:
-        _opp_snap = [_snap_scalar(v) for v in _opp_items0]
+    if _opp_items0 is not None:
+        if len(_opp_items0) > 10000:
+            _opp_corrupt = True
+        else:
+            _opp_snap = [_snap_scalar(v) for v in _opp_items0]
+    elif opposite_levels is not None:
+        # Generator/set opposite levels consumed NOW, each
+        # element snapshot at yield (geo10b): truncation or
+        # a dying container is corrupt, never dropped dissent.
+        try:
+            if isinstance(opposite_levels, (str, bytes, dict)):
+                raise TypeError("container dress")
+            _opp_snap = []
+            for _v in iter(opposite_levels):
+                _opp_snap.append(_snap_scalar(_v))
+                if len(_opp_snap) > 10000:
+                    _opp_corrupt = True
+                    break
+        except Exception:  # noqa: BLE001 - corrupt container
+            _opp_corrupt = True
+            _opp_snap = _opp_snap or []
     flags_items = _stored_items(flags_raw)
     flags_truncated = False
     if flags_items is not None and len(flags_items) > 10000:
@@ -926,6 +1154,11 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
         flags_items is not None and any(
             _fold_vocab(f) == "complex_pullback"
             for f in flags_items))
+    if _dissent:
+        return _invalidate(
+            plan, "direction dissent in entry evidence",
+            "STATE 5: confirmation/displacement/sweep/FVG "
+            "direction dissents from the trade — no entry")
     if conf_decision == "missed":
         plan.invalid_reason = "missed, price ran >1 ATR, no chase"
         plan.log = ("STATE 5: missed, price ran >1 ATR from FVG "
@@ -944,22 +1177,9 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     # Stored bars only (geo7b): fabricated column reads
     # claiming a near close over a stored runaway close
     # minted a market plan at the claim.
-    stored_frame = _stored_frame(frame_m15)
-    if stored_frame is None:
-        last_close = None
-    else:
-        _idx, _arrays = stored_frame
-        _closes = _arrays["close"]
-        last_close = (_strict_num(float(_closes[-1]))
-                      if len(_closes) and all(
-                          np.all(np.isfinite(a))
-                          and np.all(a > 0)
-                          for a in _arrays.values())
-                      and np.all(_arrays["high"] >= np.maximum(
-                          _arrays["open"], _arrays["close"]))
-                      and np.all(_arrays["low"] <= np.minimum(
-                          _arrays["open"], _arrays["close"]))
-                      else None)
+    # Snapshot last close (geo10b): judged before any
+    # generator container could rewrite the frame bars.
+    last_close = _last_close_snap
     if last_close is None or last_close <= 0:
         return _invalidate(plan, "corrupt last close",
                            "STATE 5: last close unreadable — no entry")
@@ -973,7 +1193,7 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
             "STATE 5: ATR degenerate vs price — chase distance "
             "unmeasurable, no entry")
     if breakout_edge is not None:
-        breakout_edge = _strict_num(breakout_edge)
+        breakout_edge = _breakout_snap[0]
         if breakout_edge is None or breakout_edge <= 0 \
                 or not last_close * 0.5 <= breakout_edge \
                 <= last_close * 2.0:
@@ -1115,7 +1335,7 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     if plan.entry_type == "limit" and (m5_frame is not None
                                        or m1_frame is not None):
         nested = _nested_entry(
-            m5_frame, m1_frame,
+            _m5_snap, _m1_snap,
             {"top": fvg_top, "bottom": fvg_bottom},
             direction, atr)
         if nested is not None:
@@ -1145,19 +1365,28 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
         cands = []
         if sweep_wick is not None:
             wick = _sweep_snap[0]
-            if wick is None or wick <= 0:
-                return _invalidate(plan, "corrupt sweep wick",
-                                   "STATE 5: sweep wick unreadable "
-                                   "— no entry")
+            if wick is None or wick <= 0 \
+                    or not last_close * 0.5 <= wick \
+                    <= last_close * 2.0:
+                # Foreign-scale stop anchor beside the entry
+                # (geo10b): min/max silently ignored it into
+                # a valid plan on the other anchor.
+                return _invalidate(
+                    plan, "corrupt sweep wick foreign scale",
+                    "STATE 5: sweep wick unreadable or foreign "
+                    "scale vs price — no entry")
             cands.append(wick)
         if fvg:
             cands.append(fvg_bottom if direction > 0 else fvg_top)
         if choch_extreme is not None:
             choch_v = _choch_snap[0]
-            if choch_v is None or choch_v <= 0:
-                return _invalidate(plan, "corrupt CHoCH extreme",
-                                   "STATE 5: CHoCH extreme "
-                                   "unreadable — no entry")
+            if choch_v is None or choch_v <= 0 \
+                    or not last_close * 0.5 <= choch_v \
+                    <= last_close * 2.0:
+                return _invalidate(
+                    plan, "corrupt CHoCH extreme foreign scale",
+                    "STATE 5: CHoCH extreme unreadable or "
+                    "foreign scale vs price — no entry")
             cands.append(choch_v)
         if breakout_edge is not None:
             cands.append(breakout_edge)
@@ -1202,8 +1431,8 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
                 _sweep_snap[1] if _sweep_snap else None,
                 _fvg_edge_snap[1] if _fvg_edge_snap else None,
                 _choch_snap[1] if _choch_snap else None,
-                _exact_frac(breakout_edge)
-                if breakout_edge is not None else None):
+                _breakout_snap[1]
+                if _breakout_snap is not None else None):
             if _e is not None:
                 _cand_e.append(_e)
         if _cand_e and not plan.nested:
@@ -1242,37 +1471,26 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     # --- TP: TP1 +1R, TP2 +2R or opposite zone (closer), TP3
     # +3R or opposite zone. ---
     opp = None
-    opp_items = _stored_items(opposite_levels)
-    if opp_items is not None and len(opp_items) > 10000:
-        # Truncated evidence (geo8b): a near level past the
-        # bound was silently dropped into a minted R:R.
+    if _opp_corrupt:
+        # Truncated/dying opposite evidence (geo8b/geo10b):
+        # a near level past the bound was silently dropped
+        # into a minted R:R — fail closed.
         return _invalidate(
             plan, "corrupt opposite levels container",
             "STATE 5: opposite levels unreadable — no entry")
-    if opp_items is None and opposite_levels is not None:
-        try:
-            if isinstance(opposite_levels, (str, bytes, dict)):
-                raise TypeError("container dress")
-            import itertools
-
-            opp_items = list(itertools.islice(
-                iter(opposite_levels), 10001))
-            if len(opp_items) > 10000:
-                raise ValueError("truncated container")
-        except Exception:  # noqa: BLE001 - corrupt container
-            # geo7b: a container dying mid-iteration after
-            # yielding a near level discarded it and minted
-            # R:R from farther geometry — fail closed.
-            return _invalidate(
-                plan, "corrupt opposite levels container",
-                "STATE 5: opposite levels unreadable — no entry")
     opp_raw = None
-    _opp_pairs = _opp_snap if _opp_snap is not None else [
-        (_strict_num(lv), _exact_frac(lv), _is_dress(lv))
-        for lv in (opp_items or [])]
+    _opp_pairs = _opp_snap or []
     for lv_v, _lv_e, _lv_dress in _opp_pairs:
         if lv_v is None or lv_v <= 0:
             continue  # a corrupt level is absent, never coerced
+        if not last_close * 0.5 <= lv_v <= last_close * 2.0:
+            # Foreign-scale target beside the entry (geo10b)
+            # is corrupt geometry, never ignored into a
+            # minted ladder on another instrument's scale.
+            return _invalidate(
+                plan, "corrupt opposite level foreign scale",
+                "STATE 5: opposite level foreign scale vs "
+                "price — no entry")
         if (lv_v - entry) * direction > 0:
             if opp is None or abs(lv_v - entry) < abs(opp - entry):
                 opp = lv_v
@@ -1317,13 +1535,13 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
         return _invalidate(
             plan,
             "late confirm, R:R <2, skip"
-            if _exact_bool(late_confirm) else "R:R <2, skip",
+            if _late_snap else "R:R <2, skip",
             f"STATE 5: R:R {rr:.2f} < 2 — skip"
             + (" (late confirm)"
-               if _exact_bool(late_confirm) else ""))
+               if _late_snap else ""))
     # --- Sizing multipliers (margin shield is runner-owned). ---
     mult = 1.0
-    tier_raw, zone_tf_raw, zone_level_raw = _zone_snap
+    tier_raw, zone_tf_raw, _zone_level_raw = _zone_snap
     tier = _fold_vocab(tier_raw).upper() or "MAJOR"
     if tier == "MINOR":
         mult *= _cap_ceiling(MINOR_SIZE_MULT, 0.5)
@@ -1331,13 +1549,12 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     if complex_pullback:
         mult *= _cap_ceiling(COMPLEX_SIZE_MULT, 0.9)
         plan.flags.append("complex_pullback_minus_10pct")
-    if _exact_bool(late_confirm):
+    if _late_snap:
         mult *= _cap_ceiling(LATE_CONFIRM_SIZE_MULT, 0.5)
         plan.flags.append("late_confirm_half_size")
-    risk_tier_s = _fold_vocab(risk_tier).upper() or None
+    risk_tier_s = _risk_tier_snap
     if risk_tier_s in TIER_SPECS:
-        tier_mult = _strict_num(
-            TIER_SPECS[risk_tier_s]["size_mult"])
+        tier_mult = _tier_mult_snap
         if tier_mult is not None and tier_mult > 0:
             mult = min(mult, tier_mult)
         plan.flags.append(f"risk_tier_{risk_tier_s.lower()}")
@@ -1347,8 +1564,8 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
         mult *= _cap_ceiling(SMT_FAIL_SIZE_MULT, 0.8)
         plan.flags.append("smt_fail_minus_20pct")
     plan.size_mult = mult
-    risk_amount_v = _strict_num(risk_amount)
-    equity_v = _strict_num(equity)
+    risk_amount_v = _risk_amount_snap
+    equity_v = _equity_snap
     if risk_amount_v is not None and risk_amount_v > 0 \
             and risk > 0:
         _oz = _strict_num(XAUUSD_OZ_PER_LOT)
@@ -1367,10 +1584,11 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
             and risk > 0:
         decision = evaluate_min_lot(
             sl_distance=risk, target_risk=risk_amount_v,
-            equity=equity_v, mode=mode,
-            free_margin=_strict_num(free_margin),
-            margin_required=_strict_num(margin_required),
-            open_trades=open_trades)
+            equity=equity_v, mode=_mode_snap,
+            free_margin=_free_margin_snap,
+            margin_required=_margin_req_snap,
+            open_trades=_open_trades_snap
+            if _open_trades_snap is not None else open_trades)
         plan.min_lot = decision
         if decision["decision"] == "skip":
             return _invalidate(plan, decision["log"],
@@ -1383,11 +1601,20 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
             plan.flags.append("min_lot_exceeds_halt_allowance")
         for warn in decision.get("warnings", []):
             plan.flags.append(f"min_lot_warning: {warn}")
+    if zone is not None and _zone_level_snap is not None \
+            and _zone_level_snap != 0.0 and not (
+                last_close * 0.5 <= _zone_level_snap
+                <= last_close * 2.0):
+        # Foreign-scale zone level beside the entry (geo10b).
+        return _invalidate(
+            plan, "corrupt zone level foreign scale",
+            "STATE 5: zone level foreign scale vs price "
+            "— no entry")
     plan.valid = True
     # --- Entry log: the full narrative. ---
     zone_txt = ""
     if zone is not None:
-        zone_level_v = _strict_num(zone_level_raw)
+        zone_level_v = _zone_level_snap
         zone_tf = _safe_label(zone_tf_raw) \
             if isinstance(zone_tf_raw, str) else "?"
         zone_txt = (f"{zone_tf} "
@@ -1420,7 +1647,7 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
         f"{float(smt.get('score_adj', 0.0)):+.0f} SMT "
         f"{smt['status']} -> size_mult {mult:.2f} "
         + ("late confirm, 0.5x size"
-           if _exact_bool(late_confirm) else "")
+           if _late_snap else "")
         + (f"lots {plan.lots}" if plan.lots is not None else "")
         + (f" -> {nested_txt}" if nested_txt else ""))
     return plan

@@ -955,8 +955,15 @@ def _safe_chase_repr(value) -> str:
             r"github_pat_|AKIA[0-9A-Z]{12}|xox[baprs]-|"
             r"AIza[A-Za-z0-9_-]{10}|-----BEGIN|"
             r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b|"
-            r"(password|passwd|token|secret|api[_-]?key)"
-            r"\s*[:=])", text):
+            # Compound/session/cookie/Basic/password-is
+            # dress (geo10b) rode past the geo9 regex.
+            r"\b(basic|bearer)\s+[A-Za-z0-9+/=_-]{8,}|"
+            r"[\w-]*(password|passwd|pwd|token|secret|"
+            r"api[_-]?key|private[_-]?key|session|cookie|"
+            r"credential|authorization)[\w-]*\s*[:=]|"
+            r"\b(password|passwd|pwd|token|secret|"
+            r"api[_-]?key|private[_-]?key|session|cookie|"
+            r"credential)\s+is\s+\S+)", text):
         return "'<redacted>'"
     return text
 
@@ -988,7 +995,8 @@ def _atr_measurable(atr, price, entry_ref) -> float | None:
     return out if anchor * 1e-5 < out <= anchor * 0.5 else None
 
 
-def _chase_capped(direction, price, entry_ref, atr) -> bool:
+def _chase_capped(direction, price, entry_ref, atr,
+                  cap_e=None) -> bool:
     # Fail CLOSED (geo4b/geo6b): unmeasurable ATR — or a lying
     # direction/price/entry_ref judged on its stored value —
     # means the cap cannot be proven un-breached, so a
@@ -1007,12 +1015,17 @@ def _chase_capped(direction, price, entry_ref, atr) -> bool:
         chase_e = dir_v * (price_e - entry_e)
         if measurable is None or atr_e is None:
             return chase_e > 0
-        cap = _bounded_cap_exact(_MARKET_CHASE_CAP_ATR, 0.50)
+        # Cap snapshot (geo10b): a callback flipping the
+        # module constant mid-select never re-judges the cap.
+        cap = cap_e if cap_e is not None else \
+            _bounded_cap_exact(_MARKET_CHASE_CAP_ATR, 0.50)
         return chase_e > cap * atr_e
     if measurable is None:
         return dir_v * (price_v - entry_v) > 0
     return dir_v * (price_v - entry_v) \
-        > _bounded_cap(_MARKET_CHASE_CAP_ATR, 0.50) * measurable
+        > float(cap_e if cap_e is not None else
+                _bounded_cap(_MARKET_CHASE_CAP_ATR, 0.50)) \
+        * measurable
 
 
 def select_order_type(*, direction: int, price: float,
@@ -1147,15 +1160,24 @@ def select_order_type(*, direction: int, price: float,
                 ("entry_ref foreign scale vs price — no "
                  "level to select against"))
     entry_ref = entry_v
-    atr_measurable = _atr_measurable(atr, price, entry_ref)
-    tol = (_bounded_cap(_AT_LEVEL_ATR, 0.25) * atr_measurable
+    # Snapshot ATR and both cap constants BEFORE any
+    # container callback runs (geo10b): a profile generator
+    # flipping the ATR Fraction or the module caps mid-select
+    # re-judges nothing — snapshot values decide.
+    atr_e_in = _chase_exact(atr)
+    atr_snap = atr_e_in if atr_e_in is not None \
+        else _chase_num(atr)
+    _at_cap_e = _bounded_cap_exact(_AT_LEVEL_ATR, 0.25)
+    _chase_cap_e = _bounded_cap_exact(_MARKET_CHASE_CAP_ATR, 0.50)
+    atr_measurable = _atr_measurable(atr_snap, price, entry_ref)
+    tol = (float(_at_cap_e) * atr_measurable
            if atr_measurable is not None else 0.0)
     # Exact boundary values (geo7b): zone-failed / QM bucket /
     # at-level comparisons judge the exact stored dress, so a
     # hair beyond a boundary never rounds onto it in float.
     price_e, entry_e, atr_e = (price_exact_in, entry_exact_in,
-                               _chase_exact(atr))
-    tol_e = (_bounded_cap_exact(_AT_LEVEL_ATR, 0.25) * atr_e
+                               atr_e_in)
+    tol_e = (_at_cap_e * atr_e
              if atr_measurable is not None and atr_e is not None
              else Fraction(0))
     if zone is not None:
@@ -1276,38 +1298,57 @@ def select_order_type(*, direction: int, price: float,
                 # Bounded consumption; corrupt/truncated
                 # evidence cannot prove not-thick -> limit.
                 raw_nodes = profile_s.get("high_vol_nodes")
-                nodes_raw: list = []
+                # Snapshot POC before the container runs and
+                # each node AT YIELD (geo10b): a generator
+                # mutating the shared POC/node Fraction pair
+                # after yielding it hid the thick dissent and
+                # marketed at the thick level.
+                _poc_snap = (_chase_num(poc_raw),
+                             _chase_exact(poc_raw)) \
+                    if poc_raw is not None else None
+                _nodes_snap: list = []
                 nodes_corrupt = False
                 if raw_nodes is None:
-                    nodes_raw = []
-                elif isinstance(raw_nodes, list):
-                    nodes_raw = list(list.__iter__(raw_nodes))
-                elif isinstance(raw_nodes, tuple):
-                    nodes_raw = list(tuple.__iter__(raw_nodes))
+                    _nodes_snap = []
+                elif isinstance(raw_nodes, (list, tuple, set,
+                                            frozenset)):
+                    _iter = (list.__iter__(raw_nodes)
+                             if isinstance(raw_nodes, list)
+                             else tuple.__iter__(raw_nodes)
+                             if isinstance(raw_nodes, tuple)
+                             else set.__iter__(raw_nodes)
+                             if isinstance(raw_nodes, set)
+                             else frozenset.__iter__(raw_nodes))
+                    for _v in _iter:
+                        _nodes_snap.append(
+                            (_chase_num(_v), _chase_exact(_v)))
+                        if len(_nodes_snap) > 10000:
+                            nodes_corrupt = True
+                            break
                 elif isinstance(raw_nodes, (str, bytes, dict)):
                     nodes_corrupt = True
                 else:
                     try:
-                        import itertools
-
-                        nodes_raw = list(itertools.islice(
-                            iter(raw_nodes), 10001))
-                        nodes_corrupt = len(nodes_raw) > 10000
+                        for _v in iter(raw_nodes):
+                            _nodes_snap.append(
+                                (_chase_num(_v),
+                                 _chase_exact(_v)))
+                            if len(_nodes_snap) > 10000:
+                                nodes_corrupt = True
+                                break
                     except Exception:  # noqa: BLE001 - dying
                         nodes_corrupt = True
-                levels_raw = ([poc_raw] if poc_raw is not None
-                              else []) + nodes_raw[:10000]
+                _levels_snap = ([_poc_snap]
+                                if _poc_snap is not None
+                                else []) + _nodes_snap[:10000]
                 # A present-but-corrupt POC/node is unproven
                 # thickness; a missing POC invents nothing
-                # (geo7 pin).
-                # Snapshot each level once (geo9b): re-reading
-                # a shared dress element between the corrupt
-                # check and the thickness read judged two
-                # different values.
-                _levels_snap = [(_chase_num(v), _chase_exact(v))
-                                for v in levels_raw]
+                # (geo7 pin).  Foreign-scale POC/node beside
+                # the entry (geo10b) is corrupt thickness
+                # evidence, never proven not-thick.
                 corrupt_level = nodes_corrupt or any(
                     v_v is None or v_v <= 0
+                    or not price * 0.5 <= v_v <= price * 2.0
                     for v_v, _v_e in _levels_snap)
                 # Exact thickness (geo8b): POC/node a hair
                 # beyond tol is not thick; ==tol is.
@@ -1352,7 +1393,8 @@ def select_order_type(*, direction: int, price: float,
         if entry_e is not None and price_e is not None \
                 and entry_e < price_e - tol_e:
             if intent_family == "market" and not _chase_capped(
-                    direction, price_e, entry_e, atr):
+                    direction, price_e, entry_e, atr_snap,
+                    cap_e=_chase_cap_e):
                 return ("market", float(price),
                         f"continuation: entry {entry_ref:.2f} behind "
                         f"price {price:.2f} — the break already ran; "
@@ -1371,7 +1413,8 @@ def select_order_type(*, direction: int, price: float,
     if entry_e is not None and price_e is not None \
             and entry_e > price_e + tol_e:
         if intent_family == "market" and not _chase_capped(
-                direction, price_e, entry_e, atr):
+                direction, price_e, entry_e, atr_snap,
+                    cap_e=_chase_cap_e):
             return ("market", float(price),
                     f"continuation: entry {entry_ref:.2f} behind "
                     f"price {price:.2f} — the break already ran; "

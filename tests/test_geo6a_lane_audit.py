@@ -164,7 +164,7 @@ def test_controls_honest_shapes_still_work():
     assert prog["runner_lives"] is True
     # Normal friction / geometry pass; honest numeric shapes:
     # numpy scalars, Fraction, np array targets, OrderedDict
-    # journal + tuple legs.
+    # journal (writer shape).
     assert not assess_entry_friction(
         entry=3700.0, stop=3690.0, spread_price=0.24).refused
     assert not assess_geometry(**G).refused
@@ -182,9 +182,11 @@ def test_controls_honest_shapes_still_work():
     assert not assess_entry_friction(
         entry=3700, stop=3690,
         spread_price=Fraction(6, 25)).refused
+    # Geo10: restore shape is the writer's shape — legs a
+    # plain list (tuple legs journal() cannot produce).
     journal = OrderedDict(tp1=3715.0, tp2=3725.0, runner=3735.0,
-                          legs=tuple(OrderedDict(leg)
-                                     for leg in _legs()),
+                          legs=[OrderedDict(leg)
+                                for leg in _legs()],
                           fractions=[0.5, 0.25, 0.25])
     assert [b[0] for b in _bank(journal)["bank"]] == ["tp1"]
 
@@ -313,8 +315,10 @@ def test_ladder_lying_str_role_source_banked():
     prog = _bank({"legs": _legs()}, price=3730.0,
                  banked=[LS("junk", "tp1")])
     assert prog["bank"] == [] and prog["runner_lives"] is False
-    prog = _bank({"legs": _legs()}, price=3730.0,
-                 banked=LyingSet())
+    prog = _bank({"tp1": 3715.0, "tp2": 3725.0,
+                  "runner": 3735.0, "legs": _legs(),
+                  "fractions": [0.5, 0.25, 0.25]},
+                 price=3730.0, banked=LyingSet())
     assert [b[0] for b in prog["bank"]] == ["tp1", "tp2"]
 
 
@@ -590,7 +594,10 @@ def test_thesis_holds_strict_bool():
     for thesis in (1, "true", np.bool_(True), None):
         prog = _bank({"legs": _legs()}, thesis_holds=thesis)
         assert prog["runner_lives"] is False
-    assert _bank({"legs": _legs()})["runner_lives"] is True
+    assert _bank({"tp1": 3715.0, "tp2": 3725.0,
+                  "runner": 3735.0, "legs": _legs(),
+                  "fractions": [0.5, 0.25, 0.25]}
+                 )["runner_lives"] is True
 
 
 # ------------------------------------------------ composed rehearsal

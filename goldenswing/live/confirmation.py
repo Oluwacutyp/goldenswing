@@ -274,6 +274,136 @@ _KNOWN_VOCAB = frozenset({
     "none", "limit", "market",
 })
 
+#: Small-caps dress (geo10b): "ᴍɪꜱꜱᴇᴅ" spells missed —
+#: NFKC leaves the small-caps alphabet untouched, so it
+#: proceeded as an unknown verdict.
+_SMALL_CAPS = str.maketrans({
+    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
+    "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
+    "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
+    "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+    "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z",
+})
+
+#: Protective synonyms (geo10b): compound / synonym words
+#: for the do-not-chase, wait, complex and size-down
+#: verdicts bind as the verdict they name — "missed_entry"
+#: proceeded as unknown text and minted the chase.
+_VOCAB_SYNONYMS = {
+    "left_behind": "missed", "runaway": "missed",
+    "no_chase": "missed", "do_not_chase": "missed",
+    "expired": "stale", "filled": "mitigated",
+    "mitigation": "mitigated", "invalidated": "invalid",
+    "dead": "invalid", "cancelled": "invalid",
+    "canceled": "invalid", "killed": "invalid",
+    "complex_setup": "complex_pullback",
+    "complex_correction": "complex_pullback",
+    "abc_pullback": "complex_pullback",
+    "multi_leg_pullback": "complex_pullback",
+    "small_zone": "minor", "weak_zone": "minor",
+    "high_risk": "red", "danger": "red",
+    "medium_risk": "yellow", "caution": "yellow",
+    "low_risk": "green",
+}
+
+
+def _singular_token(token: str) -> str:
+    if token in _KNOWN_VOCAB or len(token) < 4:
+        return token
+    if token.endswith("ies"):
+        return token[:-3] + "y"
+    if token.endswith("s") and not token.endswith("ss"):
+        return token[:-1]
+    return token
+
+
+def _canon_vocab(folded: str) -> str:
+    """Protective vocabulary canonicalized (geo10b):
+    compound token order, plurals, reversed spelling and
+    synonyms fold to the verdict they name.  Permissive
+    words are never widened — only the protective
+    (dead / wait / complex / size-down) vocabulary binds
+    in dress; genuinely unknown text stays unknown."""
+    if folded in _KNOWN_VOCAB:
+        return folded
+    if folded in _VOCAB_SYNONYMS:
+        return _VOCAB_SYNONYMS[folded]
+    reversed_fold = folded[::-1]
+    if reversed_fold in _KNOWN_VOCAB:
+        return reversed_fold
+    if reversed_fold in _VOCAB_SYNONYMS:
+        return _VOCAB_SYNONYMS[reversed_fold]
+    tokens = [_singular_token(t) for t in folded.split("_")]
+    joined = "_".join(tokens)
+    if joined in _KNOWN_VOCAB:
+        return joined
+    if joined in _VOCAB_SYNONYMS:
+        return _VOCAB_SYNONYMS[joined]
+    token_set = set(tokens)
+    if "missed" in token_set:
+        return "missed"
+    if token_set & {"mitigated", "filled", "mitigation"}:
+        return "mitigated"
+    if token_set & {"stale", "expired"}:
+        return "stale"
+    if token_set & {"invalid", "invalidated", "dead",
+                    "cancelled", "canceled"}:
+        return "invalid"
+    if "complex" in token_set or (
+            "abc" in token_set and "pullback" in token_set):
+        return "complex_pullback"
+    if token_set & {"wait", "await", "awaiting", "pending"}:
+        for obj in ("retracement", "structure", "fvg"):
+            if obj in token_set:
+                return f"wait_{obj}"
+    if "minor" in token_set:
+        return "minor"
+    if "red" in token_set:
+        return "red"
+    if "yellow" in token_set:
+        return "yellow"
+    return joined
+
+
+#: Synonym direction words (geo10b): a verdict spelled
+#: for the short side speaks to the short side only, and
+#: opposite-direction evidence dissents however spelled.
+_DIRECTION_WORDS = {
+    "long": 1, "longs": 1, "buy": 1, "buys": 1,
+    "bullish": 1, "bull": 1, "up": 1, "gnol": 1,
+    "short": -1, "shorts": -1, "sell": -1, "sells": -1,
+    "bearish": -1, "bear": -1, "down": -1, "trohs": -1,
+}
+
+
+def _direction_word(value) -> int | None:
+    """Exact +/-1 or a synonym direction word, else None."""
+    exact = _exact_direction(value)
+    if exact is not None:
+        return exact
+    if isinstance(value, str):
+        raw = str.__str__(value).strip()
+        if raw in ("1", "+1"):
+            return 1
+        if raw == "-1":
+            return -1
+        return _DIRECTION_WORDS.get(_fold_plain(raw))
+    return None
+
+
+def _direction_dissent(value, direction: int) -> bool:
+    """True when carried direction evidence dissents from
+    the trade direction (geo10b): opposite side however
+    spelled, or junk that cannot prove same side.  Absent
+    / zero (the writer's unset default) is no evidence."""
+    if value is None:
+        return False
+    num = _strict_num(value)
+    if num is not None and num == 0.0:
+        return False
+    word = _direction_word(value)
+    return word is None or word != direction
+
 
 def _decode_vocab_text(text: str) -> str:
     """Encoded respellings decoded bounded (geo9b):
@@ -288,10 +418,10 @@ def _decode_vocab_text(text: str) -> str:
         text = _html.unescape(text)
         text = _url.unquote(text)
         text = _re.sub(
-            r"\\u([0-9a-fA-F]{4})",
+            r"\\{1,2}u([0-9a-fA-F]{4})",
             lambda m: chr(int(m.group(1), 16)), text)
         text = _re.sub(
-            r"\\x([0-9a-fA-F]{2})",
+            r"\\{1,2}x([0-9a-fA-F]{2})",
             lambda m: chr(int(m.group(1), 16)), text)
         if text == prev:
             break
@@ -304,6 +434,7 @@ def _fold_plain(text: str) -> str:
     # table and proceeded as an unknown verdict.
     folded = unicodedata.normalize(
         "NFKC", _decode_vocab_text(text)).lower()
+    folded = folded.translate(_SMALL_CAPS)
     folded = folded.translate(_CONFUSABLES)
     folded = unicodedata.normalize("NFD", folded)
     folded = "".join(
@@ -325,24 +456,31 @@ def _fold_vocab(value) -> str:
     if not isinstance(value, str):
         return ""
     raw = str.__str__(value)
-    folded = _fold_plain(raw)
+    folded = _canon_vocab(_fold_plain(raw))
     if folded in _KNOWN_VOCAB:
         return folded
+    # Base64 dress, up to double-encoded (geo10b): a token
+    # decoding to a protective verdict — or to another
+    # token decoding to one — binds as that verdict.
     token = raw.strip()
-    if len(token) >= 4 and len(token) % 4 == 0:
+    for _ in range(3):
+        if len(token) < 4 or len(token) % 4 != 0:
+            break
         import base64 as _b64
         import re as _re
 
-        if _re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", token):
-            try:
-                decoded = _b64.b64decode(
-                    token, validate=True).decode("utf-8")
-            except Exception:  # noqa: BLE001 - not base64
-                decoded = ""
-            decoded_fold = _fold_plain(decoded) if decoded \
-                else ""
-            if decoded_fold in _KNOWN_VOCAB:
-                return decoded_fold
+        if not _re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", token):
+            break
+        try:
+            decoded = _b64.b64decode(
+                token, validate=True).decode("utf-8")
+        except Exception:  # noqa: BLE001 - not base64
+            break
+        decoded_fold = _canon_vocab(_fold_plain(decoded)) \
+            if decoded else ""
+        if decoded_fold in _KNOWN_VOCAB:
+            return decoded_fold
+        token = decoded.strip()
     return folded
 
 
@@ -473,8 +611,10 @@ def confirmation_gate_action(confirm_decision, *, direction: int,
     decision = _canonical_decision(confirm_decision)
     if not decision or decision == "confirm":
         return "proceed", ""
-    cand_dir = _exact_direction(direction)
-    verdict_dir = _exact_direction(verdict_direction)
+    # Synonym direction words (geo10b) speak to their own
+    # side; junk still cannot prove other-side.
+    cand_dir = _direction_word(direction)
+    verdict_dir = _direction_word(verdict_direction)
     # A verdict in the OTHER direction does not speak to this
     # candidate.  Junk direction on either side cannot prove
     # that, so a dead/wait verdict binds (geo5b: NaN crashed,
@@ -669,6 +809,21 @@ def evaluate_confirmation(frame, *, displacement, direction: int,
         base.decision = "wait_fvg"
         base.log = "FVG without CHoCH/BOS — awaiting FVG"
         return base
+    # Snapshot FVG geometry + direction dissent BEFORE the
+    # frame read (geo10b): an index-comparison callback
+    # mutating the shared FVG-top Fraction from foreign
+    # scale to near re-priced the geometry after validation.
+    _fvg_snap = {k: (_strict_num(fvg.get(k)),
+                     _exact_frac(fvg.get(k)))
+                 for k in ("top", "bottom", "ce", "bar_pos")}
+    _dissent = _direction_dissent(disp.get("direction"),
+                                  direction) \
+        or _direction_dissent(fvg.get("direction"), direction)
+    if _dissent:
+        base.decision = "invalid"
+        base.log = ("STATE 4: displacement/FVG direction "
+                    "dissents from the trade — invalid")
+        return base
     try:
         stored = _stored_frame(frame)
         if stored is None:
@@ -689,11 +844,10 @@ def evaluate_confirmation(frame, *, displacement, direction: int,
                     "chase distance unmeasurable, invalid")
         return base
     n = n_bars
-    top = _strict_num(fvg.get("top"))
-    bottom = _strict_num(fvg.get("bottom"))
-    top_e = _exact_frac(fvg.get("top"))
-    bottom_e = _exact_frac(fvg.get("bottom"))
-    fvg_pos_v = _strict_num(fvg.get("bar_pos", -1))
+    top, top_e = _fvg_snap["top"]
+    bottom, bottom_e = _fvg_snap["bottom"]
+    fvg_pos_v = _fvg_snap["bar_pos"][0] \
+        if "bar_pos" in fvg else -1.0
     _last_close = float(arrays["close"][-1]) if n else 0.0
     if top is None or bottom is None or top <= 0 or bottom <= 0 \
             or top < bottom \
@@ -713,7 +867,8 @@ def evaluate_confirmation(frame, *, displacement, direction: int,
     fvg_pos = int(fvg_pos_v)
     # Plain snapshot values ride out: no lying element can
     # re-price the FVG for the STATE 5 consumer.
-    fvg = dict(fvg, top=top, bottom=bottom, bar_pos=fvg_pos)
+    fvg = dict(fvg, top=top, bottom=bottom, bar_pos=fvg_pos,
+               ce=_fvg_snap["ce"][0])
     base.fvg = fvg
     # Break events from 1 bar before FVG formation (CHoCH-before-
     # FVG case) to the last bar.

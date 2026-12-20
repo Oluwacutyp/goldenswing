@@ -46,7 +46,13 @@ class CandleValidation:
         # exact — a respelled "rejection_wick\u200b" or a str
         # subclass claiming it is no pattern; detail is exact
         # str, surrogate-cleaned, never a lying slice.
+        _orig_strength = self.strength
         strength = _strict_num(self.strength)
+        # Hair boundary (geo10c): exact Fraction strength
+        # a hair over 1 rounded onto 1.0 and validated.
+        if type(self.strength) is Fraction and not (
+                0 < self.strength <= 1):
+            strength = None
         if self.valid is not True \
                 or type(self.pattern) is not str \
                 or not self.pattern or self.pattern == "none" \
@@ -57,6 +63,11 @@ class CandleValidation:
             self.strength = 0.0
         else:
             self.strength = strength
+            # Exact Fraction strength sidecar (geo10c hair
+            # boundary at the 0.7 limit threshold; the
+            # stored strength stays the float contract).
+            if type(_orig_strength) is Fraction:
+                self._exact_strength = _orig_strength
         self.detail = _clean_detail(self.detail)
 
 
@@ -78,10 +89,18 @@ _NP_SCALARS = frozenset({
 
 
 _SECRET_RE = re.compile(
-    r"(?i)(api[_-]?key|password|passwd|secret|token|bearer)"
-    r"\s*[:=]?\s*\S+"
+    # Geo10c compound dress (see validity._SECRET_RE).
+    r"(?i:api[\s_-]?key|password|passwd|secret|token|"
+    r"bearer|session(?:id)?|cookie|authorization|"
+    r"client[\s_-]?secret|secret[\s_-]?key|auth[\s_-]?token)"
+    r"(?:\s+is|\s*[:=])?\s*\S+"
+    r"|(?i:\bbasic\s+[A-Za-z0-9+/=]{8,})"
     r"|\b(?:sk-|ghp_|github_pat_|AKIA|xox[bap]-)[A-Za-z0-9_-]+"
-    r"|\b[0-9a-fA-F]{32,}\b")
+    r"|\b[0-9a-fA-F]{32,}\b"
+    r"|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+    r"|(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{16,}={1,2}"
+    r"(?![A-Za-z0-9+/=])"
+    r"|-{5}BEGIN [A-Z ]*PRIVATE KEY-{5}[^-]*")
 
 
 def _clean_detail(v) -> str:
@@ -101,7 +120,14 @@ _KNOWN_KINDS = frozenset({
     "tweezer_bottom", "tweezer_top", "inside_bar_breakout",
     "three_soldiers", "three_crows", "bos", "choch",
     "failed_retest", "hh_hl", "ll_lh", "displacement",
-    "volume_spike", "sweep_reclaim", "fvg_reaction"})
+    "volume_spike", "sweep_reclaim", "fvg_reaction",
+    # Geo10c synonyms: patient/aggressive kinds and frame
+    # columns — encoded spellings fold to these too.
+    "support_resistance_flip", "order_block_retest",
+    "liquidity_sweep_retest", "market_entry",
+    "aggressive_entry", "stop_entry", "limit_order",
+    "stop_order", "open_price", "high_price",
+    "low_price", "close_price"})
 _LEET = str.maketrans({
     "0": "o", "1": "i", "2": "z", "3": "e", "4": "a",
     "5": "s", "6": "g", "7": "t", "8": "b", "9": "g",
@@ -115,41 +141,77 @@ def _fold_kind(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", text).strip("_")
 
 
+def _singular(token: str) -> str:
+    if len(token) > 3 and token.endswith("ies"):
+        return token[:-3] + "y"
+    if len(token) > 4 and token.endswith(
+            ("sses", "xes", "zes", "ches", "shes")):
+        return token[:-2]
+    if len(token) > 2 and token.endswith("s") \
+            and not token.endswith("ss"):
+        return token[:-1]
+    return token
+
+
 def _canonical_kind(v) -> str:
     """Kind spelling folded for respelling detection only:
     zero-width/BOM/fullwidth/combining variants of a real
     kind are that kind attempted, never a fresh kind.
     Leet/encoded spellings too (geo9c: "sr_fl1p" rested a
-    limit, "cl0se" hid the close column)."""
+    limit, "cl0se" hid the close column).  Geo10c:
+    double-encoded, reversed, plural and small-caps
+    spellings ("tuo_kaerb", "nepo", "opens") are the
+    same kind/column."""
     if type(v) is not str:
         return ""
-    # Encoded known kind (base64/hex/percent/rot13).
     raw = v.strip()
-    candidates = []
-    if "%" in raw:
-        candidates.append(re.sub(
-            r"%([0-9a-fA-F]{2})",
-            lambda m: chr(int(m.group(1), 16)), raw))
-    if re.fullmatch(r"[0-9a-fA-F]{4,}", raw) \
-            and len(raw) % 2 == 0:
-        try:
-            candidates.append(
-                bytes.fromhex(raw).decode("ascii"))
-        except (ValueError, UnicodeDecodeError):
-            pass
-    if re.fullmatch(r"[A-Za-z0-9+/=_-]{4,}", raw):
-        try:
-            candidates.append(base64.b64decode(
-                raw + "=" * (-len(raw) % 4)).decode("ascii"))
-        except Exception:  # noqa: BLE001,S110 — not base64
-            pass
-    candidates.append(raw.lower().translate(_ROT13))
-    for cand in candidates:
-        if cand.isascii() and re.fullmatch(
-                r"[A-Za-z0-9_ -]+", cand):
-            folded = _fold_kind(cand.lower())
-            if folded in _KNOWN_KINDS:
-                return folded
+
+    def _layer(word):
+        out = []
+        if "%" in word:
+            out.append(re.sub(
+                r"%([0-9a-fA-F]{2})",
+                lambda m: chr(int(m.group(1), 16)), word))
+        if re.fullmatch(r"[0-9a-fA-F]{4,}", word) \
+                and len(word) % 2 == 0:
+            try:
+                out.append(
+                    bytes.fromhex(word).decode("ascii"))
+            except (ValueError, UnicodeDecodeError):
+                pass
+        if re.fullmatch(r"[A-Za-z0-9+/=_-]{4,}", word):
+            try:
+                out.append(base64.b64decode(
+                    word + "=" * (-len(word) % 4)
+                ).decode("ascii"))
+            except Exception:  # noqa: BLE001,S110
+                pass
+        if len(word) >= 3:
+            out.append(word.translate(str.maketrans(
+                "abcdefghijklmnopqrstuvwxyz"
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                "nopqrstuvwxyzabcdefghijklm"
+                "NOPQRSTUVWXYZABCDEFGHIJKLM")))
+        return out
+
+    seen = {raw}
+    frontier = [raw]
+    for _depth in range(3):
+        nxt = []
+        for word in frontier:
+            for cand in _layer(word):
+                if not cand or cand in seen:
+                    continue
+                seen.add(cand)
+                nxt.append(cand)
+                if cand.isascii() and re.fullmatch(
+                        r"[A-Za-z0-9_ %+/=-]+", cand):
+                    folded = _fold_kind(cand.lower())
+                    if folded in _KNOWN_KINDS:
+                        return folded
+        frontier = nxt
+        if not frontier:
+            break
     text = unicodedata.normalize("NFD", v)
     text = "".join(
         c for c in text
@@ -158,6 +220,20 @@ def _canonical_kind(v) -> str:
     text = unicodedata.normalize("NFKC", text)
     text = text.lower().translate(_CONFUSABLES)
     name = _fold_kind(text)
+    if name in _KNOWN_KINDS:
+        return name
+    singular = "_".join(_singular(t) for t in name.split("_"))
+    if singular in _KNOWN_KINDS:
+        return singular
+    for reversed_name in (name[::-1],
+                          "_".join(t[::-1]
+                                   for t in name.split("_"))):
+        if reversed_name in _KNOWN_KINDS:
+            return reversed_name
+    compact_rev = name.replace("_", "")[::-1]
+    for known in _KNOWN_KINDS:
+        if known.replace("_", "") == compact_rev:
+            return known
     if name not in _KNOWN_KINDS:
         for variant in (name.translate(_LEET),
                         _fold_kind(text.translate(_LEET))):
@@ -370,6 +446,15 @@ def choose_entry_type(setup_kind: str, validation: CandleValidation) -> EntryTyp
     """
     patient_kinds = {"sr_flip", "ob_retest", "liquidity_retest"}
     aggressive_kinds = {"breakout", "turtle_soup", "v_reversal"}
+    # Synonym kinds (geo10c): patient synonyms rest a
+    # limit like the exact kinds; aggressive synonyms
+    # never rest one through the strong-validation
+    # default.
+    patient_synonyms = {
+        "support_resistance_flip", "order_block_retest",
+        "liquidity_sweep_retest"}
+    aggressive_synonyms = {
+        "market_entry", "aggressive_entry", "stop_entry"}
 
     # Exact kind vocabulary (geo6c): a str subclass stored
     # "breakout" claiming "sr_flip" through __eq__ rested a
@@ -379,9 +464,11 @@ def choose_entry_type(setup_kind: str, validation: CandleValidation) -> EntryTyp
             and type(setup_kind) is not str:
         return EntryType.MARKET_ON_CONFIRM
     if type(setup_kind) is str:
-        if setup_kind in patient_kinds:
+        if setup_kind in patient_kinds \
+                or setup_kind in patient_synonyms:
             return EntryType.LIMIT_AT_ZONE
-        if setup_kind in aggressive_kinds:
+        if setup_kind in aggressive_kinds \
+                or setup_kind in aggressive_synonyms:
             return EntryType.MARKET_ON_CONFIRM
         # Homoglyph / separator-free respellings of a known
         # kind are that kind attempted (geo7c: "sr_flіp",
@@ -417,6 +504,14 @@ def choose_entry_type(setup_kind: str, validation: CandleValidation) -> EntryTyp
         checked = CandleValidation(fields.get("valid"),
                                    fields.get("pattern"),
                                    fields.get("strength"))
+        # Hair boundary (geo10c): exact Fraction strength
+        # a hair below 0.7 rounded onto it and rested a
+        # limit.
+        _exact = fields.get("_exact_strength",
+                            fields.get("strength"))
+        if type(_exact) is Fraction \
+                and _exact < Fraction(7, 10):
+            return EntryType.MARKET_ON_CONFIRM
         if checked.valid is True and checked.strength >= 0.7:
             return EntryType.LIMIT_AT_ZONE
     return EntryType.MARKET_ON_CONFIRM
@@ -505,7 +600,14 @@ _CONFUSABLES = str.maketrans({
     "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
     "у": "y", "х": "x", "і": "i", "ѕ": "s", "һ": "h",
     "α": "a", "ε": "e", "ι": "i", "κ": "k", "ο": "o",
-    "ρ": "p", "τ": "t", "χ": "x"})
+    "ρ": "p", "τ": "t", "χ": "x",
+    # Small capitals (geo10c: "ᴏᴘᴇɴ" hid the column,
+    # "ʙʀᴇᴀᴋᴏᴜᴛ" was a fresh kind).
+    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e",
+    "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
+    "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
+    "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
+    "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
 
 
 def _real_fields(obj, base):
@@ -570,6 +672,37 @@ _SWING_N = SWING_N
 _FVG_MAX_AGE_BARS = FVG_MAX_AGE_BARS
 
 
+_FROZEN_GLOBALS = (
+    "_PRICE_MIN", "_PRICE_MAX", "_NP_SCALARS",
+    "_SECRET_RE", "_KNOWN_KINDS", "_LEET", "_ROT13",
+    "_CONFUSABLES", "SHAPE_PRIORITY", "_SHAPE_PRIORITY",
+    "DISPLACEMENT_BODY_ATR", "_DISPLACEMENT_BODY_ATR",
+    "VOLUME_SPIKE_MULT", "_VOLUME_SPIKE_MULT",
+    "VOLUME_LOOKBACK", "_VOLUME_LOOKBACK",
+    "VOLUME_MIN_PRIOR", "_VOLUME_MIN_PRIOR",
+    "SWEEP_RECLAIM_WINDOW", "_SWEEP_RECLAIM_WINDOW",
+    "SWING_N", "_SWING_N", "ATR_N", "FVG_MAX_AGE_BARS",
+    "_FVG_MAX_AGE_BARS")
+
+
+class _FrozenConstants:
+    """Module constants restored after a frame callback
+    runs (geo10c: a DataFrame subclass flipping
+    _SHAPE_PRIORITY in __getitem__ broke the verdict and
+    the flip persisted)."""
+
+    def __enter__(self):
+        g = globals()
+        self._saved = {name: g[name]
+                       for name in _FROZEN_GLOBALS
+                       if name in g}
+        return self
+
+    def __exit__(self, *exc):
+        globals().update(self._saved)
+        return False
+
+
 def _sound_bar_label(v) -> bool:
     """Journalable bar label (geo8c: list/bool labels
     confirmed and crashed label consumers downstream)."""
@@ -604,6 +737,18 @@ class POIConfirmation:
         # shape must be IN shapes with a bar label, and lying
         # list/dict containers read stored.
         self.detail = _clean_detail(self.detail)
+        if isinstance(self.shapes, (list, tuple)) and (
+                list.__len__(self.shapes)
+                if isinstance(self.shapes, list)
+                else tuple.__len__(self.shapes)) > 10000:
+            # Never truncate (geo10c): an overflowing
+            # shapes list is a corrupt verdict.
+            self.confirmed = False
+            self.shape = "none"
+            self.bar_index = None
+            self.shapes = []
+            self.bar_indices = {}
+            return
         stored_shapes = _stored_seq(self.shapes)
         seen: list = []
         if stored_shapes is not None:
@@ -1135,7 +1280,12 @@ def _extract_arrays(df):
                 canon = _canonical_kind(text)
                 canon = {"o": "open", "h": "high", "l": "low",
                          "c": "close", "vol": "volume",
-                         "v": "volume"}.get(canon, canon)
+                         "v": "volume",
+                         "open_price": "open",
+                         "high_price": "high",
+                         "low_price": "low",
+                         "close_price": "close"}.get(
+                             canon, canon)
                 if canon in ("open", "high", "low", "close",
                              "volume"):
                     if canon in actual:
@@ -1210,16 +1360,28 @@ def confirm_at_poi(frame, direction: int, poi_bottom: float,
         frame_len = 0
     if frame_len == 0:
         return POIConfirmation(False, "none", None, "no bars")
-    f_arrays = _extract_arrays(frame)
+    with _FrozenConstants():
+        f_arrays = _extract_arrays(frame)
     if f_arrays is None:
         return POIConfirmation(False, "none", None, "no OHLC columns")
+    # Foreign-scale band (geo10c): a cents-scale POI
+    # against 3690 bars is a corrupt splice, never a
+    # confirmation zone.
+    _closes = f_arrays[3]
+    if len(_closes) and (
+            poi_top < float(_closes.min()) / 2.0
+            or poi_bottom > float(_closes.max()) * 2.0):
+        return POIConfirmation(False, "none", None,
+                               "degenerate POI band",
+                               shapes=[], bar_indices={})
     ctx_arrays = f_arrays
     try:
         context_len = len(context) if context is not None else 0
     except Exception:  # noqa: BLE001 - hostile context
         context_len = 0
     if context_len:
-        extracted = _extract_arrays(context)
+        with _FrozenConstants():
+            extracted = _extract_arrays(context)
         if extracted is not None:
             ctx_arrays = extracted
     o, h, l, c, v, labels = f_arrays

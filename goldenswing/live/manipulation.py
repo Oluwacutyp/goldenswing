@@ -386,12 +386,31 @@ def _lookback_bars(tf: str) -> int:
         folded = unicodedata.normalize("NFKC", raw).lower()
         # Homoglyph clock letters (geo9b): Cyrillic em in
         # "М15" read unknown and shrank the lookback to H1.
+        # Small-caps dress (geo10b) likewise: "ᴍ15" is M15.
         folded = folded.translate(str.maketrans({
             "\u043c": "m", "\u043d": "h", "\u0442": "t",
             "\u0432": "b", "\u0430": "a", "\u0435": "e",
             "\u043e": "o", "\u0440": "p", "\u0441": "c",
             "\u0445": "x", "\u0443": "y", "\u0456": "i",
-            "\u0455": "s"}))
+            "\u0455": "s", "ᴍ": "m", "ʜ": "h", "ᴅ": "d",
+            "ᴡ": "w", "ɪ": "i", "ɴ": "n", "ᴏ": "o",
+            "ʀ": "r", "ꜱ": "s", "ᴛ": "t", "ᴇ": "e",
+            "ᴀ": "a", "ᴄ": "c", "ꜰ": "f", "ᴜ": "u"}))
+        # Word clocks (geo10b): "quarter_hour" /
+        # "fifteen_minutes" spell M15 — unknown-clock H1
+        # shrank the lookback and aged out the failed test.
+        _word_clock = {
+            "quarter_hour": "M15", "quarter-hour": "M15",
+            "fifteen_minutes": "M15", "fifteen_minute": "M15",
+            "five_minutes": "M5", "five_minute": "M5",
+            "thirty_minutes": "M30", "half_hour": "M30",
+            "sixty_minutes": "H1", "hour": "H1",
+            "one_hour": "H1", "four_hours": "H4",
+            "day": "D1", "daily": "D1", "week": "W1",
+            "weekly": "W1", "month": "MN", "monthly": "MN",
+        }.get(folded.strip())
+        if _word_clock is not None:
+            folded = _word_clock.lower()
         folded = unicodedata.normalize("NFD", folded)
         folded = "".join(
             ch for ch in folded
@@ -421,11 +440,15 @@ def _lookback_bars(tf: str) -> int:
     import re
 
     match = re.fullmatch(
-        r"(?:(MN|M|H|D|W)(\d+)|(\d+)(MN|MIN|M|HR|H|D|W))", tf)
+        r"(?:(MINUTES|MINUTE|MINS|MIN|MN|M|HOURS|HOUR|HR|H|D|W)"
+        r"(\d+)|(\d+)(MINUTES|MINUTE|MINS|MIN|MN|M|HOURS|"
+        r"HOUR|HR|H|D|W))", tf)
     if match is not None:
         unit = match.group(1) or match.group(4)
         count = int(match.group(2) or match.group(3))
-        per = {"M": 1.0, "MIN": 1.0, "H": 60.0, "HR": 60.0,
+        per = {"M": 1.0, "MIN": 1.0, "MINS": 1.0,
+               "MINUTE": 1.0, "MINUTES": 1.0, "H": 60.0,
+               "HR": 60.0, "HOUR": 60.0, "HOURS": 60.0,
                "D": 1440.0, "W": 10080.0, "MN": 43200.0}[unit]
         raw_minutes = count * per if count > 0 else 60.0
     elif tf == "MN":
@@ -440,6 +463,29 @@ def _lookback_bars(tf: str) -> int:
         and lookback_v == int(lookback_v) \
         and 1 <= lookback_v <= 1000 else 8
     return max(1, round(lookback * 60.0 / minutes))
+
+
+def _safe_repr(value) -> str:
+    """Reason repr with secret shapes redacted (geo10b):
+    a secret-shaped direction/entry rode verbatim into
+    the chase reason and journal."""
+    import re as _re
+
+    text = repr(value)[:200]
+    if _re.search(
+            r"(?i)(sk-[A-Za-z0-9]|ghp_[A-Za-z0-9]|"
+            r"github_pat_|AKIA[0-9A-Z]{12}|xox[baprs]-|"
+            r"AIza[A-Za-z0-9_-]{10}|-----BEGIN|"
+            r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b|"
+            r"\b(basic|bearer)\s+[A-Za-z0-9+/=_-]{8,}|"
+            r"[\w-]*(password|passwd|pwd|token|secret|"
+            r"api[_-]?key|private[_-]?key|session|cookie|"
+            r"credential|authorization)[\w-]*\s*[:=]|"
+            r"\b(password|passwd|pwd|token|secret|"
+            r"api[_-]?key|private[_-]?key|session|cookie|"
+            r"credential)\s+is\s+\S+)", text):
+        return "'<redacted>'"
+    return text
 
 
 def chase_blocked(df, direction: int, entry_ref: float,
@@ -470,16 +516,21 @@ def chase_blocked(df, direction: int, entry_ref: float,
     dir_v = _exact_direction(direction)
     if dir_v is None:
         return True, (f"chase unmeasurable: direction "
-                      f"{direction!r} — waiting, no chase "
-                      "selected blind")
+                      f"{_safe_repr(direction)} — waiting, "
+                      "no chase selected blind")
     direction = dir_v
     entry = _strict_num(entry_ref)
     if entry is None or not 1e-4 <= entry <= 1e7:
         return True, (f"chase unmeasurable: entry "
-                      f"{entry_ref!r} — waiting, no chase "
-                      "selected blind")
+                      f"{_safe_repr(entry_ref)} — waiting, "
+                      "no chase selected blind")
     entry_e = _exact_frac(entry_ref)
     entry_ref = entry
+    # Snapshot ATR BEFORE the frame read (geo10b): an
+    # index-comparison callback flipping the ATR Fraction
+    # stretched the chase tolerance after validation.
+    atr_raw = _strict_num(atr_value)
+    atr_e = _exact_frac(atr_value)
     lookback = _lookback_bars(tf)
     try:
         # Snapshot read-once (geo6b): columns, index and OHLC
@@ -518,8 +569,6 @@ def chase_blocked(df, direction: int, entry_ref: float,
     except Exception:  # noqa: BLE001 - corrupt frame, fail closed
         return True, ("chase unmeasurable: corrupt entry-clock "
                       "frame — waiting for the retest / real leg")
-    atr_raw = _strict_num(atr_value)
-    atr_e = _exact_frac(atr_value)
     atr_ok = atr_raw is not None and (
         entry_e * Fraction(1, 100000) < atr_e
         <= entry_e * Fraction(1, 2)

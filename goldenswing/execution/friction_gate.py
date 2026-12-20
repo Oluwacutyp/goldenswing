@@ -42,7 +42,7 @@ import math
 import numbers
 import re
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from fractions import Fraction
 
 # Geo8: constants exported for readers; judgment reads the
@@ -106,6 +106,13 @@ class FrictionAssessment:
         # lying dict subclass installed as __dict__
         # claims a pass its stored content denies.
         stored = object.__getattribute__(self, "__dict__")
+        # Exact pass check BEFORE normalization (geo10):
+        # float-normalizing a Fraction/longdouble hair
+        # would launder it across the floor.
+        if dict.get(stored, "refused") is False and (
+                _dissent_text(dict.get(stored, "detail"))
+                or not _pass_consistent(stored)):
+            dict.__setitem__(stored, "refused", True)
         for name in ("spread_price", "stop_distance", "ratio"):
             dict.__setitem__(stored, name,
                              _finite(dict.get(stored, name)))
@@ -114,6 +121,12 @@ class FrictionAssessment:
             stored, "detail",
             _scrub_text(str.__str__(detail))[:500]
             if isinstance(detail, str) else "")
+        # Verdict dissent in the detail (geo10): a pass
+        # carrying "verdict: refused" is two verdicts —
+        # fail closed.
+        if dict.get(stored, "refused") is False \
+                and _dissent_text(dict.get(stored, "detail")):
+            dict.__setitem__(stored, "refused", True)
         if dict.get(stored, "refused") is not True \
                 and not _pass_consistent(stored):
             dict.__setitem__(stored, "refused", True)
@@ -153,6 +166,28 @@ def _pass_consistent(stored: dict) -> bool:
     alone).  Geo6: the tolerance window is float noise only —
     a true ratio above 0.10 with a claimed ratio inside the
     old 1e-6 window is a refusal."""
+    # Exact layer (geo10): a Decimal/Fraction/longdouble
+    # spread a hair over 0.10 of the stop stays over it;
+    # the derived ratio keeps float-noise tolerance only.
+    _names = ("spread_price", "stop_distance", "ratio")
+    if any(_exact_typed(dict.get(stored, n)) for n in _names):
+        if dict.get(stored, "refused") is not False:
+            return False
+        spread_x = _exact(dict.get(stored, "spread_price"),
+                          allow_decimal=True)
+        stop_x = _exact(dict.get(stored, "stop_distance"),
+                        allow_decimal=True)
+        ratio_x = _exact(dict.get(stored, "ratio"),
+                         allow_decimal=True)
+        return spread_x is not None and stop_x is not None \
+            and ratio_x is not None \
+            and spread_x > Fraction(1, 100) \
+            and stop_x > Fraction(37, 1000) \
+            and spread_x <= 5000000 and stop_x <= 5000000 \
+            and spread_x <= stop_x / 10 \
+            and 0 < ratio_x \
+            and abs(ratio_x - spread_x / stop_x) \
+            <= Fraction(1, 10**12) * max(Fraction(1), ratio_x)
     spread = _finite(dict.get(stored, "spread_price"))
     stop = _finite(dict.get(stored, "stop_distance"))
     ratio = _finite(dict.get(stored, "ratio"))
@@ -167,18 +202,153 @@ def _pass_consistent(stored: dict) -> bool:
         and abs(ratio - spread / stop) <= 1e-12 * max(1.0, ratio)
 
 
+# Geo10: compound/session/cookie/Basic/password-is/base64
+# dress joins the geo9 shapes.  The compiled pattern rides
+# as a default argument below, captured at definition time:
+# a callback (or a prior flip) rebinding the module global
+# _SECRET_RE must not weaken the scrub that journals.
 _SECRET_RE = re.compile(
-    r"(?i)(?:sk-[A-Za-z0-9_-]{8,}|bearer\s+\S+|"
-    r"(?:api[_-]?key|token|secret|password|passwd)\s*[:=]\s*\S+|"
-    r"\b[A-Fa-f0-9]{32,}\b|\b[A-Za-z0-9_+/=-]{40,}\b)")
+    r"(?i)(?:sk[-_][A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|"
+    r"github_pat_[A-Za-z0-9_]{8,}|AKIA[A-Z0-9]{12,}|"
+    r"authorization\s*[:=]\s*(?:basic|bearer)\s+\S+|"
+    r"bearer\s+\S+|basic\s+[A-Za-z0-9+/=_-]{8,}|"
+    r"(?:api[_-]?key|access[_-]?token|refresh[_-]?token|"
+    r"auth[_-]?token|client[_-]?(?:secret|id)|"
+    r"private[_-]?key|secret[_-]?key|"
+    r"aws[_-]?secret[_-]?access[_-]?key|"
+    r"session(?:[_-]?id)?|set[_-]?cookie|cookie|"
+    r"authorization|auth|password|passwd|secret|token)"
+    r"\s*(?:[:=]\s*\S+|\s+is\s+\S+|\s+(?=\S*\d)\S{6,})|"
+    r"\b[A-Fa-f0-9]{32,}\b|"
+    r"\b(?=[A-Za-z0-9+/]*\d)(?=[A-Za-z0-9+/]*[A-Z])"
+    r"(?=[A-Za-z0-9+/]*[a-z])[A-Za-z0-9+/]{20,}={0,2}(?![A-Za-z0-9+/=])|"
+    r"\b(?=[A-Za-z0-9+/]*\d)[A-Za-z0-9+/]{12,}={1,2}(?![A-Za-z0-9+/=])|"
+    r"\b[A-Za-z0-9_+/=-]{40,}\b)")
 
 
-def _scrub_text(text: str) -> str:
+def _scrub_text(text: str, _re=_SECRET_RE) -> str:
     """Secret-shaped substrings never ride a journaled
-    reason/detail/label (geo9): a forged detail or extension
-    source carrying a credential shape is redacted, the
-    verdict itself unchanged."""
-    return _SECRET_RE.sub("[redacted]", text)
+    reason/detail/label (geo9/10): a forged detail or
+    extension source carrying a credential shape is
+    redacted, the verdict itself unchanged."""
+    return _re.sub("[redacted]", text)
+
+
+def _has_secret(text: str, _re=_SECRET_RE) -> bool:
+    return _re.search(text) is not None
+
+
+_DISSENT_RE = re.compile(
+    r"(?i)(?:\b(?:verdict|decision|outcome|result|status|"
+    r"approval|gate)\b[^.;]{0,24}?\b(?:refus\w*|reject\w*|"
+    r"denied|deny|blocked|failed|no[ _-]?trade|skip\w*|no)\b|"
+    r"\b(?:refused|refuse|rejected|denied|no order|"
+    r"no trade|do not trade)\b)")
+
+
+def _dissent_text(text, _re=_DISSENT_RE) -> bool:
+    """A verdict/decision dissent riding a label/detail
+    (geo10): "verdict: refused" beside a pass, or a
+    "census refuse" extension source, is a second verdict
+    contradicting the first — fail closed."""
+    return isinstance(text, str) \
+        and _re.search(str.__str__(text)) is not None
+
+
+def _exact_typed(value) -> bool:
+    """An exact-typed number whose float64 reading can round
+    across a floor (geo10): Fraction, Decimal, or a numpy
+    longdouble wider than float64."""
+    if isinstance(value, (Fraction, Decimal)):
+        return True
+    return type(value).__module__ == "numpy" \
+        and type(value).__name__ in ("longdouble", "float128")
+
+
+def _exact(value, allow_decimal: bool = False):
+    """The stored value as an exact Fraction, or None.
+
+    Same acceptance as ``_num`` (bool/string/custom Real
+    refused, subclasses judged on stored value), but no
+    float64 rounding: a Fraction/Decimal/longdouble a hair
+    under a floor stays under it.  Decimal only where the
+    caller already accepts it (friction's sizing shape);
+    elsewhere it stays refused, as ``_num`` refuses it."""
+    if type(value) is Decimal:
+        if not allow_decimal or not value.is_finite():
+            return None
+        return Fraction(value)
+    if isinstance(value, bool) \
+            or not isinstance(value, numbers.Real):
+        return None
+    try:
+        if isinstance(value, Fraction):
+            num, den = Fraction.as_integer_ratio(value)
+            return Fraction(num, den)
+        if isinstance(value, float):
+            num, den = float.as_integer_ratio(value)
+            return Fraction(num, den)
+        if isinstance(value, int):
+            return Fraction(int.__int__(value))
+        for base in type(value).__mro__[1:]:
+            if base.__module__ == "numpy" \
+                    and base.__name__ == "generic":
+                raw = base.__dict__["tobytes"](value)
+                if len(raw) > 8:
+                    return _longdouble_exact(raw)
+                if type(value).__name__.startswith(
+                        ("int", "uint")):
+                    return Fraction(
+                        base.__dict__["__int__"](value))
+                out = base.__dict__["__float__"](value)
+                if not math.isfinite(out):
+                    return None
+                num, den = float.as_integer_ratio(out)
+                return Fraction(num, den)
+    except Exception:  # noqa: BLE001 - hostile conversion
+        return None
+    return None
+
+
+def _longdouble_exact(raw: bytes):
+    """Exact Fraction of an x86 80-bit longdouble stored in
+    16 bytes (geo10), or None for inf/NaN/a foreign layout
+    (fail closed — an unparseable wide float never rounds
+    through float64 into a pass)."""
+    if len(raw) != 16:  # padding bytes are garbage
+        return None
+    mantissa = int.from_bytes(raw[:8], "little")
+    sign_exp = int.from_bytes(raw[8:10], "little")
+    exponent = sign_exp & 0x7FFF
+    if exponent == 0x7FFF:
+        return None
+    if exponent == 0:
+        value = Fraction(mantissa, 1 << 63) \
+            * Fraction(2) ** -16382
+    else:
+        if not mantissa >> 63:
+            return None
+        value = Fraction(mantissa, 1 << 63) \
+            * Fraction(2) ** (exponent - 16383)
+    return -value if sign_exp >> 15 else value
+
+
+def _frac_text(value: Fraction, places: int = 2) -> str:
+    """Exact rendering (geo10): a hair-under-floor Fraction
+    must not print as the floor beside the refusal."""
+    out = float(value)
+    if Fraction(out) == value:
+        return _num_text(out, places)
+    with localcontext() as ctx:
+        ctx.prec = 30
+        dec = Decimal(value.numerator) / Decimal(value.denominator)
+    text = format(dec.normalize(), "f")
+    if "." in text:
+        whole, frac = text.split(".")
+        text = whole + "." + frac.ljust(places, "0")
+    else:
+        text = text + "." + "0" * places
+    return text
 
 
 def _num_text(value: float, places: int = 2,
@@ -372,6 +542,71 @@ def assess_entry_friction(*, entry, stop, spread_price=None,
             detail=f"friction gate: spread {_num_text(spread, exact=True)} beyond "
                    f"half the entry price {_num_text(entry_f, exact=True)} — "
                    "corrupt quote, no order")
+    # Exact layer (geo10): Decimal/Fraction/longdouble
+    # inputs judged exact both ways — spread a hair over
+    # 0.10 of the stop refuses however float64 rounds it,
+    # an exact 0.10 passes.
+    if any(_exact_typed(v) for v in (
+            entry, stop, spread_price, spread_points, point)):
+        entry_x = _exact(entry, allow_decimal=True)
+        stop_x = _exact(stop, allow_decimal=True)
+        if spread_price is not None:
+            spread_x = _exact(spread_price, allow_decimal=True)
+        else:
+            pts_x = _exact(spread_points, allow_decimal=True)
+            pt_x = _exact(point, allow_decimal=True)
+            spread_x = pts_x * pt_x \
+                if pts_x is not None and pt_x is not None \
+                else None
+        if entry_x is None or stop_x is None \
+                or spread_x is None:
+            return _Fric(
+                refused=True, stop_distance=stop_distance,
+                detail="friction gate: exact entry/stop/spread "
+                       "unreadable — fail closed, no order")
+        stop_d_x = abs(entry_x - stop_x)
+        if stop_d_x <= 0 or spread_x <= 0:
+            return _Fric(
+                refused=True, stop_distance=float(stop_d_x),
+                spread_price=float(spread_x),
+                detail="friction gate: exact non-positive "
+                       "spread/stop distance — no order")
+        ratio_x = spread_x / stop_d_x
+        floor_x = max(entry_x / 100000, Fraction(1, 10000))
+        if ratio_x > Fraction(1, 10):
+            return _Fric(
+                refused=True, spread_price=float(spread_x),
+                stop_distance=float(stop_d_x),
+                ratio=float(ratio_x),
+                detail=f"friction gate: exact spread "
+                       f"{_frac_text(spread_x)} ({spread_src}) "
+                       f"/ stop distance "
+                       f"{_frac_text(stop_d_x)} = "
+                       f"{_frac_text(ratio_x, 3)} > 0.10 — "
+                       "entry refused, setup stays alive "
+                       "for reevaluation")
+        if stop_d_x < floor_x or spread_x < floor_x \
+                or stop_d_x <= max(entry_x / 100000,
+                                   Fraction(37, 1000)) \
+                or spread_x <= Fraction(1, 100) \
+                or stop_d_x > entry_x / 2 \
+                or spread_x > entry_x / 2:
+            return _Fric(
+                refused=True, spread_price=float(spread_x),
+                stop_distance=float(stop_d_x),
+                ratio=float(ratio_x),
+                detail="friction gate: exact epsilon/envelope "
+                       f"geometry (spread {_frac_text(spread_x)}, "
+                       f"stop distance {_frac_text(stop_d_x)}) "
+                       "— unmeasurable cost/risk, no order")
+        return _Fric(
+            refused=False, spread_price=float(spread_x),
+            stop_distance=float(stop_d_x),
+            ratio=float(ratio_x),
+            detail=f"friction ok: exact spread "
+                   f"{_frac_text(spread_x)} ({spread_src}) "
+                   f"/ stop {_frac_text(stop_d_x)} = "
+                   f"{_frac_text(ratio_x, 3)} <= 0.10")
     ratio = spread / stop_distance
     if not math.isfinite(ratio) or ratio > 0.10:
         # Ratio overflow (huge spread, denormal stop distance):
