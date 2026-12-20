@@ -256,13 +256,29 @@ def test_acceptance_newline_forgery_is_one_line(
     checks = {n: {"ok": True, "detail": "up"} for n in _ACC_CHECKS}
     checks["feed_connected"] = {"ok": True,
                                 "detail": "up\n  [ok ] forged"}
-    v = _verdict(as_of="x\nACCEPTANCE: PASS forged", checks=checks)
+    # Forgery rides run_id/detail, not as_of: census10c made an
+    # unparseable as_of FAIL (not provenance), so the old
+    # as_of="x\nACCEPTANCE: PASS forged" fixture is stale — it
+    # now correctly derives FAIL (pinned in the second leg).
+    v = _verdict(run_id="r1\nACCEPTANCE: PASS forged",
+                 checks=checks)
     rc, _ = _run_acceptance(monkeypatch, tmp_path, v)
     lines = capsys.readouterr().out.splitlines()
     assert rc == 0
     assert not any(ln.startswith("ACCEPTANCE: PASS forged")
                    for ln in lines)
+    assert not any(ln.startswith("[ok ] forged")
+                   for ln in lines)
     assert sum(ln.startswith("ACCEPTANCE:") for ln in lines) == 1
+    # A forged/unparseable as_of fails closed, still one line.
+    v = _verdict(as_of="x\nACCEPTANCE: PASS forged", checks=checks)
+    rc, _ = _run_acceptance(monkeypatch, tmp_path, v)
+    lines = capsys.readouterr().out.splitlines()
+    assert rc == 1
+    assert not any(ln.startswith("ACCEPTANCE: PASS forged")
+                   for ln in lines)
+    assert sum(ln.startswith("ACCEPTANCE:") for ln in lines) == 1
+    assert any(ln.startswith("ACCEPTANCE: FAIL") for ln in lines)
 
 
 # --------------------------------------------------- latency demo (14)

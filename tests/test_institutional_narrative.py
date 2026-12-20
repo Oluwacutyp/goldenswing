@@ -1356,6 +1356,27 @@ class TestMinLotFloor:
         assert plan2.stop == pytest.approx(4197.5)
         assert plan2.lots == pytest.approx(0.01)
         assert plan2.lots >= 0.01
+        # battery63: the geo10 snapshot turned int open_trades
+        # into float 0.0 and the min-lot exact-int guard refused
+        # every entry above.  Junk counts still refuse, and the
+        # fixed-lots one-trade guard still binds at 1 open.
+        for junk in (0.0, True, "0", -1):
+            bad = evaluate_entry(
+                _entry_frame(), confirmation=_conf(),
+                displacement={"strength": "strong",
+                              "move_atr": 2.0},
+                sweep={"wick": 4200.0}, direction=1, atr=ATR,
+                risk_amount=10.0, equity=12.0, mode="PERCENT",
+                open_trades=junk)
+            assert not bad.valid, junk
+        busy = evaluate_entry(
+            _entry_frame(), confirmation=_conf(),
+            displacement={"strength": "strong", "move_atr": 2.0},
+            sweep={"wick": 4200.0}, direction=1, atr=ATR,
+            risk_amount=10.0, equity=30.0, mode="FIXED_LOTS",
+            free_margin=30.0, open_trades=1)
+        assert not busy.valid
+        assert "max 1 trade" in busy.invalid_reason
 
     def test_status_risk_line(self):
         # Possible-read fixture as above (battery37).

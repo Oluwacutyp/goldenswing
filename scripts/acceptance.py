@@ -55,7 +55,13 @@ _SECRET_VALUE_RE = re.compile(
     # verdict record verbatim.
     # Compound/underscore/dotted dress (census10c) carries
     # no word boundary / hyphen for the old shape to see.
-    r"|(?:sk[-_.](?:proj[-_.])?|ghp[-_.]|gho[-_.]|"
+    # Dotted generic sk. glued to a word is an honest code
+    # (risk.geometry, desk.conflict_lost — battery63b), not
+    # a token: dotted sk. needs token start, or a provider
+    # subsegment (proj/live/ant/test) when glued.
+    r"|(?:sk[-_](?:proj[-_.])?|(?<![A-Za-z0-9])sk\."
+    r"(?:proj[-_.])?|sk\.(?:proj|live|ant|test)[-_.]|"
+    r"ghp[-_.]|gho[-_.]|"
     r"github_pat[-_.]|glpat[-_.]|npm[-_.]|pypi[-_.]|hf[-_.]|"
     r"xox[baprs][-_.])[A-Za-z0-9_-]{8,}"
     r"|AKIA[0-9A-Z]{12,}|AIza[A-Za-z0-9_-]{20,}"

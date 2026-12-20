@@ -1059,7 +1059,15 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     _equity_snap = _strict_num(equity)
     _free_margin_snap = _strict_num(free_margin)
     _margin_req_snap = _strict_num(margin_required)
-    _open_trades_snap = _strict_num(open_trades)
+    # open_trades is a count, not a price (battery63): the
+    # geo10 _strict_num snapshot turned int 0 into float 0.0,
+    # which evaluate_min_lot's exact-int guard refuses — every
+    # entry with known equity skipped as an unreadable account
+    # read.  Snapshot the stored int; non-int dress passes
+    # through untouched so the min-lot guard still refuses it.
+    _open_trades_snap = int.__int__(open_trades) \
+        if isinstance(open_trades, int) \
+        and not isinstance(open_trades, bool) else open_trades
     _mode_snap = str.__str__(mode) if isinstance(mode, str) \
         else mode
     _late_snap = _exact_bool(late_confirm)
@@ -1587,8 +1595,7 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
             equity=equity_v, mode=_mode_snap,
             free_margin=_free_margin_snap,
             margin_required=_margin_req_snap,
-            open_trades=_open_trades_snap
-            if _open_trades_snap is not None else open_trades)
+            open_trades=_open_trades_snap)
         plan.min_lot = decision
         if decision["decision"] == "skip":
             return _invalidate(plan, decision["log"],

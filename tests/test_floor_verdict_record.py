@@ -236,3 +236,20 @@ def test_emit_eval_other_refusal_unchanged(tmp_path):
     assert "floor_verdict" not in rec["decision"]
     assert "floor_verdict" not in rec["candidate"]
     assert rec["reason"] == "decision-stage solvency: margin"
+
+
+def test_honest_sk_codes_render_provider_dress_still_scrubbed():
+    # Battery63b: the census10c dotted provider shape read
+    # "sk.geometry" inside risk.geometry (and desk.* codes)
+    # as a token, scrubbing the floor-verdict line, the
+    # reason and the reason code from the assessment.
+    from goldenswing.execution.assessment_render import _clean_text
+    for code in ("risk.geometry", "risk.friction",
+                 "desk.conflict_lost", "desk.hold"):
+        assert _clean_text(code, "FB", 256) == code
+    mark = "ZQXMARKER0123456789"
+    for shape in (f"sk-proj-{mark}", f"xsk-proj-{mark}",
+                  f"sk_proj_{mark}", f"sk.proj.{mark}",
+                  f"xsk.proj.{mark}", f"sk.{mark}",
+                  f"xsk.live.{mark}", f"sk_live_{mark}"):
+        assert _clean_text(shape, "FB", 256) == "FB", shape
